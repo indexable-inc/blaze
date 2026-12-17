@@ -621,6 +621,7 @@ impl fmt::Display for Ty {
 #[cfg(test)]
 mod tests {
     use super::{AddrSpace, Form, Scalar, Ty};
+    use crate::tests::must_some;
 
     #[test]
     fn every_valid_type_decodes_to_what_made_it() {
@@ -690,8 +691,9 @@ mod tests {
             assert!(Ty::scalable(h, 4).is_none());
         }
         // `with_elem` strips addr_space when changing ptr -> i1.
-        let vptr = Ty::vector(Scalar::Ptr, 4).unwrap().with_addr_space(AddrSpace::Global).unwrap();
-        assert_eq!(vptr.with_elem(Scalar::I1), Ty::vector(Scalar::I1, 4).unwrap());
+        let ptrs = must_some(Ty::vector(Scalar::Ptr, 4));
+        let vptr = must_some(ptrs.with_addr_space(AddrSpace::Global));
+        assert_eq!(vptr.with_elem(Scalar::I1), must_some(Ty::vector(Scalar::I1, 4)));
         assert_eq!(vptr.lane(), Ty::ptr_in(AddrSpace::Global));
     }
 

@@ -1,5 +1,6 @@
 //! Fast register allocation, selector integration and native execution.
 
+use crate::test_support::{must_err, must_ok, must_ok_msg};
 use blaze_lir::{
     Flags, Op, Ty,
     builder::{Builder, Full, Param, Variadic},
@@ -42,8 +43,8 @@ fn fast_and_tpde_preserve_incoming_returns_and_call_arguments() {
     for forward in [None, Some(false), Some(true)] {
         let allocate = |f: &mut MFunc<'static>, opts: MRaOpts<'_>| {
             match forward {
-                None => allocate_mfunc_fast(f, opts, alloc).unwrap(),
-                Some(free) => allocate_mfunc_tpde_forward(f, opts, free, alloc).unwrap().0,
+                None => must_ok(allocate_mfunc_fast(f, opts, alloc)),
+                Some(free) => must_ok(allocate_mfunc_tpde_forward(f, opts, free, alloc)).0,
             }
         };
         check_return_passthrough(allocate);
@@ -60,7 +61,7 @@ fn fast_and_full_agree_on_empty_and_return_only_functions() {
         let mut f = new_ssa(Os::MacOs);
         f.ret_live_gprs &= !0xff;
         assert_eq!(
-            allocate_mfunc(&mut f, opts, alloc).unwrap_err(),
+            must_err(allocate_mfunc(&mut f, opts, alloc)),
             MRaError::InputMalformed(MVerifyError::EmptyFunction),
         );
         assert!(f.is_ssa);
@@ -68,7 +69,7 @@ fn fast_and_full_agree_on_empty_and_return_only_functions() {
         f.begin_block(block);
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(block);
-        let out = allocate_mfunc(&mut f, opts, alloc).unwrap();
+        let out = must_ok(allocate_mfunc(&mut f, opts, alloc));
         assert!(!f.is_ssa);
         assert!(matches!(f.ops.as_slice(), [MOp::Ret]));
         assert_eq!(out.stats.fast_ra_hits, u32::from(fast_mode));
@@ -98,9 +99,9 @@ fn self_loop_preserves_scratch_read_on_the_next_iteration() {
         f.end_block(block);
         let opts = MRaOpts { verify_ir: true, ..MRaOpts::default() };
         let out = if forward {
-            allocate_mfunc_tpde_forward(&mut f, opts, true, alloc).unwrap().0
+            must_ok(allocate_mfunc_tpde_forward(&mut f, opts, true, alloc)).0
         } else {
-            allocate_mfunc_fast(&mut f, opts, alloc).unwrap()
+            must_ok(allocate_mfunc_fast(&mut f, opts, alloc))
         };
         assert_eq!(out.clobbers.clobbered.0, (1u64 << 17) | 0b111);
         assert_eq!(out.stats.parallel_copies_lowered, 1);
@@ -471,18 +472,22 @@ fn mra_fast_causal_mverify_and_bit_identical_arm64_execution() {
     let mut f_fast = clone_mfunc(&orig, alloc);
     let mut f_opt = clone_mfunc(&orig, alloc);
 
-    let out_fast = allocate_mfunc_fast(
-        &mut f_fast,
-        MRaOpts { call_clobbers: &calls, fast_mode: true, verify_ir: true, ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("allocate_mfunc_fast must succeed");
-    let out_opt = allocate_mfunc(
-        &mut f_opt,
-        MRaOpts { call_clobbers: &calls, fast_mode: false, verify_ir: true, ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("full coalescing allocate_mfunc must succeed");
+    let out_fast = must_ok_msg(
+        allocate_mfunc_fast(
+            &mut f_fast,
+            MRaOpts { call_clobbers: &calls, fast_mode: true, verify_ir: true, ..MRaOpts::default() },
+            alloc,
+        ),
+        "allocate_mfunc_fast must succeed",
+    );
+    let out_opt = must_ok_msg(
+        allocate_mfunc(
+            &mut f_opt,
+            MRaOpts { call_clobbers: &calls, fast_mode: false, verify_ir: true, ..MRaOpts::default() },
+            alloc,
+        ),
+        "full coalescing allocate_mfunc must succeed",
+    );
 
     // Rule 23 causal proof: fast RA hits > 0 for fast path, 0 for full coalescing path!
     assert!(out_fast.stats.fast_ra_hits > 0, "fast RA must record fast_ra_hits > 0");
@@ -515,8 +520,8 @@ fn direct_tpde_allocator_preserves_loop_and_call_values() {
     let opts = MRaOpts { call_clobbers: &calls, verify_ir: true, ..MRaOpts::default() };
     let mut forward = clone_mfunc(&orig, alloc);
     let mut legacy = clone_mfunc(&orig, alloc);
-    let (out, stats) = allocate_mfunc_tpde_forward(&mut forward, opts, true, alloc).unwrap();
-    let legacy_out = allocate_mfunc_fast(&mut legacy, opts, alloc).unwrap();
+    let (out, stats) = must_ok(allocate_mfunc_tpde_forward(&mut forward, opts, true, alloc));
+    let legacy_out = must_ok(allocate_mfunc_fast(&mut legacy, opts, alloc));
     assert!(stats.spills > 0 && stats.reloads > 0);
     assert!(stats.freed_on_last_use > 0);
     assert_eq!(mverify(&forward), Ok(()));
@@ -562,9 +567,9 @@ fn direct_tpde_allocator_counts_duplicate_reads_and_keeps_tied_operands() {
     f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
     f.end_block(b);
     f.rebuild_cfg(alloc);
-    let (out, stats) = allocate_mfunc_tpde_forward(
+    let (out, stats) = must_ok(allocate_mfunc_tpde_forward(
         &mut f, MRaOpts { verify_ir: true, ..MRaOpts::default() }, true, alloc,
-    ).unwrap();
+    ));
     assert!(stats.freed_on_last_use >= 2);
     assert_eq!(mverify(&f), Ok(()));
     assert_eq!(out.stats.spill_slots_used, 1, "only the multi-def tied value needs a home");
@@ -687,18 +692,22 @@ fn mra_fast_high_pressure_gpr_and_fp_eviction_executes_identically() {
 
     let mut f_fast = clone_mfunc(&orig, alloc);
     let mut f_opt = clone_mfunc(&orig, alloc);
-    let out_fast = allocate_mfunc_fast(
-        &mut f_fast,
-        MRaOpts { fast_mode: true, verify_ir: true, ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("high-pressure fast RA must succeed");
-    let out_opt = allocate_mfunc(
-        &mut f_opt,
-        MRaOpts { fast_mode: false, verify_ir: true, ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("high-pressure full RA must succeed");
+    let out_fast = must_ok_msg(
+        allocate_mfunc_fast(
+            &mut f_fast,
+            MRaOpts { fast_mode: true, verify_ir: true, ..MRaOpts::default() },
+            alloc,
+        ),
+        "high-pressure fast RA must succeed",
+    );
+    let out_opt = must_ok_msg(
+        allocate_mfunc(
+            &mut f_opt,
+            MRaOpts { fast_mode: false, verify_ir: true, ..MRaOpts::default() },
+            alloc,
+        ),
+        "high-pressure full RA must succeed",
+    );
 
     assert!(out_fast.stats.fast_ra_hits > 0);
     assert!(out_fast.stats.spill_slots_used > 0);
@@ -741,7 +750,7 @@ fn mra_fast_misel_wiring_causal_proof() {
     let sum = b.binary(Op::Add, Flags::NONE, a, bv);
     let prod = b.binary(Op::Mul, Flags::NONE, sum, a);
     b.ret(&[prod]);
-    let verified_func = b.finish_verified().expect("LIR verify");
+    let verified_func = must_ok_msg(b.finish_verified(), "LIR verify");
 
     let machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 };
     let base_opts = crate::opt::misel::MIseOpts {
@@ -757,15 +766,19 @@ fn mra_fast_misel_wiring_causal_proof() {
     };
     let names: &dyn Names = &LocalNoNames;
     let (_em_fast, _clob_fast, st_fast) =
-        crate::opt::misel::emit_mfunc_ssa_a64(verified_func.verified(), names, base_opts, alloc)
-            .expect("misel fast emit");
-    let (_em_opt, _clob_opt, st_opt) = crate::opt::misel::emit_mfunc_ssa_a64(
-        verified_func.verified(),
-        names,
-        crate::opt::misel::MIseOpts { fast_mode: false, ..base_opts },
-        alloc,
-    )
-    .expect("misel opt emit");
+        must_ok_msg(
+            crate::opt::misel::emit_mfunc_ssa_a64(verified_func.verified(), names, base_opts, alloc),
+            "misel fast emit",
+        );
+    let (_em_opt, _clob_opt, st_opt) = must_ok_msg(
+        crate::opt::misel::emit_mfunc_ssa_a64(
+            verified_func.verified(),
+            names,
+            crate::opt::misel::MIseOpts { fast_mode: false, ..base_opts },
+            alloc,
+        ),
+        "misel opt emit",
+    );
 
     assert_eq!(st_fast.mra.fast_ra_hits, 1, "misel fast_mode must hit allocate_mfunc_fast");
     assert_eq!(st_opt.mra.fast_ra_hits, 0, "misel opt mode must use full coalescing allocate_mfunc");
@@ -893,7 +906,7 @@ fn mra_fast_compile_time_benchmark_large_fn() {
 
     let t_opt = std::time::Instant::now();
     for f in opt_funcs.iter_mut() {
-        let out = allocate_mfunc(f, opts_opt, alloc).expect("full mra bench");
+        let out = must_ok_msg(allocate_mfunc(f, opts_opt, alloc), "full mra bench");
         assert_eq!(out.stats.fast_ra_hits, 0);
     }
     let opt_time = t_opt.elapsed();
@@ -901,7 +914,7 @@ fn mra_fast_compile_time_benchmark_large_fn() {
 
     let t_fast = std::time::Instant::now();
     for f in fast_funcs.iter_mut() {
-        let out = allocate_mfunc_fast(f, opts_fast, alloc).expect("fast mra bench");
+        let out = must_ok_msg(allocate_mfunc_fast(f, opts_fast, alloc), "fast mra bench");
         assert_eq!(out.stats.fast_ra_hits, 1);
     }
     let fast_time = t_fast.elapsed();
@@ -1006,7 +1019,7 @@ fn fast_ra_evacuation_never_clobbers_fixed_physical_def() {
     f.rebuild_cfg(alloc);
 
     let opts = MRaOpts { fast_mode: true, verify_ir: true, ..MRaOpts::default() };
-    let out = allocate_mfunc_fast(&mut f, opts, alloc).expect("fast RA succeeds");
+    let out = must_ok_msg(allocate_mfunc_fast(&mut f, opts, alloc), "fast RA succeeds");
     assert_eq!(out.stats.fast_ra_hits, 1);
     assert_eq!(mverify(&f), Ok(()));
     // Previously evacuation moved `%v` from X9 into X10 (the fixed def of `add x10, x9, #1`)
@@ -1054,7 +1067,7 @@ fn fast_ra_pick_def_temp_respects_live_x16_and_x17() {
 
     // Case 1: X0..=X16 live across dead virtual def -> must pick X17 and preserve X16 = 42.
     let mut f_ok = build(false);
-    allocate_mfunc_fast(&mut f_ok, opts, alloc).expect("X17 is free for dead def temp");
+    must_ok_msg(allocate_mfunc_fast(&mut f_ok, opts, alloc), "X17 is free for dead def temp");
     assert_eq!(mverify(&f_ok), Ok(()));
     assert_eq!(eval_straight_line_gprs(f_ok.ops.as_slice(), [0u64; 31]), 42);
     assert!(f_ok.ops.iter().any(|op| {
@@ -1064,7 +1077,7 @@ fn fast_ra_pick_def_temp_respects_live_x16_and_x17() {
     // Case 2: X0..=X17 all live across dead virtual def -> must return SpillScratchExhausted
     // rather than silently clobbering X16 or X17.
     let mut f_full = build(true);
-    let err = allocate_mfunc_fast(&mut f_full, opts, alloc).unwrap_err();
+    let err = must_err(allocate_mfunc_fast(&mut f_full, opts, alloc));
     assert!(
         matches!(err, MRaError::SpillScratchExhausted { .. }),
         "expected SpillScratchExhausted when X0..=X17 are all live, got {err:?}",

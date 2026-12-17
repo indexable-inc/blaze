@@ -21,6 +21,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 use super::{harness, key, oracle};
 use crate::guarded::GuardedVec;
 use crate::first_call::{Config, Do, FirstCall, Slip, State, Symbol, Woken};
+use crate::test_support::must_ok;
 use crate::{CodeRef, Nanos, SlotId, ThreadId, Why};
 
 const SYMBOLS: u64 = 3;
@@ -243,17 +244,17 @@ fn two_threads_one_instance_made_once() {
     let config = Config { most_slots: 4, most_waiters: 4, ask_bound: BOUND };
     let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
     let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-    let slot = core.slot_of(symbol(1), &mut out).expect("a slot");
+    let slot = must_ok(core.slot_of(symbol(1), &mut out), "a slot");
     assert_eq!(out.as_slice(), &[Do::Stub { slot }]);
     out.clear();
-    core.fired(ThreadId(1), slot, Nanos(0), &mut out).expect("the first fire");
-    core.fired(ThreadId(2), slot, Nanos(1), &mut out).expect("the second fire");
+    must_ok(core.fired(ThreadId(1), slot, Nanos(0), &mut out), "the first fire");
+    must_ok(core.fired(ThreadId(2), slot, Nanos(1), &mut out), "the second fire");
     assert_eq!(out.as_slice(), &[Do::Ask { slot, symbol: symbol(1) }]);
     out.clear();
-    core.answered(slot, Ok(record(1)), &mut out).expect("the answer");
+    must_ok(core.answered(slot, Ok(record(1)), &mut out), "the answer");
     assert_eq!(out.as_slice(), &[Do::Publish { slot, code: record(1) }]);
     out.clear();
-    core.published(slot, &mut out).expect("the publish");
+    must_ok(core.published(slot, &mut out), "the publish");
     assert_eq!(
         out.as_slice(),
         &[
@@ -263,7 +264,7 @@ fn two_threads_one_instance_made_once() {
     );
     out.clear();
     // A third thread loaded the stub before the store: sent back at once, nothing asked.
-    core.fired(ThreadId(3), slot, Nanos(2), &mut out).expect("a late fire");
+    must_ok(core.fired(ThreadId(3), slot, Nanos(2), &mut out), "a late fire");
     assert_eq!(out.as_slice(), &[Do::Wake { thread: ThreadId(3), slot, woken: Woken::Again }]);
 }
 
@@ -283,13 +284,13 @@ fn duplicate_fires_share_capacity_and_only_unanswered_slots_expire_in_slot_order
     let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
     let mut out = GuardedVec::default();
     for n in 0..3 {
-        core.slot_of(symbol(n), &mut out).expect("numbered");
+        must_ok(core.slot_of(symbol(n), &mut out), "numbered");
     }
     for n in [2u32, 1, 0, 0] {
-        core.fired(ThreadId(u64::from(n)), SlotId(n), Nanos(2 - u64::from(n)), &mut out).expect("admitted");
+        must_ok(core.fired(ThreadId(u64::from(n)), SlotId(n), Nanos(2 - u64::from(n)), &mut out), "admitted");
     }
     assert_eq!(core.waiting(), 3);
-    core.know(symbol(1), record(1), true, &mut out).expect("offer crossed ask");
+    must_ok(core.know(symbol(1), record(1), true, &mut out), "offer crossed ask");
     out.clear();
     core.tick(Nanos(2).after(BOUND), &mut out);
     let woken = Woken::Fail(Why::Overran { bound: BOUND });
@@ -298,6 +299,6 @@ fn duplicate_fires_share_capacity_and_only_unanswered_slots_expire_in_slot_order
         Do::Wake { thread: ThreadId(2), slot: SlotId(2), woken },
     ]);
     assert_eq!(core.waiting(), 1);
-    core.published(SlotId(1), &mut out).expect("offered slot still publishing");
+    must_ok(core.published(SlotId(1), &mut out), "offered slot still publishing");
     assert_eq!(core.waiting(), 0);
 }

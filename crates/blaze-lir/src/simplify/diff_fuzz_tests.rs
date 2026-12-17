@@ -22,6 +22,7 @@ use super::{
     hoist_loop_invariants, if_convert, optimize_mach_egraph, optimize_memssa, propagate,
     rotate_loops, scalar_replace, superopt_a64, thread_jumps, unroll_scalar_loops,
 };
+use crate::tests::{must_ok, must_ok_msg};
 use crate::{
     Block, BlockKind, Builder, Flags, FloatCond, Full, IntCond, Op, Ty, Value, VerifyError, View,
     body::{Bodies, BodyId, Target},
@@ -80,7 +81,7 @@ fn build_pure_div_callee() -> Func<TestHeap> {
     let bv = b.param(Ty::I64);
     let q = b.binary(Op::Udiv, Flags::NONE, a, bv);
     b.ret(&[q]);
-    b.finish_checked().expect("pure_div callee")
+    must_ok_msg(b.finish_checked(), "pure_div callee")
 }
 
 /// Pure callee `pure_load(p: ptr) -> i64 = load i64 [p + 0]` (reads memory, writes nothing).
@@ -93,7 +94,7 @@ fn build_pure_load_callee() -> Func<TestHeap> {
     let p = b.param(Ty::PTR);
     let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
     b.ret(&[v]);
-    b.finish_checked().expect("pure_load callee")
+    must_ok_msg(b.finish_checked(), "pure_load callee")
 }
 
 enum DiffBug {
@@ -279,16 +280,16 @@ fn mach_egraph_must_not_miscompile_point_exception_dag() {
     let t2 = b.binary(Op::Umin, Flags::NONE, t1, max_m1);
     let t3 = b.binary(Op::Xor, Flags::NONE, t2, key);
     b.ret(&[t3]);
-    let func = b.finish_checked().expect("point-exception DAG");
+    let func = must_ok_msg(b.finish_checked(), "point-exception DAG");
 
     let opts = MachEGraphOpts { enable_synth: true, ..MachEGraphOpts::apple_m5() };
-    let opt = optimize_mach_egraph(func.view(), opts, None, TestHeap).expect("optimize_mach_egraph");
-    verify(opt.func.view()).expect("verified");
+    let opt = must_ok_msg(optimize_mach_egraph(func.view(), opts, None, TestHeap), "optimize_mach_egraph");
+    must_ok_msg(verify(opt.func.view()), "verified");
 
     let poison = !0x1337u64;
     for x_val in [0u64, 1, 0x1337, poison, poison ^ 1, u64::MAX] {
-        let want = eval::run_in(func.view(), &[Val::Int(u128::from(x_val))], BEFORE_FUEL, TestHeap).unwrap();
-        let got = eval::run_in(opt.func.view(), &[Val::Int(u128::from(x_val))], AFTER_FUEL, TestHeap).unwrap();
+        let want = must_ok(eval::run_in(func.view(), &[Val::Int(u128::from(x_val))], BEFORE_FUEL, TestHeap));
+        let got = must_ok(eval::run_in(opt.func.view(), &[Val::Int(u128::from(x_val))], AFTER_FUEL, TestHeap));
         assert_eq!(
             got,
             want,
@@ -329,14 +330,13 @@ fn semproof_preserves_memory_reading_and_trapping_pure_calls() {
         let v2 = b.call(Flags::NONE, load_ref, load_sig, &[sp]);
         let sum = b.binary(Op::Add, Flags::NONE, v1, v2);
         b.ret(&[sum]);
-        let func = b.finish_checked().expect("pure_load across store");
+        let func = must_ok_msg(b.finish_checked(), "pure_load across store");
 
-        let opt = apply_semantic_proofs(func.view(), &[], |r| r == PURE_LOAD_REF.0, TestHeap)
-            .expect("apply_semantic_proofs");
-        verify(opt.func.view()).expect("verified");
+        let opt = must_ok_msg(apply_semantic_proofs(func.view(), &[], |r| r == PURE_LOAD_REF.0, TestHeap), "apply_semantic_proofs");
+        must_ok_msg(verify(opt.func.view()), "verified");
 
-        let want = eval::run_calls_in(func.view(), ROOT_ID, &[Val::Int(10)], BEFORE_FUEL, &callees, TestHeap).unwrap();
-        let got = eval::run_calls_in(opt.func.view(), ROOT_ID, &[Val::Int(10)], AFTER_FUEL, &callees, TestHeap).unwrap();
+        let want = must_ok(eval::run_calls_in(func.view(), ROOT_ID, &[Val::Int(10)], BEFORE_FUEL, &callees, TestHeap));
+        let got = must_ok(eval::run_calls_in(opt.func.view(), ROOT_ID, &[Val::Int(10)], AFTER_FUEL, &callees, TestHeap));
         assert_eq!(
             got,
             want,
@@ -376,15 +376,14 @@ fn semproof_preserves_memory_reading_and_trapping_pure_calls() {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().expect("0-trip loop pure_div");
+        let func = must_ok_msg(b.finish_checked(), "0-trip loop pure_div");
 
-        let opt = apply_semantic_proofs(func.view(), &[], |r| r == PURE_DIV_REF.0, TestHeap)
-            .expect("apply_semantic_proofs");
-        verify(opt.func.view()).expect("verified");
+        let opt = must_ok_msg(apply_semantic_proofs(func.view(), &[], |r| r == PURE_DIV_REF.0, TestHeap), "apply_semantic_proofs");
+        must_ok_msg(verify(opt.func.view()), "verified");
 
         for n_val in [0u128, 1, 5] {
-            let want = eval::run_calls_in(func.view(), ROOT_ID, &[Val::Int(n_val)], BEFORE_FUEL, &callees, TestHeap).unwrap();
-            let got = eval::run_calls_in(opt.func.view(), ROOT_ID, &[Val::Int(n_val)], AFTER_FUEL, &callees, TestHeap).unwrap();
+            let want = must_ok(eval::run_calls_in(func.view(), ROOT_ID, &[Val::Int(n_val)], BEFORE_FUEL, &callees, TestHeap));
+            let got = must_ok(eval::run_calls_in(opt.func.view(), ROOT_ID, &[Val::Int(n_val)], AFTER_FUEL, &callees, TestHeap));
             assert_eq!(
                 got,
                 want,
@@ -428,14 +427,14 @@ fn memssa_must_not_speculatively_hoist_uninit_slot_load() {
     b.begin(exit);
     let res = b.param(Ty::I64);
     b.ret(&[res]);
-    let func = b.finish_checked().expect("uninit slot in 0-trip loop");
+    let func = must_ok_msg(b.finish_checked(), "uninit slot in 0-trip loop");
 
-    let opt = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa");
-    verify(opt.func.view()).expect("verified");
+    let opt = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa");
+    must_ok_msg(verify(opt.func.view()), "verified");
 
     // At n = 0, original returns Ok(0); hoisted load causes UB!
-    let want = eval::run_in(func.view(), &[Val::Int(0)], BEFORE_FUEL, TestHeap).unwrap();
-    let got = eval::run_in(opt.func.view(), &[Val::Int(0)], AFTER_FUEL, TestHeap).unwrap();
+    let want = must_ok(eval::run_in(func.view(), &[Val::Int(0)], BEFORE_FUEL, TestHeap));
+    let got = must_ok(eval::run_in(opt.func.view(), &[Val::Int(0)], AFTER_FUEL, TestHeap));
     assert_eq!(
         got,
         want,
@@ -777,7 +776,7 @@ fn gen_int_mem_loop_func(tape: &Tape) -> Func<TestHeap> {
         }
     };
 
-    let n_entry = usize::try_from(tape.int_in(4..=10, "entry ops")).expect("small operation count");
+    let n_entry = must_ok_msg(usize::try_from(tape.int_in(4..=10, "entry ops")), "small operation count");
     emit_ops(tape, &mut b, &mut pool64, &mut pool32, &mut pool1, n_entry);
 
     // Branch on a condition; inside `then_blk` emit a valid `Op::Assume` guaranteed true on that path!
@@ -851,7 +850,7 @@ fn gen_int_mem_loop_func(tape: &Tape) -> Func<TestHeap> {
     let fin = b.binary(Op::Xor, Flags::NONE, res, tail_a);
     b.ret(&[fin]);
 
-    b.finish_checked().expect("valid generated int/mem/loop func")
+    must_ok_msg(b.finish_checked(), "valid generated int/mem/loop func")
 }
 
 /// Generates a randomized IEEE-754 `f32`/`f64` function testing `-0.0`, `+0.0`, `NaN`, `±Inf`,
@@ -882,7 +881,7 @@ fn gen_float_func(tape: &Tape) -> Func<TestHeap> {
     with alloc = scratch { pf64.push(fb) };
     with alloc = scratch { pf32.push(fc32) };
 
-    let n_ops = usize::try_from(tape.int_in(6..=16, "float ops")).expect("small operation count");
+    let n_ops = must_ok_msg(usize::try_from(tape.int_in(6..=16, "float ops")), "small operation count");
     for _ in 0..n_ops {
         let kind = tape.below(6, "float kind");
         match kind {
@@ -944,7 +943,7 @@ fn gen_float_func(tape: &Tape) -> Func<TestHeap> {
 
     let out_f = pf64[pf64.len() - 1];
     b.ret(&[out_f, acc_bits]);
-    b.finish_checked().expect("valid generated float func")
+    must_ok_msg(b.finish_checked(), "valid generated float func")
 }
 
 #[test]
@@ -1016,8 +1015,8 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     b.ret(&[live_wrap]);
     let erased = Erased::new(TestHeap);
     let ae_alloc = erased.handle();
-    let f = b.finish_checked().expect("valid poison-GVN test");
-    let opt = aegraph_optimize(f.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
+    let f = must_ok_msg(b.finish_checked(), "valid poison-GVN test");
+    let opt = must_ok_msg(aegraph_optimize(f.view(), AegraphOpts::new(true), ae_alloc), "aegraph");
     assert!(opt.stats.cse_hits >= 1, "expected GVN hit, got {:?}", opt.stats);
     let v = opt.func.view();
     for i in 0..v.len() {
@@ -1031,7 +1030,7 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
             );
         }
     }
-    let out = eval::run_in(v, &[Val::Int(u128::from(u64::MAX)), Val::Int(1)], BEFORE_FUEL, TestHeap).expect("eval");
+    let out = must_ok_msg(eval::run_in(v, &[Val::Int(u128::from(u64::MAX)), Val::Int(1)], BEFORE_FUEL, TestHeap), "eval");
     match out {
         Outcome::Returned(ref vals) => assert_eq!(vals.as_slice(), &[Val::Int(0)]),
         other => panic!("expected Returned([0]), got {other:?}"),
@@ -1048,8 +1047,8 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     let _v1 = b2.binary(Op::Add, Flags::NUW | Flags::NSW, x2, y2);
     let v2 = b2.binary(Op::Add, Flags::NUW, x2, y2);
     b2.ret(&[v2]);
-    let f2 = b2.finish_checked().expect("valid intersect test");
-    let opt2 = aegraph_optimize(f2.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
+    let f2 = must_ok_msg(b2.finish_checked(), "valid intersect test");
+    let opt2 = must_ok_msg(aegraph_optimize(f2.view(), AegraphOpts::new(true), ae_alloc), "aegraph");
     let view2 = opt2.func.view();
     for i in 0..view2.len() {
         if view2.op(i) == Op::Add {
@@ -1068,8 +1067,8 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     let _f1 = b3.binary(Op::Fadd, Flags::NNAN, fx, fy);
     let f2 = b3.binary(Op::Fadd, Flags::NONE, fx, fy);
     b3.ret(&[f2]);
-    let fn3 = b3.finish_checked().expect("valid fadd poison-GVN test");
-    let opt3 = aegraph_optimize(fn3.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
+    let fn3 = must_ok_msg(b3.finish_checked(), "valid fadd poison-GVN test");
+    let opt3 = must_ok_msg(aegraph_optimize(fn3.view(), AegraphOpts::new(true), ae_alloc), "aegraph");
     let view3 = opt3.func.view();
     for i in 0..view3.len() {
         if view3.op(i) == Op::Fadd {
@@ -1088,8 +1087,8 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
     let _pa1 = b4.ptr_add(Flags::INBOUNDS, p4, o4);
     let pa2 = b4.ptr_add(Flags::NONE, p4, o4);
     b4.ret(&[pa2]);
-    let fn4 = b4.finish_checked().expect("valid ptr_add poison-GVN test");
-    let opt4 = aegraph_optimize(fn4.view(), AegraphOpts::new(true), ae_alloc).expect("aegraph");
+    let fn4 = must_ok_msg(b4.finish_checked(), "valid ptr_add poison-GVN test");
+    let opt4 = must_ok_msg(aegraph_optimize(fn4.view(), AegraphOpts::new(true), ae_alloc), "aegraph");
     let view4 = opt4.func.view();
     for i in 0..view4.len() {
         if view4.op(i) == Op::PtrAdd {

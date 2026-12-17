@@ -727,8 +727,9 @@ pub fn pack_coroutine_frame_colored<'a>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{CoroutineError, Op, Ty, View, pack_coroutine_frame_colored};
     use crate::{
+        tests::{must_ok, must_some},
         BlockKind, Flags, IntCond,
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
@@ -747,7 +748,7 @@ mod tests {
         b.ret(&[zero]);
         b.begin(cancel);
         b.cancelled();
-        let mut body = b.finish_checked().unwrap();
+        let mut body = must_ok(b.finish_checked());
         let alloc = blaze_own::testing::heap().alloc();
         assert!(pack_coroutine_frame_colored(body.view(), 0, 1, alloc).is_ok());
         let missing = View { block_starts: &[], block_kinds: &[], ..body.view() };
@@ -757,13 +758,13 @@ mod tests {
         ));
 
         // Suspend's second word names its resume block. The final word is the return value.
-        *body.extra.get_mut(1).unwrap() = u32::MAX;
+        *must_some(body.extra.get_mut(1)) = u32::MAX;
         assert!(matches!(
             pack_coroutine_frame_colored(body.view(), 0, 1, alloc),
             Err(CoroutineError::Verify(_))
         ));
-        *body.extra.get_mut(1).unwrap() = resume.0;
-        *body.extra.last_mut().unwrap() = u32::MAX;
+        *must_some(body.extra.get_mut(1)) = resume.0;
+        *must_some(body.extra.last_mut()) = u32::MAX;
         assert!(matches!(
             pack_coroutine_frame_colored(body.view(), 0, 1, alloc),
             Err(CoroutineError::Verify(_))
@@ -818,9 +819,9 @@ mod tests {
         b.begin(cancel);
         b.cancelled();
 
-        let seq_coro = b.finish_checked().unwrap();
+        let seq_coro = must_ok(b.finish_checked());
 
-        let plan = pack_coroutine_frame_colored(seq_coro.view(), 16, 8, blaze_own::testing::heap().alloc()).unwrap();
+        let plan = must_ok(pack_coroutine_frame_colored(seq_coro.view(), 16, 8, blaze_own::testing::heap().alloc()));
         assert_eq!(plan.stats.saved_values, 4, "all 4 phase locals cross their respective suspends");
         assert_eq!(plan.stats.naive_bytes, 16 + 4 * 8, "naive layout allocates 4 distinct 8-byte slots");
         assert_eq!(plan.stats.colored_bytes, 16 + 8, "colored layout must pack all 4 phases into ONE 8-byte slot");
@@ -870,8 +871,8 @@ mod tests {
         sb.begin(s_cancel);
         sb.cancelled();
 
-        let sync_coro = sb.finish_checked().unwrap();
-        let sync_plan = pack_coroutine_frame_colored(sync_coro.view(), 0, 8, blaze_own::testing::heap().alloc()).unwrap();
+        let sync_coro = must_ok(sb.finish_checked());
+        let sync_plan = must_ok(pack_coroutine_frame_colored(sync_coro.view(), 0, 8, blaze_own::testing::heap().alloc()));
         assert!(sync_plan.stats.can_sync_complete, "fast path reaches Return with zero suspends");
         assert_eq!(sync_plan.stats.saved_values, 1);
         assert_eq!(sync_plan.stats.colored_bytes, 8);
@@ -912,9 +913,9 @@ mod tests {
         b.ret(&[v1]);
         b.begin(cancel);
         b.cancelled();
-        let branch_coro = b.finish_checked().unwrap();
+        let branch_coro = must_ok(b.finish_checked());
 
-        let plan = pack_coroutine_frame_colored(branch_coro.view(), 16, 8, blaze_own::testing::heap().alloc()).unwrap();
+        let plan = must_ok(pack_coroutine_frame_colored(branch_coro.view(), 16, 8, blaze_own::testing::heap().alloc()));
         assert_eq!(plan.stats.saved_values, 2);
         assert_eq!(plan.slots().len(), 2);
         assert_ne!(
@@ -951,9 +952,9 @@ mod tests {
         b2.ret(&[u1]);
         b2.begin(c2);
         b2.cancelled();
-        let def_before_use = b2.finish_checked().unwrap();
+        let def_before_use = must_ok(b2.finish_checked());
 
-        let plan2 = pack_coroutine_frame_colored(def_before_use.view(), 16, 8, blaze_own::testing::heap().alloc()).unwrap();
+        let plan2 = must_ok(pack_coroutine_frame_colored(def_before_use.view(), 16, 8, blaze_own::testing::heap().alloc()));
         assert_eq!(plan2.stats.saved_values, 2);
         assert_eq!(plan2.slots().len(), 2);
         assert_ne!(

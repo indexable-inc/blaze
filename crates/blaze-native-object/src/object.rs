@@ -388,7 +388,8 @@ pub(crate) fn place_fits(offset: u64, kind: RelocKind, size: u64, at: usize, pla
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
+    use super::{Platform, ReadError, RelocKind, offset, place_fits, read, slice};
+    use blaze_own::DropWith;
 
     /// Allocation failure must never count as successful rejection of a malformed fixture.
     pub(crate) fn accepts(platform: Platform, bytes: &[u8]) -> bool {

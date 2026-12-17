@@ -2518,6 +2518,7 @@ fn emit_def_post_stores(
 
 #[cfg(test)]
 mod tests {
+    use crate::must_ok;
     use blaze_own::cap::Vec;
     use crate::guard_scratch;
 
@@ -2544,14 +2545,14 @@ mod tests {
                 expected[usize::from(d)] = usize::from(s);
             }
             let mut count = 0;
-            lower_parallel_copy_locs(MInst(0), &mut pending, &mut work, u64::MAX, |d, s, _| {
+            must_ok(lower_parallel_copy_locs(MInst(0), &mut pending, &mut work, u64::MAX, |d, s, _| {
                 let (CopyLoc::Reg(PReg::Gpr(dst)), CopyLoc::Reg(PReg::Gpr(src))) = (d, s) else {
                     panic!("unexpected non-GPR move {d:?} <- {s:?}");
                 };
                 state[usize::from(dst)] = state[usize::from(src)];
                 count += 1;
                 Ok(())
-            }).unwrap();
+            }));
             assert_eq!(count, moves.len());
             assert_eq!(state, expected);
         }
@@ -2603,12 +2604,12 @@ mod tests {
                 guard_scratch(Vec::from_slice(&[(x, y), (y, x), (dst, src)]), alloc)
             };
             let mut saves = 0;
-            lower_parallel_copy_locs(MInst(0), &mut pending, &mut work, 0, |d, _, _| {
+            must_ok(lower_parallel_copy_locs(MInst(0), &mut pending, &mut work, 0, |d, _, _| {
                 if super::scratch_bit(d) != 0 {
                     saves += 1;
                 }
                 Ok(())
-            }).unwrap();
+            }));
             assert_eq!(saves, 1, "{dst:?} <- {src:?}");
         }
     }

@@ -27,6 +27,7 @@ use blaze_sim::check::search_on_board;
 use blaze_sim::{Broke, Config as SimConfig, Tape, Verdict, check, control};
 
 use super::{harness, key, oracle};
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use crate::TestId;
 use crate::property::{ChildEnd, PropAct, PropPlant, PropVerdict, Property, PropertyConfig, PropertyError, write_tape};
@@ -107,32 +108,35 @@ fn replay_rejects_extra_seeds_and_another_cases_progress_without_consuming_the_r
     let config = PropertyConfig { most_shrink_runs: 0 };
     let mut property = with alloc = alloc { Property::new(TestId(key(1)), config) };
     let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<PropAct>| values.drop_with(alloc));
-    let (page, how) = child(&spec, Fails::Returns).expect("initial failure");
-    let board = Board::open(&page).expect("first board");
-    with alloc = alloc { property.ended(&board, how, &mut out).expect("replay"); }
+    let (page, how) = must_ok(child(&spec, Fails::Returns), "initial failure");
+    let board = must_ok(Board::open(&page), "first board");
+    with alloc = alloc { must_ok(property.ended(&board, how, &mut out), "replay"); }
     let [PropAct::Replay(run)] = out.as_slice() else { panic!("expected one replay") };
     let run = *run;
     out.clear();
     assert_eq!(property.tape(), &LEAST[..]);
     let replay = run.spec(&given);
     let seeded = Spec { seeds: Seeds::Range { first: 0, count: 1 }, ..replay };
-    let (extra, how) = child(&seeded, Fails::Returns).expect("extra seed");
-    let shape = Shape::of(&replay).expect("shape");
+    let (extra, how) = must_ok(child(&seeded, Fails::Returns), "extra seed");
+    let shape = must_ok(Shape::of(&replay), "shape");
     let mut wrong = GuardedVec::from_iter(core::iter::repeat_n(0u8, shape.end()));
-    encode(&replay, &mut wrong).expect("replay plan");
+    must_ok(encode(&replay, &mut wrong), "replay plan");
     let mut writer = Writer::new(Bytes(&mut wrong), shape);
-    writer.begin(1, 1, Declared { first: 0, cases: 1, shrink_runs: 0, most_choices: run.budget.most_choices }).expect("check");
-    writer.start_case(1, Tally::ZERO, TailWord::Calm, &[9]).expect("other prefix");
+    must_ok(
+        writer.begin(1, 1, Declared { first: 0, cases: 1, shrink_runs: 0, most_choices: run.budget.most_choices }),
+        "check",
+    );
+    must_ok(writer.start_case(1, Tally::ZERO, TailWord::Calm, &[9]), "other prefix");
     drop(writer);
     for page in [&extra, &wrong] {
-        let board = Board::open(page).expect("well-formed board");
+        let board = must_ok(Board::open(page), "well-formed board");
         let result = with alloc = alloc { property.ran(run.id, &board, how, &mut out) };
         assert_eq!(result, Err(PropertyError::NotTheCandidate { id: run.id }));
         assert!(out.is_empty());
     }
-    let (page, how) = child(&replay, Fails::Returns).expect("correct replay");
-    let board = Board::open(&page).expect("replay board");
-    with alloc = alloc { property.ran(run.id, &board, how, &mut out).expect("accepted"); }
+    let (page, how) = must_ok(child(&replay, Fails::Returns), "correct replay");
+    let board = must_ok(Board::open(&page), "replay board");
+    with alloc = alloc { must_ok(property.ran(run.id, &board, how, &mut out), "accepted"); }
     assert!(matches!(out.as_slice(), [PropAct::Done(PropVerdict::Failed { .. })]));
 }
 

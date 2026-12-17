@@ -16,6 +16,7 @@
 //! The evaluator is not asked: a position is a placement's number, which it does not model.
 //! Prints nothing; passes as `test tier_tests::own_data::... ok`.
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use blaze_code::place::{At, PlaceError};
 use blaze_code::record::{LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, PositionField, PositionPart, Symbol};
 use blaze_launch_rt::exec::Executable;
@@ -97,7 +98,7 @@ fn placed(record: &[u8], tier: TierName, values: &[u8], shift: usize) -> Result<
     let (code_align, relro_align) = (1usize << view.code_align(), 1usize << view.relro_align());
     let symbol = Symbol::of_name("blaze-emit tier_tests::own_data: the function under test");
     let mut done = None;
-    let exec = Executable::written(code_len + code_align + shift, POLL_PAGE_ROOM + relro_len + relro_align + shift, |code, data| {
+    let exec = must_ok_msg(Executable::written(code_len + code_align + shift, POLL_PAGE_ROOM + relro_len + relro_align + shift, |code, data| {
         let (page, rest) = carve_poll_page(data);
         let c = (code_align - code.as_ptr().addr() % code_align) % code_align + shift;
         let r = (relro_align - rest.as_ptr().addr() % relro_align) % relro_align + shift;
@@ -106,9 +107,8 @@ fn placed(record: &[u8], tier: TierName, values: &[u8], shift: usize) -> Result<
         let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = PollOnly { page };
         done = Some(place_resolved(&view, symbol, at, &mut words, code, relro, values).map(|()| code.as_ptr()));
-    })
-    .expect("the code maps");
-    done.expect("the mapping was filled").map(|entry| (exec, entry))
+    }), "the code maps");
+    must_some_msg(done, "the mapping was filled").map(|entry| (exec, entry))
 }
 
 /// The control places code at an interior offset, so use the pointer captured at placement.
@@ -143,10 +143,10 @@ fn fast_places_an_aligned_row_where_its_record_asks() {
             // Treat the JIT result only as an address. Read through the mapping owner's
             // data slice or the original placed code pointer, never an unchecked JIT pointer.
             let bytes = if at >= exec.data_address() {
-                let offset = usize::try_from(at - exec.data_address()).unwrap();
+                let offset = must_ok(usize::try_from(at - exec.data_address()));
                 &exec.data()[offset..][..ROW.len()]
             } else {
-                let offset = usize::try_from(at.checked_sub(addr_u64(entry)).expect("row precedes placed code")).unwrap();
+                let offset = must_ok(usize::try_from(must_some_msg(at.checked_sub(addr_u64(entry)), "row precedes placed code")));
                 // SAFETY: placement captured entry from this exact initialized code slice,
                 // sealed read-only for the lifetime of exec. Indexing checks the row bounds.
                 let code = unsafe { core::slice::from_raw_parts(entry, view.code().len()) };
@@ -203,7 +203,7 @@ fn fast_leaves_a_source_position_to_the_placer() {
             let slot = view.position_slot(0);
             assert_eq!((slot.item, slot.site, slot.field), (ITEM, SITE, field), "the {name} tier's slot names the item, the site and the field");
             assert_eq!(slot.part, PositionPart::Relro, "the {name} tier: a {field:?} row's part");
-            let start = usize::try_from(slot.at).unwrap();
+            let start = must_ok(usize::try_from(slot.at));
             assert_eq!(&view.relro()[start..start + 4], &[0; 4], "the {name} tier's record holds zero where the position goes, not the row's bytes");
             for number in [42u32, 1000] {
                 let (exec, entry) = placed(record.as_slice(), tier, &number.to_le_bytes(), 0).unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));

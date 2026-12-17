@@ -780,7 +780,7 @@ pub fn prove_i8_rewrite_exact<A: Allocator + Copy>(
 pub(super) fn test_report(
     result: Result<ValidationReport, AllocFailure>,
 ) -> blaze_own::LinearGuard<ValidationReport, fn(ValidationReport)> {
-    blaze_own::LinearGuard::new(result.expect("validator allocation"), |report| {
+    blaze_own::LinearGuard::new(super::sound_tests::must_ok_msg(result, "validator allocation"), |report| {
         report.free_with(blaze_own::testing::TestHeap)
     })
 }
@@ -789,9 +789,12 @@ pub(super) fn test_report(
 mod tests {
     use blaze_own::{Erased, testing::TestHeap};
 
-    use super::*;
+    use super::{
+        OutcomeSummary, ValidationOpts, prove_i8_rewrite_exact, test_report, validate_equivalence,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_some, must_some_msg};
     use crate::{
-        Flags, IntCond, Op,
+        Flags, IntCond, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
         func::{BlockKind, Conv, Func},
         simplify::{
@@ -812,7 +815,7 @@ mod tests {
         let x = b.param(Ty::I8);
         let out = f(&mut b, x);
         b.ret(&[out]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     fn build_i8_binary(
@@ -832,7 +835,7 @@ mod tests {
         let y = b.param(Ty::I8);
         let out = f(&mut b, x, y);
         b.ret(&[out]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -850,10 +853,10 @@ mod tests {
             counts.assert_empty();
         }
         let report = blaze_own::LinearGuard::new(
-            prove_i8_rewrite_exact(before.view(), after.view(), 10_000, &counts).unwrap(),
+            must_ok(prove_i8_rewrite_exact(before.view(), after.view(), 10_000, &counts)),
             |report| report.free_with(&counts),
         );
-        assert_eq!(report.counterexample.as_ref().unwrap().args.as_slice(), &[0]);
+        assert_eq!(must_some(report.counterexample.as_ref()).args.as_slice(), &[0]);
         drop(report);
         counts.assert_empty();
     }
@@ -874,7 +877,7 @@ mod tests {
                 let high = b.iconst(Ty::I8, 128);
                 b.ret(&[high]);
             }
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
         let opts = ValidationOpts::default_fast();
         let signed = build(crate::func::Ext::Sext, None);
@@ -902,7 +905,7 @@ mod tests {
             b.param(Ty::I64);
         }
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let opts = ValidationOpts { random_samples: 0, ..ValidationOpts::default_fast() };
         let report = test_report(validate_equivalence(func.view(), func.view(), opts, TestHeap));
         assert_eq!(report.cases_checked, 0);
@@ -943,7 +946,7 @@ mod tests {
         assert!(!target_limited.is_valid());
 
         let full = test_report(prove_i8_rewrite_exact(before.view(), after.view(), 10_000, TestHeap));
-        let ce = full.counterexample.as_ref().expect("x + 1 differs from 42 at x = 0");
+        let ce = must_some_msg(full.counterexample.as_ref(), "x + 1 differs from 42 at x = 0");
         assert_eq!(ce.args.as_slice(), &[0]);
         assert_eq!(ce.before, OutcomeSummary::Return(1));
         assert_eq!(ce.after, OutcomeSummary::Return(42));
@@ -963,10 +966,9 @@ mod tests {
             let c = b.binary(Op::Mul, Flags::NONE, x, k2);
             b.binary(Op::Sub, Flags::NONE, a, c)
         });
-        let e_mul_sub = aegraph_optimize(mul_sub.view(), AegraphOpts::new(true), ae_alloc).unwrap();
+        let e_mul_sub = must_ok(aegraph_optimize(mul_sub.view(), AegraphOpts::new(true), ae_alloc));
         let s_mul_sub =
-            superopt_a64(e_mul_sub.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
-                .unwrap();
+            must_ok(superopt_a64(e_mul_sub.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(mul_sub.view(), s_mul_sub.func.view(), 10_000, alloc));
         assert!(rep.exhaustive, "expected exhaustive i8 proof: {:?}", &*rep);
         assert_eq!(rep.cases_checked, 256);
@@ -977,10 +979,9 @@ mod tests {
             let k10 = b.iconst(Ty::I8, 10);
             b.binary(Op::Udiv, Flags::NONE, x, k10)
         });
-        let e_udiv10 = aegraph_optimize(udiv10.view(), AegraphOpts::new(true), ae_alloc).unwrap();
+        let e_udiv10 = must_ok(aegraph_optimize(udiv10.view(), AegraphOpts::new(true), ae_alloc));
         let s_udiv10 =
-            superopt_a64(e_udiv10.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
-                .unwrap();
+            must_ok(superopt_a64(e_udiv10.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(udiv10.view(), s_udiv10.func.view(), 10_000, alloc));
         assert!(rep.exhaustive);
         assert_eq!(rep.cases_checked, 256);
@@ -991,10 +992,9 @@ mod tests {
             let t = b.binary(Op::Xor, Flags::NONE, x, y);
             b.binary(Op::Xor, Flags::NONE, t, y)
         });
-        let e_xor = aegraph_optimize(xor_cancel.view(), AegraphOpts::new(true), ae_alloc).unwrap();
+        let e_xor = must_ok(aegraph_optimize(xor_cancel.view(), AegraphOpts::new(true), ae_alloc));
         let s_xor =
-            superopt_a64(e_xor.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc)
-                .unwrap();
+            must_ok(superopt_a64(e_xor.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(xor_cancel.view(), s_xor.func.view(), 10_000, alloc));
         assert!(rep.exhaustive);
         assert_eq!(rep.cases_checked, 65_536);
@@ -1007,9 +1007,9 @@ mod tests {
             let rhs = b.binary(Op::And, Flags::NONE, x, ny);
             b.binary(Op::Or, Flags::NONE, lhs, rhs)
         });
-        let e_bs = aegraph_optimize(bit_select.view(), AegraphOpts::new(true), ae_alloc).unwrap();
+        let e_bs = must_ok(aegraph_optimize(bit_select.view(), AegraphOpts::new(true), ae_alloc));
         let s_bs =
-            superopt_a64(e_bs.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
+            must_ok(superopt_a64(e_bs.func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         let rep = test_report(prove_i8_rewrite_exact(bit_select.view(), s_bs.func.view(), 10_000, alloc));
         assert!(rep.exhaustive);
         assert_eq!(rep.cases_checked, 65_536);
@@ -1057,9 +1057,9 @@ mod tests {
             b.jump((hdr, &[i2, acc_next]));
             b.begin(exit);
             b.ret(&[acc]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
-        let if_out = if_convert(if_func.view(), 4, alloc).unwrap();
+        let if_out = must_ok(if_convert(if_func.view(), 4, alloc));
         assert!(if_out.stats.branches_converted >= 1);
         let rep = test_report(validate_equivalence(if_func.view(), if_out.func.view(), opts, alloc));
         assert!(!rep.exhaustive);
@@ -1105,9 +1105,9 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
-        let bce_out = eliminate_redundant_checks(bce_func.view(), alloc).unwrap();
+        let bce_out = must_ok(eliminate_redundant_checks(bce_func.view(), alloc));
         assert!(bce_out.stats.checks_eliminated >= 2);
         let rep = test_report(validate_equivalence(bce_func.view(), bce_out.func.view(), opts, alloc));
         assert!(rep.counterexample.is_none(), "BCE diverged: {:?}", &*rep);
@@ -1164,9 +1164,9 @@ mod tests {
             b.begin(halt);
             let out = b.param(Ty::I64);
             b.ret(&[out]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
-        let dup_out = tail_duplicate_dispatch(vm_func.view(), alloc).unwrap();
+        let dup_out = must_ok(tail_duplicate_dispatch(vm_func.view(), alloc));
         assert_eq!(dup_out.stats.arms_duplicated, 4);
         let rep = test_report(validate_equivalence(vm_func.view(), dup_out.func.view(), opts, alloc));
         assert!(rep.counterexample.is_none(), "tail_duplicate_dispatch diverged: {:?}", &*rep);
@@ -1187,7 +1187,7 @@ mod tests {
         });
         let rep = test_report(prove_i8_rewrite_exact(div10.view(), buggy_shift.view(), 10_000, alloc));
         assert!(!rep.exhaustive);
-        let ce = rep.counterexample.as_ref().expect("must catch unsound udiv(x, 10) -> lshr(x, 3)");
+        let ce = must_some_msg(rep.counterexample.as_ref(), "must catch unsound udiv(x, 10) -> lshr(x, 3)");
         assert_eq!(ce.args.as_slice(), &[8], "expected minimal counterexample x = 8");
         assert_eq!(ce.before, OutcomeSummary::Return(0));
         assert_eq!(ce.after, OutcomeSummary::Return(1));
@@ -1202,7 +1202,7 @@ mod tests {
         });
         let buggy_id = build_i8_unary(|_, x| x);
         let rep = test_report(prove_i8_rewrite_exact(wrap_mul_shr.view(), buggy_id.view(), 10_000, alloc));
-        let ce = rep.counterexample.as_ref().expect("must catch i8 wrap-around bug");
+        let ce = must_some_msg(rep.counterexample.as_ref(), "must catch i8 wrap-around bug");
         assert_eq!(ce.args.as_slice(), &[128], "expected minimal counterexample x = 128");
         assert_eq!(ce.before, OutcomeSummary::Return(0));
         assert_eq!(ce.after, OutcomeSummary::Return(128));
@@ -1220,7 +1220,7 @@ mod tests {
             let lsb = b.binary(Op::And, Flags::NONE, x, one);
             let eq = b.icmp(IntCond::Eq, lsb, zero);
             b.ret(&[eq]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
         let always_true = {
             let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
@@ -1231,7 +1231,7 @@ mod tests {
             let _x = b.param(Ty::I64);
             let t = b.iconst(Ty::I1, 1);
             b.ret(&[t]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
         let rep = test_report(validate_equivalence(
             is_even.view(),
@@ -1239,7 +1239,7 @@ mod tests {
             ValidationOpts::default_fast(),
             alloc,
         ));
-        let ce = rep.counterexample.as_ref().expect("must catch (x & 1) == 0 -> true");
+        let ce = must_some_msg(rep.counterexample.as_ref(), "must catch (x & 1) == 0 -> true");
         assert_eq!(ce.args.as_slice(), &[1], "expected minimal counterexample x = 1");
         assert_eq!(ce.before, OutcomeSummary::Return(0));
         assert_eq!(ce.after, OutcomeSummary::Return(1));
@@ -1259,7 +1259,7 @@ mod tests {
             b.trap(1);
             b.begin(ok);
             b.ret(&[x]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
         let strict_rep = test_report(validate_equivalence(
             trap_on_zero.view(),
@@ -1267,9 +1267,7 @@ mod tests {
             ValidationOpts::default_fast(),
             alloc,
         ));
-        let ce = strict_rep
-            .counterexample.as_ref()
-            .expect("strict mode must reject silently dropping a trap");
+        let ce = must_some_msg(strict_rep.counterexample.as_ref(), "strict mode must reject silently dropping a trap");
         assert_eq!(ce.args.as_slice(), &[0]);
         assert_eq!(ce.before, OutcomeSummary::Trap);
         assert_eq!(ce.after, OutcomeSummary::Return(0));

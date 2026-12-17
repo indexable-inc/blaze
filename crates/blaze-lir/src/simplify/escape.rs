@@ -851,8 +851,9 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{AllocRole, Flags, Op, Ty, promote_heap_to_stack, summarize_escape};
     use crate::{
+        tests::{must_ok, must_some},
         BlockKind,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
@@ -904,7 +905,7 @@ mod tests {
         let _ = b.call(Flags::NONE, dealloc_ref, dealloc_sig, &[p]);
         let sum = b.binary(Op::Add, Flags::NONE, lx, ly);
         b.ret(&[sum]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let classify = |r: u32| {
             if r == alloc_ref.0 {
@@ -915,7 +916,7 @@ mod tests {
                 AllocRole::EscapingCall
             }
         };
-        let promoted = promote_heap_to_stack(func.view(), classify, TestHeap).unwrap();
+        let promoted = must_ok(promote_heap_to_stack(func.view(), classify, TestHeap));
         assert_eq!(promoted.stats.allocations_analyzed, 1);
         assert_eq!(promoted.stats.promoted_to_stack, 1);
         assert_eq!(promoted.stats.deallocs_elided, 1);
@@ -928,21 +929,21 @@ mod tests {
         assert_eq!((0..pv.len()).filter(|&i| pv.op(i) == Op::Call).count(), 0);
 
         // Chain SROA -> propagate -> dead to eliminate ALL memory ops and stack slots!
-        let sroaed = super::super::sroa::scalar_replace(promoted.func.view(), TestHeap).unwrap();
-        let proped = super::super::propagate(sroaed.view(), TestHeap).unwrap();
-        let folded = super::super::dead(proped.view(), TestHeap).unwrap();
+        let sroaed = must_ok(super::super::sroa::scalar_replace(promoted.func.view(), TestHeap));
+        let proped = must_ok(super::super::propagate(sroaed.view(), TestHeap));
+        let folded = must_ok(super::super::dead(proped.view(), TestHeap));
         assert!(folded.slots.is_empty(), "SROA should eliminate the promoted stack slot");
         let fv = folded.view();
         assert_eq!((0..fv.len()).filter(|&i| matches!(fv.op(i), Op::Load | Op::Store | Op::SlotAddr | Op::Call)).count(), 0);
 
         for &(a, c) in &[(0u128, 0u128), (7, 35), (123_456, 789_012), (u128::from(u64::MAX), 1)] {
             let Outcome::Returned(r_stack) =
-                eval::run_in(promoted.func.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(promoted.func.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap))
             else {
                 panic!("promoted stack version did not return");
             };
             let Outcome::Returned(r_reg) =
-                eval::run_in(folded.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(folded.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap))
             else {
                 panic!("folded register version did not return");
             };
@@ -965,9 +966,9 @@ mod tests {
         let sz = b.iconst(Ty::I64, 32);
         let p = b.call(Flags::NONE, alloc_ref, alloc_sig, &[sz]);
         b.ret(&[p]);
-        let func_ret = b.finish_checked().unwrap();
+        let func_ret = must_ok(b.finish_checked());
 
-        let out_ret = promote_heap_to_stack(
+        let out_ret = must_ok(promote_heap_to_stack(
             func_ret.view(),
             |r| {
                 if r == alloc_ref.0 {
@@ -977,8 +978,7 @@ mod tests {
                 }
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         assert_eq!(out_ret.stats.allocations_analyzed, 1);
         assert_eq!(out_ret.stats.promoted_to_stack, 0);
         assert_eq!(out_ret.stats.deallocs_elided, 0);
@@ -997,9 +997,9 @@ mod tests {
         let p = b.call(Flags::NONE, alloc_ref, alloc_sig, &[sz]);
         b.store(Flags::NONE, p, out_slot, 0, MemAttrs::default());
         b.ret(&[]);
-        let func_store = b.finish_checked().unwrap();
+        let func_store = must_ok(b.finish_checked());
 
-        let out_store = promote_heap_to_stack(
+        let out_store = must_ok(promote_heap_to_stack(
             func_store.view(),
             |r| {
                 if r == alloc_ref.0 {
@@ -1009,8 +1009,7 @@ mod tests {
                 }
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         assert_eq!(out_store.stats.allocations_analyzed, 1);
         assert_eq!(out_store.stats.promoted_to_stack, 0);
         assert!(out_store.func.slots.is_empty());
@@ -1018,7 +1017,7 @@ mod tests {
 
     #[test]
     fn masked_load_passthrough_escapes_only_with_the_result() {
-        let ptrs = Ty::vector(crate::Scalar::Ptr, 2).unwrap();
+        let ptrs = must_some(Ty::vector(crate::Scalar::Ptr, 2));
         let mask_ty = ptrs.with_elem(crate::Scalar::I1);
         for returned in [false, true] {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -1037,7 +1036,7 @@ mod tests {
             } else {
                 b.ret(&[]);
             }
-            let f = b.finish_checked().unwrap();
+            let f = must_ok(b.finish_checked());
             assert_eq!(summarize_escape(f.view(), TestHeap).param_escapes, u64::from(returned));
         }
     }
@@ -1085,7 +1084,7 @@ mod tests {
         let _addr = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, cast_p);
         let _ = b.call(Flags::NONE, ext_ref, ext_sig, &[called_p]);
         b.ret(&[ret_p]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let summary = summarize_escape(func.view(), TestHeap);
         assert_eq!(summary.param_escapes & (1 << 0), 0, "read-only param 0 must not escape");

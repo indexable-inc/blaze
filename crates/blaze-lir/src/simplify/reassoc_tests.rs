@@ -4,6 +4,7 @@ use blaze_own::testing::TestHeap;
 
 use super::{
     reassoc::reassociate,
+    sound_tests::must_ok,
     validate::{ValidationOpts, validate_equivalence},
 };
 use crate::{
@@ -36,12 +37,12 @@ fn chain(op: Op, flags: Flags, immediate: bool) -> Func<TestHeap> {
         result = b.binary(op, flags, result, k);
     }
     b.ret(&[result]);
-    b.finish_checked().unwrap()
+    must_ok(b.finish_checked())
 }
 
 fn rewrite(before: &Func<TestHeap>) -> Func<TestHeap> {
-    let after = reassociate(before.view(), TestHeap).unwrap();
-    verify(after.view()).unwrap();
+    let after = must_ok(reassociate(before.view(), TestHeap));
+    must_ok(verify(after.view()));
     let report = crate::simplify::validate::test_report(validate_equivalence(
         before.view(), after.view(), ValidationOpts::default_fast(), TestHeap,
     ));
@@ -113,7 +114,7 @@ fn loop_accumulator_joins_last() {
     b.br(Flags::NONE, again, (header, &[sum, one]), (exit, &[]));
     b.begin(exit);
     b.ret(&[sum]);
-    let after = rewrite(&b.finish_checked().unwrap());
+    let after = rewrite(&must_ok(b.finish_checked()));
     let v = after.view();
     let [partial, last] = pair(v, returned(v, exit), Op::Add);
     assert_eq!(last.index(), v.params(header).start);
@@ -142,8 +143,8 @@ fn unreachable_self_reference_is_not_a_tree() {
     let root = b.binary(Op::Add, Flags::NONE, inner, this);
     assert_eq!(root, this);
     b.ret(&[root]);
-    let before = b.finish_checked().unwrap();
-    assert!(super::reassoc::try_reassociate(before.view(), TestHeap).unwrap().is_none());
+    let before = must_ok(b.finish_checked());
+    assert!(must_ok(super::reassoc::try_reassociate(before.view(), TestHeap)).is_none());
 }
 
 #[test]
@@ -152,7 +153,7 @@ fn integer_promises_prevent_reassociation() {
     // entirely, including any change to which intermediate carries the promise.
     for (op, flags) in [(Op::Add, Flags::NSW), (Op::Add, Flags::NUW), (Op::Or, Flags::DISJOINT)] {
         let before = chain(op, flags, false);
-        assert!(super::reassoc::try_reassociate(before.view(), TestHeap).unwrap().is_none());
+        assert!(must_ok(super::reassoc::try_reassociate(before.view(), TestHeap)).is_none());
     }
 }
 
@@ -163,7 +164,7 @@ fn equal_depth_preserves_operand_order() {
     let pair = b.binary(Op::Add, Flags::NONE, x, y);
     let sum = b.binary(Op::Add, Flags::NONE, late, pair);
     b.ret(&[sum]);
-    let before = b.finish_checked().unwrap();
+    let before = must_ok(b.finish_checked());
     assert_eq!(print(before.view()), print(rewrite(&before).view()));
 }
 
@@ -176,7 +177,7 @@ fn first_add_can_move_past_a_later_operand_definition() {
     let later = b.unary(Op::Neg, Flags::NONE, y);
     let sum = b.binary(Op::Add, Flags::NONE, first, later);
     b.ret(&[sum]);
-    let after = rewrite(&b.finish_checked().unwrap());
+    let after = rewrite(&must_ok(b.finish_checked()));
     let v = after.view();
     let [early, last] = pair(v, returned(v, Block(0)), Op::Add);
     let [left, right] = pair(v, early, Op::Add);
@@ -209,9 +210,9 @@ fn carried_leaf_guard_refuses_forcing_param_after_dependent_leaf() {
     b.br(Flags::NONE, again, (header, &[sum, one]), (exit, &[]));
     b.begin(exit);
     b.ret(&[sum]);
-    let before = b.finish_checked().unwrap();
+    let before = must_ok(b.finish_checked());
     assert!(
-        super::reassoc::try_reassociate(before.view(), TestHeap).unwrap().is_none(),
+        must_ok(super::reassoc::try_reassociate(before.view(), TestHeap)).is_none(),
         "must not regress `((p + k) + e) + final_round(p)`"
     );
 }
@@ -238,7 +239,7 @@ fn carried_leaf_guard_still_moves_dependent_leaf_last() {
     b.br(Flags::NONE, again, (header, &[sum, one]), (exit, &[]));
     b.begin(exit);
     b.ret(&[sum]);
-    let after = rewrite(&b.finish_checked().unwrap());
+    let after = rewrite(&must_ok(b.finish_checked()));
     let v = after.view();
     let [_, last] = pair(v, returned(v, exit), Op::Add);
     assert_eq!(v.op(last.index()), Op::Mul, "dependent leaf must join last:\n{}", print(v));
@@ -264,7 +265,7 @@ fn unique_derived_carried_leaf_joins_last() {
     b.br(Flags::NONE, again, (header, &[next, one]), (exit, &[]));
     b.begin(exit);
     b.ret(&[next]);
-    let after = rewrite(&b.finish_checked().unwrap());
+    let after = rewrite(&must_ok(b.finish_checked()));
     let v = after.view();
     let [pair_ac, last] = pair(v, returned(v, exit), Op::Smin);
     assert_eq!(v.op(last.index()), Op::Add, "derived `m + 1` must join last:\n{}", print(v));
@@ -291,6 +292,6 @@ fn duplicate_carried_param_is_not_forced_last() {
     b.br(Flags::NONE, again, (header, &[sum, one]), (exit, &[]));
     b.begin(exit);
     b.ret(&[sum]);
-    let before = b.finish_checked().unwrap();
-    assert!(super::reassoc::try_reassociate(before.view(), TestHeap).unwrap().is_none());
+    let before = must_ok(b.finish_checked());
+    assert!(must_ok(super::reassoc::try_reassociate(before.view(), TestHeap)).is_none());
 }

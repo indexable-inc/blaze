@@ -552,6 +552,7 @@ fn test_path(bytes: &[u8]) -> Result<&str, TapesError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_some};
     use super::{Entry, Field, PathProblem, SeedRange, TapeKind, TapesError, TapesRecord, encode, open};
     use crate::TestId;
     use crate::guarded::GuardedVec;
@@ -567,8 +568,8 @@ mod tests {
     /// the bytes are equal; returns the bytes.
     fn round_trip(rec: &TapesRecord<'_>) -> GuardedVec<'static, u8> {
         let mut bytes = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        encode(rec, &mut bytes).expect("a well-formed record encodes");
-        let view = open(bytes.as_slice()).expect("written bytes open");
+        must_ok(encode(rec, &mut bytes), "a well-formed record encodes");
+        let view = must_ok(open(bytes.as_slice()), "written bytes open");
         assert_eq!((view.kind(), view.test(), view.address(), view.path(), view.len()), (rec.kind, rec.test, rec.address, rec.path, rec.tapes.len()));
         for (i, (got, want)) in view.entries().zip(rec.tapes.iter()).enumerate() {
             assert_eq!(got, *want, "entry {i} of the {:?} record", rec.kind);
@@ -576,9 +577,9 @@ mod tests {
         }
         assert_eq!(view.tape(rec.tapes.len()), None);
         let mut buf = [Entry { primitives: 0, tape: &[] }; 8];
-        let again_rec = view.record(&mut buf).expect("at most 8 entries in this test");
+        let again_rec = must_some(view.record(&mut buf), "at most 8 entries in this test");
         let mut again = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        encode(&again_rec, &mut again).expect("the view encodes");
+        must_ok(encode(&again_rec, &mut again), "the view encodes");
         assert_eq!(again.as_slice(), bytes.as_slice(), "the {:?} record round-trips byte-equal", rec.kind);
         // Cut at every length: refused by name, never a panic and never a shorter record.
         for len in 0..bytes.len() {
@@ -605,8 +606,8 @@ mod tests {
         let (test, address, path) = (TestId(key(7)), Address(key(9)), "blaze_run::tapes::tests::magic");
         let failing = [Entry { primitives: 1, tape: b"1" }];
         let mut tapes = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        encode(&TapesRecord { kind: TapeKind::Failing, test, address, path, tapes: &failing }, &mut tapes).expect("a well-formed record encodes");
-        let posted = postings::encode(&[(Ask::Fn(FnName(key(1))), test)], blaze_own::testing::heap().alloc()).expect("one row encodes");
+        must_ok(encode(&TapesRecord { kind: TapeKind::Failing, test, address, path, tapes: &failing }, &mut tapes), "a well-formed record encodes");
+        let posted = must_ok(postings::encode(&[(Ask::Fn(FnName(key(1))), test)], blaze_own::testing::heap().alloc()), "one row encodes");
         // Controls: each reader opens its own record.
         assert_eq!(open(tapes.as_slice()).map(|v| v.len()), Ok(1));
         assert_eq!(Postings::open(posted.as_slice()).map(|p| p.len()), Ok(1));
@@ -634,10 +635,10 @@ mod tests {
         let bytes = round_trip(&rec);
 
         // The kept line's three parts out of the record, and the tape back to its values.
-        let view = open(bytes.as_slice()).expect("opens");
-        let entry = view.tape(0).expect("one entry");
+        let view = must_ok(open(bytes.as_slice()), "opens");
+        let entry = must_some(view.tape(0), "one entry");
         assert_eq!((view.path(), entry.primitives, entry.text()), (path, 1, Some("2 0*3 255")));
-        let values = blaze_sim::text::parse(entry.text().expect("tape text")).expect("text.rs parses its own form");
+        let values = must_ok(blaze_sim::text::parse(must_some(entry.text(), "tape text")), "text.rs parses its own form");
         assert_eq!(values.as_slice(), &[2, 0, 0, 0, 255]);
 
         // Regression: three tapes, two primitives versions, sorted by bytes; the empty (calm)
@@ -654,7 +655,7 @@ mod tests {
         let seeds = SeedRange { first: 0, end: 256 }.to_bytes();
         let searched = [Entry { primitives: 1, tape: &seeds }];
         let bytes = round_trip(&TapesRecord { kind: TapeKind::Searched, test, address, path, tapes: &searched });
-        assert_eq!(open(bytes.as_slice()).expect("opens").searched(), Some(SeedRange { first: 0, end: 256 }));
+        assert_eq!(must_ok(open(bytes.as_slice()), "opens").searched(), Some(SeedRange { first: 0, end: 256 }));
 
         // An unsorted pair: refused by encode, and by open when the bytes are swapped by hand.
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
@@ -663,7 +664,7 @@ mod tests {
         assert_eq!(refused, Err(TapesError::Order { tape: 1 }));
         assert!(out.is_empty(), "a refused record leaves nothing written");
         let sorted = [unsorted[1], unsorted[0]];
-        encode(&TapesRecord { kind: TapeKind::Regression, test, address, path, tapes: &sorted }, &mut out).expect("sorted encodes");
+        must_ok(encode(&TapesRecord { kind: TapeKind::Regression, test, address, path, tapes: &sorted }, &mut out), "sorted encodes");
         let mut swapped = out.clone();
         let first = 88 + path.len() + 8;
         let second = first + 3 + 8;
@@ -716,7 +717,7 @@ mod tests {
 
         // Another version, kind or trailing bytes are not this record.
         let mut good = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        encode(&rec, &mut good).expect("encodes");
+        must_ok(encode(&rec, &mut good), "encodes");
         let mut other = good.clone();
         other[4] = 2;
         assert_eq!(open(&other).map(|v| v.len()), Err(TapesError::Version { found: 2 }));

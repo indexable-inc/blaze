@@ -3391,7 +3391,12 @@ pub fn interleave_amac_loops<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        Allocator, AmacOpts, Block, BlockKind, Flags, Func, GuardedVec, IntCond, IntrinsicId,
+        NONE, Op, Ty, ValFixup, View, apply_val_fixups, clear_code_columns, interleave_amac_loops,
+        scratch_filled, scratch_vec, select_group_width, to_idx, to_u32, verify,
+    };
+    use crate::tests::{must_ok, must_ok_msg};
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
@@ -3428,9 +3433,11 @@ mod tests {
                 val_map[inst] = mapped;
             }
         }
-        apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand after stripping prefetch")
-            .expect("all retained operands must resolve");
-        verify(func.view()).expect("stripped AMAC function must verify");
+        must_ok_msg(
+            apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand after stripping prefetch"),
+            "all retained operands must resolve",
+        );
+        must_ok_msg(verify(func.view()), "stripped AMAC function must verify");
         func
     }
 
@@ -3452,7 +3459,7 @@ mod tests {
         let mut table = scratch_vec::<u64>(n, wave_alloc);
         for i in 0..n {
             // Intentional duplicate runs (e.g., i=3,4) and gaps.
-            let i = u64::try_from(i).unwrap();
+            let i = must_ok(u64::try_from(i));
             let v = (i - u64::from(i % 3 == 2)) * 10 + 10;
             with alloc = wave_alloc { table.push(v) };
         }
@@ -3498,11 +3505,11 @@ mod tests {
         let qry_p = b.slot_addr(qry_slot);
         for (k, &v) in table.iter().enumerate() {
             let cv = b.iconst(Ty::I64, u128::from(v));
-            b.store(Flags::NONE, cv, arr_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, cv, arr_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         for (k, &v) in queries.iter().enumerate() {
             let cv = b.iconst(Ty::I64, u128::from(v));
-            b.store(Flags::NONE, cv, qry_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, cv, qry_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -3548,11 +3555,11 @@ mod tests {
         b.begin(exit_all);
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     fn eval_u64(view: View<'_>, args: &[Val]) -> u64 {
-        match eval::run_in(view, args, EVAL_FUEL, TestHeap).expect("evaluator must succeed") {
+        match must_ok_msg(eval::run_in(view, args, EVAL_FUEL, TestHeap), "evaluator must succeed") {
             Outcome::Returned(rets) => match rets[..] {
                 [Val::Int(v)] => crate::simplify::trunc_u64(v),
                 _ => panic!("unexpected return values: {rets:?}"),
@@ -3569,8 +3576,8 @@ mod tests {
             let func = build_bsearch_batch_func(&table, &queries);
 
             // 1. Default ARM64 4-way with prefetches enabled.
-            let out_pf = interleave_amac_loops(func.view(), AmacOpts::arm64(), TestHeap).unwrap();
-            verify(out_pf.func.view()).expect("AMAC arm64 output must verify");
+            let out_pf = must_ok(interleave_amac_loops(func.view(), AmacOpts::arm64(), TestHeap));
+            must_ok_msg(verify(out_pf.func.view()), "AMAC arm64 output must verify");
             assert_eq!(out_pf.stats.nests_interleaved, 1);
             assert_eq!(out_pf.stats.group_width_used, 4);
             assert!(
@@ -3581,36 +3588,34 @@ mod tests {
             assert_eq!(count_prefetches(out_pf.func.view()), to_idx(out_pf.stats.prefetches_inserted));
 
             // Idempotence: second AMAC pass must be a no-op!
-            let again = interleave_amac_loops(out_pf.func.view(), AmacOpts::arm64(), TestHeap).unwrap();
+            let again = must_ok(interleave_amac_loops(out_pf.func.view(), AmacOpts::arm64(), TestHeap));
             assert_eq!(again.stats.nests_interleaved, 0);
 
             // 2. 4-way without prefetches & 4-way with prefetches stripped & 8-way without prefetches.
-            let out_4 = interleave_amac_loops(
+            let out_4 = must_ok(interleave_amac_loops(
                 func.view(),
                 AmacOpts { emit_prefetch: false, ..AmacOpts::arm64() },
                 TestHeap,
-            )
-            .unwrap();
-            verify(out_4.func.view()).expect("AMAC 4-way no-pf must verify");
+            ));
+            must_ok_msg(verify(out_4.func.view()), "AMAC 4-way no-pf must verify");
             assert_eq!(out_4.stats.nests_interleaved, 1);
             assert_eq!(out_4.stats.group_width_used, 4);
             assert_eq!(out_4.stats.prefetches_inserted, 0);
 
             let out_4_stripped = strip_prefetch_intrinsics(out_pf.func.view());
 
-            let out_8 = interleave_amac_loops(
+            let out_8 = must_ok(interleave_amac_loops(
                 func.view(),
                 AmacOpts { emit_prefetch: false, ..AmacOpts::wide_8() },
                 TestHeap,
-            )
-            .unwrap();
-            verify(out_8.func.view()).expect("AMAC 8-way no-pf must verify");
+            ));
+            must_ok_msg(verify(out_8.func.view()), "AMAC 8-way no-pf must verify");
             assert_eq!(out_8.stats.nests_interleaved, 1);
             assert_eq!(out_8.stats.group_width_used, 8);
 
             // 3. Bit-exact equivalence & zero OOB loads across odd/even/boundary query counts!
             for &q in &[0usize, 1, 3, 4, 5, 11, 32] {
-                let args = [Val::Int(u128::try_from(q).unwrap()), Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(q))), Val::Int(must_ok(u128::try_from(n)))];
                 let expected = eval_u64(func.view(), &args);
                 let got_4 = eval_u64(out_4.func.view(), &args);
                 let got_4s = eval_u64(out_4_stripped.view(), &args);
@@ -3630,40 +3635,38 @@ mod tests {
             let orig = build_bsearch_batch_func(&table, &queries);
 
             // Path A: post-`unswitch_loops` + `if_convert` (`HeaderBody` outer with `Br` preheader + `SingleBlock` inner).
-            let unsw = unswitch_loops(orig.view(), 2, TestHeap).unwrap();
-            let ifc = if_convert(unsw.func.view(), 8, TestHeap).unwrap();
-            let amac_unsw_pf = interleave_amac_loops(ifc.func.view(), AmacOpts::arm64(), TestHeap).unwrap();
-            verify(amac_unsw_pf.func.view()).expect("post-unswitch AMAC must verify");
+            let unsw = must_ok(unswitch_loops(orig.view(), 2, TestHeap));
+            let ifc = must_ok(if_convert(unsw.func.view(), 8, TestHeap));
+            let amac_unsw_pf = must_ok(interleave_amac_loops(ifc.func.view(), AmacOpts::arm64(), TestHeap));
+            must_ok_msg(verify(amac_unsw_pf.func.view()), "post-unswitch AMAC must verify");
             assert_eq!(amac_unsw_pf.stats.nests_interleaved, 1);
             assert!(amac_unsw_pf.stats.prefetches_inserted >= 4);
             let amac_unsw_eval = strip_prefetch_intrinsics(amac_unsw_pf.func.view());
 
             // Path B: post-`rotate_loops` (`Rotated` outer + `SingleBlock` inner with outer-invariant guard).
-            let rot = rotate_loops(orig.view(), TestHeap).unwrap();
-            let amac_rot_pf = interleave_amac_loops(rot.func.view(), AmacOpts::arm64(), TestHeap).unwrap();
-            verify(amac_rot_pf.func.view()).expect("post-rotate AMAC must verify");
+            let rot = must_ok(rotate_loops(orig.view(), TestHeap));
+            let amac_rot_pf = must_ok(interleave_amac_loops(rot.func.view(), AmacOpts::arm64(), TestHeap));
+            must_ok_msg(verify(amac_rot_pf.func.view()), "post-rotate AMAC must verify");
             assert_eq!(amac_rot_pf.stats.nests_interleaved, 1);
             assert!(amac_rot_pf.stats.prefetches_inserted >= 4);
             let amac_rot_eval = strip_prefetch_intrinsics(amac_rot_pf.func.view());
 
             // Verify idempotence on both shapes.
             assert_eq!(
-                interleave_amac_loops(amac_unsw_pf.func.view(), AmacOpts::arm64(), TestHeap)
-                    .unwrap()
+                must_ok(interleave_amac_loops(amac_unsw_pf.func.view(), AmacOpts::arm64(), TestHeap))
                     .stats
                     .nests_interleaved,
                 0
             );
             assert_eq!(
-                interleave_amac_loops(amac_rot_pf.func.view(), AmacOpts::arm64(), TestHeap)
-                    .unwrap()
+                must_ok(interleave_amac_loops(amac_rot_pf.func.view(), AmacOpts::arm64(), TestHeap))
                     .stats
                     .nests_interleaved,
                 0
             );
 
             for &q in &[0usize, 1, 3, 4, 5, 11, 32] {
-                let args = [Val::Int(u128::try_from(q).unwrap()), Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(q))), Val::Int(must_ok(u128::try_from(n)))];
                 let expected = eval_u64(orig.view(), &args);
                 let got_unsw = eval_u64(amac_unsw_eval.view(), &args);
                 let got_rot = eval_u64(amac_rot_eval.view(), &args);
@@ -3700,11 +3703,11 @@ mod tests {
             let qry_p = b.slot_addr(qry_slot);
             for (k, &v) in table.iter().enumerate() {
                 let cv = b.iconst(Ty::I64, u128::from(v));
-                b.store(Flags::NONE, cv, arr_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                b.store(Flags::NONE, cv, arr_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
             }
             for (k, &v) in queries.iter().enumerate() {
                 let cv = b.iconst(Ty::I64, u128::from(v));
-                b.store(Flags::NONE, cv, qry_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                b.store(Flags::NONE, cv, qry_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
             }
             let zero = b.iconst(Ty::I64, 0);
             let one = b.iconst(Ty::I64, 1);
@@ -3750,10 +3753,10 @@ mod tests {
             b.begin(exit_all);
             let final_acc = b.param(Ty::I64);
             b.ret(&[final_acc]);
-            let orig = b.finish_checked().unwrap();
+            let orig = must_ok(b.finish_checked());
 
-            let out_pf = interleave_amac_loops(orig.view(), AmacOpts::arm64(), TestHeap).unwrap();
-            verify(out_pf.func.view()).expect("uniform AMAC must verify");
+            let out_pf = must_ok(interleave_amac_loops(orig.view(), AmacOpts::arm64(), TestHeap));
+            must_ok_msg(verify(out_pf.func.view()), "uniform AMAC must verify");
             assert_eq!(out_pf.stats.nests_interleaved, 1);
             assert!(out_pf.stats.prefetches_inserted >= 4);
 
@@ -3772,7 +3775,7 @@ mod tests {
 
             let eval_fn = strip_prefetch_intrinsics(v);
             for &q in &[0usize, 1, 3, 4, 5, 11, 32] {
-                let args = [Val::Int(u128::try_from(q).unwrap()), Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(q))), Val::Int(must_ok(u128::try_from(n)))];
                 let expected = eval_u64(orig.view(), &args);
                 let got = eval_u64(eval_fn.view(), &args);
                 assert_eq!(expected, got, "uniform Shar bsearch mismatch at N={n}, Q={q}");
@@ -3808,11 +3811,11 @@ mod tests {
             let out_p = b.slot_addr(out_slot);
             for (k, &v) in table.iter().enumerate() {
                 let cv = b.iconst(Ty::I64, u128::from(v));
-                b.store(Flags::NONE, cv, arr_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                b.store(Flags::NONE, cv, arr_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
             }
             for (k, &v) in queries.iter().enumerate() {
                 let cv = b.iconst(Ty::I64, u128::from(v));
-                b.store(Flags::NONE, cv, qry_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                b.store(Flags::NONE, cv, qry_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
             }
             let zero = b.iconst(Ty::I64, 0);
             let one = b.iconst(Ty::I64, 1);
@@ -3877,16 +3880,16 @@ mod tests {
             b.begin(exit_all);
             let final_hash = b.param(Ty::I64);
             b.ret(&[final_hash]);
-            let orig = b.finish_checked().unwrap();
+            let orig = must_ok(b.finish_checked());
 
-            let out_pf = interleave_amac_loops(orig.view(), AmacOpts::arm64(), TestHeap).unwrap();
-            verify(out_pf.func.view()).expect("store-output AMAC must verify");
+            let out_pf = must_ok(interleave_amac_loops(orig.view(), AmacOpts::arm64(), TestHeap));
+            must_ok_msg(verify(out_pf.func.view()), "store-output AMAC must verify");
             assert_eq!(out_pf.stats.nests_interleaved, 1);
             assert!(out_pf.stats.prefetches_inserted >= 4);
 
             let eval_fn = strip_prefetch_intrinsics(out_pf.func.view());
             for &q in &[0usize, 1, 3, 4, 5, 11, 17] {
-                let args = [Val::Int(u128::try_from(q).unwrap()), Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(q))), Val::Int(must_ok(u128::try_from(n)))];
                 let expected = eval_u64(orig.view(), &args);
                 let got = eval_u64(eval_fn.view(), &args);
                 assert_eq!(expected, got, "unit-stride store AMAC mismatch at N={n}, Q={q}");
@@ -3964,9 +3967,9 @@ mod tests {
 
         b.begin(exit_all);
         b.ret(&[]);
-        let aliased = b.finish_checked().unwrap();
+        let aliased = must_ok(b.finish_checked());
 
-        let out = interleave_amac_loops(aliased.view(), AmacOpts::arm64(), TestHeap).unwrap();
+        let out = must_ok(interleave_amac_loops(aliased.view(), AmacOpts::arm64(), TestHeap));
         assert_eq!(out.stats.nests_interleaved, 0, "must NOT interleave when output store may alias inputs");
     }
 
@@ -4014,11 +4017,11 @@ mod tests {
         let qry_p = b.slot_addr(qry_slot);
         for (k, &v) in table.iter().enumerate() {
             let cv = b.iconst(Ty::I64, u128::from(v));
-            b.store(Flags::NONE, cv, arr_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, cv, arr_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         for (k, &v) in queries.iter().enumerate() {
             let cv = b.iconst(Ty::I64, u128::from(v));
-            b.store(Flags::NONE, cv, qry_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, cv, qry_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -4097,7 +4100,7 @@ mod tests {
         b.begin(exit_all);
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -4113,8 +4116,8 @@ mod tests {
             ] {
                 let orig = build_ptr_iv_bsearch_batch(&table, &queries, form, alloc);
 
-                let out_pf = interleave_amac_loops(orig.view(), AmacOpts::arm64(), alloc).unwrap();
-                verify(out_pf.func.view()).expect("pointer-IV AMAC output must verify");
+                let out_pf = must_ok(interleave_amac_loops(orig.view(), AmacOpts::arm64(), alloc));
+                must_ok_msg(verify(out_pf.func.view()), "pointer-IV AMAC output must verify");
                 assert_eq!(out_pf.stats.nests_interleaved, 1);
                 assert_eq!(out_pf.stats.group_width_used, 4);
                 assert!(out_pf.stats.prefetches_inserted >= 4);
@@ -4124,12 +4127,12 @@ mod tests {
                 );
 
                 // Idempotence: second pass must be a no-op.
-                let again = interleave_amac_loops(out_pf.func.view(), AmacOpts::arm64(), alloc).unwrap();
+                let again = must_ok(interleave_amac_loops(out_pf.func.view(), AmacOpts::arm64(), alloc));
                 assert_eq!(again.stats.nests_interleaved, 0);
 
                 let eval_fn = strip_prefetch_intrinsics(out_pf.func.view());
                 for &q in &[0usize, 1, 3, 4, 5, 11, 32] {
-                    let args = [Val::Int(u128::try_from(q).unwrap()), Val::Int(u128::try_from(n).unwrap())];
+                    let args = [Val::Int(must_ok(u128::try_from(q))), Val::Int(must_ok(u128::try_from(n)))];
                     let expected = eval_u64(orig.view(), &args);
                     let got = eval_u64(eval_fn.view(), &args);
                     assert_eq!(expected, got, "pointer-IV AMAC mismatch at N={n}, Q={q}");
@@ -4138,15 +4141,15 @@ mod tests {
 
             // Also verify post-`rotate_loops` pointer-IV `bsearch_batch` (`Rotated` outer + `SingleBlock` inner).
             let orig_if = build_ptr_iv_bsearch_batch(&table, &queries, InnerBsearchForm::IfConverted, alloc);
-            let rot = rotate_loops(orig_if.view(), alloc).unwrap();
-            let out_rot = interleave_amac_loops(rot.func.view(), AmacOpts::arm64(), alloc).unwrap();
-            verify(out_rot.func.view()).expect("rotated pointer-IV AMAC output must verify");
+            let rot = must_ok(rotate_loops(orig_if.view(), alloc));
+            let out_rot = must_ok(interleave_amac_loops(rot.func.view(), AmacOpts::arm64(), alloc));
+            must_ok_msg(verify(out_rot.func.view()), "rotated pointer-IV AMAC output must verify");
             assert_eq!(out_rot.stats.nests_interleaved, 1);
             assert_eq!(out_rot.stats.group_width_used, 4);
             assert!(out_rot.stats.prefetches_inserted >= 4);
             let eval_rot = strip_prefetch_intrinsics(out_rot.func.view());
             for &q in &[0usize, 1, 3, 4, 5, 11, 32] {
-                let args = [Val::Int(u128::try_from(q).unwrap()), Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(q))), Val::Int(must_ok(u128::try_from(n)))];
                 let expected = eval_u64(orig_if.view(), &args);
                 let got = eval_u64(eval_rot.view(), &args);
                 assert_eq!(expected, got, "rotated pointer-IV AMAC mismatch at N={n}, Q={q}");
@@ -4194,11 +4197,11 @@ mod tests {
         }
         for (k, &v) in table.iter().enumerate() {
             let cv = b.iconst(Ty::I64, u128::from(v));
-            b.store(Flags::NONE, cv, table_ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, cv, table_ptr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         for (k, &v) in queries.iter().enumerate() {
             let cv = b.iconst(Ty::I64, u128::from(v));
-            b.store(Flags::NONE, cv, q_ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, cv, q_ptr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -4249,7 +4252,7 @@ mod tests {
         b.begin(exit);
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -4301,9 +4304,9 @@ mod tests {
                 let orig = build_guarded_rotated_bsearch_batch(&table, &queries, enter_is_then, alloc);
 
                 for (opts, expected_k) in configs {
-                    let out = interleave_amac_loops(orig.view(), opts, alloc).unwrap();
+                    let out = must_ok(interleave_amac_loops(orig.view(), opts, alloc));
                     let v = out.func.view();
-                    verify(v).expect("guarded rotated AMAC output must verify");
+                    must_ok_msg(verify(v), "guarded rotated AMAC output must verify");
                     assert_eq!(out.stats.nests_interleaved, 1);
                     assert_eq!(out.stats.group_width_used, expected_k);
                     assert_eq!(out.stats.prefetches_inserted, expected_k);
@@ -4350,12 +4353,12 @@ mod tests {
                     assert!(last_pf < first_ld, "all {expected_k} prefetches must be emitted before all loads");
 
                     // Idempotence: second pass must be a no-op.
-                    let again = interleave_amac_loops(v, opts, alloc).unwrap();
+                    let again = must_ok(interleave_amac_loops(v, opts, alloc));
                     assert_eq!(again.stats.nests_interleaved, 0);
 
                     let eval_fn = strip_prefetch_intrinsics(v);
                     for &q_len in &[0usize, 1, 5, 6, 7, 8, 11, 12, 13, 15, 19, 25] {
-                        let args = [Val::Int(u128::try_from(table_len).unwrap()), Val::Int(u128::try_from(q_len).unwrap())];
+                        let args = [Val::Int(must_ok(u128::try_from(table_len))), Val::Int(must_ok(u128::try_from(q_len)))];
                         let expected = eval_u64(orig.view(), &args);
                         let got = eval_u64(eval_fn.view(), &args);
                         assert_eq!(

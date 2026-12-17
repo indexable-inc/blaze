@@ -2125,11 +2125,17 @@ const fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use core::fmt;
+
+    use super::{
+        AdmissionPolicy, ConstFoldOp, IsaMask, ProofTag, RuleMatchEnv, RuleParseError,
+        SHIPPED_RULES, format_table, match_first_rule, parse_rules,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_ok_msg};
     use crate::builder::{Builder, Param, Variadic};
     use crate::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
     use crate::func::{BlockKind, Conv};
-    use crate::{IntCond, Op, Ty};
+    use crate::{Flags, IntCond, Op, Ty};
     use blaze_own::testing::heap;
     use blaze_sim::{Broken, Config, Tape};
 
@@ -2156,9 +2162,11 @@ mod tests {
             );
         }
         let mut writer = crate::simplify::cap_str_writer(alloc, 0);
-        format_table(&SHIPPED_RULES, &mut writer).expect("format_table");
-        let reparsed = parse_rules(writer.as_str(), AdmissionPolicy::ZeroTcbLeanDefault)
-            .expect("round-trip parse_rules");
+        must_ok_msg(format_table(&SHIPPED_RULES, &mut writer), "format_table");
+        let reparsed = must_ok_msg(
+            parse_rules(writer.as_str(), AdmissionPolicy::ZeroTcbLeanDefault),
+            "round-trip parse_rules",
+        );
         assert_eq!(reparsed.len(), SHIPPED_RULES.len());
         for (a, b) in SHIPPED_RULES.as_slice().iter().zip(reparsed.as_slice()) {
             assert_eq!(a, b);
@@ -2245,11 +2253,13 @@ mod tests {
         }
 
         let alloc = heap().alloc();
-        let nsw_table = parse_rules(
-            "version 1\nrule nsw_guard | (add ?0 ?1) => (or ?0 ?1) | cond=nsw | delta=1000 | hits=1 | proof=lean:BlazeLir.BlazeAirRules.add_and_xor_to_or\n",
-            AdmissionPolicy::ZeroTcbLeanDefault,
-        )
-        .expect("parse nsw rule");
+        let nsw_table = must_ok_msg(
+            parse_rules(
+                "version 1\nrule nsw_guard | (add ?0 ?1) => (or ?0 ?1) | cond=nsw | delta=1000 | hits=1 | proof=lean:BlazeLir.BlazeAirRules.add_and_xor_to_or\n",
+                AdmissionPolicy::ZeroTcbLeanDefault,
+            ),
+            "parse nsw rule",
+        );
 
         let mut b = Builder::new_in(64, alloc);
         let sig = b.sig(
@@ -2267,7 +2277,7 @@ mod tests {
         let nsw_add = b.binary(Op::Add, Flags::NSW, x, y);
         let res = b.binary(Op::Xor, Flags::NONE, plain_add, nsw_add);
         b.ret(&[res]);
-        let func = b.finish_verified().expect("valid func").into_func();
+        let func = must_ok_msg(b.finish_verified(), "valid func").into_func();
 
         assert!(
             match_first_rule(&nsw_table, func.view(), plain_add.index(), &SimpleEnv).is_none(),
@@ -2298,10 +2308,9 @@ mod tests {
         let xor_v = b.binary(Op::Xor, Flags::NONE, x, y);
         let sum_v = b.binary(Op::Add, Flags::NONE, and_v, xor_v);
         b.ret(&[sum_v]);
-        let func = b.finish_verified().expect("valid func").into_func();
+        let func = must_ok_msg(b.finish_verified(), "valid func").into_func();
 
-        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
-            .expect("apply_rules");
+        let out = must_ok_msg(apply_rules(func.view(), RuleFuel::default(), alloc), "apply_rules");
         assert!(out.changed, "DataRule add_and_xor_to_or must fire");
         assert!(out.stats.egraph_rewrites_applied >= 1);
         let has_or = (0..out.func.view().len()).any(|i| out.func.view().op(i) == Op::Or);
@@ -2317,8 +2326,8 @@ mod tests {
         ];
         for &(vx, vy) in cases {
             let args = [LirVal::Int(u128::from(vx)), LirVal::Int(u128::from(vy))];
-            let before = lir_run_in(func.view(), &args, 10_000, alloc).expect("eval before");
-            let after = lir_run_in(out.func.view(), &args, 10_000, alloc).expect("eval after");
+            let before = must_ok_msg(lir_run_in(func.view(), &args, 10_000, alloc), "eval before");
+            let after = must_ok_msg(lir_run_in(out.func.view(), &args, 10_000, alloc), "eval after");
             assert_eq!(before, after, "mismatch on ({vx:#x}, {vy:#x})");
             match after {
                 LirOutcome::Returned(vals) => {
@@ -2353,16 +2362,15 @@ mod tests {
         let nand = b.binary(Op::And, Flags::NONE, nx, ny);
         let res = b.unary(Op::Not, Flags::NONE, nand);
         b.ret(&[res]);
-        let func = b.finish_verified().expect("valid func").into_func();
+        let func = must_ok_msg(b.finish_verified(), "valid func").into_func();
 
-        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
-            .expect("apply_rules");
+        let out = must_ok_msg(apply_rules(func.view(), RuleFuel::default(), alloc), "apply_rules");
         assert!(out.changed);
         assert!(out.stats.egraph_rewrites_applied >= 2);
 
         let args = [LirVal::Int(0x1357_9BDF_2468_ACE0), LirVal::Int(0xF0F0_0F0F_AA55_55AA)];
-        let before = lir_run_in(func.view(), &args, 10_000, alloc).expect("eval before");
-        let after = lir_run_in(out.func.view(), &args, 10_000, alloc).expect("eval after");
+        let before = must_ok_msg(lir_run_in(func.view(), &args, 10_000, alloc), "eval before");
+        let after = must_ok_msg(lir_run_in(out.func.view(), &args, 10_000, alloc), "eval after");
         assert_eq!(before, after);
     }
 
@@ -2394,16 +2402,15 @@ mod tests {
         b.ret(&[s]);
         b.begin(else_b);
         b.ret(&[z]);
-        let func = b.finish_verified().expect("valid func").into_func();
+        let func = must_ok_msg(b.finish_verified(), "valid func").into_func();
 
-        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
-            .expect("apply_rules");
+        let out = must_ok_msg(apply_rules(func.view(), RuleFuel::default(), alloc), "apply_rules");
         assert!(out.changed);
         assert!(out.stats.colored_branch_facts_used >= 1, "expected colored equality to enable DataRule");
         let args_eq = [LirVal::Int(0xCAFE), LirVal::Int(0xCAFE), LirVal::Int(0x1234)];
         assert_eq!(
-            lir_run_in(func.view(), &args_eq, 10_000, alloc).unwrap(),
-            lir_run_in(out.func.view(), &args_eq, 10_000, alloc).unwrap()
+            must_ok(lir_run_in(func.view(), &args_eq, 10_000, alloc)),
+            must_ok(lir_run_in(out.func.view(), &args_eq, 10_000, alloc))
         );
     }
 
@@ -2455,7 +2462,7 @@ mod tests {
                 }
             };
             b.ret(&[res]);
-            let func = b.finish_verified().expect("valid dst func").into_func();
+            let func = must_ok_msg(b.finish_verified(), "valid dst func").into_func();
             let Ok(out) = apply_rules(func.view(), RuleFuel::default(), alloc) else {
                 return Err(Broken::Oracle(DataRuleMismatch("apply_rules failed")));
             };

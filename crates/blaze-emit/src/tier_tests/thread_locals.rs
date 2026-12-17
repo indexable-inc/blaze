@@ -7,6 +7,7 @@
 //!
 //! Prints nothing; passes as `test tier_tests::thread_locals::... ok`.
 
+use crate::test_support::{must_ok, must_ok_msg};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
@@ -99,7 +100,7 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &Desc) -> Executable {
     let align = 1usize << view.relro_align();
     let symbol = Symbol::of_name("blaze-emit tier_tests::thread_locals: bump");
     let mut done: Result<(), PlaceError> = Ok(());
-    let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 8 + 24, |code, data| {
+    let exec = must_ok_msg(Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 8 + 24, |code, data| {
         let (page, rest) = carve_poll_page(data);
         let skip = (align - rest.as_ptr().addr() % align) % align;
         let words_at = super::import_word_offset(skip, relro_len);
@@ -112,8 +113,7 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &Desc) -> Executable {
         let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut bound = Bound { page, words };
         done = place(&view, symbol, at, &mut bound, code, relro);
-    })
-    .expect("the code maps");
+    }), "the code maps");
     done.unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
     exec
 }
@@ -144,7 +144,7 @@ fn fast_gives_each_thread_its_own_copy() {
         let (a, b) = std::thread::scope(|s| {
             let one = s.spawn(run);
             let two = s.spawn(run);
-            (one.join().unwrap(), two.join().unwrap())
+            (must_ok(one.join()), must_ok(two.join()))
         });
         assert_eq!(a.0, [1, 2, 3], "the {tier} tier, thread one");
         assert_eq!(b.0, [1, 2, 3], "the {tier} tier, thread two, from its own copy");

@@ -1395,7 +1395,10 @@ pub fn swing_modulo_schedule<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        Flags, Func, IntCond, ModuloSchedOpts, Op, Ty, swing_modulo_schedule, verify,
+    };
+    use crate::tests::must_ok;
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
@@ -1419,7 +1422,7 @@ mod tests {
         let p = b.slot_addr(slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(0x517c_c1b7_2722_0a95) ^ 0x1234_5678));
-            b.store(Flags::NONE, v, p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -1451,7 +1454,7 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     /// Rotated single-block (do-while) form of the same crypto-mix loop.
@@ -1467,7 +1470,7 @@ mod tests {
         let p = b.slot_addr(slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(0x94d0_49bb_1331_11eb) ^ 0xdead_beef));
-            b.store(Flags::NONE, v, p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -1494,27 +1497,27 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
     fn sms_declines_same_iteration_store_before_load() {
         let func = build_crypto_mix_header_body(IntCond::Ult, true);
-        let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        let out = must_ok(swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap));
         assert_eq!(out.stats.loads_hoisted, 0);
     }
 
     #[test]
     fn sms_declines_inclusive_bound_that_may_be_max() {
         let func = build_crypto_mix_header_body(IntCond::Ule, false);
-        let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        let out = must_ok(swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap));
         assert_eq!(out.stats.loops_pipelined, 0);
     }
 
     #[test]
     fn sms_pipelines_crypto_mix_header_body_exact_no_oob() {
         let func = build_crypto_mix_header_body(IntCond::Ult, false);
-        let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        let out = must_ok(swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap));
         assert!(verify(out.func.view()).is_ok());
         assert_eq!(out.stats.loops_pipelined, 1);
         assert_eq!(out.stats.loads_hoisted, 1);
@@ -1523,11 +1526,11 @@ mod tests {
 
         // Verify bit-exact equivalence across every edge case including exact slot boundary n=16!
         for &n in &[0u128, 1, 2, 3, 7, 16] {
-            let Outcome::Returned(orig) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap)) else {
                 panic!("original eval failed at n={n}");
             };
             let Outcome::Returned(piped) =
-                eval::run_in(out.func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap()
+                must_ok(eval::run_in(out.func.view(), &[Val::Int(n)], 50_000, TestHeap))
             else {
                 panic!("pipelined eval failed (possible OOB load!) at n={n}");
             };
@@ -1535,25 +1538,25 @@ mod tests {
         }
 
         // Idempotence: a second SMS pass must not re-pipeline the steady-state kernel.
-        let second = swing_modulo_schedule(out.func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        let second = must_ok(swing_modulo_schedule(out.func.view(), ModuloSchedOpts::apple_m5(), TestHeap));
         assert_eq!(second.stats.loops_pipelined, 0);
     }
 
     #[test]
     fn sms_pipelines_rotated_single_block_exact_no_oob() {
         let func = build_crypto_mix_single_block();
-        let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        let out = must_ok(swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap));
         assert!(verify(out.func.view()).is_ok());
         assert_eq!(out.stats.loops_pipelined, 1);
         assert_eq!(out.stats.loads_hoisted, 1);
         assert!(out.stats.rec_mii >= 5);
 
         for &n in &[0u128, 1, 2, 3, 7, 16] {
-            let Outcome::Returned(orig) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap)) else {
                 panic!("original rotated eval failed at n={n}");
             };
             let Outcome::Returned(piped) =
-                eval::run_in(out.func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap()
+                must_ok(eval::run_in(out.func.view(), &[Val::Int(n)], 50_000, TestHeap))
             else {
                 panic!("pipelined rotated eval failed at n={n}");
             };
@@ -1569,7 +1572,7 @@ mod tests {
             max_fprs: 28,
             min_compute_latency: 3,
         };
-        let out = swing_modulo_schedule(func.view(), tight, TestHeap).unwrap();
+        let out = must_ok(swing_modulo_schedule(func.view(), tight, TestHeap));
         assert_eq!(out.stats.loops_pipelined, 0, "must refuse to pipeline when register budget is exceeded");
     }
 
@@ -1586,7 +1589,7 @@ mod tests {
         let p = b.slot_addr(slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k * 37 + 11));
-            b.store(Flags::NONE, v, p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -1615,18 +1618,18 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        let out = must_ok(swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap));
         assert!(verify(out.func.view()).is_ok());
         assert_eq!(out.stats.loops_pipelined, 1);
 
         for &n in &[0u128, 1, 2, 3, 7, 16] {
-            let Outcome::Returned(orig) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap)) else {
                 panic!("orig inplace eval failed at n={n}");
             };
             let Outcome::Returned(piped) =
-                eval::run_in(out.func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap()
+                must_ok(eval::run_in(out.func.view(), &[Val::Int(n)], 50_000, TestHeap))
             else {
                 panic!("piped inplace eval failed at n={n}");
             };

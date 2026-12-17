@@ -665,6 +665,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using al
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok_msg, must_some_msg};
     use blaze_sim::{Broke, Config, Tape};
     use blaze_tier::Os;
 
@@ -882,7 +883,7 @@ mod tests {
     }
 
     fn ops_in<'a>(func: &'a MFunc<'_>, block: MBlock) -> &'a [MOp] {
-        func.ops.get(func.block_inst_range(block)).expect("fixture block range")
+        must_some_msg(func.ops.get(func.block_inst_range(block)), "fixture block range")
     }
 
     fn has_frame_op(ops: &[MOp]) -> bool {
@@ -947,7 +948,7 @@ mod tests {
         assert_eq!(stats.shrink_wrapped_fns, 1);
         assert_eq!(stats.preheaders_inserted, 1);
         assert!(!has_frame_op(ops_in(&func, header)));
-        let preheader = *func.block_order.last().expect("appended preheader");
+        let preheader = *must_some_msg(func.block_order.last(), "appended preheader");
         let ops = ops_in(&func, preheader);
         assert!(ops.iter().any(|op| matches!(op, MOp::Stp { .. })));
         assert_eq!(ops.last(), Some(&MOp::B { target: header }));
@@ -1006,9 +1007,9 @@ mod tests {
             alloc, Frame::Leaf, SlowPath::Loop, &[mov(X19, X0)], X19, &[mov(X0, X19)],
         );
         let header = func.block_order[1];
-        let early = *func.block_order.last().expect("early return");
+        let early = *must_some_msg(func.block_order.last(), "early return");
         assert_eq!(shrink_wrap_mfunc(&mut func, alloc).preheaders_inserted, 1);
-        let preheader = *func.block_order.last().expect("loop preheader");
+        let preheader = *must_some_msg(func.block_order.last(), "loop preheader");
         assert_eq!(
             ops_in(&func, preheader),
             &[SUB_SP, LEAF_SAVE, mov(X19, X0), MOp::B { target: header }],
@@ -1150,7 +1151,7 @@ mod tests {
                         size: MemSize::X64,
                     } => {
                         let at = regs[31].wrapping_add_signed(i64::from(off));
-                        let slot = usize::try_from(at / 8).expect("fixture stack offset");
+                        let slot = must_ok_msg(usize::try_from(at / 8), "fixture stack offset");
                         assert_eq!(at % 16, 0);
                         assert_eq!((stack[slot], stack[slot + 1]), (None, None));
                         stack[slot] = Some(regs[reg(src0)]);
@@ -1170,11 +1171,11 @@ mod tests {
                     } => {
                         let adjusted = regs[31].wrapping_add_signed(i64::from(off));
                         let at = if post_idx { regs[31] } else { adjusted };
-                        let slot = usize::try_from(at / 8).expect("fixture stack offset");
+                        let slot = must_ok_msg(usize::try_from(at / 8), "fixture stack offset");
                         assert_eq!(at % 16, 0);
-                        regs[reg(dst0)] = stack[slot].take().expect("restore first saved register");
+                        regs[reg(dst0)] = must_some_msg(stack[slot].take(), "restore first saved register");
                         regs[reg(dst1)] =
-                            stack[slot + 1].take().expect("restore second saved register");
+                            must_some_msg(stack[slot + 1].take(), "restore second saved register");
                         if post_idx {
                             regs[31] = adjusted;
                         }
@@ -1243,7 +1244,7 @@ mod tests {
                 }
             }
             block = target.unwrap_or_else(|| {
-                *func.block_order.iter().skip_while(|&&id| id != block).nth(1).expect("fallthrough")
+                *must_some_msg(func.block_order.iter().skip_while(|&&id| id != block).nth(1), "fallthrough")
             });
         }
         panic!("fixture did not return");

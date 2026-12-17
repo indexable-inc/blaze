@@ -197,6 +197,39 @@
         "crates/blaze-run/src/warm_reuse.rs",
         "crates/blaze-run/src/zygote.rs"
       ]
+    },
+    {
+      "lane": "H521",
+      "severity": "P1",
+      "summary": "Reduce glob imports from 2 to 0 and panicking extraction calls from 374 to 0 in production and tests.",
+      "mechanism": "Replaced glob imports with explicit names. Removed panicking extraction calls across 23 source files.",
+      "files": [
+        "crates/blaze-run/src/guarded.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/lib.rs",
+        "crates/blaze-run/src/offer_tests.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs",
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/first_call.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/judge.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/plan.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/property.rs",
+        "crates/blaze-run/src/sim/report.rs",
+        "crates/blaze-run/src/sim/result.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/steps.rs",
+        "crates/blaze-run/src/sim/zygote.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/warm_reuse.rs"
+      ]
     }
   ],
   "open": [
@@ -249,6 +282,7 @@
     "H182 hardened record sizes, event status decoding and batch offsets, slot words and tables, worker and deadline handling, and frame and ask ranges. No remaining P0/P1 issues identified by manual review. Compilation and tests were excluded.",
     "H195 source audit traced JIT waiter transfer, publication before wake, epoch retirement, the one-thread fork gate, child setup and reaping. The sans-IO machines delegate ARM64 atomic operations, locks, signal handling and descriptor ownership to the runtime.",
     "H378 source review found no callers of tapes::encode outside blaze-run in the repository. Its output parameter now takes GuardedVec. No builds or tests ran.",
-    "H457 static audit of #4291 found no definite regression in blaze-run. Production uses no_std and tests use std. No expression casts remain. GuardedVec slice coercions still require a CLI port. No local builds, checks or tests ran."
+    "H457 static audit of #4291 found no definite regression in blaze-run. Production uses no_std and tests use std. No expression casts remain. GuardedVec slice coercions still require a CLI port. No local builds, checks or tests ran.",
+    "H521 production and tests. Glob imports (use ...::*) 2 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 374 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
   ]
 }

@@ -814,6 +814,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_err, must_ok};
     use blaze_own::cap;
     use crate::ScratchVecGuard;
 
@@ -837,22 +838,22 @@ mod tests {
     /// The bytes LLVM's assembler gives (`llvm-mc -x86-asm-syntax=intel`).
     #[test]
     fn assembles_the_cpuid_template_and_its_forms() {
-        assert_eq!(bytes("mov rsi, rbx\ncpuid\nxchg rsi, rbx").unwrap().as_slice(), &[0x48, 0x89, 0xde, 0x0f, 0xa2, 0x48, 0x87, 0xde]);
-        assert_eq!(bytes("mov r9, r12 ; MOV EAX, R10D").unwrap().as_slice(), &[0x4d, 0x89, 0xe1, 0x44, 0x89, 0xd0]);
-        assert_eq!(bytes("xchg ecx, edx").unwrap().as_slice(), &[0x87, 0xd1]);
-        assert_eq!(bytes("  # only a comment\n/* a\nblock */ // and a line\n").unwrap().as_slice(), &[]);
-        assert_eq!(bytes("cpuid /* x */ # y").unwrap().as_slice(), &[0x0f, 0xa2]);
-        assert_eq!(bytes("syscall\nmov rdx, rbp\nmov r8, rsp").unwrap().as_slice(), &[0x0f, 0x05, 0x48, 0x89, 0xea, 0x49, 0x89, 0xe0]);
-        assert_eq!(bytes("rdtsc").unwrap().as_slice(), &[0x0f, 0x31]);
-        assert_eq!(bytes("mov rax, qword ptr fs:[0]").unwrap().as_slice(), &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(must_ok(bytes("mov rsi, rbx\ncpuid\nxchg rsi, rbx")).as_slice(), &[0x48, 0x89, 0xde, 0x0f, 0xa2, 0x48, 0x87, 0xde]);
+        assert_eq!(must_ok(bytes("mov r9, r12 ; MOV EAX, R10D")).as_slice(), &[0x4d, 0x89, 0xe1, 0x44, 0x89, 0xd0]);
+        assert_eq!(must_ok(bytes("xchg ecx, edx")).as_slice(), &[0x87, 0xd1]);
+        assert_eq!(must_ok(bytes("  # only a comment\n/* a\nblock */ // and a line\n")).as_slice(), &[]);
+        assert_eq!(must_ok(bytes("cpuid /* x */ # y")).as_slice(), &[0x0f, 0xa2]);
+        assert_eq!(must_ok(bytes("syscall\nmov rdx, rbp\nmov r8, rsp")).as_slice(), &[0x0f, 0x05, 0x48, 0x89, 0xea, 0x49, 0x89, 0xe0]);
+        assert_eq!(must_ok(bytes("rdtsc")).as_slice(), &[0x0f, 0x31]);
+        assert_eq!(must_ok(bytes("mov rax, qword ptr fs:[0]")).as_slice(), &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
     }
 
     #[test]
     fn alu_immediate_range_depends_on_destination_width() {
         let mask = &[0x81, 0xe0, 0x00, 0x00, 0x00, 0x80];
-        assert_eq!(bytes("and eax, 0x80000000").unwrap().as_slice(), mask);
-        assert_eq!(bytes("and eax, -2147483648").unwrap().as_slice(), mask);
-        assert_eq!(bytes("and eax, 0xffffffff").unwrap().as_slice(), &[0x83, 0xe0, 0xff]);
+        assert_eq!(must_ok(bytes("and eax, 0x80000000")).as_slice(), mask);
+        assert_eq!(must_ok(bytes("and eax, -2147483648")).as_slice(), mask);
+        assert_eq!(must_ok(bytes("and eax, 0xffffffff")).as_slice(), &[0x83, 0xe0, 0xff]);
         assert!(bytes("and eax, 0x100000000").is_err());
         assert!(bytes("and eax, -2147483649").is_err());
         assert_eq!(bytes("and rax, 0x80000000").err(), Some("an x86-64 `asm!` ALU immediate outside i32 range"));
@@ -860,10 +861,10 @@ mod tests {
 
     #[test]
     fn timestamp_and_random_register_encodings() {
-        assert_eq!(bytes("RDTSCP").unwrap().as_slice(), &[0x0f, 0x01, 0xf9]);
-        assert_eq!(bytes("rdrand eax").unwrap().as_slice(), &[0x0f, 0xc7, 0xf0]);
-        assert_eq!(bytes("rdseed r9").unwrap().as_slice(), &[0x49, 0x0f, 0xc7, 0xf9]);
-        assert_eq!(bytes("rdrand r10w").unwrap().as_slice(), &[0x66, 0x41, 0x0f, 0xc7, 0xf2]);
+        assert_eq!(must_ok(bytes("RDTSCP")).as_slice(), &[0x0f, 0x01, 0xf9]);
+        assert_eq!(must_ok(bytes("rdrand eax")).as_slice(), &[0x0f, 0xc7, 0xf0]);
+        assert_eq!(must_ok(bytes("rdseed r9")).as_slice(), &[0x49, 0x0f, 0xc7, 0xf9]);
+        assert_eq!(must_ok(bytes("rdrand r10w")).as_slice(), &[0x66, 0x41, 0x0f, 0xc7, 0xf2]);
         for invalid in ["rdtscp eax", "rdrand al", "rdseed [rax]", "rdrand ax, bx"] {
             assert!(bytes(invalid).is_err());
         }
@@ -872,7 +873,7 @@ mod tests {
     /// Exact machine code for `blaze-sys::linux::vfork::vfork_call` and `signal::restore_rt`.
     #[test]
     fn assembles_vfork_call_and_restore_rt() {
-        let vfork = bytes(
+        let vfork = must_ok(bytes(
             "mov rax, r9\n\
              mov r10, rcx\n\
              syscall\n\
@@ -887,8 +888,7 @@ mod tests {
              mov eax, 231\n\
              syscall\n\
              ud2",
-        )
-        .unwrap();
+        ));
         assert_eq!(
             vfork.as_slice(),
             &[
@@ -907,14 +907,14 @@ mod tests {
                 0x0f, 0x0b, // ud2
             ]
         );
-        let rt = bytes("mov rax, 15\nsyscall").unwrap();
+        let rt = must_ok(bytes("mov rax, 15\nsyscall"));
         assert_eq!(rt.as_slice(), &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05]);
     }
 
     /// Exact machine code for the x86-64 stack switch in `blaze-check::coro`.
     #[test]
     fn assembles_coroutine_stack_switch() {
-        let switch = bytes(
+        let switch = must_ok(bytes(
             "push rbp\n\
              push rbx\n\
              push r12\n\
@@ -936,8 +936,7 @@ mod tests {
              pop rbx\n\
              pop rbp\n\
              ret",
-        )
-        .unwrap();
+        ));
         assert_eq!(
             switch.as_slice(),
             &[
@@ -954,9 +953,9 @@ mod tests {
                 0xc3, // ret
             ]
         );
-        assert_eq!(bytes("fldcw [r12 + 4]").unwrap().as_slice(), &[0x41, 0xd9, 0x6c, 0x24, 0x04]);
-        assert!(bytes("ldmxcsr word ptr [rsp]").err().unwrap().contains("wrong memory width"));
-        assert!(bytes("fnstcw dword ptr [rsp]").err().unwrap().contains("wrong memory width"));
+        assert_eq!(must_ok(bytes("fldcw [r12 + 4]")).as_slice(), &[0x41, 0xd9, 0x6c, 0x24, 0x04]);
+        assert!(must_err(bytes("ldmxcsr word ptr [rsp]")).contains("wrong memory width"));
+        assert!(must_err(bytes("fnstcw dword ptr [rsp]")).contains("wrong memory width"));
     }
 
     /// Exact machine code for `blaze-launch-rt::arch::resolver` (Unix x86-64) in DirectBl and GotSlot modes.
@@ -978,43 +977,43 @@ mod tests {
             pop r10\npop rax\npop r9\npop r8\npop rcx\npop rdx\npop rsi\npop rdi\n\
             add rsp, 8\n\
             jmp qword ptr [r11]";
-        let (direct_code, direct_syms) = bytes_with_syms(tpl, false).unwrap();
+        let (direct_code, direct_syms) = must_ok(bytes_with_syms(tpl, false));
         assert_eq!(direct_syms.len(), 1);
         assert_eq!(direct_syms.as_slice()[0].sym, 0);
-        let d_off = usize::try_from(direct_syms.as_slice()[0].disp_at).unwrap();
+        let d_off = must_ok(usize::try_from(direct_syms.as_slice()[0].disp_at));
         assert_eq!(direct_code.as_slice()[d_off - 1], 0xe8); // `call rel32`
         assert_eq!(&direct_code.as_slice()[direct_code.len() - 3..], &[0x41, 0xff, 0x23]); // `jmp qword ptr [r11]`
 
-        let (got_code, got_syms) = bytes_with_syms(tpl, true).unwrap();
+        let (got_code, got_syms) = must_ok(bytes_with_syms(tpl, true));
         assert_eq!(got_syms.len(), 1);
         assert_eq!(got_syms.as_slice()[0].sym, 0);
-        let g_off = usize::try_from(got_syms.as_slice()[0].disp_at).unwrap();
+        let g_off = must_ok(usize::try_from(got_syms.as_slice()[0].disp_at));
         assert_eq!(&got_code.as_slice()[g_off - 2..g_off], &[0xff, 0x15]); // `call qword ptr [rip + disp32]`
         assert_eq!(got_code.len(), direct_code.len() + 1);
     }
 
     #[test]
     fn interleaved_and_repeated_numeric_labels() {
-        assert_eq!(bytes("  2 :\t3: 4 :nop  ; jmp 2b").unwrap().as_slice(),
-            bytes("2: nop; jmp 2b").unwrap().as_slice());
-        let code = bytes("jmp 2f; jmp 3f; jmp 2f; 2: jmp 2b; jmp 2f; 3: 2: jmp 2b").unwrap();
+        assert_eq!(must_ok(bytes("  2 :\t3: 4 :nop  ; jmp 2b")).as_slice(),
+            must_ok(bytes("2: nop; jmp 2b")).as_slice());
+        let code = must_ok(bytes("jmp 2f; jmp 3f; jmp 2f; 2: jmp 2b; jmp 2f; 3: 2: jmp 2b"));
         assert_eq!(code.len(), 30);
         for (jump, delta) in code.as_slice().chunks_exact(5).zip([10i32, 15, 0, -5, 0, -5]) {
             assert_eq!(jump[0], 0xe9);
             assert_eq!(&jump[1..], &delta.to_le_bytes());
         }
-        assert!(bytes("jmp 2f; jmp 3f; 2: ret").err().unwrap().contains("undefined forward local label"));
+        assert!(must_err(bytes("jmp 2f; jmp 3f; 2: ret")).contains("undefined forward local label"));
     }
 
     #[test]
     fn refuses_by_name() {
-        assert!(bytes("wbinvd").err().unwrap().contains("mnemonic"));
-        assert!(bytes("mov rax, ecx").err().unwrap().contains("two widths"));
-        assert!(bytes("mov ax, cx").err().unwrap().contains("16- or 8-bit"));
-        assert!(bytes("foo: cpuid").err().unwrap().contains("non-numeric label"));
-        assert!(bytes("jz 9f").err().unwrap().contains("undefined forward local label"));
-        assert!(bytes("jz 9b").err().unwrap().contains("undefined backward local label"));
-        assert!(bytes(".byte 0x90").err().unwrap().contains("directive"));
-        assert!(bytes("cpuid /* open").err().unwrap().contains("unterminated"));
+        assert!(must_err(bytes("wbinvd")).contains("mnemonic"));
+        assert!(must_err(bytes("mov rax, ecx")).contains("two widths"));
+        assert!(must_err(bytes("mov ax, cx")).contains("16- or 8-bit"));
+        assert!(must_err(bytes("foo: cpuid")).contains("non-numeric label"));
+        assert!(must_err(bytes("jz 9f")).contains("undefined forward local label"));
+        assert!(must_err(bytes("jz 9b")).contains("undefined backward local label"));
+        assert!(must_err(bytes(".byte 0x90")).contains("directive"));
+        assert!(must_err(bytes("cpuid /* open")).contains("unterminated"));
     }
 }

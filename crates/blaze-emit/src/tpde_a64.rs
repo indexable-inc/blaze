@@ -3198,6 +3198,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_ok_msg, must_some};
     use blaze_own::{Alloc, Vec};
     use blaze_tier::record::{RelocKind, encode, read};
     use blaze_tier::{Arch, Machine, Os};
@@ -3349,11 +3350,11 @@ mod tests {
         assert_eq!(opts.plan.saved_pairs, 2);
         assert_eq!(opts.plan.pinned_gpr(VReg(3)), Some(PReg::X22));
         assert_eq!(opts.plan.pinned_gpr(VReg(4)), None);
-        let mut sink = DirectEncodeSink::new(opts).unwrap();
+        let mut sink = must_ok(DirectEncodeSink::new(opts));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
+        must_ok(sink.begin_block(block, false));
         // An invalid load must not spill the live value in its destination.
-        sink.bind_entry_vreg(VReg(4), PReg::X0, false).unwrap();
+        must_ok(sink.bind_entry_vreg(VReg(4), PReg::X0, false));
         let bad_load = MOp::Ldr {
             dst: MReg::gpr(0),
             addr: AddrMode::ScaledIdx { base: MReg::gpr(1), idx: MReg::gpr(2), shift: 2 },
@@ -3368,10 +3369,10 @@ mod tests {
         for op in [MOp::BExt, MOp::Br { target: MReg::gpr(9) }] {
             assert!(sink.emit_inst(op, MInstFlags::CALL, &[]).is_err());
         }
-        sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
-        let (out, _) = sink.finish_emitted().unwrap();
+        must_ok(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]));
+        let (out, _) = must_ok(sink.finish_emitted());
         assert_eq!(out.frame, 32);
-        assert_eq!(out.unwind_frame.unwrap().x_pairs, 3);
+        assert_eq!(must_some(out.unwind_frame).x_pairs, 3);
         assert_eq!(&out.code[12..16], &crate::enc::stp_pre(22, 21, 31, -16).to_le_bytes());
         assert_eq!(&out.code[28..32], &crate::enc::ldp_post(22, 21, 31, 16).to_le_bytes());
     }
@@ -3384,9 +3385,9 @@ mod tests {
             stack_bytes, emit_frame: false, alloc,
         };
         assert!(DirectEncodeSink::new(options(8)).is_err());
-        let mut sink = DirectEncodeSink::new(options(0)).unwrap();
+        let mut sink = must_ok(DirectEncodeSink::new(options(0)));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
+        must_ok(sink.begin_block(block, false));
         for op in [MOp::Bl, MOp::Blr { target: MReg::gpr(9) }] {
             assert!(sink.emit_inst(op, MInstFlags::CALL, &[]).is_err());
         }
@@ -3398,12 +3399,12 @@ mod tests {
     #[test]
     fn streamed_fields_reject_overflow_instead_of_changing_the_instruction() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(), plan: TpdeLivenessPlan::empty(alloc),
             stack_bytes: 0, emit_frame: false, alloc,
-        }).unwrap();
+        }));
         let target = sink.new_block(false);
-        sink.begin_block(target, false).unwrap();
+        must_ok(sink.begin_block(target, false));
         let rn = MReg::gpr(0);
         let dst = MReg::gpr(1);
         for op in [
@@ -3432,7 +3433,7 @@ mod tests {
         }
         assert!(sink.out.code.is_empty());
         let op = MOp::CmpImm { rn, imm12: 4095, shift12: true, wide: true };
-        sink.emit_inst(op, MInstFlags::NONE, &[]).unwrap();
+        must_ok(sink.emit_inst(op, MInstFlags::NONE, &[]));
         assert_eq!(sink.out.code.as_slice(), &crate::enc::subs_imm(31, 0, 4095, true).to_le_bytes());
     }
 
@@ -3463,8 +3464,8 @@ mod tests {
             alloc,
         });
         let [v0, v1, v2, v3, v4, v5, v6] = core::array::from_fn(|_| mfunc_sink.alloc_vreg(VRegClass::Gpr64));
-        stream_sum_loop(&mut mfunc_sink, v0, v1, v2, v3, v4, v5, v6).expect("MFuncSink is infallible");
-        let mut mfunc = mfunc_sink.finish().expect("MFuncSink finishes");
+        must_ok_msg(stream_sum_loop(&mut mfunc_sink, v0, v1, v2, v3, v4, v5, v6), "MFuncSink is infallible");
+        let mut mfunc = must_ok_msg(mfunc_sink.finish(), "MFuncSink finishes");
         mfunc.rebuild_cfg(alloc);
         assert_eq!(mverify(&mfunc), Ok(()));
 
@@ -3475,27 +3476,31 @@ mod tests {
         assert_eq!(plan.pinned_gpr(VReg(2)), Some(PReg::X20));
         assert_eq!(plan.pinned_gpr(VReg(0)), Some(PReg::X21));
 
-        let mut direct = DirectEncodeSink::new(DirectEncodeOpts {
-            machine: arm64_machine(),
-            plan,
-            stack_bytes: 0,
-            emit_frame: true,
-            alloc,
-        })
-        .expect("DirectEncodeSink initializes");
-        direct.bind_entry_vreg(VReg(0), PReg::X0, false).expect("binds n from X0");
-        stream_sum_loop(
-            &mut direct,
-            VReg(0),
-            VReg(1),
-            VReg(2),
-            VReg(3),
-            VReg(4),
-            VReg(5),
-            VReg(6),
-        )
-        .expect("DirectEncodeSink streams sum loop");
-        let out = direct.finish().expect("DirectEncodeSink seals bzcode10");
+        let mut direct = must_ok_msg(
+            DirectEncodeSink::new(DirectEncodeOpts {
+                machine: arm64_machine(),
+                plan,
+                stack_bytes: 0,
+                emit_frame: true,
+                alloc,
+            }),
+            "DirectEncodeSink initializes",
+        );
+        must_ok_msg(direct.bind_entry_vreg(VReg(0), PReg::X0, false), "binds n from X0");
+        must_ok_msg(
+            stream_sum_loop(
+                &mut direct,
+                VReg(0),
+                VReg(1),
+                VReg(2),
+                VReg(3),
+                VReg(4),
+                VReg(5),
+                VReg(6),
+            ),
+            "DirectEncodeSink streams sum loop",
+        );
+        let out = must_ok_msg(direct.finish(), "DirectEncodeSink seals bzcode10");
 
         assert_eq!(out.stats.pinned_loop_phis, 2);
         assert_eq!(out.stats.stack_slots, 0, "all loop-live values pinned: zero spill slots");
@@ -3503,7 +3508,7 @@ mod tests {
 
         let mut bytes = Vec::new_in(alloc);
         encode(&out.sealed, &mut bytes);
-        let rec_view = read(bytes.as_slice()).expect("sealed bzcode10 record reads back");
+        let rec_view = must_ok_msg(read(bytes.as_slice()), "sealed bzcode10 record reads back");
         assert!(!rec_view.is_x86_64());
         assert_eq!(rec_view.code().len(), usize::try_from(out.stats.code_words).unwrap_or(0) * 4);
     }
@@ -3511,30 +3516,30 @@ mod tests {
     #[test]
     fn direct_encode_reload_preserves_later_fixed_input() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
             stack_bytes: 0,
             emit_frame: true,
             alloc,
-        }).unwrap();
+        }));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
+        must_ok(sink.begin_block(block, false));
         let v = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
         let dst = MReg::V(sink.alloc_temp_vreg(VRegClass::Gpr64, 1));
-        sink.bind_entry_vreg(v, PReg::X0, true).unwrap();
+        must_ok(sink.bind_entry_vreg(v, PReg::X0, true));
         let at = sink.out.code.len();
-        sink.emit_inst(
+        must_ok(sink.emit_inst(
             MOp::AddReg {
                 dst, rn: MReg::V(v), rm: MReg::p(PReg::X9),
                 shift: None, wide: true, sets_flags: false,
             },
             MInstFlags::NONE,
             &[],
-        ).unwrap();
+        ));
         let code = &sink.out.code[at..];
-        let reload = u32::from_le_bytes(code[..4].try_into().unwrap());
-        let add = u32::from_le_bytes(code[4..].try_into().unwrap());
+        let reload = u32::from_le_bytes(must_ok(code[..4].try_into()));
+        let add = u32::from_le_bytes(must_ok(code[4..].try_into()));
         assert_eq!(reload & 0xffc0_03e0, 0xf940_03e0);
         assert_ne!(reload & 31, 9);
         assert_eq!((add >> 5) & 31, reload & 31);
@@ -3544,39 +3549,39 @@ mod tests {
     #[test]
     fn direct_encode_reload_protects_oldest_resident_input_under_pressure() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
             stack_bytes: 0,
             emit_frame: true,
             alloc,
-        }).unwrap();
+        }));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
+        must_ok(sink.begin_block(block, false));
         let spilled = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
-        sink.bind_entry_vreg(spilled, PReg::X0, true).unwrap();
+        must_ok(sink.bind_entry_vreg(spilled, PReg::X0, true));
         // Every register holds a dirty live value. X9 is the oldest binding.
         let resident = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
-        sink.bind_local(9, resident.0, true).expect("bind local register");
+        must_ok_msg(sink.bind_local(9, resident.0, true), "bind local register");
         for &r in &super::ALLOC_POOL {
             if r != 9 {
                 let other = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
-                sink.bind_local(u32::from(r), other.0, true).expect("bind local register");
+                must_ok_msg(sink.bind_local(u32::from(r), other.0, true), "bind local register");
             }
         }
         let at = sink.out.code.len();
-        sink.emit_inst(
+        must_ok(sink.emit_inst(
             MOp::CmpReg {
                 rn: MReg::V(spilled), rm: MReg::V(resident), shift: None, wide: true,
             },
             MInstFlags::NONE,
             &[],
-        ).unwrap();
+        ));
         let code = &sink.out.code[at..];
         assert_eq!(code.len(), 12);
-        let spill = u32::from_le_bytes(code[..4].try_into().unwrap());
-        let reload = u32::from_le_bytes(code[4..8].try_into().unwrap());
-        let cmp = u32::from_le_bytes(code[8..].try_into().unwrap());
+        let spill = u32::from_le_bytes(must_ok(code[..4].try_into()));
+        let reload = u32::from_le_bytes(must_ok(code[4..8].try_into()));
+        let cmp = u32::from_le_bytes(must_ok(code[8..].try_into()));
         assert_eq!(spill & 0xffc0_03e0, 0xf900_03e0);
         assert_eq!(reload & 0xffc0_03e0, 0xf940_03e0);
         assert_ne!(reload & 31, 9);
@@ -3587,28 +3592,28 @@ mod tests {
     #[test]
     fn direct_encode_far_spill_and_reload_preserve_x16() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
             stack_bytes: 32768,
             emit_frame: true,
             alloc,
-        }).unwrap();
+        }));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
+        must_ok(sink.begin_block(block, false));
         let v = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
-        sink.bind_entry_vreg(v, PReg::X0, false).unwrap();
+        must_ok(sink.bind_entry_vreg(v, PReg::X0, false));
         let x16 = MReg::p(PReg::X16);
         let at = sink.out.code.len();
-        sink.emit_inst(MOp::Blr { target: x16 }, MInstFlags::CALL, &[]).unwrap();
-        sink.emit_inst(
+        must_ok(sink.emit_inst(MOp::Blr { target: x16 }, MInstFlags::CALL, &[]));
+        must_ok(sink.emit_inst(
             MOp::CmpReg { rn: MReg::V(v), rm: x16, shift: None, wide: true },
             MInstFlags::NONE,
             &[],
-        ).unwrap();
+        ));
         let code = &sink.out.code[at..];
         assert_eq!(code.len(), 24);
-        let word = |i: usize| u32::from_le_bytes(code[i..i + 4].try_into().unwrap());
+        let word = |i: usize| u32::from_le_bytes(must_ok(code[i..i + 4].try_into()));
         assert_eq!(word(0), crate::enc::add_imm(17, 31, 8, true));
         assert_eq!(word(4), crate::enc::str(crate::enc::Size::X, 0, 17, 0));
         assert_eq!(word(8), crate::enc::blr(16));
@@ -3620,28 +3625,28 @@ mod tests {
     #[test]
     fn direct_encode_memory_register_constraints() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
             stack_bytes: 0,
             emit_frame: false,
             alloc,
-        }).unwrap();
+        }));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
+        must_ok(sink.begin_block(block, false));
         let v = MReg::V(sink.alloc_temp_vreg(VRegClass::Gpr64, 1));
         let x9 = MReg::p(PReg::X9);
         let load = |dst0: MReg, dst1: MReg, base: MReg, post_idx: bool| MOp::Ldp {
             dst0, dst1, base, off: 0, size: MemSize::X64, post_idx, pre_idx: false,
         };
-        sink.emit_inst(load(v, x9, MReg::SP, false), MInstFlags::MEM_READ, &[]).unwrap();
-        let pair = u32::from_le_bytes(sink.out.code[..].try_into().unwrap());
+        must_ok(sink.emit_inst(load(v, x9, MReg::SP, false), MInstFlags::MEM_READ, &[]));
+        let pair = u32::from_le_bytes(must_ok(sink.out.code[..].try_into()));
         assert_ne!(pair & 31, 9);
         assert_eq!((pair >> 10) & 31, 9);
-        sink.emit_inst(load(x9, MReg::XZR, MReg::SP, true), MInstFlags::MEM_READ, &[]).unwrap();
-        sink.emit_inst(load(x9, MReg::XZR, x9, false), MInstFlags::MEM_READ, &[]).unwrap();
-        assert_eq!(super::pair_offset(-512, MemSize::X64, false, true).unwrap(), -512);
-        assert_eq!(super::pair_offset(252, MemSize::W32, true, false).unwrap(), 252);
+        must_ok(sink.emit_inst(load(x9, MReg::XZR, MReg::SP, true), MInstFlags::MEM_READ, &[]));
+        must_ok(sink.emit_inst(load(x9, MReg::XZR, x9, false), MInstFlags::MEM_READ, &[]));
+        assert_eq!(must_ok(super::pair_offset(-512, MemSize::X64, false, true)), -512);
+        assert_eq!(must_ok(super::pair_offset(252, MemSize::W32, true, false)), 252);
         assert!(super::pair_offset(512, MemSize::X64, true, false).is_err());
         assert!(super::pair_offset(2, MemSize::W32, false, false).is_err());
         assert!(super::pair_offset(0, MemSize::X64, true, true).is_err());
@@ -3678,21 +3683,21 @@ mod tests {
     #[test]
     fn direct_encode_probe_tail_preserves_frame_and_body_offsets() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
             stack_bytes: 8192 + 16,
             emit_frame: true,
             alloc,
-        }).unwrap();
+        }));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
-        sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
-        let out = sink.finish().unwrap();
+        must_ok(sink.begin_block(block, false));
+        must_ok(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]));
+        let out = must_ok(sink.finish());
         let record = out.sealed.record();
         assert_eq!(record.frame, 8192 + 16);
         assert_eq!(record.unwind_frame, Some(blaze_code::unwind::Frame::PLAIN));
-        let word = |i: usize| u32::from_le_bytes(record.code[i * 4..i * 4 + 4].try_into().unwrap());
+        let word = |i: usize| u32::from_le_bytes(must_ok(record.code[i * 4..i * 4 + 4].try_into()));
         // Two frame words, branch to tail, residual touch, three epilogue words.
         assert_eq!(word(2), crate::enc::b(5));
         assert_eq!(word(3), 0xf900_03ff);
@@ -3711,25 +3716,25 @@ mod tests {
         let alloc = Alloc::global();
         for reach in [1usize << 15, 1usize << 20] {
             for distance in [reach - 4, reach] {
-                let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+                let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
                     machine: arm64_machine(),
                     plan: TpdeLivenessPlan::empty(alloc),
                     stack_bytes: 0,
                     emit_frame: false,
                     alloc,
-                }).unwrap();
+                }));
                 let entry = sink.new_block(false);
                 let target = sink.new_block(false);
-                sink.begin_block(entry, false).unwrap();
+                must_ok(sink.begin_block(entry, false));
                 let branch = if reach == 1 << 15 {
                     MOp::Tbz { rt: MReg::gpr(0), bit: 0, target }
                 } else {
                     MOp::BCond { cond: MCond::Eq, target }
                 };
-                sink.emit_inst(branch, MInstFlags::TERMINATOR, &[]).unwrap();
+                must_ok(sink.emit_inst(branch, MInstFlags::TERMINATOR, &[]));
                 with alloc = alloc { sink.emitted_mut().code.resize(distance, 0); }
-                sink.begin_block(target, false).unwrap();
-                sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
+                must_ok(sink.begin_block(target, false));
+                must_ok(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]));
                 let result = sink.finish_emitted();
                 if distance == reach {
                     assert!(matches!(result, Err(blaze_tier::TierError::TooLarge {
@@ -3745,25 +3750,25 @@ mod tests {
     #[test]
     fn parallel_copy_drains_fanout_before_rotating_cycle() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+        let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
             stack_bytes: 0,
             emit_frame: false,
             alloc,
-        }).unwrap();
+        }));
         let block = sink.new_block(false);
-        sink.begin_block(block, false).unwrap();
+        must_ok(sink.begin_block(block, false));
         let pairs = [
             (MReg::gpr(0), MReg::gpr(1)),
             (MReg::gpr(1), MReg::gpr(0)),
             (MReg::gpr(2), MReg::gpr(0)),
         ];
         for _ in 0..2 {
-            sink.emit_parallel_copy(&pairs, MInstFlags::NONE).unwrap();
+            must_ok(sink.emit_parallel_copy(&pairs, MInstFlags::NONE));
         }
-        sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
-        let out = sink.finish().unwrap();
+        must_ok(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]));
+        let out = must_ok(sink.finish());
         let code = &out.sealed.record().code;
         assert_eq!(code.len(), 36);
         for chunk in code[..32].chunks_exact(16) {
@@ -3776,48 +3781,55 @@ mod tests {
     #[test]
     fn direct_encode_sink_records_branch26_and_gotslot_relocs() {
         let alloc = Alloc::global();
-        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
-            machine: arm64_machine(),
-            plan: TpdeLivenessPlan::empty(alloc),
-            stack_bytes: 0,
-            emit_frame: true,
-            alloc,
-        })
-        .expect("DirectEncodeSink initializes");
+        let mut sink = must_ok_msg(
+            DirectEncodeSink::new(DirectEncodeOpts {
+                machine: arm64_machine(),
+                plan: TpdeLivenessPlan::empty(alloc),
+                stack_bytes: 0,
+                emit_frame: true,
+                alloc,
+            }),
+            "DirectEncodeSink initializes",
+        );
         let target = sink.add_outside("tpde_stream_callee");
         let b0 = sink.new_block(false);
-        sink.begin_block(b0, false).expect("begin");
+        must_ok_msg(sink.begin_block(b0, false), "begin");
         // Direct Branch26 `bl`
-        sink.emit_inst(
-            MOp::Bl,
-            MInstFlags::CALL,
-            &[MNoteKind::Reloc { kind: RelocKind::Branch26, target, addend: 0 }],
-        )
-        .expect("emit bl");
+        must_ok_msg(
+            sink.emit_inst(
+                MOp::Bl,
+                MInstFlags::CALL,
+                &[MNoteKind::Reloc { kind: RelocKind::Branch26, target, addend: 0 }],
+            ),
+            "emit bl",
+        );
         // GotSlot `adrp x16; ldr x16; blr x16`
-        sink.emit_inst(
-            MOp::Adrp { dst: MReg::p(PReg::X16) },
-            MInstFlags::PINNED,
-            &[MNoteKind::Reloc { kind: RelocKind::GotPage21, target, addend: 0 }],
-        )
-        .expect("emit adrp");
-        sink.emit_inst(
-            MOp::Ldr {
-                dst: MReg::p(PReg::X16),
-                addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
-                size: MemSize::X64,
-                signed: false,
-            },
-            MInstFlags::MEM_READ,
-            &[MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target, addend: 0 }],
-        )
-        .expect("emit ldr");
-        sink.emit_inst(MOp::Blr { target: MReg::p(PReg::X16) }, MInstFlags::CALL, &[])
-            .expect("emit blr");
-        sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).expect("emit ret");
-        sink.end_block().expect("end");
+        must_ok_msg(
+            sink.emit_inst(
+                MOp::Adrp { dst: MReg::p(PReg::X16) },
+                MInstFlags::PINNED,
+                &[MNoteKind::Reloc { kind: RelocKind::GotPage21, target, addend: 0 }],
+            ),
+            "emit adrp",
+        );
+        must_ok_msg(
+            sink.emit_inst(
+                MOp::Ldr {
+                    dst: MReg::p(PReg::X16),
+                    addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
+                    size: MemSize::X64,
+                    signed: false,
+                },
+                MInstFlags::MEM_READ,
+                &[MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target, addend: 0 }],
+            ),
+            "emit ldr",
+        );
+        must_ok_msg(sink.emit_inst(MOp::Blr { target: MReg::p(PReg::X16) }, MInstFlags::CALL, &[]), "emit blr");
+        must_ok_msg(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]), "emit ret");
+        must_ok_msg(sink.end_block(), "end");
 
-        let out = sink.finish().expect("seals with call relocs");
+        let out = must_ok_msg(sink.finish(), "seals with call relocs");
         let relocs = &out.sealed.record().relocs;
         assert_eq!(relocs.len(), 3);
         assert_eq!(relocs[0].kind, RelocKind::Branch26);
@@ -3848,13 +3860,16 @@ mod tests {
             b.begin(entry);
             let addr = b.data_addr(root);
             b.ret(&[addr]);
-            let f = b.finish_checked().expect("data address verifies");
+            let f = must_ok_msg(b.finish_checked(), "data address verifies");
             assert_eq!(supports_tpde_stream(f.view()), admitted);
             if admitted {
-                let verified = blaze_lir::verify(f.view()).expect("data address verifies");
-                let (out, _) = crate::opt::misel::emit_tpde_stream_a64(
-                    verified, &NoNames, arm64_machine(), crate::CallMode::GotSlot, alloc,
-                ).expect("admitted data address streams");
+                let verified = must_ok_msg(blaze_lir::verify(f.view()), "data address verifies");
+                let (out, _) = must_ok_msg(
+                    crate::opt::misel::emit_tpde_stream_a64(
+                        verified, &NoNames, arm64_machine(), crate::CallMode::GotSlot, alloc,
+                    ),
+                    "admitted data address streams",
+                );
                 assert_eq!(out.words.len(), 2);
             }
         }
@@ -3882,8 +3897,8 @@ mod tests {
                 b.convert(op, Flags::NONE, to, x)
             };
             b.ret(&[y]);
-            let f = b.finish_checked().expect("conversion builds");
-            let verified = verify(f.view()).expect("conversion verifies");
+            let f = must_ok_msg(b.finish_checked(), "conversion builds");
+            let verified = must_ok_msg(verify(f.view()), "conversion verifies");
             let gpr = !from.is_float() && !to.is_float() && from != Ty::I128 && to != Ty::I128;
             assert_eq!(supports_tpde_stream(f.view()), gpr, "{op:?} {from:?} -> {to:?}");
             if !gpr {
@@ -3892,10 +3907,10 @@ mod tests {
             let (out, _) = crate::opt::misel::emit_tpde_stream_a64(
                 verified, &NoNames, arm64_machine(), crate::CallMode::GotSlot, alloc,
             ).unwrap_or_else(|err| panic!("{op:?} {from:?} -> {to:?}: {err:?}"));
-            let sealed = seal(out).expect("conversion seals");
+            let sealed = must_ok_msg(seal(out), "conversion seals");
             let mut bytes = Vec::new_in(alloc);
             encode(&sealed, &mut bytes);
-            let record = read(bytes.as_slice()).expect("conversion record reads");
+            let record = must_ok_msg(read(bytes.as_slice()), "conversion record reads");
             assert!(!record.code().is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -3972,7 +3987,7 @@ mod tests {
         let y = bf.param(Ty::F64);
         let z = bf.binary(Op::Fadd, Flags::NONE, x, y);
         bf.ret(&[z]);
-        let f_func = bf.finish_checked().expect("float func builds");
+        let f_func = must_ok_msg(bf.finish_checked(), "float func builds");
         assert!(!supports_tpde_stream(f_func.view()), "floats must not take DirectEncodeSink");
 
         // Popcnt uses only the fixed caller-saved SIMD scratch register.
@@ -3984,7 +3999,7 @@ mod tests {
         let px = bp.param(Ty::I64);
         let pc = bp.unary(Op::Popcnt, Flags::NONE, px);
         bp.ret(&[pc]);
-        let p_func = bp.finish_checked().expect("popcnt func builds");
+        let p_func = must_ok_msg(bp.finish_checked(), "popcnt func builds");
         assert!(supports_tpde_stream(p_func.view()));
 
         // >8 integer params -> refused cleanly.
@@ -3999,7 +4014,7 @@ mod tests {
             let _ = bw.param(Ty::I64);
         }
         bw.ret(&[first]);
-        let w_func = bw.finish_checked().expect("9-param func builds");
+        let w_func = must_ok_msg(bw.finish_checked(), "9-param func builds");
         assert!(!supports_tpde_stream(w_func.view()), ">8 params must be excluded");
     }
 
@@ -4012,7 +4027,12 @@ mod tests {
         use blaze_launch_rt::exec::Executable;
         use blaze_tier::record::{Sealed, encode, place, read};
 
-        use super::*;
+        use super::{
+            AddrMode, Alloc, DirectEncodeOpts, DirectEncodeSink, MCond, MInstFlags, MInstSink,
+            MNoteKind, MOp, MReg, MemSize, NoNames, PReg, RelocKind, TpdeLivenessPlan, VReg,
+            VRegLivenessSpec, Vec, arm64_machine, stream_sum_loop, sum_loop_specs, supports_tpde_stream,
+        };
+        use crate::test_support::must_ok_msg;
         use crate::tests::run;
 
         struct NoWords;
@@ -4049,17 +4069,19 @@ mod tests {
         pub(super) fn place_sealed(sealed: &Sealed<'_>) -> Executable {
             let mut bytes = Vec::new_in(Alloc::global());
             encode(sealed, &mut bytes);
-            let view = read(bytes.as_slice()).expect("sealed record reads back");
+            let view = must_ok_msg(read(bytes.as_slice()), "sealed record reads back");
             let sym = Symbol::of_name("tpde_direct_encode_exec");
             let mut done = Ok(());
-            let exec = Executable::written(view.code().len(), 16, |code, relro_buf| {
-                let relro = &mut relro_buf[..view.relro().len()];
-                let at = At { code: code.as_ptr().addr().widen_to::<u64>(), relro: relro.as_ptr().addr().widen_to::<u64>() };
-                let mut words = NoWords;
-                done = place(&view, sym, at, &mut words, code, relro);
-            })
-            .expect("executable maps");
-            done.expect("record places cleanly");
+            let exec = must_ok_msg(
+                Executable::written(view.code().len(), 16, |code, relro_buf| {
+                    let relro = &mut relro_buf[..view.relro().len()];
+                    let at = At { code: code.as_ptr().addr().widen_to::<u64>(), relro: relro.as_ptr().addr().widen_to::<u64>() };
+                    let mut words = NoWords;
+                    done = place(&view, sym, at, &mut words, code, relro);
+                }),
+                "executable maps",
+            );
+            must_ok_msg(done, "record places cleanly");
             exec
         }
 
@@ -4067,27 +4089,31 @@ mod tests {
         fn direct_encode_sink_sum_loop_executes_bit_exact_on_apple_silicon() {
             let alloc = Alloc::global();
             let plan = TpdeLivenessPlan::from_vreg_specs(&sum_loop_specs(), alloc);
-            let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
-                machine: arm64_machine(),
-                plan,
-                stack_bytes: 0,
-                emit_frame: true,
-                alloc,
-            })
-            .expect("sink initializes");
-            sink.bind_entry_vreg(VReg(0), PReg::X0, false).expect("bind n");
-            stream_sum_loop(
-                &mut sink,
-                VReg(0),
-                VReg(1),
-                VReg(2),
-                VReg(3),
-                VReg(4),
-                VReg(5),
-                VReg(6),
-            )
-            .expect("stream sum loop");
-            let out = sink.finish().expect("seals");
+            let mut sink = must_ok_msg(
+                DirectEncodeSink::new(DirectEncodeOpts {
+                    machine: arm64_machine(),
+                    plan,
+                    stack_bytes: 0,
+                    emit_frame: true,
+                    alloc,
+                }),
+                "sink initializes",
+            );
+            must_ok_msg(sink.bind_entry_vreg(VReg(0), PReg::X0, false), "bind n");
+            must_ok_msg(
+                stream_sum_loop(
+                    &mut sink,
+                    VReg(0),
+                    VReg(1),
+                    VReg(2),
+                    VReg(3),
+                    VReg(4),
+                    VReg(5),
+                    VReg(6),
+                ),
+                "stream sum loop",
+            );
+            let out = must_ok_msg(sink.finish(), "seals");
             assert_eq!(out.stats.pinned_loop_phis, 2);
             assert_eq!(out.stats.stack_slots, 0);
 
@@ -4121,100 +4147,120 @@ mod tests {
             let plan = TpdeLivenessPlan::from_vreg_specs(&specs, alloc);
             assert_eq!(plan.pinned_loop_phis, 3);
 
-            let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
-                machine: arm64_machine(),
-                plan,
-                stack_bytes: 0,
-                emit_frame: true,
-                alloc,
-            })
-            .expect("sink initializes");
-            sink.bind_entry_vreg(VReg(0), PReg::X0, false).expect("bind n");
+            let mut sink = must_ok_msg(
+                DirectEncodeSink::new(DirectEncodeOpts {
+                    machine: arm64_machine(),
+                    plan,
+                    stack_bytes: 0,
+                    emit_frame: true,
+                    alloc,
+                }),
+                "sink initializes",
+            );
+            must_ok_msg(sink.bind_entry_vreg(VReg(0), PReg::X0, false), "bind n");
 
             let b_entry = sink.new_block(false);
             let b_head = sink.new_block(true);
             let b_body = sink.new_block(false);
             let b_exit = sink.new_block(false);
 
-            sink.begin_block(b_entry, false).expect("entry");
-            sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(4)), imm: 0, wide: true }, MInstFlags::NONE, &[])
-                .expect("0");
-            sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(5)), imm: 1, wide: true }, MInstFlags::NONE, &[])
-                .expect("1");
-            sink.emit_parallel_copy(
-                &[
-                    (MReg::V(VReg(1)), MReg::V(VReg(4))),
-                    (MReg::V(VReg(2)), MReg::V(VReg(4))),
-                    (MReg::V(VReg(3)), MReg::V(VReg(5))),
-                ],
-                MInstFlags::NONE,
-            )
-            .expect("init phis");
-            sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]).expect("b head");
-            sink.end_block().expect("end entry");
+            must_ok_msg(sink.begin_block(b_entry, false), "entry");
+            must_ok_msg(
+                sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(4)), imm: 0, wide: true }, MInstFlags::NONE, &[]),
+                "0",
+            );
+            must_ok_msg(
+                sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(5)), imm: 1, wide: true }, MInstFlags::NONE, &[]),
+                "1",
+            );
+            must_ok_msg(
+                sink.emit_parallel_copy(
+                    &[
+                        (MReg::V(VReg(1)), MReg::V(VReg(4))),
+                        (MReg::V(VReg(2)), MReg::V(VReg(4))),
+                        (MReg::V(VReg(3)), MReg::V(VReg(5))),
+                    ],
+                    MInstFlags::NONE,
+                ),
+                "init phis",
+            );
+            must_ok_msg(sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]), "b head");
+            must_ok_msg(sink.end_block(), "end entry");
 
-            sink.begin_block(b_head, true).expect("head");
-            sink.emit_inst(
-                MOp::CmpReg { rn: MReg::V(VReg(1)), rm: MReg::V(VReg(0)), shift: None, wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("cmp");
-            sink.emit_inst(MOp::BCond { cond: MCond::Hs, target: b_exit }, MInstFlags::TERMINATOR, &[])
-                .expect("b.hs");
-            sink.end_block().expect("end head");
+            must_ok_msg(sink.begin_block(b_head, true), "head");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::CmpReg { rn: MReg::V(VReg(1)), rm: MReg::V(VReg(0)), shift: None, wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "cmp",
+            );
+            must_ok_msg(
+                sink.emit_inst(MOp::BCond { cond: MCond::Hs, target: b_exit }, MInstFlags::TERMINATOR, &[]),
+                "b.hs",
+            );
+            must_ok_msg(sink.end_block(), "end head");
 
-            sink.begin_block(b_body, false).expect("body");
-            sink.emit_inst(
-                MOp::AddReg {
-                    dst: MReg::V(VReg(6)),
-                    rn: MReg::V(VReg(2)),
-                    rm: MReg::V(VReg(3)),
-                    shift: None,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("add");
-            sink.emit_inst(
-                MOp::AddImm {
-                    dst: MReg::V(VReg(7)),
-                    rn: MReg::V(VReg(1)),
-                    imm12: 1,
-                    shift12: false,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("inc");
+            must_ok_msg(sink.begin_block(b_body, false), "body");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::AddReg {
+                        dst: MReg::V(VReg(6)),
+                        rn: MReg::V(VReg(2)),
+                        rm: MReg::V(VReg(3)),
+                        shift: None,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "add",
+            );
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::AddImm {
+                        dst: MReg::V(VReg(7)),
+                        rn: MReg::V(VReg(1)),
+                        imm12: 1,
+                        shift12: false,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "inc",
+            );
             // Simultaneous back-edge update `(a, b, i) <- (b, a + b, i + 1)`.
-            sink.emit_parallel_copy(
-                &[
-                    (MReg::V(VReg(2)), MReg::V(VReg(3))),
-                    (MReg::V(VReg(3)), MReg::V(VReg(6))),
-                    (MReg::V(VReg(1)), MReg::V(VReg(7))),
-                ],
-                MInstFlags::NONE,
-            )
-            .expect("swap phis");
-            sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]).expect("b head");
-            sink.end_block().expect("end body");
+            must_ok_msg(
+                sink.emit_parallel_copy(
+                    &[
+                        (MReg::V(VReg(2)), MReg::V(VReg(3))),
+                        (MReg::V(VReg(3)), MReg::V(VReg(6))),
+                        (MReg::V(VReg(1)), MReg::V(VReg(7))),
+                    ],
+                    MInstFlags::NONE,
+                ),
+                "swap phis",
+            );
+            must_ok_msg(sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]), "b head");
+            must_ok_msg(sink.end_block(), "end body");
 
-            sink.begin_block(b_exit, false).expect("exit");
-            sink.emit_inst(
-                MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(VReg(2)), wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("ret val");
-            sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).expect("ret");
-            sink.end_block().expect("end exit");
+            must_ok_msg(sink.begin_block(b_exit, false), "exit");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(VReg(2)), wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "ret val",
+            );
+            must_ok_msg(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]), "ret");
+            must_ok_msg(sink.end_block(), "end exit");
 
-            let out = sink.finish().expect("seals");
+            let out = must_ok_msg(sink.finish(), "seals");
             let exec = place_sealed(&out.sealed);
             let cases = [(0u64, 0u64), (1, 1), (2, 1), (5, 5), (10, 55), (20, 6765), (40, 102_334_155)];
             for (n, want) in cases {
@@ -4242,16 +4288,18 @@ mod tests {
             let plan = TpdeLivenessPlan::from_vreg_specs(&specs, alloc);
             assert_eq!(plan.pinned_loop_phis, 0);
 
-            let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
-                machine: arm64_machine(),
-                plan,
-                stack_bytes: 16,
-                emit_frame: true,
-                alloc,
-            })
-            .expect("sink initializes");
-            sink.bind_entry_vreg(VReg(0), PReg::X0, false).expect("bind x");
-            sink.bind_entry_vreg(VReg(1), PReg::X1, false).expect("bind y");
+            let mut sink = must_ok_msg(
+                DirectEncodeSink::new(DirectEncodeOpts {
+                    machine: arm64_machine(),
+                    plan,
+                    stack_bytes: 16,
+                    emit_frame: true,
+                    alloc,
+                }),
+                "sink initializes",
+            );
+            must_ok_msg(sink.bind_entry_vreg(VReg(0), PReg::X0, false), "bind x");
+            must_ok_msg(sink.bind_entry_vreg(VReg(1), PReg::X1, false), "bind y");
 
             let b_entry = sink.new_block(false);
             let b_then = sink.new_block(false);
@@ -4259,95 +4307,115 @@ mod tests {
             let b_merge = sink.new_block(false);
 
             // entry: store x at [sp, #0]; if x > y -> b_then else b_else
-            sink.begin_block(b_entry, false).expect("entry");
-            sink.emit_inst(
-                MOp::Str {
-                    src: MReg::V(VReg(0)),
-                    addr: AddrMode::BaseOff { base: MReg::SP, off: 0 },
-                    size: MemSize::X64,
-                },
-                MInstFlags::MEM_WRITE,
-                &[],
-            )
-            .expect("str");
-            sink.emit_inst(
-                MOp::CmpReg { rn: MReg::V(VReg(0)), rm: MReg::V(VReg(1)), shift: None, wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("cmp");
-            sink.emit_inst(MOp::BCond { cond: MCond::Le, target: b_else }, MInstFlags::TERMINATOR, &[])
-                .expect("b.le");
-            sink.end_block().expect("end entry");
+            must_ok_msg(sink.begin_block(b_entry, false), "entry");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Str {
+                        src: MReg::V(VReg(0)),
+                        addr: AddrMode::BaseOff { base: MReg::SP, off: 0 },
+                        size: MemSize::X64,
+                    },
+                    MInstFlags::MEM_WRITE,
+                    &[],
+                ),
+                "str",
+            );
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::CmpReg { rn: MReg::V(VReg(0)), rm: MReg::V(VReg(1)), shift: None, wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "cmp",
+            );
+            must_ok_msg(
+                sink.emit_inst(MOp::BCond { cond: MCond::Le, target: b_else }, MInstFlags::TERMINATOR, &[]),
+                "b.le",
+            );
+            must_ok_msg(sink.end_block(), "end entry");
 
             // then: v3 = x - y; v2 <- v3; b merge
-            sink.begin_block(b_then, false).expect("then");
-            sink.emit_inst(
-                MOp::SubReg {
-                    dst: MReg::V(VReg(3)),
-                    rn: MReg::V(VReg(0)),
-                    rm: MReg::V(VReg(1)),
-                    shift: None,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("sub");
-            sink.emit_parallel_copy(&[(MReg::V(VReg(2)), MReg::V(VReg(3)))], MInstFlags::NONE)
-                .expect("phi then");
-            sink.emit_inst(MOp::B { target: b_merge }, MInstFlags::TERMINATOR, &[]).expect("b merge");
-            sink.end_block().expect("end then");
+            must_ok_msg(sink.begin_block(b_then, false), "then");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::SubReg {
+                        dst: MReg::V(VReg(3)),
+                        rn: MReg::V(VReg(0)),
+                        rm: MReg::V(VReg(1)),
+                        shift: None,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "sub",
+            );
+            must_ok_msg(
+                sink.emit_parallel_copy(&[(MReg::V(VReg(2)), MReg::V(VReg(3)))], MInstFlags::NONE),
+                "phi then",
+            );
+            must_ok_msg(sink.emit_inst(MOp::B { target: b_merge }, MInstFlags::TERMINATOR, &[]), "b merge");
+            must_ok_msg(sink.end_block(), "end then");
 
             // else: v3 = y * x; v2 <- v3; fall through to merge
-            sink.begin_block(b_else, false).expect("else");
-            sink.emit_inst(
-                MOp::Mul { dst: MReg::V(VReg(3)), rn: MReg::V(VReg(1)), rm: MReg::V(VReg(0)), wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("mul");
-            sink.emit_parallel_copy(&[(MReg::V(VReg(2)), MReg::V(VReg(3)))], MInstFlags::NONE)
-                .expect("phi else");
-            sink.end_block().expect("end else");
+            must_ok_msg(sink.begin_block(b_else, false), "else");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Mul { dst: MReg::V(VReg(3)), rn: MReg::V(VReg(1)), rm: MReg::V(VReg(0)), wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "mul",
+            );
+            must_ok_msg(
+                sink.emit_parallel_copy(&[(MReg::V(VReg(2)), MReg::V(VReg(3)))], MInstFlags::NONE),
+                "phi else",
+            );
+            must_ok_msg(sink.end_block(), "end else");
 
             // merge: v4 = ldr [sp, #0]; v5 = v2 + v4; return v5
-            sink.begin_block(b_merge, false).expect("merge");
-            sink.emit_inst(
-                MOp::Ldr {
-                    dst: MReg::V(VReg(4)),
-                    addr: AddrMode::BaseOff { base: MReg::SP, off: 0 },
-                    size: MemSize::X64,
-                    signed: false,
-                },
-                MInstFlags::MEM_READ,
-                &[],
-            )
-            .expect("ldr");
-            sink.emit_inst(
-                MOp::AddReg {
-                    dst: MReg::V(VReg(5)),
-                    rn: MReg::V(VReg(2)),
-                    rm: MReg::V(VReg(4)),
-                    shift: None,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("add");
-            sink.emit_inst(
-                MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(VReg(5)), wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("ret mov");
-            sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).expect("ret");
-            sink.end_block().expect("end merge");
+            must_ok_msg(sink.begin_block(b_merge, false), "merge");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Ldr {
+                        dst: MReg::V(VReg(4)),
+                        addr: AddrMode::BaseOff { base: MReg::SP, off: 0 },
+                        size: MemSize::X64,
+                        signed: false,
+                    },
+                    MInstFlags::MEM_READ,
+                    &[],
+                ),
+                "ldr",
+            );
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::AddReg {
+                        dst: MReg::V(VReg(5)),
+                        rn: MReg::V(VReg(2)),
+                        rm: MReg::V(VReg(4)),
+                        shift: None,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "add",
+            );
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(VReg(5)), wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "ret mov",
+            );
+            must_ok_msg(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]), "ret");
+            must_ok_msg(sink.end_block(), "end merge");
 
-            let out = sink.finish().expect("seals");
+            let out = must_ok_msg(sink.finish(), "seals");
             assert!(out.stats.stack_slots >= 4, "must allocate canonical spill slots + local stack");
             let exec = place_sealed(&out.sealed);
             for (x, y) in [(10u64, 3u64), (3, 10), (7, 7), (100, 25)] {
@@ -4379,127 +4447,154 @@ mod tests {
             let plan = TpdeLivenessPlan::from_vreg_specs(&specs, alloc);
             assert_eq!(plan.pinned_loop_phis, 2);
 
-            let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
-                machine: arm64_machine(),
-                plan,
-                stack_bytes: 0,
-                emit_frame: true,
-                alloc,
-            })
-            .expect("sink initializes");
+            let mut sink = must_ok_msg(
+                DirectEncodeSink::new(DirectEncodeOpts {
+                    machine: arm64_machine(),
+                    plan,
+                    stack_bytes: 0,
+                    emit_frame: true,
+                    alloc,
+                }),
+                "sink initializes",
+            );
             let callee_target = sink.add_outside("tpde_stream_combine");
-            sink.bind_entry_vreg(VReg(0), PReg::X0, false).expect("bind n");
+            must_ok_msg(sink.bind_entry_vreg(VReg(0), PReg::X0, false), "bind n");
 
             let b_entry = sink.new_block(false);
             let b_head = sink.new_block(true);
             let b_body = sink.new_block(false);
             let b_exit = sink.new_block(false);
 
-            sink.begin_block(b_entry, false).expect("entry");
-            sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(3)), imm: 1, wide: true }, MInstFlags::NONE, &[])
-                .expect("1");
-            sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(4)), imm: 0, wide: true }, MInstFlags::NONE, &[])
-                .expect("0");
-            sink.emit_parallel_copy(
-                &[(MReg::V(VReg(1)), MReg::V(VReg(3))), (MReg::V(VReg(2)), MReg::V(VReg(4)))],
-                MInstFlags::NONE,
-            )
-            .expect("init");
-            sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]).expect("b head");
-            sink.end_block().expect("end entry");
+            must_ok_msg(sink.begin_block(b_entry, false), "entry");
+            must_ok_msg(
+                sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(3)), imm: 1, wide: true }, MInstFlags::NONE, &[]),
+                "1",
+            );
+            must_ok_msg(
+                sink.emit_inst(MOp::MovImm { dst: MReg::V(VReg(4)), imm: 0, wide: true }, MInstFlags::NONE, &[]),
+                "0",
+            );
+            must_ok_msg(
+                sink.emit_parallel_copy(
+                    &[(MReg::V(VReg(1)), MReg::V(VReg(3))), (MReg::V(VReg(2)), MReg::V(VReg(4)))],
+                    MInstFlags::NONE,
+                ),
+                "init",
+            );
+            must_ok_msg(sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]), "b head");
+            must_ok_msg(sink.end_block(), "end entry");
 
-            sink.begin_block(b_head, true).expect("head");
-            sink.emit_inst(
-                MOp::CmpReg { rn: MReg::V(VReg(1)), rm: MReg::V(VReg(0)), shift: None, wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("cmp");
-            sink.emit_inst(MOp::BCond { cond: MCond::Hi, target: b_exit }, MInstFlags::TERMINATOR, &[])
-                .expect("b.hi");
-            sink.end_block().expect("end head");
+            must_ok_msg(sink.begin_block(b_head, true), "head");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::CmpReg { rn: MReg::V(VReg(1)), rm: MReg::V(VReg(0)), shift: None, wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "cmp",
+            );
+            must_ok_msg(
+                sink.emit_inst(MOp::BCond { cond: MCond::Hi, target: b_exit }, MInstFlags::TERMINATOR, &[]),
+                "b.hi",
+            );
+            must_ok_msg(sink.end_block(), "end head");
 
-            sink.begin_block(b_body, false).expect("body");
+            must_ok_msg(sink.begin_block(b_body, false), "body");
             // Call `tpde_stream_combine(acc, i)` via GotSlot while `n`, `i`, `acc` stay pinned!
-            sink.emit_parallel_copy(
-                &[(MReg::p(PReg::X0), MReg::V(VReg(2))), (MReg::p(PReg::X1), MReg::V(VReg(1)))],
-                MInstFlags::NONE,
-            )
-            .expect("call args");
-            sink.emit_inst(
-                MOp::Adrp { dst: MReg::p(PReg::X16) },
-                MInstFlags::PINNED,
-                &[MNoteKind::Reloc { kind: RelocKind::GotPage21, target: callee_target, addend: 0 }],
-            )
-            .expect("adrp");
-            sink.emit_inst(
-                MOp::Ldr {
-                    dst: MReg::p(PReg::X16),
-                    addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
-                    size: MemSize::X64,
-                    signed: false,
-                },
-                MInstFlags::MEM_READ,
-                &[MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target: callee_target, addend: 0 }],
-            )
-            .expect("ldr");
-            sink.emit_inst(MOp::Blr { target: MReg::p(PReg::X16) }, MInstFlags::CALL, &[])
-                .expect("blr");
+            must_ok_msg(
+                sink.emit_parallel_copy(
+                    &[(MReg::p(PReg::X0), MReg::V(VReg(2))), (MReg::p(PReg::X1), MReg::V(VReg(1)))],
+                    MInstFlags::NONE,
+                ),
+                "call args",
+            );
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Adrp { dst: MReg::p(PReg::X16) },
+                    MInstFlags::PINNED,
+                    &[MNoteKind::Reloc { kind: RelocKind::GotPage21, target: callee_target, addend: 0 }],
+                ),
+                "adrp",
+            );
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Ldr {
+                        dst: MReg::p(PReg::X16),
+                        addr: AddrMode::BaseOff { base: MReg::p(PReg::X16), off: 0 },
+                        size: MemSize::X64,
+                        signed: false,
+                    },
+                    MInstFlags::MEM_READ,
+                    &[MNoteKind::Reloc { kind: RelocKind::GotPageOff12, target: callee_target, addend: 0 }],
+                ),
+                "ldr",
+            );
+            must_ok_msg(sink.emit_inst(MOp::Blr { target: MReg::p(PReg::X16) }, MInstFlags::CALL, &[]), "blr");
             // Move return value X0 into pinned `acc` (`VReg(2)`) and increment `i` (`VReg(1)`).
-            sink.emit_inst(
-                MOp::Mov { dst: MReg::V(VReg(2)), src: MReg::p(PReg::X0), wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("save ret");
-            sink.emit_inst(
-                MOp::AddImm {
-                    dst: MReg::V(VReg(5)),
-                    rn: MReg::V(VReg(1)),
-                    imm12: 1,
-                    shift12: false,
-                    wide: true,
-                    sets_flags: false,
-                },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("inc i");
-            sink.emit_parallel_copy(&[(MReg::V(VReg(1)), MReg::V(VReg(5)))], MInstFlags::NONE)
-                .expect("next i");
-            sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]).expect("b head");
-            sink.end_block().expect("end body");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Mov { dst: MReg::V(VReg(2)), src: MReg::p(PReg::X0), wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "save ret",
+            );
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::AddImm {
+                        dst: MReg::V(VReg(5)),
+                        rn: MReg::V(VReg(1)),
+                        imm12: 1,
+                        shift12: false,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "inc i",
+            );
+            must_ok_msg(
+                sink.emit_parallel_copy(&[(MReg::V(VReg(1)), MReg::V(VReg(5)))], MInstFlags::NONE),
+                "next i",
+            );
+            must_ok_msg(sink.emit_inst(MOp::B { target: b_head }, MInstFlags::TERMINATOR, &[]), "b head");
+            must_ok_msg(sink.end_block(), "end body");
 
-            sink.begin_block(b_exit, false).expect("exit");
-            sink.emit_inst(
-                MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(VReg(2)), wide: true },
-                MInstFlags::NONE,
-                &[],
-            )
-            .expect("ret");
-            sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).expect("ret");
-            sink.end_block().expect("end exit");
+            must_ok_msg(sink.begin_block(b_exit, false), "exit");
+            must_ok_msg(
+                sink.emit_inst(
+                    MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(VReg(2)), wide: true },
+                    MInstFlags::NONE,
+                    &[],
+                ),
+                "ret",
+            );
+            must_ok_msg(sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]), "ret");
+            must_ok_msg(sink.end_block(), "end exit");
 
-            let out = sink.finish().expect("seals");
+            let out = must_ok_msg(sink.finish(), "seals");
             let mut bytes = Vec::new_in(alloc);
             encode(&out.sealed, &mut bytes);
-            let rec_view = read(bytes.as_slice()).expect("record reads");
+            let rec_view = must_ok_msg(read(bytes.as_slice()), "record reads");
             let sym = Symbol::of_name("tpde_stream_combine");
             let fn_sym = Symbol::of_name("tpde_stream_call_loop");
             let mut done = Ok(());
-            let exec = Executable::written(rec_view.code().len(), 64, |code, data| {
-                let skip = (8 - (data.as_ptr().addr() % 8)) % 8;
-                let slot_bytes = &mut data[skip..skip + 8];
-                let callee_addr = (tpde_stream_combine as *const ()).addr().widen_to::<u64>();
-                slot_bytes.copy_from_slice(&callee_addr.to_le_bytes());
-                let slot_addr = slot_bytes.as_ptr().addr().widen_to::<u64>();
-                let relro = &mut data[skip + 8..skip + 8 + rec_view.relro().len()];
-                let at = At { code: code.as_ptr().addr().widen_to::<u64>(), relro: relro.as_ptr().addr().widen_to::<u64>() };
-                let mut words = SlotWord { symbol: sym, slot_addr };
-                done = place(&rec_view, fn_sym, at, &mut words, code, relro);
-            })
-            .expect("maps");
-            done.expect("places");
+            let exec = must_ok_msg(
+                Executable::written(rec_view.code().len(), 64, |code, data| {
+                    let skip = (8 - (data.as_ptr().addr() % 8)) % 8;
+                    let slot_bytes = &mut data[skip..skip + 8];
+                    let callee_addr = (tpde_stream_combine as *const ()).addr().widen_to::<u64>();
+                    slot_bytes.copy_from_slice(&callee_addr.to_le_bytes());
+                    let slot_addr = slot_bytes.as_ptr().addr().widen_to::<u64>();
+                    let relro = &mut data[skip + 8..skip + 8 + rec_view.relro().len()];
+                    let at = At { code: code.as_ptr().addr().widen_to::<u64>(), relro: relro.as_ptr().addr().widen_to::<u64>() };
+                    let mut words = SlotWord { symbol: sym, slot_addr };
+                    done = place(&rec_view, fn_sym, at, &mut words, code, relro);
+                }),
+                "maps",
+            );
+            must_ok_msg(done, "places");
 
             for n in [0u64, 1, 5, 20, 100] {
                 let want = 5 * (n * (n + 1) / 2);
@@ -4520,15 +4615,19 @@ mod tests {
                 for &a in args {
                     vals.push(Val::Int(u128::from(a)));
                 }
-                match eval::run_in(view, &vals, 100_000, Alloc::global()).expect("eval succeeds") {
+                match must_ok_msg(eval::run_in(view, &vals, 100_000, Alloc::global()), "eval succeeds") {
                     Outcome::Returned(out) => match out[0] {
                         Val::Int(v) => {
                             let lo = v.to_le_bytes();
                             u64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]])
                         }
-                        other => panic!("expected Val::Int, got {other:?}"),
+                        other @ (Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }) => {
+                            panic!("expected Val::Int, got {other:?}")
+                        }
                     },
-                    other => panic!("unexpected eval outcome: {other:?}"),
+                    other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+                        panic!("unexpected eval outcome: {other:?}")
+                    }
                 }
             };
 
@@ -4537,18 +4636,20 @@ mod tests {
             // 1. Live LIR -> `emit_tpde_stream_a64` on `sum_func()`: pins >=2 loop phis, 0 spills!
             let sum = crate::tests::sum_func();
             assert!(supports_tpde_stream(sum.view()));
-            let sum_v = verify(sum.view()).expect("sum_func verifies");
-            let (sum_em, sum_stats) = crate::opt::misel::emit_tpde_stream_a64(
-                sum_v,
-                &NoNames,
-                arm64_machine(),
-                crate::CallMode::GotSlot,
-                alloc,
-            )
-            .expect("emit_tpde_stream_a64 succeeds on sum_func");
+            let sum_v = must_ok_msg(verify(sum.view()), "sum_func verifies");
+            let (sum_em, sum_stats) = must_ok_msg(
+                crate::opt::misel::emit_tpde_stream_a64(
+                    sum_v,
+                    &NoNames,
+                    arm64_machine(),
+                    crate::CallMode::GotSlot,
+                    alloc,
+                ),
+                "emit_tpde_stream_a64 succeeds on sum_func",
+            );
             assert!(sum_stats.pinned_loop_phis >= 2);
             assert_eq!(sum_stats.stack_slots, 0);
-            let sum_sealed = seal(sum_em).expect("sum_func bzcode10 seals");
+            let sum_sealed = must_ok_msg(seal(sum_em), "sum_func bzcode10 seals");
             let sum_exec = place_sealed(&sum_sealed);
             for n in [0u64, 1, 2, 10, 100, 1000] {
                 let got = run::call(&sum_exec, [n, 0, 0, 0]);
@@ -4610,18 +4711,20 @@ mod tests {
             let res = b.binary(Op::Add, Flags::NONE, mv, loaded);
             b.ret(&[res]);
 
-            let rich = b.finish_checked().expect("rich scalar func builds");
+            let rich = must_ok_msg(b.finish_checked(), "rich scalar func builds");
             assert!(supports_tpde_stream(rich.view()));
-            let rich_v = verify(rich.view()).expect("rich scalar func verifies");
-            let (rich_em, _) = crate::opt::misel::emit_tpde_stream_a64(
-                rich_v,
-                &NoNames,
-                arm64_machine(),
-                crate::CallMode::GotSlot,
-                alloc,
-            )
-            .expect("emit_tpde_stream_a64 succeeds on rich scalar func");
-            let rich_sealed = seal(rich_em).expect("rich scalar bzcode10 seals");
+            let rich_v = must_ok_msg(verify(rich.view()), "rich scalar func verifies");
+            let (rich_em, _) = must_ok_msg(
+                crate::opt::misel::emit_tpde_stream_a64(
+                    rich_v,
+                    &NoNames,
+                    arm64_machine(),
+                    crate::CallMode::GotSlot,
+                    alloc,
+                ),
+                "emit_tpde_stream_a64 succeeds on rich scalar func",
+            );
+            let rich_sealed = must_ok_msg(seal(rich_em), "rich scalar bzcode10 seals");
             let rich_exec = place_sealed(&rich_sealed);
 
             for &(av, dv, nv_raw) in &[

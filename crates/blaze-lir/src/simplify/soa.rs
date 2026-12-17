@@ -190,10 +190,11 @@ fn decompose_iv_int<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{decompose_iv_int, rewrite_local_aos_to_soa};
     use blaze_own::testing::TestHeap;
     use crate::{
-        IntCond,
+        simplify::sound_tests::must_ok,
+        BlockKind, Flags, IntCond, Op, Ty,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{Conv, SlotKind},
     };
@@ -227,8 +228,8 @@ mod tests {
             b.br(Flags::NONE, again, (body, &[next]), (exit, &[]));
             b.begin(exit);
             b.ret(&[value]);
-            let func = b.finish_checked().unwrap();
-            let result = rewrite_local_aos_to_soa(func.view(), TestHeap).unwrap();
+            let func = must_ok(b.finish_checked());
+            let result = must_ok(rewrite_local_aos_to_soa(func.view(), TestHeap));
             assert_eq!(result.stats.columns_created, columns);
         }
     }
@@ -251,7 +252,7 @@ mod tests {
         let repeated = b.binary(Op::Or, Flags::NONE, base, two);
         let overlap = b.binary(Op::Or, Flags::NONE, base, eight);
         b.ret(&[good]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let index = |v| decompose_iv_int(&func.view(), v, i.0, 0, TestHeap);
         assert_eq!(index(good.0), Some((24, 6)));
         assert_eq!(index(repeated.0), None);

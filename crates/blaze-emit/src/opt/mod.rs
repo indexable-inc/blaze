@@ -3380,6 +3380,7 @@ pub fn portable_machine(isa: Isa) -> Machine {
 
 #[test]
 fn loop_free_crc_byte_requires_arm64_crc32() {
+    use crate::test_support::{must_ok, must_some_msg};
     use blaze_lir::{
         BlockKind, Flags,
         builder::{Builder, Full, Param, Variadic},
@@ -3405,14 +3406,14 @@ fn loop_free_crc_byte_requires_arm64_crc32() {
             state = b.binary(Op::Xor, Flags::NONE, shifted, feedback);
         }
         b.ret(&[state]);
-        let input = b.finish_verified().unwrap();
+        let input = must_ok(b.finish_verified());
         for features in [0, Machine::CRC32] {
             let machine = Machine { arch: Arch::Arm64, os: blaze_tier::Os::MacOs, features };
-            let staged = optimize_opt_midend(input.verified(), None, machine, 3, true, None, Plant::None, alloc).unwrap();
+            let staged = must_ok(optimize_opt_midend(input.verified(), None, machine, 3, true, None, Plant::None, alloc));
             let view = staged.view();
             let mut calls = (0..view.len()).filter(|&i| view.op(i) == Op::TargetIntrinsic);
             if features != 0 {
-                let call = calls.next().expect("reflected CRC byte");
+                let call = must_some_msg(calls.next(), "reflected CRC byte");
                 assert_eq!(view.intrinsic_name(view.operands(call).intrinsic()), name.as_bytes());
                 assert!(!(0..view.len()).any(|i| matches!(view.op(i), Op::Lshr | Op::And | Op::Neg | Op::Xor)));
             }

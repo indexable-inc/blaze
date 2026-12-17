@@ -4725,6 +4725,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
 #[cfg(test)]
 pub(crate) fn for_eval<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Func<A> {
     use crate::simplify::dce::copy_remapped_checked;
+    use crate::tests::must_ok;
 
     let rets = view.sig(SigId(view.head.sig)).rets;
     assert_eq!(rets.len(), 1);
@@ -4748,7 +4749,7 @@ pub(crate) fn for_eval<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Func<A>
         *start = values[to_idx(*start)];
     }
     for i in 0..view.len() {
-        let call = copy_remapped_checked(&view, i, &values, None, &mut out).unwrap();
+        let call = must_ok(copy_remapped_checked(&view, i, &values, None, &mut out));
         if view.op(i) == Op::TailCall {
             out.ops[to_idx(call)] = Op::Call.to_byte();
             out.tys[to_idx(call)] = rets[0].ty;
@@ -4761,13 +4762,24 @@ pub(crate) fn for_eval<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Func<A>
             out.extra.extend_from_slice(&[1, call]);
         }
     }
-    crate::verify(out.view()).unwrap();
+    must_ok(crate::verify(out.view()));
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, AllocRole, Bodies, BodyId, DagOutputs, DagReadyHeap, FixedState, FnAttrs, FnSummary,
+        Func, HeapFwdCallRole, HeapSymbol, IndirectSiteEntry, InlinePolicy, LtoRunner, Map, MapOpts,
+        ModuleBody, NoIndirectProfiles, NoopLtoNodeWatch, Op, OptLtoOpts, OptimizedBodies, OwnVec,
+        PgoSiteTable, RefId, RegBudget, SequentialDagOutputs, SequentialLtoRunner, SharedAlloc,
+        SimplifyError, SiteWeights, Target, View, cap, eliminate_self_tail_calls, for_eval,
+        guard_vec, lto_optimize_module, lto_optimize_module_opt,
+        lto_optimize_module_opt_with_alloc_classifier, lto_optimize_module_par,
+        lto_optimize_module_par_with_watch, lto_optimize_module_with_budget, plan_reg_pressure_inline,
+        run_dag_sequential, scratch_vec, to_idx, u32_of,
+    };
+    use crate::tests::{must_ok, must_ok_msg, must_some, must_some_msg};
     use crate::{
         BlockKind, Flags, IntCond, Ty,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -4891,7 +4903,7 @@ mod tests {
             }
             let constant = returns_value.then(|| b.iconst(Ty::I64, wide));
             b.ret(constant.as_ref().map_or(&[][..], core::slice::from_ref));
-            let leaf = b.finish_checked().unwrap();
+            let leaf = must_ok(b.finish_checked());
 
             let mut b = Builder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[], &result);
@@ -4905,7 +4917,7 @@ mod tests {
             let call = b.call(Flags::NONE, target, call_sig, &[addr]);
             let answer = if returns_value { call } else { b.iconst(Ty::I64, 7) };
             b.ret(&[answer]);
-            let driver = b.finish_checked().unwrap();
+            let driver = must_ok(b.finish_checked());
             let bank = TwoBodyBank {
                 driver_id: caller,
                 driver_to_dc: if resolved { target } else { RefId(crate::func::NONE) },
@@ -4914,25 +4926,23 @@ mod tests {
                 dc_view: leaf.view(),
             };
             let folded = resolved && !store && kind == ParamKind::Value;
-            let fast = crate::inline::inline_trivial(
+            let fast = must_ok(crate::inline::inline_trivial(
                 driver.view(), caller, &bank, crate::inline::TRIVIAL, alloc,
-            )
-            .unwrap();
+            ));
             assert_eq!(fast.func().ops.contains(&Op::Call.to_byte()), !folded);
             assert_eq!(fast.read().contains(&callee), folded);
             let mut module = OwnVec::new_in(alloc);
             module.push(ModuleBody { id: caller, func: driver });
             module.push(ModuleBody { id: callee, func: leaf.view().to_func_in(alloc) });
-            let out = lto_optimize_module(module, &bank, &NoWeights, InlinePolicy::default(), alloc)
-                .unwrap();
+            let out = must_ok(lto_optimize_module(module, &bank, &NoWeights, InlinePolicy::default(), alloc));
             let optimized = &out.bodies[0];
             let view = optimized.func.view();
-            verify(view).unwrap();
+            must_ok(verify(view));
             assert_eq!(view.ops.contains(&Op::Call.to_byte()), !folded);
             assert_eq!(optimized.read.contains(&callee), folded);
             if folded {
                 let expected = if returns_value { wide } else { 7 };
-                let Outcome::Returned(values) = eval::run_in(view, &[], 10_000, alloc).unwrap()
+                let Outcome::Returned(values) = must_ok(eval::run_in(view, &[], 10_000, alloc))
                 else {
                     panic!("empty call did not return");
                 };
@@ -4954,7 +4964,7 @@ mod tests {
         let x = b.param(Ty::I64);
         let doubled = b.binary(Op::Add, Flags::NONE, x, x);
         b.ret(&[doubled]);
-        let helper = b.finish_checked().unwrap();
+        let helper = must_ok(b.finish_checked());
 
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &scalar, &scalar);
@@ -4972,7 +4982,7 @@ mod tests {
         b.begin(miss);
         let result = b.call(Flags::NONE, reference, sig, &[x]);
         b.ret(&[result]);
-        let original = b.finish_checked().unwrap();
+        let original = must_ok(b.finish_checked());
 
         let id = BodyId([1; 32]);
         let bank = TwoBodyBank {
@@ -4985,7 +4995,7 @@ mod tests {
         let mut module = [
             ModuleBody { id, func: original.view().to_func_in(alloc) },
         ];
-        let lto = lto_optimize_module_opt(
+        let lto = must_ok(lto_optimize_module_opt(
             &mut module,
             &bank,
             &NoWeights,
@@ -4993,9 +5003,8 @@ mod tests {
             InlinePolicy::default(),
             OptLtoOpts::default(),
             alloc,
-        )
-        .unwrap();
-        let splits = lto.fastpath.as_ref().expect("requested fast path outlining").splits();
+        ));
+        let splits = must_some_msg(lto.fastpath.as_ref(), "requested fast path outlining").splits();
         assert_eq!(splits.len(), 1);
         assert_eq!(lto.bodies.len(), 2);
         let edge = &splits[0];
@@ -5004,7 +5013,7 @@ mod tests {
         assert_eq!(lto.bodies[1].id, edge.slow_id);
         let mut index = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(2) });
         for (i, body) in lto.bodies.iter().enumerate() {
-            verify(body.func.view()).unwrap();
+            must_ok(verify(body.func.view()));
             assert_eq!(body.summary.summary_hash, FnSummary::compute(body.func.view(), &alloc).summary_hash);
             let _previous = index.insert(body.id, i);
         }
@@ -5016,9 +5025,9 @@ mod tests {
         let callable = for_eval(fast, alloc);
         for x in [0, 15, 16, 41] {
             let args = [Val::Int(x)];
-            let before = eval::run_calls_in(original.view(), id, &args, 1000, &bank, alloc).unwrap();
+            let before = must_ok(eval::run_calls_in(original.view(), id, &args, 1000, &bank, alloc));
             let view = if x < 16 { fast } else { callable.view() };
-            let after = eval::run_calls_in(view, id, &args, 1000, &overlay, alloc).unwrap();
+            let after = must_ok(eval::run_calls_in(view, id, &args, 1000, &overlay, alloc));
             assert_eq!(after, before, "input {x}");
         }
     }
@@ -5054,13 +5063,13 @@ mod tests {
         let res = b.call(Flags::NONE, self_ref, sig, &[next_n, next_acc]);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let self_id = BodyId([1u8; 32]);
         let bank = SingleSelfBodies { id: self_id, ref_id: self_ref, view: func.view() };
 
-        let out = eliminate_self_tail_calls(func.view(), self_id, &bank, alloc).unwrap();
+        let out = must_ok(eliminate_self_tail_calls(func.view(), self_id, &bank, alloc));
         assert_eq!(out.stats.tail_calls_eliminated, 1);
-        verify(out.func.view()).unwrap();
+        must_ok(verify(out.func.view()));
 
         let call_count = (0..out.func.view().len())
             .filter(|&i| out.func.view().op(i) == Op::Call)
@@ -5069,42 +5078,43 @@ mod tests {
 
         for &(nv, accv) in &[(0u64, 5u64), (1, 0), (10, 0), (25, 100)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(accv))];
-            let before = eval::run_calls_in(func.view(), self_id, &args, 100_000, &bank, alloc).unwrap();
-            let after = eval::run_in(out.func.view(), &args, 100_000, alloc).unwrap();
+            let before = must_ok(eval::run_calls_in(func.view(), self_id, &args, 100_000, &bank, alloc));
+            let after = must_ok(eval::run_in(out.func.view(), &args, 100_000, alloc));
             assert_eq!(before, after, "tail-recursive sum mismatch on ({nv}, {accv})");
             let expected = accv + nv * (nv + 1) / 2;
             match after {
                 Outcome::Returned(vals) => assert_eq!(vals.as_slice(), &[Val::Int(u128::from(expected))]),
-                other => panic!("expected Returned, got {other:?}"),
+                other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+                    panic!("expected Returned, got {other:?}")
+                }
             }
         }
 
         // Also verify `lto_optimize_module` itself eliminates the direct self-tail-call.
         let mut plain_module = OwnVec::with_capacity_in(1, alloc);
         plain_module.push(ModuleBody { id: self_id, func: func.view().to_func_in(alloc) });
-        let plain_lto = lto_optimize_module(
+        let plain_lto = must_ok(lto_optimize_module(
             plain_module,
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .unwrap();
-        let plain_view = plain_lto.bodies.first().expect("one body").func.view();
-        verify(plain_view).unwrap();
+        ));
+        let plain_view = must_some_msg(plain_lto.bodies.first(), "one body").func.view();
+        must_ok(verify(plain_view));
         let plain_calls = (0..plain_view.len()).filter(|&i| plain_view.op(i) == Op::Call).count();
         assert_eq!(plain_calls, 0, "expected lto_optimize_module to eliminate self-tail-call");
-        let after_plain = eval::run_in(plain_view, &[Val::Int(25), Val::Int(100)], 100_000, alloc).unwrap();
+        let after_plain = must_ok(eval::run_in(plain_view, &[Val::Int(25), Val::Int(100)], 100_000, alloc));
         assert_eq!(
             after_plain,
-            eval::run_calls_in(func.view(), self_id, &[Val::Int(25), Val::Int(100)], 100_000, &bank, alloc).unwrap()
+            must_ok(eval::run_calls_in(func.view(), self_id, &[Val::Int(25), Val::Int(100)], 100_000, &bank, alloc))
         );
 
         // Also verify `lto_optimize_module_opt` eliminates the self-tail-call end-to-end.
         let mut module = [
             ModuleBody { id: self_id, func: func.view().to_func_in(alloc) },
         ];
-        let lto = lto_optimize_module_opt(
+        let lto = must_ok(lto_optimize_module_opt(
             &mut module,
             &bank,
             &NoWeights,
@@ -5112,16 +5122,15 @@ mod tests {
             InlinePolicy::default(),
             OptLtoOpts::default(),
             alloc,
-        )
-        .unwrap();
+        ));
         let lto_view = lto.bodies[0].func.view();
-        verify(lto_view).unwrap();
+        must_ok(verify(lto_view));
         let lto_calls = (0..lto_view.len()).filter(|&i| lto_view.op(i) == Op::Call).count();
         assert_eq!(lto_calls, 0, "expected lto_optimize_module_opt to eliminate self-tail-call");
-        let after_lto = eval::run_in(lto_view, &[Val::Int(25), Val::Int(100)], 100_000, alloc).unwrap();
+        let after_lto = must_ok(eval::run_in(lto_view, &[Val::Int(25), Val::Int(100)], 100_000, alloc));
         assert_eq!(
             after_lto,
-            eval::run_calls_in(func.view(), self_id, &[Val::Int(25), Val::Int(100)], 100_000, &bank, alloc).unwrap()
+            must_ok(eval::run_calls_in(func.view(), self_id, &[Val::Int(25), Val::Int(100)], 100_000, &bank, alloc))
         );
     }
 
@@ -5180,13 +5189,13 @@ mod tests {
         b.slot_dead(tmp_slot);
         b.ret(&[]);
 
-        let dc_func = b.finish_checked().unwrap();
+        let dc_func = must_ok(b.finish_checked());
         let dc_id = BodyId([2u8; 32]);
         let self_bank = SingleSelfBodies { id: dc_id, ref_id: dc_self_ref, view: dc_func.view() };
 
-        let out = eliminate_self_tail_calls(dc_func.view(), dc_id, &self_bank, alloc).unwrap();
+        let out = must_ok(eliminate_self_tail_calls(dc_func.view(), dc_id, &self_bank, alloc));
         assert_eq!(out.stats.tail_calls_eliminated, 1);
-        verify(out.func.view()).unwrap();
+        must_ok(verify(out.func.view()));
 
         let calls_after = (0..out.func.view().len())
             .filter(|&i| out.func.view().op(i) == Op::Call)
@@ -5229,7 +5238,7 @@ mod tests {
             acc = d.binary(Op::Add, Flags::NONE, acc, term);
         }
         d.ret(&[acc]);
-        let driver_func = d.finish_checked().unwrap();
+        let driver_func = must_ok(d.finish_checked());
 
         let driver_id = BodyId([3u8; 32]);
         let bank_before = TwoBodyBank {
@@ -5249,8 +5258,8 @@ mod tests {
 
         for nv in [1u64, 2, 4, 6, 8] {
             let args = [Val::Int(u128::from(nv))];
-            let before = eval::run_calls_in(driver_func.view(), driver_id, &args, 100_000, &bank_before, alloc).unwrap();
-            let after = eval::run_calls_in(driver_func.view(), driver_id, &args, 100_000, &bank_after, alloc).unwrap();
+            let before = must_ok(eval::run_calls_in(driver_func.view(), driver_id, &args, 100_000, &bank_before, alloc));
+            let after = must_ok(eval::run_calls_in(driver_func.view(), driver_id, &args, 100_000, &bank_after, alloc));
             assert_eq!(before, after, "divide-and-conquer TCE mismatch for n={nv}");
         }
     }
@@ -5290,11 +5299,11 @@ mod tests {
         let res = b.call(Flags::NONE, self_ref, sig, &[sp, next_n]);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let self_id = BodyId([4u8; 32]);
         let bank = SingleSelfBodies { id: self_id, ref_id: self_ref, view: func.view() };
 
-        let out = eliminate_self_tail_calls(func.view(), self_id, &bank, alloc).unwrap();
+        let out = must_ok(eliminate_self_tail_calls(func.view(), self_id, &bank, alloc));
         assert_eq!(
             out.stats.tail_calls_eliminated, 0,
             "TCE must NOT fire when a local StackSlot address escapes into a self-tail-call argument"
@@ -5330,7 +5339,7 @@ mod tests {
             let c7 = b.iconst(Ty::I64, 7);
             let sum = b.binary(Op::Add, Flags::NONE, x, c7);
             b.ret(&[sum]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         let leaf_func = build_unary_leaf();
@@ -5347,7 +5356,7 @@ mod tests {
             let c3 = b.iconst(Ty::I64, 3);
             let prod = b.binary(Op::Mul, Flags::NONE, r, c3);
             b.ret(&[prod]);
-            (b.finish_checked().unwrap(), leaf_ref)
+            (must_ok(b.finish_checked()), leaf_ref)
         };
 
         let (root_a_func, ra_to_mid, ra_to_leaf) = {
@@ -5363,7 +5372,7 @@ mod tests {
             let l = b.call(Flags::NONE, leaf_ref, sig, &[x]);
             let sum = b.binary(Op::Add, Flags::NONE, m, l);
             b.ret(&[sum]);
-            (b.finish_checked().unwrap(), mid_ref, leaf_ref)
+            (must_ok(b.finish_checked()), mid_ref, leaf_ref)
         };
 
         let (root_b_func, rb_to_leaf) = {
@@ -5378,7 +5387,7 @@ mod tests {
             let c1 = b.iconst(Ty::I64, 1);
             let xored = b.binary(Op::Xor, Flags::NONE, l, c1);
             b.ret(&[xored]);
-            (b.finish_checked().unwrap(), leaf_ref)
+            (must_ok(b.finish_checked()), leaf_ref)
         };
 
         struct DagBodies<'a> {
@@ -5439,8 +5448,8 @@ mod tests {
         par_mod.push(ModuleBody { id: leaf_id, func: leaf_func.view().to_func_in(shared) });
 
         let policy = InlinePolicy::default();
-        let seq = lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc).unwrap();
-        let par = lto_optimize_module_par(par_mod, &bank, &NoWeights, policy, shared, &SequentialLtoRunner).unwrap();
+        let seq = must_ok(lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc));
+        let par = must_ok(lto_optimize_module_par(par_mod, &bank, &NoWeights, policy, shared, &SequentialLtoRunner));
 
         assert_eq!(par.total_inlined_bodies, seq.total_inlined_bodies);
         assert!(par.total_inlined_bodies >= 3, "expected transitive bottom-up inlining");
@@ -5454,7 +5463,7 @@ mod tests {
             assert_eq!(p.func.view().ops, s.func.view().ops);
             assert_eq!(p.func.view().data, s.func.view().data);
             assert_eq!(p.func.view().extra, s.func.view().extra);
-            verify(p.func.view()).unwrap();
+            must_ok(verify(p.func.view()));
         }
     }
 
@@ -5485,7 +5494,7 @@ mod tests {
             let c5 = b.iconst(Ty::I64, 5);
             let y = b.binary(Op::Add, Flags::NONE, x, c5);
             b.ret(&[y]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         let (b_func, b_to_c) = {
@@ -5505,7 +5514,7 @@ mod tests {
             let c2 = b.iconst(Ty::I64, 2);
             let res = b.binary(Op::Mul, Flags::NONE, from_c, c2);
             b.ret(&[res]);
-            (b.finish_checked().unwrap(), c_ref)
+            (must_ok(b.finish_checked()), c_ref)
         };
 
         let (ext_func, ext_to_b) = {
@@ -5518,7 +5527,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let r = b.call(Flags::NONE, b_ref, sig, &[x]);
             b.ret(&[r]);
-            (b.finish_checked().unwrap(), b_ref)
+            (must_ok(b.finish_checked()), b_ref)
         };
 
         let (a_func, a_to_ext) = {
@@ -5533,7 +5542,7 @@ mod tests {
             let c1 = b.iconst(Ty::I64, 1);
             let out = b.binary(Op::Add, Flags::NONE, r, c1);
             b.ret(&[out]);
-            (b.finish_checked().unwrap(), ext_ref)
+            (must_ok(b.finish_checked()), ext_ref)
         };
 
         struct ExtCallbackBodies<'a> {
@@ -5607,8 +5616,8 @@ mod tests {
         }
         let sites = CheckedSites { b_id, original_b: b_func.view() };
         let policy = InlinePolicy::default();
-        let seq = lto_optimize_module(seq_mod, &bank, &sites, policy, alloc).unwrap();
-        let par = lto_optimize_module_par(par_mod, &bank, &sites, policy, shared, &SequentialLtoRunner).unwrap();
+        let seq = must_ok(lto_optimize_module(seq_mod, &bank, &sites, policy, alloc));
+        let par = must_ok(lto_optimize_module_par(par_mod, &bank, &sites, policy, shared, &SequentialLtoRunner));
 
         assert_eq!(par.scc_count, seq.scc_count);
         assert_eq!(par.total_inlined_bodies, seq.total_inlined_bodies);
@@ -5622,11 +5631,11 @@ mod tests {
             assert_eq!(p.func.view().ops, s.func.view().ops);
             assert_eq!(p.func.view().data, s.func.view().data);
             assert_eq!(p.func.view().extra, s.func.view().extra);
-            verify(p.func.view()).unwrap();
+            must_ok(verify(p.func.view()));
         }
         // `A` should have inlined `E -> B -> C` completely, evaluating `(x + 5) * 2 + 1`.
         let a_par = &par.bodies[0].func;
-        let eval_res = eval::run_in(a_par.view(), &[Val::Int(10)], 10_000, alloc).unwrap();
+        let eval_res = must_ok(eval::run_in(a_par.view(), &[Val::Int(10)], 10_000, alloc));
         assert_eq!(eval_res, Outcome::Returned([Val::Int(31)].to_vec_in(blaze_own::testing::TestHeap)));
     }
 
@@ -5665,7 +5674,7 @@ mod tests {
             let t = b.binary(Op::Add, Flags::NONE, prod, c5);
             let sum = b.binary(Op::Add, Flags::NONE, st, t);
             b.ret(&[sum]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         let dispatch_func = {
@@ -5692,7 +5701,7 @@ mod tests {
             let fp = b.load(Ty::PTR, Flags::NONE, vt, 24, MemAttrs::aligned(3));
             let res = b.call_indirect(Flags::NONE, fp, method_sig, &[self_ptr, x]);
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         let (root_func, root_to_dispatch, root_to_vt_a) = {
@@ -5717,7 +5726,7 @@ mod tests {
             let vt_ptr = b.data_addr(vt_ref);
             let res = b.call(Flags::NONE, disp_ref, disp_sig, &[sp, vt_ptr, x]);
             b.ret(&[res]);
-            (b.finish_checked().unwrap(), disp_ref, vt_ref)
+            (must_ok(b.finish_checked()), disp_ref, vt_ref)
         };
 
         let vt_a_bytes = [0u8; 32];
@@ -5792,7 +5801,7 @@ mod tests {
             ModuleBody { id: dispatch_id, func: dispatch_func.view().to_func_in(alloc) },
             ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) },
         ];
-        let lto = lto_optimize_module_opt(
+        let lto = must_ok_msg(lto_optimize_module_opt(
             &mut module,
             &bank,
             &NoWeights,
@@ -5806,13 +5815,12 @@ mod tests {
                 ..OptLtoOpts::default()
             },
             alloc,
-        )
-        .expect("guarded CHA lto_optimize_module_opt succeeds");
+        ), "guarded CHA lto_optimize_module_opt succeeds");
 
         let dispatch = &lto.bodies[1];
-        verify(lto.bodies[0].func.view()).unwrap();
+        must_ok(verify(lto.bodies[0].func.view()));
         let dv = dispatch.func.view();
-        verify(dv).unwrap();
+        must_ok(verify(dv));
         assert!(
             (0..dv.len()).any(|i| dv.op(i) == Op::CallIndirect && dv.flags(i).contains(Flags::COLD)),
             "dispatch must retain a cold indirect fallback for callers outside the module"
@@ -5830,8 +5838,8 @@ mod tests {
         };
         for x in [0u64, 1, 7, 42, 1000] {
             let args = [Val::Int(u128::from(x))];
-            let before = eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &bank, alloc).unwrap();
-            let after = eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &adapted, alloc).unwrap();
+            let before = must_ok(eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &bank, alloc));
+            let after = must_ok(eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &adapted, alloc));
             assert_eq!(before, after, "guarded CHA mismatch for x={x}");
             assert_eq!(after, Outcome::Returned([Val::Int(u128::from(100 + x * 3 + 5))].to_vec_in(blaze_own::testing::TestHeap)));
         }
@@ -5876,7 +5884,7 @@ mod tests {
             let t = b.binary(Op::Add, Flags::NONE, prod, ca);
             let sum = b.binary(Op::Add, Flags::NONE, st, t);
             b.ret(&[sum]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         let impl_a_func = build_impl(3, 5);
@@ -5908,13 +5916,12 @@ mod tests {
             let fp = b.load(Ty::PTR, Flags::NONE, vt, 24, MemAttrs::aligned(3));
             let res = b.call_indirect(Flags::NONE, fp, method_sig, &[self_ptr, x]);
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
-        let dispatch_call_inst = (0..dispatch_func.view().len())
+        let dispatch_call_inst = must_some((0..dispatch_func.view().len())
             .find(|&i| dispatch_func.view().op(i) == Op::CallIndirect)
-            .map(u32_of)
-            .unwrap();
+            .map(u32_of));
 
         let (harness_func, h_to_disp, h_to_vt_a, h_to_vt_b) = {
             let mut b = Builder::<_, Full>::new_in(64, alloc);
@@ -5949,7 +5956,7 @@ mod tests {
             let vt = b.select(Flags::NONE, use_a, va, vb);
             let res = b.call(Flags::NONE, disp_ref, disp_sig, &[sp, vt, x]);
             b.ret(&[res]);
-            (b.finish_checked().unwrap(), disp_ref, vt_a_ref, vt_b_ref)
+            (must_ok(b.finish_checked()), disp_ref, vt_a_ref, vt_b_ref)
         };
 
         let vt_bytes = [0u8; 32];
@@ -6045,7 +6052,7 @@ mod tests {
             alloc,
         );
         let bpg1_bytes = pgo_raw.encode(alloc);
-        let pgo = PgoSiteTable::decode(&bpg1_bytes, alloc).expect("BPG1 v2 decode");
+        let pgo = must_ok_msg(PgoSiteTable::decode(&bpg1_bytes, alloc), "BPG1 v2 decode");
 
         let mut module = [
             ModuleBody { id: harness_id, func: harness_func.view().to_func_in(alloc) },
@@ -6053,7 +6060,7 @@ mod tests {
             ModuleBody { id: impl_a_id, func: impl_a_func.view().to_func_in(alloc) },
             ModuleBody { id: impl_b_id, func: impl_b_func.view().to_func_in(alloc) },
         ];
-        let lto = lto_optimize_module_opt(
+        let lto = must_ok_msg(lto_optimize_module_opt(
             &mut module,
             &bank,
             &pgo,
@@ -6067,12 +6074,11 @@ mod tests {
                 ..OptLtoOpts::default()
             },
             alloc,
-        )
-        .expect("BPG1 PIC lto_optimize_module_opt succeeds");
+        ), "BPG1 PIC lto_optimize_module_opt succeeds");
 
         let opt_dispatch = &lto.bodies[1];
         let dv = opt_dispatch.func.view();
-        verify(dv).unwrap();
+        must_ok(verify(dv));
 
         // Guard the loaded function pointer against `impl_a`, inline `impl_a` directly
         // on the hot path (0 remaining `Op::Call`!), and keep a cold `Op::CallIndirect [COLD]`
@@ -6106,8 +6112,8 @@ mod tests {
             (1u64, 25u64, 100u64 + 25 * 7 + 11),
         ] {
             let args = [Val::Int(u128::from(which)), Val::Int(u128::from(x))];
-            let before = eval::run_calls_in(harness_func.view(), harness_id, &args, 100_000, &bank, alloc).unwrap();
-            let after = eval::run_calls_in(harness_func.view(), harness_id, &args, 100_000, &adapted, alloc).unwrap();
+            let before = must_ok(eval::run_calls_in(harness_func.view(), harness_id, &args, 100_000, &bank, alloc));
+            let after = must_ok(eval::run_calls_in(harness_func.view(), harness_id, &args, 100_000, &adapted, alloc));
             assert_eq!(before, after, "BPG1 PIC eval mismatch for which={which}, x={x}");
             assert_eq!(after, Outcome::Returned([Val::Int(u128::from(expected))].to_vec_in(blaze_own::testing::TestHeap)));
         }
@@ -6147,7 +6153,7 @@ mod tests {
             core::sync::atomic::AtomicUsize::new(usize::MAX),
         ];
         let pos = core::sync::atomic::AtomicUsize::new(0);
-        let out = run_dag_sequential(
+        let out = must_ok_msg(run_dag_sequential(
             4,
             &deps_count,
             &dependents_offsets,
@@ -6166,8 +6172,7 @@ mod tests {
                 }
                 (u + 1) * 10
             },
-        )
-        .expect("acyclic DAG succeeds");
+        ), "acyclic DAG succeeds");
         let got_order: [usize; 4] = order.map(|a| a.load(core::sync::atomic::Ordering::Relaxed));
         assert_eq!(got_order, [0, 2, 1, 3]);
         assert_eq!(out.as_slice(), &[10, 20, 30, 40]);
@@ -6207,7 +6212,7 @@ mod tests {
         let mut ids = std::vec::Vec::with_capacity(TOTAL_N);
         for i in 0..TOTAL_N {
             let mut bytes = [0u8; 32];
-            bytes[0] = u8::try_from(i + 1).expect("id byte");
+            bytes[0] = must_ok_msg(u8::try_from(i + 1), "id byte");
             ids.push(BodyId(bytes));
         }
 
@@ -6223,7 +6228,7 @@ mod tests {
             let c3 = b.iconst(Ty::I64, 3);
             let s = b.binary(Op::Add, Flags::NONE, x, c3);
             b.ret(&[s]);
-            funcs.push(b.finish_checked().unwrap());
+            funcs.push(must_ok(b.finish_checked()));
         }
         // Nodes 1..=8: mutually recursive ring, each calling leaf (ref 0) and next ring peer (ref 1)
         for i in 0..RING_N {
@@ -6245,13 +6250,13 @@ mod tests {
             let xm1 = b.binary(Op::Sub, Flags::NONE, x, c1);
             let from_leaf = b.call(Flags::NONE, leaf_ref, sig, &[xm1]);
             let from_peer = b.call(Flags::NONE, next_ref, sig, &[xm1]);
-            let add_k = b.iconst(Ty::I64, u128::try_from(i + 1).expect("k"));
+            let add_k = b.iconst(Ty::I64, must_ok_msg(u128::try_from(i + 1), "k"));
             let sum = b.binary(Op::Add, Flags::NONE, from_leaf, from_peer);
             let out = b.binary(Op::Add, Flags::NONE, sum, add_k);
             b.ret(&[out]);
             b.begin(done);
             b.ret(&[x]);
-            funcs.push(b.finish_checked().unwrap());
+            funcs.push(must_ok(b.finish_checked()));
         }
         // Node 9: root calling R0 (ref 0) and R4 (ref 1)
         {
@@ -6267,7 +6272,7 @@ mod tests {
             let c = b.call(Flags::NONE, r4_ref, sig, &[x]);
             let sum = b.binary(Op::Add, Flags::NONE, a, c);
             b.ret(&[sum]);
-            funcs.push(b.finish_checked().unwrap());
+            funcs.push(must_ok(b.finish_checked()));
         }
 
         struct RingBank<'a> {
@@ -6368,7 +6373,7 @@ mod tests {
                 }
                 let mut out = OwnVec::with_capacity_in(node_count, out_alloc);
                 for slot in slots.iter_mut() {
-                    out.push(slot.take().unwrap());
+                    out.push(must_some(slot.take()));
                 }
                 Ok(out)
             }
@@ -6383,8 +6388,8 @@ mod tests {
 
         let policy = InlinePolicy::default();
         let probe = FrontierProbeRunner { max_ready_frontier: core::sync::atomic::AtomicUsize::new(0) };
-        let seq = lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc).unwrap();
-        let par = lto_optimize_module_par(par_mod, &bank, &NoWeights, policy, shared, &probe).unwrap();
+        let seq = must_ok(lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc));
+        let par = must_ok(lto_optimize_module_par(par_mod, &bank, &NoWeights, policy, shared, &probe));
 
         assert_eq!(par.scc_count, 3, "leaf + 8-node recursive ring + root = 3 SCCs");
         assert_eq!(par.scc_count, seq.scc_count);
@@ -6402,7 +6407,7 @@ mod tests {
             assert_eq!(p.func.view().ops, s.func.view().ops);
             assert_eq!(p.func.view().data, s.func.view().data);
             assert_eq!(p.func.view().extra, s.func.view().extra);
-            verify(p.func.view()).unwrap();
+            must_ok(verify(p.func.view()));
         }
     }
 
@@ -6428,7 +6433,7 @@ mod tests {
         for i in 0..TOTAL {
             let mut b = [0u8; 32];
             b[0] = 0xD0;
-            b[1] = u8::try_from(i).unwrap();
+            b[1] = must_ok(u8::try_from(i));
             ids.push(BodyId(b));
         }
 
@@ -6439,10 +6444,10 @@ mod tests {
             let e = b.create_block(BlockKind::Normal);
             b.begin(e);
             let x = b.param(Ty::I64);
-            let k = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
+            let k = b.iconst(Ty::I64, must_ok(u128::try_from(i + 1)));
             let y = b.binary(Op::Add, Flags::NONE, x, k);
             b.ret(&[y]);
-            funcs.push(b.finish_checked().unwrap());
+            funcs.push(must_ok(b.finish_checked()));
         }
         for _ in 0..UNCHANGED_CALLERS {
             let mut b = Builder::<_, Full>::new_in(32, shared);
@@ -6454,7 +6459,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let r = b.call(Flags::NONE, ext_ref, sig, &[x]);
             b.ret(&[r]);
-            funcs.push(b.finish_checked().unwrap());
+            funcs.push(must_ok(b.finish_checked()));
         }
         for _ in 0..INLINED_CALLERS {
             let mut b = Builder::<_, Full>::new_in(32, shared);
@@ -6466,7 +6471,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let r = b.call(Flags::NONE, leaf_ref, sig, &[x]);
             b.ret(&[r]);
-            funcs.push(b.finish_checked().unwrap());
+            funcs.push(must_ok(b.finish_checked()));
         }
 
         struct MixedBank<'a> {
@@ -6496,8 +6501,8 @@ mod tests {
         }
 
         let policy = InlinePolicy::default();
-        let seq = lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc).unwrap();
-        let par = lto_optimize_module_par_with_watch(
+        let seq = must_ok(lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc));
+        let par = must_ok(lto_optimize_module_par_with_watch(
             par_mod,
             &bank,
             &NoWeights,
@@ -6505,8 +6510,7 @@ mod tests {
             shared,
             &SequentialLtoRunner,
             &NoopLtoNodeWatch,
-        )
-        .unwrap();
+        ));
 
         // Bit-identical sequential vs parallel output AND telemetry!
         assert_eq!(par.scc_count, seq.scc_count);
@@ -6552,7 +6556,7 @@ mod tests {
             assert_eq!(p.func.view().ops, s.func.view().ops);
             assert_eq!(p.func.view().data, s.func.view().data);
             assert_eq!(p.func.view().extra, s.func.view().extra);
-            verify(p.func.view()).unwrap();
+            must_ok(verify(p.func.view()));
         }
     }
 
@@ -6578,7 +6582,7 @@ mod tests {
                 bv = nb;
             }
             b.ret(&[bv]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
         assert!(work_func.view().len() >= 28 && work_func.view().len() <= 36);
 
@@ -6606,7 +6610,7 @@ mod tests {
             b.jump((hdr, &[ni, nacc]));
             b.begin(exit);
             b.ret(&[acc]);
-            (b.finish_checked().unwrap(), w_ref)
+            (must_ok(b.finish_checked()), w_ref)
         };
 
         // High-pressure loop caller: 20 live GPR parameters carried across `call work(acc)` ->
@@ -6644,7 +6648,7 @@ mod tests {
                 sum = b.binary(Op::Add, Flags::NONE, sum, p);
             }
             b.ret(&[sum]);
-            (b.finish_checked().unwrap(), w_ref)
+            (must_ok(b.finish_checked()), w_ref)
         };
 
         let work_id = BodyId([0x41; 32]);
@@ -6707,20 +6711,19 @@ mod tests {
             ModuleBody { id: high_id, func: high_func.view().to_func_in(alloc) },
             ModuleBody { id: work_id, func: work_func.view().to_func_in(alloc) },
         ];
-        let lto = lto_optimize_module_with_budget(
+        let lto = must_ok(lto_optimize_module_with_budget(
             &mut module,
             &bank,
             &NoWeights,
             base_policy,
             RegBudget::AARCH64,
             alloc,
-        )
-        .unwrap();
+        ));
 
         let opt_low = &lto.bodies[0];
         let opt_high = &lto.bodies[1];
-        verify(opt_low.func.view()).unwrap();
-        verify(opt_high.func.view()).unwrap();
+        must_ok(verify(opt_low.func.view()));
+        must_ok(verify(opt_high.func.view()));
 
         assert!(
             opt_low.read.contains(&work_id),
@@ -6741,8 +6744,8 @@ mod tests {
             "throttled high-pressure loop must retain its call to avoid spills"
         );
 
-        let before = eval::run_calls_in(low_func.view(), low_id, &[Val::Int(4)], 100_000, &bank, alloc).unwrap();
-        let after = eval::run_in(opt_low.func.view(), &[Val::Int(4)], 100_000, alloc).unwrap();
+        let before = must_ok(eval::run_calls_in(low_func.view(), low_id, &[Val::Int(4)], 100_000, &bank, alloc));
+        let after = must_ok(eval::run_in(opt_low.func.view(), &[Val::Int(4)], 100_000, alloc));
         assert_eq!(before, after);
     }
 
@@ -6762,7 +6765,7 @@ mod tests {
             let p = b.param(Ty::PTR);
             let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
             b.ret(&[v]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 2. Wrapper `mid_read(p: ptr, bias: i64) -> i64 { return leaf_read(p) + bias; }`
@@ -6787,7 +6790,7 @@ mod tests {
             let lv = b.call(Flags::NONE, lref, leaf_sig, &[p]);
             let sum = b.binary(Op::Add, Flags::NONE, lv, bias);
             b.ret(&[sum]);
-            (b.finish_checked().unwrap(), lref)
+            (must_ok(b.finish_checked()), lref)
         };
 
         // 3. Planted escaping control `leak_ptr(p: ptr, sink: ptr) { store p into sink; }`.
@@ -6802,7 +6805,7 @@ mod tests {
             let sink = b.param(Ty::PTR);
             b.store(Flags::NONE, p, sink, 0, MemAttrs::aligned(3));
             b.ret(&[]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 4. Good caller: allocates 16 bytes, stores `x`, passes `p` to `mid_read(p, 7)`, deallocs.
@@ -6837,7 +6840,7 @@ mod tests {
             let res = b.call(Flags::NONE, r_mid, mid_sig, &[p, c7]);
             let _ = b.call(Flags::NONE, r_dealloc, dealloc_sig, &[p]);
             b.ret(&[res]);
-            (b.finish_checked().unwrap(), r_alloc, r_dealloc, r_mid)
+            (must_ok(b.finish_checked()), r_alloc, r_dealloc, r_mid)
         };
 
         // 5. Escaping caller (planted control): passes `p` to `leak_ptr(p, sink)` -> MUST NOT promote!
@@ -6872,7 +6875,7 @@ mod tests {
             let _ = b.call(Flags::NONE, r_leak, leak_sig, &[p, sink]);
             let _ = b.call(Flags::NONE, r_dealloc, dealloc_sig, &[p]);
             b.ret(&[x]);
-            (b.finish_checked().unwrap(), r_alloc, r_dealloc, r_leak)
+            (must_ok(b.finish_checked()), r_alloc, r_dealloc, r_leak)
         };
 
         let leaf_id = BodyId([0x51; 32]);
@@ -6932,7 +6935,7 @@ mod tests {
             ModuleBody { id: leaf_id, func: leaf_func.view().to_func_in(alloc) },
             ModuleBody { id: leak_id, func: leak_func.view().to_func_in(alloc) },
         ];
-        let lto = lto_optimize_module_opt_with_alloc_classifier(
+        let lto = must_ok(lto_optimize_module_opt_with_alloc_classifier(
             &mut module,
             &bank,
             &NoWeights,
@@ -6958,8 +6961,7 @@ mod tests {
                 None
             },
             alloc,
-        )
-        .unwrap();
+        ));
 
         let opt_good = &lto.bodies[0];
         let opt_bad = &lto.bodies[1];
@@ -6977,7 +6979,7 @@ mod tests {
 
         // Good caller promoted alloc -> stack slot and elided dealloc (only `mid_read` call remains!).
         let gv = opt_good.func.view();
-        verify(gv).unwrap();
+        must_ok(verify(gv));
         let good_calls = (0..gv.len()).filter(|&i| gv.op(i) == Op::Call).count();
         assert_eq!(good_calls, 1, "alloc + dealloc must be promoted/elided, leaving only mid_read");
         assert!(
@@ -6987,7 +6989,7 @@ mod tests {
 
         // Planted control: bad caller still has alloc + leak_ptr + dealloc (3 calls, 0 SlotAddr).
         let bv = opt_bad.func.view();
-        verify(bv).unwrap();
+        must_ok(verify(bv));
         let bad_calls = (0..bv.len()).filter(|&i| bv.op(i) == Op::Call).count();
         assert_eq!(bad_calls, 3, "escaping allocation passed to leak_ptr must NOT be promoted");
         assert!(
@@ -7011,7 +7013,7 @@ mod tests {
             let c = b.iconst(Ty::I64, delta);
             let r = b.binary(Op::Add, Flags::NONE, x, c);
             b.ret(&[r]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
         let f0 = build_target(10);
         let f1 = build_target(20);
@@ -7037,7 +7039,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let r = b.call_indirect(Flags::NONE, fp, fn_sig, &[x]);
             b.ret(&[r]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // Helper taking addresses of all 3 implementers so whole-program CHA discovers all 3.
@@ -7061,7 +7063,7 @@ mod tests {
             let s1 = b.select(Flags::NONE, is1, p1, p2);
             let res = b.select(Flags::NONE, is0, p0, s1);
             b.ret(&[res]);
-            (b.finish_checked().unwrap(), rf0, rf1, rf2)
+            (must_ok(b.finish_checked()), rf0, rf1, rf2)
         };
 
         let f0_id = BodyId([0x60; 32]);
@@ -7121,7 +7123,7 @@ mod tests {
             ModuleBody { id: f1_id, func: f1.view().to_func_in(alloc) },
             ModuleBody { id: f2_id, func: f2.view().to_func_in(alloc) },
         ];
-        let lto = lto_optimize_module_opt(
+        let lto = must_ok(lto_optimize_module_opt(
             &mut module,
             &bank,
             &NoWeights,
@@ -7135,11 +7137,10 @@ mod tests {
                 ..OptLtoOpts::default()
             },
             alloc,
-        )
-        .unwrap();
+        ));
 
         let dv = lto.bodies[0].func.view();
-        verify(dv).unwrap();
+        must_ok(verify(dv));
         assert!(
             (0..dv.len()).any(|i| dv.op(i) == Op::Switch),
             "3-target whole-program site must defunctionalize into dense Op::Switch"

@@ -409,18 +409,19 @@ fn leader_of(leader: &mut [usize], mut at: usize) -> Option<usize> {
 #[cfg(test)]
 #[test]
 fn saturated_profile_weights_cannot_wrap_the_density_comparison() {
+    use crate::test_support::must_ok;
     let heap = blaze_own::testing::heap().alloc();
     let config = Config { hot_bytes: u64::MAX, align: 1, max_cluster: u64::MAX };
-    let mut promote = with alloc = heap { Promote::new(2, heat::Config { bound: 1 }, config).expect("promotion") };
+    let mut promote = with alloc = heap { must_ok(Promote::new(2, heat::Config { bound: 1 }, config), "promotion") };
     let caller = SlotId(0);
     let callee = SlotId(1);
     promote.samples[0] = u64::MAX;
     promote.samples[1] = u64::MAX;
     with alloc = heap { promote.edges.0.insert((callee, caller), u64::MAX); }
-    promote.ready(caller, CodeRef([1; 32]), u64::MAX - 1).expect("caller");
-    promote.ready(callee, CodeRef([2; 32]), 1).expect("callee");
+    must_ok(promote.ready(caller, CodeRef([1; 32]), u64::MAX - 1), "caller");
+    must_ok(promote.ready(callee, CodeRef([2; 32]), 1), "callee");
     let mut out = GuardedVec::new_in(heap);
-    promote.place(&mut out).expect("exact fit");
+    must_ok(promote.place(&mut out), "exact fit");
     assert_eq!(out[0].slot, caller);
     assert_eq!(out[1].slot, callee);
     assert_eq!(promote.used(), u64::MAX);

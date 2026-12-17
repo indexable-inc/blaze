@@ -1115,11 +1115,12 @@ fn match_and_or_not_select<E: VerifiedRuleEnv>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MASTER_SOUNDNESS_THEOREM, VERIFIED_AIR_REWRITE_RULES};
+    use crate::simplify::sound_tests::must_ok_msg;
     use crate::builder::{Builder, Param, Variadic};
     use crate::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
     use crate::func::{BlockKind, Conv};
-    use crate::{IntCond, Op, Ty};
+    use crate::{Flags, IntCond, Op, Ty};
     use blaze_own::testing::heap;
 
     use super::super::{RuleFuel, apply_rules_owned as apply_rules};
@@ -1169,10 +1170,9 @@ mod tests {
         let zero = b.iconst(Ty::I64, 0);
         let res = b.binary(Op::Add, Flags::NUW, recombined, zero);
         b.ret(&[res]);
-        let func = b.finish_verified().expect("valid func").into_func();
+        let func = must_ok_msg(b.finish_verified(), "valid func").into_func();
 
-        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
-            .expect("apply_rules");
+        let out = must_ok_msg(apply_rules(func.view(), RuleFuel::default(), alloc), "apply_rules");
         assert!(out.changed, "verified rules must fire");
         assert!(
             out.stats.verified_rules_applied >= 4,
@@ -1188,8 +1188,8 @@ mod tests {
         ];
         for &(vx, vy) in cases {
             let args = [LirVal::Int(u128::from(vx)), LirVal::Int(u128::from(vy))];
-            let before = lir_run_in(func.view(), &args, 10_000, alloc).expect("eval before");
-            let after = lir_run_in(out.func.view(), &args, 10_000, alloc).expect("eval after");
+            let before = must_ok_msg(lir_run_in(func.view(), &args, 10_000, alloc), "eval before");
+            let after = must_ok_msg(lir_run_in(out.func.view(), &args, 10_000, alloc), "eval after");
             assert_eq!(before, after);
             match after {
                 LirOutcome::Returned(vals) => {
@@ -1221,16 +1221,15 @@ mod tests {
         b.assume(assume_cmp);
         let checked_cmp = b.icmp(IntCond::Ult, i, n);
         b.ret(&[checked_cmp]);
-        let func = b.finish_verified().expect("valid assume func").into_func();
+        let func = must_ok_msg(b.finish_verified(), "valid assume func").into_func();
 
-        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
-            .expect("apply_rules");
+        let out = must_ok_msg(apply_rules(func.view(), RuleFuel::default(), alloc), "apply_rules");
         assert!(out.changed);
         assert!(out.stats.verified_rules_applied >= 1);
         let args = [LirVal::Int(3), LirVal::Int(10)];
         assert_eq!(
-            lir_run_in(func.view(), &args, 10_000, alloc).expect("eval before"),
-            lir_run_in(out.func.view(), &args, 10_000, alloc).expect("eval after"),
+            must_ok_msg(lir_run_in(func.view(), &args, 10_000, alloc), "eval before"),
+            must_ok_msg(lir_run_in(out.func.view(), &args, 10_000, alloc), "eval after"),
         );
     }
 }

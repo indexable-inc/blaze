@@ -71,6 +71,7 @@ impl FrameLayout {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok_msg, must_some_msg};
     use super::{Frame, FrameLayout};
 
     #[test]
@@ -91,9 +92,9 @@ mod tests {
         for x_pairs in 0..=0x1f {
             for d_pairs in 0..=0xf {
                 let frame = Frame { x_pairs, d_pairs };
-                let saved = u32::try_from(frame.pairs().count()).expect("AArch64 pair count");
+                let saved = must_ok_msg(u32::try_from(frame.pairs().count()), "AArch64 pair count");
                 for (locals, pad) in [(0, 0), (64, 0), (4096, 240)] {
-                    let layout = FrameLayout::framed(frame, locals, pad).expect("valid frame");
+                    let layout = must_some_msg(FrameLayout::framed(frame, locals, pad), "valid frame");
                     assert_eq!(layout.unwind_frame, Some(frame));
                     assert_eq!(layout.pair_count(), saved + 1);
                     assert_eq!(u32::from(layout.saved_below_fp()), saved * 16);
@@ -108,7 +109,7 @@ mod tests {
     fn frames_reject_unencodable_pairs_and_overflow() {
         let frame = Frame { x_pairs: 1, d_pairs: 2 };
         let limit = u32::MAX - 48;
-        assert_eq!(FrameLayout::framed(frame, limit, 0).expect("fits").stack_drop.bytes(), u32::MAX);
+        assert_eq!(must_some_msg(FrameLayout::framed(frame, limit, 0), "fits").stack_drop.bytes(), u32::MAX);
         assert!(FrameLayout::framed(frame, limit + 1, 0).is_none());
         assert!(FrameLayout::framed(frame, limit, 1).is_none());
         assert!(FrameLayout::framed(Frame::PLAIN, u32::MAX, 0).is_none());

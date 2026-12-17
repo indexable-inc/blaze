@@ -1296,14 +1296,21 @@ fn bounds_violation(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AccessKind, AffineAccess, AffineConstraint, AffineExpr, Alloc, ByteAccess, DropWith,
+        Feasibility, LinearGuard, LoopDomain, MAX_DIMS, MAX_PARAMS, PermutableBandProof,
+        PolyhedralError, Row, Solver, SolverBudget, SolverPolicy, Vec, affine_in_bounds, fmt,
+        fusion_independent, prove_band, prove_bounds, prove_bounds_in_range, prove_level_independence,
+        prove_levels, prove_loop_independence, prove_permutable_band, push_row,
+    };
+    use crate::tests::{must_ok, must_some};
     use blaze_own::testing::{TestHeap, heap};
     use blaze_sim::{Broken, Config, Tape};
 
     fn rect(extents: &[i64]) -> LoopDomain {
-        let mut domain = LoopDomain::new(u8::try_from(extents.len()).unwrap(), 0).unwrap();
+        let mut domain = must_ok(LoopDomain::new(must_ok(u8::try_from(extents.len())), 0));
         for (dim, &extent) in extents.iter().enumerate() {
-            domain.add_rect_bound(dim, 0, extent).unwrap();
+            must_ok(domain.add_rect_bound(dim, 0, extent));
         }
         domain
     }
@@ -1316,12 +1323,12 @@ mod tests {
             let i = AffineExpr::var(0);
             let one = AffineExpr::constant(1);
             let write = AffineAccess::write_1d(0, i);
-            let independent = prove_loop_independence(&domain, &[write]).unwrap();
+            let independent = must_ok(prove_loop_independence(&domain, &[write]));
             assert!(independent.is_fully_independent());
             assert!(independent.can_vectorize(0) && independent.can_parallelize(0));
             for accesses in [
-                [write, AffineAccess::read_1d(0, i.checked_sub(one).unwrap())],
-                [write, AffineAccess::read_1d(0, i.checked_add(one).unwrap())],
+                [write, AffineAccess::read_1d(0, must_some(i.checked_sub(one)))],
+                [write, AffineAccess::read_1d(0, must_some(i.checked_add(one)))],
             ] {
                 assert_eq!(
                     prove_loop_independence(&domain, &accesses),
@@ -1333,12 +1340,12 @@ mod tests {
                 prove_loop_independence(&domain, &[waw]),
                 Err(PolyhedralError::DependenceFound { level: 0 }),
             );
-            let even = i.scale(2).unwrap();
+            let even = must_some(i.scale(2));
             let disjoint = [
                 AffineAccess::write_1d(0, even),
-                AffineAccess::read_1d(0, even.checked_add(one).unwrap()),
+                AffineAccess::read_1d(0, must_some(even.checked_add(one))),
             ];
-            assert!(prove_loop_independence(&domain, &disjoint).unwrap().is_fully_independent());
+            assert!(must_ok(prove_loop_independence(&domain, &disjoint)).is_fully_independent());
         }
     }
 
@@ -1395,7 +1402,7 @@ mod tests {
         let one = AffineExpr::constant(1);
         [
             AffineAccess::write_2d(0, i, j),
-            AffineAccess::read_2d(0, i.checked_sub(one).unwrap(), j.checked_add(one).unwrap()),
+            AffineAccess::read_2d(0, must_some(i.checked_sub(one)), must_some(j.checked_add(one))),
         ]
     }
 
@@ -1410,29 +1417,29 @@ mod tests {
                 AffineAccess::write_2d(2, m, n),
             ];
             let domain = rect(&[4, 5, 6]);
-            let independent = prove_level_independence(&domain, &gemm, 0b011).unwrap();
+            let independent = must_ok(prove_level_independence(&domain, &gemm, 0b011));
             assert_eq!(independent.independent_mask(), 0b011);
             assert!(!independent.is_level_independent(2));
             assert_eq!(
                 prove_loop_independence(&domain, &gemm),
                 Err(PolyhedralError::DependenceFound { level: 2 }),
             );
-            let band = PermutableBandProof::from_independence(independent, 0, 1).unwrap();
+            let band = must_some(PermutableBandProof::from_independence(independent, 0, 1));
             assert!(band.covers(0, 1));
 
             let [i, j] = [0, 1].map(AffineExpr::var);
             let one = AffineExpr::constant(1);
             let wavefront = [
                 AffineAccess::write_2d(0, i, j),
-                AffineAccess::read_2d(0, i.checked_sub(one).unwrap(), j),
-                AffineAccess::read_2d(0, i, j.checked_sub(one).unwrap()),
+                AffineAccess::read_2d(0, must_some(i.checked_sub(one)), j),
+                AffineAccess::read_2d(0, i, must_some(j.checked_sub(one))),
             ];
             let domain = rect(&[5, 5]);
             assert_eq!(
                 prove_loop_independence(&domain, &wavefront),
                 Err(PolyhedralError::DependenceFound { level: 0 }),
             );
-            assert!(prove_permutable_band(&domain, &wavefront, 0, 1).unwrap().covers(0, 1));
+            assert!(must_ok(prove_permutable_band(&domain, &wavefront, 0, 1)).covers(0, 1));
             assert_eq!(
                 prove_permutable_band(&domain, &anti_diagonal(), 0, 1),
                 Err(PolyhedralError::NotPermutable { outer: 0, inner: 1 }),
@@ -1447,19 +1454,19 @@ mod tests {
         use crate::{BlockKind, Builder, IntCond, Op, Ty};
 
         let [i, j] = [0, 1].map(AffineExpr::var);
-        let n = AffineExpr::param(0).unwrap();
-        let mut domain = LoopDomain::new(2, 1).unwrap();
-        domain.add_param_bound(0, 0, 9).unwrap();
+        let n = must_ok(AffineExpr::param(0));
+        let mut domain = must_ok(LoopDomain::new(2, 1));
+        must_ok(domain.add_param_bound(0, 0, 9));
         for constraint in [
             AffineConstraint::var_ge(0, 0),
             AffineConstraint::lt(i, n),
             AffineConstraint::var_ge(1, 0),
             AffineConstraint::lt(j, i),
         ] {
-            domain.add_constraint(constraint.unwrap()).unwrap();
+            must_ok(domain.add_constraint(must_some(constraint)));
         }
         let alloc = heap().alloc();
-        let proof = with alloc = alloc { prove_bounds_in_range(&domain, &j, &n) }.unwrap();
+        let proof = with alloc = alloc { must_ok(prove_bounds_in_range(&domain, &j, &n)) };
         assert_eq!(proof.depth(), 2);
         assert_eq!(
             with alloc = alloc { prove_bounds_in_range(&domain, &i, &i) },
@@ -1476,12 +1483,12 @@ mod tests {
         let len = builder.iconst(Ty::I64, 8);
         let comparison = proof.emit_assume(&mut builder, idx, len);
         builder.ret(&[idx]);
-        let verified = builder.finish_verified().unwrap();
+        let verified = must_ok(builder.finish_verified());
         let view = verified.view();
         let pos = crate::index(view.data[comparison.index()]);
         assert_eq!(view.op(comparison.index()), Op::Icmp);
         assert_eq!(&view.extra[pos..pos + 3], &[IntCond::Ult.word(), idx.0, len.0]);
-        let assume = (0..view.len()).find(|&inst| view.op(inst) == Op::Assume).unwrap();
+        let assume = must_some((0..view.len()).find(|&inst| view.op(inst) == Op::Assume));
         assert_eq!(view.data[assume], comparison.0);
     }
 
@@ -1530,22 +1537,22 @@ mod tests {
     #[test]
     fn deepest_paired_domain_shares_all_symbolic_parameters() {
         assert_eq!(AffineExpr::param(MAX_PARAMS), Err(PolyhedralError::DimensionMismatch));
-        let depth = u8::try_from(MAX_DIMS).unwrap();
-        let mut domain = LoopDomain::new(depth, u8::try_from(MAX_PARAMS).unwrap()).unwrap();
+        let depth = must_ok(u8::try_from(MAX_DIMS));
+        let mut domain = must_ok(LoopDomain::new(depth, must_ok(u8::try_from(MAX_PARAMS))));
         for axis in 0..MAX_DIMS {
-            domain.add_rect_bound(axis, 0, 2).unwrap();
+            must_ok(domain.add_rect_bound(axis, 0, 2));
         }
         for param in 0..MAX_PARAMS {
-            domain.add_param_bound(param, 0, 3).unwrap();
+            must_ok(domain.add_param_bound(param, 0, 3));
         }
         let innermost = AffineExpr::var(MAX_DIMS - 1);
-        let last_param = AffineExpr::param(MAX_PARAMS - 1).unwrap();
-        let subscript = innermost.checked_add(last_param).unwrap();
+        let last_param = must_ok(AffineExpr::param(MAX_PARAMS - 1));
+        let subscript = must_some(innermost.checked_add(last_param));
         let mut access = [AffineAccess::write_1d(0, subscript)];
         let alloc = heap().alloc();
         with alloc = alloc {
             let mask = 1 << (MAX_DIMS - 1);
-            let proof = prove_level_independence(&domain, &access, mask).unwrap();
+            let proof = must_ok(prove_level_independence(&domain, &access, mask));
             assert_eq!(proof.independent_mask(), mask);
             access[0] = AffineAccess::write_1d(0, last_param);
             assert_eq!(
@@ -1658,7 +1665,7 @@ mod tests {
             for j in 0..nj {
                 for k in 0..nk {
                     let point = [i, j, k];
-                    if domain.contains(&point[..depth], &[]).unwrap() {
+                    if must_some(domain.contains(&point[..depth], &[])) {
                         points[count] = point;
                         count += 1;
                     }
@@ -1669,19 +1676,19 @@ mod tests {
         let mut facts = LatticeFacts { carried: 0, backward: [0; 3], bounds_safe: true };
         for left in &points[..count] {
             let left = &left[..depth];
-            let value = idx.eval(left, &[]).unwrap();
-            facts.bounds_safe &= (0..len.eval(left, &[]).unwrap()).contains(&value);
+            let value = must_some(idx.eval(left, &[]));
+            facts.bounds_safe &= (0..must_some(len.eval(left, &[]))).contains(&value);
             for right in &points[..count] {
                 let right = &right[..depth];
                 if left >= right {
                     continue;
                 }
-                let p = left.iter().zip(right).position(|(i, j)| i != j).unwrap();
+                let p = must_some(left.iter().zip(right).position(|(i, j)| i != j));
                 let aliases = accesses.iter().any(|a| {
                     accesses.iter().any(|b| {
                         a.array_id == b.array_id
                             && (a.kind == AccessKind::Write || b.kind == AccessKind::Write)
-                            && a.eval(left, &[]).unwrap() == b.eval(right, &[]).unwrap()
+                            && must_some(a.eval(left, &[])) == must_some(b.eval(right, &[]))
                     })
                 });
                 if aliases {
@@ -1747,8 +1754,8 @@ mod tests {
         let [i, j, k] = [0, 1, 2].map(AffineExpr::var);
         if tape.bool("coupled domain") && depth > 1 {
             let offset = AffineExpr::constant(tape.int_in(-1_i64..=2, "coupled offset"));
-            let constraint = AffineConstraint::le(j, i.checked_add(offset).unwrap()).unwrap();
-            domain.add_constraint(constraint).unwrap();
+            let constraint = must_some(AffineConstraint::le(j, must_some(i.checked_add(offset))));
+            must_ok(domain.add_constraint(constraint));
         }
         let accesses = [(); 2].map(|()| {
             let array = tape.int_in(0_u32..=1, "array");
@@ -1767,7 +1774,7 @@ mod tests {
         };
         compare_with_lattice(&domain, extents, &accesses, idx, len, policy)?;
 
-        let separable = [AffineAccess::write_nd(0, &[i, j, k][..dims]).unwrap()];
+        let separable = [must_ok(AffineAccess::write_nd(0, &[i, j, k][..dims]))];
         let full_mask = (1 << depth) - 1;
         if prove_levels(&domain, &separable, full_mask, policy).is_err()
             || (depth > 1 && prove_band(&domain, &separable, 0, depth - 1, policy).is_err())
@@ -1802,7 +1809,7 @@ mod tests {
         let four = AffineExpr::constant(4);
         let domain = rect(&[4]);
         let reverse_raw = [
-            AffineAccess::read_1d(0, i.checked_sub(one).unwrap()),
+            AffineAccess::read_1d(0, must_some(i.checked_sub(one))),
             AffineAccess::write_1d(0, i),
         ];
         compare_with_lattice(&domain, [4, 1, 1], &reverse_raw, i, four, policy)?;

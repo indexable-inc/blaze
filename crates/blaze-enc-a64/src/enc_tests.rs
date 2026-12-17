@@ -310,7 +310,9 @@ fn new_encodings() {
 
 #[test]
 fn aarch64_spectre_instruction_encodings_match_arm_arm_bit_for_bit() {
-    use crate::aarch64_spectre::*;
+    use crate::aarch64_spectre::{
+        BTI_C, BTI_J, BTI_JC, CSDB, MSR_SSBS_0, MSR_SSBS_1, SB, encode_csel_x,
+    };
     // Exact ARMv8 Architecture Reference Manual encodings:
     // HINT #imm7 is `0xD503_201F | (imm7 << 5)` where imm7 = (CRm:op2).
     assert_eq!(CSDB, 0xD503_201F | (20 << 5));

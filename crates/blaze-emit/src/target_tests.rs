@@ -8,6 +8,7 @@
 //! as 0xd503203f". Without pass/target.rs the emitter returns `EmitError::Unsupported` "a target
 //! intrinsic" for these operations.
 
+use crate::test_support::must_ok_msg;
 use std::alloc::Global;
 
 use blaze_lir::{
@@ -31,7 +32,7 @@ fn calling(name: &str, imm: u128) -> Func<Global> {
     let imm = b.iconst(Ty::I32, imm);
     b.target_intrinsic(id, &[imm]);
     b.ret(&[x]);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -45,7 +46,7 @@ const ISA: Isa = Isa { arch: Arch::Arm64, lse: true, os: Os::MacOs };
 fn public_emit_refuses_non_arm64_targets() {
     let func = crate::tests::one(&[Ty::I64], Ty::I64, |_, args| args[0]);
     for arch in [Arch::X86_64, Arch::Nvptx64, Arch::Amdgpu] {
-        let verified = blaze_lir::verify(func.view()).expect("valid identity function");
+        let verified = must_ok_msg(blaze_lir::verify(func.view()), "valid identity function");
         let mut code = Code::new_in(Global);
         let result = emit(verified, &[], Isa { arch, ..ISA }, &mut code);
         assert!(matches!(result, Err(EmitError::Record { .. })), "{arch:?}: {result:?}");
@@ -65,7 +66,7 @@ fn isb_and_hint_encode_and_run() {
         ("llvm.aarch64.dsb", 15, 0xd503_3f9f, "dsb #15"),
     ] {
         let func = calling(name, imm);
-        let code = emitted_for(func.view(), &[], ISA).expect("a target intrinsic emits");
+        let code = must_ok_msg(emitted_for(func.view(), &[], ISA), "a target intrinsic emits");
         assert_eq!(words(&code.bytes).filter(|&w| w == want).count(), 1, "{text}: one word {want:#010x}");
         // The instruction runs here and changes no register the function returns.
         let exec = run::place(&code, |_| unreachable!());
@@ -91,5 +92,5 @@ fn an_unknown_name_or_a_wide_immediate_is_refused() {
     assert_eq!(refused(&calling("llvm.aarch64.isb", 16)), past);
     assert_eq!(refused(&calling("llvm.aarch64.hint", 128)), past);
     // The field's edge is accepted.
-    emitted_for(calling("llvm.aarch64.hint", 127).view(), &[], ISA).expect("hint #127 emits");
+    must_ok_msg(emitted_for(calling("llvm.aarch64.hint", 127).view(), &[], ISA), "hint #127 emits");
 }

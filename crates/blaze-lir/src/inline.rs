@@ -3203,7 +3203,13 @@ fn emit<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Allocator, Block, BlockKind, Bodies, BodyId, FnSummary, Func, GuardedVec, Inline,
+        InlinePolicy, MAX_CALLER_BLOCKS, MAX_CALLER_INSTS, NoWeights, Op, ParamFactsRec, ParamKind,
+        RefId, RefKind, SiteWeights, TINY_INSTS, TRIVIAL, Ty, Vec, View, block_of_inst, cap,
+        guard_vec, inline_guided, inline_guided_with_cache, inline_trivial, new_map, verify,
+    };
+    use crate::tests::{must_ok, must_ok_msg, must_some_msg};
     use crate::{
         Flags, IntCond,
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
@@ -3254,7 +3260,7 @@ mod tests {
         b.store(Flags::NONE, new, src, 0, MemAttrs::aligned(3));
         b.bulk(Op::Memmove, Flags::NONE, p, src, len, MemAttrs { src_align: 3, ..MemAttrs::aligned(3) });
         b.ret(old.as_slice());
-        let callee = b.finish_checked().expect("slot writer builds");
+        let callee = must_ok_msg(b.finish_checked(), "slot writer builds");
 
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[], &result);
@@ -3274,7 +3280,7 @@ mod tests {
         let current = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
         let value = if byval { b.binary(Op::Add, Flags::NONE, old, current) } else { current };
         b.ret(&[value]);
-        let caller = b.finish_checked().expect("slot caller builds");
+        let caller = must_ok_msg(b.finish_checked(), "slot caller builds");
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
@@ -3282,13 +3288,13 @@ mod tests {
         let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), target, body_id(2)));
         let bank = LocalBank { bodies, links };
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ).expect("inline slot writer");
+        ), "inline slot writer");
         assert_eq!(guided.read[..], [body_id(2)]);
         assert!(!guided.func.ops.contains(&Op::Call.to_byte()));
         assert_eq!(guided.func.ops.contains(&Op::Memcpy.to_byte()), byval);
-        verify::verify_in(guided.func.view(), alloc).expect("inlined slot write verifies");
+        must_ok_msg(verify::verify_in(guided.func.view(), alloc), "inlined slot write verifies");
         guided.func
     }
 
@@ -3297,13 +3303,16 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let out = inline_slot_write(ParamKind::Sret, alloc);
-        let scalar = crate::simplify::memssa::scalarize_small_memops(out.view(), alloc)
-            .expect("scalarization succeeds").expect("the caller's constant copy length is visible");
+        let scalar = must_ok_msg(
+            crate::simplify::memssa::scalarize_small_memops(out.view(), alloc),
+            "scalarization succeeds",
+        );
+        let scalar = must_some_msg(scalar, "the caller's constant copy length is visible");
         assert!(!scalar.ops.contains(&Op::Memmove.to_byte()));
-        let promoted = crate::simplify::scalar_replace(scalar.view(), alloc).expect("SROA succeeds");
-        verify::verify_in(promoted.view(), alloc).expect("promoted return verifies");
+        let promoted = must_ok_msg(crate::simplify::scalar_replace(scalar.view(), alloc), "SROA succeeds");
+        must_ok_msg(verify::verify_in(promoted.view(), alloc), "promoted return verifies");
         assert!(promoted.view().slots.is_empty());
-        let outcome = run_in(promoted.view(), &[], TEST_FUEL, alloc).expect("promoted return runs");
+        let outcome = must_ok_msg(run_in(promoted.view(), &[], TEST_FUEL, alloc), "promoted return runs");
         assert!(matches!(outcome, Outcome::Returned(values) if values[..] == [Val::Int(42)]));
     }
 
@@ -3312,17 +3321,20 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let out = inline_slot_write(ParamKind::Byval, alloc);
-        let outcome = run_in(out.view(), &[], TEST_FUEL, alloc).expect("inlined byval runs");
+        let outcome = must_ok_msg(run_in(out.view(), &[], TEST_FUEL, alloc), "inlined byval runs");
         // The callee reads 7 from its copy and the caller still reads 7 after the write.
         assert!(matches!(outcome, Outcome::Returned(values) if values[..] == [Val::Int(14)]));
-        let scalar = crate::simplify::memssa::scalarize_small_memops(out.view(), alloc)
-            .expect("scalarization succeeds").expect("both constant copies scalarize");
+        let scalar = must_ok_msg(
+            crate::simplify::memssa::scalarize_small_memops(out.view(), alloc),
+            "scalarization succeeds",
+        );
+        let scalar = must_some_msg(scalar, "both constant copies scalarize");
         assert!(!scalar.ops.contains(&Op::Memcpy.to_byte()));
         assert!(!scalar.ops.contains(&Op::Memmove.to_byte()));
-        let promoted = crate::simplify::scalar_replace(scalar.view(), alloc).expect("SROA succeeds");
-        verify::verify_in(promoted.view(), alloc).expect("promoted byval verifies");
+        let promoted = must_ok_msg(crate::simplify::scalar_replace(scalar.view(), alloc), "SROA succeeds");
+        must_ok_msg(verify::verify_in(promoted.view(), alloc), "promoted byval verifies");
         assert!(promoted.view().slots.is_empty());
-        let after = run_in(promoted.view(), &[], TEST_FUEL, alloc).expect("promoted byval runs");
+        let after = must_ok_msg(run_in(promoted.view(), &[], TEST_FUEL, alloc), "promoted byval runs");
         assert!(matches!(after, Outcome::Returned(values) if values[..] == [Val::Int(14)]));
     }
 
@@ -3351,7 +3363,7 @@ mod tests {
             b.begin(entry);
             let _ptr = b.param(Ty::PTR);
             b.ret(&[]);
-            let callee = b.finish_checked().expect("memory callee builds");
+            let callee = must_ok_msg(b.finish_checked(), "memory callee builds");
 
             let mut b = Builder::<_, Full>::new_in(32, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
@@ -3363,18 +3375,18 @@ mod tests {
             let src = b.param(Ty::PTR);
             let _call = b.call(Flags::NONE, target, call_sig, &[src]);
             b.ret(&[]);
-            let caller = b.finish_checked().expect("memory caller builds");
+            let caller = must_ok_msg(b.finish_checked(), "memory caller builds");
             let mut bodies = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(1), caller));
             bodies.push((body_id(2), callee));
             let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
-            let guided = inline_guided(
+            let guided = must_ok_msg(inline_guided(
                 bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-            ).expect("memory call plan");
+            ), "memory call plan");
             let out = guided.func.view();
-            verify::verify_in(out, alloc).expect("memory call verifies");
+            must_ok_msg(verify::verify_in(out, alloc), "memory call verifies");
             assert_eq!(out.ops.contains(&Op::Call.to_byte()), !expected);
             assert_eq!(out.ops.contains(&Op::Memcpy.to_byte()), expected);
             assert_eq!(out.slots.len(), usize::from(expected));
@@ -3414,7 +3426,7 @@ mod tests {
             let next_p = b.ptr_add(Flags::INBOUNDS, p, eight);
             let next_len = b.binary(Op::Sub, Flags::NONE, len, one);
             b.ret(&[next_p, next_len]);
-            b.finish_checked().expect("wide_wrap builds")
+            must_ok_msg(b.finish_checked(), "wide_wrap builds")
         };
 
         // Caller: `caller(x: i64, y: i64, len: i64) -> i64`
@@ -3451,7 +3463,7 @@ mod tests {
             let loaded_y = b.load(Ty::I64, Flags::NONE, p2, 0, MemAttrs::aligned(3));
             let sum = b.binary(Op::Add, Flags::NONE, loaded_y, len2);
             b.ret(&[sum]);
-            b.finish_checked().expect("caller builds")
+            must_ok_msg(b.finish_checked(), "caller builds")
         };
 
         // The inner pair's instruction number is past the end of this root.
@@ -3468,7 +3480,7 @@ mod tests {
             let len = b.param(Ty::I64);
             let sum = b.call(Flags::NONE, target, sig, &[x, y, len]);
             b.ret(&[sum]);
-            b.finish_checked().expect("outer wrapper builds")
+            must_ok_msg(b.finish_checked(), "outer wrapper builds")
         };
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
@@ -3479,38 +3491,39 @@ mod tests {
         links.push((body_id(3), RefId(0), body_id(1)));
         let bank = LocalBank { bodies, links };
 
-        let nested = inline_guided(
+        let nested = must_ok_msg(inline_guided(
             bank.bodies[2].1.view(), body_id(3), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ).expect("nested multi-return inline");
+        ), "nested multi-return inline");
         let nested_view = nested.func.view();
-        verify::verify_in(nested_view, alloc).expect("nested multi-return output verifies");
+        must_ok_msg(verify::verify_in(nested_view, alloc), "nested multi-return output verifies");
         assert_eq!(nested.read[..], [body_id(1), body_id(2)]);
         assert!((0..nested_view.len()).all(|i| !matches!(nested_view.op(i), Op::Call | Op::Project)));
 
         let root_view = bank.bodies[0].1.view();
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             root_view,
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("multi-return inline_guided succeeds");
+        ), "multi-return inline_guided succeeds");
 
         let out_view = guided.func.view();
         assert_eq!(guided.read[..], [body_id(2)]);
         assert_eq!((0..out_view.len()).filter(|&i| out_view.op(i) == Op::Call).count(), 0);
         assert_eq!((0..out_view.len()).filter(|&i| out_view.op(i) == Op::Project).count(), 0);
-        verify::verify_in(out_view, alloc).expect("inlined multi-return func verifies");
+        must_ok_msg(verify::verify_in(out_view, alloc), "inlined multi-return func verifies");
 
         for (x, y, len) in [(10u128, 42u128, 5u128), (0, 99, 1), (7, 1000, 123)] {
             let args = [Val::Int(x), Val::Int(y), Val::Int(len)];
-            let before = run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc)
-                .expect("original runs");
-            let after = run_in(out_view, &args, TEST_FUEL, alloc).expect("inlined runs");
+            let before = must_ok_msg(
+                run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc),
+                "original runs",
+            );
+            let after = must_ok_msg(run_in(out_view, &args, TEST_FUEL, alloc), "inlined runs");
             assert_eq!(after, before);
-            assert_eq!(run_in(nested_view, &args, TEST_FUEL, alloc).expect("nested runs"), before);
+            assert_eq!(must_ok_msg(run_in(nested_view, &args, TEST_FUEL, alloc), "nested runs"), before);
             assert_eq!(after, Outcome::<_>::Returned({
                 let mut v = Vec::new_in(alloc);
                 v.push(Val::Int(y + (len - 1)));
@@ -3547,7 +3560,7 @@ mod tests {
             let cmp = b.icmp(IntCond::Ult, va, vb);
             let byte = b.convert(Op::Zext, Flags::NONE, Ty::I8, cmp);
             b.ret(&[byte]);
-            b.finish_checked().expect("lt builds")
+            must_ok_msg(b.finish_checked(), "lt builds")
         };
 
         // Mid callee: `min(self: i64, other: i64) -> i64`
@@ -3585,7 +3598,7 @@ mod tests {
             let cond = b.icmp(IntCond::Ne, is_lt, zero);
             let chosen = b.select(Flags::NONE, cond, other_v, self_v);
             b.ret(&[chosen]);
-            b.finish_checked().expect("min builds")
+            must_ok_msg(b.finish_checked(), "min builds")
         };
 
         // Caller: `caller(x: i64, y: i64) -> i64` calls `min(x, y)`.
@@ -3605,7 +3618,7 @@ mod tests {
             let y = b.param(Ty::I64);
             let m = b.call(Flags::NONE, min_ref, sig, &[x, y]);
             b.ret(&[m]);
-            b.finish_checked().expect("caller builds")
+            must_ok_msg(b.finish_checked(), "caller builds")
         };
 
         // Also build an `Op::Invoke` variant of `caller` (e.g. under `panic = unwind` with cleanup pad)
@@ -3632,7 +3645,7 @@ mod tests {
             b.resume(exn);
             b.begin(normal);
             b.ret(&[m]);
-            b.finish_checked().expect("invoke_caller builds")
+            must_ok_msg(b.finish_checked(), "invoke_caller builds")
         };
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
@@ -3648,26 +3661,27 @@ mod tests {
 
         // 1. Direct `Op::Call`: both `min` and nested `lt` inline completely.
         let root_view = bank.bodies[0].1.view();
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             root_view,
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("nested inline_guided succeeds");
+        ), "nested inline_guided succeeds");
 
         let out_view = guided.func.view();
         assert_eq!(guided.read[..], [body_id(2), body_id(3)]);
         assert_eq!((0..out_view.len()).filter(|&i| out_view.op(i) == Op::Call).count(), 0);
-        verify(out_view).expect("nested inlined func verifies");
+        must_ok_msg(verify(out_view), "nested inlined func verifies");
 
         for (x, y) in [(10u128, 3u128), (3, 10), (7, 7), (0, u128::from(u64::MAX))] {
             let args = [Val::Int(x), Val::Int(y)];
-            let before = run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc)
-                .expect("original runs");
-            let after = run_in(out_view, &args, TEST_FUEL, alloc).expect("inlined runs");
+            let before = must_ok_msg(
+                run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc),
+                "original runs",
+            );
+            let after = must_ok_msg(run_in(out_view, &args, TEST_FUEL, alloc), "inlined runs");
             assert_eq!(after, before);
             assert_eq!(after, Outcome::<_>::Returned({
                 let mut v = Vec::new_in(alloc);
@@ -3678,15 +3692,14 @@ mod tests {
 
         // 2. Unwind-free `Op::Invoke`: both `min` and nested `lt` inline completely with 0 invokes/calls.
         let inv_view = bank.bodies[3].1.view();
-        let inv_guided = inline_guided(
+        let inv_guided = must_ok_msg(inline_guided(
             inv_view,
             body_id(4),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("invoke nested inline_guided succeeds");
+        ), "invoke nested inline_guided succeeds");
         let inv_out = inv_guided.func.view();
         assert_eq!(inv_guided.read[..], [body_id(2), body_id(3)]);
         assert_eq!(
@@ -3695,10 +3708,12 @@ mod tests {
                 .count(),
             0
         );
-        verify(inv_out).expect("invoke inlined func verifies");
+        must_ok_msg(verify(inv_out), "invoke inlined func verifies");
         for (x, y) in [(10u128, 3u128), (3, 10), (7, 7)] {
-            let after = run_in(inv_out, &[Val::Int(x), Val::Int(y)], TEST_FUEL, alloc)
-                .expect("invoke inlined runs");
+            let after = must_ok_msg(
+                run_in(inv_out, &[Val::Int(x), Val::Int(y)], TEST_FUEL, alloc),
+                "invoke inlined runs",
+            );
             assert_eq!(after, Outcome::<_>::Returned({
                 let mut v = Vec::new_in(alloc);
                 v.push(Val::Int(x.min(y)));
@@ -3739,7 +3754,7 @@ mod tests {
             let r2 = b.call_indirect(Flags::NONE, fp, one_sig, &[r1]);
             let sum = b.binary(Op::Add, Flags::NONE, r1, r2);
             b.ret(&[sum]);
-            b.finish_checked().expect("helper builds")
+            must_ok_msg(b.finish_checked(), "helper builds")
         };
 
         // Caller: `invoke helper(x, fp) -> normal, pad(Cleanup)`
@@ -3765,7 +3780,7 @@ mod tests {
             b.begin(pad);
             let exc = b.param(Ty::PTR);
             b.resume(exc);
-            b.finish_checked().expect("caller builds")
+            must_ok_msg(b.finish_checked(), "caller builds")
         };
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
@@ -3775,17 +3790,16 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(),
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("unwinding invoke inline succeeds");
+        ), "unwinding invoke inline succeeds");
         let out = guided.func.view();
-        verify(out).expect("rewritten unwinding invoke verifies");
+        must_ok_msg(verify(out), "rewritten unwinding invoke verifies");
         assert_eq!(guided.read[..], [body_id(2)]);
         assert_eq!((0..out.len()).filter(|&i| matches!(out.op(i), Op::Call | Op::CallIndirect)).count(), 0);
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Invoke).count(), 1);
@@ -3822,7 +3836,7 @@ mod tests {
             let exc = b.param(Ty::PTR);
             b.call(Flags::NONE, drop_fn, drop_sig, &[x]);
             b.resume(exc);
-            b.finish_checked().expect("callee builds")
+            must_ok_msg(b.finish_checked(), "callee builds")
         };
 
         // Caller invokes `callee(x)` with its own `caller_pad(Cleanup)` that runs `drop_caller(x)`
@@ -3846,7 +3860,7 @@ mod tests {
             let exc = b.param(Ty::PTR);
             b.call(Flags::NONE, drop_caller, drop_sig, &[x]);
             b.resume(exc);
-            b.finish_checked().expect("caller builds")
+            must_ok_msg(b.finish_checked(), "caller builds")
         };
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
@@ -3856,17 +3870,16 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(),
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("callee with cleanup+resume inlines cleanly");
+        ), "callee with cleanup+resume inlines cleanly");
         let out = guided.func.view();
-        verify(out).expect("inlined cleanup+resume verifies");
+        must_ok_msg(verify(out), "inlined cleanup+resume verifies");
         assert_eq!(guided.read[..], [body_id(2)]);
         // Only caller's final `Op::Resume` remains; callee's `Op::Resume` became `Op::Jump` into
         // caller's split `BlockKind::Cold` cleanup body!
@@ -3902,7 +3915,7 @@ mod tests {
             b.begin(pad);
             let exc = b.param(Ty::PTR);
             b.resume(exc);
-            b.finish_checked().expect("leaf_c builds")
+            must_ok_msg(b.finish_checked(), "leaf_c builds")
         };
 
         // Mid `mid_b`: calls `leaf_c(x)` via plain `Op::Call` (inherits `top_a`'s unwind pad!).
@@ -3917,7 +3930,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let r = b.call(Flags::NONE, c_ref, sig, &[x]);
             b.ret(&[r]);
-            b.finish_checked().expect("mid_b builds")
+            must_ok_msg(b.finish_checked(), "mid_b builds")
         };
 
         // Top `top_a`: invokes `mid_b(x)` with `pad_a(Cleanup)`.
@@ -3937,7 +3950,7 @@ mod tests {
             b.begin(pad);
             let exc = b.param(Ty::PTR);
             b.resume(exc);
-            b.finish_checked().expect("top_a builds")
+            must_ok_msg(b.finish_checked(), "top_a builds")
         };
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
@@ -3949,17 +3962,16 @@ mod tests {
         links.push((body_id(2), RefId(0), body_id(3)));
         let bank = LocalBank { bodies, links };
 
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(),
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("3-level nested invoke/call/resume inlines");
+        ), "3-level nested invoke/call/resume inlines");
         let out = guided.func.view();
-        verify(out).expect("3-level nested unwinding LIR verifies");
+        must_ok_msg(verify(out), "3-level nested unwinding LIR verifies");
         assert_eq!(guided.read[..], [body_id(2), body_id(3)]);
         // `ext1` became `Op::Invoke` to `top_a`'s pad, `ext2` stayed `Op::Invoke` to `leaf_c`'s pad.
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 0);
@@ -3989,7 +4001,7 @@ mod tests {
             b.begin(catch);
             let _exc = b.param(Ty::PTR);
             b.ret(&[]);
-            let callee = b.finish_checked().expect("closed catch callee");
+            let callee = must_ok_msg(b.finish_checked(), "closed catch callee");
 
             let mut b = Builder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
@@ -4012,7 +4024,7 @@ mod tests {
             } else {
                 b.trap(0);
             }
-            let caller = b.finish_checked().expect("caller with normal and cleanup calls");
+            let caller = must_ok_msg(b.finish_checked(), "caller with normal and cleanup calls");
 
             let mut bodies = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(1), caller));
@@ -4021,14 +4033,16 @@ mod tests {
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
             let root = bank.bodies[0].1.view();
-            let trivial = inline_trivial(root, body_id(1), &bank, TRIVIAL, alloc).expect("trivial");
-            let guided = inline_guided(root, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc)
-                .expect("guided");
+            let trivial = must_ok_msg(inline_trivial(root, body_id(1), &bank, TRIVIAL, alloc), "trivial");
+            let guided = must_ok_msg(
+                inline_guided(root, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+                "guided",
+            );
             for out in [trivial.func.view(), guided.func.view()] {
-                verify(out).expect("cleanup call preserved");
+                must_ok_msg(verify(out), "cleanup call preserved");
                 let mut calls = (0..out.len()).filter(|&i| out.op(i) == Op::Call);
-                let at = calls.next().expect("cleanup call remains");
-                assert_eq!(out.block_kind(Block(block_of_inst(out, at).expect("call block"))), kind);
+                let at = must_some_msg(calls.next(), "cleanup call remains");
+                assert_eq!(out.block_kind(Block(must_some_msg(block_of_inst(out, at), "call block"))), kind);
                 assert_eq!(calls.next(), None, "the normal call should inline");
             }
         }
@@ -4051,7 +4065,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let r = b.call(Flags::NONE, ext, sig, &[x]);
             b.ret(&[r]);
-            b.finish_checked().expect("plain_callee builds")
+            must_ok_msg(b.finish_checked(), "plain_callee builds")
         };
 
         // Inner-cleanup callee: must NOT inline into `BlockKind::Catch` (would shadow Phase 1 Catch).
@@ -4072,7 +4086,7 @@ mod tests {
             b.begin(pad);
             let exc = b.param(Ty::PTR);
             b.resume(exc);
-            b.finish_checked().expect("eh_callee builds")
+            must_ok_msg(b.finish_checked(), "eh_callee builds")
         };
 
         let make_catch_caller = || {
@@ -4092,7 +4106,7 @@ mod tests {
             let _exc = b.param(Ty::PTR);
             let zero = b.iconst(Ty::I64, 0);
             b.ret(&[zero]);
-            b.finish_checked().expect("catch caller builds")
+            must_ok_msg(b.finish_checked(), "catch caller builds")
         };
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
@@ -4105,28 +4119,26 @@ mod tests {
         links.push((body_id(3), RefId(0), body_id(4)));
         let bank = LocalBank { bodies, links };
 
-        let ok_inlined = inline_guided(
+        let ok_inlined = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(),
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("plain callee into catch succeeds");
-        verify(ok_inlined.func.view()).expect("plain callee inlined into catch verifies");
+        ), "plain callee into catch succeeds");
+        must_ok_msg(verify(ok_inlined.func.view()), "plain callee inlined into catch verifies");
         assert_eq!(ok_inlined.read[..], [body_id(2)]);
 
-        let refused_shadow = inline_guided(
+        let refused_shadow = must_ok_msg(inline_guided(
             bank.bodies[2].1.view(),
             body_id(3),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("inner-eh callee into catch stays un-inlined cleanly");
-        verify(refused_shadow.func.view()).expect("un-inlined catch caller verifies");
+        ), "inner-eh callee into catch stays un-inlined cleanly");
+        must_ok_msg(verify(refused_shadow.func.view()), "un-inlined catch caller verifies");
         assert!(refused_shadow.read.is_empty());
     }
 
@@ -4154,7 +4166,7 @@ mod tests {
             let len = b.param(Ty::I64);
             let new_len = b.call(Flags::NONE, check_fn, check_sig, &[len]);
             b.ret(&[p, new_len]);
-            b.finish_checked().expect("multi-ret unwinding callee builds")
+            must_ok_msg(b.finish_checked(), "multi-ret unwinding callee builds")
         };
 
         let caller = {
@@ -4187,7 +4199,7 @@ mod tests {
             b.begin(pad);
             let exc = b.param(Ty::PTR);
             b.resume(exc);
-            b.finish_checked().expect("multi-ret invoke caller builds")
+            must_ok_msg(b.finish_checked(), "multi-ret invoke caller builds")
         };
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
@@ -4197,17 +4209,16 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(),
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("multi-ret unwinding invoke inlines");
+        ), "multi-ret unwinding invoke inlines");
         let out = guided.func.view();
-        verify(out).expect("multi-ret unwinding invoke verifies");
+        must_ok_msg(verify(out), "multi-ret unwinding invoke verifies");
         assert_eq!(guided.read[..], [body_id(2)]);
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Project).count(), 0);
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 0);
@@ -4234,7 +4245,7 @@ mod tests {
             let arg = b.iconst(Ty::I32, 1);
             let r = b.call(Flags::NONE, ext_fcntl, var_sig, &[fd, cmd, arg]);
             b.ret(&[r]);
-            b.finish_checked().expect("variadic wrapper callee builds")
+            must_ok_msg(b.finish_checked(), "variadic wrapper callee builds")
         };
 
         // Caller calls `callee` via `Op::Invoke` with a cleanup landing pad.
@@ -4254,7 +4265,7 @@ mod tests {
             b.begin(pad);
             let exc = b.param(Ty::PTR);
             b.resume(exc);
-            b.finish_checked().expect("invoke caller builds")
+            must_ok_msg(b.finish_checked(), "invoke caller builds")
         };
 
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
@@ -4264,17 +4275,16 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(),
             body_id(1),
             &bank,
             &NoWeights,
             InlinePolicy::default(),
             alloc,
-        )
-        .expect("variadic wrapper inlines into invoke caller");
+        ), "variadic wrapper inlines into invoke caller");
         let out = guided.func.view();
-        verify(out).expect("inlined variadic call verifies");
+        must_ok_msg(verify(out), "inlined variadic call verifies");
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 1, "variadic C call must stay Op::Call");
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Invoke).count(), 0, "variadic C call must never be promoted to Op::Invoke");
     }
@@ -4292,13 +4302,13 @@ mod tests {
             value = b.binary(Op::Add, Flags::NONE, value, x);
         }
         for (place, &count) in calls.iter().enumerate() {
-            let target = b.reference(RefKind::Func, u32::try_from(place).unwrap());
+            let target = b.reference(RefKind::Func, must_ok(u32::try_from(place)));
             for _ in 0..count {
                 value = b.call(Flags::NONE, target, sig, &[value]);
             }
         }
         b.ret(&[value]);
-        b.finish_checked().expect("unary body builds")
+        must_ok_msg(b.finish_checked(), "unary body builds")
     }
 
     #[test]
@@ -4320,13 +4330,13 @@ mod tests {
         let _saved = b.stack_save();
         b.ret(&[x]);
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
-        bodies.push((body_id(2), b.finish_checked().expect("stack save builds")));
+        bodies.push((body_id(2), must_ok_msg(b.finish_checked(), "stack save builds")));
         let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
-        let guided = inline_guided_with_cache(
+        let guided = must_ok_msg(inline_guided_with_cache(
             caller.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), &mut summaries, alloc,
-        ).expect("stale summary must leave the call intact");
+        ), "stale summary must leave the call intact");
         assert!(guided.read.is_empty());
         assert!(guided.func.ops.contains(&Op::Call.to_byte()));
         assert!(!guided.func.ops.contains(&Op::StackSave.to_byte()));
@@ -4345,9 +4355,9 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
         let policy = InlinePolicy { allow_external_refs: false, ..InlinePolicy::default() };
-        let guided = inline_guided_with_cache(
+        let guided = must_ok_msg(inline_guided_with_cache(
             caller.view(), body_id(1), &bank, &NoWeights, policy, &mut summaries, alloc,
-        ).expect("prune the open callee before emitting the splice");
+        ), "prune the open callee before emitting the splice");
         assert!(guided.read.is_empty());
         assert!(guided.func.ops.contains(&Op::Call.to_byte()));
     }
@@ -4377,7 +4387,7 @@ mod tests {
                 ptr
             };
             b.ret(&[result]);
-            let callee = b.finish_checked().expect("data provider builds");
+            let callee = must_ok_msg(b.finish_checked(), "data provider builds");
 
             let mut b = Builder::<_, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I1)]);
@@ -4395,23 +4405,27 @@ mod tests {
             };
             let equal = b.icmp(IntCond::Eq, left, right);
             b.ret(&[equal]);
-            let caller = b.finish_checked().expect("comparison builds");
+            let caller = must_ok_msg(b.finish_checked(), "comparison builds");
             let mut bodies = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(2), callee));
             let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
-            let before = run_calls_in(caller.view(), body_id(1), &[], TEST_FUEL, &bank, alloc)
-                .expect("original comparison runs");
+            let before = must_ok_msg(
+                run_calls_in(caller.view(), body_id(1), &[], TEST_FUEL, &bank, alloc),
+                "original comparison runs",
+            );
             // Budget for one copy only. Splicing just the first call would
             // make it compare unequal to the out-of-line second result.
             let policy = InlinePolicy { max_growth: 3, ..InlinePolicy::default() };
-            let guided = inline_guided(
+            let guided = must_ok_msg(inline_guided(
                 caller.view(), body_id(1), &bank, &NoWeights, policy, alloc,
-            ).expect("plan data provider");
+            ), "plan data provider");
             assert!(guided.read.is_empty());
-            let after = run_calls_in(guided.func.view(), body_id(1), &[], TEST_FUEL, &bank, alloc)
-                .expect("comparison runs");
+            let after = must_ok_msg(
+                run_calls_in(guided.func.view(), body_id(1), &[], TEST_FUEL, &bank, alloc),
+                "comparison runs",
+            );
             assert_eq!(after, before);
             assert!(matches!(after, Outcome::Returned(values) if values[..] == [Val::Int(u128::from(repeated))]));
         }
@@ -4433,15 +4447,14 @@ mod tests {
         let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
         b.ret(&[value]);
         let mut bodies = guard_vec(cap::Vec::new(), alloc);
-        bodies.push((body_id(2), b.finish_checked().expect("data load builds")));
+        bodies.push((body_id(2), must_ok_msg(b.finish_checked(), "data load builds")));
         let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
-        let result = inline_trivial(caller.view(), body_id(1), &bank, TRIVIAL, alloc)
-            .expect("inline data loads");
+        let result = must_ok_msg(inline_trivial(caller.view(), body_id(1), &bank, TRIVIAL, alloc), "inline data loads");
         assert!(!result.func().ops.contains(&Op::Call.to_byte()));
         assert_eq!(result.func().datas.len(), 1);
-        let after = run_in(result.func().view(), &[Val::Int(0)], TEST_FUEL, alloc).expect("loads run");
+        let after = must_ok_msg(run_in(result.func().view(), &[Val::Int(0)], TEST_FUEL, alloc), "loads run");
         assert!(matches!(after, Outcome::Returned(values) if values[..] == [Val::Int(42)]));
     }
 
@@ -4514,16 +4527,16 @@ mod tests {
             let result = b.param(Ty::I64);
             b.ret(&[result]);
             let mut bodies = guard_vec(cap::Vec::new(), alloc);
-            bodies.push((body_id(1), b.finish_checked().expect("repeated caller builds")));
+            bodies.push((body_id(1), must_ok_msg(b.finish_checked(), "repeated caller builds")));
             bodies.push((body_id(2), unary_body(alloc, inline, adds, &[])));
             let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
-            let guided = inline_guided(
+            let guided = must_ok_msg(inline_guided(
                 bank.bodies[0].1.view(), body_id(1), &bank, &Weight(weight), policy, alloc,
-            ).expect("repeated calls inline");
+            ), "repeated calls inline");
             let out = guided.func.view();
-            verify::verify_in(out, alloc).expect("repeated caller verifies");
+            must_ok_msg(verify::verify_in(out, alloc), "repeated caller verifies");
             assert_eq!(
                 (0..out.len()).filter(|&i| out.op(i) == Op::Call).count(),
                 expected_calls,
@@ -4544,11 +4557,11 @@ mod tests {
         links.push((body_id(1), RefId(0), body_id(2)));
         links.push((body_id(1), RefId(1), body_id(3)));
         let bank = LocalBank { bodies, links };
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ).expect("both callees inline");
+        ), "both callees inline");
         let out = guided.func.view();
-        verify::verify_in(out, alloc).expect("two-callee output verifies");
+        must_ok_msg(verify::verify_in(out, alloc), "two-callee output verifies");
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 2);
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Add).count(), 2 * (30 + 31));
     }
@@ -4576,11 +4589,11 @@ mod tests {
             let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), RefId(0), body_id(2)));
             let bank = LocalBank { bodies, links };
-            let guided = inline_guided(
+            let guided = must_ok_msg(inline_guided(
                 bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-            ).expect("feature-aware inlining");
+            ), "feature-aware inlining");
             let out = guided.func.view();
-            verify::verify_in(out, alloc).expect("feature-aware output verifies");
+            must_ok_msg(verify::verify_in(out, alloc), "feature-aware output verifies");
             assert_eq!(out.features, available.as_bytes());
             assert_eq!(!guided.read.is_empty(), expected);
             assert_eq!(out.ops.contains(&Op::Call.to_byte()), !expected);
@@ -4606,10 +4619,12 @@ mod tests {
         bodies.push((body_id(8), unary_body(alloc, Inline::Always, 512, &[])));
         let bank = LocalBank { bodies, links };
         let policy = InlinePolicy { max_callee_insts: 24, max_growth: 512, ..InlinePolicy::default() };
-        let guided = inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, policy, alloc)
-            .expect("large caller inlines");
+        let guided = must_ok_msg(
+            inline_guided(bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, policy, alloc),
+            "large caller inlines",
+        );
         let out = guided.func.view();
-        verify::verify_in(out, alloc).expect("large caller verifies");
+        must_ok_msg(verify::verify_in(out, alloc), "large caller verifies");
         assert_eq!(guided.read.len(), 7);
         assert!((0..out.len()).all(|i| out.op(i) != Op::Call));
     }
@@ -4624,11 +4639,11 @@ mod tests {
         let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
-        let guided = inline_guided(
+        let guided = must_ok_msg(inline_guided(
             bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-        ).expect("repeated calls inline");
+        ), "repeated calls inline");
         let out = guided.func.view();
-        verify::verify_in(out, alloc).expect("block-bounded output verifies");
+        must_ok_msg(verify::verify_in(out, alloc), "block-bounded output verifies");
         // One original block plus two per splice leaves the last call intact.
         assert_eq!(out.blocks(), MAX_CALLER_BLOCKS - 1);
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 1);
@@ -4650,10 +4665,12 @@ mod tests {
         links.push((body_id(6), RefId(0), body_id(7)));
         let bank = LocalBank { bodies, links };
         let root = bank.bodies[0].1.view();
-        let guided = inline_guided(root, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc)
-            .expect("bounded fanout inlines");
+        let guided = must_ok_msg(
+            inline_guided(root, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc),
+            "bounded fanout inlines",
+        );
         let out = guided.func.view();
-        verify::verify_in(out, alloc).expect("bounded fanout verifies");
+        must_ok_msg(verify::verify_in(out, alloc), "bounded fanout verifies");
         // Equal scores prefer shallower sites. Ten six-instruction splices
         // each replace one call with four before a leaf becomes reachable.
         assert_eq!(out.len(), MAX_CALLER_INSTS - 4);
@@ -4672,11 +4689,11 @@ mod tests {
             links.push((body_id(1), RefId(0), body_id(if direct { 1 } else { 2 })));
             links.push((body_id(2), RefId(0), body_id(1)));
             let bank = LocalBank { bodies, links };
-            let guided = inline_guided(
+            let guided = must_ok_msg(inline_guided(
                 bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
-            ).expect("recursive plan");
+            ), "recursive plan");
             let out = guided.func.view();
-            verify::verify_in(out, alloc).expect("recursive output verifies");
+            must_ok_msg(verify::verify_in(out, alloc), "recursive output verifies");
             assert_eq!(out.blocks(), if direct { 1 } else { 3 });
             assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 1);
         }

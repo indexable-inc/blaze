@@ -17,6 +17,7 @@ use super::form::{FLAG_X86_64, FormError, encode, encoded, read, seal, seal_x86_
 use super::place::{place, place_resolved, trap_at};
 use super::{Declare, DeclaredKind, Declares, Emitted, InlineFrame, Live, LoopHeader, OUTERMOST, Place, Poll, Position, Reloc, RelocKind, declare};
 use crate::Reg;
+use crate::tests::must_ok;
 
 const STP_FRAME: u32 = 0xA9BF_7BFD;
 const MOV_FP: u32 = 0x9100_03FD;
@@ -120,7 +121,7 @@ pub(super) fn every(alloc: Alloc<'static>) -> Emitted<'static> {
         e.relro.extend_from_slice(&[0; 8]);
         e.position_slots.push(PositionRow { part: PositionPart::Relro, at: 24, item: 0x77, site: 3, field: PositionField::Col });
         e.position_slots.push(PositionRow { part: PositionPart::Code, at: 48, item: 0x77, site: 3, field: PositionField::Line });
-        declare(&mut e, &BySymbol).unwrap();
+        must_ok(declare(&mut e, &BySymbol));
         e
     }
 }
@@ -131,18 +132,18 @@ pub(super) fn every(alloc: Alloc<'static>) -> Emitted<'static> {
 #[test]
 fn every_section_round_trips_to_equal_bytes() {
     let alloc = blaze_own::testing::heap().alloc();
-    let sealed = seal(every(alloc)).unwrap();
+    let sealed = must_ok(seal(every(alloc)));
     let first = encoded(&sealed, alloc);
     let mut appended = encoded(&sealed, alloc);
     super::form::RecordSink::push(&mut appended, 0xff);
     let start = appended.as_slice().len();
     encode(&sealed, &mut appended);
     assert_eq!(&appended.as_slice()[start..], first.as_slice());
-    let view = read(first.as_slice()).unwrap();
+    let view = must_ok(read(first.as_slice()));
     assert_eq!(view.targets(), 4, "the duplicate target is merged");
     assert_eq!(view.relocs(), 8);
     let call = view.reloc(0);
-    assert_eq!(view.target(usize::try_from(call.target).unwrap()), func("f"), "the call's index is renumbered");
+    assert_eq!(view.target(must_ok(usize::try_from(call.target))), func("f"), "the call's index is renumbered");
     assert_eq!(view.names(), 1, "the unused name is dropped");
     assert_eq!(view.name(Symbol::of_name("puts")), Some("puts"));
     assert_eq!(view.word(0), Word { at: 0, target: view.word(0).target, addend: 4 }, "words sorted by offset");
@@ -166,7 +167,7 @@ fn every_section_round_trips_to_equal_bytes() {
     assert_eq!(view.position_slots(), 2);
     assert_eq!((view.position_slot(0).part, view.position_slot(0).at), (PositionPart::Code, 48), "slots by (part, offset)");
     assert_eq!(view.position_slot(1).field, PositionField::Col);
-    let again = seal(view.to_emitted(alloc)).unwrap();
+    let again = must_ok(seal(view.to_emitted(alloc)));
     let second = encoded(&again, alloc);
     assert_eq!(first.as_slice(), second.as_slice(), "the second encoding differs");
 }
@@ -177,10 +178,10 @@ fn duplicate_outside_names_must_agree_before_merging() {
     with alloc = alloc {
         let symbol = Symbol::of_name("puts");
         let mut same = every(alloc);
-        let at = u32::try_from(same.text.len()).unwrap();
+        let at = must_ok(u32::try_from(same.text.len()));
         same.text.extend_from_slice(b"puts");
         same.names.push((symbol, at, 4));
-        assert_eq!(seal(same).unwrap().record().names.len(), 1);
+        assert_eq!(must_ok(seal(same)).record().names.len(), 1);
 
         for (start, len) in [(0, 6), (u32::MAX, 4), (6, u32::MAX)] {
             let mut e = every(alloc);
@@ -332,20 +333,20 @@ fn arm64_place_routes_calls_loads_relro_and_words() {
     let symbol = Symbol::of_name("h");
 
     let mut emitted = arm64_emitted(alloc);
-    declare(&mut emitted, &BySymbol).unwrap();
-    let sealed = seal(emitted).unwrap();
+    must_ok(declare(&mut emitted, &BySymbol));
+    let sealed = must_ok(seal(emitted));
     let new_bytes = encoded(&sealed, alloc);
-    let view = read(new_bytes.as_slice()).unwrap();
+    let view = must_ok(read(new_bytes.as_slice()));
     let mut code = [0u8; 40];
     let mut relro = [0u8; 24];
-    place(&view, symbol, at, &mut Table, &mut code, &mut relro).unwrap();
+    must_ok(place(&view, symbol, at, &mut Table, &mut code, &mut relro));
 
     assert_eq!(adrp_ldr_target(inst(&code, 0), inst(&code, 4), at.code), Some(TABLE), "call loads f's slot word");
     assert_eq!(adrp_ldr_target(inst(&code, 12), inst(&code, 16), at.code + 12), Some(THUNK_WORDS + 8), "load reaches g's thunk word");
     assert_eq!(adrp_ldr_target(inst(&code, 28), inst(&code, 32), at.code + 28), Some(THUNK_WORDS + 16), "outside load reaches puts's word");
-    assert_eq!(u64::from_le_bytes(relro[0..8].try_into().unwrap()), THUNKS + 16 + 4);
-    assert_eq!(u64::from_le_bytes(relro[8..16].try_into().unwrap()), at.code);
-    assert_eq!(u64::from_le_bytes(relro[16..24].try_into().unwrap()), THUNKS + 32);
+    assert_eq!(u64::from_le_bytes(must_ok(relro[0..8].try_into())), THUNKS + 16 + 4);
+    assert_eq!(u64::from_le_bytes(must_ok(relro[8..16].try_into())), at.code);
+    assert_eq!(u64::from_le_bytes(must_ok(relro[16..24].try_into())), THUNKS + 32);
 }
 
 #[test]
@@ -366,17 +367,17 @@ fn bzcode10_carries_alignments_traps_and_places_position_slots() {
         emitted.traps.push(trap);
         let values: [u8; 8] = [12, 0, 0, 0, 34, 0, 0, 0];
 
-        declare(&mut emitted, &BySymbol).unwrap();
-        let sealed = seal(emitted).unwrap();
+        must_ok(declare(&mut emitted, &BySymbol));
+        let sealed = must_ok(seal(emitted));
         let new_bytes = encoded(&sealed, alloc);
-        let view = read(new_bytes.as_slice()).unwrap();
+        let view = must_ok(read(new_bytes.as_slice()));
         assert_eq!((view.code_align(), view.relro_align()), (5, 4), "the alignments carried");
         assert_eq!(view.traps(), 1);
         assert_eq!(view.trap(0), Some(trap), "the trap row carried whole, its subject too");
         assert_eq!(view.position_slots(), 2);
         let mut code = [0u8; 44];
         let mut relro = [0u8; 32];
-        place_resolved(&view, symbol, at, &mut Table, &mut code, &mut relro, &values).unwrap();
+        must_ok(place_resolved(&view, symbol, at, &mut Table, &mut code, &mut relro, &values));
         assert_eq!((inst(&code, 40), inst(&relro, 24)), (12, 34), "the line in the code's slot, the column in relro's");
 
         let no_answers = place(&view, symbol, at, &mut Table, &mut code, &mut relro);
@@ -480,15 +481,15 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
             e.polls.push(Poll { at: 11, header: 0 });
             e.unwind.push(Row { start: 5, len: 6, landing: 13, action: Action::Cleanup });
             e.traps.push(TrapRow { at: 19, kind: TrapKind::Intrinsic, site: None, held: Held::Unknown, subject: None });
-            declare(&mut e, &BySymbol).unwrap();
+            must_ok(declare(&mut e, &BySymbol));
             e
         };
 
-        let sealed = seal(build_x64()).expect("x86-64 record with unaligned loops/polls/unwind/traps must seal");
+        let sealed = must_ok(seal(build_x64()));
         assert!(sealed.is_x86_64(), "Pc32/GotPc32 record must auto-tag FLAG_X86_64");
         assert!(sealed.record().is_x86_64);
         let first = encoded(&sealed, alloc);
-        let view = read(first.as_slice()).expect("encoded x86-64 bzcode10 must read back");
+        let view = must_ok(read(first.as_slice()));
         assert!(view.is_x86_64());
         assert_eq!(view.loop_header(0).at, 5);
         assert_eq!(view.poll(0).at, 11);
@@ -496,7 +497,7 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
         assert_eq!(view.trap(0).map(|row| row.at), Some(19));
 
         // Canonical round-trip encodes to byte-identical output.
-        let again = seal(view.to_emitted(alloc)).expect("re-sealing decoded x86-64 record must succeed");
+        let again = must_ok(seal(view.to_emitted(alloc)));
         let second = encoded(&again, alloc);
         assert_eq!(first.as_slice(), second.as_slice());
 
@@ -504,12 +505,12 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
         let mut leaf = Emitted::new_in(alloc);
         leaf.code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x75, 0x02, 0x0F, 0x0B, 0xC3]);
         leaf.traps.push(TrapRow { at: 5, kind: TrapKind::Intrinsic, site: None, held: Held::Unknown, subject: None });
-        let leaf_sealed = seal_x86_64(leaf).expect("zero-reloc x86-64 leaf must seal via seal_x86_64");
+        let leaf_sealed = must_ok(seal_x86_64(leaf));
         let leaf_bytes = encoded(&leaf_sealed, alloc);
-        let leaf_view = read(leaf_bytes.as_slice()).expect("zero-reloc x86-64 leaf must read back");
+        let leaf_view = must_ok(read(leaf_bytes.as_slice()));
         assert!(leaf_view.is_x86_64());
         assert_eq!(leaf_view.trap(0).map(|row| row.at), Some(5));
-        let resealed = seal(leaf_sealed.into_record()).expect("extracting a leaf must preserve its architecture");
+        let resealed = must_ok(seal(leaf_sealed.into_record()));
         assert_eq!(encoded(&resealed, alloc).as_slice(), leaf_bytes.as_slice());
 
         // Planted-bug control 1: same unaligned trap/loop/poll/unwind WITHOUT x86-64 flag/relocs (ARM64) is refused!
@@ -593,10 +594,10 @@ fn x86_64_place_patches_pc32_and_got_pc32_and_refuses_out_of_range() {
         e.relocs.push(Reloc { at: 14, in_relro: false, kind: RelocKind::GotPc32, target: 0, addend: -4 });
         e.relocs.push(Reloc { at: 21, in_relro: false, kind: RelocKind::GotPc32, target: 0, addend: -4 });
         e.relocs.push(Reloc { at: 27, in_relro: false, kind: RelocKind::GotPc32, target: 1, addend: -4 });
-        declare(&mut e, &BySymbol).unwrap();
-        let sealed = seal(e).expect("x86-64 record seals");
+        must_ok(declare(&mut e, &BySymbol));
+        let sealed = must_ok(seal(e));
         let bytes = encoded(&sealed, alloc);
-        let view = read(bytes.as_slice()).expect("x86-64 record reads");
+        let view = must_ok(read(bytes.as_slice()));
 
         // Local x86-64 JIT reservation within ±2 GiB small code model:
         // slot words at 0x1_0000_0000, thunk words at +64 KiB, entry thunks at +256 MiB, code at +128 MiB.
@@ -619,11 +620,11 @@ fn x86_64_place_patches_pc32_and_got_pc32_and_refuses_out_of_range() {
         let symbol = Symbol::of_name("x64_jit_fn");
         let mut code = [0u8; 31];
         let mut relro = [0u8; 16];
-        place(&view, symbol, at, &mut X64Table, &mut code, &mut relro).expect("x86-64 JIT placement must succeed");
+        must_ok(place(&view, symbol, at, &mut X64Table, &mut code, &mut relro));
 
         let rip_target = |off: usize| -> u64 {
             let disp = i32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
-            let next_ip = at.code + u64::try_from(off + 4).unwrap();
+            let next_ip = at.code + must_ok(u64::try_from(off + 4));
             next_ip.wrapping_add_signed(i64::from(disp))
         };
         assert_eq!(rip_target(1), X64_THUNKS + 16, "Pc32 call rel32 must reach g's entry thunk");
@@ -645,10 +646,10 @@ fn x86_64_place_patches_pc32_and_got_pc32_and_refuses_out_of_range() {
         bad_got.code.extend_from_slice(&[0x90, 0x90, 0x90, 0, 0, 0, 0, 0xC3]);
         bad_got.targets.push(func("f"));
         bad_got.relocs.push(Reloc { at: 3, in_relro: false, kind: RelocKind::GotPc32, target: 0, addend: -4 });
-        declare(&mut bad_got, &BySymbol).unwrap();
-        let bad_sealed = seal(bad_got).unwrap();
+        must_ok(declare(&mut bad_got, &BySymbol));
+        let bad_sealed = must_ok(seal(bad_got));
         let bad_bytes = encoded(&bad_sealed, alloc);
-        let bad_view = read(bad_bytes.as_slice()).unwrap();
+        let bad_view = must_ok(read(bad_bytes.as_slice()));
         let mut bad_code = [0u8; 8];
         let mut empty_relro = [];
         let bad_res = place(&bad_view, symbol, at, &mut X64Table, &mut bad_code, &mut empty_relro);
@@ -673,9 +674,9 @@ fn trap_at_names_after_call_for_arm64_and_x86_64() {
         let t = a64.target(Target { space: Space::Func, symbol: callee });
         a64.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: t, addend: 0 });
         a64.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
-        declare(&mut a64, &BySymbol).unwrap();
-        let a64_bytes = encoded(&seal(a64).unwrap(), alloc);
-        let a64_view = read(a64_bytes.as_slice()).unwrap();
+        must_ok(declare(&mut a64, &BySymbol));
+        let a64_bytes = encoded(&must_ok(seal(a64)), alloc);
+        let a64_view = must_ok(read(a64_bytes.as_slice()));
         assert_eq!(trap_at(&a64_view, 12), Some(TrapAt { reason: Reason::Unreachable, after_call: Some(callee), construct: None }));
         assert_eq!(trap_at(&a64_view, 20), Some(TrapAt { reason: Reason::Abort, after_call: None, construct: None }));
         assert_eq!(trap_at(&a64_view, 16), None);
@@ -687,9 +688,9 @@ fn trap_at_names_after_call_for_arm64_and_x86_64() {
         x64.code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0, 0x0F, 0x0B, 0x90]);
         let t = x64.target(Target { space: Space::Func, symbol: callee });
         x64.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: t, addend: -4 });
-        declare(&mut x64, &BySymbol).unwrap();
-        let x64_bytes = encoded(&seal(x64).unwrap(), alloc);
-        let x64_view = read(x64_bytes.as_slice()).unwrap();
+        must_ok(declare(&mut x64, &BySymbol));
+        let x64_bytes = encoded(&must_ok(seal(x64)), alloc);
+        let x64_view = must_ok(read(x64_bytes.as_slice()));
         assert_eq!(trap_at(&x64_view, 6), Some(TrapAt { reason: Reason::Unreachable, after_call: Some(callee), construct: None }));
         assert_eq!(trap_at(&x64_view, 8), None);
     }
@@ -699,9 +700,9 @@ fn trap_at_names_after_call_for_arm64_and_x86_64() {
 fn placement_rejects_wrapped_and_overlapping_run_ranges_before_writing() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut e = arm64_emitted(alloc);
-    declare(&mut e, &BySymbol).unwrap();
-    let bytes = encoded(&seal(e).unwrap(), alloc);
-    let view = read(bytes.as_slice()).unwrap();
+    must_ok(declare(&mut e, &BySymbol));
+    let bytes = encoded(&must_ok(seal(e)), alloc);
+    let view = must_ok(read(bytes.as_slice()));
     for at in [
         At { code: u64::MAX - 15, relro: CODE },
         At { code: CODE, relro: u64::MAX - 7 },
@@ -728,16 +729,16 @@ fn placement_checks_absolute_and_rip_relative_effective_addresses() {
             let in_relro = kind == RelocKind::Abs64;
             let addend = if kind == RelocKind::Pc32 { -5 } else { -4 };
             e.relocs.push(Reloc { at: 0, in_relro, kind, target: OWN_CODE, addend });
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             assert!(place(&view, symbol, at, &mut Table, &mut [0; 4], &mut [0; 8]).is_err());
         }
         let mut e = Emitted::new_in(alloc);
         e.code.extend_from_slice(&RET.to_le_bytes());
         e.relro.extend_from_slice(&[0; 8]);
         e.words.push(Word { at: 0, target: OWN_CODE, addend: -1 });
-        let bytes = encoded(&seal(e).unwrap(), alloc);
-        let view = read(bytes.as_slice()).unwrap();
+        let bytes = encoded(&must_ok(seal(e)), alloc);
+        let view = must_ok(read(bytes.as_slice()));
         assert!(place(&view, symbol, at, &mut Table, &mut [0; 4], &mut [0; 8]).is_err());
     }
 }
@@ -767,10 +768,10 @@ fn arm64_call_recognition_requires_two_whole_instructions_and_a_link() {
             e.code.extend_from_slice(&0xd420_0000u32.to_le_bytes());
             let target = e.target(Target { space: Space::Func, symbol });
             e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Branch26, target, addend: 0 });
-            declare(&mut e, &BySymbol).unwrap();
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
-            assert_eq!(trap_at(&view, 4).unwrap().after_call, callee);
+            must_ok(declare(&mut e, &BySymbol));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
+            assert_eq!(trap_at(&view, 4).map(|trap| trap.after_call), Some(callee));
         }
     }
 }
@@ -794,9 +795,9 @@ fn arm64_got_tracks_each_page_once_and_refuses_invalid_register_pairs() {
             }
             e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
             e.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
-            declare(&mut e, &super::BasicDeclares).unwrap();
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            must_ok(declare(&mut e, &super::BasicDeclares));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             let result = place(&view, symbol, at, &mut Table, &mut [0; 12], &mut []);
             assert!(matches!(result, Err(PlaceError::Site(ImageError::NotInstruction { .. }))));
         }
@@ -816,11 +817,11 @@ fn arm64_got_tracks_each_page_once_and_refuses_invalid_register_pairs() {
             e.relocs.push(Reloc { at, in_relro: false, kind, target, addend: 0 });
         }
         e.code.extend_from_slice(&BLR_X16.to_le_bytes());
-        declare(&mut e, &BySymbol).unwrap();
-        let bytes = encoded(&seal(e).unwrap(), alloc);
-        let view = read(bytes.as_slice()).unwrap();
+        must_ok(declare(&mut e, &BySymbol));
+        let bytes = encoded(&must_ok(seal(e)), alloc);
+        let view = must_ok(read(bytes.as_slice()));
         let mut code = [0; 24];
-        place(&view, symbol, at, &mut Table, &mut code, &mut []).unwrap();
+        must_ok(place(&view, symbol, at, &mut Table, &mut code, &mut []));
         assert_eq!(adrp_ldr_target(inst(&code, 0), inst(&code, 12), CODE), Some(THUNK_WORDS));
         assert_eq!(adrp_ldr_target(inst(&code, 4), inst(&code, 16), CODE + 4), Some(TABLE + 8));
     }
@@ -849,9 +850,9 @@ fn got_cannot_use_a_redefined_page_or_a_patched_x86_opcode() {
                 e.code.extend_from_slice(&inst.to_le_bytes());
                 e.relocs.push(Reloc { at, in_relro: false, kind, target, addend: 0 });
             }
-            declare(&mut e, &BySymbol).unwrap();
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            must_ok(declare(&mut e, &BySymbol));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             let result = place(&view, symbol, at, &mut Table, &mut [0; 12], &mut []);
             assert!(matches!(result, Err(PlaceError::Site(ImageError::NotInstruction { .. }))));
         }
@@ -862,9 +863,9 @@ fn got_cannot_use_a_redefined_page_or_a_patched_x86_opcode() {
         // The first displacement writes FF 15 immediately before the second.
         e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Pc32, target: OWN_CODE, addend: 0x15ff_0000 });
         e.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
-        declare(&mut e, &BySymbol).unwrap();
-        let bytes = encoded(&seal_x86_64(e).unwrap(), alloc);
-        let view = read(bytes.as_slice()).unwrap();
+        must_ok(declare(&mut e, &BySymbol));
+        let bytes = encoded(&must_ok(seal_x86_64(e)), alloc);
+        let view = must_ok(read(bytes.as_slice()));
         let result = place(&view, symbol, at, &mut Table, &mut [0; 8], &mut []);
         assert!(matches!(result, Err(PlaceError::Site(ImageError::NotInstruction { .. }))));
     }
@@ -894,13 +895,13 @@ fn tls_words_allow_negative_offsets_but_reject_signed_overflow() {
             e.relro.extend_from_slice(&[0; 8]);
             let target = e.target(Target { space: Space::Tls, symbol });
             e.words.push(Word { at: 0, target, addend });
-            declare(&mut e, &super::BasicDeclares).unwrap();
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            must_ok(declare(&mut e, &super::BasicDeclares));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             let mut relro = [0; 8];
             let result = place(&view, symbol, at, &mut Tls, &mut [0; 4], &mut relro);
             if addend == -2 {
-                result.unwrap();
+                must_ok(result);
                 assert_eq!(i64::from_le_bytes(relro), -1);
             } else {
                 assert!(result.is_err());
@@ -934,9 +935,9 @@ fn got_load_consumes_its_destination_page_even_when_it_is_the_base() {
                 e.code.extend_from_slice(&inst.to_le_bytes());
                 e.relocs.push(Reloc { at, in_relro: false, kind, target, addend: 0 });
             }
-            declare(&mut e, &BySymbol).unwrap();
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            must_ok(declare(&mut e, &BySymbol));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             let result = place(&view, Symbol::of_name("load"), at, &mut Table, &mut [0; 16], &mut []);
             assert!(matches!(result, Err(PlaceError::Site(ImageError::NotInstruction { .. }))));
         }

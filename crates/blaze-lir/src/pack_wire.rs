@@ -430,75 +430,72 @@ const fn token_index(byte: u8) -> usize {
     crate::index(u32::from_le_bytes([byte, 0, 0, 0]))
 }
 const _: () = assert!(Op::COUNT <= token_index(RUN));
-const PAIRS: [(Op, Op); 64] = {
-    use Op::*;
-    [
-        (Param, Param),
-        (Param, Iconst),
-        (Param, Load),
-        (Param, Add),
-        (Iconst, Add),
-        (Iconst, Sub),
-        (Iconst, Mul),
-        (Iconst, Icmp),
-        (Iconst, Shl),
-        (Iconst, And),
-        (Iconst, Return),
-        (Iconst, Iconst),
-        (Add, Add),
-        (Add, Mul),
-        (Add, Icmp),
-        (Add, Return),
-        (Add, Xor),
-        (Add, Jump),
-        (Add, Iconst),
-        (Add, Store),
-        (Sub, Icmp),
-        (Sub, Add),
-        (Sub, Return),
-        (Mul, Add),
-        (Mul, Sub),
-        (Mul, Xor),
-        (Xor, Add),
-        (Xor, Mul),
-        (Shl, Or),
-        (Lshr, And),
-        (And, Icmp),
-        (Or, Return),
-        (Icmp, Br),
-        (Icmp, Select),
-        (Icmp, Return),
-        (Icmp, Zext),
-        (Select, Return),
-        (Zext, Add),
-        (Sext, PtrAdd),
-        (Trunc, Return),
-        (PtrAdd, Load),
-        (PtrAdd, Store),
-        (Load, Load),
-        (Load, Add),
-        (Load, Icmp),
-        (Load, Store),
-        (Load, Return),
-        (Load, PtrAdd),
-        (Store, Store),
-        (Store, Return),
-        (Store, Jump),
-        (Store, Load),
-        (Call, Return),
-        (Call, Call),
-        (Call, Project),
-        (Call, Jump),
-        (Project, Project),
-        (Jump, Param),
-        (Br, Param),
-        (Br, Iconst),
-        (Fmul, Fadd),
-        (Fadd, Fmul),
-        (Fadd, Return),
-        (Fma, Fma),
-    ]
-};
+const PAIRS: [(Op, Op); 64] = [
+    (Op::Param, Op::Param),
+    (Op::Param, Op::Iconst),
+    (Op::Param, Op::Load),
+    (Op::Param, Op::Add),
+    (Op::Iconst, Op::Add),
+    (Op::Iconst, Op::Sub),
+    (Op::Iconst, Op::Mul),
+    (Op::Iconst, Op::Icmp),
+    (Op::Iconst, Op::Shl),
+    (Op::Iconst, Op::And),
+    (Op::Iconst, Op::Return),
+    (Op::Iconst, Op::Iconst),
+    (Op::Add, Op::Add),
+    (Op::Add, Op::Mul),
+    (Op::Add, Op::Icmp),
+    (Op::Add, Op::Return),
+    (Op::Add, Op::Xor),
+    (Op::Add, Op::Jump),
+    (Op::Add, Op::Iconst),
+    (Op::Add, Op::Store),
+    (Op::Sub, Op::Icmp),
+    (Op::Sub, Op::Add),
+    (Op::Sub, Op::Return),
+    (Op::Mul, Op::Add),
+    (Op::Mul, Op::Sub),
+    (Op::Mul, Op::Xor),
+    (Op::Xor, Op::Add),
+    (Op::Xor, Op::Mul),
+    (Op::Shl, Op::Or),
+    (Op::Lshr, Op::And),
+    (Op::And, Op::Icmp),
+    (Op::Or, Op::Return),
+    (Op::Icmp, Op::Br),
+    (Op::Icmp, Op::Select),
+    (Op::Icmp, Op::Return),
+    (Op::Icmp, Op::Zext),
+    (Op::Select, Op::Return),
+    (Op::Zext, Op::Add),
+    (Op::Sext, Op::PtrAdd),
+    (Op::Trunc, Op::Return),
+    (Op::PtrAdd, Op::Load),
+    (Op::PtrAdd, Op::Store),
+    (Op::Load, Op::Load),
+    (Op::Load, Op::Add),
+    (Op::Load, Op::Icmp),
+    (Op::Load, Op::Store),
+    (Op::Load, Op::Return),
+    (Op::Load, Op::PtrAdd),
+    (Op::Store, Op::Store),
+    (Op::Store, Op::Return),
+    (Op::Store, Op::Jump),
+    (Op::Store, Op::Load),
+    (Op::Call, Op::Return),
+    (Op::Call, Op::Call),
+    (Op::Call, Op::Project),
+    (Op::Call, Op::Jump),
+    (Op::Project, Op::Project),
+    (Op::Jump, Op::Param),
+    (Op::Br, Op::Param),
+    (Op::Br, Op::Iconst),
+    (Op::Fmul, Op::Fadd),
+    (Op::Fadd, Op::Fmul),
+    (Op::Fadd, Op::Return),
+    (Op::Fma, Op::Fma),
+];
 
 static PAIR_TOKEN: [[u8; Op::COUNT]; Op::COUNT] = {
     let mut tokens = [[0; Op::COUNT]; Op::COUNT];
@@ -1283,6 +1280,7 @@ fn pack_sample(view: &View<'_>) -> Result<PackedSample> {
 #[cfg(test)]
 mod round_trips {
     use super::{pack_sample, unpack_lir_in};
+    use crate::tests::{must_ok, must_some};
     use crate::{
         BlockKind, Builder, Flags, IntCond, Op, Scalar, Ty,
         builder::{
@@ -1308,12 +1306,12 @@ mod round_trips {
     }
 
     fn round_trip(b: Builder<TestHeap>) -> usize {
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let view = func.view();
-        let packed = pack_sample(&view).unwrap();
-        let decoded = unpack_lir_in(&packed, TestHeap).unwrap();
+        let packed = must_ok(pack_sample(&view));
+        let decoded = must_ok(unpack_lir_in(&packed, TestHeap));
         assert_eq!(decoded.view(), view);
-        verify_in(decoded.view(), TestHeap).unwrap();
+        must_ok(verify_in(decoded.view(), TestHeap));
         packed.len()
     }
 
@@ -1417,7 +1415,7 @@ mod round_trips {
         );
         let ptr = b.data_addr(data);
         let loaded = b.load(Ty::I32, Flags::NONE, ptr, 0, MemAttrs::aligned(2));
-        let ty = Ty::vector(Scalar::I32, 4).unwrap();
+        let ty = must_some(Ty::vector(Scalar::I32, 4));
         let vector = b.vconst(ty, &[0, 255, 0x8000_0000, u32::MAX]);
         let lane = b.extract(vector, 3);
         let pair = b.overflow(Op::UaddOverflow, loaded, lane);
@@ -1435,7 +1433,7 @@ mod round_trips {
                 // Each block takes a running hash, mixes it with a new salt, and
                 // forwards it. One parameter + two literals + 96 ALU ops + one exit.
                 let mut state = b.param(Ty::I32);
-                let salt = b.iconst(Ty::I32, 0x9e37_79b9 + u128::try_from(block).unwrap());
+                let salt = b.iconst(Ty::I32, 0x9e37_79b9 + must_ok(u128::try_from(block)));
                 let shift = b.iconst(Ty::I32, 13);
                 for _ in 0..24 {
                     let rotated = b.binary(Op::Rotl, Flags::NONE, state, shift);
@@ -1461,9 +1459,15 @@ mod round_trips {
 
 #[cfg(test)]
 mod codec_tests {
-    use super::*;
-    use crate::{BlockKind, Builder, builder::Variadic, func::Conv};
-    use blaze_own::testing::TestHeap;
+    use super::{
+        Column, DIGEST, Error, HEADER, LIMIT, PAIR, PAIRS, PAIR_TOKEN, PREFIX, PackedSample, RUN,
+        charge, get_flags, get_ops, get_types, get_words, pack_lir, pack_sample, put_flags,
+        put_groups, put_ops, put_types, token_index, unpack_lir_in, unzig, word, zig,
+    };
+    use alloc::vec::Vec;
+    use blaze_own::{LinearGuard, cap, testing::TestHeap};
+    use crate::tests::{must_err, must_ok, must_some};
+    use crate::{BlockKind, Builder, Flags, Func, Head, Op, Ty, builder::Variadic, func::Conv};
 
     fn sample() -> PackedSample {
         let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
@@ -1474,11 +1478,11 @@ mod codec_tests {
         let x = b.iconst(Ty::I32, 0x1234_5678);
         b.binary(Op::Add, Flags::NUW, x, x);
         b.ret(&[]);
-        pack_sample(&b.finish_checked().unwrap().view()).unwrap()
+        must_ok(pack_sample(&must_ok(b.finish_checked()).view()))
     }
 
     fn reject(bytes: &[u8]) -> Error {
-        unpack_lir_in(bytes, TestHeap).unwrap_err()
+        must_err(unpack_lir_in(bytes, TestHeap))
     }
 
     fn start(bytes: &[u8], column: usize) -> usize {
@@ -1514,13 +1518,13 @@ mod codec_tests {
         use blaze_own::testing::FailAt;
         let mut bytes = sample();
         let counter = FailAt::never(TestHeap);
-        let decoded = unpack_lir_in(&bytes, &counter).unwrap();
+        let decoded = must_ok(unpack_lir_in(&bytes, &counter));
         let columns = decoded.view().lengths().iter().filter(|(_, n)| *n > 0).count();
         assert_eq!(counter.seen(), columns);
         let encoder = FailAt::never(TestHeap);
         let provider = blaze_own::Erased::new(&encoder);
         let arena = provider.handle();
-        let encoded = LinearGuard::new(pack_lir(&decoded.view(), arena).unwrap(), |v: cap::Vec<u8>| {
+        let encoded = LinearGuard::new(must_ok(pack_lir(&decoded.view(), arena)), |v: cap::Vec<u8>| {
             with alloc = arena { v.free() }
         });
         assert_eq!(encoded.as_slice(), bytes.as_slice());
@@ -1576,8 +1580,8 @@ mod codec_tests {
         // Two palette entries, I32 and NONE. Reserved bit 13 is invalid.
         assert_eq!(tamper(2, 3, 0x20), Error::InvalidType);
         // The type is legal, but narrowing the palette leaves high bits in the literal.
-        assert!(matches!(tamper(2, 2, u8::try_from(Ty::I8.0).unwrap()), Error::InvalidData(_)));
-        assert_eq!(tamper(2, 4, u8::try_from(Ty::I32.0).unwrap()), Error::InvalidType);
+        assert!(matches!(tamper(2, 2, must_ok(u8::try_from(Ty::I8.0))), Error::InvalidData(_)));
+        assert_eq!(tamper(2, 4, must_ok(u8::try_from(Ty::I32.0))), Error::InvalidType);
         assert_eq!(tamper(2, 6, 0x20), Error::BadPaletteIndex);
         // Three indices leave the last high nibble unused, even for an in-range index.
         assert_eq!(tamper(2, 7, 0x11), Error::BadPaletteIndex);
@@ -1599,9 +1603,9 @@ mod codec_tests {
         b.iconst(Ty::I32, 0);
         b.binary(Op::Add, Flags::NONE, x, x);
         b.trap(0);
-        let mut f = b.finish_checked().unwrap();
-        let packed = pack_sample(&f.view()).unwrap();
-        assert_eq!(unpack_lir_in(&packed, TestHeap).unwrap().view(), f.view());
+        let mut f = must_ok(b.finish_checked());
+        let packed = must_ok(pack_sample(&f.view()));
+        assert_eq!(must_ok(unpack_lir_in(&packed, TestHeap)).view(), f.view());
 
         // The first pair token is Iconst + Add. Substitute Param + Add
         // without adding a corresponding argument to the incoming jump.
@@ -1615,7 +1619,7 @@ mod codec_tests {
             (4, 1, 1, "an edge to the entry block, which has no predecessors"),
             (4, 3, 2, "a use of an instruction that makes no value"),
         ] {
-            let mut bytes = pack_sample(&f.view()).unwrap();
+            let mut bytes = must_ok(pack_sample(&f.view()));
             let error = tamper_record(&mut bytes, column, offset, encoded);
             assert!(matches!(error, Error::InvalidData(e) if e.rule == rule));
         }
@@ -1634,8 +1638,8 @@ mod codec_tests {
         b.begin(entry);
         let x = b.iconst(Ty::I8, 255);
         let half = b.fconst(Ty::F16, 0xffff);
-        let vector = b.vconst(Ty::vector(crate::Scalar::I1, 4).unwrap(), &[15]);
-        let full_ty = Ty::vector(crate::Scalar::I8, 4).unwrap();
+        let vector = b.vconst(must_some(Ty::vector(crate::Scalar::I1, 4)), &[15]);
+        let full_ty = must_some(Ty::vector(crate::Scalar::I8, 4));
         let full = b.vconst(full_ty, &[u32::MAX]);
         let wide = b.iconst(Ty::I64, 1u128 << 32);
         let quad = b.fconst(Ty::F128, u128::MAX);
@@ -1643,9 +1647,9 @@ mod codec_tests {
         b.switch(x, (exit, &[]), &[(u128::MAX, (exit, &[]))]);
         b.begin(exit);
         b.ret(&[]);
-        let mut f = b.finish_checked().unwrap();
-        let bytes = pack_sample(&f.view()).unwrap();
-        assert_eq!(unpack_lir_in(&bytes, TestHeap).unwrap().view(), f.view());
+        let mut f = must_ok(b.finish_checked());
+        let bytes = must_ok(pack_sample(&f.view()));
+        assert_eq!(must_ok(unpack_lir_in(&bytes, TestHeap)).view(), f.view());
 
         f.data[half.index()] |= 1 << 16;
         assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(_))));
@@ -1679,11 +1683,11 @@ mod codec_tests {
         let boundaries = [0, 1, 255, 256, 65535, 65536, 0xff_ffff, 0x100_0000, u32::MAX];
         for n in 0..=boundaries.len() {
             let mut packed = Vec::<u8, TestHeap>::new_in(TestHeap);
-            put_groups(&mut packed, boundaries[..n].iter().copied()).unwrap();
+            must_ok(put_groups(&mut packed, boundaries[..n].iter().copied()));
             let col = Column { n, bytes: &packed };
-            col.check_groups(n).unwrap();
+            must_ok(col.check_groups(n));
             let mut values = Vec::with_capacity_in(n, TestHeap);
-            get_words(col, &mut values, |x| x).unwrap();
+            must_ok(get_words(col, &mut values, |x| x));
             assert_eq!(values.as_slice(), &boundaries[..n]);
             if n % 4 != 0 {
                 let spare = packed.len() - 5;
@@ -1700,14 +1704,14 @@ mod codec_tests {
             }
             for n in 1..=4 {
                 let mut packed = Vec::<u8, TestHeap>::new_in(TestHeap);
-                put_groups(&mut packed, words[..n].iter().copied()).unwrap();
+                must_ok(put_groups(&mut packed, words[..n].iter().copied()));
                 if n == 4 {
                     assert_eq!(usize::from(packed[0]), tag);
                 }
                 let col = Column { n, bytes: &packed };
-                col.check_groups(n).unwrap();
+                must_ok(col.check_groups(n));
                 let mut values = Vec::with_capacity_in(n, TestHeap);
-                get_words(col, &mut values, |x| x).unwrap();
+                must_ok(get_words(col, &mut values, |x| x));
                 assert_eq!(values.as_slice(), &words[..n]);
                 let last = packed.len() - 1;
                 packed[last] = 1;
@@ -1727,26 +1731,26 @@ mod codec_tests {
             ops.extend_from_slice(&[a.to_byte(), b.to_byte()]);
         }
         let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
-        put_ops(&mut bytes, &ops).unwrap();
+        must_ok(put_ops(&mut bytes, &ops));
         let mut dst = Vec::with_capacity_in(ops.len(), TestHeap);
-        get_ops(Column { n: ops.len(), bytes: &bytes }, &mut dst).unwrap();
+        must_ok(get_ops(Column { n: ops.len(), bytes: &bytes }, &mut dst));
         assert_eq!(ops, dst);
         for (i, &(a, b)) in PAIRS.iter().enumerate() {
             let pair = [a.to_byte(), b.to_byte()];
             bytes.clear();
-            put_ops(&mut bytes, &pair).unwrap();
-            assert_eq!(&bytes[..], &[PAIR + u8::try_from(i).unwrap()]);
+            must_ok(put_ops(&mut bytes, &pair));
+            assert_eq!(&bytes[..], &[PAIR + must_ok(u8::try_from(i))]);
             dst.clear();
-            get_ops(Column { n: 2, bytes: &bytes }, &mut dst).unwrap();
+            must_ok(get_ops(Column { n: 2, bytes: &bytes }, &mut dst));
             assert_eq!(dst.as_slice(), &pair);
         }
         for n in [0, 1, 2, 3, 4, 255, 1000] {
             ops.clear();
             ops.resize(n, Op::Add.to_byte());
             bytes.clear();
-            put_ops(&mut bytes, &ops).unwrap();
+            must_ok(put_ops(&mut bytes, &ops));
             dst.clear();
-            get_ops(Column { n, bytes: &bytes }, &mut dst).unwrap();
+            must_ok(get_ops(Column { n, bytes: &bytes }, &mut dst));
             assert_eq!(ops, dst);
         }
         dst.clear();
@@ -1767,13 +1771,13 @@ mod codec_tests {
         let mut flags = Vec::with_capacity_in(n, TestHeap);
         flags.resize(n, 0);
         let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
-        put_flags(&mut bytes, &flags).unwrap();
+        must_ok(put_flags(&mut bytes, &flags));
         assert!(bytes.is_empty());
         flags[0] = Flags::NUW.0;
         flags[n - 1] = Flags::VOLATILE.0;
-        put_flags(&mut bytes, &flags).unwrap();
+        must_ok(put_flags(&mut bytes, &flags));
         let mut dst = Vec::with_capacity_in(n, TestHeap);
-        get_flags(Column { n, bytes: &bytes }, &mut dst).unwrap();
+        must_ok(get_flags(Column { n, bytes: &bytes }, &mut dst));
         assert_eq!(flags, dst);
         dst.clear();
         assert_eq!(get_flags(Column { n, bytes: &[0] }, &mut dst), Err(Error::Truncated));
@@ -1784,7 +1788,7 @@ mod codec_tests {
     fn palette_preserves_first_use_across_sparse_words_and_rejects_duplicates() {
         let types = [0xffff, 0x8000, 0xffc0, 0xffff, 0x8000];
         let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
-        put_types(&mut bytes, &types).unwrap();
+        must_ok(put_types(&mut bytes, &types));
         assert_eq!(&bytes[..], &[3, 0, 255, 255, 0, 128, 192, 255, 0x10, 0x02, 0x01]);
         bytes[6] = 255;
         let mut decoded = Vec::new_in(TestHeap);
@@ -1798,14 +1802,14 @@ mod codec_tests {
     fn one_type_per_word_fills_palette_then_switches_to_raw() {
         let mut types = Vec::new_in(TestHeap);
         for i in 0..257 {
-            types.push(Ty::compound(i * 64).unwrap().0);
+            types.push(must_some(Ty::compound(i * 64)).0);
         }
         for n in [256, 257] {
             let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
-            put_types(&mut bytes, &types[..n]).unwrap();
+            must_ok(put_types(&mut bytes, &types[..n]));
             assert_eq!(&bytes[..2], if n == 256 { &[0, 1] } else { &[0, 0] });
             let mut decoded = Vec::new_in(TestHeap);
-            get_types(Column { n, bytes: &bytes }, &mut decoded, 32768).unwrap();
+            must_ok(get_types(Column { n, bytes: &bytes }, &mut decoded, 32768));
             assert_eq!(&decoded[..], &types[..n]);
         }
     }
@@ -1815,13 +1819,13 @@ mod codec_tests {
         for n in [0, 1, 2, 3, 16, 17, 256, 257] {
             let mut types = Vec::new_in(TestHeap);
             for i in 0..n {
-                types.push(Ty::compound(u32::try_from(i).unwrap()).unwrap().0);
+                types.push(must_some(Ty::compound(must_ok(u32::try_from(i)))).0);
             }
             if n > 0 {
                 types.push(types[0]);
             }
             let mut bytes = Vec::<u8, TestHeap>::new_in(TestHeap);
-            put_types(&mut bytes, &types).unwrap();
+            must_ok(put_types(&mut bytes, &types));
             let count = types.len();
             let expected = match n {
                 0 => 0,
@@ -1832,7 +1836,7 @@ mod codec_tests {
             };
             assert_eq!(bytes.len(), expected);
             let mut decoded = Vec::with_capacity_in(count, TestHeap);
-            get_types(Column { n: count, bytes: &bytes }, &mut decoded, n).unwrap();
+            must_ok(get_types(Column { n: count, bytes: &bytes }, &mut decoded, n));
             assert_eq!(types, decoded);
             if n == 17 {
                 bytes[2 + n * 2] = 17;

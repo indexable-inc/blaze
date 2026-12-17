@@ -924,10 +924,16 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{
+        Fitting, MemchrOutput, SlpOutput, decompose_ptr_off, slp_vectorize, to_idx,
+        vectorize_memchr_loops,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_some};
     use crate::{
+        BlockKind, Flags, IntCond, Op, Scalar, Ty,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
-        func::{Conv, MemAttrsRec},
+        func::{Conv, MemAttrsRec, ParamFactsRec},
+        verify,
     };
 
     fn pack_binary<const N: usize>(ty: Ty, op: Op, offsets: [i32; N]) -> SlpOutput<TestHeap> {
@@ -948,8 +954,8 @@ mod tests {
             b.store(Flags::NONE, val, dst, off, MemAttrs::aligned(4));
         }
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
-        slp_vectorize(func.view(), TestHeap).unwrap()
+        let func = must_ok(b.finish_checked());
+        must_ok(slp_vectorize(func.view(), TestHeap))
     }
 
     #[test]
@@ -972,8 +978,8 @@ mod tests {
         b.ret(&[]);
         b.begin(cancel);
         b.cancelled();
-        let f = b.finish_checked().unwrap();
-        assert_eq!(slp_vectorize(f.view(), TestHeap).unwrap().stats.trees_vectorized, 0);
+        let f = must_ok(b.finish_checked());
+        assert_eq!(must_ok(slp_vectorize(f.view(), TestHeap)).stats.trees_vectorized, 0);
     }
 
     #[test]
@@ -1008,12 +1014,12 @@ mod tests {
             }
             b.store(Flags::NONE, words[1], ptr, 8, MemAttrs::aligned(3));
             b.ret(&[]);
-            let f = b.finish_checked().unwrap();
-            let out = slp_vectorize(f.view(), TestHeap).unwrap();
+            let f = must_ok(b.finish_checked());
+            let out = must_ok(slp_vectorize(f.view(), TestHeap));
             let v = out.func.view();
-            verify::verify_in(v, TestHeap).unwrap();
+            must_ok(verify::verify_in(v, TestHeap));
             assert_eq!(out.stats.trees_vectorized, expected);
-            let vec_ty = Ty::vector(Scalar::F32, 4).unwrap();
+            let vec_ty = must_some(Ty::vector(Scalar::F32, 4));
             assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Fadd && Ty(v.tys[i]) == vec_ty).count(), to_idx(expected));
             assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Store).count(), 2 - to_idx(expected));
             assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Load).count(), if read { 3 } else { 2 });
@@ -1041,12 +1047,12 @@ mod tests {
         let packed = b.binary(Op::Or, Flags::NONE, lo, shifted);
         b.store(Flags::NONE, packed, ptr, 0, MemAttrs::aligned(3));
         b.ret(&[]);
-        let f = b.finish_checked().unwrap();
-        let out = slp_vectorize(f.view(), TestHeap).unwrap();
+        let f = must_ok(b.finish_checked());
+        let out = must_ok(slp_vectorize(f.view(), TestHeap));
         let v = out.func.view();
-        verify::verify_in(v, TestHeap).unwrap();
+        must_ok(verify::verify_in(v, TestHeap));
         assert_eq!(out.stats.trees_vectorized, 1);
-        let vec_ty = Ty::vector(Scalar::I64, 2).unwrap();
+        let vec_ty = must_some(Ty::vector(Scalar::I64, 2));
         assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Add && Ty(v.tys[i]) == vec_ty).count(), 1);
         assert!((0..v.len()).all(|i| !matches!(v.op(i), Op::Shl | Op::Ashr | Op::Or | Op::Trunc | Op::Zext)));
     }
@@ -1070,9 +1076,9 @@ mod tests {
         let out = pack_binary(Ty::I32, Op::Mul, [0, 4, 8, 12]);
         assert_eq!(out.stats.trees_vectorized, 1);
         let view = out.func.view();
-        let packed = Ty::vector(Scalar::I32, 4).unwrap();
+        let packed = must_some(Ty::vector(Scalar::I32, 4));
         let mut muls = (0..view.len()).filter(|&i| view.op(i) == Op::Mul);
-        assert_eq!(Ty(view.tys[muls.next().unwrap()]), packed);
+        assert_eq!(Ty(view.tys[must_some(muls.next())]), packed);
         assert_eq!(muls.next(), None);
         assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Store).count(), 1);
     }
@@ -1097,7 +1103,7 @@ mod tests {
         let minus_four = b.iconst(Ty::I32, 0xffff_fffc);
         let before = b.ptr_add(Flags::NONE, ptr, minus_four);
         b.ret(&[before]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         assert_eq!(decompose_ptr_off(&func.view(), before.0, 1), (ptr.0, -3));
     }
 
@@ -1158,8 +1164,8 @@ mod tests {
         b.ret(&[i]);
         b.begin(not_found);
         b.ret(&[n]);
-        let func = b.finish_checked().unwrap();
-        vectorize_memchr_loops(func.view(), TestHeap).unwrap()
+        let func = must_ok(b.finish_checked());
+        must_ok(vectorize_memchr_loops(func.view(), TestHeap))
     }
 
     #[test]
@@ -1168,7 +1174,7 @@ mod tests {
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         assert!((0..v.len()).any(|k| v.op(k) == Op::ReduceUmax));
-        let clamp = (0..v.len()).find(|&k| v.op(k) == Op::Umin).unwrap();
+        let clamp = must_some((0..v.len()).find(|&k| v.op(k) == Op::Umin));
         let rhs = v.extra[to_idx(v.data[clamp]) + 1];
         assert_eq!(Fitting.const_u64(&v, to_idx(rhs)), Some(64));
         let mut chunks = 0;
@@ -1177,7 +1183,7 @@ mod tests {
                 assert_eq!(v.attrs[k], 0);
                 chunks += 1;
             } else {
-                assert_eq!(v.mem_attrs(k).unwrap().bits, MemAttrsRec::NOUNDEF);
+                assert_eq!(must_some(v.mem_attrs(k)).bits, MemAttrsRec::NOUNDEF);
             }
         }
         assert_eq!(chunks, 4);

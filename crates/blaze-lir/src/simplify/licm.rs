@@ -613,6 +613,7 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::hoist_loop_invariants;
+    use crate::tests::must_ok_msg;
     use crate::{
         Block, BlockKind, Flags, IntCond, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
@@ -654,10 +655,10 @@ mod tests {
         b.begin(exit);
         let out = b.param(Ty::I64);
         b.ret(&[out]);
-        let func = b.finish_checked().expect("intrinsic loop");
-        let (hoisted, count) = hoist_loop_invariants(func.view(), TestHeap).expect("LICM");
+        let func = must_ok_msg(b.finish_checked(), "intrinsic loop");
+        let (hoisted, count) = must_ok_msg(hoist_loop_invariants(func.view(), TestHeap), "LICM");
         let view = hoisted.view();
-        verify::verify_in(view, TestHeap).expect("valid hoisted loop");
+        must_ok_msg(verify::verify_in(view, TestHeap), "valid hoisted loop");
         assert_eq!(count, 1);
         let occurrences = |block, id| {
             view.block(block)
@@ -710,13 +711,13 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::F64);
             b.ret(&[out]);
-            b.finish_checked().expect("builds LICM uitofp loop")
+            must_ok_msg(b.finish_checked(), "builds LICM uitofp loop")
         };
 
         let (hoisted_fn, hoisted_count) =
-            hoist_loop_invariants(func_licm.view(), alloc).expect("LICM runs");
+            must_ok_msg(hoist_loop_invariants(func_licm.view(), alloc), "LICM runs");
         assert!(hoisted_count >= 1, "expected loop-invariant UitoFp to be hoisted");
-        verify(hoisted_fn.view()).expect("verified after LICM");
+        must_ok_msg(verify(hoisted_fn.view()), "verified after LICM");
         let hv = hoisted_fn.view();
         // `UitoFp` must now live in entry block 0, not in the loop body!
         let uitofp_in_entry = hv.block(Block(0)).any(|i| hv.op(i) == Op::UitoFp);
@@ -726,8 +727,8 @@ mod tests {
         assert!(!uitofp_elsewhere, "no UitoFp should remain inside the loop");
         for (nv, cv) in [(7u128, 0u128), (7, 5), (1024, 3)] {
             let args = [Val::Int(nv), Val::Int(cv)];
-            let before = eval::run_in(func_licm.view(), &args, 10_000, alloc).expect("eval before");
-            let after = eval::run_in(hv, &args, 10_000, alloc).expect("eval after");
+            let before = must_ok_msg(eval::run_in(func_licm.view(), &args, 10_000, alloc), "eval before");
+            let after = must_ok_msg(eval::run_in(hv, &args, 10_000, alloc), "eval after");
             assert_eq!(after, before);
         }
     }

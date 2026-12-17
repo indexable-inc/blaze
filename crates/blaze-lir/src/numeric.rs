@@ -249,6 +249,7 @@ mod tests {
         strip_fast_math_promises, verify_float_contract,
     };
     use crate::{
+        tests::{must_err_msg, must_ok_msg},
         builder::{Builder, Full, Param, Variadic},
         flags::Flags,
         func::{BlockKind, Conv, Func},
@@ -297,7 +298,7 @@ mod tests {
         let f_acc = b.ternary(Op::Fma, float_flags, f_sum, f0, f1);
         b.ret(&[f_acc]);
 
-        b.finish().expect("valid mixed int/float LIR function")
+        must_ok_msg(b.finish(), "valid mixed int/float LIR function")
     }
 
     #[test]
@@ -337,7 +338,7 @@ mod tests {
     #[test]
     fn apply_annotates_only_float_ops_and_preserves_integer_flags() {
         let mut func = build_mixed_int_float_func(Flags::NONE);
-        verify_in(func.view(), TestHeap).expect("initial LIR verifies");
+        must_ok_msg(verify_in(func.view(), TestHeap), "initial LIR verifies");
 
         // Applying STRICT is a no-op on float flags.
         let strict_stats = apply_numeric_contract(&mut func, NumericContractMask::STRICT);
@@ -365,7 +366,7 @@ mod tests {
                 non_float_ops_skipped: 8,
             },
         );
-        verify_in(func.view(), TestHeap).expect("LIR verifies after apply_numeric_contract");
+        must_ok_msg(verify_in(func.view(), TestHeap), "LIR verifies after apply_numeric_contract");
 
         // Integer NSW / NUW flags and non-float ops remain completely untouched.
         assert_eq!(func.view().flags(4), Flags::NSW);
@@ -400,7 +401,7 @@ mod tests {
                 non_float_ops_skipped: 8,
             },
         );
-        verify_in(func.view(), TestHeap).expect("LIR verifies after TENSOR_CORE upgrade");
+        must_ok_msg(verify_in(func.view(), TestHeap), "LIR verifies after TENSOR_CORE upgrade");
         assert_eq!(func.view().flags(4), Flags::NSW);
         assert_eq!(func.view().flags(5), Flags::NSW | Flags::NUW);
     }
@@ -408,14 +409,14 @@ mod tests {
     #[test]
     fn strip_fast_math_promises_refines_floats_without_touching_integers() {
         let mut func = build_mixed_int_float_func(Flags::NONE);
-        verify_in(func.view(), TestHeap).expect("initial LIR verifies");
+        must_ok_msg(verify_in(func.view(), TestHeap), "initial LIR verifies");
 
         apply_numeric_contract(&mut func, NumericContractMask::TENSOR_CORE);
-        verify_in(func.view(), TestHeap).expect("annotated LIR verifies");
+        must_ok_msg(verify_in(func.view(), TestHeap), "annotated LIR verifies");
 
         let stripped = strip_fast_math_promises(&mut func);
         assert_eq!(stripped, 3);
-        verify_in(func.view(), TestHeap).expect("stripped LIR verifies");
+        must_ok_msg(verify_in(func.view(), TestHeap), "stripped LIR verifies");
 
         // All float ops are back to strict IEEE-754 (`Flags::NONE`).
         assert_eq!(func.view().flags(7), Flags::NONE);
@@ -446,7 +447,7 @@ mod tests {
         // Carry REASSOC on float ops: allowed by REASSOCIATIVE/TENSOR_CORE, rejected by STRICT.
         let reassoc_only = NumericContractMask::from_fast_math_bits(Flags::REASSOC.bits());
         apply_numeric_contract(&mut func, reassoc_only);
-        verify_in(func.view(), TestHeap).expect("reassoc LIR verifies");
+        must_ok_msg(verify_in(func.view(), TestHeap), "reassoc LIR verifies");
 
         assert_eq!(
             verify_float_contract(&func.view(), NumericContractMask::REASSOCIATIVE),
@@ -454,8 +455,10 @@ mod tests {
         );
         assert_eq!(verify_float_contract(&func.view(), NumericContractMask::TENSOR_CORE), Ok(()));
 
-        let err = verify_float_contract(&func.view(), NumericContractMask::STRICT)
-            .expect_err("STRICT must reject float op carrying REASSOC");
+        let err = must_err_msg(
+            verify_float_contract(&func.view(), NumericContractMask::STRICT),
+            "STRICT must reject float op carrying REASSOC",
+        );
         assert_eq!(
             err,
             FloatContractViolation {
@@ -480,7 +483,7 @@ mod tests {
         }
         let mut buf = StackBuf { bytes: [0; 128], len: 0 };
         assert!(write!(&mut buf, "{err}").is_ok());
-        let msg = core::str::from_utf8(&buf.bytes[..buf.len]).expect("utf8");
+        let msg = must_ok_msg(core::str::from_utf8(&buf.bytes[..buf.len]), "utf8");
         assert!(msg.contains("v7"), "unexpected Display output: {msg}");
         assert!(msg.contains(".reassoc"), "unexpected Display output: {msg}");
     }

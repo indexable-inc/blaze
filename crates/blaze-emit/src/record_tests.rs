@@ -15,6 +15,7 @@
 //! tracked call: equal record bytes, caller placed at 2:5 then 5:5
 //! ```
 
+use crate::test_support::{must_err_msg, must_ok, must_ok_msg, must_some};
 use blaze_code::place::At;
 use blaze_code::record::{OWN_CODE, PositionField, PositionPart, PositionRow, Space, Symbol, Target};
 use blaze_lir::{
@@ -53,7 +54,7 @@ fn symbol(of: Outside) -> Symbol {
     let mut text = blaze_own::LinearGuard::new(String::new(), |text| {
         with alloc = alloc { text.free(); }
     });
-    core::fmt::write(&mut SymbolWriter { text: &mut text, alloc }, format_args!("{of:?}")).expect("format symbol");
+    must_ok_msg(core::fmt::write(&mut SymbolWriter { text: &mut text, alloc }, format_args!("{of:?}")), "format symbol");
     Symbol::of_name(text.as_str())
 }
 
@@ -98,7 +99,7 @@ impl Names for AllC {
 
 /// `func` in the record form, sealed, and its bytes of instructions.
 fn sealed_of(func: View<'_>, names: &dyn Names, isa: Isa) -> Result<(Sealed<'static>, u32), RecordEmitError> {
-    let (mut record, insts, _) = emit_record_up_to(blaze_lir::verify(func).expect("the test's function is LIR"), names, &crate::RoutinePlaces::NONE, isa, BULK_INLINE_MOST, Alloc::global())?;
+    let (mut record, insts, _) = emit_record_up_to(must_ok_msg(blaze_lir::verify(func), "the test's function is LIR"), names, &crate::RoutinePlaces::NONE, isa, BULK_INLINE_MOST, Alloc::global())?;
     declare(&mut record, &BasicDeclares).unwrap_or_else(|why| panic!("declare failed: {why}"));
     let sealed = seal(record).unwrap_or_else(|why| panic!("the emitted record does not seal: {why}\n{}", blaze_lir::print(func)));
     Ok((sealed, insts))
@@ -139,11 +140,11 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
     let sites = crate::no_address_word(&view, insts).unwrap_or_else(|why| panic!("no_address_word failed: {why}\n{}", text()));
     let code = view.code();
     assert_eq!(code.len() % 4, 0, "fixed ARM64 slots require whole words after data placement");
-    let insts = usize::try_from(insts).unwrap();
+    let insts = must_ok(usize::try_from(insts));
 
     let mut most = 0;
     for (index, data) in func.datas.iter().enumerate() {
-        let row = u32::try_from(index).unwrap();
+        let row = must_ok(u32::try_from(index));
         if func.data_relocs_of(DataId(row)).is_empty() {
             // A row is padded to its own alignment (pass/sites.rs: `8.max(1 << align)`), 16 at
             // the least here.
@@ -170,7 +171,7 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
     assert_eq!(view.position_slots(), record.position_slots.len());
     assert!((0..view.position_slots()).all(|i| view.position_slot(i) == record.position_slots[i]), "the source position fields round-trip");
 
-    let (again, _) = sealed_of(func, &ByPlace, isa).expect("the second build emits as the first did");
+    let (again, _) = must_ok_msg(sealed_of(func, &ByPlace, isa), "the second build emits as the first did");
     assert_eq!(bytes.as_slice(), encode(&again).as_slice(), "two builds give equal bytes\n{}", text());
     Some((sites, view.words()))
 }
@@ -199,20 +200,20 @@ impl blaze_code::place::Words for Tracked {
 fn moving_the_untracked_caller_preserves_the_record() {
     let coordinates = |source: &str, at: usize| {
         let before = &source[..at];
-        let line = 1 + u32::try_from(before.bytes().filter(|&b| b == b'\n').count()).unwrap();
-        let col = 1 + u32::try_from(before.rsplit('\n').next().unwrap().chars().count()).unwrap();
+        let line = 1 + must_ok(u32::try_from(before.bytes().filter(|&b| b == b'\n').count()));
+        let col = 1 + must_ok(u32::try_from(must_some(before.rsplit('\n').next()).chars().count()));
         (line, col)
     };
     let build = |source: &str| {
-        let start = source.find("fn caller").unwrap();
-        let call = source.find("tracked()").unwrap();
-        let site = u32::try_from(call - start).unwrap();
+        let start = must_some(source.find("fn caller"));
+        let call = must_some(source.find("tracked()"));
+        let site = must_ok(u32::try_from(call - start));
         let (line, col) = coordinates(source, call);
         let func = one(&[], Ty::I32, |b, _| {
             let filename = b"src/main.rs\0";
             let path = b.data(filename, 0, &[]);
             let mut bytes = [0u8; 24];
-            bytes[8..16].copy_from_slice(&u64::try_from(filename.len() - 1).unwrap().to_le_bytes());
+            bytes[8..16].copy_from_slice(&must_ok(u64::try_from(filename.len() - 1)).to_le_bytes());
             bytes[16..20].copy_from_slice(&line.to_le_bytes());
             bytes[20..24].copy_from_slice(&col.to_le_bytes());
             let fields = [
@@ -225,7 +226,7 @@ fn moving_the_untracked_caller_preserves_the_record() {
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
             b.call(Flags::NONE, tracked, sig, &[ptr])
         });
-        let (sealed, _) = sealed_of(func.view(), &ByPlace, ISA).expect("the untracked caller emits a record");
+        let (sealed, _) = must_ok_msg(sealed_of(func.view(), &ByPlace, ISA), "the untracked caller emits a record");
         encode(&sealed)
     };
     let alloc = Alloc::global();
@@ -238,8 +239,8 @@ fn moving_the_untracked_caller_preserves_the_record() {
     }
     let bytes = build(CALLER);
     assert_eq!(bytes.as_slice(), build(&moved).as_slice(), "adding three lines above the caller preserves every stored byte");
-    let view = read_record(bytes.as_slice()).expect("the stored caller reads");
-    let site = u32::try_from(CALLER.find("tracked()").unwrap()).unwrap();
+    let view = must_ok_msg(read_record(bytes.as_slice()), "the stored caller reads");
+    let site = must_ok(u32::try_from(must_some(CALLER.find("tracked()"))));
     assert_eq!(view.position_slots(), 2);
     assert_eq!(view.position_slot(0), PositionRow { part: PositionPart::Relro, at: 16, item: ITEM, site, field: PositionField::Line });
     assert_eq!(view.position_slot(1), PositionRow { part: PositionPart::Relro, at: 20, item: ITEM, site, field: PositionField::Col });
@@ -253,13 +254,12 @@ fn moving_the_untracked_caller_preserves_the_record() {
         for i in 0..view.position_slots() {
             let row = view.position_slot(i);
             assert_eq!(row.item, ITEM);
-            let call = source.find("fn caller").unwrap() + usize::try_from(row.site).unwrap();
+            let call = must_some(source.find("fn caller")) + must_ok(usize::try_from(row.site));
             with alloc = alloc { values.0.extend_from_slice(&row.field.value(coordinates(source, call)).to_le_bytes()); }
         }
         let at = At { code: 0x1000, relro: 0x2000 };
-        blaze_tier::record::place_resolved(&view, Symbol::of_name("caller"), at, &mut Tracked,
-            code.as_mut_slice(), relro.as_mut_slice(), values.as_slice())
-            .expect("the caller places against the current text");
+        must_ok_msg(blaze_tier::record::place_resolved(&view, Symbol::of_name("caller"), at, &mut Tracked,
+            code.as_mut_slice(), relro.as_mut_slice(), values.as_slice()), "the caller places against the current text");
         (inst(relro.as_slice(), 16), inst(relro.as_slice(), 20))
     };
     assert_eq!(placed(CALLER), (2, 5));
@@ -300,22 +300,22 @@ fn no_literal_word_is_left_in_a_record() {
 
     // The data row holding an address is in the relro part; the text it names stays in the
     // code, named by the record's own code byte, never by an address.
-    let (sealed, insts) = sealed_of(reader().view(), &ByPlace, ISA).expect("emits");
+    let (sealed, insts) = must_ok_msg(sealed_of(reader().view(), &ByPlace, ISA), "emits");
     let record = sealed.record();
     assert_eq!(record.relro.len(), 8, "the table row is the relro part");
     assert_eq!(&record.relro[..], &[0u8; 8], "its word is zero until the image binds it");
     assert_eq!(record.words[0].target, OWN_CODE);
-    let text_at = usize::try_from(record.words[0].addend).unwrap() - 1;
-    assert!(text_at >= usize::try_from(insts).unwrap(), "the text row follows the instructions");
+    let text_at = must_ok(usize::try_from(record.words[0].addend)) - 1;
+    assert!(text_at >= must_ok(usize::try_from(insts)), "the text row follows the instructions");
     assert_eq!(&record.code[text_at..text_at + 3], b"hi!", "the word names the text row plus 1");
     assert_eq!(record.targets[..], [Target { space: Space::Static, symbol: symbol(Outside::Static(0)) }]);
     let kinds = [record.relocs[0].kind, record.relocs[2].kind];
     assert_eq!(kinds, [RelocKind::GotPage21, RelocKind::Page21], "the static's load, then the table's address");
 
     // A routine is named by its C name, kept for `dlsym`.
-    let (sealed, _) = sealed_of(bulk(Op::Memcpy, Some(200)).view(), &ByPlace, ISA).expect("emits");
+    let (sealed, _) = must_ok_msg(sealed_of(bulk(Op::Memcpy, Some(200)).view(), &ByPlace, ISA), "emits");
     let bytes = encode(&sealed);
-    let view = read_record(bytes.as_slice()).expect("reads");
+    let view = must_ok_msg(read_record(bytes.as_slice()), "reads");
     assert_eq!(view.target(0).space, Space::Outside);
     assert_eq!(view.name(view.target(0).symbol), Some("memcpy"));
     assert_eq!(view.reloc(0).kind, RelocKind::GotPage21);
@@ -332,7 +332,7 @@ fn no_literal_word_is_left_in_a_record() {
 #[test]
 fn the_record_form_refuses_by_name() {
     let caller = caller_of(Ty::I32).0;
-    let refused = |names: &dyn Names, func: View<'_>| sealed_of(func, names, ISA).map(|_| ()).expect_err("refused");
+    let refused = |names: &dyn Names, func: View<'_>| must_err_msg(sealed_of(func, names, ISA).map(|_| ()), "refused");
     assert_eq!(refused(&Nameless, caller.view()), RecordEmitError::NoSymbol { of: Outside::Func(0) });
 
     let vtable = one(&[], Ty::PTR, |b, _| {
@@ -352,9 +352,9 @@ fn the_record_form_refuses_by_name() {
     assert_eq!(holds(packed.view(), ISA), None, "the refusal `holds` passes over is this one");
 
     // A function with a C name is an outside target whose name the record keeps.
-    let (sealed, _) = sealed_of(caller.view(), &AllC, ISA).expect("emits");
+    let (sealed, _) = must_ok_msg(sealed_of(caller.view(), &AllC, ISA), "emits");
     let bytes = encode(&sealed);
-    let view = read_record(bytes.as_slice()).expect("reads");
+    let view = must_ok_msg(read_record(bytes.as_slice()), "reads");
     assert_eq!(view.targets(), 1);
     assert_eq!(view.target(0), Target { space: Space::Outside, symbol: Symbol::of_name("callee_c") });
     assert_eq!(view.name(view.target(0).symbol), Some("callee_c"));
@@ -363,6 +363,7 @@ fn the_record_form_refuses_by_name() {
 
 #[cfg(target_arch = "aarch64")]
 mod runs {
+    use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use blaze_code::image::ImageError;
@@ -387,14 +388,14 @@ mod runs {
     }
 
     fn bound(func: View<'_>, home: &dyn Fn(Target, Option<&str>) -> u64) -> Executable {
-        let (sealed, _) = sealed_of(func, &ByPlace, ISA).expect("the record form emits");
+        let (sealed, _) = must_ok_msg(sealed_of(func, &ByPlace, ISA), "the record form emits");
         let bytes = encode(&sealed);
-        let view = read_record(bytes.as_slice()).expect("the record reads");
+        let view = must_ok_msg(read_record(bytes.as_slice()), "the record reads");
         assert_eq!(view.position_slots(), 0, "this test binder has no source-position resolver");
         let targets = view.targets();
         let pairs = crate::scalar::ceil_usize(targets, 2);
-        let relro_at = pairs.checked_mul(16).expect("aligned target words fit");
-        Executable::written(view.code().len(), relro_at + view.relro().len(), |code, data| {
+        let relro_at = must_some_msg(pairs.checked_mul(16), "aligned target words fit");
+        must_ok_msg(Executable::written(view.code().len(), relro_at + view.relro().len(), |code, data| {
             let (code_at, data_at) = (crate::tests::addr_u64(code.as_ptr()), crate::tests::addr_u64(data.as_ptr()));
             assert!(data.is_empty() || data_at % 16 == 0, "the data is 16-aligned");
             for i in 0..targets {
@@ -411,7 +412,7 @@ mod runs {
                 fn word(&mut self, target: Target, _call: bool) -> Result<u64, ImageError> {
                     for i in 0..self.view.targets() {
                         if self.view.target(i) == target {
-                            return Ok(self.data_at + 8 * u64::try_from(i).unwrap());
+                            return Ok(self.data_at + 8 * must_ok(u64::try_from(i)));
                         }
                     }
                     Err(ImageError::Unbound { target })
@@ -421,11 +422,9 @@ mod runs {
                 }
             }
             let mut words = TestWords { view: &view, data_at, home };
-            let at = At { code: code_at, relro: data_at + u64::try_from(relro_at).unwrap() };
-            place(&view, Symbol::of_name("test"), at, &mut words, code, &mut data[relro_at..])
-                .expect("bzcode10 record places");
-        })
-        .expect("the code maps")
+            let at = At { code: code_at, relro: data_at + must_ok(u64::try_from(relro_at)) };
+            must_ok_msg(place(&view, Symbol::of_name("test"), at, &mut words, code, &mut data[relro_at..]), "bzcode10 record places");
+        }), "the code maps")
     }
 
     fn of(space: Space, of: Outside) -> Target {
@@ -440,7 +439,7 @@ mod runs {
     fn both_forms_run_equal() {
         // A loop: no outside reference in either form.
         let sum = sum_func();
-        let old = run::place(&emitted(sum.view(), &[]).expect("emits"), |_| unreachable!());
+        let old = run::place(&must_ok_msg(emitted(sum.view(), &[]), "emits"), |_| unreachable!());
         let new = bound(sum.view(), &|target, _| panic!("an unexpected target {target:?}"));
         let sums = (run::call(&old, [100, 0, 0, 0]), run::call(&new, [100, 0, 0, 0]));
         assert_eq!(sums, (5050, 5050));
@@ -448,9 +447,17 @@ mod runs {
         // A static read and written, and data holding the address of other data.
         let reads = reader();
         let (old_cell, new_cell) = (AtomicU64::new(40), AtomicU64::new(40));
-        let old = run::place_all(&emitted(reads.view(), &[]).expect("emits"), |_| unreachable!(), |to| match to {
+        let old = run::place_all(&must_ok_msg(emitted(reads.view(), &[]), "emits"), |_| unreachable!(), |to| match to {
             RelocTo::Static(0) => crate::tests::addr_u64(old_cell.as_ptr()),
-            other => panic!("an unexpected relocation {other:?}"),
+            other @ (RelocTo::Static(_)
+                | RelocTo::Vtable(_)
+                | RelocTo::Code(_)
+                | RelocTo::Func(_)
+                | RelocTo::SlotStub(_)
+                | RelocTo::Routine(_)
+                | RelocTo::TlsDesc
+                | RelocTo::TlsGetter
+                | RelocTo::TlsIndex(_)) => panic!("an unexpected relocation {other:?}"),
         });
         let new = bound(reads.view(), &|target, _| {
             assert_eq!(target, of(Space::Static, Outside::Static(0)));
@@ -463,10 +470,10 @@ mod runs {
 
         // A call: the literal word holds the callee's address; the import word does.
         let callee = callee();
-        let old_callee = run::place(&emitted(callee.view(), &[]).expect("emits"), |_| unreachable!());
+        let old_callee = run::place(&must_ok_msg(emitted(callee.view(), &[]), "emits"), |_| unreachable!());
         let new_callee = bound(callee.view(), &|target, _| panic!("an unexpected target {target:?}"));
         let caller = caller_of(Ty::I32).0;
-        let old = run::place(&emitted(caller.view(), &[Via::Address]).expect("emits"), |_| old_callee.code_address());
+        let old = run::place(&must_ok_msg(emitted(caller.view(), &[Via::Address]), "emits"), |_| old_callee.code_address());
         let new = bound(caller.view(), &|target, _| {
             assert_eq!(target, of(Space::Func, Outside::Func(0)));
             new_callee.code_address()
@@ -483,15 +490,23 @@ mod runs {
             let reference = b.reference(RefKind::Func, 0);
             b.func_addr(reference)
         });
-        let old = run::place(&emitted(address.view(), &[Via::Address]).expect("emits"), |_| 0x1234_5678);
+        let old = run::place(&must_ok_msg(emitted(address.view(), &[Via::Address]), "emits"), |_| 0x1234_5678);
         let new = bound(address.view(), &|_, _| 0x1234_5678);
         assert_eq!((run::call(&old, [0; 4]), run::call(&new, [0; 4])), (0x1234_5678, 0x1234_5678));
 
         // A system routine: bound by its C name.
         let copy = bulk(Op::Memcpy, Some(200));
-        let old = run::place_all(&emitted(copy.view(), &[]).expect("emits"), |_| unreachable!(), |to| match to {
+        let old = run::place_all(&must_ok_msg(emitted(copy.view(), &[]), "emits"), |_| unreachable!(), |to| match to {
             RelocTo::Routine(Routine::Memcpy) => crate::tests::addr_u64(memcpy as *const ()),
-            other => panic!("an unexpected relocation {other:?}"),
+            other @ (RelocTo::Static(_)
+                | RelocTo::Vtable(_)
+                | RelocTo::Code(_)
+                | RelocTo::Func(_)
+                | RelocTo::SlotStub(_)
+                | RelocTo::Routine(_)
+                | RelocTo::TlsDesc
+                | RelocTo::TlsGetter
+                | RelocTo::TlsIndex(_)) => panic!("an unexpected relocation {other:?}"),
         });
         let new = bound(copy.view(), &|target, name| {
             assert_eq!((target.space, name), (Space::Outside, Some("memcpy")));
@@ -539,7 +554,7 @@ mod runs {
         let Ok((mut rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { arch: crate::Arch::Arm64, lse: true, os: crate::Os::Linux }, alloc) else {
             panic!("emit_record must accept Named::WeakC and Named::C");
         };
-        declare(&mut rec, &BasicDeclares).expect("declare");
+        must_ok_msg(declare(&mut rec, &BasicDeclares), "declare");
         let Ok(sealed) = seal(rec) else { panic!("record must seal") };
         let bytes = encoded(&sealed, alloc);
         let Ok(view) = read_record(bytes.as_slice()) else { panic!("record must decode") };

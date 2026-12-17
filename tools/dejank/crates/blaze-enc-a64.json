@@ -34,6 +34,17 @@
         "crates/blaze-enc-a64/src/sme2.rs",
         "crates/blaze-enc-a64/src/aarch64_spectre.rs"
       ]
+    },
+    {
+      "lane": "H521",
+      "severity": "P1",
+      "summary": "Reduce glob imports from 3 to 0 and panicking extraction calls from 4 to 0 in production and tests.",
+      "mechanism": "Replaced glob imports with explicit names. Removed panicking extraction calls from 1 source file.",
+      "files": [
+        "crates/blaze-enc-a64/src/aarch64_spectre.rs",
+        "crates/blaze-enc-a64/src/enc_tests.rs",
+        "crates/blaze-enc-a64/src/sme2.rs"
+      ]
     }
   ],
   "open": [],
@@ -48,6 +59,7 @@
     "H359 eliminated intermediate stored-allocator word vectors on byte output paths. Public return types and caller-owned output buffers remain unchanged. Static review only.",
     "H384 static review of AArch64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed.",
     "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Already on blaze-2026.11.",
-    "H486 static review of PR #4318. Reviewed SME2 and tenant buffer ownership, branch reach, alignment and operand widths. Rejected oversized logical immediates, invalid probe fields and conflicting tenant registers. Added boundary and SME2 output tests."
+    "H486 static review of PR #4318. Reviewed SME2 and tenant buffer ownership, branch reach, alignment and operand widths. Rejected oversized logical immediates, invalid probe fields and conflicting tenant registers. Added boundary and SME2 output tests.",
+    "H521 production and tests. Glob imports (use ...::*) 3 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 4 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
   ]
 }

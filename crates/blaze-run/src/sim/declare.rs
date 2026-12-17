@@ -28,6 +28,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 use super::{harness, key, oracle};
 use crate::guarded::GuardedVec;
 use crate::parent::{Answer, CompiledNamed, Config, Effect, Function, Named, Parent, Resolve, Symbol};
+use crate::test_support::must_ok;
 use crate::{CodeId, CodeRef, InstanceKey, Nanos, Plant, SlotId, ThreadId, Tier};
 
 const A: u64 = 0;
@@ -512,38 +513,39 @@ fn a_new_callee_gets_one_slot_whichever_record_or_thread_names_it_first() {
 fn a_published_records_new_callee_gets_a_slot_once_whichever_asks_first() {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let mut parent = LinearGuard::new(
-            Parent::growing(&[], CONFIG, MOST_SLOTS, alloc).expect("a parent"),
+            must_ok(Parent::growing(&[], CONFIG, MOST_SLOTS, alloc), "a parent"),
             |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        parent.start(&[], &[], Nanos(0), &mut out).expect("the start");
+        must_ok(parent.start(&[], &[], Nanos(0), &mut out), "the start");
         out.clear();
 
-        parent.need_symbol(ThreadId(1), symbol(A), &Manifest, Nanos(0), alloc, &mut out).expect("A by symbol");
+        must_ok(parent.need_symbol(ThreadId(1), symbol(A), &Manifest, Nanos(0), alloc, &mut out), "A by symbol");
         assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(A), slot: SlotId(0) }), "{out:?}");
         out.clear();
-        parent.looked_named(SlotId(0), None, &Manifest, alloc, &mut out).expect("A is not in the store");
+        must_ok(parent.looked_named(SlotId(0), None, &Manifest, alloc, &mut out), "A is not in the store");
         out.clear();
         let a = targets(A);
-        parent
-            .compiled_named(SlotId(0), CompiledNamed::Record { code: record(A), targets: &a }, Nanos(1), &Manifest, alloc, &mut out)
-            .expect("A compiled");
+        must_ok(
+            parent.compiled_named(SlotId(0), CompiledNamed::Record { code: record(A), targets: &a }, Nanos(1), &Manifest, alloc, &mut out),
+            "A compiled",
+        );
         let tell = out.iter().position(|it| *it == Effect::Declare { symbol: symbol(X), slot: SlotId(1) });
         let publish = out.iter().position(|it| matches!(it, Effect::Publish { slot: SlotId(0), .. }));
         assert!(matches!((tell, publish), (Some(tell), Some(publish)) if tell < publish), "{out:?}");
         out.clear();
 
         // A second thread asks for X by symbol: X's slot, told already, so nothing is told again.
-        parent.need_symbol(ThreadId(2), symbol(X), &Manifest, Nanos(2), alloc, &mut out).expect("X by symbol");
+        must_ok(parent.need_symbol(ThreadId(2), symbol(X), &Manifest, Nanos(2), alloc, &mut out), "X by symbol");
         assert!(!out.iter().any(|it| matches!(it, Effect::Declare { .. })), "{out:?}");
         out.clear();
 
         // B's record names X too: B is declared (slot 2), X keeps slot 1.
-        parent.need_symbol(ThreadId(1), symbol(B), &Manifest, Nanos(3), alloc, &mut out).expect("B by symbol");
+        must_ok(parent.need_symbol(ThreadId(1), symbol(B), &Manifest, Nanos(3), alloc, &mut out), "B by symbol");
         assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(B), slot: SlotId(2) }), "{out:?}");
         out.clear();
         let b = targets(B);
-        parent.looked_named(SlotId(2), Some(Named { fast: record(B), targets: &b, optimized: None }), &Manifest, alloc, &mut out).expect("B found");
+        must_ok(parent.looked_named(SlotId(2), Some(Named { fast: record(B), targets: &b, optimized: None }), &Manifest, alloc, &mut out), "B found");
         assert!(!out.iter().any(|it| matches!(it, Effect::Declare { .. })), "{out:?}");
         out.clear();
 
@@ -556,7 +558,7 @@ fn a_published_records_new_callee_gets_a_slot_once_whichever_asks_first() {
         // An instance declared with another code identity, and a symbol that names nothing.
         let other = Function { instance: function(X).instance, code: CodeId(key(999)) };
         assert_eq!(parent.declare(other, alloc), Err(crate::parent::Error::TwoCodes { instance: other.instance, slot: SlotId(1) }));
-        parent.need_symbol(ThreadId(3), symbol(U), &Manifest, Nanos(4), alloc, &mut out).expect("U by symbol");
+        must_ok(parent.need_symbol(ThreadId(3), symbol(U), &Manifest, Nanos(4), alloc, &mut out), "U by symbol");
         assert_eq!(out.as_slice(), &[Effect::Unresolved { thread: ThreadId(3), symbol: symbol(U) }]);
         assert_eq!(parent.declared(), 4, "an unresolved symbol declares nothing");
     });
@@ -576,18 +578,18 @@ fn a_record_published_before_its_targets_are_told_is_caught() {
 fn refused_target_batch_does_not_mark_unsent_declarations_as_told() {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let mut parent = LinearGuard::new(
-            Parent::growing(&[function(C)], CONFIG, 2, alloc).expect("a parent"),
+            must_ok(Parent::growing(&[function(C)], CONFIG, 2, alloc), "a parent"),
             |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(*alloc.alloc());
-        parent.start(&[SlotId(0)], &[], Nanos(0), &mut out).expect("start");
+        must_ok(parent.start(&[SlotId(0)], &[], Nanos(0), &mut out), "start");
         out.clear();
         let named = targets(C);
         let found = Named { fast: record(C), targets: &named, optimized: None };
         assert_eq!(parent.looked_named(SlotId(0), Some(found), &Manifest, alloc, &mut out),
             Err(crate::parent::Error::Full { most: 2 }));
         assert!(out.is_empty());
-        parent.need_symbol(ThreadId(1), symbol(X), &Manifest, Nanos(1), alloc, &mut out).expect("X");
+        must_ok(parent.need_symbol(ThreadId(1), symbol(X), &Manifest, Nanos(1), alloc, &mut out), "X");
         assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(X), slot: SlotId(1) }));
     });
 }
@@ -599,11 +601,11 @@ fn full_waiter_queue_rolls_back_only_the_new_symbol_notice() {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let config = Config { most_waiters: 1, ..CONFIG };
         let mut parent = LinearGuard::new(
-            Parent::growing(&[], config, 2, alloc).expect("a parent"),
+            must_ok(Parent::growing(&[], config, 2, alloc), "a parent"),
             |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(*alloc.alloc());
-        parent.need_symbol(ThreadId(1), symbol(X), &Manifest, Nanos(0), alloc, &mut out).expect("X");
+        must_ok(parent.need_symbol(ThreadId(1), symbol(X), &Manifest, Nanos(0), alloc, &mut out), "X");
         let prior = out.clone();
         for (n, slot) in [(X, SlotId(0)), (A, SlotId(1))] {
             assert_eq!(parent.need_symbol(ThreadId(2), symbol(n), &Manifest, Nanos(1), alloc, &mut out),
@@ -611,10 +613,10 @@ fn full_waiter_queue_rolls_back_only_the_new_symbol_notice() {
             assert_eq!(out, prior);
         }
         let found = Named { fast: record(X), targets: &[], optimized: None };
-        parent.looked_named(SlotId(0), Some(found), &Manifest, alloc, &mut out).expect("release X's waiter");
+        must_ok(parent.looked_named(SlotId(0), Some(found), &Manifest, alloc, &mut out), "release X's waiter");
         out.clear();
-        parent.need_symbol(ThreadId(2), symbol(X), &Manifest, Nanos(2), alloc, &mut out).expect("known X");
-        parent.need_symbol(ThreadId(2), symbol(A), &Manifest, Nanos(3), alloc, &mut out).expect("retry A");
+        must_ok(parent.need_symbol(ThreadId(2), symbol(X), &Manifest, Nanos(2), alloc, &mut out), "known X");
+        must_ok(parent.need_symbol(ThreadId(2), symbol(A), &Manifest, Nanos(3), alloc, &mut out), "retry A");
         assert!(matches!(out.as_slice(), [
             Effect::Answer { slot: SlotId(0), .. },
             Effect::Declare { symbol: named, slot: SlotId(1) },

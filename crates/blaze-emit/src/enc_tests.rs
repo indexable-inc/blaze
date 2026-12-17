@@ -2,7 +2,10 @@ mod spectre {
     use blaze_own::{Alloc, Erased, cap, testing::TestHeap};
 
     use crate::{ScratchVecGuard, scratch_vec};
-    use crate::aarch64_spectre::*;
+    use crate::aarch64_spectre::{
+        BTI_C, CSDB, MSR_SSBS_0, MSR_SSBS_1, SB, emit_csdb_if_enabled, emit_indirect_target_pad,
+        emit_slh_csel_barrier, emit_tenant_entry_barrier, emit_tenant_exit_barrier, encode_csel_x,
+    };
 
     fn decode_words<'a>(bytes: &[u8]) -> ScratchVecGuard<'a, u32> using alloc: Alloc<'a> {
         assert_eq!(bytes.len() % 4, 0);
@@ -53,6 +56,13 @@ mod spectre {
     #[test]
     #[cfg(feature = "sfi")]
     fn uxtw_4gib_and_monocle_and_mask_pht_cross_check_against_sfi_verifier() {
+        use crate::aarch64_spectre::{
+            SFI_SLICE_BASE_REG, SFI_SLICE_LEN_REG, SFI_SLICE_MASK_REG, SpectreMitigationMode,
+            UxtwAccessWidth, emit_tenant_load, emit_tenant_store, encode_and_mask_pht_load,
+            encode_and_mask_pht_store, encode_ldr_reg64_base, encode_ldr_uxtw_base,
+            encode_ldr_uxtw_base_sized, encode_ldur_base, encode_str_uxtw_base,
+            encode_str_uxtw_base_sized, encode_stur_base, push_word,
+        };
         use blaze_sfi_verify::{
             SfiVerifyError, SfiVerifyPolicy,
             constants_gen::{AARCH64_RET, SLICE_BASE_REG, SLICE_LEN_REG, SLICE_MASK_REG},

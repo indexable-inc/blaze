@@ -4756,6 +4756,7 @@ mod tests {
     use blaze_own::Alloc;
 
     use super::{AegraphOpts, aegraph_optimize};
+    use crate::tests::{must_ok, must_ok_msg, must_some, must_some_msg};
     use crate::{
         Block, Flags, IntCond, Op, Ty, VerifiedFunc,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -4782,10 +4783,10 @@ mod tests {
             let bits = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, r);
             let exposed = b.convert(Op::Expose, Flags::NONE, Ty::I64, r);
             b.ret(&[r, bits, exposed]);
-            let f = b.finish_verified().unwrap();
-            let out = aegraph_optimize(f.view(), AegraphOpts::new(true), alloc).unwrap();
+            let f = must_ok(b.finish_verified());
+            let out = must_ok(aegraph_optimize(f.view(), AegraphOpts::new(true), alloc));
             let v = out.func.view();
-            verify_in(v, alloc).unwrap();
+            must_ok(verify_in(v, alloc));
             let ret = v.operands(v.len() - 1).values().0;
             let recovered = super::u32_ix(ret[0]);
             assert_eq!(v.op(recovered), Op::FromExposed);
@@ -4801,7 +4802,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
-        let ty = Ty::vector(crate::Scalar::I32, 4).unwrap();
+        let ty = must_some(Ty::vector(crate::Scalar::I32, 4));
         let p = Param::of(ty);
         let sig = b.sig(Conv::C, Variadic::No, &[p, p, p], &[p]);
         let h = b.intrinsic("llvm.aarch64.crypto.sha256h", sig);
@@ -4819,10 +4820,10 @@ mod tests {
         let pair = b.target_intrinsic(h2, &[a, duplicate, other_arg]);
         let result = b.target_intrinsic(h, &[pair, other_id, z]);
         b.ret(&[result]);
-        let func = b.finish_verified().unwrap();
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
+        let func = must_ok(b.finish_verified());
+        let out = must_ok(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc));
         let v = out.func.view();
-        verify_in(v, alloc).unwrap();
+        must_ok(verify_in(v, alloc));
         let mut calls = (0..v.len()).filter(|&i| v.op(i) == Op::TargetIntrinsic);
         for (id, args) in [
             (h, [0, 1, 2]),
@@ -4831,7 +4832,7 @@ mod tests {
             (h2, [3, 3, 4]),
             (h, [6, 5, 2]),
         ] {
-            let i = calls.next().unwrap();
+            let i = must_some(calls.next());
             assert_eq!(v.tys[i], ty.0);
             let mut operands = v.operands(i);
             assert_eq!(operands.intrinsic(), id);
@@ -4854,10 +4855,10 @@ mod tests {
         let end = b.target_intrinsic(clock, &[]);
         let elapsed = b.binary(Op::Sub, Flags::NONE, end, start);
         b.ret(&[elapsed]);
-        let func = b.finish_verified().unwrap();
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
+        let func = must_ok(b.finish_verified());
+        let out = must_ok(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc));
         let v = out.func.view();
-        verify_in(v, alloc).unwrap();
+        must_ok(verify_in(v, alloc));
         assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::TargetIntrinsic).count(), 2);
     }
 
@@ -4956,7 +4957,7 @@ mod tests {
         let out = b.binary(Op::Add, Flags::NONE, t2, cse_mul);
         b.ret(&[out]);
 
-        b.finish_verified().expect("torture LIR verifies")
+        must_ok_msg(b.finish_verified(), "torture LIR verifies")
     }
 
     /// Builds a loop-bearing benchmark workload with redundant arithmetic, CSE, strength reduction,
@@ -5015,7 +5016,7 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        b.finish_verified().expect("bench LIR verifies")
+        must_ok_msg(b.finish_verified(), "bench LIR verifies")
     }
 
     #[test]
@@ -5027,20 +5028,22 @@ mod tests {
         // Force both keys into the same two-slot probe chain.
         gvn.mask = 1;
         let a = GvnKey::binary(Op::Add, Ty::I32, EClassId(1), EClassId(2));
-        let b = (3..100)
-            .map(|id| GvnKey { b: id, ..a })
-            .find(|key| key.hash() & 1 == a.hash() & 1)
-            .expect("second key in the same bucket");
+        let b = must_some_msg(
+            (3..100)
+                .map(|id| GvnKey { b: id, ..a })
+                .find(|key| key.hash() & 1 == a.hash() & 1),
+            "second key in the same bucket",
+        );
         gvn.insert(a, EClassId(7));
         let mark = gvn.mark();
         gvn.insert(b, EClassId(8));
         let inner = gvn.mark();
-        let (class, hit) = gvn.intern(a, || panic!("hit must not construct another class")).expect("intern");
+        let (class, hit) = must_ok_msg(gvn.intern(a, || panic!("hit must not construct another class")), "intern");
         assert!(hit);
         assert_eq!(class, EClassId(7));
         gvn.insert(b, EClassId(10));
         let third = GvnKey { c: 1, ..a };
-        let (class, hit) = gvn.intern(third, || Ok(EClassId(11))).expect("intern");
+        let (class, hit) = must_ok_msg(gvn.intern(third, || Ok(EClassId(11))), "intern");
         assert!(!hit);
         assert_eq!(class, EClassId(11));
         assert_eq!(gvn.lookup(third), None);
@@ -5065,7 +5068,7 @@ mod tests {
 
         let head = Head { ptr_bits: 64, sig: 0, attrs: 0 };
         let mut invalid = Func::new_in(head, blaze_own::testing::heap().alloc());
-        let vector = Ty::vector(crate::Scalar::I64, 4).expect("four 64-bit lanes");
+        let vector = must_some_msg(Ty::vector(crate::Scalar::I64, 4), "four 64-bit lanes");
         assert!(super::try_emit_int_const(&mut invalid, vector, 1u128 << 100, 0).is_err());
         assert!(invalid.ops.is_empty() && invalid.extra.is_empty());
 
@@ -5107,23 +5110,23 @@ mod tests {
         let alloc = heap.alloc();
         let mut eg = AeGraph::new(1, alloc);
         let value = (1u128 << 127) | 17;
-        let a = eg.make_synth_int_const(Ty::I128.0, value).expect("graph capacity");
-        let b = eg.make_synth_int_const(Ty::I128.0, value).expect("graph capacity");
-        let x = eg.make_class(Ty::I128.0, 0, ENode::Orig(0)).expect("graph capacity");
-        let cond = eg.make_class(Ty::I1.0, 1, ENode::Orig(1)).expect("graph capacity");
+        let a = must_ok_msg(eg.make_synth_int_const(Ty::I128.0, value), "graph capacity");
+        let b = must_ok_msg(eg.make_synth_int_const(Ty::I128.0, value), "graph capacity");
+        let x = must_ok_msg(eg.make_class(Ty::I128.0, 0, ENode::Orig(0)), "graph capacity");
+        let cond = must_ok_msg(eg.make_class(Ty::I1.0, 1, ENode::Orig(1)), "graph capacity");
         let mut ctx = ScopedCtxEq::new(alloc);
         ctx.enter(0, false);
         ctx.enter(1, true);
-        ctx.union(x, a, &eg).expect("graph capacity");
-        ctx.union(x, b, &eg).expect("graph capacity");
-        ctx.set_truth(cond, true, &eg).expect("graph capacity");
+        must_ok_msg(ctx.union(x, a, &eg), "graph capacity");
+        must_ok_msg(ctx.union(x, b, &eg), "graph capacity");
+        must_ok_msg(ctx.set_truth(cond, true, &eg), "graph capacity");
         for i in 2u128..130 {
-            eg.make_synth_int_const(Ty::I128.0, i).expect("graph capacity");
+            must_ok_msg(eg.make_synth_int_const(Ty::I128.0, i), "graph capacity");
         }
-        let again = eg.make_synth_int_const(Ty::I128.0, value).expect("graph capacity");
+        let again = must_ok_msg(eg.make_synth_int_const(Ty::I128.0, value), "graph capacity");
         assert!(eg.best(a) == eg.best(b) && eg.best(a) == eg.best(again));
-        let narrow = eg.make_synth_int_const(Ty::I32.0, 17).expect("graph capacity");
-        let wide = eg.make_synth_int_const(Ty::I64.0, 17).expect("graph capacity");
+        let narrow = must_ok_msg(eg.make_synth_int_const(Ty::I32.0, 17), "graph capacity");
+        let wide = must_ok_msg(eg.make_synth_int_const(Ty::I64.0, 17), "graph capacity");
         assert!(eg.const_id(narrow) == eg.const_id(wide));
         assert!(eg.best(narrow) != eg.best(wide));
         assert!(eg.const_id(wide) != eg.const_id(a));
@@ -5135,7 +5138,7 @@ mod tests {
         assert_eq!(ctx.const_of(x, &eg), None);
         assert_eq!(ctx.const_of(cond, &eg), None);
         ctx.enter(2, true);
-        ctx.set_truth(cond, false, &eg).expect("graph capacity");
+        must_ok_msg(ctx.set_truth(cond, false, &eg), "graph capacity");
         assert_eq!(ctx.const_of(cond, &eg), Some(0));
     }
 
@@ -5166,15 +5169,19 @@ mod tests {
                 let a = b.binary(Op::Rotl, Flags::NONE, x, n);
                 let c = b.binary(Op::Rotr, Flags::NONE, x, n);
                 b.ret(&[a, c]);
-                let func = b.finish_verified().expect("rotate inputs");
-                let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).expect("fold rotates");
+                let func = must_ok_msg(b.finish_verified(), "rotate inputs");
+                let out = must_ok_msg(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc), "fold rotates");
                 let rules = crate::simplify::rules::apply_rules(
                     func.view(), crate::simplify::rules::RuleFuel::default(), alloc,
-                ).expect("apply verified rules").expect("rotate constants must fold");
+                );
+                let rules = must_some_msg(
+                    must_ok_msg(rules, "apply verified rules"),
+                    "rotate constants must fold",
+                );
                 assert_eq!(out.stats.constants_folded, 2);
                 for view in [out.func.view(), rules.view()] {
                     assert!((0..view.len()).all(|i| !matches!(view.op(i), Op::Rotl | Op::Rotr)));
-                    let Outcome::Returned(vals) = eval::run_in(view, &[], 100, alloc).expect("folded values") else {
+                    let Outcome::Returned(vals) = must_ok_msg(eval::run_in(view, &[], 100, alloc), "folded values") else {
                         panic!("rotate did not return at width {width} count {count}");
                     };
                     assert_eq!(vals.as_slice(), &[Val::Int(l), Val::Int(r)], "width {width} count {count}");
@@ -5190,8 +5197,10 @@ mod tests {
         let func = build_torture_fn(alloc);
 
         // 1. Run single-pass `aegraph_optimize` directly and verify Rule 23 causal counters!
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc)
-            .expect("single-pass aegraph must succeed and verify");
+        let out = must_ok_msg(
+            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
+            "single-pass aegraph must succeed and verify",
+        );
         assert!(out.stats.cse_hits > 0, "expected CSE hits > 0, got {}", out.stats.cse_hits);
         assert!(out.stats.rewrites > 0, "expected rewrites > 0, got {}", out.stats.rewrites);
         assert!(
@@ -5233,20 +5242,18 @@ mod tests {
         ];
         for &(x, y) in inputs {
             let args = [x, y].map(|n| Val::Int(u128::from(u64::from_ne_bytes(n.to_ne_bytes()))));
-            let ref_res = eval::run_in(
+            let ref_res = must_ok_msg(eval::run_in(
                 func.view(),
                 &args,
                 10_000,
                 alloc,
-            )
-            .expect("reference eval");
-            let opt_res = eval::run_in(
+            ), "reference eval");
+            let opt_res = must_ok_msg(eval::run_in(
                 opt_view,
                 &args,
                 10_000,
                 alloc,
-            )
-            .expect("aegraph eval");
+            ), "aegraph eval");
             assert_eq!(ref_res, opt_res, "eval mismatch on ({x}, {y})");
         }
     }
@@ -5286,10 +5293,10 @@ mod tests {
             };
             let result = b.binary(Op::Add, Flags::NONE, first, last);
             b.ret(&[result]);
-            let func = b.finish_verified().unwrap();
-            let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
+            let func = must_ok(b.finish_verified());
+            let out = must_ok(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc));
             let v = out.func.view();
-            verify_in(v, alloc).unwrap();
+            must_ok(verify_in(v, alloc));
             let count = |op| (0..v.len()).filter(|&i| v.op(i) == op).count();
             assert_eq!(count(Op::Store), usize::from(store));
             assert_eq!(count(Op::Load), usize::from(loads) + usize::from(loads && store));
@@ -5321,11 +5328,13 @@ mod tests {
             let scaled = b.binary(Op::Mul, Flags::NONE, q, c100);
             let sum = b.binary(Op::Add, Flags::NONE, scaled, r);
             b.ret(&[sum]);
-            b.finish_verified().expect("magic div LIR verifies")
+            must_ok_msg(b.finish_verified(), "magic div LIR verifies")
         };
 
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc)
-            .expect("aegraph magic udiv/urem succeeds");
+        let out = must_ok_msg(
+            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
+            "aegraph magic udiv/urem succeeds",
+        );
         assert!(
             out.stats.cse_hits >= 1,
             "store-to-load forward must register CSE hit: {}",
@@ -5337,7 +5346,7 @@ mod tests {
             out.stats.strength_reductions
         );
         let ov = out.func.view();
-        verify_in(ov, alloc).unwrap();
+        must_ok(verify_in(ov, alloc));
         assert_eq!(
             (0..ov.len()).filter(|&i| matches!(ov.op(i), Op::Udiv | Op::Urem)).count(),
             0,
@@ -5346,8 +5355,8 @@ mod tests {
 
         let inputs: &[u64] = &[0, 1, 9, 10, 11, 99, 123_456_789, u64::MAX / 2, u64::MAX - 1, u64::MAX];
         for &x in inputs {
-            let ref_res = eval::run_in(func.view(), &[Val::Int(u128::from(x))], 10_000, alloc).unwrap();
-            let opt_res = eval::run_in(ov, &[Val::Int(u128::from(x))], 10_000, alloc).unwrap();
+            let ref_res = must_ok(eval::run_in(func.view(), &[Val::Int(u128::from(x))], 10_000, alloc));
+            let opt_res = must_ok(eval::run_in(ov, &[Val::Int(u128::from(x))], 10_000, alloc));
             assert_eq!(ref_res, opt_res, "eval magic div mismatch for x={x}");
         }
     }
@@ -5382,32 +5391,32 @@ mod tests {
             b.begin(b2);
             let s = b.binary(Op::Add, Flags::NONE, x, y);
             b.jump((b1, &[s]));
-            b.finish_verified().expect("non-RPO LIR verifies")
+            must_ok_msg(b.finish_verified(), "non-RPO LIR verifies")
         };
 
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc)
-            .expect("non-RPO aegraph must verify cleanly");
+        let out = must_ok_msg(
+            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
+            "non-RPO aegraph must verify cleanly",
+        );
         assert!(out.stats.cse_hits >= 1, "cross-block non-RPO CSE must fire");
         assert!(out.stats.strength_reductions >= 1, "mul 8 must strength reduce");
         let ov = out.func.view();
-        verify(ov).expect("re-verify output");
+        must_ok_msg(verify(ov), "re-verify output");
 
         for &(x, y) in &[(3i64, 4i64), (-11, 29), (1000, -500)] {
             let args = [x, y].map(|n| Val::Int(u128::from(u64::from_ne_bytes(n.to_ne_bytes()))));
-            let r1 = eval::run_in(
+            let r1 = must_ok(eval::run_in(
                 func.view(),
                 &args,
                 10_000,
                 alloc,
-            )
-            .unwrap();
-            let r2 = eval::run_in(
+            ));
+            let r2 = must_ok(eval::run_in(
                 ov,
                 &args,
                 10_000,
                 alloc,
-            )
-            .unwrap();
+            ));
             assert_eq!(r1, r2);
         }
     }
@@ -5418,8 +5427,8 @@ mod tests {
         let alloc = heap.alloc();
         let func = build_bench_fn(alloc, 12);
 
-        let single_out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
-        verify_in(single_out.func.view(), alloc).unwrap();
+        let single_out = must_ok(aegraph_optimize(func.view(), AegraphOpts::new(true), alloc));
+        must_ok(verify_in(single_out.func.view(), alloc));
         assert!(single_out.stats.cse_hits > 0);
         assert!(single_out.stats.strength_reductions > 0);
         assert_eq!(single_out.stats.natural_loops, 1);
@@ -5430,8 +5439,8 @@ mod tests {
                 Val::Int(u128::from(u64::from_ne_bytes(a.to_ne_bytes()))),
                 Val::Int(u128::from(u64::from_ne_bytes(k.to_ne_bytes()))),
             ];
-            let r_ref = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
-            let r_new = eval::run_in(single_out.func.view(), &args, 100_000, alloc).unwrap();
+            let r_ref = must_ok(eval::run_in(func.view(), &args, 100_000, alloc));
+            let r_new = must_ok(eval::run_in(single_out.func.view(), &args, 100_000, alloc));
             assert_eq!(r_ref, r_new);
         }
     }
@@ -5503,13 +5512,15 @@ mod tests {
             let packed = b.binary(Op::Or, Flags::NONE, m2, p4);
             b.ret(&[packed]);
 
-            b.finish_verified().expect("diamond contextual eq/diseq LIR verifies")
+            must_ok_msg(b.finish_verified(), "diamond contextual eq/diseq LIR verifies")
         };
 
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc)
-            .expect("aegraph_optimize succeeds");
+        let out = must_ok_msg(
+            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
+            "aegraph_optimize succeeds",
+        );
         let ov = out.func.view();
-        verify_in(ov, alloc).expect("optimized diamond IR verifies");
+        must_ok_msg(verify_in(ov, alloc), "optimized diamond IR verifies");
 
         // Causal proof: both arms fold all downstream `icmp` and `sub` away; merge stays dynamic.
         assert!(ov.blocks() >= 4, "diamond blocks must remain live");
@@ -5537,8 +5548,8 @@ mod tests {
             (u128::from(u64::MAX), 0),
         ] {
             let args = [Val::Int(av), Val::Int(bv_val)];
-            let before = eval::run_in(func.view(), &args, 10_000, alloc).expect("eval before");
-            let after = eval::run_in(ov, &args, 10_000, alloc).expect("eval after");
+            let before = must_ok_msg(eval::run_in(func.view(), &args, 10_000, alloc), "eval before");
+            let after = must_ok_msg(eval::run_in(ov, &args, 10_000, alloc), "eval after");
             assert_eq!(after, before, "eval mismatch on ({av}, {bv_val})");
             let expected = if av == bv_val { 0b0101u128 } else { 0b1010u128 };
             match &after {
@@ -5599,13 +5610,15 @@ mod tests {
             let packed = b.binary(Op::Or, Flags::NONE, o1, p2);
             b.ret(&[packed]);
 
-            b.finish_verified().expect("transitive eq+diseq LIR verifies")
+            must_ok_msg(b.finish_verified(), "transitive eq+diseq LIR verifies")
         };
 
-        let trans_out = aegraph_optimize(trans_fn.view(), AegraphOpts::new(true), alloc)
-            .expect("transitive aegraph_optimize succeeds");
+        let trans_out = must_ok_msg(
+            aegraph_optimize(trans_fn.view(), AegraphOpts::new(true), alloc),
+            "transitive aegraph_optimize succeeds",
+        );
         let tv = trans_out.func.view();
-        verify_in(tv, alloc).expect("optimized transitive IR verifies");
+        must_ok_msg(verify_in(tv, alloc), "optimized transitive IR verifies");
         assert!(
             !tv.block(Block(1)).any(|i| tv.op(i) == Op::Icmp),
             "true arm must fold `b == c -> 0` and `b != c -> 1` via `a == b && a != c => b != c`"
@@ -5622,8 +5635,8 @@ mod tests {
             (10, 20, 20),
         ] {
             let args = [Val::Int(av), Val::Int(bv_val), Val::Int(cv)];
-            let before = eval::run_in(trans_fn.view(), &args, 10_000, alloc).expect("eval before");
-            let after = eval::run_in(tv, &args, 10_000, alloc).expect("eval after");
+            let before = must_ok_msg(eval::run_in(trans_fn.view(), &args, 10_000, alloc), "eval before");
+            let after = must_ok_msg(eval::run_in(tv, &args, 10_000, alloc), "eval after");
             assert_eq!(after, before, "transitive eval mismatch on ({av}, {bv_val}, {cv})");
         }
     }
@@ -5661,13 +5674,15 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, x, still_nz64);
             b.ret(&[out]);
 
-            b.finish_verified().expect("assume(x != 0) LIR verifies")
+            must_ok_msg(b.finish_verified(), "assume(x != 0) LIR verifies")
         };
 
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc)
-            .expect("aegraph_optimize succeeds");
+        let out = must_ok_msg(
+            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
+            "aegraph_optimize succeeds",
+        );
         let ov = out.func.view();
-        verify_in(ov, alloc).expect("optimized assume IR verifies");
+        must_ok_msg(verify_in(ov, alloc), "optimized assume IR verifies");
 
         // Causal proof: dead trap block, branch, and redundant zero checks are all eliminated.
         assert!(
@@ -5690,8 +5705,8 @@ mod tests {
 
         for xv in [1u64, 7, 42, u64::MAX] {
             let args = [Val::Int(u128::from(xv))];
-            let before = eval::run_in(func.view(), &args, 10_000, alloc).expect("eval before");
-            let after = eval::run_in(ov, &args, 10_000, alloc).expect("eval after");
+            let before = must_ok_msg(eval::run_in(func.view(), &args, 10_000, alloc), "eval before");
+            let after = must_ok_msg(eval::run_in(ov, &args, 10_000, alloc), "eval after");
             assert_eq!(after, before, "eval mismatch at x={xv}");
             let expected = u128::from(xv.wrapping_add(1));
             match &after {
@@ -5699,8 +5714,8 @@ mod tests {
                 other => panic!("expected Returned, got {other:?}"),
             }
         }
-        let ub_before = eval::run_in(func.view(), &[Val::Int(0)], 10_000, alloc).expect("eval ub before");
-        let ub_after = eval::run_in(ov, &[Val::Int(0)], 10_000, alloc).expect("eval ub after");
+        let ub_before = must_ok_msg(eval::run_in(func.view(), &[Val::Int(0)], 10_000, alloc), "eval ub before");
+        let ub_after = must_ok_msg(eval::run_in(ov, &[Val::Int(0)], 10_000, alloc), "eval ub after");
         assert!(matches!(ub_before, Outcome::Undefined { .. }));
         assert!(matches!(ub_after, Outcome::Undefined { .. }));
     }
@@ -5758,15 +5773,17 @@ mod tests {
             let o4 = b.binary(Op::Or, Flags::NONE, o3, s_4);
             let res = b.binary(Op::Or, Flags::NONE, o4, s_5);
             b.ret(&[res]);
-            b.finish_verified().expect("slot diseq LIR verifies")
+            must_ok_msg(b.finish_verified(), "slot diseq LIR verifies")
         };
 
-        let before = eval::run_in(func.view(), &[], 10_000, alloc).expect("eval before");
-        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc)
-            .expect("aegraph_optimize slot diseq succeeds");
+        let before = must_ok_msg(eval::run_in(func.view(), &[], 10_000, alloc), "eval before");
+        let out = must_ok_msg(
+            aegraph_optimize(func.view(), AegraphOpts::new(true), alloc),
+            "aegraph_optimize slot diseq succeeds",
+        );
         let ov = out.func.view();
-        verify_in(ov, alloc).expect("optimized slot diseq IR verifies");
-        let after = eval::run_in(ov, &[], 10_000, alloc).expect("eval after");
+        must_ok_msg(verify_in(ov, alloc), "optimized slot diseq IR verifies");
+        let after = must_ok_msg(eval::run_in(ov, &[], 10_000, alloc), "eval after");
         assert_eq!(after, before);
         match &after {
             Outcome::Returned(vals) => assert_eq!(vals.as_slice(), &[Val::Int(0b10_1010u128)]),
@@ -5799,7 +5816,7 @@ mod tests {
             let s_1 = b.binary(Op::Shl, Flags::NONE, b1, c1);
             let res = b.binary(Op::Or, Flags::NONE, b0, s_1);
             b.ret(&[res]);
-            b.finish_verified().expect("ZST negative control LIR verifies")
+            must_ok_msg(b.finish_verified(), "ZST negative control LIR verifies")
         };
 
         // The LIR evaluator intentionally refuses comparing indeterminate ZST slot addresses:
@@ -5808,10 +5825,12 @@ mod tests {
             eval::run_in(zst_fn.view(), &[], 10_000, alloc).is_err(),
             "ZST slot address comparison must remain indeterminate in eval before opt"
         );
-        let zst_out = aegraph_optimize(zst_fn.view(), AegraphOpts::new(true), alloc)
-            .expect("aegraph_optimize ZST negative control succeeds");
+        let zst_out = must_ok_msg(
+            aegraph_optimize(zst_fn.view(), AegraphOpts::new(true), alloc),
+            "aegraph_optimize ZST negative control succeeds",
+        );
         let zv = zst_out.func.view();
-        verify_in(zv, alloc).expect("optimized ZST negative control IR verifies");
+        must_ok_msg(verify_in(zv, alloc), "optimized ZST negative control IR verifies");
         assert!(
             eval::run_in(zv, &[], 10_000, alloc).is_err(),
             "ZST slot address comparison must remain indeterminate in eval after opt"

@@ -873,6 +873,7 @@ fn scalar<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_some};
     use blaze_code::record::{Symbol, TrapKind, TrapSource};
     use blaze_lir::{
         Flags, Op, Ty,
@@ -911,7 +912,7 @@ mod tests {
                 let input = b.param(from);
                 let value = b.convert(op, flags, to, input);
                 b.ret(&[value]);
-                let func = b.finish_verified().unwrap();
+                let func = must_ok(b.finish_verified());
                 let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc)
                     .unwrap_or_else(|err| panic!("{conv:?} {op:?} {from:?} -> {to:?} {flags:?}: {err:?}"));
                 assert!(out.is_x86_64 && out.relocs.is_empty() && out.traps.is_empty());
@@ -1010,15 +1011,17 @@ mod tests {
                         result = b.convert(Op::Zext, Flags::NONE, Ty::I64, result);
                     }
                     b.ret(&[result]);
-                    let func = b.finish_verified().unwrap();
-                    let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+                    let func = must_ok(b.finish_verified());
+                    let out = must_ok(emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc));
                     assert!(out.relocs.is_empty());
-                    let exec = blaze_launch_rt::exec::Executable::new(&out.code, 0).unwrap();
+                    let exec = must_ok(blaze_launch_rt::exec::Executable::new(&out.code, 0));
                     // SAFETY: the live mapping holds the complete SysV u64 -> u64 leaf above.
                     let run: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
                     let check = |input: u64| {
                         let args = [Val::Int(u128::from(input))];
-                        let Outcome::Returned(vals) = eval::run_in(func.view(), &args, crate::tests::FUEL, alloc).unwrap()
+                        let Outcome::Returned(vals) = must_ok(
+                            eval::run_in(func.view(), &args, crate::tests::FUEL, alloc),
+                        )
                         else { panic!("expected a conversion result") };
                         assert_eq!(vals.as_slice(), &[Val::Int(u128::from(run(input)))], "{op:?} {int:?} {float:?} {input:#x}");
                     };
@@ -1057,7 +1060,7 @@ mod tests {
             let c = b.param(ty);
             let value = b.binary(op, Flags::NONE, a, c);
             b.ret(&[value]);
-            let func = b.finish_verified().unwrap();
+            let func = must_ok(b.finish_verified());
             let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc)
                 .unwrap_or_else(|err| panic!("{op:?} {ty:?}: {err:?}"));
             assert!(out.relocs.is_empty() && out.traps.is_empty());
@@ -1092,21 +1095,21 @@ mod tests {
             let args = tys.map(|ty| b.param(ty));
             let result = b.call(Flags::NONE, callee, sig, &args);
             b.ret(&[result]);
-            let func = b.finish_verified().unwrap();
+            let func = must_ok(b.finish_verified());
             for (mode, kind) in [(CallMode::DirectBl, RelocKind::Pc32), (CallMode::GotSlot, RelocKind::GotPc32)] {
-                let out = emit(func.verified(), &Callee, BASELINE, mode, alloc).unwrap();
+                let out = must_ok(emit(func.verified(), &Callee, BASELINE, mode, alloc));
                 let code = out.code.as_slice();
                 assert!(out.is_x86_64);
                 assert!(code.starts_with(&[0x55, 0x48, 0x89, 0xe5]));
                 assert_eq!(out.frame % 16, 0);
-                let frame = out.unwind_frame.unwrap();
+                let frame = must_some(out.unwind_frame);
                 assert_eq!(frame, blaze_code::unwind::Frame::PLAIN);
                 assert!(frame.word().is_ok());
                 assert_eq!(out.relocs.len(), 1);
                 let reloc = out.relocs[0];
                 assert_eq!((reloc.kind, reloc.addend, reloc.target), (kind, -4, 0));
                 assert_eq!(out.targets[0].symbol, Symbol::of_name("callee"));
-                let at = usize::try_from(reloc.at).unwrap();
+                let at = must_ok(usize::try_from(reloc.at));
                 assert_eq!(&code[at..at + 4], &[0; 4]);
                 if mode == CallMode::DirectBl {
                     assert_eq!(code[at - 1], 0xe8);
@@ -1149,8 +1152,8 @@ mod tests {
             let first = b.param(ty);
             let second = b.param(ty);
             b.ret(&[second, first]);
-            let func = b.finish_verified().unwrap();
-            let out = emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc).unwrap();
+            let func = must_ok(b.finish_verified());
+            let out = must_ok(emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc));
             if ty == Ty::I64 {
                 assert!(out.code.windows(4).any(|w| w == [0x48, 0x8b, 0x45, 0xf0]));
                 assert!(out.code.windows(4).any(|w| w == [0x48, 0x8b, 0x55, 0xf8]));
@@ -1180,10 +1183,10 @@ mod tests {
             let val = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
             b.store(Flags::NONE, val, dst, 0, MemAttrs::aligned(3));
             b.ret(&[]);
-            let func = b.finish_verified().unwrap();
-            let out = emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc).unwrap();
+            let func = must_ok(b.finish_verified());
+            let out = must_ok(emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc));
             assert!(out.relocs.is_empty());
-            let call = out.code.windows(2).position(|w| w[0] == 0xff && w[1] & 0x38 == 0x10).unwrap();
+            let call = must_some(out.code.windows(2).position(|w| w[0] == 0xff && w[1] & 0x38 == 0x10));
             assert!(out.code[call + 2..].windows(4).any(|w| w == [0x48, 0x8b, 0x45, 0xf8]));
         }
     }
@@ -1201,8 +1204,8 @@ mod tests {
         let offset = b.param(Ty::I8);
         let result = b.ptr_add(Flags::NONE, base, offset);
         b.ret(&[result]);
-        let func = b.finish_verified().unwrap();
-        let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+        let func = must_ok(b.finish_verified());
+        let out = must_ok(emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc));
         // movsx r11, r11b; add r10, r11
         assert!(out.code.windows(7).any(|w| w == [0x4d, 0x0f, 0xbe, 0xdb, 0x4d, 0x01, 0xda]));
     }
@@ -1228,14 +1231,14 @@ mod tests {
         b.begin(exit);
         let result = b.param(Ty::I64);
         b.ret(&[result]);
-        let func = b.finish_verified().unwrap();
-        let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+        let func = must_ok(b.finish_verified());
+        let out = must_ok(emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc));
         assert!(out.code.windows(5).enumerate().any(|(at, w)| {
             if w[0] != 0xe9 {
                 return false;
             }
-            let delta = i32::from_le_bytes(w[1..].try_into().unwrap());
-            delta < -5 && i32::try_from(at + 5).unwrap() + delta >= 4
+            let delta = i32::from_le_bytes(must_ok(w[1..].try_into()));
+            delta < -5 && must_ok(i32::try_from(at + 5)) + delta >= 4
         }));
     }
 
@@ -1255,24 +1258,24 @@ mod tests {
         b.trap(1);
         b.begin(live);
         b.unreachable();
-        let func = b.finish_verified().unwrap();
-        let out = emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc).unwrap();
+        let func = must_ok(b.finish_verified());
+        let out = must_ok(emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc));
         let mut sites = out.traps.iter().filter_map(|row| row.site);
         assert_eq!(sites.next(), Some((0, 1)));
         assert_eq!(sites.next(), None);
-        let (standalone, stats) = emit_with_opt_tier(
+        let (standalone, stats) = must_ok(emit_with_opt_tier(
             func.verified(), &Callee, BASELINE, OptTier::FastDev, CallMode::GotSlot, alloc,
-        ).unwrap();
+        ));
         assert!(stats.tpde_stream);
         assert!(standalone.traps.iter().all(|row| row.site.is_none()));
         let source = TrapSource { ordinal: 1, kind: TrapKind::AfterPanic, site: Some((19, 27)), subject: None };
         let record = |sources: &[TrapSource]| emit_opt_record_with_profile(
             func.verified(), &Callee, &RoutinePlaces::NONE, BASELINE, EmitProfile::Fast, sources, alloc,
         );
-        let (recorded, _, _) = record(&[source]).unwrap();
-        let row = recorded.traps.iter().find(|row| row.site == source.site).unwrap();
+        let (recorded, _, _) = must_ok(record(&[source]));
+        let row = must_some(recorded.traps.iter().find(|row| row.site == source.site));
         assert_eq!(row.kind, source.kind);
-        let at = usize::try_from(row.at).unwrap();
+        let at = must_ok(usize::try_from(row.at));
         assert_eq!(&recorded.code[at..at + 2], &[0x0f, 0x0b]);
         assert!(matches!(
             record(&[TrapSource { ordinal: 2, ..source }]),
@@ -1292,14 +1295,14 @@ mod tests {
         let y = b.param(Ty::I64);
         b.binary(Op::Sdiv, Flags::NONE, x, y);
         b.unreachable();
-        let func = b.finish_verified().unwrap();
-        let out = emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc).unwrap();
+        let func = must_ok(b.finish_verified());
+        let out = must_ok(emit(func.verified(), &Callee, BASELINE, CallMode::DirectBl, alloc));
         assert_eq!(out.traps.len(), 3);
         assert_eq!(out.traps[0].site, None);
         assert_eq!(out.traps[1].site, None);
         assert_eq!(out.traps[2].site, Some((0, 0)));
         for trap in out.traps.iter() {
-            let at = usize::try_from(trap.at).unwrap();
+            let at = must_ok(usize::try_from(trap.at));
             assert_eq!(&out.code[at..at + 2], &[0x0f, 0x0b]);
         }
     }
@@ -1317,7 +1320,7 @@ mod tests {
         b.begin(entry);
         b.call(Flags::NONE, callee, sig, &[]);
         b.ret(&[]);
-        let func = b.finish_verified().unwrap();
+        let func = must_ok(b.finish_verified());
         assert!(matches!(
             emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc),
             Err(TpdeX64Bail::Limit)
@@ -1334,7 +1337,7 @@ mod tests {
         b.begin(entry);
         b.param(Ty::I64);
         b.ret(&[]);
-        let func = b.finish_verified().unwrap();
+        let func = must_ok(b.finish_verified());
         assert!(matches!(
             emit(func.verified(), &Callee, BASELINE, CallMode::GotSlot, alloc),
             Err(TpdeX64Bail::Abi)

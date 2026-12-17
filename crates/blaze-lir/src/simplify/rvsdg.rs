@@ -929,9 +929,10 @@ pub fn co_optimize_regions<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{PortCostModel, co_optimize_regions, estimate_function_cost};
+    use crate::simplify::sound_tests::must_ok;
     use crate::{
-        Flags, IntCond,
+        BlockKind, Flags, Func, IntCond, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Val},
         func::Conv,
@@ -980,7 +981,7 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     /// Division/modulo + invariant-expression kernel:
@@ -1025,7 +1026,7 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -1039,7 +1040,7 @@ mod tests {
 
         // 1. Filtered reduction loop: eliminates interior branch & unlocks 4x multi-acc unrolling!
         let filtered = build_filtered_reduction_loop();
-        let opt_filtered = co_optimize_regions(filtered.view(), model, TestHeap).unwrap();
+        let opt_filtered = must_ok(co_optimize_regions(filtered.view(), model, TestHeap));
         assert_eq!(opt_filtered.stats.rounds, 3);
         assert!(
             opt_filtered.stats.final_cost < opt_filtered.stats.initial_cost,
@@ -1064,17 +1065,16 @@ mod tests {
         // Also check concrete trip counts directly with `eval::run_in`.
         for &(nv, tv) in &[(0u128, 0u128), (1, 0), (4, 2), (17, 7), (35, 10), (40, 100)] {
             let Outcome::Returned(a) =
-                eval::run_in(filtered.view(), &[Val::Int(nv), Val::Int(tv)], 20_000, TestHeap).unwrap()
+                must_ok(eval::run_in(filtered.view(), &[Val::Int(nv), Val::Int(tv)], 20_000, TestHeap))
             else {
                 panic!("orig filtered eval failed");
             };
-            let Outcome::Returned(b) = eval::run_in(
+            let Outcome::Returned(b) = must_ok(eval::run_in(
                 opt_filtered.func.view(),
                 &[Val::Int(nv), Val::Int(tv)],
                 20_000,
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("opt filtered eval failed");
             };
             assert_eq!(a, b, "filtered mismatch at n={nv}, thresh={tv}");
@@ -1082,7 +1082,7 @@ mod tests {
 
         // 2. Division/modulo + redundant algebra kernel: strength-reduces udiv/urem + cancels k*4-k*4 + unrolls!
         let div_fn = build_div_kernel();
-        let opt_div = co_optimize_regions(div_fn.view(), model, TestHeap).unwrap();
+        let opt_div = must_ok(co_optimize_regions(div_fn.view(), model, TestHeap));
         assert_eq!(opt_div.stats.rounds, 3);
         assert!(
             opt_div.stats.final_cost < opt_div.stats.initial_cost,
@@ -1106,17 +1106,16 @@ mod tests {
 
         for &(nv, kv) in &[(0u128, 5u128), (1, 9), (9, 3), (10, 7), (25, 11), (53, 42)] {
             let Outcome::Returned(a) =
-                eval::run_in(div_fn.view(), &[Val::Int(nv), Val::Int(kv)], 50_000, TestHeap).unwrap()
+                must_ok(eval::run_in(div_fn.view(), &[Val::Int(nv), Val::Int(kv)], 50_000, TestHeap))
             else {
                 panic!("orig div eval failed");
             };
-            let Outcome::Returned(b) = eval::run_in(
+            let Outcome::Returned(b) = must_ok(eval::run_in(
                 opt_div.func.view(),
                 &[Val::Int(nv), Val::Int(kv)],
                 50_000,
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("opt div eval failed");
             };
             assert_eq!(a, b, "div mismatch at n={nv}, k={kv}");
@@ -1150,7 +1149,7 @@ mod tests {
         let xy = b.binary(Op::Xor, Flags::NONE, x, y);
         let xyz = b.binary(Op::Xor, Flags::NONE, xy, z);
         b.ret(&[xyz]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let c_apple = estimate_function_cost(func.view(), m_apple);
         let c_zen5 = estimate_function_cost(func.view(), m_zen5);

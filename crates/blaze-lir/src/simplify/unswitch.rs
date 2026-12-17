@@ -1937,7 +1937,8 @@ pub fn unswitch_loops<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{Block, BlockKind, Op, Ty, at, to_idx, to_u32, unswitch_loops, verify};
+    use crate::simplify::sound_tests::must_ok;
     use crate::{
         Flags, IntCond,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -1982,18 +1983,18 @@ mod tests {
         b.jump((header, &[i2, acc2]));
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unswitch_loops(func.view(), 2, TestHeap).unwrap();
+        let out = must_ok(unswitch_loops(func.view(), 2, TestHeap));
         assert_eq!(out.stats.loops_unswitched, 1);
 
         // Verify evaluator equivalence across both `mode = true` and `mode = false`!
         for &m in &[0u128, 1u128] {
             for &nv in &[0u128, 1, 7, 25] {
-                let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap).unwrap() else {
+                let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap)) else {
                     panic!("orig eval failed");
                 };
-                let Outcome::Returned(b) = eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap).unwrap() else {
+                let Outcome::Returned(b) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(m)], 10_000, TestHeap)) else {
                     panic!("unswitched eval failed");
                 };
                 assert_eq!(a, b, "unswitch mismatch for n={nv}, mode={m}");
@@ -2031,10 +2032,10 @@ mod tests {
             b.begin(exit);
             b.ret(&[i]);
 
-            let func = b.finish_checked().unwrap();
-            let out = unswitch_loops(func.view(), 1, TestHeap).unwrap();
+            let func = must_ok(b.finish_checked());
+            let out = must_ok(unswitch_loops(func.view(), 1, TestHeap));
             assert_eq!(out.stats.loops_unswitched, 0);
-            let result = eval::run_in(out.func.view(), &[Val::Int(0)], 100, TestHeap).unwrap();
+            let result = must_ok(eval::run_in(out.func.view(), &[Val::Int(0)], 100, TestHeap));
             assert!(matches!(result, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]));
         }
     }
@@ -2064,12 +2065,12 @@ mod tests {
         let keys = b.slot_addr(keys_slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k * 7 + 3));
-            b.store(Flags::NONE, v, arr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, arr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let query_vals = [0u64, 3, 10, 24, 52, 73, 108, 999];
         for (k, &qv) in query_vals.iter().enumerate() {
             let v = b.iconst(Ty::I64, u128::from(qv));
-            b.store(Flags::NONE, v, keys, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, keys, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -2120,16 +2121,16 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unswitch_loops(func.view(), 2, TestHeap).unwrap();
+        let out = must_ok(unswitch_loops(func.view(), 2, TestHeap));
         assert!(out.stats.loops_unswitched >= 1);
         assert!(verify(out.func.view()).is_ok());
 
         // Entry now branches on hoisted `0 < n` (`Op::Br`), and after `if_convert`, the hot
         // `b_q_true` jumps directly into a single-block do-while `b_bs` with zero `0 < n` guard!
         assert_eq!(out.func.view().op(out.func.view().terminator(Block(0))), Op::Br);
-        let ifc = if_convert(out.func.view(), 8, TestHeap).unwrap();
+        let ifc = must_ok(if_convert(out.func.view(), 8, TestHeap));
         assert!(verify(ifc.func.view()).is_ok());
         assert!(ifc.stats.branches_converted >= 1);
 
@@ -2137,13 +2138,13 @@ mod tests {
         for &nv in &[0u128, 1, 16] {
             for &mv in &[0u128, 1, 4, 8] {
                 let args = [Val::Int(nv), Val::Int(mv)];
-                let Outcome::Returned(orig) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                     panic!("orig bsearch eval failed");
                 };
-                let Outcome::Returned(unsw) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(unsw) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                     panic!("unswitched bsearch eval failed");
                 };
-                let Outcome::Returned(after_ifc) = eval::run_in(ifc.func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(after_ifc) = must_ok(eval::run_in(ifc.func.view(), &args, 50_000, TestHeap)) else {
                     panic!("if_convert bsearch eval failed");
                 };
                 assert_eq!(orig, unsw, "unswitch bsearch mismatch for n={nv}, m={mv}");
@@ -2201,19 +2202,19 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unswitch_loops(func.view(), 2, TestHeap).unwrap();
+        let out = must_ok(unswitch_loops(func.view(), 2, TestHeap));
         assert_eq!(out.stats.loops_unswitched, 1);
         assert!(verify(out.func.view()).is_ok());
 
         for &nv in &[0u128, 1, 7, 16] {
             for &mv in &[0u128, 1, 5] {
                 let args = [Val::Int(nv), Val::Int(mv)];
-                let Outcome::Returned(orig) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                     panic!("orig eval failed");
                 };
-                let Outcome::Returned(unsw) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(unsw) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                     panic!("unsw eval failed");
                 };
                 assert_eq!(orig, unsw, "inverted inner-guard mismatch for n={nv}, m={mv}");
@@ -2266,19 +2267,19 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unswitch_loops(func.view(), 2, TestHeap).unwrap();
+        let out = must_ok(unswitch_loops(func.view(), 2, TestHeap));
         assert_eq!(out.stats.loops_unswitched, 1);
         assert!(verify(out.func.view()).is_ok());
 
         for &nv in &[0u128, 1, 16] {
             for &mv in &[0u128, 1, 5] {
                 let args = [Val::Int(nv), Val::Int(mv)];
-                let Outcome::Returned(orig) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                     panic!("orig eval failed");
                 };
-                let Outcome::Returned(unsw) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(unsw) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                     panic!("unsw eval failed");
                 };
                 assert_eq!(orig, unsw, "loop-local icmp unswitch mismatch for n={nv}, m={mv}");
@@ -2338,11 +2339,11 @@ mod tests {
         let seed_keys = [base_k, colliding_k, 303, 404, 505, 606];
         for (idx, &k) in seed_keys.iter().enumerate() {
             let mut s = (k.wrapping_mul(HASH_C) >> 44) & 15;
-            while table_keys[usize::try_from(s).unwrap()] != 0 {
+            while table_keys[must_ok(usize::try_from(s))] != 0 {
                 s = (s + 1) & 15;
             }
-            table_keys[usize::try_from(s).unwrap()] = k;
-            table_vals[usize::try_from(s).unwrap()] = (u64::try_from(idx).unwrap() + 1) * 111 + 7;
+            table_keys[must_ok(usize::try_from(s))] = k;
+            table_vals[must_ok(usize::try_from(s))] = (must_ok(u64::try_from(idx)) + 1) * 111 + 7;
         }
         let queries = [base_k, colliding_k, 999_999, 303, 888_888, 505, 777_777, 606];
 
@@ -2357,13 +2358,13 @@ mod tests {
         for (idx, (&tk, &tv)) in table_keys.iter().zip(table_vals.iter()).enumerate() {
             let kv = b.iconst(Ty::I64, u128::from(tk));
             let vv = b.iconst(Ty::I64, u128::from(tv));
-            let off = i32::try_from(idx * 8).unwrap();
+            let off = must_ok(i32::try_from(idx * 8));
             b.store(Flags::NONE, kv, keys_ptr, off, MemAttrs::aligned(3));
             b.store(Flags::NONE, vv, vals_ptr, off, MemAttrs::aligned(3));
         }
         for (idx, &qv) in queries.iter().enumerate() {
             let q_inst = b.iconst(Ty::I64, u128::from(qv));
-            b.store(Flags::NONE, q_inst, queries_ptr, i32::try_from(idx * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, q_inst, queries_ptr, must_ok(i32::try_from(idx * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -2434,9 +2435,9 @@ mod tests {
         b.store(Flags::NONE, slot, err_ptr, 0, MemAttrs::aligned(3));
         b.trap(2);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unswitch_loops(func.view(), 2, alloc).unwrap();
+        let out = must_ok(unswitch_loops(func.view(), 2, alloc));
         assert!(out.stats.loops_unswitched >= 1, "expected multi-exit probe loop to unswitch");
         assert!(verify(out.func.view()).is_ok());
 
@@ -2461,8 +2462,8 @@ mod tests {
         // 1. `keys_len == 0, queries_len == 0` -> returns `0` (must NOT trap!).
         {
             let args = [Val::Int(0), Val::Int(0), Val::Int(0)];
-            let orig = eval::run_in(func.view(), &args, 50_000, alloc).unwrap();
-            let unsw = eval::run_in(ov, &args, 50_000, alloc).unwrap();
+            let orig = must_ok(eval::run_in(func.view(), &args, 50_000, alloc));
+            let unsw = must_ok(eval::run_in(ov, &args, 50_000, alloc));
             assert_eq!(orig, unsw);
             assert!(matches!(unsw, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]));
         }
@@ -2470,8 +2471,8 @@ mod tests {
         // 2. `keys_len == 0, queries_len == 2` -> traps identically to original!
         {
             let args = [Val::Int(0), Val::Int(0), Val::Int(2)];
-            let orig = eval::run_in(func.view(), &args, 50_000, alloc).unwrap();
-            let unsw = eval::run_in(ov, &args, 50_000, alloc).unwrap();
+            let orig = must_ok(eval::run_in(func.view(), &args, 50_000, alloc));
+            let unsw = must_ok(eval::run_in(ov, &args, 50_000, alloc));
             assert!(matches!(orig, Outcome::Trapped(_)));
             assert_eq!(orig, unsw);
         }
@@ -2479,8 +2480,8 @@ mod tests {
         // 3. `keys_len == 16, vals_len == 16`, mix of hits, misses, and linear-probe collisions -> identical `sum`!
         {
             let args = [Val::Int(16), Val::Int(16), Val::Int(8)];
-            let orig = eval::run_in(func.view(), &args, 50_000, alloc).unwrap();
-            let unsw = eval::run_in(ov, &args, 50_000, alloc).unwrap();
+            let orig = must_ok(eval::run_in(func.view(), &args, 50_000, alloc));
+            let unsw = must_ok(eval::run_in(ov, &args, 50_000, alloc));
             assert!(matches!(orig, Outcome::Returned(_)));
             assert_eq!(orig, unsw);
         }
@@ -2488,8 +2489,8 @@ mod tests {
         // 4. `keys_len == 16, vals_len == 0, queries_len == 8` -> traps via true-only `panic_vals` identically!
         {
             let args = [Val::Int(16), Val::Int(0), Val::Int(8)];
-            let orig = eval::run_in(func.view(), &args, 50_000, alloc).unwrap();
-            let unsw = eval::run_in(ov, &args, 50_000, alloc).unwrap();
+            let orig = must_ok(eval::run_in(func.view(), &args, 50_000, alloc));
+            let unsw = must_ok(eval::run_in(ov, &args, 50_000, alloc));
             assert!(matches!(orig, Outcome::Trapped(_)));
             assert_eq!(orig, unsw);
         }
@@ -2553,17 +2554,17 @@ mod tests {
         b.begin(exit_b);
         b.ret(&[acc]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unswitch_loops(func.view(), 2, alloc).unwrap();
+        let out = must_ok(unswitch_loops(func.view(), 2, alloc));
         assert_eq!(out.stats.loops_unswitched, 0, "must reject loop with shared value escaping via two shared exits");
         assert!(verify(out.func.view()).is_ok());
 
         for &m in &[0u128, 1u128] {
             for &lim in &[7u128, 100u128] {
                 let args = [Val::Int(5), Val::Int(m), Val::Int(lim)];
-                let orig = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let unsw = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let orig = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let unsw = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(orig, unsw);
             }
         }

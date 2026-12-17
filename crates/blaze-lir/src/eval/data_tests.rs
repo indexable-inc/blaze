@@ -7,6 +7,7 @@
 use blaze_own::testing::TestHeap;
 
 use super::{Bodies, BodyId, EvalError, Outcome, Val, run_calls_in, run_in};
+use crate::tests::must_ok_msg;
 use crate::{
     View,
     body::{Datum, DatumId, DatumReloc, Target},
@@ -64,7 +65,7 @@ fn returning(n: u128) -> Func<TestHeap> {
     let mut b = start(&[], &[Ty::I32]);
     let n = b.iconst(Ty::I32, n);
     b.ret(&[n]);
-    b.finish_checked().expect("the callee builds")
+    must_ok_msg(b.finish_checked(), "the callee builds")
 }
 
 /// The program: `f`'s references by what they name, the data above, `G1` returning 10 and `G2`
@@ -128,8 +129,8 @@ fn a_string_datums_third_byte_loads() {
     let p = b.data_addr(hello);
     let third = b.load(Ty::I8, Flags::NONE, p, 2, MemAttrs::aligned(0));
     b.ret(&[third]);
-    let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
+    let outcome = must_ok_msg(run_in(f.view(), &[], FUEL, TestHeap), "the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(b'l'))].to_vec_in(TestHeap)));
 }
 
@@ -146,9 +147,9 @@ fn a_statics_relocation_reaches_a_second_datum() {
     let q = b.load(Ty::PTR, Flags::NONE, p, 0, MemAttrs::aligned(3));
     let y = b.load(Ty::I8, Flags::NONE, q, 0, MemAttrs::aligned(0));
     b.ret(&[y]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     let prog = Prog::new(vec![(s, Target::Datum(S))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    let outcome = must_ok_msg(run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap), "the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(b'y'))].to_vec_in(TestHeap)));
 }
 
@@ -165,8 +166,8 @@ fn read_only_data_refuses_a_write_and_a_mutable_static_keeps_one() {
     let seven = b.iconst(Ty::I8, 7);
     b.store(Flags::NONE, seven, p, 0, MemAttrs::aligned(0));
     b.ret(&[]);
-    let f = b.finish_checked().expect("f builds");
-    let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
+    let outcome = must_ok_msg(run_in(f.view(), &[], FUEL, TestHeap), "the evaluator runs it");
     let store = Value(seven.0 + 1);
     assert_eq!(outcome, undefined(store, "a write to read-only data"));
 
@@ -178,9 +179,9 @@ fn read_only_data_refuses_a_write_and_a_mutable_static_keeps_one() {
     let again = b.data_addr(m);
     let x = b.load(Ty::I32, Flags::NONE, again, 0, MemAttrs::aligned(2));
     b.ret(&[x]);
-    let g = b.finish_checked().expect("g builds");
+    let g = must_ok_msg(b.finish_checked(), "g builds");
     let prog = Prog::new(vec![(m, Target::Datum(M))]);
-    let outcome = run_calls_in(g.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    let outcome = must_ok_msg(run_calls_in(g.view(), F, &[], FUEL, &prog, TestHeap), "the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(41)].to_vec_in(TestHeap)));
 }
 
@@ -200,9 +201,9 @@ fn a_table_of_function_pointers_calls_each_callee() {
     let second = b.load(Ty::PTR, Flags::NONE, table, 8, attrs);
     let y = b.call_indirect(Flags::NONE, second, sig, &[]);
     b.ret(&[x, y]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     let prog = Prog::new(vec![(v, Target::Datum(V))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    let outcome = must_ok_msg(run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap), "the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(10), Val::Int(20)].to_vec_in(TestHeap)));
 }
 
@@ -218,9 +219,9 @@ fn a_call_through_a_pointer_of_another_signature_is_undefined() {
     let p = b.func_addr(g);
     let x = b.call_indirect(Flags::NONE, p, wide, &[]);
     b.ret(&[x]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     let prog = Prog::new(vec![(g, Target::Func(G1))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    let outcome = must_ok_msg(run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap), "the evaluator runs it");
     assert_eq!(outcome, undefined(x, "a call through a function pointer of another signature"));
 }
 
@@ -238,9 +239,9 @@ fn function_pointers_are_equal_by_function() {
     let other = b.icmp(IntCond::Eq, a, c);
     let not_null = b.icmp(IntCond::Ne, a, null);
     b.ret(&[same, other, not_null]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     let prog = Prog::new(vec![(r0, Target::Func(G1)), (r1, Target::Func(G1)), (r2, Target::Func(G2))]);
-    let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
+    let outcome = must_ok_msg(run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap), "the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(1), Val::Int(0), Val::Int(1)].to_vec_in(TestHeap)));
 }
 
@@ -250,7 +251,7 @@ fn a_provider_cannot_overlap_or_wrap_relocations() {
     let r = b.reference(RefKind::Static, 0);
     let p = b.data_addr(r);
     b.ret(&[p]);
-    let f = b.finish_checked().expect("static reference builds");
+    let f = must_ok_msg(b.finish_checked(), "static reference builds");
     for (id, what) in [
         (MALFORMED, "overlapping pointer relocations in a datum"),
         (PAST_END, "a relocation past its datum's bytes"),
@@ -271,7 +272,7 @@ fn an_offset_function_pointer_cannot_be_assumed_nonnull() {
     let null = b.null();
     let test = b.icmp(IntCond::Ne, q, null);
     b.ret(&[test]);
-    let f = b.finish_checked().expect("pointer comparison builds");
+    let f = must_ok_msg(b.finish_checked(), "pointer comparison builds");
     let prog = Prog::new(vec![(r, Target::Func(G1))]);
     assert!(matches!(run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap),
         Err(EvalError::Unsupported { op: crate::Op::Icmp, .. })));
@@ -285,7 +286,7 @@ fn an_indirect_call_requires_matching_pointer_width_and_abi_extension() {
     let p = b.func_addr(r);
     let result = b.call_indirect(Flags::NONE, p, sig, &[]);
     b.ret(&[result]);
-    let f = b.finish_checked().expect("indirect call builds");
+    let f = must_ok_msg(b.finish_checked(), "indirect call builds");
     for bits in [32, 64] {
         let mut callee = Builder::<TestHeap, Full>::new_in(bits, TestHeap);
         let mut ret = Param::of(Ty::I8);
@@ -299,12 +300,12 @@ fn an_indirect_call_requires_matching_pointer_width_and_abi_extension() {
         let byte = callee.iconst(Ty::I8, 255);
         callee.ret(&[byte]);
         let mut prog = Prog::new(vec![(r, Target::Func(G1))]);
-        prog.g1 = callee.finish_checked().expect("callee builds");
+        prog.g1 = must_ok_msg(callee.finish_checked(), "callee builds");
         let run = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap);
         if bits == 32 {
             assert!(matches!(run, Err(EvalError::Unsupported { op: crate::Op::CallIndirect, .. })));
         } else {
-            assert_eq!(run.expect("runs"), undefined(result, "a call through a function pointer of another signature"));
+            assert_eq!(must_ok_msg(run, "runs"), undefined(result, "a call through a function pointer of another signature"));
         }
     }
 }

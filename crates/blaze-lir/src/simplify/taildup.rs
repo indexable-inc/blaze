@@ -1071,7 +1071,8 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{Block, BlockKind, Func, Op, Ty, tail_duplicate_dispatch, verify};
+    use crate::simplify::sound_tests::must_ok;
     use crate::{
         Flags, IntCond,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -1130,17 +1131,17 @@ mod tests {
         b.begin(halt);
         let out = b.param(Ty::I64);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let dup = tail_duplicate_dispatch(func.view(), TestHeap).unwrap();
+        let dup = must_ok(tail_duplicate_dispatch(func.view(), TestHeap));
         assert_eq!(dup.stats.dispatches_found, 1);
         assert_eq!(dup.stats.arms_duplicated, 4);
         let sw_count = (0..dup.func.view().len()).filter(|&i| dup.func.view().op(i) == Op::Switch).count();
         assert_eq!(sw_count, 5, "expected 1 initial + 4 per-arm Switch dispatches!");
 
         for &n in &[0u128, 1, 2, 3, 4, 15, 40] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
-            let Outcome::Returned(c) = eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
+            let Outcome::Returned(c) = must_ok(eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
             assert_eq!(a, c, "taildup mismatch at n={n}");
         }
     }
@@ -1242,23 +1243,23 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
     fn tail_duplicate_dispatch_duplicates_bounded_2block_bytecode_vm_and_matches_eval() {
         for decode_in_then in [true, false] {
             let func = build_bounded_bytecode_vm(decode_in_then);
-            let dup = tail_duplicate_dispatch(func.view(), TestHeap).unwrap();
+            let dup = must_ok(tail_duplicate_dispatch(func.view(), TestHeap));
             assert_eq!(dup.stats.dispatches_found, 1);
             assert_eq!(dup.stats.arms_duplicated, 8, "expected all 8 bytecode arms duplicated (decode_in_then={decode_in_then})");
             let sw_count = (0..dup.func.view().len()).filter(|&i| dup.func.view().op(i) == Op::Switch).count();
             assert_eq!(sw_count, 9, "expected 1 initial + 8 per-arm Switch dispatches!");
-            verify(dup.func.view()).unwrap();
+            must_ok(verify(dup.func.view()));
 
             for &n in &[0u128, 1, 2, 3, 7, 16, 32] {
-                let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
-                let Outcome::Returned(c) = eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap).unwrap() else { panic!() };
+                let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
+                let Outcome::Returned(c) = must_ok(eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, TestHeap)) else { panic!() };
                 assert_eq!(a, c, "bounded 2-block taildup mismatch at n={n}, decode_in_then={decode_in_then}");
             }
         }
@@ -1346,15 +1347,15 @@ mod tests {
         let out = b.param(Ty::I64);
         b.ret(&[out]);
 
-        let func = b.finish_checked().unwrap();
-        let dup = tail_duplicate_dispatch(func.view(), alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let dup = must_ok(tail_duplicate_dispatch(func.view(), alloc));
         assert_eq!(dup.stats.dispatches_found, 1);
         assert_eq!(dup.stats.arms_duplicated, 4);
-        verify(dup.func.view()).unwrap();
+        must_ok(verify(dup.func.view()));
 
         for &n in &[0u128, 1, 4, 15, 32] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(n)], 50_000, alloc).unwrap() else { panic!() };
-            let Outcome::Returned(c) = eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, alloc).unwrap() else { panic!() };
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(n)], 50_000, alloc)) else { panic!() };
+            let Outcome::Returned(c) = must_ok(eval::run_in(dup.func.view(), &[Val::Int(n)], 50_000, alloc)) else { panic!() };
             assert_eq!(a, c, "256-way switch taildup mismatch at n={n}");
         }
     }

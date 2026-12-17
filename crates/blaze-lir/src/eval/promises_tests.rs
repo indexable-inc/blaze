@@ -12,6 +12,7 @@
 use blaze_own::testing::TestHeap;
 
 use super::{EvalError, Outcome, Val, run_in};
+use crate::tests::must_ok_msg;
 use crate::{
     builder::{Builder, Full, MemAttrs, Param, Variadic},
     flags::Flags,
@@ -55,8 +56,8 @@ fn integer_promises_distinguish_undefined_from_arithmetic_traps() {
             None => b.unary(op, flags, a),
         };
         b.ret(&[result]);
-        let f = b.finish_checked().expect("integer promise builds");
-        let out = run_in(f.view(), &[], FUEL, TestHeap).expect("integer promise runs");
+        let f = must_ok_msg(b.finish_checked(), "integer promise builds");
+        let out = must_ok_msg(run_in(f.view(), &[], FUEL, TestHeap), "integer promise runs");
         if flags == Flags::NSW && matches!(op, Op::Udiv | Op::Urem) {
             let expected = if op == Op::Udiv { 0 } else { 128 };
             assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(expected)].to_vec_in(TestHeap)));
@@ -86,8 +87,8 @@ fn pointer_steps_wrap_at_target_width_only_without_inbounds() {
         let p = b.ptr_add(flags, base, by);
         let read = b.load(Ty::I32, Flags::NONE, p, 0, MemAttrs::default());
         b.ret(&[read]);
-        let f = b.finish_checked().expect("32-bit pointer steps build");
-        let out = run_in(f.view(), &[], FUEL, TestHeap).expect("pointer steps run");
+        let f = must_ok_msg(b.finish_checked(), "32-bit pointer steps build");
+        let out = must_ok_msg(run_in(f.view(), &[], FUEL, TestHeap), "pointer steps run");
         if flags == Flags::NONE {
             assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(17)].to_vec_in(TestHeap)));
         } else {
@@ -107,7 +108,7 @@ fn allocation_cannot_exceed_target_signed_offset_limit() {
     let align = b.iconst(Ty::I32, 1);
     let _p = b.dyn_alloca(size, align);
     b.ret(&[]);
-    let f = b.finish_checked().expect("32-bit dynamic allocation builds");
+    let f = must_ok_msg(b.finish_checked(), "32-bit dynamic allocation builds");
     assert!(matches!(run_in(f.view(), &[], FUEL, TestHeap),
         Err(EvalError::Unsupported { op: Op::DynAlloca, .. })));
 }
@@ -134,12 +135,14 @@ fn stepper(flags: Flags) -> (Func<TestHeap>, Value) {
     let q = b.ptr_add(flags, p, back);
     let read = b.load(Ty::I32, Flags::NONE, q, 0, MemAttrs::default());
     b.ret(&[read]);
-    (b.finish_checked().expect("the stepper builds"), p)
+    (must_ok_msg(b.finish_checked(), "the stepper builds"), p)
 }
 
 fn run(f: &Func<TestHeap>, by: i64) -> Outcome<TestHeap> {
-    run_in(f.view(), &[Val::Int(u128::from(u64::from_ne_bytes(by.to_ne_bytes())))], FUEL, TestHeap)
-        .expect("the evaluator models `ptr_add inbounds`")
+    must_ok_msg(
+        run_in(f.view(), &[Val::Int(u128::from(u64::from_ne_bytes(by.to_ne_bytes())))], FUEL, TestHeap),
+        "the evaluator models `ptr_add inbounds`",
+    )
 }
 
 /// Expected: `test eval::promises_tests::ptr_add_inbounds_evaluates_and_a_step_beyond_its_slot_is_undefined ... ok`.

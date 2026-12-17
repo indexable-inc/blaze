@@ -12,6 +12,7 @@
 
 use blaze_lir::{AtomicRmw, Flags, IntCond, Op, Ordering, Ty, builder::MemAttrs, func::BlockKind};
 
+use crate::test_support::must_ok;
 use crate::{
     EmitError, Isa,
     pass::WIDE_OFF,
@@ -33,7 +34,7 @@ struct Cell16(u128);
 
 /// A `u128` as its two words, low first: what AAPCS64 passes in an `x` pair.
 fn split(v: u128) -> (u64, u64) {
-    (crate::tests::low_u64(v), u64::try_from(v >> 64).unwrap())
+    (crate::tests::low_u64(v), must_ok(u64::try_from(v >> 64)))
 }
 
 /// What `rmw` stores, of `old` and `v`.

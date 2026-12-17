@@ -199,6 +199,7 @@ pub fn select_tier_for_view<A: Allocator>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok_msg;
     use blaze_lir::{
         BlockKind, Flags, Ty,
         builder::{Builder, Full, Param, Variadic},
@@ -268,7 +269,7 @@ mod tests {
                 }
             }
         }
-        let func = b.finish_verified().expect("valid tier selection fixture");
+        let func = must_ok_msg(b.finish_verified(), "valid tier selection fixture");
         let view = func.view();
         assert_eq!(view_has_loops(view, &alloc), cyclic);
         let fallback = if cyclic { WarmLoop } else { Cold };

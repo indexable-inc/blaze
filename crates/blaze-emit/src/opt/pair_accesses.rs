@@ -96,25 +96,24 @@ impl PairAccess {
 /// Classify effects even when an instruction has no memory flags. New opcodes
 /// must explicitly opt into motion here.
 fn can_cross(op: MOp) -> bool {
-    use MOp::*;
     match op {
         // Even a plain read can fault before the load we would hoist.
-        Ldr { .. } | Ldp { .. } => false,
-        Str { .. } | Stp { .. } | Ldar { .. } | Stlr { .. } | LseRmw { .. } | LseCas { .. }
-        | Ldxr { .. } | Stxr { .. } | Prfm { .. } | RawWord { .. } | ParallelCopy { .. }
-        | Bl | Blr { .. } | BExt | B { .. } | Br { .. } | BCond { .. } | Cbz { .. }
-        | Cbnz { .. } | Tbz { .. } | Tbnz { .. } | Ret | Brk { .. } | Udf => false,
-        Mov { .. } | MovImm { .. } | MovSp { .. } | AddImm { .. } | SubImm { .. }
-        | AddReg { .. } | SubReg { .. } | AddExt { .. } | SubExt { .. } | LogicalImm { .. }
-        | LogicalReg { .. } | Mvn { .. } | ShiftVar { .. } | Ubfm { .. } | Sbfm { .. }
-        | Bfxil { .. } | Extr { .. } | Rbit { .. } | Clz { .. } | Rev { .. } | Mul { .. }
-        | Madd { .. } | Msub { .. } | Umulh { .. } | Smulh { .. } | CarryAddSub { .. }
-        | Udiv { .. } | Sdiv { .. } | Umin { .. } | Umax { .. } | Smin { .. } | Smax { .. }
-        | CmpImm { .. } | CmpReg { .. } | TstImm { .. } | TstReg { .. } | CcmpImm { .. }
-        | CcmpReg { .. } | Csel { .. } | Csinc { .. } | Csinv { .. } | Csneg { .. }
-        | FpAlu { .. } | FpCmp { .. } | Fcsel { .. } | VecAlu { .. } | Adrp { .. }
-        | AddLo12 { .. } | AdrTable { .. } | Crc32 { .. } | Sha256H { .. } | Sha256H2 { .. }
-        | Sha256Su0 { .. } | Sha256Su1 { .. } | Nop => true,
+        MOp::Ldr { .. } | MOp::Ldp { .. } => false,
+        MOp::Str { .. } | MOp::Stp { .. } | MOp::Ldar { .. } | MOp::Stlr { .. } | MOp::LseRmw { .. } | MOp::LseCas { .. }
+        | MOp::Ldxr { .. } | MOp::Stxr { .. } | MOp::Prfm { .. } | MOp::RawWord { .. } | MOp::ParallelCopy { .. }
+        | MOp::Bl | MOp::Blr { .. } | MOp::BExt | MOp::B { .. } | MOp::Br { .. } | MOp::BCond { .. } | MOp::Cbz { .. }
+        | MOp::Cbnz { .. } | MOp::Tbz { .. } | MOp::Tbnz { .. } | MOp::Ret | MOp::Brk { .. } | MOp::Udf => false,
+        MOp::Mov { .. } | MOp::MovImm { .. } | MOp::MovSp { .. } | MOp::AddImm { .. } | MOp::SubImm { .. }
+        | MOp::AddReg { .. } | MOp::SubReg { .. } | MOp::AddExt { .. } | MOp::SubExt { .. } | MOp::LogicalImm { .. }
+        | MOp::LogicalReg { .. } | MOp::Mvn { .. } | MOp::ShiftVar { .. } | MOp::Ubfm { .. } | MOp::Sbfm { .. }
+        | MOp::Bfxil { .. } | MOp::Extr { .. } | MOp::Rbit { .. } | MOp::Clz { .. } | MOp::Rev { .. } | MOp::Mul { .. }
+        | MOp::Madd { .. } | MOp::Msub { .. } | MOp::Umulh { .. } | MOp::Smulh { .. } | MOp::CarryAddSub { .. }
+        | MOp::Udiv { .. } | MOp::Sdiv { .. } | MOp::Umin { .. } | MOp::Umax { .. } | MOp::Smin { .. } | MOp::Smax { .. }
+        | MOp::CmpImm { .. } | MOp::CmpReg { .. } | MOp::TstImm { .. } | MOp::TstReg { .. } | MOp::CcmpImm { .. }
+        | MOp::CcmpReg { .. } | MOp::Csel { .. } | MOp::Csinc { .. } | MOp::Csinv { .. } | MOp::Csneg { .. }
+        | MOp::FpAlu { .. } | MOp::FpCmp { .. } | MOp::Fcsel { .. } | MOp::VecAlu { .. } | MOp::Adrp { .. }
+        | MOp::AddLo12 { .. } | MOp::AdrTable { .. } | MOp::Crc32 { .. } | MOp::Sha256H { .. } | MOp::Sha256H2 { .. }
+        | MOp::Sha256Su0 { .. } | MOp::Sha256Su1 { .. } | MOp::Nop => true,
     }
 }
 
@@ -233,6 +232,7 @@ pub(super) fn pair_accesses(func: &mut MFunc<'_>, stats: &mut MOptStats) {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok_msg;
     use super::{AddrMode, MFunc, MInstFlags, MOp, MOptStats, MReg, MemSize, pair_accesses};
     use crate::opt::mfunc::{DEFAULT_RET_LIVE_GPRS, MFuncOpts, mencode, mverify};
     use crate::opt::mopt::optimize_mfunc;
@@ -297,7 +297,7 @@ mod tests {
                         assert_eq!(mverify(&func), Ok(()));
                         assert_eq!(optimize_mfunc(&mut func, alloc).pairs_formed, 1);
                         assert_eq!(mverify(&func), Ok(()));
-                        let code = mencode(&func, alloc).expect("encode pair and ret");
+                        let code = must_ok_msg(mencode(&func, alloc), "encode pair and ret");
                         let word = opcode | bits | (u32::from(load) << 22);
                         assert_eq!(&code.words[..], &[word, 0xd65f_03c0]);
                     }

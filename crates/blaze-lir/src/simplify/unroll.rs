@@ -2291,7 +2291,12 @@ mod tests {
     use alloc::format;
     use blaze_own::testing::TestHeap;
     use blaze_sim::{Broke, Config, Tape};
-    use super::*;
+    use super::{
+        Block, BlockKind, Flags, Func, IntCond, NotRotated, Op, RedKind, SimplifyError, Ty, View,
+        find_unrollable_loop, for_each_use, plan_rotation, rewrite_rotation, rotate_cfg, rotate_loops,
+        to_u32, unroll_scalar_loops, verify,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_ok_msg, must_some};
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
@@ -2324,13 +2329,13 @@ mod tests {
         let mask = b.param(Ty::I64);
         let result = b.binary(Op::Sub, Flags::NONE, total, mask);
         b.ret(&[result]);
-        let func = b.finish_checked().unwrap();
-        let plan = find_unrollable_loop(&func.view(), TestHeap, blaze_own::testing::heap().alloc()).unwrap();
+        let func = must_ok(b.finish_checked());
+        let plan = must_some(find_unrollable_loop(&func.view(), TestHeap, blaze_own::testing::heap().alloc()));
         assert_eq!(plan.reductions.len(), 2);
         assert!(plan.reductions.iter().all(|red| red.kind == RedKind::AssocInt));
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_unrolled, 1);
-        verify::verify_in(out.func.view(), TestHeap).unwrap();
+        must_ok(verify::verify_in(out.func.view(), TestHeap));
         agree_on(&func, &out.func, &[1, 3, 4, 5, 8, 9, 17], "multi-reduction unroll");
     }
 
@@ -2359,16 +2364,16 @@ mod tests {
         b.begin(exit_b);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_unrolled, 1);
 
         for &nv in &[1u128, 2, 3, 4, 5, 7, 8, 9, 15, 33] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap)) else {
                 panic!("orig eval");
             };
-            let Outcome::Returned(b) = eval::run_in(out.func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(b) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 10_000, TestHeap)) else {
                 panic!("unroll eval");
             };
             assert_eq!(a, b, "unroll mismatch at n={nv}");
@@ -2404,16 +2409,16 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[s]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 1);
 
         for &nv in &[0u128, 1, 2, 3, 7, 16, 65] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap)) else {
                 panic!("orig eval");
             };
-            let Outcome::Returned(b) = eval::run_in(out.func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(b) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 10_000, TestHeap)) else {
                 panic!("rotated eval");
             };
             assert_eq!(a, b, "rotate_loops mismatch at n={nv}");
@@ -2433,7 +2438,7 @@ mod tests {
         let ptr = b.slot_addr(arr_slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(17)));
-            b.store(Flags::NONE, v, ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, ptr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let init = b.iconst(Ty::I64, 0x1234_5678_9abc_def0);
@@ -2463,9 +2468,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_unrolled, 1);
         assert!(verify(out.func.view()).is_ok());
         // `u_loop` (block 2) must carry `iv0` + 4 independent accumulators (5 params) and 4 contiguous `Load`s!
@@ -2475,10 +2480,10 @@ mod tests {
         assert_eq!(u_loads, 4);
 
         for &nv in &[0u128, 1, 2, 3, 4, 5, 7, 8, 9, 13, 16] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 50_000, TestHeap)) else {
                 panic!("orig arx eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &[Val::Int(nv)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 50_000, TestHeap)) else {
                 panic!("unroll arx eval");
             };
             assert_eq!(a, c, "arx_mix unroll mismatch at n={nv}");
@@ -2498,7 +2503,7 @@ mod tests {
         let ptr = b.slot_addr(arr_slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(100_003).wrapping_add(11)));
-            b.store(Flags::NONE, v, ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, ptr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let seven = b.iconst(Ty::I64, 7);
@@ -2526,9 +2531,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_unrolled, 1);
         assert!(verify(out.func.view()).is_ok());
         let uv = out.func.view();
@@ -2536,10 +2541,10 @@ mod tests {
         assert_eq!(uv.block(Block(2)).filter(|&inst| uv.op(inst) == Op::Load).count(), 4);
 
         for &nv in &[0u128, 1, 2, 3, 4, 5, 7, 8, 9, 13, 16] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 50_000, TestHeap)) else {
                 panic!("orig div_const eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &[Val::Int(nv)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 50_000, TestHeap)) else {
                 panic!("unroll div_const eval");
             };
             assert_eq!(a, c, "div_const_sum unroll mismatch at n={nv}");
@@ -2565,7 +2570,7 @@ mod tests {
         let ptr = b.slot_addr(arr_slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(3)));
-            b.store(Flags::NONE, v, ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, ptr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let secret = b.iconst(Ty::I64, 0xa076_1d64_78bd_642f);
@@ -2594,9 +2599,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_unrolled, 1);
         assert!(verify(out.func.view()).is_ok());
         // `u_loop` (block 2) carries `iv0` + 1 threaded serial state `s` (2 params) and 4 contiguous `Load`s!
@@ -2607,10 +2612,10 @@ mod tests {
 
         for &nv in &[0u128, 1, 2, 3, 4, 5, 7, 8, 9, 13, 16] {
             let args = [Val::Int(nv), Val::Int(0x1234_5678_9abc_def0)];
-            let Outcome::Returned(a) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig wyhash eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                 panic!("unroll wyhash eval");
             };
             assert_eq!(a, c, "wyhash serial unroll mismatch at n={nv}");
@@ -2638,7 +2643,7 @@ mod tests {
         let ptr = b.slot_addr(arr_slot);
         for k in 0..20u64 {
             let v = b.iconst(Ty::I64, u128::from(k.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(17)));
-            b.store(Flags::NONE, v, ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, ptr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let init = b.iconst(Ty::I64, 0x1234_5678_9abc_def0);
         let golden = b.iconst(Ty::I64, 0x9e37_79b9_7f4a_7c15);
@@ -2667,9 +2672,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_unrolled, 1);
         let uv = out.func.view();
         assert!(verify(uv).is_ok());
@@ -2707,10 +2712,10 @@ mod tests {
             (3, 20),
         ] {
             let args = [Val::Int(s), Val::Int(nv)];
-            let Outcome::Returned(a) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig arx ptr-iv eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                 panic!("unroll arx ptr-iv eval");
             };
             assert_eq!(a, c, "arx_mix ptr-iv mismatch at start={s}, n={nv}");
@@ -2740,8 +2745,8 @@ mod tests {
         for k in 0..8u64 {
             let av = b.iconst(Ty::I64, u128::from(k * 10 + 5));
             let qv = b.iconst(Ty::I64, u128::from((k * 13) % 85));
-            b.store(Flags::NONE, av, arr_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
-            b.store(Flags::NONE, qv, qry_p, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, av, arr_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
+            b.store(Flags::NONE, qv, qry_p, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -2792,9 +2797,9 @@ mod tests {
         b.begin(exit_all);
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 2, "both outer h_q and inner h_bs must rotate");
         let rv = out.func.view();
         assert!(verify(rv).is_ok());
@@ -2814,10 +2819,10 @@ mod tests {
             (8, 8),
         ] {
             let args = [Val::Int(nq), Val::Int(na)];
-            let Outcome::Returned(a) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig bsearch_batch eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                 panic!("rotated bsearch_batch eval");
             };
             assert_eq!(a, c, "bsearch_batch rotation mismatch at n_q={nq}, n_arr={na}");
@@ -2863,19 +2868,19 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 1);
         let rv = out.func.view();
         assert!(verify(rv).is_ok());
         assert_eq!((0..rv.len()).filter(|&k| rv.op(k) == Op::Jump).count(), 0);
 
         for &nv in &[0u128, 1, 2, 3, 5, 11, 20] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 50_000, TestHeap)) else {
                 panic!("orig multi-latch eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &[Val::Int(nv)], 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 50_000, TestHeap)) else {
                 panic!("rotated multi-latch eval");
             };
             assert_eq!(a, c, "multi-latch rotation mismatch at n={nv}");
@@ -2944,9 +2949,9 @@ mod tests {
         b.begin(exit_all);
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 2, "both BrThen L_true and BrElse L_false outer loops must rotate");
         let rv = out.func.view();
         assert!(verify(rv).is_ok());
@@ -2964,10 +2969,10 @@ mod tests {
             (7, 3),
         ] {
             let args = [Val::Int(nq), Val::Int(na)];
-            let Outcome::Returned(a) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig unswitched outer eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                 panic!("rotated unswitched outer eval");
             };
             assert_eq!(a, c, "unswitched preheader-Br rotation mismatch at n_q={nq}, n_arr={na}");
@@ -2978,8 +2983,8 @@ mod tests {
     fn agree_on(before: &Func<TestHeap>, after: &Func<TestHeap>, ns: &[u128], what: &str) {
         for &n in ns {
             let args = [Val::Int(n)];
-            let a = eval::run_in(before.view(), &args, 50_000, TestHeap).unwrap();
-            let b = eval::run_in(after.view(), &args, 50_000, TestHeap).unwrap();
+            let a = must_ok(eval::run_in(before.view(), &args, 50_000, TestHeap));
+            let b = must_ok(eval::run_in(after.view(), &args, 50_000, TestHeap));
             assert!(matches!(a, Outcome::Returned(_)), "{what}: the input did not return at n={n}: {a:?}");
             assert_eq!(a, b, "{what}: the rotated function differs at n={n}");
         }
@@ -3019,7 +3024,7 @@ mod tests {
         b.begin(join);
         let r = b.param(Ty::I64);
         b.ret(&[r]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     /// Shape (2) of the brief: a header parameter live past the loop only as an edge argument.
@@ -3028,7 +3033,7 @@ mod tests {
     #[test]
     fn rotate_loops_makes_an_exit_param_for_a_header_param_passed_on_the_exit_jump() {
         let func = exit_jump_passes_header_param();
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 1);
         let rv = out.func.view();
         assert!(verify(rv).is_ok());
@@ -3125,9 +3130,9 @@ mod tests {
         b.begin(join);
         let x = b.param(Ty::I64);
         b.ret(&[x]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 1);
         assert!(verify(out.func.view()).is_ok());
         agree_on(&func, &out.func, &[0, 1, 2, 3, 4, 5, 8], "two exits");
@@ -3177,9 +3182,9 @@ mod tests {
         b.begin(join);
         let x = b.param(Ty::I64);
         b.ret(&[x]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 0);
         assert_eq!(out.stats.declined.get(NotRotated::ExitNotDedicated), 1);
         assert_eq!(out.stats.declined.total(), 1);
@@ -3231,9 +3236,9 @@ mod tests {
         b.begin(done);
         let r = b.param(Ty::I64);
         b.ret(&[r]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = rotate_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(rotate_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_rotated, 2, "the outer and the inner loop rotate");
         assert!(verify(out.func.view()).is_ok());
         agree_on(&func, &out.func, &[0, 1, 2, 3, 4, 6], "nested, inner param on the outer latch");
@@ -3347,17 +3352,17 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).expect("unroll must verify");
+        let out = must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "unroll must verify");
         assert_eq!(out.stats.loops_unrolled, 1, "HeaderBody loop with assume(keep) must still unroll 4x");
         assert!(verify(out.func.view()).is_ok());
 
         for &nv in &[0u128, 1, 2, 3, 4, 5, 7, 8, 9, 15, 33] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap)) else {
                 panic!("orig eval at n={nv}");
             };
-            let Outcome::Returned(b_res) = eval::run_in(out.func.view(), &[Val::Int(nv)], 20_000, TestHeap).unwrap() else {
+            let Outcome::Returned(b_res) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv)], 20_000, TestHeap)) else {
                 panic!("unroll eval at n={nv}");
             };
             assert_eq!(a, b_res, "unroll mismatch at n={nv}");
@@ -3397,9 +3402,9 @@ mod tests {
             b.begin(exit_b);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = unroll_scalar_loops(func.view(), TestHeap).expect("SingleBlock assume(cond_val) must verify");
+            let out = must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "SingleBlock assume(cond_val) must verify");
             assert_eq!(out.stats.loops_unrolled, 0, "SingleBlock reading cond_val must decline cleanly");
             assert!(verify(out.func.view()).is_ok());
             agree_on(&func, &out.func, &[1, 2, 4, 5, 9], "SingleBlock assume(cond_val)");
@@ -3433,9 +3438,9 @@ mod tests {
 
             b.begin(exit);
             b.ret(&[acc]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = unroll_scalar_loops(func.view(), TestHeap).expect("HeaderBody assume(acc2) must verify");
+            let out = must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "HeaderBody assume(acc2) must verify");
             assert!(verify(out.func.view()).is_ok());
             agree_on(&func, &out.func, &[0, 1, 3, 4, 5, 9, 17], "HeaderBody assume(acc2)");
         }
@@ -3465,9 +3470,9 @@ mod tests {
             b.assume(ok);
             let out_v = b.binary(Op::Add, Flags::NONE, acc2, i);
             b.ret(&[out_v]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = unroll_scalar_loops(func.view(), TestHeap).expect("SingleBlock header-param escape must verify");
+            let out = must_ok_msg(unroll_scalar_loops(func.view(), TestHeap), "SingleBlock header-param escape must verify");
             assert_eq!(out.stats.loops_unrolled, 0, "SingleBlock with header param escaping to exit must decline");
             assert!(verify(out.func.view()).is_ok());
             agree_on(&func, &out.func, &[1, 2, 4, 5, 9], "SingleBlock header-param escape");
@@ -3700,13 +3705,13 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[a]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert!(verify(out.func.view()).is_ok());
 
-        let orig = eval::run_in(func.view(), &[], 10_000, TestHeap).unwrap();
-        let after = eval::run_in(out.func.view(), &[], 10_000, TestHeap).unwrap();
+        let orig = must_ok(eval::run_in(func.view(), &[], 10_000, TestHeap));
+        let after = must_ok(eval::run_in(out.func.view(), &[], 10_000, TestHeap));
         assert_eq!(orig, after);
         assert!(
             matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(16)]),
@@ -3742,13 +3747,13 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[a]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(unroll_scalar_loops(func.view(), TestHeap));
         assert!(verify(out.func.view()).is_ok());
 
-        let orig = eval::run_in(func.view(), &[], 10_000, TestHeap).unwrap();
-        let after = eval::run_in(out.func.view(), &[], 10_000, TestHeap).unwrap();
+        let orig = must_ok(eval::run_in(func.view(), &[], 10_000, TestHeap));
+        let after = must_ok(eval::run_in(out.func.view(), &[], 10_000, TestHeap));
         let expected_bits = u128::from(16.0f64.to_bits());
         assert_eq!(orig, after);
         assert!(

@@ -28,6 +28,7 @@ use crate::oscall::{Access, Allowed, Asked, Class, Clock, Kind, Observe, Op, Pee
 use crate::plan::{Exit, Failure, NotKept};
 use crate::postings::{FnName, ReadName};
 use crate::result::{Ended, OUTPUT_CAP, Place, Refusal, TEXT_CAP};
+use crate::test_support::{must_ok, must_some};
 use crate::wire::{self, Frame, HEADER, Message, Outcome, Report, STACKS_CAP, WireError, encode_stacks_into};
 use crate::zygote::{ChildId, Effect, ForkError, GRACE, Gate, How, Pool, PoolError, Said, Status, Stream, width};
 use crate::{Nanos, TestId};
@@ -69,7 +70,7 @@ fn report_of(row: u32, panics: bool) -> GuardedVec<'static, u8> {
         false => Outcome::Returned,
     };
     let report = Report { row, outcome, keep: Ok(()), entered: &entered, reads: &reads };
-    wire::encode(&report, blaze_own::testing::heap().alloc()).expect("a sim report encodes")
+    must_ok(wire::encode(&report, blaze_own::testing::heap().alloc()), "a sim report encodes")
 }
 
 fn draw_script(tape: &Tape, report_len: usize) -> Script {
@@ -177,7 +178,7 @@ impl Sim {
     fn stacks(&mut self, now: Nanos) {
         if self.script == (Script::Hang { answers: true }) && !self.report_closed {
             let mut buffer = [0u8; STACKS_CAP];
-            let len = encode_stacks_into(self.row, &[0x1000, 0x2000, 0x3000], &mut buffer).expect("stacks fit");
+            let len = must_ok(encode_stacks_into(self.row, &[0x1000, 0x2000, 0x3000], &mut buffer), "stacks fit");
             self.report.push_back((Nanos(now.0 + GRACE.0 / 4), Ev::Bytes(GuardedVec::from_iter(buffer[..len].iter().copied()))));
         }
     }
@@ -349,25 +350,25 @@ fn the_oracle_catches_a_killed_child_counted_as_passed() {
 
 #[test]
 fn pending_rows_follow_decisions_even_when_reaping_lags() {
-    let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+    let mut pool = must_ok(Pool::new(1, blaze_own::testing::heap().alloc()), "width 1");
     let mut out = GuardedVec::default();
     let test = TestId(key(1));
     for row in 0..1024 {
-        pool.ask(row, test, BUDGET).expect("queued once");
+        must_ok(pool.ask(row, test, BUDGET), "queued once");
     }
     assert_eq!(pool.running(), 0);
     assert_eq!(pool.ask(1023, test, BUDGET), Err(PoolError::TwoAsked { row: 1023 }));
     pool.pump(&mut out);
     assert_eq!(pool.running(), 1);
     assert_eq!(pool.ask(0, test, BUDGET), Err(PoolError::TwoAsked { row: 0 }));
-    pool.forked(0, ChildId(1), Nanos(0)).expect("forked");
+    must_ok(pool.forked(0, ChildId(1), Nanos(0)), "forked");
     pool.tick(BUDGET, &mut out);
     pool.tick(BUDGET.after(GRACE), &mut out);
     pool.tick(BUDGET.after(GRACE).after(GRACE), &mut out);
-    assert_eq!(pool.next_finished().expect("decided").row, 0);
+    assert_eq!(must_some(pool.next_finished(), "decided").row, 0);
     assert_eq!(pool.running(), 0);
-    pool.ask(0, test, BUDGET).expect("may ask again after decision");
-    pool.exited(ChildId(1), Status::Signaled { number: 9 }, Nanos(u64::MAX), &mut out).expect("late reap");
+    must_ok(pool.ask(0, test, BUDGET), "may ask again after decision");
+    must_ok(pool.exited(ChildId(1), Status::Signaled { number: 9 }, Nanos(u64::MAX), &mut out), "late reap");
     assert_eq!(pool.ask(0, test, BUDGET), Err(PoolError::TwoAsked { row: 0 }));
     pool.pump(&mut out);
     assert_eq!(out.last(), Some(&Effect::Fork { row: 1 }));
@@ -377,22 +378,22 @@ fn pending_rows_follow_decisions_even_when_reaping_lags() {
 fn duplicate_reports_cannot_trigger_early_stack_completion() {
     let mut bytes = report_of(0, false).repeat(3);
     let mut stacks = [0; STACKS_CAP];
-    let len = encode_stacks_into(0, &[42], &mut stacks).expect("stacks");
+    let len = must_ok(encode_stacks_into(0, &[42], &mut stacks), "stacks");
     bytes.extend_from_slice(&stacks[..len]);
     for malformed in [bytes, stacks[..len].repeat(2)] {
-        let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+        let mut pool = must_ok(Pool::new(1, blaze_own::testing::heap().alloc()), "width 1");
         let mut out = GuardedVec::default();
         let child = ChildId(1);
-        pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
+        must_ok(pool.ask(0, TestId(key(1)), BUDGET), "asked");
         pool.pump(&mut out);
-        pool.forked(0, child, Nanos(0)).expect("forked");
+        must_ok(pool.forked(0, child, Nanos(0)), "forked");
         pool.tick(BUDGET, &mut out);
         out.clear();
-        pool.bytes(child, Stream::Report, &malformed, BUDGET, &mut out).expect("malformed stream");
+        must_ok(pool.bytes(child, Stream::Report, &malformed, BUDGET, &mut out), "malformed stream");
         assert!(out.is_empty());
         pool.tick(BUDGET.after(GRACE), &mut out);
         assert_eq!(out.as_slice(), &[Effect::Kill { child }]);
-        pool.exited(child, Status::Signaled { number: 9 }, BUDGET.after(GRACE), &mut out).expect("reap");
+        must_ok(pool.exited(child, Status::Signaled { number: 9 }, BUDGET.after(GRACE), &mut out), "reap");
         assert_eq!(out.as_slice(), &[Effect::Kill { child }]);
     }
 }
@@ -400,18 +401,18 @@ fn duplicate_reports_cannot_trigger_early_stack_completion() {
 #[test]
 fn reap_before_tick_obeys_deadline_even_if_pipes_close_later() {
     for now in [Nanos(BUDGET.0 - 1), BUDGET, Nanos(BUDGET.0 + 1)] {
-        let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+        let mut pool = must_ok(Pool::new(1, blaze_own::testing::heap().alloc()), "width 1");
         let mut out = GuardedVec::default();
         let child = ChildId(1);
-        pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
+        must_ok(pool.ask(0, TestId(key(1)), BUDGET), "asked");
         pool.pump(&mut out);
-        pool.forked(0, child, Nanos(0)).expect("forked");
-        pool.bytes(child, Stream::Report, &report_of(0, false), now, &mut out).expect("report");
-        pool.exited(child, Status::Exited { code: 0 }, now, &mut out).expect("reap");
-        pool.closed(child, Stream::Report, now.after(GRACE)).expect("close");
-        pool.closed(child, Stream::Output, now.after(GRACE)).expect("close");
+        must_ok(pool.forked(0, child, Nanos(0)), "forked");
+        must_ok(pool.bytes(child, Stream::Report, &report_of(0, false), now, &mut out), "report");
+        must_ok(pool.exited(child, Status::Exited { code: 0 }, now, &mut out), "reap");
+        must_ok(pool.closed(child, Stream::Report, now.after(GRACE)), "close");
+        must_ok(pool.closed(child, Stream::Output, now.after(GRACE)), "close");
         let expected = if now < BUDGET { How::Reported(Said::Returned) } else { How::TimedOut { after: now } };
-        assert_eq!(pool.next_finished().expect("decided").how, expected);
+        assert_eq!(must_some(pool.next_finished(), "decided").how, expected);
         assert!(pool.idle());
     }
 }
@@ -422,18 +423,18 @@ fn reap_before_tick_obeys_deadline_even_if_pipes_close_later() {
 fn a_report_cut_at_every_byte_is_no_report() {
     let whole = report_of(3, true);
     for keep in 0..whole.len() {
-        let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+        let mut pool = must_ok(Pool::new(1, blaze_own::testing::heap().alloc()), "width 1");
         let mut out: GuardedVec<'static, Effect> = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        pool.ask(3, TestId(key(3)), BUDGET).expect("asked");
+        must_ok(pool.ask(3, TestId(key(3)), BUDGET), "asked");
         pool.pump(&mut out);
         assert_eq!(out.as_slice(), &[Effect::Fork { row: 3 }]);
         let child = ChildId(7);
-        pool.forked(3, child, Nanos(0)).expect("forked");
-        pool.bytes(child, Stream::Report, &whole[..keep], Nanos(1), &mut out).expect("bytes");
-        pool.closed(child, Stream::Report, Nanos(2)).expect("closed");
-        pool.closed(child, Stream::Output, Nanos(2)).expect("closed");
-        pool.exited(child, Status::Exited { code: 0 }, Nanos(3), &mut out).expect("reaped");
-        let finished = pool.next_finished().expect("one result");
+        must_ok(pool.forked(3, child, Nanos(0)), "forked");
+        must_ok(pool.bytes(child, Stream::Report, &whole[..keep], Nanos(1), &mut out), "bytes");
+        must_ok(pool.closed(child, Stream::Report, Nanos(2)), "closed");
+        must_ok(pool.closed(child, Stream::Output, Nanos(2)), "closed");
+        must_ok(pool.exited(child, Status::Exited { code: 0 }, Nanos(3), &mut out), "reaped");
+        let finished = must_some(pool.next_finished(), "one result");
         assert_eq!(finished.how, How::NoReport { code: 0, torn: Cast::<usize, u64>::widen(keep) }, "cut at {keep}");
         assert_eq!(finished.exit(), Exit::NoReport { code: 0 });
         assert!(pool.idle());
@@ -444,20 +445,20 @@ fn a_report_cut_at_every_byte_is_no_report() {
 /// refused by name.
 #[test]
 fn a_result_gives_the_plan_its_exit_and_the_record_its_ending() {
-    let mut pool = Pool::new(2, blaze_own::testing::heap().alloc()).expect("width 2");
+    let mut pool = must_ok(Pool::new(2, blaze_own::testing::heap().alloc()), "width 2");
     let mut out: GuardedVec<'static, Effect> = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-    pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
+    must_ok(pool.ask(0, TestId(key(1)), BUDGET), "asked");
     assert_eq!(pool.ask(0, TestId(key(1)), BUDGET), Err(PoolError::TwoAsked { row: 0 }));
     pool.pump(&mut out);
-    pool.forked(0, ChildId(1), Nanos(0)).expect("forked");
-    pool.bytes(ChildId(1), Stream::Output, b"hello\n", Nanos(1), &mut out).expect("output");
-    pool.bytes(ChildId(1), Stream::Report, &report_of(0, true), Nanos(1), &mut out).expect("report");
-    pool.exited(ChildId(1), Status::Exited { code: 0 }, Nanos(2), &mut out).expect("reaped");
-    pool.closed(ChildId(1), Stream::Report, Nanos(3)).expect("closed");
-    pool.closed(ChildId(1), Stream::Output, Nanos(3)).expect("closed");
-    let finished = pool.next_finished().expect("a result");
+    must_ok(pool.forked(0, ChildId(1), Nanos(0)), "forked");
+    must_ok(pool.bytes(ChildId(1), Stream::Output, b"hello\n", Nanos(1), &mut out), "output");
+    must_ok(pool.bytes(ChildId(1), Stream::Report, &report_of(0, true), Nanos(1), &mut out), "report");
+    must_ok(pool.exited(ChildId(1), Status::Exited { code: 0 }, Nanos(2), &mut out), "reaped");
+    must_ok(pool.closed(ChildId(1), Stream::Report, Nanos(3)), "closed");
+    must_ok(pool.closed(ChildId(1), Stream::Output, Nanos(3)), "closed");
+    let finished = must_some(pool.next_finished(), "a result");
     assert_eq!(finished.exit(), Exit::Panicked { text: "boom in row 0" });
-    let ended = finished.ended(Failure::Panicked).expect("fits");
+    let ended = must_ok(finished.ended(Failure::Panicked), "fits");
     assert!(matches!(ended, Ended::Panicked { message: "boom in row 0", at: Some(_) }));
     assert!(finished.ended(Failure::DidNotPanic).is_err());
     let captured = finished.captured();
@@ -466,21 +467,21 @@ fn a_result_gives_the_plan_its_exit_and_the_record_its_ending() {
 
 #[test]
 fn output_keeps_its_last_bytes_and_counts_all() {
-    let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+    let mut pool = must_ok(Pool::new(1, blaze_own::testing::heap().alloc()), "width 1");
     let mut out: GuardedVec<'static, Effect> = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-    pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
+    must_ok(pool.ask(0, TestId(key(1)), BUDGET), "asked");
     pool.pump(&mut out);
-    pool.forked(0, ChildId(1), Nanos(0)).expect("forked");
+    must_ok(pool.forked(0, ChildId(1), Nanos(0)), "forked");
     let mut all = GuardedVec::default();
     for n in 0..5 * OUTPUT_CAP / 1000 {
-        let piece = [u8::try_from(n % 251).expect("residue below 251"); 1000];
+        let piece = [must_ok(u8::try_from(n % 251), "residue below 251"); 1000];
         all.extend_from_slice(&piece);
-        pool.bytes(ChildId(1), Stream::Output, &piece, Nanos(1), &mut out).expect("output");
+        must_ok(pool.bytes(ChildId(1), Stream::Output, &piece, Nanos(1), &mut out), "output");
     }
-    pool.closed(ChildId(1), Stream::Report, Nanos(2)).expect("closed");
-    pool.closed(ChildId(1), Stream::Output, Nanos(2)).expect("closed");
-    pool.exited(ChildId(1), Status::Exited { code: 3 }, Nanos(3), &mut out).expect("reaped");
-    let finished = pool.next_finished().expect("a result");
+    must_ok(pool.closed(ChildId(1), Stream::Report, Nanos(2)), "closed");
+    must_ok(pool.closed(ChildId(1), Stream::Output, Nanos(2)), "closed");
+    must_ok(pool.exited(ChildId(1), Status::Exited { code: 3 }, Nanos(3), &mut out), "reaped");
+    let finished = must_some(pool.next_finished(), "a result");
     let captured = finished.captured();
     assert!(finished.ended(Failure::NoReport { code: 0 }).is_err());
     assert_eq!(captured.total, Cast::<usize, u64>::widen(all.len()));
@@ -520,7 +521,7 @@ fn a_report_round_trips_and_every_cut_and_every_flip_is_refused() {
     for (n, outcome) in outcomes.into_iter().enumerate() {
         let keep = if n == 1 { Err(NotKept::Clock) } else { Ok(()) };
         let report = Report { row: 6, outcome, keep, entered: &entered, reads: &reads };
-        let bytes = wire::encode(&report, blaze_own::testing::heap().alloc()).expect("encodes");
+        let bytes = must_ok(wire::encode(&report, blaze_own::testing::heap().alloc()), "encodes");
         let bytes = bytes.as_slice();
         let Ok(Message::Ended(back)) = wire::open(bytes) else { panic!("does not open: {:?}", wire::open(bytes)) };
         assert_eq!((back.row, back.outcome, back.keep), (6, outcome, keep));
@@ -543,7 +544,7 @@ fn a_report_round_trips_and_every_cut_and_every_flip_is_refused() {
 fn stacks_round_trip_without_allocating() {
     let mut buffer = [0u8; STACKS_CAP];
     let frames: GuardedVec<'static, u64> = (0..300).map(|n| 0x1_0000 + n * 4).collect();
-    let len = encode_stacks_into(2, &frames, &mut buffer).expect("fits");
+    let len = must_ok(encode_stacks_into(2, &frames, &mut buffer), "fits");
     let Ok(Message::Stacks(back)) = wire::open(&buffer[..len]) else { panic!("stacks do not open") };
     assert_eq!(back.row, 2);
     assert!(back.frames().eq(frames[..wire::FRAMES_CAP].iter().copied()));
@@ -565,8 +566,8 @@ fn a_report_refuses_lists_out_of_order_and_lengths_over_their_caps() {
     assert!(matches!(wire::frame(&bytes), Err(WireError::TooLong { .. })));
     assert!(matches!(wire::open(&bytes), Err(WireError::TooLong { cap: wire::ENDED_BODY_CAP, .. })));
     let mut stacks = [0; STACKS_CAP];
-    encode_stacks_into(0, &[], &mut stacks).expect("empty stacks");
-    stacks[16..20].copy_from_slice(&u32::try_from(STACKS_CAP).expect("stack limit").to_le_bytes());
+    must_ok(encode_stacks_into(0, &[], &mut stacks), "empty stacks");
+    stacks[16..20].copy_from_slice(&must_ok(u32::try_from(STACKS_CAP), "stack limit").to_le_bytes());
     assert!(matches!(wire::open(&stacks), Err(WireError::TooLong { cap, .. }) if cap == STACKS_CAP - HEADER));
 }
 
@@ -576,7 +577,7 @@ fn a_report_refuses_lists_out_of_order_and_lengths_over_their_caps() {
 fn only_distinct_reads_count_against_the_child_limit() {
     let alloc = blaze_own::testing::heap().alloc();
     let spec = Spec { row: 1, temp: "/tmp/t1", env: &[], control: None };
-    let mut child = Child::new(spec, alloc).expect("a good spec");
+    let mut child = must_ok(Child::new(spec, alloc), "a good spec");
     while child.next().is_some() {}
     for n in 0..crate::oscall::MAX_READS_PER_TEST {
         assert_eq!(child.saw(Op::Env { name: &format!("VAR_{n}") }), Allowed::Go);
@@ -584,7 +585,7 @@ fn only_distinct_reads_count_against_the_child_limit() {
     assert_eq!(child.saw(Op::Env { name: "VAR_0" }), Allowed::Go);
     assert_eq!(child.keep(), Ok(()));
     assert_eq!(child.saw(Op::Env { name: "EXTRA" }), Allowed::Go);
-    let bytes = child.report(Ending::Returned, &mut [], alloc).expect("bounded report");
+    let bytes = must_ok(child.report(Ending::Returned, &mut [], alloc), "bounded report");
     let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("expected a complete report") };
     assert_eq!(back.reads_len(), crate::oscall::MAX_READS_PER_TEST);
     assert_eq!(back.keep, Err(NotKept::Untraced));
@@ -594,7 +595,7 @@ fn only_distinct_reads_count_against_the_child_limit() {
 fn a_child_takes_its_steps_in_order_and_reports_once() {
     let env = [("HOME", "/nonexistent"), ("PATH", "/usr/bin")];
     let spec = Spec { row: 4, temp: "/tmp/blaze-test/t4", env: &env, control: None };
-    let mut child = Child::new(spec, blaze_own::testing::heap().alloc()).expect("a good spec");
+    let mut child = must_ok(Child::new(spec, blaze_own::testing::heap().alloc()), "a good spec");
     let mut names = GuardedVec::default();
     while let Some(step) = child.next() {
         names.push(step.index());
@@ -613,7 +614,7 @@ fn a_child_takes_its_steps_in_order_and_reports_once() {
     assert_eq!(child.saw(Op::Spawn { program: "/bin/sh" }), Allowed::Go);
     assert_eq!(child.keep(), Err(NotKept::Clock));
     let mut entered = [FnName(key(5)), FnName(key(1)), FnName(key(5))];
-    let bytes = child.report(Ending::Returned, &mut entered, blaze_own::testing::heap().alloc()).expect("reports");
+    let bytes = must_ok(child.report(Ending::Returned, &mut entered, blaze_own::testing::heap().alloc()), "reports");
     let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("the child's report does not open") };
     assert!(back.entered().eq([FnName(key(1)), FnName(key(5))]));
     assert!(back.reads().eq([read_name(&Asked::File("Cargo.toml"))]));
@@ -624,14 +625,14 @@ fn a_child_takes_its_steps_in_order_and_reports_once() {
 #[test]
 fn a_refusal_decides_the_outcome_and_a_bad_spec_is_refused_before_the_fork() {
     let spec = Spec { row: 1, temp: "/tmp/t1", env: &[], control: Some("/tmp/launcher.sock") };
-    let mut child = Child::new(spec, blaze_own::testing::heap().alloc()).expect("a good spec");
+    let mut child = must_ok(Child::new(spec, blaze_own::testing::heap().alloc()), "a good spec");
     let mut steps = GuardedVec::default();
     while let Some(step) = child.next() {
         steps.push(step.index());
     }
     assert_eq!(steps.as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(child.saw(Op::Open { at: Where::Outside("/etc/hosts"), access: Access::Write }), Allowed::Stop);
-    let bytes = child.report(Ending::Panicked { message: "io error", at: None }, &mut [], blaze_own::testing::heap().alloc()).expect("reports");
+    let bytes = must_ok(child.report(Ending::Panicked { message: "io error", at: None }, &mut [], blaze_own::testing::heap().alloc()), "reports");
     let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("does not open") };
     assert_eq!(back.outcome, Outcome::Refused { refusal: Refusal::Write, what: "/etc/hosts" });
 

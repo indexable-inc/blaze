@@ -26,6 +26,7 @@
 
 #![cfg(target_arch = "aarch64")]
 
+use crate::test_support::must_ok_msg;
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lir::{Flags, FloatCond, Op, Ty};
 
@@ -109,7 +110,7 @@ fn places(without: Option<SoftFloat>) -> RoutinePlaces {
 /// [`Via::Address`]), in the allocator of a code the shared helper made.
 fn emit_bound<A: core::alloc::Allocator + Clone>(func: blaze_lir::View<'_>, places: &RoutinePlaces, like: &Code<A>) -> (Result<(), EmitError>, Code<A>) {
     let mut out = Code::new_in(like.bytes.allocator().clone());
-    let got = emit_with_routines(blaze_lir::verify(func).expect("the test's function is LIR"), &[Via::Address; COUNT], places, ISA, &mut out).map(|_| ());
+    let got = emit_with_routines(must_ok_msg(blaze_lir::verify(func), "the test's function is LIR"), &[Via::Address; COUNT], places, ISA, &mut out).map(|_| ());
     (got, out)
 }
 
@@ -117,7 +118,7 @@ fn emit_bound<A: core::alloc::Allocator + Clone>(func: blaze_lir::View<'_>, plac
 /// address; with the code's length in bytes. The allocator is the shared helper's (tests.rs),
 /// taken from a code it made, so no line here names one.
 fn placed(func: &blaze_lir::Func<impl core::alloc::Allocator>) -> (Executable, usize) {
-    let base = emitted(sum_func().view(), &[]).expect("the shared sum emits");
+    let base = must_ok_msg(emitted(sum_func().view(), &[]), "the shared sum emits");
     let (got, code) = emit_bound(func.view(), &places(None), &base);
     got.unwrap_or_else(|why| panic!("emits with the routines bound: {why}"));
     let exec = run::place(&code, |fixup| {
@@ -287,7 +288,7 @@ fn a_quad_third_argument_is_passed_and_returned() {
 /// Prints: `test quad_run_tests::unbound_routines_are_refused_by_name ... ok`
 #[test]
 fn unbound_routines_are_refused_by_name() {
-    let base = emitted(sum_func().view(), &[]).expect("the shared sum emits");
+    let base = must_ok_msg(emitted(sum_func().view(), &[]), "the shared sum emits");
     let add = one(&[Ty::F128, Ty::F128], Ty::F128, |bd, v| bd.binary(Op::Fadd, Flags::NONE, v[0], v[1]));
     let (got, _) = emit_bound(add.view(), &RoutinePlaces::NONE, &base);
     assert_eq!(got, Err(EmitError::Legalize(LegalizeError::NoRoutine(SoftFloat::AddTf3))), "an add with nothing bound");

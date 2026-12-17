@@ -609,6 +609,7 @@ fn parallel_move(code: &mut impl blaze_code::ByteSink, mut moves: &mut [(XReg, X
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_ok_msg};
     use blaze_code::record::{Space, Symbol};
     use blaze_lir::{
         Ty,
@@ -642,13 +643,13 @@ mod tests {
             let result = b.asm(id, Ty::I32, &[]);
             b.ret(&[result]);
         }
-        let func = b.finish_verified().expect("asm LIR verifies");
+        let func = must_ok_msg(b.finish_verified(), "asm LIR verifies");
         for fast in [false, true] {
             let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, fast, alloc)
                 .unwrap_or_else(|err| panic!("emit {text}: {err:?}"));
-            let bytes = record::encoded(&record::seal(emitted).unwrap(), alloc);
+            let bytes = record::encoded(&must_ok(record::seal(emitted)), alloc);
             assert!(bytes.as_slice().starts_with(b"bzcode10"));
-            let view = record::read(bytes.as_slice()).unwrap();
+            let view = must_ok(record::read(bytes.as_slice()));
             assert!(view.is_x86_64());
             assert_eq!((view.words(), view.relocs()), (0, 0), "{text}");
             assert_eq!(view.targets(), expected.len(), "{text}");
@@ -676,8 +677,8 @@ mod tests {
         let inputs = [1, 2, 3, 4].map(|v| b.iconst(Ty::I32, v));
         let inst = b.asm(id, Ty::NONE, &inputs);
         b.ret(&[]);
-        let func = b.finish_verified().expect("asm LIR verifies");
-        let block = super::place(&func.view(), inst.index(), false).expect("all four inputs fit");
+        let func = must_ok_msg(b.finish_verified(), "asm LIR verifies");
+        let block = must_ok_msg(super::place(&func.view(), inst.index(), false), "all four inputs fit");
         let regs = block.placed.iter().flatten().map(|p| p.reg);
         assert!(regs.eq([super::RSI, super::RAX, super::RCX, super::RDX]));
     }

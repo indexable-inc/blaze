@@ -58,6 +58,8 @@ use crate::{
     verify,
 };
 
+pub(super) use crate::tests::{must_ok, must_ok_msg, must_some, must_some_msg};
+
 /// Generated functions per pass and parameter.
 const CASES: u32 = 256;
 /// Cases for a control, which has to find each plant.
@@ -732,11 +734,10 @@ fn egraph_strength_reduction_preserves_i1_self_add() {
     let x = b.param(Ty::I1);
     let sum = b.binary(Op::Add, Flags::NONE, x, x);
     b.ret(&[sum]);
-    let func = b.finish_checked().expect("valid i1 self-add function");
+    let func = must_ok_msg(b.finish_checked(), "valid i1 self-add function");
 
     let erased = Erased::new(TestHeap);
-    let ae_func = aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle())
-        .expect("aegraph_optimize")
+    let ae_func = must_ok_msg(aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()), "aegraph_optimize")
         .func;
 
     for (name, after) in [
@@ -778,7 +779,7 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
     let p1 = pb.iconst(Ty::I64, 1);
     let pr = pb.binary(Op::Add, Flags::NONE, px, p1);
     pb.ret(&[pr]);
-    let pure_fn = pb.finish_checked().expect("pure callee");
+    let pure_fn = must_ok_msg(pb.finish_checked(), "pure callee");
 
     // Build `f(n: i64, x: i64, y: i32) -> i64` with setup values in `Block(1)` so full reverse
     // places `setup` at `Block(blocks - 1)` — strictly dominating every earlier non-entry block.
@@ -857,7 +858,7 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
     let fin = b.binary(Op::Xor, Flags::NONE, out_v, x_plus);
     b.ret(&[fin]);
 
-    let rpo_func = b.finish_checked().expect("valid RPO fixture");
+    let rpo_func = must_ok_msg(b.finish_checked(), "valid RPO fixture");
 
     // Reverse non-entry blocks `1..blocks` so `setup` is at `Block(blocks - 1)`.
     let view = rpo_func.view();
@@ -896,8 +897,8 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
             val_map[inst] = m;
         }
     }
-    super::dce::apply_val_fixups(&mut non_rpo, &val_map, &fixups, "non_rpo_fixture").expect("fixups");
-    verify(non_rpo.view()).expect("non-RPO fixture must verify");
+    must_ok_msg(super::dce::apply_val_fixups(&mut non_rpo, &val_map, &fixups, "non_rpo_fixture"), "fixups");
+    must_ok_msg(verify(non_rpo.view()), "non-RPO fixture must verify");
 
     let callees = Callees { pure: pure_fn.view(), log: pure_fn.view() };
     let v = non_rpo.view();
@@ -906,30 +907,29 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
     let outputs: [(&str, Func<TestHeap>); 17] = [
         ("aegraph_optimize", {
             let erased = Erased::new(TestHeap);
-            aegraph_optimize(v, AegraphOpts::new(true), erased.handle())
-                .expect("aegraph")
+            must_ok_msg(aegraph_optimize(v, AegraphOpts::new(true), erased.handle()), "aegraph")
                 .func
                 .view()
                 .to_func_in(TestHeap)
         }),
-        ("eliminate_partial_redundancies", eliminate_partial_redundancies(v, TestHeap).expect("pre").0),
-        ("schedule_dag", schedule_dag(v, TestHeap).expect("schedule_dag").func),
-        ("optimize_mach_egraph", optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap).expect("mach_egraph").func),
-        ("superopt_a64", superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap).expect("superopt_a64").func),
-        ("if_convert", if_convert(v, 4, TestHeap).expect("if_convert").func),
-        ("tail_duplicate_dispatch", tail_duplicate_dispatch(v, TestHeap).expect("taildup").func),
-        ("speculative_devirt", speculative_devirt(v, &devirt_targets, 50, TestHeap).expect("devirt").func),
-        ("rotate_loops", rotate_loops(v, TestHeap).expect("rotate_loops").func),
-        ("unroll_scalar_loops", unroll_scalar_loops(v, TestHeap).expect("unroll").func),
-        ("swing_modulo_schedule", swing_modulo_schedule(v, ModuloSchedOpts::apple_m5(), TestHeap).expect("modulo_sched").func),
-        ("auto_vectorize_loops", auto_vectorize_loops(v, TestHeap).expect("vectorize").func),
-        ("unswitch_loops", unswitch_loops(v, 4, TestHeap).expect("unswitch").func),
-        ("insert_software_prefetch", insert_software_prefetch(v, 8, TestHeap).expect("prefetch").func),
-        ("lower_simd_idioms", lower_simd_idioms(v, SimdIdiomOpts::apple_silicon(), TestHeap).expect("simd_idioms").func),
-        ("interleave_amac_loops", interleave_amac_loops(v, AmacOpts::apple_silicon(), TestHeap).expect("amac").func),
+        ("eliminate_partial_redundancies", must_ok_msg(eliminate_partial_redundancies(v, TestHeap), "pre").0),
+        ("schedule_dag", must_ok_msg(schedule_dag(v, TestHeap), "schedule_dag").func),
+        ("optimize_mach_egraph", must_ok_msg(optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap), "mach_egraph").func),
+        ("superopt_a64", must_ok_msg(superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap), "superopt_a64").func),
+        ("if_convert", must_ok_msg(if_convert(v, 4, TestHeap), "if_convert").func),
+        ("tail_duplicate_dispatch", must_ok_msg(tail_duplicate_dispatch(v, TestHeap), "taildup").func),
+        ("speculative_devirt", must_ok_msg(speculative_devirt(v, &devirt_targets, 50, TestHeap), "devirt").func),
+        ("rotate_loops", must_ok_msg(rotate_loops(v, TestHeap), "rotate_loops").func),
+        ("unroll_scalar_loops", must_ok_msg(unroll_scalar_loops(v, TestHeap), "unroll").func),
+        ("swing_modulo_schedule", must_ok_msg(swing_modulo_schedule(v, ModuloSchedOpts::apple_m5(), TestHeap), "modulo_sched").func),
+        ("auto_vectorize_loops", must_ok_msg(auto_vectorize_loops(v, TestHeap), "vectorize").func),
+        ("unswitch_loops", must_ok_msg(unswitch_loops(v, 4, TestHeap), "unswitch").func),
+        ("insert_software_prefetch", must_ok_msg(insert_software_prefetch(v, 8, TestHeap), "prefetch").func),
+        ("lower_simd_idioms", must_ok_msg(lower_simd_idioms(v, SimdIdiomOpts::apple_silicon(), TestHeap), "simd_idioms").func),
+        ("interleave_amac_loops", must_ok_msg(interleave_amac_loops(v, AmacOpts::apple_silicon(), TestHeap), "amac").func),
         ("fuse_and_tile", {
-            let f1 = fuse_adjacent_loops(v, TestHeap).expect("fuse").func;
-            interchange_and_tile_loops(f1.view(), 8, TestHeap).expect("tile").func
+            let f1 = must_ok_msg(fuse_adjacent_loops(v, TestHeap), "fuse").func;
+            must_ok_msg(interchange_and_tile_loops(f1.view(), 8, TestHeap), "tile").func
         }),
     ];
 

@@ -5377,6 +5377,7 @@ fn compact_nops<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok_msg, must_some_msg};
     use blaze_own::{Alloc, Vec};
     use blaze_tier::Os;
 
@@ -5528,7 +5529,7 @@ mod tests {
         assert_eq!(mverify(&pos), Ok(()));
         assert_eq!(pos_stats.peepholes, 1);
         assert_eq!(pos.ops.len(), 3, "fused SubImm + Csel + Ret = 3 ops");
-        let pos_enc = mencode(&pos, alloc).expect("mencode positive post-RA must succeed");
+        let pos_enc = must_ok_msg(mencode(&pos, alloc), "mencode positive post-RA must succeed");
 
         // 3. Post-RA NEGATIVE control (`dst == rn`, self-clobber MUST NOT fuse!):
         //    `sub x0, x0, #8; cmp x0, #8; csel x0, x0, xzr, hs; ret`
@@ -5572,13 +5573,13 @@ mod tests {
         assert_eq!(mverify(&neg), Ok(()));
         assert_eq!(neg_stats.peepholes, 0, "self-clobber rd == rn MUST NOT fuse");
         assert_eq!(neg.ops.len(), 4, "SubImm + CmpImm + Csel + Ret must remain 4 ops");
-        let neg_enc = mencode(&neg, alloc).expect("mencode negative post-RA must succeed");
+        let neg_enc = must_ok_msg(mencode(&neg, alloc), "mencode negative post-RA must succeed");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`/`X1`.
             let f_pos: extern "C" fn(u64) -> u64 = unsafe { pos_exec.as_fn() };
             for &x in &[0u64, 7, 8, 9, 100] {
@@ -5588,7 +5589,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
-                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&neg_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_neg: extern "C" fn(u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(10), 0, "x0=10: (10-8)=2 < 8 -> must return 0");
@@ -5765,12 +5766,12 @@ mod tests {
         assert_eq!(ldr_count, 3, "post-alias and volatile loads must survive");
         assert!(saw_volatile_ldr, "volatile load must keep its VOLATILE flag");
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading/writing valid 2-element `*mut u64` buffers.
             let f: extern "C" fn(*mut u64, *mut u64, u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -5968,12 +5969,12 @@ mod tests {
             }
         )));
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X5`.
             let f: extern "C" fn(*const u64, *mut u64, u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -6065,12 +6066,12 @@ mod tests {
         // Verify rebuilt CFG successors of `b_entry` are `b_done` and `b_then`.
         assert_eq!(func.block_succs(b_entry), &[b_done, b_then]);
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0), 107);
@@ -6188,12 +6189,12 @@ mod tests {
             }
         )));
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X5`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             let k: u64 = 0x0012_3456_789a;
@@ -6333,7 +6334,7 @@ mod tests {
             pos.ops.iter().any(|op| matches!(*op, MOp::Prfm { .. })),
             "prefetch must be preserved"
         );
-        let pos_enc = mencode(&pos, alloc).expect("mencode positive zero-upper-32 must succeed");
+        let pos_enc = must_ok_msg(mencode(&pos, alloc), "mencode positive zero-upper-32 must succeed");
 
         // 2. Pre-RA SSA positive control: `v1 = lsr v0, #32; v2 = mov w_v1; v3 = add x_v2, x_v0`
         //    -> `v2 = mov w_v1` promotes to wide and is copy-propagated & eliminated even into a
@@ -6486,13 +6487,13 @@ mod tests {
         let narrow_surviving =
             neg.ops.iter().filter(|op| matches!(**op, MOp::Mov { wide: false, .. })).count();
         assert_eq!(narrow_surviving, 4, "all 4 guarded `mov wR, wR` must survive");
-        let neg_enc = mencode(&neg, alloc).expect("mencode negative zero-upper-32 must succeed");
+        let neg_enc = must_ok_msg(mencode(&neg, alloc), "mencode negative zero-upper-32 must succeed");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading a valid `*const u32` and caller-saved regs.
             let f_pos: extern "C" fn(u64, *const u32) -> u64 = unsafe { pos_exec.as_fn() };
             let mem_u32: u32 = 10;
@@ -6500,7 +6501,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
-                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&neg_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading a valid `*const i32` and caller-saved regs.
             let f_neg: extern "C" fn(u64, *const i32) -> u64 = unsafe { neg_exec.as_fn() };
             let mem_i32: i32 = -1;
@@ -6602,7 +6603,7 @@ mod tests {
                 size: MemSize::W32,
             }
         )));
-        let pos_enc = mencode(&pos, alloc).expect("mencode narrow copy prop must succeed");
+        let pos_enc = must_ok_msg(mencode(&pos, alloc), "mencode narrow copy prop must succeed");
 
         // 2. Pre-RA SSA positive control with dirty upper-32 `src` (so zero-upper-32 does NOT
         //    promote it — strictly Peephole B fires!).
@@ -6683,7 +6684,7 @@ mod tests {
             *op,
             MOp::Mov { dst: MReg::P(PReg::X9), src: MReg::P(PReg::X0), wide: false }
         )));
-        let neg_wide_enc = mencode(&neg_wide, alloc).expect("mencode neg_wide must succeed");
+        let neg_wide_enc = must_ok_msg(mencode(&neg_wide, alloc), "mencode neg_wide must succeed");
 
         // 4. NEGATIVE guard 2: `src` (`w0`) redefined before use of `w9` MUST NOT rewrite!
         let mut neg_redef = new_post_ra();
@@ -6732,13 +6733,13 @@ mod tests {
                 ..
             }
         )));
-        let neg_redef_enc = mencode(&neg_redef, alloc).expect("mencode neg_redef must succeed");
+        let neg_redef_enc = must_ok_msg(mencode(&neg_redef, alloc), "mencode neg_redef must succeed");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_pos: extern "C" fn(u64, u64, *mut u32) -> u64 = unsafe { pos_exec.as_fn() };
             let mut slot: u32 = 0;
@@ -6750,14 +6751,13 @@ mod tests {
 
             let wide_bytes = words_to_bytes(neg_wide_enc.words.as_slice(), alloc);
             let wide_exec =
-                blaze_launch_rt::exec::Executable::new(&wide_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&wide_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X1, X9`.
             let f_wide: extern "C" fn(u64, u64) -> u64 = unsafe { wide_exec.as_fn() };
             assert_eq!(f_wide(0x0000_0001_0000_0005u64, 10), 15);
 
             let redef_bytes = words_to_bytes(neg_redef_enc.words.as_slice(), alloc);
-            let redef_exec = blaze_launch_rt::exec::Executable::new(&redef_bytes, 0)
-                .expect("exec map must succeed");
+            let redef_exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&redef_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9`.
             let f_redef: extern "C" fn(u64) -> u64 = unsafe { redef_exec.as_fn() };
             assert_eq!(f_redef(5), 11);
@@ -6972,7 +6972,7 @@ mod tests {
                 sets_flags: false,
             }
         )));
-        let pos_enc = mencode(&pos, alloc).expect("mencode post-RA shift fusion must succeed");
+        let pos_enc = must_ok_msg(mencode(&pos, alloc), "mencode post-RA shift fusion must succeed");
 
         // 3. NEGATIVE guard 1: multi-use shift MUST NOT fuse!
         let mut neg_multi = new_post_ra();
@@ -7012,7 +7012,7 @@ mod tests {
         assert_eq!(mverify(&neg_multi), Ok(()));
         assert_eq!(multi_stats.peepholes, 0, "multi-use shift must NOT fuse");
         assert!(neg_multi.ops.iter().any(|op| matches!(*op, MOp::Ubfm { .. })));
-        let neg_multi_enc = mencode(&neg_multi, alloc).expect("mencode neg_multi must succeed");
+        let neg_multi_enc = must_ok_msg(mencode(&neg_multi, alloc), "mencode neg_multi must succeed");
 
         // 4. NEGATIVE guard 2: non-commutative `SubReg` (`tmp == rn`) and `LogicalReg { invert_rm: true }`
         //    (`tmp == rn`) MUST NOT swap or fuse!
@@ -7068,7 +7068,7 @@ mod tests {
             2
         );
         let neg_noncomm_enc =
-            mencode(&neg_noncomm, alloc).expect("mencode neg_noncomm must succeed");
+            must_ok_msg(mencode(&neg_noncomm, alloc), "mencode neg_noncomm must succeed");
 
         // 5. NEGATIVE guard 3: shift source `x0` redefined before consumer MUST NOT fuse!
         let mut neg_redef = new_post_ra();
@@ -7107,34 +7107,33 @@ mod tests {
         let redef_stats = optimize_mfunc(&mut neg_redef, alloc);
         assert_eq!(mverify(&neg_redef), Ok(()));
         assert_eq!(redef_stats.peepholes, 0, "redefined shift source must block fusion");
-        let neg_redef_enc = mencode(&neg_redef, alloc).expect("mencode neg_redef must succeed");
+        let neg_redef_enc = must_ok_msg(mencode(&neg_redef, alloc), "mencode neg_redef must succeed");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_pos: extern "C" fn(u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(640, 10), 60);
 
             let multi_bytes = words_to_bytes(neg_multi_enc.words.as_slice(), alloc);
-            let multi_exec = blaze_launch_rt::exec::Executable::new(&multi_bytes, 0)
-                .expect("exec map must succeed");
+            let multi_exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&multi_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9`.
             let f_multi: extern "C" fn(u64, u64) -> u64 = unsafe { multi_exec.as_fn() };
             assert_eq!(f_multi(640, 10), 30);
 
             let nc_bytes = words_to_bytes(neg_noncomm_enc.words.as_slice(), alloc);
             let nc_exec =
-                blaze_launch_rt::exec::Executable::new(&nc_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&nc_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_nc: extern "C" fn(u64, u64) -> u64 = unsafe { nc_exec.as_fn() };
             assert_eq!(f_nc(640, 3), 80);
 
             let rd_bytes = words_to_bytes(neg_redef_enc.words.as_slice(), alloc);
             let rd_exec =
-                blaze_launch_rt::exec::Executable::new(&rd_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&rd_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9`.
             let f_rd: extern "C" fn(u64) -> u64 = unsafe { rd_exec.as_fn() };
             assert_eq!(f_rd(640), 714);
@@ -7286,12 +7285,12 @@ mod tests {
         assert_eq!(post.vflag_use[p_inv], 0);
         assert!(post.flags[p_inv].contains(MInstFlags::TERMINATOR));
 
-        let post_enc = mencode(&post, alloc).expect("mencode inverted branch loop must succeed");
+        let post_enc = must_ok_msg(mencode(&post, alloc), "mencode inverted branch loop must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(post_enc.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(5, 0), 5);
@@ -7482,16 +7481,18 @@ mod tests {
         let entry_range = ssa.block_inst_range(b_entry);
         let entry_start = entry_range.start;
         let entry_end = entry_range.end;
-        let hoisted_hash_reg = ssa.ops[entry_start..entry_end]
-            .iter()
-            .find_map(|op| {
-                if let MOp::MovImm { dst, imm: HASH_K, wide: true } = *op {
-                    Some(dst)
-                } else {
-                    None
-                }
-            })
-            .expect("HASH_K must be defined in entry_blk");
+        let hoisted_hash_reg = must_some_msg(
+            ssa.ops[entry_start..entry_end]
+                .iter()
+                .find_map(|op| {
+                    if let MOp::MovImm { dst, imm: HASH_K, wide: true } = *op {
+                        Some(dst)
+                    } else {
+                        None
+                    }
+                }),
+            "HASH_K must be defined in entry_blk",
+        );
         assert!(
             ssa.ops[entry_start..entry_end].iter().any(|op| matches!(
                 *op,
@@ -7813,7 +7814,7 @@ mod tests {
         assert_eq!(mverify(&pos), Ok(()));
         assert!(pos_stats.movs_eliminated >= 1, "post-RA dead `mov w5, w5` must be elided");
         assert!(!pos.ops.iter().any(|op| matches!(*op, MOp::Mov { wide: false, .. })));
-        let pos_enc = mencode(&pos, alloc).expect("mencode post-RA dead mov w5 must succeed");
+        let pos_enc = must_ok_msg(mencode(&pos, alloc), "mencode post-RA dead mov w5 must succeed");
 
         // 4. Post-RA negative guards: (a) 64-bit read before overwrite, (b) escapes block without
         //    overwrite -> BOTH must preserve `mov w5, w5`!
@@ -7860,7 +7861,7 @@ mod tests {
             *op,
             MOp::Mov { dst: MReg::P(PReg::X5), src: MReg::P(PReg::X5), wide: false }
         )));
-        let neg64_enc = mencode(&neg64, alloc).expect("mencode neg64 must succeed");
+        let neg64_enc = must_ok_msg(mencode(&neg64, alloc), "mencode neg64 must succeed");
 
         let mut neg_esc = new_post_ra();
         let ne_b0 = neg_esc.new_block(false);
@@ -7923,7 +7924,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X3, X5, X9`.
             let f_pos: extern "C" fn(u64, u64, u64, *mut u32) -> u64 = unsafe { pos_exec.as_fn() };
             let mut out: u32 = 0;
@@ -7932,7 +7933,7 @@ mod tests {
 
             let n64_bytes = words_to_bytes(neg64_enc.words.as_slice(), alloc);
             let n64_exec =
-                blaze_launch_rt::exec::Executable::new(&n64_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&n64_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X5`.
             let f_n64: extern "C" fn(u64, u64, u64) -> u64 = unsafe { n64_exec.as_fn() };
             assert_eq!(f_n64(0x0000_0001_0000_0050u64, 0, 1), 0x51);
@@ -8138,12 +8139,12 @@ mod tests {
             "forwarded w3 narrow self-mov must be elided by dead-narrow32 cleanup"
         );
 
-        let enc_out = mencode(&func, alloc).expect("mencode [sp, #off] spill elim must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode [sp, #off] spill elim must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function with balanced 64-byte SP frame touching only
             // caller-saved `X0..X4, X9..X11, X16, X17`.
             let f: extern "C" fn(u64, u64, u64, u64, *mut u64) -> u64 = unsafe { exec.as_fn() };
@@ -8224,7 +8225,7 @@ mod tests {
         assert!(func.flags[hdr_r.start + 2].contains(MInstFlags::TERMINATOR));
         assert_eq!(func.block_succs(loop_hdr), &[loop_hdr, cold_exit]);
 
-        let _enc = mencode(&func, alloc).expect("mencode inverted backedge must succeed");
+        let _enc = must_ok_msg(mencode(&func, alloc), "mencode inverted backedge must succeed");
 
         // Second pass must be strictly idempotent (never flip back!).
         let stats2 = optimize_mfunc(&mut func, alloc);
@@ -8346,12 +8347,12 @@ mod tests {
         assert_eq!(exec_fn.vflag_use[e_hdr_r.start + 2], 0);
         assert_eq!(exec_fn.ops[e_hdr_r.start + 3], MOp::B { target: e_exit });
 
-        let e_enc = mencode(&exec_fn, alloc).expect("mencode executable inverted loop must succeed");
+        let e_enc = must_ok_msg(mencode(&exec_fn, alloc), "mencode executable inverted loop must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(e_enc.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`, `X1`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0, 5), 6);
@@ -8436,7 +8437,7 @@ mod tests {
         assert!(self_fn.flags[sr.start + 3].contains(MInstFlags::TERMINATOR));
         assert_eq!(self_fn.block_succs(inner_self), &[inner_self, outer_latch]);
 
-        let _self_enc = mencode(&self_fn, alloc).expect("mencode inverted self-loop must succeed");
+        let _self_enc = must_ok_msg(mencode(&self_fn, alloc), "mencode inverted self-loop must succeed");
 
         let self_stats2 = optimize_mfunc(&mut self_fn, alloc);
         assert_eq!(mverify(&self_fn), Ok(()));
@@ -8802,7 +8803,7 @@ mod tests {
                 wide: true,
             }
         )));
-        let pos_enc = mencode(&pos, alloc).expect("mencode shift-into-mvn must succeed");
+        let pos_enc = must_ok_msg(mencode(&pos, alloc), "mencode shift-into-mvn must succeed");
 
         // 3. Post-RA negative guard: multi-use shift (`x9` read after `mvn`) MUST NOT fuse!
         let mut neg = new_post_ra();
@@ -8835,13 +8836,13 @@ mod tests {
         assert_eq!(mverify(&neg), Ok(()));
         assert_eq!(neg_stats.peepholes, 0, "multi-use shift must NOT fuse into mvn");
         assert!(neg.ops.iter().any(|op| matches!(*op, MOp::Ubfm { .. })));
-        let neg_enc = mencode(&neg, alloc).expect("mencode negative shift-into-mvn must succeed");
+        let neg_enc = must_ok_msg(mencode(&neg, alloc), "mencode negative shift-into-mvn must succeed");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X1, X9, X10`.
             let f_pos: extern "C" fn(u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             let a = 0x5a00_0000_0000_0001u64;
@@ -8850,7 +8851,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
-                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&neg_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9, X10`.
             let f_neg: extern "C" fn(u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(a), u64::MAX);
@@ -9063,7 +9064,7 @@ mod tests {
         assert_ne!(func.vflag_def[lr.start + 1], NO_VFLAG);
         assert_eq!(func.vflag_use[lr.start + 2], func.vflag_def[lr.start + 1]);
 
-        let enc_out = mencode(&func, alloc).expect("mencode macro-fused subs+b.ne must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode macro-fused subs+b.ne must succeed");
 
         // Second pass must be strictly idempotent.
         let stats2 = optimize_mfunc(&mut func, alloc);
@@ -9160,13 +9161,13 @@ mod tests {
         assert_eq!(mverify(&neg), Ok(()));
         assert_eq!(neg_stats.peepholes, 0, "live-vflag, SP-rn, and width-mismatch must NOT fuse");
         assert_eq!(neg.ops.iter().filter(|op| matches!(**op, MOp::Cbz { .. })).count(), 3);
-        let _neg_enc = mencode(&neg, alloc).expect("mencode guarded cbz must succeed");
+        let _neg_enc = must_ok_msg(mencode(&neg, alloc), "mencode guarded cbz must succeed");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0, 0), 0);
@@ -9507,7 +9508,7 @@ mod tests {
             "all unconditional B instructions must be folded into fallthrough"
         );
         assert_eq!(func.block_inst_range(b_s).len(), 1);
-        let pos_enc = mencode(&func, alloc).expect("mencode relocated block must succeed");
+        let pos_enc = must_ok_msg(mencode(&func, alloc), "mencode relocated block must succeed");
 
         // 2. Negative guard 1: `PrevS` (`b_entry`) falls through into `b_s` -> MUST NOT relocate!
         let mut neg_ft = new_post_ra();
@@ -9563,7 +9564,7 @@ mod tests {
             &[n_entry, n_s, n_other, n_t],
             "fallthrough predecessor PrevS must prevent relocating b_s"
         );
-        let neg_ft_enc = mencode(&neg_ft, alloc).expect("mencode guarded fallthrough must succeed");
+        let neg_ft_enc = must_ok_msg(mencode(&neg_ft, alloc), "mencode guarded fallthrough must succeed");
 
         // 3. Negative guard 2: jump table (`AdrTable`) present -> MUST NOT prune unreachable block!
         let mut neg_jt = new_post_ra();
@@ -9600,7 +9601,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_pos: extern "C" fn(u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0), 49);
@@ -9608,7 +9609,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(neg_ft_enc.words.as_slice(), alloc);
             let neg_exec =
-                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&neg_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_neg: extern "C" fn(u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(0), 20);
@@ -9662,7 +9663,7 @@ mod tests {
             &[b_entry, b_landing_empty, b_landing_tramp, b_other, b_cleanup],
             "MNoteKind::Unwind presence must skip Pass 4c unreachable-block pruning"
         );
-        let enc = mencode(&func, alloc).expect("mencode with unwind note must succeed");
+        let enc = must_ok_msg(mencode(&func, alloc), "mencode with unwind note must succeed");
         assert_eq!(enc.unwind_byte_offs.len(), 1);
     }
 
@@ -9767,7 +9768,7 @@ mod tests {
             matches!(func.ops[s_range.start + 1], MOp::B { target } if target == b_t),
             "secondary co-located b_s must keep trailing B b_t intact"
         );
-        let pos_enc = mencode(&func, alloc).expect("mencode secondary co-located block must succeed");
+        let pos_enc = must_ok_msg(mencode(&func, alloc), "mencode secondary co-located block must succeed");
 
         // 2. Negative guard: `P` ends with a conditional branch (`Cbz`) -> MUST NOT co-locate!
         let mut neg = new_post_ra();
@@ -9853,13 +9854,13 @@ mod tests {
             &[n_entry, n_pp, n_p, n_t, n_cold_exit, n_s],
             "conditional-branch P must prevent secondary co-location of n_s"
         );
-        let neg_enc = mencode(&neg, alloc).expect("mencode guarded secondary must succeed");
+        let neg_enc = must_ok_msg(mencode(&neg, alloc), "mencode guarded secondary must succeed");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f_pos: extern "C" fn(u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0), 107);
@@ -9868,7 +9869,7 @@ mod tests {
 
             let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
-                blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&neg_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0` and `X1`.
             let f_neg: extern "C" fn(u64, u64) -> u64 = unsafe { neg_exec.as_fn() };
             assert_eq!(f_neg(0, 0), 20);
@@ -10036,7 +10037,7 @@ mod tests {
             !func.ops.iter().any(|op| matches!(op.branch_target(), Some(t) if t == b_dup0 || t == b_dup1 || t == b_dup3)),
             "no branch may still target a pruned duplicate"
         );
-        let pos_enc = mencode(&func, alloc).expect("mencode tail-merged func must succeed");
+        let pos_enc = must_ok_msg(mencode(&func, alloc), "mencode tail-merged func must succeed");
 
         // 2. Negative guard: jump-table anchor (`AdrTable`) present -> MUST NOT merge or prune!
         let mut neg = new_post_ra();
@@ -10092,7 +10093,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
             let f_pos: extern "C" fn(u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0, 100), 112);
@@ -10290,7 +10291,7 @@ mod tests {
             !func.ops[hdr_r].iter().any(|op| matches!(*op, MOp::B { .. })),
             "b_hdr must have zero trailing B after inversion"
         );
-        let pos_enc = mencode(&func, alloc).expect("mencode relocated hot loop header must succeed");
+        let pos_enc = must_ok_msg(mencode(&func, alloc), "mencode relocated hot loop header must succeed");
 
         // 2. Negative guard: `b_entry` falls through into `b_body` -> `b_hdr` MUST NOT relocate!
         let mut neg = new_post_ra();
@@ -10353,7 +10354,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X7`.
             let f_pos: extern "C" fn(u64, u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0, 10, 2), 60);
@@ -10471,12 +10472,12 @@ mod tests {
         assert_eq!(stats2.branches_folded, 0);
         assert_eq!(func.block_order.as_slice(), &[b_entry, b_hdr, b_split, b_exit, b_cold_pad]);
 
-        let enc_out = mencode(&func, alloc).expect("mencode co-located back-edge split must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode co-located back-edge split must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
-                blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X13, X14`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0), 0);
@@ -10590,7 +10591,7 @@ mod tests {
             )),
             "folded AddImm on x14 must be removed"
         );
-        let pos_enc = mencode(&func, alloc).expect("mencode Q128 stp post-index must succeed");
+        let pos_enc = must_ok_msg(mencode(&func, alloc), "mencode Q128 stp post-index must succeed");
 
         // 2. Positive Q128 `Ldp` negative post-index (`ldp q17, q18, [x15], #-32`) across >12
         //    intervening unrelated ALU ops (exercises widened `POST_IDX_WINDOW`).
@@ -10656,7 +10657,7 @@ mod tests {
                 pre_idx: false,
             }
         )));
-        let _ldp_enc = mencode(&ldp_fn, alloc).expect("mencode Q128 ldp post-index must succeed");
+        let _ldp_enc = must_ok_msg(mencode(&ldp_fn, alloc), "mencode Q128 ldp post-index must succeed");
 
         // 3. Negative guards: out-of-range (+1024), unaligned (+24), `SP` base, and `dst0 == base`
         //    MUST NOT fuse!
@@ -10771,7 +10772,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X14, V16`.
             let f_pos: extern "C" fn(*mut u64, *const u64, u64) -> *mut u64 =
                 unsafe { pos_exec.as_fn() };
@@ -10908,7 +10909,7 @@ mod tests {
             !func.ops.iter().any(|op| op.branch_target() == Some(b_dup1)),
             "no branch may still target merged duplicate b_dup1"
         );
-        let pos_enc = mencode(&func, alloc).expect("mencode merged/hoisted 6-inst trampoline");
+        let pos_enc = must_ok_msg(mencode(&func, alloc), "mencode merged/hoisted 6-inst trampoline");
 
         // 2. Distant 8-inst (7 `Mov`/`MovImm` + `B T`) post-`Ret` trampoline at `s_pos > t_pos + 8`
         //    (exceeds Pass 4d's 6-inst cap, so ONLY Pass 4g hoists it before fallthrough-free `T`):
@@ -11024,7 +11025,7 @@ mod tests {
             !func2.ops[tramp_r].iter().any(|op| matches!(*op, MOp::B { .. })),
             "hoisted 8-inst trampoline must have zero trailing B"
         );
-        let dist_enc = mencode(&func2, alloc).expect("mencode hoisted 8-inst copy trampoline");
+        let dist_enc = must_ok_msg(mencode(&func2, alloc), "mencode hoisted 8-inst copy trampoline");
 
         // 3. Negative guard: an 8-inst post-`Ret` block with a non-copy `AddImm` op MUST NOT hoist.
         let mut neg = new_post_ra();
@@ -11105,7 +11106,7 @@ mod tests {
         {
             let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
-                blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&pos_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X7`.
             let f_pos: extern "C" fn(u64, u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(0, 5, 7), 72);
@@ -11114,7 +11115,7 @@ mod tests {
 
             let dist_bytes = words_to_bytes(dist_enc.words.as_slice(), alloc);
             let dist_exec =
-                blaze_launch_rt::exec::Executable::new(&dist_bytes, 0).expect("exec map must succeed");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&dist_bytes, 0), "exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X9`.
             let f_dist: extern "C" fn(u64, u64, u64) -> u64 = unsafe { dist_exec.as_fn() };
             assert_eq!(f_dist(0, 10, 20), 45);
@@ -11204,11 +11205,11 @@ mod tests {
             f.ops.as_slice()
         );
 
-        let enc = mencode(&f, alloc).expect("mencode must succeed");
+        let enc = must_ok_msg(mencode(&f, alloc), "mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc.words.as_slice(), alloc);
-            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X2.
             let func: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(func(42, 42), 100);
@@ -11503,18 +11504,18 @@ mod tests {
         let _ = optimize_mfunc(&mut g, alloc);
         assert_eq!(mverify(&g), Ok(()));
 
-        let ret_pos = g.block_order.iter().position(|&b| b == g_ret).expect("g_ret present");
-        let tramp_pos = g.block_order.iter().position(|&b| b == g_tramp).expect("g_tramp present");
+        let ret_pos = must_some_msg(g.block_order.iter().position(|&b| b == g_ret), "g_ret present");
+        let tramp_pos = must_some_msg(g.block_order.iter().position(|&b| b == g_tramp), "g_tramp present");
         assert!(
             tramp_pos < ret_pos,
             "Pass 4g must evict post-Ret copy trampoline before g_ret; order={:?}",
             g.block_order.as_slice()
         );
-        let g_enc = mencode(&g, alloc).expect("mencode g");
+        let g_enc = must_ok_msg(mencode(&g, alloc), "mencode g");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(g_enc.words.as_slice(), alloc);
-            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X2.
             let gf: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(gf(0, 100, 7), 17);
@@ -11573,11 +11574,11 @@ mod tests {
                 MOp::Ret,
             ]
         );
-        let enc = mencode(&f, alloc).expect("mencode AddExt");
+        let enc = must_ok_msg(mencode(&f, alloc), "mencode AddExt");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let bytes = words_to_bytes(enc.words.as_slice(), alloc);
-            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X1.
             let ff: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(ff(1000, 0x1234_5678_9abc_de05), 1005);

@@ -17,6 +17,7 @@ use blaze_sim::{Broke, Config, Tape, check, control};
 use super::{harness, key, oracle};
 use crate::guarded::GuardedVec;
 use crate::parent::{Answer, Compiled, Config as ParentConfig, Effect, FastRecord, Found, Function, Parent, Placement};
+use crate::test_support::must_ok;
 use crate::{
     CodeId, CodeRef, FindingsRef, InstanceKey, Nanos, Plant, RecordKey, SlotId, ThreadId, Why,
 };
@@ -326,14 +327,14 @@ fn an_overrun_compile_fails_its_askers_and_a_late_success_serves_later_ones() {
         let functions = [Function { instance: InstanceKey(key(0)), code: CodeId(key(100)) }];
         let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 8 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions, config, alloc).expect("a parent"),
+            must_ok(Parent::new(&functions, config, alloc), "a parent"),
             |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        parent.start(&[], &[], Nanos(0), &mut out).expect("started");
+        must_ok(parent.start(&[], &[], Nanos(0), &mut out), "started");
         out.clear();
-        parent.need(ThreadId(1), SlotId(0), Nanos(0), &mut out).expect("needed");
-        parent.looked(SlotId(0), None, &mut out).expect("looked");
+        must_ok(parent.need(ThreadId(1), SlotId(0), Nanos(0), &mut out), "needed");
+        must_ok(parent.looked(SlotId(0), None, &mut out), "looked");
         out.clear();
         parent.tick(Nanos(11), &mut out);
         let failed = out.iter().any(|effect| {
@@ -347,10 +348,10 @@ fn an_overrun_compile_fails_its_askers_and_a_late_success_serves_later_ones() {
             callees: GuardedVec::new_in(*alloc.alloc()),
             reads: GuardedVec::new_in(*alloc.alloc()),
         };
-        parent.compiled(SlotId(0), Compiled::Record(&record), Nanos(12), &mut out).expect("a late end");
+        must_ok(parent.compiled(SlotId(0), Compiled::Record(&record), Nanos(12), &mut out), "a late end");
         assert!(out.iter().any(|effect| matches!(effect, Effect::Publish { .. })), "{out:?}");
         out.clear();
-        parent.need(ThreadId(2), SlotId(0), Nanos(13), &mut out).expect("needed again");
+        must_ok(parent.need(ThreadId(2), SlotId(0), Nanos(13), &mut out), "needed again");
         assert!(matches!(out.as_slice(), [Effect::Answer { answer: Answer::Code { .. }, .. }]), "{out:?}");
     });
 }
@@ -362,7 +363,7 @@ fn rejected_start_and_malformed_answers_leave_no_partial_work() {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 1 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions(), config, alloc).expect("a parent"),
+            must_ok(Parent::new(&functions(), config, alloc), "a parent"),
             |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(*alloc.alloc());
@@ -370,7 +371,7 @@ fn rejected_start_and_malformed_answers_leave_no_partial_work() {
         assert_eq!(parent.start(&[slot, SlotId(1)], &[], Nanos(0), &mut out),
             Err(Error::TooManyWaiters { most: 1, slot: SlotId(1) }));
         assert!(out.is_empty());
-        parent.start(&[slot, slot], &[], Nanos(0), &mut out).expect("retry");
+        must_ok(parent.start(&[slot, slot], &[], Nanos(0), &mut out), "retry");
         assert!(matches!(out.as_slice(), [Effect::Lookup { .. }]));
         out.clear();
         let invalid = SlotId(FUNCTIONS);
@@ -378,7 +379,7 @@ fn rejected_start_and_malformed_answers_leave_no_partial_work() {
         let found = Found { fast: code_of(slot), callees: &[invalid], optimized: None };
         assert_eq!(parent.looked(slot, Some(found), &mut out), Err(bad));
         assert!(out.is_empty());
-        parent.looked(slot, None, &mut out).expect("miss");
+        must_ok(parent.looked(slot, None, &mut out), "miss");
         out.clear();
         let record = FastRecord {
             code: code_of(slot),
@@ -388,7 +389,7 @@ fn rejected_start_and_malformed_answers_leave_no_partial_work() {
         assert_eq!(parent.compiled(slot, Compiled::Record(&record), Nanos(1), &mut out), Err(bad));
         assert_eq!(parent.compiled(slot, Compiled::Need(&[]), Nanos(1), &mut out), Err(Error::EmptyNeed { slot }));
         assert!(out.is_empty());
-        parent.compiled(slot, Compiled::Failed(Why::Panicked), Nanos(2), &mut out).expect("worker still owned");
+        must_ok(parent.compiled(slot, Compiled::Failed(Why::Panicked), Nanos(2), &mut out), "worker still owned");
         assert!(matches!(out.as_slice(), [Effect::Say(_), Effect::NoStart(_)]));
         out.clear();
         parent.tick(Nanos(10), &mut out);
@@ -403,26 +404,26 @@ fn shared_needs_resume_asked_work_on_the_reserved_worker() {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 2 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions(), config, alloc).expect("a parent"),
+            must_ok(Parent::new(&functions(), config, alloc), "a parent"),
             |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(*alloc.alloc());
         let a = SlotId(0);
         let b = SlotId(1);
         let c = SlotId(2);
-        parent.start(&[], &[a, b, c], Nanos(0), &mut out).expect("history");
+        must_ok(parent.start(&[], &[a, b, c], Nanos(0), &mut out), "history");
         let key = RecordKey(key(17));
         for slot in [a, b] {
-            parent.looked(slot, None, &mut out).expect("miss");
-            parent.compiled(slot, Compiled::Need(&[key, key]), Nanos(1), &mut out).expect("blocked");
+            must_ok(parent.looked(slot, None, &mut out), "miss");
+            must_ok(parent.compiled(slot, Compiled::Need(&[key, key]), Nanos(1), &mut out), "blocked");
         }
         assert_eq!(out.iter().filter(|effect| matches!(effect, Effect::Make { .. })).count(), 1);
-        parent.looked(c, None, &mut out).expect("occupy background worker");
+        must_ok(parent.looked(c, None, &mut out), "occupy background worker");
         for thread in [ThreadId(5), ThreadId(3), ThreadId(5)] {
-            parent.need(thread, a, Nanos(2), &mut out).expect("coalesce");
+            must_ok(parent.need(thread, a, Nanos(2), &mut out), "coalesce");
         }
         out.clear();
-        parent.made(key, Ok(()), &mut out).expect("made");
+        must_ok(parent.made(key, Ok(()), &mut out), "made");
         assert!(matches!(out.as_slice(), [
             Effect::Compile { slot: SlotId(0), priority: Priority::Asked, deadline: Nanos(10), .. },
             Effect::Say(_),

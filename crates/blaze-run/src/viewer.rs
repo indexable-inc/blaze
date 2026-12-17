@@ -313,7 +313,12 @@ impl ViewerLifecycle {
 
 #[cfg(test)]
 mod presence_tests {
-    use super::*;
+    use blaze_own::blaze_int::Cast;
+
+    use super::{
+        ARRAY, Bad, OpenDecision, OpenExplore, OpenInput, TRUE, ViewerAction, ViewerLifecycle, decide_open, head, read,
+    };
+    use crate::guarded::GuardedVec;
 
     #[test]
     fn a_truncated_slot_array_cannot_reserve_its_declared_length() {

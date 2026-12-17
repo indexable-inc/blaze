@@ -27,6 +27,45 @@ use crate::{
     verify::{self, verify},
 };
 
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    must_ok_msg(result, "expected success")
+}
+
+#[track_caller]
+pub(crate) fn must_ok_msg<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>) -> T {
+    must_some_msg(value, "expected a value")
+}
+
+#[track_caller]
+pub(crate) fn must_some_msg<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn must_err<T, E>(result: Result<T, E>) -> E {
+    must_err_msg(result, "expected an error")
+}
+
+#[track_caller]
+pub(crate) fn must_err_msg<T, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("{msg}"),
+    }
+}
+
 const fn must(ty: Option<Ty>) -> Ty {
     match ty {
         Some(ty) => ty,
@@ -363,10 +402,10 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 } else if ty.elem() == Scalar::Ptr {
                     mem(2, 0, 2, MemAttrsRec::NONNULL | MemAttrsRec::NOUNDEF, None)
                 } else {
-                    MemAttrs::aligned(u8::try_from(y % 4).unwrap())
+                    MemAttrs::aligned(must_ok(u8::try_from(y % 4)))
                 };
                 let flags = Self::flags(FlagClass::Mem, x >> 2);
-                let loaded = self.b.load(ty, flags, p, i32::try_from(y % 64).unwrap() - 8, attrs);
+                let loaded = self.b.load(ty, flags, p, must_ok(i32::try_from(y % 64)) - 8, attrs);
                 self.keep(loaded);
                 let stored = self.value(ty, x);
                 self.b.store(flags, stored, base, 4, attrs);
@@ -478,13 +517,13 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
     /// The arguments block `to` takes.
     fn args(&mut self, to: usize, seed: u32) -> Vec<Value> {
         let tys = self.block_params[to].clone();
-        tys.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(u32::try_from(i).unwrap()))).collect()
+        tys.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(must_ok(u32::try_from(i))))).collect()
     }
 
     fn ret(&mut self, seed: u32) {
         let rets = self.rets.clone();
         let values: Vec<Value> =
-            rets.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(u32::try_from(i).unwrap()))).collect();
+            rets.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(must_ok(u32::try_from(i))))).collect();
         self.b.ret(&values);
     }
 
@@ -610,10 +649,10 @@ fn a_record_reads_back_as_the_function() {
         let view = func.view();
         let bytes = persist::to_bytes_in(&view, TestHeap);
         let aligned = Aligned::copy_from(&bytes);
-        let read = persist::read(&aligned).expect("a record written reads");
+        let read = must_ok_msg(persist::read(&aligned), "a record written reads");
         assert_eq!(read, view);
         assert_eq!(persist::to_bytes_in(&read, TestHeap), bytes, "a record read and written again is the same bytes");
-        verify(read).expect("a record read is the function verified");
+        must_ok_msg(verify(read), "a record read is the function verified");
     });
 }
 
@@ -636,7 +675,7 @@ fn the_walk_requests_what_the_function_refers_to() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let plan = plan(tape);
         let func = generated(&plan);
-        let requests = build::<RequestsOnly>(&plan).finish().expect("the walk of a valid lowering").0;
+        let requests = must_ok_msg(build::<RequestsOnly>(&plan).finish(), "the walk of a valid lowering").0;
         assert_eq!(requests.refs, func.refs);
         assert_eq!(requests.datas, func.datas);
         assert_eq!(requests.data_bytes, func.data_bytes);
@@ -691,7 +730,7 @@ fn corrupted_columns_case(tape: &Tape) {
     }
     // A mutation can still be valid. Any accepted body must remain structurally sound.
     if let Ok(verified) = verify(func.view()) {
-        verify::structure(verified.view()).expect("verified mutated body has valid columns");
+        must_ok_msg(verify::structure(verified.view()), "verified mutated body has valid columns");
     }
 }
 
@@ -714,7 +753,7 @@ fn example() -> Func<TestHeap> {
     b.begin(done);
     let result = b.param(Ty::I64);
     b.ret(&[result]);
-    b.finish_checked().expect("the example is valid")
+    must_ok_msg(b.finish_checked(), "the example is valid")
 }
 
 const EXAMPLE: &str = "\
@@ -740,7 +779,7 @@ block2 normal:
 fn the_example_prints_as_written_and_parses_as_built() {
     let built = example();
     assert_eq!(print(built.view()), EXAMPLE);
-    let parsed = parse_in(EXAMPLE, TestHeap).expect("the example parses");
+    let parsed = must_ok_msg(parse_in(EXAMPLE, TestHeap), "the example parses");
     assert_eq!(parsed.view(), built.view());
 }
 
@@ -765,7 +804,7 @@ fn naked_asm_requires_a_naked_function() {
     b.begin(entry);
     b.asm(asm, Ty::NONE, &[]);
     b.unreachable();
-    let mut func = b.finish_checked().expect("naked assembly in a naked function");
+    let mut func = must_ok_msg(b.finish_checked(), "naked assembly in a naked function");
     func.head.attrs &= !FnAttrs::NAKED;
     assert_eq!(refused(&func), "a `naked_asm!` block outside a naked function");
 }
@@ -786,19 +825,20 @@ fn a_use_its_value_does_not_dominate_is_refused() {
     b.jump((join, &[]));
     b.begin(join);
     b.ret(&[only_left]);
-    match b.finish_checked() {
-        Err(BuildError::Verify(error)) => assert_eq!(error.rule, "a use its value does not dominate"),
-        other => panic!("{other:?}"),
-    }
+    let result = b.finish_checked();
+    let Err(BuildError::Verify(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.rule, "a use its value does not dominate");
 }
 
 #[test]
 fn each_broken_rule_is_refused() {
     // The control: the example verifies.
     let base = example();
-    verify(base.view()).expect("the control verifies");
+    must_ok_msg(verify(base.view()), "the control verifies");
     // The last instruction of an operation.
-    let at = |func: &Func<TestHeap>, op: Op| func.ops.iter().rposition(|&it| it == op.to_byte()).expect("the operation");
+    let at = |func: &Func<TestHeap>, op: Op| must_some_msg(func.ops.iter().rposition(|&it| it == op.to_byte()), "the operation");
 
     let mut func = base.clone();
     let br = at(&func, Op::Br);
@@ -866,12 +906,11 @@ fn a_jump_to_a_landing_block_is_refused() {
     b.begin(landing);
     let exception = b.param(Ty::PTR);
     b.resume(exception);
-    match b.finish_checked() {
-        Err(BuildError::Verify(error)) => {
-            assert_eq!(error.rule, "a jump to a landing block, which only unwind edges reach")
-        }
-        other => panic!("{other:?}"),
-    }
+    let result = b.finish_checked();
+    let Err(BuildError::Verify(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.rule, "a jump to a landing block, which only unwind edges reach");
 }
 
 #[test]
@@ -884,10 +923,11 @@ fn atomics_refuse_orderings_their_operation_cannot_have() {
     let p = b.param(Ty::PTR);
     b.atomic_load(Ty::I64, Flags::NONE.with_ordering(Ordering::Release), p, MemAttrs::aligned(3));
     b.ret(&[]);
-    match b.finish_checked() {
-        Err(BuildError::Verify(error)) => assert_eq!(error.rule, "an atomic load that releases"),
-        other => panic!("{other:?}"),
-    }
+    let result = b.finish_checked();
+    let Err(BuildError::Verify(error)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(error.rule, "an atomic load that releases");
 }
 
 #[test]
@@ -922,14 +962,14 @@ fn constants_take_the_narrowest_form() {
     let wide = b.iconst(Ty::I64, 1 << 40);
     let byte = b.iconst(Ty::I8, 0x1ff);
     b.ret(&[]);
-    let func = b.finish_checked().expect("valid");
+    let func = must_ok_msg(b.finish_checked(), "valid");
     let view = func.view();
     assert_eq!(view.op(small.index()), Op::Iconst, "-1 fits a word sign-extended");
     assert_eq!(view.data[small.index()], u32::MAX);
     assert_eq!(view.op(wide.index()), Op::IconstWide);
     assert_eq!(view.operands(wide.index()).constant(), &[0u32, 1 << 8][..]);
     assert_eq!(view.data[byte.index()], 0xff, "a constant is truncated to its width");
-    verify::structure(view).expect("constant columns are well formed");
+    must_ok_msg(verify::structure(view), "constant columns are well formed");
 }
 
 /// The access cap (`Builder::cap_access_align`) lowers every later plain access's claimed
@@ -954,7 +994,7 @@ fn the_access_cap_lowers_later_accesses_only() {
     b.store(Flags::NONE, before, p, 5, MemAttrs::aligned(2));
     b.store(Flags::NONE, after, p, 9, MemAttrs::aligned(2));
     b.ret(&[]);
-    let func = b.finish_checked().expect("the capped function is valid");
+    let func = must_ok_msg(b.finish_checked(), "the capped function is valid");
     let text = print(func.view());
     assert!(text.contains("mem m0 = align 2 src_align 0"), "the access before the cap keeps its alignment:\n{text}");
     assert!(text.contains("v1 = load i32 v0, 0 !m0\n"), "the access before the cap claims its alignment:\n{text}");

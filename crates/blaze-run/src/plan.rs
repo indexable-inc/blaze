@@ -682,6 +682,7 @@ impl<'a, 'r> Plan<'a, 'r> {
 #[cfg(test)]
 #[test]
 fn duplicate_moves_issue_one_lookup_and_completion_never_needs_the_rows() {
+    use crate::test_support::must_ok;
     use crate::postings::{FnName, ReadName, encode};
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -694,20 +695,20 @@ fn duplicate_moves_issue_one_lookup_and_completion_never_needs_the_rows() {
     let kept = [Kept { test, last: Last::Passed { address: Address([2; 32]) }, micros: 1 }];
     let least = Ask::Fn(FnName([3; 32]));
     let other = Ask::Read(ReadName([4; 32]));
-    let bytes = encode(&[(least, test), (other, test)], alloc).expect("encode postings");
-    let postings = Postings::open(bytes.as_slice()).expect("open postings");
-    let mut plan = Plan::new(config, alloc).expect("plan");
+    let bytes = must_ok(encode(&[(least, test), (other, test)], alloc), "encode postings");
+    let postings = must_ok(Postings::open(bytes.as_slice()), "open postings");
+    let mut plan = must_ok(Plan::new(config, alloc), "plan");
     let mut out = GuardedVec::new_in(alloc);
-    plan.decide(&asked, &kept, &[other, other, least, other], &postings, Nanos(0), &mut out).expect("decide");
+    must_ok(plan.decide(&asked, &kept, &[other, other, least, other], &postings, Nanos(0), &mut out), "decide");
     assert_eq!(out.as_slice(), &[Effect::Look { test }]);
 
     // An all-rows scan would incorrectly report completion on this empty slice.
     let rows = core::mem::replace(&mut plan.rows, GuardedVec::new_in(alloc));
     assert!(!plan.done());
     plan.rows = rows;
-    plan.looked(test, false, Nanos(0), &mut out).expect("miss");
+    must_ok(plan.looked(test, false, Nanos(0), &mut out), "miss");
     out.clear();
-    plan.ended(test, Ran { exit: Exit::Returned, keep: Ok(()), micros: 1 }, Nanos(1), &mut out).expect("end");
+    must_ok(plan.ended(test, Ran { exit: Exit::Returned, keep: Ok(()), micros: 1 }, Nanos(1), &mut out), "end");
     assert_eq!(out.as_slice(), &[
         Effect::File { test },
         Effect::Report { test, outcome: Outcome::Passed { ran: Missed::Moved { ask: least }, kept: Ok(()) } },

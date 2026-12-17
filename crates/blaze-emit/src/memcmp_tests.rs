@@ -15,6 +15,7 @@ use blaze_lir::{
     func::{BlockKind, Conv, Func},
 };
 
+use crate::test_support::{must_ok, must_ok_msg};
 use crate::{
     BULK_INLINE_MOST, RelocTo, Routine,
     tests::{emitted, run},
@@ -41,7 +42,7 @@ fn compare(known: Option<u64>) -> Func<Global> {
     };
     let got = b.memcmp(x, y, len, MemAttrs::aligned(0));
     b.ret(&[got]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 /// Whether the emitted code calls `memcmp`, and the placed code.
@@ -53,7 +54,15 @@ fn placed(func: &Func<Global>) -> (bool, blaze_launch_rt::exec::Executable) {
         |_| unreachable!("no literal words"),
         |to| match to {
             RelocTo::Routine(Routine::Memcmp) => crate::tests::addr_u64(memcmp as *const ()),
-            other => panic!("an unexpected relocation {other:?}"),
+            other @ (RelocTo::Static(_)
+                | RelocTo::Vtable(_)
+                | RelocTo::Code(_)
+                | RelocTo::Func(_)
+                | RelocTo::SlotStub(_)
+                | RelocTo::Routine(_)
+                | RelocTo::TlsDesc
+                | RelocTo::TlsGetter
+                | RelocTo::TlsIndex(_)) => panic!("an unexpected relocation {other:?}"),
         },
     );
     (calls, exec)
@@ -113,7 +122,7 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
             sa[oa..oa + n].copy_from_slice(&a);
             sb[ob..ob + n].copy_from_slice(&b);
             let (pa, pb) = (crate::tests::addr_u64(sa[oa..].as_ptr()), crate::tests::addr_u64(sb[ob..].as_ptr()));
-            let got = blaze_own::low_u32(run::call(exec, [pa, pb, u64::try_from(n).unwrap(), 0])).cast_signed();
+            let got = blaze_own::low_u32(run::call(exec, [pa, pb, must_ok(u64::try_from(n)), 0])).cast_signed();
             assert_eq!(got.signum(), sign(&a, &b), "n {n} starts ({oa}, {ob}) a {a:x?} b {b:x?}");
         }
     }
@@ -124,9 +133,9 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
 /// Expected: `test memcmp_tests::memcmp_of_a_constant_length_follows_c ... ok`.
 #[test]
 fn memcmp_of_a_constant_length_follows_c() {
-    let most = usize::try_from(BULK_INLINE_MOST).unwrap();
+    let most = must_ok(usize::try_from(BULK_INLINE_MOST));
     for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, most, most + 1, 300] {
-        let (calls, exec) = placed(&compare(Some(u64::try_from(n).unwrap())));
+        let (calls, exec) = placed(&compare(Some(must_ok(u64::try_from(n)))));
         assert_eq!(calls, n > most, "n {n}: inline up to the bound, a call past it");
         check(&exec, n);
     }

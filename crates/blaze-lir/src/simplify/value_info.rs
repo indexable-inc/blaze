@@ -41,8 +41,8 @@ const MAX_ROUNDS: usize = 4;
 const MAX_STABILIZE_ROUNDS: usize = 4;
 /// Maximum sparse refinements stored per block or branch edge.
 const MAX_EDGE_REFS: usize = 8;
-/// Maximum condition conjuncts unpacked on a single branch edge.
-const MAX_COND_WORK: usize = 8;
+/// Maximum nesting of conjunctions on an assumption or branch edge.
+const MAX_COND_DEPTH: usize = 8;
 /// Maximum dominator-tree refinement-bearing hops inspected during analysis.
 const MAX_DOM_WALK: usize = 32;
 /// Maximum expression depth re-evaluated during [`ValueInfo::fact_at`].
@@ -709,6 +709,7 @@ impl ValFact {
 
 // Expression decoding and evaluation share the same exhaustive opcode partition.
 enum Transfer {
+    Overflow(ExprKind, ExprKind),
     Opaque, Count, Project, Freeze, Not, Zext, Sext, Trunc, And, Or, Xor,
     Shl, Lshr, Ashr, Add, Sub, Mul, Udiv, Urem, Umin, Umax, UaddSat, UsubSat, Select, Icmp,
 }
@@ -717,8 +718,8 @@ fn transfer(op: Op) -> Transfer {
     match op {
         Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
         | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
-        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow
-        | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Bswap | Op::Bitrev
+        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax
+        | Op::Bswap | Op::Bitrev
         | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
         | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
         | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
@@ -736,6 +737,12 @@ fn transfer(op: Op) -> Transfer {
         | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
         | Op::DynAlloca | Op::StackSave | Op::StackRestore => Transfer::Opaque,
         Op::Clz | Op::Ctz | Op::Popcnt => Transfer::Count,
+        Op::SaddOverflow => Transfer::Overflow(ExprKind::Add, ExprKind::SaddOverflowFlag),
+        Op::UaddOverflow => Transfer::Overflow(ExprKind::Add, ExprKind::UaddOverflowFlag),
+        Op::SsubOverflow => Transfer::Overflow(ExprKind::Sub, ExprKind::SsubOverflowFlag),
+        Op::UsubOverflow => Transfer::Overflow(ExprKind::Sub, ExprKind::UsubOverflowFlag),
+        Op::SmulOverflow => Transfer::Overflow(ExprKind::Mul, ExprKind::SmulOverflowFlag),
+        Op::UmulOverflow => Transfer::Overflow(ExprKind::Mul, ExprKind::UmulOverflowFlag),
         Op::Project => Transfer::Project,
         Op::Freeze => Transfer::Freeze,
         Op::Not => Transfer::Not,
@@ -780,7 +787,7 @@ fn refinement(op: Op) -> Refine {
         Transfer::Add => Refine::Add,
         Transfer::Sub => Refine::Sub,
         Transfer::Icmp => Refine::Icmp,
-        Transfer::Opaque | Transfer::Count | Transfer::Project | Transfer::Shl | Transfer::Ashr
+        Transfer::Overflow(..) | Transfer::Opaque | Transfer::Count | Transfer::Project | Transfer::Shl | Transfer::Ashr
         | Transfer::Mul | Transfer::Udiv | Transfer::Urem | Transfer::Umin | Transfer::Umax
         | Transfer::UaddSat | Transfer::UsubSat | Transfer::Select | Transfer::Or => Refine::Other,
     }
@@ -836,7 +843,7 @@ pub fn eval_op_fact(
         }
         Transfer::Icmp => ValFact::unknown(1),
         Transfer::Count => ValFact::from_range(0, u128::from(width), m),
-        Transfer::Opaque | Transfer::Project => ValFact::unknown(m),
+        Transfer::Overflow(..) | Transfer::Opaque | Transfer::Project => ValFact::unknown(m),
     }
 }
 
@@ -1172,18 +1179,38 @@ const fn eval_usub_sat(a: ValFact, b: ValFact, m: u128) -> ValFact {
     ValFact::from_range(lo, min_u128(hi, m), m)
 }
 
+/// Tightening can clamp ranges and replace the stored width. Check the original
+/// facts first so that this normalization cannot hide a width mismatch.
+fn overflow_operands(width: u32, a: ValFact, b: ValFact) -> Option<(ValFact, ValFact)> {
+    if !(1..=128).contains(&width) {
+        return None;
+    }
+    let m = width_mask(width);
+    let min = signed_min(width);
+    let max = signed_max(width);
+    let valid = |fact: &ValFact| {
+        fact.width == width
+            && fact.range.lo <= fact.range.hi
+            && fact.range.hi <= m
+            && min <= fact.srange.lo
+            && fact.srange.lo <= fact.srange.hi
+            && fact.srange.hi <= max
+    };
+    if !valid(&a) || !valid(&b) {
+        return None;
+    }
+    let a = a.tighten(m);
+    let b = b.tighten(m);
+    (valid(&a) && valid(&b)).then_some((a, b))
+}
+
 /// Evaluates the overflow bit (`i1`) of `Op::SaddOverflow(a, b)` (`signed == true`) or
 /// `Op::UaddOverflow(a, b)` (`signed == false`) on scalar integer facts of bit width `width`.
 ///
 /// Returns `Some(false)` when `[lo, hi] + step` cannot overflow `[MIN, MAX]`, `Some(true)`
 /// when every concrete pair overflows, and `None` otherwise.
 pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
-    if !(1..=128).contains(&width) {
-        return None;
-    }
-    let m = width_mask(width);
-    let a = a.tighten(m);
-    let b = b.tighten(m);
+    let (a, b) = overflow_operands(width, a, b)?;
     if signed {
         let smin = signed_min(width);
         let smax = signed_max(width);
@@ -1205,6 +1232,7 @@ pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) 
         }
         None
     } else {
+        let m = width_mask(width);
         if a.range.hi.checked_add(b.range.hi).is_some_and(|hi| hi <= m) {
             return Some(false);
         }
@@ -1216,6 +1244,127 @@ pub fn eval_add_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) 
             return Some(true);
         }
         None
+    }
+}
+
+/// Subtraction is increasing in the left argument and decreasing in the right.
+pub fn eval_sub_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
+    let (a, b) = overflow_operands(width, a, b)?;
+    if !signed {
+        if a.range.lo >= b.range.hi {
+            return Some(false);
+        }
+        return (a.range.hi < b.range.lo).then_some(true);
+    }
+
+    let min = signed_min(width);
+    let max = signed_max(width);
+    let lo = a.srange.lo.checked_sub(b.srange.hi);
+    let hi = a.srange.hi.checked_sub(b.srange.lo);
+    if matches!((lo, hi), (Some(l), Some(h)) if l >= min && h <= max) {
+        return Some(false);
+    }
+    // A failed i128 subtraction can exceed MAX only with a negative subtrahend,
+    // and can fall below MIN only with a positive one.
+    let above = lo.map_or(b.srange.hi < 0, |l| l > max);
+    let below = hi.map_or(b.srange.lo > 0, |h| h < min);
+    (above || below).then_some(true)
+}
+
+/// Multiplication attains both extrema at corners of the operand rectangle.
+pub fn eval_mul_overflow_flag(signed: bool, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
+    let (a, b) = overflow_operands(width, a, b)?;
+    if !signed {
+        let m = width_mask(width);
+        if a.range.hi.checked_mul(b.range.hi).is_some_and(|p| p <= m) {
+            return Some(false);
+        }
+        return a.range.lo.checked_mul(b.range.lo).is_none_or(|p| p > m).then_some(true);
+    }
+
+    let min = signed_min(width);
+    let max = signed_max(width);
+    let mut any_fit = false;
+    let mut all_fit = true;
+    for x in [a.srange.lo, a.srange.hi] {
+        for y in [b.srange.lo, b.srange.hi] {
+            let fits = x.checked_mul(y).is_some_and(|p| min <= p && p <= max);
+            any_fit |= fits;
+            all_fit &= fits;
+        }
+    }
+    if all_fit {
+        return Some(false);
+    }
+    // Excluding zero fixes each operand's sign. All out-of-range products
+    // then lie beyond the same endpoint, even if checked_mul returned None.
+    (!any_fit && !a.srange.contains(0) && !b.srange.contains(0)).then_some(true)
+}
+
+/// Returns a constant overflow bit only when all represented pairs agree.
+pub fn eval_overflow_flag(op: Op, width: u32, a: ValFact, b: ValFact) -> Option<bool> {
+    match op {
+        Op::SaddOverflow | Op::UaddOverflow => eval_add_overflow_flag(op == Op::SaddOverflow, width, a, b),
+        Op::SsubOverflow | Op::UsubOverflow => eval_sub_overflow_flag(op == Op::SsubOverflow, width, a, b),
+        Op::SmulOverflow | Op::UmulOverflow => eval_mul_overflow_flag(op == Op::SmulOverflow, width, a, b),
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+        | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext
+        | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest
+        | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
+        | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
+        | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
+        | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad
+        | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
+        | Op::Asm | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
+        | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect
+        | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
+        | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore | Op::Clz | Op::Ctz | Op::Popcnt
+        | Op::Project | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Xor
+        | Op::Shl | Op::Lshr | Op::Ashr | Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Urem | Op::Umin
+        | Op::Umax | Op::UaddSat | Op::UsubSat | Op::Select | Op::Icmp => None,
+    }
+}
+
+/// Scalar bounds implied by a comparison with a constant on the right.
+pub(super) fn constant_refinement(cond: IntCond, c: u128, w: u32) -> Option<ValFact> {
+    if !(1..=128).contains(&w) {
+        return None;
+    }
+    let wmask = width_mask(w);
+    let smin = signed_min(w);
+    let smax = signed_max(w);
+    let sc = sext(c, w);
+    match cond {
+        IntCond::Eq => Some(ValFact::constant(c, wmask)),
+        IntCond::Ne => {
+            if c == 0 {
+                Some(ValFact::from_nonzero(wmask))
+            } else if c == wmask && wmask > 0 {
+                Some(ValFact::from_range(0, wmask - 1, wmask))
+            } else if sc == smin && smin < smax {
+                Some(ValFact::from_signed_range(smin + 1, smax, wmask))
+            } else if sc == smax && smin < smax {
+                Some(ValFact::from_signed_range(smin, smax - 1, wmask))
+            } else {
+                None
+            }
+        }
+        IntCond::Ult if c > 0 => Some(ValFact::from_range(0, c - 1, wmask)),
+        IntCond::Ule => Some(ValFact::from_range(0, c, wmask)),
+        IntCond::Ugt if c < wmask => Some(ValFact::from_range(c + 1, wmask, wmask)),
+        IntCond::Uge => Some(ValFact::from_range(c, wmask, wmask)),
+        IntCond::Slt if sc > smin => Some(ValFact::from_signed_range(smin, sc - 1, wmask)),
+        IntCond::Sle => Some(ValFact::from_signed_range(smin, sc, wmask)),
+        IntCond::Sgt if sc < smax => Some(ValFact::from_signed_range(sc + 1, smax, wmask)),
+        IntCond::Sge => Some(ValFact::from_signed_range(sc, smax, wmask)),
+        IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt => None,
     }
 }
 
@@ -1356,6 +1505,10 @@ enum ExprKind {
     SaddOverflowFlag,
     /// Overflow bit (`Project(UaddOverflow(a, b), 1)`).
     UaddOverflowFlag,
+    SsubOverflowFlag,
+    UsubOverflowFlag,
+    SmulOverflowFlag,
+    UmulOverflowFlag,
     /// Acyclic 1- or 2-predecessor block parameter (`op0`, optional `op1`).
     AcyclicParam,
 }
@@ -1388,6 +1541,10 @@ impl ExprKind {
             ExprKind::Icmp(_) => Op::Icmp,
             ExprKind::SaddOverflowFlag => Op::SaddOverflow,
             ExprKind::UaddOverflowFlag => Op::UaddOverflow,
+            ExprKind::SsubOverflowFlag => Op::SsubOverflow,
+            ExprKind::UsubOverflowFlag => Op::UsubOverflow,
+            ExprKind::SmulOverflowFlag => Op::SmulOverflow,
+            ExprKind::UmulOverflowFlag => Op::UmulOverflow,
             ExprKind::None | ExprKind::AcyclicParam => Op::Param,
         }
     }
@@ -1706,10 +1863,9 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
             if pi >= view.len() || view.flags(pi) != Flags::NONE {
                 return (ExprKind::None, NONE, NONE, NONE);
             }
-            let pop = view.op(pi);
-            if !matches!(pop, Op::SaddOverflow | Op::UaddOverflow) {
+            let Transfer::Overflow(value, flag) = transfer(view.op(pi)) else {
                 return (ExprKind::None, NONE, NONE, NONE);
-            }
+            };
             let ppos = to_idx(at(view.data, pi, 0));
             let a = at(view.extra, ppos, NONE);
             let b = at(view.extra, ppos.saturating_add(1), NONE);
@@ -1719,19 +1875,12 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
                 return (ExprKind::None, NONE, NONE, NONE);
             }
             match field {
-                0 if aw == width => (ExprKind::Add, a, b, NONE),
-                1 if width == 1 => {
-                    let kind = if pop == Op::SaddOverflow {
-                        ExprKind::SaddOverflowFlag
-                    } else {
-                        ExprKind::UaddOverflowFlag
-                    };
-                    (kind, a, b, NONE)
-                }
+                0 if aw == width => (value, a, b, NONE),
+                1 if width == 1 => (flag, a, b, NONE),
                 0 | 1 | 2.. => (ExprKind::None, NONE, NONE, NONE),
             }
         }
-        Transfer::Opaque | Transfer::Count | Transfer::Icmp | Transfer::Project => {
+        Transfer::Overflow(..) | Transfer::Opaque | Transfer::Count | Transfer::Icmp | Transfer::Project => {
             (ExprKind::None, NONE, NONE, NONE)
         }
     }
@@ -1792,6 +1941,7 @@ soa! {
         next_span: (u32, u32) => next_spans / next_spans_mut,
         next_nearest_ref_dom: u32 => next_nearest_ref_doms / next_nearest_ref_doms_mut,
         flags: u8 => flags / flags_mut,
+        assume_span: (u32, u32) => assume_spans / assume_spans_mut,
     }
 }
 
@@ -2090,7 +2240,9 @@ fn eval_expr_at(
                         next_inst = Some(to_idx(lhs));
                     }
                 }
-                ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag => {
+                ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
+                | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
+                | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
                     let lhs = at(op0, v, NONE);
                     let rhs = at(op1, v, NONE);
                     let op_w = u32::from(at(widths, to_idx(lhs), 0));
@@ -2183,14 +2335,10 @@ fn eval_expr_at(
                 Some(truth) => ValFact::constant(u128::from(truth), 1),
                 None => ValFact::unknown(1),
             },
-            ExprKind::SaddOverflowFlag => {
-                match eval_add_overflow_flag(true, frame.src_width, frame.first_val, cur_val) {
-                    Some(ov) => ValFact::constant(u128::from(ov), 1),
-                    None => ValFact::unknown(1),
-                }
-            }
-            ExprKind::UaddOverflowFlag => {
-                match eval_add_overflow_flag(false, frame.src_width, frame.first_val, cur_val) {
+            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
+            | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
+            | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
+                match eval_overflow_flag(frame.kind.to_op(), frame.src_width, frame.first_val, cur_val) {
                     Some(ov) => ValFact::constant(u128::from(ov), 1),
                     None => ValFact::unknown(1),
                 }
@@ -2448,7 +2596,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None => ValFact::unknown(1),
                 }
             }
-            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag => {
+            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
+            | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
+            | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
                 let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
                 let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
                 let op_w = self.width_of(lhs);
@@ -2457,8 +2607,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 }
                 let fl = self.fact_at_block(b, None, lhs, work);
                 let fr = self.fact_at_block(b, None, rhs, work);
-                let signed = kind == ExprKind::SaddOverflowFlag;
-                match eval_add_overflow_flag(signed, op_w, fl, fr) {
+                match eval_overflow_flag(kind.to_op(), op_w, fl, fr) {
                     Some(ov) => ValFact::constant(u128::from(ov), 1),
                     None => ValFact::unknown(1),
                 }
@@ -2707,9 +2856,10 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
     }
 
     /// Derives sound [`ValFact`] refinements implied by taking outgoing edge `edge`.
-    fn derive_edge_refinements(&self, edge: &InEdge, work: &mut u64) -> EdgeRefinements {
+    fn derive_edge_refinements(
+        &self, edge: &InEdge, mut out: EdgeRefinements, work: &mut u64,
+    ) -> EdgeRefinements {
         *work += 1;
-        let mut out = EdgeRefinements::empty();
         let pred = edge.pred;
         let ordinal = edge.ordinal;
         let term = self.view.terminator(Block(pred));
@@ -2726,14 +2876,21 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         }
 
         let br_cond = at(self.view.extra, to_idx(at(self.view.data, term, 0)), NONE);
-        let mut work_q = [(NONE, false); MAX_COND_WORK];
-        set_at(&mut work_q, 0, (br_cond, ordinal == 0));
-        let mut wlen: usize = 1;
-        let mut wi: usize = 0;
+        self.derive_condition(pred, br_cond, ordinal == 0, &mut out, work);
+        out
+    }
 
-        while wi < wlen && wi < MAX_COND_WORK {
-            let (raw_c, raw_true) = at(&work_q, wi, (NONE, false));
-            wi += 1;
+    fn derive_condition(
+        &self, pred: u32, cond: u32, truth: bool, out: &mut EdgeRefinements, work: &mut u64,
+    ) {
+        // DFS keeps at most one pending sibling per level.
+        let mut stack = [(NONE, false, 0usize); MAX_COND_DEPTH + 1];
+        set_at(&mut stack, 0, (cond, truth, 0));
+        let mut len = 1usize;
+        while len > 0 {
+            len -= 1;
+            *work += 1;
+            let (raw_c, raw_true, depth) = at(&stack, len, (NONE, false, 0));
             let (cond_v, want_true) = self.unwrap_bool_cond(pred, raw_c, raw_true, work);
             let idx = to_idx(cond_v);
             if idx >= self.view.len() {
@@ -2752,22 +2909,18 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 let pos = to_idx(at(self.view.data, idx, 0));
                 let a = at(self.view.extra, pos, NONE);
                 let b = at(self.view.extra, pos.saturating_add(1), NONE);
-                if wlen < MAX_COND_WORK {
-                    set_at(&mut work_q, wlen, (a, want_true));
-                    wlen += 1;
-                }
-                if wlen < MAX_COND_WORK {
-                    set_at(&mut work_q, wlen, (b, want_true));
-                    wlen += 1;
+                if depth < MAX_COND_DEPTH {
+                    set_at(&mut stack, len, (b, want_true, depth + 1));
+                    set_at(&mut stack, len + 1, (a, want_true, depth + 1));
+                    len += 2;
                 }
                 continue;
             }
             if op != Op::Icmp || !flagless {
                 continue;
             }
-            self.derive_icmp_refinements(pred, idx, want_true, &mut out, work);
+            self.derive_icmp_refinements(pred, idx, want_true, out, work);
         }
-        out
     }
 
     /// O(1) switch-case scrutinee refinement using the case's `edge.args_start` offset in
@@ -2901,35 +3054,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             return;
         };
 
-        // Direct comparison against constant `c`.
-        let smin = signed_min(w);
-        let smax = signed_max(w);
-        let sc = sext(c, w);
-        let direct_opt: Option<ValFact> = match rel {
-            IntCond::Eq => Some(ValFact::constant(c, wmask)),
-            IntCond::Ne => {
-                if c == 0 {
-                    Some(ValFact::from_nonzero(wmask))
-                } else if c == wmask && wmask > 0 {
-                    Some(ValFact::from_range(0, wmask - 1, wmask))
-                } else if sc == smin && smin < smax {
-                    Some(ValFact::from_signed_range(smin + 1, smax, wmask))
-                } else if sc == smax && smin < smax {
-                    Some(ValFact::from_signed_range(smin, smax - 1, wmask))
-                } else {
-                    None
-                }
-            }
-            IntCond::Ult if c > 0 => Some(ValFact::from_range(0, c - 1, wmask)),
-            IntCond::Ule => Some(ValFact::from_range(0, c, wmask)),
-            IntCond::Ugt if c < wmask => Some(ValFact::from_range(c + 1, wmask, wmask)),
-            IntCond::Uge => Some(ValFact::from_range(c, wmask, wmask)),
-            IntCond::Slt if sc > smin => Some(ValFact::from_signed_range(smin, sc - 1, wmask)),
-            IntCond::Sle => Some(ValFact::from_signed_range(smin, sc, wmask)),
-            IntCond::Sgt if sc < smax => Some(ValFact::from_signed_range(sc + 1, smax, wmask)),
-            IntCond::Sge => Some(ValFact::from_signed_range(sc, smax, wmask)),
-            IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt => None,
-        };
+        let direct_opt = constant_refinement(rel, c, w);
         if let Some(df) = direct_opt {
             self.push_refined_value(expr, df, out);
         }
@@ -3087,12 +3212,20 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         }
         self.next_entries.clear();
         {
-            let (_, _, next_spans, next_nrds, blk_flags) = self.block_state.columns_mut();
+            let (_, _, next_spans, next_nrds, blk_flags, _) = self.block_state.columns_mut();
             next_spans.fill((0, 0));
             next_nrds.fill(NONE);
             blk_flags.fill(0);
         }
 
+        let has_assumes = self.view.ops.contains(&Op::Assume.to_byte());
+        if has_assumes {
+            self.block_state.assume_spans_mut().fill((NONE, 0));
+        }
+        let mut assumptions = LinearGuard::new(
+            Vec::new(),
+            move |v: Vec<RefEntry>| with alloc = scratch_alloc { v.free() },
+        );
         let mut param_acc = LinearGuard::new(
             Vec::new(),
             move |v: Vec<(ValFact, bool)>| with alloc = scratch_alloc { v.free() },
@@ -3120,8 +3253,35 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 for edge in edges {
                     let er = if edges.len() == 1 && edge.pred == b && !has_params {
                         EdgeRefinements::empty()
+                    } else if !has_assumes {
+                        self.derive_edge_refinements(edge, EdgeRefinements::empty(), &mut work)
                     } else {
-                        self.derive_edge_refinements(edge, &mut work)
+                        // Cache once per predecessor, even for a many-way switch.
+                        // These facts hold at exit only. Never add them to the
+                        // predecessor's entry span or its instruction facts.
+                        let pi = to_idx(edge.pred);
+                        let (start, len) = at(self.block_state.assume_spans(), pi, (NONE, 0));
+                        let mut out = EdgeRefinements::empty();
+                        if start == NONE {
+                            for inst in self.view.block(Block(edge.pred)) {
+                                work += 1;
+                                if self.view.op(inst) == Op::Assume {
+                                    let cond = at(self.view.data, inst, NONE);
+                                    self.derive_condition(edge.pred, cond, true, &mut out, &mut work);
+                                }
+                            }
+                            let span = (to_u32(assumptions.len()), to_u32(out.len));
+                            set_at(self.block_state.assume_spans_mut(), pi, span);
+                            with alloc = scratch_alloc { assumptions.extend_from_slice(out.entries()); }
+                        } else {
+                            let offset = to_idx(start);
+                            if let Some(entries) = assumptions.get(offset..offset + to_idx(len)) {
+                                for entry in entries {
+                                    out.push(entry.val, entry.fact, width_mask(self.width_of(to_idx(entry.val))));
+                                }
+                            }
+                        }
+                        self.derive_edge_refinements(edge, out, &mut work)
                     };
                     with alloc = scratch_alloc { edge_refs_buf.push(er); }
                 }
@@ -3242,7 +3402,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                 if idom_b != NONE { self.nearest_ref_dom_of(idom_b) } else { NONE }
             };
             {
-                let (_, _, next_spans, next_nrds, blk_flags) = self.block_state.columns_mut();
+                let (_, _, next_spans, next_nrds, blk_flags, _) = self.block_state.columns_mut();
                 set_at(next_spans, b_idx, (start, rlen));
                 set_at(next_nrds, b_idx, nrd);
                 if let Some(slot) = blk_flags.get_mut(b_idx) {
@@ -3355,7 +3515,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         }
 
         {
-            let (cur_spans, cur_nrds, next_spans, next_nrds, _) = self.block_state.columns_mut();
+            let (cur_spans, cur_nrds, next_spans, next_nrds, _, _) = self.block_state.columns_mut();
             for (dst, &src) in cur_spans.iter_mut().zip(next_spans.iter()) {
                 *dst = src;
             }
@@ -3532,6 +3692,7 @@ impl<'id> ValueInfo<'id> {
                     cur_nearest_ref_dom: NONE,
                     next_span: (0u32, 0u32),
                     next_nearest_ref_dom: NONE,
+                    assume_span: (NONE, 0),
                     flags: 0,
                 },
                 blocks,
@@ -3608,7 +3769,7 @@ impl<'id> ValueInfo<'id> {
                 }
             }
             {
-                let (cur_spans, cur_nrds, _, _, _) = analyzer.block_state.columns_mut();
+                let (cur_spans, cur_nrds, _, _, _, _) = analyzer.block_state.columns_mut();
                 cur_spans.fill((0, 0));
                 cur_nrds.fill(NONE);
             }
@@ -3825,6 +3986,17 @@ impl<'id> ValueInfo<'id> {
     fn value_has_ref(&self, val: usize) -> bool {
         let word = at(&self.has_ref, val >> 6, 0u64);
         (word & (1u64 << (val & 63))) != 0
+    }
+
+    /// Only field one of a checked scalar pair decodes to an overflow flag.
+    pub(super) fn overflow_operands(&self, inst: usize) -> Option<(Op, u32, u32, u32)> {
+        let op = self.insts.expr_kinds().get(inst)?.to_op();
+        let Transfer::Overflow(..) = transfer(op) else {
+            return None;
+        };
+        let lhs = *self.insts.op0s().get(inst)?;
+        let rhs = *self.insts.op1s().get(inst)?;
+        Some((op, self.width_of(to_idx(lhs)), lhs, rhs))
     }
 
     /// `true` when full dominator + abstract-interpretation analysis ran (i.e., `base_fact`
@@ -4054,6 +4226,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ValueInfo<'id
 
 #[cfg(test)]
 mod tests {
+    use crate::simplify::must_ok;
     use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, testing::TestHeap};
     use crate::{GuardedVec, simplify::scratch_vec};
 
@@ -4104,7 +4277,7 @@ mod tests {
         let mret = b.iconst(Ty::I32, 0);
         b.ret(&[mret]);
 
-        let func = b.finish_checked().expect("builds");
+        let func = must_ok(b.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
@@ -4141,7 +4314,7 @@ mod tests {
         bn.begin(mn);
         bn.ret(&[zn]);
 
-        let func_n = bn.finish_checked().expect("builds");
+        let func_n = must_ok(bn.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_nonzero(hn, an.index()));
@@ -4168,7 +4341,7 @@ mod tests {
         bl.begin(ml);
         bl.ret(&[zl]);
 
-        let func_l = bl.finish_checked().expect("builds");
+        let func_l = must_ok(bl.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info_l = LinearGuard::new(ValueInfo::analyze(func_l.view(), balloc), |v| v.free(balloc));
             assert!(info_l.is_nonzero(hl, al.index()));
@@ -4213,7 +4386,7 @@ mod tests {
         let mret = b.iconst(Ty::I32, 0);
         b.ret(&[mret]);
 
-        let func = b.finish_checked().expect("builds");
+        let func = must_ok(b.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
             assert!(info.is_nonzero(hit, prev_entry.index()));
@@ -4244,7 +4417,7 @@ mod tests {
         let zn = bn.iconst(Ty::I32, 0);
         bn.ret(&[merged]);
 
-        let func_n = bn.finish_checked().expect("builds");
+        let func_n = must_ok(bn.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_nonzero(hn, merged.index()));
@@ -4279,7 +4452,7 @@ mod tests {
         b.begin(unguarded);
         b.ret(&[sel]);
 
-        let func = b.finish_checked().expect("builds");
+        let func = must_ok(b.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
@@ -4317,7 +4490,7 @@ mod tests {
         b.begin(out_range);
         b.ret(&[c4]);
 
-        let func = b.finish_checked().expect("builds");
+        let func = must_ok(b.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
             assert_eq!(info.range(in_range, x.index()), ConstRange { lo: 4, hi: 9 });
@@ -4362,7 +4535,7 @@ mod tests {
         b.begin(exit);
         b.ret(&[was_rep]);
 
-        let func = b.finish_checked().expect("builds");
+        let func = must_ok(b.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
 
@@ -4405,7 +4578,7 @@ mod tests {
         bn.begin(exitn);
         bn.ret(&[rep_bad]);
 
-        let func_n = bn.finish_checked().expect("builds");
+        let func_n = must_ok(bn.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info_n = LinearGuard::new(ValueInfo::analyze(func_n.view(), balloc), |v| v.free(balloc));
             assert!(!info_n.is_bool_01(hn, rep_bad.index()));
@@ -4501,7 +4674,9 @@ mod tests {
                             if !fb.contains(b) {
                                 continue;
                             }
-                            let concrete = binary(op, a, b, w).expect("total 4-bit op");
+                            let Ok(concrete) = binary(op, a, b, w) else {
+                                panic!("missing result for {op:?}({a}, {b})");
+                            };
                             assert!(
                                 res.contains(concrete),
                                 "UNSOUND {op:?}({a:#x}, {b:#x}) = {concrete:#x} not in {res:?} for fa={fa:?}, fb={fb:?}"
@@ -4576,11 +4751,14 @@ mod tests {
             }
         }
 
-        // Exhaustive soundness check of `eval_add_overflow_flag` for both `SaddOverflow` and `UaddOverflow`.
-        for (signed, ov_op) in [(true, Op::SaddOverflow), (false, Op::UaddOverflow)] {
+        // Compare each proven flag to every concrete pair represented by the input facts.
+        for ov_op in [
+            Op::SaddOverflow, Op::UaddOverflow, Op::SsubOverflow,
+            Op::UsubOverflow, Op::SmulOverflow, Op::UmulOverflow,
+        ] {
             for &fa in facts.iter() {
                 for &fb in facts.iter() {
-                    if let Some(expected) = super::eval_add_overflow_flag(signed, w, fa, fb) {
+                    if let Some(expected) = super::eval_overflow_flag(ov_op, w, fa, fb) {
                         for a in 0..16u128 {
                             if !fa.contains(a) {
                                 continue;
@@ -4610,12 +4788,169 @@ mod tests {
         b.begin(e);
         let c = b.iconst(Ty::I32, 5);
         b.ret(&[c]);
-        let f = b.finish_checked().expect("builds");
+        let f = must_ok(b.finish_checked());
         BrandedAlloc::scope(TestHeap, |balloc| {
             let info = LinearGuard::new(ValueInfo::analyze(f.view(), balloc), |v| v.free(balloc));
             assert!(info.dominates(Block(0), Block(0)));
             assert_eq!(info.max_u64(Block(0), c.index()), Some(5));
         });
+    }
+
+    #[test]
+    fn sub_and_mul_flags_cover_every_four_bit_interval_pair() {
+        // Compute in a wider type so the oracle itself never wraps.
+        for signed in [false, true] {
+            let (min, max) = if signed { (-8i128, 7i128) } else { (0, 15) };
+            let interval = |lo: i128, hi: i128| {
+                if signed {
+                    ValFact::from_signed_range(lo, hi, 15)
+                } else {
+                    ValFact::from_range(must_ok(u128::try_from(lo)), must_ok(u128::try_from(hi)), 15)
+                }
+            };
+            for lo in min..=max {
+                for hi in lo..=max {
+                    let a = interval(lo, hi);
+                    for low in min..=max {
+                        for high in low..=max {
+                            let b = interval(low, high);
+                            let sub = super::eval_sub_overflow_flag(signed, 4, a, b);
+                            let mul = super::eval_mul_overflow_flag(signed, 4, a, b);
+                            for x in lo..=hi {
+                                for y in low..=high {
+                                    if let Some(flag) = sub {
+                                        assert_eq!(flag, !(min..=max).contains(&(x - y)), "{a:?} - {b:?}");
+                                    }
+                                    if let Some(flag) = mul {
+                                        assert_eq!(flag, !(min..=max).contains(&(x * y)), "{a:?} * {b:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_flags_reject_mismatched_widths_and_invalid_ranges() {
+        use super::{eval_add_overflow_flag, eval_mul_overflow_flag, eval_sub_overflow_flag};
+
+        // Constructors take masks. Both 15 and 8 have a bit length of four.
+        let neg = u128::from((-120i8).cast_unsigned());
+        let narrow = ValFact::unknown(15);
+        assert_eq!(eval_sub_overflow_flag(true, 8, narrow, ValFact::constant(neg, 8)), None);
+        assert_eq!(eval_mul_overflow_flag(true, 8, narrow, ValFact::constant(10, 8)), None);
+
+        let m = width_mask(8);
+        let wide = ValFact::unknown(width_mask(15));
+        let ten = ValFact::constant(10, m);
+        let zero = ValFact::constant(0, m);
+        assert_eq!(eval_add_overflow_flag(true, 8, ValFact::unknown(m), zero), Some(false));
+        assert_eq!(eval_mul_overflow_flag(true, 8, ValFact::from_range(1, 12, m), ten), Some(false));
+        assert_eq!(eval_sub_overflow_flag(true, 8, wide, ValFact::constant(neg, m)), None);
+        assert_eq!(eval_mul_overflow_flag(true, 8, wide, ten), None);
+
+        let mut high = ten;
+        high.range.hi = m + 1;
+        let mut low_signed = ten;
+        low_signed.srange.lo = -129;
+        let mut high_signed = ten;
+        high_signed.srange.hi = 128;
+        let mut empty = ten;
+        empty.range.lo = 11;
+        let mut empty_signed = ten;
+        empty_signed.srange.hi = 9;
+        let wide_ten = ValFact::constant(10, width_mask(15));
+        for signed in [false, true] {
+            for eval in [eval_add_overflow_flag, eval_sub_overflow_flag, eval_mul_overflow_flag] {
+                assert_eq!(eval(signed, 8, ten, ten), Some(false));
+                for bad in [wide_ten, high, low_signed, high_signed, empty, empty_signed] {
+                    assert_eq!(eval(signed, 8, bad, ten), None);
+                    assert_eq!(eval(signed, 8, ten, bad), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_at_host_width_and_one_bit() {
+        use super::{eval_mul_overflow_flag, eval_sub_overflow_flag};
+
+        let signed = |x| ValFact::from_signed_range(x, x, u128::MAX);
+        let min = signed(i128::MIN);
+        let max = signed(i128::MAX);
+        let one = signed(1);
+        let neg = signed(-1);
+        let two = signed(2);
+        let cross = ValFact::from_signed_range(-2, 2, u128::MAX);
+        assert_eq!(eval_sub_overflow_flag(true, 128, min, one), Some(true));
+        assert_eq!(eval_sub_overflow_flag(true, 128, max, neg), Some(true));
+        assert_eq!(eval_sub_overflow_flag(true, 128, min, min), Some(false));
+        assert_eq!(eval_sub_overflow_flag(true, 128, max, cross), None);
+        assert_eq!(eval_mul_overflow_flag(true, 128, min, neg), Some(true));
+        assert_eq!(eval_mul_overflow_flag(true, 128, min, one), Some(false));
+        assert_eq!(eval_mul_overflow_flag(true, 128, min, two), Some(true));
+        assert_eq!(eval_mul_overflow_flag(true, 128, max, cross), None);
+        assert_eq!(eval_mul_overflow_flag(false, 128, neg, two), Some(true));
+        assert_eq!(eval_mul_overflow_flag(false, 128, neg, one), Some(false));
+        let bit = ValFact::constant(1, 1);
+        let zero = ValFact::constant(0, 1);
+        for is_signed in [true, false] {
+            assert_eq!(eval_mul_overflow_flag(is_signed, 1, bit, bit), Some(is_signed));
+            assert_eq!(eval_sub_overflow_flag(is_signed, 1, zero, bit), Some(true));
+        }
+    }
+
+    #[test]
+    fn assume_refines_both_checked_fields_only_in_successors() {
+        for (op, lo, hi) in [
+            (Op::UaddOverflow, 4, 12), (Op::SaddOverflow, 4, 12),
+            (Op::UsubOverflow, 0, 8), (Op::SsubOverflow, 0, 8),
+            (Op::UmulOverflow, 4, 20), (Op::SmulOverflow, 4, 20),
+        ] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let [entry, left, right] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let x = b.param(Ty::I32);
+            let selector = b.param(Ty::I32);
+            let two = b.iconst(Ty::I32, 2);
+            let ten = b.iconst(Ty::I32, 10);
+            let pair = b.overflow(op, x, two);
+            let result = b.project(pair, 0);
+            let flag = b.project(pair, 1);
+            let lower = b.icmp(IntCond::Uge, x, two);
+            let upper = b.icmp(IntCond::Ule, x, ten);
+            let bounds = b.binary(Op::And, Flags::NONE, lower, upper);
+            let frozen = b.unary(Op::Freeze, Flags::NONE, bounds);
+            let inverted = b.unary(Op::Not, Flags::NONE, frozen);
+            let one = b.iconst(Ty::I1, 1);
+            let restored = b.binary(Op::Xor, Flags::NONE, inverted, one);
+            let wide = b.convert(Op::Zext, Flags::NONE, Ty::I32, restored);
+            let zero = b.iconst(Ty::I32, 0);
+            let valid = b.icmp(IntCond::Ne, wide, zero);
+            b.assume(valid);
+            let split = b.icmp(IntCond::Eq, selector, ten);
+            b.br(Flags::NONE, split, (left, &[]), (right, &[]));
+            b.begin(left);
+            b.ret(&[result]);
+            b.begin(right);
+            b.ret(&[result]);
+            let func = must_ok(b.finish_checked());
+            BrandedAlloc::scope(TestHeap, |balloc| {
+                let info = LinearGuard::new(ValueInfo::analyze(func.view(), balloc), |v| v.free(balloc));
+                assert_eq!(info.fact_at(entry, flag.index()).is_constant(), None, "{op:?}");
+                for block in [left, right] {
+                    assert_eq!(info.fact_at(block, flag.index()).is_constant(), Some(0), "{op:?}");
+                    assert_eq!(info.range(block, result.index()), ConstRange { lo, hi }, "{op:?}");
+                }
+            });
+        }
     }
 
     #[test]

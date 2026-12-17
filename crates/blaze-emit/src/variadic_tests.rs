@@ -33,6 +33,7 @@
 //! Run: `lanecheck.sh blaze-emit test variadic`; prints "test blaze-emit: exit 0; 4 passed,
 //! 0 failed" on this Mac (the run test is macOS-only).
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use std::alloc::Global;
 
 use blaze_tier::RelocKind;
@@ -73,7 +74,7 @@ fn caller() -> Func<Global> {
     let double = b.load(Ty::F64, Flags::NONE, at, 0, MemAttrs::aligned(3));
     let written = b.call(Flags::NONE, snprintf, snprintf_sig, &[buf, n, fmt, int, double]);
     b.ret(&[written]);
-    b.finish_checked().expect("the variadic call verifies: values past the declared params")
+    must_ok_msg(b.finish_checked(), "the variadic call verifies: values past the declared params")
 }
 
 fn words(isa: Isa) -> Vec<u32, Global> {
@@ -127,9 +128,9 @@ fn variadic_places_follow_the_platform() {
 #[test]
 fn variadic_call_words_stack_on_apple_and_use_x3_d0_on_linux() {
     let apple = words(APPLE);
-    let open = apple.iter().position(|&w| w == enc::sub_imm(SP, SP, 16, false)).expect("Apple: `sub sp, sp, #16` opens the area");
-    let slot0 = apple.iter().position(|&w| w == enc::str(Size::X, X9, SP, 0)).expect("Apple: the int stored at sp + 0");
-    let slot8 = apple.iter().position(|&w| w == enc::str(Size::X, X9, SP, 1)).expect("Apple: the double stored at sp + 8");
+    let open = must_some_msg(apple.iter().position(|&w| w == enc::sub_imm(SP, SP, 16, false)), "Apple: `sub sp, sp, #16` opens the area");
+    let slot0 = must_some_msg(apple.iter().position(|&w| w == enc::str(Size::X, X9, SP, 0)), "Apple: the int stored at sp + 0");
+    let slot8 = must_some_msg(apple.iter().position(|&w| w == enc::str(Size::X, X9, SP, 1)), "Apple: the double stored at sp + 8");
     assert!(open < slot0 && slot0 < slot8, "Apple: open, int, double in order");
     // The literal-word form: the callee's literal into x16, `blr`, then the area closed.
     assert_eq!(apple[slot8 + 1] & !IMM19, enc::ldr_lit(X16, 0), "Apple: the callee loaded after the last slot");
@@ -141,7 +142,7 @@ fn variadic_call_words_stack_on_apple_and_use_x3_d0_on_linux() {
     let x3 = linux.iter().any(|&w| w & !IMM12 == enc::ldr(Size::X, 3, SP, 0));
     assert!(x3, "Linux: the int loaded into x3");
     assert!(linux.contains(&enc::fmov_to_d(0, X9)), "Linux: the double moved into d0");
-    let blr = linux.iter().position(|&w| w == enc::blr(X16)).expect("Linux: the call");
+    let blr = must_some_msg(linux.iter().position(|&w| w == enc::blr(X16)), "Linux: the call");
     assert_eq!(linux[blr - 1] & !IMM19, enc::ldr_lit(X16, 0), "Linux: the callee loaded right before the `blr`");
     assert_ne!(linux[blr + 1], enc::add_imm(SP, SP, 16, false), "Linux: no outgoing area to close");
 }
@@ -167,7 +168,7 @@ fn variadic_stores_precede_the_record_call_site() {
     let func = caller();
     let heap = blaze_own::testing::heap();
     for isa in [APPLE, LINUX] {
-        let (record, _) = emit_record(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &ByC, &crate::RoutinePlaces::NONE, isa, heap.alloc()).unwrap_or_else(|why| panic!("{isa:?}: {why}"));
+        let (record, _) = emit_record(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &ByC, &crate::RoutinePlaces::NONE, isa, heap.alloc()).unwrap_or_else(|why| panic!("{isa:?}: {why}"));
         let code: Vec<u32, Global> =
             record.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
         let calls: Vec<u32, Global> = record
@@ -177,7 +178,7 @@ fn variadic_stores_precede_the_record_call_site() {
             .map(|r| r.at / 4)
             .collect();
         assert_eq!(calls.len(), 1, "{isa:?}: one call site");
-        let at = usize::try_from(calls[0]).unwrap();
+        let at = must_ok(usize::try_from(calls[0]));
         assert_eq!(code[at], enc::adrp(X16, 0), "{isa:?}: the site starts with `adrp x16, 0`");
         assert_eq!(code[at + 1], enc::ldr(Size::X, X16, X16, 0), "{isa:?}: then `ldr x16, [x16]`");
         assert_eq!(code[at + 2], enc::blr(X16), "{isa:?}: then `blr x16`, nothing between");
@@ -185,9 +186,9 @@ fn variadic_stores_precede_the_record_call_site() {
             assert_ne!(code[at + 3], enc::add_imm(SP, SP, 16, false), "Linux: no area");
             continue;
         }
-        let open = code[..at].iter().rposition(|&w| w == enc::sub_imm(SP, SP, 16, false)).expect("Apple: the area opened before the site");
-        let slot0 = code[..at].iter().rposition(|&w| w == enc::str(Size::X, X9, SP, 0)).expect("Apple: slot 0 stored before the site");
-        let slot8 = code[..at].iter().rposition(|&w| w == enc::str(Size::X, X9, SP, 1)).expect("Apple: slot 8 stored before the site");
+        let open = must_some_msg(code[..at].iter().rposition(|&w| w == enc::sub_imm(SP, SP, 16, false)), "Apple: the area opened before the site");
+        let slot0 = must_some_msg(code[..at].iter().rposition(|&w| w == enc::str(Size::X, X9, SP, 0)), "Apple: slot 0 stored before the site");
+        let slot8 = must_some_msg(code[..at].iter().rposition(|&w| w == enc::str(Size::X, X9, SP, 1)), "Apple: slot 8 stored before the site");
         assert!(open < slot0 && slot0 < slot8, "Apple: open, int, double, then the site");
         // Between the area's opening and the site only x9 is written (this caller has no cell
         // past the scaled reach, so not pass.rs `FAR` either): x16 and x17, the site's and the

@@ -3,6 +3,7 @@
 //! fill rule tested is the one placement follows: the word at `at` becomes the address of `to`
 //! plus `addend`, little-endian; `Code(off)` is the code's first byte plus `off`.
 
+use crate::test_support::{must_ok, must_ok_msg};
 use std::alloc::Global;
 
 use blaze_lir::{
@@ -36,14 +37,14 @@ pub(crate) fn reader() -> Func<Global> {
     let again = b.load(Ty::I64, Flags::NONE, s, 0, MemAttrs::aligned(3));
     let sum = b.binary(Op::Add, Flags::NONE, wide, again);
     b.ret(&[sum]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 #[test]
 fn relocations_name_the_static_and_the_inner_data() {
     let func = reader();
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], ISA, &mut code).expect("emits");
+    must_ok_msg(emit(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &[], ISA, &mut code), "emits");
     assert!(code.fixups.is_empty(), "no function is called");
     let statics: Vec<_> = code.relocs.iter().filter(|r| r.to == RelocTo::Static(0)).collect();
     assert_eq!(statics.len(), 1, "one literal word for the static, used twice");
@@ -51,7 +52,7 @@ fn relocations_name_the_static_and_the_inner_data() {
     let inner: Vec<_> = code.relocs.iter().filter(|r| matches!(r.to, RelocTo::Code(_))).collect();
     assert_eq!(inner.len(), 1);
     let RelocTo::Code(text_at) = inner[0].to else { unreachable!() };
-    let text_at = usize::try_from(text_at).unwrap();
+    let text_at = must_ok(usize::try_from(text_at));
     assert_eq!(&code.bytes[text_at..text_at + 3], b"hi!", "the reloc reaches the text row");
     assert_eq!(inner[0].addend, 1);
 }
@@ -63,23 +64,29 @@ fn a_placed_function_reads_and_writes_a_static_and_follows_data_addresses() {
 
     let func = reader();
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], ISA, &mut code).expect("emits");
+    must_ok_msg(emit(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &[], ISA, &mut code), "emits");
     let mut cell: Box<u64> = Box::new(40);
     let static_at = crate::tests::addr_u64(&raw mut *cell);
-    let exec = Executable::written(code.bytes.len(), 0, |out, _| {
+    let exec = must_ok_msg(Executable::written(code.bytes.len(), 0, |out, _| {
         let base = crate::tests::addr_u64(out.as_ptr());
         out.copy_from_slice(&code.bytes);
         for r in code.relocs.iter() {
             let target = match r.to {
                 RelocTo::Static(0) => static_at,
                 RelocTo::Code(off) => base + u64::from(off),
-                other => panic!("an unexpected relocation {other:?}"),
+                other @ (RelocTo::Static(_)
+                    | RelocTo::Vtable(_)
+                    | RelocTo::Func(_)
+                    | RelocTo::SlotStub(_)
+                    | RelocTo::Routine(_)
+                    | RelocTo::TlsDesc
+                    | RelocTo::TlsGetter
+                    | RelocTo::TlsIndex(_)) => panic!("an unexpected relocation {other:?}"),
             };
-            let at = usize::try_from(r.at).unwrap();
+            let at = must_ok(usize::try_from(r.at));
             out[at..at + 8].copy_from_slice(&target.wrapping_add_signed(r.addend).to_le_bytes());
         }
-    })
-    .expect("the code maps");
+    }), "the code maps");
     // SAFETY: the code is an emitted C function of no parameters returning an i64, its words
     // filled with the address of `cell` (alive for the call) and of its own data.
     let f = unsafe { exec.as_fn::<extern "C" fn() -> u64>() };
@@ -101,13 +108,13 @@ fn a_slot_function_address_in_data_is_its_slot_stub() {
     b.begin(entry);
     let t = b.data_addr(table);
     b.ret(&[t]);
-    let func = b.finish_checked().expect("builds");
+    let func = must_ok_msg(b.finish_checked(), "builds");
     let mut code = Code::new_in(Global);
-    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
-    emit(verified, &[Via::Slot], ISA, &mut code).expect("a slot function's address is placed");
+    let verified = must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR");
+    must_ok_msg(emit(verified, &[Via::Slot], ISA, &mut code), "a slot function's address is placed");
     assert_eq!(code.relocs.len(), 1);
     assert_eq!(code.relocs[0].to, RelocTo::SlotStub(0));
-    emit(verified, &[Via::Address], ISA, &mut code).expect("an outside function's address is placed");
+    must_ok_msg(emit(verified, &[Via::Address], ISA, &mut code), "an outside function's address is placed");
     assert_eq!(code.relocs.len(), 1);
     assert_eq!(code.relocs[0].to, RelocTo::Func(0));
 }
@@ -127,13 +134,21 @@ fn func_addr_of_a_slot_function_is_its_stub() {
     b.begin(entry);
     let at = b.func_addr(callee);
     b.ret(&[at]);
-    let func = b.finish_checked().expect("builds");
-    let code = emitted(func.view(), &[Via::Slot]).expect("emits");
+    let func = must_ok_msg(b.finish_checked(), "builds");
+    let code = must_ok_msg(emitted(func.view(), &[Via::Slot]), "emits");
     assert!(code.fixups.is_empty(), "no slot literal: the stub is the address");
     assert_eq!(code.relocs.iter().map(|r| r.to).collect::<Vec<_>>(), [RelocTo::SlotStub(0)]);
     let exec = run::place_all(&code, |_| unreachable!(), |to| match to {
         RelocTo::SlotStub(0) => 0x1234_5678,
-        other => panic!("{other:?}"),
+        other @ (RelocTo::Static(_)
+            | RelocTo::Vtable(_)
+            | RelocTo::Code(_)
+            | RelocTo::Func(_)
+            | RelocTo::SlotStub(_)
+            | RelocTo::Routine(_)
+            | RelocTo::TlsDesc
+            | RelocTo::TlsGetter
+            | RelocTo::TlsIndex(_)) => panic!("{other:?}"),
     });
     assert_eq!(run::call(&exec, [0; 4]), 0x1234_5678);
 }

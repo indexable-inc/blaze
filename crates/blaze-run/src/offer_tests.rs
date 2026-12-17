@@ -16,6 +16,7 @@ use blaze_own::blaze_int::Cast;
 use blaze_own::cap::Vec as CapVec;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
+use crate::test_support::{must_ok, must_some};
 use crate::offer::{Body, Edge, Graph, OFFER, OfferBound, OfferError, offer, offer_digest, offer_planted};
 use crate::sim::{key, oracle};
 use crate::guarded::GuardedVec;
@@ -37,7 +38,7 @@ fn instance(n: usize) -> InstanceKey {
 fn index(instance: InstanceKey) -> usize {
     let mut low = [0u8; 8];
     low.copy_from_slice(&instance.0[..8]);
-    usize::try_from(u64::from_le_bytes(low)).expect("a test node index fits usize")
+    must_ok(usize::try_from(u64::from_le_bytes(low)), "a test node index fits usize")
 }
 
 impl Graph for Nodes {
@@ -56,13 +57,13 @@ impl Graph for Nodes {
 }
 
 fn draw_graph(tape: &Tape) -> Nodes {
-    let n = usize::try_from(tape.range(1..11, "nodes")).expect("small");
+    let n = must_ok(usize::try_from(tape.range(1..11, "nodes")), "small");
     let bodies = (0..n)
         .map(|i| {
             if tape.one_in(8, "no body") {
                 None
             } else {
-                let size = u32::try_from(tape.below(25, "size")).expect("small");
+                let size = must_ok(u32::try_from(tape.below(25, "size")), "small");
                 Some(Body { code: CodeId(key(1000 + Cast::<usize, u64>::widen(i))), size })
             }
         })
@@ -72,7 +73,7 @@ fn draw_graph(tape: &Tape) -> Nodes {
             let count = tape.below(4, "edges");
             (0..count)
                 .map(|_| Edge {
-                    callee: instance(usize::try_from(tape.below(Cast::<usize, u64>::widen(n), "callee")).expect("small")),
+                    callee: instance(must_ok(usize::try_from(tape.below(Cast::<usize, u64>::widen(n), "callee")), "small")),
                     heat: tape.below(4, "heat"),
                 })
                 .collect()
@@ -83,9 +84,9 @@ fn draw_graph(tape: &Tape) -> Nodes {
 
 fn draw_bound(tape: &Tape) -> OfferBound {
     OfferBound {
-        one: u32::try_from(tape.below(30, "one")).expect("small"),
-        total: u32::try_from(tape.below(60, "total")).expect("small"),
-        depth: u8::try_from(tape.below(4, "depth")).expect("small"),
+        one: must_ok(u32::try_from(tape.below(30, "one")), "small"),
+        total: must_ok(u32::try_from(tape.below(60, "total")), "small"),
+        depth: must_ok(u8::try_from(tape.below(4, "depth")), "small"),
     }
 }
 
@@ -118,7 +119,7 @@ fn plain_greedy(root: InstanceKey, graph: &Nodes, bound: OfferBound) -> Result<G
                 best = at;
             }
         }
-        let (_, size, inst, depth, code) = rows.remove_shift(best).expect("best index in nonempty rows");
+        let (_, size, inst, depth, code) = must_some(rows.remove_shift(best), "best index in nonempty rows");
         if inst == root || decided.contains(&inst) {
             continue;
         }
@@ -160,7 +161,7 @@ fn invariants(root: InstanceKey, graph: &Nodes, bound: OfferBound, got: &[Callee
     hops[index(root)] = Some(0);
     let mut queue = StdDeque::from([root]);
     while let Some(from) = queue.pop_front() {
-        let at = hops[index(from)].expect("queued nodes have hops");
+        let at = must_some(hops[index(from)], "queued nodes have hops");
         if at >= bound.depth {
             continue;
         }
@@ -237,12 +238,12 @@ fn fixed(reversed: bool, code_of_four: u64) -> Nodes {
 #[test]
 fn the_digest_is_one_for_two_orders_and_moves_with_a_code_id() {
     let root = instance(0);
-    let forward = offer(root, &fixed(false, 1004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
-    let backward = offer(root, &fixed(true, 1004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
+    let forward = must_ok(offer(root, &fixed(false, 1004), OFFER, blaze_own::testing::heap().alloc()), "all bodies present");
+    let backward = must_ok(offer(root, &fixed(true, 1004), OFFER, blaze_own::testing::heap().alloc()), "all bodies present");
     let members: GuardedVec<'static, InstanceKey> = forward.iter().map(|row| row.instance).collect();
     assert_eq!(members.as_slice(), &[instance(1), instance(2), instance(4)], "the fixed graph's offer");
     assert_eq!(offer_digest(&forward), offer_digest(&backward), "two edge orders, one digest");
-    let edited = offer(root, &fixed(false, 2004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
+    let edited = must_ok(offer(root, &fixed(false, 2004), OFFER, blaze_own::testing::heap().alloc()), "all bodies present");
     let members_edited: GuardedVec<'static, InstanceKey> = edited.iter().map(|row| row.instance).collect();
     assert_eq!(members, members_edited, "an edit of a body's code keeps the members");
     assert_ne!(offer_digest(&forward), offer_digest(&edited), "a changed CodeId changes the digest");

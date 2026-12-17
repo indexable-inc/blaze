@@ -1938,9 +1938,13 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{
+        REG_PRESSURE_HIGH, at_u16, at_u32, counts_for_live_pressure, counts_for_pressure,
+        for_each_operand_use, for_each_use, schedule_dag, select_cmp_info, to_idx,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_some};
     use crate::{
-        IntCond,
+        Block, Flags, Func, IntCond, Op, Ty, View, verify,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv, SlotKind},
@@ -1971,9 +1975,9 @@ mod tests {
         let n3 = b.binary(Op::Add, Flags::NONE, n2, d);
         let out = b.binary(Op::Xor, Flags::NONE, m3, n3);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         assert!(sched.stats.blocks_scheduled >= 1);
         assert!(sched.stats.insts_reordered >= 1);
         // Verify first two ops in scheduled block are BOTH independent `Op::Mul`s (interleaved)!
@@ -1984,8 +1988,8 @@ mod tests {
         );
 
         let args = [Val::Int(7), Val::Int(13), Val::Int(19), Val::Int(23)];
-        let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 1000, TestHeap).unwrap() else { panic!() };
-        let Outcome::Returned(r1) = eval::run_in(sched.func.view(), &args, 1000, TestHeap).unwrap() else { panic!() };
+        let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 1000, TestHeap)) else { panic!() };
+        let Outcome::Returned(r1) = must_ok(eval::run_in(sched.func.view(), &args, 1000, TestHeap)) else { panic!() };
         assert_eq!(r0, r1);
     }
 
@@ -2108,9 +2112,9 @@ mod tests {
         let c01 = b.binary(Op::Xor, Flags::NONE, c0, c1);
         let out = b.binary(Op::Xor, Flags::NONE, c01, c2);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         assert!(sched.stats.blocks_scheduled >= 1);
 
         let peak = peak_live_in_block(sched.func.view(), Block(0));
@@ -2128,10 +2132,10 @@ mod tests {
             Val::Int(13),
             Val::Int(17),
         ];
-        let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
-        let Outcome::Returned(r1) = eval::run_in(sched.func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r1) = must_ok(eval::run_in(sched.func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
         assert_eq!(r0, r1);
@@ -2190,9 +2194,9 @@ mod tests {
 
         let out = b.binary(Op::Xor, Flags::NONE, match_len, r7);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let peak = peak_live_in_block(sched.func.view(), Block(0));
         assert!(
             peak <= REG_PRESSURE_HIGH + 1,
@@ -2210,10 +2214,10 @@ mod tests {
             Val::Int(19),
             Val::Int(23),
         ];
-        let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
-        let Outcome::Returned(r1) = eval::run_in(sched.func.view(), &args, 1000, TestHeap).unwrap() else {
+        let Outcome::Returned(r1) = must_ok(eval::run_in(sched.func.view(), &args, 1000, TestHeap)) else {
             panic!()
         };
         assert_eq!(r0, r1);
@@ -2221,12 +2225,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_does_not_hoist_backedge_load_above_dying_state_alu() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // 1. Loop body matching `fse_pack_sequences_leaf`: `raw_next = load i16` -> `zext i64`
         //    feeds ONLY the loop back-edge param, while `of_st_bits = and(of_state, mask)` is
         //    the dying use of `of_state`. Even when `load` appears BEFORE `of_st_bits` in input
@@ -2250,7 +2248,7 @@ mod tests {
         let table_vals: [u16; 8] = [3, 5, 1, 7, 2, 6, 0, 4];
         for (k, &tv) in table_vals.iter().enumerate() {
             let v = b.iconst(Ty::I16, u128::from(tv));
-            let off = i32::try_from(k * 2).unwrap();
+            let off = must_ok(i32::try_from(k * 2));
             b.store(Flags::NONE, v, tbl, off, MemAttrs::aligned(1));
         }
         let zero = b.iconst(Ty::I64, 0);
@@ -2283,11 +2281,11 @@ mod tests {
         b.begin(exit_blk);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let mut last_and_pos = None;
@@ -2300,8 +2298,8 @@ mod tests {
                 load_pos = Some(inst);
             }
         }
-        let last_and = last_and_pos.unwrap();
-        let load_inst = load_pos.unwrap();
+        let last_and = must_some(last_and_pos);
+        let load_inst = must_some(load_pos);
         assert!(
             last_and < load_inst,
             "expected dying-state Op::And ({last_and}) to run BEFORE back-edge-only Op::Load ({load_inst})"
@@ -2309,10 +2307,10 @@ mod tests {
 
         for &(nv, st, mk) in &[(1u64, 0u64, 0xffu64), (5, 2, 0x3), (12, 7, 0x5)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(st)), Val::Int(u128::from(mk))];
-            let Outcome::Returned(r0) = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r0) = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)) else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r0, r1, "backedge load schedule mismatch on ({nv}, {st}, {mk})");
@@ -2347,11 +2345,11 @@ mod tests {
         b2.begin(out_blk);
         let r_out = b2.param(Ty::I64);
         b2.ret(&[r_out]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
-        let sched2 = schedule_dag(func2.view(), TestHeap).unwrap();
+        let sched2 = must_ok(schedule_dag(func2.view(), TestHeap));
         let sv2 = sched2.func.view();
-        verify(sv2).unwrap();
+        must_ok(verify(sv2));
         let mut add_pos2 = None;
         let mut load_pos2 = None;
         for inst in sv2.block(Block(0)) {
@@ -2363,19 +2361,13 @@ mod tests {
             }
         }
         assert!(
-            load_pos2.unwrap() < add_pos2.unwrap(),
+            must_some(load_pos2) < must_some(add_pos2),
             "expected Br-cond-feeding Op::Load to still be hoisted above independent Op::Add"
         );
     }
 
     #[test]
     fn schedule_dag_defers_edge_only_select_until_non_edge_kills_shared_operand() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `decode_exec_leaf_single`: `next_r2 = select(rc < 2, r2, r1)` feeds ONLY the
         // loop back-edge (`edge_only`), while `rep_hi = select(rc == 2, r2, r0_m2)` ALSO reads
         // `r2` and feeds non-edge work (`Add` -> `Store`). Even though `next_r2` appears first
@@ -2441,11 +2433,11 @@ mod tests {
         b.begin(exit_blk);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let wave_allocator = blaze_own::Erased::new(TestHeap);
         let wave_alloc = wave_allocator.handle();
@@ -2470,8 +2462,8 @@ mod tests {
                 }
             }
         }
-        let non_edge_pos = non_edge_sel.unwrap();
-        let edge_only_pos = edge_only_sel.unwrap();
+        let non_edge_pos = must_some(non_edge_sel);
+        let edge_only_pos = must_some(edge_only_sel);
         assert!(
             non_edge_pos < edge_only_pos,
             "expected non-edge Op::Select ({non_edge_pos}) killing `r2` to run BEFORE edge-only Op::Select ({edge_only_pos})"
@@ -2485,10 +2477,10 @@ mod tests {
                 Val::Int(29),
                 Val::Int(47),
             ];
-            let Outcome::Returned(r_before) = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r_before) = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)) else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r_before, r_after, "edge-only select deferral mismatch on rc={rc_v}");
@@ -2497,12 +2489,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_defers_liveout_select_with_cold_exit_store_and_hoists_load_after_kill() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // 1. Mirrors `decode_exec_leaf_single`: `next_r2 = select(rc < 2, r2, r1)` is passed on
         //    the hot loop back-edge AND directly stored to `st.rep[2]` in a cold bail-out block
         //    (so `total_val_uses[next_r2] > 0`, i.e. NOT globally edge-only!). Inside the loop
@@ -2571,11 +2557,11 @@ mod tests {
         let saved = b.load(Ty::I64, Flags::NONE, bail_p, 0, MemAttrs::aligned(3));
         let final_res = b.binary(Op::Add, Flags::NONE, res, saved);
         b.ret(&[final_res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let wave_allocator = blaze_own::Erased::new(TestHeap);
@@ -2600,8 +2586,8 @@ mod tests {
                 }
             }
         }
-        let rep_hi_pos = rep_hi_sel.unwrap();
-        let next_r2_pos = next_r2_sel.unwrap();
+        let rep_hi_pos = must_some(rep_hi_sel);
+        let next_r2_pos = must_some(next_r2_sel);
         assert!(
             rep_hi_pos < next_r2_pos,
             "expected rep_hi Op::Select ({rep_hi_pos}) killing `r2` to run BEFORE live-out-only next_r2 Op::Select ({next_r2_pos}) even with cold bail store"
@@ -2616,11 +2602,11 @@ mod tests {
                 Val::Int(47),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -2686,11 +2672,11 @@ mod tests {
         b2.begin(exit_blk2);
         let res2 = b2.param(Ty::I64);
         b2.ret(&[res2]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
-        let sched2 = schedule_dag(func2.view(), TestHeap).unwrap();
+        let sched2 = must_ok(schedule_dag(func2.view(), TestHeap));
         let sv2 = sched2.func.view();
-        verify(sv2).unwrap();
+        must_ok(verify(sv2));
 
         let mut and_pos = None;
         let mut load_pos = None;
@@ -2705,9 +2691,9 @@ mod tests {
                 xor_pos = Some(inst);
             }
         }
-        let and_i = and_pos.unwrap();
-        let load_i = load_pos.unwrap();
-        let xor_i = xor_pos.unwrap();
+        let and_i = must_some(and_pos);
+        let load_i = must_some(load_pos);
+        let xor_i = must_some(xor_pos);
         assert!(
             and_i < load_i,
             "expected dying-state Op::And ({and_i}) to run BEFORE back-edge Op::Load ({load_i})"
@@ -2725,11 +2711,11 @@ mod tests {
                 Val::Int(u128::from(xv)),
             ];
             let Outcome::Returned(r0) =
-                eval::run_in(func2.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func2.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv2, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv2, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r0, r1, "post-kill load hoist mismatch on ({nv}, {stv}, {mk}, {xv})");
@@ -2738,12 +2724,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_defers_multiblock_loop_exit_select_when_early_exit_reads_param() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // 1. Exact multi-block loop shape of `decode_exec_leaf_single`:
         //    - `loop_hdr` (Block 1) owns param `r2` and has an early exit to `exit_done` reading
         //      `r2` (making `use_block[r2] == MULTI_BLOCK`, so `seg_live_out[r2] == true`).
@@ -2822,11 +2802,11 @@ mod tests {
         let saved = b.load(Ty::I64, Flags::NONE, bail_p, 0, MemAttrs::aligned(3));
         let bail_res = b.binary(Op::Add, Flags::NONE, next_acc, saved);
         b.ret(&[bail_res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let body_range = sv.block(Block(2));
         let wave_allocator = blaze_own::Erased::new(TestHeap);
@@ -2851,8 +2831,8 @@ mod tests {
                 }
             }
         }
-        let rep_hi_pos = rep_hi_sel.unwrap();
-        let next_r2_pos = next_r2_sel.unwrap();
+        let rep_hi_pos = must_some(rep_hi_sel);
+        let next_r2_pos = must_some(next_r2_sel);
         assert!(
             rep_hi_pos < next_r2_pos,
             "expected rep_hi Op::Select ({rep_hi_pos}) to run BEFORE multi-block back-edge next_r2 Op::Select ({next_r2_pos})"
@@ -2874,11 +2854,11 @@ mod tests {
                 Val::Int(u128::from(r2_v)),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -2943,11 +2923,11 @@ mod tests {
         b2.begin(bail2);
         let bail_res2 = b2.binary(Op::Add, Flags::NONE, next_acc2, next_st);
         b2.ret(&[bail_res2]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
-        let sched2 = schedule_dag(func2.view(), TestHeap).unwrap();
+        let sched2 = must_ok(schedule_dag(func2.view(), TestHeap));
         let sv2 = sched2.func.view();
-        verify(sv2).unwrap();
+        must_ok(verify(sv2));
 
         let mut and_pos = None;
         let mut load_pos = None;
@@ -2959,8 +2939,8 @@ mod tests {
                 load_pos = Some(inst);
             }
         }
-        let and_i = and_pos.unwrap();
-        let load_i = load_pos.unwrap();
+        let and_i = must_some(and_pos);
+        let load_i = must_some(load_pos);
         assert!(
             and_i < load_i,
             "expected dying-state Op::And ({and_i}) to run BEFORE multi-block back-edge Load->Zext ({load_i})"
@@ -2973,11 +2953,11 @@ mod tests {
                 Val::Int(u128::from(mk)),
             ];
             let Outcome::Returned(r0) =
-                eval::run_in(func2.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func2.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv2, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv2, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(
@@ -2989,12 +2969,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_tracks_transitive_latch_param_loop_replacement() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `decode_exec_leaf_single`:
         // - `hdr(r1, r2, r3, rem)` has an early exit reading `r2` (so `r2` is `MULTI_BLOCK` /
         //   `seg_live_out == true`).
@@ -3102,11 +3076,11 @@ mod tests {
         let done_s1 = b.binary(Op::Add, Flags::NONE, done_acc, done_r1);
         let done_res = b.binary(Op::Add, Flags::NONE, done_s1, done_r2);
         b.ret(&[done_res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let hdr_params = sv.params(Block(1));
         let r2_vi = hdr_params.start + 1;
@@ -3142,8 +3116,8 @@ mod tests {
                 }
             }
         }
-        let r2_or_hi_pos = r2_or_hi_sel.unwrap();
-        let next_r2_pos = next_r2_sel.unwrap();
+        let r2_or_hi_pos = must_some(r2_or_hi_sel);
+        let next_r2_pos = must_some(next_r2_sel);
         assert!(
             r2_or_hi_pos < next_r2_pos,
             "expected r2_or_hi Op::Select ({r2_or_hi_pos}) to run BEFORE transitive latch-param next_r2 Op::Select ({next_r2_pos})"
@@ -3165,11 +3139,11 @@ mod tests {
                 Val::Int(47),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3239,9 +3213,9 @@ mod tests {
             move |v: blaze_own::cap::Vec<crate::Value>| with alloc = wave_alloc { v.free() },
         );
         for j in 0..4 {
-            let ka = ks.get(j * 3).copied().unwrap();
-            let kb = ks.get(j * 3 + 1).copied().unwrap();
-            let kc = ks.get(j * 3 + 2).copied().unwrap();
+            let ka = must_some(ks.get(j * 3).copied());
+            let kb = must_some(ks.get(j * 3 + 1).copied());
+            let kc = must_some(ks.get(j * 3 + 2).copied());
             let a = b.binary(Op::Mul, Flags::NONE, x, ka);
             let bv = b.binary(Op::Mul, Flags::NONE, y, kb);
             let c = b.binary(Op::Mul, Flags::NONE, x, kc);
@@ -3249,10 +3223,10 @@ mod tests {
             let w = b.binary(Op::Xor, Flags::NONE, ab, c);
             with alloc = wave_alloc { chain_outs.push(w) };
         }
-        let w0 = chain_outs.get(0).copied().unwrap();
-        let w1 = chain_outs.get(1).copied().unwrap();
-        let w2 = chain_outs.get(2).copied().unwrap();
-        let w3 = chain_outs.get(3).copied().unwrap();
+        let w0 = must_some(chain_outs.get(0).copied());
+        let w1 = must_some(chain_outs.get(1).copied());
+        let w2 = must_some(chain_outs.get(2).copied());
+        let w3 = must_some(chain_outs.get(3).copied());
         let s01 = b.binary(Op::Xor, Flags::NONE, w0, w1);
         let s23 = b.binary(Op::Xor, Flags::NONE, w2, w3);
         let sum = b.binary(Op::Add, Flags::NONE, s01, s23);
@@ -3280,11 +3254,11 @@ mod tests {
             acc = b.binary(Op::Add, Flags::NONE, acc, p);
         }
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         // Measure peak live intra-segment values inside `loop_blk` (`Block(1)`).
         let loop_range = sv.block(Block(1));
@@ -3334,11 +3308,11 @@ mod tests {
         for &(nv, sv_in) in &[(1u64, 7u64), (3, 19), (5, 41)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(sv_in))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3351,12 +3325,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_defers_exit_only_packed_word_extractions_until_non_exit_consumer_runs() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `decode_exec_leaf_single`: a packed-word load `e_of` feeds BOTH a multi-step
         // non-exit compute chain (`ll0 -> ll1 -> ll2 -> of_val -> Store`) and multi-op
         // `only_feeds_exit` extraction chains (`Lshr(56) -> Not`, `Lshr(32) -> And(0xffff) -> Add`).
@@ -3430,11 +3398,11 @@ mod tests {
         let saved = b.load(Ty::I64, Flags::NONE, out_p, 0, MemAttrs::aligned(3));
         let res = b.binary(Op::Add, Flags::NONE, s1, saved);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -3478,10 +3446,10 @@ mod tests {
                 not_pos = Some(inst);
             }
         }
-        let of_val_i = of_val_pos.unwrap();
-        let first_lshr_i = first_lshr_pos.unwrap();
-        let and_i = and_pos.unwrap();
-        let not_i = not_pos.unwrap();
+        let of_val_i = must_some(of_val_pos);
+        let first_lshr_i = must_some(first_lshr_pos);
+        let and_i = must_some(and_pos);
+        let not_i = must_some(not_pos);
         assert_eq!(lshr_count, 2);
         assert!(
             of_val_i < first_lshr_i,
@@ -3545,11 +3513,11 @@ mod tests {
                 Val::Int(u128::from(bits_v)),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3674,11 +3642,11 @@ mod tests {
             res = b.binary(Op::Add, Flags::NONE, res, p);
         }
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -3721,12 +3689,12 @@ mod tests {
                 not_pos = Some(inst);
             }
         }
-        let load_i = load_pos.unwrap();
-        let of_val_i = of_val_pos.unwrap();
-        let first_lshr_i = first_lshr_pos.unwrap();
-        let and_i = and_pos.unwrap();
-        let not_i = not_pos.unwrap();
-        let next_of_i = next_of_pos.unwrap();
+        let load_i = must_some(load_pos);
+        let of_val_i = must_some(of_val_pos);
+        let first_lshr_i = must_some(first_lshr_pos);
+        let and_i = must_some(and_pos);
+        let not_i = must_some(not_pos);
+        let next_of_i = must_some(next_of_pos);
         assert_eq!(lshr_count, 2);
         assert!(
             load_i < of_val_i,
@@ -3796,11 +3764,11 @@ mod tests {
                 Val::Int(u128::from(bits_v)),
             ];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -3813,12 +3781,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_does_not_hoist_iv_ptr_add_above_loop_loads() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `xxh64`'s 32-byte stripe loop: `ptr_next = ptr_add(ptr, 32)` feeds BOTH the
         // loop back-edge (`ptr`) and the terminator's `icmp(ptr_next, end) -> br`. All 4 loads
         // (`ptr + 0/8/16/24`) must schedule back-to-back at the top of the loop segment for
@@ -3842,7 +3804,7 @@ mod tests {
         for k in 0u128..8 {
             let off_val = b.iconst(Ty::I64, (k + 1) * 0x0102_0304_0506_0708);
             let elem = b.binary(Op::Add, Flags::NONE, seed, off_val);
-            let off = i32::try_from(k * 8).unwrap();
+            let off = must_ok(i32::try_from(k * 8));
             b.store(Flags::NONE, elem, buf, off, MemAttrs::aligned(3));
         }
         let c32 = b.iconst(Ty::I64, 32);
@@ -3908,11 +3870,11 @@ mod tests {
         let s23 = b.binary(Op::Add, Flags::NONE, rv3, rv4);
         let res = b.binary(Op::Xor, Flags::NONE, s01, s23);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -3939,8 +3901,8 @@ mod tests {
             [Op::Load, Op::Load, Op::Load, Op::Load],
             "expected all 4 loop loads to schedule back-to-back at the top of the loop segment"
         );
-        let last_load = last_load_pos.unwrap();
-        let ptr_add = ptr_add_pos.unwrap();
+        let last_load = must_some(last_load_pos);
+        let ptr_add = must_some(ptr_add_pos);
         assert!(
             last_load < ptr_add,
             "expected all 4 Op::Load ops (last at {last_load}) to schedule strictly BEFORE IV Op::PtrAdd ({ptr_add})"
@@ -3949,11 +3911,11 @@ mod tests {
         for &(sv_in, ex_in) in &[(0u64, 0u64), (7, 13), (0xdead_beef, 0xcafe_babe)] {
             let args = [Val::Int(u128::from(sv_in)), Val::Int(u128::from(ex_in))];
             let Outcome::Returned(r0) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r1) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(r1) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
                 panic!()
             };
             assert_eq!(r0, r1, "xxh64 IV ptr_add schedule mismatch on ({sv_in:#x}, {ex_in:#x})");
@@ -3962,12 +3924,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_hoists_ready_load_ahead_of_zero_delta_alu_under_moderate_pressure() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `lz77_scan_default_leaf` (`inner_scan` Lane 1): under `high_pressure` with
         // `seg_live_through = 14`, `region_live` starts at 9 (`drain` drops it to 8 -> total
         // `22 >= TOTAL_GPR_BUDGET`, `< LOAD_HOIST_PRESSURE_LIMIT`). A strictly draining op
@@ -4004,7 +3960,7 @@ mod tests {
             let wave_alloc = wave_allocator.handle();
             let mut init_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
             for i in 0..live_through {
-                let off = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
+                let off = b.iconst(Ty::I64, must_ok(u128::try_from(i + 1)));
                 with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
             with alloc = wave_alloc { init_args.push(tbl_p) };
@@ -4072,16 +4028,16 @@ mod tests {
                 res = b.binary(Op::Add, Flags::NONE, res, p);
             }
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 1. Moderate high pressure (`seg_live_through = 14`, `region_live = 9 -> 8`, total = 22
         //    >= `TOTAL_GPR_BUDGET`, `< LOAD_HOIST_PRESSURE_LIMIT`): `drain` (`delta = -1`) runs
         //    first, then `Op::Load` (`delta = +1`) hoists ahead of all `delta == 0` `And`/`Or`.
         let func = build_loop(14);
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -4112,11 +4068,11 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (3, 0x1234_5678), (5, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -4130,9 +4086,9 @@ mod tests {
         //    < `LOAD_HOIST_PRESSURE_LIMIT`): `Op::Load` still hoists at `total_live == 26` so
         //    dual hash-table probes can both launch before bitwise ALU ops.
         let func_26 = build_loop(18);
-        let sched_26 = schedule_dag(func_26.view(), TestHeap).unwrap();
+        let sched_26 = must_ok(schedule_dag(func_26.view(), TestHeap));
         let sv_26 = sched_26.func.view();
-        verify(sv_26).unwrap();
+        must_ok(verify(sv_26));
         let seg_start_26 = sv_26.params(Block(1)).end;
         assert_eq!(sv_26.op(seg_start_26), Op::Xor);
         assert_eq!(
@@ -4145,9 +4101,9 @@ mod tests {
         //    >= `LOAD_HOIST_PRESSURE_LIMIT`): `Op::Load` must NOT hoist ahead of `delta == 0`
         //    ALU until pressure drops below `LOAD_HOIST_PRESSURE_LIMIT`.
         let func_hi = build_loop(19);
-        let sched_hi = schedule_dag(func_hi.view(), TestHeap).unwrap();
+        let sched_hi = must_ok(schedule_dag(func_hi.view(), TestHeap));
         let sv_hi = sched_hi.func.view();
-        verify(sv_hi).unwrap();
+        must_ok(verify(sv_hi));
 
         let seg_start_hi = sv_hi.params(Block(1)).end;
         let mut load_pos_hi = None;
@@ -4162,21 +4118,15 @@ mod tests {
         }
         assert_eq!(sv_hi.op(seg_start_hi), Op::Xor);
         assert!(
-            first_alu_hi.unwrap() < load_pos_hi.unwrap(),
+            must_some(first_alu_hi) < must_some(load_pos_hi),
             "expected delta == 0 ALU ({}) to stay ahead of Op::Load ({}) at total_live >= LOAD_HOIST_PRESSURE_LIMIT",
-            first_alu_hi.unwrap(),
-            load_pos_hi.unwrap()
+            must_some(first_alu_hi),
+            must_some(load_pos_hi)
         );
     }
 
     #[test]
     fn schedule_dag_hoists_load_and_ptradd_ahead_of_zero_delta_alu_under_moderate_pressure() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `lz77_scan_default_leaf`'s `shl -> ptr_add -> load` hash-table lookup under
         // moderate high pressure (`TOTAL_GPR_BUDGET <= total_live < LOAD_HOIST_PRESSURE_LIMIT`)
         // when `Shl` and `PtrAdd` are multi-use (non-folded, so `Shl`, `PtrAdd`, and `Load` each
@@ -4211,7 +4161,7 @@ mod tests {
             for k in 0u128..8 {
                 let off_v = b.iconst(Ty::I64, (k + 1) * 0x0102_0304);
                 let init_v = b.binary(Op::Xor, Flags::NONE, seed, off_v);
-                let off = i32::try_from(k * 8).unwrap();
+                let off = must_ok(i32::try_from(k * 8));
                 b.store(Flags::NONE, init_v, tbl_p, off, MemAttrs::aligned(3));
             }
             let init_idx = b.binary(Op::And, Flags::NONE, seed, c7);
@@ -4219,7 +4169,7 @@ mod tests {
             let wave_alloc = wave_allocator.handle();
             let mut init_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
             for i in 0..live_through {
-                let off = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
+                let off = b.iconst(Ty::I64, must_ok(u128::try_from(i + 1)));
                 with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
             with alloc = wave_alloc { init_args.push(tbl_p) };
@@ -4290,16 +4240,16 @@ mod tests {
                 res = b.binary(Op::Add, Flags::NONE, res, p);
             }
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 1. Moderate high pressure (`seg_live_through = 14`, `region_live = 9 -> 8`, total = 22
         //    -> 23 -> 24 -> 25, all `< LOAD_HOIST_PRESSURE_LIMIT`): `drain` (`delta = -1`) runs
         //    first, then `Shl`, `PtrAdd`, and `Op::Load` all hoist ahead of `delta == 0` `And`/`Or`.
         let func = build_loop(14);
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -4330,11 +4280,11 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (3, 0x1234_5678), (5, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -4348,9 +4298,9 @@ mod tests {
         //    -> 25 -> 26, all `< LOAD_HOIST_PRESSURE_LIMIT`): `Shl` (at 24), `PtrAdd` (at 25),
         //    and `Op::Load` (at `total_live == 26`) still hoist ahead of `delta == 0` `And`/`Or`.
         let func_26 = build_loop(16);
-        let sched_26 = schedule_dag(func_26.view(), TestHeap).unwrap();
+        let sched_26 = must_ok(schedule_dag(func_26.view(), TestHeap));
         let sv_26 = sched_26.func.view();
-        verify(sv_26).unwrap();
+        must_ok(verify(sv_26));
         let seg_start_26 = sv_26.params(Block(1)).end;
         assert_eq!(
             [
@@ -4367,9 +4317,9 @@ mod tests {
         //    >= `LOAD_HOIST_PRESSURE_LIMIT`): `Shl`, `PtrAdd`, and `Op::Load` must NOT hoist ahead
         //    of `delta == 0` ALU until pressure drops below `LOAD_HOIST_PRESSURE_LIMIT`.
         let func_hi = build_loop(19);
-        let sched_hi = schedule_dag(func_hi.view(), TestHeap).unwrap();
+        let sched_hi = must_ok(schedule_dag(func_hi.view(), TestHeap));
         let sv_hi = sched_hi.func.view();
-        verify(sv_hi).unwrap();
+        must_ok(verify(sv_hi));
 
         let seg_start_hi = sv_hi.params(Block(1)).end;
         let mut shl_pos_hi = None;
@@ -4389,10 +4339,10 @@ mod tests {
             }
         }
         assert_eq!(sv_hi.op(seg_start_hi), Op::Xor);
-        let first_alu = first_alu_hi.unwrap();
-        let shl_pos = shl_pos_hi.unwrap();
-        let ptr_add_pos = ptr_add_pos_hi.unwrap();
-        let load_pos = load_pos_hi.unwrap();
+        let first_alu = must_some(first_alu_hi);
+        let shl_pos = must_some(shl_pos_hi);
+        let ptr_add_pos = must_some(ptr_add_pos_hi);
+        let load_pos = must_some(load_pos_hi);
         assert!(
             first_alu < shl_pos && shl_pos < ptr_add_pos && ptr_add_pos < load_pos,
             "expected delta == 0 ALU ({first_alu}) to stay ahead of Shl ({shl_pos}) -> PtrAdd ({ptr_add_pos}) -> Load ({load_pos}) at total_live >= LOAD_HOIST_PRESSURE_LIMIT"
@@ -4469,11 +4419,11 @@ mod tests {
         let sum = b.binary(Op::Add, Flags::NONE, s01, er2);
         b.ret(&[sum]);
 
-        let func = b.finish().unwrap();
-        verify(func.view()).unwrap();
-        let out = schedule_dag(func.view(), TestHeap).unwrap();
+        let func = must_ok(b.finish());
+        must_ok(verify(func.view()));
+        let out = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = out.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let mut select_fams = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -4492,11 +4442,11 @@ mod tests {
         );
 
         let args = [Val::Int(12), Val::Int(10), Val::Int(20), Val::Int(30)];
-        let Outcome::Returned(r_before) = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+        let Outcome::Returned(r_before) = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
         else {
             panic!()
         };
-        let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap() else {
+        let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap)) else {
             panic!()
         };
         assert_eq!(r_before, r_after);
@@ -4504,12 +4454,6 @@ mod tests {
 
     #[test]
     fn schedule_dag_folded_shl_ptradd_does_not_inflate_pressure_and_hoists_second_table_load() {
-        use crate::{
-            IntCond,
-            builder::MemAttrs,
-            func::SlotKind,
-        };
-
         // Mirrors `lz77_scan_default_leaf` Lane 0's dual L1/L2 hash-table probes where each
         // single-use `Shl(idx, 2) -> PtrAdd(table, shl) -> Load(ptr)` lowers on AArch64 to a
         // single `[base, idx, lsl #2]` instruction with zero intermediate physical registers.
@@ -4551,7 +4495,7 @@ mod tests {
                 let init_v1 = b.binary(Op::Xor, Flags::NONE, seed32, off_v1);
                 let off_v2 = b.iconst(Ty::I32, (k + 11) * 0x0506_0708);
                 let init_v2 = b.binary(Op::Xor, Flags::NONE, seed32, off_v2);
-                let off = i32::try_from(k * 4).unwrap();
+                let off = must_ok(i32::try_from(k * 4));
                 b.store(Flags::NONE, init_v1, tbl1_p, off, MemAttrs::aligned(2));
                 b.store(Flags::NONE, init_v2, tbl2_p, off, MemAttrs::aligned(2));
             }
@@ -4562,7 +4506,7 @@ mod tests {
             let wave_alloc = wave_allocator.handle();
             let mut init_args = crate::simplify::scratch_vec(live_through + 9, wave_alloc);
             for i in 0..live_through {
-                let off = b.iconst(Ty::I64, u128::try_from(i + 1).unwrap());
+                let off = b.iconst(Ty::I64, must_ok(u128::try_from(i + 1)));
                 with alloc = wave_alloc { init_args.push(b.binary(Op::Add, Flags::NONE, seed, off)) };
             }
             with alloc = wave_alloc { init_args.push(tbl1_p) };
@@ -4638,16 +4582,16 @@ mod tests {
                 res = b.binary(Op::Add, Flags::NONE, res, p);
             }
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // 1. `seg_live_through = 16`, `region_live = 9` -> `total_live = 25`:
         //    `shl1` (25), `shl2` (25), `ptr1` (25), `load1` (25 -> 26), `ptr2` (26),
         //    `load2` (26 -> 27) ALL hoist strictly ahead of every `delta == 0` `And`/`Or` ALU op!
         let func_25 = build_dual_table_loop(16);
-        let sched_25 = schedule_dag(func_25.view(), TestHeap).unwrap();
+        let sched_25 = must_ok(schedule_dag(func_25.view(), TestHeap));
         let sv_25 = sched_25.func.view();
-        verify(sv_25).unwrap();
+        must_ok(verify(sv_25));
 
         let seg_start_25 = sv_25.params(Block(1)).end;
         assert_eq!(
@@ -4679,12 +4623,12 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (3, 0x1234_5678), (5, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func_25.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func_25.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
             let Outcome::Returned(r_after) =
-                eval::run_in(sv_25, &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(sv_25, &args, 10_000, TestHeap))
             else {
                 panic!()
             };
@@ -4699,9 +4643,9 @@ mod tests {
         //    while `load2` (`delta == +1` at `total_live == 27`) waits behind `And`/`Or` until
         //    pressure drains back below `LOAD_HOIST_PRESSURE_LIMIT`.
         let func_26 = build_dual_table_loop(17);
-        let sched_26 = schedule_dag(func_26.view(), TestHeap).unwrap();
+        let sched_26 = must_ok(schedule_dag(func_26.view(), TestHeap));
         let sv_26 = sched_26.func.view();
-        verify(sv_26).unwrap();
+        must_ok(verify(sv_26));
         let mut first_load_26 = None;
         let mut second_load_26 = None;
         let mut first_alu_26 = None;
@@ -4715,9 +4659,9 @@ mod tests {
                 first_alu_26 = Some(inst);
             }
         }
-        let l1_26 = first_load_26.unwrap();
-        let l2_26 = second_load_26.unwrap();
-        let alu_26 = first_alu_26.unwrap();
+        let l1_26 = must_some(first_load_26);
+        let l2_26 = must_some(second_load_26);
+        let alu_26 = must_some(first_alu_26);
         assert!(
             l1_26 < alu_26 && alu_26 < l2_26,
             "expected first folded Load ({l1_26}) to hoist at total_live == 26 ahead of ALU ({alu_26}), and second Load ({l2_26}) to wait at total_live == 27"
@@ -4726,9 +4670,9 @@ mod tests {
         // 3. `seg_live_through = 18`, `region_live = 9` -> `total_live = 27 >=
         //    LOAD_HOIST_PRESSURE_LIMIT`: neither `Load` hoists ahead of the first `And`/`Or`.
         let func_27 = build_dual_table_loop(18);
-        let sched_27 = schedule_dag(func_27.view(), TestHeap).unwrap();
+        let sched_27 = must_ok(schedule_dag(func_27.view(), TestHeap));
         let sv_27 = sched_27.func.view();
-        verify(sv_27).unwrap();
+        must_ok(verify(sv_27));
         let mut first_load_27 = None;
         let mut first_alu_27 = None;
         for inst in sv_27.block(Block(1)) {
@@ -4740,10 +4684,10 @@ mod tests {
             }
         }
         assert!(
-            first_alu_27.unwrap() < first_load_27.unwrap(),
+            must_some(first_alu_27) < must_some(first_load_27),
             "expected delta == 0 ALU ({}) to stay ahead of Op::Load ({}) at total_live >= LOAD_HOIST_PRESSURE_LIMIT",
-            first_alu_27.unwrap(),
-            first_load_27.unwrap()
+            must_some(first_alu_27),
+            must_some(first_load_27)
         );
     }
 
@@ -4866,11 +4810,11 @@ mod tests {
             res = b.binary(Op::Add, Flags::NONE, res, p);
         }
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let sched = schedule_dag(func.view(), TestHeap).unwrap();
+        let sched = must_ok(schedule_dag(func.view(), TestHeap));
         let sv = sched.func.view();
-        verify(sv).unwrap();
+        must_ok(verify(sv));
 
         let loop_range = sv.block(Block(1));
         let seg_start = sv.params(Block(1)).end;
@@ -4898,12 +4842,12 @@ mod tests {
                 ext_hi1_pos = Some(inst);
             }
         }
-        let next_bits_i = next_bits_pos.unwrap();
-        let next_ml_i = next_ml_pos.unwrap();
-        let w0_i = w0_pos.unwrap();
-        let w2_i = w2_pos.unwrap();
-        let ext_hi0_i = ext_hi0_pos.unwrap();
-        let ext_hi1_i = ext_hi1_pos.unwrap();
+        let next_bits_i = must_some(next_bits_pos);
+        let next_ml_i = must_some(next_ml_pos);
+        let w0_i = must_some(w0_pos);
+        let w2_i = must_some(w2_pos);
+        let ext_hi0_i = must_some(ext_hi0_pos);
+        let ext_hi1_i = must_some(ext_hi1_pos);
 
         assert!(
             next_bits_i < w0_i,
@@ -4921,11 +4865,11 @@ mod tests {
         for &(nv, seed_v) in &[(1u64, 7u64), (4, 0x1234_5678), (7, 0xdead_beef)] {
             let args = [Val::Int(u128::from(nv)), Val::Int(u128::from(seed_v))];
             let Outcome::Returned(r_before) =
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap))
             else {
                 panic!()
             };
-            let Outcome::Returned(r_after) = eval::run_in(sv, &args, 10_000, TestHeap).unwrap()
+            let Outcome::Returned(r_after) = must_ok(eval::run_in(sv, &args, 10_000, TestHeap))
             else {
                 panic!()
             };

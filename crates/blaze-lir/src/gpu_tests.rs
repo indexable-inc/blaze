@@ -6,6 +6,7 @@ use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
+    tests::{must_err_msg, must_ok, must_ok_msg, must_some},
     AddrSpace, GpuBuiltinKind, GpuDerivKind, Op, RayQueryKind, Scalar, SubgroupKind, TexSampleKind, Ty,
     builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic},
     cfg::CfgAnalysis,
@@ -17,7 +18,7 @@ use crate::{
 
 fn assert_round_trip(func: &Func<TestHeap>) {
     let view = func.view();
-    verify_in(view, TestHeap).expect("GPU function must verify");
+    must_ok_msg(verify_in(view, TestHeap), "GPU function must verify");
 
     // Print -> parse byte-for-byte round trip.
     let text = print(view);
@@ -28,10 +29,10 @@ fn assert_round_trip(func: &Func<TestHeap>) {
     // Persist -> read byte-for-byte round trip.
     let bytes = persist::to_bytes_in(&view, TestHeap);
     let aligned = Aligned::copy_from(&bytes);
-    let read = persist::read(&aligned).expect("persisted GPU LIR must read");
+    let read = must_ok_msg(persist::read(&aligned), "persisted GPU LIR must read");
     assert_eq!(read, view, "persisted LIR view differs");
     assert_eq!(persist::to_bytes_in(&read, TestHeap), bytes, "re-persisted LIR bytes differ");
-    verify_in(read, TestHeap).expect("persisted GPU LIR must verify");
+    must_ok_msg(verify_in(read, TestHeap), "persisted GPU LIR must verify");
 }
 
 #[test]
@@ -68,7 +69,7 @@ fn gpu_ops_and_workgroup_shared_print_parse_persist_round_trip() {
         let p_generic = b.addrspace_cast(Ty::PTR, p_global);
         let _p_back = b.addrspace_cast(Ty::ptr_in(AddrSpace::Global), p_generic);
 
-        let gid = b.gpu_builtin(Ty::vector(Scalar::I32, 4).unwrap(), GpuBuiltinKind::GlobalId);
+        let gid = b.gpu_builtin(must_some(Ty::vector(Scalar::I32, 4)), GpuBuiltinKind::GlobalId);
         let lane = b.gpu_builtin(Ty::I32, GpuBuiltinKind::SubgroupLane);
         let _wg = b.gpu_builtin(Ty::I32, GpuBuiltinKind::WorkgroupId);
         let _sg = b.gpu_builtin(Ty::I32, GpuBuiltinKind::SubgroupId);
@@ -91,7 +92,7 @@ fn gpu_ops_and_workgroup_shared_print_parse_persist_round_trip() {
         let _trace = b.ray_query(Ty::F32, RayQueryKind::Trace, &[tlas, hit]);
         b.ret(&[]);
 
-        let func = b.finish().expect("build compute kernel");
+        let func = must_ok_msg(b.finish(), "build compute kernel");
         assert_round_trip(&func);
     }
 
@@ -99,9 +100,9 @@ fn gpu_ops_and_workgroup_shared_print_parse_persist_round_trip() {
     //    (Implicit, Lod, Grad, Load), and GpuDiscard.
     {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let vec4_f32 = Ty::vector(Scalar::F32, 4).unwrap();
-        let vec2_f32 = Ty::vector(Scalar::F32, 2).unwrap();
-        let vec2_i32 = Ty::vector(Scalar::I32, 2).unwrap();
+        let vec4_f32 = must_some(Ty::vector(Scalar::F32, 4));
+        let vec2_f32 = must_some(Ty::vector(Scalar::F32, 2));
+        let vec2_i32 = must_some(Ty::vector(Scalar::I32, 2));
         let sig = b.sig(
             Conv::GpuFragment,
             Variadic::No,
@@ -139,7 +140,7 @@ fn gpu_ops_and_workgroup_shared_print_parse_persist_round_trip() {
         b.begin(ret_bb);
         b.ret(&[c_imp]);
 
-        let func = b.finish().expect("build fragment shader");
+        let func = must_ok_msg(b.finish(), "build fragment shader");
         assert_round_trip(&func);
     }
 
@@ -154,7 +155,7 @@ fn gpu_ops_and_workgroup_shared_print_parse_persist_round_trip() {
         let iid = b.gpu_builtin(Ty::I32, GpuBuiltinKind::InstanceId);
         let sum = b.binary(Op::Add, Flags::NONE, vid, iid);
         b.ret(&[sum]);
-        let func = b.finish().expect("build gpu vertex/device");
+        let func = must_ok_msg(b.finish(), "build gpu vertex/device");
         assert_round_trip(&func);
     }
 }
@@ -267,7 +268,7 @@ fn emit_conv_op(
     uv: crate::Value,
     x: crate::Value,
 ) {
-    let vec4_f32 = Ty::vector(Scalar::F32, 4).unwrap();
+    let vec4_f32 = must_some(Ty::vector(Scalar::F32, 4));
     match kind {
         ConvOpKind::WorkgroupBarrier => b.gpu_barrier(
             Flags::NONE.with_ordering(Ordering::AcqRel),
@@ -281,7 +282,7 @@ fn emit_conv_op(
             let _ = b.subgroup_op(Ty::I32, SubgroupKind::ReduceAdd, &[x]);
         }
         ConvOpKind::DerivDpdx => {
-            let _ = b.gpu_deriv(Flags::NONE, Ty::vector(Scalar::F32, 2).unwrap(), GpuDerivKind::Dpdx, uv);
+            let _ = b.gpu_deriv(Flags::NONE, must_some(Ty::vector(Scalar::F32, 2)), GpuDerivKind::Dpdx, uv);
         }
         ConvOpKind::TexImplicit => {
             let _ = b.tex_sample(vec4_f32, TexSampleKind::Implicit, tex, samp, &[uv]);
@@ -297,7 +298,7 @@ fn emit_conv_op(
 /// builds a random GPU fragment CFG from `tape`, runs `verify_gpu_function`, and compares against
 /// the exact ground-truth divergence oracle.
 fn gpu_postdom_convergence_property(tape: &Tape, skip_convergence_plant: bool) -> Result<(), Broke> {
-    let cond_lvl = u8::try_from(tape.range(0..3, "cond_lvl")).unwrap(); // 0 = Uniform (WorkgroupId), 1 = Subgroup (SubgroupId), 2 = Varying (SubgroupLane)
+    let cond_lvl = must_ok(u8::try_from(tape.range(0..3, "cond_lvl"))); // 0 = Uniform (WorkgroupId), 1 = Subgroup (SubgroupId), 2 = Varying (SubgroupLane)
     let shape = match tape.range(0..6, "shape") {
         0 => CfgShape::Diamond { in_then: true },
         1 => CfgShape::Diamond { in_then: false },
@@ -315,7 +316,7 @@ fn gpu_postdom_convergence_property(tape: &Tape, skip_convergence_plant: bool) -
         _ => ConvOpKind::TexExplicitLod,
     };
 
-    let vec2_f32 = Ty::vector(Scalar::F32, 2).unwrap();
+    let vec2_f32 = must_some(Ty::vector(Scalar::F32, 2));
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(
         Conv::GpuFragment,
@@ -408,12 +409,12 @@ fn gpu_postdom_convergence_property(tape: &Tape, skip_convergence_plant: bool) -
         }
     };
 
-    let func = b.finish_unverified().expect("build random GPU CFG");
+    let func = must_ok_msg(b.finish_unverified(), "build random GPU CFG");
     let view = func.view();
     let cfg = CfgAnalysis::build(&view, &TestHeap);
     let mut of = crate::guard_filled(view.len(), 0u32, blaze_own::testing::heap().alloc());
     for blk in 0..view.blocks() {
-        let block = u32::try_from(blk).unwrap();
+        let block = must_ok(u32::try_from(blk));
         for at in view.block(Block(block)) {
             of[at] = block;
         }
@@ -458,7 +459,7 @@ fn previous_version_3_is_rejected() {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     b.ret(&[]);
-    let func = b.finish_checked().expect("trivial func");
+    let func = must_ok_msg(b.finish_checked(), "trivial func");
     let view = func.view();
 
     let ops = crate::op::table_code();
@@ -481,6 +482,6 @@ fn previous_version_3_is_rejected() {
     let root = persist::write(&view, &mut out);
     let bytes = out.finish(root);
     let aligned = Aligned::copy_from(&bytes);
-    let err = persist::read(&aligned).expect_err("previous LIR VERSION 3 must be rejected");
+    let err = must_err_msg(persist::read(&aligned), "previous LIR VERSION 3 must be rejected");
     assert_eq!(err, persist::ReadError::Format(FormatError::Schema { found: v3_schema, wanted: persist::SCHEMA }));
 }

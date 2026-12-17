@@ -322,7 +322,7 @@ fn dropping_a_partial_drain_releases_only_unread_elements() {
     let drops = Cell::new(0);
     let mut items = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     items.extend((0..4).map(|i| Item(i, &drops)));
-    let first = items.drain(..).next().expect("first item");
+    let first = crate::test_support::must_some(items.drain(..).next(), "first item");
     assert_eq!(first.0, 0);
     assert_eq!(drops.get(), 3);
     assert!(items.is_empty());

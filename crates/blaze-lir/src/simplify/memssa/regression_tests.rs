@@ -2,11 +2,15 @@
 
 use blaze_own::testing::TestHeap;
 
-use super::{at_u32, eliminate_temp_bulk_copies, optimize_memssa, scalarize_small_memops, to_idx};
+use super::{
+    at_u32, eliminate_temp_bulk_copies, optimize_memssa,
+    scalarize_small_memops, to_idx,
+};
 use crate::{
     Flags, Op, Ty, View,
     builder::{Builder, Full, MemAttrs, Param, Variadic},
     func::{BlockKind, Conv, SlotKind},
+    tests::{must_ok_msg, must_some_msg},
     verify,
 };
 
@@ -38,9 +42,9 @@ fn memory_licm_hoists_non_aliasing_invariant_load_out_of_loop() {
     b.begin(exit);
     let res = b.param(Ty::I64);
     b.ret(&[res]);
-    let func = b.finish_checked().unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
 
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     assert_eq!(out.stats.loads_hoisted, 1, "non-overlapping invariant load at [ptr+0] must hoist to preheader");
 }
 
@@ -64,9 +68,9 @@ fn dead_store_elimination_removes_overwritten_store_on_non_aliasing_slot() {
     let loaded = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(8));
     let res = b.binary(Op::Add, Flags::NONE, sum, loaded);
     b.ret(&[res]);
-    let func = b.finish_checked().unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
 
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     // MemorySSA forwards `loaded -> k2`, making both stack stores dead and compacting `s`.
     assert_eq!(
         out.stats.dead_stores_eliminated, 2,
@@ -120,8 +124,8 @@ fn memory_licm_does_not_hoist_sret_slot_load_past_invoke() {
     let exc = b.param(Ty::PTR);
     b.resume(exc);
 
-    let func = b.finish_checked().unwrap();
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     assert_eq!(
         out.stats.loads_hoisted, 0,
         "sret slot load after Op::Invoke inside loop must NEVER hoist into preheader"
@@ -161,8 +165,8 @@ fn memory_licm_does_not_hoist_slot_load_past_dynamic_ptradd_store() {
     let res = b.param(Ty::I64);
     b.ret(&[res]);
 
-    let func = b.finish_checked().unwrap();
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     assert_eq!(
         out.stats.loads_hoisted, 0,
         "load from [slot+0] must NOT hoist across dynamic PtrAdd(slot, i) store"
@@ -196,28 +200,32 @@ fn scalarize_small_memops_rewrites_swap_and_enables_sroa() {
     b.bulk(Op::Memmove, Flags::NONE, p, q, eight, aligned8);
     b.bulk(Op::Memmove, Flags::NONE, q, tp, eight, aligned8);
     b.ret(&[]);
-    let swap_fn = b.finish_checked().expect("valid swap input");
+    let swap_fn = must_ok_msg(b.finish_checked(), "valid swap input");
 
     // Run `scalarize_small_memops` -> `scalar_replace` -> `aegraph_optimize`.
-    let scalarized = scalarize_small_memops(swap_fn.view(), alloc)
-        .expect("scalarize_small_memops succeeds")
-        .expect("must scalarize 8-byte memmove");
+    let scalarized = must_some_msg(
+        must_ok_msg(scalarize_small_memops(swap_fn.view(), alloc), "scalarize_small_memops succeeds"),
+        "must scalarize 8-byte memmove",
+    );
     // First `Memmove` had `src_align == 0`: emitted `Load` must not over-claim alignment.
-    let first_load = (0..scalarized.view().len())
-        .find(|&i| scalarized.view().op(i) == Op::Load)
-        .expect("must emit Load");
+    let first_load = must_some_msg(
+        (0..scalarized.view().len()).find(|&i| scalarized.view().op(i) == Op::Load),
+        "must emit Load",
+    );
     assert_eq!(scalarized.view().attrs.get(first_load).copied(), Some(0));
 
-    let after_sroa = crate::simplify::scalar_replace(scalarized.view(), alloc).expect("sroa succeeds");
+    let after_sroa = must_ok_msg(crate::simplify::scalar_replace(scalarized.view(), alloc), "sroa succeeds");
     let erased = blaze_own::Erased::new(alloc);
-    let after_ae = crate::simplify::aegraph::aegraph_optimize(
-        after_sroa.view(),
-        crate::simplify::aegraph::AegraphOpts::new(true),
-        erased.handle(),
+    let after_ae = must_ok_msg(
+        crate::simplify::aegraph::aegraph_optimize(
+            after_sroa.view(),
+            crate::simplify::aegraph::AegraphOpts::new(true),
+            erased.handle(),
+        ),
+        "aegraph succeeds",
     )
-    .expect("aegraph succeeds")
     .func;
-    verify(after_ae.view()).expect("optimized swap verifies");
+    must_ok_msg(verify(after_ae.view()), "optimized swap verifies");
     assert!(after_ae.slots.is_empty(), "swap temp stack slot must be eliminated by SROA");
     for inst in 0..after_ae.view().len() {
         let op = after_ae.view().op(inst);
@@ -253,7 +261,7 @@ fn scalarize_small_memops_rewrites_swap_and_enables_sroa() {
     let r0 = db.load(Ty::I64, Flags::NONE, base, 0, MemAttrs::aligned(3));
     let r1 = db.load(Ty::I64, Flags::NONE, base, 8, MemAttrs::aligned(3));
     db.ret(&[r0, r1]);
-    let driver = db.finish_checked().expect("valid driver");
+    let driver = must_ok_msg(db.finish_checked(), "valid driver");
 
     struct OneCallee<'a> {
         view: View<'a>,
@@ -274,11 +282,15 @@ fn scalarize_small_memops_rewrites_swap_and_enables_sroa() {
     for (same_flag, want0, want1) in [(0u128, y, x), (1u128, x, y)] {
         let args = [Val::Int(x), Val::Int(y), Val::Int(same_flag)];
         let before =
-            run_calls_in(driver.view(), root, &args, fuel, &OneCallee { view: swap_fn.view() }, alloc)
-                .expect("eval unoptimized swap");
+            must_ok_msg(
+                run_calls_in(driver.view(), root, &args, fuel, &OneCallee { view: swap_fn.view() }, alloc),
+                "eval unoptimized swap",
+            );
         let after =
-            run_calls_in(driver.view(), root, &args, fuel, &OneCallee { view: after_ae.view() }, alloc)
-                .expect("eval optimized swap");
+            must_ok_msg(
+                run_calls_in(driver.view(), root, &args, fuel, &OneCallee { view: after_ae.view() }, alloc),
+                "eval optimized swap",
+            );
         assert_eq!(before, after, "swap mismatch for same={same_flag}");
         assert!(
             matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(want0), Val::Int(want1)]),
@@ -303,12 +315,13 @@ fn scalarize_small_memops_rewrites_swap_and_enables_sroa() {
     ob.bulk(Op::Memmove, Flags::NONE, dst4, bp, len8, al4);
     let moved = ob.load(Ty::I64, Flags::NONE, dst4, 0, MemAttrs::aligned(2));
     ob.ret(&[moved]);
-    let ov_fn = ob.finish_checked().expect("valid overlap fn");
-    let ov_opt = scalarize_small_memops(ov_fn.view(), alloc)
-        .expect("scalarize overlap succeeds")
-        .expect("must scalarize overlap memmove");
-    let ov_before = run_in(ov_fn.view(), &[Val::Int(x)], fuel, alloc).expect("eval overlap before");
-    let ov_after = run_in(ov_opt.view(), &[Val::Int(x)], fuel, alloc).expect("eval overlap after");
+    let ov_fn = must_ok_msg(ob.finish_checked(), "valid overlap fn");
+    let ov_opt = must_some_msg(
+        must_ok_msg(scalarize_small_memops(ov_fn.view(), alloc), "scalarize overlap succeeds"),
+        "must scalarize overlap memmove",
+    );
+    let ov_before = must_ok_msg(run_in(ov_fn.view(), &[Val::Int(x)], fuel, alloc), "eval overlap before");
+    let ov_after = must_ok_msg(run_in(ov_opt.view(), &[Val::Int(x)], fuel, alloc), "eval overlap after");
     assert_eq!(ov_before, ov_after);
     assert!(matches!(ov_after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(x)]));
 }
@@ -332,9 +345,9 @@ fn scalarize_small_memops_skips_volatile_and_large_sizes() {
     b.bulk(Op::Memcpy, Flags::VOLATILE, dst, src, len8, attrs);
     b.bulk(Op::Memcpy, Flags::NONE, dst, src, len3, attrs);
     b.ret(&[]);
-    let func = b.finish_checked().expect("valid input");
+    let func = must_ok_msg(b.finish_checked(), "valid input");
 
-    let out = scalarize_small_memops(func.view(), alloc).expect("pass succeeds");
+    let out = must_ok_msg(scalarize_small_memops(func.view(), alloc), "pass succeeds");
     assert!(out.is_none(), "volatile 8B and non-1/2/4/8B memops must return Ok(None)");
 }
 
@@ -404,9 +417,9 @@ fn memssa_forwards_wide_store_to_byte_loads_and_reconstructs_from_le_bytes() {
     let swapped64 = b.load(Ty::I64, Flags::NONE, sp4, 0, MemAttrs::aligned(3));
 
     b.ret(&[w32, w16, hi16, swapped64]);
-    let func = b.finish_checked().expect("valid to_le_bytes/from_le_bytes input");
+    let func = must_ok_msg(b.finish_checked(), "valid to_le_bytes/from_le_bytes input");
 
-    let out = optimize_memssa(func.view(), alloc).expect("memssa succeeds");
+    let out = must_ok_msg(optimize_memssa(func.view(), alloc), "memssa succeeds");
     assert!(verify(out.func.view()).is_ok(), "optimized function must verify");
 
     let opt_view = out.func.view();
@@ -418,8 +431,8 @@ fn memssa_forwards_wide_store_to_byte_loads_and_reconstructs_from_le_bytes() {
     let fuel = 10_000;
     for x_val in [0x0123_4567_89ab_cdefu64, u64::MAX, 0u64] {
         let args = [Val::Int(u128::from(x_val))];
-        let before = run_in(func.view(), &args, fuel, alloc).expect("eval before memssa");
-        let after = run_in(opt_view, &args, fuel, alloc).expect("eval after memssa");
+        let before = must_ok_msg(run_in(func.view(), &args, fuel, alloc), "eval before memssa");
+        let after = must_ok_msg(run_in(opt_view, &args, fuel, alloc), "eval after memssa");
         assert_eq!(before, after, "eval mismatch for x={x_val:#018x}");
 
         let want_w32 = u128::from(x_val & 0xffff_ffff);
@@ -490,16 +503,16 @@ fn memssa_invalidates_subword_forwarding_on_partial_overwrite() {
     let patched_s2 = b.load(Ty::I32, Flags::NONE, sp2, 0, MemAttrs::aligned(2));
 
     b.ret(&[patched_i32, patched_b2, orig_b0, patched_s2]);
-    let func = b.finish_checked().expect("valid partial-overwrite input");
+    let func = must_ok_msg(b.finish_checked(), "valid partial-overwrite input");
 
-    let out = optimize_memssa(func.view(), alloc).expect("memssa succeeds");
+    let out = must_ok_msg(optimize_memssa(func.view(), alloc), "memssa succeeds");
     assert!(verify(out.func.view()).is_ok(), "optimized function must verify");
 
     let fuel = 10_000;
     for v_val in [0x0123_4567_89ab_cdefu64, u64::MAX, 0u64] {
         let args = [Val::Int(u128::from(v_val))];
-        let before = run_in(func.view(), &args, fuel, alloc).expect("eval before memssa");
-        let after = run_in(out.func.view(), &args, fuel, alloc).expect("eval after memssa");
+        let before = must_ok_msg(run_in(func.view(), &args, fuel, alloc), "eval before memssa");
+        let after = must_ok_msg(run_in(out.func.view(), &args, fuel, alloc), "eval after memssa");
         assert_eq!(before, after, "partial-overwrite mismatch for v={v_val:#018x}");
 
         let want_i32 = u128::from(((v_val & 0xffff_ffff) & 0xff00_ffff) | 0x00aa_0000);
@@ -556,14 +569,14 @@ fn scalarize_slot_memcpy_12b_seqop_eliminates_slot_via_sroa() {
     let al4 = MemAttrs { align: 2, src_align: 2, pointee_align: 0, bits: 0, range: None };
     b.bulk(Op::Memcpy, Flags::NONE, ext_dst, sp, len12, al4);
     b.ret(&[]);
-    let func = b.finish_checked().expect("valid 12B SeqOp input");
+    let func = must_ok_msg(b.finish_checked(), "valid 12B SeqOp input");
 
-    let scalarized = scalarize_small_memops(func.view(), alloc)
-        .expect("scalarize_small_memops succeeds")
-        .expect("must scalarize 12B slot memcpy");
-    let after_sroa = crate::simplify::sroa::scalar_replace(scalarized.view(), alloc)
-        .expect("sroa succeeds");
-    verify(after_sroa.view()).expect("after_sroa verifies");
+    let scalarized = must_some_msg(
+        must_ok_msg(scalarize_small_memops(func.view(), alloc), "scalarize_small_memops succeeds"),
+        "must scalarize 12B slot memcpy",
+    );
+    let after_sroa = must_ok_msg(crate::simplify::sroa::scalar_replace(scalarized.view(), alloc), "sroa succeeds");
+    must_ok_msg(verify(after_sroa.view()), "after_sroa verifies");
     assert!(after_sroa.slots.is_empty(), "12B SeqOp local slot must be eliminated by SROA");
 
     let view = after_sroa.view();
@@ -643,12 +656,13 @@ fn scalarize_slot_memmove_12b_overlap_preserves_bytes() {
     let r2 = b.load(Ty::I32, Flags::NONE, bp, 8, MemAttrs::aligned(2));
     let r3 = b.load(Ty::I32, Flags::NONE, bp, 12, MemAttrs::aligned(2));
     b.ret(&[r0, r1, r2, r3]);
-    let func = b.finish_checked().expect("valid overlapping 12B memmove input");
+    let func = must_ok_msg(b.finish_checked(), "valid overlapping 12B memmove input");
 
-    let opt = scalarize_small_memops(func.view(), alloc)
-        .expect("scalarize_small_memops succeeds")
-        .expect("must scalarize 12B slot memmove");
-    verify(opt.view()).expect("scalarized overlap memmove verifies");
+    let opt = must_some_msg(
+        must_ok_msg(scalarize_small_memops(func.view(), alloc), "scalarize_small_memops succeeds"),
+        "must scalarize 12B slot memmove",
+    );
+    must_ok_msg(verify(opt.view()), "scalarized overlap memmove verifies");
     for inst in 0..opt.view().len() {
         assert_ne!(opt.view().op(inst), Op::Memmove, "no Op::Memmove may remain");
     }
@@ -660,8 +674,8 @@ fn scalarize_slot_memmove_12b_overlap_preserves_bytes() {
         Val::Int(0x5555_6666),
         Val::Int(0x7777_8888),
     ];
-    let before = run_in(func.view(), &args, fuel, alloc).expect("eval before scalarize");
-    let after = run_in(opt.view(), &args, fuel, alloc).expect("eval after scalarize");
+    let before = must_ok_msg(run_in(func.view(), &args, fuel, alloc), "eval before scalarize");
+    let after = must_ok_msg(run_in(opt.view(), &args, fuel, alloc), "eval after scalarize");
     assert_eq!(before, after, "overlapping 12B memmove must preserve exact bytes");
     assert!(
         matches!(
@@ -693,9 +707,9 @@ fn scalarize_non_slot_16b_memcpy_stays_bulk() {
     let al8 = MemAttrs { align: 3, src_align: 3, pointee_align: 0, bits: 0, range: None };
     b.bulk(Op::Memcpy, Flags::NONE, dst, src, len16, al8);
     b.ret(&[]);
-    let func = b.finish_checked().expect("valid non-slot 16B memcpy input");
+    let func = must_ok_msg(b.finish_checked(), "valid non-slot 16B memcpy input");
 
-    let out = scalarize_small_memops(func.view(), alloc).expect("pass succeeds");
+    let out = must_ok_msg(scalarize_small_memops(func.view(), alloc), "pass succeeds");
     assert!(out.is_none(), "non-slot 16B memcpy must remain bulk for NEON ldr q; str q");
 }
 
@@ -728,16 +742,16 @@ fn scalarize_slot_to_slot_padded_tuple_preserves_sroa() {
     let r0 = b.load(Ty::I64, Flags::NONE, p_dst, 0, MemAttrs::aligned(3));
     let r1 = b.load(Ty::I32, Flags::NONE, p_dst, 8, MemAttrs::aligned(2));
     b.ret(&[r0, r1]);
-    let func = b.finish_checked().expect("valid padded tuple slot-to-slot input");
+    let func = must_ok_msg(b.finish_checked(), "valid padded tuple slot-to-slot input");
 
-    let out = scalarize_small_memops(func.view(), alloc).expect("pass succeeds");
+    let out = must_ok_msg(scalarize_small_memops(func.view(), alloc), "pass succeeds");
     assert!(
         out.is_none(),
         "slot-to-slot padded tuple copy must be left intact for sroa::scalar_replace"
     );
     let after_sroa =
-        crate::simplify::sroa::scalar_replace(func.view(), alloc).expect("sroa succeeds");
-    verify(after_sroa.view()).expect("after_sroa verifies");
+        must_ok_msg(crate::simplify::sroa::scalar_replace(func.view(), alloc), "sroa succeeds");
+    must_ok_msg(verify(after_sroa.view()), "after_sroa verifies");
     assert!(
         after_sroa.slots.is_empty(),
         "both padded tuple slots must be eliminated by SROA"
@@ -789,9 +803,9 @@ fn forward_mixed_width_u16_u8_u8_stores_to_u32_load_and_dse() {
     let w64 = b.load(Ty::I64, Flags::NONE, sp2, 0, MemAttrs::aligned(3));
 
     b.ret(&[w32, w64]);
-    let func = b.finish_checked().expect("valid mixed-width input");
+    let func = must_ok_msg(b.finish_checked(), "valid mixed-width input");
 
-    let out = optimize_memssa(func.view(), alloc).expect("memssa succeeds");
+    let out = must_ok_msg(optimize_memssa(func.view(), alloc), "memssa succeeds");
     assert!(verify(out.func.view()).is_ok(), "optimized mixed-width function must verify");
 
     let opt_view = out.func.view();
@@ -822,8 +836,8 @@ fn forward_mixed_width_u16_u8_u8_stores_to_u32_load_and_dse() {
             Val::Int(u128::from(b3_v)),
             Val::Int(u128::from(lo32_v)),
         ];
-        let before = run_in(func.view(), &args, fuel, alloc).expect("eval before memssa");
-        let after = run_in(opt_view, &args, fuel, alloc).expect("eval after memssa");
+        let before = must_ok_msg(run_in(func.view(), &args, fuel, alloc), "eval before memssa");
+        let after = must_ok_msg(run_in(opt_view, &args, fuel, alloc), "eval after memssa");
         assert_eq!(before, after, "eval mismatch for ({lo_v:#x}, {b2_v:#x}, {b3_v:#x}, {lo32_v:#x})");
 
         let want32 =
@@ -874,9 +888,9 @@ fn forward_mixed_width_u16_u8_u8_stores_to_u32_load_and_dse() {
     nb.store(Flags::NONE, patch_b1, nsp, 1, MemAttrs::default());
     let nw32 = nb.load(Ty::I32, Flags::NONE, nsp, 0, MemAttrs::aligned(2));
     nb.ret(&[nw32]);
-    let nfunc = nb.finish_checked().expect("valid partial-overwrite mixed-width input");
+    let nfunc = must_ok_msg(nb.finish_checked(), "valid partial-overwrite mixed-width input");
 
-    let nout = optimize_memssa(nfunc.view(), alloc).expect("memssa succeeds on partial overwrite");
+    let nout = must_ok_msg(optimize_memssa(nfunc.view(), alloc), "memssa succeeds on partial overwrite");
     assert!(verify(nout.func.view()).is_ok(), "partial-overwrite optimized function must verify");
     let nopt_view = nout.func.view();
     let has_load = (0..nopt_view.len()).any(|i| nopt_view.op(i) == Op::Load);
@@ -893,8 +907,8 @@ fn forward_mixed_width_u16_u8_u8_stores_to_u32_load_and_dse() {
             Val::Int(u128::from(b3_v)),
             Val::Int(u128::from(patch_v)),
         ];
-        let before = run_in(nfunc.view(), &args, fuel, alloc).expect("eval partial before");
-        let after = run_in(nopt_view, &args, fuel, alloc).expect("eval partial after");
+        let before = must_ok_msg(run_in(nfunc.view(), &args, fuel, alloc), "eval partial before");
+        let after = must_ok_msg(run_in(nopt_view, &args, fuel, alloc), "eval partial after");
         assert_eq!(before, after, "partial-overwrite mismatch");
 
         let want = u128::from(
@@ -957,13 +971,15 @@ fn elides_chained_temp_memset_and_memcpy() {
     let first = b.load(Ty::I32, Flags::NONE, p_out, 0, MemAttrs::aligned(2));
     let last = b.load(Ty::I32, Flags::NONE, p_out, 1020, MemAttrs::aligned(2));
     b.ret(&[first, last]);
-    let func = b.finish_checked().expect("valid chained memset/memcpy input");
+    let func = must_ok_msg(b.finish_checked(), "valid chained memset/memcpy input");
 
     let (elided_fn, elided_count) =
-        eliminate_temp_bulk_copies(func.view().to_func_in(alloc), alloc)
-            .expect("eliminate_temp_bulk_copies succeeds");
+        must_ok_msg(
+            eliminate_temp_bulk_copies(func.view().to_func_in(alloc), alloc),
+            "eliminate_temp_bulk_copies succeeds",
+        );
     assert_eq!(elided_count, 2, "must elide both temp slots t1 and t2");
-    verify(elided_fn.view()).expect("elided function verifies");
+    must_ok_msg(verify(elided_fn.view()), "elided function verifies");
     assert_eq!(elided_fn.slots.len(), 1, "both 1024B temp slots must be removed");
 
     let ev = elided_fn.view();
@@ -985,24 +1001,25 @@ fn elides_chained_temp_memset_and_memcpy() {
     assert_eq!(memsets, 1, "must collapse to exactly 1 Op::Memset(out, fill, 1024)");
     assert_eq!(memcpys, 0, "no Op::Memcpy may remain");
     assert_eq!(memmoves, 0, "no Op::Memmove may remain");
-    let ms_idx = memset_inst.expect("memset present");
-    let ms_attrs = ev.mem_attrs(ms_idx).expect("memset must keep dst align");
+    let ms_idx = must_some_msg(memset_inst, "memset present");
+    let ms_attrs = must_some_msg(ev.mem_attrs(ms_idx), "memset must keep dst align");
     assert_eq!(ms_attrs.align, 2, "dst align must be preserved");
     assert_eq!(ms_attrs.src_align, 0, "memset src_align must be 0");
 
     // Also verify both pipeline entry points (`scalarize_small_memops` and `optimize_memssa`) hit it.
-    let via_scalarize = scalarize_small_memops(func.view(), alloc)
-        .expect("scalarize_small_memops succeeds")
-        .expect("scalarize_small_memops must elide chained temp memset");
-    verify(via_scalarize.view()).expect("scalarize output verifies");
+    let via_scalarize = must_some_msg(
+        must_ok_msg(scalarize_small_memops(func.view(), alloc), "scalarize_small_memops succeeds"),
+        "scalarize_small_memops must elide chained temp memset",
+    );
+    must_ok_msg(verify(via_scalarize.view()), "scalarize output verifies");
     assert_eq!(via_scalarize.slots.len(), 1);
     assert!(
         !(0..via_scalarize.view().len()).any(|i| via_scalarize.view().op(i) == Op::Memcpy),
         "scalarize_small_memops must eliminate all chained Op::Memcpy"
     );
 
-    let via_memssa = optimize_memssa(func.view(), alloc).expect("optimize_memssa succeeds");
-    verify(via_memssa.func.view()).expect("optimize_memssa output verifies");
+    let via_memssa = must_ok_msg(optimize_memssa(func.view(), alloc), "optimize_memssa succeeds");
+    must_ok_msg(verify(via_memssa.func.view()), "optimize_memssa output verifies");
     assert_eq!(via_memssa.stats.temp_copies_elided, 2);
     assert_eq!(via_memssa.func.slots.len(), 1);
     assert!(
@@ -1013,8 +1030,8 @@ fn elides_chained_temp_memset_and_memcpy() {
     let fuel = 50_000;
     for (byte_val, want_word) in [(0x00u8, 0x0000_0000u32), (0x5au8, 0x5a5a_5a5au32)] {
         let args = [Val::Int(u128::from(byte_val))];
-        let before = run_in(func.view(), &args, fuel, alloc).expect("eval before elision");
-        let after = run_in(ev, &args, fuel, alloc).expect("eval after elision");
+        let before = must_ok_msg(run_in(func.view(), &args, fuel, alloc), "eval before elision");
+        let after = must_ok_msg(run_in(ev, &args, fuel, alloc), "eval after elision");
         assert_eq!(before, after, "eval mismatch for fill={byte_val:#x}");
         let want = u128::from(want_word);
         assert!(
@@ -1068,11 +1085,11 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         let r0 = b.load(Ty::I64, Flags::NONE, p_dst, 0, MemAttrs::aligned(3));
         let r1 = b.load(Ty::I64, Flags::NONE, p_dst, 504, MemAttrs::aligned(3));
         b.ret(&[r0, r1]);
-        let func = b.finish_checked().expect("valid disjoint memcpy chain");
+        let func = must_ok_msg(b.finish_checked(), "valid disjoint memcpy chain");
 
-        let out = optimize_memssa(func.view(), alloc).expect("optimize_memssa succeeds");
+        let out = must_ok_msg(optimize_memssa(func.view(), alloc), "optimize_memssa succeeds");
         assert_eq!(out.stats.temp_copies_elided, 1);
-        verify(out.func.view()).expect("optimized disjoint copy verifies");
+        must_ok_msg(verify(out.func.view()), "optimized disjoint copy verifies");
         assert_eq!(out.func.slots.len(), 2, "temp slot t1 must be dropped");
 
         let ov = out.func.view();
@@ -1082,8 +1099,8 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         assert_eq!(memmoves, 0, "disjoint slots need not downgrade to Op::Memmove");
 
         let args = [Val::Int(0x1122_3344_5566_7788), Val::Int(0x99aa_bbcc_ddee_ff00)];
-        let before = run_in(func.view(), &args, fuel, alloc).expect("eval disjoint before");
-        let after = run_in(ov, &args, fuel, alloc).expect("eval disjoint after");
+        let before = must_ok_msg(run_in(func.view(), &args, fuel, alloc), "eval disjoint before");
+        let after = must_ok_msg(run_in(ov, &args, fuel, alloc), "eval disjoint after");
         assert_eq!(before, after);
         assert!(matches!(
             after,
@@ -1111,19 +1128,19 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         b.bulk(Op::Memcpy, Flags::NONE, p_t1, src, n512, w_attrs);
         b.bulk(Op::Memcpy, Flags::NONE, dst, p_t1, n512, r_attrs);
         b.ret(&[]);
-        let func = b.finish_checked().expect("valid external param copy");
+        let func = must_ok_msg(b.finish_checked(), "valid external param copy");
 
         let (opt, elided) =
-            eliminate_temp_bulk_copies(func, alloc).expect("elide external param copy");
+            must_ok_msg(eliminate_temp_bulk_copies(func, alloc), "elide external param copy");
         assert_eq!(elided, 1);
-        verify(opt.view()).expect("external param memmove verifies");
+        must_ok_msg(verify(opt.view()), "external param memmove verifies");
         assert!(opt.slots.is_empty(), "temp slot t1 must be dropped");
 
         let ov = opt.view();
         let memcpys = (0..ov.len()).filter(|&i| ov.op(i) == Op::Memcpy).count();
-        let mm_idx = (0..ov.len()).find(|&i| ov.op(i) == Op::Memmove).expect("must emit Memmove");
+        let mm_idx = must_some_msg((0..ov.len()).find(|&i| ov.op(i) == Op::Memmove), "must emit Memmove");
         assert_eq!(memcpys, 0, "potentially aliasing external params must use Op::Memmove");
-        let attrs = ov.mem_attrs(mm_idx).expect("must preserve alignments");
+        let attrs = must_some_msg(ov.mem_attrs(mm_idx), "must preserve alignments");
         assert_eq!(attrs.align, 1, "must keep dst align from reader");
         assert_eq!(attrs.src_align, 2, "must keep src align from writer");
     }
@@ -1156,17 +1173,19 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         b.bulk(Op::Memcpy, Flags::NONE, p_dst, p_t1, n512, al8);
         let out_v = b.load(Ty::I64, Flags::NONE, p_dst, 0, MemAttrs::aligned(3));
         b.ret(&[out_v]);
-        let func = b.finish_checked().expect("valid intervening-store input");
+        let func = must_ok_msg(b.finish_checked(), "valid intervening-store input");
 
         let (opt, elided) =
-            eliminate_temp_bulk_copies(func.view().to_func_in(alloc), alloc)
-                .expect("pass succeeds on intervening store");
+            must_ok_msg(
+                eliminate_temp_bulk_copies(func.view().to_func_in(alloc), alloc),
+                "pass succeeds on intervening store",
+            );
         assert_eq!(elided, 0, "intervening store between memcpys must block elision");
         let memcpys = (0..opt.view().len()).filter(|&i| opt.view().op(i) == Op::Memcpy).count();
         assert_eq!(memcpys, 2, "both Op::Memcpys must remain");
 
         let args = [Val::Int(0xaaaa), Val::Int(0xbbbb)];
-        let after = run_in(opt.view(), &args, fuel, alloc).expect("eval intervening store");
+        let after = must_ok_msg(run_in(opt.view(), &args, fuel, alloc), "eval intervening store");
         assert!(
             matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0xaaaa)]),
             "must observe pre-store snapshot 0xaaaa, got {after:?}"
@@ -1192,10 +1211,10 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         b.bulk(Op::Memcpy, Flags::NONE, dst, p_t1, n512, al8);
         b.call(Flags::NONE, sink, sink_sig, &[p_t1]);
         b.ret(&[]);
-        let func = b.finish_checked().expect("valid escaping-slot input");
+        let func = must_ok_msg(b.finish_checked(), "valid escaping-slot input");
 
         let (opt, elided) =
-            eliminate_temp_bulk_copies(func, alloc).expect("pass succeeds on escaping slot");
+            must_ok_msg(eliminate_temp_bulk_copies(func, alloc), "pass succeeds on escaping slot");
         assert_eq!(elided, 0, "escaping temp slot must not be elided");
         let memcpys = (0..opt.view().len()).filter(|&i| opt.view().op(i) == Op::Memcpy).count();
         assert_eq!(memcpys, 2, "both Op::Memcpys must remain when slot escapes");
@@ -1222,10 +1241,10 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         b.bulk(Op::Memcpy, Flags::NONE, p_t2, src, n512, al8);
         b.bulk(Op::Memcpy, Flags::VOLATILE, dst, p_t2, n512, al8);
         b.ret(&[]);
-        let func = b.finish_checked().expect("valid volatile bulk input");
+        let func = must_ok_msg(b.finish_checked(), "valid volatile bulk input");
 
         let (opt, elided) =
-            eliminate_temp_bulk_copies(func, alloc).expect("pass succeeds on volatile bulk");
+            must_ok_msg(eliminate_temp_bulk_copies(func, alloc), "pass succeeds on volatile bulk");
         assert_eq!(elided, 0, "volatile bulk ops must not be elided");
         let memsets = (0..opt.view().len()).filter(|&i| opt.view().op(i) == Op::Memset).count();
         let memcpys = (0..opt.view().len()).filter(|&i| opt.view().op(i) == Op::Memcpy).count();
@@ -1252,15 +1271,15 @@ fn memssa_pointer_vector_store_clobbers_upper_lane() {
     let bv = b.param(Ty::PTR);
     let s = b.slot(16, 4, SlotKind::Named);
     let p = b.slot_addr(s);
-    let ptr2_ty = Ty::vector(crate::Scalar::Ptr, 2).unwrap();
+    let ptr2_ty = must_some_msg(Ty::vector(crate::Scalar::Ptr, 2), "valid vector type");
     let vec_b = b.convert(Op::Splat, Flags::NONE, ptr2_ty, bv);
     b.store(Flags::NONE, a, p, 8, MemAttrs::aligned(3));
     b.store(Flags::NONE, vec_b, p, 0, MemAttrs::aligned(4));
     let loaded = b.load(Ty::PTR, Flags::NONE, p, 8, MemAttrs::aligned(3));
     b.ret(&[loaded]);
-    let func = b.finish_checked().unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
 
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
     assert_eq!(
         out.stats.loads_forwarded, 0,
@@ -1283,15 +1302,15 @@ fn memssa_scalable_vector_store_clobbers_subsequent_load() {
     let one = b.iconst(Ty::I32, 1);
     let s = b.slot(64, 4, SlotKind::Named);
     let p = b.slot_addr(s);
-    let sve_ty = Ty::scalable(crate::Scalar::I32, 4).unwrap();
+    let sve_ty = must_some_msg(Ty::scalable(crate::Scalar::I32, 4), "valid vector type");
     let sv = b.convert(Op::Splat, Flags::NONE, sve_ty, x);
     b.store(Flags::NONE, one, p, 16, MemAttrs::aligned(2));
     b.store(Flags::NONE, sv, p, 0, MemAttrs::aligned(4));
     let loaded = b.load(Ty::I32, Flags::NONE, p, 16, MemAttrs::aligned(2));
     b.ret(&[loaded]);
-    let func = b.finish_checked().unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
 
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
     assert_eq!(
         out.stats.loads_forwarded, 0,
@@ -1322,9 +1341,9 @@ fn memssa_gpu_barrier_blocks_load_forwarding() {
     let second = b.load(Ty::I32, Flags::NONE, p, 4, MemAttrs::aligned(2));
     let sum = b.binary(Op::Add, Flags::NONE, first, second);
     b.ret(&[sum]);
-    let func = b.finish_checked().unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
 
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
     assert_eq!(
         out.stats.loads_forwarded, 0,
@@ -1352,9 +1371,9 @@ fn memssa_workgroup_shared_slot_does_not_forward_across_gpu_barrier() {
     b.gpu_barrier(barrier_flags, barrier_bits);
     let loaded = b.load(Ty::I32, Flags::NONE, p, 0, MemAttrs::aligned(2));
     b.ret(&[loaded]);
-    let func = b.finish_checked().unwrap();
+    let func = must_ok_msg(b.finish_checked(), "valid input");
 
-    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
     assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
     assert_eq!(
         out.stats.loads_forwarded, 0,

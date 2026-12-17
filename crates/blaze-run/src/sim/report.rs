@@ -22,6 +22,7 @@
 use blaze_sim::{Broke, Config as SimConfig, Tape, check};
 
 use super::{harness, key, oracle};
+use crate::test_support::{must_ok, must_some};
 use crate::guarded::GuardedVec;
 use crate::plan::{Address, Basis, Failure, Missed, NotKept, Outcome};
 use crate::report::{DEFAULT_SHOWN, Ending, Entry, Style, failure, summary};
@@ -63,7 +64,10 @@ fn findings() -> [Finding; 2] {
 
 fn render(style: Style, entries: &[Entry<'_>], flaky: &[Finding], filtered_out: u32) -> String {
     let mut out = String::new();
-    summary(&mut out, style, entries, filtered_out, flaky, blaze_own::testing::heap().alloc()).expect("the summary is written");
+    must_ok(
+        summary(&mut out, style, entries, filtered_out, flaky, blaze_own::testing::heap().alloc()),
+        "the summary is written",
+    );
     out
 }
 
@@ -144,7 +148,7 @@ fn the_summary_says_each_count() {
         )
     );
     // The first test line is the least path's: `a::g`, kept with no run.
-    let first = json.lines().next().expect("a first line");
+    let first = must_some(json.lines().next(), "a first line");
     assert!(first.starts_with("{\"event\":\"test\",\"test\":\"ce00"), "{first}");
     assert!(
         first.ends_with(
@@ -166,7 +170,7 @@ fn a_mebibyte_of_output_is_capped_with_the_cut_line() {
     };
     let ending = Ending { test: test_id(1), path: "m::b", failed, at: Some("src/lib.rs:3:5") };
     let mut text = String::new();
-    failure(&mut text, Style::text(80, false), &ending).expect("the failure is written");
+    must_ok(failure(&mut text, Style::text(80, false), &ending), "the failure is written");
     let mut want = String::from(
         "FAILED m::b after 0.012 s: panicked at src/lib.rs:3:5: boom\n\
          ---- m::b output: 1048576 bytes, the first 1032192 cut ----\n",
@@ -178,7 +182,7 @@ fn a_mebibyte_of_output_is_capped_with_the_cut_line() {
     assert_eq!(text, want);
 
     let mut json = String::new();
-    failure(&mut json, Style::json(), &ending).expect("the failure is written");
+    must_ok(failure(&mut json, Style::json(), &ending), "the failure is written");
     assert!(json.starts_with("{\"event\":\"failed\",\"test\":\"c9"), "{}", &json[..80]);
     assert!(json.contains(
         ",\"path\":\"m::b\",\"micros\":12000,\"ended\":\"panicked\",\"message\":\"boom\",\"at\":\"src/lib.rs:3:5\",\
@@ -196,8 +200,10 @@ fn a_mebibyte_of_output_is_capped_with_the_cut_line() {
         output: Captured::NONE,
     };
     let mut text = String::new();
-    failure(&mut text, Style::text(80, false), &Ending { test: test_id(1), path: "m::b", failed: killed, at: None })
-        .expect("the failure is written");
+    must_ok(
+        failure(&mut text, Style::text(80, false), &Ending { test: test_id(1), path: "m::b", failed: killed, at: None }),
+        "the failure is written",
+    );
     assert_eq!(text, "FAILED m::b after 60.000 s: was killed past its deadline, 60.000 s after its start\n");
 }
 
@@ -268,8 +274,10 @@ fn signal_failures_report_exact_signal_names_and_captured_output() {
             ended: Ended::Signal { number: i32::from(sig) },
             output: Captured::of([3; 32], b"captured before crash\n"),
         };
-        failure(&mut out, Style::text(80, false), &Ending { test: test_id(u64::from(sig)), path: "m::crash", failed, at: None })
-            .expect("signal failure");
+        must_ok(
+            failure(&mut out, Style::text(80, false), &Ending { test: test_id(u64::from(sig)), path: "m::crash", failed, at: None }),
+            "signal failure",
+        );
         assert!(
             out.contains(&format!("FAILED m::crash after 0.004 s: {expected}\n")),
             "signal {sig} live line mismatch:\n{out}"

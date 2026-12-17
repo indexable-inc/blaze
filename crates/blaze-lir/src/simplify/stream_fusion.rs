@@ -1129,6 +1129,7 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::fuse_streams;
+    use crate::simplify::sound_tests::{must_ok, must_some};
     use crate::{
         BlockKind, Flags, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
@@ -1155,8 +1156,8 @@ mod tests {
             let matched = b.icmp(crate::IntCond::Eq, tag, some);
             let diff = b.binary(Op::Xor, Flags::NONE, matched, matched);
             b.ret(&[diff]);
-            let original = b.finish_checked().unwrap();
-            let (_, folds, _, _) = super::fold_option_tags_and_branches(original.view(), TestHeap).unwrap();
+            let original = must_ok(b.finish_checked());
+            let (_, folds, _, _) = must_ok(super::fold_option_tags_and_branches(original.view(), TestHeap));
             assert_eq!(folds, u32::from(noundef));
         }
     }
@@ -1181,12 +1182,12 @@ mod tests {
             let c = b.param(Ty::I32);
             let sum = b.binary(Op::Add, Flags::NONE, a, c);
             b.ret(&[sum]);
-            let original = b.finish_checked().unwrap();
-            let (folded, changed) = super::fold_one_pure_filter_diamond(original.view(), TestHeap).unwrap();
+            let original = must_ok(b.finish_checked());
+            let (folded, changed) = must_ok(super::fold_one_pure_filter_diamond(original.view(), TestHeap));
             assert_eq!(changed, !direct);
             if changed {
                 let v = folded.view();
-                let frozen = (0..v.len()).find(|&i| v.op(i) == Op::Freeze).unwrap();
+                let frozen = must_some((0..v.len()).find(|&i| v.op(i) == Op::Freeze));
                 let mut selects = 0;
                 for i in (0..v.len()).filter(|&i| v.op(i) == Op::Select) {
                     let pos = super::to_idx(super::at(v.data, i));
@@ -1208,8 +1209,8 @@ mod tests {
         b.jump((exit, &[]));
         b.begin(exit);
         b.ret(&[]);
-        let mut original = b.finish_checked().unwrap();
-        *original.extra.first_mut().unwrap() = u32::MAX;
+        let mut original = must_ok(b.finish_checked());
+        *must_some(original.extra.first_mut()) = u32::MAX;
         assert!(matches!(fuse_streams(original.view(), TestHeap), Err(super::SimplifyError::Verify(_))));
     }
 
@@ -1251,13 +1252,13 @@ mod tests {
             let result = b.param(Ty::I32);
             b.ret(&[result]);
 
-            let original = b.finish_checked().unwrap();
-            let fused = fuse_streams(original.view(), TestHeap).unwrap();
+            let original = must_ok(b.finish_checked());
+            let fused = must_ok(fuse_streams(original.view(), TestHeap));
             assert_eq!(fused.stats.filter_diamonds_folded, 0);
             for (cond, want) in [(0, 7u32), (1, !7u32)] {
                 let args = [Val::Int(cond), Val::Int(7)];
                 for view in [original.view(), fused.func.view()] {
-                    let outcome = eval::run_in(view, &args, 64, TestHeap).unwrap();
+                    let outcome = must_ok(eval::run_in(view, &args, 64, TestHeap));
                     assert!(matches!(outcome, Outcome::Returned(vals)
                         if vals.as_slice() == [Val::Int(u128::from(want))]));
                 }
@@ -1287,11 +1288,11 @@ mod tests {
             b.begin(join);
             let result = b.param(Ty::I32);
             b.ret(&[result]);
-            let original = b.finish_checked().unwrap();
-            let fused = fuse_streams(original.view(), TestHeap).unwrap();
+            let original = must_ok(b.finish_checked());
+            let fused = must_ok(fuse_streams(original.view(), TestHeap));
             assert_eq!(fused.stats.filter_diamonds_folded, u32::from(noundef));
             let arg = if noundef { Val::Int(7) } else { Val::Uninit };
-            let outcome = eval::run_in(fused.func.view(), &[Val::Int(0), arg], 64, TestHeap).unwrap();
+            let outcome = must_ok(eval::run_in(fused.func.view(), &[Val::Int(0), arg], 64, TestHeap));
             assert!(matches!(outcome, Outcome::Returned(vals) if vals.as_slice() == [Val::Int(0)]));
         }
     }
@@ -1328,10 +1329,10 @@ mod tests {
             b.begin(exit);
             let value = b.param(Ty::I32);
             b.ret(&[value]);
-            let original = b.finish_checked().unwrap();
-            let fused = fuse_streams(original.view(), TestHeap).unwrap();
+            let original = must_ok(b.finish_checked());
+            let fused = must_ok(fuse_streams(original.view(), TestHeap));
             assert_eq!(fused.stats.filter_diamonds_folded, u32::from(!pass_uninit));
-            let outcome = eval::run_in(fused.func.view(), &[], 64, TestHeap).unwrap();
+            let outcome = must_ok(eval::run_in(fused.func.view(), &[], 64, TestHeap));
             assert!(matches!(outcome, Outcome::Returned(vals) if vals.as_slice() == [Val::Int(7)]));
         }
     }

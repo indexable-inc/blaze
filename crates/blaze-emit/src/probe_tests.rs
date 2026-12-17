@@ -12,6 +12,7 @@
 //! process whose thread runs on a stack with a guard and a canary under it
 //! (`the_guard_stops_a_320_kib_frame`).
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use std::alloc::Global;
 
 use blaze_lir::{
@@ -62,11 +63,11 @@ fn framed(slot: u32) -> Func<Global> {
     b.begin(entry);
     let _slot = b.slot(slot, 4, SlotKind::Temp);
     b.ret(&[]);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 fn word(code: &[u8], at: u64) -> u32 {
-    let at = usize::try_from(at).unwrap();
+    let at = must_ok(usize::try_from(at));
     u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]])
 }
 
@@ -109,7 +110,7 @@ fn walk(code: &[u8], entry: u64) -> Walk {
         } else if w == 0xf900_03ff {
             touched.push(sp);
         } else if w & 0xffc0_03ff == 0xd140_0231 {
-            x17 = x17.checked_sub(u64::from((w >> 10) & 0xfff) << 12).expect("the tail's count never goes below zero");
+            x17 = must_some_msg(x17.checked_sub(u64::from((w >> 10) & 0xfff) << 12), "the tail's count never goes below zero");
         } else if w & 0xffc0_03ff == 0xf140_023f {
             hs = x17 >= u64::from((w >> 10) & 0xfff) << 12;
         } else if w & 0xff00_001f == 0x5400_0002 {
@@ -137,15 +138,15 @@ fn walk(code: &[u8], entry: u64) -> Walk {
 #[test]
 fn a_1_mib_frame_touches_each_4096_bytes() {
     // 4080: frame 4080 (`ret` takes 0 cell bytes), 16 + 4080 = 4096, at the bound: no probe.
-    let code = emitted(framed(4080).view(), &[]).expect("emits");
+    let code = must_ok_msg(emitted(framed(4080).view(), &[]), "emits");
     let bytes = &code.bytes;
     assert_eq!(word(bytes, FRAME_AT), enc::sub_imm(SP, SP, 0, true), "a 4080-byte frame keeps its first `sub`");
     assert_eq!(word(bytes, FRAME_AT + 4), enc::sub_imm(SP, SP, 4080, false), "a 4080-byte frame keeps its second `sub`");
 
     let entry: u64 = 1 << 40;
     for slot in [4096u32, 8192, (1 << 20) - 16, 1 << 20] {
-        let frame = crate::scalar::align_u64(u64::from(slot), 16).expect("a u32 slot fits a u64 frame");
-        let code = emitted(framed(slot).view(), &[]).expect("emits");
+        let frame = must_some_msg(crate::scalar::align_u64(u64::from(slot), 16), "a u32 slot fits a u64 frame");
+        let code = must_ok_msg(emitted(framed(slot).view(), &[]), "emits");
         let bytes = &code.bytes;
         let first = word(bytes, FRAME_AT);
         assert_eq!(first & 0xfc00_0000, 0x1400_0000, "a {frame}-byte frame's prologue word is a `b`: {first:#010x}");
@@ -159,10 +160,10 @@ fn a_1_mib_frame_touches_each_4096_bytes() {
             let gap = above - (below + 8);
             assert!(gap < STEP, "a {frame}-byte frame leaves {gap} bytes untouched between writes at {above:#x} and {below:#x}");
         }
-        let last = *walk.touched.last().expect("the `stp` wrote");
+        let last = *must_some_msg(walk.touched.last(), "the `stp` wrote");
         let rest = last - walk.sp;
         assert!(rest < STEP, "a {frame}-byte frame leaves {rest} bytes untouched under its last write");
-        assert!(u64::try_from(walk.touched.len()).unwrap() >= frame / STEP, "a {frame}-byte frame touches each step");
+        assert!(must_ok(u64::try_from(walk.touched.len())) >= frame / STEP, "a {frame}-byte frame touches each step");
     }
     println!("a 1 MiB frame touches each 4096 bytes");
 }
@@ -204,31 +205,30 @@ fn the_guard_stops_a_320_kib_frame() {
     }
 
     let path = std::env::temp_dir().join(format!("blaze-emit-probe-canary-{}", std::process::id()));
-    let file = std::fs::File::create_new(&path).expect("a fresh canary file");
+    let file = must_ok_msg(std::fs::File::create_new(&path), "a fresh canary file");
     let canary_file = Canary(path);
-    file.set_len(u64::try_from(native::CANARY).unwrap()).expect("zero-filled canary");
+    must_ok_msg(file.set_len(must_ok(u64::try_from(native::CANARY))), "zero-filled canary");
     drop(file);
-    let exe = std::env::current_exe().expect("the test binary's path");
-    let mut child = Command::new(&exe)
+    let exe = must_ok_msg(std::env::current_exe(), "the test binary's path");
+    let mut child = must_ok_msg(Command::new(&exe)
         .args(["--exact", "probe_tests::the_guard_stops_a_320_kib_frame", "--test-threads=1"])
         .env(PROBE_CHILD, &canary_file.0)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .expect("the child starts");
+        .spawn(), "the child starts");
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = child.try_wait().expect("the child is waited on") {
+        if let Some(status) = must_ok_msg(child.try_wait(), "the child is waited on") {
             break status;
         }
         if Instant::now() > deadline {
-            child.kill().expect("stop the overdue child");
-            child.wait().expect("reap the overdue child");
+            must_ok_msg(child.kill(), "stop the overdue child");
+            must_ok_msg(child.wait(), "reap the overdue child");
             panic!("the probe child ran past its 60 s deadline");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let canary = std::fs::read(&canary_file.0).expect("the canary file reads back");
+    let canary = must_ok_msg(std::fs::read(&canary_file.0), "the canary file reads back");
     drop(canary_file);
     let written = canary.iter().filter(|&&b| b != 0).count();
     assert_eq!(written, 0, "{written} bytes of the mapping under the guard were written (the frame stepped over it); the child ended {status:?}");
@@ -241,6 +241,7 @@ fn the_guard_stops_a_320_kib_frame() {
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 mod native {
+    use crate::test_support::{must_ok, must_ok_msg};
     use core::ffi::{c_int, c_void};
     use core::ptr;
     use std::alloc::Global;
@@ -379,17 +380,17 @@ mod native {
 
     /// The child's work (see the test's doc). Returns only if the function returned: no fault.
     pub(super) fn child(path: &std::ffi::OsStr) {
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(path).expect("the canary file opens");
-        assert_eq!(file.metadata().expect("canary size").len(), u64::try_from(CANARY).unwrap());
+        let file = must_ok_msg(std::fs::OpenOptions::new().read(true).write(true).open(path), "the canary file opens");
+        assert_eq!(must_ok_msg(file.metadata(), "canary size").len(), must_ok(u64::try_from(CANARY)));
         // SAFETY: getpagesize takes no arguments and has no preconditions.
         let page = unsafe { getpagesize() };
         assert!(matches!(page, 4096 | 16384 | 65536), "unsupported page size {page}");
         // A 64 KiB Linux page would round mprotect up into the bottom of the stack.
         // Keep the stack top fixed so an unprobed store still falls in the canary.
-        let guard_len = GUARD.max(usize::try_from(page).unwrap());
+        let guard_len = GUARD.max(must_ok(usize::try_from(page)));
         let stack_len = STACK + GUARD - guard_len;
         let total = CANARY + GUARD + STACK + ALT_STACK;
-        let code = emitted(storing().view(), &[]).expect("emits");
+        let code = must_ok_msg(emitted(storing().view(), &[]), "emits");
         let exec = run::place(&code, |_| unreachable!());
         // SAFETY: anonymous private mapping of a fresh range, without a fixed address.
         let base = unsafe { mmap(ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };

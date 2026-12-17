@@ -75,6 +75,25 @@ mod offer_tests;
 #[cfg(test)]
 mod serve_loop_tests;
 
+#[cfg(test)]
+mod test_support {
+    #[track_caller]
+    pub(super) fn must_ok<#[blaze::linear] T, E: core::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
+        match res {
+            Ok(value) => value,
+            Err(error) => panic!("{msg}: {error:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub(super) fn must_some<#[blaze::linear] T>(res: Option<T>, msg: &str) -> T {
+        match res {
+            Some(value) => value,
+            None => panic!("{msg}"),
+        }
+    }
+}
+
 use core::fmt;
 
 use blaze_hex::Hex;

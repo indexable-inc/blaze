@@ -676,7 +676,8 @@ fn is_acyclic_kahn<A: Allocator>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{Flags, FnSummary, Op, Ty};
+    use crate::tests::{must_ok, must_ok_msg};
     use crate::{
         BlockKind,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -692,7 +693,7 @@ mod tests {
         b.begin(entry);
         let sp = b.machine(Op::StackPointer);
         b.ret(&[sp]);
-        let func = b.finish_checked().expect("stack pointer body builds");
+        let func = must_ok_msg(b.finish_checked(), "stack pointer body builds");
         assert!(FnSummary::compute(func.view(), &TestHeap).has_forbidden_ops);
     }
 
@@ -707,7 +708,7 @@ mod tests {
         let p = b.param(Ty::PTR);
         let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::default());
         b.ret(&[v]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let sum = FnSummary::compute(func.view(), &TestHeap);
         assert_eq!(sum.escape_mask, 0);
@@ -733,7 +734,7 @@ mod tests {
         let out = b2.param(Ty::PTR);
         b2.store(Flags::NONE, p0, out, 0, MemAttrs::default());
         b2.ret(&[]);
-        let func2 = b2.finish_checked().unwrap();
+        let func2 = must_ok(b2.finish_checked());
 
         let sum2 = FnSummary::compute(func2.view(), &TestHeap);
         assert_eq!(sum2.escape_mask & 1, 1, "stored pointer param 0 must be marked escaping");

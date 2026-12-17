@@ -1001,7 +1001,7 @@ impl<A: Allocator> CfgAnalysis<A> {
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{AllPreds, Block, CfgAnalysis, NONE, Ty, u32_ix, usize_u32};
     use crate::{
         Flags, IntCond, Op,
         builder::{Builder, Full, Param, Variadic},

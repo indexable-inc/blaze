@@ -5788,10 +5788,16 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{
+        VectorizeOutput, auto_vectorize_loops, auto_vectorize_loops_with_width, elem_shift_of,
+        match_ptr_iv_addr, match_unit_stride_addr, scratch_filled, supported_elem, to_idx, to_u32,
+        vectorize_iv_div_loops,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_some};
     use crate::{
+        Block, Flags, Func, IntCond, Op, Ty, verify,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
-        func::Conv,
+        func::{BlockKind, Conv},
     };
 
     #[test]
@@ -5813,7 +5819,7 @@ mod tests {
         let wide = b.binary(Op::Shl, Flags::NONE, wide_i, two64);
         let good = b.ptr_add(Flags::NONE, ptr, wide);
         b.ret(&[good]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         let blocks = scratch_filled(view.len(), 0u32, blaze_own::testing::heap().alloc());
         let address = |p| match_unit_stride_addr(&view, p, 0, i.0, 2, |_| false, &blocks);
@@ -5834,15 +5840,15 @@ mod tests {
         let n = b.param(Ty::I64);
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
-        let shift = b.iconst(Ty::I64, u128::from(elem_shift_of(ty).unwrap()));
+        let shift = b.iconst(Ty::I64, u128::from(must_some(elem_shift_of(ty))));
         let init = if ty.is_float() { b.fconst(ty, 0) } else { b.iconst(ty, 0) };
         // Keep vector operands outside the loop so only the effect can block vectorization.
         let stores = effect.filter(|op| matches!(*op, Op::MaskedStore | Op::Scatter)).map(|op| {
             let yes = b.iconst(Ty::I1, 1);
-            let mask = b.convert(Op::Splat, Flags::NONE, Ty::vector(Scalar::I1, 2).unwrap(), yes);
-            let value = b.convert(Op::Splat, Flags::NONE, Ty::vector(Scalar::I64, 2).unwrap(), zero);
+            let mask = b.convert(Op::Splat, Flags::NONE, must_some(Ty::vector(Scalar::I1, 2)), yes);
+            let value = b.convert(Op::Splat, Flags::NONE, must_some(Ty::vector(Scalar::I64, 2)), zero);
             let dst = if op == Op::Scatter {
-                b.convert(Op::Splat, Flags::NONE, Ty::vector(Scalar::Ptr, 2).unwrap(), ptr)
+                b.convert(Op::Splat, Flags::NONE, must_some(Ty::vector(Scalar::Ptr, 2)), ptr)
             } else {
                 ptr
             };
@@ -5871,9 +5877,9 @@ mod tests {
         b.jump((header, &[next, sum]));
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
-        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let func = must_ok(b.finish_checked());
+        let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+        must_ok(verify(out.func.view()));
         out
     }
 
@@ -5906,7 +5912,7 @@ mod tests {
                 let out = vectorize_sum(ty, flags, None);
                 assert_eq!(out.stats.loops_vectorized, 1);
                 let v = out.func.view();
-                let splat = (0..v.len()).find(|&k| v.op(k) == Op::Splat && Ty(v.tys[k]).lane() == ty).unwrap();
+                let splat = must_some((0..v.len()).find(|&k| v.op(k) == Op::Splat && Ty(v.tys[k]).lane() == ty));
                 let scalar = to_idx(v.data[splat]);
                 if ty == Ty::F32 {
                     assert_eq!(v.op(scalar), Op::Fconst);
@@ -5974,12 +5980,12 @@ mod tests {
         b.jump((header, &[next, min_next, max_next, count_next]));
         b.begin(exit);
         b.ret(&[min, max, count]);
-        let func = b.finish_checked().unwrap();
-        let mut out = auto_vectorize_loops(func.view(), alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let mut out = must_ok(auto_vectorize_loops(func.view(), alloc));
         assert_eq!(out.stats.loops_vectorized, 1);
-        legalize(&mut out.func, &NoRoutines, alloc).unwrap();
+        must_ok(legalize(&mut out.func, &NoRoutines, alloc));
         for view in [func.view(), out.func.view()] {
-            let Outcome::Returned(result) = eval::run_in(view, &[], 200_000, TestHeap).unwrap() else {
+            let Outcome::Returned(result) = must_ok(eval::run_in(view, &[], 200_000, TestHeap)) else {
                 panic!("byte reductions did not return");
             };
             assert_eq!(result.as_slice(), &[Val::Int(0), Val::Int(255), Val::Int(255)]);
@@ -6003,7 +6009,7 @@ mod tests {
         let good = b.ptr_add(Flags::NONE, ptr, off);
         let bad = b.ptr_add(Flags::NONE, ptr, overlap);
         b.ret(&[good]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         let blocks = scratch_filled(view.len(), 0u32, blaze_own::testing::heap().alloc());
         let address = |p, delta| match_unit_stride_addr(&view, p, delta, i.0, 3, |_| false, &blocks);
@@ -6042,9 +6048,9 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         let has_reduce_add = (0..v.len()).any(|i| v.op(i) == Op::ReduceAdd);
@@ -6090,9 +6096,9 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         let vec_stores = (0..v.len())
@@ -6142,13 +6148,13 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let erased = Erased::new(TestHeap);
-        let ae1 = aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()).unwrap();
-        let (hoisted, _) = hoist_loop_invariants(ae1.func.view(), TestHeap).unwrap();
-        let opt = aegraph_optimize(hoisted.view(), AegraphOpts::new(true), erased.handle()).unwrap();
-        let vec = vectorize_iv_div_loops(opt.func.view(), TestHeap).unwrap();
+        let ae1 = must_ok(aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()));
+        let (hoisted, _) = must_ok(hoist_loop_invariants(ae1.func.view(), TestHeap));
+        let opt = must_ok(aegraph_optimize(hoisted.view(), AegraphOpts::new(true), erased.handle()));
+        let vec = must_ok(vectorize_iv_div_loops(opt.func.view(), TestHeap));
         assert_eq!(vec.stats.loops_vectorized, 1);
         let v = vec.func.view();
         assert!(
@@ -6157,10 +6163,10 @@ mod tests {
         );
 
         for &nv in &[0u128, 1, 7, 8, 15, 16, 17, 31, 32, 33, 100] {
-            let Outcome::Returned(orig) = eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap).unwrap() else {
+            let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 20_000, TestHeap)) else {
                 panic!("orig eval");
             };
-            let Outcome::Returned(got) = eval::run_in(vec.func.view(), &[Val::Int(nv)], 20_000, TestHeap).unwrap() else {
+            let Outcome::Returned(got) = must_ok(eval::run_in(vec.func.view(), &[Val::Int(nv)], 20_000, TestHeap)) else {
                 panic!("vec eval");
             };
             assert_eq!(orig, got, "vectorize_iv_div_loops mismatch at n={nv}");
@@ -6213,16 +6219,16 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::F32);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let erased = Erased::new(TestHeap);
-        let opt = aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()).unwrap();
+        let opt = must_ok(aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()));
         assert!(
             (0..opt.func.view().len()).any(|idx| opt.func.view().op(idx) == Op::Fma),
             "expected egraph to contract fadd(fmul) into Op::Fma"
         );
-        let out = auto_vectorize_loops(opt.func.view(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(auto_vectorize_loops(opt.func.view(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         let vec_fmas = (0..v.len()).filter(|&k| v.op(k) == Op::Fma && Ty(v.tys[k]).is_vector()).count();
@@ -6274,10 +6280,10 @@ mod tests {
         b.jump((header, &[i2]));
         b.begin(exit);
         b.ret(&[]);
-        let saxpy = b.finish_checked().unwrap();
+        let saxpy = must_ok(b.finish_checked());
 
-        let saxpy_out = auto_vectorize_loops(saxpy.view(), TestHeap).unwrap();
-        verify(saxpy_out.func.view()).unwrap();
+        let saxpy_out = must_ok(auto_vectorize_loops(saxpy.view(), TestHeap));
+        must_ok(verify(saxpy_out.func.view()));
         assert_eq!(saxpy_out.stats.loops_vectorized, 1);
         let sv = saxpy_out.func.view();
         assert_eq!(
@@ -6358,12 +6364,12 @@ mod tests {
         m.jump((h_i, &[mi2]));
         m.begin(exit);
         m.ret(&[]);
-        let matmul = m.finish_checked().unwrap();
+        let matmul = must_ok(m.finish_checked());
 
         let erased = Erased::new(TestHeap);
-        let mat_opt = aegraph_optimize(matmul.view(), AegraphOpts::new(true), erased.handle()).unwrap();
-        let mat_out = auto_vectorize_loops(mat_opt.func.view(), TestHeap).unwrap();
-        verify(mat_out.func.view()).unwrap();
+        let mat_opt = must_ok(aegraph_optimize(matmul.view(), AegraphOpts::new(true), erased.handle()));
+        let mat_out = must_ok(auto_vectorize_loops(mat_opt.func.view(), TestHeap));
+        must_ok(verify(mat_out.func.view()));
         assert_eq!(mat_out.stats.loops_vectorized, 1);
         let mv = mat_out.func.view();
         assert_eq!(
@@ -6416,10 +6422,10 @@ mod tests {
         b.jump((header, &[i2]));
         b.begin(exit);
         b.ret(&[]);
-        let clamp = b.finish_checked().unwrap();
+        let clamp = must_ok(b.finish_checked());
 
-        let clamp_out = auto_vectorize_loops(clamp.view(), TestHeap).unwrap();
-        verify(clamp_out.func.view()).unwrap();
+        let clamp_out = must_ok(auto_vectorize_loops(clamp.view(), TestHeap));
+        must_ok(verify(clamp_out.func.view()));
         assert_eq!(clamp_out.stats.loops_vectorized, 1);
         let cv = clamp_out.func.view();
         assert_eq!((0..cv.len()).filter(|&k| cv.op(k) == Op::Smax && Ty(cv.tys[k]).is_vector()).count(), 4);
@@ -6464,10 +6470,10 @@ mod tests {
         r.begin(exit);
         let rres = r.param(Ty::I32);
         r.ret(&[rres]);
-        let smax_red = r.finish_checked().unwrap();
+        let smax_red = must_ok(r.finish_checked());
 
-        let smax_out = auto_vectorize_loops(smax_red.view(), TestHeap).unwrap();
-        verify(smax_out.func.view()).unwrap();
+        let smax_out = must_ok(auto_vectorize_loops(smax_red.view(), TestHeap));
+        must_ok(verify(smax_out.func.view()));
         assert_eq!(smax_out.stats.loops_vectorized, 1);
         let rv = smax_out.func.view();
         assert!((0..rv.len()).any(|k| rv.op(k) == Op::ReduceSmax), "expected ReduceSmax horizontal reduction");
@@ -6506,9 +6512,9 @@ mod tests {
         b64.jump((header, &[i64_n]));
         b64.begin(exit);
         b64.ret(&[]);
-        let clamp64 = b64.finish_checked().unwrap();
+        let clamp64 = must_ok(b64.finish_checked());
 
-        let clamp64_out = auto_vectorize_loops(clamp64.view(), TestHeap).unwrap();
+        let clamp64_out = must_ok(auto_vectorize_loops(clamp64.view(), TestHeap));
         assert_eq!(clamp64_out.stats.loops_vectorized, 0, "i64 Smin must not vectorize on NEON");
     }
 
@@ -6560,10 +6566,10 @@ mod tests {
         b.jump((header, &[i2]));
         b.begin(exit);
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         let vec_loads = (0..v.len()).filter(|&k| v.op(k) == Op::Load && Ty(v.tys[k]).is_vector()).count();
@@ -6601,8 +6607,8 @@ mod tests {
         for k in 0..36u32 {
             let va = b.iconst(Ty::I32, u128::from(k.wrapping_mul(7).wrapping_add(3)));
             let vb = b.iconst(Ty::I32, u128::from(k.wrapping_mul(11).wrapping_sub(5)));
-            b.store(Flags::NONE, va, pa, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
-            b.store(Flags::NONE, vb, pb, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            b.store(Flags::NONE, va, pa, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
+            b.store(Flags::NONE, vb, pb, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
         }
         let z32 = b.iconst(Ty::I32, 0);
         let two = b.iconst(Ty::I64, 2);
@@ -6629,10 +6635,10 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I32);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         // `vec_loop` is block 2: carries 2 running `Ty::PTR` params + 4 `<4 x i32>` accumulators = 6 params,
@@ -6649,10 +6655,10 @@ mod tests {
         // equivalence on all sub-vector boundary cases (`nv - s < 16`, including nonzero `start`)!
         for &(s, nv) in &[(0u128, 0u128), (0, 1), (0, 3), (0, 15), (3, 3), (3, 18)] {
             let args = [Val::Int(s), Val::Int(nv)];
-            let Outcome::Returned(orig) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                 panic!("orig dot_i32 eval");
             };
-            let Outcome::Returned(got) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+            let Outcome::Returned(got) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                 panic!("vec dot_i32 eval");
             };
             assert_eq!(orig, got, "dot_i32 pointer-induction mismatch at start={s}, n={nv}");
@@ -6698,10 +6704,10 @@ mod tests {
         b.jump((header, &[i2]));
         b.begin(exit);
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         // `vec_loop` (block 2) carries ONLY 2 `Ty::PTR` params (load(y) & store(y) share ONE stream!)
@@ -6719,8 +6725,8 @@ mod tests {
     #[test]
     fn auto_vectorizes_count_lt_u32_pointer_iv_and_counted_iv_widening_u64() {
         use crate::ty::Scalar;
-        let v4i32 = Ty::vector(Scalar::I32, 4).unwrap();
-        let v4i1 = Ty::vector(Scalar::I1, 4).unwrap();
+        let v4i32 = must_some(Ty::vector(Scalar::I32, 4));
+        let v4i1 = must_some(Ty::vector(Scalar::I1, 4));
 
         // 1. Pointer-IV `count_lt_u32`: `for &x in xs { if x < thresh { c += 1; } }` with `Select(cond, 1u64, 0u64)`.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -6758,10 +6764,10 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func_ptr = b.finish_checked().unwrap();
+        let func_ptr = must_ok(b.finish_checked());
 
-        let out_ptr = auto_vectorize_loops(func_ptr.view(), TestHeap).unwrap();
-        verify(out_ptr.func.view()).unwrap();
+        let out_ptr = must_ok(auto_vectorize_loops(func_ptr.view(), TestHeap));
+        must_ok(verify(out_ptr.func.view()));
         assert_eq!(out_ptr.stats.loops_vectorized, 1);
         let vp = out_ptr.func.view();
         assert_eq!(
@@ -6825,10 +6831,10 @@ mod tests {
         c.begin(cexit);
         let cres = c.param(Ty::I64);
         c.ret(&[cres]);
-        let func_cnt = c.finish_checked().unwrap();
+        let func_cnt = must_ok(c.finish_checked());
 
-        let out_cnt = auto_vectorize_loops(func_cnt.view(), TestHeap).unwrap();
-        verify(out_cnt.func.view()).unwrap();
+        let out_cnt = must_ok(auto_vectorize_loops(func_cnt.view(), TestHeap));
+        must_ok(verify(out_cnt.func.view()));
         assert_eq!(out_cnt.stats.loops_vectorized, 1);
         let vc = out_cnt.func.view();
         assert_eq!((0..vc.len()).filter(|&k| vc.op(k) == Op::Sub && Ty(vc.tys[k]) == v4i32).count(), 4);
@@ -6837,7 +6843,7 @@ mod tests {
     #[test]
     fn auto_vectorizes_sum_u64_pointer_iv_4x_unrolled_and_verifies() {
         use crate::ty::Scalar;
-        let v2i64 = Ty::vector(Scalar::I64, 2).unwrap();
+        let v2i64 = must_some(Ty::vector(Scalar::I64, 2));
 
         // Pointer-IV `sum_u64` with `Eq` swapped exit (`if p == end { break }`), `p += 8`.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -6871,10 +6877,10 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         assert_eq!(
@@ -6892,9 +6898,9 @@ mod tests {
     #[test]
     fn auto_vectorizes_exact_slice_iter_sum_u64_and_count_lt_u32_select_add() {
         use crate::ty::Scalar;
-        let v2i64 = Ty::vector(Scalar::I64, 2).unwrap();
-        let v4i32 = Ty::vector(Scalar::I32, 4).unwrap();
-        let v4i1 = Ty::vector(Scalar::I1, 4).unwrap();
+        let v2i64 = must_some(Ty::vector(Scalar::I64, 2));
+        let v4i32 = must_some(Ty::vector(Scalar::I32, 4));
+        let v4i1 = must_some(Ty::vector(Scalar::I1, 4));
 
         // 1. Exact post-inlining `slice::Iter` `sum_u64`:
         //    - `end = PtrAdd(INBOUNDS, xs_ptr, Shl(xs_len, 3))`
@@ -6936,10 +6942,10 @@ mod tests {
         s.begin(sexit);
         let sres = s.param(Ty::I64);
         s.ret(&[sres]);
-        let sum_func = s.finish_checked().unwrap();
+        let sum_func = must_ok(s.finish_checked());
 
-        let sum_out = auto_vectorize_loops(sum_func.view(), TestHeap).unwrap();
-        verify(sum_out.func.view()).unwrap();
+        let sum_out = must_ok(auto_vectorize_loops(sum_func.view(), TestHeap));
+        must_ok(verify(sum_out.func.view()));
         assert_eq!(sum_out.stats.loops_vectorized, 1);
         let sv = sum_out.func.view();
         assert_eq!(
@@ -7015,13 +7021,13 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         for invert_select in [false, true] {
             let func = build_count_select(invert_select, false);
-            let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+            must_ok(verify(out.func.view()));
             assert_eq!(
                 out.stats.loops_vectorized, 1,
                 "count_lt_u32 Select(cond, Add(acc, 1), acc) must vectorize (invert={invert_select})"
@@ -7053,7 +7059,7 @@ mod tests {
 
         // Negative control: extra side use of `acc + 1` must NOT vectorize as `CountCond`.
         let bad_side_use = build_count_select(false, true);
-        let bad_out = auto_vectorize_loops(bad_side_use.view(), TestHeap).unwrap();
+        let bad_out = must_ok(auto_vectorize_loops(bad_side_use.view(), TestHeap));
         assert_eq!(bad_out.stats.loops_vectorized, 0);
 
         // 3. Guarded `PreTerm::Br` entry (`if ptr != end { hdr } else { exit(0) }`) on `sum_u64`.
@@ -7089,10 +7095,10 @@ mod tests {
         g.begin(gexit);
         let gres = g.param(Ty::I64);
         g.ret(&[gres]);
-        let guarded_func = g.finish_checked().unwrap();
+        let guarded_func = must_ok(g.finish_checked());
 
-        let guarded_out = auto_vectorize_loops(guarded_func.view(), TestHeap).unwrap();
-        verify(guarded_out.func.view()).unwrap();
+        let guarded_out = must_ok(auto_vectorize_loops(guarded_func.view(), TestHeap));
+        must_ok(verify(guarded_out.func.view()));
         assert_eq!(guarded_out.stats.loops_vectorized, 1);
         let gv = guarded_out.func.view();
         assert_eq!(
@@ -7125,10 +7131,10 @@ mod tests {
             ty::Scalar,
         };
 
-        let v2i64 = Ty::vector(Scalar::I64, 2).unwrap();
+        let v2i64 = must_some(Ty::vector(Scalar::I64, 2));
         let mut data = [0u64; 36];
         for (k, slot) in data.iter_mut().enumerate() {
-            let kk = u64::try_from(k).unwrap();
+            let kk = must_ok(u64::try_from(k));
             *slot = kk
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 .wrapping_add(0xbf58_476d_1ce4_e5b9);
@@ -7146,7 +7152,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data.iter().enumerate() {
                 let c = b.iconst(Ty::I64, u128::from(val));
-                b.store(Flags::NONE, c, base, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                b.store(Flags::NONE, c, base, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
             }
             let bytes = if use_mul {
                 let k8 = b.iconst(Ty::I64, 8);
@@ -7190,10 +7196,10 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+            must_ok(verify(out.func.view()));
             assert_eq!(out.stats.loops_vectorized, 1);
             let v = out.func.view();
             assert_eq!(
@@ -7213,19 +7219,19 @@ mod tests {
             assert!((0..v.len()).any(|k| v.op(k) == Op::ReduceAdd && Ty(v.tys[k]) == Ty::I64));
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &n in &[0usize, 1, 7, 8, 15, 16, 33] {
                 let expected: u64 = data[..n].iter().fold(0u64, |s, &x| s.wrapping_add(x));
-                let args = [Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(n)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig sum_u64 eval failed at n={n}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec sum_u64 eval failed at n={n}");
                 };
@@ -7259,7 +7265,7 @@ mod tests {
             AddSelectI32Acc,
         }
 
-        let v4i32 = Ty::vector(Scalar::I32, 4).unwrap();
+        let v4i32 = must_some(Ty::vector(Scalar::I32, 4));
         let mut data = [0u32; 40];
         for (k, slot) in data.iter_mut().enumerate() {
             *slot = match k {
@@ -7267,7 +7273,7 @@ mod tests {
                 1 => u32::MAX,
                 2 => 50,
                 3 => 49,
-                _ => (u32::try_from(k).unwrap().wrapping_mul(37).wrapping_add(13)) % 100,
+                _ => (must_ok(u32::try_from(k)).wrapping_mul(37).wrapping_add(13)) % 100,
             };
         }
 
@@ -7301,7 +7307,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data.iter().enumerate() {
                 let c = b.iconst(Ty::I32, u128::from(val));
-                b.store(Flags::NONE, c, base, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+                b.store(Flags::NONE, c, base, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
             }
             let k2 = b.iconst(Ty::I64, 2);
             let bytes = b.binary(Op::Shl, Flags::NONE, len, k2);
@@ -7353,10 +7359,10 @@ mod tests {
             b.begin(exit);
             let res = b.param(acc_ty);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+            must_ok(verify(out.func.view()));
             assert_eq!(out.stats.loops_vectorized, 1);
             let v = out.func.view();
             assert_eq!(
@@ -7376,20 +7382,20 @@ mod tests {
             );
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             let thresh_val = 50u32;
             for &n in &[0usize, 1, 7, 16, 35] {
-                let expected = u64::try_from(data[..n].iter().filter(|&&x| x < thresh_val).count()).unwrap();
-                let args = [Val::Int(u128::try_from(n).unwrap()), Val::Int(u128::from(thresh_val))];
+                let expected = must_ok(u64::try_from(data[..n].iter().filter(|&&x| x < thresh_val).count()));
+                let args = [Val::Int(must_ok(u128::try_from(n))), Val::Int(u128::from(thresh_val))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig count_lt_u32 eval failed at n={n}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec count_lt_u32 eval failed at n={n}");
                 };
@@ -7409,7 +7415,7 @@ mod tests {
             ty::Scalar,
         };
 
-        let v4f32 = Ty::vector(Scalar::F32, 4).unwrap();
+        let v4f32 = must_some(Ty::vector(Scalar::F32, 4));
         // Non-exact and cancellation-sensitive IEEE 754 floats:
         // `(1e20 + 1e-20) + (-1e20) == 0.0` in strict left-to-right order,
         // whereas reassociated `(1e20 + -1e20) + 1e-20 == 1e-20`.
@@ -7478,8 +7484,8 @@ mod tests {
         for k in 0..20usize {
             let ca = b.fconst(Ty::F32, u128::from(xs[k].to_bits()));
             let cb = b.fconst(Ty::F32, u128::from(ys[k].to_bits()));
-            b.store(Flags::NONE, ca, pa, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
-            b.store(Flags::NONE, cb, pb, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            b.store(Flags::NONE, ca, pa, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
+            b.store(Flags::NONE, cb, pb, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -7506,10 +7512,10 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::F32);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+        must_ok(verify(out.func.view()));
         assert_eq!(
             out.stats.loops_vectorized, 1,
             "strict IEEE 754 dot_f32 without REASSOC should vectorize via ordered Extract + Fadd"
@@ -7546,8 +7552,8 @@ mod tests {
         );
 
         let mut legalized = out.func;
-        legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-        verify(legalized.view()).unwrap();
+        must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+        must_ok(verify(legalized.view()));
 
         for &init_f in &[0.0_f32, -0.0_f32] {
             for &len in &[0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 20] {
@@ -7555,14 +7561,14 @@ mod tests {
                 for k in 0..len {
                     expected += xs[k] * ys[k];
                 }
-                let args = [Val::Int(u128::try_from(len).unwrap()), Val::Int(u128::from(init_f.to_bits()))];
+                let args = [Val::Int(must_ok(u128::try_from(len))), Val::Int(u128::from(init_f.to_bits()))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig strict dot_f32 eval failed at len={len}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("post-vectorize strict dot_f32 eval failed at len={len}");
                 };
@@ -7587,8 +7593,8 @@ mod tests {
             ty::Scalar,
         };
 
-        let v16i8 = Ty::vector(Scalar::I8, 16).unwrap();
-        let v8i16 = Ty::vector(Scalar::I16, 8).unwrap();
+        let v16i8 = must_some(Ty::vector(Scalar::I8, 16));
+        let v8i16 = must_some(Ty::vector(Scalar::I16, 8));
 
         // 1. Exact `slice::Iter` `popcount_u64` across 300 `u64`s (crossing the 240-`u64` = 1,920-byte
         //    chunk boundary!) covering:
@@ -7611,7 +7617,7 @@ mod tests {
                 3 => 1u64 << 63,
                 4 => 0x5555_5555_5555_5555,
                 5 => 0xaaaa_aaaa_aaaa_aaaa,
-                _ => u64::try_from(k).unwrap()
+                _ => must_ok(u64::try_from(k))
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     .wrapping_add(0xbf58_476d_1ce4_e5b9),
             };
@@ -7640,7 +7646,7 @@ mod tests {
                     let base = b.slot_addr(slot);
                     for (k, &val) in vals.iter().enumerate() {
                         let c = b.iconst(Ty::I64, u128::from(val));
-                        b.store(Flags::NONE, c, base, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                        b.store(Flags::NONE, c, base, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
                     }
                     let k3 = b.iconst(Ty::I64, 3);
                     let bytes = b.binary(Op::Shl, Flags::NONE, len, k3);
@@ -7665,7 +7671,7 @@ mod tests {
                     b.begin(exit);
                     let res = b.param(Ty::I64);
                     b.ret(&[res]);
-                    b.finish_checked().unwrap()
+                    must_ok(b.finish_checked())
                 }
                 Pop64Form::TruncZextHeaderBody | Pop64Form::DirectAllOnesHeaderBody => {
                     let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
@@ -7674,7 +7680,7 @@ mod tests {
                     let base = b.slot_addr(slot);
                     for (k, &val) in vals.iter().enumerate() {
                         let c = b.iconst(Ty::I64, u128::from(val));
-                        b.store(Flags::NONE, c, base, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                        b.store(Flags::NONE, c, base, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
                     }
                     let k3 = b.iconst(Ty::I64, 3);
                     let bytes = b.binary(Op::Shl, Flags::NONE, len, k3);
@@ -7705,12 +7711,12 @@ mod tests {
                     b.begin(exit);
                     let res = b.param(Ty::I64);
                     b.ret(&[res]);
-                    b.finish_checked().unwrap()
+                    must_ok(b.finish_checked())
                 }
             };
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+            must_ok(verify(out.func.view()));
             assert_eq!(out.stats.loops_vectorized, 1, "popcount_u64 must vectorize");
             let v = out.func.view();
             assert_eq!(
@@ -7737,19 +7743,19 @@ mod tests {
             );
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &n in &[0usize, 1, 7, 8, 9, 16, 240, 250, 300] {
                 let expected: u64 = vals[..n].iter().map(|&x| u64::from(x.count_ones())).sum();
-                let args = [Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(n)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 500_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 500_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig popcount_u64 eval failed at n={n}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 500_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 500_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec popcount_u64 eval failed at n={n}");
                 };
@@ -7764,7 +7770,7 @@ mod tests {
             *slot = if k == 0 {
                 u32::MAX
             } else {
-                u32::try_from(k).unwrap().wrapping_mul(0x9e37_79b9).wrapping_add(17)
+                must_ok(u32::try_from(k)).wrapping_mul(0x9e37_79b9).wrapping_add(17)
             };
         }
         for acc_ty in [Ty::I32, Ty::I64] {
@@ -7778,7 +7784,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data32.iter().enumerate() {
                 let c = b.iconst(Ty::I32, u128::from(val));
-                b.store(Flags::NONE, c, base, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+                b.store(Flags::NONE, c, base, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
             }
             let k2 = b.iconst(Ty::I64, 2);
             let bytes = b.binary(Op::Shl, Flags::NONE, len, k2);
@@ -7808,28 +7814,28 @@ mod tests {
             b.begin(exit);
             let res = b.param(acc_ty);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+            must_ok(verify(out.func.view()));
             assert_eq!(out.stats.loops_vectorized, 1);
             let v = out.func.view();
             assert!((0..v.len()).filter(|&k| v.op(k) == Op::Popcnt && Ty(v.tys[k]) == v16i8).count() >= 4);
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &n in &[0usize, 1, 15, 16, 17, 35] {
                 let expected: u64 = data32[..n].iter().map(|&x| u64::from(x.count_ones())).sum();
-                let args = [Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(n)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig popcount_u32 eval failed at n={n}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec popcount_u32 eval failed at n={n}");
                 };
@@ -7844,7 +7850,7 @@ mod tests {
             *slot = if k % 5 == 0 {
                 0xff
             } else {
-                u8::try_from(k).unwrap().wrapping_mul(37).wrapping_add(11)
+                must_ok(u8::try_from(k)).wrapping_mul(37).wrapping_add(11)
             };
         }
         {
@@ -7858,7 +7864,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data8.iter().enumerate() {
                 let c = b.iconst(Ty::I8, u128::from(val));
-                b.store(Flags::NONE, c, base, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                b.store(Flags::NONE, c, base, must_ok(i32::try_from(k)), MemAttrs::aligned(0));
             }
             let z64 = b.iconst(Ty::I64, 0);
             let one64 = b.iconst(Ty::I64, 1);
@@ -7882,28 +7888,28 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+            must_ok(verify(out.func.view()));
             assert_eq!(out.stats.loops_vectorized, 1);
             let v = out.func.view();
             assert!((0..v.len()).filter(|&k| v.op(k) == Op::Popcnt && Ty(v.tys[k]) == v16i8).count() >= 4);
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &n in &[0usize, 1, 7, 63, 64, 65, 130] {
                 let expected: u64 = data8[..n].iter().map(|&x| u64::from(x.count_ones())).sum();
-                let args = [Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(n)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig popcount_u8 eval failed at n={n}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec popcount_u8 eval failed at n={n}");
                 };
@@ -7951,9 +7957,9 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(out.stats.loops_vectorized, 0, "masked parity And(Popcnt, 1) must not vectorize");
         }
     }
@@ -7982,9 +7988,9 @@ mod tests {
         };
 
         let (vec_ty, shift, bytes) = if ty == Ty::F32 {
-            (Ty::vector(Scalar::F32, 4).unwrap(), 2u8, 4usize)
+            (must_some(Ty::vector(Scalar::F32, 4)), 2u8, 4usize)
         } else {
-            (Ty::vector(Scalar::F64, 2).unwrap(), 3u8, 8usize)
+            (must_some(Ty::vector(Scalar::F64, 2)), 3u8, 8usize)
         };
         let chunk = 64 / bytes;
         for form in [
@@ -7996,8 +8002,8 @@ mod tests {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(ty)]);
             b.set_signature(sig);
-            let slot_a = b.slot(u32::try_from(DOT_LEN * bytes).unwrap(), shift, SlotKind::Temp);
-            let slot_b = b.slot(u32::try_from(DOT_LEN * bytes).unwrap(), shift, SlotKind::Temp);
+            let slot_a = b.slot(must_ok(u32::try_from(DOT_LEN * bytes)), shift, SlotKind::Temp);
+            let slot_b = b.slot(must_ok(u32::try_from(DOT_LEN * bytes)), shift, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
@@ -8008,13 +8014,13 @@ mod tests {
                 let (x, y) = inputs(k);
                 let ca = b.fconst(ty, x);
                 let cb = b.fconst(ty, y);
-                b.store(Flags::NONE, ca, pa, i32::try_from(k * bytes).unwrap(), MemAttrs::aligned(shift));
-                b.store(Flags::NONE, cb, pb, i32::try_from(k * bytes).unwrap(), MemAttrs::aligned(shift));
+                b.store(Flags::NONE, ca, pa, must_ok(i32::try_from(k * bytes)), MemAttrs::aligned(shift));
+                b.store(Flags::NONE, cb, pb, must_ok(i32::try_from(k * bytes)), MemAttrs::aligned(shift));
             }
             let zero_i = b.iconst(Ty::I64, 0);
             let one_i = b.iconst(Ty::I64, 1);
             let shift_i = b.iconst(Ty::I64, u128::from(shift));
-            let stride_i = b.iconst(Ty::I64, u128::try_from(bytes).unwrap());
+            let stride_i = b.iconst(Ty::I64, must_ok(u128::try_from(bytes)));
             let fzero = b.fconst(ty, 0);
 
             match form {
@@ -8079,10 +8085,10 @@ mod tests {
             b.begin(exit);
             let res = b.param(ty);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+            must_ok(verify(out.func.view()));
             assert_eq!(out.stats.loops_vectorized, 1);
             let v = out.func.view();
             assert_eq!((0..v.len()).filter(|&k| v.op(k) == Op::ReduceFadd).count(), 0);
@@ -8123,18 +8129,18 @@ mod tests {
             assert_eq!(vloop_fadds, chunk);
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &n in &[0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, DOT_LEN] {
-                let args = [Val::Int(u128::try_from(n).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(n)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig strict {ty:?} eval failed at n={n}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec strict {ty:?} eval failed at n={n}");
                 };
@@ -8276,7 +8282,7 @@ mod tests {
         ];
         let mut xs = [0u64; MAX_N];
         for k in 0..MAX_N {
-            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add(u64::try_from(k).unwrap().wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add(must_ok(u64::try_from(k)).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         }
 
         for rotated in [false, true] {
@@ -8288,7 +8294,7 @@ mod tests {
                 &[Param::of(Ty::I64), Param::of(Ty::I64)],
             );
             b.set_signature(sig);
-            let slot = b.slot(u32::try_from(MAX_N * 8).unwrap(), 3, SlotKind::Temp);
+            let slot = b.slot(must_ok(u32::try_from(MAX_N * 8)), 3, SlotKind::Temp);
 
             let entry = b.create_block(BlockKind::Normal);
             let hdr = b.create_block(BlockKind::Normal);
@@ -8301,7 +8307,7 @@ mod tests {
             let pa = b.slot_addr(slot);
             for (k, &val) in xs.iter().enumerate() {
                 let cv = b.iconst(Ty::I64, u128::from(val));
-                b.store(Flags::NONE, cv, pa, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+                b.store(Flags::NONE, cv, pa, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
             }
             let three = b.iconst(Ty::I64, 3);
             let eight = b.iconst(Ty::I64, 8);
@@ -8344,14 +8350,14 @@ mod tests {
             let check_ptr = b.ptr_add(Flags::NONE, pa, check_off);
             let elem_out = b.load(Ty::I64, Flags::NONE, check_ptr, 0, MemAttrs::aligned(3));
             b.ret(&[final_acc, elem_out]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(out.stats.loops_vectorized, 1, "rotated={rotated}");
-            verify(out.func.view()).unwrap();
+            must_ok(verify(out.func.view()));
 
             // Must not re-vectorize on a second pass.
-            let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(second.stats.loops_vectorized, 0, "rotated={rotated} re-vectorized");
 
             // Check that `scan_loop` has 8 loads and 8 stores of `Ty::I64`.
@@ -8374,14 +8380,14 @@ mod tests {
                 }
                 let check_end = if n < MAX_N { n + 1 } else { MAX_N };
                 for check_i in 0..check_end {
-                    let args = [Val::Int(u128::try_from(n).unwrap()), Val::Int(u128::try_from(check_i).unwrap())];
+                    let args = [Val::Int(must_ok(u128::try_from(n))), Val::Int(must_ok(u128::try_from(check_i)))];
                     let Outcome::Returned(orig) =
-                        eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                        must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                     else {
                         panic!("orig eval failed at rotated={rotated} n={n} idx={check_i}");
                     };
                     let Outcome::Returned(got) =
-                        eval::run_in(out.func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                        must_ok(eval::run_in(out.func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                     else {
                         panic!("scan eval failed at rotated={rotated} n={n} idx={check_i}");
                     };
@@ -8410,7 +8416,7 @@ mod tests {
         let edge_vals: [u32; 6] = [u32::MAX, 0x8000_0000, 0x7fff_ffff, 0, 1, 0x1234_5678];
         let mut xs = [0u32; MAX_N];
         for k in 0..MAX_N {
-            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add(u32::try_from(k).unwrap().wrapping_mul(0x9e37_79b9));
+            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add(must_ok(u32::try_from(k)).wrapping_mul(0x9e37_79b9));
         }
 
         for inclusive in [true, false] {
@@ -8423,7 +8429,7 @@ mod tests {
                     &[Param::of(Ty::I32), Param::of(Ty::I32)],
                 );
                 b.set_signature(sig);
-                let slot = b.slot(u32::try_from(MAX_N * 4).unwrap(), 2, SlotKind::Temp);
+                let slot = b.slot(must_ok(u32::try_from(MAX_N * 4)), 2, SlotKind::Temp);
                 let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
                 b.begin(entry);
@@ -8432,7 +8438,7 @@ mod tests {
                 let pa = b.slot_addr(slot);
                 for (k, &val) in xs.iter().enumerate() {
                     let cv = b.iconst(Ty::I32, u128::from(val));
-                    b.store(Flags::NONE, cv, pa, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+                    b.store(Flags::NONE, cv, pa, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
                 }
                 let zero_i = b.iconst(Ty::I64, 0);
                 let one_i = b.iconst(Ty::I64, 1);
@@ -8467,13 +8473,13 @@ mod tests {
                 let check_ptr = b.ptr_add(Flags::NONE, pa, check_off);
                 let elem_out = b.load(Ty::I32, Flags::NONE, check_ptr, 0, MemAttrs::aligned(2));
                 b.ret(&[final_acc, elem_out]);
-                let func = b.finish_checked().unwrap();
+                let func = must_ok(b.finish_checked());
 
-                let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+                let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
                 assert_eq!(out.stats.loops_vectorized, 1, "inclusive={inclusive} use_mul={use_mul}");
-                verify(out.func.view()).unwrap();
+                must_ok(verify(out.func.view()));
 
-                let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+                let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
                 assert_eq!(second.stats.loops_vectorized, 0);
 
                 for &n in &[0usize, 1, 7, 8, 9, 25] {
@@ -8487,14 +8493,14 @@ mod tests {
                     }
                     let check_end = if n < MAX_N { n + 1 } else { MAX_N };
                     for check_i in 0..check_end {
-                        let args = [Val::Int(u128::try_from(n).unwrap()), Val::Int(u128::try_from(check_i).unwrap())];
+                        let args = [Val::Int(must_ok(u128::try_from(n))), Val::Int(must_ok(u128::try_from(check_i)))];
                         let Outcome::Returned(orig) =
-                            eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                            must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                         else {
                             panic!("orig i32 eval failed");
                         };
                         let Outcome::Returned(got) =
-                            eval::run_in(out.func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                            must_ok(eval::run_in(out.func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                         else {
                             panic!("scan i32 eval failed");
                         };
@@ -8553,10 +8559,10 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
+        must_ok(verify(out.func.view()));
         assert_eq!(
             out.stats.loops_vectorized, 0,
             "mismatched load/store base pointers must not be transformed into an unguarded prefix scan"
@@ -8594,8 +8600,8 @@ mod tests {
             let dst = b.slot_addr(dst_slot);
             let z8 = b.iconst(Ty::I8, 0);
             for k in 0..32u32 {
-                let off_i32 = i32::try_from(k).unwrap();
-                let pat = u8::try_from(((k + 1) * 7) & 0xff).unwrap();
+                let off_i32 = must_ok(i32::try_from(k));
+                let pat = must_ok(u8::try_from(((k + 1) * 7) & 0xff));
                 let cv = b.iconst(Ty::I8, u128::from(pat));
                 b.store(Flags::NONE, cv, src, off_i32, MemAttrs::aligned(0));
                 b.store(Flags::NONE, z8, dst, off_i32, MemAttrs::aligned(0));
@@ -8657,10 +8663,10 @@ mod tests {
             let chk_p = b.ptr_add(Flags::NONE, dst, check_idx);
             let out_b = b.load(Ty::I8, Flags::NONE, chk_p, 0, MemAttrs::aligned(0));
             b.ret(&[out_b]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
-        let v16i8 = Ty::vector(crate::ty::Scalar::I8, 16).unwrap();
+        let v16i8 = must_some(Ty::vector(crate::ty::Scalar::I8, 16));
 
         // 1. Positive (skip): all 4 dominating branch forms proving `offset <= 7` -> `step <= 14 < 64`
         //    must NOT emit a 64-byte SIMD copy loop, and must preserve exact evaluator behavior.
@@ -8673,8 +8679,8 @@ mod tests {
         for use_ptr_iv in [false, true] {
             for &guard in small_guards.iter() {
                 let func = build_seed_copy(Some(guard), use_ptr_iv);
-                let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-                verify(out.func.view()).unwrap();
+                let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+                must_ok(verify(out.func.view()));
                 assert_eq!(
                     out.stats.loops_vectorized, 0,
                     "bounded step <= 14 < 64 must skip 64B vectorization (guard={guard:?}, ptr_iv={use_ptr_iv})"
@@ -8688,7 +8694,7 @@ mod tests {
 
             // Evaluator equivalence on `offset < 8`: `offset in {3, 5, 6, 7}` copies `step` bytes, `offset == 8` skips.
             let func = build_seed_copy(Some((IntCond::Ult, 8, true)), use_ptr_iv);
-            let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
             for &off in &[3u64, 5, 6, 7, 8] {
                 let expected_step = if off < 8 {
                     if off == 3 { 9 } else { off << 1 }
@@ -8697,10 +8703,10 @@ mod tests {
                 };
                 for &idx in &[0u64, 8, 9, 13, 14, 15] {
                     let args = [Val::Int(u128::from(off)), Val::Int(u128::from(idx))];
-                    let Outcome::Returned(orig) = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap() else {
+                    let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)) else {
                         panic!("orig eval failed");
                     };
-                    let Outcome::Returned(got) = eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap() else {
+                    let Outcome::Returned(got) = must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)) else {
                         panic!("out eval failed");
                     };
                     let want = if idx < expected_step { ((idx + 1) * 7) & 0xff } else { 0 };
@@ -8711,19 +8717,19 @@ mod tests {
 
             // Exact threshold: `offset <= 31` -> `step <= 62 < 64` skips; `offset <= 32` -> `step <= 64` vectorizes!
             let skip_62 = build_seed_copy(Some((IntCond::Ule, 31, true)), use_ptr_iv);
-            let out_62 = auto_vectorize_loops(skip_62.view(), TestHeap).unwrap();
+            let out_62 = must_ok(auto_vectorize_loops(skip_62.view(), TestHeap));
             assert_eq!(out_62.stats.loops_vectorized, 0, "step <= 62 < 64 must skip (ptr_iv={use_ptr_iv})");
 
             let vec_64 = build_seed_copy(Some((IntCond::Ule, 32, true)), use_ptr_iv);
-            let out_64 = auto_vectorize_loops(vec_64.view(), TestHeap).unwrap();
-            verify(out_64.func.view()).unwrap();
+            let out_64 = must_ok(auto_vectorize_loops(vec_64.view(), TestHeap));
+            must_ok(verify(out_64.func.view()));
             assert_eq!(out_64.stats.loops_vectorized, 1, "step <= 64 must still vectorize (ptr_iv={use_ptr_iv})");
 
             // 2. Negative controls: unguarded (`None`) and `offset < 128` (`step <= 254 >= 64`) MUST still vectorize!
             for guard in [None, Some((IntCond::Ult, 128u64, true))] {
                 let func = build_seed_copy(guard, use_ptr_iv);
-                let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-                verify(out.func.view()).unwrap();
+                let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+                must_ok(verify(out.func.view()));
                 assert_eq!(
                     out.stats.loops_vectorized, 1,
                     "unbounded / large-bound byte copy must still vectorize (guard={guard:?}, ptr_iv={use_ptr_iv})"
@@ -8788,19 +8794,19 @@ mod tests {
 
             b.begin(exit);
             b.ret(&[]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // `(n & 15) + 4 <= 19 < 64` -> skip; `(n & 63) <= 63 < 64` -> skip; `(n & 63) + 1 <= 64` -> vectorize!
         let f_small = build_masked_copy(15, 4);
-        assert_eq!(auto_vectorize_loops(f_small.view(), TestHeap).unwrap().stats.loops_vectorized, 0);
+        assert_eq!(must_ok(auto_vectorize_loops(f_small.view(), TestHeap)).stats.loops_vectorized, 0);
 
         let f_63 = build_masked_copy(63, 0);
-        assert_eq!(auto_vectorize_loops(f_63.view(), TestHeap).unwrap().stats.loops_vectorized, 0);
+        assert_eq!(must_ok(auto_vectorize_loops(f_63.view(), TestHeap)).stats.loops_vectorized, 0);
 
         let f_64 = build_masked_copy(63, 1);
-        let out_64 = auto_vectorize_loops(f_64.view(), TestHeap).unwrap();
-        verify(out_64.func.view()).unwrap();
+        let out_64 = must_ok(auto_vectorize_loops(f_64.view(), TestHeap));
+        must_ok(verify(out_64.func.view()));
         assert_eq!(out_64.stats.loops_vectorized, 1);
 
         // `Zext(u8)` with `u8 < 16` -> `<= 15 < 64` skips; unbounded `Zext(u8)` -> `<= 255 >= 64` vectorizes!
@@ -8849,10 +8855,10 @@ mod tests {
 
             b.begin(exit);
             b.ret(&[]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-            verify(out.func.view()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+            must_ok(verify(out.func.view()));
             let want = if bounded_u8 { 0 } else { 1 };
             assert_eq!(out.stats.loops_vectorized, want, "bounded_u8={bounded_u8}");
         }
@@ -8874,8 +8880,8 @@ mod tests {
         const LENGTHS: [usize; 12] = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 64, 65];
 
         let cases = [
-            (Ty::I16, Ty::vector(Scalar::I16, 8).unwrap(), 1u32, 2usize, 1u8, 0x3412u64, 0xA500u64),
-            (Ty::I32, Ty::vector(Scalar::I32, 4).unwrap(), 2u32, 4usize, 2u8, 0x0807_3412u64, 0xDEAD_0000u64),
+            (Ty::I16, must_some(Ty::vector(Scalar::I16, 8)), 1u32, 2usize, 1u8, 0x3412u64, 0xA500u64),
+            (Ty::I32, must_some(Ty::vector(Scalar::I32, 4)), 2u32, 4usize, 2u8, 0x0807_3412u64, 0xDEAD_0000u64),
         ];
 
         for (elem_ty, vec_ty, elem_shift, elem_bytes, align, fill_val, sentinel_base) in cases {
@@ -8887,7 +8893,7 @@ mod tests {
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
-            let slot = b.slot(u32::try_from(CAP * elem_bytes).unwrap(), align, SlotKind::Temp);
+            let slot = b.slot(must_ok(u32::try_from(CAP * elem_bytes)), align, SlotKind::Temp);
             let [entry, body, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
@@ -8895,20 +8901,20 @@ mod tests {
             let val = b.param(elem_ty);
             let base = b.slot_addr(slot);
             for k in 0..CAP {
-                let sent = sentinel_base.wrapping_add(u64::try_from(k).unwrap());
+                let sent = sentinel_base.wrapping_add(must_ok(u64::try_from(k)));
                 let sv = b.iconst(elem_ty, u128::from(sent));
                 b.store(
                     Flags::NONE,
                     sv,
                     base,
-                    i32::try_from(k * elem_bytes).unwrap(),
+                    must_ok(i32::try_from(k * elem_bytes)),
                     MemAttrs::aligned(align),
                 );
             }
             let shift_c = b.iconst(Ty::I64, u128::from(elem_shift));
             let bytes = b.binary(Op::Shl, Flags::NONE, len, shift_c);
             let end = b.ptr_add(Flags::INBOUNDS, base, bytes);
-            let step = b.iconst(Ty::I64, u128::try_from(elem_bytes).unwrap());
+            let step = b.iconst(Ty::I64, must_ok(u128::try_from(elem_bytes)));
             let non_empty = b.icmp(IntCond::Ne, base, end);
             b.br(Flags::NONE, non_empty, (body, &[base]), (exit, &[]));
 
@@ -8927,7 +8933,7 @@ mod tests {
                     elem_ty,
                     Flags::NONE,
                     base,
-                    i32::try_from(k * elem_bytes).unwrap(),
+                    must_ok(i32::try_from(k * elem_bytes)),
                     MemAttrs::aligned(align),
                 );
                 let elem64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, elem);
@@ -8935,14 +8941,14 @@ mod tests {
                 hash = b.binary(Op::Mul, Flags::NONE, hash, prime);
             }
             b.ret(&[hash]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(out.stats.loops_vectorized, 1, "expected pointer-IV fill to vectorize for {elem_ty:?}");
-            verify(out.func.view()).unwrap();
+            must_ok(verify(out.func.view()));
 
             // Must not re-vectorize on a second pass.
-            let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(second.stats.loops_vectorized, 0, "fill loop must not re-vectorize");
 
             let v = out.func.view();
@@ -8986,8 +8992,8 @@ mod tests {
             );
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for n in LENGTHS {
                 let mut expected_hash = FNV_OFFSET;
@@ -8995,18 +9001,18 @@ mod tests {
                     let elem = if k < n {
                         fill_val
                     } else {
-                        sentinel_base.wrapping_add(u64::try_from(k).unwrap())
+                        sentinel_base.wrapping_add(must_ok(u64::try_from(k)))
                     };
                     expected_hash = (expected_hash ^ elem).wrapping_mul(FNV_PRIME);
                 }
-                let args = [Val::Int(u128::try_from(n).unwrap()), Val::Int(u128::from(fill_val))];
+                let args = [Val::Int(must_ok(u128::try_from(n))), Val::Int(u128::from(fill_val))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig fill eval failed for {elem_ty:?} at n={n}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec fill eval failed for {elem_ty:?} at n={n}");
                 };
@@ -9052,9 +9058,9 @@ mod tests {
             b.jump((hdr, &[i_next]));
             b.begin(exit);
             b.ret(&[]);
-            let func = b.finish_checked().unwrap();
-            let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
-            verify(out.func.view()).unwrap();
+            let func = must_ok(b.finish_checked());
+            let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
+            must_ok(verify(out.func.view()));
             // Multi-store vectorization supports two-store fills: it must keep BOTH vector stores
             // (never drop one) AND emit a runtime overlap guard for the non-NoAlias `(d0, d1)` pair.
             assert_eq!(out.stats.loops_vectorized, 1, "two-store fill loop vectorizes via multi-store path");
@@ -9099,8 +9105,8 @@ mod tests {
             b.jump((hdr, &[i_next]));
             b.begin(exit);
             b.ret(&[]);
-            let func = b.finish_checked().unwrap();
-            let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
+            let func = must_ok(b.finish_checked());
+            let out = must_ok(auto_vectorize_loops(func.view(), TestHeap));
             assert_eq!(out.stats.loops_vectorized, 0, "IV-dependent store must not vectorize as constant fill");
         }
     }
@@ -9124,7 +9130,7 @@ mod tests {
         let cases: [(Ty, Ty, u32, usize, u8, usize, u64, u64, Option<u64>, &[usize]); 3] = [
             (
                 Ty::I8,
-                Ty::vector(Scalar::I8, 16).unwrap(),
+                must_some(Ty::vector(Scalar::I8, 16)),
                 0,
                 1,
                 0,
@@ -9136,7 +9142,7 @@ mod tests {
             ),
             (
                 Ty::I64,
-                Ty::vector(Scalar::I64, 2).unwrap(),
+                must_some(Ty::vector(Scalar::I64, 2)),
                 3,
                 8,
                 3,
@@ -9148,7 +9154,7 @@ mod tests {
             ),
             (
                 Ty::I64,
-                Ty::vector(Scalar::I64, 2).unwrap(),
+                must_some(Ty::vector(Scalar::I64, 2)),
                 3,
                 8,
                 3,
@@ -9169,7 +9175,7 @@ mod tests {
                 &[Param::of(Ty::I64)],
             );
             b.set_signature(sig);
-            let slot = b.slot(u32::try_from(cap * elem_bytes).unwrap(), align, SlotKind::Temp);
+            let slot = b.slot(must_ok(u32::try_from(cap * elem_bytes)), align, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
@@ -9178,16 +9184,16 @@ mod tests {
             let base = b.slot_addr(slot);
             for k in 0..cap {
                 let sent = if elem_ty == Ty::I8 {
-                    (sentinel_base.wrapping_add(u64::try_from(k).unwrap())) & 0xFF
+                    (sentinel_base.wrapping_add(must_ok(u64::try_from(k)))) & 0xFF
                 } else {
-                    sentinel_base.wrapping_add(u64::try_from(k).unwrap())
+                    sentinel_base.wrapping_add(must_ok(u64::try_from(k)))
                 };
                 let sv = b.iconst(elem_ty, u128::from(sent));
                 b.store(
                     Flags::NONE,
                     sv,
                     base,
-                    i32::try_from(k * elem_bytes).unwrap(),
+                    must_ok(i32::try_from(k * elem_bytes)),
                     MemAttrs::aligned(align),
                 );
             }
@@ -9224,7 +9230,7 @@ mod tests {
                     elem_ty,
                     Flags::NONE,
                     base,
-                    i32::try_from(k * elem_bytes).unwrap(),
+                    must_ok(i32::try_from(k * elem_bytes)),
                     MemAttrs::aligned(align),
                 );
                 let elem64 = if elem_ty == Ty::I64 {
@@ -9236,17 +9242,17 @@ mod tests {
                 hash = b.binary(Op::Mul, Flags::NONE, hash, prime);
             }
             b.ret(&[hash]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(
                 out.stats.loops_vectorized, 1,
                 "expected counted fill to vectorize for {elem_ty:?} (body_const={})",
                 body_const.is_some()
             );
-            verify(out.func.view()).unwrap();
+            must_ok(verify(out.func.view()));
 
-            let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(second.stats.loops_vectorized, 0, "counted fill must not re-vectorize");
 
             let v = out.func.view();
@@ -9280,8 +9286,8 @@ mod tests {
             );
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &len_val in lengths {
                 let mut expected_hash = FNV_OFFSET;
@@ -9289,20 +9295,20 @@ mod tests {
                     let elem = if k < len_val {
                         fill_val
                     } else if elem_ty == Ty::I8 {
-                        (sentinel_base.wrapping_add(u64::try_from(k).unwrap())) & 0xFF
+                        (sentinel_base.wrapping_add(must_ok(u64::try_from(k)))) & 0xFF
                     } else {
-                        sentinel_base.wrapping_add(u64::try_from(k).unwrap())
+                        sentinel_base.wrapping_add(must_ok(u64::try_from(k)))
                     };
                     expected_hash = (expected_hash ^ elem).wrapping_mul(FNV_PRIME);
                 }
-                let args = [Val::Int(u128::try_from(len_val).unwrap()), Val::Int(u128::from(fill_val))];
+                let args = [Val::Int(must_ok(u128::try_from(len_val))), Val::Int(u128::from(fill_val))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig counted fill eval failed for {elem_ty:?} at n={len_val}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec counted fill eval failed for {elem_ty:?} at n={len_val}");
                 };
@@ -9326,8 +9332,8 @@ mod tests {
             ty::Scalar,
         };
 
-        let mask16 = Ty::vector(Scalar::I1, 16).unwrap();
-        let vec16 = Ty::vector(Scalar::I8, 16).unwrap();
+        let mask16 = must_some(Ty::vector(Scalar::I1, 16));
+        let vec16 = must_some(Ty::vector(Scalar::I8, 16));
         let lengths: &[usize] = &[0, 1, 15, 16, 31, 33, 64, 71];
         let cap = 80usize;
 
@@ -9336,16 +9342,16 @@ mod tests {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
-            let slot = b.slot(u32::try_from(cap).unwrap(), 0, SlotKind::Temp);
+            let slot = b.slot(must_ok(u32::try_from(cap)), 0, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
             let n = b.param(Ty::I64);
             let base = b.slot_addr(slot);
             for k in 0..cap {
-                let byte_val = u64::try_from((k * 13 + 32) % 128).unwrap();
+                let byte_val = must_ok(u64::try_from((k * 13 + 32) % 128));
                 let bv = b.iconst(Ty::I8, u128::from(byte_val));
-                b.store(Flags::NONE, bv, base, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                b.store(Flags::NONE, bv, base, must_ok(i32::try_from(k)), MemAttrs::aligned(0));
             }
             let z64 = b.iconst(Ty::I64, 0);
             let one64 = b.iconst(Ty::I64, 1);
@@ -9372,12 +9378,12 @@ mod tests {
 
             b.begin(exit);
             b.ret(&[acc]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(out.stats.loops_vectorized, 1, "lowercase mask-tree count must vectorize");
-            verify(out.func.view()).unwrap();
-            let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            must_ok(verify(out.func.view()));
+            let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(second.stats.loops_vectorized, 0, "must not re-vectorize");
 
             let v = out.func.view();
@@ -9387,18 +9393,18 @@ mod tests {
             );
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &len_val in lengths {
-                let args = [Val::Int(u128::try_from(len_val).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(len_val)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig lowercase scan failed at n={len_val}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec lowercase scan failed at n={len_val}");
                 };
@@ -9411,8 +9417,8 @@ mod tests {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
-            let src_slot = b.slot(u32::try_from(cap).unwrap(), 0, SlotKind::Temp);
-            let dst_slot = b.slot(u32::try_from(cap).unwrap(), 0, SlotKind::Temp);
+            let src_slot = b.slot(must_ok(u32::try_from(cap)), 0, SlotKind::Temp);
+            let dst_slot = b.slot(must_ok(u32::try_from(cap)), 0, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
@@ -9425,12 +9431,12 @@ mod tests {
                 } else if k % 11 == 0 {
                     b'\r'
                 } else {
-                    b'A'.wrapping_add(u8::try_from(k % 26).unwrap())
+                    b'A'.wrapping_add(must_ok(u8::try_from(k % 26)))
                 };
                 let bv = b.iconst(Ty::I8, u128::from(byte_val));
-                b.store(Flags::NONE, bv, src, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                b.store(Flags::NONE, bv, src, must_ok(i32::try_from(k)), MemAttrs::aligned(0));
                 let zv = b.iconst(Ty::I8, 0);
-                b.store(Flags::NONE, zv, dst, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                b.store(Flags::NONE, zv, dst, must_ok(i32::try_from(k)), MemAttrs::aligned(0));
             }
             let z64 = b.iconst(Ty::I64, 0);
             let one64 = b.iconst(Ty::I64, 1);
@@ -9459,17 +9465,17 @@ mod tests {
             b.begin(exit);
             let mut sum = b.iconst(Ty::I64, 0);
             for k in 0..cap {
-                let d = b.load(Ty::I8, Flags::NONE, dst, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                let d = b.load(Ty::I8, Flags::NONE, dst, must_ok(i32::try_from(k)), MemAttrs::aligned(0));
                 let d64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, d);
                 sum = b.binary(Op::Add, Flags::NONE, sum, d64);
             }
             b.ret(&[sum]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(out.stats.loops_vectorized, 1, "CR/LF Or-mask select must vectorize");
-            verify(out.func.view()).unwrap();
-            let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            must_ok(verify(out.func.view()));
+            let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(second.stats.loops_vectorized, 0, "must not re-vectorize");
 
             let v = out.func.view();
@@ -9483,18 +9489,18 @@ mod tests {
             );
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &len_val in lengths {
-                let args = [Val::Int(u128::try_from(len_val).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(len_val)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig crlf select failed at n={len_val}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec crlf select failed at n={len_val}");
                 };
@@ -9513,8 +9519,8 @@ mod tests {
             ty::Scalar,
         };
 
-        let v4i8 = Ty::vector(Scalar::I8, 4).unwrap();
-        let v4i32 = Ty::vector(Scalar::I32, 4).unwrap();
+        let v4i8 = must_some(Ty::vector(Scalar::I8, 4));
+        let v4i32 = must_some(Ty::vector(Scalar::I32, 4));
         let lengths: &[usize] = &[0, 1, 3, 4, 7, 15, 16, 17, 23, 31, 32, 33, 35];
         let cap = 40usize;
 
@@ -9525,13 +9531,13 @@ mod tests {
             (32, Ty::I16, Ty::I64, Op::Sext),
             (32, Ty::I32, Ty::I64, Op::Zext),
         ] {
-            let shift = elem_shift_of(src).unwrap();
-            let (wide_vec, _, lanes) = supported_elem(dst, width).unwrap();
-            let narrow_vec = Ty::vector(src.elem(), lanes).unwrap();
+            let shift = must_some(elem_shift_of(src));
+            let (wide_vec, _, lanes) = must_some(supported_elem(dst, width));
+            let narrow_vec = must_some(Ty::vector(src.elem(), lanes));
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(dst)]);
             b.set_signature(sig);
-            let slot = b.slot(u32::try_from(cap).unwrap() << shift, 0, SlotKind::Temp);
+            let slot = b.slot(must_ok(u32::try_from(cap)) << shift, 0, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
@@ -9539,8 +9545,8 @@ mod tests {
             let base = b.slot_addr(slot);
             for k in 0..cap {
                 let bits = (1u128 << src.bits(64)) - 1;
-                let bv = b.iconst(src, bits.wrapping_sub(u128::try_from(k * 37).unwrap()) & bits);
-                b.store(Flags::NONE, bv, base, i32::try_from(k).unwrap() << shift, MemAttrs::aligned(0));
+                let bv = b.iconst(src, bits.wrapping_sub(must_ok(u128::try_from(k * 37))) & bits);
+                b.store(Flags::NONE, bv, base, must_ok(i32::try_from(k)) << shift, MemAttrs::aligned(0));
             }
             let z64 = b.iconst(Ty::I64, 0);
             let one64 = b.iconst(Ty::I64, 1);
@@ -9569,13 +9575,13 @@ mod tests {
 
             b.begin(exit);
             b.ret(&[acc]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
             let alloc = blaze_own::testing::heap().alloc();
-            let out = auto_vectorize_loops_with_width(func.view(), width, alloc).unwrap();
+            let out = must_ok(auto_vectorize_loops_with_width(func.view(), width, alloc));
             assert_eq!(out.stats.loops_vectorized, 1, "{src:?} -> {dst:?} sum must vectorize");
-            verify::verify_in(out.func.view(), alloc).unwrap();
-            let second = auto_vectorize_loops_with_width(out.func.view(), width, alloc).unwrap();
+            must_ok(verify::verify_in(out.func.view(), alloc));
+            let second = must_ok(auto_vectorize_loops_with_width(out.func.view(), width, alloc));
             assert_eq!(second.stats.loops_vectorized, 0, "must not re-vectorize");
 
             let v = out.func.view();
@@ -9588,18 +9594,18 @@ mod tests {
             }));
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &len_val in lengths {
-                let args = [Val::Int(u128::try_from(len_val).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(len_val)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig {src:?}->{dst:?} sum failed at n={len_val}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec {src:?}->{dst:?} sum failed at n={len_val}");
                 };
@@ -9612,8 +9618,8 @@ mod tests {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
-            let src_slot = b.slot(u32::try_from(cap * 4).unwrap(), 2, SlotKind::Temp);
-            let dst_slot = b.slot(u32::try_from(cap).unwrap(), 0, SlotKind::Temp);
+            let src_slot = b.slot(must_ok(u32::try_from(cap * 4)), 2, SlotKind::Temp);
+            let dst_slot = b.slot(must_ok(u32::try_from(cap)), 0, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
@@ -9621,10 +9627,10 @@ mod tests {
             let src = b.slot_addr(src_slot);
             let dst = b.slot_addr(dst_slot);
             for k in 0..cap {
-                let sv = b.iconst(Ty::I32, u128::try_from(k * 71 + 5).unwrap());
-                b.store(Flags::NONE, sv, src, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+                let sv = b.iconst(Ty::I32, must_ok(u128::try_from(k * 71 + 5)));
+                b.store(Flags::NONE, sv, src, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
                 let zv = b.iconst(Ty::I8, 0xAA);
-                b.store(Flags::NONE, zv, dst, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                b.store(Flags::NONE, zv, dst, must_ok(i32::try_from(k)), MemAttrs::aligned(0));
             }
             let z64 = b.iconst(Ty::I64, 0);
             let one64 = b.iconst(Ty::I64, 1);
@@ -9652,18 +9658,18 @@ mod tests {
             let mut hash = b.iconst(Ty::I64, 0xcbf2_9ce4_8422_2325u128);
             let prime = b.iconst(Ty::I64, 0x0000_0100_0000_01b3u128);
             for k in 0..cap {
-                let d = b.load(Ty::I8, Flags::NONE, dst, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
+                let d = b.load(Ty::I8, Flags::NONE, dst, must_ok(i32::try_from(k)), MemAttrs::aligned(0));
                 let d64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, d);
                 hash = b.binary(Op::Xor, Flags::NONE, hash, d64);
                 hash = b.binary(Op::Mul, Flags::NONE, hash, prime);
             }
             b.ret(&[hash]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(out.stats.loops_vectorized, 1, "narrowing u32 -> u8 store must vectorize");
-            verify(out.func.view()).unwrap();
-            let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+            must_ok(verify(out.func.view()));
+            let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
             assert_eq!(second.stats.loops_vectorized, 0, "must not re-vectorize");
 
             let v = out.func.view();
@@ -9683,18 +9689,18 @@ mod tests {
             );
 
             let mut legalized = out.func;
-            legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-            verify(legalized.view()).unwrap();
+            must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+            must_ok(verify(legalized.view()));
 
             for &len_val in lengths {
-                let args = [Val::Int(u128::try_from(len_val).unwrap())];
+                let args = [Val::Int(must_ok(u128::try_from(len_val)))];
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("orig u32->u8 store failed at n={len_val}");
                 };
                 let Outcome::Returned(got) =
-                    eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                    must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
                 else {
                     panic!("vec u32->u8 store failed at n={len_val}");
                 };
@@ -9713,7 +9719,7 @@ mod tests {
             ty::Scalar,
         };
 
-        let v4i32 = Ty::vector(Scalar::I32, 4).unwrap();
+        let v4i32 = must_some(Ty::vector(Scalar::I32, 4));
         let cap = 64usize;
         // Function takes `(n, px_offset_elems)`: when `px_offset_elems == 32`, `vx` and `px` are
         // disjoint (takes SIMD fast path); when `px_offset_elems == 1`, `vx` and `px` overlap
@@ -9726,8 +9732,8 @@ mod tests {
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
-        let buf_slot = b.slot(u32::try_from(cap * 4).unwrap(), 2, SlotKind::Temp);
-        let ax_slot = b.slot(u32::try_from(cap * 4).unwrap(), 2, SlotKind::Temp);
+        let buf_slot = b.slot(must_ok(u32::try_from(cap * 4)), 2, SlotKind::Temp);
+        let ax_slot = b.slot(must_ok(u32::try_from(cap * 4)), 2, SlotKind::Temp);
         let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
         b.begin(entry);
@@ -9739,10 +9745,10 @@ mod tests {
         let px_off_bytes = b.binary(Op::Shl, Flags::NONE, px_off_elems, k2);
         let px = b.ptr_add(Flags::NONE, vx, px_off_bytes);
         for k in 0..cap {
-            let v0 = b.iconst(Ty::I32, u128::try_from(k * 3 + 1).unwrap());
-            let a0 = b.iconst(Ty::I32, u128::try_from((k % 7) + 2).unwrap());
-            b.store(Flags::NONE, v0, vx, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
-            b.store(Flags::NONE, a0, ax, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            let v0 = b.iconst(Ty::I32, must_ok(u128::try_from(k * 3 + 1)));
+            let a0 = b.iconst(Ty::I32, must_ok(u128::try_from((k % 7) + 2)));
+            b.store(Flags::NONE, v0, vx, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
+            b.store(Flags::NONE, a0, ax, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
         }
         let z64 = b.iconst(Ty::I64, 0);
         let one64 = b.iconst(Ty::I64, 1);
@@ -9772,18 +9778,18 @@ mod tests {
         let mut hash = b.iconst(Ty::I64, 0xcbf2_9ce4_8422_2325u128);
         let prime = b.iconst(Ty::I64, 0x0000_0100_0000_01b3u128);
         for k in 0..cap {
-            let elem = b.load(Ty::I32, Flags::NONE, vx, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            let elem = b.load(Ty::I32, Flags::NONE, vx, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
             let e64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, elem);
             hash = b.binary(Op::Xor, Flags::NONE, hash, e64);
             hash = b.binary(Op::Mul, Flags::NONE, hash, prime);
         }
         b.ret(&[hash]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
         assert_eq!(out.stats.loops_vectorized, 1, "2-store SoA loop must vectorize");
-        verify(out.func.view()).unwrap();
-        let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+        must_ok(verify(out.func.view()));
+        let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
         assert_eq!(second.stats.loops_vectorized, 0, "must not re-vectorize");
 
         let v = out.func.view();
@@ -9796,21 +9802,21 @@ mod tests {
         assert!(vec_stores >= 4, "expected 2 unrolled vector stores per lane (>= 4 total), got {vec_stores}");
 
         let mut legalized = out.func;
-        legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-        verify(legalized.view()).unwrap();
+        must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+        must_ok(verify(legalized.view()));
 
         for &(len_val, px_off) in &[(0usize, 32usize), (7, 32), (16, 32), (25, 32), (25, 1), (20, 0)] {
             let args = [
-                Val::Int(u128::try_from(len_val).unwrap()),
-                Val::Int(u128::try_from(px_off).unwrap()),
+                Val::Int(must_ok(u128::try_from(len_val))),
+                Val::Int(must_ok(u128::try_from(px_off))),
             ];
             let Outcome::Returned(orig) =
-                eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
             else {
                 panic!("orig SoA eval failed at n={len_val}, off={px_off}");
             };
             let Outcome::Returned(got) =
-                eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
             else {
                 panic!("vec SoA eval failed at n={len_val}, off={px_off}");
             };
@@ -9832,7 +9838,7 @@ mod tests {
             ty::Scalar,
         };
 
-        let v4i32 = Ty::vector(Scalar::I32, 4).unwrap();
+        let v4i32 = must_some(Ty::vector(Scalar::I32, 4));
         let cap = 64usize;
         // Copy-and-sum: `for i in 0..n { let v = src[i]; dst[i] = v; sum += v; }`
         // Takes `(n, dst_offset_elems)` to verify both disjoint SIMD path (`32`) and overlapping
@@ -9845,7 +9851,7 @@ mod tests {
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
-        let buf_slot = b.slot(u32::try_from(cap * 4).unwrap(), 2, SlotKind::Temp);
+        let buf_slot = b.slot(must_ok(u32::try_from(cap * 4)), 2, SlotKind::Temp);
         let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
         b.begin(entry);
@@ -9856,8 +9862,8 @@ mod tests {
         let dst_off_bytes = b.binary(Op::Shl, Flags::NONE, dst_off_elems, k2);
         let dst = b.ptr_add(Flags::NONE, src, dst_off_bytes);
         for k in 0..cap {
-            let v0 = b.iconst(Ty::I32, u128::try_from(k * 11 + 7).unwrap());
-            b.store(Flags::NONE, v0, src, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            let v0 = b.iconst(Ty::I32, must_ok(u128::try_from(k * 11 + 7)));
+            b.store(Flags::NONE, v0, src, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
         }
         let z64 = b.iconst(Ty::I64, 0);
         let one64 = b.iconst(Ty::I64, 1);
@@ -9885,18 +9891,18 @@ mod tests {
         let mut hash = sum64;
         let prime = b.iconst(Ty::I64, 0x0000_0100_0000_01b3u128);
         for k in 0..cap {
-            let elem = b.load(Ty::I32, Flags::NONE, src, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            let elem = b.load(Ty::I32, Flags::NONE, src, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
             let e64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, elem);
             hash = b.binary(Op::Xor, Flags::NONE, hash, e64);
             hash = b.binary(Op::Mul, Flags::NONE, hash, prime);
         }
         b.ret(&[hash]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()).unwrap();
+        let out = must_ok(auto_vectorize_loops(func.view(), blaze_own::testing::heap().alloc()));
         assert_eq!(out.stats.loops_vectorized, 1, "copy-and-sum loop must vectorize");
-        verify(out.func.view()).unwrap();
-        let second = auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()).unwrap();
+        must_ok(verify(out.func.view()));
+        let second = must_ok(auto_vectorize_loops(out.func.view(), blaze_own::testing::heap().alloc()));
         assert_eq!(second.stats.loops_vectorized, 0, "must not re-vectorize");
 
         let v = out.func.view();
@@ -9912,21 +9918,21 @@ mod tests {
         );
 
         let mut legalized = out.func;
-        legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()).unwrap();
-        verify(legalized.view()).unwrap();
+        must_ok(legalize(&mut legalized, &NoRoutines, blaze_own::testing::heap().alloc()));
+        must_ok(verify(legalized.view()));
 
         for &(len_val, dst_off) in &[(0usize, 32usize), (5, 32), (16, 32), (27, 32), (27, 1), (20, 0)] {
             let args = [
-                Val::Int(u128::try_from(len_val).unwrap()),
-                Val::Int(u128::try_from(dst_off).unwrap()),
+                Val::Int(must_ok(u128::try_from(len_val))),
+                Val::Int(must_ok(u128::try_from(dst_off))),
             ];
             let Outcome::Returned(orig) =
-                eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                must_ok(eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
             else {
                 panic!("orig copy-and-sum failed at n={len_val}, off={dst_off}");
             };
             let Outcome::Returned(got) =
-                eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
+                must_ok(eval::run_in(legalized.view(), &args, 200_000, blaze_own::testing::heap().alloc()))
             else {
                 panic!("vec copy-and-sum failed at n={len_val}, off={dst_off}");
             };

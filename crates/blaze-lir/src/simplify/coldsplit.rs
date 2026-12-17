@@ -465,8 +465,12 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        Block, BlockKind, CfgAnalysis, Flags, Op, View, compute_hot_first_rpo, is_order_dominator_valid,
+        partition_cold_blocks, reorder_blocks_rpo,
+    };
     use crate::{
+        tests::{must_ok, must_ok_msg},
         IntCond, Ty, verify,
         body::{Bodies, BodyId},
         builder::{Builder, Full, Param, Variadic},
@@ -499,7 +503,7 @@ mod tests {
         pb.begin(p_entry);
         let _code = pb.param(Ty::I64);
         pb.ret(&[]);
-        let panic_fn = pb.finish_checked().unwrap();
+        let panic_fn = must_ok(pb.finish_checked());
 
         // Hot loop with inline cold `if i == fail_at { call cold_panic(i); trap(1); }` blocks
         // laid out right in the middle of the loop:
@@ -558,9 +562,9 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let split = partition_cold_blocks(func.view(), |r| r == cold_panic_ref.0, TestHeap).unwrap();
+        let split = must_ok(partition_cold_blocks(func.view(), |r| r == cold_panic_ref.0, TestHeap));
         assert_eq!(split.stats.cold_blocks_identified, 2);
         assert_eq!(split.stats.blocks_sunk, 2);
         assert_eq!(split.func.view().blocks(), 7);
@@ -575,8 +579,8 @@ mod tests {
 
         // Hot path: never triggers the cold error branch.
         for &(limit, fail) in &[(0u128, 99u128), (1, 99), (10, 99), (25, 100)] {
-            let orig = eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
-            let part = eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
+            let orig = must_ok(eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
+            let part = must_ok(eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
             assert_eq!(orig, part, "hot path mismatch at limit={limit}");
             let expected = limit * limit.saturating_sub(1) / 2;
             assert!(matches!(part, Outcome::Returned(ref v) if v.as_slice() == [Val::Int(expected)]));
@@ -584,8 +588,8 @@ mod tests {
 
         // Cold path: hits `cold_panic` -> `cold_trap` -> `Trap::Code(1)`.
         for &(limit, fail) in &[(10u128, 0u128), (10, 4), (10, 9)] {
-            let orig = eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
-            let part = eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap).unwrap();
+            let orig = must_ok(eval::run_calls_in(func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
+            let part = must_ok(eval::run_calls_in(split.func.view(), root, &[Val::Int(limit), Val::Int(fail)], 50_000, &bodies, TestHeap));
             assert_eq!(orig, part, "cold path mismatch at fail={fail}");
             assert!(matches!(part, Outcome::Trapped(Trap::Code(1))));
         }
@@ -630,9 +634,9 @@ mod tests {
         b.begin(hot_done);
         b.ret(&[rv]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let split = partition_cold_blocks(func.view(), |_| false, TestHeap).unwrap();
+        let split = must_ok(partition_cold_blocks(func.view(), |_| false, TestHeap));
         // `unlikely_head`, `unlikely_tail` (forward-propagated), and `cleanup` are all cold and sunk!
         assert_eq!(split.stats.cold_blocks_identified, 3);
         assert_eq!(split.stats.blocks_sunk, 3);
@@ -681,8 +685,8 @@ mod tests {
         let ok = b.iconst(Ty::I64, 42);
         b.ret(&[ok]);
 
-        let func = b.finish_checked().unwrap();
-        let split = partition_cold_blocks(func.view(), |_| false, TestHeap).unwrap();
+        let func = must_ok(b.finish_checked());
+        let split = must_ok(partition_cold_blocks(func.view(), |_| false, TestHeap));
 
         assert_eq!(split.stats.cold_blocks_identified, 3);
         assert_eq!(split.stats.blocks_sunk, 3);
@@ -694,13 +698,13 @@ mod tests {
             assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Cold);
         }
 
-        let orig = eval::run_in(func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap).unwrap();
-        let part = eval::run_in(split.func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap).unwrap();
+        let orig = must_ok(eval::run_in(func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap));
+        let part = must_ok(eval::run_in(split.func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap));
         assert_eq!(orig, part);
         assert!(matches!(part, Outcome::Returned(ref v) if v.as_slice() == [Val::Int(42)]));
 
-        let orig_t = eval::run_in(func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap).unwrap();
-        let part_t = eval::run_in(split.func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap).unwrap();
+        let orig_t = must_ok(eval::run_in(func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap));
+        let part_t = must_ok(eval::run_in(split.func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap));
         assert_eq!(orig_t, part_t);
         assert!(matches!(part_t, Outcome::Trapped(Trap::Code(7))));
     }
@@ -754,33 +758,33 @@ block3 normal:
 block4 normal:
   return (v6)
 ";
-        let func = crate::parse::parse_in(src, TestHeap).expect("parses non-RPO LIR");
-        verify(func.view()).expect("valid SSA CFG despite non-RPO block order");
+        let func = must_ok_msg(crate::parse::parse_in(src, TestHeap), "parses non-RPO LIR");
+        must_ok_msg(verify(func.view()), "valid SSA CFG despite non-RPO block order");
         assert!(matches!(
-            eval::run_in(func.view(), &[], 10_000, TestHeap).unwrap(),
+            must_ok(eval::run_in(func.view(), &[], 10_000, TestHeap)),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
 
-        let reordered = reorder_blocks_rpo(func.view(), TestHeap)
-            .expect("reorder succeeds")
-            .expect("non-RPO CFG must be reordered");
+        let Some(reordered) = must_ok_msg(reorder_blocks_rpo(func.view(), TestHeap), "reorder succeeds") else {
+            panic!("non-RPO CFG must be reordered");
+        };
         assert!(matches!(
-            eval::run_in(reordered.func.view(), &[], 10_000, TestHeap).unwrap(),
+            must_ok(eval::run_in(reordered.func.view(), &[], 10_000, TestHeap)),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
         // Once canonicalized into RPO, a second call fast-paths to `Ok(None)`.
         assert!(
-            reorder_blocks_rpo(reordered.func.view(), TestHeap).unwrap().is_none(),
+            must_ok(reorder_blocks_rpo(reordered.func.view(), TestHeap)).is_none(),
             "already dominator-ordered CFG must fast-path to Ok(None)"
         );
         // Also verify `partition_cold_blocks` on the non-RPO input produces dominator-ordered output.
-        let split = partition_cold_blocks(func.view(), |_| false, TestHeap).unwrap();
+        let split = must_ok(partition_cold_blocks(func.view(), |_| false, TestHeap));
         assert!(
-            reorder_blocks_rpo(split.func.view(), TestHeap).unwrap().is_none(),
+            must_ok(reorder_blocks_rpo(split.func.view(), TestHeap)).is_none(),
             "partition_cold_blocks must preserve dominator-first block order"
         );
         assert!(matches!(
-            eval::run_in(split.func.view(), &[], 10_000, TestHeap).unwrap(),
+            must_ok(eval::run_in(split.func.view(), &[], 10_000, TestHeap)),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
     }

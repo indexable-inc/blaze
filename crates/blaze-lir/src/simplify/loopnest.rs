@@ -1971,7 +1971,12 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
 mod tests {
     use blaze_own::{DropWith, LinearGuard, testing::{TestHeap, heap}};
 
-    use super::*;
+    use super::{
+        Block, BlockKind, Flags, Func, IntCond, NONE, Op, Stride, Ty, View, analyze_iv_stride,
+        fuse_adjacent_loops, interchange_and_tile_loops, scratch_filled, scratch_owners, to_idx,
+        to_u32, verify,
+    };
+    use crate::tests::{must_ok, must_ok_msg};
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Bodies, BodyId, Outcome, Val},
@@ -2058,9 +2063,9 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[sum]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
-        let out = fuse_adjacent_loops(orig.view(), TestHeap).unwrap();
+        let out = must_ok(fuse_adjacent_loops(orig.view(), TestHeap));
         assert_eq!(out.stats.loops_fused, 1, "must fuse adjacent [0, n) loops");
 
         // Verify: only 1 loop remains AND 0 loads from `tmp`!
@@ -2123,27 +2128,25 @@ mod tests {
         hb.begin(done_b);
         let final_v = hb.param(Ty::I64);
         hb.ret(&[final_v]);
-        let harness = hb.finish_checked().unwrap();
+        let harness = must_ok(hb.finish_checked());
 
         for &nv in &[0u128, 1, 2, 5, 12, 15] {
-            let r_orig = eval::run_calls_in(
+            let r_orig = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: orig.view() },
                 TestHeap,
-            )
-            .unwrap();
-            let r_fused = eval::run_calls_in(
+            ));
+            let r_fused = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: out.func.view() },
                 TestHeap,
-            )
-            .unwrap();
+            ));
             assert_eq!(r_orig, r_fused, "fusion mismatch for n={nv}");
             let Outcome::Returned(values) = r_fused else {
                 panic!("kernel did not return for n={nv}");
@@ -2264,13 +2267,13 @@ mod tests {
             sum
         };
         b.ret(&[result]);
-        b.finish_checked().expect("verified paired streams")
+        must_ok_msg(b.finish_checked(), "verified paired streams")
     }
 
     #[test]
     fn fusion_preserves_observable_memory_and_refuses_future_reads() {
         let run = |view: View<'_>| {
-            crate::verify_in(view, TestHeap).expect("stream IR verifies");
+            must_ok_msg(crate::verify_in(view, TestHeap), "stream IR verifies");
             let alloc = heap().alloc();
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let id = mem.alloc_buf(40, alloc);
@@ -2295,11 +2298,11 @@ mod tests {
             let original = paired_streams(case);
             let out = if case == StreamCase::Checked {
                 use crate::simplify::{BceHoistOpts, hoist_loop_bounds_checks};
-                let clean = hoist_loop_bounds_checks(original.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
+                let clean = must_ok(hoist_loop_bounds_checks(original.view(), BceHoistOpts::default_opt(), TestHeap));
                 assert_eq!(clean.stats.checks_hoisted, 1);
-                fuse_adjacent_loops(clean.func.view(), TestHeap).expect("fusion after BCE")
+                must_ok_msg(fuse_adjacent_loops(clean.func.view(), TestHeap), "fusion after BCE")
             } else {
-                fuse_adjacent_loops(original.view(), TestHeap).expect("fusion pass")
+                must_ok_msg(fuse_adjacent_loops(original.view(), TestHeap), "fusion pass")
             };
             let view = out.func.view();
             let before = run(original.view());
@@ -2387,7 +2390,7 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc_o]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
         // Starting with m, add the row's initial accumulator on every
         // column. Exchanging rows and columns changes m*(1+n)^m to m*(1+m)^n.
@@ -2397,20 +2400,22 @@ mod tests {
         recurrence.extra[args + 1] = m.0;
         let update = to_idx(orig.data[acc2.index()]);
         recurrence.extra[update + 1] = acc_o.0;
-        verify::verify_in(recurrence.view(), TestHeap).unwrap();
+        must_ok(verify::verify_in(recurrence.view(), TestHeap));
         for tile in [0, 4] {
-            let refused = interchange_and_tile_loops(recurrence.view(), tile, TestHeap).unwrap();
+            let refused = must_ok(interchange_and_tile_loops(recurrence.view(), tile, TestHeap));
             assert_eq!(refused.stats.loops_interchanged, 0);
         }
 
         // 1. Untiled interchange (`tile_size = 0`): inner loop IV must now have unit stride (`8` bytes = 1 u64)!
-        let inter = interchange_and_tile_loops(orig.view(), 0, TestHeap).unwrap();
+        let inter = must_ok(interchange_and_tile_loops(orig.view(), 0, TestHeap));
         assert_eq!(inter.stats.loops_interchanged, 1);
         assert_eq!(inter.stats.loops_tiled, 0);
 
         let iv = inter.func.view();
         let ib_map = scratch_owners(&iv, blaze_own::testing::heap().alloc());
-        let ld_inst = (0..iv.len()).find(|&k| iv.op(k) == Op::Load).expect("must contain Load");
+        let Some(ld_inst) = (0..iv.len()).find(|&k| iv.op(k) == Op::Load) else {
+            panic!("must contain Load");
+        };
         let ld_blk = ib_map[ld_inst];
         // The inner header immediately precedes `ld_blk` (`i_hdr` -> `i_body`).
         let inner_hdr_blk = ld_blk - 1;
@@ -2427,7 +2432,7 @@ mod tests {
         );
 
         // 2. Interchange + L1 cache tiling (`tile_size = 4`)!
-        let tiled = interchange_and_tile_loops(orig.view(), 4, TestHeap).unwrap();
+        let tiled = must_ok(interchange_and_tile_loops(orig.view(), 4, TestHeap));
         assert_eq!(tiled.stats.loops_interchanged, 1);
         assert_eq!(tiled.stats.loops_tiled, 1);
 
@@ -2474,40 +2479,37 @@ mod tests {
         hb.begin(run_b);
         let res = hb.call(Flags::NONE, k_ref, k_sig, &[pmat, hm, hn]);
         hb.ret(&[res]);
-        let harness = hb.finish_checked().unwrap();
+        let harness = must_ok(hb.finish_checked());
 
         for &(mv, nv) in &[(0u128, 0u128), (0, 5), (5, 0), (1, 1), (3, 5), (4, 4), (7, 6), (9, 5)] {
-            let Outcome::Returned(r_orig) = eval::run_calls_in(
+            let Outcome::Returned(r_orig) = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(mv), Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: orig.view() },
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("orig eval failed");
             };
-            let Outcome::Returned(r_inter) = eval::run_calls_in(
+            let Outcome::Returned(r_inter) = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(mv), Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: inter.func.view() },
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("interchanged eval failed");
             };
-            let Outcome::Returned(r_tiled) = eval::run_calls_in(
+            let Outcome::Returned(r_tiled) = must_ok(eval::run_calls_in(
                 harness.view(),
                 CALLER_ID,
                 &[Val::Int(mv), Val::Int(nv)],
                 FUEL,
                 &SingleCallee { callee: tiled.func.view() },
                 TestHeap,
-            )
-            .unwrap() else {
+            )) else {
                 panic!("tiled eval failed");
             };
             assert_eq!(r_orig, r_inter, "interchange mismatch for m={mv}, n={nv}");

@@ -1905,7 +1905,13 @@ fn read_field<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], CertD
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        ContentId, DurableViolation, Erased, Flags, Func, IntCond, Op, SpectrePolicy,
+        SpectreReport, StateLayout, TenantAttestation, TenantCert, TenantPolicy,
+        TenantProofCheck, TenantViolation, Ty, Value, harden_spectre,
+        mark_speculative_load_hardening, verify_fuel_coverage, verify_slh_coverage,
+    };
+    use crate::tests::must_ok_msg;
     use crate::{
         Builder, Full,
         builder::{MemAttrs, Param, Variadic},
@@ -1932,8 +1938,10 @@ mod tests {
             align: 3,
             ty: Ty::I64,
         });
-        layout.stamp_suspend_point_ids(ContentId::of("test item", b"tenant::wf"))
-            .expect("stamp test layout");
+        must_ok_msg(
+            layout.stamp_suspend_point_ids(ContentId::of("test item", b"tenant::wf")),
+            "stamp test layout",
+        );
         layout
     }
 
@@ -1983,22 +1991,24 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        b.finish_checked().expect("valid loop")
+        must_ok_msg(b.finish_checked(), "valid loop")
     }
 
     #[test]
     fn certify_passes_all_eight_invariants_and_wire_round_trips_deterministically() {
         let alloc = TestHeap;
         let mut func = build_loop_fn(alloc);
-        instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
-            .expect("instrument fuel");
+        must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "instrument fuel",
+        );
 
         let layout = clean_layout(alloc);
         let att = clean_attestation();
         let policy = TenantPolicy::strict(64);
 
         let verified =
-            TenantProofCheck::certify(func.view(), &layout, att, policy, alloc).expect("certify");
+            must_ok_msg(TenantProofCheck::certify(func.view(), &layout, att, policy, alloc), "certify");
         let cert = verified.cert();
         assert!(cert.all_invariants_hold());
         assert!(cert.forbid_unsafe());
@@ -2019,9 +2029,9 @@ mod tests {
         let owner = Erased::new(TestHeap);
         let mut bytes_b = crate::scratch_vec(0, owner.handle());
         let encoded = with alloc = owner.handle() { cert.encode_into(&mut bytes_b) };
-        encoded.expect("append certificate");
+        must_ok_msg(encoded, "append certificate");
         assert_eq!(bytes_a.as_slice(), bytes_b.as_slice());
-        let decoded = TenantCert::decode_and_verify(&bytes_a).expect("decode_and_verify");
+        let decoded = must_ok_msg(TenantCert::decode_and_verify(&bytes_a), "decode_and_verify");
         assert_eq!(decoded.cert(), cert);
 
         // Tampering with ANY single byte must be rejected by BLAKE3 integrity verification!
@@ -2076,7 +2086,7 @@ mod tests {
         b.begin(loop_blk);
         b.jump((loop_blk, &[]));
 
-        let partial = b.finish_checked().expect("valid partial LIR");
+        let partial = must_ok_msg(b.finish_checked(), "valid partial LIR");
         assert_eq!(
             verify_fuel_coverage(partial.view(), alloc),
             Err(TenantViolation::UncoveredCycle { block: 3 })
@@ -2102,8 +2112,8 @@ mod tests {
         let rem = b.binary(Op::Sub, Flags::NONE, current, one);
         b.store(Flags::NONE, rem, ptr, 0, MemAttrs::default());
         b.ret(&[]);
-        let func = b.finish_checked().expect("valid fuel check");
-        let proof = verify_fuel_coverage(func.view(), TestHeap).expect("bounded debit");
+        let func = must_ok_msg(b.finish_checked(), "valid fuel check");
+        let proof = must_ok_msg(verify_fuel_coverage(func.view(), TestHeap), "bounded debit");
         assert_eq!(proof.min_charge(), 1);
     }
 
@@ -2126,8 +2136,8 @@ mod tests {
         let ptr = b.ptr_add(Flags::NONE, base, idx);
         let val = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
         b.ret(&[val]);
-        let mut func = b.finish_checked().expect("valid merge");
-        let report = harden_spectre(&mut func, SpectrePolicy::Slh).expect("pointer clamp");
+        let mut func = must_ok_msg(b.finish_checked(), "valid merge");
+        let report = must_ok_msg(harden_spectre(&mut func, SpectrePolicy::Slh), "pointer clamp");
         assert_eq!(report.index_clamps_inserted, 0);
         assert_eq!(report.ptr_clamps_inserted, 1);
     }
@@ -2153,7 +2163,7 @@ mod tests {
         let val = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
         b.assume(upper);
         b.ret(&[val]);
-        let func = b.finish_checked().expect("valid select DAG");
+        let func = must_ok_msg(b.finish_checked(), "valid select DAG");
         assert!(matches!(
             verify_slh_coverage(func.view(), TestHeap),
             Err(TenantViolation::UnprotectedSpeculativeLoad { .. })
@@ -2179,10 +2189,12 @@ mod tests {
         let dyn_ptr = b.ptr_add(Flags::NONE, base, dyn_idx);
         let val = b.load(Ty::I64, Flags::NONE, dyn_ptr, 0, MemAttrs::default());
         b.ret(&[val]);
-        let mut func = b.finish_checked().expect("valid dynamic load");
+        let mut func = must_ok_msg(b.finish_checked(), "valid dynamic load");
 
-        instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
-            .expect("instrument fuel");
+        must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "instrument fuel",
+        );
 
         // Before SLH hardening, verify_slh_coverage MUST reject the dynamic load!
         assert!(matches!(
@@ -2191,22 +2203,24 @@ mod tests {
         ));
 
         // Run mark_speculative_load_hardening -> inserts `select unpredictable` clamp (`csel+csdb`).
-        let report = mark_speculative_load_hardening(&mut func).expect("SLH mark");
+        let report = must_ok_msg(mark_speculative_load_hardening(&mut func), "SLH mark");
         assert_eq!(report.dynamic_loads_hardened, 1);
 
         // Now verify_slh_coverage AND full TenantProofCheck::certify pass!
-        let slh_proof = verify_slh_coverage(func.view(), alloc).expect("SLH verified");
+        let slh_proof = must_ok_msg(verify_slh_coverage(func.view(), alloc), "SLH verified");
         assert_eq!(slh_proof.guarded_dynamic_loads(), 1);
 
         let layout = clean_layout(alloc);
-        let verified = TenantProofCheck::certify(
-            func.view(),
-            &layout,
-            clean_attestation(),
-            TenantPolicy::strict(64),
-            alloc,
-        )
-        .expect("certify after SLH");
+        let verified = must_ok_msg(
+            TenantProofCheck::certify(
+                func.view(),
+                &layout,
+                clean_attestation(),
+                TenantPolicy::strict(64),
+                alloc,
+            ),
+            "certify after SLH",
+        );
         assert_eq!(verified.cert().slh_guarded_loads, 1);
     }
 
@@ -2214,8 +2228,10 @@ mod tests {
     fn tenant_gate_rejects_raw_timers_atomics_and_every_invariant_violation() {
         let alloc = TestHeap;
         let mut func = build_loop_fn(alloc);
-        instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
-            .expect("instrument fuel");
+        must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "instrument fuel",
+        );
         let layout = clean_layout(alloc);
         let policy = TenantPolicy::strict(64);
 
@@ -2284,9 +2300,11 @@ mod tests {
         let p = ba.param(Ty::PTR);
         let v = ba.atomic_load(Ty::I64, Flags::NONE.with_ordering(Ordering::SeqCst), p, MemAttrs::default());
         ba.ret(&[v]);
-        let mut atomic_fn = ba.finish_checked().expect("valid atomic fn");
-        instrument_fuel(&mut atomic_fn, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
-            .expect("fuel atomic fn");
+        let mut atomic_fn = must_ok_msg(ba.finish_checked(), "valid atomic fn");
+        must_ok_msg(
+            instrument_fuel(&mut atomic_fn, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "fuel atomic fn",
+        );
         assert!(matches!(
             TenantProofCheck::certify(atomic_fn.view(), &layout, clean_attestation(), policy, alloc),
             Err(TenantViolation::SharedThreadForbidden { op: Some(Op::AtomicLoad), .. })
@@ -2303,9 +2321,11 @@ mod tests {
         let _f = bt.param(Ty::PTR);
         let cyc = bt.target_intrinsic(intr, &[]);
         bt.ret(&[cyc]);
-        let mut timer_fn = bt.finish_checked().expect("valid timer fn");
-        instrument_fuel(&mut timer_fn, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
-            .expect("fuel timer fn");
+        let mut timer_fn = must_ok_msg(bt.finish_checked(), "valid timer fn");
+        must_ok_msg(
+            instrument_fuel(&mut timer_fn, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "fuel timer fn",
+        );
         assert!(matches!(
             TenantProofCheck::certify(timer_fn.view(), &layout, clean_attestation(), policy, alloc),
             Err(TenantViolation::RawTimerForbidden { inst: Some(_), .. })
@@ -2348,37 +2368,44 @@ mod tests {
         let z = b.iconst(Ty::I64, 0);
         b.ret(&[z]);
 
-        let mut func = b.finish_checked().expect("valid bounds-checked load");
-        instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
-            .expect("instrument fuel");
+        let mut func = must_ok_msg(b.finish_checked(), "valid bounds-checked load");
+        must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
+            "instrument fuel",
+        );
 
         // 1. SpectrePolicy::Off is a 100% bit-for-bit zero-diff no-op.
         let before = func.clone();
-        let off_rep = harden_spectre(&mut func, SpectrePolicy::Off).expect("Off succeeds");
+        let off_rep = must_ok_msg(harden_spectre(&mut func, SpectrePolicy::Off), "Off succeeds");
         assert_eq!(off_rep, SpectreReport::OFF);
         assert_eq!(before.view(), func.view());
 
         // 2. SpectrePolicy::Slh inserts branchless `select unpredictable (idx < len), idx, 0` clamp!
-        let slh_rep = harden_spectre(&mut func, SpectrePolicy::Slh).expect("Slh succeeds");
+        let slh_rep = must_ok_msg(harden_spectre(&mut func, SpectrePolicy::Slh), "Slh succeeds");
         assert_eq!(slh_rep.policy, SpectrePolicy::Slh);
         assert_eq!(slh_rep.index_clamps_inserted, 1);
         assert_eq!(slh_rep.ptr_clamps_inserted, 0);
-        let slh_proof = verify_slh_coverage(func.view(), alloc).expect("SLH verified after index clamp");
+        let slh_proof = must_ok_msg(
+            verify_slh_coverage(func.view(), alloc),
+            "SLH verified after index clamp",
+        );
         assert_eq!(slh_proof.guarded_dynamic_loads(), 1);
 
         // 3. Certify under SpectrePolicy::Strict and verify SpectrePolicy round-trips in TenantCert.
         let layout = clean_layout(alloc);
-        let verified = TenantProofCheck::certify(
-            func.view(),
-            &layout,
-            clean_attestation(),
-            TenantPolicy::strict(64),
-            alloc,
-        )
-        .expect("certify strict");
+        let verified = must_ok_msg(
+            TenantProofCheck::certify(
+                func.view(),
+                &layout,
+                clean_attestation(),
+                TenantPolicy::strict(64),
+                alloc,
+            ),
+            "certify strict",
+        );
         assert_eq!(verified.cert().spectre_policy, SpectrePolicy::Strict);
         let wire = verified.cert().encode_fixed();
-        let decoded = TenantCert::decode_and_verify(&wire).expect("decode strict cert");
+        let decoded = must_ok_msg(TenantCert::decode_and_verify(&wire), "decode strict cert");
         assert_eq!(decoded.cert().spectre_policy, SpectrePolicy::Strict);
     }
 }

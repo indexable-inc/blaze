@@ -817,7 +817,12 @@ pub fn emit_verified_sequence(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Flags, IntCond, MASTER_LOWERING_THEOREM, MAX_WORDS_PER_RULE, Op, VERIFIED_AARCH64_ISEL_RULES,
+        VerifiedIselError, VerifiedIselRuleId, VerifiedIselShape, emit_verified_a64_words,
+        emit_verified_a64_words_checked, emit_verified_sequence, enc, select_verified_rule_for_lir_op,
+    };
+    use crate::test_support::must_ok_msg;
 
     #[test]
     fn verified_isel_table_matches_transval_21_rules_with_provenance() {
@@ -898,7 +903,7 @@ mod tests {
             },
         ];
         let mut words = [0u32; 16];
-        let n = emit_verified_sequence(&shapes, &mut words).expect("emit verified sequence");
+        let n = must_ok_msg(emit_verified_sequence(&shapes, &mut words), "emit verified sequence");
         assert_eq!(n, 6);
         assert!(n <= shapes.len() * MAX_WORDS_PER_RULE);
         assert_eq!(

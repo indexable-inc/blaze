@@ -925,7 +925,10 @@ fn try_get32(b: &[u8], at: usize) -> Result<u32, FormError> {
 // Only used with the fixed header or a complete row of the declared width.
 // All field offsets are layout constants, independent of wire values.
 fn field<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
-    try_field(b, at).expect("field exceeds fixed record layout")
+    match try_field(b, at) {
+        Ok(bytes) => bytes,
+        Err(error) => unreachable!("field exceeds fixed record layout: {error:?}"),
+    }
 }
 
 pub(super) fn get32(b: &[u8], at: usize) -> u32 {
@@ -1045,6 +1048,7 @@ impl<'a> VerifiedRecordBytes<'a> {
 
 #[cfg(test)]
 mod verified_tests {
+    use crate::tests::must_ok;
     use super::super::form_tests::every;
     use super::{
         ALIGNS_AT, AuthenticatedCode, CODE, DIGEST, FLAGS_AT, FORM_NUMBER, FRAMES, FormError, HEAD, LIVE,
@@ -1062,15 +1066,15 @@ mod verified_tests {
 
     fn fixture() -> RecordBytes<'static> {
         let alloc = blaze_own::testing::heap().alloc();
-        encoded(&seal(every(alloc)).unwrap(), alloc)
+        encoded(&must_ok(seal(every(alloc))), alloc)
     }
 
     #[test]
     fn target_and_trap_rows_use_canonical_wire_tags() {
         let alloc = blaze_own::testing::heap().alloc();
-        let sealed = seal(every(alloc)).unwrap();
+        let sealed = must_ok(seal(every(alloc)));
         let bytes = encoded(&sealed, alloc);
-        let view = read(bytes.as_slice()).unwrap();
+        let view = must_ok(read(bytes.as_slice()));
         for (i, target) in sealed.record().targets.iter().enumerate() {
             assert_eq!(view.row_of(TARGETS, i)[0], target.space.wire_byte());
             assert_eq!(view.target(i).space, target.space);
@@ -1094,14 +1098,14 @@ mod verified_tests {
     fn oversized_target_index_cannot_alias_row_zero() {
         let bytes = fixture();
         // Multiplying this index by the target stride (40) would wrap to zero.
-        let _ = read(bytes.as_slice()).unwrap().target(usize::MAX / 8 + 1);
+        let _ = must_ok(read(bytes.as_slice())).target(usize::MAX / 8 + 1);
     }
 
     #[test]
     #[should_panic(expected = "live range out of bounds")]
     fn forged_header_cannot_extend_past_the_live_list() {
         let bytes = fixture();
-        let view = read(bytes.as_slice()).unwrap();
+        let view = must_ok(read(bytes.as_slice()));
         let _ = view.live_of(super::LoopHeader { at: 0, first: u32::MAX, count: 1 });
     }
 
@@ -1110,8 +1114,8 @@ mod verified_tests {
         use blaze_ids::extent::{ExtentKind, ExtentRef, STORE_EXTENT_ALIGNMENT};
 
         let mut bytes = fixture();
-        let full = read(bytes.as_slice()).unwrap();
-        let warm = read_preverified(full.verified_bytes()).unwrap();
+        let full = must_ok(read(bytes.as_slice()));
+        let warm = must_ok(read_preverified(full.verified_bytes()));
         assert!(core::ptr::eq(full.bytes(), warm.bytes()));
         assert_eq!(full.parts, warm.parts);
         assert_eq!(full.frame, warm.frame);
@@ -1120,14 +1124,19 @@ mod verified_tests {
         assert_eq!(full.code_align(), warm.code_align());
         assert_eq!(full.relro_align(), warm.relro_align());
 
-        let padded = |len: usize| usize::try_from(up8(u64::try_from(len).unwrap()).unwrap()).unwrap();
+        let padded = |len: usize| {
+            let Some(size) = up8(must_ok(u64::try_from(len))) else {
+                panic!("fixture padding overflow");
+            };
+            must_ok(usize::try_from(size))
+        };
         let targets_at = HEAD + padded(full.code().len()) + padded(full.relro().len());
         bytes.as_mut_slice()[HEAD] ^= 1;
         assert_eq!(read(bytes.as_slice()).err(), Some(FormError::Digest));
         let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, bytes.as_slice());
         assert!(extent.matches_bytes(bytes.as_slice()));
-        let proof = admit_record(Admitted(bytes.as_slice())).unwrap();
-        let reopened = read_preverified(proof).unwrap();
+        let proof = must_ok(admit_record(Admitted(bytes.as_slice())));
+        let reopened = must_ok(read_preverified(proof));
         assert_eq!(reopened.code()[0], bytes.as_slice()[HEAD]);
         assert_eq!(read(bytes.as_slice()).err(), Some(FormError::Digest));
 
@@ -1146,7 +1155,7 @@ mod verified_tests {
     #[test]
     fn untrusted_reader_refuses_noncanonical_bytes_even_with_a_matching_digest() {
         let mut bytes = fixture();
-        let view = read(bytes.as_slice()).unwrap();
+        let view = must_ok(read(bytes.as_slice()));
         let mut start = [0usize; SECTIONS];
         let mut at = HEAD;
         for (section, part) in view.parts.iter().enumerate() {
@@ -1430,8 +1439,11 @@ impl<'b> RecordView<'b> {
     }
 
     fn rows_of(&self, section: usize) -> usize {
-        let (part, width) = self.section(section).expect("invalid record section");
-        part.len() / width
+        // Only section constants and indices from iterating the directory reach here.
+        match self.section(section) {
+            Ok((part, width)) => part.len() / width,
+            Err(error) => unreachable!("invalid record section: {error:?}"),
+        }
     }
 
     fn try_row_of(&self, section: usize, i: usize) -> Result<&'b [u8], FormError> {
@@ -1441,7 +1453,10 @@ impl<'b> RecordView<'b> {
     }
 
     fn row_of(&self, section: usize, i: usize) -> &'b [u8] {
-        self.try_row_of(section, i).expect("record row index out of bounds")
+        match self.try_row_of(section, i) {
+            Ok(row) => row,
+            Err(error) => panic!("record row index out of bounds: {error:?}"),
+        }
     }
 
     pub fn targets(&self) -> usize {
@@ -1530,7 +1545,10 @@ impl<'b> RecordView<'b> {
     /// # Panics
     /// Panics if the supplied header's range is outside this record's live values.
     pub fn live_of(&self, header: LoopHeader) -> core::ops::Range<usize> {
-        header.live_range(self.lives()).expect("live range out of bounds")
+        match header.live_range(self.lives()) {
+            Some(range) => range,
+            None => panic!("live range out of bounds"),
+        }
     }
 
     pub fn polls(&self) -> usize {
@@ -2024,6 +2042,7 @@ const fn reloc_valid_for_arch(arch: Arch, kind: RelocKind) -> bool {
 
 #[cfg(test)]
 mod arch_reloc_tests {
+    use crate::tests::must_ok;
     use super::{
         Arch, DIGEST, Emitted, FLAGS_AT, FLAG_X86_64, FormError, Reloc, RelocKind, Space, Symbol, Target,
         digest, encoded, read, reloc_valid_for_arch, seal,
@@ -2062,9 +2081,9 @@ mod arch_reloc_tests {
             e.text.extend_from_slice(b"puts");
             e.names.push((symbol, 0, 4));
             e.relocs.push(Reloc { at: 0, in_relro: false, kind, target: 0, addend });
-            let mut bytes = encoded(&seal(e).unwrap(), alloc);
+            let mut bytes = encoded(&must_ok(seal(e)), alloc);
             let raw = bytes.as_mut_slice();
-            read(raw).expect("the original architecture accepts this relocation");
+            must_ok(read(raw));
             raw[FLAGS_AT..FLAGS_AT + 4].copy_from_slice(&flags.to_le_bytes());
             let body = raw.len() - DIGEST;
             let sum = digest(&raw[..body]);
@@ -2149,9 +2168,9 @@ mod arch_reloc_tests {
             e.is_x86_64 = false;
             e.code.resize(9, 0);
             e.unwind_frame = Some(Frame::PLAIN);
-            let bytes = encoded(&seal(e).unwrap(), alloc);
+            let bytes = encoded(&must_ok(seal(e)), alloc);
             assert!(matches!(
-                read(bytes.as_slice()).unwrap().unwind(),
+                must_ok(read(bytes.as_slice())).unwind(),
                 Err(UnwindError::CodeShape { code: 9, prologue: 8 })
             ));
         }
@@ -2168,8 +2187,8 @@ mod arch_reloc_tests {
             e.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x57, 0x56, 0x5e, 0x5f, 0x5d, 0xc3]);
             let frame = Frame { x_pairs: 0, d_pairs: 3 };
             e.unwind_frame = Some(frame);
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             assert_eq!(view.unwind_frame(), Some(frame));
             assert!(matches!(view.unwind(), Err(UnwindError::FrameBits { .. })));
         }
@@ -2215,7 +2234,7 @@ mod arch_reloc_tests {
             let mut e = Emitted::new_in(alloc);
             e.outside("puts");
             e.outside("exit");
-            let mut bytes = encoded(&seal(e).unwrap(), alloc);
+            let mut bytes = encoded(&must_ok(seal(e)), alloc);
             let raw = bytes.as_mut_slice();
             let names = HEAD + 2 * ROW[TARGETS];
             let offset = names + ROW[NAMES] + 32;

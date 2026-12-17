@@ -275,17 +275,26 @@ fn indexed_names_stop_at_the_terminator_and_reject_missing_ends() {
     let mut table = [b'x'; 130];
     table[64] = b'\n';
     let alloc = blaze_own::testing::heap().alloc();
-    let names = with alloc = alloc { Names::new(&table, b'\n').expect("name index") };
+    let names = with alloc = alloc {
+        match Names::new(&table, b'\n') {
+            Ok(names) => names,
+            Err(error) => panic!("name index: {error:?}"),
+        }
+    };
     let names = LinearGuard::new(names, |v| v.drop_with(alloc));
-    assert_eq!(names.at(0, 0).expect("indexed"), &table[..64]);
-    assert_eq!(names.at(1, 0).expect("short suffix"), &table[1..64]);
+    for offset in [0, 1] {
+        match names.at(offset, 0) {
+            Ok(name) => assert_eq!(name, &table[offset..64]),
+            Err(error) => panic!("name at offset {offset}: {error:?}"),
+        }
+    }
     assert!(matches!(names.at(65, 7), Err(NameError { at: 7, .. })));
     assert!(matches!(names.at(usize::MAX, 8), Err(NameError { at: 8, .. })));
 }
 
 #[cfg(test)]
 mod archive_tests {
-    use super::*;
+    use super::{ArError, DropWith, FMAG, GLOBAL_HEADER, LinearGuard, THIN_HEADER, decimal, read};
 
     fn member(name: &[u8], size: &[u8], data: &[u8; 4]) -> [u8; 72] {
         let mut bytes = [b' '; 72];
@@ -358,7 +367,12 @@ mod archive_tests {
         }
         bytes[72..].copy_from_slice(&member(b"/0", b"0", b"....")[8..68]);
         let alloc = blaze_own::testing::heap().alloc();
-        let archive = with alloc = alloc { read(&bytes).expect("GNU archive") };
+        let archive = with alloc = alloc {
+            match read(&bytes) {
+                Ok(archive) => archive,
+                Err(error) => panic!("GNU archive: {error:?}"),
+            }
+        };
         let archive = LinearGuard::new(archive, |v| v.drop_with(alloc));
         assert_eq!(archive.members.len(), 1);
         assert_eq!(archive.members[0].name, b"x");

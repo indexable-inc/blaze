@@ -213,7 +213,11 @@ impl<A: Allocator + Copy> crate::lto::IndirectProfiles for PgoSiteTable<A> {
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        BlockKind, BodyId, BodyIdentity, BodyWeight, IndirectSiteEntry, IndirectTargetCount,
+        Op, PgoSiteTable, SiteEntry, SiteWeights, StaleMatchPolicy, cfg_shape_digest_of,
+    };
+    use crate::tests::{must_ok_msg, must_some_msg};
     use crate::builder::{Param, Variadic};
     use crate::func::Conv;
     use crate::{Builder, Flags, Full, IntCond, Ty};
@@ -228,7 +232,7 @@ mod tests {
         let k = b.iconst(Ty::I64, const_val);
         let y = b.binary(Op::Add, Flags::NONE, x, k);
         b.ret(&[y]);
-        b.finish_checked().expect("valid straight fn")
+        must_ok_msg(b.finish_checked(), "valid straight fn")
     }
 
     fn make_branch_fn(const_val: u128) -> crate::Func<TestHeap> {
@@ -248,7 +252,7 @@ mod tests {
         b.ret(&[k]);
         b.begin(else_blk);
         b.ret(&[x]);
-        b.finish_checked().expect("valid branch fn")
+        must_ok_msg(b.finish_checked(), "valid branch fn")
     }
 
     #[test]
@@ -321,7 +325,7 @@ mod tests {
 
         // Encode -> decode round-trip preserves BodyIdentity metadata across restarts.
         let encoded = table.encode(TestHeap);
-        let decoded = PgoSiteTable::decode(encoded.as_slice(), TestHeap).expect("decode v3 BPG1");
+        let decoded = must_ok_msg(PgoSiteTable::decode(encoded.as_slice(), TestHeap), "decode v3 BPG1");
         assert_eq!(decoded.identity_entries().len(), 4);
         assert_eq!(decoded.identity_of(foo_v1).map(|i| i.cfg_shape_digest), Some(shape_foo));
 
@@ -379,7 +383,7 @@ mod tests {
         let row = |id| IndirectSiteEntry::monomorphic(caller, 2, BodyId([id; 32]), u64::MAX, u64::MAX);
         let mut rows = [row(4), row(3), row(2), row(4)];
         let table = PgoSiteTable::new_with_indirect_in(&[], &[], &rows, 0, TestHeap);
-        let entry = table.indirect_site(caller, 2).expect("merged site");
+        let entry = must_some_msg(table.indirect_site(caller, 2), "merged site");
         assert!(entry.is_canonical());
         assert_eq!(entry.top_targets[0], IndirectTargetCount { target: BodyId([4; 32]), count: u64::MAX / 2 });
         assert_eq!(entry.top_targets[1], IndirectTargetCount { target: BodyId([2; 32]), count: u64::MAX / 4 });
@@ -401,14 +405,14 @@ mod tests {
             0,
             TestHeap,
         );
-        let merged = table.indirect_site(caller, 2).expect("merged indirect site");
+        let merged = must_some_msg(table.indirect_site(caller, 2), "merged indirect site");
         assert!(merged.is_canonical());
         assert_eq!(merged.top_targets[1].count, u64::MAX / 2);
         assert_eq!(merged.top_targets[0].count, u64::MAX / 2 + 1);
         let empty = PgoSiteTable::new_in(&[], &[], 0, TestHeap);
         let decayed = table.merge_decayed(&empty, 1_000, 1_000, TestHeap);
         let bytes = decayed.encode(TestHeap);
-        let decoded = PgoSiteTable::decode(&bytes, TestHeap).expect("canonical BPG1");
+        let decoded = must_ok_msg(PgoSiteTable::decode(&bytes, TestHeap), "canonical BPG1");
         assert_eq!(decoded.indirect_site_entries(), table.indirect_site_entries());
         assert_eq!(decoded.site_entries(), table.site_entries());
         assert_eq!(decoded.body_entries(), table.body_entries());

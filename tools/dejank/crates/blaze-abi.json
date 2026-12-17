@@ -34,6 +34,17 @@
         "crates/blaze-abi/src/abi.rs",
         "crates/blaze-abi/src/soft_fp_abi.rs"
       ]
+    },
+    {
+      "lane": "H521",
+      "severity": "P1",
+      "summary": "Reduce glob imports from 6 to 0 and panicking extraction calls from 20 to 0 in production and tests.",
+      "mechanism": "Replaced glob imports with explicit names. Removed panicking extraction calls across 2 source files. Added a test helper in lib.rs, bringing the total to 3 edited files.",
+      "files": [
+        "crates/blaze-abi/src/abi.rs",
+        "crates/blaze-abi/src/lib.rs",
+        "crates/blaze-abi/src/soft_fp_abi.rs"
+      ]
     }
   ],
   "open": [],
@@ -48,6 +59,7 @@
     "H359 retained the four public Vec<T, A> fields on CustomCallPlan and ModuleAbiPlan for caller compatibility. Verification was static only.",
     "H384 static review found no exhaustive external ArgumentReject matches. The sole lossy map_err was fixed. No macro_rules!, ignored fallibles or allow attributes were found.",
     "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11.",
-    "H486 static review of PR #4318. Replaced obsolete ModuleAbiPlan teardown with nested DropWith using the plan allocator. Restricted SCC pins to x19–x22 and rejected invalid alignments. Added allocation, pinning and alignment regressions."
+    "H486 static review of PR #4318. Replaced obsolete ModuleAbiPlan teardown with nested DropWith using the plan allocator. Restricted SCC pins to x19–x22 and rejected invalid alignments. Added allocation, pinning and alignment regressions.",
+    "H521 production and tests. Glob imports (use ...::*) 6 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 20 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
   ]
 }

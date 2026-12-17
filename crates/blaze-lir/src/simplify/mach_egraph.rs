@@ -4741,11 +4741,16 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        Alloc, CacheDecodeError, CacheEncodeError, CachedRewrite, Flags, GuardedVec, IntCond,
+        MAX_SYNTH_LEN, MachEGraphOpts, Op, SuperoptCache, SynthInst, SynthProg, Ty, View,
+        optimize_mach_egraph, scratch_vec,
+    };
     use crate::{
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv},
+        tests::{must_err, must_ok},
     };
 
     fn collect_ops<'a>(view: View<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, Op> {
@@ -4787,9 +4792,9 @@ mod tests {
             };
             b.ret(&[sel]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
 
             assert!(
                 out.stats.cost_after < out.stats.cost_before,
@@ -4818,8 +4823,8 @@ mod tests {
                 (42, 42),
             ] {
                 let args = [Val::Int(x.into()), Val::Int(y.into())];
-                let r_before = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r_after = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r_before = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r_after = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r_before, r_after, "min/max diverged on ({x:#x}, {y:#x}) for {cond:?}");
             }
         }
@@ -4844,9 +4849,9 @@ mod tests {
             let rot = b.binary(Op::Or, Flags::NONE, hi, lo);
             b.ret(&[rot]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
             assert!(out.stats.cost_after < out.stats.cost_before, "{:?}", out.stats);
             let heap = blaze_own::Erased::new(alloc);
             let ops = collect_ops(out.func.view(), heap.handle());
@@ -4854,8 +4859,8 @@ mod tests {
 
             for &xv in &[0u64, 1, u64::MAX, 0x0123_4567_89AB_CDEF, 0x8000_0000_0000_0001] {
                 let args = [Val::Int(xv.into())];
-                let r0 = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r1 = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r0 = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r1 = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r0, r1, "rotr diverged on {xv:#x}");
                 match r1 {
                     Outcome::Returned(vals) => {
@@ -4885,9 +4890,9 @@ mod tests {
             let bic = b.binary(Op::And, Flags::NONE, a, inv);
             b.ret(&[bic]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
             assert!(out.stats.cost_after < out.stats.cost_before, "{:?}", out.stats);
             let heap = blaze_own::Erased::new(alloc);
             let ops = collect_ops(out.func.view(), heap.handle());
@@ -4897,8 +4902,8 @@ mod tests {
 
             for &(av, bval) in &[(0u64, 0u64), (u64::MAX, 0x0F0F), (0xCAFE_BABE, 0xDEAD_BEEF)] {
                 let args = [Val::Int(av.into()), Val::Int(bval.into())];
-                let r0 = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r1 = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r0 = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r1 = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r0, r1, "bic diverged on ({av:#x}, {bval:#x})");
             }
         }
@@ -4915,9 +4920,9 @@ mod tests {
             let prod = b.binary(Op::Mul, Flags::NONE, x, nine);
             b.ret(&[prod]);
 
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let out =
-                optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc).unwrap();
+                must_ok(optimize_mach_egraph(func.view(), MachEGraphOpts::apple_m5(), None, alloc));
             assert!(out.stats.cost_after < out.stats.cost_before, "{:?}", out.stats);
             let heap = blaze_own::Erased::new(alloc);
             let ops = collect_ops(out.func.view(), heap.handle());
@@ -4927,8 +4932,8 @@ mod tests {
 
             for &xv in &[0u64, 1, 7, 123_456_789, u64::MAX] {
                 let args = [Val::Int(xv.into())];
-                let r0 = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-                let r1 = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+                let r0 = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+                let r1 = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
                 assert_eq!(r0, r1, "mul9 diverged on {xv}");
             }
         }
@@ -4957,13 +4962,12 @@ mod tests {
             let a = b.binary(Op::And, Flags::NONE, x, y);
             let d = b.binary(Op::Sub, Flags::NONE, o, a);
             b.ret(&[d]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         let f1 = build_or_minus_and();
         let out1 =
-            optimize_mach_egraph(f1.view(), MachEGraphOpts::apple_m5(), Some(&mut cache), alloc)
-                .unwrap();
+            must_ok(optimize_mach_egraph(f1.view(), MachEGraphOpts::apple_m5(), Some(&mut cache), alloc));
         assert!(out1.stats.synth_wins >= 1, "expected synthesizer win: {:?}", out1.stats);
         assert_eq!(out1.stats.cache_hits, 0);
         assert!(out1.stats.cost_after < out1.stats.cost_before, "{:?}", out1.stats);
@@ -4974,13 +4978,12 @@ mod tests {
 
         // Second run with the same cache MUST hit O(1) cache without re-running synthesis!
         let f1_again = build_or_minus_and();
-        let out2 = optimize_mach_egraph(
+        let out2 = must_ok(optimize_mach_egraph(
             f1_again.view(),
             MachEGraphOpts::apple_m5(),
             Some(&mut cache),
             alloc,
-        )
-        .unwrap();
+        ));
         assert!(out2.stats.cache_hits >= 1, "expected O(1) cache hit: {:?}", out2.stats);
         assert_eq!(out2.stats.synth_wins, 0, "should not re-synthesize on cache hit");
 
@@ -4992,9 +4995,9 @@ mod tests {
             (0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF),
         ] {
             let args = [Val::Int(xv.into()), Val::Int(yv.into())];
-            let r0 = eval::run_in(f1.view(), &args, 10_000, alloc).unwrap();
-            let r1 = eval::run_in(out1.func.view(), &args, 10_000, alloc).unwrap();
-            let r2 = eval::run_in(out2.func.view(), &args, 10_000, alloc).unwrap();
+            let r0 = must_ok(eval::run_in(f1.view(), &args, 10_000, alloc));
+            let r1 = must_ok(eval::run_in(out1.func.view(), &args, 10_000, alloc));
+            let r2 = must_ok(eval::run_in(out2.func.view(), &args, 10_000, alloc));
             assert_eq!(r0, r1);
             assert_eq!(r0, r2);
         }
@@ -5016,15 +5019,14 @@ mod tests {
         let o = b.binary(Op::Or, Flags::NONE, x, y);
         let s = b.binary(Op::Add, Flags::NONE, a, o);
         b.ret(&[s]);
-        let f_add = b.finish_checked().unwrap();
+        let f_add = must_ok(b.finish_checked());
 
-        let out_add = optimize_mach_egraph(
+        let out_add = must_ok(optimize_mach_egraph(
             f_add.view(),
             MachEGraphOpts::apple_m5(),
             Some(&mut cache),
             alloc,
-        )
-        .unwrap();
+        ));
         assert!(out_add.stats.synth_wins >= 1, "expected Add synthesis win: {:?}", out_add.stats);
         let heap = blaze_own::Erased::new(alloc);
         let ops_add = collect_ops(out_add.func.view(), heap.handle());
@@ -5034,8 +5036,8 @@ mod tests {
 
         for &(xv, yv) in &[(0u32, 0u32), (1, u32::MAX), (0x1234_5678, 0x9ABC_DEF0), (u32::MAX, u32::MAX)] {
             let args = [Val::Int(u128::from(xv)), Val::Int(u128::from(yv))];
-            let r0 = eval::run_in(f_add.view(), &args, 10_000, alloc).unwrap();
-            let r1 = eval::run_in(out_add.func.view(), &args, 10_000, alloc).unwrap();
+            let r0 = must_ok(eval::run_in(f_add.view(), &args, 10_000, alloc));
+            let r1 = must_ok(eval::run_in(out_add.func.view(), &args, 10_000, alloc));
             assert_eq!(r0, r1);
         }
     }
@@ -5062,31 +5064,29 @@ mod tests {
         let a = b.binary(Op::And, Flags::NONE, x, y);
         let d = b.binary(Op::Sub, Flags::NONE, o, a);
         b.ret(&[d]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        optimize_mach_egraph(
+        must_ok(optimize_mach_egraph(
             func.view(),
             MachEGraphOpts::apple_m5(),
             Some(&mut cache),
             alloc,
-        )
-        .unwrap();
+        ));
         cache.insert([0x42u8; 32], CachedRewrite::NoImprovement);
         assert!(cache.len() >= 2);
 
         // Encode -> Decode -> Re-encode must be byte-for-byte identical (Rule 26).
         let heap = blaze_own::Erased::new(alloc);
         let scratch = heap.handle();
-        let bytes1 = crate::guard_vec(cache.encode_bytes(scratch).unwrap(), scratch);
-        let mut decoded = SuperoptCache::decode_bytes(bytes1.as_slice(), alloc).unwrap();
+        let bytes1 = crate::guard_vec(must_ok(cache.encode_bytes(scratch)), scratch);
+        let mut decoded = must_ok(SuperoptCache::decode_bytes(bytes1.as_slice(), alloc));
         assert_eq!(decoded.len(), cache.len());
-        let bytes2 = crate::guard_vec(decoded.encode_bytes(scratch).unwrap(), scratch);
+        let bytes2 = crate::guard_vec(must_ok(decoded.encode_bytes(scratch)), scratch);
         assert_eq!(bytes1.as_slice(), bytes2.as_slice(), "cache bytes must round-trip deterministically");
 
         // Decoded cache must serve O(1) cache hit with synthesis disabled.
         let opts_cache_only = MachEGraphOpts { enable_synth: false, ..MachEGraphOpts::apple_m5() };
-        let out = optimize_mach_egraph(func.view(), opts_cache_only, Some(&mut decoded), alloc)
-            .unwrap();
+        let out = must_ok(optimize_mach_egraph(func.view(), opts_cache_only, Some(&mut decoded), alloc));
         assert!(out.stats.cache_hits >= 1, "decoded cache should hit: {:?}", out.stats);
         assert!(out.stats.cost_after < out.stats.cost_before);
 
@@ -5094,7 +5094,7 @@ mod tests {
         let mut bad_magic = crate::guard_vec(with alloc = scratch { bytes1.clone_in() }, scratch);
         bad_magic.as_mut_slice()[0] = b'X';
         assert_eq!(
-            SuperoptCache::decode_bytes(bad_magic.as_slice(), alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(bad_magic.as_slice(), alloc)),
             CacheDecodeError::BadMagic
         );
 
@@ -5103,7 +5103,7 @@ mod tests {
         let mid = bad_payload.len() / 2;
         bad_payload.as_mut_slice()[mid] ^= 0x01;
         assert_eq!(
-            SuperoptCache::decode_bytes(bad_payload.as_slice(), alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(bad_payload.as_slice(), alloc)),
             CacheDecodeError::BadDigest
         );
 
@@ -5112,13 +5112,13 @@ mod tests {
         let last = bad_digest.len() - 1;
         bad_digest.as_mut_slice()[last] ^= 0x80;
         assert_eq!(
-            SuperoptCache::decode_bytes(bad_digest.as_slice(), alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(bad_digest.as_slice(), alloc)),
             CacheDecodeError::BadDigest
         );
 
         // Reject truncated buffer.
         assert_eq!(
-            SuperoptCache::decode_bytes(&bytes1.as_slice()[..16], alloc).unwrap_err(),
+            must_err(SuperoptCache::decode_bytes(&bytes1.as_slice()[..16], alloc)),
             CacheDecodeError::Truncated
         );
 

@@ -1472,8 +1472,29 @@ fn verify_blob(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use constants_gen::AARCH64_RET;
+    use super::constants_gen::{
+        self, AARCH64_AND_REG_BITS, AARCH64_BCOND_BITS, AARCH64_BLR_BITS, AARCH64_BL_BITS,
+        AARCH64_BRK_BITS, AARCH64_BR_BITS, AARCH64_BTI_C, AARCH64_CSDB, AARCH64_CSEL_BITS,
+        AARCH64_HOSTCALL_BLR, AARCH64_LDR_IMM64_BITS, AARCH64_LDR_REG64_BITS, AARCH64_MRS_BITS,
+        AARCH64_MSR_SSBS_0, AARCH64_MSR_SSBS_1, AARCH64_NOP, AARCH64_RET, AARCH64_RET_BITS,
+        AARCH64_SB, AARCH64_STR_IMM64_BITS, AARCH64_STR_REG64_BITS, AARCH64_SUBS_IMM_BITS,
+        AARCH64_SVC_BITS, FUEL_REG, HOSTCALL_SCRATCH_REG, HOSTCALL_TABLE_REG, LR_REG,
+        SLICE_BASE_REG, SLICE_LEN_REG, SLICE_MASK_REG, SP_REG, XZR_REG,
+    };
+    use super::{
+        AARCH64_LDR_REG_EXT_BITS, AARCH64_LDUR_BITS, AARCH64_STR_REG_EXT_BITS, AARCH64_STUR_BITS,
+        COND_HS, COND_LE, COND_LO, EXT_OPT_LSL, EXT_OPT_UXTW, OUT_OF_FUEL_BRK, SfiVerifyError,
+        SfiVerifyPolicy, bits_u8, bits_u16, branch_target, decode, verify_aarch64_blob,
+        verify_aarch64_metered_blob,
+    };
+
+    #[track_caller]
+    fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("test conversion failed: {error:?}"),
+        }
+    }
 
     const POLICIES: [SfiVerifyPolicy; 5] = [
         SfiVerifyPolicy::Basic, SfiVerifyPolicy::Slh, SfiVerifyPolicy::Strict,
@@ -1668,7 +1689,7 @@ mod tests {
             let prefix = metered_prefix_len(policy);
             let mut charged = [
                 AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB,
-                enc_subs_imm(FUEL_REG, FUEL_REG, u16::try_from(prefix + 4).unwrap()),
+                enc_subs_imm(FUEL_REG, FUEL_REG, must_ok(u16::try_from(prefix + 4))),
                 enc_b_cond(COND_LO, 5), SUB_SP_16, enc_ldr_imm64(1, SP_REG, 0),
                 ADD_SP_16, AARCH64_RET, OUT_OF_FUEL_BRK,
             ];
@@ -1865,11 +1886,11 @@ mod tests {
                 bytes = [0; 8];
             }
             for (i, byte) in bytes[..width].iter_mut().enumerate() {
-                let a = addr.wrapping_add(u64::try_from(i).unwrap());
+                let a = addr.wrapping_add(must_ok(u64::try_from(i)));
                 if load {
                     if (TABLE..TABLE + 512).contains(&a) {
                         let target = 0x80_0000 + (a - TABLE) / 8;
-                        *byte = target.to_le_bytes()[usize::try_from(a % 8).unwrap()];
+                        *byte = target.to_le_bytes()[must_ok(usize::try_from(a % 8))];
                     } else if let Some((_, value)) = self.stores[..self.stored].iter().rev().find(|s| s.0 == a) {
                         *byte = *value;
                     }
@@ -1908,7 +1929,7 @@ mod tests {
                 } else if w == AARCH64_HOSTCALL_BLR {
                     cpu.hostcall = Some(cpu.regs[16]);
                 } else if w >> 24 == 0xB4 {
-                    let delta = usize::try_from((w >> 5) & 0x7ffff).unwrap();
+                    let delta = must_ok(usize::try_from((w >> 5) & 0x7ffff));
                     assert!((1..0x40000).contains(&delta));
                     if rt == 31 || cpu.regs[rt] == 0 {
                         pc += delta;
@@ -1922,7 +1943,7 @@ mod tests {
                     cpu.regs[rt] = base & cpu.regs[rm];
                 } else if matches!(w >> 23, 0x1F2 | 0x72) {
                     let width = if w >> 30 == 3 { 8 } else { 1 };
-                    cpu.transfer(base.wrapping_add(imm * width), rt, load, usize::try_from(width).unwrap());
+                    cpu.transfer(base.wrapping_add(imm * width), rt, load, must_ok(usize::try_from(width)));
                 } else if w & 0xFFA0_FC00 == 0xF820_6800 {
                     let offset = if rm == 31 { 0 } else { cpu.regs[rm] };
                     cpu.transfer(base.wrapping_add(offset), rt, load, 8);
@@ -2055,7 +2076,7 @@ mod tests {
             let mut words = [AARCH64_NOP; 259];
             let words = &mut words[..payload_len + 3];
             let backedge = payload_len + 1;
-            let cost = u16::try_from(payload_len).unwrap();
+            let cost = must_ok(u16::try_from(payload_len));
             words[0] = enc_subs_imm(FUEL_REG, FUEL_REG, cost);
             words[1] = enc_b_cond(COND_LO, i32::from(cost) + 1);
             words[backedge] = enc_b(-i32::from(cost) - 1);
@@ -2589,7 +2610,7 @@ mod tests {
             let prefix = metered_prefix_len(policy);
             let mut charged = [
                 AARCH64_BTI_C, AARCH64_MSR_SSBS_0, AARCH64_SB,
-                enc_subs_imm(FUEL_REG, FUEL_REG, u16::try_from(prefix + 3).unwrap()),
+                enc_subs_imm(FUEL_REG, FUEL_REG, must_ok(u16::try_from(prefix + 3))),
                 enc_b_cond(COND_LO, 4), mask, AARCH64_NOP, AARCH64_RET, OUT_OF_FUEL_BRK,
             ];
             if prefix == 2 {

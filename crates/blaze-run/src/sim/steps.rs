@@ -6,6 +6,7 @@
 //! Expected line (`lanecheck.sh blaze-run test steps`):
 //! `test sim::steps::a_timed_out_test_prints_the_step_it_was_in ... ok`.
 
+use crate::test_support::must_ok;
 use crate::Nanos;
 use crate::guarded::GuardedVec;
 use crate::report::Style;
@@ -18,7 +19,7 @@ use crate::TestId;
 
 fn render(trace: &StepTrace<'_>) -> String {
     let mut out = String::new();
-    timed_out(&mut out, Style::text(80, false), trace).expect("a String takes every write");
+    must_ok(timed_out(&mut out, Style::text(80, false), trace), "a String takes every write");
     out
 }
 
@@ -68,7 +69,7 @@ fn a_timed_out_test_prints_the_step_it_was_in() {
         test: TestId(key(7)),
         path: "tests::place_order",
         deadline: Nanos(60_000_000_000),
-        steps: Steps::new(&entered, Some(1)).expect("step 1 was entered"),
+        steps: must_ok(Steps::new(&entered, Some(1)), "step 1 was entered"),
         own: Process { name: "shop-tests", pid: 400, threads: &test_threads, output: b"" },
         launched: &launched,
     };
@@ -88,7 +89,7 @@ fn a_timed_out_test_prints_the_step_it_was_in() {
         test: TestId(key(8)),
         path: "m::t",
         deadline: Nanos(250_000_000),
-        steps: Steps::new(&[], None).expect("no step is inside nothing"),
+        steps: must_ok(Steps::new(&[], None), "no step is inside nothing"),
         own: Process { name: "m-tests", pid: 401, threads: &[], output: b"" },
         launched: &[],
     };

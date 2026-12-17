@@ -2226,7 +2226,12 @@ fn emit_terminator_with_pre<A: Allocator>(
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
 
-    use super::*;
+    use super::{
+        Block, BlockKind, Erased, ExprVal, Flags, Func, GuardedVec, IntCond, Op, PhiAlias,
+        PreOpts, PreStats, SimplifyError, Ty, View, collapse_phis, eliminate_partial_redundancies,
+        eliminate_partial_redundancies_with_opts, guard_filled, scratch_vec, to_idx, u32_of,
+    };
+    use crate::tests::{must_ok, must_ok_msg};
     use crate::{
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Trap, Val},
@@ -2254,7 +2259,7 @@ mod tests {
         b.jump((exit, &[]));
         b.begin(exit);
         b.ret(&[x]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
         // Two jumps (target, arity), then a return (arity, value).
         assert_eq!(orig.view().extra, &[1, 0, 2, 0, 1, 0]);
         for extra in [
@@ -2388,19 +2393,18 @@ mod tests {
         let result: crate::Value = b.binary(Op::Add, Flags::NONE, acc, second);
         b.ret(&[result]);
 
-        let orig: Func<TestHeap> = b.finish_checked().unwrap();
-        let (opt, stats): (Func<TestHeap>, PreStats) = eliminate_partial_redundancies_with_opts(
+        let orig: Func<TestHeap> = must_ok(b.finish_checked());
+        let (opt, stats): (Func<TestHeap>, PreStats) = must_ok(eliminate_partial_redundancies_with_opts(
             orig.view(),
             PreOpts { max_rounds: 1, ..PreOpts::default() },
             TestHeap,
-        )
-        .unwrap();
+        ));
         assert_eq!(stats.critical_edges_split, 256);
         for i in 0u128..=256 {
             let values: [Val; 3] = [Val::Int(0), Val::Int(i), Val::Int(17)];
             assert_eq!(
-                eval::run_in(orig.view(), &values, FUEL, TestHeap).unwrap(),
-                eval::run_in(opt.view(), &values, FUEL, TestHeap).unwrap(),
+                must_ok(eval::run_in(orig.view(), &values, FUEL, TestHeap)),
+                must_ok(eval::run_in(opt.view(), &values, FUEL, TestHeap)),
             );
         }
     }
@@ -2469,8 +2473,8 @@ mod tests {
         let res = b.binary(Op::Add, Flags::NONE, acc, m2);
         b.ret(&[res]);
 
-        let orig = b.finish_checked().unwrap();
-        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc).unwrap();
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok(eliminate_partial_redundancies(orig.view(), alloc));
 
         assert!(stats.redundancies_eliminated >= 1);
         assert!(stats.expressions_inserted >= 1);
@@ -2494,8 +2498,8 @@ mod tests {
                 for xv in [0u128, 7, 42, u128::from(u64::MAX)] {
                     for yv in [0u128, 3, 19, 1_000_003] {
                         let args = [Val::Int(c1), Val::Int(c2), Val::Int(xv), Val::Int(yv)];
-                        let before = eval::run_in(orig.view(), &args, FUEL, alloc).unwrap();
-                        let after = eval::run_in(opt_v, &args, FUEL, alloc).unwrap();
+                        let before = must_ok(eval::run_in(orig.view(), &args, FUEL, alloc));
+                        let after = must_ok(eval::run_in(opt_v, &args, FUEL, alloc));
                         assert_eq!(before, after);
                     }
                 }
@@ -2542,8 +2546,8 @@ mod tests {
         let ans = b.param(Ty::I64);
         b.ret(&[ans]);
 
-        let orig = b.finish_checked().unwrap();
-        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc).unwrap();
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok(eliminate_partial_redundancies(orig.view(), alloc));
 
         assert!(stats.expressions_inserted >= 1);
         assert!(stats.redundancies_eliminated >= 1);
@@ -2558,8 +2562,8 @@ mod tests {
             for xv in [0u128, 13, 99] {
                 for yv in [1u128, 7, 1001] {
                     let args = [Val::Int(nv), Val::Int(xv), Val::Int(yv)];
-                    let before = eval::run_in(orig.view(), &args, FUEL, alloc).unwrap();
-                    let after = eval::run_in(opt_v, &args, FUEL, alloc).unwrap();
+                    let before = must_ok(eval::run_in(orig.view(), &args, FUEL, alloc));
+                    let after = must_ok(eval::run_in(opt_v, &args, FUEL, alloc));
                     assert_eq!(before, after);
                 }
             }
@@ -2603,8 +2607,8 @@ mod tests {
         let ret_val = b.param(Ty::I64);
         b.ret(&[ret_val]);
 
-        let orig = b.finish_checked().unwrap();
-        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc).unwrap();
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok(eliminate_partial_redundancies(orig.view(), alloc));
 
         assert!(stats.redundancies_eliminated >= 2);
         assert_eq!(count_op(opt.view(), Op::Xor), 1);
@@ -2613,8 +2617,8 @@ mod tests {
             for yv in [0u128, 29, 98765] {
                 for zv in [0u128, 7, 0xdead_beef] {
                     let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
-                    let before = eval::run_in(orig.view(), &args, FUEL, alloc).unwrap();
-                    let after = eval::run_in(opt.view(), &args, FUEL, alloc).unwrap();
+                    let before = must_ok(eval::run_in(orig.view(), &args, FUEL, alloc));
+                    let after = must_ok(eval::run_in(opt.view(), &args, FUEL, alloc));
                     assert_eq!(before, after);
                 }
             }
@@ -2645,15 +2649,15 @@ mod tests {
         let second = b.binary(Op::Mul, Flags::NONE, x, x);
         let sum = b.binary(Op::Add, Flags::NONE, q, second);
         b.ret(&[sum]);
-        let orig = b.finish_checked().unwrap();
-        let (opt, _) = eliminate_partial_redundancies(orig.view(), TestHeap).unwrap();
+        let orig = must_ok(b.finish_checked());
+        let (opt, _) = must_ok(eliminate_partial_redundancies(orig.view(), TestHeap));
         for view in [orig.view(), opt.view()] {
             assert_eq!(
-                eval::run_in(view, &[Val::Int(0)], FUEL, TestHeap).unwrap(),
+                must_ok(eval::run_in(view, &[Val::Int(0)], FUEL, TestHeap)),
                 Outcome::<TestHeap>::Trapped(Trap::DivByZero)
             );
             assert_eq!(
-                eval::run_in(view, &[Val::Int(1)], FUEL, TestHeap).unwrap(),
+                must_ok(eval::run_in(view, &[Val::Int(1)], FUEL, TestHeap)),
                 Outcome::<TestHeap>::Returned([Val::Int(2)].to_vec_in(TestHeap))
             );
         }
@@ -2684,15 +2688,15 @@ mod tests {
         let second = b.binary(Op::Mul, Flags::NONE, x, x);
         let sum = b.binary(Op::Add, Flags::NONE, carried, second);
         b.ret(&[sum]);
-        let orig = b.finish_checked().unwrap();
-        let (opt, _) = eliminate_partial_redundancies(orig.view(), TestHeap).unwrap();
+        let orig = must_ok(b.finish_checked());
+        let (opt, _) = must_ok(eliminate_partial_redundancies(orig.view(), TestHeap));
         for view in [orig.view(), opt.view()] {
             assert_eq!(
-                eval::run_in(view, &[Val::Int(0)], 64, TestHeap).unwrap(),
+                must_ok(eval::run_in(view, &[Val::Int(0)], 64, TestHeap)),
                 Outcome::<TestHeap>::OutOfFuel
             );
             assert_eq!(
-                eval::run_in(view, &[Val::Int(1)], 64, TestHeap).unwrap(),
+                must_ok(eval::run_in(view, &[Val::Int(1)], 64, TestHeap)),
                 Outcome::<TestHeap>::Returned([Val::Int(2)].to_vec_in(TestHeap))
             );
         }
@@ -2735,8 +2739,8 @@ mod tests {
         let res = b.binary(Op::Add, Flags::NONE, acc, d2);
         b.ret(&[res]);
 
-        let orig = b.finish_checked().unwrap();
-        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc).unwrap();
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok(eliminate_partial_redundancies(orig.view(), alloc));
 
         assert_eq!(stats.expressions_inserted, 0);
         assert_eq!(stats.redundancies_eliminated, 0);
@@ -2745,13 +2749,13 @@ mod tests {
         // `cond = 0, y = 0` MUST return 0 (never trap on div-by-zero!).
         let safe_args = [Val::Int(0), Val::Int(10), Val::Int(0)];
         assert_eq!(
-            eval::run_in(opt.view(), &safe_args, FUEL, alloc).unwrap(),
+            must_ok(eval::run_in(opt.view(), &safe_args, FUEL, alloc)),
             Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(blaze_own::testing::TestHeap))
         );
         // `cond = 1, y = 0` MUST still trap with `DivByZero`.
         let trap_args = [Val::Int(1), Val::Int(10), Val::Int(0)];
         assert_eq!(
-            eval::run_in(opt.view(), &trap_args, FUEL, alloc).unwrap(),
+            must_ok(eval::run_in(opt.view(), &trap_args, FUEL, alloc)),
             Outcome::<TestHeap>::Trapped(Trap::DivByZero)
         );
     }
@@ -2793,15 +2797,13 @@ mod tests {
             let r = b.binary(Op::Add, Flags::NONE, p, a2);
             b.ret(&[r]);
 
-            let orig = b.finish_checked().unwrap();
-            let (opt, stats) = eliminate_partial_redundancies(orig.view(), &counting).unwrap();
+            let orig = must_ok(b.finish_checked());
+            let (opt, stats) = must_ok(eliminate_partial_redundancies(orig.view(), &counting));
             assert!(stats.redundancies_eliminated >= 1);
             let before =
-                eval::run_in(orig.view(), &[Val::Int(1), Val::Int(10), Val::Int(20)], FUEL, &counting)
-                    .unwrap();
+                must_ok(eval::run_in(orig.view(), &[Val::Int(1), Val::Int(10), Val::Int(20)], FUEL, &counting));
             let after =
-                eval::run_in(opt.view(), &[Val::Int(1), Val::Int(10), Val::Int(20)], FUEL, &counting)
-                    .unwrap();
+                must_ok(eval::run_in(opt.view(), &[Val::Int(1), Val::Int(10), Val::Int(20)], FUEL, &counting));
             assert!(before == after);
         }
         counting.assert_empty();
@@ -2980,9 +2982,11 @@ mod tests {
         let r3 = b.binary(Op::Add, Flags::NONE, r2, v);
         b.ret(&[r3]);
 
-        let orig = b.finish_checked().unwrap();
-        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc)
-            .expect("PRE must resolve Invoke and InvokeIndirect result mappings");
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok_msg(
+            eliminate_partial_redundancies(orig.view(), alloc),
+            "PRE must resolve Invoke and InvokeIndirect result mappings",
+        );
         assert!(stats.redundancies_eliminated >= 1);
         assert_eq!(count_op(opt.view(), Op::Invoke), 1);
         assert_eq!(count_op(opt.view(), Op::InvokeIndirect), 1);
@@ -3040,9 +3044,11 @@ mod tests {
         let out = b.binary(Op::Add, Flags::NONE, acc, m3);
         b.ret(&[out]);
 
-        let orig = b.finish_checked().unwrap();
-        let (opt, stats) = eliminate_partial_redundancies(orig.view(), alloc)
-            .expect("PRE must respect Invoke normal-target dominance and verify cleanly");
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok_msg(
+            eliminate_partial_redundancies(orig.view(), alloc),
+            "PRE must respect Invoke normal-target dominance and verify cleanly",
+        );
         assert!(stats.redundancies_eliminated >= 1);
         // `entry` MUST still contain 0 `Op::Mul` (never hoisted before the `invoke`!).
         let opt_v = opt.view();

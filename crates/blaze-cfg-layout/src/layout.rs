@@ -2157,16 +2157,24 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
+    #[track_caller]
+    fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+    }
+
     fn idx_of(blk: Block) -> usize {
-        usize::try_from(blk.0).expect("block index fits usize")
+        must_ok(usize::try_from(blk.0))
     }
 
     fn pos_of(order: &[usize], blk: Block) -> usize {
         let target = idx_of(blk);
-        order
-            .iter()
-            .position(|&x| x == target)
-            .expect("block must appear in layout order")
+        let Some(position) = order.iter().position(|&x| x == target) else {
+            panic!("block {target} must appear in layout order");
+        };
+        position
     }
 
     fn assert_valid_permutation(order: &[usize], blocks: usize) {
@@ -2196,7 +2204,7 @@ mod tests {
         b.jump((exit, &[]));
         b.begin(exit);
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -2279,7 +2287,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("outer-spine + conditional inner loop CFG builds");
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         let layout = compute_block_layout(&view, alloc);
 
@@ -2393,7 +2401,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("lz77 inner_scan + hit_checks + match_ext CFG builds");
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         let layout = compute_block_layout(&view, alloc);
 
@@ -2503,7 +2511,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("4-arm multi-pred latch CFG builds");
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         let layout = compute_block_layout(&view, alloc);
 
@@ -2589,7 +2597,7 @@ mod tests {
         let out = b.param(Ty::I64);
         b.ret(&[out]);
 
-        let func = b.finish_checked().expect("cold + PGO diamond CFG builds");
+        let func = must_ok(b.finish_checked());
         let view = func.view();
 
         // 1. Static layout (`branch_weights = None`): cold_trap sunk to tail, tie broken by RPO
@@ -2758,7 +2766,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("large straight-line non-rotatable loop CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let body_bytes = block_size_bytes(&view, idx_of(hdr))
                 + block_size_bytes(&view, idx_of(b1))
@@ -2912,7 +2920,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("large branched non-rotatable loop CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let tail_bytes = block_size_bytes(&view, idx_of(arm_b))
                 + block_size_bytes(&view, idx_of(tail1))
@@ -3081,7 +3089,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("large non-rotatable loop with sibling tail stubs builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let tail_bytes = block_size_bytes(&view, idx_of(arm_b))
                 + block_size_bytes(&view, idx_of(tail1))
@@ -3196,7 +3204,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("lz77 long_hit early-continue CFG builds");
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         let layout = compute_block_layout(&view, alloc);
 
@@ -3293,7 +3301,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("compact fast-path diamond CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             assert_eq!(block_size_bytes(&view, idx_of(fast_arm)), 8);
             assert_eq!(block_size_bytes(&view, idx_of(slow_arm)), 28);
@@ -3399,7 +3407,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("bounds-checked inner loop CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let layout = compute_block_layout(&view, alloc);
 
@@ -3509,7 +3517,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("1-hop inner-loop guard CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let layout = compute_block_layout(&view, alloc);
 
@@ -3617,7 +3625,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("1-hop continue-stub CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let layout = compute_block_layout(&view, alloc);
 
@@ -3702,7 +3710,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("Step 7 over Step 5b CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let layout = compute_block_layout(&view, alloc);
 
@@ -3821,7 +3829,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("fast LUT vs slow Clz diamond CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             assert_eq!(block_size_bytes(&view, idx_of(fast_lut)), 12);
             assert_eq!(block_size_bytes(&view, idx_of(slow_clz)), 24);
@@ -3933,7 +3941,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("else-if cascade CFG builds");
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         assert_eq!(block_size_bytes(&view, idx_of(fast_32b)), 20);
         assert_eq!(block_size_bytes(&view, idx_of(else_if)), 8);
@@ -4062,9 +4070,7 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b
-                .finish_checked()
-                .expect("far inner-loop match body CFG builds");
+            let func = must_ok(b.finish_checked());
             let view = func.view();
             let layout = compute_block_layout(&view, alloc);
 
@@ -4127,9 +4133,9 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("bpg2 diamond builds");
+        let func = must_ok(b.finish_checked());
         let view = func.view();
-        let br_inst = u32::try_from(view.terminator(entry)).expect("entry br_inst fits u32");
+        let br_inst = must_ok(u32::try_from(view.terminator(entry)));
         let sym = Symbol::of_name("layout::bpg2_diamond");
         let bid = BodyId(sym.0);
 

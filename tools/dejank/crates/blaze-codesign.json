@@ -36,6 +36,7 @@
     "H426 moved signing from blaze-export. The blaze_export::sign adapter supplies output buffers, patch spans and runner dispatch.",
     "Production dependencies include only blaze-sha256. Static review only.",
     "H454 static audit only. Signing constants, page hashes and signature layouts match the export adapter and patch consumers.",
-    "H481 static audit only. Added tests for malformed patch order and extent, signature field corruption and truncation, aligned size boundaries, invalid page sizes and incomplete hash tables."
+    "H481 static audit only. Added tests for malformed patch order and extent, signature field corruption and truncation, aligned size boundaries, invalid page sizes and incomplete hash tables.",
+    "H521 production and tests. Glob imports (use ...::*) remained at 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls remained at 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
   ]
 }

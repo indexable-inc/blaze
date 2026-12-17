@@ -9442,6 +9442,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::opt::tests::{must_ok, must_ok_msg, must_some, must_some_msg};
     use blaze_code::record::Symbol;
     use blaze_lir::{
         AtomicRmw, Flags, Op, Ordering, Scalar, Ty,
@@ -9587,12 +9588,12 @@ mod tests {
                 assert_eq!(loc, super::X64Loc::Gpr(super::R10));
                 20u32
             };
-            super::emit_parallel_x64(&mut code.0, &mut moves.0, |buffer, dst, src| {
+            must_ok_msg(super::emit_parallel_x64(&mut code.0, &mut moves.0, |buffer, dst, src| {
                 let (d, s) = (slot(dst), slot(src));
                 buffer.push(super::u8_of(d));
                 values[super::to_idx(d)] = values[super::to_idx(s)];
                 Ok(())
-            }).expect("scalar cycles");
+            }), "scalar cycles");
             assert!(moves.is_empty());
             assert_eq!(code.len(), 22, "twenty moves and one save per cycle");
             assert_eq!(&values[..4], &[1, 0, 3, 2]);
@@ -9613,11 +9614,11 @@ mod tests {
             for [first, second] in [[gp, fp], [fp, gp]] {
                 moves.0.push(first);
                 moves.0.push(second);
-                super::emit_parallel_x64(&mut code.0, &mut moves.0, |buf, dst, src| {
+                must_ok_msg(super::emit_parallel_x64(&mut code.0, &mut moves.0, |buf, dst, src| {
                     assert_eq!((dst, src), gp);
                     buf.push(1);
                     Ok(())
-                }).expect("one physical copy");
+                }), "one physical copy");
             }
             assert_eq!(code.len(), 2);
             for dst in [XmmSpill(1), VecSpill(0)] {
@@ -9654,7 +9655,7 @@ mod tests {
             moves.0.push((super::X64Loc::GprSpill(0), super::X64Loc::GprSpill(1)));
             moves.0.push((super::X64Loc::XmmSpill(1), super::X64Loc::XmmSpill(0)));
             let mut code = scratch_vec(cap::Vec::new());
-            super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128).expect("scalar swap");
+            must_ok_msg(super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128), "scalar swap");
             let mut expected = scratch_vec(cap::Vec::<u8>::new());
             super::x64::load_disp(&mut (&mut expected.0, alloc), 8, super::R10, super::RBP, 8);
             super::x64::load_fp_disp(&mut expected.0, true, super::XMM15, super::RBP, 0);
@@ -9673,7 +9674,7 @@ mod tests {
                 moves.0.push((super::X64Loc::GprSpill(half), super::X64Loc::GprSpill(2 + half)));
                 moves.0.push((super::X64Loc::VecSpill(2), super::X64Loc::VecSpill(0)));
                 let mut code = scratch_vec(cap::Vec::new());
-                super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128).expect("vector cycle");
+                must_ok_msg(super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128), "vector cycle");
                 let mut expected = scratch_vec(cap::Vec::<u8>::new());
                 let off = super::i32_of(half) * 8;
                 super::x64::movdqu_load(&mut (&mut expected.0, alloc), super::XMM14, super::RBP, 0);
@@ -9694,7 +9695,7 @@ mod tests {
             moves.0.push((super::X64Loc::GprSpill(2), super::X64Loc::GprSpill(0)));
             moves.0.push((super::X64Loc::GprSpill(3), super::X64Loc::GprSpill(1)));
             let mut code = scratch_vec(cap::Vec::new());
-            super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128).expect("two readers");
+            must_ok_msg(super::emit_x64_copies(&mut code.0, &mut moves.0, super::RBP, 0, super::VecW::W128), "two readers");
             let mut expected = scratch_vec(cap::Vec::<u8>::new());
             super::x64::movdqu_load(&mut (&mut expected.0, alloc), super::XMM14, super::RBP, 16);
             super::x64::load_disp(&mut (&mut expected.0, alloc), 8, super::R11, super::RBP, 8);
@@ -9736,7 +9737,7 @@ mod tests {
     #[test]
     fn fma_fusion_requires_contract_on_both_add_and_mul() {
         let alloc = test_alloc();
-        let vty = Ty::vector(Scalar::F32, 4).expect("v4f32");
+        let vty = must_some_msg(Ty::vector(Scalar::F32, 4), "v4f32");
         for (add_flags, mul_flags, fused) in [
             (Flags::REASSOC, Flags::CONTRACT, false),
             (Flags::CONTRACT, Flags::REASSOC, false),
@@ -9757,15 +9758,14 @@ mod tests {
             let sum = b.binary(Op::Fadd, add_flags, product, z);
             b.store(Flags::NONE, sum, p, 0, MemAttrs::aligned(4));
             b.ret(&[]);
-            let func = b.finish_checked().expect("vector multiply and add LIR builds");
-            let emitted = emit_opt_x64(
+            let func = must_ok_msg(b.finish_checked(), "vector multiply and add LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(
                 func.view(),
                 &NoNames,
                 CallMode::DirectBl,
                 Machine::AVX2 | Machine::FMA,
                 alloc,
-            )
-            .expect("vector multiply and add emit");
+            ), "vector multiply and add emit");
             let code = emitted.code.as_slice();
             // Register allocation can select either vfmadd213ps or vfmadd231ps.
             let fma = has_vex3(code, 2, false, false, 0xa8) || has_vex3(code, 2, false, false, 0xb8);
@@ -9784,7 +9784,7 @@ mod tests {
             (Scalar::F32, 8, false, true),
             (Scalar::F64, 4, true, true),
         ] {
-            let vty = Ty::vector(elem, lanes).expect("valid vector fp type");
+            let vty = must_some_msg(Ty::vector(elem, lanes), "valid vector fp type");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -9805,16 +9805,15 @@ mod tests {
             let res = b.ternary(Op::Fma, Flags::NONE, a, bv, c);
             b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
             b.ret(&[]);
-            let func = b.finish_checked().expect("vector Fma LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "vector Fma LIR builds");
 
-            let emitted = emit_opt_x64(
+            let emitted = must_ok_msg(emit_opt_x64(
                 func.view(),
                 &NoNames,
                 CallMode::DirectBl,
                 Machine::AVX2 | Machine::FMA,
                 alloc,
-            )
-            .expect("x86-64 FMA3 emits");
+            ), "x86-64 FMA3 emits");
             assert!(
                 has_vex3(&emitted.code, 2, double, l256, 0xb8),
                 "expected VEX 0F38 0xB8 (vfmadd231) for elem={elem:?} lanes={lanes}, got {:02x?}",
@@ -9829,7 +9828,7 @@ mod tests {
         }
 
         // `Op::Fmuladd` without `Machine::FMA` lowers to `vmulps` (0x59) + `vaddps` (0x58).
-        let v4f32 = Ty::vector(Scalar::F32, 4).expect("v4f32");
+        let v4f32 = must_some_msg(Ty::vector(Scalar::F32, 4), "v4f32");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -9850,10 +9849,9 @@ mod tests {
         let res = b.ternary(Op::Fmuladd, Flags::NONE, a, bv, c);
         b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
         b.ret(&[]);
-        let func = b.finish_checked().expect("vector Fmuladd LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "vector Fmuladd LIR builds");
 
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-            .expect("Op::Fmuladd without Machine::FMA lowers to vmulps + vaddps");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "Op::Fmuladd without Machine::FMA lowers to vmulps + vaddps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x59), "expected vmulps");
         assert!(has_vex3(&emitted.code, 1, false, false, 0x58), "expected vaddps");
         assert!(!has_vex3(&emitted.code, 2, false, false, 0xb8), "must not emit FMA3 without Machine::FMA");
@@ -9876,9 +9874,8 @@ mod tests {
             let intr_id = b.intrinsic("llvm.x86.xgetbv", sig);
             let val = b.target_intrinsic(intr_id, &[xcr]);
             b.ret(&[val]);
-            let func = b.finish_checked().expect("xgetbv LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("llvm.x86.xgetbv emits on x86-64");
+            let func = must_ok_msg(b.finish_checked(), "xgetbv LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "llvm.x86.xgetbv emits on x86-64");
             assert!(emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]));
             let marked = emitted.targets.iter().any(|target| {
                 target.space == blaze_code::record::Space::WeakOutside
@@ -9907,7 +9904,7 @@ mod tests {
             let intr_id = b.intrinsic(name, sig);
             let val = b.target_intrinsic(intr_id, &[a, d]);
             b.ret(&[val]);
-            let func = b.finish_checked().expect("crc32 LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "crc32 LIR builds");
             let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
                 .unwrap_or_else(|e| panic!("{name} emits on x86-64: {e}"));
             assert!(
@@ -9918,7 +9915,7 @@ mod tests {
         }
 
         // `llvm.x86.avx2.pshuf.b` emits `vpshufb ymm` (VEX.256.66.0F38 00) + `vzeroupper`.
-        let v32 = Ty::vector(Scalar::I8, 32).expect("v32i8");
+        let v32 = must_some_msg(Ty::vector(Scalar::I8, 32), "v32i8");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -9934,9 +9931,8 @@ mod tests {
         let vr = b.target_intrinsic(iid, &[va, vm]);
         b.store(Flags::NONE, vr, pout, 0, MemAttrs::aligned(0));
         b.ret(&[]);
-        let func = b.finish_checked().expect("avx2 pshufb LIR builds");
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-            .expect("llvm.x86.avx2.pshuf.b emits with AVX2");
+        let func = must_ok_msg(b.finish_checked(), "avx2 pshufb LIR builds");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "llvm.x86.avx2.pshuf.b emits with AVX2");
         assert!(has_vex3(&emitted.code, 2, false, true, 0x00), "expected vpshufb ymm in {:02x?}", emitted.code.as_slice());
         assert!(emitted.code.windows(2).any(|w| w == [0xc5, 0xf8]), "expected vzeroupper in {:02x?}", emitted.code.as_slice());
     }
@@ -9953,7 +9949,7 @@ mod tests {
             (Scalar::I32, 8, true),
             (Scalar::I64, 4, true),
         ] {
-            let vty = Ty::vector(scalar, lanes).expect("vec ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "vec ty");
             for (op, avx2_opc) in [(Op::Shl, 0x47u8), (Op::Lshr, 0x45), (Op::Ashr, 0x46)] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(
@@ -9975,15 +9971,13 @@ mod tests {
                 let negated = b.unary(Op::Neg, Flags::NONE, flipped);
                 b.store(Flags::NONE, negated, pout, 0, MemAttrs::aligned(0));
                 b.ret(&[]);
-                let func = b.finish_checked().expect("vec shift LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "vec shift LIR builds");
 
                 if !avx2_only {
-                    let sse2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                        .expect("baseline SSE2 vector shift/not/neg emits");
+                    let sse2 = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "baseline SSE2 vector shift/not/neg emits");
                     assert!(!sse2.code.is_empty());
                 }
-                let avx2 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                    .expect("AVX2 vector shift/not/neg emits");
+                let avx2 = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "AVX2 vector shift/not/neg emits");
                 let l256 = lanes * scalar.bits(64) == 256;
                 if scalar == Scalar::I32 || (scalar == Scalar::I64 && op != Op::Ashr) {
                     assert!(
@@ -9999,7 +9993,7 @@ mod tests {
     fn emits_vpmin_and_vpmax_for_i32_vectors_128_and_256() {
         let alloc = test_alloc();
         for (lanes, l256) in [(4u32, false), (8, true)] {
-            let vty = Ty::vector(Scalar::I32, lanes).expect("vNi32");
+            let vty = must_some_msg(Ty::vector(Scalar::I32, lanes), "vNi32");
             for (op, expected_opc) in [
                 (Op::Smin, 0x39u8),
                 (Op::Smax, 0x3d),
@@ -10024,10 +10018,9 @@ mod tests {
                 let r = b.binary(op, Flags::NONE, a, bv);
                 b.store(Flags::NONE, r, pout, 0, MemAttrs::aligned(4));
                 b.ret(&[]);
-                let func = b.finish_checked().expect("vector min/max LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "vector min/max LIR builds");
 
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                    .expect("vector min/max emits");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "vector min/max emits");
                 assert!(
                     has_vex3(&emitted.code, 2, false, l256, expected_opc),
                     "expected 0F38 {expected_opc:#04x} for {op:?} lanes={lanes}, got {:02x?}",
@@ -10050,10 +10043,9 @@ mod tests {
         let pf_id = b.intrinsic("blaze.prefetch.r1", pf_sig);
         b.target_intrinsic(pf_id, &[p]);
         b.ret(&[]);
-        let func = b.finish_checked().expect("prefetch LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "prefetch LIR builds");
 
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("blaze.prefetch.r1 emits on baseline x86-64");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "blaze.prefetch.r1 emits on baseline x86-64");
         assert!(
             emitted.code.windows(2).any(|w| w == [0x0f, 0x18]),
             "expected PREFETCHT0 (0F 18), got {:02x?}",
@@ -10065,7 +10057,7 @@ mod tests {
     #[test]
     fn emits_vpshufb_for_blaze_neon_tbl16() {
         let alloc = test_alloc();
-        let v16i8 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+        let v16i8 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -10091,10 +10083,9 @@ mod tests {
         let res = b.target_intrinsic(tbl_id, &[tbl, idx]);
         b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
         b.ret(&[]);
-        let func = b.finish_checked().expect("tbl16 LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "tbl16 LIR builds");
 
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-            .expect("blaze.neon.tbl16 emits with AVX2");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "blaze.neon.tbl16 emits with AVX2");
         assert!(
             has_vex3(&emitted.code, 1, false, false, 0xdc),
             "expected vpaddusb index clamp for NEON tbl16 parity"
@@ -10109,8 +10100,8 @@ mod tests {
     #[test]
     fn emits_exact_widening_dotprod_for_blaze_neon_sdot_and_udot() {
         let alloc = test_alloc();
-        let v16i8 = Ty::vector(Scalar::I8, 16).expect("v16i8");
-        let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+        let v16i8 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
+        let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
         for (name, ext_opc) in [("blaze.neon.sdot", 0x20u8), ("blaze.neon.udot", 0x30u8)] {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(
@@ -10139,10 +10130,9 @@ mod tests {
             let res = b.target_intrinsic(dot_id, &[acc, a, bv]);
             b.store(Flags::NONE, res, pout, 0, MemAttrs::aligned(4));
             b.ret(&[]);
-            let func = b.finish_checked().expect("sdot/udot LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "sdot/udot LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                .expect("blaze.neon.sdot/udot emits with AVX2");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "blaze.neon.sdot/udot emits with AVX2");
             assert!(has_vex3(&emitted.code, 2, false, true, ext_opc), "expected vpmov[sz]xbw ymm for {name}");
             assert!(has_vex3(&emitted.code, 1, false, true, 0xf5), "expected vpmaddwd ymm for {name}");
             assert!(has_vex3(&emitted.code, 3, false, true, 0x39), "expected vextracti128 for {name}");
@@ -10171,7 +10161,7 @@ mod tests {
         ];
 
         for &(scalar, lanes, ret_ty, test_lanes, is_fp) in cases {
-            let vty = Ty::vector(scalar, lanes).expect("vector ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "vector ty");
             for &lane in test_lanes {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(ret_ty)]);
@@ -10182,10 +10172,9 @@ mod tests {
                 let v = b.load(vty, Flags::NONE, p, 0, MemAttrs::aligned(0));
                 let elem = b.extract(v, lane);
                 b.ret(&[elem]);
-                let func = b.finish_checked().expect("extract LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "extract LIR builds");
 
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("baseline SSE2 Op::Extract must emit cleanly");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "baseline SSE2 Op::Extract must emit cleanly");
                 assert!(emitted.relocs.is_empty(), "extract must emit zero relocs");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3), "extract fn must end in ret");
                 if !is_fp {
@@ -10218,7 +10207,7 @@ mod tests {
             (Scalar::F32, 8u32, Ty::F32, 5u32),
             (Scalar::F64, 4, Ty::F64, 3),
         ] {
-            let vty = Ty::vector(scalar, lanes).expect("avx2 vec ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "avx2 vec ty");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(ret_ty)]);
             b.set_signature(sig);
@@ -10228,10 +10217,9 @@ mod tests {
             let v = b.load(vty, Flags::NONE, p, 0, MemAttrs::aligned(0));
             let elem = b.extract(v, lane);
             b.ret(&[elem]);
-            let func = b.finish_checked().expect("avx2 extract LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "avx2 extract LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                .expect("AVX2 256-bit Op::Extract must emit cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "AVX2 256-bit Op::Extract must emit cleanly");
             assert!(
                 has_vex3(&emitted.code, 3, false, true, 0x39),
                 "expected vextracti128 for upper-half AVX2 extract ({scalar:?}x{lanes} lane={lane})"
@@ -10257,10 +10245,9 @@ mod tests {
             let len_c = b.iconst(Ty::I64, u128::from(super::u32_of(n)));
             b.bulk(Op::Memmove, Flags::NONE, dst, src, len_c, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("x64 small memmove LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "x64 small memmove LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("x64 small const memmove must emit cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x64 small const memmove must emit cleanly");
             assert!(emitted.relocs.is_empty(), "n={n}: inline x64 memmove must have zero relocs");
             assert_eq!(emitted.code.last().copied(), Some(0xc3), "n={n}: inline x64 memmove must end in ret");
         }
@@ -10276,9 +10263,8 @@ mod tests {
         let len_c = b.iconst(Ty::I64, 64);
         b.bulk(Op::Memmove, Flags::NONE, dst, src, len_c, MemAttrs::aligned(0));
         b.ret(&[]);
-        let func = b.finish_checked().expect("x64 large memmove LIR builds");
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("x64 large memmove lowers to external memmove call");
+        let func = must_ok_msg(b.finish_checked(), "x64 large memmove LIR builds");
+        let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x64 large memmove lowers to external memmove call");
         assert_eq!(emitted.relocs.len(), 1, "large memmove should emit 1 call reloc");
         assert_eq!(emitted.targets[0].symbol, Symbol::of_name("memmove"));
     }
@@ -10305,10 +10291,9 @@ mod tests {
             let d = b.param(ty);
             let r = b.binary(op, Flags::NONE, a, d);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("div/rem LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "div/rem LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("div/rem emits cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "div/rem emits cleanly");
             assert_eq!(
                 emitted.traps.len(),
                 expected_traps,
@@ -10316,7 +10301,7 @@ mod tests {
                 emitted.traps.len()
             );
             for trap in emitted.traps.iter() {
-                let off = usize::try_from(trap.at).expect("trap offset fits usize");
+                let off = must_ok_msg(usize::try_from(trap.at), "trap offset fits usize");
                 assert_eq!(
                     emitted.code.get(off..off + 2),
                     Some(&[0x0f, 0x0b][..]),
@@ -10358,11 +10343,10 @@ mod tests {
                 let x = b.param(ty);
                 let r = b.unary(op, Flags::NONE, x);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("bit count LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "bit count LIR builds");
 
                 for features in [0, Machine::BMI2, Machine::X64_LEVEL] {
-                    let out = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, features, alloc)
-                        .expect("bit count emits");
+                    let out = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, features, alloc), "bit count emits");
                     // i128 zero scans test each half explicitly and use BSF/BSR.
                     let native = features == Machine::X64_LEVEL && (ty != Ty::I128 || op == Op::Popcnt);
                     assert_eq!(has_sse_op(&out.code, 0xf3, opcode), native, "{op:?} {ty:?} {features}");
@@ -10394,37 +10378,33 @@ mod tests {
             }
             let res = b.call(Flags::NONE, callee, sig, args.as_slice());
             b.ret(&[res]);
-            b.finish_checked().expect("tail candidate LIR builds")
+            must_ok_msg(b.finish_checked(), "tail candidate LIR builds")
         };
 
         // SysV64: 6 GPRs -> tail-calls (`jmp rel32` 0xE9); 7 GPRs -> normal `call rel32` (0xE8)!
         let sysv6 = build_tail_candidate(Conv::SysV64, 6);
-        let e6 = emit_opt_x64(sysv6.view(), &OneCName("callee6"), CallMode::DirectBl, 0, alloc)
-            .expect("SysV64 6-arg TCO emits");
+        let e6 = must_ok_msg(emit_opt_x64(sysv6.view(), &OneCName("callee6"), CallMode::DirectBl, 0, alloc), "SysV64 6-arg TCO emits");
         assert_eq!(e6.relocs.len(), 1);
-        let op6 = e6.code[usize::try_from(e6.relocs[0].at).expect("at") - 1];
+        let op6 = e6.code[must_ok_msg(usize::try_from(e6.relocs[0].at), "at") - 1];
         assert_eq!(op6, 0xe9, "SysV64 6 GPR args must tail-call via jmp rel32 (0xE9)");
 
         let sysv7 = build_tail_candidate(Conv::SysV64, 7);
-        let e7 = emit_opt_x64(sysv7.view(), &OneCName("callee7"), CallMode::DirectBl, 0, alloc)
-            .expect("SysV64 7-arg non-TCO emits");
+        let e7 = must_ok_msg(emit_opt_x64(sysv7.view(), &OneCName("callee7"), CallMode::DirectBl, 0, alloc), "SysV64 7-arg non-TCO emits");
         assert_eq!(e7.relocs.len(), 1);
-        let op7 = e7.code[usize::try_from(e7.relocs[0].at).expect("at") - 1];
+        let op7 = e7.code[must_ok_msg(usize::try_from(e7.relocs[0].at), "at") - 1];
         assert_eq!(op7, 0xe8, "SysV64 7 GPR args MUST NOT tail-call (must emit call rel32 0xE8)");
 
         // Win64: 4 positional args -> tail-calls (`0xE9`); 5 positional args -> normal `call rel32` (`0xE8`)!
         let win4 = build_tail_candidate(Conv::Win64, 4);
-        let ew4 = emit_opt_x64(win4.view(), &OneCName("win4"), CallMode::DirectBl, 0, alloc)
-            .expect("Win64 4-arg TCO emits");
+        let ew4 = must_ok_msg(emit_opt_x64(win4.view(), &OneCName("win4"), CallMode::DirectBl, 0, alloc), "Win64 4-arg TCO emits");
         assert_eq!(ew4.relocs.len(), 1);
-        let opw4 = ew4.code[usize::try_from(ew4.relocs[0].at).expect("at") - 1];
+        let opw4 = ew4.code[must_ok_msg(usize::try_from(ew4.relocs[0].at), "at") - 1];
         assert_eq!(opw4, 0xe9, "Win64 4 positional args must tail-call via jmp rel32 (0xE9)");
 
         let win5 = build_tail_candidate(Conv::Win64, 5);
-        let ew5 = emit_opt_x64(win5.view(), &OneCName("win5"), CallMode::DirectBl, 0, alloc)
-            .expect("Win64 5-arg non-TCO emits");
+        let ew5 = must_ok_msg(emit_opt_x64(win5.view(), &OneCName("win5"), CallMode::DirectBl, 0, alloc), "Win64 5-arg non-TCO emits");
         assert_eq!(ew5.relocs.len(), 1);
-        let opw5 = ew5.code[usize::try_from(ew5.relocs[0].at).expect("at") - 1];
+        let opw5 = ew5.code[must_ok_msg(usize::try_from(ew5.relocs[0].at), "at") - 1];
         assert_eq!(opw5, 0xe8, "Win64 5 positional args MUST NOT tail-call (must emit call rel32 0xE8)");
     }
 
@@ -10454,9 +10434,8 @@ mod tests {
             let x = b.param(src_ty);
             let r = b.convert(op, flags, dst_ty, x);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("conv LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("conversion emits on baseline x86-64");
+            let func = must_ok_msg(b.finish_checked(), "conv LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "conversion emits on baseline x86-64");
             assert!(
                 has_sse_op(&emitted.code, prefix, opc),
                 "{op:?} ({src_ty:?} -> {dst_ty:?}) missing expected SSE op {prefix:02x} [REX] 0f {opc:02x}"
@@ -10474,18 +10453,16 @@ mod tests {
                 let x = b.param(ty);
                 let r = b.unary(op, Flags::NONE, x);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("unary fp LIR builds");
+                let func = must_ok_msg(b.finish_checked(), "unary fp LIR builds");
 
-                let base = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("baseline unary FP emits");
+                let base = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "baseline unary FP emits");
                 assert_eq!(base.code.last().copied(), Some(0xc3));
                 if matches!(op, Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround) {
                     assert!(
                         !base.code.windows(3).any(|w| w == [0x0f, 0x3a, 0x0a] || w == [0x0f, 0x3a, 0x0b]),
                         "baseline SSE2 {op:?} must not emit SSE4.1 roundss/roundsd"
                     );
-                    let sse41 = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc)
-                        .expect("SSE4.1 round emits");
+                    let sse41 = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::AVX2, alloc), "SSE4.1 round emits");
                     let expect_opc = if ty == Ty::F64 { 0x0bu8 } else { 0x0au8 };
                     assert!(
                         sse41.code.windows(3).any(|w| w == [0x0f, 0x3a, expect_opc]),
@@ -10507,9 +10484,8 @@ mod tests {
                 let y = b.param(ty);
                 let r = b.binary(op, Flags::NONE, x, y);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("binary fp LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("binary FP emits");
+                let func = must_ok_msg(b.finish_checked(), "binary fp LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "binary FP emits");
                 if let Some(opc) = expected_opc {
                     assert!(
                         emitted.code.windows(2).any(|w| w == [0x0f, opc]),
@@ -10554,9 +10530,8 @@ mod tests {
                 let val = b.project(pair, 0);
                 let ovf = b.project(pair, 1);
                 b.ret(&[val, ovf]);
-                let func = b.finish_checked().expect("overflow LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("overflow + project emits");
+                let func = must_ok_msg(b.finish_checked(), "overflow LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "overflow + project emits");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3));
             }
         }
@@ -10573,9 +10548,8 @@ mod tests {
                 let y = b.param(ty);
                 let r = b.binary(op, Flags::NONE, x, y);
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("sat LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("sat op emits");
+                let func = must_ok_msg(b.finish_checked(), "sat LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "sat op emits");
                 assert_eq!(emitted.code.last().copied(), Some(0xc3));
             }
         }
@@ -10588,9 +10562,8 @@ mod tests {
             let x = b.param(ty);
             let r = b.unary(Op::Bitrev, Flags::NONE, x);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("bitrev LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("bitrev emits");
+            let func = must_ok_msg(b.finish_checked(), "bitrev LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "bitrev emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
 
@@ -10622,9 +10595,8 @@ mod tests {
                 let c = b.iconst(Ty::I64, val);
                 b.ret(&[c]);
             }
-            let func = b.finish_checked().expect("dense switch LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("dense switch emits");
+            let func = must_ok_msg(b.finish_checked(), "dense switch LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "dense switch emits");
             assert!(
                 emitted.code.windows(4).any(|w| w == [0x4f, 0x63, 0x14, 0x93]),
                 "dense switch must emit movsxd r10, [r11 + r10*4] (4F 63 14 93)"
@@ -10652,9 +10624,8 @@ mod tests {
                 let c = b.iconst(Ty::I64, val);
                 b.ret(&[c]);
             }
-            let func = b.finish_checked().expect("sparse switch LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("sparse switch emits");
+            let func = must_ok_msg(b.finish_checked(), "sparse switch LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "sparse switch emits");
             assert!(
                 !emitted.code.windows(4).any(|w| w == [0x4f, 0x63, 0x14, 0x93]),
                 "sparse switch must use compare chain, not jump table"
@@ -10685,9 +10656,8 @@ mod tests {
             let old = b.project(pair, 0);
             let ok = b.project(pair, 1);
             b.ret(&[old, ok]);
-            let func = b.finish_checked().expect("cmpxchg LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("cmpxchg emits cleanly");
+            let func = must_ok_msg(b.finish_checked(), "cmpxchg LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "cmpxchg emits cleanly");
             let cmpxchg_opc = if ty == Ty::I8 { 0xb0u8 } else { 0xb1u8 };
             assert!(
                 emitted.code.windows(2).any(|w| w == [0x0f, cmpxchg_opc]) && emitted.code.contains(&0xf0),
@@ -10705,9 +10675,8 @@ mod tests {
                 let val = b.param(ty);
                 let r = b.atomic_rmw(rmw, Flags::NONE.with_ordering(Ordering::SeqCst), ptr, val, MemAttrs::aligned(0));
                 b.ret(&[r]);
-                let func = b.finish_checked().expect("atomic_rmw LIR builds");
-                let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                    .expect("atomic_rmw emits cleanly");
+                let func = must_ok_msg(b.finish_checked(), "atomic_rmw LIR builds");
+                let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "atomic_rmw emits cleanly");
                 if rmw != AtomicRmw::Xchg {
                     assert!(
                         emitted.code.contains(&0xf0),
@@ -10736,9 +10705,8 @@ mod tests {
             let len = b.iconst(Ty::I64, n);
             b.bulk(op, Flags::NONE, dst, src, len, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("inline bulk LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("inline bulk emits");
+            let func = must_ok_msg(b.finish_checked(), "inline bulk LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "inline bulk emits");
             assert!(emitted.relocs.is_empty(), "inline {op:?} ({n}B) must have zero relocs");
         }
 
@@ -10755,9 +10723,8 @@ mod tests {
             let len = b.param(Ty::I64);
             b.bulk(op, Flags::NONE, dst, src, len, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("dynamic bulk LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("dynamic bulk emits external call");
+            let func = must_ok_msg(b.finish_checked(), "dynamic bulk LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "dynamic bulk emits external call");
             assert_eq!(emitted.relocs.len(), 1);
             assert_eq!(emitted.targets[0].symbol, Symbol::of_name(sym_name));
         }
@@ -10774,9 +10741,8 @@ mod tests {
             let len = b.iconst(Ty::I64, 8);
             let r = b.memcmp(pa, pb, len, MemAttrs::aligned(0));
             b.ret(&[r]);
-            let func = b.finish_checked().expect("inline memcmp LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("inline 8B memcmp emits");
+            let func = must_ok_msg(b.finish_checked(), "inline memcmp LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "inline 8B memcmp emits");
             assert!(emitted.relocs.is_empty(), "inline 8B memcmp must have zero relocs");
         }
         {
@@ -10795,9 +10761,8 @@ mod tests {
             let len = b.param(Ty::I64);
             let r = b.memcmp(pa, pb, len, MemAttrs::aligned(0));
             b.ret(&[r]);
-            let func = b.finish_checked().expect("dynamic memcmp LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("dynamic memcmp emits");
+            let func = must_ok_msg(b.finish_checked(), "dynamic memcmp LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "dynamic memcmp emits");
             assert_eq!(emitted.relocs.len(), 1);
             assert_eq!(emitted.targets[0].symbol, Symbol::of_name("memcmp"));
         }
@@ -10829,9 +10794,9 @@ mod tests {
             b.store(Flags::NONE, n, addr, 0, MemAttrs::aligned(3));
             let result = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
             b.ret(&[result]);
-            let func = b.finish_checked().expect("guarded leaf");
-            let out = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).expect("guarded leaf emits");
-            let prologue = out.code.windows(4).position(|w| w == [0x55, 0x48, 0x89, 0xe5]).unwrap();
+            let func = must_ok_msg(b.finish_checked(), "guarded leaf");
+            let out = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "guarded leaf emits");
+            let prologue = must_some(out.code.windows(4).position(|w| w == [0x55, 0x48, 0x89, 0xe5]));
             assert_eq!(out.unwind_frame.is_none(), wrapped);
             assert_eq!(prologue != 0, wrapped);
             if wrapped {
@@ -10841,10 +10806,10 @@ mod tests {
                 assert!(out.code.windows(11).any(|w| w == [0x48, 0x81, 0xec, 0, 0x10, 0, 0, 0x4c, 0x8b, 0x1c, 0x24]));
             }
             if matches!(variadic, Variadic::Yes) {
-                let test = out.code.windows(4).position(|w| w == [0x84, 0xc0, 0x0f, 0x84]).unwrap();
+                let test = must_some(out.code.windows(4).position(|w| w == [0x84, 0xc0, 0x0f, 0x84]));
                 let next = test + 8;
-                let skip = u32::from_le_bytes(out.code[test + 4..next].try_into().unwrap());
-                let saves = &out.code[next..next + usize::try_from(skip).unwrap()];
+                let skip = u32::from_le_bytes(must_ok(out.code[test + 4..next].try_into()));
+                let saves = &out.code[next..next + must_ok(usize::try_from(skip))];
                 assert_eq!(saves.windows(3).filter(|w| *w == [0xf3, 0x0f, 0x7f]).count(), 8);
             }
         }
@@ -10865,8 +10830,8 @@ mod tests {
         let fp = b.param(Ty::F64);
         let _ = b.call(Flags::NONE, callee, target, &[value; 7]);
         b.ret(&[fp, value]);
-        let func = b.finish_checked().expect("signed byte ABI");
-        let out = emit_opt_x64(func.view(), &OneCName("bytes"), CallMode::DirectBl, 0, alloc).expect("signed byte call");
+        let func = must_ok_msg(b.finish_checked(), "signed byte ABI");
+        let out = must_ok_msg(emit_opt_x64(func.view(), &OneCName("bytes"), CallMode::DirectBl, 0, alloc), "signed byte call");
         // Six MOVSX register arguments, one stack argument and one integer result.
         assert_eq!(out.code.windows(2).filter(|w| *w == [0x0f, 0xbe]).count(), 8);
         assert!(out.code.windows(4).any(|w| w == [0x48, 0x0f, 0xbe, 0xc0]));
@@ -10891,9 +10856,8 @@ mod tests {
         b.begin(entry);
         b.asm(id, Ty::NONE, &[]);
         b.ret(&[]);
-        let func = b.finish_checked().expect("Win64 inline assembly");
-        let out = emit_opt_x64(func.view(), &OneCName("callee"), CallMode::DirectBl, 0, alloc)
-            .expect("inline call emits");
+        let func = must_ok_msg(b.finish_checked(), "Win64 inline assembly");
+        let out = must_ok_msg(emit_opt_x64(func.view(), &OneCName("callee"), CallMode::DirectBl, 0, alloc), "inline call emits");
         // movdqu [rsp+32], xmm6 and its matching reload leave [rsp, rsp+32) free.
         for opcode in [0x7f, 0x6f] {
             assert!(out.code.windows(6).any(|w| w == [0xf3, 0x0f, opcode, 0x74, 0x24, 0x20]));
@@ -10917,8 +10881,8 @@ mod tests {
         b.begin(entry);
         let _ = b.call(Flags::NONE, callee, target, &[]);
         b.ret(&[]);
-        let func = b.finish_checked().expect("mixed ABI");
-        let out = emit_opt_x64(func.view(), &OneCName("sysv"), CallMode::DirectBl, 0, alloc).expect("mixed ABI emits");
+        let func = must_ok_msg(b.finish_checked(), "mixed ABI");
+        let out = must_ok_msg(emit_opt_x64(func.view(), &OneCName("sysv"), CallMode::DirectBl, 0, alloc), "mixed ABI emits");
         assert!(out.code.starts_with(&[0x55, 0x48, 0x89, 0xe5, 0x57, 0x56]));
         assert!(out.code.ends_with(&[0x5e, 0x5f, 0x5d, 0xc3]));
         assert_eq!(out.code.windows(2).filter(|w| *w == [0x0f, 0x7f]).count(), 10);
@@ -10947,9 +10911,8 @@ mod tests {
             let s1 = b.binary(Op::Add, Flags::NONE, p0, p6);
             let s2 = b.binary(Op::Add, Flags::NONE, s1, p7);
             b.ret(&[s2]);
-            let func = b.finish_checked().expect("SysV64 8-GPR LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 >6 GPR stacked args must emit");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 8-GPR LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "SysV64 >6 GPR stacked args must emit");
             // Frame established (`push rbp; mov rbp, rsp` = 55 48 89 E5) and loads at [rbp+16] (0x10) & [rbp+24] (0x18).
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "expected rbp frame for stacked args");
             let has_rbp_16 = emitted.code.windows(4).any(|w| w[1] == 0x8b && (w[2] & 0xc7) == 0x45 && w[3] == 0x10);
@@ -10973,9 +10936,8 @@ mod tests {
             let bv = b.param(Ty::F64);
             // Swap (a, b) -> return (b, a) in (xmm0, xmm1) via parallel XMM cycle-break!
             b.ret(&[bv, a]);
-            let func = b.finish_checked().expect("SysV64 FP pair return LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 2-value FP return emits");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 FP pair return LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "SysV64 2-value FP return emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
             // Must use XMM moves (66 ... 0F 6F), NOT GPR moves!
             assert!(emitted.code.windows(2).any(|w| w == [0x0f, 0x6f]), "expected XMM swap moves for (f64, f64) return");
@@ -10993,9 +10955,8 @@ mod tests {
             let v = b.param(Ty::I64);
             b.store(Flags::NONE, v, out_ptr, 0, MemAttrs::aligned(3));
             b.ret(&[]);
-            let func = b.finish_checked().expect("SysV64 sret LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 sret emits");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 sret LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "SysV64 sret emits");
             // `mov rax, rdi` (`48 89 F8`) returns sret pointer in RAX!
             assert!(
                 emitted.code.windows(3).any(|w| w == [0x48, 0x89, 0xf8]),
@@ -11036,10 +10997,9 @@ mod tests {
             let f_sum = b.convert(Op::SitoFp, Flags::NONE, Ty::F64, i_sum2);
             let out_f = b.binary(Op::Fadd, Flags::NONE, s2, f_sum);
             b.ret(&[out_f]);
-            let func = b.finish_checked().expect("Win64 full ABI LIR builds");
+            let func = must_ok_msg(b.finish_checked(), "Win64 full ABI LIR builds");
 
-            let emitted = emit_opt_x64(func.view(), &OneCName("win64_callee"), CallMode::DirectBl, 0, alloc)
-                .expect("Win64 full ABI emits cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("win64_callee"), CallMode::DirectBl, 0, alloc), "Win64 full ABI emits cleanly");
 
             // Frame established (`push rbp; mov rbp, rsp`), incoming 5th arg loaded from `[rbp + 48]` (`0x30`)!
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "Win64 must establish rbp frame");
@@ -11077,9 +11037,8 @@ mod tests {
             let v = b.param(Ty::I64);
             b.store(Flags::NONE, v, out_ptr, 0, MemAttrs::aligned(3));
             b.ret(&[]);
-            let func = b.finish_checked().expect("Win64 sret LIR builds");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("Win64 sret emits");
+            let func = must_ok_msg(b.finish_checked(), "Win64 sret LIR builds");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "Win64 sret emits");
             assert!(
                 emitted.code.windows(3).any(|w| w == [0x48, 0x89, 0xc8]),
                 "Win64 sret must return RCX in RAX (mov rax, rcx = 48 89 C8), got {:02x?}",
@@ -11108,9 +11067,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let sum = b.binary(Op::Add, Flags::NONE, a, bv);
             b.ret(&[sum]);
-            let func = b.finish_checked().expect("i128 add LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 add emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 add LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 add emits");
             assert!(
                 emitted.code.windows(2).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x11),
                 "i128 Add must emit 64-bit adc (REX.W 11), got {:02x?}",
@@ -11135,9 +11093,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let diff = b.binary(Op::Sub, Flags::NONE, a, bv);
             b.ret(&[diff]);
-            let func = b.finish_checked().expect("i128 sub LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 sub emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 sub LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 sub emits");
             assert!(
                 emitted.code.windows(2).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x19),
                 "i128 Sub must emit 64-bit sbb (REX.W 19), got {:02x?}",
@@ -11161,9 +11118,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let prod = b.binary(Op::Mul, Flags::NONE, a, bv);
             b.ret(&[prod]);
-            let func = b.finish_checked().expect("i128 mul LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 mul emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 mul LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 mul emits");
             assert!(
                 emitted.code.windows(2).any(|w| w[0] == 0xf7 && (w[1] & 0x38) == 0x20),
                 "i128 Mul must emit mul r64 (F7 /4)"
@@ -11216,9 +11172,8 @@ mod tests {
             let s = b.convert(Op::Sext, Flags::NONE, Ty::I128, lo64);
             let res = b.binary(Op::Add, Flags::NONE, z, s);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("i128 kitchen-sink LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 bitwise/shift/cast/mem/stack emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 kitchen-sink LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 bitwise/shift/cast/mem/stack emits");
             assert!(
                 emitted.code.windows(2).any(|w| w == [0x0f, 0xa4]),
                 "const i128 Shl < 64 must emit shld imm8 (0F A4)"
@@ -11258,9 +11213,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let cmp = b.icmp(cond, a, bv);
             b.ret(&[cmp]);
-            let func = b.finish_checked().expect("i128 icmp LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 icmp emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 icmp LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 icmp emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
 
@@ -11288,9 +11242,8 @@ mod tests {
             let q = b.binary(op, Flags::NONE, a, bv);
             let sum = b.binary(Op::Add, Flags::NONE, q, c);
             b.ret(&[sum]);
-            let func = b.finish_checked().expect("i128 div/rem LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, 0, alloc)
-                .expect("i128 div/rem emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 div/rem LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, 0, alloc), "i128 div/rem emits");
             assert_eq!(emitted.traps.len(), expected_traps, "{op:?} trap count");
             for trap in emitted.traps.iter() {
                 let off = usize::try_from(trap.at).unwrap_or(0);
@@ -11337,9 +11290,8 @@ mod tests {
             // The personality must terminate on a second panic during cleanup.
             let _ = b.call(Flags::NONE, callee, sig, &[x]);
             b.resume(exc);
-            let func = b.finish_checked().expect("i128 invoke LIR");
-            let emitted = emit_opt_x64(func.view(), &CalleeNames, CallMode::GotSlot, 0, alloc)
-                .expect("i128 invoke emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 invoke LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &CalleeNames, CallMode::GotSlot, 0, alloc), "i128 invoke emits");
             assert_eq!(emitted.unwind.len(), 2, "only invoke and resume get unwind rows");
             assert_eq!(emitted.unwind[0].action, blaze_code::unwind::Action::Cleanup);
             assert_eq!(emitted.unwind[1].action, blaze_code::unwind::Action::Continue);
@@ -11370,9 +11322,8 @@ mod tests {
             let bv = b.param(Ty::I128);
             let r = b.binary(op, Flags::NONE, a, bv);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("i128 binary LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 sat/minmax emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 binary LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 sat/minmax emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
         for op in [Op::Bswap, Op::Clz, Op::Ctz, Op::Popcnt] {
@@ -11384,9 +11335,8 @@ mod tests {
             let a = b.param(Ty::I128);
             let r = b.unary(op, Flags::NONE, a);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("i128 unary LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-                .expect("i128 bitop emits");
+            let func = must_ok_msg(b.finish_checked(), "i128 unary LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "i128 bitop emits");
             assert_eq!(emitted.code.last().copied(), Some(0xc3));
         }
     }
@@ -11421,7 +11371,7 @@ mod tests {
         b.begin(entry);
         let addr = b.tls_addr(tls_ref);
         b.ret(&[addr]);
-        let func = b.finish_checked().expect("tls_addr LIR");
+        let func = must_ok_msg(b.finish_checked(), "tls_addr LIR");
         assert!(super::require_x64_tls_target(func.view(), blaze_tier::Os::Linux).is_ok());
         assert!(super::require_x64_tls_target(func.view(), blaze_tier::Os::MacOs).is_err());
         assert!(super::require_x64_tls_target(func.view(), blaze_tier::Os::Device).is_err());
@@ -11438,8 +11388,7 @@ mod tests {
             (CallMode::DirectBl, blaze_tier::RelocKind::Pc32),
             (CallMode::GotSlot, blaze_tier::RelocKind::GotPc32),
         ] {
-            let emitted = emit_opt_x64(func.view(), &names, mode, 0, alloc)
-                .expect("SysV64 Op::TlsAddr emits cleanly");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &names, mode, 0, alloc), "SysV64 Op::TlsAddr emits cleanly");
             assert!(
                 emitted.code.windows(9).any(|w| w == [0x64, 0x48, 0x8b, 0x14, 0x25, 0, 0, 0, 0]),
                 "Op::TlsAddr must read thread pointer via mov rdx, fs:[0]"
@@ -11484,10 +11433,9 @@ mod tests {
             let first = b.load(Ty::I64, Flags::NONE, arg_ptr, 0, MemAttrs::aligned(3));
             let res = b.call(Flags::NONE, callee, callee_sig, &[first, slot_ptr]);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("SysV64 byval LIR");
+            let func = must_ok_msg(b.finish_checked(), "SysV64 byval LIR");
 
-            let emitted = emit_opt_x64(func.view(), &OneCName("byval_callee"), CallMode::DirectBl, 0, alloc)
-                .expect("SysV64 byval caller + callee emits");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("byval_callee"), CallMode::DirectBl, 0, alloc), "SysV64 byval caller + callee emits");
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "byval callee must establish rbp frame");
             // Incoming SysV64 byval address materialized via `lea r, [rbp + 16]` (`REX.W 8D 45/4D/... 10`).
             let has_lea_rbp_16 = emitted
@@ -11515,10 +11463,9 @@ mod tests {
             let src_ptr = b.param(Ty::PTR);
             let res = b.call(Flags::NONE, callee, callee_sig, &[src_ptr]);
             b.ret(&[res]);
-            let func = b.finish_checked().expect("Win64 byval LIR");
+            let func = must_ok_msg(b.finish_checked(), "Win64 byval LIR");
 
-            let emitted = emit_opt_x64(func.view(), &OneCName("win64_byval_callee"), CallMode::DirectBl, 0, alloc)
-                .expect("Win64 byval caller emits");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("win64_byval_callee"), CallMode::DirectBl, 0, alloc), "Win64 byval caller emits");
             // Must pass pointer to local copy `[rsp + 32]` in `rcx`: `lea rcx, [rsp + 32]` (`48 8D 4C 24 20`)!
             assert!(
                 emitted.code.windows(5).any(|w| w == [0x48, 0x8d, 0x4c, 0x24, 0x20]),
@@ -11544,8 +11491,8 @@ mod tests {
             let y = b.param(Ty::I64);
             let s = b.binary(Op::Add, Flags::NONE, x, y);
             b.ret(&[s]);
-            let func = b.finish_checked().expect("leaf LIR");
-            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc).expect("leaf emits");
+            let func = must_ok_msg(b.finish_checked(), "leaf LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "leaf emits");
             assert_eq!(emitted.frame, 0);
             assert_eq!(emitted.unwind_frame, None);
         }
@@ -11572,11 +11519,10 @@ mod tests {
             let s2 = b.binary(Op::Add, Flags::NONE, s1, bv);
             let s3 = b.binary(Op::Add, Flags::NONE, s2, c);
             b.ret(&[s3]);
-            let func = b.finish_checked().expect("framed LIR");
-            let emitted = emit_opt_x64(func.view(), &OneCName("ping"), CallMode::DirectBl, 0, alloc)
-                .expect("framed caller emits");
+            let func = must_ok_msg(b.finish_checked(), "framed LIR");
+            let emitted = must_ok_msg(emit_opt_x64(func.view(), &OneCName("ping"), CallMode::DirectBl, 0, alloc), "framed caller emits");
             assert!(emitted.code.starts_with(&[0x55, 0x48, 0x89, 0xe5]), "must emit push rbp; mov rbp, rsp");
-            let uf = emitted.unwind_frame.expect("framed function must populate unwind_frame");
+            let uf = must_some_msg(emitted.unwind_frame, "framed function must populate unwind_frame");
             assert_eq!(uf.x_pairs, 0b00111, "must record rbx (bit 0), r12 (bit 1), r13 (bit 2) in x_pairs");
             assert_eq!(uf.d_pairs, 0);
             assert!(uf.word().is_ok(), "unwind_frame must encode to a valid Frame word");
@@ -11584,7 +11530,7 @@ mod tests {
             assert_eq!(emitted.frame, 32, "emitted.frame must equal total bytes below saved rbp");
             assert_eq!(emitted.frame % 16, 0, "emitted.frame must keep RSP 16-byte aligned");
             // And the record must seal cleanly into `bzcode10`!
-            let sealed = blaze_tier::record::seal(emitted).expect("framed x86-64 record must seal cleanly");
+            let sealed = must_ok_msg(blaze_tier::record::seal(emitted), "framed x86-64 record must seal cleanly");
             assert!(sealed.record().unwind_frame.is_some());
         }
     }
@@ -11639,9 +11585,9 @@ mod tests {
         let out = b.param(Ty::I64);
         b.ret(&[out]);
 
-        let func = b.finish_checked().expect("bpg2 x64 diamond LIR builds");
+        let func = must_ok_msg(b.finish_checked(), "bpg2 x64 diamond LIR builds");
         let view = func.view();
-        let entry_br = u32::try_from(view.terminator(entry)).expect("entry br fits u32");
+        let entry_br = must_ok_msg(u32::try_from(view.terminator(entry)), "entry br fits u32");
         let sym = Symbol::of_name("x86_64::bpg2_diamond");
 
         let prof_favor_a: Bpg2Profile = Bpg2Profile::new_in(
@@ -11667,24 +11613,22 @@ mod tests {
             alloc,
         );
 
-        let em_a = emit_opt_x64_with_bpg2(
+        let em_a = must_ok_msg(emit_opt_x64_with_bpg2(
             view,
             &NoNames,
             CallMode::DirectBl,
             0,
             Some((prof_favor_a.as_view(), Bpg2BodyKey::from(sym))),
             alloc,
-        )
-        .expect("x64 emit favoring arm_a succeeds");
-        let em_b = emit_opt_x64_with_bpg2(
+        ), "x64 emit favoring arm_a succeeds");
+        let em_b = must_ok_msg(emit_opt_x64_with_bpg2(
             view,
             &NoNames,
             CallMode::DirectBl,
             0,
             Some((prof_favor_b.as_view(), Bpg2BodyKey::from(sym))),
             alloc,
-        )
-        .expect("x64 emit favoring arm_b succeeds");
+        ), "x64 emit favoring arm_b succeeds");
         prof_favor_b.drop_with(alloc);
         prof_favor_a.drop_with(alloc);
 
@@ -11715,15 +11659,14 @@ mod tests {
         let cb_favor_b = |src: usize, then_tgt: usize| -> Option<(u64, u64)> {
             if src == 0 && then_tgt == 1 { Some((50, 9_950)) } else { None }
         };
-        let em_cb = emit_opt_x64_with_pgo(
+        let em_cb = must_ok_msg(emit_opt_x64_with_pgo(
             view,
             &NoNames,
             CallMode::DirectBl,
             0,
             Some(&cb_favor_b),
             alloc,
-        )
-        .expect("x64 emit_with_pgo succeeds");
+        ), "x64 emit_with_pgo succeeds");
         assert_eq!(em_cb.code.as_slice(), em_b.code.as_slice());
     }
 
@@ -11774,26 +11717,24 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let func = b.finish_verified().expect("x86-64 fast_mode loop LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "x86-64 fast_mode loop LIR verifies");
 
-            let (em_fast, st_fast) = emit_opt_x64_with_stats(
+            let (em_fast, st_fast) = must_ok_msg(emit_opt_x64_with_stats(
                 func.view(),
                 &NoNames,
                 CallMode::GotSlot,
                 Machine::X64_LEVEL,
                 true,
                 alloc,
-            )
-            .expect("x86-64 fast_mode emit must succeed");
-            let (em_opt, st_opt) = emit_opt_x64_with_stats(
+            ), "x86-64 fast_mode emit must succeed");
+            let (em_opt, st_opt) = must_ok_msg(emit_opt_x64_with_stats(
                 func.view(),
                 &NoNames,
                 CallMode::GotSlot,
                 Machine::X64_LEVEL,
                 false,
                 alloc,
-            )
-            .expect("x86-64 opt emit must succeed");
+            ), "x86-64 opt emit must succeed");
 
             assert_eq!(st_fast.fast_layout_hits, 1, "{conv:?} fast_mode must take compute_fast_block_layout");
             assert_eq!(st_fast.exttsp_layout_hits, 0, "{conv:?} fast_mode must skip Ext-TSP");
@@ -11860,15 +11801,14 @@ mod tests {
         let p_l = b.ptr_add(Flags::NONE, base, off_l);
         let loaded = b.load(Ty::I128, Flags::NONE, p_l, 0, MemAttrs::aligned(4));
         b.ret(&[loaded]);
-        let func = b.finish_verified().expect("i128 scaled ptr_add LIR verifies");
-        let em = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
-            .expect("x86-64 opt emit must handle i128 scaled ptr_add without skipping ptr_add");
+        let func = must_ok_msg(b.finish_verified(), "i128 scaled ptr_add LIR verifies");
+        let em = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc), "x86-64 opt emit must handle i128 scaled ptr_add without skipping ptr_add");
         assert!(blaze_tier::record::seal(em).is_ok());
 
         // 2. `vec64` (`<2 x i32>`, scale 3) and `vec128` (`<4 x i32>`, scale 4) scaled `ptr_add`.
         for (vty, shift_bits, align_log2) in [
-            (Ty::vector(Scalar::I32, 2).expect("v2i32"), 3u128, 3u8),
-            (Ty::vector(Scalar::I32, 4).expect("v4i32"), 4u128, 4u8),
+            (must_some_msg(Ty::vector(Scalar::I32, 2), "v2i32"), 3u128, 3u8),
+            (must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32"), 4u128, 4u8),
         ] {
             let mut vb = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let vsig = vb.sig(
@@ -11891,9 +11831,8 @@ mod tests {
             let pd = vb.ptr_add(Flags::NONE, dst, o2);
             vb.store(Flags::NONE, v, pd, 0, MemAttrs::aligned(align_log2));
             vb.ret(&[]);
-            let vfunc = vb.finish_verified().expect("vector scaled ptr_add LIR verifies");
-            let vem = emit_opt_x64(vfunc.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
-                .expect("x86-64 opt emit must handle vector scaled ptr_add without skipping ptr_add");
+            let vfunc = must_ok_msg(vb.finish_verified(), "vector scaled ptr_add LIR verifies");
+            let vem = must_ok_msg(emit_opt_x64(vfunc.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc), "x86-64 opt emit must handle vector scaled ptr_add without skipping ptr_add");
             assert!(blaze_tier::record::seal(vem).is_ok());
         }
     }
@@ -11930,7 +11869,7 @@ mod tests {
             let ovf8 = b.convert(Op::Zext, Flags::NONE, Ty::I8, ovf);
             b.store(Flags::NONE, ovf8, flag_ptr, 0, MemAttrs::aligned(0));
             b.ret(&[val]);
-            let func = b.finish_verified().expect("i128 overflow LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "i128 overflow LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("x86-64 opt emit failed for i128 {op:?}: {e:?}"));
             assert!(blaze_tier::record::seal(em).is_ok());
@@ -11956,7 +11895,7 @@ mod tests {
                 let rem = b.binary(Op::Frem, Flags::NONE, f, d);
                 let back = b.convert(f2i, Flags::NONE, Ty::I128, rem);
                 b.ret(&[back]);
-                let func = b.finish_verified().expect("i128 conv + frem LIR verifies");
+                let func = must_ok_msg(b.finish_verified(), "i128 conv + frem LIR verifies");
                 let em = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, alloc)
                     .unwrap_or_else(|e| panic!("x86-64 opt emit failed for {fp:?} {i2f:?}/{f2i:?}: {e:?}"));
                 assert!(blaze_tier::record::seal(em).is_ok());
@@ -12005,14 +11944,13 @@ mod tests {
         let _p0 = b.param(Ty::I64);
         b.asm(asm_id, Ty::NONE, &[]);
         b.unreachable();
-        let func = b.finish_verified().expect("naked x64 LIR verifies");
+        let func = must_ok_msg(b.finish_verified(), "naked x64 LIR verifies");
 
         for (mode, want_kind) in [
             (CallMode::DirectBl, blaze_tier::RelocKind::Pc32),
             (CallMode::GotSlot, blaze_tier::RelocKind::GotPc32),
         ] {
-            let em = emit_opt_x64(func.view(), &OneSym, mode, Machine::X64_LEVEL, alloc)
-                .expect("naked x86-64 fn must emit bare instructions without prologue");
+            let em = must_ok_msg(emit_opt_x64(func.view(), &OneSym, mode, Machine::X64_LEVEL, alloc), "naked x86-64 fn must emit bare instructions without prologue");
             assert!(em.is_x86_64);
             assert!(em.unwind.is_empty(), "naked fn emits no unwind rows");
             // First instruction must be `test rdi, rdi` (`48 85 ff`), never `push rbp` (`55`).
@@ -12030,8 +11968,7 @@ mod tests {
                     && target.symbol == Symbol::of_name("__blaze_x86_64_impure_asm")
             ));
 
-            let em_c = emit_opt_x64(func.view(), &OneCName("blaze_naked_callee"), mode, Machine::X64_LEVEL, alloc)
-                .expect("naked x86-64 fn with C sym emits");
+            let em_c = must_ok_msg(emit_opt_x64(func.view(), &OneCName("blaze_naked_callee"), mode, Machine::X64_LEVEL, alloc), "naked x86-64 fn with C sym emits");
             blaze_tier::record::seal(em_c).unwrap_or_else(|e| panic!("seal failed for {mode:?}: {e:?}"));
         }
     }
@@ -12050,8 +11987,8 @@ mod tests {
             (Scalar::I8, Scalar::I16, 16, Op::Sext, 0x20), // vpmovsxbw ymm, xmm
         ];
         for &(src_s, dst_s, lanes, op, want_opc) in widen_cases {
-            let src_ty = Ty::vector(src_s, lanes).expect("src vec");
-            let dst_ty = Ty::vector(dst_s, lanes).expect("dst vec");
+            let src_ty = must_some_msg(Ty::vector(src_s, lanes), "src vec");
+            let dst_ty = must_some_msg(Ty::vector(dst_s, lanes), "dst vec");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -12063,7 +12000,7 @@ mod tests {
             let widened = b.convert(op, Flags::NONE, dst_ty, v);
             b.store(Flags::NONE, widened, p_out, 0, MemAttrs::aligned(5));
             b.ret(&[]);
-            let func = b.finish_verified().expect("widen LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "widen LIR verifies");
 
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("AVX2 {op:?} {src_ty:?}->{dst_ty:?} failed: {e:?}"));
@@ -12079,8 +12016,8 @@ mod tests {
         }
 
         // Narrowing `Trunc` (`v4i64 -> v4i32`) under AVX2.
-        let v4i64 = Ty::vector(Scalar::I64, 4).expect("v4i64");
-        let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+        let v4i64 = must_some_msg(Ty::vector(Scalar::I64, 4), "v4i64");
+        let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -12092,9 +12029,8 @@ mod tests {
         let narrow = b.convert(Op::Trunc, Flags::NONE, v4i32, v);
         b.store(Flags::NONE, narrow, p_out, 0, MemAttrs::aligned(4));
         b.ret(&[]);
-        let func = b.finish_verified().expect("trunc LIR verifies");
-        emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
-            .expect("AVX2 Trunc v4i64->v4i32 must emit cleanly");
+        let func = must_ok_msg(b.finish_verified(), "trunc LIR verifies");
+        must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc), "AVX2 Trunc v4i64->v4i32 must emit cleanly");
 
         // 64-bit -> 128-bit & 64-bit -> 256-bit widening `Zext`/`Sext` (`vpmov[sz]x*` reads low 64 bits).
         let widen64_cases: &[(Scalar, Scalar, u32, Op, bool, u8)] = &[
@@ -12106,8 +12042,8 @@ mod tests {
             (Scalar::I16, Scalar::I64, 4, Op::Sext, true, 0x24),
         ];
         for &(src_s, dst_s, lanes, op, want_l256, want_opc) in widen64_cases {
-            let src_ty = Ty::vector(src_s, lanes).expect("src vec64");
-            let dst_ty = Ty::vector(dst_s, lanes).expect("dst vec");
+            let src_ty = must_some_msg(Ty::vector(src_s, lanes), "src vec64");
+            let dst_ty = must_some_msg(Ty::vector(dst_s, lanes), "dst vec");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -12119,7 +12055,7 @@ mod tests {
             let widened = b.convert(op, Flags::NONE, dst_ty, v);
             b.store(Flags::NONE, widened, p_out, 0, MemAttrs::aligned(if want_l256 { 5 } else { 4 }));
             b.ret(&[]);
-            let func = b.finish_verified().expect("widen64 LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "widen64 LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("AVX2 64-bit {op:?} {src_ty:?}->{dst_ty:?} failed: {e:?}"));
             assert!(
@@ -12156,7 +12092,7 @@ mod tests {
             (Scalar::I16, 16, Op::SsubSat, 0xe9, true),
         ];
         for &(scalar, lanes, op, want_opc, l256) in sat_cases {
-            let vty = Ty::vector(scalar, lanes).expect("sat vec ty");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "sat vec ty");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -12170,7 +12106,7 @@ mod tests {
             let res = b.binary(op, Flags::NONE, va, vb);
             b.store(Flags::NONE, res, po, 0, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_verified().expect("sat LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "sat LIR verifies");
 
             // AVX2 (`X64_LEVEL`) encoding check.
             let em_avx = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
@@ -12196,7 +12132,7 @@ mod tests {
 
         // AVX2 `i32` unsigned saturating add/sub (`vpminud`/`vpmaxud`) for 128-bit & 256-bit.
         for (lanes, l256) in [(4u32, false), (8, true)] {
-            let vty = Ty::vector(Scalar::I32, lanes).expect("v32");
+            let vty = must_some_msg(Ty::vector(Scalar::I32, lanes), "v32");
             for (op, want_0f38) in [(Op::UaddSat, 0x3bu8), (Op::UsubSat, 0x3fu8)] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
@@ -12211,7 +12147,7 @@ mod tests {
                 let res = b.binary(op, Flags::NONE, va, vb);
                 b.store(Flags::NONE, res, po, 0, MemAttrs::aligned(0));
                 b.ret(&[]);
-                let func = b.finish_verified().expect("i32 sat LIR verifies");
+                let func = must_ok_msg(b.finish_verified(), "i32 sat LIR verifies");
                 let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                     .unwrap_or_else(|e| panic!("AVX2 {op:?} {vty:?} failed: {e:?}"));
                 assert!(has_vex3(&em.code, 2, false, l256, want_0f38));
@@ -12221,7 +12157,7 @@ mod tests {
 
         // Keep the lexer shuffle/saturating subtract pair even with a scalarized consumer.
         for mixed in [false, true] {
-            let v32 = Ty::vector(Scalar::I8, 32).expect("v32i8");
+            let v32 = must_some_msg(Ty::vector(Scalar::I8, 32), "v32i8");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -12242,19 +12178,17 @@ mod tests {
                 b.store(Flags::NONE, product, po, 32, MemAttrs::aligned(0));
             }
             b.ret(&[]);
-            let func = b.finish_verified().expect("utf8 avx2 pattern verifies");
+            let func = must_ok_msg(b.finish_verified(), "utf8 avx2 pattern verifies");
             let machine = Machine { arch: crate::Arch::X86_64, os: blaze_tier::Os::Linux, features: Machine::X64_LEVEL };
             assert_eq!(crate::opt::x64_lanes_needed(&func.view(), machine), mixed);
             let legal;
             let view = if mixed {
-                legal = crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc)
-                    .expect("vector intrinsic with a scalarized consumer").0;
+                legal = must_ok_msg(crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc), "vector intrinsic with a scalarized consumer").0;
                 legal.view()
             } else {
                 func.view()
             };
-            let em = emit_opt_x64(view, &NoNames, CallMode::DirectBl, machine.features, alloc)
-                .expect("vpshufb + UsubSat <32 x i8> must emit cleanly");
+            let em = must_ok_msg(emit_opt_x64(view, &NoNames, CallMode::DirectBl, machine.features, alloc), "vpshufb + UsubSat <32 x i8> must emit cleanly");
             assert!(has_vex3(&em.code, 2, false, true, 0x00), "expected vpshufb ymm");
             assert!(has_vex3(&em.code, 1, false, true, 0xd8), "expected vpsubusb ymm");
             assert!(blaze_tier::record::seal(em).is_ok());
@@ -12270,7 +12204,7 @@ mod tests {
             (Scalar::F32, 4, 1),
             (Scalar::F64, 4, 2),
         ] {
-            let vty = Ty::vector(scalar, lanes).expect("insert vec");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "insert vec");
             let sty = Ty::scalar(scalar);
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(sty), Param::of(Ty::PTR)], &[]);
@@ -12284,7 +12218,7 @@ mod tests {
             let ins = b.insert(v, sval, lane);
             b.store(Flags::NONE, ins, pout, 0, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_verified().expect("insert LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "insert LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL | Machine::AVX512, alloc)
                 .unwrap_or_else(|e| panic!("Op::Insert {vty:?} lane {lane} failed: {e:?}"));
             assert!(blaze_tier::record::seal(em).is_ok());
@@ -12292,7 +12226,7 @@ mod tests {
 
         // 3. Vector FP `Fdiv`, `Sqrt`, `Fneg`, `Fabs` on 128-bit & 256-bit `f32`/`f64`.
         for (scalar, lanes, l256) in [(Scalar::F32, 4u32, false), (Scalar::F64, 2, false), (Scalar::F32, 8, true), (Scalar::F64, 4, true)] {
-            let vty = Ty::vector(scalar, lanes).expect("fp vec");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "fp vec");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -12309,7 +12243,7 @@ mod tests {
             let n = b.unary(Op::Fneg, Flags::NONE, s);
             b.store(Flags::NONE, n, po, 0, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_verified().expect("vec fp LIR verifies");
+            let func = must_ok_msg(b.finish_verified(), "vec fp LIR verifies");
             let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                 .unwrap_or_else(|e| panic!("AVX2 vec FP {vty:?} failed: {e:?}"));
             assert!(em.code.contains(&0x5e), "expected vdivps/vdivpd opcode 0x5e");
@@ -12324,7 +12258,7 @@ mod tests {
 
         // 4. Vector `ReduceUmin`, `ReduceUmax`, `ReduceSmin`, `ReduceSmax` across i8/i16/i32 (128 & 256-bit).
         for (scalar, lanes) in [(Scalar::I8, 16u32), (Scalar::I8, 32), (Scalar::I16, 8), (Scalar::I16, 16), (Scalar::I32, 4), (Scalar::I32, 8)] {
-            let vty = Ty::vector(scalar, lanes).expect("red vec");
+            let vty = must_some_msg(Ty::vector(scalar, lanes), "red vec");
             let sty = Ty::scalar(scalar);
             for op in [Op::ReduceUmin, Op::ReduceUmax, Op::ReduceSmin, Op::ReduceSmax] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -12336,7 +12270,7 @@ mod tests {
                 let v = b.load(vty, Flags::NONE, pin, 0, MemAttrs::aligned(0));
                 let r = b.convert(op, Flags::NONE, sty, v);
                 b.ret(&[r]);
-                let func = b.finish_verified().expect("reduce LIR verifies");
+                let func = must_ok_msg(b.finish_verified(), "reduce LIR verifies");
                 let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
                     .unwrap_or_else(|e| panic!("AVX2 {op:?} {vty:?} failed: {e:?}"));
                 assert!(blaze_tier::record::seal(em).is_ok());
@@ -12347,8 +12281,8 @@ mod tests {
         //    packed even when the second add needs two native registers.
         for (features, lanes, split) in [(Machine::X64_LEVEL, 8, false), (Machine::X64_LEVEL, 8, true), (0, 4, true)] {
             use blaze_tier::Tier as _;
-            let native = Ty::vector(Scalar::I32, lanes).expect("native i32 vector");
-            let wide = Ty::vector(Scalar::I32, lanes * 2).expect("double-width i32 vector");
+            let native = must_some_msg(Ty::vector(Scalar::I32, lanes), "native i32 vector");
+            let wide = must_some_msg(Ty::vector(Scalar::I32, lanes * 2), "double-width i32 vector");
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
@@ -12367,14 +12301,13 @@ mod tests {
                 b.store(Flags::NONE, doubled, pin, 0, MemAttrs::aligned(0));
             }
             b.ret(&[prod]);
-            let func = b.finish_verified().expect("scalar intrinsic + reduce_mul verifies");
+            let func = must_ok_msg(b.finish_verified(), "scalar intrinsic + reduce_mul verifies");
             let x64_mach = Machine { arch: crate::Arch::X86_64, os: blaze_tier::Os::Linux, features };
             assert!(
                 crate::opt::x64_lanes_needed(&func.view(), x64_mach),
                 "scalar TargetIntrinsic must NOT disable x64_lanes_needed for unsupported ReduceMul"
             );
-            let (legal, _) = crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, x64_mach, alloc)
-                .expect("mixed vector legalization");
+            let (legal, _) = must_ok_msg(crate::opt::x64_legalized(func.view(), &RoutinePlaces::NONE, x64_mach, alloc), "mixed vector legalization");
             let view = legal.view();
             assert!(!crate::opt::x64_lanes_needed(&view, x64_mach));
             assert_eq!(
@@ -12383,9 +12316,8 @@ mod tests {
             );
             assert!((0..view.len()).any(|i| view.op(i) == Op::TargetIntrinsic));
             assert!((0..view.len()).all(|i| view.op(i) != Op::ReduceMul));
-            let em = crate::opt::Optimizer::standalone()
-                .emit(func.verified(), &NoNames, x64_mach, alloc)
-                .expect("Optimizer must legalize ReduceMul despite scalar pause TargetIntrinsic");
+            let em = must_ok_msg(crate::opt::Optimizer::standalone()
+                .emit(func.verified(), &NoNames, x64_mach, alloc), "Optimizer must legalize ReduceMul despite scalar pause TargetIntrinsic");
             assert!(blaze_tier::record::seal(em).is_ok());
         }
     }
@@ -12408,9 +12340,8 @@ mod tests {
         let saved = b.stack_save();
         b.stack_restore(saved);
         b.ret(&[]);
-        let func = b.finish_verified().expect("stack_save + stack_restore LIR verifies");
-        let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("x86-64 must emit stack_save + stack_restore");
+        let func = must_ok_msg(b.finish_verified(), "stack_save + stack_restore LIR verifies");
+        let em = must_ok_msg(emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x86-64 must emit stack_save + stack_restore");
         // `mov rsp, <reg>` is `[0x48 | 0x4c, 0x89, modrm]` with `(modrm & 0xc7) == 0xc4`.
         let has_mov_rsp_from_reg = em.code.windows(3).any(|w| {
             (w[0] == 0x48 || w[0] == 0x4c) && w[1] == 0x89 && (w[2] & 0xc7) == 0xc4
@@ -12434,9 +12365,8 @@ mod tests {
         let _unused_ptr = b2.dyn_alloca(sz, align);
         b2.stack_restore(saved2);
         b2.ret(&[]);
-        let func2 = b2.finish_verified().expect("unused dyn_alloca + stack_restore verifies");
-        let em2 = emit_opt_x64(func2.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("x86-64 must emit unused dyn_alloca + stack_restore");
+        let func2 = must_ok_msg(b2.finish_verified(), "unused dyn_alloca + stack_restore verifies");
+        let em2 = must_ok_msg(emit_opt_x64(func2.view(), &NoNames, CallMode::DirectBl, 0, alloc), "x86-64 must emit unused dyn_alloca + stack_restore");
         assert!(em2.code.len() > em_code_len, "unused DynAlloca must still be emitted");
         assert!(blaze_tier::record::seal(em2).is_ok());
     }
@@ -12489,11 +12419,10 @@ mod tests {
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
 
-        let func = b.finish_verified().expect("nested loop + call LIR verifies");
-        let em = emit_opt_x64(func.view(), &OneCName("helper_fn"), CallMode::DirectBl, 0, alloc)
-            .expect("nested loop + call x86-64 emit must succeed");
+        let func = must_ok_msg(b.finish_verified(), "nested loop + call LIR verifies");
+        let em = must_ok_msg(emit_opt_x64(func.view(), &OneCName("helper_fn"), CallMode::DirectBl, 0, alloc), "nested loop + call x86-64 emit must succeed");
         // Live values `n` and `bias` cross the inner-loop call and must save callee-saved GPRs!
-        let unwind = em.unwind_frame.expect("nested loop with call must emit unwind frame");
+        let unwind = must_some_msg(em.unwind_frame, "nested loop with call must emit unwind frame");
         assert_ne!(unwind.x_pairs, 0, "values live across loop call must allocate callee-saved GPRs");
         assert!(blaze_tier::record::seal(em).is_ok());
     }

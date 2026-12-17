@@ -135,6 +135,7 @@ fn plan_pgo_warmup_impl<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok;
     use std::cmp::Reverse;
     use crate::guarded::GuardedVec;
     use std::collections::BTreeSet;
@@ -211,18 +212,18 @@ mod tests {
     }
 
     fn warmup_case(tape: &Tape, plant: WarmupPlant) -> Result<(), Broken<WarmupBroken>> {
-        let count = usize::try_from(tape.range(2..24, "count")).expect("small");
-        let max_jobs = usize::try_from(tape.range(1..10, "max_jobs")).expect("small");
+        let count = must_ok(usize::try_from(tape.range(2..24, "count")), "small");
+        let max_jobs = must_ok(usize::try_from(tape.range(1..10, "max_jobs")), "small");
         let min_weight = tape.range(0..40, "min_weight");
         let opt_threshold = tape.range(min_weight..120, "opt_threshold");
-        let max_frontier_steps = usize::try_from(tape.range(1..64, "max_frontier_steps")).expect("small");
+        let max_frontier_steps = must_ok(usize::try_from(tape.range(1..64, "max_frontier_steps")), "small");
         let budget = WarmupBudget { max_jobs, max_frontier_steps, min_weight, opt_threshold };
 
         let mut weights: GuardedVec<'static, ([u8; 32], u64)> = GuardedVec::with_capacity_in(count, blaze_own::testing::heap().alloc());
         let mut placed: BTreeSet<[u8; 32]> = BTreeSet::new();
         for _ in 0..count {
-            let b0 = u8::try_from(tape.below(24, "sym_b0")).expect("small");
-            let b1 = u8::try_from(tape.below(8, "sym_b1")).expect("small");
+            let b0 = must_ok(u8::try_from(tape.below(24, "sym_b0")), "small");
+            let b1 = must_ok(u8::try_from(tape.below(8, "sym_b1")), "small");
             let mut symbol = [0u8; 32];
             symbol[0] = b0;
             symbol[1] = b1;

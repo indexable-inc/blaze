@@ -1,5 +1,6 @@
 //! Chordal allocation probes requiring a counting allocator or executable memory.
 
+use crate::test_support::must_ok_msg;
 use blaze_ra::mra_chordal::testing::{allocate_passthrough, sparse_chain};
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use blaze_ra::mra_chordal::testing::{Shape, allocated_loop};
@@ -9,7 +10,7 @@ use blaze_tier::CallClobbers;
 #[test]
 fn chordal_preserves_incoming_return_gpr() {
     super::mra_tests::check_return_passthrough(|f, opts| {
-        allocate_passthrough(f, opts).expect("chordal passthrough allocation")
+        must_ok_msg(allocate_passthrough(f, opts), "chordal passthrough allocation")
     });
 }
 
@@ -46,7 +47,10 @@ fn up_to_ten_thousand_instructions_have_linear_ranges_and_rewrite_size() {
     let mut baseline = 0;
     for n in [1_000usize, 2_000, 4_000, 8_000, 10_000] {
         let traffic = Erased::new(Traffic(Cell::new(0)));
-        let bytes = sparse_chain(n, traffic.handle(), &traffic.inner().0).expect("chordal sparse chain");
+        let bytes = must_ok_msg(
+            sparse_chain(n, traffic.handle(), &traffic.inner().0),
+            "chordal sparse chain",
+        );
         assert!(bytes > 0);
         if n == 1_000 {
             baseline = bytes;
@@ -64,7 +68,7 @@ fn up_to_ten_thousand_instructions_have_linear_ranges_and_rewrite_size() {
 fn native_parity(shape: Shape) -> super::mra::MRaOut {
     use super::mra_tests::{compile_executable, junk_callee};
 
-    let (func, out) = allocated_loop(shape).expect("chordal native loop");
+    let (func, out) = must_ok_msg(allocated_loop(shape), "chordal native loop");
     assert!((23..=27).all(|r| !out.clobbers.clobbers_gpr(r)));
     let alloc = blaze_own::testing::heap().alloc();
     let callee = junk_callee(alloc);

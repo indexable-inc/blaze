@@ -7,6 +7,7 @@
 
 use blaze_own::testing::TestHeap;
 
+use crate::tests::{must_err_msg, must_ok_msg};
 use crate::builder::{Param, Variadic};
 use crate::eval::{EvalError, Outcome, Val, run_in};
 use crate::func::{BlockKind, Conv, Func};
@@ -27,7 +28,7 @@ fn calling(name: &str, imm: u128) -> Func<TestHeap> {
     b.target_intrinsic(id, &[imm]);
     let seven = b.iconst(Ty::I64, 7);
     b.ret(&[seven]);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 /// Without the evaluator's arm every one of these is `EvalError::Unsupported` ("this
@@ -35,9 +36,9 @@ fn calling(name: &str, imm: u128) -> Func<TestHeap> {
 #[test]
 fn every_barrier_and_hint_runs_as_no_effect() {
     for (name, imm) in NO_EFFECT.iter().zip([15u128, 11, 15, 1]) {
-        let name = core::str::from_utf8(name).expect("ASCII names");
+        let name = must_ok_msg(core::str::from_utf8(name), "ASCII names");
         let func = calling(name, imm);
-        let outcome = run_in(func.view(), &[], 100, TestHeap).expect("a barrier or hint is modeled");
+        let outcome = must_ok_msg(run_in(func.view(), &[], 100, TestHeap), "a barrier or hint is modeled");
         assert!(matches!(&outcome, Outcome::Returned(values) if values[..] == [Val::Int(7)]), "{name}: {outcome:?}");
     }
     println!("{} target intrinsics ran as no effect", NO_EFFECT.len());
@@ -49,7 +50,7 @@ fn every_barrier_and_hint_runs_as_no_effect() {
 fn another_target_intrinsic_is_refused() {
     for name in ["llvm.x86.sse2.pause", "llvm.aarch64.neon.tbl1"] {
         let func = calling(name, 0);
-        let error = run_in(func.view(), &[], 100, TestHeap).expect_err("not a modeled target intrinsic");
+        let error = must_err_msg(run_in(func.view(), &[], 100, TestHeap), "not a modeled target intrinsic");
         assert!(matches!(error, EvalError::Unsupported { op: Op::TargetIntrinsic, .. }), "{name}: {error}");
         println!("refused: {error}");
     }

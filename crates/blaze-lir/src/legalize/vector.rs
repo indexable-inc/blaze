@@ -225,7 +225,9 @@ impl Out<'_, '_, '_> {
     fn lane_bytes(&self, inst: usize, ty: Ty) -> Result<u32, LegalizeError> {
         match ty.elem() {
             Scalar::I1 => Err(self.refuse(inst, "a load of a vector of `i1` (its lanes are bits)")),
-            elem => Ok(elem.bits(self.ptr_bits()) / 8),
+            elem @ (Scalar::None | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
+            | Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d
+            | Scalar::Sampler | Scalar::Tlas) => Ok(elem.bits(self.ptr_bits()) / 8),
         }
     }
 
