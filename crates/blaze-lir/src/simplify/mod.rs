@@ -203,7 +203,7 @@ pub use licm::hoist_loop_invariants;
 pub use modiv::{ModIvOutput, ModIvStats, reduce_mod_ivs};
 pub use loopnest::{LoopNestOutput, LoopNestStats, fuse_adjacent_loops, interchange_and_tile_loops};
 pub use mach_egraph::{
-    AppleM5PortModel, CacheDecodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
+    AppleM5PortModel, CacheDecodeError, CacheEncodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
     SuperoptCache, optimize_mach_egraph,
 };
 pub use memssa::{
@@ -217,8 +217,8 @@ pub use prefetch::{
 };
 pub use prop::{Plant, propagate, propagate_planted};
 pub use reg_budget::{
-    OpportunisticInlineSite, RegBudget, SsaRegPlan, op_latency_cycles, plan_opportunistic_inlining,
-    plan_ssa_regalloc,
+    OpportunisticInlineSite, RegBudget, SsaRegPlan, op_latency_cycles, plan_ssa_regalloc,
+    visit_opportunistic_inline_sites,
 };
 pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions};
 pub use sched::{SchedOutput, SchedStats, schedule_dag};

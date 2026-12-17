@@ -10,7 +10,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     counted::{CfgInfo, read_header_edge},
@@ -312,7 +311,7 @@ fn push_bin_emit<A: Allocator>(
     a: EmitVal,
     b: EmitVal,
     loc: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let idx = to_u32(func.extra.len());
     push_emit_val(func, a, fixups);
@@ -759,7 +758,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         }
 
         let mut val_map = super::scratch_filled(v_len, NONE, wave_alloc);
-        let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+        let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
         let mut col_bases = super::scratch_vec::<u32>(hot_fields.len(), wave_alloc);
         let mut loads_here = 0u32;
 

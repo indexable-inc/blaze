@@ -15,7 +15,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use super::{
     scratch_filled, scratch_vec,
@@ -663,7 +663,7 @@ fn find_fusion_candidate<'a, A: Allocator + Copy>(view: &View<'_>, alloc: &A, wa
         {
             continue;
         }
-        let facts = collect_dominating_assumes(view, &cfg, pre1, *alloc);
+        let facts = collect_dominating_assumes(view, &cfg, pre1, wave_alloc);
         if facts.len() > 32 {
             continue;
         }
@@ -852,7 +852,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
         let mut func = v.to_func_in(alloc);
         clear_code_columns(&mut func);
         let mut val_map = scratch_filled(len, NONE, wave_alloc);
-        let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+        let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
         let h1_params = v.params(Block(plan.loop1.header));
         let h2_params = v.params(Block(plan.loop2.header));
@@ -1658,7 +1658,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     let mut func = view.to_func_in(alloc);
     clear_code_columns(&mut func);
     let mut val_map = scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
     let cmp_cond = if plan.is_signed { IntCond::Slt } else { IntCond::Ult };
     let num_red = plan.reductions.len();
     let header_capacity = num_red.saturating_add(1).min(len);
@@ -1666,7 +1666,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
 
     let emit_hoisted_and_inner = |func: &mut Func<A>,
                                   val_map: &mut [u32],
-                                  fixups: &mut Vec<ValFixup, A>,
+                                  fixups: &mut crate::GuardedVec<'_, ValFixup>,
                                   j_body_iv_start: EmitVal,
                                   j_body_iv_end: EmitVal,
                                   j_hdr_blk: u32,

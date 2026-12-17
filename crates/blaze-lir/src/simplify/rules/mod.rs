@@ -201,7 +201,7 @@ impl<'a> FuncWriter<'a> {
         for &arg in args {
             self.func.extra.push(arg.0);
         }
-        self.push_raw(Op::Jump, Flags::NONE, Ty::NONE, u32::try_from(start).unwrap_or(NONE_U32), 0, loc);
+        let _ = self.push_raw(Op::Jump, Flags::NONE, Ty::NONE, u32::try_from(start).unwrap_or(NONE_U32), 0, loc);
         start
     }
 
@@ -230,7 +230,7 @@ impl<'a> FuncWriter<'a> {
         for &arg in else_args {
             self.func.extra.push(arg.0);
         }
-        self.push_raw(Op::Br, flags, Ty::NONE, u32::try_from(start).unwrap_or(NONE_U32), 0, loc);
+        let _ = self.push_raw(Op::Br, flags, Ty::NONE, u32::try_from(start).unwrap_or(NONE_U32), 0, loc);
         (then_at, else_at)
     }
 
@@ -240,7 +240,7 @@ impl<'a> FuncWriter<'a> {
         for &v in vals {
             self.func.extra.push(v.0);
         }
-        self.push_raw(Op::Return, Flags::NONE, Ty::NONE, start, 0, loc);
+        let _ = self.push_raw(Op::Return, Flags::NONE, Ty::NONE, start, 0, loc);
     }
 
     fn copy_inst_remapped(
@@ -294,7 +294,7 @@ impl<'a> FuncWriter<'a> {
     ) -> Result<Func<Alloc<'a>>, RuleError> {
         // A writer may defer an unencodable position as NONE_U32. Never publish it.
         for len in [self.func.ops.len(), self.func.block_starts.len(), self.func.extra.len()] {
-            rule_int::<u32>(len)?;
+            let _ = rule_int::<u32>(len)?;
         }
         verify_in(self.func.view(), *self.func.allocator())
             .map_err(|error| RuleError::Verify { pass, error })?;
@@ -880,7 +880,7 @@ fn promote_enum_slot_tags<'a>(
                         }
                     }
                 }
-                writer.push_raw(op, view.flags(inst), Ty::NONE, rule_int::<u32>(start)?, 0, *view.locs.get(inst).ok_or(RULE_BOUNDS)?);
+                let _ = writer.push_raw(op, view.flags(inst), Ty::NONE, rule_int::<u32>(start)?, 0, *view.locs.get(inst).ok_or(RULE_BOUNDS)?);
                 continue;
             }
             let value = writer.copy_inst_remapped(
@@ -1852,28 +1852,28 @@ fn lower_slicecmp_fast_guards(
     let join = Block(byte.0.checked_add(3).ok_or(RULE_BOUNDS)?);
     let zero = writer.iconst(Ty::I32, 0, loc)?;
     if nonzero {
-        writer.jump(byte, &[], loc);
+        let _ = writer.jump(byte, &[], loc);
     } else {
         let len_zero = writer.iconst(len_ty, 0, loc)?;
         let empty = writer.icmp(IntCond::Eq, len, len_zero, loc)?;
-        writer.br(Flags::NONE, empty, join, &[zero], byte, &[], loc);
+        let _ = writer.br(Flags::NONE, empty, join, &[zero], byte, &[], loc);
     }
 
-    writer.begin_block(kind);
+    let _ = writer.begin_block(kind);
     let first_a = writer.load(Ty::I8, Flags::NONE, a, 0, 0, loc);
     let first_b = writer.load(Ty::I8, Flags::NONE, b, 0, 0, loc);
     let wide_a = writer.unary(Op::Zext, Flags::NONE, Ty::I32, first_a, loc);
     let wide_b = writer.unary(Op::Zext, Flags::NONE, Ty::I32, first_b, loc);
     let diff = writer.binary(Op::Sub, Flags::NONE, Ty::I32, wide_a, wide_b, loc);
     let mismatch = writer.icmp(IntCond::Ne, diff, zero, loc)?;
-    writer.br(Flags::NONE, mismatch, join, &[diff], tail_check, &[], loc);
+    let _ = writer.br(Flags::NONE, mismatch, join, &[diff], tail_check, &[], loc);
 
-    writer.begin_block(kind);
+    let _ = writer.begin_block(kind);
     let one = writer.iconst(len_ty, 1, loc)?;
     let single = writer.icmp(IntCond::Eq, len, one, loc)?;
-    writer.br(Flags::NONE, single, join, &[zero], tail_call, &[], loc);
+    let _ = writer.br(Flags::NONE, single, join, &[zero], tail_call, &[], loc);
 
-    writer.begin_block(kind);
+    let _ = writer.begin_block(kind);
     let step = writer.iconst(ptr_ty, 1, loc)?;
     let a_tail = writer.ptr_add(Flags::NONE, a, step, loc)?;
     let b_tail = writer.ptr_add(Flags::NONE, b, step, loc)?;
@@ -1884,9 +1884,9 @@ fn lower_slicecmp_fast_guards(
     let operands = rule_int::<u32>(writer.func.extra.len())?;
     writer.func.extra.extend_from_slice(&[a_tail.0, b_tail.0, rem.0]);
     let result = writer.push_raw(Op::Memcmp, Flags::NONE, Ty::I32, operands, 0, loc);
-    writer.jump(join, &[result], loc);
+    let _ = writer.jump(join, &[result], loc);
 
-    writer.begin_block(kind);
+    let _ = writer.begin_block(kind);
     Ok(writer.param(Ty::I32, loc))
 }
 
@@ -2193,7 +2193,7 @@ fn lower_dense_switch_luts(
     let table = Block(rule_int::<u32>(writer.func.block_starts.len())?);
     if u128::from(lut.span) > width_mask(bits) {
         // The entire scrutinee domain is in the table, so its span needs no encoding.
-        writer.jump(table, &[], loc);
+        let _ = writer.jump(table, &[], loc);
     } else {
         let span = writer.iconst(ty, u128::from(lut.span), loc)?;
         let in_bounds = writer.icmp(IntCond::Ult, idx, span, loc)?;
@@ -2214,7 +2214,7 @@ fn lower_dense_switch_luts(
         }
     }
 
-    writer.begin_block(kind);
+    let _ = writer.begin_block(kind);
     let mut table_entries = [lut.fill; 256];
     let entries = table_entries.get_mut(..to_idx(lut.span))
         .filter(|entries| entries.len() >= 2)

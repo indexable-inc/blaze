@@ -138,7 +138,7 @@ fn stepper(flags: Flags) -> (Func<TestHeap>, Value) {
 }
 
 fn run(f: &Func<TestHeap>, by: i64) -> Outcome<TestHeap> {
-    run_in(f.view(), &[Val::Int(u128::from(by as u64))], FUEL, TestHeap)
+    run_in(f.view(), &[Val::Int(u128::from(u64::from_ne_bytes(by.to_ne_bytes())))], FUEL, TestHeap)
         .expect("the evaluator models `ptr_add inbounds`")
 }
 

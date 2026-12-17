@@ -48,7 +48,6 @@ use blaze_cert::Guarded;
 use blaze_own::{Alloc, cap::String};
 #[cfg(any(test, feature = "cert"))]
 use super::{cert_text, cert_validate::LirProofCert};
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
@@ -840,26 +839,19 @@ fn def_block_of(view: &View<'_>, block_of: &[u32], v: usize) -> u32 {
 
 /// Extracts entry [`ParamProof`]s directly from LIR's verified signature `param_facts` and
 /// `ranges` tables (`ParamFactsRec::NONNULL`, `ParamFactsRec::NOALIAS`, non-wrapping `RangeRec`).
-pub fn extract_param_proofs_from_view<A: Allocator + Copy>(
-    view: &View<'_>,
-    alloc: A,
-) -> Vec<ParamProof, A> {
-    let mut out: Vec<ParamProof, A> = Vec::new_in(alloc);
-    if view.blocks() == 0 {
-        return out;
-    }
-    let sig = view.sig(SigId(view.head.sig));
-    let entry_params = view.params(Block(0)).len();
-    for (param_idx, prec) in sig.params.iter().enumerate() {
-        if param_idx >= entry_params {
-            break;
-        }
-        let Some(fact_idx) = prec.facts.checked_sub(1) else {
-            continue;
-        };
-        let Some(&facts) = view.param_facts.get(to_idx(fact_idx)) else {
-            continue;
-        };
+pub fn extract_param_proofs_from_view<'a>(
+    view: View<'a>,
+) -> Result<impl Iterator<Item = ParamProof> + 'a, SimplifyError> {
+    let params: &'a [crate::func::ParamRec] = if view.blocks() == 0 {
+        &[]
+    } else {
+        view.try_sig(SigId(view.head.sig))
+            .ok_or(SimplifyError::Refused { inst: 0, what: "invalid entry signature" })?
+            .params
+    };
+    let entry_params = if params.is_empty() { 0 } else { view.params(Block(0)).len() };
+    Ok(params.iter().take(entry_params).enumerate().filter_map(move |(param_idx, prec)| {
+        let facts = view.facts(prec)?;
         let mut non_zero = (facts.bits & crate::func::ParamFactsRec::NONNULL) != 0;
         let no_alias = (facts.bits & crate::func::ParamFactsRec::NOALIAS) != 0;
         let range = facts
@@ -880,11 +872,8 @@ pub fn extract_param_proofs_from_view<A: Allocator + Copy>(
                     None
                 }
             });
-        if non_zero || no_alias || range.is_some() {
-            out.push(ParamProof { param_idx, non_zero, range, no_alias });
-        }
-    }
-    out
+        (non_zero || no_alias || range.is_some()).then_some(ParamProof { param_idx, non_zero, range, no_alias })
+    }))
 }
 
 /// Applies Rust-semantic parameter proofs automatically extracted from LIR's `param_facts` table
@@ -893,8 +882,8 @@ pub fn apply_semantic_proofs_auto<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<SemProofOutput<A>, SimplifyError> {
-    let proofs = extract_param_proofs_from_view(&view, alloc);
-    apply_semantic_proofs(view, proofs.as_slice(), |_| false, alloc)
+    let proofs = extract_param_proofs_from_view(view)?;
+    apply_proofs(view, proofs, |_| false, alloc)
 }
 
 /// Applies Rust-semantic parameter proofs (`NonZero`, enum niche `[lo, hi]` ranges, `NoAlias`)
@@ -902,6 +891,15 @@ pub fn apply_semantic_proofs_auto<A: Allocator + Copy>(
 pub fn apply_semantic_proofs<A: Allocator + Copy>(
     view: View<'_>,
     proofs: &[ParamProof],
+    is_pure_callee: impl Fn(u32) -> bool,
+    alloc: A,
+) -> Result<SemProofOutput<A>, SimplifyError> {
+    apply_proofs(view, proofs.iter().copied(), is_pure_callee, alloc)
+}
+
+fn apply_proofs<A: Allocator + Copy>(
+    view: View<'_>,
+    proofs: impl Iterator<Item = ParamProof>,
     is_pure_callee: impl Fn(u32) -> bool,
     alloc: A,
 ) -> Result<SemProofOutput<A>, SimplifyError> {

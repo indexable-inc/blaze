@@ -72,7 +72,7 @@ fn mask_stores_pack_lane_zero_lowest_and_preserve_byte_boundaries() {
         let ty = Ty::vector(Scalar::I1, lanes).unwrap();
         let int = Ty::int(lanes.max(8)).unwrap();
         let bits = 0xb8e3_016b_8742_f5aa_0321_f0dc_3578_49b5u128 >> (128 - lanes);
-        let words: [u32; 4] = core::array::from_fn(|i| (bits >> (32 * i)) as u32);
+        let words: [u32; 4] = core::array::from_fn(|i| crate::arith::low_u32(bits >> (32 * i)));
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(int)]);
         b.set_signature(sig);
@@ -80,7 +80,7 @@ fn mask_stores_pack_lane_zero_lowest_and_preserve_byte_boundaries() {
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         let ptr = b.slot_addr(slot);
-        let mask = b.vconst(ty, &words[..ty.const_words() as usize]);
+        let mask = b.vconst(ty, &words[..crate::index(ty.const_words())]);
         b.store(Flags::NONE, mask, ptr, 1, MemAttrs::aligned(0));
         let packed = b.load(int, Flags::NONE, ptr, 1, MemAttrs::aligned(0));
         b.ret(&[packed]);
@@ -128,7 +128,7 @@ fn only_wide_arguments_split_and_only_reductions_read_lanes() {
         assert_eq!(count(Op::Add), 3);
         assert_eq!(count(Op::Splat), 3);
         assert_eq!(count(Op::ReduceMul), 0);
-        assert_eq!(count(Op::Extract), 3 * lanes as usize);
+        assert_eq!(count(Op::Extract), 3 * crate::index(lanes));
         assert_eq!(count(Op::Insert), 0);
     }
 }
@@ -173,7 +173,7 @@ fn rejected_vector_params_repack_after_the_full_prefix() {
         let mut func = b.finish_checked().expect("two vector parameters and a scalar");
         legalize_for(&mut func, &|_| None, heap().alloc(), Some(&ScalarParams(Registers(native)))).expect("scalar edges");
         let view = func.view();
-        let scalars = 2 * vector.lanes() as usize;
+        let scalars = 2 * crate::index(vector.lanes());
         assert_eq!(view.params(join).len(), scalars + 1);
         assert!(view.params(join).all(|i| Ty(view.tys[i]) == Ty::I32));
         assert_eq!(view.block(join).filter(|&i| view.op(i) == Op::Insert).count(), scalars);
@@ -235,11 +235,11 @@ fn add_v4i32() -> Func<Alloc<'static>> {
     let mut a = b.uninit(v4);
     let mut c = b.uninit(v4);
     for k in 0..4 {
-        a = b.insert(a, args[k], k as u32);
-        c = b.insert(c, args[4 + k], k as u32);
+        a = b.insert(a, args[k], u32::try_from(k).unwrap());
+        c = b.insert(c, args[4 + k], u32::try_from(k).unwrap());
     }
     let sum = b.binary(Op::Add, Flags::NONE, a, c);
-    let lanes: [Value; 4] = core::array::from_fn(|k| b.extract(sum, k as u32));
+    let lanes: [Value; 4] = core::array::from_fn(|k| b.extract(sum, u32::try_from(k).unwrap()));
     b.ret(&lanes);
     b.finish_checked().expect("the vector add is valid LIR")
 }
@@ -287,7 +287,7 @@ fn scalarize_add_v4i32() {
     for case in 0..8 {
         let inputs: [u32; 8] = core::array::from_fn(|_| match case {
             0 => u32::MAX,
-            _ => next(&mut state) as u32,
+            _ => crate::arith::low_u32(u128::from(next(&mut state))),
         });
         let args: [Val; 8] = core::array::from_fn(|k| Val::Int(u128::from(inputs[k])));
         let outcome = run_in(func.view(), &args, 10_000, TestHeap).expect("the scalar function runs in the evaluator");

@@ -18,7 +18,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::{Alloc, Erased, Vec, cap};
+use blaze_own::{Alloc, Erased, cap};
 use crate::{GuardedVec, guard_filled, guard_vec};
 
 use crate::{
@@ -742,7 +742,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     };
 
     let mut val_map = guard_filled(orig_insts, NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
     let mut min_charge = u64::MAX;
 
     // 5. Emit output block 0 (entry params + entry fuel guard), entry_debit, entry_exhausted,
@@ -1266,16 +1266,16 @@ fn emit_guard_exhausted<A: Allocator>(
 }
 
 /// Remaps one plain branch, consuming its split edges in increasing target order.
-struct TrampolineSink<'a, 'v, A: Allocator> {
+struct TrampolineSink<'a, 'v, 's, A: Allocator> {
     remaining: &'a [TrampolineSpec<'v>],
     ordinal: usize,
     val_map: &'a [u32],
     blk_map: &'a [u32],
     out: &'a mut Func<A>,
-    fixups: &'a mut Vec<ValFixup, A>,
+    fixups: &'a mut crate::GuardedVec<'s, ValFixup>,
 }
 
-impl<A: Allocator> RewriteSink for TrampolineSink<'_, '_, A> {
+impl<A: Allocator> RewriteSink for TrampolineSink<'_, '_, '_, A> {
     type Error = FuelError;
 
     fn put_value(&mut self, value: u32) -> Result<(), FuelError> {
@@ -1329,7 +1329,7 @@ fn emit_block_body<A: Allocator>(
     val_map: &mut [u32],
     blk_map: &[u32],
     out: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> Result<(), FuelError> {
     let mut body = range;
     let split_term = if splits.is_empty() { None } else { body.next_back() };

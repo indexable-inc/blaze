@@ -30,7 +30,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Erased, Vec};
+use blaze_own::Erased;
 use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
@@ -1758,7 +1758,7 @@ fn pre_round<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = guard_filled(view.len(), NONE, grant);
-    let mut val_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut val_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, grant);
     let mut pre_fixups: GuardedVec<'_, PreFixup> = scratch_vec(0, grant);
 
     // Concrete new SSA value IDs for each `(active_idx, node)`'s `Def` and `Phi`.
@@ -1772,7 +1772,7 @@ fn pre_round<A: Allocator + Copy>(
                      key: ExprKey,
                      loc: u32,
                      vmap: &[u32],
-                     vfix: &mut Vec<ValFixup, A>|
+                     vfix: &mut crate::GuardedVec<'_, ValFixup>|
      -> u32 {
         let Some(op) = Op::from_byte(key.op_byte) else {
             return NONE;
@@ -2092,7 +2092,7 @@ fn emit_terminator_with_pre<A: Allocator>(
     find_mat_virt: &impl Fn(u32, u32) -> Option<(usize, u32)>,
     val_map: &[u32],
     func: &mut Func<A>,
-    val_fixups: &mut Vec<ValFixup, A>,
+    val_fixups: &mut crate::GuardedVec<'_, ValFixup>,
     pre_fixups: &mut GuardedVec<'_, PreFixup>,
 ) -> u32 {
     let op = view.op(term);
@@ -2116,7 +2116,7 @@ fn emit_terminator_with_pre<A: Allocator>(
     let emit_target = |cursor: &mut usize,
                        ordinal: &mut u32,
                        func: &mut Func<A>,
-                       val_fixups: &mut Vec<ValFixup, A>,
+                       val_fixups: &mut crate::GuardedVec<'_, ValFixup>,
                        pre_fixups: &mut GuardedVec<'_, PreFixup>| {
         let dst = at(words, *cursor, 0);
         let orig_n = at(words, cursor.saturating_add(1), 0);
@@ -2628,7 +2628,7 @@ mod tests {
         let safe_args = [Val::Int(0), Val::Int(10), Val::Int(0)];
         assert_eq!(
             eval::run_in(opt.view(), &safe_args, FUEL, alloc).unwrap(),
-            Outcome::<TestHeap>::Returned(vals![Val::Int(0)])
+            Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(blaze_own::testing::TestHeap))
         );
         // `cond = 1, y = 0` MUST still trap with `DivByZero`.
         let trap_args = [Val::Int(1), Val::Int(10), Val::Int(0)];

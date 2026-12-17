@@ -114,7 +114,7 @@ impl Bodies for Prog {
 }
 
 fn undefined(inst: Value, why: &'static str) -> Outcome<TestHeap> {
-    Outcome::Undefined { inst: inst.0 as usize, why }
+    Outcome::Undefined { inst: inst.index(), why }
 }
 
 /// `b"hello"[2]` from the function's own data. lir.md: "`func_addr`, `data_addr` and
@@ -130,7 +130,7 @@ fn a_string_datums_third_byte_loads() {
     b.ret(&[third]);
     let f = b.finish_checked().expect("f builds");
     let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(b'l'))]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(b'l'))].to_vec_in(TestHeap)));
 }
 
 /// A static whose word is the address of a second datum plus 1, read through. lir.md: "the
@@ -149,7 +149,7 @@ fn a_statics_relocation_reaches_a_second_datum() {
     let f = b.finish_checked().expect("f builds");
     let prog = Prog::new(vec![(s, Target::Datum(S))]);
     let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(u128::from(b'y'))]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(b'y'))].to_vec_in(TestHeap)));
 }
 
 /// A write to the function's own data is undefined; a mutable static keeps a write, and a
@@ -181,7 +181,7 @@ fn read_only_data_refuses_a_write_and_a_mutable_static_keeps_one() {
     let g = b.finish_checked().expect("g builds");
     let prog = Prog::new(vec![(m, Target::Datum(M))]);
     let outcome = run_calls_in(g.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(41)]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(41)].to_vec_in(TestHeap)));
 }
 
 /// The vtable shape: a read-only table of two function pointers, each loaded (`invariant`,
@@ -203,7 +203,7 @@ fn a_table_of_function_pointers_calls_each_callee() {
     let f = b.finish_checked().expect("f builds");
     let prog = Prog::new(vec![(v, Target::Datum(V))]);
     let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(10), Val::Int(20)]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(10), Val::Int(20)].to_vec_in(TestHeap)));
 }
 
 /// A call through `G1`'s pointer as if it returned `i64`. lir.md: "`call`, `call_indirect`";
@@ -241,7 +241,7 @@ fn function_pointers_are_equal_by_function() {
     let f = b.finish_checked().expect("f builds");
     let prog = Prog::new(vec![(r0, Target::Func(G1)), (r1, Target::Func(G1)), (r2, Target::Func(G2))]);
     let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
-    assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(1), Val::Int(0), Val::Int(1)]));
+    assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(1), Val::Int(0), Val::Int(1)].to_vec_in(TestHeap)));
 }
 
 #[test]

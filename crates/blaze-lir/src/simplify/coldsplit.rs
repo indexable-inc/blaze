@@ -17,7 +17,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, copy_remapped_checked, filled},
+    dce::{NONE, copy_remapped_checked},
     set_at, to_idx,
 };
 use crate::{
@@ -35,9 +35,8 @@ pub struct ColdSplitStats {
 /// Output of [`partition_cold_blocks`].
 #[derive(Debug)]
 pub struct ColdSplitOutput<A: Allocator> {
+    /// Non-entry cold blocks have a non-normal kind in the reordered function.
     pub func: Func<A>,
-    /// Per block in `func`'s reordered layout: `true` iff the block was classified cold.
-    pub is_cold: Vec<bool, A>,
     pub stats: ColdSplitStats,
 }
 
@@ -74,7 +73,6 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     if blocks <= 1 {
         return Ok(ColdSplitOutput {
             func: view.to_func_in(alloc),
-            is_cold: filled(blocks, false, &alloc),
             stats: ColdSplitStats::default(),
         });
     }
@@ -226,11 +224,6 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     if !is_order_dominator_valid(&cfg, &order, alloc) {
         order = compute_hot_first_rpo(&cfg, &cold, wave_alloc);
     }
-    let mut out_is_cold: Vec<bool, A> = Vec::with_capacity_in(blocks, alloc);
-    for &old_b in order.iter() {
-        out_is_cold.push(at(&cold, old_b, false));
-    }
-
     let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
     let mut next_inst = 0u32;
@@ -263,7 +256,6 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     if !any_change {
         return Ok(ColdSplitOutput {
             func: view.to_func_in(alloc),
-            is_cold: out_is_cold,
             stats,
         });
     }
@@ -299,7 +291,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
     }
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok(ColdSplitOutput { func, is_cold: out_is_cold, stats })
+    Ok(ColdSplitOutput { func, stats })
 }
 
 /// Checks whether `order` (a permutation of `0..blocks` with `order[0] == 0`) is dominator-ordered:
@@ -571,9 +563,10 @@ mod tests {
         let split = partition_cold_blocks(func.view(), |r| r == cold_panic_ref.0, TestHeap).unwrap();
         assert_eq!(split.stats.cold_blocks_identified, 2);
         assert_eq!(split.stats.blocks_sunk, 2);
-        assert_eq!(split.is_cold.len(), 7);
-        assert_eq!(&split.is_cold[..5], &[false, false, false, false, false]);
-        assert_eq!(&split.is_cold[5..], &[true, true]);
+        assert_eq!(split.func.view().blocks(), 7);
+        for b in 0..5 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Normal);
+        }
         assert_eq!(split.func.view().block_kind(Block(5)), BlockKind::Cold);
         assert_eq!(split.func.view().block_kind(Block(6)), BlockKind::Cold);
 
@@ -643,8 +636,13 @@ mod tests {
         // `unlikely_head`, `unlikely_tail` (forward-propagated), and `cleanup` are all cold and sunk!
         assert_eq!(split.stats.cold_blocks_identified, 3);
         assert_eq!(split.stats.blocks_sunk, 3);
-        assert_eq!(&split.is_cold[..3], &[false, false, false]);
-        assert_eq!(&split.is_cold[3..], &[true, true, true]);
+        assert_eq!(split.func.view().blocks(), 6);
+        for b in 0..3 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Normal);
+        }
+        for b in 3..5 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Cold);
+        }
         assert_eq!(split.func.view().block_kind(Block(5)), BlockKind::Cleanup);
     }
 
@@ -688,8 +686,13 @@ mod tests {
 
         assert_eq!(split.stats.cold_blocks_identified, 3);
         assert_eq!(split.stats.blocks_sunk, 3);
-        assert_eq!(&split.is_cold[..2], &[false, false]);
-        assert_eq!(&split.is_cold[2..], &[true, true, true]);
+        assert_eq!(split.func.view().blocks(), 5);
+        for b in 0..2 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Normal);
+        }
+        for b in 2..5 {
+            assert_eq!(split.func.view().block_kind(Block(b)), BlockKind::Cold);
+        }
 
         let orig = eval::run_in(func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap).unwrap();
         let part = eval::run_in(split.func.view(), &[Val::Int(0), Val::Int(0)], 10_000, TestHeap).unwrap();

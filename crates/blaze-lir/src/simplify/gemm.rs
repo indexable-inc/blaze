@@ -25,7 +25,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     counted::{CfgInfo, positive_const_bound, read_header_edge, read_loop_exit, read_pretested_back_edge_to_header},
@@ -439,7 +438,7 @@ fn copy_redirected_preheader_term<A: Allocator>(
     dispatch_blk: u32,
     val_map: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let op = view.op(term);
     if op == Op::Jump {
@@ -3816,7 +3815,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     clear_code_columns(&mut func);
 
     let mut val_map = super::scratch_filled(view.len(), NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -3847,7 +3846,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     }
 
     // Resolve any forward value references inside the copied original blocks.
-    for fx in &fixups {
+    for fx in fixups.iter() {
         match *fx {
             ValFixup::Data { inst, old_val } => {
                 set_at(&mut func.data, inst, at(&val_map, to_idx(old_val)));

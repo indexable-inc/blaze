@@ -291,11 +291,11 @@ impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
 
     fn begin_block(&mut self, block: Block) {
         let Ok(start) = u32::try_from(self.ops.len()) else {
-            self.error.get_or_insert(BuildError::Full { table: "instructions" });
+            let _first_error = self.error.get_or_insert(BuildError::Full { table: "instructions" });
             return;
         };
         let Some(&kind) = self.blocks.tags.get(block.index()) else {
-            self.error.get_or_insert(BuildError::NoSuchBlock { block });
+            let _first_error = self.error.get_or_insert(BuildError::NoSuchBlock { block });
             return;
         };
         self.block_starts.push(start);
@@ -307,7 +307,7 @@ impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
         if let Some(next) = self.next_slot.checked_add(1) {
             self.next_slot = next;
         } else {
-            self.error.get_or_insert(BuildError::Full { table: "slots" });
+            let _first_error = self.error.get_or_insert(BuildError::Full { table: "slots" });
         }
         id
     }
@@ -406,7 +406,7 @@ impl<A: Allocator + Clone> FuncSink<A> {
                 };
                 for &rel in block_fixups {
                     if rel >= len {
-                        self.error.get_or_insert(BuildError::Operand { op, rule: "a fixup outside extra" });
+                        let _first_error = self.error.get_or_insert(BuildError::Operand { op, rule: "a fixup outside extra" });
                         return;
                     }
                     self.blocks.push_index(start + rel);
@@ -452,7 +452,7 @@ impl<A: Allocator + Clone> LirSink<A> for RequestsSink<A> {
         if let Some(next) = self.next_block.checked_add(1) {
             self.next_block = next;
         } else {
-            self.error.get_or_insert(BuildError::Full { table: "blocks" });
+            let _first_error = self.error.get_or_insert(BuildError::Full { table: "blocks" });
         }
         b
     }
@@ -464,7 +464,7 @@ impl<A: Allocator + Clone> LirSink<A> for RequestsSink<A> {
         if let Some(next) = self.next_slot.checked_add(1) {
             self.next_slot = next;
         } else {
-            self.error.get_or_insert(BuildError::Full { table: "slots" });
+            let _first_error = self.error.get_or_insert(BuildError::Full { table: "slots" });
         }
         id
     }
@@ -763,7 +763,7 @@ fn intern<A: Allocator + Clone>(
         Some(&row) if same(row) => Ok(row),
         Some(_) => (0..rows).find(|&row| same(row)).ok_or(rows),
         None => {
-            map.insert(hash, rows);
+            let _previous = map.insert(hash, rows);
             Err(rows)
         }
     }
@@ -786,7 +786,7 @@ fn append_span(
             return Some((first, len));
         }
     }
-    error.get_or_insert(BuildError::Full { table });
+    let _first_error = error.get_or_insert(BuildError::Full { table });
     None
 }
 
@@ -970,7 +970,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             return 0;
         };
         self.tables.ranges.push(rec);
-        self.range_rows.insert(rec, row);
+        let _previous = self.range_rows.insert(rec, row);
         row + 1
     }
 
@@ -996,7 +996,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             return 0;
         };
         self.tables.param_facts.push(rec);
-        self.fact_rows.insert(rec, row);
+        let _previous = self.fact_rows.insert(rec, row);
         row + 1
     }
 
@@ -1022,7 +1022,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             return 0;
         };
         self.tables.mem_attrs.push(rec);
-        self.attr_rows.insert(rec, row);
+        let _previous = self.attr_rows.insert(rec, row);
         row + 1
     }
 
@@ -1039,15 +1039,10 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         };
         let owner = Erased::new(self.tables.sig_params.allocator().clone());
         let alloc = owner.handle();
-        let mut recs = crate::guard_vec(
-            with alloc = alloc { cap::Vec::with_capacity(usize::from(n_params) + usize::from(n_rets)) },
-            alloc,
-        );
+        let mut recs = crate::scratch_vec(usize::from(n_params) + usize::from(n_rets), alloc);
         for param in params.iter().chain(rets) {
             let facts = self.facts(param.facts);
-            with alloc = alloc {
-                recs.push(ParamRec { facts, ty: param.ty.0, ext: param.ext.to_byte(), kind: param.kind.to_byte() });
-            }
+            recs.push(ParamRec { facts, ty: param.ty.0, ext: param.ext.to_byte(), kind: param.kind.to_byte() });
         }
         let hash = FixedState.hash_one((conv.to_byte(), bits, params.len(), rets.len(), recs.as_slice()));
         let tables = &self.tables;
@@ -1115,7 +1110,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             return RefId(0);
         };
         self.tables.refs.push(rec);
-        self.ref_rows.insert(rec, row);
+        let _previous = self.ref_rows.insert(rec, row);
         RefId(row)
     }
 
@@ -1400,7 +1395,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             return 0;
         };
         self.tables.spans.push(span);
-        self.span_rows.insert(span, row);
+        let _previous = self.span_rows.insert(span, row);
         row
     }
 
@@ -1556,11 +1551,9 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             rets => {
                 let owner = Erased::new(self.tables.allocator().clone());
                 let alloc = owner.handle();
-                let mut tys = crate::guard_vec(with alloc = alloc { cap::Vec::with_capacity(rets.len()) }, alloc);
-                with alloc = alloc {
-                    for ret in rets {
-                        tys.push(Ty(ret.ty));
-                    }
+                let mut tys = crate::scratch_vec(rets.len(), alloc);
+                for ret in rets {
+                    tys.push(Ty(ret.ty));
                 }
                 self.compound(&tys)
             }
@@ -2325,22 +2318,17 @@ impl<'a> Words<'a> {
     fn word(&mut self, word: u32) {
         if let Some(v) = &mut self.spill_extra {
             if v.len() >= crate::index(u32::MAX) {
-                self.error.get_or_insert(BuildError::Full { table: "extra" });
+                let _first_error = self.error.get_or_insert(BuildError::Full { table: "extra" });
                 return;
             }
-            with alloc = self.alloc { v.push(word) }
+            v.push(word);
         } else if let Some(slot) = self.inline_extra.get_mut(self.extra_len) {
             *slot = word;
             self.extra_len += 1;
         } else {
-            let mut v = crate::guard_vec(
-                with alloc = self.alloc { cap::Vec::with_capacity(INLINE_EXTRA_CAP * 2) },
-                self.alloc,
-            );
-            with alloc = self.alloc {
-                v.extend_from_slice(&self.inline_extra);
-                v.push(word);
-            }
+            let mut v = crate::scratch_vec(INLINE_EXTRA_CAP * 2, self.alloc);
+            v.extend_from_slice(&self.inline_extra);
+            v.push(word);
             self.spill_extra = Some(v);
         }
     }
@@ -2353,7 +2341,7 @@ impl<'a> Words<'a> {
                 true
             }
             Err(error) => {
-                self.error.get_or_insert(error);
+                let _first_error = self.error.get_or_insert(error);
                 false
             }
         }
@@ -2367,23 +2355,18 @@ impl<'a> Words<'a> {
     #[inline]
     fn block(&mut self, block: Block) {
         let Ok(pos) = u32::try_from(self.extra_count()) else {
-            self.error.get_or_insert(BuildError::Full { table: "extra" });
+            let _first_error = self.error.get_or_insert(BuildError::Full { table: "extra" });
             return;
         };
         if let Some(v) = &mut self.spill_fixups {
-            with alloc = self.alloc { v.push(pos) }
+            v.push(pos);
         } else if let Some(slot) = self.inline_fixups.get_mut(self.fixups_len) {
             *slot = pos;
             self.fixups_len += 1;
         } else {
-            let mut v = crate::guard_vec(
-                with alloc = self.alloc { cap::Vec::with_capacity(INLINE_FIXUP_CAP * 2) },
-                self.alloc,
-            );
-            with alloc = self.alloc {
-                v.extend_from_slice(&self.inline_fixups);
-                v.push(pos);
-            }
+            let mut v = crate::scratch_vec(INLINE_FIXUP_CAP * 2, self.alloc);
+            v.extend_from_slice(&self.inline_fixups);
+            v.push(pos);
             self.spill_fixups = Some(v);
         }
         self.word(block.0);

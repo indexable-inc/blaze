@@ -213,16 +213,16 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         &mut self,
         inst: usize,
         target: Placed,
-        work: &mut blaze_own::cap::Vec<(Placed, u32)>,
+        work: &mut crate::GuardedVec<'_, (Placed, u32)>,
     ) -> Result<u32, EvalError> {
         if let Some(id) = self.memory.data.id_of(target) {
             return Ok(id);
         }
-        if (with alloc = self.memory.grant { work.try_reserve(1) }).is_err() {
+        if work.try_reserve(1).is_err() {
             return Err(self.refuse(inst, "a relocation queue beyond the evaluator's capacity"));
         }
         let id = self.make(inst, target)?;
-        with alloc = self.memory.grant { work.push((target, id)); }
+        work.push((target, id));
         Ok(id)
     }
 
@@ -268,7 +268,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         if self.view.head.ptr_bits == 32 && size > i32::MAX.unsigned_abs() {
             return Err(self.refuse(inst, "a datum larger than target isize::MAX"));
         }
-        if self.memory.data.fixed.try_reserve(1).is_err() {
+        if self.memory.data.fixed.try_reserve(1).is_err() || self.memory.data.placed.try_reserve(1).is_err() {
             return Err(self.refuse(inst, "a data table beyond the evaluator's capacity"));
         }
         if self.memory.reserve_bytes(bytes.len()).is_none() {
@@ -290,7 +290,9 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
             return Err(self.refuse(inst, "a datum alignment beyond u8"));
         };
         self.memory.data.fixed.push(Alloc { id, start, size, align, live: true, kind });
-        self.memory.data.placed.insert(what, id);
+        if self.memory.data.placed.insert(what, id).is_some() {
+            return Err(self.refuse(inst, "a duplicate data placement"));
+        }
         Ok(id)
     }
 

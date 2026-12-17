@@ -1049,12 +1049,12 @@ mod tests {
         );
         assert_ne!(opt_filtered.stats.chosen_strategy, "baseline");
 
-        let report_f = validate_equivalence(
+        let report_f = crate::simplify::validate::test_report(validate_equivalence(
             filtered.view(),
             opt_filtered.func.view(),
             val_opts,
             TestHeap,
-        );
+        ));
         assert!(
             report_f.is_valid(),
             "filtered reduction co-optimization diverged: {:?}",
@@ -1092,12 +1092,12 @@ mod tests {
         );
         assert_ne!(opt_div.stats.chosen_strategy, "baseline");
 
-        let report_d = validate_equivalence(
+        let report_d = crate::simplify::validate::test_report(validate_equivalence(
             div_fn.view(),
             opt_div.func.view(),
             val_opts,
             TestHeap,
-        );
+        ));
         assert!(
             report_d.is_valid(),
             "div kernel co-optimization diverged: {:?}",

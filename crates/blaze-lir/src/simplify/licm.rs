@@ -8,7 +8,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use super::{
     scratch_filled, scratch_vec,
@@ -576,7 +576,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = scratch_filled(len, NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
 
     for b in 0..blocks {
         func.block_starts.push(usize_u32(func.ops.len()));

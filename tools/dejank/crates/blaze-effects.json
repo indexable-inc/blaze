@@ -1,8 +1,9 @@
 {
   "crate": "blaze-effects",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
-  "last_pr": 3965,
+  "last_pr": 4268,
   "fixed": [
     {
       "pr": 3879,
@@ -102,7 +103,16 @@
       ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "blaze_effects::check::chain and blaze_effects::check::check_bound_args use infallible collection growth. Reporting allocation errors separately requires changing the ladder driver's witness and argument diagnostics.",
+      "files": [
+        "crates/blaze-effects/src/check.rs"
+      ],
+      "blocked_by": "crates/blaze-ladder/src/front2/effects_driver.rs"
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -116,6 +126,9 @@
     "H183 reviewed all production modules without compilation. AIR validation and private worklist invariants guard remaining indexing and assertions. No Stage-0 syntax traps or finite-enum catchalls found.",
     "H285 verified all 42 AIR imports in facts.rs, scan.rs and tests.rs and removed the direct blaze-typeck dependency. Static review only.",
     "H319 safe-by-default & Stage-0 audit: eliminated all production .expect(), unreachable!(), and unchecked indexing across scan.rs, solve.rs, and check.rs; added checked arithmetic and fallible/bounded reservations while preserving deterministic ordering, #![no_std], #![forbid(unsafe_code)], and 100% public API. Static review only.",
-    "H377 replaced 14 map_err closures with explicit limit returns, including 12 in scan.rs and two in Solver::node. Solver::node guards via while copying hops fallibly so allocation failure releases both via and the source summary. Static review only."
+    "H377 replaced 14 map_err closures with explicit limit returns, including 12 in scan.rs and two in Solver::node. Solver::node guards via while copying hops fallibly so allocation failure releases both via and the source summary. Static review only.",
+    "H435 reviewed #4268 against blaze-own/src/cap.rs. No new method, type or guard mismatch found. Subsequent scan and solve growth could still panic after fallible initialization. Scan now propagates TooManySubs, solver propagates TooManyInstances, and failed graph updates preserve the retry cursor or roll back partial indexes and summaries.",
+    "H435 removed uncalled Summary::copy_in and moved recorded summaries into the settled table once. Added a recorded-summary fixture for duplicate parameters, strongest mode and witness ordering. External scan and solve signatures remain intact.",
+    "H435 static audit of all seven source files against SAFETY_MASK and DEFAULT_DENY_MASK found no remaining edition blockers, casts, legacy vectors, user macros or production panic expressions. The deferred collection growth in diagnostic APIs is outside those lint masks. No build, lint or test execution."
   ]
 }

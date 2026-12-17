@@ -29,63 +29,194 @@ use crate::func::{
     MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefRec, SigRec, SlotRec, VarRec,
 };
 use crate::{
-    func::{Func, Head, View, columns},
+    func::{Func, Head, View},
     op::{Op, table_code},
     pack_wire::{self, PackWireError},
     verify::{self, VerifyError},
 };
 
-macro_rules! root {
-    ($($(#[$meta:meta])* $name:ident: $ty:ty,)*) => {
-        blaze_format::record! {
-            /// A kept LIR function: its head, then each column.
-            #[derive(Clone, Copy)]
-            pub struct LirRoot: 1 {
-                pub head: Head,
-                $( pub $name: Slice<$ty>, )*
-            }
-        }
-
-        /// Writes the columns and checks that the relative offsets use the actual root position.
-        pub fn try_write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> Result<u64, RootPlacementError> {
-            $( let $name = Placed::push(out, view.$name); )*
-            let expected = out.next::<LirRoot>();
-            // Commit the alignment before computing offsets. Even an infallible Persist
-            // caller must receive references relative to the actual root position.
-            let written = out.pad(core::mem::align_of::<LirRoot>());
-            // record! requires repr(C) with no padding. Walk fields in declaration order.
-            let mut field = written.checked_add(crate::size64(size_of::<Head>()))
-                .ok_or(RootPlacementError { expected, written })?;
-            let root = LirRoot {
-                head: view.head,
-                $( $name: {
-                    let at = field;
-                    field = field.checked_add(crate::size64(size_of::<Slice<$ty>>()))
-                        .ok_or(RootPlacementError { expected, written })?;
-                    $name.slice(at)
-                }, )*
-            };
-            if field - written != crate::size64(size_of::<LirRoot>()) {
-                return Err(RootPlacementError { expected, written });
-            }
-            blaze_format::WriteBuffer::extend_from_slice(
-                &mut out.bytes,
-                blaze_format::bytes_of_slice(core::slice::from_ref(&root)),
-            );
-            if written != expected {
-                return Err(RootPlacementError { expected, written });
-            }
-            Ok(written)
-        }
-
-        /// The columns `root` names in `buffer`, each checked to lie in it.
-        fn read_columns<'a>(root: &'a LirRoot, buffer: &'a [u8]) -> Result<View<'a>, FormatError> {
-            Ok(View { head: root.head, $( $name: root.$name.follow(buffer)?, )* })
-        }
-    };
+blaze_format::record! {
+    /// A kept LIR function, with its head followed by the columns in record order.
+    #[derive(Clone, Copy)]
+    pub struct LirRoot: 1 {
+        pub head: Head,
+        pub ops: Slice<u8>,
+        pub flags: Slice<u8>,
+        pub tys: Slice<u16>,
+        pub data: Slice<u32>,
+        pub extra: Slice<u32>,
+        pub attrs: Slice<u32>,
+        pub locs: Slice<u32>,
+        pub block_starts: Slice<u32>,
+        pub block_kinds: Slice<u8>,
+        pub compounds: Slice<CompoundRec>,
+        pub compound_tys: Slice<u16>,
+        pub sigs: Slice<SigRec>,
+        pub sig_params: Slice<ParamRec>,
+        pub param_facts: Slice<ParamFactsRec>,
+        pub mem_attrs: Slice<MemAttrsRec>,
+        pub ranges: Slice<RangeRec>,
+        pub refs: Slice<RefRec>,
+        pub datas: Slice<DataRec>,
+        pub data_bytes: Slice<u8>,
+        pub data_relocs: Slice<DataRelocRec>,
+        pub data_positions: Slice<DataPositionRec>,
+        pub intrinsics: Slice<IntrinsicRec>,
+        pub slots: Slice<SlotRec>,
+        pub asms: Slice<AsmRec>,
+        pub asm_pieces: Slice<AsmPieceRec>,
+        pub asm_operands: Slice<AsmOperandRec>,
+        pub names: Slice<u8>,
+        pub asm_text: Slice<u8>,
+        pub spans: Slice<SpanRef>,
+        pub span_scopes: Slice<u32>,
+        pub span_inlined: Slice<u32>,
+        pub variables: Slice<VarRec>,
+        pub scope_parents: Slice<u32>,
+        pub inlined: Slice<InlinedRec>,
+        pub features: Slice<u8>,
+    }
 }
 
-columns!(root);
+// record! requires repr(C) without padding. Advance by the concrete field type.
+fn next_slice<T>(column: Placed, field: &mut u64, error: RootPlacementError) -> Result<Slice<T>, RootPlacementError> {
+    let at = *field;
+    *field = at.checked_add(crate::size64(size_of::<Slice<T>>())).ok_or(error)?;
+    Ok(column.slice(at))
+}
+
+/// Writes the columns and checks that the relative offsets use the actual root position.
+pub fn try_write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> Result<u64, RootPlacementError> {
+    let ops = Placed::push(out, view.ops);
+    let flags = Placed::push(out, view.flags);
+    let tys = Placed::push(out, view.tys);
+    let data = Placed::push(out, view.data);
+    let extra = Placed::push(out, view.extra);
+    let attrs = Placed::push(out, view.attrs);
+    let locs = Placed::push(out, view.locs);
+    let block_starts = Placed::push(out, view.block_starts);
+    let block_kinds = Placed::push(out, view.block_kinds);
+    let compounds = Placed::push(out, view.compounds);
+    let compound_tys = Placed::push(out, view.compound_tys);
+    let sigs = Placed::push(out, view.sigs);
+    let sig_params = Placed::push(out, view.sig_params);
+    let param_facts = Placed::push(out, view.param_facts);
+    let mem_attrs = Placed::push(out, view.mem_attrs);
+    let ranges = Placed::push(out, view.ranges);
+    let refs = Placed::push(out, view.refs);
+    let datas = Placed::push(out, view.datas);
+    let data_bytes = Placed::push(out, view.data_bytes);
+    let data_relocs = Placed::push(out, view.data_relocs);
+    let data_positions = Placed::push(out, view.data_positions);
+    let intrinsics = Placed::push(out, view.intrinsics);
+    let slots = Placed::push(out, view.slots);
+    let asms = Placed::push(out, view.asms);
+    let asm_pieces = Placed::push(out, view.asm_pieces);
+    let asm_operands = Placed::push(out, view.asm_operands);
+    let names = Placed::push(out, view.names);
+    let asm_text = Placed::push(out, view.asm_text);
+    let spans = Placed::push(out, view.spans);
+    let span_scopes = Placed::push(out, view.span_scopes);
+    let span_inlined = Placed::push(out, view.span_inlined);
+    let variables = Placed::push(out, view.variables);
+    let scope_parents = Placed::push(out, view.scope_parents);
+    let inlined = Placed::push(out, view.inlined);
+    let features = Placed::push(out, view.features);
+    let expected = out.next::<LirRoot>();
+    let written = out.pad(core::mem::align_of::<LirRoot>());
+    let error = RootPlacementError { expected, written };
+    let mut field = written.checked_add(crate::size64(size_of::<Head>())).ok_or(error)?;
+    let root = LirRoot {
+        head: view.head,
+        ops: next_slice(ops, &mut field, error)?,
+        flags: next_slice(flags, &mut field, error)?,
+        tys: next_slice(tys, &mut field, error)?,
+        data: next_slice(data, &mut field, error)?,
+        extra: next_slice(extra, &mut field, error)?,
+        attrs: next_slice(attrs, &mut field, error)?,
+        locs: next_slice(locs, &mut field, error)?,
+        block_starts: next_slice(block_starts, &mut field, error)?,
+        block_kinds: next_slice(block_kinds, &mut field, error)?,
+        compounds: next_slice(compounds, &mut field, error)?,
+        compound_tys: next_slice(compound_tys, &mut field, error)?,
+        sigs: next_slice(sigs, &mut field, error)?,
+        sig_params: next_slice(sig_params, &mut field, error)?,
+        param_facts: next_slice(param_facts, &mut field, error)?,
+        mem_attrs: next_slice(mem_attrs, &mut field, error)?,
+        ranges: next_slice(ranges, &mut field, error)?,
+        refs: next_slice(refs, &mut field, error)?,
+        datas: next_slice(datas, &mut field, error)?,
+        data_bytes: next_slice(data_bytes, &mut field, error)?,
+        data_relocs: next_slice(data_relocs, &mut field, error)?,
+        data_positions: next_slice(data_positions, &mut field, error)?,
+        intrinsics: next_slice(intrinsics, &mut field, error)?,
+        slots: next_slice(slots, &mut field, error)?,
+        asms: next_slice(asms, &mut field, error)?,
+        asm_pieces: next_slice(asm_pieces, &mut field, error)?,
+        asm_operands: next_slice(asm_operands, &mut field, error)?,
+        names: next_slice(names, &mut field, error)?,
+        asm_text: next_slice(asm_text, &mut field, error)?,
+        spans: next_slice(spans, &mut field, error)?,
+        span_scopes: next_slice(span_scopes, &mut field, error)?,
+        span_inlined: next_slice(span_inlined, &mut field, error)?,
+        variables: next_slice(variables, &mut field, error)?,
+        scope_parents: next_slice(scope_parents, &mut field, error)?,
+        inlined: next_slice(inlined, &mut field, error)?,
+        features: next_slice(features, &mut field, error)?,
+    };
+    if field - written != crate::size64(size_of::<LirRoot>()) {
+        return Err(error);
+    }
+    blaze_format::WriteBuffer::extend_from_slice(
+        &mut out.bytes,
+        blaze_format::bytes_of_slice(core::slice::from_ref(&root)),
+    );
+    if written != expected {
+        return Err(error);
+    }
+    Ok(written)
+}
+
+fn read_columns<'a>(root: &'a LirRoot, buffer: &'a [u8]) -> Result<View<'a>, FormatError> {
+    Ok(View {
+        head: root.head,
+        ops: root.ops.follow(buffer)?,
+        flags: root.flags.follow(buffer)?,
+        tys: root.tys.follow(buffer)?,
+        data: root.data.follow(buffer)?,
+        extra: root.extra.follow(buffer)?,
+        attrs: root.attrs.follow(buffer)?,
+        locs: root.locs.follow(buffer)?,
+        block_starts: root.block_starts.follow(buffer)?,
+        block_kinds: root.block_kinds.follow(buffer)?,
+        compounds: root.compounds.follow(buffer)?,
+        compound_tys: root.compound_tys.follow(buffer)?,
+        sigs: root.sigs.follow(buffer)?,
+        sig_params: root.sig_params.follow(buffer)?,
+        param_facts: root.param_facts.follow(buffer)?,
+        mem_attrs: root.mem_attrs.follow(buffer)?,
+        ranges: root.ranges.follow(buffer)?,
+        refs: root.refs.follow(buffer)?,
+        datas: root.datas.follow(buffer)?,
+        data_bytes: root.data_bytes.follow(buffer)?,
+        data_relocs: root.data_relocs.follow(buffer)?,
+        data_positions: root.data_positions.follow(buffer)?,
+        intrinsics: root.intrinsics.follow(buffer)?,
+        slots: root.slots.follow(buffer)?,
+        asms: root.asms.follow(buffer)?,
+        asm_pieces: root.asm_pieces.follow(buffer)?,
+        asm_operands: root.asm_operands.follow(buffer)?,
+        names: root.names.follow(buffer)?,
+        asm_text: root.asm_text.follow(buffer)?,
+        spans: root.spans.follow(buffer)?,
+        span_scopes: root.span_scopes.follow(buffer)?,
+        span_inlined: root.span_inlined.follow(buffer)?,
+        variables: root.variables.follow(buffer)?,
+        scope_parents: root.scope_parents.follow(buffer)?,
+        inlined: root.inlined.follow(buffer)?,
+        features: root.features.follow(buffer)?,
+    })
+}
 
 const OPS: [u64; Op::COUNT] = table_code();
 
@@ -164,10 +295,11 @@ pub fn read(buffer: &[u8]) -> Result<View<'_>, ReadError> {
 }
 
 /// Encodes a function as BZLP01 in the caller's allocator.
-pub fn encode_packed<A: core::alloc::Allocator>(
+/// Release the returned vector with the same allocation capability.
+pub fn encode_packed(
     view: &View<'_>,
-    alloc: A,
-) -> Result<blaze_own::Vec<u8, A>, ReadError> {
+    alloc: blaze_own::Alloc<'_>,
+) -> Result<blaze_own::cap::Vec<u8>, ReadError> {
     pack_wire::pack_lir(view, alloc).map_err(ReadError::Packed)
 }
 
@@ -374,26 +506,41 @@ enum SectionCursor {
 impl<const N: usize> SectionTableWriter<N> {
     /// Reserves the 16-byte-aligned header (`magic + count + flags + N descriptors`) in `out`.
     pub fn begin<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, magic: &[u8; 8]) -> Option<Self> {
-        match Self::try_begin(out, magic) {
+        match Self::begin_with(out.len(), out, magic, |out, end| {
+            out.try_reserve_exact(end - out.len())?;
+            out.resize(end, 0);
+            Ok(out.as_mut_slice())
+        }) {
             Ok(writer) => Some(writer),
             Err(_) => None,
         }
     }
 
     /// Like [`Self::begin`], preserving the reason for allocation or framing failure.
-    pub fn try_begin<A: core::alloc::Allocator>(
-        out: &mut blaze_own::Vec<u8, A>,
+    pub fn try_begin(
+        out: &mut blaze_own::cap::Vec<u8>,
         magic: &[u8; 8],
+        arena: blaze_own::Alloc<'_>,
     ) -> Result<Self, SectionWriteError> {
-        let base = out.len();
+        Self::begin_with(out.len(), out, magic, |out, end| {
+            (with alloc = arena { out.try_resize(end, 0) })?;
+            Ok(out.as_mut_slice())
+        })
+    }
+
+    fn begin_with<B>(
+        base: usize,
+        buffer: &mut B,
+        magic: &[u8; 8],
+        grow: impl FnOnce(&mut B, usize) -> Result<&mut [u8], blaze_own::AllocFailure>,
+    ) -> Result<Self, SectionWriteError> {
         let Ok(count_u32) = u32::try_from(N) else { return Err(SectionWriteError::Overflow) };
         let hdr_len = section_header_len(N);
         let end = base.checked_add(hdr_len).ok_or(SectionWriteError::Overflow)?;
-        out.try_reserve_exact(hdr_len).map_err(SectionWriteError::Allocation)?;
-        out.extend_from_slice(magic);
-        out.extend_from_slice(&count_u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.resize(end, 0);
+        let out = grow(buffer, end).map_err(SectionWriteError::Allocation)?;
+        let header = out.get_mut(base..end).ok_or(SectionWriteError::Overflow)?;
+        header.get_mut(..8).ok_or(SectionWriteError::Overflow)?.copy_from_slice(magic);
+        header.get_mut(8..12).ok_or(SectionWriteError::Overflow)?.copy_from_slice(&count_u32.to_le_bytes());
         Ok(Self {
             base,
             magic: *magic,
@@ -406,25 +553,41 @@ impl<const N: usize> SectionTableWriter<N> {
     /// Pads `out` (relative to `begin`) to a 16-byte boundary and records section `index`'s start.
     #[inline]
     pub fn start_section<A: core::alloc::Allocator>(&mut self, out: &mut blaze_own::Vec<u8, A>, index: usize) -> Option<usize> {
-        match self.try_start_section(out, index) {
+        match self.start_with(out.len(), index, |start| {
+            out.try_reserve_exact(start - out.len())?;
+            out.resize(start, 0);
+            Ok(())
+        }) {
             Ok(start) => Some(start),
             Err(_) => None,
         }
     }
 
     /// Opens exactly the next section, reserving its alignment padding before changing state.
-    pub fn try_start_section<A: core::alloc::Allocator>(
+    pub fn try_start_section(
         &mut self,
-        out: &mut blaze_own::Vec<u8, A>,
+        out: &mut blaze_own::cap::Vec<u8>,
         index: usize,
+        arena: blaze_own::Alloc<'_>,
+    ) -> Result<usize, SectionWriteError> {
+        self.start_with(out.len(), index, |start| {
+            with alloc = arena { out.try_resize(start, 0) }
+        })
+    }
+
+    fn start_with(
+        &mut self,
+        len: usize,
+        index: usize,
+        grow: impl FnOnce(usize) -> Result<(), blaze_own::AllocFailure>,
     ) -> Result<usize, SectionWriteError> {
         let invalid = SectionWriteError::InvalidStart { index, completed: self.completed };
         let SectionCursor::Between { end } = self.cursor else { return Err(invalid) };
         if index != self.completed || index >= N {
             return Err(invalid);
         }
-        if out.len() != end {
-            return Err(SectionWriteError::BufferLength { expected: end, actual: out.len() });
+        if len != end {
+            return Err(SectionWriteError::BufferLength { expected: end, actual: len });
         }
         let rel = end - self.base;
         let rem = rel.checked_rem(SECTION_ALIGN).ok_or(SectionWriteError::Overflow)?;
@@ -434,15 +597,14 @@ impl<const N: usize> SectionTableWriter<N> {
             rel.checked_add(SECTION_ALIGN - rem).ok_or(SectionWriteError::Overflow)?
         };
         let start = self.base.checked_add(aligned).ok_or(SectionWriteError::Overflow)?;
-        out.try_reserve_exact(start - end).map_err(SectionWriteError::Allocation)?;
-        out.resize(start, 0);
+        grow(start).map_err(SectionWriteError::Allocation)?;
         self.cursor = SectionCursor::Active { start };
         Ok(start)
     }
 
     /// Records section `index`'s exact byte length after writing its payload.
     #[inline]
-    pub fn end_section<A: core::alloc::Allocator>(&mut self, out: &blaze_own::Vec<u8, A>, index: usize) -> Option<()> {
+    pub fn end_section(&mut self, out: &[u8], index: usize) -> Option<()> {
         match self.try_end_section(out, index) {
             Ok(()) => Some(()),
             Err(_) => None,
@@ -450,9 +612,9 @@ impl<const N: usize> SectionTableWriter<N> {
     }
 
     /// Closes the active section, including a valid zero-length payload.
-    pub fn try_end_section<A: core::alloc::Allocator>(
+    pub fn try_end_section(
         &mut self,
-        out: &blaze_own::Vec<u8, A>,
+        out: &[u8],
         index: usize,
     ) -> Result<(), SectionWriteError> {
         let invalid = SectionWriteError::InvalidEnd { index, completed: self.completed };
@@ -479,9 +641,9 @@ impl<const N: usize> SectionTableWriter<N> {
     }
 
     /// Checks completion, exact payload extent, header and padding before returning success.
-    pub fn try_finish<A: core::alloc::Allocator>(
+    pub fn try_finish(
         self,
-        out: &mut blaze_own::Vec<u8, A>,
+        out: &mut [u8],
     ) -> Result<(), SectionWriteError> {
         let incomplete = SectionWriteError::Incomplete { completed: self.completed, required: N };
         let SectionCursor::Between { end } = self.cursor else { return Err(incomplete) };
@@ -512,17 +674,20 @@ mod tests {
 
     #[test]
     fn section_writer_requires_ordered_complete_sections() {
-        let mut bytes = blaze_own::Vec::new_in(TestHeap);
+        let arena = blaze_own::testing::heap().alloc();
+        let mut bytes = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), |v: blaze_own::cap::Vec<u8>| {
+            with alloc = arena { v.free() }
+        });
         let magic = b"sections";
-        let mut writer = SectionTableWriter::<2>::try_begin(&mut bytes, magic).unwrap();
+        let mut writer = SectionTableWriter::<2>::try_begin(&mut bytes, magic, arena).unwrap();
         assert!(writer.try_end_section(&bytes, 0).is_err());
-        assert!(writer.try_start_section(&mut bytes, 1).is_err());
-        writer.try_start_section(&mut bytes, 0).unwrap();
-        assert!(writer.try_start_section(&mut bytes, 0).is_err());
-        bytes.push(42);
+        assert!(writer.try_start_section(&mut bytes, 1, arena).is_err());
+        writer.try_start_section(&mut bytes, 0, arena).unwrap();
+        assert!(writer.try_start_section(&mut bytes, 0, arena).is_err());
+        with alloc = arena { bytes.push(42) };
         assert!(writer.try_end_section(&bytes, 1).is_err());
         writer.try_end_section(&bytes, 0).unwrap();
-        writer.try_start_section(&mut bytes, 1).unwrap();
+        writer.try_start_section(&mut bytes, 1, arena).unwrap();
         writer.try_end_section(&bytes, 1).unwrap();
         writer.try_finish(&mut bytes).unwrap();
         let view = SectionTableView::<2>::open(&bytes, magic).unwrap();
@@ -533,11 +698,14 @@ mod tests {
 
     #[test]
     fn section_writer_refuses_missing_payload_and_truncated_header() {
-        let mut bytes = blaze_own::Vec::new_in(TestHeap);
-        let writer = SectionTableWriter::<1>::try_begin(&mut bytes, b"sections").unwrap();
+        let arena = blaze_own::testing::heap().alloc();
+        let mut bytes = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), |v: blaze_own::cap::Vec<u8>| {
+            with alloc = arena { v.free() }
+        });
+        let writer = SectionTableWriter::<1>::try_begin(&mut bytes, b"sections", arena).unwrap();
         assert_eq!(writer.try_finish(&mut bytes), Err(SectionWriteError::Incomplete { completed: 0, required: 1 }));
         bytes.clear();
-        let writer = SectionTableWriter::<0>::try_begin(&mut bytes, b"sections").unwrap();
+        let writer = SectionTableWriter::<0>::try_begin(&mut bytes, b"sections", arena).unwrap();
         bytes.truncate(8);
         assert_eq!(writer.try_finish(&mut bytes), Err(SectionWriteError::BufferLength { expected: 16, actual: 8 }));
     }
@@ -553,16 +721,24 @@ mod tests {
         let func = builder.finish_checked().unwrap();
         let view = func.view();
         let raw = to_bytes_in(&view, TestHeap);
-        let packed = encode_packed(&view, TestHeap).unwrap();
+        let arena = blaze_own::testing::heap().alloc();
+        let packed = blaze_own::LinearGuard::new(encode_packed(&view, arena).unwrap(), |bytes: blaze_own::cap::Vec<u8>| {
+            with alloc = arena { bytes.free() }
+        });
         assert!(packed.starts_with(b"BZLP01"));
         assert_eq!(decode_packed(&packed, TestHeap).unwrap().view(), view);
         for bytes in [&raw[..], &packed[..]] {
             assert_eq!(read_to_func_in(bytes, TestHeap).unwrap().view(), view);
-            let mut shifted = blaze_own::Vec::with_capacity_in(bytes.len() + 1, TestHeap);
+            let mut shifted = blaze_own::LinearGuard::new(
+                with alloc = arena { blaze_own::cap::Vec::<u8>::with_capacity(bytes.len() + 1) },
+                |v: blaze_own::cap::Vec<u8>| with alloc = arena { v.free() },
+            );
             let offset =
-                usize::from((shifted.as_ptr() as usize) % blaze_format::ALIGN == 0);
-            shifted.resize(offset, 0);
-            shifted.extend_from_slice(bytes);
+                usize::from(shifted.as_ptr().addr() % blaze_format::ALIGN == 0);
+            with alloc = arena {
+                shifted.resize(offset, 0);
+                shifted.extend_from_slice(bytes);
+            };
             assert_eq!(read_to_func_in(&shifted[offset..], TestHeap).unwrap().view(), view);
         }
     }

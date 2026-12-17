@@ -7,7 +7,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{BrandedAlloc, LinearGuard, Vec};
+use blaze_own::{BrandedAlloc, LinearGuard};
 
 use super::{
     scratch_filled, scratch_vec,
@@ -114,10 +114,10 @@ struct Insertion {
 
 impl Insertion {
     fn emit<A: Allocator>(
-        self, ty: Ty, map: &[u32], out: &mut Func<A>, fixups: &mut Vec<ValFixup, A>,
+        self, ty: Ty, map: &[u32], out: &mut Func<A>, fixups: &mut crate::GuardedVec<'_, ValFixup>,
     ) -> u32 {
         let len = EmitVal::resolve(map, self.len);
-        let select = |out: &mut Func<A>, fixups: &mut Vec<ValFixup, A>, cond, yes, no| {
+        let select = |out: &mut Func<A>, fixups: &mut crate::GuardedVec<'_, ValFixup>, cond, yes, no| {
             let start = to_u32(out.extra.len());
             out.extra.push(cond);
             out.extra.push(yes);
@@ -195,7 +195,7 @@ impl Plan<'_> {
             .filter(|&n| n <= to_idx(NONE))
             .ok_or(SimplifyError::Refused { inst: view.len(), what: "too many carried remainder values" })?;
         let mut map = scratch_filled(slots, NONE, scratch);
-        let mut fixups = Vec::new_in(alloc);
+        let mut fixups = crate::scratch_vec(0, scratch);
         let mut pending = self.insertions.iter().peekable();
         let mut args = self.args.iter().peekable();
         let mut arms = scratch_vec(0, scratch);

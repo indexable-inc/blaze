@@ -23,7 +23,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
@@ -132,7 +131,7 @@ fn copy_switch_with_promoted<A: Allocator>(
     prom_off: &[u32],
     prom_data: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let src = to_idx(at(view.data, inst));
     let dst = to_u32(func.extra.len());
@@ -202,7 +201,7 @@ fn copy_br_for_guard<A: Allocator>(
     decode_override: Option<u32>,
     force_flags: Option<u8>,
     func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> u32 {
     let hat = to_idx(at(view.data, guard_term));
     let cond_v = at(view.extra, hat);
@@ -844,8 +843,8 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
     );
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
-    let mut local_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
+    let mut local_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     let (entry_hdr, switch_blk) = match kind {
         DispatchKind::Direct { disp } => (disp, disp),
@@ -1049,20 +1048,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         }
 
         // Resolve any per-arm pending param aliases on deferred fixups before rolling back `undo`.
-        for fix in local_fixups.drain(..) {
-            let remap_old = |v: u32| -> u32 {
-                for &(param_old, root_old) in pending_aliases.iter().rev() {
-                    if param_old == v {
-                        return root_old;
-                    }
-                }
-                v
-            };
-            fixups.push(match fix {
-                ValFixup::Data { inst, old_val } => ValFixup::Data { inst, old_val: remap_old(old_val) },
-                ValFixup::Extra { pos, old_val } => ValFixup::Extra { pos, old_val: remap_old(old_val) },
-            });
-        }
+        super::dce::forward_fixups_with_aliases(&mut local_fixups, &pending_aliases, &mut fixups);
         pending_aliases.clear();
 
         // Roll back all per-block promoted/spliced overlays in reverse order.

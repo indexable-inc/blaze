@@ -401,7 +401,7 @@ fn scalar_replace_is_sound() {
 #[test]
 fn the_simplify_stage_is_sound() {
     pass_is_sound("simplify (TRIVIAL)", FIRES, |v, callees| {
-        simplify(v, random::ROOT, callees, TRIVIAL, TestHeap).map(|(func, _read)| func)
+        simplify(v, random::ROOT, callees, TRIVIAL, TestHeap).map(|out| out.into_func())
     });
 }
 

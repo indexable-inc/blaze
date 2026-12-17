@@ -1373,7 +1373,7 @@ mod tests {
         // Direct API check: `provably_noalias_loop_accesses` MUST return `false`!
         let sv = scalar.view();
         let cfg = CfgAnalysis::build(&sv, TestHeap);
-        let assumes = collect_dominating_assumes(&sv, &cfg, 0, TestHeap);
+        let assumes = collect_dominating_assumes(&sv, &cfg, 0, blaze_own::testing::heap().alloc());
         assert!(
             !provably_noalias_loop_accesses(
                 &sv,

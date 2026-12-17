@@ -29,7 +29,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
 
 use super::{
     scratch_filled, scratch_vec,
@@ -2816,7 +2816,7 @@ fn emit_extent_guard<A: Allocator + Copy>(
     bound: u32,
     unroll_step: u64,
     max_elem_shift: u32,
-    fixups: &mut Vec<ValFixup, A>,
+    fixups: &mut crate::GuardedVec<'_, ValFixup>,
 ) -> (EmitVal, EmitVal, EmitVal, u32) {
     let iv_init_emit = EmitVal::resolve(val_map, iv_init);
     let bound_emit = if let Some(c) = ZeroIndex.const_u64(view, to_idx(bound))
@@ -2950,7 +2950,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = scratch_filled(len, NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -3397,7 +3397,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                          row_idx_off: Option<u32>,
                          mem_shift: u32,
                          val_map: &[u32],
-                         fixups: &mut Vec<ValFixup, A>|
+                         fixups: &mut crate::GuardedVec<'_, ValFixup>|
      -> EmitVal {
         let b_emit = EmitVal::resolve(val_map, base);
         if let Some(row_off) = row_idx_off {
@@ -3415,7 +3415,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
     };
 
     let mut val_map = scratch_filled(len, NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -3460,7 +3460,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                                      shift: u32,
                                      cache: &mut [Option<EmitVal>; 4],
                                      iv0_64_cache: &mut Option<EmitVal>,
-                                     fixups: &mut Vec<ValFixup, A>|
+                                     fixups: &mut crate::GuardedVec<'_, ValFixup>|
              -> EmitVal {
                 if iv_starts_zero {
                     return EmitVal::New(NONE);
@@ -3532,7 +3532,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                                     shift: u32,
                                     cache: &mut [Option<EmitVal>; 4],
                                     rem64_cache: &mut Option<EmitVal>,
-                                    fixups: &mut Vec<ValFixup, A>|
+                                    fixups: &mut crate::GuardedVec<'_, ValFixup>|
                  -> EmitVal {
                     let si = to_idx(shift);
                     if let Some(v) = at(cache, si) {
@@ -3582,7 +3582,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                                        add_iv_init: bool,
                                        iv_cache: &mut [Option<EmitVal>; 4],
                                        iv0_64_cache: &mut Option<EmitVal>,
-                                       fixups: &mut Vec<ValFixup, A>|
+                                       fixups: &mut crate::GuardedVec<'_, ValFixup>|
                  -> u32 {
                     let eff_data = emit_data_val(func.ops.len(), eff, fixups);
                     let mut addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, eff_data, 0);
@@ -3605,7 +3605,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                                       add_iv_init: bool,
                                       iv_cache: &mut [Option<EmitVal>; 4],
                                       iv0_64_cache: &mut Option<EmitVal>,
-                                      out_fixups: &mut Vec<ValFixup, A>|
+                                      out_fixups: &mut crate::GuardedVec<'_, ValFixup>|
                  -> EmitVal {
                     let mut ptr = eff;
                     if const_off != 0 {
@@ -5322,7 +5322,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = scratch_filled(len, NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         func.block_starts.push(to_u32(func.ops.len()));

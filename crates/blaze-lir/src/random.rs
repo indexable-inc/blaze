@@ -1655,7 +1655,7 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
     out.block_kinds.clear();
 
     let mut val_map = crate::guard_filled(len, crate::simplify::dce::NONE, scratch);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, scratch);
 
     for &old_blk in order {
         let Ok(start) = u32::try_from(out.ops.len()) else {

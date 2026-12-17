@@ -21,7 +21,7 @@ const FUTURE_CELLS_MOST: u64 = 4;
 /// The value stored at `cell` of future `i` the `made`-th time a future is made live: distinct
 /// for every store, so a byte read back from another future's store shows in the trace.
 fn cell_value(made: u64, i: usize, cell: u32) -> u128 {
-    u128::from(1000 * made + 10 * i as u64 + u64::from(cell) + 1)
+    u128::from(1000 * made + 10 * crate::size64(i) + u64::from(cell) + 1)
 }
 
 /// A body writing futures as the builder writes an `.await`'s: a slot made live and filled,
@@ -36,14 +36,14 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     let (entry, unresumed) = (b.create_block(BlockKind::Normal), b.create_block(BlockKind::Normal));
     b.begin(entry);
     let (_state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
-    let count = 2 + t.below(3, "futures") as usize;
+    let count = 2 + usize::try_from(t.below(3, "futures")).expect("future count");
     let test_alloc = blaze_own::testing::heap().alloc();
     let mut futures = blaze_own::LinearGuard::new(
         blaze_own::cap::Vec::new(),
         move |v: blaze_own::cap::Vec<(SlotId, u32)>| with alloc = test_alloc { v.free() },
     );
     for _ in 0..count {
-        let cells = 1 + t.below(FUTURE_CELLS_MOST, "a future's cells") as u32;
+        let cells = 1 + u32::try_from(t.below(FUTURE_CELLS_MOST, "a future's cells")).expect("test cell count");
         with alloc = test_alloc { futures.push((b.slot(8 * cells, 3, SlotKind::Temp), cells)) };
     }
     let mut live = blaze_own::LinearGuard::new(
@@ -57,13 +57,13 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     let finish = |b: &mut Builder<TestHeap, Full>, (slot, cells): (SlotId, u32)| {
         for cell in 0..cells {
             let at = b.slot_addr(slot);
-            let seen = b.load(Ty::I64, Flags::NONE, at, 8 * cell as i32, MemAttrs::default());
+            let seen = b.load(Ty::I64, Flags::NONE, at, 8 * i32::try_from(cell).expect("test cell"), MemAttrs::default());
             b.call(Flags::NONE, observe, observe_sig, &[seen]);
         }
         b.slot_dead(slot);
     };
     for _ in 0..t.below(30, "events") {
-        let i = t.below(count as u64, "a future") as usize;
+        let i = usize::try_from(t.below(crate::size64(count), "a future")).expect("future index");
         match t.below(4, "an event") {
             0 if !live[i] => {
                 let (slot, cells) = futures[i];
@@ -72,7 +72,7 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
                 for cell in 0..cells {
                     let at = b.slot_addr(slot);
                     let value = b.iconst(Ty::I64, cell_value(made, i, cell));
-                    b.store(Flags::NONE, value, at, 8 * cell as i32, MemAttrs::default());
+                    b.store(Flags::NONE, value, at, 8 * i32::try_from(cell).expect("test cell"), MemAttrs::default());
                 }
                 live[i] = true;
             }
@@ -82,7 +82,7 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
             }
             2 if live[i] => {
                 let (slot, cells) = futures[i];
-                let cell = t.below(u64::from(cells), "a cell") as i32;
+                let cell = i32::try_from(t.below(u64::from(cells), "a cell")).expect("test cell");
                 let at = b.slot_addr(slot);
                 let seen = b.load(Ty::I64, Flags::NONE, at, 8 * cell, MemAttrs::default());
                 b.call(Flags::NONE, observe, observe_sig, &[seen]);
@@ -116,8 +116,8 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     b.cancelled();
     let func = b.finish_checked()?;
     // Blocks are numbered in the order they were begun: the unresumed block is the last.
-    let unresumed = Block(func.block_starts.len() as u32 - 1);
-    Ok((func, Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed }))
+    let unresumed = Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1);
+    Ok((func, Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed }))
 }
 
 fn awaits_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
@@ -173,10 +173,10 @@ fn sequential_awaits(hold: bool) -> (Func<TestHeap>, Shape, [SlotId; 2], SlotId)
         for cell in 0..8u32 {
             let at = b.slot_addr(future);
             let value = b.iconst(Ty::I64, cell_value(1, k, cell));
-            b.store(Flags::NONE, value, at, 8 * cell as i32, MemAttrs::default());
+            b.store(Flags::NONE, value, at, 8 * i32::try_from(cell).expect("test cell"), MemAttrs::default());
         }
         let (resume, cancel) = blocks[k];
-        b.suspend(k as u32, resume, cancel, &[pending, pending]);
+        b.suspend(u32::try_from(k).expect("suspend ordinal"), resume, cancel, &[pending, pending]);
         // The cancel path drops the future (here: shows its first and last cells), and the
         // held slot when there is one.
         b.begin(cancel);
@@ -211,7 +211,7 @@ fn sequential_awaits(hold: bool) -> (Func<TestHeap>, Shape, [SlotId; 2], SlotId)
     b.begin(unresumed);
     b.cancelled();
     let func = b.finish_checked().expect("the body is LIR");
-    let shape = Shape { state_param: STATE as u32, prefix_size: 0, prefix_align: 0, unresumed: Block(5) };
+    let shape = Shape { state_param: STATE, prefix_size: 0, prefix_align: 0, unresumed: Block(5) };
     (func, shape, futures, held)
 }
 

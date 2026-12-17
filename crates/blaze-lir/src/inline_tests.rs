@@ -14,7 +14,7 @@ use crate::{
     builder::{BuildError, Builder, Full, Param, Variadic},
     eval::{Bodies, BodyId, Outcome, Val, run_calls_in, run_in},
     func::{BlockKind, Conv, FnAttrs, Func, Inline, RefId, RefKind, SigId, View},
-    inline::{Bound, Inlined, TRIVIAL, inline_swapping_first_args, inline_trivial},
+    inline::{Bound, TRIVIAL, inline_swapping_first_args, inline_trivial},
     print, verify,
 };
 
@@ -128,7 +128,7 @@ impl Gen<'_> {
             }
             2 if self.me + 1 < self.count => {
                 let to = self.me + 1 + self.t.index(self.count - self.me - 1, "callee");
-                let reference = self.b.reference(RefKind::Func, to as u32);
+                let reference = self.b.reference(RefKind::Func, u32::try_from(to).expect("small bank"));
                 self.calls.push((reference, to));
                 let (x, y) = (self.pick(), self.pick());
                 let made = self.b.call(Flags::NONE, reference, self.sig, &[x, y]);
@@ -197,10 +197,11 @@ fn random_bank(t: &Tape) -> Result<Bank, BuildError> {
     let mut bank = Bank { bodies: Vec::new(), links: Vec::new() };
     for me in 0..count {
         let (func, calls) = random_func(t, me, count)?;
+        let caller = id(u8::try_from(me + 1).expect("small bank"));
         for (reference, to) in calls {
-            bank.links.push((id(me as u8 + 1), reference, id(to as u8 + 1)));
+            bank.links.push((caller, reference, id(u8::try_from(to + 1).expect("small bank"))));
         }
-        bank.bodies.push((id(me as u8 + 1), func));
+        bank.bodies.push((caller, func));
     }
     Ok(bank)
 }
@@ -228,8 +229,9 @@ fn inline_agrees(t: &Tape, plant: Plant) -> Result<(), Broke> {
         Plant::None => inline_trivial(root, root_id, &bank, TRIVIAL, TestHeap),
         Plant::SwapArgs => inline_swapping_first_args(root, root_id, &bank, TRIVIAL, TestHeap),
     };
-    let Inlined { func, read } = made.map_err(|e| Broke::Oracle(format!("the inliner failed: {e}\n{}", print(root))))?;
-    let out = func.view();
+    let inlined = made.map_err(|e| Broke::Oracle(format!("the inliner failed: {e}\n{}", print(root))))?;
+    let read = inlined.read();
+    let out = inlined.func().view();
     verify(out).map_err(|e| Broke::Oracle(format!("the output is not LIR: {e}\n{}", print(out))))?;
     if read.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(Broke::Oracle(format!("`read` is not sorted and unique: {read:?}")));
@@ -271,8 +273,8 @@ fn an_always_callee_with_a_loop_is_spliced() {
     let bank = Bank { bodies: vec![(id(1), f), (id(2), g)], links: vec![(id(1), RefId(0), id(2))] };
     let root = bank.bodies[0].1.view();
     let inlined = inline_trivial(root, id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
-    assert_eq!(inlined.read[..], [id(2)]);
-    let out = inlined.func.view();
+    assert_eq!(inlined.read()[..], [id(2)]);
+    let out = inlined.func().view();
     assert_eq!(calls_left(out), 0, "no call is left:\n{}", print(out));
     let ran = run_in(out, &[Val::Int(5), Val::Int(7)], FUEL, TestHeap).expect("the output runs");
     assert_eq!(returned(ran)[..], [Val::Int(26)]);
@@ -307,15 +309,15 @@ fn a_seventeen_instruction_callee_is_not_spliced() {
     assert_eq!(big.view().len(), 17, "the callee has 17 instructions");
     let bank = Bank { bodies: vec![(id(1), calling_place_zero()), (id(2), big)], links: vec![(id(1), RefId(0), id(2))] };
     let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
-    assert!(inlined.read.is_empty(), "nothing spliced: {:?}", inlined.read);
-    assert_eq!(calls_left(inlined.func.view()), 1);
+    assert!(inlined.read().is_empty(), "nothing spliced: {:?}", inlined.read());
+    assert_eq!(calls_left(inlined.func().view()), 1);
 
     let small = chain(13);
     assert_eq!(small.view().len(), 16, "the callee has 16 instructions");
     let bank = Bank { bodies: vec![(id(1), calling_place_zero()), (id(2), small)], links: vec![(id(1), RefId(0), id(2))] };
     let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
-    assert_eq!(inlined.read[..], [id(2)]);
-    assert_eq!(calls_left(inlined.func.view()), 0);
+    assert_eq!(inlined.read()[..], [id(2)]);
+    assert_eq!(calls_left(inlined.func().view()), 0);
 }
 
 /// `f -> g -> f`, both `#[inline(always)]`: the inliner ends. `f` is on the inlining stack, so
@@ -338,8 +340,8 @@ fn a_cycle_ends() {
         links: vec![(id(1), RefId(0), id(2)), (id(2), RefId(0), id(1))],
     };
     let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
-    assert!(inlined.read.is_empty(), "nothing spliced: {:?}", inlined.read);
-    let out = inlined.func.view();
+    assert!(inlined.read().is_empty(), "nothing spliced: {:?}", inlined.read());
+    let out = inlined.func().view();
     verify(out).expect("the output is LIR");
     assert_eq!(calls_left(out), 1);
 }
@@ -370,8 +372,8 @@ fn read_is_exactly_the_spliced_bodies() {
     };
     let root = bank.bodies[0].1.view();
     let inlined = inline_trivial(root, id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
-    assert_eq!(inlined.read[..], [id(3), id(9)]);
-    let out = inlined.func.view();
+    assert_eq!(inlined.read()[..], [id(3), id(9)]);
+    let out = inlined.func().view();
     assert_eq!(calls_left(out), 1, "only the call of h is left:\n{}", print(out));
     let args = [Val::Int(11), Val::Int(4)];
     let before = run_calls_in(root, id(1), &args, FUEL, &bank, TestHeap).expect("f runs");
@@ -385,8 +387,8 @@ fn no_growth_splices_nothing() {
     let bank = Bank { bodies: vec![(id(1), calling_place_zero()), (id(2), chain(1))], links: vec![(id(1), RefId(0), id(2))] };
     let bound = Bound { growth: 0, ..TRIVIAL };
     let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, bound, TestHeap).expect("f inlines");
-    assert!(inlined.read.is_empty());
-    assert_eq!(calls_left(inlined.func.view()), 1);
+    assert!(inlined.read().is_empty());
+    assert_eq!(calls_left(inlined.func().view()), 1);
 }
 
 #[test]
@@ -422,7 +424,7 @@ fn fn_summary_and_guided_pgo_priority_and_external_refs() {
     // Find the two call instruction indices in `caller`.
     let call_sites: Vec<u32> = (0..caller.view().len())
         .filter(|&i| caller.view().op(i) == Op::Call)
-        .map(|i| i as u32)
+        .map(|i| u32::try_from(i).expect("call index"))
         .collect();
     assert_eq!(call_sites.len(), 2);
 
@@ -541,8 +543,12 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
         links: vec![(id(1), RefId(0), id(2)), (id(2), RefId(0), id(3))],
     };
 
-    let main_call = (0..main_fn.view().len()).find(|&i| main_fn.view().op(i) == Op::Call).unwrap() as u32;
-    let mid_call = (0..mid.view().len()).find(|&i| mid.view().op(i) == Op::Call).unwrap() as u32;
+    let first_call = |v: View<'_>| {
+        let at = (0..v.len()).find(|&i| v.op(i) == Op::Call).expect("caller has a call");
+        u32::try_from(at).expect("call index")
+    };
+    let main_call = first_call(main_fn.view());
+    let mid_call = first_call(mid.view());
     let pgo = PgoSiteTable::new_in(
         &[
             SiteEntry { caller: id(1), site_inst: main_call, weight: 500 },
@@ -574,7 +580,7 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     assert_eq!(calls_left(opt_main.func.view()), 0, "main should have collapsed all calls bottom-up");
     assert!(opt_main.summary_changed);
 
-    for (a, b) in [(0u128, 0u128), (5, 3), (17, 42), (1000, 999), (u64::MAX as u128, 7)] {
+    for (a, b) in [(0u128, 0u128), (5, 3), (17, 42), (1000, 999), (u128::from(u64::MAX), 7)] {
         let args = [Val::Int(a), Val::Int(b)];
         let expected = run_calls_in(ref_bank.bodies[0].1.view(), id(1), &args, FUEL, &ref_bank, TestHeap)
             .expect("baseline runs");
@@ -584,7 +590,8 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
 
     // 3. JIT tier-up planner: `hot_loop` (weight 300 * 4x loop boost = 1200) ranks above `main` (500)
     // and `mid` (500 via call-site sum), while `leaf` (weight 5 < threshold 100) is excluded.
-    let tier_up = advise_jit_tier_up(&lto.bodies, &pgo, 100, TestHeap);
+    let alloc = blaze_own::testing::heap().alloc();
+    let tier_up = crate::guard_vec(advise_jit_tier_up(&lto.bodies, &pgo, 100, alloc).unwrap(), alloc);
     assert_eq!(tier_up.len(), 3);
     assert_eq!(tier_up[0].body, id(4));
     assert!(tier_up[0].has_loops);
@@ -693,7 +700,7 @@ fn bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection()
     assert_eq!(PgoSiteTable::decode(&old_ver, TestHeap).err(), Some(PgoRecordError::BadVersion(1)));
 
     let mut over_cap = encoded.clone();
-    let too_many = (MAX_PGO_INDIRECT_SITES as u32) + 1;
+    let too_many = u32::try_from(MAX_PGO_INDIRECT_SITES).expect("site cap fits") + 1;
     over_cap[24..28].copy_from_slice(&too_many.to_le_bytes());
     assert_eq!(PgoSiteTable::decode(&over_cap, TestHeap).err(), Some(PgoRecordError::LimitExceeded));
 

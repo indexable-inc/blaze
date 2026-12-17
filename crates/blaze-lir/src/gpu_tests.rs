@@ -297,7 +297,7 @@ fn emit_conv_op(
 /// builds a random GPU fragment CFG from `tape`, runs `verify_gpu_function`, and compares against
 /// the exact ground-truth divergence oracle.
 fn gpu_postdom_convergence_property(tape: &Tape, skip_convergence_plant: bool) -> Result<(), Broke> {
-    let cond_lvl = tape.range(0..3, "cond_lvl") as u8; // 0 = Uniform (WorkgroupId), 1 = Subgroup (SubgroupId), 2 = Varying (SubgroupLane)
+    let cond_lvl = u8::try_from(tape.range(0..3, "cond_lvl")).unwrap(); // 0 = Uniform (WorkgroupId), 1 = Subgroup (SubgroupId), 2 = Varying (SubgroupLane)
     let shape = match tape.range(0..6, "shape") {
         0 => CfgShape::Diamond { in_then: true },
         1 => CfgShape::Diamond { in_then: false },
@@ -413,8 +413,9 @@ fn gpu_postdom_convergence_property(tape: &Tape, skip_convergence_plant: bool) -
     let cfg = CfgAnalysis::build(&view, &TestHeap);
     let mut of = crate::guard_filled(view.len(), 0u32, blaze_own::testing::heap().alloc());
     for blk in 0..view.blocks() {
-        for at in view.block(Block(blk as u32)) {
-            of[at] = blk as u32;
+        let block = u32::try_from(blk).unwrap();
+        for at in view.block(Block(block)) {
+            of[at] = block;
         }
     }
     let verdict = verify::verify_gpu_function(&view, Some(Conv::GpuFragment), &cfg, &of, &TestHeap, skip_convergence_plant);

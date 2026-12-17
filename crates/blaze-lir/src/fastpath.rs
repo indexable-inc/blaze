@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{Alloc, Erased, Vec as OwnVec, cap};
+use blaze_own::{Alloc, Erased, cap};
 use crate::{GuardedVec, guard_filled, guard_vec};
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
         SigRec, SlotKind, SlotRec,
     },
     inline::ImportedRef,
-    lto::OptimizedBody,
+    lto::{ModuleLto, OptimizedBody},
     simplify::{
         SimplifyError,
         dce::{EmitVal, apply_val_fixups, copy_remapped_with_fixups, push_emit_val},
@@ -84,8 +84,21 @@ pub struct FastpathSplit<A: Allocator> {
 }
 
 pub struct FastpathModuleResult<A: Allocator> {
-    pub splits: OwnVec<FastpathSplitRecord, A>,
+    splits: cap::Vec<FastpathSplitRecord>,
+    arena: Erased<A>,
     pub stats: FastpathStats,
+}
+
+impl<A: Allocator> FastpathModuleResult<A> {
+    pub fn splits(&self) -> &[FastpathSplitRecord] {
+        self.splits.as_slice()
+    }
+}
+
+impl<A: Allocator> Drop for FastpathModuleResult<A> {
+    fn drop(&mut self) {
+        with alloc = self.arena.handle() { self.splits.clear_and_free() }
+    }
 }
 
 fn needs_frame(view: View<'_>, inst: usize) -> bool {
@@ -649,7 +662,7 @@ fn fast_half<A: Allocator + Copy>(
         }
     }
     let mut values = guard_filled(v.len(), NONE, scratch);
-    let mut fixups = OwnVec::new_in(alloc);
+    let mut fixups = crate::scratch_vec(0, scratch);
     for b in 0..v.blocks() {
         if *blocks.get(b).ok_or(INVALID_LAYOUT)? == NONE {
             continue;
@@ -770,7 +783,7 @@ fn slow_half<A: Allocator + Copy>(
         emit(&mut f, Op::Param, Ty(param.ty), 0)?;
     }
     let mut values = guard_filled(v.len(), NONE, scratch);
-    let mut fixups = OwnVec::new_in(alloc);
+    let mut fixups = crate::scratch_vec(0, scratch);
     for &x in layout.rematerialize.iter() {
         let mapped = copy_remapped_with_fixups(&v, x, &values, None, &mut f, &mut fixups);
         *values.get_mut(x).ok_or(INVALID_LAYOUT)? = mapped;
@@ -974,8 +987,9 @@ fn slow_identity<A: Allocator + Copy>(
 /// Outline once, in input order. Existing reference numbers stay local to
 /// their parent, so the copy forwards their origins through ImportedRef.
 pub fn split_leaf_fastpaths<A: Allocator + Copy>(
-    bodies: &mut OwnVec<OptimizedBody<A>, A>, opts: FastpathOpts, alloc: A,
+    module: &mut ModuleLto<A>, opts: FastpathOpts, alloc: A,
 ) -> Result<FastpathModuleResult<A>, SimplifyError> {
+    let bodies = &mut module.bodies;
     let arena = Erased::new(&alloc);
     let scratch = arena.handle();
     let orig_len = bodies.len();
@@ -985,7 +999,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
             return Err(SimplifyError::Refused { inst: 0, what: "duplicate LTO body identity" });
         }
     }
-    let mut splits = OwnVec::new_in(alloc);
+    let mut splits = guard_vec(cap::Vec::new(), scratch);
     let mut stats = FastpathStats::default();
     for i in 0..orig_len {
         let parent = bodies.get_mut(i).ok_or(INVALID_LAYOUT)?;
@@ -1035,6 +1049,8 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         let rec = *split.fast.refs.get(slow_ref.index()).ok_or(SimplifyError::Refused {
             inst: 0, what: "a fast path missing its outlined function reference",
         })?;
+        splits.try_push(FastpathSplitRecord { parent_id, slow_id, slow_ref })
+            .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.why.what() })?;
         parent.func = split.fast;
         parent.imported_refs.push(ImportedRef {
             caller_ref: slow_ref, source_body: slow_id, source_ref: ImportedRef::DIRECT_BODY_REF,
@@ -1043,14 +1059,13 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         parent.summary = fast_summary;
         parent.summary_changed = parent.summary.summary_hash != parent.prev_summary.summary_hash;
         bodies.push(slow);
-        splits.push(FastpathSplitRecord { parent_id, slow_id, slow_ref });
         stats.splits += 1;
         stats.targets += split.stats.targets;
         stats.shared_insts += split.stats.shared_insts;
         stats.kept_insts += split.stats.kept_insts;
         stats.cold_targets += split.stats.cold_targets;
     }
-    Ok(FastpathModuleResult { splits, stats })
+    Ok(FastpathModuleResult { splits: splits.into_inner(), arena: Erased::new(alloc), stats })
 }
 
 #[cfg(test)]
@@ -1109,7 +1124,7 @@ mod tests {
             let x = b.param(Ty::I64);
             let y = b.call(Flags::NONE, double, sig, &[x]);
             let z = b.binary(Op::Add, Flags::NONE, y, ten);
-            let offset = b.iconst(Ty::I64, i as u128);
+            let offset = b.iconst(Ty::I64, u128::from(crate::size64(i)));
             let result = b.binary(Op::Add, Flags::NONE, z, offset);
             b.ret(&[result]);
         }
@@ -1152,10 +1167,10 @@ mod tests {
         let bank = Bank { slow_ref: split.slow_ref, slow, double: double.view() };
         // The evaluator rejects TailCall. Only paths reaching one need its Call + Return form.
         let expanded = for_eval(fast, alloc);
-        for tag in 0..=N as u128 {
+        for tag in 0..=u128::from(crate::size64(N)) {
             let args = [Val::Int(tag)];
             let before = eval::run_calls_in(input.view(), ROOT, &args, 1000, &bank, alloc).unwrap();
-            let hit = tag == N as u128;
+            let hit = tag == u128::from(crate::size64(N));
             let after = eval::run_calls_in(if hit { fast } else { expanded.view() }, ROOT, &args, 1000, &bank, alloc).unwrap();
             let expected = if hit { tag + 10 } else { 3 * tag + 30 };
             assert!(matches!(&before, Outcome::Returned(v) if v[..] == [Val::Int(expected)]));
@@ -1174,13 +1189,13 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut f = tagged::<1, _>(alloc);
         let ret = f.view().terminator(Block(1));
-        f.extra[f.data[ret] as usize + 1] = 0; // Return the unchanged tag.
+        f.extra[crate::index(f.data[ret]) + 1] = 0; // Return the unchanged tag.
         verify(f.view()).unwrap();
         let opts = FastpathOpts::default();
         assert!(split_leaf_fastpath(f.view(), 1, opts, alloc).unwrap().is_none());
         let off = FastpathOpts { target_shrink_wrap: false, ..opts };
         assert!(split_leaf_fastpath(f.view(), 1, off, alloc).unwrap().is_some());
-        f.block_kinds[2] = BlockKind::Cold as u8;
+        f.block_kinds[2] = BlockKind::Cold.to_byte();
         assert!(split_leaf_fastpath(f.view(), 1, opts, alloc).unwrap().is_some());
     }
 

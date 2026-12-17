@@ -19,7 +19,6 @@
 use core::alloc::Allocator;
 
 use blaze_hash::Fnv1a64;
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
@@ -578,7 +577,7 @@ pub fn speculative_devirt<A: Allocator + Copy>(
         idx
     };
 
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         func.block_starts.push(u32_of(func.ops.len()));

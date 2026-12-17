@@ -7,8 +7,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
-
 use super::dce::{Item, each};
 use crate::{Block, Op, Ty, View, cfg::CfgAnalysis};
 
@@ -177,7 +175,7 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
                     break;
                 }
                 latch = latch.max(end);
-                stack.pop();
+                let _ = stack.pop();
             }
             with alloc = wave_alloc { stack.push((pos, latch)) };
         }
@@ -205,22 +203,23 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
     }
 }
 
-/// Scores every call site in `view` for opportunistic JIT inlining & speculative devirtualization:
+/// Visits each reachable call site in block order with its inlining and devirtualization score.
+/// Callers that need a priority queue can rank by descending hotness, then ascending call index.
 /// - `site_pgo_weight`: caller-supplied closure returning the dynamic profile count (`PgoSiteTable`)
 ///   for instruction index `inst`, or `1` when cold/unprofiled.
 /// - `reg_plan` + `budget`: feeds back remaining GPR headroom so we aggressively inline inside hot
 ///   loops when registers are available, and throttle back before introducing hot-loop spills.
-pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
+pub fn visit_opportunistic_inline_sites<A: Allocator + Copy>(
     view: View<'_>,
     reg_plan: SsaRegPlan,
     budget: RegBudget,
     mut site_pgo_weight: impl FnMut(usize) -> u64,
     alloc: A,
-) -> Vec<OpportunisticInlineSite, A> {
+    mut visit: impl FnMut(OpportunisticInlineSite),
+) {
     let blocks = view.blocks();
-    let mut sites = Vec::new_in(alloc);
     if blocks == 0 {
-        return sites;
+        return;
     }
 
     let dom = CfgAnalysis::build(&view, alloc);
@@ -267,7 +266,7 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
             let speculative_devirt =
                 matches!(op, Op::CallIndirect | Op::InvokeIndirect) && (depth > 0 || pgo_w >= 16);
 
-            sites.push(OpportunisticInlineSite {
+            visit(OpportunisticInlineSite {
                 call_inst: usize_u32(inst),
                 loop_depth: depth,
                 hotness_score: hotness,
@@ -276,12 +275,6 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
             });
         }
     }
-
-    // Prioritize hottest loop/PGO sites first for the JIT tier-up queue.
-    sites.sort_unstable_by(|a, b| {
-        b.hotness_score.cmp(&a.hotness_score).then_with(|| a.call_inst.cmp(&b.call_inst))
-    });
-    sites
 }
 
 #[cfg(test)]

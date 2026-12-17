@@ -26,7 +26,6 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::Vec;
 
 use super::{
     decode::IntMode::Narrow,
@@ -281,7 +280,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
         let mut positions = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) });
         let mut last_use = crate::simplify::scratch_filled(n, 0usize, wave_alloc);
         for (pos, &inst) in insts.iter().enumerate() {
-            positions.insert(inst, pos);
+            let _ = positions.insert(inst, pos);
             set_at(&mut last_use, pos, pos);
         }
         for &v in extra_live_roots {
@@ -1049,7 +1048,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = crate::simplify::scratch_filled(len, NONE, wave_alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -1138,7 +1137,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 with alloc = wave_alloc { blaze_own::cap::Vec::new() },
                 move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
             );
-            let mut pro_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+            let mut pro_fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
             for pos in 0..plan.pre_args.len() {
                 let pa = at(plan.pre_args, pos);
                 let mapped_pa = at(&val_map, to_idx(pa));

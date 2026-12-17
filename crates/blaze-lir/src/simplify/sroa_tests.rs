@@ -228,10 +228,10 @@ fn random_body(t: &Tape) -> Result<Func<TestHeap>, BuildError> {
             g.store(slot, cell, value);
         }
     }
-    for cell in 0..2 {
-        let value = g.b.iconst(Ty::I64, 100 + cell);
+    for (offset, init) in [(0, 100), (8, 101)] {
+        let value = g.b.iconst(Ty::I64, init);
         let base = g.b.slot_addr(g.escaping);
-        g.b.store(Flags::NONE, value, base, 8 * i32::from_ne_bytes(cell.to_ne_bytes()), MemAttrs::default());
+        g.b.store(Flags::NONE, value, base, offset, MemAttrs::default());
     }
     for _ in 0..1 + t.below(30, "statements") {
         g.statement();
@@ -600,7 +600,7 @@ fn a_function_with_no_slots_takes_the_fast_path() {
     let args = [Val::Int(19), Val::Int(23)];
     assert_eq!(
         run_in(out.view(), &args, FUEL, TestHeap).expect("the output runs"),
-        Outcome::<TestHeap>::Returned(vals![Val::Int(42)])
+        Outcome::<TestHeap>::Returned([Val::Int(42)].to_vec_in(blaze_own::testing::TestHeap))
     );
 }
 
@@ -695,8 +695,8 @@ fn accumulator(escape: Escape) -> (Func<TestHeap>, Block) {
     let before = observe_sum(&input);
     let after = observe_sum(&out);
     let report =
-        super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap);
-    assert!(report.is_valid(), "{report:?}\n{}", print(v));
+        super::validate::test_report(super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap));
+    assert!(report.is_valid(), "{:?}\n{}", &*report, print(v));
     assert!(v.block(exit).any(|at| v.op(at) == Op::Call));
     if matches!(escape, Escape::Exit | Escape::SharedExit) {
         assert_eq!(v.params(header).len(), 2, "counter and accumulator\n{}", print(v));
@@ -774,8 +774,8 @@ fn dynamic_offset_observes_both_fields_after_escape() {
     assert_eq!(v.blocks(), 3);
     assert_eq!(count(&out, Op::Load), 1);
     assert_eq!(v.block(Block(2)).filter(|&i| v.op(i) == Op::Store).count(), 2);
-    let report = super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap);
-    assert!(report.is_valid(), "{report:?}");
+    let report = super::validate::test_report(super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap));
+    assert!(report.is_valid(), "{:?}", &*report);
 }
 
 #[test]
@@ -821,8 +821,8 @@ fn write_only_loop_before_escape_stays_live_out_without_loads() {
     assert_eq!(count(&out, Op::Store), 1);
     let before = observe_sum(&input);
     let after = observe_sum(&out);
-    let report = super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap);
-    assert!(report.is_valid(), "{report:?}\n{}", print(v));
+    let report = super::validate::test_report(super::validate_equivalence(before.view(), after.view(), super::ValidationOpts::default_fast(), TestHeap));
+    assert!(report.is_valid(), "{:?}\n{}", &*report, print(v));
 }
 
 #[test]
@@ -857,8 +857,8 @@ fn overlapping_subfields_before_escape_refuse_partial_promotion() {
     verify(v).unwrap();
     assert_eq!(v.blocks(), 2, "must not promote overlapping 3-byte span:\n{}", print(v));
     assert_eq!(count(&out, Op::Store), 3);
-    let report = super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap);
-    assert!(report.is_valid(), "{report:?}\n{}", print(v));
+    let report = super::validate::test_report(super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap));
+    assert!(report.is_valid(), "{:?}\n{}", &*report, print(v));
 }
 
 #[test]

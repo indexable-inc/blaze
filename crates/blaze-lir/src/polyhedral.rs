@@ -41,17 +41,11 @@ impl AffineExpr {
         expr
     }
 
-    /// Constructs a parameter expression.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is at least `MAX_PARAMS`.
-    pub const fn param(index: usize) -> Self {
-        // A zero expression for an invalid axis could certify a false proof.
-        assert!(index < MAX_PARAMS);
+    /// Reject out-of-range parameters so a zero expression cannot certify a false proof.
+    pub fn param(index: usize) -> Result<Self, PolyhedralError> {
         let mut expr = Self::constant(0);
-        expr.param_coeffs[index] = 1;
-        expr
+        *expr.param_coeffs.get_mut(index).ok_or(PolyhedralError::DimensionMismatch)? = 1;
+        Ok(expr)
     }
 
     pub const fn linear(
@@ -234,7 +228,7 @@ impl LoopDomain {
         if index >= usize::from(self.num_params) {
             return Err(PolyhedralError::DimensionMismatch);
         }
-        self.add_interval(AffineExpr::param(index), lo, hi_exclusive)
+        self.add_interval(AffineExpr::param(index)?, lo, hi_exclusive)
     }
 
     fn add_interval(&mut self, expr: AffineExpr, lo: i64, hi: i64) -> Result<(), PolyhedralError> {
@@ -1307,7 +1301,7 @@ mod tests {
     use blaze_sim::{Broken, Config, Tape};
 
     fn rect(extents: &[i64]) -> LoopDomain {
-        let mut domain = LoopDomain::new(extents.len() as u8, 0).unwrap();
+        let mut domain = LoopDomain::new(u8::try_from(extents.len()).unwrap(), 0).unwrap();
         for (dim, &extent) in extents.iter().enumerate() {
             domain.add_rect_bound(dim, 0, extent).unwrap();
         }
@@ -1453,7 +1447,7 @@ mod tests {
         use crate::{BlockKind, Builder, IntCond, Op, Ty};
 
         let [i, j] = [0, 1].map(AffineExpr::var);
-        let n = AffineExpr::param(0);
+        let n = AffineExpr::param(0).unwrap();
         let mut domain = LoopDomain::new(2, 1).unwrap();
         domain.add_param_bound(0, 0, 9).unwrap();
         for constraint in [
@@ -1484,9 +1478,9 @@ mod tests {
         builder.ret(&[idx]);
         let verified = builder.finish_verified().unwrap();
         let view = verified.view();
-        let pos = view.data[comparison.index()] as usize;
+        let pos = crate::index(view.data[comparison.index()]);
         assert_eq!(view.op(comparison.index()), Op::Icmp);
-        assert_eq!(&view.extra[pos..pos + 3], &[IntCond::Ult as u32, idx.0, len.0]);
+        assert_eq!(&view.extra[pos..pos + 3], &[IntCond::Ult.word(), idx.0, len.0]);
         let assume = (0..view.len()).find(|&inst| view.op(inst) == Op::Assume).unwrap();
         assert_eq!(view.data[assume], comparison.0);
     }
@@ -1535,7 +1529,9 @@ mod tests {
 
     #[test]
     fn deepest_paired_domain_shares_all_symbolic_parameters() {
-        let mut domain = LoopDomain::new(MAX_DIMS as u8, MAX_PARAMS as u8).unwrap();
+        assert_eq!(AffineExpr::param(MAX_PARAMS), Err(PolyhedralError::DimensionMismatch));
+        let depth = u8::try_from(MAX_DIMS).unwrap();
+        let mut domain = LoopDomain::new(depth, u8::try_from(MAX_PARAMS).unwrap()).unwrap();
         for axis in 0..MAX_DIMS {
             domain.add_rect_bound(axis, 0, 2).unwrap();
         }
@@ -1543,7 +1539,7 @@ mod tests {
             domain.add_param_bound(param, 0, 3).unwrap();
         }
         let innermost = AffineExpr::var(MAX_DIMS - 1);
-        let last_param = AffineExpr::param(MAX_PARAMS - 1);
+        let last_param = AffineExpr::param(MAX_PARAMS - 1).unwrap();
         let subscript = innermost.checked_add(last_param).unwrap();
         let mut access = [AffineAccess::write_1d(0, subscript)];
         let alloc = heap().alloc();
@@ -1554,7 +1550,7 @@ mod tests {
             access[0] = AffineAccess::write_1d(0, last_param);
             assert_eq!(
                 prove_level_independence(&domain, &access, mask),
-                Err(PolyhedralError::DependenceFound { level: (MAX_DIMS - 1) as u8 }),
+                Err(PolyhedralError::DependenceFound { level: depth - 1 }),
             );
         }
     }

@@ -31,7 +31,7 @@ use blaze_own::{Alloc, cap};
 use crate::{guard_vec, GuardedVec};
 use core::alloc::Allocator;
 
-use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, filled, index_word, successors, zero_words};
+use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, try_filled, index_word, successors, zero_words};
 use crate::func::{NONE, SlotId};
 use crate::op::MemoryRole;
 use crate::{Block, Op, Ty};
@@ -108,7 +108,7 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
         let drop_path = *body.in_drop.get(b).ok_or(CoroutineError::TooLarge)?;
         Ok(poll || drop_path)
     };
-    let mut out = filled(slots, false, alloc);
+    let mut out = try_filled(slots, false, alloc)?;
     if slots == 0 || body.suspends.is_empty() {
         return Ok(out);
     }
@@ -174,7 +174,7 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
         let end = start.checked_add(words).ok_or(CoroutineError::TooLarge)?;
         Ok(start..end)
     };
-    let mut queued = filled(blocks, false, alloc);
+    let mut queued = try_filled(blocks, false, alloc)?;
     let mut work: GuardedVec<'s, Block> = guard_vec(cap::Vec::new(), alloc);
     let enqueue = |b: Block, src: &[u64], live_in: &mut [u64], queued: &mut [bool],
                    work: &mut GuardedVec<'s, Block>| -> Result<(), CoroutineError> {
@@ -184,9 +184,7 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
             let pending = queued.get_mut(bi).ok_or(CoroutineError::TooLarge)?;
             if union_into(row, src) && !*pending {
                 *pending = true;
-                if work.try_push(b).is_err() {
-                    return Err(CoroutineError::TooLarge);
-                }
+                work.try_push(b).map_err(|e| CoroutineError::Allocation(e.why))?;
             }
         }
         Ok(())
@@ -323,8 +321,8 @@ pub(super) fn kept_by_name<'s>(
 ) -> Result<(GuardedVec<'s, bool>, GuardedVec<'s, u32>, GuardedVec<'s, u64>), CoroutineError> {
     let view = &body.view;
     let slots = view.slots.len();
-    let mut kept = filled(slots, false, alloc);
-    let mut at = filled(slots, NONE, alloc);
+    let mut kept = try_filled(slots, false, alloc)?;
+    let mut at = try_filled(slots, NONE, alloc)?;
     let mut by_offset = crate::coroutine::try_scratch_vec(names.len().min(slots), alloc)?;
     for n in names {
         let i = n.slot.index();
@@ -347,7 +345,7 @@ pub(super) fn kept_by_name<'s>(
         }
     }
     let conflicts = super::overlap::conflicts(body, live, &kept, plant, alloc)?;
-    let mut ordinal = filled(slots, NONE, alloc);
+    let mut ordinal = try_filled(slots, NONE, alloc)?;
     let mut n_kept = 0usize;
     for (ord, &keep) in ordinal.iter_mut().zip(kept.iter()) {
         if keep {
@@ -387,8 +385,8 @@ pub(super) fn kept_by_name<'s>(
 }
 
 /// The offsets of the kept slots in slot order (what `overlap::offsets` gives without a region).
-pub(super) fn placed<'s>(kept: &[bool], at: &[u32], alloc: Alloc<'s>) -> GuardedVec<'s, u32> {
-    let mut out = guard_vec(cap::Vec::new(), alloc);
+pub(super) fn placed<'s>(kept: &[bool], at: &[u32], alloc: Alloc<'s>) -> Result<GuardedVec<'s, u32>, CoroutineError> {
+    let mut out = super::try_scratch_vec(kept.iter().filter(|&&keep| keep).count(), alloc)?;
     out.extend_from_iter(kept.iter().zip(at.iter()).filter(|it| *it.0).map(|it| *it.1));
-    out
+    Ok(out)
 }

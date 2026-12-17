@@ -96,7 +96,7 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn pick<T: Copy>(of: &[T], word: u32) -> T {
-    of[word as usize % of.len()]
+    of[crate::index(word) % of.len()]
 }
 
 /// The rows every generated function may name.
@@ -205,14 +205,10 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
         }
         let made = match ty.form() {
             crate::ty::Form::Vector => {
-                let n = ty.const_words() as usize;
+                let n = crate::index(ty.const_words());
                 let bits = ty.bits(self.b.ptr_bits());
-                let mut words = blaze_own::LinearGuard::new(
-        blaze_own::cap::Vec::new(),
-        move |v: blaze_own::cap::Vec<u32>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
-    );
-                with alloc = blaze_own::testing::heap().alloc() { words.resize(n, seed) };
-                let spare = 32 * n as u32 - bits;
+                let mut words = crate::guard_filled(n, seed, blaze_own::testing::heap().alloc());
+                let spare = 32 * ty.const_words() - bits;
                 if spare > 0 {
                     words[n - 1] &= u32::MAX >> spare;
                 }
@@ -222,14 +218,14 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 match ty.elem() {
                     Scalar::Ptr => self.b.null(),
                     Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => {
-                        self.b.fconst(ty, (seed as u128) * 0x9e37_79b9_7f4a_7c15)
+                        self.b.fconst(ty, u128::from(seed) * 0x9e37_79b9_7f4a_7c15)
                     }
                     Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
                         let value = match seed % 4 {
-                            0 => seed as u128,
-                            1 => ((seed as u128) << 40) | 0xffff,
-                            2 => u128::MAX - seed as u128,
-                            _ => (seed as u128) << 100,
+                            0 => u128::from(seed),
+                            1 => (u128::from(seed) << 40) | 0xffff,
+                            2 => u128::MAX - u128::from(seed),
+                            _ => u128::from(seed) << 100,
                         };
                         self.b.iconst(ty, value)
                     }
@@ -241,13 +237,13 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
     }
 
     fn flags(class: FlagClass, word: u32) -> Flags {
-        Flags(class.allowed().0 & word as u8)
+        Flags(class.allowed().0 & word.to_le_bytes()[0])
     }
 
     fn op(&mut self, w: &[u32]) {
         let (a, x, y) = (w[1], w[2], w[3]);
         if y % 7 == 0 {
-            let span = SpanRef { anchor: ContentId([a as u8; 32]), index: x % 3 };
+            let span = SpanRef { anchor: ContentId([a.to_le_bytes()[0]; 32]), index: x % 3 };
             self.b.set_loc(Some(span));
         } else if y % 7 == 1 {
             self.b.set_loc(None);
@@ -358,7 +354,7 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 let base = self.b.slot_addr(slot);
                 self.keep(base);
                 let usize_ty = self.b.usize_ty();
-                let offset = self.b.iconst(usize_ty, (y % 8) as u128);
+                let offset = self.b.iconst(usize_ty, u128::from(y % 8));
                 let p = self.b.ptr_add(Self::flags(FlagClass::PtrAdd, x), base, offset);
                 self.keep(p);
                 let ty = pick(&[Ty::I8, Ty::I32, Ty::I64, Ty::F64, Ty::PTR, V4I32], a);
@@ -367,10 +363,10 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 } else if ty.elem() == Scalar::Ptr {
                     mem(2, 0, 2, MemAttrsRec::NONNULL | MemAttrsRec::NOUNDEF, None)
                 } else {
-                    MemAttrs::aligned((y % 4) as u8)
+                    MemAttrs::aligned(u8::try_from(y % 4).unwrap())
                 };
                 let flags = Self::flags(FlagClass::Mem, x >> 2);
-                let loaded = self.b.load(ty, flags, p, (y % 64) as i32 - 8, attrs);
+                let loaded = self.b.load(ty, flags, p, i32::try_from(y % 64).unwrap() - 8, attrs);
                 self.keep(loaded);
                 let stored = self.value(ty, x);
                 self.b.store(flags, stored, base, 4, attrs);
@@ -482,13 +478,13 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
     /// The arguments block `to` takes.
     fn args(&mut self, to: usize, seed: u32) -> Vec<Value> {
         let tys = self.block_params[to].clone();
-        tys.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(i as u32))).collect()
+        tys.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(u32::try_from(i).unwrap()))).collect()
     }
 
     fn ret(&mut self, seed: u32) {
         let rets = self.rets.clone();
         let values: Vec<Value> =
-            rets.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(i as u32))).collect();
+            rets.iter().enumerate().map(|(i, &ty)| self.value(ty, seed.wrapping_add(u32::try_from(i).unwrap()))).collect();
         self.b.ret(&values);
     }
 
@@ -506,7 +502,7 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
         }
         let term = &plan.blocks[i].term;
         // A target: any block but the entry, which has no predecessors.
-        let target = |word: u32| 1 + word as usize % (n - 1);
+        let target = |word: u32| 1 + crate::index(word) % (n - 1);
         let mut invoked = None;
         match term[0] % 6 {
             0 | 1 if n > 1 => {
@@ -534,7 +530,7 @@ impl<S: DefaultSink<TestHeap>> Gen<S> {
                 let cases: Vec<(u128, usize, Vec<Value>)> = (0..term[2] % 4)
                     .map(|k| {
                         let to = target(term[1].wrapping_add(k));
-                        (k as u128 * 3 + (bits as u128 % 2), to, self.args(to, k))
+                        (u128::from(k) * 3 + (u128::from(bits) % 2), to, self.args(to, k))
                     })
                     .collect();
                 let cases: Vec<(u128, (Block, &[Value]))> =
@@ -659,7 +655,7 @@ fn corrupted_bytes_are_refused_without_a_panic() {
         let mut bytes = persist::to_bytes_in(&func.view(), TestHeap);
         let flips = tape.vec(1..=4, "flips", |tape| (tape.int::<u32>("flip at"), tape.int::<u8>("flip bits")));
         for (at, byte) in flips {
-            let at = at as usize % bytes.len();
+            let at = crate::index(at) % bytes.len();
             bytes[at] ^= byte | 1;
         }
         let aligned = Aligned::copy_from(&bytes);
@@ -691,7 +687,7 @@ fn corrupted_columns_case(tape: &Tape) {
     };
     if !column.is_empty() {
         let len = column.len();
-        column[at as usize % len] = word;
+        column[crate::index(at) % len] = word;
     }
     // A mutation can still be valid. Any accepted body must remain structurally sound.
     if let Ok(verified) = verify(func.view()) {
@@ -802,7 +798,7 @@ fn each_broken_rule_is_refused() {
     let base = example();
     verify(base.view()).expect("the control verifies");
     // The last instruction of an operation.
-    let at = |func: &Func<TestHeap>, op: Op| func.ops.iter().rposition(|&it| it == op as u8).expect("the operation");
+    let at = |func: &Func<TestHeap>, op: Op| func.ops.iter().rposition(|&it| it == op.to_byte()).expect("the operation");
 
     let mut func = base.clone();
     let br = at(&func, Op::Br);
@@ -825,17 +821,17 @@ fn each_broken_rule_is_refused() {
 
     let mut func = base.clone();
     let ret = at(&func, Op::Return);
-    let first = func.data[ret] as usize;
+    let first = crate::index(func.data[ret]);
     func.extra[first + 1] = 1_000;
     assert_eq!(refused(&func), "a value past the last instruction");
 
     let mut func = base.clone();
-    func.block_kinds[1] = BlockKind::Cleanup as u8;
+    func.block_kinds[1] = BlockKind::Cleanup.to_byte();
     assert_eq!(refused(&func), "a landing block whose parameters are not the one exception pointer");
 
     let mut func = base.clone();
     let br = at(&func, Op::Br);
-    let first = func.data[br] as usize;
+    let first = crate::index(func.data[br]);
     // The branch's false edge (after the condition and the true edge's block and count) goes
     // to the entry.
     func.extra[first + 3] = 0;
@@ -843,13 +839,13 @@ fn each_broken_rule_is_refused() {
 
     let mut func = base.clone();
     let trap = at(&func, Op::Trap);
-    func.ops[trap] = Op::Unreachable as u8;
+    func.ops[trap] = Op::Unreachable.to_byte();
     func.data[trap] = 5;
     assert_eq!(refused(&func), "a `data` word where its operation has no operand");
 
     let mut func = base.clone();
     let trap = at(&func, Op::Trap);
-    func.ops[trap] = Op::Fence as u8;
+    func.ops[trap] = Op::Fence.to_byte();
     func.data[trap] = 0;
     assert_eq!(refused(&func), "a block whose last instruction is not a terminator");
 
@@ -922,7 +918,7 @@ fn constants_take_the_narrowest_form() {
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let small = b.iconst(Ty::I64, u64::MAX as u128);
+    let small = b.iconst(Ty::I64, u128::from(u64::MAX));
     let wide = b.iconst(Ty::I64, 1 << 40);
     let byte = b.iconst(Ty::I8, 0x1ff);
     b.ret(&[]);
