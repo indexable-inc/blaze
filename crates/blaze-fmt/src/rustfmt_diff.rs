@@ -150,25 +150,25 @@ enum LineDiff<'a> {
 fn diff_lines<'a>(left: &'a str, right: &'a str) -> Vec<LineDiff<'a>> {
     let left_lines: Vec<&'a str> = left.lines().collect();
     let right_lines: Vec<&'a str> = right.lines().collect();
-    let ops = myers::diff(&left_lines, &right_lines);
     let mut out = Vec::with_capacity(left_lines.len().max(right_lines.len()) + 1);
-    for op in ops {
-        match op.tag {
-            myers::Tag::Equal => {
-                for &line in &left_lines[op.old] {
-                    out.push(LineDiff::Both(line));
-                }
-            }
-            myers::Tag::Delete => {
-                for &line in &left_lines[op.old] {
-                    out.push(LineDiff::Left(line));
-                }
-            }
-            myers::Tag::Insert => {
-                for &line in &right_lines[op.new] {
-                    out.push(LineDiff::Right(line));
-                }
-            }
+    for op in myers::diff(&left_lines, &right_lines) {
+        let selected = match op.tag {
+            myers::Tag::Equal | myers::Tag::Delete => left_lines.get(op.old),
+            myers::Tag::Insert => right_lines.get(op.new),
+        };
+        let Some(lines) = selected else {
+            // Discard a partial script rather than drop any input lines.
+            out.clear();
+            out.extend(left_lines.iter().copied().map(LineDiff::Left));
+            out.extend(right_lines.iter().copied().map(LineDiff::Right));
+            break;
+        };
+        for &line in lines {
+            out.push(match op.tag {
+                myers::Tag::Equal => LineDiff::Both(line),
+                myers::Tag::Delete => LineDiff::Left(line),
+                myers::Tag::Insert => LineDiff::Right(line),
+            });
         }
     }
     if !left.is_empty() && !right.is_empty() {
@@ -185,7 +185,7 @@ fn diff_lines<'a>(left: &'a str, right: &'a str) -> Vec<LineDiff<'a>> {
 /// before inserts.
 mod myers {
     use core::hash::Hash;
-    use core::ops::{Index, IndexMut, Range};
+    use core::ops::Range;
     use std::collections::HashSet;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +207,12 @@ mod myers {
         let mut forward = V::new(max_d);
         let mut backward = V::new(max_d);
         let mut ops = Vec::new();
-        conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops);
+        if conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops).is_none() {
+            // Even if no valid split was found, replacing the whole input is a valid edit.
+            ops.clear();
+            push(&mut ops, Tag::Delete, 0..old.len(), 0..0);
+            push(&mut ops, Tag::Insert, old.len()..old.len(), 0..new.len());
+        }
         ops
     }
 
@@ -220,18 +225,14 @@ mod myers {
         fn new(max_d: usize) -> Self {
             Self { offset: max_d as isize, v: vec![0; 2 * max_d] }
         }
-    }
 
-    impl Index<isize> for V {
-        type Output = usize;
-        fn index(&self, k: isize) -> &usize {
-            &self.v[(k + self.offset) as usize]
+        fn get(&self, k: isize) -> Option<usize> {
+            self.v.get(k.checked_add(self.offset)? as usize).copied()
         }
-    }
 
-    impl IndexMut<isize> for V {
-        fn index_mut(&mut self, k: isize) -> &mut usize {
-            &mut self.v[(k + self.offset) as usize]
+        fn set(&mut self, k: isize, x: usize) -> Option<()> {
+            *self.v.get_mut(k.checked_add(self.offset)? as usize)? = x;
+            Some(())
         }
     }
 
@@ -251,22 +252,27 @@ mod myers {
         forward: &mut V,
         backward: &mut V,
         ops: &mut Vec<Op>,
-    ) {
-        let head = prefix(&old[o.clone()], &new[n.clone()]);
+    ) -> Option<()> {
+        let head = prefix(old.get(o.clone())?, new.get(n.clone())?);
         push(ops, Tag::Equal, o.start..o.start + head, n.start..n.start + head);
         o.start += head;
         n.start += head;
-        let tail = suffix(&old[o.clone()], &new[n.clone()]);
+        let tail = suffix(old.get(o.clone())?, new.get(n.clone())?);
         o.end -= tail;
         n.end -= tail;
         if o.is_empty() || n.is_empty() {
             push(ops, Tag::Delete, o.clone(), n.start..n.start);
             push(ops, Tag::Insert, o.end..o.end, n.clone());
         } else {
-            match middle_snake(old, o.clone(), new, n.clone(), forward, backward) {
+            match middle_snake(old, o.clone(), new, n.clone(), forward, backward)? {
                 Middle::Split(x, y) => {
-                    conquer(old, o.start..x, new, n.start..y, forward, backward, ops);
-                    conquer(old, x..o.end, new, y..n.end, forward, backward, ops);
+                    if !(o.start..=o.end).contains(&x) || !(n.start..=n.end).contains(&y)
+                        || (x, y) == (o.start, n.start) || (x, y) == (o.end, n.end)
+                    {
+                        return None;
+                    }
+                    conquer(old, o.start..x, new, n.start..y, forward, backward, ops)?;
+                    conquer(old, x..o.end, new, y..n.end, forward, backward, ops)?;
                 }
                 Middle::Aligned(matches) => {
                     for (x, y) in matches {
@@ -282,6 +288,7 @@ mod myers {
             }
         }
         push(ops, Tag::Equal, o.end..o.end + tail, n.end..n.end + tail);
+        Some(())
     }
 
     enum Middle {
@@ -297,21 +304,19 @@ mod myers {
         new: &[T],
         n: Range<usize>,
     ) -> Option<Vec<(usize, usize)>> {
-        let (short, long) = if o.len() <= n.len() {
-            (&old[o.clone()], &new[n.clone()])
-        } else {
-            (&new[n.clone()], &old[o.clone()])
-        };
+        let left = old.get(o.clone())?;
+        let right = new.get(n.clone())?;
+        let (short, long) = if o.len() <= n.len() { (left, right) } else { (right, left) };
         let lines: HashSet<&T> = short.iter().collect();
         let shared: HashSet<&T> = long.iter().filter(|&line| lines.contains(line)).collect();
         let mut matches = Vec::new();
-        let mut right = n.filter(|&y| shared.contains(&new[y]));
-        for x in o.filter(|&x| shared.contains(&old[x])) {
-            let y = right.next()?;
-            if old[x] != new[y] {
+        let mut right = right.iter().enumerate().filter(|&(_, line)| shared.contains(line));
+        for (x, a) in left.iter().enumerate().filter(|&(_, line)| shared.contains(line)) {
+            let (y, b) = right.next()?;
+            if a != b {
                 return None;
             }
-            matches.push((x, y));
+            matches.push((o.start + x, n.start + y));
         }
         right.next().is_none().then_some(matches)
     }
@@ -323,55 +328,55 @@ mod myers {
         n: Range<usize>,
         forward: &mut V,
         backward: &mut V,
-    ) -> Middle {
+    ) -> Option<Middle> {
         let (rows, cols) = (o.len(), n.len());
         let delta = rows as isize - cols as isize;
         let odd = delta & 1 == 1;
-        forward[1] = 0;
-        backward[1] = 0;
+        forward.set(1, 0)?;
+        backward.set(1, 0)?;
         // Check once after roughly one linear pass of frontier work.
         let check_at = (rows + cols).isqrt().max(32) as isize;
         for d in 0..=(rows + cols).div_ceil(2) as isize {
             if d == check_at {
                 if let Some(matches) = aligned_lines(old, o.clone(), new, n.clone()) {
-                    return Middle::Aligned(matches);
+                    return Some(Middle::Aligned(matches));
                 }
             }
             for k in (-d..=d).rev().step_by(2) {
-                let mut x = if k == -d || (k != d && forward[k - 1] < forward[k + 1]) {
-                    forward[k + 1]
+                let mut x = if k == -d || (k != d && forward.get(k - 1)? < forward.get(k + 1)?) {
+                    forward.get(k + 1)?
                 } else {
-                    forward[k - 1] + 1
+                    forward.get(k - 1)? + 1
                 };
-                let y = (x as isize - k) as usize;
+                let y = x.checked_add_signed(-k)?;
                 let start = (x, y);
                 if x < rows && y < cols {
-                    x += prefix(&old[o.start + x..o.end], &new[n.start + y..n.end]);
+                    x += prefix(old.get(o.start + x..o.end)?, new.get(n.start + y..n.end)?);
                 }
-                forward[k] = x;
-                if odd && (k - delta).abs() < d && forward[k] + backward[-(k - delta)] >= rows {
-                    return Middle::Split(o.start + start.0, n.start + start.1);
+                forward.set(k, x)?;
+                if odd && (k - delta).abs() < d && x + backward.get(-(k - delta))? >= rows {
+                    return Some(Middle::Split(o.start + start.0, n.start + start.1));
                 }
             }
             for k in (-d..=d).rev().step_by(2) {
-                let mut x = if k == -d || (k != d && backward[k - 1] < backward[k + 1]) {
-                    backward[k + 1]
+                let mut x = if k == -d || (k != d && backward.get(k - 1)? < backward.get(k + 1)?) {
+                    backward.get(k + 1)?
                 } else {
-                    backward[k - 1] + 1
+                    backward.get(k - 1)? + 1
                 };
-                let mut y = (x as isize - k) as usize;
+                let mut y = x.checked_add_signed(-k)?;
                 if x < rows && y < cols {
-                    let run = suffix(&old[o.start..o.end - x], &new[n.start..n.end - y]);
+                    let run = suffix(old.get(o.start..o.end - x)?, new.get(n.start..n.end - y)?);
                     x += run;
                     y += run;
                 }
-                backward[k] = x;
-                if !odd && (k - delta).abs() <= d && backward[k] + forward[-(k - delta)] >= rows {
-                    return Middle::Split(o.end - x, n.end - y);
+                backward.set(k, x)?;
+                if !odd && (k - delta).abs() <= d && x + forward.get(-(k - delta))? >= rows {
+                    return Some(Middle::Split(o.end.checked_sub(x)?, n.end.checked_sub(y)?));
                 }
             }
         }
-        unreachable!("the forward and backward searches of Myers' algorithm always meet")
+        None
     }
 
     fn push(ops: &mut Vec<Op>, tag: Tag, old: Range<usize>, new: Range<usize>) {
@@ -398,10 +403,10 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
     if expected == actual {
         return Vec::new();
     }
-    let mut line_number = 1;
-    let mut line_number_orig = 1;
-    let mut context_queue: VecDeque<&str> = VecDeque::with_capacity(context_size);
-    let mut lines_since_mismatch = context_size + 1;
+    let mut line_number = 1u32;
+    let mut line_number_orig = 1u32;
+    let mut context_queue: VecDeque<&str> = VecDeque::new();
+    let mut lines_since_mismatch = context_size.saturating_add(1);
     let mut results = Vec::new();
     let mut mismatch = Mismatch::new(0, 0);
 
@@ -411,8 +416,8 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
                 if lines_since_mismatch >= context_size && lines_since_mismatch > 0 {
                     results.push(mismatch);
                     mismatch = Mismatch::new(
-                        line_number - context_queue.len() as u32,
-                        line_number_orig - context_queue.len() as u32,
+                        line_number.saturating_sub(context_queue.len() as u32),
+                        line_number_orig.saturating_sub(context_queue.len() as u32),
                     );
                 }
 
@@ -421,15 +426,15 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
                 }
 
                 mismatch.lines.push(DiffLine::Resulting(str.to_owned()));
-                line_number_orig += 1;
+                line_number_orig = line_number_orig.saturating_add(1);
                 lines_since_mismatch = 0;
             }
             LineDiff::Right(str) => {
                 if lines_since_mismatch >= context_size && lines_since_mismatch > 0 {
                     results.push(mismatch);
                     mismatch = Mismatch::new(
-                        line_number - context_queue.len() as u32,
-                        line_number_orig - context_queue.len() as u32,
+                        line_number.saturating_sub(context_queue.len() as u32),
+                        line_number_orig.saturating_sub(context_queue.len() as u32),
                     );
                 }
 
@@ -438,7 +443,7 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
                 }
 
                 mismatch.lines.push(DiffLine::Expected(str.to_owned()));
-                line_number += 1;
+                line_number = line_number.saturating_add(1);
                 lines_since_mismatch = 0;
             }
             LineDiff::Both(str) => {
@@ -452,9 +457,9 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
                     context_queue.push_back(str);
                 }
 
-                line_number += 1;
-                line_number_orig += 1;
-                lines_since_mismatch += 1;
+                line_number = line_number.saturating_add(1);
+                line_number_orig = line_number_orig.saturating_add(1);
+                lines_since_mismatch = lines_since_mismatch.saturating_add(1);
             }
         }
     }

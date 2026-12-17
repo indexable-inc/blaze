@@ -72,18 +72,13 @@ pub(crate) fn rewrite_string<'a>(
 
     // Strip line breaks.
     // With this regex applied, all remaining whitespaces are significant
-    let stripped_str = strip_line_breaks(orig);
+    let stripped_str = strip_line_breaks(orig)?;
 
     let graphemes = blaze_unicode::graphemes(&stripped_str).collect::<Vec<&str>>();
 
     // `cur_start` is the position in `orig` of the start of the current line.
     let mut cur_start = 0;
-    let mut result = String::with_capacity(
-        stripped_str
-            .len()
-            .checked_next_power_of_two()
-            .unwrap_or(usize::MAX),
-    );
+    let mut result = String::with_capacity(stripped_str.len());
     result.push_str(fmt.opener);
 
     // Snip a line at a time from `stripped_str` until it is used up. Push the snippet
@@ -97,9 +92,10 @@ pub(crate) fn rewrite_string<'a>(
     };
     let is_bareline_ok = fmt.line_start.is_empty() || is_whitespace(fmt.line_start);
     loop {
+        let remaining = graphemes.get(cur_start..)?;
         // All the input starting at cur_start fits on the current line
         if remaining_width <= cur_max_width {
-            for (i, grapheme) in graphemes[cur_start..].iter().enumerate() {
+            for (i, grapheme) in remaining.iter().enumerate() {
                 if is_new_line(grapheme) {
                     // take care of blank lines
                     result = trim_end_but_line_feed(fmt.trim_end, result);
@@ -121,10 +117,10 @@ pub(crate) fn rewrite_string<'a>(
             cur_max_width,
             fmt.trim_end,
             fmt.line_end,
-            &graphemes[cur_start..],
+            remaining,
             cur_start,
             &urls,
-        ) {
+        )? {
             SnippetState::LineEnd(line, len) => {
                 result.push_str(&line);
                 result.push_str(fmt.line_end);
@@ -138,7 +134,7 @@ pub(crate) fn rewrite_string<'a>(
                     result = trim_end_but_line_feed(true, result);
                 }
                 result.push_str(&line);
-                if cur_start + len == graphemes.len() {
+                if len == remaining.len() {
                     break;
                 }
                 if is_bareline_ok {
@@ -156,9 +152,11 @@ pub(crate) fn rewrite_string<'a>(
                 break;
             }
         };
-        let next = cur_start + consumed;
-        remaining_width -= graphemes_width(&graphemes[cur_start..next]);
-        cur_start = next;
+        if consumed == 0 {
+            return None;
+        }
+        remaining_width = remaining_width.checked_sub(graphemes_width(remaining.get(..consumed)?))?;
+        cur_start += consumed;
     }
 
     result.push_str(fmt.closer);
@@ -235,37 +233,39 @@ fn break_string(
     input: &[&str],
     start: usize,
     urls: &[Range<usize>],
-) -> SnippetState {
-    let break_at = |index /* grapheme at index is included */| {
+) -> Option<SnippetState> {
+    let break_at = |index: usize| {
+        let prefix = input.get(..=index)?;
         // Take in any whitespaces to the left/right of `input[index]` while
         // preserving line feeds
-        let index_minus_ws = input[0..=index]
+        let index_minus_ws = prefix
             .iter()
             .rposition(|grapheme| not_whitespace_except_line_feed(grapheme))
             .unwrap_or(index);
         // Take into account newlines occurring in input[0..=index], i.e., the possible next new
         // line. If there is one, then text after it could be rewritten in a way that the available
         // space is fully used.
-        for (i, grapheme) in input[0..=index].iter().enumerate() {
+        for (i, grapheme) in prefix.iter().enumerate() {
             if is_new_line(grapheme) {
                 if i <= index_minus_ws {
-                    let mut line = &input[0..i].concat()[..];
+                    let text = prefix.get(..i)?.concat();
+                    let mut line = text.as_str();
                     if trim_end {
                         line = line.trim_end();
                     }
-                    return SnippetState::EndWithLineFeed(format!("{}\n", line), i + 1);
+                    return Some(SnippetState::EndWithLineFeed(format!("{}\n", line), i + 1));
                 }
                 break;
             }
         }
 
-        let mut index_plus_ws = input.len() - 1;
-        for (i, grapheme) in input[index + 1..].iter().enumerate() {
+        let mut index_plus_ws = input.len().checked_sub(1)?;
+        for (i, grapheme) in input.get(prefix.len()..)?.iter().enumerate() {
             if is_new_line(grapheme) {
                 let end = index + 1 + i;
-                let mut line = trim_end_but_line_feed(trim_end, input[..end].concat());
+                let mut line = trim_end_but_line_feed(trim_end, input.get(..end)?.concat());
                 line.push('\n');
-                return SnippetState::EndWithLineFeed(line, end + 1);
+                return Some(SnippetState::EndWithLineFeed(line, end + 1));
             } else if not_whitespace_except_line_feed(grapheme) {
                 index_plus_ws = index + i;
                 break;
@@ -273,12 +273,12 @@ fn break_string(
         }
 
         let last = if trim_end { index_minus_ws } else { index_plus_ws };
-        let line = input[..=last].concat();
+        let line = input.get(..=last)?.concat();
         if index_plus_ws + 1 == input.len() {
             // A URL or trailing whitespace can consume the entire remaining input.
-            SnippetState::EndOfInput(trim_end_but_line_feed(trim_end, line))
+            Some(SnippetState::EndOfInput(trim_end_but_line_feed(trim_end, line)))
         } else {
-            SnippetState::LineEnd(line, index_plus_ws + 1)
+            Some(SnippetState::LineEnd(line, index_plus_ws + 1))
         }
     };
 
@@ -299,14 +299,14 @@ fn break_string(
         cur_index
     };
     if max_width_index_in_input == 0 {
-        return SnippetState::EndOfInput(input.concat());
+        return Some(SnippetState::EndOfInput(input.concat()));
     }
 
     // Find the position in input for breaking the string
     if line_end.is_empty()
         && trim_end
-        && !is_whitespace(input[max_width_index_in_input - 1])
-        && is_whitespace(input[max_width_index_in_input])
+        && !is_whitespace(input.get(max_width_index_in_input - 1)?)
+        && is_whitespace(input.get(max_width_index_in_input)?)
     {
         // At a breaking point already
         // The line won't invalidate the rewriting because:
@@ -317,10 +317,10 @@ fn break_string(
     let split = start + max_width_index_in_input;
     let next_url = urls.partition_point(|url| url.end <= split);
     if let Some(url) = urls.get(next_url).filter(|url| url.contains(&split)) {
-        return break_at(url.end - start - 1);
+        return break_at(url.end.checked_sub(start)?.checked_sub(1)?);
     }
 
-    match input[0..max_width_index_in_input]
+    match input.get(..max_width_index_in_input)?
         .iter()
         .rposition(|grapheme| is_whitespace(grapheme))
     {
@@ -343,22 +343,17 @@ fn break_string(
                 // A boundary was found after the line limit
                 Some(index) => break_at(index),
                 // No boundary to the right, the input cannot be broken
-                None => SnippetState::EndOfInput(input.concat()),
+                None => Some(SnippetState::EndOfInput(input.concat())),
             },
         },
     }
 }
 
 fn is_valid_linebreak(input: &[&str], pos: usize) -> bool {
-    let is_whitespace = is_whitespace(input[pos]);
-    if is_whitespace {
-        return true;
-    }
-    let is_punctuation = is_punctuation(input[pos]);
-    if is_punctuation && !is_part_of_type(input, pos) {
-        return true;
-    }
-    false
+    let Some(grapheme) = input.get(pos) else {
+        return false;
+    };
+    is_whitespace(grapheme) || (is_punctuation(grapheme) && !is_part_of_type(input, pos))
 }
 
 fn is_part_of_type(input: &[&str], pos: usize) -> bool {
@@ -397,17 +392,17 @@ fn graphemes_width(graphemes: &[&str]) -> usize {
 /// `Regex::new(r"([^\\](\\\\)*)\\[\n\r][[:space:]]*").replace_all(orig, "$1")`: a line
 /// continuation (an odd run of backslashes before a line break, after a non-backslash) loses its
 /// last backslash, the break and the ASCII whitespace that follows.
-fn strip_line_breaks(orig: &str) -> String {
+fn strip_line_breaks(orig: &str) -> Option<String> {
     let bytes = orig.as_bytes();
     let mut out = String::with_capacity(orig.len());
     let mut i = 0;
-    while let Some(c) = orig[i..].chars().next() {
+    while let Some(c) = orig.get(i..)?.chars().next() {
         let after = i + c.len_utf8();
         if c != '\\' {
-            let run = bytes[after..].iter().take_while(|&&b| b == b'\\').count();
+            let run = bytes.get(after..)?.iter().take_while(|&&b| b == b'\\').count();
             if run % 2 == 1 && matches!(bytes.get(after + run), Some(b'\n' | b'\r')) {
                 out.push(c);
-                out.push_str(&orig[after..after + run - 1]);
+                out.push_str(orig.get(after..after + run - 1)?);
                 let mut j = after + run + 1;
                 while bytes.get(j).is_some_and(|b| b" \t\n\x0b\x0c\r".contains(b)) {
                     j += 1;
@@ -419,5 +414,5 @@ fn strip_line_breaks(orig: &str) -> String {
         out.push(c);
         i = after;
     }
-    out
+    Some(out)
 }

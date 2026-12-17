@@ -22,11 +22,16 @@ use crate::{Report, Severity, Span, Text};
 pub(crate) fn safe(text: &str) -> std::borrow::Cow<'_, str> {
     use crate::frame::text::{escape, needs_escape};
     let Some(at) = text.find(needs_escape) else { return std::borrow::Cow::Borrowed(text) };
-    let mut out = String::from(&text[..at]);
-    for c in text[at..].chars() {
+    let (prefix, rest) = text.split_at_checked(at).unwrap_or(("", text));
+    let mut out = String::from(prefix);
+    for c in rest.chars() {
         if needs_escape(c) {
             let (bytes, len, _) = escape(c, true);
-            out.push_str(core::str::from_utf8(&bytes[..usize::from(len)]).expect("UTF-8 control picture"));
+            if let Some(picture) = bytes.get(..usize::from(len)).and_then(|part| core::str::from_utf8(part).ok()) {
+                out.push_str(picture);
+            } else {
+                out.extend(c.escape_unicode());
+            }
         } else {
             out.push(c);
         }
@@ -216,14 +221,10 @@ fn boxed(
     let mut atoms = Atoms::default();
     atoms.of(text, caps, roots);
     let mut column = 0;
-    let mut at = 0;
-    while at < atoms.list.len() {
-        // A group: an atom and every one glued to it (no space between), never split.
-        let end = (at + 1..atoms.list.len())
-            .find(|&it| atoms.list[it].space > 0)
-            .unwrap_or(atoms.list.len());
-        let group: usize = atoms.list[at..end].iter().map(|it| it.width).sum();
-        let mut space = atoms.list[at].space;
+    // An atom and every one glued to it (no space between) stay together.
+    for run in atoms.list.chunk_by(|_, next| next.space == 0) {
+        let group: usize = run.iter().map(|it| it.width).sum();
+        let mut space = run.first().map_or(0, |atom| atom.space);
         if column > 0 && column + space + group > room {
             out.push('\n');
             spaces(out, indent + 2);
@@ -236,14 +237,13 @@ fn boxed(
             space = 0;
         }
         spaces(out, space);
-        for atom in &atoms.list[at..end] {
+        for atom in run {
             match atom.what {
                 Piece::Word(word) => out.push_str(&safe(word)),
                 Piece::Span(span) => piece(out, span, Atoms::caps(caps), roots),
             }
         }
         column += space + group;
-        at = end;
     }
     out.push('\n');
 }
@@ -351,7 +351,7 @@ fn piece(out: &mut String, span: &Span, caps: Caps, roots: &Roots<'_>) {
         Span::Version(version) => painted(out, caps, DIM, version),
         Span::Hash(hash) => {
             let cut: usize = blaze_unicode::graphemes(hash).take(8).map(str::len).sum();
-            painted(out, caps, DIM, &hash[..cut]);
+            painted(out, caps, DIM, hash.get(..cut).unwrap_or(hash));
         }
         Span::Command(command) => match caps.color {
             true => painted(out, caps, COMMAND, command),

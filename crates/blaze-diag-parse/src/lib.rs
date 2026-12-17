@@ -84,11 +84,12 @@ pub fn parse_inline_markdown_in<'a>(
             if ticks.len() <= width {
                 ticks.resize(width + 1, n);
             }
-            let end = ticks[width];
-            if end != n {
-                candidates.push((start, width, end));
+            if let Some(slot) = ticks.get_mut(width) {
+                let end = core::mem::replace(slot, start);
+                if end != n {
+                    candidates.push((start, width, end));
+                }
             }
-            ticks[width] = start;
         } else if has_links && ch == ')' {
             closes.push(i);
         } else if has_links && ch == '(' {
@@ -115,51 +116,60 @@ pub fn parse_inline_markdown_in<'a>(
 
     let mut plain = 0;
     let mut i = 0;
-    while i < n {
+    while let Some(&byte) = bytes.get(i) {
         while candidates.last().is_some_and(|&(start, _, _)| start < i) {
             let _ = candidates.pop();
         }
         let flush_plain = |out: &mut Vec<MdInline>| {
             out.reserve(2);
-            if plain < i {
-                out.push(MdInline::Text(String::from_str(&input[plain..i])));
+            if let Some(text) = input.get(plain..i).filter(|s| !s.is_empty()) {
+                out.push(MdInline::Text(String::from_str(text)));
             }
         };
         if let Some(&(_, middle, end)) = candidates.last().filter(|&&(start, _, _)| start == i) {
-            if bytes[i] == b'`' {
+            if byte == b'`' {
                 let width = middle;
-                let code = input[i + width..end].trim();
-                if code.is_empty() {
+                let Some(code) = input
+                    .get(i + width..end)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     i += width;
                     continue;
-                }
+                };
                 flush_plain(&mut out);
                 out.push(MdInline::Code(String::from_str(code)));
                 i = end + width;
-            } else {
+            } else if let (Some(label), Some(url)) =
+                (input.get(i + 1..middle), input.get(middle + 2..end))
+            {
                 flush_plain(&mut out);
-                let label = LinearGuard::new(String::from_str(&input[i + 1..middle]), move |s| {
-                    s.drop_with(alloc)
-                });
-                let url = String::from_str(&input[middle + 2..end]);
+                let label = LinearGuard::new(String::from_str(label), move |s| s.drop_with(alloc));
+                let url = String::from_str(url);
                 out.push(MdInline::Link { label: LinearGuard::dismiss(label), url });
                 i = end + 1;
+            } else {
+                i += 1;
+                continue;
             }
             plain = i;
             continue;
         }
 
-        if bytes[i] == b'*' {
+        if byte == b'*' {
             let bold = bytes.get(i + 1) == Some(&b'*');
             let delimiter = if bold { "**" } else { "*" };
             let start = i + delimiter.len();
-            if let Some(len) = input[start..].find(delimiter).filter(|&len| len != 0) {
-                let inner = &input[start..start + len];
+            if let Some((inner, _)) = input
+                .get(start..)
+                .and_then(|rest| rest.split_once(delimiter))
+                .filter(|(text, _)| !text.is_empty())
+            {
                 if !inner.starts_with(char::is_whitespace) && !inner.ends_with(char::is_whitespace) {
                     flush_plain(&mut out);
                     let text = String::from_str(inner);
                     out.push(if bold { MdInline::Bold(text) } else { MdInline::Italic(text) });
-                    i = start + len + delimiter.len();
+                    i = start + inner.len() + delimiter.len();
                     plain = i;
                     continue;
                 }
@@ -171,9 +181,9 @@ pub fn parse_inline_markdown_in<'a>(
         // All delimiters are ASCII. Slice only at their boundaries.
         i += 1;
     }
-    if plain < n {
+    if let Some(text) = input.get(plain..).filter(|s| !s.is_empty()) {
         out.reserve(1);
-        out.push(MdInline::Text(String::from_str(&input[plain..])));
+        out.push(MdInline::Text(String::from_str(text)));
     }
     out
 }
@@ -250,8 +260,7 @@ pub enum ClassifiedLine<'a> {
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    s.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
 fn is_short_tool_prefix(s: &str) -> bool {
@@ -274,7 +283,12 @@ fn is_blaze_diag_id(s: &str) -> bool {
 /// True when a token looks like `path/file.rs:42:1` or `Cargo.toml:69:1`.
 fn looks_like_inline_location(tok: &str) -> bool {
     let tok = match tok.as_bytes() {
-        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &tok[2..],
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
+            let Some(path) = tok.get(2..) else {
+                return false;
+            };
+            path
+        }
         _ => tok,
     };
     let mut parts = tok.split(':');
@@ -320,10 +334,8 @@ fn parse_severity_token(tok: &str) -> Option<DiagSeverity> {
 /// `u7eys  warning[unused-dependency]  Cargo.toml:69:1  dependency \`serde\` ...`
 /// or `warning[unused-dependency]  Cargo.toml:69:1  dependency \`serde\` ...`
 fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
-    let mut rest = trimmed;
-    let first_end = rest.find(char::is_whitespace)?;
-    let first = &rest[..first_end];
-    rest = rest[first_end..].trim_start();
+    let (first, rest) = trimmed.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
     if rest.is_empty() {
         return None;
     }
@@ -343,10 +355,9 @@ fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
     let (id, severity, badge, after_sev) = if let Some(sev) = parse_severity_token(first) {
         (None, sev, first, rest)
     } else if is_blaze_diag_id(first) {
-        let sev_end = rest.find(char::is_whitespace)?;
-        let sev_tok = &rest[..sev_end];
+        let (sev_tok, after) = rest.split_once(char::is_whitespace)?;
         let sev = parse_severity_token(sev_tok)?;
-        let after = rest[sev_end..].trim_start();
+        let after = after.trim_start();
         if after.is_empty() {
             return None;
         }
@@ -356,10 +367,9 @@ fn parse_blaze_diag_header(trimmed: &str) -> Option<ClassifiedLine<'_>> {
     };
 
     // Optional inline `file:line:col` location token right after the severity badge.
-    let (location, body) = if let Some(loc_end) = after_sev.find(char::is_whitespace) {
-        let cand = &after_sev[..loc_end];
+    let (location, body) = if let Some((cand, rest)) = after_sev.split_once(char::is_whitespace) {
         if looks_like_inline_location(cand) {
-            (Some(cand), after_sev[loc_end..].trim_start())
+            (Some(cand), rest.trim_start())
         } else {
             (None, after_sev)
         }
@@ -392,7 +402,7 @@ fn split_badge(line: &str) -> Option<(&str, &str)> {
     } else {
         line.find(':')?
     };
-    Some((&line[..colon], line[colon + 1..].trim_start()))
+    Some((line.get(..colon)?, line.get(colon + 1..)?.trim_start()))
 }
 
 /// Parse a compact compiler/check summary line like:
@@ -585,10 +595,9 @@ pub fn looks_like_diagnostic_output(lines: &[(i64, &str)], exit_code: i32) -> bo
 /// of a diagnostic message so it renders cleanly as a quiet muted tag.
 pub fn split_trailing_source_tag(body: &str) -> (&str, Option<&str>) {
     let trimmed = body.trim_end();
-    if let Some(open) = trimmed.strip_suffix(')').and_then(|s| s.rfind(" (")) {
-        let inner = &trimmed[open + 2..trimmed.len() - 1];
+    if let Some((message, inner)) = trimmed.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
         if !inner.is_empty() && !inner.contains(' ') && looks_like_file_path(inner) {
-            return (trimmed[..open].trim_end(), Some(inner));
+            return (message.trim_end(), Some(inner));
         }
     }
     (body, None)

@@ -45,21 +45,19 @@ pub(crate) fn is_short_pattern(
 
 fn is_short_pattern_inner(context: &RewriteContext<'_>, pat: &ast::Pat) -> bool {
     match &pat.kind {
-        ast::PatKind::Missing => unreachable!(),
+        ast::PatKind::Missing => false,
         ast::PatKind::Rest | ast::PatKind::Never | ast::PatKind::Wild | ast::PatKind::Err(_) => {
             true
         }
-        ast::PatKind::Expr(expr) => match &expr.kind {
-            ast::ExprKind::Lit(_) => true,
-            ast::ExprKind::Unary(ast::UnOp::Neg, expr) => match &expr.kind {
-                ast::ExprKind::Lit(_) => true,
-                _ => unreachable!(),
-            },
-            ast::ExprKind::ConstBlock(_) | ast::ExprKind::Path(..) => {
-                context.config.style_edition() <= StyleEdition::Edition2024
+        ast::PatKind::Expr(expr) => {
+            if let ast::ExprKind::Unary(ast::UnOp::Neg, inner) = &expr.kind {
+                matches!(inner.kind, ast::ExprKind::Lit(_))
+            } else {
+                matches!(expr.kind, ast::ExprKind::Lit(_))
+                    || (matches!(expr.kind, ast::ExprKind::ConstBlock(_) | ast::ExprKind::Path(..))
+                        && context.config.style_edition() <= StyleEdition::Edition2024)
             }
-            _ => unreachable!(),
-        },
+        }
         ast::PatKind::Ident(_, _, pat) => pat.is_none(),
         ast::PatKind::Struct(..)
         | ast::PatKind::MacCall(..)
@@ -81,7 +79,7 @@ fn is_short_pattern_inner(context: &RewriteContext<'_>, pat: &ast::Pat) -> bool 
 impl Rewrite for Pat {
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         match self.kind {
-            PatKind::Missing => unreachable!(),
+            PatKind::Missing => Err(RewriteError::Unknown),
             PatKind::Or(ref pats) => {
                 let pat_strs = pats
                     .iter()
@@ -195,7 +193,7 @@ impl Rewrite for Pat {
                         )
                     }
                     (false, true) => (first_lo, first),
-                    (true, false) => unreachable!("pin_infix necessarily follows a ref"),
+                    (true, false) => return Err(RewriteError::Unknown),
                     (true, true) => (self.span.lo(), "".to_owned()),
                 };
 
@@ -221,7 +219,7 @@ impl Rewrite for Pat {
                         )
                     }
                     (false, true) => (second_lo, second),
-                    (true, false) => unreachable!("mut_infix necessarily follows a pin or ref"),
+                    (true, false) => return Err(RewriteError::Unknown),
                     (true, true) => (self.span.lo(), "".to_owned()),
                 };
 
@@ -371,13 +369,7 @@ fn rewrite_struct_pat(
         fields.iter(),
         terminator,
         ",",
-        |f| {
-            if f.attrs.is_empty() {
-                f.span.lo()
-            } else {
-                f.attrs.first().unwrap().span.lo()
-            }
-        },
+        |f| f.attrs.first().map_or(f.span.lo(), |attr| attr.span.lo()),
         |f| f.span.hi(),
         |f| f.rewrite_result(context, v_shape),
         context.snippet_provider.span_after(span, "{"),
@@ -564,7 +556,10 @@ fn rewrite_tuple_pat(
         let count = pats.iter().rev().take_while(|p| matches!(p.kind, PatKind::Wild)).count();
         if count >= 2 {
             let start = pats.len() - count;
-            let suffix = mk_sp(pats[start].span.lo(), pats[pats.len() - 1].span.hi());
+            let suffix = mk_sp(
+                pats.get(start).unknown_error()?.span.lo(),
+                pats.last().unknown_error()?.span.hi(),
+            );
             // Keep surrounding comments outside the replacement span.
             if !contains_comment(context.snippet(suffix)) {
                 pat_vec.truncate(start);

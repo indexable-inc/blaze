@@ -45,7 +45,7 @@ impl<'a> Stmt<'a> {
         attrs: Option<&[ast::Attribute]>,
     ) -> Option<Self> {
         if is_simple_block(context, block, attrs) {
-            let inner = &block.stmts[0];
+            let inner = block.stmts.first()?;
             // Simple blocks only contain one expr and no stmts
             let is_last = true;
             Some(Stmt { inner, is_last })
@@ -64,9 +64,9 @@ impl<'a> Stmt<'a> {
     {
         let mut result = vec![];
         let mut iter = iter.peekable();
-        while iter.peek().is_some() {
+        while let Some(inner) = iter.next() {
             result.push(Stmt {
-                inner: iter.next().unwrap(),
+                inner,
                 is_last: iter.peek().is_none(),
             });
         }

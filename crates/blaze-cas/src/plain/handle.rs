@@ -26,7 +26,7 @@ use blaze_core::{Driver, Mapping, Native, SharedMap, lock::Lock};
 use blaze_own::{CachePadded, Share};
 use blaze_keyed::{
     kind::{Key as KeyOf, Kind, Namespace, Tag},
-    store::{Compacted, ENTRY, Generation, Holder, Put, Read, RootRef, Store, StoreError, TwoValues},
+    store::{Compacted, ENTRY, Generation, HEADER, Holder, Put, Read, RootRef, SegmentId, Store, StoreError, TwoValues},
 };
 
 use super::{
@@ -71,8 +71,13 @@ impl Mapped {
         }
     }
 
-    fn payload(&self, entry: &Entry) -> &[u8] {
-        &self.map.bytes()[entry.at as usize..(entry.at + u64::from(entry.len)) as usize]
+    fn payload(&self, entry: &Entry) -> Option<&[u8]> {
+        let Ok(start) = usize::try_from(entry.at) else { return None };
+        let end = start.checked_add(entry.len as usize)?;
+        if start < HEADER || end as u64 > self.seg.index_at {
+            return None;
+        }
+        self.map.bytes().get(start..end)
     }
 }
 
@@ -270,7 +275,8 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                     // box. The pin acquired the published entry, which stays allocated for
                     // &self. Its Mapping retains the immutable bytes and live is atomic.
                     let mapped: &Mapped = unsafe { &*(mapped as *const Mapped) };
-                    return Some((mapped, Entry::read(&run[i * ENTRY..(i + 1) * ENTRY])));
+                    let row = run.get(i.checked_mul(ENTRY)?..)?.first_chunk::<ENTRY>()?;
+                    return Some((mapped, Entry::read(row)));
                 }
             }
         }
@@ -324,7 +330,9 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         }
         let committed = || -> Option<Result<Put, PutError>> {
             let (mapped, entry) = self.find(core::slice::from_ref(&namespace), &key.0)?;
-            let kept = mapped.payload(&entry);
+            let Some(kept) = mapped.payload(&entry) else {
+                return Some(Err(PutError::NotWritable { namespace }));
+            };
             if entry.tag == tag && kept == value {
                 return Some(Ok(Put::Same));
             }
@@ -335,7 +343,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             return answer;
         }
         let lanes = self.lanes.pin();
-        let mut state = lanes.get(&lane.0).expect("a lane id is made with its lane").lock();
+        let mut state = lanes.get(&lane.0).ok_or(PutError::NotWritable { namespace })?.lock();
         if let Some((kept_tag, kept)) = state.flushing.iter().flat_map(|it| it.iter()).filter(|it| it.batch().namespace() == namespace).find_map(|it| it.get(&key)) {
             if kept_tag == tag && kept == value {
                 return Ok(Put::Same);
@@ -347,7 +355,17 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
                 return answer;
             }
         }
-        let held = state.open.iter_mut().find(|it| it.batch().namespace() == namespace).expect("a lane holds a batch for each namespace written");
+        // A failed commit must be able to restore both batches in one offset space.
+        let flushing = state.flushing.iter().flat_map(|it| it.iter())
+            .find(|it| it.batch().namespace() == namespace).map_or(0, |it| it.batch().bytes());
+        let held = state.open.iter_mut().find(|it| it.batch().namespace() == namespace)
+            .ok_or(PutError::NotWritable { namespace })?;
+        let end = flushing.saturating_add(held.batch().bytes()).saturating_add(value.len() as u64);
+        if (end > format::OFFSET_MOST || format::aligned(end) > isize::MAX as u64)
+            && held.get(&key).is_none()
+        {
+            return Err(PutError::TooLong { key, len: value.len() as u64 });
+        }
         held.put(key, tag, value)
     }
 
@@ -355,7 +373,8 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// copied into `frame`; the frame back on a miss.
     fn lane_copy<A: Allocator>(&self, lane: LaneId, key: &Key, frame: A) -> Result<(Tag, Vec<u8, A>), A> {
         let lanes = self.lanes.pin();
-        let state = lanes.get(&lane.0).expect("a lane id is made with its lane").lock();
+        let Some(registered) = lanes.get(&lane.0) else { return Err(frame) };
+        let state = registered.lock();
         match state.get_any(&self.reads, key) {
             Some((tag, bytes)) => {
                 let mut out = Vec::with_capacity_in(bytes.len(), frame);
@@ -373,7 +392,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     pub fn get<A: Allocator>(&self, lane: Option<LaneId>, key: &Key, frame: A) -> Option<(Tag, Vec<u8, A>, Proof)> {
         let released = self.released.load(Ordering::Acquire);
         if let Some((mapped, entry)) = self.find(&self.reads, &key.0) {
-            return Some(copied(mapped, &entry, frame));
+            return copied(mapped, &entry, frame);
         }
         let frame = match self.lane_copy(lane?, key, frame) {
             Ok((tag, bytes)) => return Some((tag, bytes, own_proof(self.generation.load(Ordering::Acquire)))),
@@ -381,7 +400,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         };
         if self.released.load(Ordering::Acquire) != released {
             if let Some((mapped, entry)) = self.find(&self.reads, &key.0) {
-                return Some(copied(mapped, &entry, frame));
+                return copied(mapped, &entry, frame);
             }
         }
         None
@@ -452,11 +471,11 @@ fn read_of_another_kind(key: blaze_ids::ContentId, asked: Tag, held: Holder, hel
 }
 
 /// `entry`'s payload in `mapped`, copied into `frame`, with its tag and proof.
-fn copied<A: Allocator>(mapped: &Mapped, entry: &Entry, frame: A) -> (Tag, Vec<u8, A>, Proof) {
-    let payload = mapped.payload(entry);
+fn copied<A: Allocator>(mapped: &Mapped, entry: &Entry, frame: A) -> Option<(Tag, Vec<u8, A>, Proof)> {
+    let payload = mapped.payload(entry)?;
     let mut bytes = Vec::with_capacity_in(payload.len(), frame);
     bytes.extend_from_slice(payload);
-    (entry.tag, bytes, mapped.proof)
+    Some((entry.tag, bytes, mapped.proof))
 }
 
 // `S`, the store's allocator: `A` is the trait's, a read's frame.
@@ -498,7 +517,10 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         if entry.tag != K::TAG {
             return Err(StoreError::TwoValues(read_of_another_kind(key.id(), K::TAG, Holder::Committed, entry.tag, entry.len as usize)));
         }
-        Ok(Some(Read { bytes: mapped.payload(&entry), from: mapped.proof }))
+        let bytes = mapped.payload(&entry).ok_or(StoreError::Layout {
+            segment: SegmentId(mapped.seg.digest), what: "record outside its payload area", at: entry.at,
+        })?;
+        Ok(Some(Read { bytes, from: mapped.proof }))
     }
 
     /// Into the calling thread's lane: no shared lock ([`PlainStore::put_in`]).
@@ -531,15 +553,15 @@ impl<D: Driver, S: Allocator + Clone> Store for PlainStore<D, S> {
         writer.commit_with(&[])?;
         // Each slice replaces at least one segment, so one a segment (and one to say there is
         // no more) bounds them.
-        let most = writer.core().segments().len() as u32 + 1;
+        let most = u32::try_from(writer.core().segments().len()).unwrap_or(u32::MAX).saturating_add(1);
         let slices = writer.compact_foreground(most)?;
         self.refresh(&writer);
         let mut out = Compacted::default();
         for it in &slices {
-            out.kept += it.kept;
-            out.freed += it.dropped;
-            out.kept_bytes += it.bytes_out;
-            out.freed_bytes += it.bytes_in.saturating_sub(it.bytes_out);
+            out.kept = out.kept.saturating_add(it.kept);
+            out.freed = out.freed.saturating_add(it.dropped);
+            out.kept_bytes = out.kept_bytes.saturating_add(it.bytes_out);
+            out.freed_bytes = out.freed_bytes.saturating_add(it.bytes_in.saturating_sub(it.bytes_out));
         }
         Ok(out)
     }

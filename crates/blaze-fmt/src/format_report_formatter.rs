@@ -281,8 +281,8 @@ fn render_diagnostic<M: Display, P: Display>(
                         .saturating_sub(line_byte_start)
                         .max(local_start),
                 );
-                let lead = display_width(&line[..local_start]);
-                let width = display_width(&line[local_start..local_end]).max(1);
+                let lead = line.get(..local_start).map_or(0, display_width);
+                let width = line.get(local_start..local_end).map_or(1, display_width).max(1);
 
                 styled.write_gutter(f, gutter_width)?;
                 f.write_str(" ")?;
@@ -318,7 +318,7 @@ fn write_padding(f: &mut fmt::Formatter<'_>, chunk: &str, mut count: usize) -> f
         count -= chunk.len();
     }
     if count > 0 {
-        f.write_str(&chunk[..count])?;
+        f.write_str(chunk.get(..count).unwrap_or(chunk))?;
     }
     Ok(())
 }

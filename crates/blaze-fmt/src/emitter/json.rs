@@ -45,7 +45,7 @@ impl ChangedLines {
     fn push(&mut self, line: &str) {
         // Even an empty line contributes a newline. The end is inclusive.
         if !self.text.is_empty() {
-            self.end += 1;
+            self.end = self.end.saturating_add(1);
         }
         self.text.push_str(line);
         self.text.push('\n');
@@ -100,10 +100,8 @@ impl<'a> JsonEmitter<'a> {
     }
 
     pub(crate) fn emit_footer(&self, output: &mut impl Write) -> Result<(), io::Error> {
-        let text = match blaze_json::to_string_of_in(&self.mismatched_files, JSON, self.alloc) {
-            Ok(text) => text,
-            Err(error) => unreachable!("a mismatch holds no bytes and no float, so JSON says all of it: {error}"),
-        };
+        let text = blaze_json::to_string_of_in(&self.mismatched_files, JSON, self.alloc)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         output.write_all(text.as_str().as_bytes())?;
         writeln!(output)
     }

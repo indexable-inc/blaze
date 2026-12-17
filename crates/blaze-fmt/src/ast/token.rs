@@ -606,7 +606,6 @@ impl TokenKind {
     /// first of which has `n` (1 or 2) chars, then this function performs that
     /// operation, otherwise it returns `None`.
     pub fn break_two_token_op(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
-        assert!(n == 1 || n == 2);
         self.split_operator(n)
     }
 

@@ -133,19 +133,24 @@ impl SourceFile {
         let Some(src) = &self.src else {
             return CharPos(0);
         };
-        let start = self.lines[line] as usize;
-        let mut rel = (pos.0 - self.start_pos.0) as usize;
+        let Some(&start) = self.lines.get(line) else {
+            return CharPos(0);
+        };
+        let mut rel = (pos.0.saturating_sub(self.start_pos.0) as usize).min(src.len());
         // Diagnostics can point into a scalar. Report its starting column.
         while !src.is_char_boundary(rel) {
             rel -= 1;
         }
-        let char_index = |offset: usize| {
+        let char_index = |offset: usize| -> Option<usize> {
             let block = offset / Self::BLOCK;
-            let tail = &src.as_bytes()[block * Self::BLOCK..offset];
-            offset - self.continuations[block] as usize
-                - tail.iter().filter(|&&b| b & 0xc0 == 0x80).count()
+            let tail = src.as_bytes().get(block * Self::BLOCK..offset)?;
+            let extra = *self.continuations.get(block)? as usize
+                + tail.iter().filter(|&&b| b & 0xc0 == 0x80).count();
+            offset.checked_sub(extra)
         };
-        CharPos(char_index(rel) - char_index(start))
+        let column = char_index(rel).zip(char_index(start as usize))
+            .and_then(|(end, begin)| end.checked_sub(begin));
+        CharPos(column.unwrap_or(0))
     }
 }
 

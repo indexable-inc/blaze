@@ -93,13 +93,13 @@ pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
         } else {
             ("", fields.len() - 1)
         };
-        let (group, rest) = fields.split_at(group_index + 1);
+        let (group, rest) = fields.split_at_checked(group_index.checked_add(1)?)?;
         let end = if let Some(next) = rest.first() {
             one_line_width = 0;
             let gap = mk_sp(group.last()?.get_span().hi(), next.get_span().lo());
             let after_comma = context.snippet_provider.opt_span_after(gap, ",")?;
             let snippet = context.snippet(mk_sp(after_comma, gap.hi()));
-            let comment = snippet.trim_start_matches(&[' ', '\t'][..]);
+            let comment = snippet.trim_start_matches([' ', '\t']);
             // Use original byte offsets. Joining lines drops CR bytes and assuming the
             // comma immediately follows a field can split a UTF-8 comment.
             if comment.starts_with("//") || comment.starts_with("/*") {
@@ -220,11 +220,11 @@ fn group_aligned_items<T: AlignedItem>(
     fields: &[T],
 ) -> (&'static str, usize) {
     let mut index = 0;
-    for i in 0..fields.len() - 1 {
-        if fields[i].skip() {
+    for (field, next) in fields.iter().zip(fields.iter().skip(1)) {
+        if field.skip() {
             return ("", index);
         }
-        let span = mk_sp(fields[i].get_span().hi(), fields[i + 1].get_span().lo());
+        let span = mk_sp(field.get_span().hi(), next.get_span().lo());
         let snippet = context
             .snippet(span)
             .lines()

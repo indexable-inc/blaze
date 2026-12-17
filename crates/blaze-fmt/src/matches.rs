@@ -128,17 +128,13 @@ pub(crate) fn rewrite_match(
             .map(|s| format!("{}{}\n", nested_indent_str, s))?
     };
 
-    let open_brace_pos = if inner_attrs.is_empty() {
-        let hi = if arms.is_empty() {
-            span.hi()
-        } else {
-            arms[0].span().lo()
-        };
+    let open_brace_pos = if let Some(last) = inner_attrs.last() {
+        last.span.hi()
+    } else {
+        let hi = arms.first().map_or(span.hi(), |arm| arm.span().lo());
         context
             .snippet_provider
             .span_after(mk_sp(cond.span.hi(), hi), "{")
-    } else {
-        inner_attrs[inner_attrs.len() - 1].span.hi()
     };
 
     if arms.is_empty() {
@@ -256,7 +252,7 @@ fn rewrite_match_arm(
     is_last: bool,
     has_leading_pipe: bool,
 ) -> RewriteResult {
-    let (missing_span, attrs_str) = if !arm.attrs.is_empty() {
+    let (missing_span, attrs_str) = if let Some(last) = arm.attrs.last() {
         if contains_skip(&arm.attrs) {
             let (_, body) = flatten_arm_body(context, arm.body.as_deref().unknown_error()?, None);
             // `arm.span()` does not include trailing comma, add it manually.
@@ -266,7 +262,7 @@ fn rewrite_match_arm(
                 arm_comma(context.config, body, is_last),
             ));
         }
-        let missing_span = mk_sp(arm.attrs[arm.attrs.len() - 1].span.hi(), arm.pat.span.lo());
+        let missing_span = mk_sp(last.span.hi(), arm.pat.span.lo());
         (missing_span, arm.attrs.rewrite_result(context, shape)?)
     } else {
         (mk_sp(arm.span().lo(), arm.span().lo()), String::new())
@@ -346,16 +342,15 @@ fn stmt_is_expr_mac(stmt: &ast::Stmt) -> bool {
 fn block_can_be_flattened<'a>(
     context: &RewriteContext<'_>,
     expr: &'a ast::Expr,
-) -> Option<&'a ast::Block> {
+) -> Option<&'a ast::Stmt> {
     match expr.kind {
         ast::ExprKind::Block(ref block, label)
             if label.is_none()
                 && !is_unsafe_block(block)
                 && !context.inside_macro()
-                && is_simple_block(context, block, Some(&expr.attrs))
-                && !stmt_is_expr_mac(&block.stmts[0]) =>
+                && is_simple_block(context, block, Some(&expr.attrs)) =>
         {
-            Some(&*block)
+            block.stmts.first().filter(|stmt| !stmt_is_expr_mac(stmt))
         }
         _ => None,
     }
@@ -372,8 +367,8 @@ fn flatten_arm_body<'a>(
     let can_extend =
         |expr| !context.config.force_multiline_blocks() && can_flatten_block_around_this(expr);
 
-    if let Some(block) = block_can_be_flattened(context, body) {
-        if let ast::StmtKind::Expr(ref expr) = block.stmts[0].kind {
+    if let Some(stmt) = block_can_be_flattened(context, body) {
+        if let ast::StmtKind::Expr(ref expr) = stmt.kind {
             if let ast::ExprKind::Block(..) = expr.kind {
                 if expr.attrs.is_empty() {
                     flatten_arm_body(context, expr, None)
@@ -615,9 +610,8 @@ fn rewrite_guard(
 fn nop_block_collapse(block_str: RewriteResult, budget: usize) -> RewriteResult {
     debug!("nop_block_collapse {:?} {}", block_str, budget);
     block_str.map(|block_str| {
-        if block_str.starts_with('{')
-            && budget >= 2
-            && (block_str[1..].find(|c: char| !c.is_whitespace()).unwrap() == block_str.len() - 2)
+        if budget >= 2
+            && block_str.strip_prefix('{').is_some_and(|rest| rest.trim_start() == "}")
         {
             String::from("{}")
         } else {

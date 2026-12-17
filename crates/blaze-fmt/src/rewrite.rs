@@ -166,7 +166,11 @@ impl Drop for InsideMacroGuard {
 
 impl<'a> RewriteContext<'a> {
     pub(crate) fn snippet(&self, span: Span) -> &str {
-        self.snippet_provider.span_to_snippet(span).unwrap()
+        self.snippet_provider.span_to_snippet(span).unwrap_or_else(|| {
+            // A required source span failed validation. Reject the file before emission.
+            self.report.add_parsing_error();
+            ""
+        })
     }
 
     /// Returns `true` if we should use block indent style for rewriting function call.

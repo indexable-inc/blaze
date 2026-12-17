@@ -100,14 +100,19 @@ impl<A: Allocator> StartupImage<A> {
         Key(ContentId::of("blaze startup image", &manifest.0))
     }
 
-    /// Its bytes, into `out` (cleared first): the caller's buffer, in its allocator.
+    /// Its bytes in the caller's buffer. Leave the optional hint empty if the
+    /// row count or the encoded buffer cannot be represented.
     pub fn encode_into<B: Allocator>(&self, out: &mut Vec<u8, B>) {
         out.clear();
-        out.reserve(HEADER + ROW * self.placed.len());
+        let Ok(count) = u32::try_from(self.placed.len()) else { return };
+        let Some(size) = ROW.checked_mul(self.placed.len()).and_then(|rows| HEADER.checked_add(rows)) else { return };
+        if out.try_reserve_exact(size).is_err() {
+            return;
+        }
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&FORMAT.to_le_bytes());
         out.extend_from_slice(&self.manifest.0);
-        out.extend_from_slice(&(self.placed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
         out.extend_from_slice(&[0u8; 4]);
         for it in &self.placed {
             out.extend_from_slice(&it.slot.to_le_bytes());
@@ -156,8 +161,12 @@ impl<A: Allocator> StartupImage<A> {
     /// over each segment's pages, ascending; the row's index into [`StartupImage::placed`]
     /// beside each. Rows the store does not hold are left out: the child asks for them as it
     /// would with no image. Into `out`, cleared first (the caller's frame).
+    /// An unencodable row count yields no hint.
     pub fn read_order<B: Allocator>(&self, mut locate: impl FnMut(&Key) -> Option<Placed>, out: &mut Vec<(u32, Placed), B>) {
         out.clear();
+        if self.placed.len() > u32::MAX as usize {
+            return;
+        }
         for (i, it) in self.placed.iter().enumerate() {
             if let Some(placed) = locate(&Key(it.code)) {
                 out.push((i as u32, placed));

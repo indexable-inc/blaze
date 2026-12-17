@@ -100,9 +100,12 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
     let manifest = manifest.canonicalize().map_err(io_at(manifest))?;
     // Layout walks slash-separated paths. Keep the Windows drive or UNC prefix
     // in the filesystem anchor so parent searches stay on the same volume.
-    let anchor = manifest.ancestors().last().expect("a path is its own ancestor");
+    let anchor = manifest.ancestors().last().unwrap_or(&manifest);
     let dir = manifest.parent().unwrap_or(anchor);
-    let relative = dir.strip_prefix(anchor).expect("volume root is an ancestor");
+    let relative = dir.strip_prefix(anchor).map_err(|error| WorkspaceError::Layout {
+        manifest: manifest.clone(),
+        message: error.to_string(),
+    })?;
     let Some(start) = relative.to_str() else {
         return Err(WorkspaceError::NotUtf8 { dir: dir.to_owned() });
     };
@@ -115,7 +118,9 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
     let mut layout = Layout::new(start, alloc).map_err(refused)?.with_test_targets();
     for _ in 0..PASSES {
         let needs = match layout.pass().map_err(refused)? {
-            Pass::Done(units) => return Ok(packages(anchor, &units)),
+            Pass::Done(units) => return packages(anchor, &units).map_err(|message| {
+                WorkspaceError::Layout { manifest: manifest.clone(), message }
+            }),
             Pass::Need(needs) => needs,
         };
         for need in needs.iter() {
@@ -159,9 +164,13 @@ pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>)
 }
 
 /// The root's directory and the members, their paths absolute under `anchor`.
-fn packages(anchor: &Path, units: &Units<'_>) -> (PathBuf, Vec<Package>) {
-    let manifest_of = |id: blaze_manifest::layout::ManifestId| anchor.join(units.manifests[id.0 as usize].as_str());
-    let root_manifest = manifest_of(units.root);
+fn packages(anchor: &Path, units: &Units<'_>) -> Result<(PathBuf, Vec<Package>), String> {
+    let manifest_of = |id: blaze_manifest::layout::ManifestId| {
+        units.manifests.get(id.0 as usize)
+            .map(|path| anchor.join(path.as_str()))
+            .ok_or_else(|| format!("missing manifest for workspace index {}", id.0))
+    };
+    let root_manifest = manifest_of(units.root)?;
     let root = root_manifest.parent().unwrap_or(anchor).to_owned();
     let members = units.members.iter().map(|m| {
         let mut targets = Vec::new(); // alloc: the member's targets, kept for the run
@@ -195,14 +204,14 @@ fn packages(anchor: &Path, units: &Units<'_>) -> (PathBuf, Vec<Package>) {
                 Some(dir)
             })
             .collect(); // alloc: the member's path dependencies, kept for the run
-        Package {
+        Ok(Package {
             name: m.name.as_str().to_owned(),
             dir: anchor.join(m.dir.as_str()),
-            manifest_path: manifest_of(m.manifest),
+            manifest_path: manifest_of(m.manifest)?,
             edition: m.edition.syntax,
             targets,
             path_dependencies,
-        }
+        })
     });
-    (root, members.collect()) // alloc: the workspace's members, kept for the run
+    Ok((root, members.collect::<Result<Vec<_>, String>>()?)) // alloc: the workspace's members
 }

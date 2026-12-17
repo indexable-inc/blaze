@@ -44,6 +44,10 @@ impl<'a> FmtVisitor<'a> {
         // This is a hack, ideally we should fix a possible bug in `format_missing_inner`
         // or refactor `visit_mac` and `rewrite_macro`, but this should suffice to fix the
         // issue (#2727).
+        if end < self.last_pos {
+            self.report.add_parsing_error();
+            return;
+        }
         let missing_snippet = self.snippet(mk_sp(self.last_pos, end));
         if missing_snippet.trim() == ";" {
             self.push_str(";");
@@ -94,11 +98,10 @@ impl<'a> FmtVisitor<'a> {
             return;
         }
 
-        assert!(
-            start < end,
-            "Request to format inverted span: {}",
-            self.psess.span_to_debug_info(mk_sp(start, end)),
-        );
+        if start > end {
+            self.report.add_parsing_error();
+            return;
+        }
 
         self.last_pos = end;
         let span = mk_sp(start, end);
@@ -124,16 +127,16 @@ impl<'a> FmtVisitor<'a> {
 
     fn push_vertical_spaces(&mut self, mut newline_count: usize) {
         let offset = self.buffer.chars().rev().take_while(|c| *c == '\n').count();
-        let newline_upper_bound = self.config.blank_lines_upper_bound() + 1;
-        let newline_lower_bound = self.config.blank_lines_lower_bound() + 1;
+        let newline_upper_bound = self.config.blank_lines_upper_bound().saturating_add(1);
+        let newline_lower_bound = self.config.blank_lines_lower_bound().saturating_add(1);
 
-        if newline_count + offset > newline_upper_bound {
+        if newline_count.saturating_add(offset) > newline_upper_bound {
             if offset >= newline_upper_bound {
                 newline_count = 0;
             } else {
                 newline_count = newline_upper_bound - offset;
             }
-        } else if newline_count + offset < newline_lower_bound {
+        } else if newline_count.saturating_add(offset) < newline_lower_bound {
             if offset >= newline_lower_bound {
                 newline_count = 0;
             } else {
@@ -141,8 +144,12 @@ impl<'a> FmtVisitor<'a> {
             }
         }
 
-        let blank_lines = "\n".repeat(newline_count);
-        self.push_str(&blank_lines);
+        if self.buffer.try_reserve(newline_count).is_err() {
+            self.report.add_parsing_error();
+            return;
+        }
+        self.buffer.extend(core::iter::repeat('\n').take(newline_count));
+        self.line_number += newline_count;
     }
 
     fn write_snippet<F>(&mut self, span: Span, process_last_snippet: F)
@@ -204,13 +211,11 @@ impl<'a> FmtVisitor<'a> {
             let newline_count = lf_count + crlf_count;
             if CodeCharKind::Comment == kind && within_file_lines_range {
                 // 1: comment.
-                self.process_comment(
-                    &mut status,
-                    snippet,
-                    &big_snippet[..(offset + big_diff)],
-                    offset,
-                    subslice,
-                );
+                let Some(prefix) = big_snippet.get(..offset.saturating_add(big_diff)) else {
+                    self.report.add_parsing_error();
+                    return;
+                };
+                self.process_comment(&mut status, snippet, prefix, offset, subslice);
             } else if subslice.trim().is_empty() && newline_count > 0 && within_file_lines_range {
                 // 2: blank lines.
                 self.push_vertical_spaces(newline_count);
@@ -219,11 +224,20 @@ impl<'a> FmtVisitor<'a> {
                 status.line_start = offset + subslice.len()
             } else {
                 // 3: code which we failed to format or which is not within file-lines range.
-                self.process_missing_code(&mut status, snippet, subslice, offset, file_name);
+                if self
+                    .process_missing_code(&mut status, snippet, subslice, offset, file_name)
+                    .is_none()
+                {
+                    self.report.add_parsing_error();
+                    return;
+                }
             }
         }
 
-        let last_snippet = &snippet[status.line_start..];
+        let Some(last_snippet) = snippet.get(status.line_start..) else {
+            self.report.add_parsing_error();
+            return;
+        };
         let (_, _, within_file_lines_range) =
             slice_within_file_lines_range(self.config.file_lines(), status.cur_line, last_snippet);
         if within_file_lines_range {
@@ -277,21 +291,17 @@ impl<'a> FmtVisitor<'a> {
         let comment_shape = Shape::indented(comment_indent, self.config).comment(self.config);
 
         if on_same_line {
-            match subslice.find('\n') {
+            match subslice.split_once('\n') {
                 None => {
                     self.push_str(subslice);
                 }
-                Some(offset) if offset + 1 == subslice.len() => {
-                    self.push_str(&subslice[..offset]);
-                }
-                Some(offset) => {
+                Some((first_line, "")) => self.push_str(first_line),
+                Some((first_line, other_lines)) => {
                     // keep first line as is: if it were too long and wrapped, it may get mixed
                     // with the other lines.
-                    let first_line = &subslice[..offset];
                     self.push_str(first_line);
                     self.push_str(&comment_indent.to_string_with_newline(self.config));
 
-                    let other_lines = &subslice[offset + 1..];
                     let comment_str =
                         rewrite_comment(other_lines, false, comment_shape, self.config)
                             .unwrap_or_else(|_| String::from(other_lines));
@@ -310,8 +320,8 @@ impl<'a> FmtVisitor<'a> {
         // Add a newline:
         // - if there isn't one already
         // - otherwise, only if the last line is a line comment
-        if status.line_start <= snippet.len() {
-            match snippet[status.line_start..]
+        if let Some(rest) = snippet.get(status.line_start..) {
+            match rest
                 .chars()
                 // skip trailing whitespaces
                 .find(|c| !(*c == ' ' || *c == '\t'))
@@ -335,7 +345,7 @@ impl<'a> FmtVisitor<'a> {
         subslice: &str,
         offset: usize,
         file_name: &FileName,
-    ) {
+    ) -> Option<()> {
         for (mut i, c) in subslice.char_indices() {
             i += offset;
 
@@ -349,11 +359,11 @@ impl<'a> FmtVisitor<'a> {
                 }
 
                 if let Some(lw) = status.last_wspace {
-                    self.push_str(&snippet[status.line_start..lw]);
+                    self.push_str(snippet.get(status.line_start..lw)?);
                     self.push_str("\n");
                     status.last_wspace = None;
                 } else {
-                    self.push_str(&snippet[status.line_start..=i]);
+                    self.push_str(snippet.get(status.line_start..=i)?);
                 }
 
                 status.cur_line += 1;
@@ -365,8 +375,10 @@ impl<'a> FmtVisitor<'a> {
             }
         }
 
-        let mut remaining = &snippet[status.line_start..subslice.len() + offset];
-        status.line_start = subslice.len() + offset;
+        let end = subslice.len().checked_add(offset)?;
+        let mut remaining = snippet.get(status.line_start..end)?;
+        status.line_start = end;
+        status.last_wspace = None;
 
         let skip_this_line = !self
             .config
@@ -380,5 +392,6 @@ impl<'a> FmtVisitor<'a> {
         }
 
         self.push_str(remaining);
+        Some(())
     }
 }

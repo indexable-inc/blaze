@@ -250,8 +250,8 @@ impl FormattedSnippet {
         self.non_formatted_ranges
             .iter_mut()
             .for_each(|(low, high)| {
-                *low -= 1;
-                *high -= 1;
+                *low = low.saturating_sub(1);
+                *high = high.saturating_sub(1);
             });
     }
 
@@ -338,7 +338,7 @@ impl FormatReport {
         self.internal.borrow_mut().1.has_macro_format_failure = true;
     }
 
-    fn add_parsing_error(&mut self) {
+    fn add_parsing_error(&self) {
         self.internal.borrow_mut().1.has_parsing_errors = true;
     }
 
@@ -373,7 +373,7 @@ impl fmt::Display for FormatReport {
 fn format_snippet(snippet: &str, config: &Config, is_macro_def: bool) -> Option<FormattedSnippet> {
     let mut config = config.clone();
     panic::catch_unwind(|| {
-        let mut out: Vec<u8> = Vec::with_capacity(snippet.len() * 2);
+        let mut out: Vec<u8> = Vec::with_capacity(snippet.len());
         config.set().emit_mode(config::EmitMode::Stdout);
         config.set().verbose(Verbosity::Quiet);
         config.set().show_parse_errors(false);
@@ -381,26 +381,25 @@ fn format_snippet(snippet: &str, config: &Config, is_macro_def: bool) -> Option<
             config.set().error_on_unformatted(true);
         }
 
-        let (formatting_error, result) = {
+        let report = {
             let input = Input::Text(snippet.into());
             let mut session = Session::for_snippet(config, Some(&mut out));
-            let result = session.format_input_inner(input, is_macro_def);
-            (
-                session.errors.has_macro_format_failure
-                    || session.out.as_ref().unwrap().is_empty() && !snippet.is_empty()
-                    || result.is_err()
-                    || (is_macro_def && session.has_unformatted_code_errors()),
-                result,
-            )
+            let report = session.format_input_inner(input, is_macro_def).ok()?;
+            if session.has_parsing_errors()
+                || session.errors.has_macro_format_failure
+                || (is_macro_def && session.has_unformatted_code_errors())
+            {
+                return None;
+            }
+            report
         };
-        if formatting_error {
-            None
-        } else {
-            String::from_utf8(out).ok().map(|snippet| FormattedSnippet {
-                snippet,
-                non_formatted_ranges: result.unwrap().non_formatted_ranges,
-            })
+        if out.is_empty() && !snippet.is_empty() {
+            return None;
         }
+        Some(FormattedSnippet {
+            snippet: String::from_utf8(out).ok()?,
+            non_formatted_ranges: report.non_formatted_ranges,
+        })
     })
     // Discard panics encountered while formatting the snippet
     // The ? operator is needed to remove the extra Option
@@ -420,7 +419,7 @@ fn format_code_block(
 
     fn enclose_in_main_block(s: &str, config: &Config) -> String {
         let indent = Indent::from_width(config, config.tab_spaces());
-        let mut result = String::with_capacity(s.len() * 2);
+        let mut result = String::with_capacity(s.len());
         result.push_str(FN_MAIN_PREFIX);
         let mut need_indent = true;
         for (kind, line) in LineClasses::new(s) {
@@ -454,22 +453,9 @@ fn format_code_block(
 
     // Trim "fn main() {" on the first line and "}" on the last line,
     // then unindent the whole code block.
-    let block_len = formatted
-        .snippet
-        .rfind('}')
-        // trim whitespace when using `fn_single_line=true`
-        // ```
-        //                        | `block_len` starts at the index of `}`
-        // fn main { some_func(); }
-        //                      | remove whitespace to move it to the index of `;`
-        // ```
-        // aka, strip off any whitespace between the end of the code and the `}`
-        .map(|i| {
-            formatted.snippet[..i]
-                .strip_suffix(char::is_whitespace)
-                .map_or(i, str::len)
-        })
-        .unwrap_or_else(|| formatted.snippet.len());
+    let (body, _) = formatted.snippet.rsplit_once('}')?;
+    // Strip the space before the closing brace when using `fn_single_line=true`.
+    let block_len = body.strip_suffix(char::is_whitespace).unwrap_or(body).len();
 
     // It's possible that `block_len < FN_MAIN_PREFIX.len()`. This can happen if the code block was
     // formatted into the empty string, leading to the enclosing `fn main() {\n}` being formatted
@@ -478,13 +464,13 @@ fn format_code_block(
 
     let mut is_indented = true;
     let indent_str = Indent::from_width(config, config.tab_spaces()).to_string(config);
-    for (kind, ref line) in LineClasses::new(&formatted.snippet[block_start..block_len]) {
+    for (kind, ref line) in LineClasses::new(body.get(block_start..block_len)?) {
         if !is_first {
             result.push('\n');
         } else {
             is_first = false;
         }
-        let trimmed_line = if !is_indented {
+        let trimmed_line: &str = if !is_indented {
             line
         } else if line.len() > config.max_width() {
             // If there are lines that are larger than max width, we cannot tell
@@ -493,17 +479,7 @@ fn format_code_block(
             // conservative and just return `None` in this case.
             return None;
         } else if line.len() > indent_str.len() {
-            // Make sure that the line has leading whitespaces.
-            if line.starts_with(indent_str.as_ref()) {
-                let offset = if config.hard_tabs() {
-                    1
-                } else {
-                    config.tab_spaces()
-                };
-                &line[offset..]
-            } else {
-                line
-            }
+            line.strip_prefix(indent_str.as_ref()).unwrap_or(line)
         } else {
             line
         };

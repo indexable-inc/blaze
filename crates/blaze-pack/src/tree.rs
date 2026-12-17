@@ -156,7 +156,7 @@ pub fn fold_in<'a>(path: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, Al
 /// Full Unicode case-fold table lookup (statuses C and F of `CaseFolding.txt`).
 pub fn casefold_char(ch: char) -> Option<&'static str> {
     match crate::casefold::FOLD.binary_search_by_key(&ch, |row| row.0) {
-        Ok(at) => Some(crate::casefold::FOLD[at].1),
+        Ok(at) => crate::casefold::FOLD.get(at).map(|row| row.1),
         Err(_) => None,
     }
 }
@@ -222,7 +222,11 @@ pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), T
                         parent = Some(*id);
                     }
                     Name::File(_) | Name::Dir { .. } => {
-                        return Err(TreeProblem::Twice { path: Cut::of(&path.as_bytes()[..end]) });
+                        let prefix = path.as_bytes().get(..end).ok_or_else(|| TreeProblem::Path {
+                            path: Cut::of(path.as_bytes()),
+                            why: "has an invalid component boundary",
+                        })?;
+                        return Err(TreeProblem::Twice { path: Cut::of(prefix) });
                     }
                 },
             }

@@ -220,8 +220,7 @@ pub mod field {
 
         /// The field named `name`.
         pub fn field(&self, name: &str) -> Option<Field> {
-            let index = self.names.iter().position(|it| *it == name)?;
-            Some(Field { name: self.names[index], index })
+            self.iter().find(|field| field.name == name)
         }
 
         pub fn iter(&self) -> impl Iterator<Item = Field> + '_ {

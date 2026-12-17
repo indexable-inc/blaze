@@ -269,7 +269,7 @@ enum Arg<'s> {
 
 /// The argument at `at` and the next one, read: the argument and how many words it took.
 fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
-    let arg = args[at];
+    let &arg = args.get(at).ok_or(Refused { at, why: Why::NoValue })?;
     let valued = |flag: Flag, joined: Option<&'s str>| -> Result<(Arg<'s>, usize), Refused> {
         match joined {
             Some(value) => Ok((Arg::Flag(flag, value), 1)),
@@ -304,13 +304,13 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
         return Err(Refused { at, why: Why::UnknownFlag });
     };
     if *takes {
-        let rest = &arg[2..];
+        let rest = arg.get(2..).ok_or(Refused { at, why: Why::UnknownFlag })?;
         return valued(*flag, (!rest.is_empty()).then_some(rest));
     }
     // Joined letters without values (`-vV`): each must be one; the flag read is the last
     // that matters, and a version among them makes it a version ask (see `classify`).
     if bytes.len() > 2 {
-        if !bytes[1..].iter().all(|letter| SHORT.iter().any(|(short, _, takes)| short == letter && !takes)) {
+        if !bytes.iter().skip(1).all(|letter| SHORT.iter().any(|(short, _, takes)| short == letter && !takes)) {
             return Err(Refused { at, why: Why::UnknownFlag });
         }
         return Ok((Arg::Flag(Flag::Joined, arg), 1));
@@ -367,7 +367,7 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                 Flag::Quiet => {}
                 Flag::Joined => {
                     // Each letter is a short flag without a value (`read`): `V`, `v`, `O`, `g`.
-                    let letters = &value.as_bytes()[1..];
+                    let letters = value.as_bytes().get(1..).ok_or(Refused { at, why: Why::UnknownFlag })?;
                     version |= letters.contains(&b'V');
                     verbose |= letters.contains(&b'v');
                     if letters.contains(&b'O') {
@@ -710,7 +710,9 @@ fn plain_cfg(cfg: &str) -> bool {
         None => (cfg, None),
     };
     let ident = !name.is_empty() && name.bytes().enumerate().all(|(at, b)| b == b'_' || b.is_ascii_alphabetic() || (at > 0 && b.is_ascii_digit()));
-    ident && value.is_none_or(|v| v.len() >= 2 && v.starts_with('"') && v.ends_with('"') && !v[1..v.len() - 1].contains(['"', '\\']))
+    ident && value.is_none_or(|v| {
+        v.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).is_some_and(|body| !body.contains(['"', '\\']))
+    })
 }
 
 /// The most names the `#![feature(..)]` attributes of a probe blaze decides may give.
@@ -725,8 +727,8 @@ struct Inner<'t> {
 }
 
 impl<'t> Inner<'t> {
-    fn features(&self) -> &[(usize, &'t str)] {
-        &self.features[..self.count]
+    fn features(&self) -> impl Iterator<Item = &(usize, &'t str)> {
+        self.features.iter().take(self.count)
     }
 }
 
@@ -747,15 +749,15 @@ fn inner_attributes(text: &str) -> Result<Inner<'_>, Open> {
             return Ok(inner);
         }
         let start = at;
-        if !bytes[at..].starts_with(b"#![") {
+        if !bytes.get(at..).ok_or(Open::Text)?.starts_with(b"#![") {
             return Err(Open::Items { at });
         }
         at += 3;
         let name_start = at;
-        while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
+        while bytes.get(at).is_some_and(|b| *b == b'_' || b.is_ascii_alphanumeric()) {
             at += 1;
         }
-        let name = &text[name_start..at];
+        let name = text.get(name_start..at).ok_or(Open::Text)?;
         at = skip_trivia(bytes, at)?;
         let with_args = bytes.get(at) == Some(&b'(');
         let args_at = at;
@@ -782,7 +784,7 @@ fn inner_attributes(text: &str) -> Result<Inner<'_>, Open> {
 /// The names of `#![feature(..)]` (the attribute at `attr`), whose list is `text[from..to]`:
 /// identifiers between commas (a trailing comma allowed), each new, into `inner`.
 fn feature_names<'t>(text: &'t str, from: usize, to: usize, attr: usize, inner: &mut Inner<'t>) -> Result<(), Open> {
-    let list = &text[from..to];
+    let list = text.get(from..to).ok_or(Open::Text)?;
     let pieces = list.split(',').count();
     let mut offset = from;
     for (index, piece) in list.split(',').enumerate() {
@@ -793,10 +795,10 @@ fn feature_names<'t>(text: &'t str, from: usize, to: usize, attr: usize, inner: 
             break;
         }
         let ident = !name.is_empty() && name.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
-        if !ident || inner.count == MOST_FEATURES || inner.features().iter().any(|(_, seen)| *seen == name) {
+        if !ident || inner.features().any(|(_, seen)| *seen == name) {
             return Err(Open::Attribute { at: attr });
         }
-        inner.features[inner.count] = (at, name);
+        *inner.features.get_mut(inner.count).ok_or(Open::Attribute { at: attr })? = (at, name);
         inner.count += 1;
     }
     Ok(())
@@ -806,10 +808,10 @@ fn feature_names<'t>(text: &'t str, from: usize, to: usize, attr: usize, inner: 
 /// documentation: an outer one (`///`, `/**`) is [`Open::Items`]; an inner one is trivia.
 fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
     loop {
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
             at += 1;
         }
-        let rest = &bytes[at..];
+        let rest = bytes.get(at..).ok_or(Open::Text)?;
         if rest.starts_with(b"//") {
             if rest.starts_with(b"///") && !rest.starts_with(b"////") {
                 return Err(Open::Items { at });
@@ -821,10 +823,11 @@ fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
             }
             let mut depth = 0usize;
             loop {
-                if bytes[at..].starts_with(b"/*") {
+                let remaining = bytes.get(at..).ok_or(Open::Text)?;
+                if remaining.starts_with(b"/*") {
                     depth += 1;
                     at += 2;
-                } else if bytes[at..].starts_with(b"*/") {
+                } else if remaining.starts_with(b"*/") {
                     depth -= 1;
                     at += 2;
                     if depth == 0 {
@@ -846,8 +849,8 @@ fn skip_trivia(bytes: &[u8], mut at: usize) -> Result<usize, Open> {
 /// does not close.
 fn balanced(bytes: &[u8], mut at: usize) -> Option<usize> {
     let mut depth = 0usize;
-    while at < bytes.len() {
-        match bytes[at] {
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -857,8 +860,11 @@ fn balanced(bytes: &[u8], mut at: usize) -> Option<usize> {
             }
             b'"' => {
                 at += 1;
-                while at < bytes.len() && bytes[at] != b'"' {
-                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                while let Some(&ch) = bytes.get(at) {
+                    if ch == b'"' {
+                        break;
+                    }
+                    at += if ch == b'\\' { 2 } else { 1 };
                 }
             }
             _ => {}

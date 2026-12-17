@@ -106,7 +106,7 @@ fn replaced<'t>(text: &'t [u8], edit: &Edit<'_>) -> Result<&'t str, PlainError> 
     // crossing scalar, since unrelated bytes in the file may be malformed.
     if bytes.is_empty() && matches!(text.get(start), Some(0x80..=0xbf)) {
         for lead in start.saturating_sub(3)..start {
-            let len = match text[lead] {
+            let len = match *text.get(lead).ok_or(bad)? {
                 0xc2..=0xdf => 2,
                 0xe0..=0xef => 3,
                 0xf0..=0xf4 => 4,

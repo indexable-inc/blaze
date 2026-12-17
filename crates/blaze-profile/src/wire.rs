@@ -320,7 +320,11 @@ fn encode<'id>(
             // At most the sum of the two bounded generation sizes.
             count += 1;
         }
-        out.as_mut_slice()[count_offset..count_offset + 4].copy_from_slice(&count.to_le_bytes());
+        out.as_mut_slice()
+            .get_mut(count_offset..)
+            .and_then(|tail| tail.get_mut(..4))
+            .ok_or(ProfileError::WireTruncated)?
+            .copy_from_slice(&count.to_le_bytes());
     }
 
     // Section 4: Per-directory pins (already strictly sorted by (dir, command_name)).
@@ -344,11 +348,14 @@ fn encode<'id>(
     let header = UnifiedExtentManifest::encode(
         ExtentManifestMode::ProfileGraph,
         ManifestRole::Profile,
-        &out.as_slice()[MANIFEST_HEADER_LEN..table_start],
-        &out.as_slice()[table_start..],
+        out.as_slice().get(MANIFEST_HEADER_LEN..table_start).ok_or(ProfileError::WireTruncated)?,
+        out.as_slice().get(table_start..).ok_or(ProfileError::WireTruncated)?,
     ).map_err(ProfileError::WireManifest)?;
     let root_digest = ProfileDigest(ManifestHeader::parse(&header).map_err(ProfileError::WireManifest)?.root);
-    out.as_mut_slice()[..MANIFEST_HEADER_LEN].copy_from_slice(&header);
+    out.as_mut_slice()
+        .get_mut(..MANIFEST_HEADER_LEN)
+        .ok_or(ProfileError::WireTruncated)?
+        .copy_from_slice(&header);
     for &(_, page_id) in sorted_pages.as_slice() {
         let page = registry.read_verified_page(page_id).ok_or(ProfileError::WireTruncated)?;
         out.try_extend_from_slice(page.bytes())?;
@@ -397,7 +404,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_bool(&mut self) -> Result<bool, ProfileError> {
-        match self.read_exact(1)?[0] {
+        match *self.read_exact(1)?.first().ok_or(ProfileError::WireTruncated)? {
             0 => Ok(false),
             1 => Ok(true),
             byte => Err(ProfileError::WireInvalidBool { byte }),
@@ -405,22 +412,15 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u32(&mut self) -> Result<u32, ProfileError> {
-        let s = self.read_exact(4)?;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        Ok(u32::from_le_bytes(self.read_exact(4)?.try_into().map_err(|_| ProfileError::WireTruncated)?))
     }
 
     fn read_u64(&mut self) -> Result<u64, ProfileError> {
-        let s = self.read_exact(8)?;
-        Ok(u64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_exact(8)?.try_into().map_err(|_| ProfileError::WireTruncated)?))
     }
 
     fn read_hash32(&mut self) -> Result<[u8; 32], ProfileError> {
-        let s = self.read_exact(32)?;
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(s);
-        Ok(arr)
+        self.read_exact(32)?.try_into().map_err(|_| ProfileError::WireTruncated)
     }
 
     fn read_len_prefixed_bytes(&mut self, max_len: usize) -> Result<&'a [u8], ProfileError> {
@@ -468,7 +468,7 @@ fn decode<'id, A: Allocator>(
     let manifest = UnifiedExtentManifest::decode(wire).map_err(ProfileError::WireManifest)?;
     let mut cur = Cursor::new(manifest.contract);
     cur.check_count_fits(page_count, MIN_PAGE_WIRE_BYTES)?;
-    let mut payloads = Cursor::new(&wire[header.prefix_len..]);
+    let mut payloads = Cursor::new(wire.get(header.prefix_len..).ok_or(ProfileError::WireTruncated)?);
     // Every payload offset and the final slab length must fit u32. Check the
     // sum here, before copying or hashing any of the individual payloads.
     let mut expected = 0usize;

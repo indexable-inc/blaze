@@ -280,7 +280,7 @@ impl<'g> GuestRoots<'g> {
             if links.is_empty() || links == "." {
                 return None;
             }
-            return Some(GuestRoot::Dep(&path[..self.deps.len() + 1 + links.len()]));
+            return path.get(..self.deps.len() + 1 + links.len()).map(GuestRoot::Dep);
         }
         let rest = path.strip_prefix(self.builds)?.strip_prefix('/')?;
         let (name, after) = rest.split_once('/')?;
@@ -289,7 +289,7 @@ impl<'g> GuestRoots<'g> {
             return None;
         }
         let end = self.builds.len() + 1 + name.len() + 1 + "out".len();
-        Some(GuestRoot::Dep(&path[..end]))
+        path.get(..end).map(GuestRoot::Dep)
     }
 }
 
@@ -301,11 +301,10 @@ pub fn dep_roots<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, alloc
     let mut found = GuardedVec::new_in(alloc);
     let mut scan = |text: &'b str| {
         for piece in text.split(['\0', ' ', '\t', '\n', '=', ':', ',', '"', '\'']) {
-            let path = match piece.find('/') {
-                Some(0) => piece,
-                Some(at) if piece.starts_with('-') && !piece[..at].contains('/') => &piece[at..],
-                Some(_) | None => continue,
-            };
+            if !piece.starts_with(['/', '-']) {
+                continue;
+            }
+            let path = piece.trim_start_matches(|ch| ch != '/');
             if let Some(GuestRoot::Dep(root)) = roots.root_of(path) {
                 found.push(root);
             }
@@ -473,10 +472,10 @@ pub fn rooted(argv: &[&str], cwd: &str, out: &mut dyn core::fmt::Write) -> core:
                     } else if let Some(value) = arg.strip_prefix("-o") {
                         Some(("-o", value))
                     } else {
-                        JOINED_PATH
-                            .iter()
-                            .find(|flag| arg.len() > flag.len() && arg.starts_with(**flag) && !arg[flag.len()..].starts_with('-'))
-                            .map(|flag| (*flag, &arg[flag.len()..]))
+                        JOINED_PATH.iter().find_map(|&flag| {
+                            let value = arg.strip_prefix(flag)?;
+                            (!value.is_empty() && !value.starts_with('-')).then_some((flag, value))
+                        })
                     }
                 }
             },
@@ -512,11 +511,10 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
     let mut searched = GuardedVec::new_in(alloc);
     let mut at = 1;
     let mut positional_only = false;
-    while at < argv.len() {
-        let arg = argv[at];
+    while let Some(&arg) = argv.get(at) {
         if positional_only || !arg.starts_with('-') {
             // `/Gy`, `/Wall`: a cl.exe flag is one component with no other slash.
-            if arg.starts_with('/') && !arg[1..].contains('/') {
+            if arg.strip_prefix('/').is_some_and(|rest| !rest.contains('/')) {
                 return Err(refuse(at, RequestWhy::ClStyle));
             }
             path(at, arg)?;
@@ -543,7 +541,8 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
                 at += 1;
             }
             _ if arg.starts_with("-o") => {
-                if output.replace((at, &arg[2..])).is_some() {
+                let value = arg.strip_prefix("-o").ok_or(refuse(at, RequestWhy::NoValue))?;
+                if output.replace((at, value)).is_some() {
                     return Err(refuse(at, RequestWhy::UnknownFlag));
                 }
             }
@@ -597,7 +596,7 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
                     continue;
                 }
                 if let Some(flag) = JOINED_PATH.iter().find(|flag| arg.len() > flag.len() && arg.starts_with(**flag)) {
-                    let value = &arg[flag.len()..];
+                    let value = arg.strip_prefix(*flag).ok_or(refuse(at, RequestWhy::NoValue))?;
                     // A relative value or an unmodelled longer flag (e.g. -include-pch)
                     // cannot be replayed against the task directory.
                     path(at, value)?;
@@ -688,7 +687,7 @@ fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>) -> Res
             return Err(refuse(at, RequestWhy::HostPath));
         }
     }
-    let members = GuardedVec::from_slice(&argv[3..]);
+    let members = GuardedVec::from_slice(argv.get(3..).ok_or(refuse(2, RequestWhy::NoValue))?);
     Ok(Request::Archive(Append { request, archive, replace, members }))
 }
 
@@ -889,7 +888,7 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
         for &(_, target) in wanted.iter() {
             let start = appends.partition_point(|(name, _)| *name < target);
             let end = appends.partition_point(|(name, _)| *name <= target);
-            let group = &appends[start..end];
+            let Some(group) = appends.get(start..end) else { continue };
             let Some(&(name, ref first)) = group.first() else { continue };
             let path = first.archive;
             // Even a later replacement cannot rescue an earlier append that
@@ -902,10 +901,13 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
                 if writers.get(start + 1).is_some_and(|(output, _)| *output == member) {
                     return Err(PlanError::TwoWriters { member });
                 }
-                if compiles[at].1 >= request {
+                let Some((_, produced, result)) = compiles.get(at) else {
+                    return Err(PlanError::MemberNotCompiled { archive: path, member });
+                };
+                if *produced >= request {
                     return Err(PlanError::MemberNotCompiled { archive: path, member });
                 }
-                if let Err(error) = &compiles[at].2 {
+                if let Err(error) = result {
                     return Err(PlanError::Request { error: *error, text: request_text(outputs, error) });
                 }
                 Ok(at)
@@ -913,16 +915,21 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
             let members = archive_members(group, writer)?;
             let mut indices: GuardedVec<'a, u32> = GuardedVec::new();
             for &(_, at) in members.iter() {
-                let unit = match taken[at] {
+                let Some((output, _, result)) = compiles.get_mut(at) else {
+                    return Err(PlanError::MemberNotCompiled { archive: path, member: path });
+                };
+                let missing = PlanError::MemberNotCompiled { archive: path, member: *output };
+                let slot = taken.get_mut(at).ok_or(missing)?;
+                let unit = match *slot {
                     Some(unit) => unit,
                     None => {
-                        let compile = match &mut compiles[at].2 {
+                        let compile = match result {
                             Err(error) => return Err(PlanError::Request { error: *error, text: request_text(outputs, error) }),
-                            Ok(compile) => compile.take().expect("c_tasks plan: a compile is taken once, `taken` says when"),
+                            Ok(compile) => compile.take().ok_or(missing)?,
                         };
                         let unit = units.len() as u32;
                         units.push(compile);
-                        taken[at] = Some(unit);
+                        *slot = Some(unit);
                         unit
                     }
                 };
@@ -943,7 +950,7 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
             }
             match compile {
                 Err(error) => return Err(PlanError::Request { error: *error, text: request_text(outputs, error) }),
-                Ok(compile) => units.push(compile.take().expect("c_tasks plan: an unnamed compile is no member, so none took it")),
+                Ok(compile) => units.push(compile.take().ok_or(PlanError::TwoWriters { member: *output })?),
             }
         }
         counts.objects = planned;
@@ -981,8 +988,8 @@ fn archive_members<'a, 'b>(
             next = start;
             previous = Some((name, request));
         }
-        if replace && next < members.len() {
-            members[next].1 = writer_index;
+        if let Some(member) = members.get_mut(next).filter(|_| replace) {
+            member.1 = writer_index;
         } else {
             members.push((position, writer_index));
         }
@@ -1145,7 +1152,7 @@ impl<'p> PathSet<'p> {
             previous = path;
             tail = next;
         }
-        Some(text.split_at(text.len() - tail.len()))
+        Some((text.get(..text.len().checked_sub(tail.len())?)?, tail))
     }
 
     /// The files read.
@@ -1276,7 +1283,7 @@ pub fn decode_file_record(bytes: &[u8]) -> Option<FileRef> {
     if rest.len() != 40 {
         return None;
     }
-    Some(FileRef { sha256: rest[..32].try_into().ok()?, len: u64::from_le_bytes(rest[32..].try_into().ok()?) })
+    Some(FileRef { sha256: *rest.first_chunk::<32>()?, len: u64::from_le_bytes(*rest.last_chunk::<8>()?) })
 }
 
 /// Decodes a `BCOB1` record and verifies its backing blob exists in `area` in one step.
@@ -1679,8 +1686,8 @@ pub fn archive<'a, 'b>(
             bodies.push(body);
         }
         let mut named = Scratch::with_capacity(members.len());
-        for (at, &(name, _)) in members.iter().enumerate() {
-            named.push((name, bodies[at].as_slice()));
+        for (&(name, _), body) in members.iter().zip(bodies.iter()) {
+            named.push((name, body.as_slice()));
         }
         let mut bytes = Scratch::new();
         write_archive(&named, &mut bytes).map_err(|_| TaskError::Store { package, what: "an archive exceeding its format limits" })?;
@@ -1885,8 +1892,10 @@ pub fn run_crate<'a, 'b, C: CCompiler>(
         let planned = plan.planned as usize;
         let mut made = GuardedVec::with_capacity(plan.archives.len());
         let mut archives_ran = 0;
+        let (units, files) = plan.units.get(..planned).zip(objects.get(..planned))
+            .ok_or(TaskError::Store { package, what: "an archive plan exceeding the compiled objects" })?;
         for archive_plan in plan.archives.iter() {
-            let (one, ran) = archive(package, archive_plan, &plan.units[..planned], &objects[..planned], area, store, alloc)?;
+            let (one, ran) = archive(package, archive_plan, units, files, area, store, alloc)?;
             archives_ran += ran as u32;
             made.push(one);
         }

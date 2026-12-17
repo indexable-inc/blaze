@@ -92,7 +92,8 @@ pub const RULES: &[Rule] = &[
 
 /// The rule `id` names.
 pub fn find(id: &str) -> Option<&'static Rule> {
-    RULES.binary_search_by(|rule| rule.id.cmp(id)).ok().map(|at| &RULES[at])
+    let at = RULES.binary_search_by(|rule| rule.id.cmp(id)).ok()?;
+    RULES.get(at)
 }
 
 /// `rule` as `blaze explain` prints it: its id and title, then its long text.

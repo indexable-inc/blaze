@@ -329,26 +329,23 @@ impl Theme {
         if cols == 0 {
             return String::new();
         }
-        let mut widths = vec![0usize; cols];
-        for (c, h) in headers.iter().enumerate() {
-            widths[c] = visible_width(&safe(h)).min(self.width);
-        }
+        let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(&safe(h)).min(self.width)).collect();
         for row in rows {
-            for (c, cell) in row.iter().take(cols).enumerate() {
+            for (column, cell) in widths.iter_mut().zip(row) {
                 let width = visible_width(&self.cell(cell));
                 // Keep outliers whole without padding every row to their size.
                 if width <= self.width {
-                    widths[c] = widths[c].max(width);
+                    *column = (*column).max(width);
                 }
             }
         }
         let mut out = String::new();
         out.push_str("  ");
-        for (c, h) in headers.iter().enumerate() {
+        for (c, (h, &width)) in headers.iter().zip(&widths).enumerate() {
             if c > 0 {
                 out.push_str("  ");
             }
-            let pad = widths[c].saturating_sub(visible_width(&safe(h)));
+            let pad = width.saturating_sub(visible_width(&safe(h)));
             if right_align.get(c).copied().unwrap_or(false) {
                 out.push_str(&" ".repeat(pad));
                 out.push_str(&self.paint(Token::Dim, h));
@@ -362,12 +359,12 @@ impl Theme {
         let _ = writeln!(out, "  {}", self.paint(Token::Dim, &"─".repeat(rule_len)));
         for row in rows {
             out.push_str("  ");
-            for c in 0..cols {
+            for (c, &width) in widths.iter().enumerate() {
                 if c > 0 {
                     out.push_str("  ");
                 }
                 let cell = &*self.cell(row.get(c).map(String::as_str).unwrap_or(""));
-                let pad = widths[c].saturating_sub(visible_width(cell));
+                let pad = width.saturating_sub(visible_width(cell));
                 if right_align.get(c).copied().unwrap_or(false) {
                     out.push_str(&" ".repeat(pad));
                     out.push_str(cell);
@@ -420,14 +417,14 @@ impl RunRecord {
             return None;
         }
         Some(RunRecord {
-            run_id: u64::from_le_bytes(b[0..8].try_into().ok()?),
-            timestamp_unix_s: u64::from_le_bytes(b[8..16].try_into().ok()?),
-            duration_ns: u64::from_le_bytes(b[16..24].try_into().ok()?),
-            compiled: u32::from_le_bytes(b[24..28].try_into().ok()?),
-            cached: u32::from_le_bytes(b[28..32].try_into().ok()?),
-            peak_rss_bytes: u64::from_le_bytes(b[32..40].try_into().ok()?),
-            bytes_processed: u64::from_le_bytes(b[40..48].try_into().ok()?),
-            cores: u32::from_le_bytes(b[48..52].try_into().ok()?),
+            run_id: u64::from_le_bytes(b.get(0..8)?.try_into().ok()?),
+            timestamp_unix_s: u64::from_le_bytes(b.get(8..16)?.try_into().ok()?),
+            duration_ns: u64::from_le_bytes(b.get(16..24)?.try_into().ok()?),
+            compiled: u32::from_le_bytes(b.get(24..28)?.try_into().ok()?),
+            cached: u32::from_le_bytes(b.get(28..32)?.try_into().ok()?),
+            peak_rss_bytes: u64::from_le_bytes(b.get(32..40)?.try_into().ok()?),
+            bytes_processed: u64::from_le_bytes(b.get(40..48)?.try_into().ok()?),
+            cores: u32::from_le_bytes(b.get(48..52)?.try_into().ok()?),
         })
     }
 
@@ -447,15 +444,16 @@ pub fn render_run_history(theme: &Theme, runs: &[RunRecord]) -> String {
     let headers = ["run", "time", "delta", "cache", "rss", "rate/core"];
     let right_align = [true, true, true, true, true, true];
     let mut rows = Vec::with_capacity(runs.len());
-    for (idx, r) in runs.iter().enumerate() {
-        let delta = if idx == 0 {
-            theme.paint(Token::Dim, "base")
-        } else {
-            let prev = runs[idx - 1].duration_ns;
+    let mut previous = None;
+    for r in runs {
+        let delta = if let Some(prev) = previous {
             let text = fmt_delta_pct(prev, r.duration_ns);
             let tok = if r.duration_ns <= prev { Token::Success } else { Token::Failure };
             theme.paint(tok, &text)
+        } else {
+            theme.paint(Token::Dim, "base")
         };
+        previous = Some(r.duration_ns);
         let total = u64::from(r.compiled) + u64::from(r.cached);
         let cache = format!("{}% ({}/{total})", r.cache_hit_pct(), r.cached);
         let rate = if r.bytes_processed > 0 {

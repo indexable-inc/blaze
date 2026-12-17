@@ -271,9 +271,9 @@ pub fn ask_rustc_probe<'a>(
 ) -> Reply<'a> {
     match probe_ask::classify(args, alloc) {
         Err(refused) => {
-            let mut digits = [0; 20];
-            let at = decimal(refused.at, &mut digits);
-            refuse_rustc_probe(args, &["argument ", at, ": ", refused.why.words()], alloc)
+            let mut at = GuardedString::new_in(alloc);
+            decimal(refused.at, &mut at);
+            refuse_rustc_probe(args, &["argument ", at.as_str(), ": ", refused.why.words()], alloc)
         }
         Ok(Ask::Version { verbose }) => {
             let subject = with alloc = alloc { facts::subject(&facts::Fact::RustcVersion { verbose }) };
@@ -349,28 +349,25 @@ pub fn encode_pins(pins: Option<&Pins<'_>>, out: &mut GuardedString<'_>) {
     };
     out.push_str(PINS_HEAD);
     let values = [pins.clang_version_text, pins.macos_product_version, pins.macos_build_version];
-    let mut digits = [0; 20];
     for (name, value) in FIELDS.iter().zip(values) {
         out.push_str(name);
         out.push(' ');
-        out.push_str(decimal(value.len(), &mut digits));
+        decimal(value.len(), out);
         out.push('\n');
         out.push_str(value);
         out.push('\n');
     }
 }
 
-fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &str {
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+fn decimal(n: usize, out: &mut GuardedString<'_>) {
+    let mut place = 1;
+    while place <= n / 10 {
+        place *= 10;
     }
-    core::str::from_utf8(&digits[at..]).expect("decimal digits are ASCII")
+    while place != 0 {
+        out.push(char::from(b'0' + (n / place % 10) as u8));
+        place /= 10;
+    }
 }
 
 /// The pins a pins file holds; `None` for the no-pins file.
@@ -394,7 +391,8 @@ pub fn decode_pins(text: &str) -> Result<Option<Pins<'_>>, ShimError> {
     if !rest.is_empty() {
         return Err(ShimError::PinsTrailing);
     }
-    Ok(Some(Pins { clang_version_text: values[0], macos_product_version: values[1], macos_build_version: values[2] }))
+    let [clang_version_text, macos_product_version, macos_build_version] = values;
+    Ok(Some(Pins { clang_version_text, macos_product_version, macos_build_version }))
 }
 
 /// What the shim prints and exits with for one question, and the log's subject.
@@ -478,18 +476,18 @@ pub fn log_entry(reply: &Reply<'_>, out: &mut GuardedVec<'_, u8>) {
 /// The log's entries in the order written: (answered, subject).
 pub fn log_entries<'l, 'a>(log: &'l [u8], alloc: Alloc<'a>) -> Result<GuardedVec<'a, (bool, &'l str)>, ShimError> {
     let mut out = GuardedVec::new_in(alloc);
-    let mut at = 0;
-    while at < log.len() {
-        let bad = ShimError::LogEntry { at };
-        let answered = match log[at] {
+    let mut rest = log;
+    while let Some((&tag, body)) = rest.split_first() {
+        let bad = ShimError::LogEntry { at: log.len() - rest.len() };
+        let answered = match tag {
             b'a' => true,
             b'r' => false,
             _ => return Err(bad),
         };
-        let end = log[at + 1..].iter().position(|b| *b == 0).ok_or(bad)? + at + 1;
-        let subject = core::str::from_utf8(&log[at + 1..end]).map_err(|_| bad)?;
+        let end = body.iter().position(|b| *b == 0).ok_or(bad)?;
+        let subject = core::str::from_utf8(body.get(..end).ok_or(bad)?).map_err(|_| bad)?;
         out.push((answered, subject));
-        at = end + 1;
+        rest = body.get(end + 1..).ok_or(bad)?;
     }
     Ok(out)
 }

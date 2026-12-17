@@ -507,15 +507,13 @@ fn rewrite_empty_block(
     // If a block contains only a single-line comment, then leave it on one line.
     let user_str = context.snippet(block.span);
     let user_str = user_str.trim();
-    if user_str.starts_with('{') && user_str.ends_with('}') {
-        let comment_str = user_str[1..user_str.len() - 1].trim();
-        if block.stmts.is_empty()
-            && !comment_str.contains('\n')
-            && !comment_str.starts_with("//")
-            && comment_str.len() + 4 <= shape.width
-        {
-            return Some(format!("{prefix}{label_str}{{ {comment_str} }}"));
-        }
+    let comment_str = user_str.strip_prefix('{')?.strip_suffix('}')?.trim();
+    if block.stmts.is_empty()
+        && !comment_str.contains('\n')
+        && !comment_str.starts_with("//")
+        && comment_str.len() + 4 <= shape.width
+    {
+        return Some(format!("{prefix}{label_str}{{ {comment_str} }}"));
     }
 
     None
@@ -527,7 +525,11 @@ fn block_prefix(context: &RewriteContext<'_>, block: &ast::Block, shape: Shape) 
             let snippet = context.snippet(block.span);
             let open_pos = snippet.find_uncommented("{").unknown_error()?;
             // Extract comment between unsafe and block start.
-            let trimmed = snippet[..open_pos].strip_prefix("unsafe").unknown_error()?.trim();
+            let trimmed = snippet
+                .get(..open_pos)
+                .and_then(|prefix| prefix.strip_prefix("unsafe"))
+                .unknown_error()?
+                .trim();
 
             if !trimmed.is_empty() {
                 // 9 = "unsafe  {".len(), 7 = "unsafe ".len()
@@ -802,7 +804,6 @@ impl<'a> ControlFlow<'a> {
         context: &RewriteContext<'_>,
         width: usize,
     ) -> Option<String> {
-        assert!(self.allow_single_line);
         let else_block = self.else_block?;
         let fixed_cost = self.keyword.len() + "  {  } else {  }".len();
 
@@ -970,8 +971,8 @@ impl<'a> ControlFlow<'a> {
         };
 
         // 1 = space after keyword.
-        let offset =
-            last_line_width(&keyword, context.config.tab_spaces()) + label_string.len() + 1;
+        let offset = last_line_width(&keyword, context.config.tab_spaces())
+            .saturating_add(label_string.len() + 1);
 
         let pat_expr_string = match self.cond {
             Some(cond) => self.rewrite_pat_expr(context, cond, constr_shape, offset)?,
@@ -988,7 +989,9 @@ impl<'a> ControlFlow<'a> {
         let one_line_budget = context
             .config
             .max_width()
-            .saturating_sub(constr_shape.used_width() + offset + brace_overhead);
+            .saturating_sub(constr_shape.used_width())
+            .saturating_sub(offset)
+            .saturating_sub(brace_overhead);
         let first_line_indent = if context.config.style_edition() >= StyleEdition::Edition2027 {
             shape.indent.width()
         } else {
@@ -1019,14 +1022,12 @@ impl<'a> ControlFlow<'a> {
         // `for event in event`
         let between_kwd_cond = mk_sp(
             after_kwd,
-            if self.pat.is_none() {
-                cond_span.lo()
-            } else if self.matcher.is_empty() {
-                self.pat.unwrap().span.lo()
-            } else {
-                context
+            match self.pat {
+                None => cond_span.lo(),
+                Some(pat) if self.matcher.is_empty() => pat.span.lo(),
+                Some(_) => context
                     .snippet_provider
-                    .span_before(self.span, self.matcher.trim())
+                    .span_before(self.span, self.matcher.trim()),
             },
         );
 
@@ -1048,11 +1049,8 @@ impl<'a> ControlFlow<'a> {
         let used_width = if pat_expr_string.contains('\n') {
             last_line_width(&pat_expr_string, context.config.tab_spaces())
         } else {
-            // 2 = spaces after keyword and condition.
-            label_string.len()
-                + last_line_width(&keyword, context.config.tab_spaces())
-                + pat_expr_string.len()
-                + 2
+            // The offset already includes the space after the keyword.
+            offset.saturating_add(pat_expr_string.len() + 1)
         };
 
         Ok((
@@ -1394,18 +1392,21 @@ fn rewrite_float_lit(
     span: Span,
     shape: Shape,
 ) -> RewriteResult {
-    if matches!(
-        context.config.float_literal_trailing_zero(),
-        FloatLiteralTrailingZero::Preserve
-    ) {
-        return wrap_str(
-            context.snippet(span).to_owned(),
-            context.config.max_width(),
-            context.config.tab_spaces(),
-            shape,
-        )
-        .max_width_error(shape.width, span);
-    }
+    let trailing_zero = context.config.float_literal_trailing_zero();
+    let (zero_with_postfix, zero_without_postfix) = match trailing_zero {
+        FloatLiteralTrailingZero::Preserve => {
+            return wrap_str(
+                context.snippet(span).to_owned(),
+                context.config.max_width(),
+                context.config.tab_spaces(),
+                shape,
+            )
+            .max_width_error(shape.width, span);
+        }
+        FloatLiteralTrailingZero::Always => (true, true),
+        FloatLiteralTrailingZero::IfNoPostfix => (false, true),
+        FloatLiteralTrailingZero::Never => (false, false),
+    };
 
     let symbol = token_lit.symbol.as_str();
     let suffix = token_lit.suffix.as_ref().map(|s| s.as_str());
@@ -1420,19 +1421,9 @@ fn rewrite_float_lit(
     let has_postfix = exponent.is_some() || suffix.is_some();
     let fractional_part_nonzero = !float_parts.is_fractional_part_zero();
 
-    let (include_period, include_fractional_part) =
-        match context.config.float_literal_trailing_zero() {
-            FloatLiteralTrailingZero::Preserve => unreachable!("handled above"),
-            FloatLiteralTrailingZero::Always => (true, true),
-            FloatLiteralTrailingZero::IfNoPostfix => (
-                fractional_part_nonzero || !has_postfix,
-                fractional_part_nonzero || !has_postfix,
-            ),
-            FloatLiteralTrailingZero::Never => (
-                fractional_part_nonzero || !has_postfix,
-                fractional_part_nonzero,
-            ),
-        };
+    let force_zero = if has_postfix { zero_with_postfix } else { zero_without_postfix };
+    let include_fractional_part = fractional_part_nonzero || force_zero;
+    let include_period = include_fractional_part || !has_postfix;
 
     let period = if include_period { "." } else { "" };
     let fractional_part = if include_fractional_part {
@@ -1682,12 +1673,12 @@ fn rewrite_index(
 ) -> RewriteResult {
     let expr_str = expr.rewrite_result(context, shape)?;
 
-    let offset = last_line_width(&expr_str, context.config.tab_spaces()) + 1;
-    let rhs_overhead = shape.rhs_overhead(context.config);
+    let offset = last_line_width(&expr_str, context.config.tab_spaces()).saturating_add(1);
+    let rhs_overhead = shape.rhs_overhead(context.config).saturating_add(1);
     let index_shape = if expr_str.contains('\n') {
         Shape::legacy(context.config.max_width(), shape.indent)
             .offset_left(offset, index.span())
-            .and_then(|shape| shape.sub_width(1 + rhs_overhead, index.span()))
+            .and_then(|shape| shape.sub_width(rhs_overhead, index.span()))
     } else {
         match context.config.indent_style() {
             IndentStyle::Block => shape
@@ -1695,7 +1686,7 @@ fn rewrite_index(
                 .and_then(|shape| shape.sub_width(1, index.span())),
             IndentStyle::Visual => shape
                 .visual_indent(offset)
-                .sub_width(offset + 1, index.span()),
+                .sub_width(offset.saturating_add(1), index.span()),
         }
     };
     let orig_index_rw = index_shape
@@ -1714,7 +1705,7 @@ fn rewrite_index(
     let indent = shape.indent.block_indent(context.config);
     let index_shape = Shape::indented(indent, context.config)
         .offset_left(1, index.span())?
-        .sub_width(1 + rhs_overhead, index.span())?;
+        .sub_width(rhs_overhead, index.span())?;
     let new_index_rw = index.rewrite_result(context, index_shape);
     match (orig_index_rw, new_index_rw) {
         (_, Ok(ref new_index_str)) if !new_index_str.contains('\n') => Ok(format!(
@@ -1798,7 +1789,7 @@ fn rewrite_struct_lit<'a>(
                         .unknown_error()?;
                     let pos = snippet.find_last_uncommented("..").unknown_error()?;
                     // Reconstructing `..expr` would erase comments following the dots.
-                    if !snippet[pos + 2..].trim().is_empty() {
+                    if !snippet.get(pos + 2..).unknown_error()?.trim().is_empty() {
                         return Err(RewriteError::Unknown);
                     }
                     Some(StructLitField::Base(expr, start + BytePos(pos as u32)))
@@ -1982,7 +1973,7 @@ fn rewrite_tuple_in_visual_indent_style<'a, T: 'a + IntoOverflowableItem<'a>>(
         let nested_shape = shape.sub_width(3, span)?.visual_indent(1);
         return items
             .next()
-            .unwrap()
+            .unknown_error()?
             .rewrite_result(context, nested_shape)
             .map(|s| format!("({},)", s));
     }
@@ -2185,9 +2176,10 @@ pub(crate) fn rewrite_assign_rhs_expr<R: Rewrite>(
             0
         });
     // 1 = space between operator and rhs.
-    let orig_shape = shape.offset_left_opt(last_line_width + 1).unwrap_or(Shape {
+    let offset = last_line_width.saturating_add(1);
+    let orig_shape = shape.offset_left_opt(offset).unwrap_or(Shape {
         width: 0,
-        offset: shape.offset + last_line_width + 1,
+        offset: shape.offset.saturating_add(offset),
         ..shape
     });
     let has_rhs_comment = if let Some(offset) = lhs.find_last_uncommented("=") {
@@ -2407,24 +2399,26 @@ fn parse_float_symbol(symbol: &str) -> Result<FloatSymbolParts<'_>, &'static str
     if integer_len == 0 {
         return Err("invalid float literal");
     }
-    let (integer_part, mut rest) = symbol.split_at(integer_len);
+    let (integer_part, mut rest) =
+        symbol.split_at_checked(integer_len).ok_or("invalid float literal")?;
     let mut fractional_part = None;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let len = digits(after_dot);
-        if len > 0 {
-            fractional_part = Some(&after_dot[..len]);
+        let (fraction, remaining) = after_dot
+            .split_at_checked(digits(after_dot))
+            .ok_or("invalid float literal")?;
+        if !fraction.is_empty() {
+            fractional_part = Some(fraction);
         }
-        rest = &after_dot[len..];
+        rest = remaining;
     }
     let mut exponent = None;
-    if rest.starts_with(['e', 'E']) {
-        let sign = usize::from(rest[1..].starts_with(['+', '-']));
-        let len = digits(&rest[1 + sign..]);
-        if len == 0 {
+    if let Some(after_e) = rest.strip_prefix(['e', 'E']) {
+        let magnitude = after_e.strip_prefix(['+', '-']).unwrap_or(after_e);
+        if magnitude.is_empty() || digits(magnitude) != magnitude.len() {
             return Err("invalid float literal");
         }
-        exponent = Some(&rest[..1 + sign + len]);
-        rest = &rest[1 + sign + len..];
+        exponent = Some(rest);
+        rest = "";
     }
     if !rest.is_empty() {
         return Err("invalid float literal");

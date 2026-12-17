@@ -57,8 +57,6 @@ fn rewrite_pairs_one_line(
     shape: Shape,
     context: &RewriteContext<'_>,
 ) -> Option<String> {
-    assert!(list.list.len() >= 2, "Not a pair?");
-
     let mut result = String::new();
     let base_shape = shape.block();
 
@@ -126,9 +124,10 @@ fn rewrite_pairs_multiline(
     let indent_str = nested_shape.indent.to_string_with_newline(context.config);
     let mut result = String::new();
 
-    result.push_str(list.list[0].1.as_ref().map_err(|&err| err)?);
+    let (first, rest) = list.list.split_first().unknown_error()?;
+    result.push_str(first.1.as_ref().map_err(|&err| err)?);
 
-    for ((e, default_rw), s) in list.list[1..].iter().zip(list.separators.iter()) {
+    for ((e, default_rw), s) in rest.iter().zip(list.separators.iter()) {
         // The following test checks if we should keep two subexprs on the same
         // line. We do this if not doing so would create an orphan and there is
         // enough space to do so.
@@ -137,7 +136,7 @@ fn rewrite_pairs_multiline(
         } else {
             shape.used_width()
         };
-        if last_line_width(&result, context.config.tab_spaces()) + offset
+        if last_line_width(&result, context.config.tab_spaces()).saturating_add(offset)
             <= nested_shape.used_width()
         {
             // We must snuggle the next line onto the previous line to avoid an orphan.
@@ -187,7 +186,9 @@ where
 {
     let tab_spaces = context.config.tab_spaces();
     let lhs_overhead = match separator_place {
-        SeparatorPlace::Back => shape.used_width() + pp.prefix.len() + pp.infix.trim_end().len(),
+        SeparatorPlace::Back => shape.used_width()
+            .saturating_add(pp.prefix.len())
+            .saturating_add(pp.infix.trim_end().len()),
         SeparatorPlace::Front => shape.used_width(),
     };
     let lhs_shape = Shape {
@@ -200,7 +201,7 @@ where
 
     // Try to put both lhs and rhs on the same line.
     let rhs_orig_result = shape
-        .offset_left_opt(last_line_width(&lhs_result, tab_spaces) + pp.infix.len())
+        .offset_left_opt(last_line_width(&lhs_result, tab_spaces).saturating_add(pp.infix.len()))
         .and_then(|s| s.sub_width_opt(pp.suffix.len()))
         .and_then(|rhs_shape| rhs.rewrite_result(context, rhs_shape).ok());
 
@@ -216,9 +217,9 @@ where
                 .unwrap_or(false);
         if !rhs_result.contains('\n') || allow_same_line {
             let one_line_width = last_line_width(&lhs_result, tab_spaces)
-                + pp.infix.len()
-                + first_line_width(rhs_result)
-                + pp.suffix.len();
+                .saturating_add(pp.infix.len())
+                .saturating_add(first_line_width(rhs_result))
+                .saturating_add(pp.suffix.len());
             if one_line_width <= shape.width {
                 return Ok(format!(
                     "{}{}{}{}",
@@ -287,9 +288,10 @@ impl<'a> PairList<'a> {
     }
 
     fn can_rewrite_let_chain_single_line(&self) -> bool {
-        self.list.len() == 2
-            && is_ident_or_bool_lit(self.list[0].0)
-            && matches!(self.list[1].0.kind, ast::ExprKind::Let(..))
+        let [lhs, rhs] = self.list.as_slice() else {
+            return false;
+        };
+        is_ident_or_bool_lit(lhs.0) && matches!(rhs.0.kind, ast::ExprKind::Let(..))
     }
 
     fn flatten(expr: &'a ast::Expr, context: &RewriteContext<'_>, shape: Shape) -> Option<Self> {
@@ -334,7 +336,9 @@ impl<'a> PairList<'a> {
             }
         }
 
-        assert_eq!(list.len() - 1, separators.len());
+        if list.len() < 2 || list.len() - 1 != separators.len() {
+            return None;
+        }
         Some(PairList {
             list,
             separators,

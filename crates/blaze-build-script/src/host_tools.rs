@@ -291,8 +291,8 @@ fn top_level_keys<'t, 'a>(obj: &'t str) -> GuardedVec<'a, &'t str> using alloc: 
     let bytes = obj.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
             b'{' => {
                 depth += 1;
                 i += 1;
@@ -304,8 +304,8 @@ fn top_level_keys<'t, 'a>(obj: &'t str) -> GuardedVec<'a, &'t str> using alloc: 
             b'"' => {
                 let start = i + 1;
                 i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
+                while let Some(&next) = bytes.get(i) {
+                    match next {
                         b'\\' => i += 2,
                         b'"' => break,
                         _ => i += 1,

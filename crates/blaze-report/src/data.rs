@@ -130,7 +130,7 @@ fn span_of<A: Allocator + Clone>(name: &str, c: &Cursor<'_, '_, A>) -> Result<Sp
         "Took" => Span::Took(c.get()?),
         "Command" => Span::Command(c.get()?),
         "Strong" => Span::Strong(c.get()?),
-        _ => unreachable!("`span_of` is called with a name of `SPANS`, each of which has an arm"),
+        _ => return Err(c.invalid("Span", &ONE_VARIANT)),
     })
 }
 
@@ -186,17 +186,18 @@ impl<A: Allocator + Clone> ToValue<A> for Report {
         let mut finished = blaze_own::Vec::new_in(alloc.clone());
         for (visit, report, depth) in self.walk(alloc.clone()) {
             if let crate::Visit::Leave = visit {
+                if depth == 0 {
+                    break;
+                }
                 // Each completed subtree leaves one value, so this report owns the
                 // last causes.len() values, already in the order they were declared.
-                let causes = finished.split_off(finished.len() - report.causes.len());
+                let causes = finished.split_off(finished.len().saturating_sub(report.causes.len()));
                 let value = report.value_with_causes(Value::List(causes), alloc.clone());
-                if depth == 0 {
-                    return value;
-                }
                 finished.push(value);
             }
         }
-        unreachable!("a report walk always leaves its root")
+        // The remaining values are precisely the root's immediate causes.
+        self.value_with_causes(Value::List(finished), alloc)
     }
 }
 

@@ -223,29 +223,48 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             }
             None => Err(Why::Number(Field::Size)),
         };
-        let out = out.map_err(|why| {
-            // A failed header may have updated only part of the path index.
-            self.state = State::Failed(why);
-            self.error(why)
-        })?;
-        let event = match out {
-            Out::Need => None,
-            Out::End => Some(Event::End),
-            Out::Data { from, to, last } => Some(Event::Data { bytes: &input[from..to], last }),
-            Out::Entry => Some(Event::Entry(self.entry())),
-        };
-        Ok(Step { consumed: at, event })
+        let event = out.and_then(|out| match out {
+            Out::Need => Ok(None),
+            Out::End => Ok(Some(Event::End)),
+            Out::Data { from, to, last } => {
+                let bytes = input.get(from..to).ok_or(Why::Truncated)?;
+                Ok(Some(Event::Data { bytes, last }))
+            }
+            Out::Entry => {
+                let path = core::str::from_utf8(&self.path).map_err(|_| Why::Path(PathWhy::NotUtf8))?;
+                let kind = match self.tag {
+                    Tag::File => Kind::File,
+                    Tag::Dir => Kind::Dir,
+                    Tag::Symlink => Kind::Symlink {
+                        target: target_text(&self.target)?,
+                        resolved: target_text(&self.resolved)?,
+                    },
+                    Tag::HardLink => Kind::HardLink { target: target_text(&self.resolved)? },
+                };
+                Ok(Some(Event::Entry(Entry { path, kind, size: self.size, mode: self.mode, mtime: self.mtime })))
+            }
+        });
+        match event {
+            Ok(event) => Ok(Step { consumed: at, event }),
+            Err(why) => {
+                // A failed header may have updated only part of the path index.
+                self.state = State::Failed(why);
+                Err(self.error(why))
+            }
+        }
     }
 
     fn advance(&mut self, input: &[u8], at: &mut usize) -> Result<Out, Why> {
         loop {
-            let rest = &input[*at..];
+            let rest = input.get(*at..).ok_or(Why::Truncated)?;
             match self.state {
                 State::End => return Ok(Out::End),
                 State::Failed(why) => return Err(why),
                 State::Header | State::SecondZero => {
-                    let n = (BLOCK - self.have).min(rest.len());
-                    self.header[self.have..self.have + n].copy_from_slice(&rest[..n]);
+                    let space = self.header.get_mut(self.have..).ok_or(Why::Truncated)?;
+                    let n = space.len().min(rest.len());
+                    let bytes = rest.get(..n).ok_or(Why::Truncated)?;
+                    space.get_mut(..n).ok_or(Why::Truncated)?.copy_from_slice(bytes);
                     self.have += n;
                     *at += n;
                     if self.have < BLOCK {
@@ -253,14 +272,16 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                     }
                     self.have = 0;
                     // `offset` counts the input of earlier steps; this step's is `at`.
-                    self.entry_at = self.offset.checked_add(*at as u64).ok_or(Why::Number(Field::Size))? - BLOCK as u64;
+                    self.entry_at = self.offset.checked_add(*at as u64)
+                        .and_then(|end| end.checked_sub(BLOCK as u64))
+                        .ok_or(Why::Number(Field::Size))?;
                     if let Some(out) = self.header()? {
                         return Ok(out);
                     }
                 }
                 State::Meta { kind, left, pad } => {
                     let n = (left as usize).min(rest.len());
-                    self.meta.try_extend_from_slice(&rest[..n]).map_err(Why::Alloc)?;
+                    self.meta.try_extend_from_slice(rest.get(..n).ok_or(Why::Truncated)?).map_err(Why::Alloc)?;
                     *at += n;
                     if n as u64 == left {
                         self.state = State::Skip { left: pad };
@@ -292,7 +313,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                         true => State::Skip { left: pad },
                         false => State::Body { left: left - n as u64, pad },
                     };
-                    return Ok(Out::Data { from, to: from + n, last });
+                    return Ok(Out::Data { from, to: *at, last });
                 }
             }
         }
@@ -495,27 +516,17 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
                 _ if val.contains(&0) => return Err(Why::PaxRecord),
                 _ => {}
             }
-            data = &data[len..];
+            data = data.get(len..).ok_or(Why::PaxRecord)?;
         }
         if !global {
             self.pending = Some(fields);
         }
         Ok(())
     }
+}
 
-    fn entry(&self) -> Entry<'_> {
-        // Every path and target here passed `normalize` or `syntax`, which refuse non-UTF-8.
-        fn text(bytes: &[u8]) -> &str {
-            core::str::from_utf8(bytes).expect("entry names passed UTF-8 validation")
-        }
-        let kind = match self.tag {
-            Tag::File => Kind::File,
-            Tag::Dir => Kind::Dir,
-            Tag::Symlink => Kind::Symlink { target: text(&self.target), resolved: text(&self.resolved) },
-            Tag::HardLink => Kind::HardLink { target: text(&self.resolved) },
-        };
-        Entry { path: text(&self.path), kind, size: self.size, mode: self.mode, mtime: self.mtime }
-    }
+fn target_text(bytes: &[u8]) -> Result<&str, Why> {
+    core::str::from_utf8(bytes).map_err(|_| Why::Target(PathWhy::NotUtf8))
 }
 
 impl<A: Allocator, P> PlantedReader<A, P> {
@@ -546,18 +557,19 @@ impl<A: Allocator, P> PlantedReader<A, P> {
 
 /// The bytes before the first NUL.
 fn cstring(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
+    bytes.split(|&b| b == 0).next().unwrap_or(bytes)
 }
 
 /// A number field: base-256 when its first byte has the top bit, else octal digits after
 /// spaces, ended by a NUL or space and then only those.
 pub(crate) fn number(field: &[u8], which: Field) -> Result<u64, Why> {
     let bad = Why::Number(which);
-    if field[0] & 0x80 != 0 {
-        if field[0] & 0x40 != 0 {
+    let (&first, rest) = field.split_first().ok_or(bad)?;
+    if first & 0x80 != 0 {
+        if first & 0x40 != 0 {
             return Err(bad);
         }
-        return field[1..].iter().try_fold(u64::from(field[0] & 0x7f), |n, &b| {
+        return rest.iter().try_fold(u64::from(first & 0x7f), |n, &b| {
             n.checked_mul(256).and_then(|n| n.checked_add(u64::from(b))).ok_or(bad)
         });
     }
@@ -591,17 +603,18 @@ fn decimal(bytes: &[u8]) -> Result<u64, Why> {
 
 /// One pax record at the start of `data`: its key, its value and its whole length.
 fn pax_record(data: &[u8]) -> Result<(&[u8], &[u8], usize), Why> {
-    let space = data.iter().position(|&b| b == b' ').ok_or(Why::PaxRecord)?;
-    let len = decimal(&data[..space]).map_err(|_| Why::PaxRecord)?;
+    let digits = data.split(|&b| b == b' ').next().ok_or(Why::PaxRecord)?;
+    let len = decimal(digits).map_err(|_| Why::PaxRecord)?;
     let len = usize::try_from(len).map_err(|_| Why::PaxRecord)?;
-    if len <= space + 1 || len > data.len() || data[len - 1] != b'\n' {
-        return Err(Why::PaxRecord);
-    }
-    let record = &data[space + 1..len - 1];
-    let eq = record.iter().position(|&b| b == b'=').ok_or(Why::PaxRecord)?;
-    let key = &record[..eq];
+    let record = data.get(digits.len()..len)
+        .and_then(|bytes| bytes.strip_prefix(b" "))
+        .and_then(|bytes| bytes.strip_suffix(b"\n"))
+        .ok_or(Why::PaxRecord)?;
+    let mut parts = record.splitn(2, |&b| b == b'=');
+    let key = parts.next().ok_or(Why::PaxRecord)?;
+    let value = parts.next().ok_or(Why::PaxRecord)?;
     if key.is_empty() || key.iter().any(|b| b.is_ascii_control() || *b == b' ') {
         return Err(Why::PaxRecord);
     }
-    Ok((key, &record[eq + 1..], len))
+    Ok((key, value, len))
 }

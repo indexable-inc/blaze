@@ -315,17 +315,16 @@ impl<'a> Finding<'a> {
         let mut n = 0;
         let (subject, given) = self.subject.args();
         let (cause, caused) = self.cause.map_or(([Arg::Count(0), Arg::Count(0)], 0), |cause| cause.args());
-        for arg in subject[..given].iter().chain(cause[..caused].iter()).chain(self.args.iter()) {
-            if n == MOST_ARGS {
-                return Err(SayError::Words(WordsError::Arguments { name: row.name, given: MOST_ARGS + 1, takes: row.args }));
-            }
-            args[n] = *arg;
+        let wrong_count = |given| SayError::Words(WordsError::Arguments { name: row.name, given, takes: row.args });
+        for arg in subject.iter().take(given).chain(cause.iter().take(caused)).chain(self.args.iter()) {
+            *args.get_mut(n).ok_or_else(|| wrong_count(n + 1))? = *arg;
             n += 1;
         }
         if n != usize::from(row.args) {
-            return Err(SayError::Words(WordsError::Arguments { name: row.name, given: n, takes: row.args }));
+            return Err(wrong_count(n));
         }
-        words::fill_args(out, row.headline, &args[..n]).map_err(|_| SayError::Write)
+        let filled = args.get(..n).ok_or_else(|| wrong_count(n))?;
+        words::fill_args(out, row.headline, filled).map_err(|_| SayError::Write)
     }
 
     /// The same finding with each text given by `keep`; a finding of its own arguments keeps
@@ -398,14 +397,16 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], DecodeError> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(DecodeError { at: self.at, what })?;
-        let taken = &self.bytes[self.at..end];
+        let error = DecodeError { at: self.at, what };
+        let end = self.at.checked_add(n).ok_or(error)?;
+        let taken = self.bytes.get(self.at..end).ok_or(error)?;
         self.at = end;
         Ok(taken)
     }
 
     fn byte(&mut self, what: &'static str) -> Result<u8, DecodeError> {
-        Ok(self.take(1, what)?[0])
+        let at = self.at;
+        self.take(1, what)?.first().copied().ok_or(DecodeError { at, what })
     }
 
     fn count(&mut self, what: &'static str) -> Result<u64, DecodeError> {

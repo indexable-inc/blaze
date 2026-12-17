@@ -36,6 +36,16 @@ pub(crate) trait ConfigType: Sized {
         Ok(())
     }
 
+    fn parse_override(key: &str, text: &str) -> Option<Self>
+    where
+        Self: FromStr,
+    {
+        match text.parse::<Self>() {
+            Ok(value) if value.validate(key).is_ok() => Some(value),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
     /// The option's value as TOML in `alloc`, for `--print-config`.
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm>;
 }
@@ -109,7 +119,7 @@ impl fmt::Display for Refusal {
             Refusal::NotUnsigned(n) => write!(f, "expected an unsigned integer, found {n}"),
             Refusal::ZeroTabWidth => f.write_str("tab width must be positive"),
             Refusal::WhitespaceTooLarge(n) => {
-                write!(f, "{n} leaves no room for a newline in a source file")
+                write!(f, "{n} exceeds the formatter's whitespace or width limit")
             }
             Refusal::NotSigned(n) => write!(f, "{n} is past a signed integer of this platform"),
             Refusal::UnknownVariant { found, allowed } => {
@@ -211,12 +221,15 @@ impl ConfigType for usize {
     }
 
     fn validate(&self, key: &str) -> Result<(), Refusal> {
-        // Indent divides by tab_spaces. Vertical spacing adds one terminating
-        // newline. Both must fit in a String and the formatter's u32 BytePos.
+        // Bound generated whitespace per indent or gap. Widths are budgets,
+        // and need room for a newline in both a String and a u32 BytePos.
         let limit = (u32::MAX as usize).min(isize::MAX as usize);
         match key {
             "tab_spaces" if *self == 0 => Err(Refusal::ZeroTabWidth),
-            "tab_spaces" | "blank_lines_lower_bound" if *self >= limit => {
+            "tab_spaces" | "blank_lines_lower_bound" if *self > u16::MAX as usize => {
+                Err(Refusal::WhitespaceTooLarge(*self))
+            }
+            "max_width" | "comment_width" | "doc_comment_code_block_width" if *self >= limit => {
                 Err(Refusal::WhitespaceTooLarge(*self))
             }
             "blank_lines_upper_bound" if *self == usize::MAX => Err(Refusal::WhitespaceTooLarge(*self)),
@@ -531,6 +544,9 @@ macro_rules! create_config {
         impl<'a> ConfigSetter<'a> {
             $(
             pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
+                if value.validate(stringify!($i)).is_err() {
+                    return;
+                }
                 (self.0).$i.2 = value;
                 self.0.refresh_option(stringify!($i));
             }
@@ -542,6 +558,9 @@ macro_rules! create_config {
         impl<'a> CliConfigSetter<'a> {
             $(
             pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
+                if value.validate(stringify!($i)).is_err() {
+                    return;
+                }
                 (self.0).$i.2 = value;
                 (self.0).$i.4 = true;
                 self.0.refresh_option(stringify!($i));
@@ -658,8 +677,7 @@ macro_rules! create_config {
                 match key {
                     $(
                         stringify!($i) => {
-                            val.parse::<<$ty as StyleEditionDefault>::ConfigType>()
-                                .is_ok_and(|value| value.validate(key).is_ok())
+                            <<$ty as StyleEditionDefault>::ConfigType>::parse_override(key, val).is_some()
                         }
                     )+
                         _ => false,
@@ -694,24 +712,16 @@ macro_rules! create_config {
                 }
             }
 
+            /// Invalid overrides leave the configuration unchanged. Call
+            /// `is_valid_key_val` first when a diagnostic is needed.
             pub fn override_value(&mut self, key: &str, val: &str)
             {
                 match key {
                     $(
                         stringify!($i) => {
-                            let value = val.parse::<<$ty as StyleEditionDefault>::ConfigType>()
-                                .expect(
-                                    &format!(
-                                        "Failed to parse override for {} (\"{}\") as a {}",
-                                        stringify!($i),
-                                        val,
-                                        stringify!(<$ty as StyleEditionDefault>::ConfigType)
-                                    )
-                                );
-
-                            value.validate(key).unwrap_or_else(|why| {
-                                panic!("Invalid override for {key}: {why}")
-                            });
+                            let Some(value) = <<$ty as StyleEditionDefault>::ConfigType>::parse_override(key, val) else {
+                                return;
+                            };
 
                             // Users are currently allowed to set unstable
                             // options/variants via the `--config` options override.
@@ -725,7 +735,7 @@ macro_rules! create_config {
                             self.$i.2 = value;
                         }
                     )+
-                    _ => panic!("Unknown config key in override: {}", key)
+                    _ => return,
                 }
 
                 self.refresh_option(key);

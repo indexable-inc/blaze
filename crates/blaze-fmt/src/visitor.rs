@@ -134,9 +134,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             // If the statement is empty, just skip over it. Before that, make sure any comment
             // snippet preceding the semicolon is picked up.
             let snippet = self.snippet(mk_sp(self.last_pos, stmt.span().lo()));
-            let original_starts_with_newline = snippet
-                .find(|c| c != ' ')
-                .map_or(false, |i| starts_with_newline(&snippet[i..]));
+            let original_starts_with_newline = starts_with_newline(snippet.trim_start_matches(' '));
             let snippet = snippet.trim();
             if !snippet.is_empty() {
                 // FIXME(calebcartwright 2021-01-03) - This exists strictly to maintain legacy
@@ -313,20 +311,16 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                         self.push_str(" ");
                         // put the first line of the comment on the same line as the
                         // block's last line
-                        match sub_slice.find('\n') {
+                        match sub_slice.split_once('\n') {
                             None => {
                                 self.push_str(&sub_slice);
                             }
-                            Some(offset) if offset + 1 == sub_slice.len() => {
-                                self.push_str(&sub_slice[..offset]);
-                            }
-                            Some(offset) => {
-                                let first_line = &sub_slice[..offset];
+                            Some((first_line, "")) => self.push_str(first_line),
+                            Some((first_line, other_lines)) => {
                                 self.push_str(first_line);
                                 self.push_str(&self.block_indent.to_string_with_newline(config));
 
                                 // put the other lines below it, shaping it as needed
-                                let other_lines = &sub_slice[offset + 1..];
                                 let comment_str =
                                     rewrite_comment(other_lines, false, comment_shape, config);
                                 match comment_str {
@@ -338,8 +332,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     } else {
                         if comment_on_same_line {
                             // 1 = a space before `//`
-                            let offset_len = 1 + last_line_width(&self.buffer, config.tab_spaces())
-                                .saturating_sub(self.block_indent.width());
+                            let offset_len = last_line_width(&self.buffer, config.tab_spaces())
+                                .saturating_sub(self.block_indent.width())
+                                .saturating_add(1);
                             match comment_shape
                                 .visual_indent(offset_len)
                                 .sub_width_opt(offset_len)
@@ -404,17 +399,20 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         let indent = self.block_indent;
         let block;
         let rewrite = match fk {
-            visit::FnKind::Fn(_, _, ast::Fn { body: Some(b), .. }) => {
+            visit::FnKind::Fn(_, vis, function) => {
+                let Some(b) = &function.body else {
+                    return self.push_rewrite(s, None);
+                };
                 block = b;
                 self.rewrite_fn_before_block(
                     indent,
                     ident,
-                    &FnSig::from_fn_kind(&fk, fd, defaultness),
+                    &FnSig::from_fn(function, vis, fd, defaultness),
                     mk_sp(s.lo(), b.span.lo()),
                 )
             }
-            visit::FnKind::Fn(_, _, ast::Fn { body: None, .. }) | visit::FnKind::Closure(..) => {
-                unreachable!()
+            visit::FnKind::Closure(..) => {
+                return self.push_rewrite(s, None);
             }
         };
 
@@ -433,7 +431,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 FnBraceStyle::NextLine => {
                     self.push_str(&self.block_indent.to_string_with_newline(self.config))
                 }
-                FnBraceStyle::None => unreachable!(),
+                FnBraceStyle::None => (),
             }
             self.last_pos = source!(self, block.span).lo();
         } else {
@@ -471,11 +469,8 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             // to process only the attributes in the current file.
             ast::ItemKind::Mod(..) if is_mod_decl(item) => {
                 filtered_attrs = filter_inline_attrs(&item.attrs, item.span());
-                // Assert because if we should skip it should be caught by
-                // the above case.
-                assert!(!self.visit_attrs(&filtered_attrs, ast::AttrStyle::Outer));
                 attrs = &filtered_attrs;
-                true
+                !self.visit_attrs(attrs, ast::AttrStyle::Outer)
             }
             ast::ItemKind::Static(..)
             | ast::ItemKind::Const(..)
@@ -528,15 +523,16 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 }
                 ast::ItemKind::ExternCrate(..) => {
                     let rw = rewrite_extern_crate(&self.get_context(), item, self.shape());
-                    let span = if attrs.is_empty() {
-                        item.span
-                    } else {
-                        mk_sp(attrs[0].span.lo(), item.span.hi())
-                    };
+                    let span = attrs.first().map_or(item.span, |attr| {
+                        mk_sp(attr.span.lo(), item.span.hi())
+                    });
                     self.push_rewrite(span, rw.ok());
                 }
-                ast::ItemKind::Struct(..) | ast::ItemKind::Union(..) => {
-                    self.visit_struct(&StructParts::from_item(item));
+                ast::ItemKind::Struct(ident, ref generics, ref def) => {
+                    self.visit_struct(&StructParts::from_item(item, "struct ", ident, generics, def));
+                }
+                ast::ItemKind::Union(ident, ref generics, ref def) => {
+                    self.visit_struct(&StructParts::from_item(item, "union ", ident, generics, def));
                 }
                 ast::ItemKind::Enum(ident, ref generics, ref def) => {
                     self.visit_enum(ident, &item.vis, def, generics, item.span);
@@ -552,8 +548,11 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     self.format_missing_with_indent(source!(self, item.span).lo());
                     self.format_foreign_mod(foreign_mod, item.span);
                 }
-                ast::ItemKind::Static(..) | ast::ItemKind::Const(..) => {
-                    self.visit_static(&StaticParts::from_item(item));
+                ast::ItemKind::Static(ref s) => {
+                    self.visit_static(&StaticParts::from_static(item, s));
+                }
+                ast::ItemKind::Const(ref c) => {
+                    self.visit_static(&StaticParts::from_const(item, c));
                 }
                 ast::ItemKind::ConstBlock(ast::ConstBlockItem {
                     id: _,
@@ -675,7 +674,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             AssocTraitItem => visit::AssocCtxt::Trait,
             // There is no difference between trait and inherent assoc item formatting
             AssocImplItem => visit::AssocCtxt::Impl { of_trait: false },
-            Item | ForeignItem => unreachable!(),
+            Item | ForeignItem => return self.push_rewrite(ai.span, None),
         };
         // TODO(calebcartwright): Not sure the skip spans are correct
         let skip_span = ai.span;
@@ -760,7 +759,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         let (span, rewrite) = match macro_style(mac, &self.get_context()) {
             Delimiter::Bracket | Delimiter::Parenthesis if MacroPosition::Item == pos => {
                 let search_span = mk_sp(mac.span().hi(), self.snippet_provider.end_pos());
-                let hi = self.snippet_provider.span_before(search_span, ";");
+                let Some(hi) = self.snippet_provider.opt_span_before(search_span, ";") else {
+                    return self.push_rewrite(mac.span(), None);
+                };
                 let target_span = mk_sp(mac.span().lo(), hi + BytePos(1));
                 let rewrite = rewrite.map(|rw| {
                     if !rw.ends_with(';') {
@@ -874,7 +875,10 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     pub(crate) fn snippet(&'b self, span: Span) -> &'a str {
-        self.opt_snippet(span).unwrap()
+        self.opt_snippet(span).unwrap_or_else(|| {
+            self.report.add_parsing_error();
+            ""
+        })
     }
 
     // Returns true if we should skip the following item.
@@ -916,11 +920,11 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         }
 
         let attrs: Vec<_> = attrs.iter().filter(|a| a.style == style).cloned().collect();
-        if attrs.is_empty() {
+        let (Some(first), Some(last)) = (attrs.first(), attrs.last()) else {
             return false;
-        }
+        };
 
-        let span = mk_sp(attrs[0].span.lo(), attrs[attrs.len() - 1].span.hi());
+        let span = mk_sp(first.span.lo(), last.span.hi());
         if out_of_file_lines_range!(self, span) {
             return false;
         }
@@ -932,7 +936,10 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
     }
 
     fn is_unknown_rustfmt_attr(&self, segments: &[ast::PathSegment]) -> bool {
-        if segments[0].ident.to_string() != "rustfmt" {
+        let Some(first) = segments.first() else {
+            return false;
+        };
+        if first.ident.to_string() != "rustfmt" {
             return false;
         }
         !is_skip_attr(segments)
@@ -957,7 +964,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             } else {
                 self.visit_items_with_reordering(&items);
                 include_empty_semi = false;
-                stmts = &stmts[items.len()..];
+                stmts = stmts.get(items.len()..).unwrap_or_default();
             }
         }
     }
@@ -1020,11 +1027,11 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
 
     pub(crate) fn format_separate_mod(&mut self, m: &Module<'_>, end_pos: BytePos) {
         self.block_indent = Indent::empty();
-        let skipped = self.visit_attrs(m.attrs(), ast::AttrStyle::Inner);
-        assert!(
-            !skipped,
-            "Skipping module must be handled before reaching this line."
-        );
+        if self.visit_attrs(m.attrs(), ast::AttrStyle::Inner) {
+            self.push_str(self.snippet(self.next_span(end_pos)));
+            self.last_pos = end_pos;
+            return;
+        }
         self.walk_mod_items(&m.items);
         self.format_missing_with_indent(end_pos);
     }

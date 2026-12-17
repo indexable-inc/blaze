@@ -183,7 +183,7 @@ pub struct Profile {
     sites: [AtomicPtr<Site>; MOST_SITES],
     refused_sites: AtomicU64,
     /// Entries refused by the recorder.
-    unrecorded: AtomicU64,
+    pub(crate) unrecorded: AtomicU64,
     /// Process-wide unique id assigned lazily to each [`crate::capture::Capture`] instance so the
     /// thread-local lane cache never aliases a dropped & reused `Capture` address.
     pub(crate) next_capture_id: AtomicU64,
@@ -491,10 +491,12 @@ pub fn unrecorded() -> u64 {
 /// The bit a span id's lane starts at: lanes are under 2^12, entries under 2^51.
 const LANE_SHIFT: u32 = 51;
 
-/// The span id of entry `n` of `lane`. Neither component may spill into the other's bits.
+/// The span id of entry `n` of `lane`. Zero denotes an unrepresentable id.
 #[inline(always)]
 pub const fn span_id(lane: u32, n: u64) -> u64 {
-    assert!((lane as usize) < crate::ring::MOST_LANES && n < 1 << LANE_SHIFT, "span id out of range");
+    if lane as usize >= crate::ring::MOST_LANES || n >= 1 << LANE_SHIFT {
+        return 0;
+    }
     (lane as u64 + 1) << LANE_SHIFT | n
 }
 
@@ -745,9 +747,7 @@ pub fn decode(words: [u64; WORDS]) -> Entry {
             },
         },
         kind::TEXT if (1..=16).contains(&tag) => {
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&w1.to_le_bytes());
-            bytes[8..].copy_from_slice(&w2.to_le_bytes());
+            let bytes = (u128::from(w2) << 64 | u128::from(w1)).to_le_bytes();
             Entry::Text { len: tag, bytes }
         }
         kind::CPU => Entry::Cpu { tick: w1, cpu_ns: w2 },
@@ -770,8 +770,8 @@ impl Text<'_> {
         if self.len == 0 {
             return;
         }
-        let low = u64::from_le_bytes(*self.chunk.first_chunk::<8>().expect("16-byte text chunk"));
-        let high = u64::from_le_bytes(*self.chunk.last_chunk::<8>().expect("16-byte text chunk"));
+        let bits = u128::from_le_bytes(self.chunk);
+        let (low, high) = (bits as u64, (bits >> 64) as u64);
         push_part(self.config, &THREAD, &[head(kind::TEXT, self.len as u8, 0, 0), low, high]);
         self.chunk = [0; 16];
         self.len = 0;
@@ -786,8 +786,8 @@ impl fmt::Write for Text<'_> {
             take -= 1;
         }
         self.cut = self.cut.saturating_add((text.len() - take) as u64);
-        for &byte in &text.as_bytes()[..take] {
-            self.chunk[self.len] = byte;
+        for byte in text.bytes().take(take) {
+            *self.chunk.get_mut(self.len).ok_or(fmt::Error)? = byte;
             self.len += 1;
             self.kept += 1;
             if self.len == 16 {

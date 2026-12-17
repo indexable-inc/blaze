@@ -145,7 +145,7 @@ fn write_low(bytes: &mut [u8], width: usize, index: usize, value: u64) {
     }
 }
 
-fn select_high(bytes: &[u8], mut rank: usize) -> usize {
+fn select_high(bytes: &[u8], mut rank: usize) -> Option<usize> {
     for (i, chunk) in bytes.chunks(8).enumerate() {
         let mut word = read_word(chunk);
         let ones = word.count_ones() as usize;
@@ -162,11 +162,11 @@ fn select_high(bytes: &[u8], mut rank: usize) -> usize {
                     bit += half;
                 }
             }
-            return bit;
+            return Some(bit);
         }
         rank -= ones;
     }
-    unreachable!("validated high bits contain every block rank")
+    None
 }
 
 fn zero_padding(bytes: &[u8], bits: usize) -> bool {
@@ -246,12 +246,15 @@ struct BlockView<'a> {
 }
 
 impl BlockView<'_> {
-    fn select(&self, index: usize) -> u64 {
-        if self.high.is_empty() {
-            return self.base + self.layout.stride * index as u64;
+    fn select(&self, index: usize) -> Option<u64> {
+        if index >= self.count {
+            return None;
         }
-        let upper = select_high(self.high, index) - index;
-        self.base + (((upper as u64) << self.layout.width) | low_at(self.low, self.layout.width, index))
+        if self.high.is_empty() {
+            return self.base.checked_add(self.layout.stride.checked_mul(index as u64)?);
+        }
+        let upper = select_high(self.high, index)?.checked_sub(index)?;
+        self.base.checked_add(((upper as u64) << self.layout.width) | low_at(self.low, self.layout.width, index))
     }
 
     fn validate(&self, last: u64) -> Result<(), Error> {
@@ -376,7 +379,7 @@ impl<'a> EliasFanoView<'a> {
         if index >= self.len {
             return None;
         }
-        Some(self.block(index / BLOCK).select(index % BLOCK))
+        self.block(index / BLOCK).select(index % BLOCK)
     }
 
     /// First (index, value) with value >= target, including the first duplicate.
@@ -403,13 +406,13 @@ impl<'a> EliasFanoView<'a> {
         right = block.count;
         while left < right {
             let mid = left + (right - left) / 2;
-            if block.select(mid) < target {
+            if block.select(mid)? < target {
                 left = mid + 1;
             } else {
                 right = mid;
             }
         }
-        Some((b * BLOCK + left, block.select(left)))
+        Some((b * BLOCK + left, block.select(left)?))
     }
 }
 

@@ -115,8 +115,8 @@ impl Cell<'_> {
     pub(crate) fn text(&self) -> &str {
         match &self.show {
             Show::Str(s) => s,
-            Show::Spaces(n) => &"        "[..usize::from(*n).min(8)],
-            Show::Esc(bytes, len) => core::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("?"),
+            Show::Spaces(n) => "        ".get(..usize::from(*n)).unwrap_or("        "),
+            Show::Esc(bytes, len) => escape_text(bytes, *len),
         }
     }
 
@@ -181,15 +181,20 @@ pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
     }
     // `\u{` hex `}`: at most 10 bytes.
     buf[..3].copy_from_slice(b"\\u{");
-    let mut len = 3;
     let digits = (32 - cp.leading_zeros()).div_ceil(4).max(1);
-    for at in (0..digits).rev() {
-        buf[len] = blaze_hex::digit(((cp >> (at * 4)) & 0xf) as u8);
-        len += 1;
+    let hex = (0..digits).rev().map(|at| blaze_hex::digit(((cp >> (at * 4)) & 0xf) as u8));
+    for (slot, byte) in buf.iter_mut().skip(3).zip(hex.chain(core::iter::once(b'}'))) {
+        *slot = byte;
     }
-    buf[len] = b'}';
-    len += 1;
-    (buf, len as u8, len as u32)
+    let len = 4 + digits;
+    (buf, len as u8, len)
+}
+
+fn escape_text(bytes: &[u8; 12], len: u8) -> &str {
+    match bytes.get(..usize::from(len)) {
+        Some(text) => core::str::from_utf8(text).unwrap_or("?"),
+        None => "?",
+    }
 }
 
 /// `\xNN` for a byte that is not UTF-8.
@@ -222,24 +227,15 @@ pub(crate) fn push_cells<'t>(
             Plant::Clean | Plant::LoudNames | Plant::WideOffByOne => width,
         });
     };
-    let mut done = 0;
-    while done < bytes.len() {
-        let (valid, bad) = match core::str::from_utf8(&bytes[done..]) {
-            Ok(text) => (text, 0),
-            Err(error) => {
-                let valid = core::str::from_utf8(&bytes[done..done + error.valid_up_to()]).unwrap_or("");
-                (valid, error.error_len().unwrap_or(bytes.len() - done - error.valid_up_to()))
-            }
-        };
-        let mut offset = done;
-        for cluster in blaze_unicode::graphemes(valid) {
+    let mut offset = 0;
+    for chunk in bytes.utf8_chunks() {
+        for cluster in blaze_unicode::graphemes(chunk.valid()) {
             let byte = at_byte(offset);
             let class = class_of(byte);
             if cluster.chars().any(|c| c == '\t' || needs_escape(c)) {
                 // Split: each character its own cell, so a control inside a cluster is seen.
-                let mut inner = offset;
-                for c in cluster.chars() {
-                    let byte = at_byte(inner);
+                for (inner, c) in cluster.char_indices() {
+                    let byte = at_byte(offset + inner);
                     if c == '\t' {
                         let width = TAB - col % TAB;
                         push(cells, &mut col, byte, Show::Spaces(width as u8), width, class);
@@ -247,11 +243,10 @@ pub(crate) fn push_cells<'t>(
                         let (buf, len, width) = escape(c, unicode);
                         push(cells, &mut col, byte, Show::Esc(buf, len), width, Class::Escape);
                     } else {
-                        let text = &valid[inner - done..inner - done + c.len_utf8()];
+                        let Some(text) = cluster.get(inner..inner + c.len_utf8()) else { return col };
                         let width = blaze_unicode::str_width(text) as u32;
                         push(cells, &mut col, byte, Show::Str(text), width, class);
                     }
-                    inner += c.len_utf8();
                 }
             } else {
                 let width = blaze_unicode::str_width(cluster) as u32;
@@ -259,11 +254,10 @@ pub(crate) fn push_cells<'t>(
             }
             offset += cluster.len();
         }
-        done += valid.len();
-        for _ in 0..bad {
-            let (buf, len, width) = escape_byte(bytes[done]);
-            push(cells, &mut col, at_byte(done), Show::Esc(buf, len), width, Class::Escape);
-            done += 1;
+        for &byte in chunk.invalid() {
+            let (buf, len, width) = escape_byte(byte);
+            push(cells, &mut col, at_byte(offset), Show::Esc(buf, len), width, Class::Escape);
+            offset += 1;
         }
     }
     col
@@ -491,7 +485,7 @@ impl<'o, 'a> Pen<'o, 'a> {
                     self.cols = self.cols.saturating_add(1);
                 } else if needs_escape(c) {
                     let (buf, len, width) = escape(c, self.caps.unicode);
-                    self.out.str(core::str::from_utf8(&buf[..usize::from(len)]).unwrap_or("?"));
+                    self.out.str(escape_text(&buf, len));
                     self.cols = self.cols.saturating_add(width);
                 } else {
                     self.out.char(c);
@@ -563,7 +557,7 @@ impl<'o, 'a> Pen<'o, 'a> {
                 self.end();
             }
             if self.cols == 0 {
-                self.spaces(indent.min(width - cols) as u32);
+                self.spaces(indent.min(width.saturating_sub(cols)) as u32);
             } else if !line.is_empty() {
                 self.spaces(padding);
             }
@@ -649,7 +643,7 @@ pub(crate) fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
             osc.char_indices()
                 .find_map(|(at, c)| match c {
                     '\x07' => Some(at + 3),
-                    '\x1b' if osc[at..].starts_with("\x1b\\") => Some(at + 4),
+                    '\x1b' if osc.get(at..)?.starts_with("\x1b\\") => Some(at + 4),
                     _ => None,
                 })
                 .unwrap_or(text.len())
@@ -658,7 +652,7 @@ pub(crate) fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
         } else {
             text.find('\x1b').unwrap_or(text.len())
         };
-        let (chunk, rest) = text.split_at(len);
+        let (chunk, rest) = text.split_at_checked(len)?;
         text = rest;
         Some(chunk)
     })
@@ -714,7 +708,8 @@ fn row(text: &str, room: usize) -> (usize, usize) {
         let next = width + blaze_unicode::str_width(cluster);
         if next > room && end > 0 {
             let cut = gap.unwrap_or(end);
-            let resume = text.len() - text[cut..].trim_start().len();
+            let Some(tail) = text.get(cut..) else { return (text.len(), text.len()) };
+            let resume = text.len() - tail.trim_start().len();
             return (cut, resume);
         }
         space = blank;
@@ -758,8 +753,9 @@ pub(crate) fn styled_rows(
         emit("", 0);
         room = rest;
     }
-    loop {
-        let (len, advance) = row(&plain[start..], room);
+    'rows: while let Some(tail) = plain.as_str().get(start..) {
+        let (len, advance) = row(tail, room);
+        let Some(cells) = tail.get(..len) else { break };
         let end = start + len;
         let last = start + advance == plain.len();
         line.clear();
@@ -777,7 +773,8 @@ pub(crate) fn styled_rows(
             }
             let _ = escapes.next();
             let pos = offset.clamp(start, end);
-            line.push_str(&plain[at..pos]);
+            let Some(part) = plain.as_str().get(at..pos) else { break 'rows };
+            line.push_str(part);
             line.push_str(seq);
             at = pos;
             if seq.starts_with("\x1b[") && seq.ends_with('m') {
@@ -798,7 +795,8 @@ pub(crate) fn styled_rows(
                 link = if matches!(uri, "\x07" | "\x1b\\") { "" } else { seq };
             }
         }
-        line.push_str(&plain[at..end]);
+        let Some(part) = plain.as_str().get(at..end) else { break };
+        line.push_str(part);
         if !active.is_empty() || !replay_style {
             line.push_str("\x1b[0m");
         }
@@ -809,7 +807,6 @@ pub(crate) fn styled_rows(
             }
         }
         if len > 0 || last {
-            let cells = &plain[start..end];
             let cols = blaze_unicode::str_width(cells);
             if cols <= room {
                 emit(&line, cols);

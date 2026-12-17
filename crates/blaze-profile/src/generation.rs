@@ -425,18 +425,17 @@ pub fn canonicalize_dir_path(raw: &str) -> Result<String, ProfileError> using al
         }
     }
 
-    let (prefix_len, is_windows_drive) = if bytes[0] == b'/' {
+    let (prefix_len, drive) = if raw.starts_with('/') {
         // Reject literal backslashes inside POSIX paths to avoid cross-platform separator aliasing.
         if bytes.contains(&b'\\') {
             return Err(ProfileError::InvalidPath);
         }
-        (1usize, false)
-    } else if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-    {
-        (3usize, true)
+        (1usize, None)
+    } else if let [letter, b':', b'/' | b'\\', ..] = bytes {
+        if !letter.is_ascii_alphabetic() {
+            return Err(ProfileError::InvalidPath);
+        }
+        (3usize, Some(letter.to_ascii_uppercase()))
     } else {
         if raw == ".." || raw.starts_with("../") || raw.starts_with("..\\") {
             return Err(ProfileError::PathTraversal);
@@ -449,8 +448,8 @@ pub fn canonicalize_dir_path(raw: &str) -> Result<String, ProfileError> using al
         |s| s.drop_with(alloc),
     );
 
-    if is_windows_drive {
-        let upper = bytes[0].to_ascii_uppercase();
+    let is_windows_drive = drive.is_some();
+    if let Some(upper) = drive {
         out.try_push(char::from(upper))?;
         out.try_push(':')?;
         out.try_push('/')?;
@@ -458,7 +457,7 @@ pub fn canonicalize_dir_path(raw: &str) -> Result<String, ProfileError> using al
         out.try_push('/')?;
     }
 
-    let rest = &raw[prefix_len..];
+    let rest = raw.get(prefix_len..).ok_or(ProfileError::InvalidPath)?;
     if rest.is_empty() {
         return Ok(LinearGuard::dismiss(out));
     }
@@ -513,13 +512,9 @@ fn validate_canonical_path(canonical: &str) -> Result<(), ProfileError> {
             return Err(ProfileError::InvalidPath);
         }
     }
-    let (prefix_len, is_windows_drive) = if bytes[0] == b'/' {
+    let (prefix_len, is_windows_drive) = if canonical.starts_with('/') {
         (1usize, false)
-    } else if bytes.len() >= 3
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1] == b':'
-        && bytes[2] == b'/'
-    {
+    } else if matches!(bytes, [b'A'..=b'Z', b':', b'/', ..]) {
         (3usize, true)
     } else {
         if canonical == ".." || canonical.starts_with("../") {
@@ -528,7 +523,7 @@ fn validate_canonical_path(canonical: &str) -> Result<(), ProfileError> {
         return Err(ProfileError::InvalidPath);
     };
 
-    let rest = &canonical[prefix_len..];
+    let rest = canonical.get(prefix_len..).ok_or(ProfileError::InvalidPath)?;
     if rest.is_empty() {
         return Ok(());
     }
@@ -555,7 +550,7 @@ fn parent_canonical_dir(canonical: &str) -> Option<&str> {
     let bytes = canonical.as_bytes();
     let root_len = if bytes.first() == Some(&b'/') {
         1usize
-    } else if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' {
+    } else if matches!(bytes, [b'A'..=b'Z', b':', b'/', ..]) {
         3usize
     } else {
         return None;
@@ -564,11 +559,7 @@ fn parent_canonical_dir(canonical: &str) -> Option<&str> {
         return None;
     }
     let sep_pos = canonical.rfind('/')?;
-    if sep_pos < root_len {
-        Some(&canonical[..root_len])
-    } else {
-        Some(&canonical[..sep_pos])
-    }
+    canonical.get(..root_len.max(sep_pos))
 }
 
 /// Immutable append-only generation log with O(1) atomic generation pointer flips and
@@ -845,7 +836,7 @@ impl<'id> GenerationLog<'id> {
         branch: Branch,
     ) -> Result<usize, ProfileError> using alloc: Alloc<'_> {
         let [left, right] = branch.children.map(|i| self.nodes.as_slice()[i]);
-        let bit = u16::try_from(branch.bit).expect("bounded identifier").to_le_bytes();
+        let bit = u16::try_from(branch.bit).map_err(|_| ProfileError::InvalidName)?.to_le_bytes();
         self.write_node(reuse, Node {
             hash: generation_hash(
                 b"BZEX01.radix.branch",
@@ -881,11 +872,12 @@ impl<'id> GenerationLog<'id> {
             if branch.bit >= split {
                 break;
             }
-            path[depth] = i;
+            *path.get_mut(depth).ok_or(ProfileError::InvalidName)? = i;
             depth += 1;
             current = Some(branch.children[side(name, branch.bit)]);
         }
 
+        let mut ancestors = path.get(..depth).ok_or(ProfileError::InvalidName)?;
         let mut child = if let Some(app_hash) = value {
             let reuse = current.filter(|&i| split == KEY_BITS && i >= start);
             let first = if let Some(i) = reuse {
@@ -913,20 +905,22 @@ impl<'id> GenerationLog<'id> {
             if split == KEY_BITS {
                 leaf
             } else {
-                let mut children = [current.expect("split requires an existing subtree"); 2];
+                let mut children = [current.ok_or(ProfileError::WireUnsortedBindings)?; 2];
                 children[side(name, split)] = leaf;
                 self.branch(None, Branch { bit: split, children })?
             }
         } else {
-            if depth == 0 {
+            let Some((&parent_index, rest)) = ancestors.split_last() else {
                 return Ok((None, true));
-            }
-            depth -= 1;
-            let parent = self.nodes.as_slice()[path[depth]].branch.expect("branch path");
+            };
+            ancestors = rest;
+            let parent = self.nodes.as_slice().get(parent_index)
+                .and_then(|node| node.branch).ok_or(ProfileError::WireUnsortedBindings)?;
             parent.children[1 - side(name, parent.bit)]
         };
-        for &i in path[..depth].iter().rev() {
-            let mut branch = self.nodes.as_slice()[i].branch.expect("branch path");
+        for &i in ancestors.iter().rev() {
+            let mut branch = self.nodes.as_slice().get(i)
+                .and_then(|node| node.branch).ok_or(ProfileError::WireUnsortedBindings)?;
             branch.children[side(name, branch.bit)] = child;
             child = self.branch((i >= start).then_some(i), branch)?;
         }

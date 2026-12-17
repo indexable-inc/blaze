@@ -597,6 +597,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             effects.push_segment(SegmentKind::Rows, LinearGuard::dismiss(bytes));
         }
         if self.buffers.dict.tasks() > 0 || self.buffers.dict.cells() > 0 {
+            DictBuilder::check_size(self.buffers.dict.tasks(), self.buffers.dict.cells())?;
             effects.push_segment(SegmentKind::Dict, with (alloc = alloc) { self.buffers.dict.encode(serial) });
         }
         let refs = &mut effects.buffers.segments;
@@ -621,6 +622,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
 /// serial, tree, summary and lines; the old segments stay readable until the caller deletes them
 /// after the new root is written.
 pub fn compact<'m>(last: &AnswerView<'_>, plant: Plant, alloc: Alloc<'m>) -> Result<Effects<'m>, AnswerError> {
+    DictBuilder::check_size(last.tasks(), last.cells())?;
     let serial = last.serial();
     let mut effects = Effects::new(serial, last.lines(), alloc);
     let mut dict = LinearGuard::new(DictBuilder::new(0, 0), |d: DictBuilder| d.drop_with(alloc));

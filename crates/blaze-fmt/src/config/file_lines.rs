@@ -30,17 +30,10 @@ pub enum FileName {
 impl From<crate::span::FileName> for FileName {
     fn from(name: crate::span::FileName) -> FileName {
         match name {
-            crate::span::FileName::Real(real) => {
-                if let Some(p) = real.into_local_path() {
-                    FileName::Real(p)
-                } else {
-                    // rustfmt does not remap filenames; the local path should always
-                    // remain accessible.
-                    unreachable!()
-                }
-            }
+            crate::span::FileName::Real(real) => FileName::Real(real.into_local_path().unwrap_or_default()),
             crate::span::FileName::Custom(ref f) if f == "stdin" => FileName::Stdin,
-            crate::span::FileName::Custom(name) => unreachable!("unexpected input name: {name}"),
+            // An unavailable source carries its diagnostic as a synthetic name.
+            crate::span::FileName::Custom(name) => FileName::Real(PathBuf::from(format!("<{name}>"))),
         }
     }
 }

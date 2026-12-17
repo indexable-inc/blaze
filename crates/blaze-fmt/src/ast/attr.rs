@@ -22,8 +22,15 @@ impl Attribute {
         }
     }
 
+    /// Non-normal attributes have no parsed item. Their empty path has no name.
     pub fn get_normal_item(&self) -> &AttrItem {
-        self.normal_item().unwrap_or_else(|| unreachable!())
+        static MISSING: AttrItem = AttrItem {
+            unsafety: Safety::Default,
+            path: Path { span: crate::span::DUMMY_SP, segments: Vec::new() },
+            args: AttrArgs::Empty,
+            span: crate::span::DUMMY_SP,
+        };
+        self.normal_item().unwrap_or(&MISSING)
     }
 }
 
@@ -53,11 +60,7 @@ impl AttributeExt for Attribute {
     }
 
     fn path_span(&self) -> Option<Span> {
-        match &self.kind {
-            AttrKind::Normal(attr) => Some(attr.item.path.span),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(_, _) => None,
-        }
+        Some(self.normal_item()?.path.span)
     }
 
     fn path_matches(&self, name: &[Symbol]) -> bool {
@@ -65,11 +68,7 @@ impl AttributeExt for Attribute {
     }
 
     fn is_word(&self) -> bool {
-        match &self.kind {
-            AttrKind::Normal(normal) => matches!(normal.item.args, AttrArgs::Empty),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => false,
-        }
+        self.normal_item().is_some_and(|item| matches!(item.args, AttrArgs::Empty))
     }
 
     /// Returns a list of meta items if the attribute is delimited with parenthesis:
@@ -99,11 +98,7 @@ impl AttributeExt for Attribute {
     /// #[attr("value")]
     /// ```
     fn value_str(&self) -> Option<Symbol> {
-        match &self.kind {
-            AttrKind::Normal(normal) => normal.item.value_str(),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => None,
-        }
+        self.normal_item()?.value_str()
     }
 
     /// Returns the documentation, its kind if this is a doc comment or a sugared doc comment
@@ -178,11 +173,7 @@ impl Attribute {
     }
 
     pub fn meta_kind(&self) -> Option<MetaItemKind> {
-        match &self.kind {
-            AttrKind::Normal(normal) => normal.item.meta_kind(),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => None,
-        }
+        self.normal_item()?.meta_kind()
     }
 }
 
@@ -263,8 +254,8 @@ impl AttrItem {
 impl MetaItem {
     /// For a single-segment meta item, returns its name; otherwise, returns `None`.
     pub fn ident(&self) -> Option<Ident> {
-        if let [PathSegment { ident, .. }] = self.path.segments[..] {
-            Some(ident)
+        if let [PathSegment { ident, .. }] = self.path.segments.as_slice() {
+            Some(*ident)
         } else {
             None
         }
@@ -383,7 +374,7 @@ impl MetaItem {
                     };
                     iter.next();
                 }
-                let span = span.with_hi(segments.last().unwrap().ident.span.hi());
+                let span = span.with_hi(segments.last()?.ident.span.hi());
                 Path { span, segments }
             }
             Some(TokenTree::Delimited(..) | TokenTree::Token(..)) | None => return None,

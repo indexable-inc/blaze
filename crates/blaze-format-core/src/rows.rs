@@ -59,16 +59,17 @@ pub fn prefix(key: &[u8]) -> u64 {
 
 /// [`prefix`] of `bytes[start..start + len]`, which lies inside `bytes`: read as one eight-byte
 /// load where `bytes` holds eight bytes from `start` (a short key's bytes past its end masked
-/// off), so a name in a string table costs no byte loop and no call. Panics where the range is
-/// not inside `bytes`, as indexing does.
+/// off), so a name in a string table costs no byte loop and no call. An invalid range has the
+/// empty prefix (zero). Validate the range separately before using the key.
 #[inline]
 pub fn prefix_in(bytes: &[u8], start: usize, len: usize) -> u64 {
-    let key = &bytes[start..start + len];
+    let Some(tail) = bytes.get(start..) else { return 0 };
+    let Some(key) = tail.get(..len) else { return 0 };
     if let Some(head) = key.first_chunk::<8>() {
         return u64::from_be_bytes(*head);
     }
     // `len` is below 8 here: the shift is below 64, and at 0 the mask keeps nothing.
-    match bytes[start..].first_chunk::<8>() {
+    match tail.first_chunk::<8>() {
         Some(eight) => u64::from_be_bytes(*eight) & !(u64::MAX >> (8 * len)),
         None => prefix(key),
     }
@@ -87,30 +88,34 @@ pub fn order_by_prefix(a_prefix: u64, a: &[u8], b_prefix: u64, b: &[u8]) -> Orde
 /// Keeping the span's top 32 bits makes the product fit in a u64. When bits are dropped,
 /// the shifted span is at least 2^31 and each operand loses less than one shifted unit.
 /// The ratio changes by less than 1 / 2^31, so for n < 2^32 the integer estimates differ
-/// by at most ceil(n / 2^32) + 1 rows.
+/// by at most ceil(n / 2^32) + 1 rows. An empty span gives zero and distances beyond
+/// the span give the upper endpoint.
 #[inline]
 pub fn interpolated_offset(distance: u64, span: u64, n: u32) -> u64 {
-    debug_assert!(span != 0 && distance <= span);
+    if span == 0 {
+        return 0;
+    }
+    let distance = distance.min(span);
     let shift = (u64::BITS - span.leading_zeros()).saturating_sub(u32::BITS);
     ((distance >> shift) * u64::from(n)) / (span >> shift)
-}
-
-/// The key of row `i` of `rows`: `key_len` bytes `key_at` bytes into it, rows `width` bytes
-/// each.
-#[inline]
-fn key_in(rows: &[u8], width: usize, key_at: usize, key_len: usize, i: usize) -> &[u8] {
-    let at = i * width + key_at;
-    &rows[at..at + key_len]
 }
 
 /// The row of `rows` whose key is `key` (`Ok`), or where a row of that key would go (`Err`):
 /// rows `width` bytes each, sorted by the `key.len()` bytes at `key_at` in each. `rows.len()` is
 /// a multiple of `width` and `key_at + key.len() <= width`, which the record's one check
-/// established. Two rows of one key: either is found.
+/// established. Two rows of one key: either is found. Invalid layouts return `Err(0)`.
 pub fn find_row(rows: &[u8], width: usize, key_at: usize, key: &[u8]) -> Result<usize, usize> {
-    debug_assert!(width > 0 && rows.len().is_multiple_of(width) && key_at + key.len() <= width);
+    if width == 0 || !rows.len().is_multiple_of(width)
+        || key_at.checked_add(key.len()).is_none_or(|end| end > width)
+    {
+        return Err(0);
+    }
     let n = rows.len() / width;
-    seek_from(0, n, 0, key, |i| key_in(rows, width, key_at, key.len(), i))
+    seek_from(0, n, 0, key, |i| {
+        // Each probe is below n, and the whole key fits its row by the layout check.
+        let at = i * width + key_at;
+        rows.get(at..at + key.len()).unwrap_or(&[])
+    })
 }
 
 /// `key`'s position among rows `lo..n` (`Ok`), or where it would go (`Err`), the `i`th row's key
@@ -126,9 +131,8 @@ pub fn seek_from<'a>(
     mut key_of: impl FnMut(usize) -> &'a [u8],
 ) -> Result<usize, usize> {
     let want = prefix(key);
-    debug_assert!(lo_prefix <= want, "a seek from prefix {lo_prefix:#x} for a key of {want:#x}");
     let (mut lo, mut hi) = (lo, n);
-    // Every row of `lo..hi` has a prefix in `least..=most`, and `least <= want <= most`.
+    // Clamp a stale lower bound so that `least <= want <= most` even for unordered keys.
     let (mut least, mut most) = (lo_prefix.min(want), u64::MAX);
     let mut guesses = 0;
     // The side the last probe moved, `Less` (`lo` moved up to it) or `Greater`.

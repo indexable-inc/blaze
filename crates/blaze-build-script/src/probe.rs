@@ -276,23 +276,21 @@ pub struct Known {
 /// The table's rows for `target`, sorted by key: each known probe's key as
 /// [`crate::probe_ask::Compile::key`] makes it for a probe of `target` with its arguments.
 ///
-/// Panics when a row's arguments are not a try-compile: they are fixed text, each row read by
-/// `pinned_rows_read_as_try_compiles` (tests.rs).
+/// Arguments that do not describe a try-compile contribute no answer. The shipped rows
+/// are checked by `pinned_rows_read_as_try_compiles` (tests.rs).
 pub fn pinned_rows<'a>(target: &str, known: &[Known]) -> GuardedVec<'a, Row> using alloc: Alloc<'a> {
-    let mut rows = GuardedVec::from_iter(known.iter().map(|k| pinned_row(target, k)));
+    let mut rows = GuardedVec::from_iter(known.iter().filter_map(|k| pinned_row(target, k)));
     rows.sort_unstable_by_key(|row| row.key);
     rows
 }
 
-fn pinned_row(target: &str, known: &Known) -> Row using alloc: Alloc<'_> {
+fn pinned_row(target: &str, known: &Known) -> Option<Row> using alloc: Alloc<'_> {
     let mut args = Scratch::with_capacity(known.args.len() + 1);
     args.extend_from_slice(known.args);
     args.push("-");
-    let key = match classify(&args[..], alloc) {
-        Ok(Ask::Compile(compile)) => compile.key(target, known.snippet.as_bytes()),
-        other => panic!("the pinned probe `{}` is not a try-compile: {other:?}", known.probe),
-    };
-    Row { key, accepted: known.accepted }
+    let Ok(Ask::Compile(compile)) = classify(args.as_slice(), alloc) else { return None };
+    let key = compile.key(target, known.snippet.as_bytes());
+    Some(Row { key, accepted: known.accepted })
 }
 
 /// The answers for the pinned nightly, sorted by key: [`pinned_rows`] of the known probes and
@@ -307,7 +305,8 @@ impl Table<'_> {
     pub const EMPTY: Table<'static> = Table { rows: &[] };
 
     pub fn answer(&self, key: &ContentId) -> Option<bool> {
-        self.rows.binary_search_by(|row| row.key.cmp(key)).ok().map(|at| self.rows[at].accepted)
+        let Ok(at) = self.rows.binary_search_by(|row| row.key.cmp(key)) else { return None };
+        self.rows.get(at).map(|row| row.accepted)
     }
 
     /// What the base key holds of the answers: the version text and the rows.

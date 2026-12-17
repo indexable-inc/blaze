@@ -825,6 +825,12 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
         if r.u32()? != 0 || minimum > (body - r.at) as u64 || generation == Generation::EMPTY {
             return None;
         }
+        // The decoded rows can be wider than their wire representation.
+        if core::alloc::Layout::array::<Placed>(files as usize).is_err()
+            || core::alloc::Layout::array::<FileName>(dirs as usize).is_err()
+        {
+            return None;
+        }
         let mut runs = Vec::with_capacity_in(files as usize, self.alloc);
         let mut head = Head {
             generation,
@@ -858,7 +864,12 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             head.dirs.push(name);
         }
         for _ in 0..free {
-            head.free.push(Run { at: DeviceAt(r.u64()?), cap: r.u64()? });
+            let (at, cap) = (r.u64()?, r.u64()?);
+            // Even a stale free map must describe addressable device ranges.
+            if at < self.limits.data_start().get() || at.checked_add(cap)? > self.limits.device_bytes {
+                return None;
+            }
+            head.free.push(Run { at: DeviceAt(at), cap });
         }
         Some(head)
     }

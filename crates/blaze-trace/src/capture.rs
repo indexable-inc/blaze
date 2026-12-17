@@ -45,7 +45,7 @@ impl Default for Counter {
 
 impl Clock for Counter {
     fn ticks(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed) + 1
+        self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 }
 
@@ -285,21 +285,25 @@ impl<A: Allocator + Copy> LocalLane<'_, A> {
 }
 
 #[inline]
-fn thread_id() -> u64 {
+fn thread_id() -> Option<u64> {
     let tid = crate::record::THREAD.capture_tid.get();
     if tid != 0 {
-        return tid;
+        return Some(tid);
     }
-    let fresh = fresh_id(&crate::record::PROFILE.next_thread_id);
+    let fresh = fresh_id(&crate::record::PROFILE.next_thread_id)?;
     crate::record::THREAD.capture_tid.set(fresh);
-    fresh
+    Some(fresh)
 }
 
 // Reusing an id could make a TLS cache hit point to a freed lane or another thread's stack.
-fn fresh_id(counter: &AtomicU64) -> u64 {
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .expect("trace identity space exhausted")
+fn fresh_id(counter: &AtomicU64) -> Option<u64> {
+    match counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) {
+        Ok(id) => Some(id),
+        Err(_) => {
+            crate::record::PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 /// The sink: [`crate::with_thread_sink`] it for the code under test, then read
@@ -374,7 +378,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         }
         let page = id.ilog2();
         let base = 1usize << page;
-        let slot = &self.handles[page as usize];
+        let slot = self.handles.get(page as usize)?;
         let mut raw = slot.load(Ordering::Acquire);
         if raw.is_null() && create {
             let mut counts = Vec::with_capacity_in(base, self.alloc);
@@ -395,35 +399,34 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
     }
 
     #[inline]
-    fn id(&self) -> u64 {
+    fn id(&self) -> Option<u64> {
         let cid = self.capture_id.load(Ordering::Relaxed);
         if cid != 0 {
-            return cid;
+            return Some(cid);
         }
-        let fresh = fresh_id(&crate::record::PROFILE.next_capture_id);
+        let fresh = fresh_id(&crate::record::PROFILE.next_capture_id)?;
         match self.capture_id.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => fresh,
-            Err(existing) => existing,
+            Ok(_) => Some(fresh),
+            Err(existing) => Some(existing),
         }
     }
 
     /// Returns this calling thread's private [`Lane`], creating and lock-free linking it once on
     /// first use. Hot path compares the capture id against a thread-local cached pointer.
     #[inline]
-    fn lane(&self) -> LocalLane<'_, A> {
-        let cid = self.id();
+    fn lane(&self) -> Option<LocalLane<'_, A>> {
+        let cid = self.id()?;
         let (cached_cid, cached_ptr) = crate::record::THREAD.capture_lane.get();
         if cached_cid == cid && !cached_ptr.is_null() {
             // SAFETY: `cid` uniquely identifies this live `&self` `Capture` (ids are never reused),
             // and this thread cached its own boxed Lane<A>, live until Capture::drop.
-            return LocalLane(unsafe { &*cached_ptr.cast::<Lane<A>>() });
+            return Some(LocalLane(unsafe { &*cached_ptr.cast::<Lane<A>>() }));
         }
-        LocalLane(self.lane_slow(cid))
+        Some(LocalLane(self.lane_slow(cid, thread_id()?)))
     }
 
     #[cold]
-    fn lane_slow(&self, cid: u64) -> &Lane<A> {
-        let tid = thread_id();
+    fn lane_slow(&self, cid: u64, tid: u64) -> &Lane<A> {
         let mut scanned = ptr::null_mut();
         let mut node: Option<Box<Lane<A>, A>> = None;
         let node_ptr = loop {
@@ -561,7 +564,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         match parent {
             Parent::Current => lane.current_entered(),
             Parent::Root => None,
-            Parent::Explicit(id) => Some(id.into_u64()),
+            Parent::Explicit(id) => (id.into_u64() != 0).then_some(id.into_u64()),
         }
     }
 
@@ -572,11 +575,20 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         fields: Vec<(&'static str, Kept<A>), A>,
         event: bool,
     ) -> u64 {
-        let lane = self.lane();
+        let Some(lane) = self.lane() else { return 0 };
         let start = self.clock.ticks();
-        let id = fresh_id(&self.next_id);
+        // Reserve only ids whose slot and handle page fit in addressable storage.
+        // Zero is never allocated and cannot close a real span.
+        let limit = (isize::MAX as usize / size_of::<Option<Captured<A>>>()) as u64;
+        let Ok(id) = self.next_id.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            if id <= limit { id.checked_add(1) } else { None }
+        }) else {
+            crate::record::PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        };
         if !event {
-            self.handle_count(id, true).expect("span id exceeds address space").store(1, Ordering::Release);
+            let Some(count) = self.handle_count(id, true) else { return 0 };
+            count.store(1, Ordering::Release);
         }
         let parent = Capture::<C, A>::parent(&lane, parent);
         let captured = Captured {
@@ -656,10 +668,13 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     }
 
     fn record(&self, span: &Id, values: &Record<'_>) {
+        if span.into_u64() == 0 {
+            return;
+        }
         let mut fields = self.gather();
         values.record(&mut fields);
-        let lane = self.lane();
-        let order = fresh_id(&self.next_update);
+        let Some(lane) = self.lane() else { return };
+        let Some(order) = fresh_id(&self.next_update) else { return };
         lane.push(Op::Record { id: span.into_u64(), order, fields: fields.fields }, self.alloc);
     }
 
@@ -679,7 +694,10 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
             }
         }
         let id = span.into_u64();
-        let lane = self.lane();
+        if id == 0 {
+            return;
+        }
+        let Some(lane) = self.lane() else { return };
         lane.push_entered(id, self.alloc);
         let pending = Pending(lane, id);
         pending.0.push(Op::Enter { id }, self.alloc);
@@ -687,18 +705,22 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     }
 
     fn exit(&self, span: &Id) {
-        let lane = self.lane();
+        if span.into_u64() == 0 {
+            return;
+        }
+        let Some(lane) = self.lane() else { return };
         lane.pop_entered(span.into_u64());
     }
 
     fn clone_span(&self, span: &Id) -> Id {
-        let count = self.handle_count(span.into_u64(), false).expect("cloning unknown trace span");
-        count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |refs| {
-                if refs == 0 { None } else { refs.checked_add(1) }
-            })
-            .expect("trace span closed or handle count exhausted");
-        *span
+        // An invalid clone must never release another handle on drop.
+        let Some(count) = self.handle_count(span.into_u64(), false) else { return Id::from_u64(0) };
+        match count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |refs| {
+            if refs == 0 { None } else { refs.checked_add(1) }
+        }) {
+            Ok(_) => *span,
+            Err(_) => Id::from_u64(0),
+        }
     }
 
     fn try_close(&self, span: Id) -> bool {
@@ -707,7 +729,8 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
             return false;
         }
         let tick = self.clock.ticks();
-        let lane = self.lane();
+        // The final handle is already released even if this thread cannot record the close.
+        let Some(lane) = self.lane() else { return true };
         lane.push(Op::Close { id: span.into_u64(), tick }, self.alloc);
         true
     }
@@ -718,11 +741,11 @@ mod tests {
     use super::*;
 
     #[test]
-    #[should_panic(expected = "trace identity space exhausted")]
     fn cache_ids_never_wrap() {
         let next = AtomicU64::new(u64::MAX - 1);
-        assert_eq!(fresh_id(&next), u64::MAX - 1);
-        fresh_id(&next);
+        assert_eq!(fresh_id(&next), Some(u64::MAX - 1));
+        assert_eq!(fresh_id(&next), None);
+        assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
     }
 
     /// Dropping a non-leaked `Capture` frees every per-thread lane and chunk cleanly, and a
@@ -744,6 +767,11 @@ mod tests {
             );
             let id = cap.new_span(&Attributes::new(&META, Parent::Root, &[]));
             cap.enter(&id);
+            let invalid = cap.clone_span(&Id::from_u64(u64::MAX));
+            cap.enter(&invalid);
+            assert_eq!(cap.lane().and_then(|lane| lane.current_entered()), Some(id.into_u64()));
+            cap.exit(&invalid);
+            assert!(!cap.try_close(invalid));
             cap.exit(&id);
             let clone = cap.clone_span(&id);
             assert!(!cap.try_close(id));

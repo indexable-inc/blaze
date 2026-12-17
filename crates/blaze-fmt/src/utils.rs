@@ -34,7 +34,7 @@ pub(crate) fn rewrite_ident<'a>(context: &'a RewriteContext<'_>, ident: symbol::
 pub(crate) fn extra_offset(text: &str, shape: Shape) -> usize {
     match text.rfind('\n') {
         // 1 for newline character
-        Some(idx) => text.len().saturating_sub(idx + 1 + shape.used_width()),
+        Some(idx) => text.len().saturating_sub(idx + 1).saturating_sub(shape.used_width()),
         None => text.len(),
     }
 }
@@ -49,12 +49,10 @@ pub(crate) fn format_visibility(
         VisibilityKind::Inherited => Cow::from(""),
         VisibilityKind::Restricted { ref path, .. } => {
             let Path { ref segments, .. } = **path;
-            let mut segments_iter = segments.iter().map(|seg| rewrite_ident(context, seg.ident));
-            if path.is_global() {
-                segments_iter
-                    .next()
-                    .expect("Non-global path in pub(restricted)?");
-            }
+            let segments_iter = segments
+                .iter()
+                .skip(usize::from(path.is_global()))
+                .map(|seg| rewrite_ident(context, seg.ident));
             let is_keyword = |s: &str| s == "crate" || s == "self" || s == "super";
             let path = segments_iter.collect::<Vec<_>>().join("::");
             let in_str = if is_keyword(&path) { "" } else { "in " };
@@ -91,10 +89,10 @@ fn format_restriction(
             shorthand,
         } => {
             let Path { ref segments, .. } = **path;
-            let mut segments_iter = segments.iter().map(|seg| rewrite_ident(context, seg.ident));
-            if path.is_global() && segments_iter.next().is_none() {
-                panic!("non-global path in {kw}(restricted)?");
-            }
+            let mut segments_iter = segments
+                .iter()
+                .skip(usize::from(path.is_global()))
+                .map(|seg| rewrite_ident(context, seg.ident));
             // FIXME use `segments_iter.intersperse("::").collect::<String>()` once
             // `#![feature(iter_intersperse)]` is re-stabilized.
             let path = crate::iter::IterExt::join(&mut segments_iter, "::");
@@ -253,7 +251,7 @@ pub(crate) fn first_line_width(s: &str) -> usize {
 pub(crate) fn last_line_width(s: &str, tab_spaces: usize) -> usize {
     let last_line = s.rsplitn(2, '\n').next().unwrap_or("");
     let (prefix_width, prefix_end) = get_prefix_space_width_and_end(last_line, tab_spaces);
-    prefix_width + unicode_str_width(&last_line[prefix_end..])
+    prefix_width.saturating_add(unicode_str_width(last_line.get(prefix_end..).unwrap_or_default()))
 }
 
 /// The total used width of the last line.
@@ -262,16 +260,13 @@ pub(crate) fn last_line_used_width(s: &str, offset: usize, tab_spaces: usize) ->
     if s.contains('\n') {
         last_line_width(s, tab_spaces)
     } else {
-        offset + unicode_str_width(s)
+        offset.saturating_add(unicode_str_width(s))
     }
 }
 
 #[inline]
 pub(crate) fn trimmed_last_line_width(s: &str) -> usize {
-    unicode_str_width(match s.rfind('\n') {
-        Some(n) => s[(n + 1)..].trim(),
-        None => s.trim(),
-    })
+    unicode_str_width(s.rsplit_once('\n').map_or(s, |(_, line)| line).trim())
 }
 
 #[inline]
@@ -298,7 +293,7 @@ fn is_skip(meta_item: &MetaItem) -> bool {
             path_str == skip_annotation().as_str() || path_str == depr_skip_annotation().as_str()
         }
         MetaItemKind::List(ref l) => {
-            meta_item.has_name(sym::cfg_attr) && l.len() == 2 && is_skip_nested(&l[1])
+            meta_item.has_name(sym::cfg_attr) && l.len() == 2 && l.last().is_some_and(is_skip_nested)
         }
         MetaItemKind::NameValue(_) => false,
     }
@@ -483,7 +478,7 @@ pub(crate) fn filtered_str_fits(
         }
         // A special check for the last line, since the caller may
         // place trailing characters on this line.
-        if last_line_width(snippet, tab_spaces) > shape.used_width() + shape.width {
+        if last_line_width(snippet, tab_spaces) > shape.used_width().saturating_add(shape.width) {
             return false;
         }
     }
@@ -711,8 +706,9 @@ pub(crate) fn trim_left_preserve_layout(
                     |&(trimmed, ref line, prefix_space_width)| match prefix_space_width {
                         _ if !trimmed => line.to_owned(),
                         Some(original_indent_width) => {
-                            let new_indent_width = indent.width()
-                                + original_indent_width.saturating_sub(min_prefix_space_width);
+                            let new_indent_width = indent.width().saturating_add(
+                                original_indent_width.saturating_sub(min_prefix_space_width),
+                            );
                             let new_indent = Indent::from_width(config, new_indent_width);
                             format!("{}{}", new_indent.to_string(config), line)
                         }
@@ -748,12 +744,12 @@ pub(crate) fn is_empty_line(s: &str) -> bool {
 }
 
 fn get_prefix_space_width_and_end(s: &str, tab_spaces: usize) -> (usize, usize) {
-    let mut width = 0;
+    let mut width = 0usize;
 
     for (i, c) in s.char_indices() {
         match c {
-            ' ' => width += 1,
-            '\t' => width += tab_spaces,
+            ' ' => width = width.saturating_add(1),
+            '\t' => width = width.saturating_add(tab_spaces),
             _ => return (width, i),
         }
     }
@@ -773,5 +769,5 @@ impl NodeIdExt for NodeId {
 /// rustfmt's width (unicode-width 0.1.14's), which takes a `\n` as no column where
 /// `blaze_unicode::str_width` takes it as one.
 pub(crate) fn unicode_str_width(s: &str) -> usize {
-    blaze_unicode::str_width(s) - s.bytes().filter(|it| *it == b'\n').count()
+    blaze_unicode::str_width(s).saturating_sub(s.bytes().filter(|it| *it == b'\n').count())
 }

@@ -244,7 +244,7 @@ pub fn validate_row_against_table<A: Allocator>(
         return Err(DbError::SchemaMismatch { reason: "row column count does not match table" });
     }
     for (idx, (col, val)) in table.columns.iter().zip(values.iter()).enumerate() {
-        let col_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        let col_idx = u32::try_from(idx).map_err(|_| DbError::IntegerOverflow)?;
         validate_value_for_column(val.as_value_ref(), col.storage, col.nullable, col_idx)?;
     }
     Ok(())

@@ -539,13 +539,13 @@ impl<'a> Outputs<'a> {
     /// The inline file `name` (relative to `OUT_DIR`); a stored one is [`Outputs::stored_file`].
     pub fn file(&self, name: &str) -> Option<&[u8]> {
         let at = self.files.binary_search_by(|f| f.name.as_str().cmp(name)).ok()?;
-        Some(&self.files[at].bytes)
+        Some(self.files.get(at)?.bytes.as_slice())
     }
 
     /// The stored file `name` (relative to `OUT_DIR`).
     pub fn stored_file(&self, name: &str) -> Option<&StoredFile<'a>> {
         let at = self.stored.binary_search_by(|f| f.name.as_str().cmp(name)).ok()?;
-        Some(&self.stored[at])
+        self.stored.get(at)
     }
 
     /// Append the record to a caller-provided capability buffer.
@@ -705,14 +705,14 @@ pub(crate) struct Cursor<'b> {
 
 impl<'b> Cursor<'b> {
     pub(crate) fn take(&mut self, n: usize) -> Result<&'b [u8], RecordError> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(RecordError::Short { at: self.at })?;
-        let taken = &self.bytes[self.at..end];
+        let end = self.at.checked_add(n).ok_or(RecordError::Short { at: self.at })?;
+        let taken = self.bytes.get(self.at..end).ok_or(RecordError::Short { at: self.at })?;
         self.at = end;
         Ok(taken)
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, RecordError> {
-        Ok(self.take(1)?[0])
+        self.take(1)?.first().copied().ok_or(RecordError::Short { at: self.at })
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32, RecordError> {
@@ -750,7 +750,7 @@ impl<'b> Cursor<'b> {
     }
 }
 
-/// The twelve sections' starts (after each count) and counts.
+/// The number of sections before the stored files.
 pub(crate) const SECTIONS: usize = 12;
 
 /// The domain of [`OutputsRef::crate_digest`]; a change to what it covers takes the next number.
@@ -761,16 +761,16 @@ pub const CRATE_VIEW: &str = "blaze v2 build-script crate view 2";
 pub struct OutputsRef<'b> {
     bytes: &'b [u8],
     out_dir: &'b str,
-    starts: [(usize, u32); SECTIONS],
-    /// The stored files' section: its start (after its count) and count.
-    stored_at: (usize, u32),
-    /// The C inputs' sections: the states, the requests' states, the bytes' entries; each its
+    /// Validated section bodies without the count prefix, paired with their counts.
+    sections: [(&'b [u8], u32); SECTIONS],
+    stored_section: (&'b [u8], u32),
+    /// The C inputs' sections: the states and the requests' states; each its
     /// start (after its count) and count. `c_blobs` is where the held bytes start.
     c_states: (usize, u32),
     c_at: (usize, u32),
     /// The process trees' section ([`CTree`]): its start (after its count) and count.
     c_trees: (usize, u32),
-    c_bytes: (usize, u32),
+    c_bytes: &'b [[u8; C_BYTES_ENTRY]],
     c_blobs: usize,
     /// Where its stored files' bytes are read; `None` until [`OutputsRef::with_area`].
     area: Option<&'b dyn StoredBytes>,
@@ -905,10 +905,10 @@ impl<'b> OutputsRef<'b> {
         if !out_dir.strip_prefix('/').is_some_and(valid_output_name) {
             return Err(RecordError::OutDir { at });
         }
-        let mut starts = [(0, 0); SECTIONS];
-        for (section, start) in starts.iter_mut().enumerate() {
+        let mut sections: [(&[u8], u32); SECTIONS] = [(&[], 0); SECTIONS];
+        for (section, body) in sections.iter_mut().enumerate() {
             let n = cur.u32()?;
-            *start = (cur.at, n);
+            let start = cur.at;
             let mut previous: Option<&str> = None;
             for _ in 0..n {
                 let at = cur.at;
@@ -919,9 +919,10 @@ impl<'b> OutputsRef<'b> {
                     previous = Some(name);
                 }
             }
+            *body = (bytes.get(start..cur.at).ok_or(RecordError::Short { at: start })?, n);
         }
         let n = cur.u32()?;
-        let stored_at = (cur.at, n);
+        let stored_at = cur.at;
         let mut previous: Option<&str> = None;
         for _ in 0..n {
             let at = cur.at;
@@ -931,6 +932,7 @@ impl<'b> OutputsRef<'b> {
             }
             previous = Some(name);
         }
+        let stored_section = (bytes.get(stored_at..cur.at).ok_or(RecordError::Short { at: stored_at })?, n);
         let n = cur.u32()?;
         let c_states = (cur.at, n);
         for _ in 0..n {
@@ -947,7 +949,7 @@ impl<'b> OutputsRef<'b> {
         }
         let count_at = cur.at;
         let n = cur.u32()?;
-        if n != starts[11].1 {
+        if n != sections[11].1 {
             return Err(RecordError::CInput { at: count_at });
         }
         let c_at = (cur.at, n);
@@ -963,7 +965,7 @@ impl<'b> OutputsRef<'b> {
         for _ in 0..n {
             let at = cur.at;
             let tree = c_tree_entry(bytes, &mut cur)?;
-            if tree.request >= starts[11].1 || last_request.is_some_and(|last| last >= tree.request)
+            if tree.request >= sections[11].1 || last_request.is_some_and(|last| last >= tree.request)
                 || !(tree.cwd == "/" || tree.cwd.strip_prefix('/').is_some_and(valid_output_name))
             {
                 return Err(RecordError::CInput { at });
@@ -978,12 +980,11 @@ impl<'b> OutputsRef<'b> {
             }
         }
         let n = cur.u32()?;
-        let c_bytes = (cur.at, n);
         // Walk the fixed-width index and the payload together. Verify each distinct
         // blob once, even if many states refer to it by digest.
         let mut index = cur;
         let size = (n as usize).checked_mul(C_BYTES_ENTRY).ok_or(RecordError::Short { at: cur.at })?;
-        cur.take(size)?;
+        let (c_bytes, _) = cur.take(size)?.as_chunks::<C_BYTES_ENTRY>();
         let c_blobs = cur.at;
         let mut last: Option<&[u8]> = None;
         for _ in 0..n {
@@ -1002,14 +1003,14 @@ impl<'b> OutputsRef<'b> {
         if cur.at != bytes.len() {
             return Err(RecordError::Trailing { at: cur.at });
         }
-        let opened = OutputsRef { bytes, out_dir, starts, stored_at, c_states, c_at, c_trees, c_bytes, c_blobs, area: None };
+        let opened = OutputsRef { bytes, out_dir, sections, stored_section, c_states, c_at, c_trees, c_bytes, c_blobs, area: None };
         let mut inline = opened.files().peekable();
         for file in opened.stored() {
             while inline.peek().is_some_and(|(name, _)| *name < file.name) {
                 let _ = inline.next();
             }
             if inline.peek().is_some_and(|(name, _)| *name == file.name) {
-                return Err(RecordError::OutDir { at: stored_at.0 });
+                return Err(RecordError::OutDir { at: stored_at });
             }
         }
         // Each snapshot has its bytes. Final names and inline files are both sorted.
@@ -1076,18 +1077,16 @@ impl<'b> OutputsRef<'b> {
 
     /// The held bytes of `digest`, by a search of the sorted entries.
     pub fn c_held(&self, digest: &[u8; 32]) -> Option<&'b [u8]> {
-        let (start, n) = self.c_bytes;
-        let entry = |at: usize| &self.bytes[start + at * C_BYTES_ENTRY..start + (at + 1) * C_BYTES_ENTRY];
-        let (mut lo, mut hi) = (0usize, n as usize);
+        let (mut lo, mut hi) = (0usize, self.c_bytes.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let one = entry(mid);
-            match one[..32].cmp(&digest[..]) {
+            let one = self.c_bytes.get(mid)?;
+            match one.first_chunk::<32>()?.cmp(digest) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => {
-                    let from = usize::try_from(u64::from_le_bytes(one[32..40].try_into().ok()?)).ok()?;
-                    let len = usize::try_from(u64::from_le_bytes(one[40..48].try_into().ok()?)).ok()?;
+                    let from = usize::try_from(u64::from_le_bytes(one.get(32..40)?.try_into().ok()?)).ok()?;
+                    let len = usize::try_from(u64::from_le_bytes(one.get(40..48)?.try_into().ok()?)).ok()?;
                     let start = self.c_blobs.checked_add(from)?;
                     return self.bytes.get(start..start.checked_add(len)?);
                 }
@@ -1140,15 +1139,9 @@ impl<'b> OutputsRef<'b> {
     pub fn crate_digest(&self) -> blaze_ids::ContentId {
         let mut hasher = blaze_ids::Hasher::new(CRATE_VIEW);
         hasher.part(self.out_dir.as_bytes());
-        for section in [0, 2, 10] {
-            let (start, n) = self.starts[section];
-            // A section's bytes run to the next section's count.
-            let end = self.starts[section + 1].0 - 4;
-            hasher.update(&n.to_le_bytes()).part(&self.bytes[start..end]);
+        for (body, n) in [self.sections[0], self.sections[2], self.sections[10], self.stored_section] {
+            hasher.update(&n.to_le_bytes()).part(body);
         }
-        // The stored files' section runs to the C inputs' first count.
-        let (start, n) = self.stored_at;
-        hasher.update(&n.to_le_bytes()).part(&self.bytes[start..self.c_states.0 - 4]);
         hasher.finish()
     }
 
@@ -1178,8 +1171,8 @@ impl<'b> OutputsRef<'b> {
 
     /// The stored files, sorted by name.
     pub fn stored(&self) -> impl Iterator<Item = StoredRef<'b>> + 'b {
-        let (at, n) = self.stored_at;
-        let mut cur = Cursor { bytes: self.bytes, at };
+        let (bytes, n) = self.stored_section;
+        let mut cur = Cursor { bytes, at: 0 };
         (0..n).map_while(move |_| stored_entry(&mut cur).ok())
     }
 
@@ -1191,8 +1184,8 @@ impl<'b> OutputsRef<'b> {
 
     /// The entries of `section`, which `open` checked.
     fn entries(&self, section: usize) -> impl Iterator<Item = Entry<'b>> + 'b {
-        let (at, n) = self.starts[section];
-        let mut cur = Cursor { bytes: self.bytes, at };
+        let (bytes, n) = self.sections[section];
+        let mut cur = Cursor { bytes, at: 0 };
         (0..n).map_while(move |_| entry(section, &mut cur).ok())
     }
 
@@ -1303,12 +1296,11 @@ impl<'b> OutputsRef<'b> {
             env.extend_from_iter(tree.env().map(|(a, b)| (own(a), own(b))));
             out.c_trees.push(CTree { request: tree.request, cwd: own(tree.cwd), env });
         }
-        let (start, n) = self.c_bytes;
-        for at in 0..n as usize {
-            let mut digest = [0u8; 32];
-            digest.copy_from_slice(&self.bytes[start + at * C_BYTES_ENTRY..start + at * C_BYTES_ENTRY + 32]);
-            if let Some(bytes) = self.c_held(&digest) {
-                out.hold_c_bytes(digest, bytes, alloc);
+        for entry in self.c_bytes {
+            if let Some(digest) = entry.first_chunk::<32>() {
+                if let Some(bytes) = self.c_held(digest) {
+                    out.hold_c_bytes(*digest, bytes, alloc);
+                }
             }
         }
         out

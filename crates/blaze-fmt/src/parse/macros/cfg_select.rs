@@ -140,7 +140,7 @@ impl CfgSelectArm {
         if b.stmts.len() != 1 || is_unsafe_block(b) || !self.expr.attrs.is_empty() {
             return None;
         }
-        let ast::StmtKind::Expr(e) = &b.stmts[0].kind else {
+        let ast::StmtKind::Expr(e) = &b.stmts.first()?.kind else {
             return None;
         };
         if !matches!(e.kind, ast::ExprKind::Block(..)) {

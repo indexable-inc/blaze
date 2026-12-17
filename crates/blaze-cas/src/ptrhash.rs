@@ -208,7 +208,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
             bytes[4..8].copy_from_slice(&(MIXER_TAG | seed).to_le_bytes());
             let mut holes = (0..keys.len()).filter(|&at| owner[at] == EMPTY);
             for (entry, &b) in bytes[HEADER + buckets..].chunks_exact_mut(remap_width).zip(&owner[keys.len()..]) {
-                let target = if b == EMPTY { 0 } else { holes.next().expect("one hole per occupied overflow slot") };
+                let target = if b == EMPTY { 0 } else { holes.next()? };
                 entry.copy_from_slice(&(target as u32).to_le_bytes()[..remap_width]);
             }
             return Some((Self { bytes }, hashes));

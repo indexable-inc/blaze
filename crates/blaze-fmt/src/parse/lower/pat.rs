@@ -110,9 +110,8 @@ impl Lower<'_> {
                 let fields: ThinVec<ast::Pat> = p.fields().map(|f| self.pat_val(f)).collect();
                 // `(p)` is a parenthesized pattern; `(p,)` and `(..)` are tuples.
                 let trailing_comma = p.syntax().child_token(T![,]).is_some();
-                if fields.len() == 1
-                    && !trailing_comma
-                    && !matches!(fields[0].kind, ast::PatKind::Rest)
+                if !trailing_comma
+                    && matches!(fields.as_slice(), [field] if !matches!(field.kind, ast::PatKind::Rest))
                 {
                     ast::PatKind::Paren(Box::new(
                         fields

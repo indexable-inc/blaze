@@ -191,12 +191,12 @@ impl StrftimeFormat {
         let mut out = StrftimeFormat { pieces: [StrftimePiece::Byte(0); MOST_DATE_FORMAT], len: 0 };
         let bytes = text.as_bytes();
         let mut at = 0;
-        while at < bytes.len() {
+        while let Some(&byte) = bytes.get(at) {
             if usize::from(out.len) == MOST_DATE_FORMAT {
                 return Err(Refused::DateFormatTooLong);
             }
-            let piece = if bytes[at] == b'%' {
-                let rest = &bytes[at + 1..];
+            let piece = if byte == b'%' {
+                let rest = bytes.get(at + 1..).ok_or(Refused::DateFormatTooLong)?;
                 let (spec, used) = match rest {
                     [b'Y', ..] => (StrftimePiece::Year, 1),
                     [b'm', ..] => (StrftimePiece::Month, 1),
@@ -219,9 +219,9 @@ impl StrftimeFormat {
                 spec
             } else {
                 at += 1;
-                StrftimePiece::Byte(bytes[at - 1])
+                StrftimePiece::Byte(byte)
             };
-            out.pieces[usize::from(out.len)] = piece;
+            *out.pieces.get_mut(usize::from(out.len)).ok_or(Refused::DateFormatTooLong)? = piece;
             out.len += 1;
         }
         Ok(out)
@@ -307,12 +307,12 @@ impl LogFormat {
         let mut out = LogFormat { pieces: [Piece::Byte(0); MOST_FORMAT], len: 0, terminated, date };
         let bytes = text.as_bytes();
         let mut at = 0;
-        while at < bytes.len() {
+        while let Some(&byte) = bytes.get(at) {
             if usize::from(out.len) == MOST_FORMAT {
                 return Err(Refused::FormatTooLong);
             }
-            let piece = if bytes[at] == b'%' {
-                let rest = &bytes[at + 1..];
+            let piece = if byte == b'%' {
+                let rest = bytes.get(at + 1..).ok_or(Refused::FormatTooLong)?;
                 let (placeholder, used) = match rest {
                     [b'c', b'I', ..] => (Placeholder::CommitterIsoStrict, 2),
                     [b'c', b'i', ..] => (Placeholder::CommitterIso, 2),
@@ -332,9 +332,9 @@ impl LogFormat {
                 Piece::Placeholder(placeholder)
             } else {
                 at += 1;
-                Piece::Byte(bytes[at - 1])
+                Piece::Byte(byte)
             };
-            out.pieces[usize::from(out.len)] = piece;
+            *out.pieces.get_mut(usize::from(out.len)).ok_or(Refused::FormatTooLong)? = piece;
             out.len += 1;
         }
         Ok(out)
@@ -447,8 +447,7 @@ fn log_args(args: &[&str], is_show: bool) -> Question {
     let mut format: Option<(&str, bool)> = None;
     let mut date: Option<Result<DateFormat, Refused>> = None;
     let mut at = 0;
-    while at < args.len() {
-        let arg = args[at];
+    while let Some(&arg) = args.get(at) {
         if !is_show && matches!(arg, "-1" | "-n1" | "-n=1" | "--max-count=1") {
             saw_limit_or_no_patch = true;
         } else if !is_show && arg == "-n" && args.get(at + 1) == Some(&"1") {
@@ -473,9 +472,10 @@ fn log_args(args: &[&str], is_show: bool) -> Question {
             });
         } else if let Some(mode) = arg.strip_prefix("--date=") {
             date = Some(DateFormat::parse(mode));
-        } else if arg == "--date" && at + 1 < args.len() {
+        } else if arg == "--date" {
             at += 1;
-            date = Some(DateFormat::parse(args[at]));
+            let Some(&mode) = args.get(at) else { return Question::Other };
+            date = Some(DateFormat::parse(mode));
         } else if arg == "HEAD" && !saw_head {
             saw_head = true;
         } else {
@@ -584,7 +584,7 @@ fn shell_words<'a>(command: &str) -> Option<GuardedVec<'a, GuardedString<'a>>> u
     let mut word = None;
     let mut rest = command;
     while let Some(c) = rest.chars().next() {
-        rest = &rest[c.len_utf8()..];
+        rest = rest.strip_prefix(c)?;
         match c {
             ' ' | '\t' => {
                 if let Some(done) = word.take() {
@@ -592,13 +592,12 @@ fn shell_words<'a>(command: &str) -> Option<GuardedVec<'a, GuardedString<'a>>> u
                 }
             }
             '\'' | '"' => {
-                let end = rest.find(c)?;
-                let part = &rest[..end];
+                let (part, tail) = rest.split_once(c)?;
                 if c == '"' && part.contains(IN_DOUBLE) {
                     return None;
                 }
                 word.get_or_insert_with(|| GuardedString::new_in(alloc)).push_str(part);
-                rest = &rest[end + 1..];
+                rest = tail;
             }
             c if SPECIAL.contains(&c) => return None,
             c => word.get_or_insert_with(|| GuardedString::new_in(alloc)).push(c),
@@ -811,6 +810,14 @@ impl Answer<'_> {
     }
 }
 
+/// Both log and date formats split UTF-8 at ASCII `%`, so each literal run is whole text.
+pub(crate) fn flush_literal(out: &mut CapString, run: &mut Scratch<'_, u8>) -> Result<(), Refused> using alloc: Alloc<'_> {
+    let text = core::str::from_utf8(run).map_err(|_| Refused::CannotAnswerYet)?;
+    out.push_str(text);
+    run.clear();
+    Ok(())
+}
+
 /// `question`, asked in `folder` (from the served tree's root), answered from `vcs`: a
 /// fetched source's commit, or the served tree's `.git` through `files`.
 pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl GitFiles) -> Result<Answer<'a>, Refused> using alloc: Alloc<'a> {
@@ -825,7 +832,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
         // The served files are exactly the commit's tree (digest-verified at fetch), and a
         // fetched source is checked out detached at the lock's commit.
         let hex = commit.hex();
-        let hex = core::str::from_utf8(&hex).expect("hex digits");
+        let hex = core::str::from_utf8(&hex).map_err(|_| Refused::Malformed(GitFile::Head))?;
         return match question {
             Question::Version => Ok(ok(VERSION)),
             Question::InsideWorkTree => Ok(ok("true")),
@@ -837,7 +844,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             Question::Status { .. } => Ok(ok("")),
             Question::Short { min_len } => {
                 let len = min_len.unwrap_or(FALLBACK_DEFAULT_ABBREV).clamp(4, 40);
-                Ok(ok(&hex[..len]))
+                Ok(ok(hex.get(..len).ok_or(Refused::Malformed(GitFile::Head))?))
             }
             Question::Log(Err(why)) => Err(why),
             // The record keeps the commit id, not the commit object (D54): git's own failure,
@@ -849,7 +856,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             // is 7 while the commit's objects number under 2^14.
             // Clean, as for `status`: no `-dirty` mark.
             Question::Describe { always: false, .. } => Ok(Answer { code: 128, stdout: GuardedString::new(), stderr: NO_NAMES }),
-            Question::Describe { always: true, .. } => Ok(ok(&hex[..FALLBACK_DEFAULT_ABBREV])),
+            Question::Describe { always: true, .. } => Ok(ok(hex.get(..FALLBACK_DEFAULT_ABBREV).ok_or(Refused::Malformed(GitFile::Head))?)),
             // A fetched source serves no `.git` folder to name: a script would read files under
             // it that are not there.
             Question::GitDir | Question::CommonDir | Question::Dirty | Question::Other => Err(Refused::CannotAnswerYet),
@@ -891,7 +898,8 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             let mut store = crate::git_objects::Store::open(&repo.common.0, files)?;
             let len = store.abbrev_min(&commit, min_len, files)?;
             let hex = commit.hex();
-            return Ok(ok(core::str::from_utf8(&hex[..len]).expect("hex")));
+            let prefix = hex.get(..len).ok_or(Refused::Malformed(GitFile::Head))?;
+            return Ok(ok(core::str::from_utf8(prefix).map_err(|_| Refused::Malformed(GitFile::Head))?));
         }
         Question::Log(Ok(format)) => {
             let commit = head_commit(&repo, files)?;
@@ -899,21 +907,16 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             return crate::git_objects::read_commit(&mut store, &commit, files, |parsed| with alloc = alloc {
                 let mut stdout = guard(CapString::new(), alloc);
                 let mut run = Scratch::new();
-                // The bytes between placeholders were cut from a `&str` at ASCII `%`: whole UTF-8.
-                let flush = |stdout: &mut CapString, run: &mut Scratch<'_, u8>| {
-                    with alloc = alloc { stdout.push_str(core::str::from_utf8(run).expect("cut at ASCII")) };
-                    run.clear();
-                };
                 for piece in format.pieces() {
                     match *piece {
                         Piece::Byte(byte) => run.push(byte),
                         Piece::Placeholder(which) => {
-                            flush(&mut stdout.0, &mut run);
-                            crate::git_objects::placeholder(&mut stdout.0, which, format.date(), parsed, &commit)?;
+                            flush_literal(&mut stdout.0, &mut run)?;
+                            crate::git_objects::placeholder(&mut stdout.0, &mut run, which, format.date(), parsed, &commit)?;
                         }
                     }
                 }
-                flush(&mut stdout.0, &mut run);
+                flush_literal(&mut stdout.0, &mut run)?;
                 // `format:` separates commits: no newline after the one commit; `tformat:`
                 // (`--format=`) ends it with one.
                 if format.terminated() {
@@ -943,7 +946,8 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             let mut store = crate::git_objects::Store::open(&repo.common.0, files)?;
             let len = store.abbrev(&commit, files)?;
             let hex = commit.hex();
-            let answer = ok(core::str::from_utf8(&hex[..len]).expect("hex"));
+            let prefix = hex.get(..len).ok_or(Refused::Malformed(GitFile::Head))?;
+            let answer = ok(core::str::from_utf8(prefix).map_err(|_| Refused::Malformed(GitFile::Head))?);
             if !dirty {
                 return Ok(answer);
             }
@@ -1017,8 +1021,8 @@ fn describe(args: &[&str]) -> Question {
     let mut always = false;
     let mut dirty = false;
     let mut at = 0;
-    while at < args.len() {
-        match args[at] {
+    while let Some(&arg) = args.get(at) {
+        match arg {
             "--always" => always = true,
             "--tags" => {}
             "--match" if at + 1 < args.len() => at += 1,

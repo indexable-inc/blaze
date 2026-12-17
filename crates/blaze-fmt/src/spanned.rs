@@ -53,8 +53,8 @@ impl Spanned for ast::Stmt {
             ast::StmtKind::Let(local) => local.span().lo(),
             ast::StmtKind::Item(item) => item.span().lo(),
             ast::StmtKind::Expr(expr) | ast::StmtKind::Semi(expr) => expr.span().lo(),
-            ast::StmtKind::MacCall(mac) if !mac.attrs.is_empty() => mac.attrs[0].span.lo(),
-            ast::StmtKind::MacCall(_) | ast::StmtKind::Empty => return self.span,
+            ast::StmtKind::MacCall(mac) => mac.attrs.first().map_or(self.span.lo(), |a| a.span.lo()),
+            ast::StmtKind::Empty => return self.span,
         };
         mk_sp(lo, self.span.hi())
     }
@@ -62,11 +62,7 @@ impl Spanned for ast::Stmt {
 
 impl Spanned for ast::Arm {
     fn span(&self) -> Span {
-        let lo = if self.attrs.is_empty() {
-            self.pat.span.lo()
-        } else {
-            self.attrs[0].span.lo()
-        };
+        let lo = self.attrs.first().map_or(self.pat.span.lo(), |a| a.span.lo());
         let hi = if let Some(body) = &self.body {
             body.span.hi()
         } else {
@@ -88,18 +84,14 @@ impl Spanned for ast::Param {
 
 impl Spanned for ast::GenericParam {
     fn span(&self) -> Span {
-        let lo = match self.kind {
-            _ if !self.attrs.is_empty() => self.attrs[0].span.lo(),
-            ast::GenericParamKind::Const { span, .. } => span.lo(),
-            ast::GenericParamKind::Lifetime | ast::GenericParamKind::Type { .. } => {
-                self.ident.span.lo()
-            }
-        };
-        let hi = if self.bounds.is_empty() {
-            self.ident.span.hi()
+        let lo = if let Some(attr) = self.attrs.first() {
+            attr.span.lo()
+        } else if let ast::GenericParamKind::Const { span, .. } = self.kind {
+            span.lo()
         } else {
-            self.bounds.last().unwrap().span().hi()
+            self.ident.span.lo()
         };
+        let hi = self.bounds.last().map_or(self.ident.span.hi(), |bound| bound.span().hi());
         let ty_hi = if let ast::GenericParamKind::Type {
             default: Some(ref ty),
         }

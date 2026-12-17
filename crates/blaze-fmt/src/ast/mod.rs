@@ -139,13 +139,13 @@ impl Path {
     /// Checks if this path is just a simple one-word `PATH` - i.e. the inverse of
     /// [`Path::from_ident`]
     pub fn is_single_argless_ident(&self) -> bool {
-        self.segments.len() == 1 && self.segments[0].args.is_none()
+        self.as_single_argless_ident().is_some()
     }
 
     /// The inverse of [`Path::from_ident`] - if this path is just a simple one-word `PATH`
     pub fn as_single_argless_ident(&self) -> Option<Ident> {
-        self.is_single_argless_ident()
-            .then(|| self.segments[0].ident)
+        let [segment] = self.segments.as_slice() else { return None };
+        segment.args.is_none().then_some(segment.ident)
     }
 }
 
@@ -159,7 +159,7 @@ impl Path {
 /// - `impl Iterator<Item = Symbol>`
 /// - `impl Iterator<Item = &Symbol>`
 ///
-/// Panics if `path` is empty or a segment after the first is `kw::PathRoot`.
+/// An empty path prints as an empty string.
 pub fn join_path_syms(path: impl IntoIterator<Item = impl Borrow<Symbol>>) -> String {
     join_path(path, |symbol: &Symbol| *symbol)
 }
@@ -176,15 +176,15 @@ fn join_path<T: Copy + fmt::Display>(
     use core::fmt::Write as _;
 
     let mut iter = path.into_iter();
-    let mut out = String::with_capacity(iter.size_hint().1.unwrap_or(1) * 8);
-    let first: T = *iter.next().unwrap().borrow();
+    let Some(first) = iter.next() else { return String::new() };
+    let first: T = *first.borrow();
+    let mut out = String::new();
     if name(&first) != kw::PathRoot {
-        write!(out, "{first}").unwrap();
+        let _ = write!(out, "{first}");
     }
     for segment in iter {
         let segment: T = *segment.borrow();
-        debug_assert_ne!(name(&segment), kw::PathRoot);
-        write!(out, "::{segment}").unwrap();
+        let _ = write!(out, "::{segment}");
     }
     out
 }
@@ -628,7 +628,7 @@ impl Pat {
     /// This is intended for use by diagnostics.
     pub fn to_ty(&self) -> Option<Box<Ty>> {
         let kind = match &self.kind {
-            PatKind::Missing => unreachable!(),
+            PatKind::Missing => return None,
             // In a type expression `_` is an inference variable.
             PatKind::Wild => TyKind::Infer,
             // An IDENT pattern with no binding mode would be valid as path to a type. E.g. `u32`.
@@ -2944,18 +2944,14 @@ impl FnDecl {
 
     /// Returns a splatted argument index, if any are present.
     pub fn splatted(&self) -> Option<u8> {
-        self.inputs.iter().enumerate().find_map(|(index, arg)| {
-            if index >= usize::from(Self::NO_SPLATTED_ARG_INDEX) {
-                // AST validation has already checked the splatted argument index is valid, so just
-                // ignore invalid indexes here.
-                None
-            } else {
+        (0..Self::NO_SPLATTED_ARG_INDEX)
+            .zip(&self.inputs)
+            .find_map(|(index, arg)| {
                 arg.attrs
                     .iter()
                     .any(|attr| attr.has_name(Symbol::intern("rustc_splat")))
-                    .then_some(u8::try_from(index).unwrap())
-            }
-        })
+                    .then_some(index)
+            })
     }
 }
 
@@ -3226,20 +3222,14 @@ pub struct UseTree {
 
 impl UseTree {
     /// If the `UseTree` is just an identifier, return that.
-    /// Panics if it's a glob (`*`) or a nested use tree.
+    /// A tree without an identifier returns an empty name at its trailing span.
     pub fn ident(&self) -> Ident {
+        let missing = || Ident::new(Symbol::new_static(""), self.hi_span());
         match self.kind {
             UseTreeKind::Simple(Some(rename)) => rename,
-            UseTreeKind::Simple(None) => {
-                self.prefix
-                    .segments
-                    .last()
-                    .expect("empty prefix in a simple import")
-                    .ident
-            }
-            UseTreeKind::Nested { .. } | UseTreeKind::Glob(_) => {
-                panic!("`UseTree::ident` can only be used on a simple import")
-            }
+            UseTreeKind::Simple(None) => self.prefix.segments.last()
+                .map_or_else(missing, |segment| segment.ident),
+            UseTreeKind::Nested { .. } | UseTreeKind::Glob(_) => missing(),
         }
     }
 
@@ -3896,7 +3886,7 @@ pub struct Delegation {
 
 impl Delegation {
     pub fn last_segment_span(&self) -> Span {
-        self.path.segments.last().unwrap().ident.span
+        self.path.segments.last().map_or(self.path.span, |segment| segment.ident.span)
     }
 }
 

@@ -243,11 +243,6 @@ fn rewrite_closure_block(
     context: &RewriteContext<'_>,
     shape: Shape,
 ) -> RewriteResult {
-    debug_assert!(
-        matches!(block.kind, ast::ExprKind::Block(..)),
-        "expected a block expression"
-    );
-
     Ok(format!(
         "{} {}",
         prefix,
@@ -351,7 +346,7 @@ fn rewrite_closure_fn_decl(
         prefix.push_str(&ret_str);
     }
     // 1 = space between `|...|` and body.
-    let extra_offset = last_line_width(&prefix, context.config.tab_spaces()) + 1;
+    let extra_offset = last_line_width(&prefix, context.config.tab_spaces()).saturating_add(1);
 
     Ok((prefix, extra_offset))
 }
@@ -384,7 +379,7 @@ pub(crate) fn rewrite_last_closure(
                     && is_simple_block(context, block, Some(&body.attrs))
                     && label.is_none() =>
             {
-                stmt_expr(&block.stmts[0]).unwrap_or(body)
+                block.stmts.first().and_then(stmt_expr).unwrap_or(body)
             }
             _ => body,
         };
