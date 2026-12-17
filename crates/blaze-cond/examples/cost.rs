@@ -174,13 +174,30 @@ fn predicates<'t>(text: &'t str, out: &mut CompactVec<(&'t str, bool)>) using al
 }
 
 /// The time from `from` to now on the monotonic clock.
-fn since(clock: &Clock, from: Instant) -> Duration {
-    clock.now().since(from).expect("the monotonic clock does not go back")
+fn since(clock: &Clock, from: Instant) -> Result<Duration, Error> {
+    clock.now().since(from).ok_or_else(|| Error::new("monotonic clock moved backwards"))
+}
+
+/// Converts a `u64` count to `f64` without numeric `as` casts.
+fn u64_f64(value: u64) -> f64 {
+    let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
+    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+/// Converts a `usize` count to `f64` without numeric `as` casts.
+fn usize_f64(value: usize) -> f64 {
+    u64_f64(u64::try_from(value).unwrap_or(u64::MAX))
+}
+
+/// Elapsed nanoseconds as `f64` without numeric `as` casts.
+fn duration_ns(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1e9
 }
 
 /// Nanoseconds from `start` to now, a `n`th each.
-fn ns(clock: &Clock, start: Instant, n: usize) -> f64 {
-    since(clock, start).as_nanos() as f64 / n.max(1) as f64
+fn ns(clock: &Clock, start: Instant, n: usize) -> Result<f64, Error> {
+    Ok(duration_ns(since(clock, start)?) / usize_f64(n.max(1)))
 }
 
 fn measure(cx: &Cx, out: &Out, clock: &Clock, src: &Dir<ReadOnly>, path: &str, mem: &Mem) -> Result<(), Error> {
@@ -254,11 +271,11 @@ using alloc: Alloc<'_>
         let c = cfg::lower(arena, e, &space, "krate", &mut bdd, &mut absent)?;
         conds.push(c);
     }
-    let lower_ns = ns(clock, start, exprs.len());
+    let lower_ns = ns(clock, start, exprs.len())?;
     let after = bdd.stats();
     let steps = after.steps - before.steps;
     let hits = after.hits - before.hits;
-    let step_ns = since(clock, start).as_nanos() as f64 / (steps + hits).max(1) as f64;
+    let step_ns = duration_ns(since(clock, start)?) / u64_f64((steps + hits).max(1));
 
     let mut distinct = conds;
     sort_unique(&mut distinct);
@@ -284,13 +301,13 @@ using alloc: Alloc<'_>
         let blob: &[u8] = arena.put_slice(bytes.as_slice());
         blobs.push(blob);
     }
-    let export_ns = ns(clock, start, distinct.len());
+    let export_ns = ns(clock, start, distinct.len())?;
     let mut fresh = Bdd::new_in(arena, space.len(), Limits { nodes: 1 << 22, cache_bits: 16 })?;
     let start = clock.now();
     for &blob in blobs.iter() {
         black_box(import(arena, &mut fresh, &space, blob)?);
     }
-    let import_ns = ns(clock, start, blobs.len());
+    let import_ns = ns(clock, start, blobs.len())?;
 
     // Keep every source, rotating a bounded window over destinations. Up to
     // 256 conditions this still measures every ordered pair, including self.
@@ -303,13 +320,13 @@ using alloc: Alloc<'_>
             implied += usize::from(bdd.implies(arena, a, b)?);
         }
     }
-    let implies_ns = ns(clock, start, pairs);
+    let implies_ns = ns(clock, start, pairs)?;
     let start = clock.now();
     let mut possible = 0usize;
     for &c in distinct.iter() {
         possible += usize::from(!bdd.disjoint(arena, c, valid)?);
     }
-    let feasible_ns = ns(clock, start, distinct.len());
+    let feasible_ns = ns(clock, start, distinct.len())?;
 
     // The longest condition, printed within valid.
     let mut cover = Cover::new();
@@ -327,7 +344,7 @@ using alloc: Alloc<'_>
             blaze_own::swap_linear(&mut widest, &mut printed);
         }
     }
-    print_ns += ns(clock, start, distinct.len());
+    print_ns += ns(clock, start, distinct.len())?;
 
     out.line(cx, format_args!("{short} ({path})"))?;
     out.line(
@@ -371,7 +388,7 @@ using alloc: Alloc<'_>
             bdd.nodes(),
             valid_nodes,
             bdd.bytes() / 1024,
-            total as f64 / distinct.len().max(1) as f64,
+            usize_f64(total) / usize_f64(distinct.len().max(1)),
             most
         ),
     )?;
@@ -435,7 +452,7 @@ using alloc: Alloc<'_>
         let b = pool[usize::try_from(rng.next() % 1000)?];
         black_box(if i % 2 == 0 { bdd.and(arena, a, b) } else { bdd.or(arena, a, b) }?);
     }
-    let el = since(clock, start);
+    let el = since(clock, start)?;
     let after = bdd.stats();
     let steps = after.steps - before.steps;
     let hits = after.hits - before.hits;
@@ -446,22 +463,22 @@ using alloc: Alloc<'_>
         let b = pool[usize::try_from(rng.next() % 1000)?];
         held += usize::from(bdd.implies(arena, a, b)?);
     }
-    let imp = since(clock, start);
+    let imp = since(clock, start)?;
     let start = clock.now();
     for i in 0..ops {
         black_box(bdd.restrict(arena, pool[i % 1000], Var::new(u16::try_from(i % usize::from(VARS))?), i & 1 == 1)?);
     }
-    let res = since(clock, start);
+    let res = since(clock, start)?;
     out.line(cx, format_args!("random over {VARS} variables: 1000 conditions in {nodes} nodes"))?;
     out.line(
         cx,
         format_args!(
             "  and/or: {:.2} M ops/s, {:.0} ns/op, {:.1} ite steps + {:.1} hits an op, {:.1} ns per step (a step that missed the cache, the hits' time in it); arena now {} nodes, {} MB",
-            ops as f64 / el.as_secs_f64().max(1e-9) / 1e6,
-            el.as_nanos() as f64 / ops as f64,
-            steps as f64 / ops as f64,
-            hits as f64 / ops as f64,
-            el.as_nanos() as f64 / steps.max(1) as f64,
+            usize_f64(ops) / el.as_secs_f64().max(1e-9) / 1e6,
+            duration_ns(el) / usize_f64(ops),
+            u64_f64(steps) / usize_f64(ops),
+            u64_f64(hits) / usize_f64(ops),
+            duration_ns(el) / u64_f64(steps.max(1)),
             bdd.nodes(),
             bdd.bytes() >> 20
         ),
@@ -470,8 +487,8 @@ using alloc: Alloc<'_>
         cx,
         format_args!(
             "  implies: {:.2} M ops/s ({held} of {ops} held); restrict: {:.2} M ops/s",
-            ops as f64 / imp.as_secs_f64().max(1e-9) / 1e6,
-            ops as f64 / res.as_secs_f64().max(1e-9) / 1e6
+            usize_f64(ops) / imp.as_secs_f64().max(1e-9) / 1e6,
+            usize_f64(ops) / res.as_secs_f64().max(1e-9) / 1e6
         ),
     )?;
     Ok(())

@@ -114,11 +114,19 @@ impl<'a, 's, S: Store> ActionReader<'a, 's, S> {
 // A verified segment can contain many records. Bind the index result to
 // the action's proved input before exposing any of its bytes.
 fn input_bytes<K: Kind, V: SegmentProof, H: Deref<Target = [u8]>>(input: &Holds<'_, K>, read: Read<V, H>) -> Result<H, ReadError> {
-    record::open(&read.bytes, &input.key()).map_err(|_| ReadError::Store(StoreError::Layout {
-        segment: read.from.segment(),
-        what: "action input does not open under its proved kind and key",
-        at: 0,
-    }))?;
+    record::open(&read.bytes, &input.key()).map_err(|error| {
+        use record::RecordError;
+        let (at, what) = match error {
+            RecordError::Format(error) => crate::format_location(error),
+            RecordError::Kind { .. } => (0, "action input kind mismatch"),
+            RecordError::Version { .. } => (0, "action input version mismatch"),
+            RecordError::Key { .. } => (0, "action input key mismatch"),
+            RecordError::Address { .. } => (0, "action input address mismatch"),
+            RecordError::Unsorted { .. } => (0, "action input rows out of order"),
+            RecordError::Malformed { what, .. } => (0, what),
+        };
+        ReadError::Store(StoreError::Layout { segment: read.from.segment(), what, at })
+    })?;
     Ok(read.bytes)
 }
 
@@ -127,7 +135,7 @@ fn input_bytes<K: Kind, V: SegmentProof, H: Deref<Target = [u8]>>(input: &Holds<
 fn a_verified_segment_cannot_substitute_another_action_input() {
     use crate::{kind::Body, proof, store::InProcess};
     use blaze_format::Aligned;
-    use std::alloc::Global;
+    use alloc::alloc::Global;
 
     let key = Key::<Body>::from_id(ContentId([1; 32]));
     let other = Key::<Body>::from_id(ContentId([2; 32]));
@@ -136,7 +144,10 @@ fn a_verified_segment_cannot_substitute_another_action_input() {
     proof::scope(|snap| {
         let input = proof::hit(snap, key, &bytes).unwrap().holds();
         let read = Read { bytes: &wrong[..], from: InProcess };
-        assert!(matches!(input_bytes(&input, read), Err(ReadError::Store(StoreError::Layout { .. }))));
+        assert!(matches!(
+            input_bytes(&input, read),
+            Err(ReadError::Store(StoreError::Layout { what: "action input key mismatch", .. }))
+        ));
     });
 }
 

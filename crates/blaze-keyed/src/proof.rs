@@ -124,15 +124,13 @@ impl<'s> Holds<'s, Certificate> {
 impl<'s, K: Kind> Holds<'s, K> {
     /// The record at `key` a held mark names (its manifest root, its surface): the mark was
     /// filed after every record it names, so they are in the store, and the mark's key covers
-    /// every input of them. No lookup each.
-    pub fn named_by(mark: &Holds<'s, Mark>, key: Key<K>) -> Holds<'s, K> {
-        let (manifest, surface) = mark.named.expect("a mark proof carries its named records");
-        assert!(
-            (TypeId::of::<K>() == TypeId::of::<UnitManifest>() && key.id() == manifest)
-                || (TypeId::of::<K>() == TypeId::of::<Surface>() && key.id() == surface),
-            "record is not named by this mark"
-        );
-        Holds { key, brand: mark.brand, named: None }
+    /// every input of them. Returns `None` unless both the kind and key match.
+    pub fn named_by(mark: &Holds<'s, Mark>, key: Key<K>) -> Option<Holds<'s, K>> {
+        let (manifest, surface) = mark.named?;
+        let kind = TypeId::of::<K>();
+        let matches = (kind == TypeId::of::<UnitManifest>() && key.id() == manifest)
+            || (kind == TypeId::of::<Surface>() && key.id() == surface);
+        matches.then_some(Holds { key, brand: mark.brand, named: None })
     }
 }
 
@@ -184,7 +182,8 @@ pub struct Hit<'s, 'b, K: Kind> {
 /// version, the full key). An equal key is not followed by any other check.
 pub fn hit<'s, 'b, K: Kind>(snap: Snapshot<'s>, key: Key<K>, bytes: &'b [u8]) -> Result<Hit<'s, 'b, K>, RecordError> {
     let root = record::open::<K>(bytes, &key)?;
-    let named = (root as &dyn Any).downcast_ref::<MarkRoot>().map(|mark| (mark.manifest, mark.surface));
+    let any: &dyn Any = root;
+    let named = any.downcast_ref::<MarkRoot>().map(|mark| (mark.manifest, mark.surface));
     Ok(Hit { holds: Holds { key, brand: snap.brand, named }, root, bytes })
 }
 
@@ -232,7 +231,7 @@ mod tests {
     use super::*;
     use crate::kind::Body;
     use blaze_format::Aligned;
-    use std::alloc::Global;
+    use alloc::alloc::Global;
 
     #[test]
     fn a_matching_tag_alone_cannot_certify_a_body() {
@@ -247,7 +246,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "record is not named by this mark")]
     fn a_mark_only_proves_its_own_surface() {
         let key = Key::<Mark>::from_id(ContentId([1; 32]));
         let manifest = ContentId([2; 32]);
@@ -256,8 +254,12 @@ mod tests {
         scope(|snap| {
             let any = AnyHolds::from(hit(snap, key, &bytes).unwrap().holds());
             let mark = any.get::<Mark>().unwrap();
-            assert_eq!(Holds::<Surface>::named_by(&mark, Key::from_id(surface)).key().id(), surface);
-            let _ = Holds::<Surface>::named_by(&mark, Key::from_id(manifest));
+            let held = Holds::<Surface>::named_by(&mark, Key::from_id(surface)).unwrap();
+            assert_eq!(held.key().id(), surface);
+            assert!(Holds::<Surface>::named_by(&mark, Key::from_id(manifest)).is_none());
+            assert!(Holds::<Body>::named_by(&mark, Key::from_id(surface)).is_none());
+            let missing = Holds { named: None, ..mark };
+            assert!(Holds::<Surface>::named_by(&missing, Key::from_id(surface)).is_none());
         });
     }
 

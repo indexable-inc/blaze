@@ -79,6 +79,15 @@
         "crates/blaze-cond/src/tests/mod.rs",
         "crates/blaze-cond/src/tests/space.rs"
       ]
+    },
+    {
+      "lane": "H477",
+      "severity": "P2",
+      "summary": "Eliminate all 17 numeric as f64 casts and the monotonic clock expect in examples/cost.rs, unblocking edition = \"blaze-2026.11\".",
+      "mechanism": "Convert duration and count measurements using Duration::as_secs_f64 and two u32 halves for u64 counts. Propagate a backwards clock reading through the example as an error.",
+      "files": [
+        "crates/blaze-cond/examples/cost.rs"
+      ]
     }
   ],
   "open": [
@@ -89,15 +98,6 @@
         "crates/blaze-cond/src/cfg.rs"
       ],
       "blocked_by": "Follow-up caller migration in crates/blaze-unit-graph/src/cfg_matrix.rs"
-    },
-    {
-      "lane": "H442",
-      "severity": "P2",
-      "summary": "examples/cost.rs still uses 17 numeric as f64 casts in timing and rate calculations.",
-      "files": [
-        "crates/blaze-cond/examples/cost.rs"
-      ],
-      "blocked_by": "Example changes are outside H442 ownership."
     }
   ],
   "placement": {
@@ -114,7 +114,8 @@
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production blaze_own::Vec or `as` casts. Arena-backed BDD columns already use cap::CompactVec.",
     "H405 static audit found fallible cap::CompactVec growth, arena teardown and guarded scratch. Frame enums describe traversal steps. No legacy containers or production unwrap, expect, panic or unchecked indexing found.",
-    "H442 static review. PR #4274 changed this ledger only. The cost example uses bstd and has no Rust std paths. No builds or tests ran."
+    "H442 static review. PR #4274 changed this ledger only. The cost example uses bstd and has no Rust std paths. No builds or tests ran.",
+    "H477 static review removed numeric casts and made timing errors explicit in examples/cost.rs. No builds or tests ran."
   ],
-  "edition_2026_11_ready": false
+  "edition_2026_11_ready": true
 }

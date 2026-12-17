@@ -1,6 +1,5 @@
 //! Record kinds as declarations: one [`Kind`] per kind of record, saying everything the driver,
-//! the store and the memo need to know about it. Adding a kind, or moving where one lives, is one
-//! declaration here.
+//! the store and the memo need to know about it. Each declaration checks its place in [`TAGS`] at compile time.
 //!
 //! What is derived and what is written by hand: a root's schema (its layout) comes from the field
 //! list `blaze_format::record!` reflects at compile time; a key's field list is hand-written in
@@ -109,7 +108,7 @@ pub trait Kind: Sized + 'static {
     const GRAIN: Grain;
     const TRACE: Trace;
     /// A default until the per-kind measurement of docs/plan/design/bottom.md section 10.
-        const KEEP: Keep;
+    const KEEP: Keep;
     /// The record's root: the record a buffer of this kind opens to.
     type Root: Headed;
     /// What the key is computed from, all known before the work.
@@ -215,7 +214,7 @@ impl KeyHasher {
 
     /// A list: its length, then each id.
     pub fn ids(&mut self, ids: &[ContentId]) -> &mut KeyHasher {
-        self.u64(ids.len() as u64);
+        self.u64(crate::wide(ids.len()));
         ids.iter().for_each(|id| {
             self.0.id(id);
         });
@@ -223,7 +222,7 @@ impl KeyHasher {
     }
 
     pub fn keys<T>(&mut self, keys: &[Key<T>]) -> &mut KeyHasher {
-        self.u64(keys.len() as u64);
+        self.u64(crate::wide(keys.len()));
         keys.iter().for_each(|key| {
             self.0.id(&key.id);
         });
@@ -231,9 +230,9 @@ impl KeyHasher {
     }
 
     pub fn late(&mut self, late: &[LateRead<'_>]) -> &mut KeyHasher {
-        self.u64(late.len() as u64);
+        self.u64(crate::wide(late.len()));
         for read in late {
-            self.0.update(&[read.late as u8]).part(read.name);
+            self.0.update(&[read.late.byte()]).part(read.name);
             self.opt_id(read.value.as_ref());
         }
         self
@@ -329,6 +328,18 @@ pub enum Late {
     IncludeBytes = 5,
 }
 
+impl Late {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Env => 1,
+            Self::OptionEnv => 2,
+            Self::Include => 3,
+            Self::IncludeStr => 4,
+            Self::IncludeBytes => 5,
+        }
+    }
+}
+
 /// One late read: which macro, of what (a variable's name, a path), and the value's digest
 /// (`None`: absent, which is a value).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -338,85 +349,31 @@ pub struct LateRead<'a> {
     pub value: Option<ContentId>,
 }
 
-macro_rules! kind {
-    (
-        $(#[$meta:meta])*
-        $name:ident {
-            tag: $tag:literal, version: $version:literal, layout: $layout:ident,
-            grain: $grain:ident, trace: $trace:ident, keep: $keep:ident, root: $root:ty,
-            owned_inputs: $inputs:ident,
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub struct $name;
+/// A request's certificate: checked before anything else. An outside kind
+/// ([`crate::outside`]): its shape is what the request read (files' stamps and digests,
+/// variables), its value at the address of those answers is the unit manifests it built, so
+/// an undone edit finds its old certificate still filed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Certificate;
 
-        impl Kind for $name {
-            const TAG: Tag = Tag($tag);
-            const NAME: &'static str = ::core::stringify!($name);
-            const DOMAIN: &'static str = ::core::concat!("blaze-keyed ", ::core::stringify!($name), " key");
-            const VERSION: u16 = $version;
-            const LAYOUT: Layout = Layout::$layout;
-            const GRAIN: Grain = Grain::$grain;
-            const TRACE: Trace = Trace::$trace;
-            const KEEP: Keep = Keep::$keep;
-            type Root = $root;
-            type Inputs<'a> = $inputs;
-            fn key(inputs: &$inputs) -> Key<$name> {
-                inputs.key()
-            }
-        }
+impl Kind for Certificate {
+    const TAG: Tag = Tag(1);
+    const NAME: &'static str = "Certificate";
+    const DOMAIN: &'static str = "blaze-keyed Certificate key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Request;
+    const TRACE: Trace = Trace::Outside;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = CertificateInputs<'a>;
 
-        const _: () = assert!(
-            listed($name::TAG, $name::NAME),
-            ::core::concat!(::core::stringify!($name), " is not in `TAGS` at its tag: list it in `tags!`")
-        );
-    };
-    (
-        $(#[$meta:meta])*
-        $name:ident {
-            tag: $tag:literal, version: $version:literal, layout: $layout:ident,
-            grain: $grain:ident, trace: $trace:ident, keep: $keep:ident, root: $root:ty,
-            inputs: $inputs:ident,
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub struct $name;
-
-        impl Kind for $name {
-            const TAG: Tag = Tag($tag);
-            const NAME: &'static str = ::core::stringify!($name);
-            const DOMAIN: &'static str = ::core::concat!("blaze-keyed ", ::core::stringify!($name), " key");
-            const VERSION: u16 = $version;
-            const LAYOUT: Layout = Layout::$layout;
-            const GRAIN: Grain = Grain::$grain;
-            const TRACE: Trace = Trace::$trace;
-            const KEEP: Keep = Keep::$keep;
-            type Root = $root;
-            type Inputs<'a> = $inputs<'a>;
-            fn key(inputs: &$inputs<'_>) -> Key<$name> {
-                inputs.key()
-            }
-        }
-
-        const _: () = assert!(
-            listed($name::TAG, $name::NAME),
-            ::core::concat!(::core::stringify!($name), " is not in `TAGS` at its tag: list it in `tags!`")
-        );
-    };
-}
-
-kind! {
-    /// A request's certificate: checked before anything else. An outside kind
-    /// ([`crate::outside`]): its shape is what the request read (files' stamps and digests,
-    /// variables), its value at the address of those answers is the unit manifests it built, so
-    /// an undone edit finds its old certificate still filed.
-    Certificate {
-        tag: 1, version: 2, layout: Flat, grain: Request, trace: Outside, keep: Disk, root: Traced,
-        inputs: CertificateInputs,
+    fn key(inputs: &CertificateInputs<'_>) -> Key<Certificate> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(Certificate::TAG, Certificate::NAME), "Certificate missing at its tag in TAGS");
 
 /// The certificate's key is its base: the request's shape and the tool (blaze-certify's
 /// `certificate::base`).
@@ -432,17 +389,32 @@ impl CertificateInputs<'_> {
     }
 }
 
-kind! {
-    /// A file's image: tokens, the flat tree, the names, the line table, and per item its
-    /// header digest, its own-text digest, the digests of the items that escape its bodies, a
-    /// flag for a non-quiet macro call or derive in a body, and the token ranges of the item and
-    /// its body (blaze-unitkey). Version 3: blaze-unitkey's row layout 3; an older image is not
-    /// found rather than misread.
-    FileImage {
-        tag: 2, version: 3, layout: Plain, grain: File, trace: Key, keep: DiskAndResident,
-        root: Sections, inputs: FileInputs,
+/// A file's image: tokens, the flat tree, the names, the line table, and per item its
+/// header digest, its own-text digest, the digests of the items that escape its bodies, a
+/// flag for a non-quiet macro call or derive in a body, and the token ranges of the item and
+/// its body (blaze-unitkey). Version 3: blaze-unitkey's row layout 3; an older image is not
+/// found rather than misread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileImage;
+
+impl Kind for FileImage {
+    const TAG: Tag = Tag(2);
+    const NAME: &'static str = "FileImage";
+    const DOMAIN: &'static str = "blaze-keyed FileImage key";
+    const VERSION: u16 = 3;
+    const LAYOUT: Layout = Layout::Plain;
+    const GRAIN: Grain = Grain::File;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = Sections;
+    type Inputs<'a> = FileInputs<'a>;
+
+    fn key(inputs: &FileInputs<'_>) -> Key<FileImage> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(FileImage::TAG, FileImage::NAME), "FileImage missing at its tag in TAGS");
 
 pub struct FileInputs<'a> {
     pub tool: ToolId,
@@ -460,16 +432,31 @@ impl FileInputs<'_> {
     }
 }
 
-kind! {
-    /// A crate's surface: scopes, exports, the impl index by (trait, simplified self type),
-    /// signatures, field lists, layouts and const values, each an exported fact with its own
-    /// digest (its `facts`, sorted by id, with the [`crate::record::seen_id`] row), and its shape:
-    /// what it read of other crates' surfaces and made tables, with the digests seen.
-    Surface {
-        tag: 3, version: 2, layout: Plain, grain: Surface, trace: Read, keep: DiskAndResident,
-        root: Traced, inputs: SurfaceInputs,
+/// A crate's surface: scopes, exports, the impl index by (trait, simplified self type),
+/// signatures, field lists, layouts and const values, each an exported fact with its own
+/// digest (its `facts`, sorted by id, with the [`crate::record::seen_id`] row), and its shape:
+/// what it read of other crates' surfaces and made tables, with the digests seen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Surface;
+
+impl Kind for Surface {
+    const TAG: Tag = Tag(3);
+    const NAME: &'static str = "Surface";
+    const DOMAIN: &'static str = "blaze-keyed Surface key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Plain;
+    const GRAIN: Grain = Grain::Surface;
+    const TRACE: Trace = Trace::Read;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = Traced;
+    type Inputs<'a> = SurfaceInputs<'a>;
+
+    fn key(inputs: &SurfaceInputs<'_>) -> Key<Surface> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(Surface::TAG, Surface::NAME), "Surface missing at its tag in TAGS");
 
 /// A surface's key: what it is, from text alone: the unit's identity and its own items' pieces
 /// (bodies cut, except what counts as interface: docs/plan/design/bottom.md section 3). Nothing of a
@@ -489,16 +476,31 @@ impl SurfaceInputs<'_> {
     }
 }
 
-kind! {
-    /// A body's check: inference, MIR, the borrow-check verdict and its item-relative
-    /// diagnostics, with the shape the check asked and the facts it makes (a const's value, a
-    /// hidden type, what escapes the body, its effects). Version 3: the body payload's format 2
-    /// (blaze-front, sections 16-aligned); an older body is not found rather than misread.
-    Body {
-        tag: 4, version: 3, layout: Flat, grain: Item, trace: Read, keep: DiskAndResident,
-        root: Traced, owned_inputs: BodyInputs,
+/// A body's check: inference, MIR, the borrow-check verdict and its item-relative
+/// diagnostics, with the shape the check asked and the facts it makes (a const's value, a
+/// hidden type, what escapes the body, its effects). Version 3: the body payload's format 2
+/// (blaze-front, sections 16-aligned); an older body is not found rather than misread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Body;
+
+impl Kind for Body {
+    const TAG: Tag = Tag(4);
+    const NAME: &'static str = "Body";
+    const DOMAIN: &'static str = "blaze-keyed Body key";
+    const VERSION: u16 = 3;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Item;
+    const TRACE: Trace = Trace::Read;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = Traced;
+    type Inputs<'a> = BodyInputs;
+
+    fn key(inputs: &BodyInputs) -> Key<Body> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(Body::TAG, Body::NAME), "Body missing at its tag in TAGS");
 
 /// A body's key: what it is, from its own text: the unit, the item and the item's own tokens.
 /// What it reads of anything else is its shape ([`Trace::Read`]).
@@ -562,14 +564,29 @@ impl Steps {
     }
 }
 
-kind! {
-    /// An instance's plan: its calls in MIR order and its own facts, made before any backend
-    /// runs, so one plan serves both tiers (blaze-program's `Plan` is the payload).
-    InstancePlan {
-        tag: 12, version: 2, layout: Flat, grain: Instance, trace: Key, keep: DiskAndResident,
-        root: Opaque, inputs: PlanInputs,
+/// An instance's plan: its calls in MIR order and its own facts, made before any backend
+/// runs, so one plan serves both tiers (blaze-program's `Plan` is the payload).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InstancePlan;
+
+impl Kind for InstancePlan {
+    const TAG: Tag = Tag(12);
+    const NAME: &'static str = "InstancePlan";
+    const DOMAIN: &'static str = "blaze-keyed InstancePlan key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Instance;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = Opaque;
+    type Inputs<'a> = PlanInputs<'a>;
+
+    fn key(inputs: &PlanInputs<'_>) -> Key<InstancePlan> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(InstancePlan::TAG, InstancePlan::NAME), "InstancePlan missing at its tag in TAGS");
 
 /// A plan's key: the instance's symbol (its item and type arguments), the body's result digest
 /// ([`crate::record::result_digest`] of the body's record: what its check made, not what it is
@@ -591,14 +608,29 @@ impl PlanInputs<'_> {
     }
 }
 
-kind! {
-    /// One instance's code: a body at its type arguments, compiled at a tier (blaze-program's
-    /// `InstanceCode` is the payload).
-    Instance {
-        tag: 5, version: 2, layout: Flat, grain: Instance, trace: Key, keep: Disk, root: Opaque,
-        inputs: InstanceInputs,
+/// One instance's code: a body at its type arguments, compiled at a tier (blaze-program's
+/// `InstanceCode` is the payload).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Instance;
+
+impl Kind for Instance {
+    const TAG: Tag = Tag(5);
+    const NAME: &'static str = "Instance";
+    const DOMAIN: &'static str = "blaze-keyed Instance key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Instance;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = InstanceInputs<'a>;
+
+    fn key(inputs: &InstanceInputs<'_>) -> Key<Instance> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(Instance::TAG, Instance::NAME), "Instance missing at its tag in TAGS");
 
 /// The tier code is made at. A tier never changes behaviour: both compile one body from one
 /// plan; the tier is in the instance key only. Its number is its byte on the wire (a statement's
@@ -609,6 +641,15 @@ pub enum Tier {
     Top = 0,
     /// Code by the fast backend (the edit loop's): a workspace's own, never public.
     Fast = 1,
+}
+
+impl Tier {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Top => 0,
+            Self::Fast => 1,
+        }
+    }
 }
 
 /// One instance an instance inlines: the callee's symbol and its instance key at the same tier.
@@ -631,7 +672,7 @@ pub struct InstanceInputs<'a> {
 impl InstanceInputs<'_> {
     fn key(&self) -> Key<Instance> {
         let mut hasher = KeyHasher::of::<Instance>();
-        hasher.id(&self.plan.id()).u64(self.tier as u64).u64(self.inlinees.len() as u64);
+        hasher.id(&self.plan.id()).u64(u64::from(self.tier.byte())).u64(crate::wide(self.inlinees.len()));
         for inlinee in self.inlinees {
             hasher.id(&inlinee.item).id(&inlinee.args).id(&inlinee.code.id());
         }
@@ -639,13 +680,28 @@ impl InstanceInputs<'_> {
     }
 }
 
-kind! {
-    /// One macro call's expansion.
-    Expansion {
-        tag: 6, version: 2, layout: Flat, grain: Call, trace: Outside, keep: DiskAndResident,
-        root: Traced, inputs: ExpansionInputs,
+/// One macro call's expansion.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Expansion;
+
+impl Kind for Expansion {
+    const TAG: Tag = Tag(6);
+    const NAME: &'static str = "Expansion";
+    const DOMAIN: &'static str = "blaze-keyed Expansion key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Call;
+    const TRACE: Trace = Trace::Outside;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = Traced;
+    type Inputs<'a> = ExpansionInputs<'a>;
+
+    fn key(inputs: &ExpansionInputs<'_>) -> Key<Expansion> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(Expansion::TAG, Expansion::NAME), "Expansion missing at its tag in TAGS");
 
 /// A proc macro's kind of entry point.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -653,6 +709,16 @@ pub enum ProcKind {
     Bang = 0,
     Attr = 1,
     Derive = 2,
+}
+
+impl ProcKind {
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Bang => 0,
+            Self::Attr => 1,
+            Self::Derive => 2,
+        }
+    }
 }
 
 /// What expands a call: its code identity.
@@ -706,7 +772,7 @@ impl ExpansionInputs<'_> {
         hasher.toolchain(&self.tool);
         match self.expander {
             Expander::Proc { module, export, kind, host } => {
-                hasher.u64(0).id(&module).u64(u64::from(export)).u64(kind as u64).id(&host);
+                hasher.u64(0).id(&module).u64(u64::from(export)).u64(u64::from(kind.byte())).id(&host);
             }
             Expander::Declarative { definition } => {
                 hasher.u64(1).id(&definition);
@@ -714,7 +780,7 @@ impl ExpansionInputs<'_> {
         }
         hasher.id(&self.input).opt_id(self.attr.as_ref());
         let context = &self.context;
-        hasher.u64(u64::from(context.layout)).u64(u64::from(context.edition)).u64(context.forced_keywords as u64);
+        hasher.u64(u64::from(context.layout)).u64(u64::from(context.edition)).u64(u64::from(context.forced_keywords));
         match context.state {
             StartState::Fresh => hasher.u64(0),
             StartState::Statics(it) => hasher.u64(1).id(&it),
@@ -724,13 +790,28 @@ impl ExpansionInputs<'_> {
     }
 }
 
-kind! {
-    /// A macro crate's compiled `wasm32-wasip1` module: its bytes and its exports.
-    ExpanderModule {
-        tag: 11, version: 1, layout: Flat, grain: Unit, trace: Key, keep: DiskAndResident,
-        root: Opaque, inputs: ModuleInputs,
+/// A macro crate's compiled `wasm32-wasip1` module: its bytes and its exports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpanderModule;
+
+impl Kind for ExpanderModule {
+    const TAG: Tag = Tag(11);
+    const NAME: &'static str = "ExpanderModule";
+    const DOMAIN: &'static str = "blaze-keyed ExpanderModule key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Unit;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = Opaque;
+    type Inputs<'a> = ModuleInputs<'a>;
+
+    fn key(inputs: &ModuleInputs<'_>) -> Key<ExpanderModule> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(ExpanderModule::TAG, ExpanderModule::NAME), "ExpanderModule missing at its tag in TAGS");
 
 /// A module's key: the toolchain and the macro crate's code key, made from its source closure
 /// before anything compiles.
@@ -757,7 +838,7 @@ impl CodeKey {
     pub fn of(tool: &ToolId, unit: Key<UnitManifest>, deps: &[CodeKey]) -> CodeKey {
         let mut hasher = Hasher::new("blaze-keyed code key 1");
         hasher.update(&tool.namespace.0.to_le_bytes()).id(&tool.tool).id(&tool.target).id(&unit.id());
-        hasher.update(&(deps.len() as u64).to_le_bytes());
+        hasher.update(&crate::wide(deps.len()).to_le_bytes());
         deps.iter().for_each(|dep| {
             hasher.id(&dep.0);
         });
@@ -765,13 +846,28 @@ impl CodeKey {
     }
 }
 
-kind! {
-    /// One build-script run: its outputs and the outside reads it made.
-    ScriptRun {
-        tag: 7, version: 2, layout: Flat, grain: Run, trace: Outside, keep: Disk, root: Traced,
-        inputs: ScriptInputs,
+/// One build-script run: its outputs and the outside reads it made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScriptRun;
+
+impl Kind for ScriptRun {
+    const TAG: Tag = Tag(7);
+    const NAME: &'static str = "ScriptRun";
+    const DOMAIN: &'static str = "blaze-keyed ScriptRun key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Run;
+    const TRACE: Trace = Trace::Outside;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = ScriptInputs<'a>;
+
+    fn key(inputs: &ScriptInputs<'_>) -> Key<ScriptRun> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(ScriptRun::TAG, ScriptRun::NAME), "ScriptRun missing at its tag in TAGS");
 
 pub struct ScriptInputs<'a> {
     pub tool: ToolId,
@@ -803,16 +899,31 @@ impl ScriptInputs<'_> {
     }
 }
 
-kind! {
-    /// One test's result: an outside kind ([`crate::outside`]) whose asks are the functions the
-    /// test executed and the outside reads it made (blaze-testsel's `ask`), so an edit misses
-    /// only the tests that executed what it changed, and an undone edit finds its old result
-    /// (docs/plan/design/test.md).
-        TestRun {
-        tag: 8, version: 2, layout: Flat, grain: Run, trace: Outside, keep: Disk, root: Traced,
-        inputs: TestInputs,
+/// One test's result: an outside kind ([`crate::outside`]) whose asks are the functions the
+/// test executed and the outside reads it made (blaze-testsel's `ask`), so an edit misses
+/// only the tests that executed what it changed, and an undone edit finds its old result
+/// (docs/plan/design/test.md).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TestRun;
+
+impl Kind for TestRun {
+    const TAG: Tag = Tag(8);
+    const NAME: &'static str = "TestRun";
+    const DOMAIN: &'static str = "blaze-keyed TestRun key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Run;
+    const TRACE: Trace = Trace::Outside;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = TestInputs<'a>;
+
+    fn key(inputs: &TestInputs<'_>) -> Key<TestRun> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(TestRun::TAG, TestRun::NAME), "TestRun missing at its tag in TAGS");
 
 /// A test's base key: its identity, nothing its code is. The toolchain, the unit's settings, the
 /// environment blaze declares to tests, its entry's symbol (item and type arguments), its
@@ -844,24 +955,54 @@ impl TestInputs<'_> {
     }
 }
 
-kind! {
-    /// A test suite's index head (blaze-testsel's `index`): one row per kept test, the read
-    /// table and the program state the rows hold at. It changes with every edit, so it is filed
-    /// by content; which head is a suite's current one is a root the host keeps.
-    TestIndex {
-        tag: 20, version: 1, layout: Flat, grain: Unit, trace: Key, keep: Disk, root: Opaque,
-        inputs: IndexInputs,
+/// A test suite's index head (blaze-testsel's `index`): one row per kept test, the read
+/// table and the program state the rows hold at. It changes with every edit, so it is filed
+/// by content; which head is a suite's current one is a root the host keeps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TestIndex;
+
+impl Kind for TestIndex {
+    const TAG: Tag = Tag(20);
+    const NAME: &'static str = "TestIndex";
+    const DOMAIN: &'static str = "blaze-keyed TestIndex key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Unit;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = IndexInputs<'a>;
+
+    fn key(inputs: &IndexInputs<'_>) -> Key<TestIndex> {
+        inputs.key()
     }
 }
 
-kind! {
-    /// A test suite's postings: from each ask to the tests that asked it. Rewritten only when a
-    /// head's inline asks pass half of it, so filed by content like the head.
-    TestPostings {
-        tag: 21, version: 1, layout: Flat, grain: Unit, trace: Key, keep: Disk, root: Opaque,
-        inputs: IndexInputs,
+const _: () = assert!(listed(TestIndex::TAG, TestIndex::NAME), "TestIndex missing at its tag in TAGS");
+
+/// A test suite's postings: from each ask to the tests that asked it. Rewritten only when a
+/// head's inline asks pass half of it, so filed by content like the head.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TestPostings;
+
+impl Kind for TestPostings {
+    const TAG: Tag = Tag(21);
+    const NAME: &'static str = "TestPostings";
+    const DOMAIN: &'static str = "blaze-keyed TestPostings key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Unit;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = IndexInputs<'a>;
+
+    fn key(inputs: &IndexInputs<'_>) -> Key<TestPostings> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(TestPostings::TAG, TestPostings::NAME), "TestPostings missing at its tag in TAGS");
 
 /// An index record's key, by its content: the toolchain, what suite it is of, and the digest of
 /// its payload, so its bytes are one value under one key.
@@ -879,17 +1020,32 @@ impl IndexInputs<'_> {
     }
 }
 
-kind! {
-    /// One unit's manifest root ([`ManifestRoot`]): its surface, a chunk per file
-    /// ([`UnitChunk`]), the dictionary of every fact the unit's records read with the digest
-    /// seen and which chunks read it, and the facts its bodies make with their makers. Filed by
-    /// content after every record it names; named by the unit's [`Mark`] and the certificate.
-    /// (Instances are a program's: blaze-program files them under the program manifest.)
-    UnitManifest {
-        tag: 9, version: 3, layout: Flat, grain: Unit, trace: Content, keep: DiskAndResident,
-        root: ManifestRoot, inputs: UnitInputs,
+/// One unit's manifest root ([`ManifestRoot`]): its surface, a chunk per file
+/// ([`UnitChunk`]), the dictionary of every fact the unit's records read with the digest
+/// seen and which chunks read it, and the facts its bodies make with their makers. Filed by
+/// content after every record it names; named by the unit's [`Mark`] and the certificate.
+/// (Instances are a program's: blaze-program files them under the program manifest.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnitManifest;
+
+impl Kind for UnitManifest {
+    const TAG: Tag = Tag(9);
+    const NAME: &'static str = "UnitManifest";
+    const DOMAIN: &'static str = "blaze-keyed UnitManifest key";
+    const VERSION: u16 = 3;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Unit;
+    const TRACE: Trace = Trace::Content;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = ManifestRoot;
+    type Inputs<'a> = UnitInputs<'a>;
+
+    fn key(inputs: &UnitInputs<'_>) -> Key<UnitManifest> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(UnitManifest::TAG, UnitManifest::NAME), "UnitManifest missing at its tag in TAGS");
 
 /// A unit's text key (`M`): what the unit is from its text alone: its identity, its files'
 /// keys in the unit's file order and every late read's answer. With the unit's view it keys the
@@ -914,16 +1070,31 @@ impl UnitInputs<'_> {
     }
 }
 
-kind! {
-    /// One file's chunk of a unit manifest ([`ChunkRoot`]): its items' entries, their shapes as
-    /// ordinals into the chunk's own dictionary, and the postings from a fact to the entries that
-    /// read it. Filed by content; it holds no digest, so it moves only when one of its items'
-    /// key, address or shape does, and an unchanged file's chunk is named again by address.
-    UnitChunk {
-        tag: 24, version: 1, layout: Flat, grain: File, trace: Content, keep: DiskAndResident,
-        root: ChunkRoot, inputs: ContentInputs,
+/// One file's chunk of a unit manifest ([`ChunkRoot`]): its items' entries, their shapes as
+/// ordinals into the chunk's own dictionary, and the postings from a fact to the entries that
+/// read it. Filed by content; it holds no digest, so it moves only when one of its items'
+/// key, address or shape does, and an unchanged file's chunk is named again by address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnitChunk;
+
+impl Kind for UnitChunk {
+    const TAG: Tag = Tag(24);
+    const NAME: &'static str = "UnitChunk";
+    const DOMAIN: &'static str = "blaze-keyed UnitChunk key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::File;
+    const TRACE: Trace = Trace::Content;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = ChunkRoot;
+    type Inputs<'a> = ContentInputs<'a>;
+
+    fn key(inputs: &ContentInputs<'_>) -> Key<UnitChunk> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(UnitChunk::TAG, UnitChunk::NAME), "UnitChunk missing at its tag in TAGS");
 
 /// The key of a record filed by content: the digest of its parts, computed by its writer
 /// ([`crate::record::write_chunk`]); a key is never computed from it here but taken.
@@ -938,28 +1109,58 @@ impl ContentInputs<'_> {
     }
 }
 
-kind! {
-    /// One node of a key's shape trie (read-addressed.md, "Finding the shape"): the fact ids of
-    /// a shape a run of the key asked. The first run's at [`crate::record::shape_root`]`(key)`;
-    /// after a missed address `A`, the shape a later run filed at
-    /// [`crate::record::shape_next`]`(A)`. A node is a hint: any shape is sound to try (an
-    /// address names the answers it was made with), so a node another run filed first is
-    /// counted ([`crate::proof::Checks::shape_races`]), never a failure.
-    Shape {
-        tag: 22, version: 1, layout: Flat, grain: Item, trace: Key, keep: DiskAndResident,
-        root: ShapeRoot, inputs: ContentInputs,
+/// One node of a key's shape trie (read-addressed.md, "Finding the shape"): the fact ids of
+/// a shape a run of the key asked. The first run's at [`crate::record::shape_root`]`(key)`;
+/// after a missed address `A`, the shape a later run filed at
+/// [`crate::record::shape_next`]`(A)`. A node is a hint: any shape is sound to try (an
+/// address names the answers it was made with), so a node another run filed first is
+/// counted ([`crate::proof::Checks::shape_races`]), never a failure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shape;
+
+impl Kind for Shape {
+    const TAG: Tag = Tag(22);
+    const NAME: &'static str = "Shape";
+    const DOMAIN: &'static str = "blaze-keyed Shape key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Item;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = ShapeRoot;
+    type Inputs<'a> = ContentInputs<'a>;
+
+    fn key(inputs: &ContentInputs<'_>) -> Key<Shape> {
+        inputs.key()
     }
 }
 
-kind! {
-    /// A unit's mark: under its text key and its view (its direct dependencies' universe
-    /// digests), the manifest that stands, its surface's address and the unit's own universe
-    /// digest. One lookup settles a unit: a hit reads no manifest, no chunk and no record.
-    Mark {
-        tag: 23, version: 1, layout: Flat, grain: Unit, trace: Key, keep: DiskAndResident,
-        root: MarkRoot, inputs: MarkInputs,
+const _: () = assert!(listed(Shape::TAG, Shape::NAME), "Shape missing at its tag in TAGS");
+
+/// A unit's mark: under its text key and its view (its direct dependencies' universe
+/// digests), the manifest that stands, its surface's address and the unit's own universe
+/// digest. One lookup settles a unit: a hit reads no manifest, no chunk and no record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mark;
+
+impl Kind for Mark {
+    const TAG: Tag = Tag(23);
+    const NAME: &'static str = "Mark";
+    const DOMAIN: &'static str = "blaze-keyed Mark key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Unit;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = MarkRoot;
+    type Inputs<'a> = MarkInputs<'a>;
+
+    fn key(inputs: &MarkInputs<'_>) -> Key<Mark> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(Mark::TAG, Mark::NAME), "Mark missing at its tag in TAGS");
 
 /// A mark's key: the unit's text key and its view ([`crate::record::view`]).
 pub struct MarkInputs<'a> {
@@ -974,17 +1175,32 @@ impl MarkInputs<'_> {
     }
 }
 
-kind! {
-    /// A program's manifest head: its header (machine, settings, roots, section lengths, the
-    /// generation) and the directory of its content-defined chunks ([`ProgramChunk`]). A
-    /// manifest is patched, not relinked, and changes with every edit, so it is filed by content;
-    /// which manifest is a program's current one is a root the driver keeps, never a record
-    /// overwritten.
-    ProgramManifest {
-        tag: 10, version: 3, layout: Flat, grain: Program, trace: Key, keep: Disk,
-        root: Opaque, inputs: ProgramInputs,
+/// A program's manifest head: its header (machine, settings, roots, section lengths, the
+/// generation) and the directory of its content-defined chunks ([`ProgramChunk`]). A
+/// manifest is patched, not relinked, and changes with every edit, so it is filed by content;
+/// which manifest is a program's current one is a root the driver keeps, never a record
+/// overwritten.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProgramManifest;
+
+impl Kind for ProgramManifest {
+    const TAG: Tag = Tag(10);
+    const NAME: &'static str = "ProgramManifest";
+    const DOMAIN: &'static str = "blaze-keyed ProgramManifest key";
+    const VERSION: u16 = 3;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Program;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = ProgramInputs<'a>;
+
+    fn key(inputs: &ProgramInputs<'_>) -> Key<ProgramManifest> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(ProgramManifest::TAG, ProgramManifest::NAME), "ProgramManifest missing at its tag in TAGS");
 
 /// A manifest head's key, by its content: the program's own key, its header's bytes and its
 /// chunk directory, so a manifest's bytes are one value under one key.
@@ -1000,14 +1216,29 @@ impl ProgramInputs<'_> {
     }
 }
 
-kind! {
-    /// One content-defined chunk of a program's manifest. A chunk an earlier manifest filed is
-    /// the same bytes again ([`crate::store::Put::Same`]).
-    ProgramChunk {
-        tag: 13, version: 1, layout: Flat, grain: Program, trace: Key, keep: Disk, root: Opaque,
-        inputs: ChunkInputs,
+/// One content-defined chunk of a program's manifest. A chunk an earlier manifest filed is
+/// the same bytes again ([`crate::store::Put::Same`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProgramChunk;
+
+impl Kind for ProgramChunk {
+    const TAG: Tag = Tag(13);
+    const NAME: &'static str = "ProgramChunk";
+    const DOMAIN: &'static str = "blaze-keyed ProgramChunk key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Program;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = ChunkInputs<'a>;
+
+    fn key(inputs: &ChunkInputs<'_>) -> Key<ProgramChunk> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(ProgramChunk::TAG, ProgramChunk::NAME), "ProgramChunk missing at its tag in TAGS");
 
 /// A chunk's key: the digest of its bytes (blaze-program's chunk domain).
 pub struct ChunkInputs<'a> {
@@ -1021,15 +1252,30 @@ impl ChunkInputs<'_> {
     }
 }
 
-kind! {
-    /// One mutant's final verdict (blaze-mutants): killed by which test and how, or survived
-    /// with the tests that ran. An equal key is the verdict with no other check, so an unchanged
-    /// function with unchanged tests is never mutated again.
-    MutantVerdict {
-        tag: 14, version: 1, layout: Flat, grain: Run, trace: Key, keep: Disk, root: Opaque,
-        inputs: VerdictInputs,
+/// One mutant's final verdict (blaze-mutants): killed by which test and how, or survived
+/// with the tests that ran. An equal key is the verdict with no other check, so an unchanged
+/// function with unchanged tests is never mutated again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MutantVerdict;
+
+impl Kind for MutantVerdict {
+    const TAG: Tag = Tag(14);
+    const NAME: &'static str = "MutantVerdict";
+    const DOMAIN: &'static str = "blaze-keyed MutantVerdict key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Run;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = VerdictInputs<'a>;
+
+    fn key(inputs: &VerdictInputs<'_>) -> Key<MutantVerdict> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(MutantVerdict::TAG, MutantVerdict::NAME), "MutantVerdict missing at its tag in TAGS");
 
 /// A verdict's key, all known before anything runs: the function's body key, the site's index in
 /// that body, the mutation's bytes, and the keys of every test whose reach includes the function,
@@ -1052,15 +1298,30 @@ impl VerdictInputs<'_> {
     }
 }
 
-kind! {
-    /// The outcome of one remote action: its status, its log, its usage and the segments that
-    /// hold what it made. The record it made is filed under that record's own kind; this is what
-    /// the executor answered for it.
-    ActionResult {
-        tag: 15, version: 1, layout: Flat, grain: Run, trace: Key, keep: Disk, root: Opaque,
-        inputs: ActionInputs,
+/// The outcome of one remote action: its status, its log, its usage and the segments that
+/// hold what it made. The record it made is filed under that record's own kind; this is what
+/// the executor answered for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ActionResult;
+
+impl Kind for ActionResult {
+    const TAG: Tag = Tag(15);
+    const NAME: &'static str = "ActionResult";
+    const DOMAIN: &'static str = "blaze-keyed ActionResult key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Run;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = ActionInputs<'a>;
+
+    fn key(inputs: &ActionInputs<'_>) -> Key<ActionResult> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(ActionResult::TAG, ActionResult::NAME), "ActionResult missing at its tag in TAGS");
 
 /// An action result's key: the toolchain, the record the action makes and every record it may
 /// read, sorted ([`crate::exec::Action`]).
@@ -1074,7 +1335,7 @@ impl ActionInputs<'_> {
     fn key(&self) -> Key<ActionResult> {
         let mut hasher = KeyHasher::of::<ActionResult>();
         hasher.toolchain(&self.tool).u64(u64::from(self.made.tag.0)).id(&self.made.key);
-        hasher.u64(self.inputs.len() as u64);
+        hasher.u64(crate::wide(self.inputs.len()));
         for input in self.inputs {
             hasher.u64(u64::from(input.tag.0)).id(&input.key);
         }
@@ -1096,38 +1357,83 @@ impl KeyHasher {
     }
 }
 
-kind! {
-    /// One body's findings of one lint pass (blaze-findings): the body check's sibling. Its key
-    /// is the body's result digest and the keys of the summaries of other items the pass reads,
-    /// so an equal key is the finding with no other check: a body found at a new address with
-    /// the same result keeps its findings. The version is blaze-findings' payload format.
-    BodyFindings {
-        tag: 16, version: 1, layout: Flat, grain: Item, trace: Key, keep: Disk, root: Traced,
-        inputs: PerBody,
+/// One body's findings of one lint pass (blaze-findings): the body check's sibling. Its key
+/// is the body's result digest and the keys of the summaries of other items the pass reads,
+/// so an equal key is the finding with no other check: a body found at a new address with
+/// the same result keeps its findings. The version is blaze-findings' payload format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BodyFindings;
+
+impl Kind for BodyFindings {
+    const TAG: Tag = Tag(16);
+    const NAME: &'static str = "BodyFindings";
+    const DOMAIN: &'static str = "blaze-keyed BodyFindings key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Item;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = PerBody<'a>;
+
+    fn key(inputs: &PerBody<'_>) -> Key<BodyFindings> {
+        inputs.key()
     }
 }
 
-kind! {
-    /// One item's rows for the folds of one pass: (subject, value) facts the item contributes,
-    /// such as "this function calls `f` with argument 0 in `0..=3`".
-    ItemRows {
-        tag: 17, version: 1, layout: Flat, grain: Item, trace: Key, keep: Disk, root: Traced,
-        inputs: PerBody,
+const _: () = assert!(listed(BodyFindings::TAG, BodyFindings::NAME), "BodyFindings missing at its tag in TAGS");
+
+/// One item's rows for the folds of one pass: (subject, value) facts the item contributes,
+/// such as "this function calls `f` with argument 0 in `0..=3`".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ItemRows;
+
+impl Kind for ItemRows {
+    const TAG: Tag = Tag(17);
+    const NAME: &'static str = "ItemRows";
+    const DOMAIN: &'static str = "blaze-keyed ItemRows key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Item;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = PerBody<'a>;
+
+    fn key(inputs: &PerBody<'_>) -> Key<ItemRows> {
+        inputs.key()
     }
 }
 
-kind! {
-    /// One body instance's effect summary (blaze-effects, docs/plan/design/effect-check.md):
-        /// its row of the five words with the first site of each, and `state` reached through each
-    /// parameter with the hops taken. Its key is the body's result digest and, in `beyond`, the
-    /// keys of its callees' summaries, so a callee whose summary did not change moves nothing;
-    /// the bodies of one cycle of calls are settled together and each keyed with the others'
-    /// bodies. The version is blaze-effects' payload format.
-    EffectSummary {
-        tag: 29, version: 1, layout: Flat, grain: Instance, trace: Key, keep: Disk, root: Traced,
-        inputs: PerBody,
+const _: () = assert!(listed(ItemRows::TAG, ItemRows::NAME), "ItemRows missing at its tag in TAGS");
+
+/// One body instance's effect summary (blaze-effects, docs/plan/design/effect-check.md):
+/// its row of the five words with the first site of each, and `state` reached through each
+/// parameter with the hops taken. Its key is the body's result digest and, in `beyond`, the
+/// keys of its callees' summaries, so a callee whose summary did not change moves nothing;
+/// the bodies of one cycle of calls are settled together and each keyed with the others'
+/// bodies. The version is blaze-effects' payload format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EffectSummary;
+
+impl Kind for EffectSummary {
+    const TAG: Tag = Tag(29);
+    const NAME: &'static str = "EffectSummary";
+    const DOMAIN: &'static str = "blaze-keyed EffectSummary key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Instance;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = PerBody<'a>;
+
+    fn key(inputs: &PerBody<'_>) -> Key<EffectSummary> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(EffectSummary::TAG, EffectSummary::NAME), "EffectSummary missing at its tag in TAGS");
 
 /// What a per-body findings record's key ([`BodyFindings`], [`ItemRows`]) is made of: all known
 /// once the body's own check is held.
@@ -1153,14 +1459,29 @@ impl PerBody<'_> {
 /// The leaf a fold's root record is filed at ([`FoldInputs::leaf`]).
 pub const ROOT_LEAF: u32 = u32::MAX;
 
-kind! {
-    /// One leaf of a workspace fold of lint rows (its rows and findings), or its root (the leaf
-    /// digests).
-    FoldFindings {
-        tag: 18, version: 1, layout: Flat, grain: Surface, trace: Key, keep: Disk, root: Opaque,
-        inputs: FoldInputs,
+/// One leaf of a workspace fold of lint rows (its rows and findings), or its root (the leaf
+/// digests).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FoldFindings;
+
+impl Kind for FoldFindings {
+    const TAG: Tag = Tag(18);
+    const NAME: &'static str = "FoldFindings";
+    const DOMAIN: &'static str = "blaze-keyed FoldFindings key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Surface;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = FoldInputs<'a>;
+
+    fn key(inputs: &FoldInputs<'_>) -> Key<FoldFindings> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(FoldFindings::TAG, FoldFindings::NAME), "FoldFindings missing at its tag in TAGS");
 
 #[derive(Clone, Copy, Debug)]
 pub struct FoldInputs<'a> {
@@ -1183,13 +1504,28 @@ impl FoldInputs<'_> {
     }
 }
 
-kind! {
-    /// One expensive lint analysis of one item, keyed by everything it reads.
-    DeferredFindings {
-        tag: 19, version: 1, layout: Flat, grain: Item, trace: Key, keep: Disk, root: Opaque,
-        inputs: DeferredInputs,
+/// One expensive lint analysis of one item, keyed by everything it reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeferredFindings;
+
+impl Kind for DeferredFindings {
+    const TAG: Tag = Tag(19);
+    const NAME: &'static str = "DeferredFindings";
+    const DOMAIN: &'static str = "blaze-keyed DeferredFindings key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Item;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = DeferredInputs<'a>;
+
+    fn key(inputs: &DeferredInputs<'_>) -> Key<DeferredFindings> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(DeferredFindings::TAG, DeferredFindings::NAME), "DeferredFindings missing at its tag in TAGS");
 
 #[derive(Clone, Copy, Debug)]
 pub struct DeferredInputs<'a> {
@@ -1209,20 +1545,35 @@ impl DeferredInputs<'_> {
     }
 }
 
-kind! {
-    /// One session-memo entry of the crate being built, in its crate's own image: the entry's
-    /// read list and its value's bytes, filed when the entry is computed and read back after
-    /// the crate's arena is dropped by an edit. Filed by key; on a hit the memo checks the
-    /// entry's read list once against its own facts now (all equal: the value is the entry,
-    /// with no further check in that snapshot; else the query runs again): the read list is
-    /// the memo's, not the driver's. The value is a plain record
-    /// (`blaze_format::Record::PLAIN`), so the bytes are the value. Its one user, blaze-memo,
-    /// was deleted (6add9be9ab); nothing files this kind now.
-    MemoEntry {
-        tag: 25, version: 1, layout: Flat, grain: Item, trace: Key, keep: DiskAndResident,
-        root: Traced, inputs: MemoEntryInputs,
+/// One session-memo entry of the crate being built, in its crate's own image: the entry's
+/// read list and its value's bytes, filed when the entry is computed and read back after
+/// the crate's arena is dropped by an edit. Filed by key; on a hit the memo checks the
+/// entry's read list once against its own facts now (all equal: the value is the entry,
+/// with no further check in that snapshot; else the query runs again): the read list is
+/// the memo's, not the driver's. The value is a plain record
+/// (`blaze_format::Record::PLAIN`), so the bytes are the value. Its one user, blaze-memo,
+/// was deleted (6add9be9ab); nothing files this kind now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MemoEntry;
+
+impl Kind for MemoEntry {
+    const TAG: Tag = Tag(25);
+    const NAME: &'static str = "MemoEntry";
+    const DOMAIN: &'static str = "blaze-keyed MemoEntry key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Item;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::DiskAndResident;
+    type Root = Traced;
+    type Inputs<'a> = MemoEntryInputs<'a>;
+
+    fn key(inputs: &MemoEntryInputs<'_>) -> Key<MemoEntry> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(MemoEntry::TAG, MemoEntry::NAME), "MemoEntry missing at its tag in TAGS");
 
 /// A memo entry's key: the toolchain, the query (its kind's id, a hash of its path and name)
 /// and the key's stable bytes (an input by its fact id, data by its bytes), which mean the
@@ -1241,20 +1592,35 @@ impl MemoEntryInputs<'_> {
     }
 }
 
-kind! {
-    /// One instance's plan (command.md, "Code"): what the code of an item at its type arguments
-    /// needs that the body's generic MIR does not give (the impls chosen, layouts, vtables, drop
-    /// glue and shims, statics), and its edges. Keyed by its name ([`PlanRecordInputs`]), and
-    /// read-addressed: filed at the address of what it read (the facts at those types, and the
-    /// bodies it planned from, each as a [`crate::record::FactKind::Mir`] fact), so a plan is
-    /// found again exactly when nothing it read moved. Its payload is the front end's
-    /// (hir-ty-codegen's `bzplan01` or `bzsplan1` record): opaque to the driver, read by the
-    /// walker and the front end. Replaces [`InstancePlan`], which blaze-program retires.
-    PlanRecord {
-        tag: 26, version: 2, layout: Flat, grain: Instance, trace: Read, keep: Disk, root: Traced,
-        owned_inputs: PlanRecordInputs,
+/// One instance's plan (command.md, "Code"): what the code of an item at its type arguments
+/// needs that the body's generic MIR does not give (the impls chosen, layouts, vtables, drop
+/// glue and shims, statics), and its edges. Keyed by its name ([`PlanRecordInputs`]), and
+/// read-addressed: filed at the address of what it read (the facts at those types, and the
+/// bodies it planned from, each as a [`crate::record::FactKind::Mir`] fact), so a plan is
+/// found again exactly when nothing it read moved. Its payload is the front end's
+/// (hir-ty-codegen's `bzplan01` or `bzsplan1` record): opaque to the driver, read by the
+/// walker and the front end. Replaces [`InstancePlan`], which blaze-program retires.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlanRecord;
+
+impl Kind for PlanRecord {
+    const TAG: Tag = Tag(26);
+    const NAME: &'static str = "PlanRecord";
+    const DOMAIN: &'static str = "blaze-keyed PlanRecord key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Instance;
+    const TRACE: Trace = Trace::Read;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = PlanRecordInputs;
+
+    fn key(inputs: &PlanRecordInputs) -> Key<PlanRecord> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(PlanRecord::TAG, PlanRecord::NAME), "PlanRecord missing at its tag in TAGS");
 
 /// A plan's key: its name, which the front end makes from text before the work
 /// (hir-ty-codegen's plan module doc, "The name": the producer, the stage, and the ask: the
@@ -1274,19 +1640,34 @@ impl PlanRecordInputs {
     }
 }
 
-kind! {
-    /// One instance's code, the record blaze-link reads in place: keyed by its template's
-    /// identity, which the walker reads off its plan and its callees' plans with no database
-    /// (blaze-command's `code::code_key`: the template's code, the settings with the tier, the
-    /// places by kind and the toolchain; for a static `static_shape_key`), never a callee's key,
-    /// so a callee's edit moves no caller's code. Opaque to the driver. Replaces
-    /// blaze-codegen's `CompiledFunction` and blaze-program's `InstanceCode` as the one code
-    /// record.
-    CodeRecord {
-        tag: 27, version: 2, layout: Flat, grain: Instance, trace: Key, keep: Disk, root: Opaque,
-        owned_inputs: CodeRecordInputs,
+/// One instance's code, the record blaze-link reads in place: keyed by its template's
+/// identity, which the walker reads off its plan and its callees' plans with no database
+/// (blaze-command's `code::code_key`: the template's code, the settings with the tier, the
+/// places by kind and the toolchain; for a static `static_shape_key`), never a callee's key,
+/// so a callee's edit moves no caller's code. Opaque to the driver. Replaces
+/// blaze-codegen's `CompiledFunction` and blaze-program's `InstanceCode` as the one code
+/// record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CodeRecord;
+
+impl Kind for CodeRecord {
+    const TAG: Tag = Tag(27);
+    const NAME: &'static str = "CodeRecord";
+    const DOMAIN: &'static str = "blaze-keyed CodeRecord key";
+    const VERSION: u16 = 2;
+    const LAYOUT: Layout = Layout::Flat;
+    const GRAIN: Grain = Grain::Instance;
+    const TRACE: Trace = Trace::Key;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Opaque;
+    type Inputs<'a> = CodeRecordInputs;
+
+    fn key(inputs: &CodeRecordInputs) -> Key<CodeRecord> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(CodeRecord::TAG, CodeRecord::NAME), "CodeRecord missing at its tag in TAGS");
 
 /// A code record's key: the front end's identity of its template.
 #[derive(Clone, Copy, Debug)]
@@ -1300,19 +1681,34 @@ impl CodeRecordInputs {
     }
 }
 
-kind! {
-    /// One span table (hir-ty-codegen's `BZSPANS2`): the places one owner's code can report (a
-    /// panic's `Location`, `file!()`, a backtrace), by item-relative position over its file's
-    /// bases. Keyed by its anchor under the toolchain ([`SpanTableInputs`]), never its place,
-    /// and read-addressed: filed at the address of the files it read, each a
-    /// [`crate::record::FactKind::SpanFile`] fact the driver answers alone, so its address is
-    /// known with no answer from the host, and a comment added above its owner moves it and
-    /// nothing of its owner's plan or code. Its payload is the table; it makes no fact.
-    SpanTable {
-        tag: 28, version: 1, layout: Plain, grain: Item, trace: Read, keep: Disk, root: Traced,
-        owned_inputs: SpanTableInputs,
+/// One span table (hir-ty-codegen's `BZSPANS2`): the places one owner's code can report (a
+/// panic's `Location`, `file!()`, a backtrace), by item-relative position over its file's
+/// bases. Keyed by its anchor under the toolchain ([`SpanTableInputs`]), never its place,
+/// and read-addressed: filed at the address of the files it read, each a
+/// [`crate::record::FactKind::SpanFile`] fact the driver answers alone, so its address is
+/// known with no answer from the host, and a comment added above its owner moves it and
+/// nothing of its owner's plan or code. Its payload is the table; it makes no fact.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SpanTable;
+
+impl Kind for SpanTable {
+    const TAG: Tag = Tag(28);
+    const NAME: &'static str = "SpanTable";
+    const DOMAIN: &'static str = "blaze-keyed SpanTable key";
+    const VERSION: u16 = 1;
+    const LAYOUT: Layout = Layout::Plain;
+    const GRAIN: Grain = Grain::Item;
+    const TRACE: Trace = Trace::Read;
+    const KEEP: Keep = Keep::Disk;
+    type Root = Traced;
+    type Inputs<'a> = SpanTableInputs;
+
+    fn key(inputs: &SpanTableInputs) -> Key<SpanTable> {
+        inputs.key()
     }
 }
+
+const _: () = assert!(listed(SpanTable::TAG, SpanTable::NAME), "SpanTable missing at its tag in TAGS");
 
 /// A span table's key: the toolchain and its anchor, the hash of its owner's store key and the
 /// table's index (hir-ty-codegen's `hashes::anchors`), which names the item and never its place.
@@ -1328,67 +1724,62 @@ impl SpanTableInputs {
     }
 }
 
-/// Every kind, once: [`TAGS`] and the compile-time check that each kind declared here is listed
-/// under its own tag.
-macro_rules! tags {
-    ($($kind:ident),* $(,)?) => {
-        /// Every kind's tag and name, in tag order, tags 1 to `TAGS.len()` each once: for a host
-        /// that dispatches an untyped ask to `Store::read::<K>`, and the store's index.
-        pub const TAGS: [(Tag, &str); [$(::core::stringify!($kind)),*].len()] = [$(($kind::TAG, $kind::NAME)),*];
-    };
-}
-
-tags![
-    Certificate,
-    FileImage,
-    Surface,
-    Body,
-    Instance,
-    Expansion,
-    ScriptRun,
-    TestRun,
-    UnitManifest,
-    ProgramManifest,
-    ExpanderModule,
-    InstancePlan,
-    ProgramChunk,
-    MutantVerdict,
-    ActionResult,
-    BodyFindings,
-    ItemRows,
-    FoldFindings,
-    DeferredFindings,
-    TestIndex,
-    TestPostings,
-    Shape,
-    Mark,
-    UnitChunk,
-    MemoEntry,
-    PlanRecord,
-    CodeRecord,
-    SpanTable,
-    EffectSummary,
+/// Every kind's tag and name in tag order, for hosts dispatching untyped asks to
+/// `Store::read::<K>` and for the store's index.
+pub const TAGS: [(Tag, &str); 29] = [
+    (Certificate::TAG, Certificate::NAME),
+    (FileImage::TAG, FileImage::NAME),
+    (Surface::TAG, Surface::NAME),
+    (Body::TAG, Body::NAME),
+    (Instance::TAG, Instance::NAME),
+    (Expansion::TAG, Expansion::NAME),
+    (ScriptRun::TAG, ScriptRun::NAME),
+    (TestRun::TAG, TestRun::NAME),
+    (UnitManifest::TAG, UnitManifest::NAME),
+    (ProgramManifest::TAG, ProgramManifest::NAME),
+    (ExpanderModule::TAG, ExpanderModule::NAME),
+    (InstancePlan::TAG, InstancePlan::NAME),
+    (ProgramChunk::TAG, ProgramChunk::NAME),
+    (MutantVerdict::TAG, MutantVerdict::NAME),
+    (ActionResult::TAG, ActionResult::NAME),
+    (BodyFindings::TAG, BodyFindings::NAME),
+    (ItemRows::TAG, ItemRows::NAME),
+    (FoldFindings::TAG, FoldFindings::NAME),
+    (DeferredFindings::TAG, DeferredFindings::NAME),
+    (TestIndex::TAG, TestIndex::NAME),
+    (TestPostings::TAG, TestPostings::NAME),
+    (Shape::TAG, Shape::NAME),
+    (Mark::TAG, Mark::NAME),
+    (UnitChunk::TAG, UnitChunk::NAME),
+    (MemoEntry::TAG, MemoEntry::NAME),
+    (PlanRecord::TAG, PlanRecord::NAME),
+    (CodeRecord::TAG, CodeRecord::NAME),
+    (SpanTable::TAG, SpanTable::NAME),
+    (EffectSummary::TAG, EffectSummary::NAME),
 ];
 
 const fn same_name(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut at = 0;
-    while at < a.len() {
-        if a[at] != b[at] {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while let ([first, left @ ..], [second, right @ ..]) = (a, b) {
+        if *first != *second {
             return false;
         }
-        at += 1;
+        a = left;
+        b = right;
     }
-    true
+    a.is_empty() && b.is_empty()
 }
 
-/// Whether kind `name` of `tag` is listed in [`TAGS`] at its tag's place: what every `kind!`
-/// asserts at compile time, so a kind declared and not listed, or two kinds of one tag, does not
-/// compile.
+/// Each kind checks that its own tag and name occupy its one-based position in the table.
 const fn listed(tag: Tag, name: &str) -> bool {
-    let at = tag.0 as usize;
-    at >= 1 && at <= TAGS.len() && TAGS[at - 1].0.0 == tag.0 && same_name(TAGS[at - 1].1, name)
+    let mut entries: &[(Tag, &str)] = &TAGS;
+    let mut position = 1;
+    while let [(number, registered), rest @ ..] = entries {
+        if position == tag.0 {
+            return number.0 == tag.0 && same_name(registered, name);
+        }
+        entries = rest;
+        position += 1;
+    }
+    false
 }
