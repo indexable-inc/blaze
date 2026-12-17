@@ -32,7 +32,7 @@ use blaze_export::DataWord;
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as ScopeItemKey};
 use blaze_lir::func::FnAttrs;
-use blaze_own::{Alloc, Bump, DropWith};
+use blaze_own::{Alloc, Bump, DropWith, LinearGuard};
 use blaze_own::cap::Vec;
 use crate::guarded::{Buffer, Text};
 use blaze_scope::body_macros::{Prepares, Scoped};
@@ -169,7 +169,7 @@ fn source_anchor<'a>(
     let (loc, fixed) = info.local_location
         .or_else(|| locations.locate(info.krate, key, info.text))
         .ok_or(SiteGap::NoAnchor { item })?;
-    let file = names.krate(info.krate).files.get(loc.file as usize)
+    let file = names.crates().get(info.krate).and_then(|c| c.files.get(loc.file as usize))
         .ok_or(SiteGap::NoShownFile { item, krate: info.krate, file: loc.file })?;
     Ok((*file, loc.offset, fixed))
 }
@@ -265,8 +265,13 @@ fn export_spelling(text: &str) -> bool {
 /// A declarative expansion must get the attribute from its input, a transcriber
 /// or included text. Propagate transcriber and proc-macro sources through the
 /// nameable graph, including re-exports and dependencies deferred for linking.
-fn export_macro_users<'s>(names: &Names<'_>, units: &[CodeCrate<'_>], work: Alloc<'s>) -> Buffer<'s, bool> {
+fn export_macro_users<'s, 'n>(
+    names: &Names<'n>, units: &[CodeCrate<'_>], work: Alloc<'s>,
+) -> Result<Buffer<'s, bool>, BootstrapError<'n>> {
     use blaze_scope::task::MacroBody;
+    let missing = |i: usize| BootstrapError::Front(fmt_msg(
+        format_args!("missing crate {i} in macro export graph"), names.alloc(),
+    ));
     let mut users: Buffer<'s, Buffer<'s, usize>> = Buffer::with_capacity_in(units.len(), work);
     let mut pending: Buffer<'s, usize> = Buffer::new_in(work);
     for (i, krate) in names.crates().iter().enumerate() {
@@ -283,17 +288,18 @@ fn export_macro_users<'s>(names: &Names<'_>, units: &[CodeCrate<'_>], work: Allo
     }
     for (i, unit) in units.iter().enumerate() {
         for &dep in unit.links.iter() {
-            users[dep].push(i);
+            users.get_mut(dep).ok_or_else(|| missing(dep))?.push(i);
         }
     }
     let mut active = Buffer::from_elem_in(false, units.len(), work);
     while let Some(i) = pending.pop() {
-        if !active[i] {
-            active[i] = true;
-            pending.extend_from_slice(&users[i]);
+        let flag = active.get_mut(i).ok_or_else(|| missing(i))?;
+        if !*flag {
+            *flag = true;
+            pending.extend_from_slice(users.get(i).ok_or_else(|| missing(i))?);
         }
     }
-    active
+    Ok(active)
 }
 
 /// Only a bare call reads the owner's textual prefix. Qualified paths and
@@ -578,8 +584,8 @@ impl<M: core::ops::Deref<Target = [Option<ScopeItemKey>]>> BlockText<'_, M> {
         let (owner, ordinal) = if let Some(i) = calls.iter()
             .position(|c| c.path.start == start || c.range.start == start)
         {
-            let block = calls[i].block;
-            let n = calls[..i].iter().filter(|c| c.block == block).count();
+            let block = calls.get(i)?.block;
+            let n = calls.get(..i)?.iter().filter(|c| c.block == block).count();
             ((*self.modules.get(block as usize)?)?, n)
         } else {
             let n = self.nested.head_calls.iter()
@@ -591,7 +597,7 @@ impl<M: core::ops::Deref<Target = [Option<ScopeItemKey>]>> BlockText<'_, M> {
 
     fn enclosing(&self, start: u32, end: u32, skip: usize) -> Option<ScopeItemKey> {
         for i in (skip..self.nested.blocks.len()).rev() {
-            let block = self.nested.blocks[i];
+            let block = self.nested.blocks.get(i)?;
             if block.open < start && end <= block.close {
                 if let Some(module) = *self.modules.get(i)? {
                     return Some(module);
@@ -632,7 +638,7 @@ impl<'n> BodyScopes<'_, 'n> {
     }
 
     fn rendered_value(world: &BootstrapWorld<'_, 'n>, info: IndexedItem<'n>) -> Option<ScopeItemKey> {
-        let module = world.names.krate(info.krate).made.get(&info.module)?;
+        let module = world.names.crates().get(info.krate)?.made.get(&info.module)?;
         if !module.origin.is_block() { return None; }
         let name = blaze_scope::task::unraw(info.name?);
         let written = Written { kind: PathKind::Plain, segments: &[name] };
@@ -1280,7 +1286,7 @@ type ConstParamIndex<'n> = Map<ItemKey, Buffer<'n, (u32, PTy)>, FixedState, Allo
 fn const_param_ty_at(params: &ConstParamIndex<'_>, item: ItemKey, index: u32) -> Option<PTy> {
     let entries = params.get(&item)?;
     let pos = entries.binary_search_by_key(&index, |&(i, _)| i).ok()?;
-    Some(entries[pos].1)
+    Some(entries.get(pos)?.1)
 }
 
 /// Read-only lowering context borrowing every index of `BootstrapWorld` EXCEPT `tys`, so head
@@ -1446,7 +1452,7 @@ impl BootstrapWorld<'_, '_> {
         // index_block_imports appends the enclosing item's imports last.
         let Ok(inherited) = self.declaration_imports(owner) else { return false };
         let Some(count) = visible.len().checked_sub(inherited.len()) else { return false };
-        let local = &visible[..count];
+        let Some(local) = visible.get(..count) else { return false };
         let head = Written { kind: PathKind::Plain, segments: &[name] };
         imported_path(self.names, local, Namespace::Types, head, alloc).is_some()
     }
@@ -1588,10 +1594,11 @@ fn reachable_code<'a>(
     let mut deferred = blaze_consteval::code_id::DeferredReads::new(alloc);
     while let Some(k) = pending.pop() {
         let unit = units.get(k)?;
-        if seen[k] {
+        let visited = seen.get_mut(k)?;
+        if *visited {
             continue;
         }
-        seen[k] = true;
+        *visited = true;
         let Some(digest) = unit.digest else {
             failed_unit.set(Some(k));
             return None;
@@ -1876,18 +1883,21 @@ fn linked_crates<'a>(
     // follows the remaining nameable (possibly deferred) sysroot edges.
     let mut runtime_edges = Buffer::from_elem_in(0usize, linked.len(), alloc);
     let mut pending = Buffer::new_in(alloc);
+    let missing = |k: usize| BootstrapError::Front(fmt_msg(
+        format_args!("missing linked crate {k}"), alloc,
+    ));
     pending.push(root);
     while let Some(k) = pending.pop() {
-        let c = *names.crates().get(k).ok_or_else(|| BootstrapError::Front(fmt_msg(
-            format_args!("missing linked crate {k}"), alloc,
-        )))?;
-        if visited[k] {
+        let c = *names.crates().get(k).ok_or_else(|| missing(k))?;
+        let seen = visited.get_mut(k).ok_or_else(|| missing(k))?;
+        if *seen {
             continue;
         }
-        visited[k] = true;
+        *seen = true;
+        let current = code.get_mut(k).ok_or_else(|| missing(k))?;
         locations.index_files(c)?;
         let mut inputs = sources.crate_env(k)
-            .and_then(|env| crate_code_inputs(c, env, extra_envs, k, sources, locations, &mut code[k]));
+            .and_then(|env| crate_code_inputs(c, env, extra_envs, k, sources, locations, current));
         // std requests a panic runtime implicitly. Match Adts::panic and
         // include the selected runtime's own dependency closure as well.
         if crates.sysroot.std.is_some_and(|id| id.index() == k) {
@@ -1896,7 +1906,7 @@ fn linked_crates<'a>(
             )))?;
             for (id, unit) in toolchain.iter().enumerate() {
                 if unit.name == "panic_abort" {
-                    code[k].links.push(id);
+                    current.links.push(id);
                     if let Some(h) = &mut inputs {
                         h.external("panic_abort", names.krate(id).key.0);
                     }
@@ -1916,10 +1926,12 @@ fn linked_crates<'a>(
             format_args!("crate index exceeds u32 for {}", c.name), alloc,
         )))?;
         let externs = graph.externs(blaze_scope::graph::CrateId(id), c.root_attrs);
-        if let Some(pair) = externs.deps.windows(2).find(|pair| pair[0].name == pair[1].name) {
-            return Err(BootstrapError::Front(fmt_msg(
-                format_args!("duplicate extern name `{}` in {}", pair[0].name, c.name), alloc,
-            )));
+        for (left, right) in externs.deps.iter().zip(externs.deps.iter().skip(1)) {
+            if left.name == right.name {
+                return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("duplicate extern name `{}` in {}", left.name, c.name), alloc,
+                )));
+            }
         }
         let mut wanted: Map<&str, (), FixedState, Alloc<'_>> =
             Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
@@ -1964,29 +1976,34 @@ fn linked_crates<'a>(
                 unresolved = unresolved.checked_sub(1).ok_or_else(|| BootstrapError::Front(fmt_msg(
                     format_args!("duplicate dependency {} of {}", dep.name, c.name), alloc,
                 )))?;
-                code[k].links.push(dep.krate.index());
+                current.links.push(dep.krate.index());
             }
         }
-        runtime_edges[k] = code[k].links.len();
+        *runtime_edges.get_mut(k).ok_or_else(|| missing(k))? = current.links.len();
         for dep in externs.deps.iter() {
             if !wanted.contains_key(&dep.name) {
-                code[k].links.push(dep.krate.index());
+                current.links.push(dep.krate.index());
             }
         }
         if unresolved == 0 {
-            code[k].digest = inputs.and_then(blaze_consteval::code_id::CrateInputs::finish);
+            current.digest = inputs.and_then(blaze_consteval::code_id::CrateInputs::finish);
         }
-        pending.extend_from_slice(&code[k].links);
+        pending.extend_from_slice(&current.links);
     }
     // Proc-macro implementations and their dependencies affect reflection,
     // but their host-side lang items must never enter the binary's tables.
     pending.push(root);
     while let Some(k) = pending.pop() {
-        if linked[k] || names.krate(k).implicit.proc_macro {
+        let is_linked = linked.get_mut(k).ok_or_else(|| missing(k))?;
+        if *is_linked || names.krate(k).implicit.proc_macro {
             continue;
         }
-        linked[k] = true;
-        pending.extend_from_slice(&code[k].links[..runtime_edges[k]]);
+        *is_linked = true;
+        let count = *runtime_edges.get(k).ok_or_else(|| missing(k))?;
+        let unit = code.get(k).ok_or_else(|| missing(k))?;
+        pending.extend_from_slice(unit.links.get(..count).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("invalid runtime edge count {count} for crate {k}"), alloc,
+        )))?);
     }
     Ok((linked, code))
 }
@@ -2077,17 +2094,21 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         // Pass 1 includes file and expansion rows from the pinned libraries.
         let mut locations = crate::scope::BodyLocations::new(names);
         let (linked, code_crates) = linked_crates(names, &mut locations, crates, sources, extra_envs, bin_krate, alloc)?;
+        let is_linked = |k: usize| linked.get(k).copied().ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing link status for crate {k}"), alloc,
+        )));
         let mut crate_extensions = Buffer::with_capacity_in(names.crates().len(), alloc);
         let mut crate_envs = Buffer::with_capacity_in(names.crates().len(), alloc);
         for (k, c) in names.crates().iter().enumerate() {
-            crate_envs.push(if linked[k] { sources.crate_env(k) } else { None });
+            let include = is_linked(k)?;
+            crate_envs.push(if include { sources.crate_env(k) } else { None });
             let mut extensions = c.implicit.std.default_extensions();
             if let Some(root) = c.files.first() {
                 extensions = edition::default_extensions_for_path(root.path, extensions)
                     .with(blaze_zir::detect_blaze_extensions(root.text));
             }
             crate_extensions.push(extensions);
-            if !linked[k] {
+            if !include {
                 continue;
             }
             for lang in c.tables.langs.iter() {
@@ -2113,7 +2134,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 let Some((text, outline)) = names.outline_at(k, place.at) else {
                     continue;
                 };
-                let row = outline.item(place.item);
+                let row = outline.items().get(place.item.at()).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                    format_args!("missing outline row for {}::{:?}", c.name, it.name), alloc,
+                )))?;
                 let detail = row.detail;
                 if matches!(detail, ItemDetail::Fn { .. } | ItemDetail::Static { .. } | ItemDetail::Const { .. }) {
                     locations.index(k, scope_key, scope_key, it.text);
@@ -2130,8 +2153,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     ));
                     for depth in 0..=c.expansions.len() {
                         let (whole, tree) = names.outline_at(k, at).ok_or_else(malformed)?;
-                        if let Some(parent) = tree.item(idx).parent {
-                            let block = tree.item(parent);
+                        if let Some(parent) = tree.items().get(idx.at()).ok_or_else(malformed)?.parent {
+                            let block = tree.items().get(parent.at()).ok_or_else(malformed)?;
                             if let ItemDetail::ExternBlock { abi } = block.detail {
                                 let written = abi.map_or("", |range| block.text(whole, range));
                                 foreign_abi = Some(extern_block_abi(written, c.edition, alloc).ok_or_else(|| {
@@ -2254,7 +2277,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 lang_of_item.insert(key, item);
             }
         }
-        if let Some(core) = crates.sysroot.core.filter(|core| linked[core.index()]) {
+        let linked_core = match crates.sysroot.core {
+            Some(core) if is_linked(core.index())? => Some(core),
+            Some(_) | None => None,
+        };
+        if let Some(core) = linked_core {
             let root = names.root(core.index());
             for &(item, segments) in CORE_LANG_PATHS {
                 if core_lang_items.get(&item).is_some() {
@@ -2281,7 +2308,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             ..ReceiverItems::default()
         };
         if let Some(library) = crates.sysroot.alloc {
-            if linked[library.index()] {
+            if is_linked(library.index())? {
                 let root = names.root(library.index());
                 let alloc_type = |segments: &[&str]| -> Result<Option<ItemKey>, BootstrapError<'n>> {
                     let path = Written { kind: PathKind::Crate, segments };
@@ -2443,7 +2470,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     trait_alias_heads.push(Some((key, zir, marks, scope)));
                     continue;
                 }
-                if zir.view().head[head::FLAGS] & sig::AUTO != 0 {
+                let flags = *zir.view().head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                    format_args!("missing trait flags for {key:?}"), alloc,
+                )))?;
+                if flags & sig::AUTO != 0 {
                     world.buckets.auto_traits.insert(key, ());
                 }
                 for &member in world.collect_member_keys(info.krate, info.scope_key).iter() {
@@ -2614,8 +2644,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
     }
 
-    fn item_extensions(&self, info: IndexedItem<'n>) -> edition::Extensions {
-        let defaults = self.crate_extensions[info.krate];
+    fn item_extensions(&self, info: IndexedItem<'n>) -> Result<edition::Extensions, BootstrapError<'n>> {
+        let defaults = *self.crate_extensions.get(info.krate).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing language extensions for crate {}", info.krate), self.alloc,
+        )))?;
         let c = self.names.krate(info.krate);
         let owner = info.container.and_then(|key| self.items.get(&key)).unwrap_or(&info);
         let path = match self.names.place(owner.scope_key).map(|p| p.at) {
@@ -2623,7 +2655,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             Some(At::Expansion(call)) => c.tables.calls.get(&call).map(|src| src.written),
             None => None,
         };
-        path.map_or(defaults, |p| edition::default_extensions_for_path(p, defaults))
+        Ok(path.map_or(defaults, |p| edition::default_extensions_for_path(p, defaults)))
     }
 
     /// Parse heads and bodies with the same grammar and cfg. Signature ZIR keeps
@@ -2633,12 +2665,13 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         info: IndexedItem<'n>,
         output: Alloc<'z>,
     ) -> Result<(blaze_zir::body::ZirBody<'z, 'n>, Option<TextMarks<'n>>), BootstrapError<'n>> {
+        let extensions = self.item_extensions(info)?;
         let scratch = blaze_own::HeapArena::new();
         let zir = lower_signature_in_context_with_extensions_and_scratch(
             info.text,
             self.names.edition(info.krate),
             self.item_context(info),
-            self.item_extensions(info),
+            extensions,
             &mut self.crate_cfg(info.krate),
             output,
             scratch.alloc(),
@@ -2667,7 +2700,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         marks: Option<TextMarks<'n>>,
         mut scope: ParamScope<'n>,
     ) -> Result<ParamScope<'n>, BootstrapError<'n>> {
-        let flags_bits = view.head[head::FLAGS];
+        let flags_bits = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing trait flags for {tc_key:?}"), self.alloc,
+        )))?;
         let trait_flags = parse_trait_flags(&view, flags_bits);
         let lang = self.lang_of_item.get(&tc_key).copied();
 
@@ -2709,7 +2744,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
             // A direct `where Self: Base` is also a supertrait edge. Self
             // is Param(0) here, so exclude bounds on other parameters and projections.
-            for &clause in &preds.as_slice()[supertraits.len()..] {
+            for &clause in preds.iter().skip(supertraits.len()) {
                 if let PClause::Trait { args, .. } = clause {
                     if ArgsAfterSelf::split(self.tys.view(), args, self_ty).is_ok()
                         && !supertraits.contains(&clause)
@@ -3165,6 +3200,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 let mark = view.mark_of_path(id).map_err(|_| invalid())?;
                 let path = blaze_scope::task::parse_path_marked(text, krate.key, &|_| mark, self.alloc)
                     .ok_or_else(invalid)?;
+                let alloc = self.alloc;
+                let path = LinearGuard::new(path, move |path| path.drop_with(alloc));
                 if path.segments.is_empty() {
                     match path.kind {
                         PathKind::Crate => krate.root,
@@ -3313,7 +3350,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     field_vis.insert(field_name, self.member_visibility(info, &view, f.vis)?);
                 }
                 let len = ordinal(fields.len())? - start;
-                let ctor = match view.head[head::SHAPE] {
+                let shape = *view.head.get(head::SHAPE).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                    format_args!("missing constructor shape for {tc_key:?}"), alloc,
+                )))?;
+                let ctor = match shape {
                     1 => CtorKind::Tuple,
                     2 => CtorKind::Unit,
                     0 => CtorKind::Braces,
@@ -3456,7 +3496,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     format_args!("field {index} default outside declaration {:?}", info.name), self.alloc,
                 )))?;
                 let key = anon_const_key(tc_key, 12, ordinal);
-                self.register_anon_const(key, tc_key, AnonSource::Written(range), fields[index].ty, generics)?;
+                let invalid = || BootstrapError::Front(fmt_msg(
+                    format_args!("missing field {index} for default in {tc_key:?}"), alloc,
+                ));
+                let field = fields.get(index).ok_or_else(invalid)?;
+                let slot = field_defaults.get_mut(index).ok_or_else(invalid)?;
+                self.register_anon_const(key, tc_key, AnonSource::Written(range), field.ty, generics)?;
                 self.record_param_names(key, scope);
                 let mut inherited = Buffer::with_capacity_in(preds.len(), self.alloc);
                 inherited.extend_from_slice(&preds);
@@ -3464,7 +3509,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 let mut params = Buffer::with_capacity_in(scope.const_params.len(), self.alloc);
                 params.extend_from_slice(&scope.const_params);
                 self.const_params.insert(key, params);
-                field_defaults[index] = Some(key);
+                *slot = Some(key);
             }
         }
         // Synthesize constructor `FnSig`s for tuple structs and tuple enum variants.
@@ -3518,7 +3563,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             return Ok(());
         };
 
-        let flags_bits = view.head[head::FLAGS];
+        let flags_bits = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing impl flags for {tc_key:?}"), self.alloc,
+        )))?;
         let mut polarity = if (flags_bits & sig::NEGATIVE) != 0 {
             ImplPolarity::Negative
         } else {
@@ -3830,6 +3877,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 let krate = self.names.krate(info.krate);
                 let path = blaze_scope::task::parse_path_marked(text, krate.key, &|_| mark, self.alloc)
                     .ok_or_else(invalid)?;
+                let alloc = self.alloc;
+                let path = LinearGuard::new(path, move |path| path.drop_with(alloc));
                 let written = Written { kind: path.kind, segments: &path.segments };
                 let found = self.names.path(info.module, Namespace::Types, written, self.alloc)
                     .map_err(|_| invalid())?;
@@ -3867,7 +3916,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             return Ok(None);
         }
         self.index_inherent_visibility(info, scope, &view)?;
-        let flags = view.head[head::FLAGS];
+        let flags = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing function flags for {tc_key:?}"), self.alloc,
+        )))?;
         // The ZIR decoder requires a valid two-bit mode. Reject its reserved encoding.
         if flags & sig::FN_MODE_MASK == sig::FN_MODE_MASK {
             return Err(BootstrapError::Front(fmt_msg(
@@ -4253,8 +4304,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 ItemDetail::Const { .. } => {
                     self.lower_const_head(owner, info, &mut ParamScope::empty(self.alloc), &[])?;
                 }
-                other => return Err(BootstrapError::Front(fmt_msg(
-                    format_args!("invalid deferred signature {other:?}"), self.alloc,
+                ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+                | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+                | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+                | ItemDetail::Error | ItemDetail::Unhandled { .. } => return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("invalid deferred signature {:?}", info.detail), self.alloc,
                 ))),
             }
         }
@@ -4303,7 +4357,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         cp.extend_from_slice(&scope.const_params);
         let mut attrs = TypeAttrs::default();
         attrs.0 |= TypeAttrs::CONST_BODY;
-        let has_body = (view.head[head::FLAGS] & sig::HAS_BODY) != 0;
+        let flags = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing constant flags for {tc_key:?}"), self.alloc,
+        )))?;
+        let has_body = (flags & sig::HAS_BODY) != 0;
         self.record_param_names(tc_key, scope);
         self.predicates.insert(tc_key, preds);
         self.const_params.insert(tc_key, cp);
@@ -4327,7 +4384,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         if view.cfg_out() {
             return Ok(());
         }
-        let flags = view.head[head::FLAGS];
+        let flags = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("missing static flags for {tc_key:?}"), self.alloc,
+        )))?;
         let mutable = (flags & sig::MUT) != 0;
         let has_body = (flags & sig::HAS_BODY) != 0;
         let meta = parse_fn_meta(&view, flags);
@@ -5154,7 +5213,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 loc.offset = loc.offset.checked_add(at.start).ok_or_else(|| invalid("location overflow"))?;
                 Some((loc, local.range.in_expansion()))
             }
-            other => other,
+            Some((loc, true)) => Some((loc, true)),
+            None => None,
         };
         let info = IndexedItem {
             scope_key,
@@ -5208,12 +5268,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         work: Alloc<'_>,
     ) -> Result<&'n [ItemKey], BootstrapError<'n>> {
         use blaze_scope::surface::{BodyAt, Plant, file_surface_placed};
-        let macro_users = export_macro_users(self.names, &self.code_crates, work);
+        let macro_users = export_macro_users(self.names, &self.code_crates, work)?;
         let mut pending: Buffer<'_, ItemKey> = Buffer::new_in(work);
         for (&item, info) in self.items.iter() {
             if matches!(info.detail, ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. })
                 && (export_spelling(info.text)
-                    || ((macro_users[info.krate] || info.text.contains("include")) && info.text.contains('!')))
+                    || (info.text.contains('!') && (info.text.contains("include")
+                        || *macro_users.get(info.krate).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                            format_args!("missing macro usage for crate {} in {item:?}", info.krate), self.alloc,
+                        )))?)))
                 && self.fn_sigs.get(&item).is_some_and(|sig| sig.has_body)
             {
                 pending.push(item);
@@ -5313,7 +5376,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         )))?;
                         Some((loc, true))
                     }
-                    other => other,
+                    Some((loc, true)) => Some((loc, true)),
+                    None => None,
                 };
                 info.module = module;
                 info.text = marks.text;
@@ -5390,7 +5454,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             );
             let mut expand = ByName::with_names(&scoped, host, self.alloc);
             let context = self.item_context(info);
-            let extensions = self.item_extensions(info);
+            let extensions = self.item_extensions(info)?;
             let lowered = match anon_range {
                 Some(range) => lower_anon_const_expanding_with_marks(
                     text, range, self.item_marks(info)?, edition, &mut cfg, &mut values, &mut expand, self.alloc,
@@ -5424,12 +5488,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             // Macro expansion can manufacture a read that was not a literal
             // in the item. Refuse it on either side of the first reflection.
             use blaze_expand::{ReadAnswer, ReadKind};
+            let code = self.code_crates.get(krate).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                format_args!("missing crate {krate} for macro reads in `{display_name}`"), self.alloc,
+            )))?;
             for read in expand.reads().list() {
                 match read.kind {
                     ReadKind::IncludeBytes | ReadKind::IncludeStr => {
                         if let Some((loc, _)) = location {
                             let site = include_site(loc.file, expand.reads().subject(read));
-                            if self.code_crates[krate].data.get(&site).copied().map(ReadAnswer::Digest) == Some(read.answer) {
+                            if code.data.get(&site).copied().map(ReadAnswer::Digest) == Some(read.answer) {
                                 continue;
                             }
                         }
@@ -5438,7 +5505,6 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column
                     | ReadKind::File | ReadKind::ModulePath | ReadKind::CrateFeature => continue,
                 }
-                let code = &self.code_crates[krate];
                 code.unlisted.store(true, core::sync::atomic::Ordering::SeqCst);
                 if code.reflected.load(core::sync::atomic::Ordering::SeqCst) {
                     return Err(BootstrapError::Front(fmt_msg(
@@ -5731,9 +5797,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         BootstrapError::Typeck(message)
                     })? {
                         Outcome::Done(c) => {
-                            if c.diags.is_empty() && !deferred.is_empty() {
+                            if let (true, Some(arg)) = (c.diags.is_empty(), deferred.first()) {
                                 return Err(BootstrapError::Typeck(fmt_msg(
-                                    format_args!("unresolved const argument in `{display_name}` at {:?}", deferred[0].range),
+                                    format_args!("unresolved const argument in `{display_name}` at {:?}", arg.range),
                                     self.alloc,
                                 )));
                             }
@@ -6063,8 +6129,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 append_msg(&mut message, format_args!("\n  incomplete code identity for crate `{}`", c.name));
                                 if let Some(note) = blocking_code_note(c) {
                                     append_msg(&mut message, format_args!(": {note:?}"));
-                                } else if self.code_crates[k].unlisted.load(core::sync::atomic::Ordering::SeqCst) {
-                                    message.push_str(": unrecorded macro input");
+                                } else if let Some(code) = self.code_crates.get(k) {
+                                    if code.unlisted.load(core::sync::atomic::Ordering::SeqCst) {
+                                        message.push_str(": unrecorded macro input");
+                                    }
+                                } else {
+                                    append_msg(&mut message, format_args!(": missing code crate {k}"));
                                 }
                             }
                             if let blaze_consteval::Refusal::FieldGround { adt, field, .. } = &err.refusal {
@@ -6131,7 +6201,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         owners.sort_unstable();
         append_msg(message, format_args!("\n  {} settled declarations contain {array:?}", owners.len()));
         for &key in owners.iter().take(12) {
-            let info = self.items[&key];
+            let Some(info) = self.items.get(&key) else {
+                append_msg(message, format_args!("\n  missing declaration {key:?}"));
+                return;
+            };
             append_msg(message, format_args!("\n  {}::{}", self.names.krate(info.krate).name, info.name.unwrap_or("<impl>")));
             match source_anchor(self.names, &self.locations, &self.items, key) {
                 Ok((file, offset, _)) => append_msg(message, format_args!(" in {} at byte {offset}", file.shown)),
@@ -6243,7 +6316,7 @@ impl World for BootstrapWorld<'_, '_> {
     }
 
     fn impls_of(&self, _seal: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
-        Ok(self.buckets.impls_of(trait_, shape))
+        self.buckets.impls_of(trait_, shape)
     }
 
     fn impl_header(&self, _seal: Seal, item: ItemKey) -> Fetch<Option<ImplHeader<'_>>> {
@@ -6332,10 +6405,11 @@ impl World for BootstrapWorld<'_, '_> {
             if let Some(def) = local_def {
                 return Ok(Ok(PathRes { def, consumed: 1 }));
             }
+            let first_name = *segments.first().ok_or(Missing)?;
             let param = self.active_owner.and_then(|owner: ItemKey| {
                 let params = self.item_param_names.get(&owner)?;
                 let &(_, idx, is_const) = params.iter().rev().find(|p: &&(Name, u32, bool)| {
-                    p.0 == segments[0] && (ns != PathNs::Type || !p.2)
+                    p.0 == first_name && (ns != PathNs::Type || !p.2)
                 })?;
                 (is_const || !self.block_shadows_type_in(owner, scope, first, alloc)).then_some(idx)
             });
@@ -6343,7 +6417,7 @@ impl World for BootstrapWorld<'_, '_> {
                 return Ok(Ok(PathRes { def: Def::TyParam(idx), consumed: 1 }));
             }
         }
-        let written = Written { kind, segments: &seg_strs[prefix..] };
+        let written = Written { kind, segments: seg_strs.get(prefix..).ok_or(Missing)? };
         let resolved = self.body_name(self.active_owner.ok_or(Missing)?, scope, module, ns, written, alloc);
         // A type item shadows a primitive, but a module only wins as a prefix
         // (`f64::consts::PI`). A missing path may name a primitive's inherent item,
@@ -6516,9 +6590,9 @@ impl World for BootstrapWorld<'_, '_> {
         if row >= entry.checked.closures.len() {
             return Ok(None);
         }
-        let kind = entry.checked.closures.column::<1>()[row];
-        let sig = entry.checked.closures.column::<2>()[row];
-        let upvar = entry.checked.closures.column::<3>()[row];
+        let kind = *entry.checked.closures.column::<1>().get(row).ok_or(Missing)?;
+        let sig = *entry.checked.closures.column::<2>().get(row).ok_or(Missing)?;
+        let upvar = *entry.checked.closures.column::<3>().get(row).ok_or(Missing)?;
         Ok(Some((
             ClosureFacts { kind, sig, types: entry.checked.types.view() },
             upvar,
@@ -6637,7 +6711,10 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
     fn ty(&mut self, view: &ZirBodyView<'_>, t: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         // Reuse the head's Output, including any nested return opaques. The
         // body scope cannot introduce fresh return-position impl Trait.
-        if view.head[head::FLAGS] & sig::ASYNC != 0 && view.head_opt(head::TY) == Some(t.0) {
+        let flags = *view.head.get(head::FLAGS).ok_or(Refused::Form {
+            what: "missing body signature flags", range: Default::default(),
+        })?;
+        if flags & sig::ASYNC != 0 && view.head_opt(head::TY) == Some(t.0) {
             let source = self.ctx.tys.view();
             let Some(sig) = self.ctx.fn_sigs.get(&self.owner) else {
                 return Err(Refused::Form { what: "missing async signature", range: view.site(view.type_range(t)?)? });
@@ -6744,37 +6821,41 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         if prefix == texts.len() {
             return Ok(None);
         }
-        if prefix == 0 && self.scope.lookup(Name::of(texts[0])).is_some_and(|param| {
-            param.is_const || !self.ctx.block_shadows_type(self.owner, scope, texts[0])
+        let first = *texts.first().ok_or_else(invalid)?;
+        if prefix == 0 && self.scope.lookup(Name::of(first)).is_some_and(|param| {
+            param.is_const || !self.ctx.block_shadows_type(self.owner, scope, first)
         }) {
             return Ok(None);
         }
-        let Some((site, kind)) = path_site(self.ctx.names, module, view.mark_of_path(path)?, texts[0], prefix)
+        let Some((site, kind)) = path_site(self.ctx.names, module, view.mark_of_path(path)?, first, prefix)
             else { return Ok(None) };
-        let name = Written { kind, segments: &texts[prefix..] };
+        let name = Written { kind, segments: texts.get(prefix..).ok_or_else(invalid)? };
         let Ok(found) = self.ctx.body_name(self.owner, scope, site, ns, name, self.alloc) else { return Ok(None) };
         let Some(last) = found.consumed.checked_sub(1) else { return Ok(None) };
         let mut at = prefix.checked_sub(usize::from(p.absolute))
             .and_then(|base| base.checked_add(last)).ok_or_else(invalid)?;
-        if at >= written.len() { return Err(invalid()); }
+        let mut own = *written.get(at).ok_or_else(invalid)?;
         let mut key = to_tc_key(found.def.key);
         if let Some(&(adt, _, _)) = self.ctx.variant_parents.get(&key) {
             // E::<T>::V and E::V::<T> are both valid. Leave E::<T>::V::<T>
             // intact for the checker's duplicate-arguments diagnostic.
             key = adt;
-            if at > 0 && !written[at - 1].is_empty() {
-                if !written[at].is_empty() { return Ok(None) }
-                at -= 1;
+            if let Some(prev) = at.checked_sub(1) {
+                let previous = *written.get(prev).ok_or_else(invalid)?;
+                if !previous.is_empty() {
+                    if !own.is_empty() { return Ok(None) }
+                    at = prev;
+                    own = previous;
+                }
             }
         }
         let Some(defaults) = self.ctx.head_defaults.get(&key) else { return Ok(None) };
-        let own = written[at];
         if own.is_empty() || own.len() >= defaults.len() {
             return Ok(None);
         }
         let mut args = Buffer::with_capacity_in(defaults.len(), self.alloc);
         args.extend_from_slice(own);
-        for &default in &defaults[own.len()..] {
+        for &default in defaults.iter().skip(own.len()) {
             let Some(ty) = default else { return Ok(None) };
             let applied = tys.copy_from(self.ctx.tys.view(), ty, Some(&args))?;
             args.push(applied);
@@ -6926,7 +7007,9 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
 
     fn const_arg_slot(&mut self, c: form::ConstIdx, slot: u32) {
         if let Some(index) = self.by_index.remove(&c) {
-            self.deferred[index].slot = Some(slot);
+            if let Some(arg) = self.deferred.get_mut(index) {
+                arg.slot = Some(slot);
+            }
         }
     }
 
@@ -7214,7 +7297,7 @@ impl<'n> BootstrapWorld<'_, 'n> {
         if bracketed { path.push_str("<"); }
         if let Some(key) = adt {
             if !self.declared_path(key, &mut path) { return None; }
-            if let Some(start) = written.find('<') { path.push_str(&written[start..]); }
+            if let Some(start) = written.find('<') { path.push_str(written.get(start..)?); }
         } else {
             path.push_str(written);
         }
@@ -7486,7 +7569,7 @@ impl<'w, 'n, 'b, 'z, 's> BodyBuildAdts<'w, 'n, 'b, 'z, 's> {
     fn tracked_site(&self, item: ItemKey, site: Option<u32>) -> Result<CallerSite<'_>, SiteGap> {
         let (file, _, fixed) = source_anchor(self.world.names, &self.world.locations, &self.world.items, item)?;
         let info = self.world.items.get(&item).ok_or(SiteGap::NoRow { item })?;
-        let path = self.world.crate_envs[info.krate]
+        let path = self.world.crate_envs.get(info.krate).copied().ok_or(SiteGap::NoRow { item })?
             .and_then(|env| env.shown_file(file.shown, self.facts.scratch))
             .ok_or(SiteGap::NoAnchor { item })?;
         let offset = if fixed {
@@ -7837,42 +7920,43 @@ fn body_const_recipe<'n>(
     for &borrow in entry.checked.promoted.iter() {
         // An explicit borrow evaluates the operand including its adjustments. For
         // indexing and implicit borrows the builder applies the outer adjustments.
-        let (root, skip_adjusts) = match entry.tc_body.exprs.get(borrow.0 as usize) {
-            Some(&blaze_typeck::Expr::Ref { operand, .. }) => (operand, None),
-            Some(&blaze_typeck::Expr::Index { base, .. }) => (base, Some(base)),
-            Some(_) => (borrow, Some(borrow)),
-            None => return Err(BootstrapError::Front(fmt_msg(
-                format_args!("invalid promoted expression {borrow:?} in {owner:?}"), alloc,
-            ))),
+        let expr = entry.tc_body.exprs.get(borrow.0 as usize).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("invalid promoted expression {borrow:?} in {owner:?}"), alloc,
+        )))?;
+        let (root, skip_adjusts) = if let blaze_typeck::Expr::Ref { operand, .. } = expr {
+            (*operand, None)
+        } else if let blaze_typeck::Expr::Index { base, .. } = expr {
+            (*base, Some(*base))
+        } else {
+            (borrow, Some(borrow))
         };
         roots.push(BodyConstRoot { item: promoted_item(owner, borrow), owner, root, skip_adjusts });
     }
     // Constants in patterns (including range endpoints) may never appear as expressions.
     let mut paths = Buffer::new_in(scratch);
     let checked = &entry.checked;
-    for (i, &def) in checked.expr_defs.column::<1>().iter().enumerate() {
+    for (&expr, &def) in checked.expr_defs.column::<0>().iter().zip(checked.expr_defs.column::<1>()) {
         if let Def::Const(item) = def {
-            paths.push((item, checked.const_args_of(checked.expr_defs.column::<0>()[i])));
+            paths.push((item, checked.const_args_of(expr)));
         }
     }
-    for (i, &def) in checked.pat_defs.column::<1>().iter().enumerate() {
+    for (&pat, &def) in checked.pat_defs.column::<0>().iter().zip(checked.pat_defs.column::<1>()) {
         if let Def::Const(item) = def {
-            paths.push((item, checked.pat_const_args_of(checked.pat_defs.column::<0>()[i])));
+            paths.push((item, checked.pat_const_args_of(pat)));
         }
     }
     let checked_tys = entry.checked.types.view();
     // AIR uses the enclosing struct expression's ADT arguments for the
     // default constant, independently of the enclosing function's args.
-    for (i, &item) in checked.default_fields.column::<2>().iter().enumerate() {
-        let expr = checked.default_fields.column::<0>()[i];
+    for (&expr, &item) in checked.default_fields.column::<0>().iter().zip(checked.default_fields.column::<2>()) {
         let ty = *checked.expr_ty.get(expr.0 as usize).ok_or_else(|| BootstrapError::Build(fmt_msg(
             format_args!("missing field default type at {expr:?} in {owner:?}"), alloc,
         )))?;
-        let args = match checked_tys.node(ty) {
-            Ok(PNode::Adt(_, args)) => args,
-            other => return Err(BootstrapError::Build(fmt_msg(
-                format_args!("field default {item:?} at {expr:?} in {owner:?} has non-ADT type {other:?}"), alloc,
-            ))),
+        let node = checked_tys.node(ty);
+        let Ok(PNode::Adt(_, args)) = node else {
+            return Err(BootstrapError::Build(fmt_msg(
+                format_args!("field default {item:?} at {expr:?} in {owner:?} has non-ADT type {node:?}"), alloc,
+            )));
         };
         paths.push((item, Some(args)));
     }
@@ -8156,17 +8240,20 @@ impl<'a> Binding<'a> {
         self,
         functions: &[CompiledFn<'a>],
         outside: &mut Buffer<'a, (Symbol, &'a str)>,
-    ) -> Target {
-        match self {
+    ) -> Result<Target, BootstrapError<'a>> {
+        Ok(match self {
             Self::Local(id) => Target {
-                space: Space::Func, symbol: functions[id.0 as usize].symbol,
+                space: Space::Func,
+                symbol: functions.get(id.0 as usize).ok_or_else(|| BootstrapError::Build(fmt_msg(
+                    format_args!("missing local function {} for data relocation", id.0), *outside.allocator(),
+                )))?.symbol,
             },
             Self::Foreign(name) => {
                 let symbol = Symbol::of_name(name);
                 outside.push((symbol, name));
                 Target { space: Space::Outside, symbol }
             }
-        }
+        })
     }
 }
 
@@ -8175,7 +8262,7 @@ impl<'a> Binding<'a> {
 fn foreign_data_word_uses_the_link_name_without_a_local_function() {
     let arena = blaze_own::HeapArena::new();
     let mut outside = Buffer::new_in(arena.alloc());
-    let target = Binding::Foreign("linked_name").data_target(&[], &mut outside);
+    let target = Binding::Foreign("linked_name").data_target(&[], &mut outside).unwrap();
     let symbol = Symbol::of_name("linked_name");
     assert_eq!(target, Target { space: Space::Outside, symbol });
     assert_eq!(outside.as_slice(), &[(symbol, "linked_name")]);
@@ -8332,26 +8419,27 @@ impl<'s, 'a> Reachability<'s, 'a> {
 
     // Persistent digital search tree. Copy only the branch selected by
     // the item's bits. Distinct ItemKeys diverge within 128 steps.
-    fn increment_path(&mut self, root: usize, row: u32, item: ItemKey, bits: u128) -> (usize, usize) {
+    fn increment_path(&mut self, root: usize, row: u32, item: ItemKey, bits: u128) -> Option<(usize, usize)> {
         let mut node;
         let prior;
         if root == usize::MAX {
             node = PathCount { row, count: 1, children: [usize::MAX; 2] };
             prior = 0;
         } else {
-            node = self.nodes[root];
-            if self.queue[node.row as usize].1.item == item {
+            node = *self.nodes.get(root)?;
+            if self.queue.get(node.row as usize)?.1.item == item {
                 prior = node.count as usize;
-                node.count += 1;
+                node.count = node.count.checked_add(1)?;
             } else {
                 let branch = (bits & 1) as usize;
-                let (child, count) = self.increment_path(node.children[branch], row, item, bits >> 1);
-                node.children[branch] = child;
+                let slot = node.children.get_mut(branch)?;
+                let (child, count) = self.increment_path(*slot, row, item, bits >> 1)?;
+                *slot = child;
                 prior = count;
             }
         }
         with alloc = self.storage { self.nodes.push(node); }
-        (self.nodes.len() - 1, prior)
+        Some((self.nodes.len().checked_sub(1)?, prior))
     }
 
     // Each short prefix is converted at most once, even at a wide fork.
@@ -8363,8 +8451,8 @@ impl<'s, 'a> Reachability<'s, 'a> {
                 let root = self.path_root(parent)?;
                 let item = self.queue.get(row)?.1.item;
                 let Ok(index) = u32::try_from(row) else { return None };
-                let (next, _) = self.increment_path(root, index, item, item.0);
-                self.paths[row] = DiscoveryPath::Counted(next);
+                let (next, _) = self.increment_path(root, index, item, item.0)?;
+                *self.paths.get_mut(row)? = DiscoveryPath::Counted(next);
                 Some(next)
             }
         }
@@ -8386,19 +8474,19 @@ impl<'s, 'a> Reachability<'s, 'a> {
         let (path, depth) = if parent == usize::MAX {
             (DiscoveryPath::Short { parent, len: 1 }, 0)
         } else {
-            match self.paths[parent] {
+            let invalid = || BootstrapError::Build(fmt_msg(
+                format_args!("invalid discovery path for {instance:?}"), alloc,
+            ));
+            match *self.paths.get(parent).ok_or_else(invalid)? {
                 DiscoveryPath::Short { len, .. }
                     if len <= MAX_INSTANCE_RECURSION && self.queue.len() < MAX_REACHABLE_INSTANCES =>
                 {
                     (DiscoveryPath::Short { parent, len: len + 1 }, 0)
                 }
                 DiscoveryPath::Short { .. } | DiscoveryPath::Counted(_) => {
-                    let invalid = || BootstrapError::Build(fmt_msg(
-                        format_args!("invalid discovery path for {instance:?}"), alloc,
-                    ));
                     let root = self.path_root(parent).ok_or_else(invalid)?;
                     let row = u32::try_from(self.queue.len()).map_err(|_| invalid())?;
-                    let (next, depth) = self.increment_path(root, row, instance.item, instance.item.0);
+                    let (next, depth) = self.increment_path(root, row, instance.item, instance.item.0).ok_or_else(invalid)?;
                     (DiscoveryPath::Counted(next), depth)
                 }
             }
@@ -8412,7 +8500,8 @@ impl<'s, 'a> Reachability<'s, 'a> {
             ), alloc)));
         }
 
-        self.by_key.insert(key, queue.len());
+        let index = queue.len();
+        self.by_key.insert(key, index);
         with alloc = self.storage {
             self.paths.push(path);
             queue.push((key, instance));
@@ -8426,29 +8515,25 @@ impl<'s, 'a> Reachability<'s, 'a> {
             self.counts.insert(item, 1);
             1
         };
-        // Only this item can move up. Start at its old rank or just past
-        // the leaders, dropping a displaced fifth entry without a write.
-        let mut pos = 0;
-        while pos < self.top_len && self.top[pos].0 != item {
-            pos += 1;
-        }
-        if pos == self.top_len && pos < self.top.len() {
-            self.top_len += 1;
-        }
-        while pos > 0 {
-            let (other, total) = self.top[pos - 1];
-            if total > count || (total == count && other.0 < item.0) {
+        // Only this item can move up. Carry displaced entries down to its old
+        // rank or the first unused slot. A full table drops the last entry.
+        let mut candidate = (item, count);
+        for slot in self.top.iter_mut() {
+            let (other, total) = *slot;
+            if total == 0 {
+                *slot = candidate;
+                self.top_len += 1;
                 break;
             }
-            if pos < self.top.len() {
-                self.top[pos] = (other, total);
+            if other == item {
+                *slot = candidate;
+                break;
             }
-            pos -= 1;
+            if candidate.1 > total || (candidate.1 == total && candidate.0.0 < other.0) {
+                core::mem::swap(slot, &mut candidate);
+            }
         }
-        if pos < self.top.len() {
-            self.top[pos] = (item, count);
-        }
-        Ok(queue.len() - 1)
+        Ok(index)
     }
 }
 
@@ -8508,7 +8593,7 @@ fn report_reachability<'a>(
         seen.queue.len(), seen.counts.len(), world.checked_bodies.len(),
         persistent.used() >> 20, persistent.held() >> 20,
     ), alloc);
-    for &(item, most) in &seen.top[..seen.top_len] {
+    for &(item, most) in seen.top.iter().take(seen.top_len) {
         let name = world.items.get(&item).and_then(|info| info.name).unwrap_or("<anonymous>");
         append_msg(&mut line, format_args!(" {name}[{:032x}]={most}", item.0));
     }
@@ -8556,10 +8641,11 @@ impl<'a> ChangedFile<'a> {
     }
 
     fn intersects(&mut self, offset: usize, len: usize) -> bool {
-        let first = self.starts.partition_point(|&at| at <= offset) - 1;
-        let past = self.starts.partition_point(|&at| at < offset + len);
+        let Some(first) = self.starts.partition_point(|&at| at <= offset).checked_sub(1) else { return false };
+        let Some(end) = offset.checked_add(len) else { return false };
+        let past = self.starts.partition_point(|&at| at < end);
         let after = self.edits.partition_point(|edit| edit.0 < past);
-        if after == 0 || self.edits[after - 1].1 <= first {
+        if !after.checked_sub(1).and_then(|i| self.edits.get(i)).is_some_and(|edit| edit.1 > first) {
             return false;
         }
         self.bodies.push((first, past));
@@ -8575,12 +8661,17 @@ impl<'a> ChangedFile<'a> {
 fn merge_coverage(ranges: &mut Buffer<'_, (usize, usize)>) {
     ranges.sort_unstable();
     let mut used = 0usize;
-    for i in 0..ranges.len() {
-        let (start, end) = ranges[i];
-        if used != 0 && ranges[used - 1].1 >= start {
-            ranges[used - 1].1 = ranges[used - 1].1.max(end);
-        } else {
-            ranges[used] = (start, end);
+    let mut i = 0;
+    while let Some(&(start, end)) = ranges.get(i) {
+        i += 1;
+        if let Some(prev) = used.checked_sub(1).and_then(|index| ranges.get_mut(index)) {
+            if prev.1 >= start {
+                prev.1 = prev.1.max(end);
+                continue;
+            }
+        }
+        if let Some(slot) = ranges.get_mut(used) {
+            *slot = (start, end);
             used += 1;
         }
     }
@@ -8597,6 +8688,9 @@ fn changed_keys<'a>(
     let mut paths: Map<&str, usize, FixedState, Alloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(selectors.len()) });
     let mut files: Buffer<'a, ChangedFile<'a>> = Buffer::new_in(alloc);
+    let missing_file = |path: &str| BootstrapError::Cli(fmt_msg(
+        format_args!("unindexed manifest path {path}"), alloc,
+    ));
     for selector in selectors {
         let CheckItem::Span { path, start, count } = selector else {
             return Err(BootstrapError::Cli(fmt_msg(format_args!("cannot mix --check-item and --check-changes"), alloc)));
@@ -8615,7 +8709,8 @@ fn changed_keys<'a>(
             return Err(BootstrapError::Cli(fmt_msg(format_args!("zero first line for {path}"), alloc)));
         }
         let first = if *count == 0 { *start as usize } else { *start as usize - 1 };
-        files[index].edits.push((first, first + *count as usize));
+        let file = files.get_mut(index).ok_or_else(|| missing_file(path))?;
+        file.edits.push((first, first + *count as usize));
     }
     let mut active: Buffer<'a, bool> = Buffer::new_in(alloc);
     for krate in world.names.crates() {
@@ -8624,14 +8719,18 @@ fn changed_keys<'a>(
             let Some(path) = source.path.strip_prefix("/workspace/") else { continue };
             let Some(&index) = paths.get(path) else { continue };
             changed = true;
-            if files[index].starts.is_empty() {
-                files[index].index(source.text);
+            let file = files.get_mut(index).ok_or_else(|| missing_file(path))?;
+            if file.starts.is_empty() {
+                file.index(source.text);
             }
         }
         active.push(changed);
     }
     for (&key, info) in world.items.iter() {
-        if !active[info.krate] || !world.is_checkable_function(key) {
+        let changed = *active.get(info.krate).ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("unknown crate {} for {key:?}", info.krate), alloc,
+        )))?;
+        if !changed || !world.is_checkable_function(key) {
             continue;
         }
         // Expansion anchors name an invocation, not the generated body's text.
@@ -8640,7 +8739,7 @@ fn changed_keys<'a>(
         };
         let Some(path) = file.path.strip_prefix("/workspace/") else { continue };
         let Some(&index) = paths.get(path) else { continue };
-        if files[index].intersects(offset as usize, info.text.len()) {
+        if files.get_mut(index).ok_or_else(|| missing_file(path))?.intersects(offset as usize, info.text.len()) {
             keys.push(key);
         }
     }
@@ -8654,9 +8753,7 @@ fn changed_keys<'a>(
     for selector in selectors {
         let CheckItem::Span { path, start, count } = selector else { continue };
         let path = path.as_str();
-        let file = paths.get(path).and_then(|&index| files.get(index)).ok_or_else(|| {
-            BootstrapError::Cli(fmt_msg(format_args!("unindexed manifest path {path}"), alloc))
-        })?;
+        let file = paths.get(path).and_then(|&index| files.get(index)).ok_or_else(|| missing_file(path))?;
         let (ranges, first, end) = if *count == 0 {
             (file.interiors.as_slice(), *start as usize, *start as usize + 1)
         } else {
@@ -8666,7 +8763,8 @@ fn changed_keys<'a>(
         let mut cursor = first;
         let mut i = ranges.partition_point(|range| range.1 <= cursor);
         while cursor < end {
-            let next = if i < ranges.len() { end.min(ranges[i].0) } else { end };
+            let range = ranges.get(i);
+            let next = range.map_or(end, |r| end.min(r.0));
             if cursor < next {
                 let line = if *count == 0 {
                     fmt_msg(format_args!("blaze-bootstrap: uncovered {path}: deletion after line {start}\n"), alloc)
@@ -8679,7 +8777,8 @@ fn changed_keys<'a>(
                 )))?;
             }
             if next == end { break; }
-            cursor = ranges[i].1;
+            let Some(range) = range else { break };
+            cursor = range.1;
             i += 1;
         }
     }
@@ -8731,11 +8830,6 @@ fn check_item_key<'a>(
                     matches.push(key);
                 }
             }
-            if matches.is_empty() {
-                return Err(BootstrapError::Cli(fmt_msg(
-                    format_args!("--check-item: no function `{krate}::{name}` with a body in this build"), alloc,
-                )));
-            }
             if matches.len() > 1 {
                 matches.sort_unstable();
                 let mut message = fmt_msg(format_args!("--check-item: ambiguous function `{krate}::{name}`"), alloc);
@@ -8744,7 +8838,9 @@ fn check_item_key<'a>(
                 }
                 return Err(BootstrapError::Cli(message));
             }
-            matches[0]
+            matches.pop().ok_or_else(|| BootstrapError::Cli(fmt_msg(
+                format_args!("--check-item: no function `{krate}::{name}` with a body in this build"), alloc,
+            )))?
         }
     };
     let Some(info) = world.items.get(&key) else {
@@ -8813,12 +8909,12 @@ fn pointer_template_eligible<'s>(
     if sig.header.abi != blaze_typeck::Abi::Rust || sig.is_intrinsic || sig.is_track_caller
         || sig.parent_count != 0 || sig.own_count != 1 || sig.declared_count != 1
         || sig.self_param || !sig.legacy_const_generics.is_empty() || !sig.using_params.is_empty()
-        || sig.inputs.len() != 1 || sig.inputs[0] != sig.output
+        || sig.inputs.len() != 1 || sig.inputs.first() != Some(&sig.output)
     {
         return None;
     }
     let signature = world.tys.view();
-    let input = signature.node(sig.inputs[0]).ok()?;
+    let input = signature.node(sig.output).ok()?;
     let param = if nonnull {
         let PNode::Ref(Mutbl::Not, ty) = input else { return None };
         ty
@@ -8873,9 +8969,9 @@ fn pointer_template_body(body: blaze_lir::Verified<'_>) -> bool {
     {
         return false;
     }
-    let arg = signature.params[0];
+    let Some(&arg) = signature.params.first() else { return false };
     if arg.ty != Ty::PTR.0 || arg.kind != ParamKind::Value as u8
-        || arg.ext != Ext::None as u8 || arg != signature.rets[0]
+        || arg.ext != Ext::None as u8 || signature.rets.first() != Some(&arg)
     {
         return false;
     }
@@ -8891,7 +8987,7 @@ fn pointer_template_body(body: blaze_lir::Verified<'_>) -> bool {
                 if view.ty(operands.value()) != Ty::PTR {
                     return false;
                 }
-            } else if view.tys[at] != Ty::PTR.0 {
+            } else if view.tys.get(at) != Some(&Ty::PTR.0) {
                 return false;
             }
             if let Some(attrs) = view.mem_attrs(at) {
@@ -8904,7 +9000,7 @@ fn pointer_template_body(body: blaze_lir::Verified<'_>) -> bool {
                 return false;
             }
         } else if op == Op::SlotAddr {
-            let slot = view.slots[view.operands(at).slot().index()];
+            let Some(slot) = view.slots.get(view.operands(at).slot().index()) else { return false };
             if slot.kind == SlotKind::WorkgroupShared as u8 || slot.size != 8 {
                 return false;
             }
@@ -9071,9 +9167,9 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
         let mut functions = Buffer::with_capacity_in(state.seen.refs.len(), alloc);
         for &callee in state.seen.refs.iter() {
             let index = callee as usize;
-            let name = state.seen.lazy_name(&state.world, index)?;
+            let (name, item) = state.seen.lazy_name(&state.world, index)?;
             if let Named::Symbol(symbol) = name {
-                items.push((symbol, state.seen.queue[index].1.item));
+                items.push((symbol, item));
             }
             functions.push(name);
         }
@@ -9113,9 +9209,11 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
                     Some((owner, anchor)) if owner == item => anchor,
                     Some(_) | None => {
                         let anchor = source_anchor(world.names, &world.locations, &world.items, item)
-                            .map(|(file, start, fixed)| {
-                                let length = if fixed { 0 } else { world.items[&item].text.len() };
-                                (file, start, length)
+                            .and_then(|(file, start, fixed)| {
+                                let length = if fixed { 0 } else {
+                                    world.items.get(&item).ok_or(SiteGap::NoRow { item })?.text.len()
+                                };
+                                Ok((file, start, length))
                             });
                         last_anchor = Some((item, anchor));
                         anchor
@@ -9148,11 +9246,11 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
 impl<'a> Reachability<'_, 'a> {
     // Forward references use the stable instance key. Only a foreign
     // declaration needs its link name before a body is requested.
-    fn lazy_name(&self, world: &BootstrapWorld<'_, 'a>, row: usize) -> Result<Named<'a>, BootstrapError<'a>> {
+    fn lazy_name(&self, world: &BootstrapWorld<'_, 'a>, row: usize) -> Result<(Named<'a>, ItemKey), BootstrapError<'a>> {
         let &(key, instance) = self.queue.get(row).ok_or_else(|| BootstrapError::Build(fmt_msg(
             format_args!("missing JIT function row {row}"), world.alloc,
         )))?;
-        let local = Named::Symbol(Symbol(key.0.0));
+        let local = (Named::Symbol(Symbol(key.0.0)), instance.item);
         let Some(info) = world.items.get(&instance.item) else { return Ok(local) };
         if info.foreign_abi.is_none() {
             return Ok(local);
@@ -9173,7 +9271,7 @@ impl<'a> Reachability<'_, 'a> {
                 format_args!("unsupported JIT import ABI {:?} for {name}", sig.header.abi.name()), world.alloc,
             )));
         }
-        Ok(Named::C(name))
+        Ok((Named::C(name), instance.item))
     }
 }
 
@@ -9431,8 +9529,8 @@ fn walk<'a>(
             let scratch = scratch_bump.alloc();
             // A method reached through a table may itself construct another object.
             // Walk each body and each static exactly once, including addresses in data.
-            while built_cursor < functions.len() {
-                for &table in functions[built_cursor].vtables.iter() {
+            while let Some(function) = functions.get(built_cursor) {
+                for &table in function.vtables.iter() {
                     tables.reach(table, world, ground_tys, alloc, scratch)?;
                 }
                 built_cursor += 1;
@@ -9445,11 +9543,10 @@ fn walk<'a>(
                 statics.push(data);
                 continue;
             }
-            if static_records.len() < seen_statics.definitions.len() {
+            if let Some(&(item, _, _)) = seen_statics.definitions.get(static_records.len()) {
                 batch.invalidate();
                 // Relocations in a static begin a new discovery path.
                 seen.current = usize::MAX;
-                let (item, _, _) = seen_statics.definitions[static_records.len()];
                 let key = world.eval_const_settled(item, List::EMPTY, ground_tys, layouts, codes)?;
                 static_records.push(key);
                 let callees = Callees::new(scratch);
@@ -9500,7 +9597,10 @@ fn walk<'a>(
             seen.current = cursor;
             // Check both indexes once per FIFO row, including the final tail.
             // A full scan at powers of two stalls all workers during discovery.
-            let (stable, instance) = seen.queue[cursor];
+            let invalid_cursor = || BootstrapError::Build(fmt_msg(
+                format_args!("missing reachability row {cursor}"), alloc,
+            ));
+            let &(stable, instance) = seen.queue.get(cursor).ok_or_else(invalid_cursor)?;
             if seen.by_key.get(&stable).copied() != Some(cursor)
                 || seen.keys.get(&instance).copied() != Some(stable)
             {
@@ -9584,7 +9684,7 @@ fn walk<'a>(
                 }
             }
             let detached = batch.next(runner, world, ground_tys, cursor, &mut skipped_until,
-                &seen.queue[cursor..], &seen.keys, drop_in_place_fn, clone_fn, &mut pointer_candidates);
+                seen.queue.get(cursor..).ok_or_else(invalid_cursor)?, &seen.keys, drop_in_place_fn, clone_fn, &mut pointer_candidates);
             if let Some((job, built, keys)) = detached {
                 let mut export: Option<&'a str> = None;
                 let name = match job {
@@ -9713,16 +9813,16 @@ fn walk<'a>(
 
             // 2. Special case: `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once` on closures,
             //    fn items, or fn pointers.
-            if let Some(which) = fn_trait_of_item(world, instance.item).filter(|_| args_buf.len() >= 2) {
-                let callee_ty = args_buf[0];
-                let tuple_ty = args_buf[1];
+            if let (Some(which), Some(&callee_ty), Some(&tuple_ty)) = (
+                fn_trait_of_item(world, instance.item), args_buf.first(), args_buf.get(1),
+            ) {
                 let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
                 if let Some(cl) = closure_of(ground_tys.view(), callee_ty) {
                     world.ensure_body_checked(cl.owner, ground_tys, layouts, codes)?;
                     let mut owner_args = Buffer::new_in(scratch);
-                    if let Ok(slice) = ground_tys.view().list(cl.owner_args) {
-                        owner_args.extend_from_slice(slice);
-                    }
+                    owner_args.extend_from_slice(ground_tys.view().list(cl.owner_args).map_err(|err| {
+                        BootstrapError::Build(fmt_msg(format_args!("closure owner arguments: {err:?}"), alloc))
+                    })?);
                     pre_evaluate_body_consts(
                         world, cl.owner, &owner_args, ground_tys, layouts,
                         codes, &mut pre_eval, alloc, scratch,
@@ -9774,30 +9874,20 @@ fn walk<'a>(
                         &built, name, None)?;
                     continue;
                 }
-                if matches!(
-                    ground_tys.view().node(callee_ty),
-                    Ok(PNode::FnDef(_, _) | PNode::FnPtr(_, _))
-                ) {
-                    let (fn_sig_opt, fn_args) = match ground_tys.view().node(callee_ty) {
-                        Ok(PNode::FnDef(fn_item, fn_arg_list)) => {
-                            let mut fa = Buffer::new_in(scratch);
-                            if let Ok(s) = ground_tys.view().list(fn_arg_list) {
-                                fa.extend_from_slice(s);
-                            }
-                            (Some(fn_item), fa)
-                        }
-                        Ok(PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
-                            | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
-                            | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
-                            | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnPtr(..)
-                            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
-                            | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
-                            | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
-                            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
-                            | PNode::Foreign(..)) | Err(_) => (None, Buffer::new_in(scratch)),
+                let callee = ground_tys.view().node(callee_ty).map_err(|err| {
+                    BootstrapError::Build(fmt_msg(format_args!("function shim callee: {err:?}"), alloc))
+                })?;
+                if matches!(callee, PNode::FnDef(_, _) | PNode::FnPtr(_, _)) {
+                    let mut fn_args = Buffer::new_in(scratch);
+                    let sig_view = if let PNode::FnDef(fn_item, fn_arg_list) = callee {
+                        fn_args.extend_from_slice(ground_tys.view().list(fn_arg_list).map_err(|err| {
+                            BootstrapError::Build(fmt_msg(format_args!("function shim arguments: {err:?}"), alloc))
+                        })?);
+                        world.fn_sig_view(fn_item)
+                    } else {
+                        None
                     };
                     let built = {
-                        let sig_view = fn_sig_opt.and_then(|k| world.fn_sig_view(k));
                         let mut subst =
                             Subst { args: &fn_args, ground: ground_tys, scratch };
                         let adts = BodyBuildAdts::new(world, instance.item, None, &pre_eval, scratch_bump);
@@ -9856,10 +9946,10 @@ fn walk<'a>(
             // 4. Special case: builtin `Clone::clone` for tuples / closures / fn items / fn pointers.
             if clone_fn == Some(instance.item)
                 && args_buf.len() == 1
-                && matches!(
-                    ground_tys.view().node(args_buf[0]),
+                && args_buf.first().is_some_and(|&arg| matches!(
+                    ground_tys.view().node(arg),
                     Ok(PNode::Tuple(_) | PNode::Closure { .. } | PNode::FnDef(_, _) | PNode::FnPtr(_, _))
-                )
+                ))
             {
                 let is_copy = match world.lang_item_raw(LangItem::Copy) {
                     Some(copy_tr) => holds(world, copy_tr, &args_buf, ground_tys, scratch)
@@ -9950,8 +10040,8 @@ fn walk<'a>(
             // for each individually requested monomorphization.
             let mut reusable = false;
             if requested.is_none() && export_c_name.is_none() && instance != entry_instance {
-                if let Some(nonnull) = pointer_candidate(world, instance, &mut pointer_candidates) {
-                    reusable = pointer_template_eligible(world, instance.item, nonnull, args_buf[0],
+                if let (Some(nonnull), Some(&arg)) = (pointer_candidate(world, instance, &mut pointer_candidates), args_buf.first()) {
+                    reusable = pointer_template_eligible(world, instance.item, nonnull, arg,
                         ground_tys, layouts, &mut pointer_starts, work, scratch).is_some();
                 }
             }
@@ -10089,9 +10179,9 @@ fn walk<'a>(
     let bad_target = || BootstrapError::Build(fmt_msg(format_args!("invalid function relocation"), alloc));
     let data_target = |row: usize, outside: &mut Buffer<'a, (Symbol, &'a str)>| -> Result<Target, BootstrapError<'a>> {
         if requested.is_some() {
-            match seen.lazy_name(world, row)? {
+            match seen.lazy_name(world, row)?.0 {
                 Named::Symbol(symbol) => return Ok(Target { space: Space::Func, symbol }),
-                Named::C(name) => return Ok(Binding::Foreign(name).data_target(functions, outside)),
+                Named::C(name) => return Binding::Foreign(name).data_target(functions, outside),
                 Named::WeakC(name) => {
                     let symbol = Symbol::of_name(name);
                     outside.push((symbol, name));
@@ -10100,10 +10190,7 @@ fn walk<'a>(
             }
         }
         let binding = *seen.bindings.get(row).ok_or_else(bad_target)?;
-        if let Binding::Local(id) = binding {
-            if id.0 as usize >= functions.len() { return Err(bad_target()); }
-        }
-        Ok(binding.data_target(functions, outside))
+        binding.data_target(functions, outside)
     };
     for &(datum, word, row) in tables.fn_words.iter() {
         let data = statics.get_mut(datum).ok_or_else(bad_target)?;
@@ -10202,7 +10289,7 @@ fn walk<'a>(
             statics.push(CompiledStatic {
                 space: if alloc_idx == 0 { root_space } else { Space::Static },
                 item: st_item,
-                symbol: sub_symbols[alloc_idx],
+                symbol: *sub_symbols.get(alloc_idx).ok_or_else(missing)?,
                 export_c_name: if alloc_idx == 0 { export_c_name } else { None },
                 bytes,
                 align,
@@ -10424,16 +10511,16 @@ fn copy_reachable<'a>(
     u32::try_from(places.len()).map_err(|_| bad_ref())?;
     let mut ids = Buffer::from_elem_in(u32::MAX, view.refs.len(), scratch);
     for (at, &op) in view.ops.iter().enumerate() {
-        if HAS_REF[op as usize] {
-            ids[view.operands(at).reference().index()] = 0;
+        if *HAS_REF.get(op as usize).ok_or_else(bad_ref)? {
+            *ids.get_mut(view.operands(at).reference().index()).ok_or_else(bad_ref)? = 0;
         }
     }
     for reloc in view.data_relocs {
-        ids[reloc.target as usize] = 0;
+        *ids.get_mut(reloc.target as usize).ok_or_else(bad_ref)? = 0;
     }
     for operand in view.asm_operands {
         if operand.kind == AsmOperandKind::Sym as u8 {
-            ids[operand.aux as usize] = 0;
+            *ids.get_mut(operand.aux as usize).ok_or_else(bad_ref)? = 0;
         }
     }
 
@@ -10461,29 +10548,32 @@ fn copy_reachable<'a>(
     let mut compact = view.to_func_in(scratch);
     for (&rec, &id) in view.refs.iter().zip(ids.iter()) {
         if id == u32::MAX { continue; }
-        let row = &mut compact.refs[id as usize];
+        let row = compact.refs.get_mut(id as usize).ok_or_else(bad_ref)?;
         *row = rec;
         if rec.kind == RefKind::Func as u32 {
-            row.place = places[rec.place as usize];
+            row.place = *places.get(rec.place as usize).ok_or_else(bad_ref)?;
         }
     }
     compact.refs.truncate(kept as usize);
     // Read from the original, even if two calls share an extra offset.
     for (at, &op) in view.ops.iter().enumerate() {
-        if !HAS_REF[op as usize] { continue; }
-        let id = ids[view.operands(at).reference().index()];
+        if !*HAS_REF.get(op as usize).ok_or_else(bad_ref)? { continue; }
+        let id = *ids.get(view.operands(at).reference().index()).ok_or_else(bad_ref)?;
         match view.op(at).info().layout {
-            Layout::Data(_) => compact.data[at] = id,
-            Layout::Extra(_) => compact.extra[view.data[at] as usize] = id,
+            Layout::Data(_) => *compact.data.get_mut(at).ok_or_else(bad_ref)? = id,
+            Layout::Extra(_) => {
+                let offset = *view.data.get(at).ok_or_else(bad_ref)?;
+                *compact.extra.get_mut(offset as usize).ok_or_else(bad_ref)? = id;
+            }
             Layout::None => return Err(bad_ref()),
         }
     }
     for reloc in compact.data_relocs.iter_mut() {
-        reloc.target = ids[reloc.target as usize];
+        reloc.target = *ids.get(reloc.target as usize).ok_or_else(bad_ref)?;
     }
     for operand in compact.asm_operands.iter_mut() {
         if operand.kind == AsmOperandKind::Sym as u8 {
-            operand.aux = ids[operand.aux as usize];
+            operand.aux = *ids.get(operand.aux as usize).ok_or_else(bad_ref)?;
         }
     }
     let verified = blaze_lir::verify_in(compact.view(), scratch).map_err(|err| {
@@ -10706,7 +10796,9 @@ impl<'s, 'a> Reachability<'s, 'a> {
         let (func, traps) = self.prepare_edges(
             built.func.verified(), &built.traps, display_name, world.bump, built.refs.len(),
             |seen, place| {
-                let callee = built.refs[place];
+                let callee = *built.refs.get(place).ok_or_else(|| BootstrapError::Build(fmt_msg(
+                    format_args!("missing reference {place} in {display_name}"), world.alloc,
+                )))?;
                 match edges {
                     Edges::Pending(cache) => seen.enqueue(world, callee, ground, cache),
                     Edges::Selected(keys) => {
@@ -10727,7 +10819,9 @@ impl<'s, 'a> Reachability<'s, 'a> {
         for &item in built.statics.iter().chain(built.thread_locals.iter()) {
             statics.reach(world, item, world.alloc)?;
         }
-        let (key, _) = self.queue[self.current];
+        let &(key, _) = self.queue.get(self.current).ok_or_else(|| BootstrapError::Build(fmt_msg(
+            format_args!("missing reachability row for {display_name}"), world.alloc,
+        )))?;
         self.finish_local(functions, CompiledFn {
             symbol: Symbol(key.0.0),
             display_name,
@@ -10758,12 +10852,13 @@ impl<'s, 'a> Reachability<'s, 'a> {
         ));
         let size = start.checked_add(count).ok_or_else(overflow)?;
         with alloc = self.storage { self.refs.resize(size, 0); }
-        let prepared = prepare_inline_body(original, traps, name, &mut self.scratch, bump, &mut self.refs[start..])?;
+        let places = self.refs.get_mut(start..).ok_or_else(overflow)?;
+        let prepared = prepare_inline_body(original, traps, name, &mut self.scratch, bump, places)?;
         let mut end = start;
         for index in start..self.refs.len() {
-            if self.refs[index] == u32::MAX { continue; }
+            if *self.refs.get(index).ok_or_else(overflow)? == u32::MAX { continue; }
             let row = enqueue(self, index - start)?;
-            self.refs[end] = u32::try_from(row).map_err(|_| overflow())?;
+            *self.refs.get_mut(end).ok_or_else(overflow)? = u32::try_from(row).map_err(|_| overflow())?;
             end += 1;
         }
         self.refs.truncate(end);
@@ -10790,7 +10885,9 @@ impl<'s, 'a> Reachability<'s, 'a> {
     fn finish_pointer(&mut self, functions: &mut Buffer<'a, CompiledFn<'a>>, first: usize, alloc: Alloc<'a>)
         -> Result<(), BootstrapError<'a>>
     {
-        let (key, _) = self.queue[self.current];
+        let &(key, _) = self.queue.get(self.current).ok_or_else(|| BootstrapError::Build(fmt_msg(
+            format_args!("missing reachability row for pointer template {first}"), alloc,
+        )))?;
         let template = functions.get(first).ok_or_else(|| BootstrapError::Build(fmt_msg(
             format_args!("missing pointer template {first}"), alloc,
         )))?;
@@ -11018,20 +11115,27 @@ fn build_table_helper<'a, 's>(
     let mut list = target.args;
     if fn_trait_of_item(world, target.item).is_some() {
         let view = ground.view();
-        let receiver = view.list(target.args).ok().and_then(|types| types.first());
-        match receiver.and_then(|&ty| view.node(ty).ok()) {
-            Some(PNode::FnDef(item, params)) => {
+        let types = view.list(target.args).map_err(|err| BootstrapError::Build(fmt_msg(
+            format_args!("vtable shim arguments: {err:?}"), alloc,
+        )))?;
+        let receiver = *types.first().ok_or_else(|| BootstrapError::Build(fmt_msg(
+            format_args!("missing vtable shim receiver for {target:?}"), alloc,
+        )))?;
+        match view.node(receiver).map_err(|err| BootstrapError::Build(fmt_msg(
+            format_args!("vtable shim receiver: {err:?}"), alloc,
+        )))? {
+            PNode::FnDef(item, params) => {
                 signature = Some(item);
                 list = params;
             }
-            Some(PNode::Closure { .. } | PNode::FnPtr(_, _)) => signature = None,
-            Some(PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+            PNode::Closure { .. } | PNode::FnPtr(_, _) => signature = None,
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
                 | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
                 | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
                 | PNode::Adt(..) | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
                 | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
                 | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
-                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..)) | None => {}
+                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => {}
         }
     }
     args.extend_from_slice(ground.view().list(list).map_err(|e| {

@@ -76,7 +76,7 @@ typedef struct EgIntern {
     uint32_t *lens;
     uint64_t *hashes;
     uint32_t count;
-    uint32_t cap;
+    size_t cap;
     uint32_t *buckets;
     size_t bucket_cap;
 } EgIntern;
@@ -178,7 +178,7 @@ static EgStrId eg_intern_add(EgIntern *it, const char *s, size_t len) {
         return EG_STR_NONE;
     }
 
-    if ((size_t)(it->count + 1u) * 2u >= it->bucket_cap) {
+    if ((size_t)it->count + 1u >= it->bucket_cap / 2u) {
         size_t next_bcap = it->bucket_cap == 0u ? 64u : it->bucket_cap * 2u;
         if (!eg_intern_rehash(it, next_bcap)) {
             return EG_STR_NONE;
@@ -201,24 +201,25 @@ static EgStrId eg_intern_add(EgIntern *it, const char *s, size_t len) {
     }
 
     if (it->count == it->cap) {
-        uint32_t next_cap = it->cap == 0u ? 32u : it->cap * 2u;
+        size_t next_cap = it->cap == 0u ? 32u : it->cap * 2u;
         char **ns;
         uint32_t *nl;
         uint64_t *nh;
-        if (next_cap < it->cap || (size_t)next_cap > SIZE_MAX / sizeof(uint64_t)) {
+        if (next_cap < it->cap || next_cap > SIZE_MAX / sizeof(*ns) ||
+            next_cap > SIZE_MAX / sizeof(*nh)) {
             return EG_STR_NONE;
         }
-        ns = (char **)realloc(it->strs, (size_t)next_cap * sizeof(char *));
+        ns = (char **)realloc(it->strs, next_cap * sizeof(char *));
         if (ns == NULL) {
             return EG_STR_NONE;
         }
         it->strs = ns;
-        nl = (uint32_t *)realloc(it->lens, (size_t)next_cap * sizeof(uint32_t));
+        nl = (uint32_t *)realloc(it->lens, next_cap * sizeof(uint32_t));
         if (nl == NULL) {
             return EG_STR_NONE;
         }
         it->lens = nl;
-        nh = (uint64_t *)realloc(it->hashes, (size_t)next_cap * sizeof(uint64_t));
+        nh = (uint64_t *)realloc(it->hashes, next_cap * sizeof(uint64_t));
         if (nh == NULL) {
             return EG_STR_NONE;
         }
@@ -660,7 +661,7 @@ static EgDirectSlot *eg_direct_table_get_or_add(
     size_t pos;
     uint32_t idx;
 
-    if (t->bucket_cap == 0u || (t->count + 1u) * 2u >= t->bucket_cap) {
+    if (t->count + 1u >= t->bucket_cap / 2u) {
         size_t next_bcap = t->bucket_cap == 0u ? 16u : t->bucket_cap * 2u;
         if (!eg_direct_table_rehash(t, next_bcap)) {
             return NULL;
@@ -801,7 +802,7 @@ static EgImportSlot *eg_import_table_get_or_add(
     size_t pos;
     uint32_t idx;
 
-    if (t->bucket_cap == 0u || (t->count + 1u) * 2u >= t->bucket_cap) {
+    if (t->count + 1u >= t->bucket_cap / 2u) {
         size_t next_bcap = t->bucket_cap == 0u ? 16u : t->bucket_cap * 2u;
         if (!eg_import_table_rehash(t, next_bcap)) {
             return NULL;
@@ -963,10 +964,12 @@ typedef struct EgCandVec {
     EgCand *heap_buf;
     size_t count;
     size_t cap;
+    bool oom; /* Only a partial set is available on allocation failure. */
 } EgCandVec;
 
 static void eg_cand_vec_init(EgCandVec *v) {
     v->heap_buf = NULL;
+    v->oom = false;
     v->count = 0u;
     v->cap = 4u;
 }
@@ -1033,7 +1036,10 @@ static void eg_collect_visible_layer(
     arr = eg_layer_data_const(layer);
     for (i = 0u; i < layer->count; ++i) {
         if (eg_vis_allows(g, arr[i].vis, viewer_mod)) {
-            (void)eg_cand_vec_push_unique(g, out_vis, arr[i]);
+            if (!eg_cand_vec_push_unique(g, out_vis, arr[i])) {
+                out_vis->oom = true;
+                return;
+            }
         } else {
             *out_saw_invisible = true;
         }
@@ -1052,6 +1058,8 @@ static void eg_collect_visible_layer(
  *
  * Returns:
  *   - MB_EG_RES_OK (out_vis->count == 1)
+ *   An allocation failure leaves at least four distinct candidates, so
+ *   ambiguity remains certain. Callers needing the full set must check oom.
  *   - MB_EG_RES_AMBIGUOUS (out_vis->count >= 2)
  *   - MB_EG_RES_PRIVATE (binding exists but none visible to viewer_mod)
  *   - MB_EG_RES_NOT_FOUND
@@ -1647,6 +1655,7 @@ MbCrateId mb_eg_add_crate(MbExportGraph *g, const char *crate_name, MbDefId root
         MB_SYM_MOD, MB_NS_MASK_TYPE, MB_VIS_PUB, root_mod
     );
     if (item_idx == EG_ITEM_NONE) {
+        impl->mod_count -= 1u;
         return MB_CRATE_NONE;
     }
     impl->mods[root_mod].self_item_idx = item_idx;
@@ -1769,11 +1778,14 @@ MbModId mb_eg_add_mod(
         MB_SYM_MOD, MB_NS_MASK_TYPE, vis, child_mod
     );
     if (item_idx == EG_ITEM_NONE) {
+        impl->mod_count -= 1u;
         return MB_MOD_NONE;
     }
     impl->mods[child_mod].self_item_idx = item_idx;
 
     if (!eg_bind_direct_item(impl, parent_mod, item_idx, name_id, MB_NS_MASK_TYPE, vs)) {
+        impl->item_count -= 1u;
+        impl->mod_count -= 1u;
         return MB_MOD_NONE;
     }
     return child_mod;
@@ -2458,6 +2470,11 @@ static bool eg_propagate_slot_glob(
 
     eg_cand_vec_init(&cands);
     st = eg_lookup_slot(g, src_imports, target_mod, name_id, ns, in_mod, &cands);
+    if (cands.oom) {
+        *out_oom = true;
+        eg_cand_vec_free(&cands);
+        return false;
+    }
     if (st != MB_EG_RES_OK && st != MB_EG_RES_AMBIGUOUS) {
         eg_cand_vec_free(&cands);
         return false;
@@ -2597,6 +2614,11 @@ static bool eg_eval_one_use(
                 MbEgResStatus st;
                 eg_cand_vec_init(&cands);
                 st = eg_lookup_slot(g, src_imports, u->in_mod, u->segs[0], ns, u->in_mod, &cands);
+                if (cands.oom) {
+                    *out_oom = true;
+                    eg_cand_vec_free(&cands);
+                    return false;
+                }
                 if (ns == (uint8_t)MB_NS_TYPE && st != MB_EG_RES_NOT_FOUND) {
                     type_found_or_blocked = true;
                 }
@@ -2683,6 +2705,11 @@ static bool eg_eval_one_use(
             MbEgResStatus st;
             eg_cand_vec_init(&cands);
             st = eg_lookup_slot(g, src_imports, mt.mod_id, leaf_id, ns, u->in_mod, &cands);
+            if (cands.oom) {
+                *out_oom = true;
+                eg_cand_vec_free(&cands);
+                return false;
+            }
             if (st == MB_EG_RES_OK || st == MB_EG_RES_AMBIGUOUS) {
                 const EgCand *arr = eg_cand_vec_data(&cands);
                 resolved_any = true;
@@ -2787,15 +2814,17 @@ MbEgSolveStats mb_eg_solve(MbExportGraph *g) {
         return stats;
     }
 
-    scratch = (EgImportTable *)calloc(impl->mod_count, sizeof(EgImportTable));
+    /* Either buffer can become the live table after a round. */
+    scratch = (EgImportTable *)calloc(impl->mod_cap, sizeof(EgImportTable));
     if (scratch == NULL) {
         stats.oom = true;
         return stats;
     }
 
-    clean_limit = (uint32_t)(impl->mod_count + impl->use_count + 8u);
-    if (clean_limit > EG_MAX_CLEAN_ROUNDS) {
-        clean_limit = EG_MAX_CLEAN_ROUNDS;
+    clean_limit = EG_MAX_CLEAN_ROUNDS;
+    if (impl->mod_count < clean_limit && impl->use_count < clean_limit &&
+        impl->mod_count + impl->use_count + 8u < clean_limit) {
+        clean_limit = (uint32_t)(impl->mod_count + impl->use_count + 8u);
     }
 
     for (round = 0u; round < EG_MAX_TOTAL_ROUNDS; ++round) {
@@ -3377,6 +3406,11 @@ size_t mb_eg_list_in_scope_traits(
         st = eg_lookup_slot(
             impl, impl->import_tables, from_mod, dt->slots[i].name_id, (uint8_t)MB_NS_TYPE, from_mod, &cands
         );
+        if (cands.oom) {
+            eg_cand_vec_free(&cands);
+            free(list);
+            return 0u;
+        }
         if (st == MB_EG_RES_OK || st == MB_EG_RES_AMBIGUOUS) {
             const EgCand *arr = eg_cand_vec_data(&cands);
             size_t k;
@@ -3390,7 +3424,11 @@ size_t mb_eg_list_in_scope_traits(
                     te.name = eg_str_get(&impl->intern, item->name_id);
                     te.bound_name = eg_str_get(&impl->intern, dt->slots[i].name_id);
                     te.c_symbol = eg_str_get(&impl->intern, item->c_symbol_id);
-                    (void)eg_trait_vec_push_unique(&list, &count, &cap, te);
+                    if (!eg_trait_vec_push_unique(&list, &count, &cap, te)) {
+                        eg_cand_vec_free(&cands);
+                        free(list);
+                        return 0u;
+                    }
                 }
             }
         }
@@ -3411,6 +3449,11 @@ size_t mb_eg_list_in_scope_traits(
         st = eg_lookup_slot(
             impl, impl->import_tables, from_mod, it->slots[i].name_id, (uint8_t)MB_NS_TYPE, from_mod, &cands
         );
+        if (cands.oom) {
+            eg_cand_vec_free(&cands);
+            free(list);
+            return 0u;
+        }
         if (st == MB_EG_RES_OK || st == MB_EG_RES_AMBIGUOUS) {
             const EgCand *arr = eg_cand_vec_data(&cands);
             size_t k;
@@ -3424,7 +3467,11 @@ size_t mb_eg_list_in_scope_traits(
                     te.name = eg_str_get(&impl->intern, item->name_id);
                     te.bound_name = eg_str_get(&impl->intern, it->slots[i].name_id);
                     te.c_symbol = eg_str_get(&impl->intern, item->c_symbol_id);
-                    (void)eg_trait_vec_push_unique(&list, &count, &cap, te);
+                    if (!eg_trait_vec_push_unique(&list, &count, &cap, te)) {
+                        eg_cand_vec_free(&cands);
+                        free(list);
+                        return 0u;
+                    }
                 }
             }
         }
@@ -3442,7 +3489,10 @@ size_t mb_eg_list_in_scope_traits(
             te.name = eg_str_get(&impl->intern, item->name_id);
             te.bound_name = eg_str_get(&impl->intern, impl->kw_underscore);
             te.c_symbol = eg_str_get(&impl->intern, item->c_symbol_id);
-            (void)eg_trait_vec_push_unique(&list, &count, &cap, te);
+            if (!eg_trait_vec_push_unique(&list, &count, &cap, te)) {
+                free(list);
+                return 0u;
+            }
         }
     }
 
@@ -3551,7 +3601,11 @@ size_t mb_eg_list_mod_exports(
             ee.bound_name = eg_str_get(&impl->intern, dt->slots[i].name_id);
             ee.orig_name = eg_str_get(&impl->intern, item->name_id);
             ee.c_symbol = eg_str_get(&impl->intern, item->c_symbol_id);
-            (void)eg_export_vec_push(&list, &count, &cap, ee);
+            if (!eg_export_vec_push(&list, &count, &cap, ee)) {
+                eg_cand_vec_free(&cands);
+                free(list);
+                return 0u;
+            }
         }
         eg_cand_vec_free(&cands);
     }
@@ -3580,7 +3634,11 @@ size_t mb_eg_list_mod_exports(
             ee.bound_name = eg_str_get(&impl->intern, it->slots[i].name_id);
             ee.orig_name = eg_str_get(&impl->intern, item->name_id);
             ee.c_symbol = eg_str_get(&impl->intern, item->c_symbol_id);
-            (void)eg_export_vec_push(&list, &count, &cap, ee);
+            if (!eg_export_vec_push(&list, &count, &cap, ee)) {
+                eg_cand_vec_free(&cands);
+                free(list);
+                return 0u;
+            }
         }
         eg_cand_vec_free(&cands);
     }

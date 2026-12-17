@@ -79,7 +79,8 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             /* Preserve the Stage-1 signature spelling. The first signature
              * part cannot be "named" (primitive, reference, length or ret).
              * Escape even user names that already start with fnptr_named_. */
-            if (ty->name.len >= 6u && memcmp(ty->name.ptr, "fnptr_", 6u) == 0) {
+            if (ty->name.ptr != NULL && ty->name.len >= 6u &&
+                memcmp(ty->name.ptr, "fnptr_", 6u) == 0) {
                 mb_strbuf_push_cstr(sb, "fnptr_named_");
             }
             mb_strbuf_push_str(sb, ty->name);
@@ -620,7 +621,8 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
                     MbStr generic = it->generics[g].name;
                     MbStr name = s->names[i];
                     if (mb_str_eq(name, generic) ||
-                        (name.len >= generic.len + 2u && memcmp(name.ptr, generic.ptr, generic.len) == 0 &&
+                        (name.ptr != NULL && name.len >= 2u && generic.len <= name.len - 2u &&
+                         mb_str_eq((MbStr){name.ptr, generic.len}, generic) &&
                          name.ptr[generic.len] == ':' && name.ptr[generic.len + 1u] == ':')) {
                         shadowed = true;
                         break;

@@ -95,11 +95,11 @@ impl Job {
         }
         let args = view.list(instance.args).ok()?;
         if let Some(which) = fn_trait_of_item(world, item) {
-            if args.len() < 2 { return None; }
-            if let Some(cl) = closure_of(view, args[0]) {
+            let [receiver, _, ..] = args else { return None };
+            if let Some(cl) = closure_of(view, *receiver) {
                 return Some(Self::Closure(cl, which));
             }
-            if matches!(view.node(args[0]), Ok(PNode::FnDef(..) | PNode::FnPtr(..))) {
+            if matches!(view.node(*receiver), Ok(PNode::FnDef(..) | PNode::FnPtr(..))) {
                 return Some(Self::FnShim(which));
             }
             return None;
@@ -107,7 +107,7 @@ impl Job {
         if let Some(&(_, index)) = world.ctor_fns.get(&item) {
             return Some(Self::Constructor(index));
         }
-        if Some(item) == clone_fn && args.len() == 1 && matches!(view.node(args[0]),
+        if Some(item) == clone_fn && args.len() == 1 && matches!(view.node(*args.first()?),
             Ok(PNode::Tuple(_) | PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..)))
         {
             return Some(Self::CloneGlue);
@@ -285,8 +285,7 @@ impl<'a> Batch<'a> {
             let mut constants = Buffer::new_in(arena.alloc());
             cursor.checked_add(ready.len())?;
             world.freeze_heads()?;
-            for offset in 0..ready.len().min(self.arenas.len()) {
-                let (_, instance) = ready[offset];
+            for (offset, &(_, instance)) in ready.iter().take(self.arenas.len()).enumerate() {
                 let Some(job) = Job::prepare(world, instance, ground.view(), drop_fn, clone_fn) else { break };
                 if matches!(job, Job::Ordinary) && pointer_candidate(world, instance, candidates).is_some() {
                     break;
@@ -310,8 +309,9 @@ impl<'a> Batch<'a> {
                     Some(_) | None => Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None }),
                 };
                 let index = self.slots.len();
+                let Some(output_arena) = self.arenas.get(index) else { break };
+                let output = output_arena.alloc();
                 constants.push(map);
-                let output = self.arenas[index].alloc();
                 self.slots.push(BodySlot { output, index, row: cursor + offset, job, instance, outcome: None });
             }
             if self.slots.len() < 2 {
@@ -446,24 +446,25 @@ impl<'a> Delta<'a> {
         // start beyond the snapshot and can never be mistaken for real rows.
         let mut i = 0;
         while i < count {
-            if delta.lists[i].len == 0 {
+            let list = delta.lists.get_mut(i)?;
+            if list.len == 0 {
                 for len in 1..=(count - i).min(32) {
-                    let row = ground.intern_list(&delta.entries[i..i + len]).ok()?;
+                    let row = ground.intern_list(delta.entries.get(i..i + len)?).ok()?;
                     if row.start as usize == base_lists + i {
-                        delta.lists[i] = row;
+                        *list = row;
                         break;
                     }
                 }
-                if delta.lists[i].len == 0 { return None; }
+                if list.len == 0 { return None; }
             } else {
                 // A subrange is not an interned key. Reject it even when its
                 // offset happens to be the start of a longer row.
-                let row = delta.lists[i];
+                let row = *list;
                 let end = i.checked_add(row.len as usize)?;
                 let entries = delta.entries.get(i..end)?;
                 if ground.intern_list(entries).ok()? != row { return None; }
             }
-            let end = i.checked_add(delta.lists[i].len as usize)?;
+            let end = i.checked_add(list.len as usize)?;
             if delta.lists.get(i + 1..end)?.iter().any(|row| row.len != 0) { return None; }
             i = end;
         }
@@ -514,17 +515,17 @@ impl<'a> Delta<'a> {
                 let end = at.checked_add(self.lists.get(at)?.len as usize)?;
                 if end <= at || end > self.entries.len() { return None; }
                 while cursor < end {
-                    let ty = self.entries[cursor];
-                    let Some(mapped_ty) = remap(ty, self.base_nodes, &mapped) else { break };
-                    self.entries[cursor] = mapped_ty;
+                    let ty = self.entries.get_mut(cursor)?;
+                    let Some(mapped_ty) = remap(*ty, self.base_nodes, &mapped) else { break };
+                    *ty = mapped_ty;
                     cursor += 1;
                 }
                 if cursor < end { break; }
-                self.lists[at] = ground.intern_list(&self.entries[at..end]).ok()?;
+                *self.lists.get_mut(at)? = ground.intern_list(self.entries.get(at..end)?).ok()?;
                 at = end;
             }
             if mapped.len() == self.nodes.len() { break; }
-            let (mut node, tag) = self.nodes[mapped.len()];
+            let (mut node, tag) = *self.nodes.get(mapped.len())?;
             if let Some(list) = node_list(&mut node) {
                 *list = self.list(*list)?;
             }

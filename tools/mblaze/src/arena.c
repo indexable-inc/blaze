@@ -199,7 +199,7 @@ void mb_strbuf_reserve(MbStrBuf *sb, size_t extra) {
     if (sb == NULL) {
         mb_arena_fatal("null strbuf in reserve");
     }
-    if (extra > SIZE_MAX - sb->len - 1u) {
+    if (extra >= SIZE_MAX - sb->len) {
         mb_arena_fatal("strbuf capacity overflow");
     }
     needed = sb->len + extra + 1u;
@@ -234,8 +234,26 @@ void mb_strbuf_push_str(MbStrBuf *sb, MbStr s) {
     if (s.len == 0u || s.ptr == NULL) {
         return;
     }
-    mb_strbuf_reserve(sb, s.len);
-    memcpy(sb->data + sb->len, s.ptr, s.len);
+    if (sb == NULL) {
+        mb_arena_fatal("null strbuf in push_str");
+    }
+    if (s.len >= SIZE_MAX - sb->len) {
+        mb_arena_fatal("strbuf capacity overflow");
+    }
+    if (sb->len + s.len >= sb->cap) {
+        /* A slice of this buffer must stay live until both copies finish. */
+        MbStrBuf grown = {0};
+        mb_strbuf_reserve(&grown, sb->len + s.len);
+        if (sb->len != 0u) {
+            memcpy(grown.data, sb->data, sb->len);
+        }
+        memcpy(grown.data + sb->len, s.ptr, s.len);
+        grown.len = sb->len;
+        free(sb->data);
+        *sb = grown;
+    } else {
+        memmove(sb->data + sb->len, s.ptr, s.len);
+    }
     sb->len += s.len;
     sb->data[sb->len] = '\0';
 }

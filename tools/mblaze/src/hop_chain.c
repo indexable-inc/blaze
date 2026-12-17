@@ -355,9 +355,10 @@ bool mb_hop_version_tag_from_cstr(const char *s, uint8_t out[MB_HOP_VERSION_TAG_
     if (len > MB_HOP_VERSION_TAG_LEN) {
         return false;
     }
-    memset(out, 0, MB_HOP_VERSION_TAG_LEN);
-    if (len > 0u) {
-        memcpy(out, s, len);
+    /* Copy before padding so an in-place conversion preserves the tag. */
+    memmove(out, s, len);
+    if (len < MB_HOP_VERSION_TAG_LEN) {
+        memset(out + len, 0, MB_HOP_VERSION_TAG_LEN - len);
     }
     return mb_hop_version_tag_valid(out);
 }

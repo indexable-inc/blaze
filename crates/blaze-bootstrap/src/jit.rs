@@ -177,11 +177,14 @@ pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
     // Low 16 bits of st_mode on little-endian hosts. See blaze-sys
     // posix/proc/status.rs (byte 4) and linux/task.rs (bytes 24 and 16).
     #[cfg(target_os = "macos")]
-    let mode = stat[0] >> 32;
+    let mode = {
+        let [first, ..] = stat;
+        first >> 32
+    };
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let mode = stat[3];
+    let [_, _, _, mode, ..] = stat;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mode = stat[2];
+    let [_, _, mode, ..] = stat;
     match mode & 0xf000 {
         0x4000 => Ok(true),
         0x8000 => Ok(false),
@@ -378,12 +381,13 @@ impl Slab {
         if at > self.end || len > self.end - at {
             return Err(format!("JIT slab exhausted at {} bytes (need {len})", self.next - self.base));
         }
-        self.next = at + len;
+        let end = at + len;
         #[cfg(target_os = "linux")]
-        if self.code {
+        let end = if self.code {
             // The slab ends on a page boundary, so padding always fits.
-            self.next = self.next.next_multiple_of(16);
-        }
+            end.checked_add(15).ok_or_else(|| "JIT code padding overflow".to_owned())? & !15
+        } else { end };
+        self.next = end;
         Ok(at)
     }
 
@@ -406,8 +410,8 @@ impl Slab {
                 // Round offsets before translating into the writer mapping.
                 let offset = at - self.base;
                 let first = offset & !(self.page - 1);
-                let last = (offset + bytes.len()).checked_next_multiple_of(self.page)
-                    .ok_or_else(|| "JIT writer page rounding overflow".to_owned())?;
+                let last = (offset + bytes.len()).checked_add(self.page - 1)
+                    .ok_or_else(|| "JIT writer page rounding overflow".to_owned())? & !(self.page - 1);
                 if last > self.end - self.base {
                     return Err("JIT writer range exceeds mapping".to_owned());
                 }
@@ -569,7 +573,8 @@ fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Vec<u8>> {
     let slot_offset = u32::try_from(slot & 4095).map_err(|_| "invalid JIT slot offset".to_owned())?;
     let mut insns = [blaze_code::a64::NOP; 8];
     let first = (SLOW_ENTRY - 16) / 4;
-    insns[first..first + 7].copy_from_slice(&[
+    let body = insns.get_mut(first..first + 7).ok_or_else(|| "invalid JIT stub layout".to_owned())?;
+    body.copy_from_slice(&[
         page, 0x91000231 | (slot_offset << 10), // adrp/add x17
         0xc8dffe31, 0xd61f0220, // ldar x17,[x17]; br x17
         0x52800010 | ((id & 0xffff) << 5), 0x72a00010 | ((id >> 16) << 5),
@@ -605,13 +610,15 @@ fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Vec<u8>> {
         .map_err(|_| "JIT GOT beyond RIP-relative range".to_owned())?;
     let jump = i32::try_from(common as i128 - at as i128 - 27)
         .map_err(|_| "JIT dispatcher beyond RIP-relative range".to_owned())?;
-    let mut out = vec![0x90; 32];
-    out[..2].copy_from_slice(&[0xff,0x25]); // jmp [rip+disp32]
-    out[2..6].copy_from_slice(&disp.to_le_bytes());
-    out[16..18].copy_from_slice(&[0x41,0xbb]); // mov r11d,id
-    out[18..22].copy_from_slice(&id.to_le_bytes());
-    out[22] = 0xe9;
-    out[23..27].copy_from_slice(&jump.to_le_bytes());
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&[0xff,0x25]); // jmp [rip+disp32]
+    out.extend_from_slice(&disp.to_le_bytes());
+    out.resize(SLOW_ENTRY, 0x90);
+    out.extend_from_slice(&[0x41,0xbb]); // mov r11d,id
+    out.extend_from_slice(&id.to_le_bytes());
+    out.push(0xe9);
+    out.extend_from_slice(&jump.to_le_bytes());
+    out.resize(32, 0x90);
     Ok(out)
 }
 
@@ -978,11 +985,12 @@ impl<'s, 'a> JitSession<'s, 'a> {
             use blaze_lir::Ty;
             use blaze_lir::func::{Conv, ParamKind, SigId};
             let view = body.function.func.view();
-            let sig = view.sig(SigId(view.head.sig));
+            let sig = view.try_sig(SigId(view.head.sig))
+                .ok_or_else(|| "invalid JIT entry signature".to_owned())?;
             let valid = match self.entry {
-                EntryKind::CMain => sig.params.len() == 2 && sig.rets.len() == 1
-                    && sig.params[0].ty == Ty::I32.0 && sig.params[1].ty == Ty::PTR.0
-                    && sig.rets[0].ty == Ty::I32.0,
+                EntryKind::CMain => matches!(sig.params, [argc, argv]
+                    if argc.ty == Ty::I32.0 && argv.ty == Ty::PTR.0)
+                    && matches!(sig.rets, [status] if status.ty == Ty::I32.0),
                 EntryKind::RustMain => sig.params.is_empty() && sig.rets.is_empty(),
             };
             if !valid || sig.conv != Conv::C as u8 || sig.bits != 0
@@ -1004,14 +1012,14 @@ impl<'s, 'a> JitSession<'s, 'a> {
                 self.data.store(t.desc + tls::DESC_COUNT as usize, t.count)?;
             }
         }
-        self.functions[id].state = FnState::Compiling;
+        let f = self.functions.get_mut(id).ok_or_else(|| format!("unknown JIT function {id}"))?;
+        f.state = FnState::Compiling;
         Ok(body)
     }
 
-    fn complete(&mut self, id: usize, bytes: &[u8], kind: LazyEmitKind) -> Result<usize> {
-        let symbol = self.functions[id].symbol;
+    fn complete(&mut self, id: usize, symbol: Symbol, bytes: &[u8], kind: LazyEmitKind) -> Result<usize> {
         let addr = self.install(symbol, bytes)?;
-        let f = &mut self.functions[id];
+        let f = self.functions.get_mut(id).ok_or_else(|| format!("missing installed JIT function {id}"))?;
         // install flushed the executable range. The stub pairs this release
         // with LDAR on AArch64 or the ordered indirect load on x86-64.
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -1091,9 +1099,10 @@ fn hosted_root() -> Result<u64> {
             // SAFETY: the kernel supplies the contiguous table above. Its
             // aligned extent fits isize and cannot wrap the address space.
             for ph in core::slice::from_raw_parts(base, words).chunks_exact(7) {
-                if ph[0] & 0xffff_ffff != 7 { continue; }
-                let size = ph[5];
-                let align = ph[6];
+                let &[kind, _, _, _, _, size, align] = ph else {
+                    return Err("invalid ELF program header length".to_owned());
+                };
+                if kind & 0xffff_ffff != 7 { continue; }
                 if size < tls::ELF_TLS_ROOT_MEMSZ || size % 8 != 0 || !align.is_power_of_two() {
                     break;
                 }
@@ -1102,7 +1111,10 @@ fn hosted_root() -> Result<u64> {
                     return Ok(offset);
                 }
                 #[cfg(target_arch = "x86_64")]
-                if let Some(total) = size.checked_next_multiple_of(align.max(16)) {
+                {
+                    let mask = align.max(16) - 1;
+                    let total = size.checked_add(mask)
+                        .ok_or_else(|| "ELF TLS alignment overflow".to_owned())? & !mask;
                     return Ok((size - 8).wrapping_sub(total));
                 }
             }
@@ -1242,7 +1254,9 @@ unsafe fn resolve_one(ctx: *mut JitSession<'_, '_>, id: usize) -> Result<usize> 
         // SAFETY: this resolver owns the Compiling state until commit or error.
         unsafe {
             locked(ctx, |session| {
-                session.functions[id].state = FnState::Uncompiled;
+                if let Some(f) = session.functions.get_mut(id) {
+                    f.state = FnState::Uncompiled;
+                }
                 drop(body.take());
             });
         }
@@ -1258,10 +1272,12 @@ unsafe fn resolve_one(ctx: *mut JitSession<'_, '_>, id: usize) -> Result<usize> 
         locked(ctx, |session| {
             // Clear the claim before disarming cleanup or running fallible
             // installation. Only complete can publish Ready under this lock.
-            session.functions[id].state = FnState::Uncompiled;
+            let claimed = session.functions.get_mut(id).ok_or_else(|| format!("unknown JIT function {id}"))?;
+            claimed.state = FnState::Uncompiled;
+            let symbol = claimed.symbol;
             let guard = pending.take().ok_or_else(|| "missing pending JIT body".to_owned())?;
             drop(LinearGuard::dismiss(guard));
-            session.complete(id, bytes.as_slice(), kind)
+            session.complete(id, symbol, bytes.as_slice(), kind)
         })
     }
 }
@@ -1651,7 +1667,8 @@ mod tests {
         ).unwrap();
         let view = read(bytes.as_slice()).unwrap();
         let align = 1usize.checked_shl(u32::from(view.code_align())).unwrap();
-        let stride = view.code().len().next_multiple_of(align.max(16));
+        let mask = align.max(16) - 1;
+        let stride = (view.code().len() + mask) & !mask;
         let mut session = JitSession {
             entry: EntryKind::RustMain, front: &mut front, cache: None, tier: Tier::Fast,
             code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),

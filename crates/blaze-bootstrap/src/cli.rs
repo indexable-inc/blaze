@@ -263,15 +263,17 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
     let mut rest = rest;
     if run {
         if let Some(index) = rest.iter().position(|arg| *arg == "--") {
-            guest = &rest[index + 1..];
-            rest = &rest[..index];
+            let (Some(options), Some(args)) = (rest.get(..index), rest.get(index + 1..)) else {
+                return Err(BootstrapError::Cli(fmt_msg(format_args!("invalid run argument boundary"), alloc)));
+            };
+            guest = args;
+            rest = options;
         }
     }
     let mut parsed = BuildArgs::empty();
     let mut opt = false;
     let mut i = 0usize;
-    while i < rest.len() {
-        let arg = rest[i];
+    while let Some(&arg) = rest.get(i) {
         match arg {
             "-h" | "--help" => return Ok(CliAction::Help),
             "--opt" if run => {

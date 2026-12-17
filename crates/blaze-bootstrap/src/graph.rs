@@ -58,8 +58,11 @@ pub fn bootstrap_crates<'a>(
     if result.toolchain > result.crates.len() {
         return Err(BootstrapError::Units(fmt_msg(format_args!("invalid toolchain crate range"), alloc)));
     }
-    for c in &mut result.crates[..result.toolchain] {
+    for c in result.crates.iter_mut().take(result.toolchain) {
         if let Origin::Toolchain { krate, .. } = c.origin {
+            if krate >= pinned.crate_count() {
+                return Err(BootstrapError::Units(fmt_msg(format_args!("invalid toolchain crate {krate}"), alloc)));
+            }
             let row = pinned.krate(krate);
             // The shelf records the target default. Compile library sources
             // with the binary's actual panic strategy (TargetSpec and Adts).
@@ -227,8 +230,11 @@ pub fn topo_sort<'a>(
 
     let mut sched = match builder.build_scheduler(PriorityMode::Lpt) {
         Ok(sched) => sched,
-        Err(SchedulerError::CycleDetected) => return Err(with alloc = alloc { cycle_error(graph) }),
-        Err(err) => return Err(refused(err)),
+        Err(err) => return Err(match err {
+            SchedulerError::CycleDetected => with alloc = alloc { cycle_error(graph) },
+            SchedulerError::UnknownNode(_) | SchedulerError::NodeLimit
+            | SchedulerError::NotInFlight(_) | SchedulerError::CriticalPathOverflow(_) => refused(err),
+        }),
     };
     let mut order = Buffer::with_capacity_in(n, alloc);
     while let Some(node) = sched.poll_ready() {
@@ -255,29 +261,35 @@ fn cycle_error<'a>(graph: &UnitGraph<'_>) -> BootstrapError<'a> using alloc: All
         move |v| v.drop_with(alloc),
     );
     let mut path = LinearGuard::new(cap::Vec::<(usize, usize)>::new(), move |v| v.drop_with(alloc));
+    let invalid = |i: usize| BootstrapError::UnitGraph(fmt_msg(
+        format_args!("unknown unit u{i} while identifying a cycle"), alloc,
+    ));
     for root in 0..graph.units.len() {
-        if resolved[root].is_some() {
+        let Some(state) = resolved.get_mut(root) else { return invalid(root) };
+        if state.is_some() {
             continue;
         }
-        resolved[root] = Some(false);
+        *state = Some(false);
         path.push((root, 0));
         while let Some((i, next)) = path.pop() {
-            let unit = &graph.units[i];
+            let Some(unit) = graph.units.get(i) else { return invalid(i) };
             let dependency = if next == unit.deps.len() {
                 unit.build_script
             } else {
                 unit.deps.get(next).map(|dep| dep.unit)
             };
             let Some(dep) = dependency else {
-                resolved[i] = Some(true);
+                let Some(state) = resolved.get_mut(i) else { return invalid(i) };
+                *state = Some(true);
                 continue;
             };
-            match resolved[dep.index()] {
+            let Some(state) = resolved.get_mut(dep.index()) else { return invalid(dep.index()) };
+            match *state {
                 Some(false) => path.clear(),
                 Some(true) => path.push((i, next + 1)),
                 None => {
                     path.push((i, next + 1));
-                    resolved[dep.index()] = Some(false);
+                    *state = Some(false);
                     path.push((dep.index(), 0));
                 }
             }
@@ -285,8 +297,8 @@ fn cycle_error<'a>(graph: &UnitGraph<'_>) -> BootstrapError<'a> using alloc: All
     }
 
     let mut stuck = Text::new_in(alloc);
-    for (i, unit) in graph.units.iter().enumerate() {
-        if resolved[i] == Some(false) {
+    for (state, unit) in resolved.iter().zip(graph.units.iter()) {
+        if *state == Some(false) {
             if !stuck.is_empty() {
                 stuck.push_str(", ");
             }
@@ -326,16 +338,16 @@ pub fn select_target_bin<'a>(
         with alloc = alloc { matches.push((UnitId(id), unit.name.as_str(), bin_name.as_str())); }
     }
 
-    match matches.len() {
-        0 => Err(BootstrapError::NoBinary(fmt_msg(
+    match matches.as_slice() {
+        [] => Err(BootstrapError::NoBinary(fmt_msg(
             format_args!(
                 "no binary target matched (package={package:?}, bin={bin:?}) among {} graph units",
                 graph.units.len()
             ),
             alloc,
         ))),
-        1 => Ok(matches[0].0),
-        _ => {
+        [only] => Ok(only.0),
+        [..] => {
             let mut list = Text::new_in(alloc);
             for (i, &(_, pkg, name)) in matches.iter().enumerate() {
                 if i > 0 {
@@ -854,15 +866,17 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str, Bump<'a>>) -> Op
     let mut depth = 0usize;
     while !input.is_empty() {
         let source = *input;
-        let first = source.as_bytes()[0];
+        let first = *source.as_bytes().first()?;
         let len = match first {
             b'#' => source.find('\n').unwrap_or(source.len()),
             b'\n' if depth == 0 && !tokens.is_empty() => break,
             b' ' | b'\r' | b'\t' | b'\n' => 1,
             b'\'' | b'"' => {
                 let mut end: usize = 1;
-                while *source.as_bytes().get(end)? != first {
-                    if first == b'"' && source.as_bytes()[end] == b'\\' {
+                loop {
+                    let byte = *source.as_bytes().get(end)?;
+                    if byte == first { break; }
+                    if first == b'"' && byte == b'\\' {
                         end += 1;
                     }
                     end += 1;
@@ -883,30 +897,31 @@ fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str, Bump<'a>>) -> Op
                     return None;
                 }
                 let mut end: usize = 1;
-                while end < source.len() && !b" \r\t\n#[]{}.=,".contains(&source.as_bytes()[end]) {
+                while let Some(byte) = source.as_bytes().get(end) {
+                    if b" \r\t\n#[]{}.=,".contains(byte) { break; }
                     end += 1;
                 }
                 end
             }
         };
         if first != b'#' && !first.is_ascii_whitespace() {
-            tokens.push(&source[..len]);
+            tokens.push(source.get(..len)?);
             if first == b'=' && value_start == 0 {
                 value_start = tokens.len();
             }
         }
-        *input = &source[len..];
+        *input = source.get(len..)?;
     }
     (depth == 0).then_some(value_start)
 }
 
 fn bare(token: &str) -> &str {
     let mut text = token;
-    while text.starts_with('"') || text.starts_with('\'') {
-        text = &text[1..];
+    while let Some(rest) = text.strip_prefix('"').or_else(|| text.strip_prefix('\'')) {
+        text = rest;
     }
-    while text.ends_with('"') || text.ends_with('\'') {
-        text = &text[..text.len() - 1];
+    while let Some(rest) = text.strip_suffix('"').or_else(|| text.strip_suffix('\'')) {
+        text = rest;
     }
     text
 }
@@ -936,8 +951,7 @@ fn manifest<'a>(
         if line.is_empty() {
             break;
         }
-        if line.len() >= 2 && line[0] == "[" && line[line.len() - 1] == "]" {
-            let keys = &line[1..line.len() - 1];
+        if let ["[", keys @ .., "]"] = line.as_slice() {
             table += 1;
             section.clear();
             section.extend(keys.iter().map(|&key| bare(key)));
@@ -946,8 +960,8 @@ fn manifest<'a>(
         if value_start == 0 {
             return None;
         }
-        let key = bare(line[0]);
-        let value = &line[value_start..];
+        let key = bare(*line.first()?);
+        let value = line.get(value_start..)?;
         let (alias, fields) = match section.as_slice() {
             ["package"] if key == "name" => {
                 result.name = Some(bare(*value.first()?));
@@ -955,7 +969,7 @@ fn manifest<'a>(
             }
             ["dependencies" | "build-dependencies"]
             | ["target", ".", _, ".", "dependencies" | "build-dependencies"]
-            | ["workspace", ".", "dependencies"] => (key, &line[1..]),
+            | ["workspace", ".", "dependencies"] => (key, line.get(1..)?),
             ["dependencies" | "build-dependencies", ".", name]
             | ["target", ".", _, ".", "dependencies" | "build-dependencies", ".", name]
             | ["workspace", ".", "dependencies", ".", name] => (*name, line.as_slice()),
@@ -964,12 +978,13 @@ fn manifest<'a>(
         let mut explicit_package = None;
         let mut from_workspace = false;
         for field in fields.windows(3) {
-            if field[1] == "=" {
-                if bare(field[0]) == "package" {
-                    explicit_package = Some(bare(field[2]));
-                } else if bare(field[0]) == "path" {
-                    result.paths.insert((table, alias), bare(field[2]));
-                } else if bare(field[0]) == "workspace" && field[2] == "true" {
+            if let [name, "=", value] = field {
+                let name = bare(*name);
+                if name == "package" {
+                    explicit_package = Some(bare(*value));
+                } else if name == "path" {
+                    result.paths.insert((table, alias), bare(*value));
+                } else if name == "workspace" && *value == "true" {
                     from_workspace = true;
                 }
             }
@@ -1065,7 +1080,7 @@ fn member_dir<'a>(base: &'a str, local: &'a str, bump: Bump<'a>) -> Option<&'a s
             if path.is_empty() {
                 return None;
             }
-            let end = trim_dir(&path[..path.rfind('/').unwrap_or(0)]).len();
+            let end = trim_dir(path.get(..path.rfind('/').unwrap_or(0))?).len();
             dir.truncate(end);
         } else {
             if !dir.is_empty() && !dir.ends_with('/') {
@@ -1287,7 +1302,9 @@ struct StageHasher {
 fn len_u64(len: usize) -> u64 {
     let raw = len.to_le_bytes();
     let mut padded = [0u8; 8];
-    padded[..raw.len()].copy_from_slice(&raw);
+    for (dst, &byte) in padded.iter_mut().zip(raw.iter()) {
+        *dst = byte;
+    }
     u64::from_le_bytes(padded)
 }
 
@@ -1306,11 +1323,14 @@ impl StageHasher {
     fn push_bytes(&mut self, mut slice: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(len_u64(slice.len()));
         while !slice.is_empty() {
-            let room = 64 - self.used;
-            let n = room.min(slice.len());
-            self.buf[self.used..self.used + n].copy_from_slice(&slice[..n]);
+            // Each full block resets used to zero. Both splits are bounded by
+            // the smaller of the remaining block space and remaining input.
+            let (_, room) = self.buf.split_at_mut(self.used);
+            let n = room.len().min(slice.len());
+            let (input, rest) = slice.split_at(n);
+            room.split_at_mut(n).0.copy_from_slice(input);
             self.used += n;
-            slice = &slice[n..];
+            slice = rest;
             if self.used == 64 {
                 let block = self.buf;
                 self.absorb_block(&block);
@@ -1320,55 +1340,37 @@ impl StageHasher {
     }
 
     fn absorb_block(&mut self, block: &[u8; 64]) {
-        let mut ring = [0u32; 16];
-        let mut idx = 0;
-        while idx < 16 {
-            let base = idx * 4;
-            ring[idx] = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
-            idx += 1;
+        let mut words = [0u32; 64];
+        for (word, chunk) in words.iter_mut().zip(block.chunks_exact(4)) {
+            let mut bytes = [0u8; 4];
+            bytes.copy_from_slice(chunk);
+            *word = u32::from_be_bytes(bytes);
+        }
+        // Each window holds the preceding 16 schedule words and one output.
+        let mut window: &mut [u32] = &mut words;
+        while let [w0, w1, _, _, _, _, _, _, _, w9, _, _, _, _, w14, _, next, ..] = window {
+            let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (*w1 >> 3);
+            let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (*w14 >> 10);
+            *next = w0.wrapping_add(s0).wrapping_add(*w9).wrapping_add(s1);
+            window = window.split_at_mut(1).1;
         }
         let mut v = self.iv;
-        let mut round = 0;
-        while round < 64 {
-            let slot = round & 15;
-            let word = if round < 16 {
-                ring[slot]
-            } else {
-                let a = ring[(round + 1) & 15];
-                let b = ring[(round + 14) & 15];
-                let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
-                let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
-                let next = ring[slot]
-                    .wrapping_add(s0)
-                    .wrapping_add(ring[(round + 9) & 15])
-                    .wrapping_add(s1);
-                ring[slot] = next;
-                next
-            };
-            let sigma1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-            let temp1 = v[7]
+        for (&word, &constant) in words.iter().zip(RC.iter()) {
+            let [a, b, c, d, e, f, g, h] = v;
+            let sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let temp1 = h
                 .wrapping_add(sigma1)
                 .wrapping_add(ch)
-                .wrapping_add(RC[round])
+                .wrapping_add(constant)
                 .wrapping_add(word);
-            let sigma0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = sigma0.wrapping_add(maj);
-            v[7] = v[6];
-            v[6] = v[5];
-            v[5] = v[4];
-            v[4] = v[3].wrapping_add(temp1);
-            v[3] = v[2];
-            v[2] = v[1];
-            v[1] = v[0];
-            v[0] = temp1.wrapping_add(temp2);
-            round += 1;
+            v = [temp1.wrapping_add(temp2), a, b, c, d.wrapping_add(temp1), e, f, g];
         }
-        let mut lane = 0;
-        while lane < 8 {
-            self.iv[lane] = self.iv[lane].wrapping_add(v[lane]);
-            lane += 1;
+        for (lane, &value) in self.iv.iter_mut().zip(v.iter()) {
+            *lane = lane.wrapping_add(value);
         }
     }
 
@@ -1377,15 +1379,11 @@ impl StageHasher {
         let zero_pad = [0u8; 64];
         self.push_bytes(&[0x80]);
         let pad_len = if self.used <= 56 { 56 - self.used } else { 120 - self.used };
-        self.push_bytes(&zero_pad[..pad_len]);
+        self.push_bytes(zero_pad.split_at(pad_len).0);
         self.push_bytes(&bit_len);
         let mut digest = [0u8; 32];
-        let mut lane = 0;
-        while lane < 8 {
-            let bytes = self.iv[lane].to_be_bytes();
-            let base = lane * 4;
-            digest[base..base + 4].copy_from_slice(&bytes);
-            lane += 1;
+        for (chunk, &word) in digest.chunks_exact_mut(4).zip(self.iv.iter()) {
+            chunk.copy_from_slice(&word.to_be_bytes());
         }
         Digest(digest)
     }

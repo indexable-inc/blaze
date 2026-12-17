@@ -29,7 +29,11 @@ static char *ci_strdup(const char *s) {
 static char *ci_str_concat2(const char *a, const char *b) {
     size_t la = (a != NULL) ? strlen(a) : 0u;
     size_t lb = (b != NULL) ? strlen(b) : 0u;
-    char *out = (char *)malloc(la + lb + 1u);
+    char *out;
+    if (la >= SIZE_MAX - lb) {
+        return NULL;
+    }
+    out = (char *)malloc(la + lb + 1u);
     if (out == NULL) {
         return NULL;
     }
@@ -47,7 +51,11 @@ static char *ci_str_concat3(const char *a, const char *b, const char *c) {
     size_t la = (a != NULL) ? strlen(a) : 0u;
     size_t lb = (b != NULL) ? strlen(b) : 0u;
     size_t lc = (c != NULL) ? strlen(c) : 0u;
-    char *out = (char *)malloc(la + lb + lc + 1u);
+    char *out;
+    if (la >= SIZE_MAX - lb || la + lb >= SIZE_MAX - lc) {
+        return NULL;
+    }
+    out = (char *)malloc(la + lb + lc + 1u);
     if (out == NULL) {
         return NULL;
     }
@@ -151,20 +159,23 @@ void mb_ci_buf_clear(MbCiBuf *buf) {
     buf->oom = false;
 }
 
-static bool ci_buf_reserve(MbCiBuf *buf, size_t extra) {
+void mb_ci_buf_putn(MbCiBuf *buf, const char *s, size_t n) {
     size_t needed;
     size_t new_cap;
     char *new_data;
-    if (buf == NULL || buf->oom) {
-        return false;
+    if (buf == NULL || buf->oom || s == NULL || n == 0u) {
+        return;
     }
-    if (extra > SIZE_MAX - buf->len - 1u) {
+    if (n >= SIZE_MAX - buf->len) {
         buf->oom = true;
-        return false;
+        return;
     }
-    needed = buf->len + extra + 1u;
+    needed = buf->len + n + 1u;
     if (needed <= buf->cap) {
-        return true;
+        memmove(buf->data + buf->len, s, n);
+        buf->len += n;
+        buf->data[buf->len] = '\0';
+        return;
     }
     new_cap = (buf->cap == 0u) ? 256u : buf->cap;
     while (new_cap < needed) {
@@ -174,35 +185,25 @@ static bool ci_buf_reserve(MbCiBuf *buf, size_t extra) {
         }
         new_cap *= 2u;
     }
-    new_data = (char *)realloc(buf->data, new_cap);
+    /* The appended slice may point into the old buffer. */
+    new_data = (char *)malloc(new_cap);
     if (new_data == NULL) {
         buf->oom = true;
-        return false;
+        return;
     }
+    if (buf->len != 0u) {
+        memcpy(new_data, buf->data, buf->len);
+    }
+    memcpy(new_data + buf->len, s, n);
+    free(buf->data);
     buf->data = new_data;
     buf->cap = new_cap;
-    return true;
+    buf->len += n;
+    buf->data[buf->len] = '\0';
 }
 
 void mb_ci_buf_putc(MbCiBuf *buf, char c) {
-    if (!ci_buf_reserve(buf, 1u)) {
-        return;
-    }
-    buf->data[buf->len] = c;
-    buf->len += 1u;
-    buf->data[buf->len] = '\0';
-}
-
-void mb_ci_buf_putn(MbCiBuf *buf, const char *s, size_t n) {
-    if (s == NULL || n == 0u) {
-        return;
-    }
-    if (!ci_buf_reserve(buf, n)) {
-        return;
-    }
-    memcpy(buf->data + buf->len, s, n);
-    buf->len += n;
-    buf->data[buf->len] = '\0';
+    mb_ci_buf_putn(buf, &c, 1u);
 }
 
 void mb_ci_buf_puts(MbCiBuf *buf, const char *s) {
@@ -361,6 +362,9 @@ MbCiResult mb_closure_add_param(MbClosureEnv *env,
         return ci_err(MB_CI_ERR_DUPLICATE_PARAM, "duplicate closure parameter name");
     }
     if (env->param_count == env->param_cap) {
+        if (env->param_cap > SIZE_MAX / sizeof(*arr) / 2u) {
+            return ci_err(MB_CI_ERR_OOM, "closure parameter capacity overflow");
+        }
         new_cap = (env->param_cap == 0u) ? 4u : (env->param_cap * 2u);
         arr = (MbClosureParam *)realloc(env->params, new_cap * sizeof(MbClosureParam));
         if (arr == NULL) {
@@ -457,6 +461,9 @@ MbCiResult mb_closure_record_use(MbClosureEnv *env,
     cap = ci_find_capture_mut(env, outer_var->name, strlen(outer_var->name));
     if (cap == NULL) {
         if (env->capture_count == env->capture_cap) {
+            if (env->capture_cap > SIZE_MAX / sizeof(*arr) / 2u) {
+                return ci_err(MB_CI_ERR_OOM, "closure capture capacity overflow");
+            }
             new_cap = (env->capture_cap == 0u) ? 4u : (env->capture_cap * 2u);
             arr = (MbCapture *)realloc(env->captures, new_cap * sizeof(MbCapture));
             if (arr == NULL) {
@@ -585,7 +592,7 @@ static bool ci_is_mutating_use(const char *body, size_t len, size_t start, size_
             return true;
         }
     }
-    if (k + 2u < len) {
+    if (len - k >= 3u) {
         if ((body[k] == '<' && body[k + 1u] == '<' && body[k + 2u] == '=') ||
             (body[k] == '>' && body[k + 1u] == '>' && body[k + 2u] == '=')) {
             return true;
@@ -677,6 +684,9 @@ MbCiResult mb_closure_analyze(MbClosureEnv *env) {
     MbClosureTrait worst = MB_CLOS_FN;
     if (env == NULL) {
         return ci_err(MB_CI_ERR_INVALID_ARG, "closure env is NULL");
+    }
+    if (env->ret_c_type == NULL) {
+        return ci_err(MB_CI_ERR_OOM, "out of memory duplicating closure return type");
     }
     for (i = 0u; i < env->capture_count; i += 1u) {
         MbCapture *c = &env->captures[i];
@@ -1147,6 +1157,11 @@ MbCiResult mb_closure_emit_call(const MbClosureEnv *env,
     if (arg_count != env->param_count) {
         return ci_err(MB_CI_ERR_TYPE_MISMATCH, "closure call argument count mismatch");
     }
+    for (i = 0u; i < arg_count; i += 1u) {
+        if (arg_exprs == NULL || arg_exprs[i] == NULL) {
+            return ci_err(MB_CI_ERR_INVALID_ARG, "missing closure call argument");
+        }
+    }
     if (env->coercible_to_fn_ptr && (env_var_expr == NULL || env_var_expr[0] == '\0')) {
         mb_ci_buf_puts(out, "mb_clos_fnptr_");
         mb_ci_buf_put_u32(out, env->id);
@@ -1317,6 +1332,9 @@ static MbIterAdapter *ci_push_adapter(MbIterPipeline *pipe, MbIterAdapterKind ki
     MbIterAdapter *arr;
     MbIterAdapter *a;
     if (pipe->adapter_count == pipe->adapter_cap) {
+        if (pipe->adapter_cap > SIZE_MAX / sizeof(*arr) / 2u) {
+            return NULL;
+        }
         new_cap = (pipe->adapter_cap == 0u) ? 8u : (pipe->adapter_cap * 2u);
         arr = (MbIterAdapter *)realloc(pipe->adapters, new_cap * sizeof(MbIterAdapter));
         if (arr == NULL) {
@@ -2514,22 +2532,22 @@ static void ci_emit_tmpl(MbCiBuf *out,
                 i += 2u;
                 continue;
             }
-            if (item_var != NULL && i + 6u <= len && memcmp(tmpl + i, "{item}", 6u) == 0) {
+            if (item_var != NULL && len - i >= 6u && memcmp(tmpl + i, "{item}", 6u) == 0) {
                 mb_ci_buf_puts(out, item_var);
                 i += 6u;
                 continue;
             }
-            if (acc_var != NULL && i + 5u <= len && memcmp(tmpl + i, "{acc}", 5u) == 0) {
+            if (acc_var != NULL && len - i >= 5u && memcmp(tmpl + i, "{acc}", 5u) == 0) {
                 mb_ci_buf_puts(out, acc_var);
                 i += 5u;
                 continue;
             }
-            if (a_var != NULL && i + 3u <= len && memcmp(tmpl + i, "{a}", 3u) == 0) {
+            if (a_var != NULL && len - i >= 3u && memcmp(tmpl + i, "{a}", 3u) == 0) {
                 mb_ci_buf_puts(out, a_var);
                 i += 3u;
                 continue;
             }
-            if (b_var != NULL && i + 3u <= len && memcmp(tmpl + i, "{b}", 3u) == 0) {
+            if (b_var != NULL && len - i >= 3u && memcmp(tmpl + i, "{b}", 3u) == 0) {
                 mb_ci_buf_puts(out, b_var);
                 i += 3u;
                 continue;

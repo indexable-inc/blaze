@@ -13,12 +13,18 @@ pub use export::BootstrapExportRunner;
 pub use outline::BootstrapPar;
 
 pub fn jobs() -> usize {
+    let n = cpu_count();
+    // The serial shim reports one CPU and aborts on multi-slot dispatch.
+    // A single online CPU is indistinguishable from that configuration.
+    #[cfg(mblaze)]
+    if n == 1 {
+        return 1;
+    }
     if let Ok(value) = std::env::var("BLAZE_BOOTSTRAP_JOBS") {
         if let Ok(n) = value.as_str().parse::<usize>() {
             return n.max(1);
         }
     }
-    let n = cpu_count();
     if n == 0 { 4 } else { n.min(12) }
 }
 
