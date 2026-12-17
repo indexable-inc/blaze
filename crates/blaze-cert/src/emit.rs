@@ -17,10 +17,11 @@
 //! | builtin `Sizedness`, `CopyClone` | `Builtin` Sized / MetaSized / CopyClone |
 //! | builtin `Certain(Yes)` | `Builtin` Error for the error type, childless `Auto` for pointer Unpin, or `Builtin` PointeeSized, Tuple, FnPtr, AnyType by lang |
 //! | structural `Auto` | `Auto` |
-//! | builtin `Object` | `Object` (the auto bound, or the principal itself; a supertrait: unsupported) |
+//! | builtin `Object` | `Object` (the auto bound, or the principal for itself and its supertraits) |
 //! | alias `Bound` (self bounds) on a trait goal | `AliasBound` |
 //! | alias `Impl` on a projection's `NormalizesTo` | `Normalize` |
-//! | everything else (FnTrait, AsyncFnTrait, TraitAlias, Unsize*, WellFormed, alias Env, Object, Rigid, builtin normalizations, coherence) | [`NotCertifiable::Unsupported`] |
+//! | alias `Object(i)` on a projection's `NormalizesTo` | `Object` (the selected projection binding) |
+//! | everything else (FnTrait, AsyncFnTrait, TraitAlias, Unsize*, WellFormed, alias Env, Rigid, builtin normalizations, coherence) | [`NotCertifiable::Unsupported`] |
 //!
 //! Cycles: a nested goal already open on the walk is a back-edge row closed with its ancestor
 //! (`Builder::close_cycle`). The emitter never decides a cycle is allowed: the checker refuses
@@ -35,7 +36,7 @@
 use blaze_int::len32;
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, LinearGuard, Vec};
-use blaze_solve::assembly::{Clause, EnvId, Goal, Rule, Source};
+use blaze_solve::assembly::{BuiltinSource, Clause, EnvId, Goal, Rule, Source};
 use blaze_solve::error::{SolveError, Stop};
 use blaze_solve::eval::Solver;
 use blaze_solve::facts::{Ask, Facts};
@@ -463,7 +464,21 @@ impl<'a> Emitter<'a> {
                     }
                     Rule::Builtin(builtin::Rule::CopyClone) => RowRule::Builtin(Builtin::CopyClone),
                     Rule::Structural(structural::Rule::Auto) => RowRule::Auto,
-                    Rule::Builtin(builtin::Rule::Object) => RowRule::Object(object_bound(&*tys, trait_, args).ok_or(un)?),
+                    Rule::Builtin(builtin::Rule::Object) => {
+                        // assemble_object records principal and elaborated supertrait
+                        // candidates as Object. Only explicit auto bounds use Misc.
+                        if c.source == Source::Builtin(BuiltinSource::Object) {
+                            RowRule::Object(0)
+                        } else {
+                            if c.source != Source::Builtin(BuiltinSource::Misc) || args.len == 0 {
+                                return Err(un);
+                            }
+                            let self_ty = tys.shallow_resolve(tys.list_get(args, 0));
+                            let TyKind::Dynamic(preds, _) = tys.kind(self_ty) else { return Err(un) };
+                            let bound = (0..preds.len).find(|&i| tys.kind(tys.list_get(preds, i)) == TyKind::ExAuto(trait_));
+                            RowRule::Object(bound.ok_or(un)?)
+                        }
+                    }
                     Rule::Alias(alias::Rule::Bound { .. }) => {
                         let Source::AliasBound { self_bounds: true } = c.source else { return Err(un) };
                         RowRule::AliasBound(c.n)
@@ -495,6 +510,9 @@ impl<'a> Emitter<'a> {
                 let q = Goal { env, pred: Pred::NormalizesTo { alias, term: v }, bound: 0 };
                 let c = solver.choice(&*tys, mode, q).map_err(NotCertifiable::Stop)?;
                 let c = c.ok_or(NotCertifiable::NoChoice { goal })?;
+                if let (Source::Builtin(BuiltinSource::Object), Rule::Alias(alias::Rule::Object(i))) = (c.source, c.rule) {
+                    return Ok(RowRule::Object(i));
+                }
                 let (Source::Impl(d), Rule::Alias(alias::Rule::Impl)) = (c.source, c.rule) else {
                     return Err(NotCertifiable::Unsupported { rule: c.rule, goal });
                 };
@@ -538,31 +556,4 @@ impl<'a> Emitter<'a> {
         };
         Ok(Some(RowRule::Builtin(builtin)))
     }
-}
-
-/// The index of the `dyn` self type's bound the object candidate used: `+ Trait` for the goal's
-/// trait, or the principal (index 0) when it is the goal's trait itself. A supertrait of the
-/// principal has no certificate step.
-fn object_bound<T: Tys>(tys: &T, trait_: Def, args: List) -> Option<u32> {
-    if args.len == 0 {
-        return None;
-    }
-    let TyKind::Dynamic(preds, _) = tys.kind(tys.shallow_resolve(tys.list_get(args, 0))) else { return None };
-    for i in 0..preds.len {
-        match tys.kind(tys.list_get(preds, i)) {
-            TyKind::ExAuto(d) if d == trait_ => return Some(i),
-            TyKind::ExTrait(d, _) if d == trait_ && i == 0 => return Some(0),
-            TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..)
-            | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
-            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
-            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
-            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
-            | TyKind::Dynamic(..) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
-            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => {}
-        }
-    }
-    None
 }

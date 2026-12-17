@@ -56,6 +56,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![deny(unsafe_code)]
+#![cfg_attr(
+    not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "linux", not(miri)))),
+    forbid(unsafe_code)
+)]
 
 // SCHEDULE consists of two disjoint cycles. Save one word per cycle so
 // the loop backedge carries scalar values without a permutation table.
@@ -1246,7 +1250,9 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
 /// Every `unsafe` call below rests on one assumption, the [`Isa`] contract: an `Isa` of kind
 /// `Avx2` is made only by [`Isa::avx2_unchecked`], whose caller promised the CPU has AVX2, or
 /// by [`Isa::detected`] after [`crate::cpu::has`] said so; one of kind `Avx512` likewise for AVX-512F
-/// and AVX2 both. A `#[target_feature]` function may run on such a CPU and on no other.
+/// and AVX2 both. Each proof includes the implied features and OS register support.
+/// The functions operate on ordinary borrowed arrays and slices with no extra
+/// alignment, aliasing or length requirements for memory safety.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod x86 {
@@ -1261,7 +1267,7 @@ mod x86 {
         counter: u64,
         out: &mut [[u32; 8]],
     ) {
-        match isa.kind {
+        match isa.kind() {
             IsaKind::Baseline => tree::chunks_of::<L>(key, flags, whole, counter, out),
             // SAFETY: the `Isa` contract above: this CPU has AVX2.
             IsaKind::Avx2 => unsafe { chunks_avx2::<L>(key, flags, whole, counter, out) },
@@ -1277,7 +1283,7 @@ mod x86 {
         pairs: &[[[u32; 8]; 2]],
         out: &mut [[u32; 8]],
     ) {
-        match isa.kind {
+        match isa.kind() {
             IsaKind::Baseline => tree::parents_of::<L>(key, flags, pairs, out),
             // SAFETY: the `Isa` contract above: this CPU has AVX2.
             IsaKind::Avx2 => unsafe { parents_avx2::<L>(key, flags, pairs, out) },
@@ -1293,7 +1299,7 @@ mod x86 {
         inputs: &[&[u8]],
         out: &mut [[u8; OUT_LEN]],
     ) {
-        match e.isa.kind {
+        match e.isa.kind() {
             IsaKind::Baseline => super::many_of::<L>(e, key, flags, inputs, out),
             // SAFETY: the `Isa` contract above: this CPU has AVX2.
             IsaKind::Avx2 => unsafe { many_avx2::<L>(e, key, flags, inputs, out) },
@@ -1310,7 +1316,7 @@ mod x86 {
         block_len: u32,
         flags: u32,
     ) -> [u32; 16] {
-        match isa.kind {
+        match isa.kind() {
             IsaKind::Baseline => rows::compress(cv, block, counter, block_len, flags),
             // SAFETY: the `Isa` contract above: this CPU has AVX2 (an `Avx512` one has it too).
             IsaKind::Avx2 | IsaKind::Avx512 => unsafe { rows_avx2(cv, block, counter, block_len, flags) },

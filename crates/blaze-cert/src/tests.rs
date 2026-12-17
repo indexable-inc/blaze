@@ -350,6 +350,136 @@ fn control_env_clause_not_the_goal() {
 }
 
 #[test]
+fn env_checks_the_entire_function_signature() {
+    use blaze_solve::term::{Abi, FnPtrHeader, Safety};
+    use blaze_solve::tys::FnBinder;
+
+    let mut fx = fixture(
+        "
+case pointer = cert function signature under a tuple
+trait Callable
+goal (?F,): Callable => yes
+",
+        "",
+    );
+    let a = fx.uint(UintTy::U8);
+    let b = fx.uint(UintTy::U32);
+    let io = fx.tys.mk_list(&[a, b]).expect("signature");
+    let other_input = fx.tys.mk_list(&[b, b]).expect("input");
+    let other_output = fx.tys.mk_list(&[a, a]).expect("output");
+    let nullary = fx.tys.mk_list(&[b]).expect("nullary");
+    let header = FnPtrHeader { abi: Abi::C, safety: Safety::Unsafe, c_variadic: false };
+    let binder = FnBinder { bound_vars: 2, effects: Some(0) };
+    let ptr = fx.tys.mk_fn_ptr(io, header, binder).expect("environment pointer");
+    fx.vars.insert(String::from("F"), ptr);
+    let env = [Clause { pred: fx.goal(0), bound: 0 }];
+    for (args, h, slots, matches) in [
+        (io, header, binder, true),
+        (other_input, header, binder, false),
+        (other_output, header, binder, false),
+        (nullary, header, binder, false),
+        (io, FnPtrHeader { abi: Abi::Rust, ..header }, binder, false),
+        (io, FnPtrHeader { safety: Safety::Safe, ..header }, binder, false),
+        (io, FnPtrHeader { c_variadic: true, ..header }, binder, false),
+        (io, header, FnBinder { bound_vars: 1, ..binder }, false),
+        (io, header, FnBinder { effects: None, ..binder }, false),
+        (io, header, FnBinder { effects: Some(1), ..binder }, false),
+    ] {
+        let f = fx.tys.mk_fn_ptr(args, h, slots).expect("goal pointer");
+        fx.vars.insert(String::from("F"), f);
+        let bytes = bytes(&mut fx, &[(0, by(K::Env(0), &[], &[]))], &[]);
+        let view = View::read(&bytes.0).expect("pointer derivation");
+        let mut checker = Checker::new_in(alloc());
+        let result = checker.check(view, &mut fx.tys, &fx.world, &env).map(|_| ());
+        let expected = if matches { Ok(()) } else { Err(CheckError::EnvMismatch { step: StepId(0), index: 0 }) };
+        assert_eq!(result, expected, "{args:?} {h:?} {slots:?}");
+    }
+}
+
+#[test]
+fn function_pointer_needs_an_output_even_without_inputs() {
+    use blaze_solve::error::{Malformed, SolveError};
+    use blaze_solve::term::{FnPtrHeader, List};
+    use crate::derivation::BuildError;
+
+    let mut fx = fixture(
+        "
+case output = cert malformed function pointer
+goal ?F: Sized => yes
+",
+        "",
+    );
+    let f = fx.tys.mk(TyKind::FnPtr(List::EMPTY, FnPtrHeader::RUST)).expect("malformed pointer");
+    fx.vars.insert(String::from("F"), f);
+    let goal = fx.goal(0);
+    let mut builder = Builder::new_in(alloc());
+    assert!(matches!(
+        builder.push(&fx.tys, goal, By::Builtin(Builtin::Sized), &[]),
+        Err(BuildError::Canon(SolveError::Malformed(Malformed::Canonical { .. })))
+    ));
+}
+
+#[test]
+fn function_pointer_checks_slot_scope_and_io_sorts() {
+    use blaze_solve::error::SolveError;
+    use blaze_solve::term::{FnPtrHeader, Mutbl};
+    use blaze_solve::tys::FnBinder;
+
+    let mut fx = fixture(
+        "
+case slots = cert bound regions must fit their signature
+goal ?F: Sized => yes
+",
+        "",
+    );
+    let ty = fx.uint(UintTy::U8);
+    let region = fx.tys.mk(TyKind::ReBound(0, 1)).expect("second slot");
+    let reference = fx.tys.mk(TyKind::Ref(region, ty, Mutbl::Not)).expect("reference");
+    let escaping = fx.tys.mk(TyKind::ReBound(1, 0)).expect("escaping region");
+    let escaping_ref = fx.tys.mk(TyKind::Ref(escaping, ty, Mutbl::Not)).expect("escaping reference");
+    let escaping_ty = fx.tys.mk_slot(true, 1, 0, false).expect("escaping type");
+    let konst = fx.tys.mk_slot(true, 0, 0, true).expect("const slot");
+    // Slot 1 belongs to the outer signature. The inner signature declares only slot 0.
+    let outer = fx.tys.mk(TyKind::ReBound(1, 1)).expect("outer slot");
+    let borrowed = fx.tys.mk(TyKind::Ref(outer, ty, Mutbl::Not)).expect("outer reference");
+    let inner_io = fx.tys.mk_list(&[borrowed, ty]).expect("inner signature");
+    let inner_binder = FnBinder { bound_vars: 1, effects: None };
+    let nested = fx.tys.mk_fn_ptr(inner_io, FnPtrHeader::RUST, inner_binder).expect("nested pointer");
+    // Under an existential row, depth 1 names that row even when the outer
+    // function declares no slots. The object's own lifetime is outside the row.
+    let lifetime = fx.tys.mk(TyKind::ReStatic).expect("object lifetime");
+    let slots = fx.tys.mk_list(&[nested]).expect("principal arguments");
+    let principal = fx.tys.mk(TyKind::ExTrait(Def(1), slots)).expect("principal");
+    let binding = fx.tys.mk(TyKind::ExProj(Def(2), slots, nested)).expect("projection");
+    let rows = fx.tys.mk_list(&[principal, binding]).expect("existential rows");
+    let object = fx.tys.mk(TyKind::Dynamic(rows, lifetime)).expect("object");
+    let ptr = fx.tys.mk(TyKind::RawPtr(object, Mutbl::Not)).expect("object pointer");
+    for (input, output, bound_vars, valid) in [
+        (reference, ty, 2, true),
+        (reference, ty, 1, false),
+        (escaping_ref, ty, 1, false),
+        (escaping_ty, ty, 1, false),
+        (nested, ty, 2, true),
+        (nested, ty, 1, false),
+        (ptr, ty, 0, true),
+        (konst, ty, 1, false),
+        (region, ty, 2, false),
+        (ty, region, 2, false),
+    ] {
+        let io = fx.tys.mk_list(&[input, output]).expect("signature");
+        let binder = FnBinder { bound_vars, effects: None };
+        let f = fx.tys.mk_fn_ptr(io, FnPtrHeader::RUST, binder).expect("pointer");
+        fx.vars.insert(String::from("F"), f);
+        let b = bytes(&mut fx, &[(0, by(SIZED, &[], &[]))], &[]);
+        if valid {
+            fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+        } else {
+            assert!(matches!(fx.check(&b.0), Err(CheckError::Solve { step: StepId(0), error: SolveError::Malformed(..) })));
+        }
+    }
+}
+
+#[test]
 fn coinductive_send_for_recursive_type() {
     let mut fx = fixture(
         "
@@ -740,14 +870,299 @@ goal dyn Debug: Debug => yes
         .find(|&i| matches!(fx.tys.kind(fx.tys.list_get(preds, i)), TyKind::ExAuto(d) if d == def_of("trait", "Send")))
         .unwrap_or_else(|| panic!("no + Send"));
     let b = bytes(&mut fx, &[(0, by(K::Object(send), &[], &[]))], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    // Query, both existential headers, and principal expansion even for Send.
+    assert_eq!(fx.check(&b.0).expect("auto bound").headers, 4);
     let b = bytes(&mut fx, &[(1, by(K::Object(0), &[], &[]))], &[]);
-    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fx.check(&b.0).expect("principal").headers, 3);
     // The principal is not the auto trait's bound.
     if send != 0 {
         let b = bytes(&mut fx, &[(0, by(K::Object(0), &[], &[]))], &[]);
         assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
     }
+}
+
+#[test]
+fn object_inherits_only_the_complete_lifetime_prefix() {
+    use blaze_solve::term::{AliasKind, Rigid};
+
+    let mut fx = fixture(
+        "
+case lifetimes = cert object and associated value share the same lifetime witness
+goal u8: Sized => yes
+goal ?X: Iterator => yes
+goal ?X: Iterator<?A, ?B> => yes
+goal ?X: Iterator<?B> => no
+goal ?X: Iterator<?B, ?A> => no
+goal <?X as Iterator>::Item == u8 => yes
+goal ?P == u8 => yes
+goal <?X as Iterator>::Item == u32 => no
+",
+        "",
+    );
+    // Equal ordinals in distinct scopes must remain distinct during replay.
+    let first = fx.tys.mk_region_param(Some(Def(1)), 0).expect("first");
+    let second = fx.tys.mk_region_param(Some(Def(2)), 0).expect("second");
+    let outer = fx.tys.mk(TyKind::ReStatic).expect("outer");
+    fx.vars.insert(String::from("A"), first);
+    fx.vars.insert(String::from("B"), second);
+    let term = fx.uint(UintTy::U8);
+    let slots = fx.tys.mk_list(&[first, second]).expect("slots");
+    let reversed = fx.tys.mk_list(&[second, first]).expect("reversed");
+    let extra = fx.tys.mk_list(&[first, second, outer]).expect("extra");
+    let partial = fx.tys.mk_list(&[first]).expect("partial");
+    let principal = fx.tys.mk(TyKind::ExTrait(def_of("trait", "Iterator"), slots)).expect("principal");
+    let sized = (0, by(SIZED, &[], &[]));
+    let parent = by(K::Object(0), &[], &[0]);
+    let project = by(K::Object(1), &[], &[1]);
+    let item = def_of("assoc", "Iterator::Item");
+    for bindings in [reversed, extra, partial, slots] {
+        let projection = fx.tys.mk(TyKind::ExProj(item, bindings, term)).expect("binding");
+        let bounds = fx.tys.mk_list(&[principal, projection]).expect("bounds");
+        let obj = fx.tys.mk(TyKind::Dynamic(bounds, outer)).expect("object");
+        fx.vars.insert(String::from("X"), obj);
+        for goal in 1..=4 {
+            let valid = goal <= 2 && slots == bindings;
+            assert_eq!(fx.solve(goal).0, if valid { Answer::Yes } else { Answer::No });
+            let b = bytes(&mut fx, &[sized, (goal, parent)], &[]);
+            let expected = if goal > 2 {
+                Err(CheckError::ObjectBound { step: StepId(1), index: 0 })
+            } else if slots != bindings {
+                Err(CheckError::ObjectProjections { step: StepId(1) })
+            } else {
+                Ok(())
+            };
+            assert_eq!(fx.check(&b.0).map(|_| ()), expected, "goal {goal}, bindings {bindings:?}");
+        }
+    }
+    // The fixture parser trims projection arguments to the declared type arity.
+    // Install the explicit lifetime arguments on the last (matching) object.
+    let args = fx.tys.mk_list(&[fx.vars["X"], first, second]).expect("explicit arguments");
+    let alias = fx.tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args)).expect("explicit projection");
+    fx.vars.insert(String::from("P"), alias);
+    for (goal, witness) in [(5, 1), (6, 2)] {
+        assert_eq!(fx.solve(goal).0, Answer::Yes);
+        let b = bytes(&mut fx, &[sized, (witness, parent), (goal, project)], &[]);
+        fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
+    }
+    assert_eq!(fx.solve(7).0, Answer::No);
+    let b = bytes(&mut fx, &[sized, (1, parent), (7, project)], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(2) }));
+    let b = bytes(&mut fx, &[(5, by(K::Object(1), &[], &[]))], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(0), want: 1, have: 0 }));
+}
+
+#[test]
+fn object_rejects_malformed_principals_and_competing_bindings() {
+    use blaze_solve::term::Certainty;
+
+    let mut fx = fixture(
+        "
+case arity = cert self-consistent but ill-formed object bounds
+trait Takes<T>
+goal dyn Takes: Takes => yes
+goal dyn Takes<u8, u32>: Takes<u8, u32> => yes
+goal dyn Takes<u8>: Takes => no
+goal dyn Takes<u8>: Takes<u8, u32> => no
+goal dyn Takes<u8>: Takes<u8> => yes
+goal dyn Iterator<Item = u8, Item = u32>: Iterator => maybe
+goal <dyn Iterator<Item = u8, Item = u32> as Iterator>::Item == u8 => maybe
+",
+        "",
+    );
+    let principal = by(K::Object(0), &[], &[]);
+    // Object assembly compares the two argument lists. Replay also checks the
+    // declared arity, so even two identically malformed lists fail here.
+    for goal in 0..4 {
+        assert_eq!(fx.solve(goal).0, if goal < 2 { Answer::Yes } else { Answer::No });
+        let b = bytes(&mut fx, &[(goal, principal)], &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }), "goal {goal}");
+    }
+    assert_eq!(fx.solve(4).0, Answer::Yes);
+    let b = bytes(&mut fx, &[(4, principal)], &[]);
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    for (goal, rule) in [(5, principal), (6, by(K::Object(1), &[], &[]))] {
+        assert_eq!(fx.solve(goal).0, Answer::Maybe(Certainty::Ambiguous));
+        let b = bytes(&mut fx, &[(goal, rule)], &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(0) }));
+    }
+}
+
+#[test]
+fn object_projection_merges_only_equivalent_results() {
+    use blaze_solve::term::Certainty;
+
+    // No implicit Sized obligation, so the parent needs no projection
+    // substitution. This isolates the merge of NormalizesTo candidates.
+    let mut fx = fixture(
+        "
+case merge = cert object projection candidates
+trait Loose { type Item: ?Sized; }
+goal dyn Loose<Item = u8, Item = u8>: Loose => yes
+goal <dyn Loose<Item = u8, Item = u8> as Loose>::Item == u8 => yes
+goal dyn Loose<Item = u8, Item = u32>: Loose => yes
+goal <dyn Loose<Item = u8, Item = u32> as Loose>::Item == u8 => maybe
+goal dyn Loose<Item = &u8, Item = &'static u8>: Loose => yes
+goal <dyn Loose<Item = &u8, Item = &'static u8> as Loose>::Item == &u8 => maybe
+goal dyn Loose<Item = &'static u8, Item = &'static u8>: Loose => yes
+goal <dyn Loose<Item = &'static u8, Item = &'static u8> as Loose>::Item == &u8 => yes
+",
+        "",
+    );
+    let parent = by(K::Object(0), &[], &[]);
+    let project = by(K::Object(1), &[], &[0]);
+    for goal in [0, 2, 4, 6] {
+        assert_eq!(fx.solve(goal).0, Answer::Yes, "parent {goal}");
+        let equivalent = goal == 0 || goal == 6;
+        let answer = if equivalent { Answer::Yes } else { Answer::Maybe(Certainty::Ambiguous) };
+        assert_eq!(fx.solve(goal + 1).0, answer, "projection {}", goal + 1);
+        let b = bytes(&mut fx, &[(goal, parent), (goal + 1, project)], &[]);
+        let expected = if equivalent { Ok(()) } else { Err(CheckError::ObjectProjections { step: StepId(1) }) };
+        assert_eq!(fx.check(&b.0).map(|_| ()), expected, "projection {}", goal + 1);
+    }
+}
+
+#[test]
+fn object_nested_witness_agreement_is_independent_of_supertrait_order() {
+    // An erased query matches each path. An erased obligation cannot establish
+    // that the static and named obligations agree, even when visited first.
+    for paths in [
+        "trait Paths<A, B, C>: Needs<A> + Needs<B> + Needs<C>",
+        "trait Paths<A, B, C>: Needs<B> + Needs<A> + Needs<C>",
+        "trait Paths<A, B, C>: Needs<C> + Needs<B> + Needs<A>",
+    ] {
+        let mut fx = fixture(
+            "
+case triples = cert supertrait witnesses in different orders
+trait Plain<T>
+trait Needs<T>: Plain<T>
+goal dyn Paths<&u8, &'static u8, &'a u8>: Plain<&u8> => yes
+goal dyn Paths<&u8, &'static u8, &'a u8>: Needs<&u8> => yes
+goal dyn Paths<&'static u8, &'static u8, &'static u8>: Plain<&u8> => yes
+goal dyn Paths<&'static u8, &'static u8, &'static u8>: Needs<&u8> => yes
+",
+            paths,
+        );
+        fx.all_yes();
+        let plain = by(K::Object(0), &[], &[]);
+        let needs = by(K::Object(0), &[], &[0]);
+        let b = bytes(&mut fx, &[(0, plain), (1, needs)], &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(1), index: 0 }), "{paths}");
+        let b = bytes(&mut fx, &[(2, plain), (3, needs)], &[]);
+        fx.check(&b.0).unwrap_or_else(|e| panic!("{paths}: {e}"));
+    }
+}
+
+#[test]
+fn object_supertrait_paths_must_agree_on_nested_goals() {
+    let mut fx = fixture(
+        "
+case paths = cert erased query matches two different assumptions
+trait Plain<T>
+trait Needs<T>: Plain<T>
+trait Paths<A, B>: Needs<A> + Needs<B>
+goal dyn Paths<&'static u8, &'a u8>: Plain<&u8> => yes
+goal dyn Paths<&'static u8, &'a u8>: Needs<&u8> => yes
+",
+        "",
+    );
+    // Both Plain paths have empty responses. For Needs the solver can prove
+    // either path, but the certificate would have to pick a lifetime for Plain.
+    fx.all_yes();
+    let b = bytes(&mut fx, &[(0, by(K::Object(0), &[], &[]))], &[]);
+    fx.check(&b.0).expect("equivalent paths");
+    let b = bytes(&mut fx, &[(0, by(K::Object(0), &[], &[])), (1, by(K::Object(0), &[], &[0]))], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(1), index: 0 }));
+}
+
+#[test]
+fn object_projection_requires_a_type_even_when_both_terms_match() {
+    use blaze_solve::term::ValTy;
+
+    let mut fx = fixture(
+        "
+case sort = cert object associated type
+trait Loose { type Item: ?Sized; }
+goal dyn Loose<Item = ?X>: Loose => yes
+goal <dyn Loose<Item = ?X> as Loose>::Item == ?X => no
+",
+        "",
+    );
+    for kind in [TyKind::ReStatic, TyKind::ConstValue(ValTy::Bool, 1)] {
+        let value = fx.tys.mk(kind).expect("non-type");
+        fx.vars.insert(String::from("X"), value);
+        assert_eq!(fx.solve(0).0, Answer::Yes);
+        assert_eq!(fx.solve(1).0, Answer::No);
+        let rows = [(0, by(K::Object(0), &[], &[])), (1, by(K::Object(1), &[], &[0]))];
+        let b = bytes(&mut fx, &rows, &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectProjections { step: StepId(1) }));
+    }
+}
+
+#[test]
+fn object_unary_lang_item_rejects_an_extra_lifetime() {
+    use blaze_solve::error::{SolveError, Stop};
+
+    let mut fx = fixture(
+        "
+case unary = cert unary Debug query
+goal dyn Debug<?R>: Debug => yes
+",
+        "",
+    );
+    let region = fx.tys.mk(TyKind::ReStatic).expect("lifetime");
+    fx.vars.insert(String::from("R"), region);
+    // The principal can supply an implicit lifetime. Adding it to the query
+    // gives Debug two arguments and stops assembly before object matching.
+    assert_eq!(fx.solve(0).0, Answer::Yes);
+    let mut pred = fx.goal(0);
+    let Pred::Trait { args, .. } = &mut pred else { panic!("expected Debug") };
+    let object = fx.tys.list_get(*args, 0);
+    *args = fx.tys.mk_list(&[object, region]).expect("extra lifetime");
+    let goal = Goal { env: fx.env, pred, bound: 0 };
+    let mut reads = Vec::new_in(alloc());
+    assert!(matches!(
+        fx.solver.evaluate(&mut fx.tys, &fx.world, TypingMode::Analysis, goal, &mut reads),
+        Err(Stop::Error(SolveError::Malformed(..)))
+    ));
+    let mut builder = Builder::new_in(alloc());
+    builder.push(&fx.tys, pred, By::Object { bound: 0 }, &[]).expect("object step");
+    let mut b = guard(CapVec::new(), alloc());
+    with alloc = alloc() { builder.finish(&mut b.0).expect("object derivation") };
+    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
+}
+
+#[test]
+fn object_replays_instantiated_supertraits_and_item_bounds_in_order() {
+    let mut fx = fixture(
+        "
+case supers = cert principal implies a generic supertrait
+trait Base<T>
+trait Derived: Base<u8> { type Out: Send; }
+goal dyn Derived<Out = u32>: Derived => yes
+goal dyn Derived<Out = u32>: Base<u8> => yes
+goal dyn Derived<Out = u32>: Base<u16> => no
+goal u32: Sized => yes
+goal u32: Send => yes
+goal u8: Send => yes
+",
+        "",
+    );
+    let base = by(K::Object(0), &[], &[]);
+    let sized = (3, by(SIZED, &[], &[]));
+    let send = by(K::Auto, &[], &[]);
+    let root = (0, by(K::Object(0), &[], &[0, 1, 2]));
+    for goal in [0, 1, 3, 4, 5] {
+        assert_eq!(fx.solve(goal).0, Answer::Yes, "goal {goal}");
+    }
+    let b = bytes(&mut fx, &[(1, base), sized, (4, send), root], &[]);
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fx.solve(2).0, Answer::No);
+    let b = bytes(&mut fx, &[(2, base)], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
+    let b = bytes(&mut fx, &[(1, base), sized, (5, send), root], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(3), clause: 2 }));
+    let b = bytes(&mut fx, &[sized, (4, send), (0, by(K::Object(0), &[], &[0, 1]))], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(2), want: 3, have: 2 }));
 }
 
 const Q: &str = "

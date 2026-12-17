@@ -121,17 +121,27 @@ fn reference(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Every compression this processor can run, by name, for the differential tests.
-#[allow(unsafe_code)]
+#[cfg_attr(
+    all(
+        not(miri),
+        any(
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    ),
+    allow(unsafe_code, reason = "exercises each hardware backend directly after verifying its CPU features")
+)]
 fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> {
-    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = vec![("portable", portable)];
-    #[cfg(target_arch = "aarch64")]
+    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = Vec::new();
+    out.push(("portable", portable));
+    #[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     if std::arch::is_aarch64_feature_detected!("sha2") {
-        // SAFETY: the processor has the SHA-256 instructions, checked just above.
+        // SAFETY: the build requires NEON and std detected SHA-256.
         out.push(("aarch64 sha2", |state, blocks| unsafe { aarch64::compress(state, blocks) }));
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64", target_feature = "sse2"))]
     if x86::detected() {
-        // SAFETY: `detected` checked SHA-NI, SSSE3 and SSE4.1.
+        // SAFETY: the build requires SSE2 and `detected` checked SHA-NI, SSE3, SSSE3 and SSE4.1.
         out.push(("x86-64 sha-ni", |state, blocks| unsafe { x86::compress(state, blocks) }));
     }
     out
