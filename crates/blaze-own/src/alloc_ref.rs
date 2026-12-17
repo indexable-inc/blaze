@@ -44,10 +44,7 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::{
-    Arc, BTreeMap, BTreeSet, Box, Rc, ThinArc, ThinArcSlice, ThinStr, VecDeque,
-    brand::Arena,
-};
+use crate::{BTreeMap, BTreeSet, Box, Rc, ThinArcSlice, VecDeque, brand::Arena};
 #[cfg(test)]
 use crate::plant::{self, Plant};
 
@@ -1171,17 +1168,11 @@ pub type BBox<'a, T> = Box<T, Bump<'a>>;
 pub type ADeque<'a, T> = VecDeque<T, Alloc<'a>>;
 /// A [`Box`] over the handle (`ABox<'a, str>`, `ABox<'a, [T]>` too).
 pub type ABox<'a, T> = Box<T, Alloc<'a>>;
-/// An [`Arc`] over the handle.
-pub type AArc<'a, T> = Arc<T, Alloc<'a>>;
 /// An [`Rc`] over the handle.
 pub type ARc<'a, T> = Rc<T, Alloc<'a>>;
 /// A [`BTreeMap`] over the handle.
 pub type ABTreeMap<'a, K, V> = BTreeMap<K, V, Alloc<'a>>;
 /// A [`BTreeSet`] over the handle.
 pub type ABTreeSet<'a, T> = BTreeSet<T, Alloc<'a>>;
-/// A [`ThinArc`] over the handle (still one pointer, 8 bytes: the handle lives in the heap header).
-pub type AThinArc<'a, H, T> = ThinArc<H, T, Alloc<'a>>;
 /// A [`ThinArcSlice`] over the handle (one pointer, 8 bytes).
 pub type AThinArcSlice<'a, T> = ThinArcSlice<T, Alloc<'a>>;
-/// A [`ThinStr`] over the handle (one pointer, 8 bytes).
-pub type AThinStr<'a> = ThinStr<Alloc<'a>>;

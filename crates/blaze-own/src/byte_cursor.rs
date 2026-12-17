@@ -832,24 +832,26 @@ impl<'a> RevBitCursor<'a> {
         shifted.truncate_to::<u32>()
     }
 
+    // A false reload still loads the tail. Only the remaining bit count decides whether it fits.
+    #[inline(always)]
+    fn ensure_bits(&mut self, n: u32) -> bool {
+        if self.bits_consumed > 64 - n {
+            self.reload();
+        }
+        self.bits_consumed <= 64 - n
+    }
+
     /// Read exactly `n` bits (`0..=32`), reloading if needed.
     #[inline(always)]
     pub fn read_bits(&mut self, n: u32) -> Option<u32> {
         if n == 0 {
             return Some(0);
         }
-        if n > 32 {
-            return None;
-        }
-        if self.bits_consumed + n > 64 {
-            let _ = self.reload();
-        }
-        let next = self.bits_consumed + n;
-        if next > 64 {
+        if n > 32 || !self.ensure_bits(n) {
             return None;
         }
         let shifted = (self.container << self.bits_consumed) >> (64 - n);
-        self.bits_consumed = next;
+        self.bits_consumed += n;
         Some(shifted.truncate_to::<u32>())
     }
 
@@ -858,7 +860,8 @@ impl<'a> RevBitCursor<'a> {
     pub fn peek_bits_padded(&mut self, n: u32) -> u32 {
         assert!((1..=11).contains(&n), "invalid Huffman peek width");
         if self.bits_consumed + n > 64 && self.avail_bytes() > 0 {
-            let _ = self.reload();
+            // The tail is usable even on a false return. The left shift supplies the padding.
+            self.reload();
         }
         if self.bits_consumed >= 64 {
             return 0;
@@ -873,13 +876,7 @@ impl<'a> RevBitCursor<'a> {
         if n == 0 {
             return true;
         }
-        if n > 32 {
-            return false;
-        }
-        if self.bits_consumed > 64 - n {
-            let _ = self.reload();
-        }
-        if self.bits_consumed > 64 - n {
+        if n > 32 || !self.ensure_bits(n) {
             return false;
         }
         self.bits_consumed += n;
@@ -1145,28 +1142,6 @@ pub struct ScratchBuf<'a> {
     pos: usize,
 }
 
-// Keep the native shift width and the exact stack buffer size for each integer.
-macro_rules! write_varint {
-    ($buf:ident, $value:ident, $size:literal) => {{
-        let mut tmp = [0u8; $size];
-        let mut n = 0usize;
-        for slot in &mut tmp {
-            let mut byte = $value.truncate_to::<u8>() & 0x7F;
-            $value >>= 7;
-            if $value != 0 {
-                byte |= 0x80;
-            }
-            *slot = byte;
-            n += 1;
-            if $value == 0 {
-                break;
-            }
-        }
-        let bytes = tmp.get(..n).ok_or_else(|| $buf.full(n))?;
-        $buf.try_extend_from_slice(bytes)
-    }};
-}
-
 impl<'a> ScratchBuf<'a> {
     /// Opens a fresh reusable write cursor at offset 0 of `buf`.
     #[inline(always)]
@@ -1315,16 +1290,38 @@ impl<'a> ScratchBuf<'a> {
         try_write_f64_be, f64, to_be_bytes, "Appends a big-endian `f64`.";
     }
 
+    // Keep the native shift width and the exact stack buffer size for each integer.
+    #[inline]
+    fn write_varint<T, const N: usize>(&mut self, mut value: T) -> Result<(), ScratchFull>
+    where
+        T: Int + crate::blaze_int::Truncate<u8> + core::ops::ShrAssign<u32> + From<u8> + PartialEq,
+    {
+        let mut tmp = [0u8; N];
+        let mut n = 0;
+        for slot in &mut tmp {
+            let byte = value.truncate_to::<u8>() & 0x7F;
+            value >>= 7u32;
+            n += 1;
+            if value == T::from(0) {
+                *slot = byte;
+                let bytes = tmp.get(..n).ok_or_else(|| self.full(n))?;
+                return self.try_extend_from_slice(bytes);
+            }
+            *slot = byte | 0x80;
+        }
+        Err(self.full(N.saturating_add(1)))
+    }
+
     /// Appends an unsigned LEB128 / protocol VarInt `u32` (1..=5 bytes) atomically.
     #[inline]
-    pub fn try_write_varint_u32(&mut self, mut value: u32) -> Result<(), ScratchFull> {
-        write_varint!(self, value, 5)
+    pub fn try_write_varint_u32(&mut self, value: u32) -> Result<(), ScratchFull> {
+        self.write_varint::<u32, 5>(value)
     }
 
     /// Appends an unsigned LEB128 / protocol VarInt `u64` (1..=10 bytes) atomically.
     #[inline]
-    pub fn try_write_varint_u64(&mut self, mut value: u64) -> Result<(), ScratchFull> {
-        write_varint!(self, value, 10)
+    pub fn try_write_varint_u64(&mut self, value: u64) -> Result<(), ScratchFull> {
+        self.write_varint::<u64, 10>(value)
     }
 
     /// Appends a `u16` big-endian length prefix followed by `bytes` (NBT string/key wire format)
@@ -1504,7 +1501,7 @@ mod tests {
         sb.try_write_u32_be(0xDEAD_BEEF).expect("speculative");
         sb.rewind(mark);
         sb.try_push_u8(0x00).expect("compound end");
-        let payload_len = (sb.len() - payload_start) as u16;
+        let payload_len = u16::try_from(sb.len() - payload_start).expect("payload fits in the scratch slice");
         assert!(sb.patch(len_slot, payload_len.to_be_bytes()));
 
         let expected: &[u8] = &[
@@ -1547,7 +1544,7 @@ mod tests {
         assert_eq!(rbc.read_bits_branchless(8), 0xAA);
         assert_eq!(rbc.read_bits_branchless(8), 0x99);
         assert_eq!(rbc.read_bits_branchless(8), 0x88);
-        let _ = rbc.reload();
+        assert!(!rbc.reload());
         for expected in [0x77u32, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11] {
             assert_eq!(rbc.read_bits(8), Some(expected));
         }

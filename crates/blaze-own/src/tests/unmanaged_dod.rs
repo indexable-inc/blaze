@@ -27,7 +27,7 @@ use blaze_sim::{Broke, Tape};
 use super::{cases, same};
 use crate::{
     AllocFailure, Arena, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased, FrameSoa,
-    Inline, UnmanagedBitCol, UnmanagedLists, UnmanagedStringIdx, cap, soa,
+    Inline, UnmanagedBitCol, UnmanagedLists, cap, soa,
     testing::{Counting, CountingBump, TestHeap, every_failure},
     with_soa_branded, with_soa_branded_mut, with_soa_cols,
 };
@@ -502,19 +502,6 @@ fn unmanaged_lists_ops_rollback_every_failure_and_zero_leaks() {
         assert_eq!(drops.load(Relaxed), 3);
         assert_eq!(lists.len(), 2);
         assert_eq!(lists.items_len(), 2);
-
-        // Nested linear lists (`UnmanagedLists<'_, UnmanagedStringIdx<'_, u32>>`) via `open_row`.
-        let mut str_lists: UnmanagedLists<'_, UnmanagedStringIdx<'_, u32>> = UnmanagedLists::new();
-        let s1 = UnmanagedStringIdx::<u32>::from_str_in(alloc, "alpha");
-        let s2 = UnmanagedStringIdx::<u32>::from_str_in(alloc, "beta");
-        {
-            let mut row = str_lists.open_row(alloc);
-            row.push(s1);
-            row.push(s2);
-            assert_eq!(row.finish(), 0);
-        }
-        assert_eq!(str_lists.row(0)[1].as_str(), "beta");
-        str_lists.free_elements_with(alloc);
 
         lists.drop_with(alloc);
     });

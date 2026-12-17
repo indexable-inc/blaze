@@ -3291,7 +3291,7 @@ struct ArcInner<T> {
 }
 
 /// Zero-stored-allocator atomically reference-counted pointer (**8 B** on 64-bit, `Option<Self>`
-/// = **8 B**). Replaces `Arc<T, A>` and `AArc<T>`.
+/// = **8 B**). Replaces `Arc<T, A>`.
 #[blaze::linear]
 pub struct Arc<T> {
     ptr: NonNull<ArcInner<T>>,
@@ -3703,7 +3703,7 @@ const fn thin_data_offset<H, T>() -> usize {
 
 /// Zero-stored-allocator single-word atomically reference-counted header `H` + inline `[T]` slice
 /// (**8 B** on 64-bit, `Option<Self>` = **8 B**; stores **zero allocator bytes** in either the
-/// handle or the heap header). Replaces `ThinArc<H, T, A>` and `AThinArc<H, T>`.
+/// handle or the heap header). Replaces `ThinArc<H, T, A>`.
 #[blaze::linear]
 pub struct ThinArc<H, T> {
     ptr: NonNull<u8>,
@@ -3716,7 +3716,7 @@ pub type ThinArcSlice<T> = ThinArc<(), T>;
 
 /// Zero-stored-allocator single-word atomically reference-counted UTF-8 string (**8 B** on 64-bit,
 /// `Option<ThinStr>` = **8 B**; empty strings point to a static immortal sentinel with zero
-/// allocations). Replaces `ThinStr<A>` and `AThinStr`.
+/// allocations). Replaces `ThinStr<A>`.
 #[blaze::linear]
 pub struct ThinStr {
     inner: ThinArc<(), u8>,

@@ -710,7 +710,7 @@ mod tests {
 
     use super::{ThinArc, ThinArcSlice, ThinStr};
     use crate::{
-        AThinArc, AThinStr, Erased,
+        Erased,
         testing::{Counting, TestHeap, every_failure},
     };
 
@@ -727,11 +727,6 @@ mod tests {
         assert_eq!(size_of::<ThinArc<[u64; 4], [u8; 64], Global>>(), size_of::<usize>());
         assert_eq!(size_of::<Option<ThinArc<[u64; 4], [u8; 64], Global>>>(), size_of::<usize>());
 
-        // Non-ZST Alloc<'a> stored inside the heap header keeps the handle 8 bytes!
-        assert_eq!(size_of::<AThinArc<'static, [u64; 4], u32>>(), size_of::<usize>());
-        assert_eq!(size_of::<Option<AThinArc<'static, [u64; 4], u32>>>(), size_of::<usize>());
-        assert_eq!(size_of::<AThinStr<'static>>(), size_of::<usize>());
-        assert_eq!(size_of::<Option<AThinStr<'static>>>(), size_of::<usize>());
         assert_eq!(size_of::<ThinStr<Global>>(), size_of::<usize>());
         assert_eq!(size_of::<Option<ThinStr<Global>>>(), size_of::<usize>());
     }
@@ -908,8 +903,7 @@ mod tests {
 
             // Over-aligned T with non-ZST Alloc<'a> handle!
             let erased = Erased::new(&counting);
-            let b: AThinArc<'_, u8, Aligned64> =
-                ThinArc::from_header_and_slice_in(7u8, &vals, erased.handle());
+            let b = ThinArc::from_header_and_slice_in(7u8, &vals, erased.handle());
             assert_eq!(*b.header(), 7);
             assert_eq!((b.as_ptr() as usize) % align_of::<Aligned64>(), 0);
             assert_eq!(b.slice(), &vals);
@@ -1092,9 +1086,8 @@ mod tests {
             assert_ne!(s1, s4);
             assert!(s1 < s4);
 
-            // Works with Alloc<'a> handle (`AThinStr`) as well.
             let erased = Erased::new(&counting);
-            let a_str: AThinStr<'_> = ThinStr::from_str_in(text, erased.handle());
+            let a_str = ThinStr::from_str_in(text, erased.handle());
             assert_eq!(a_str, s1);
             assert_eq!(format!("{a_str}"), text);
             assert_eq!(format!("{a_str:?}"), format!("{text:?}"));

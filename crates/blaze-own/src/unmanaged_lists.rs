@@ -29,13 +29,13 @@ fn end_of(len: usize, additional: usize) -> Result<u32, AllocFailure> {
 /// Branded, linear, zero-stored-allocator ragged lists (**32 bytes**, `Option<Self>` = **32 bytes**).
 ///
 /// Stores every item end to end in `items` and each row's exclusive `u32` end offset in `ends`
-/// (4 bytes per row). Consume via [`UnmanagedLists::free`], [`UnmanagedLists::free_elements_with`],
-/// or [`DropWith::drop_with`] with the matching `&BrandedAlloc<'id, A>`.
+/// (4 bytes per row). Consume via [`UnmanagedLists::free`] or [`DropWith::drop_with`] with the
+/// matching `&BrandedAlloc<'id, A>`.
 ///
 /// # Invariants
 ///
-/// - `ends` is non-decreasing. Only the prefix through the last end is committed, even
-///   if the caller forgets an open row.
+/// - `ends` is non-decreasing. Appends roll back uncommitted items on error or unwind,
+///   so the last end (or zero for an empty list) equals the item count.
 #[blaze::linear]
 pub struct UnmanagedLists<'id, T> {
     items: UnmanagedVecIdx<'id, T, u32>,
@@ -89,24 +89,19 @@ impl<'id, T> UnmanagedLists<'id, T> {
     /// Total number of elements across all rows.
     #[inline]
     pub fn items_len(&self) -> usize {
-        self.start(self.len())
+        self.items.len()
     }
 
     /// All elements concatenated in row order.
     #[inline]
     pub fn items(&self) -> &[T] {
-        let len = self.items_len();
-        self.items.as_slice().get(..len)
-            .unwrap_or_else(|| out_of_bounds("UnmanagedLists::items", len, self.items.len()))
+        self.items.as_slice()
     }
 
     /// Mutable view of all elements concatenated in row order (row boundaries stay fixed).
     #[inline]
     pub fn items_mut(#[blaze::consumes] &mut self) -> &mut [T] {
-        let len = self.items_len();
-        let total = self.items.len();
-        self.items.as_mut_slice().get_mut(..len)
-            .unwrap_or_else(|| out_of_bounds("UnmanagedLists::items_mut", len, total))
+        self.items.as_mut_slice()
     }
 
     /// Exclusive `u32` end offsets of each row inside [`UnmanagedLists::items`].
@@ -118,11 +113,6 @@ impl<'id, T> UnmanagedLists<'id, T> {
     #[inline]
     fn start(&self, row: usize) -> usize {
         self.ends.get(..row).and_then(|ends| ends.last()).map_or(0, |&end| idx(end))
-    }
-
-    fn discard_unfinished_row(&mut self) {
-        let len = self.items_len();
-        self.items.truncate(len);
     }
 
     /// Row `row`'s elements, or `None` if `row >= self.len()`.
@@ -179,7 +169,6 @@ impl<'id, T> UnmanagedLists<'id, T> {
     where
         T: Clone,
     {
-        self.discard_unfinished_row();
         let start = self.items.len();
         let end = end_of(start, slice.len())?;
         self.ends.try_reserve(alloc, 1)?;
@@ -213,12 +202,11 @@ impl<'id, T> UnmanagedLists<'id, T> {
         alloc: &BrandedAlloc<'id, A>,
         items: impl IntoIterator<Item = T>,
     ) -> Result<usize, AllocFailure> {
-        self.discard_unfinished_row();
         self.ends.try_reserve(alloc, 1)?;
         let iter = items.into_iter();
         let (lower, _) = iter.size_hint();
         let start = self.items.len();
-        let _ = end_of(start, lower)?;
+        end_of(start, lower)?;
         if lower > 0 {
             self.items.try_reserve(alloc, lower)?;
         }
@@ -257,32 +245,6 @@ impl<'id, T> UnmanagedLists<'id, T> {
         }
     }
 
-    /// Opens a row at the end, filled via [`UnmanagedOpenRow::push`] and closed on drop (or
-    /// [`UnmanagedOpenRow::finish`]). Reserves room for the row's end up front so closing cannot
-    /// fail; also works for nested `#[blaze::linear]` element types without passing them through
-    /// `IntoIterator`.
-    pub fn try_open_row<'a, A: Allocator>(
-        #[blaze::consumes] &'a mut self,
-        alloc: &'a BrandedAlloc<'id, A>,
-    ) -> Result<UnmanagedOpenRow<'a, 'id, T, A>, AllocFailure> {
-        self.discard_unfinished_row();
-        self.ends.try_reserve(alloc, 1)?;
-        Ok(UnmanagedOpenRow { lists: self, alloc })
-    }
-
-    /// [`UnmanagedLists::try_open_row`], panicking with [`AllocFailure`] on overflow/OOM.
-    #[track_caller]
-    #[inline]
-    pub fn open_row<'a, A: Allocator>(
-        #[blaze::consumes] &'a mut self,
-        alloc: &'a BrandedAlloc<'id, A>,
-    ) -> UnmanagedOpenRow<'a, 'id, T, A> {
-        match self.try_open_row(alloc) {
-            Ok(row) => row,
-            Err(failure) => fail_in(failure, alloc.alloc()),
-        }
-    }
-
     /// Removes the last row and drops its elements; returns `false` if empty.
     pub fn pop_row(&mut self) -> bool {
         if self.ends.pop().is_none() {
@@ -300,17 +262,6 @@ impl<'id, T> UnmanagedLists<'id, T> {
         self.items.clear();
     }
 
-    /// Tears down every nested linear/unmanaged element via `f(elem, alloc)` and clears all rows,
-    /// keeping the backing buffers allocated for reuse.
-    pub fn clear_elements_with<A: Allocator>(
-        #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        f: impl FnMut(T, &BrandedAlloc<'id, A>),
-    ) {
-        self.ends.clear();
-        self.items.clear_elements_with(alloc, f);
-    }
-
     /// Iterates over all rows as `&[T]` slices in push order.
     #[inline]
     pub fn iter(&self) -> Iter<'_, T> {
@@ -324,78 +275,6 @@ impl<'id, T> UnmanagedLists<'id, T> {
         let Self { items, ends } = self;
         let _guard = LinearGuard::new(ends, |e| e.free(alloc));
         items.free(alloc);
-    }
-
-    /// Consumes the lists, tearing down every nested linear/unmanaged element via
-    /// [`DropWith::drop_with`] and freeing both backing buffers in `alloc` (panic-safe).
-    #[blaze::consumes]
-    pub fn free_elements_with<'a, A: Allocator>(self, alloc: &'a BrandedAlloc<'id, A>)
-    where
-        T: DropWith<&'a BrandedAlloc<'id, A>>,
-    {
-        let Self { items, ends } = self;
-        let _guard = LinearGuard::new(ends, |e| e.free(alloc));
-        items.free_elements_with(alloc);
-    }
-}
-
-/// A row being filled at the end of an [`UnmanagedLists`]; closed (its end recorded) on drop or
-/// [`UnmanagedOpenRow::finish`].
-pub struct UnmanagedOpenRow<'a, 'id, T, A: Allocator> {
-    lists: &'a mut UnmanagedLists<'id, T>,
-    alloc: &'a BrandedAlloc<'id, A>,
-}
-
-impl<'a, 'id, T, A: Allocator> UnmanagedOpenRow<'a, 'id, T, A> {
-    /// The index this row will have once closed.
-    #[inline]
-    pub fn index(&self) -> usize {
-        self.lists.ends.len()
-    }
-
-    /// Elements pushed into this open row so far.
-    #[inline]
-    pub fn items(&self) -> &[T] {
-        let start = self.lists.items_len();
-        self.lists.items.as_slice().get(start..)
-            .unwrap_or_else(|| out_of_bounds("UnmanagedOpenRow::items", start, self.lists.items.len()))
-    }
-
-    /// Appends one element to the open row, returning the element on allocation/overflow failure.
-    pub fn try_push(
-        #[blaze::consumes] &mut self,
-        #[blaze::consumes] item: T,
-    ) -> Result<(), crate::Refused<T>> {
-        if let Err(why) = end_of(self.lists.items.len(), 1) {
-            return Err(crate::Refused { value: item, why });
-        }
-        self.lists.items.try_push(self.alloc, item)
-    }
-
-    /// Appends one element to the open row, panicking with [`AllocFailure`] on overflow/OOM.
-    #[track_caller]
-    #[inline]
-    pub fn push(#[blaze::consumes] &mut self, #[blaze::consumes] item: T) {
-        if let Err(failure) = end_of(self.lists.items.len(), 1) {
-            fail_in(failure, self.alloc.alloc());
-        }
-        self.lists.items.push(self.alloc, item);
-    }
-
-    /// Closes the row and returns its row index.
-    #[inline]
-    pub fn finish(#[blaze::consumes] self) -> usize {
-        let row = self.index();
-        drop(self);
-        row
-    }
-}
-
-impl<T, A: Allocator> Drop for UnmanagedOpenRow<'_, '_, T, A> {
-    fn drop(&mut self) {
-        // The item vector uses a u32 length and opening the row reserved one end.
-        let end = end_of(self.lists.items.len(), 0).unwrap_or_else(|failure| fail_in(failure, self.alloc.alloc()));
-        self.lists.ends.push(self.alloc, end);
     }
 }
 
