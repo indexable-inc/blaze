@@ -30,8 +30,8 @@ pub(crate) const DYSYMTAB_FIELDS: usize = 18;
 /// `uuid_command`'s bytes.
 const UUID_LEN: usize = 16;
 
-const fn up8(n: u64) -> u64 {
-    (n + 7) & !7
+fn up8(n: u64) -> u64 {
+    n.checked_next_multiple_of(8).unwrap_or(u64::MAX)
 }
 
 /// A segment's `cmdsize` with `nsects` sections.
@@ -101,7 +101,7 @@ impl Command<'_> {
             Command::Uuid => 8 + UUID_LEN as u64,
             Command::BuildVersion { .. } => 24,
             Command::Main { .. } => 24,
-            Command::Dylib { name, .. } => DYLIB_NAME_AT + up8(name.len() as u64 + 1),
+            Command::Dylib { name, .. } => DYLIB_NAME_AT.saturating_add(up8(name.len() as u64 + 1)),
         }
     }
 }
@@ -153,15 +153,19 @@ fn name16(out: &mut Vec<u8>, name: &str, what: &'static str) -> Result<(), Comma
     if name.len() > 16 || name.as_bytes().contains(&0) {
         return Err(CommandsError::Field { what, value: name.len() as u64 });
     }
-    bytes::name16(out, name);
+    let mut field = [0u8; 16];
+    field[..name.len()].copy_from_slice(name.as_bytes());
+    out.extend_from_slice(&field);
     Ok(())
 }
 
 /// `name` then zeros to `len` bytes (a command's size makes `len` at least one past the name).
-fn padded(out: &mut Vec<u8>, name: &str, len: u64) using alloc: Alloc<'_> {
-    let at = out.len();
+fn padded(out: &mut Vec<u8>, name: &str, len: u64) -> Result<(), CommandsError> using alloc: Alloc<'_> {
+    let width = usize::try_from(len).map_err(|cause| CommandsError::Integer { what: "command name width", value: len, cause })?;
+    let end = out.len().checked_add(width).ok_or(CommandsError::Field { what: "command name end", value: len })?;
     out.extend_from_slice(name.as_bytes());
-    out.resize(at + len as usize, 0);
+    out.resize(end, 0);
+    Ok(())
 }
 
 impl<'n> Commands<'n> {
@@ -281,7 +285,7 @@ impl<'n> Commands<'n> {
                             bytes::u32(out, macho::LC_LOAD_DYLINKER);
                             bytes::u32(out, field("dylinker_command.cmdsize", cmdsize)?);
                             bytes::u32(out, DYLINKER_NAME_AT as u32);
-                            padded(out, name, cmdsize - DYLINKER_NAME_AT);
+                            padded(out, name, cmdsize - DYLINKER_NAME_AT)?;
                         }
                         Command::Uuid => {
                             bytes::u32(out, macho::LC_UUID);
@@ -313,7 +317,7 @@ impl<'n> Commands<'n> {
                             bytes::u32(out, timestamp);
                             bytes::u32(out, current);
                             bytes::u32(out, compat);
-                            padded(out, name, cmdsize - DYLIB_NAME_AT);
+                            padded(out, name, cmdsize - DYLIB_NAME_AT)?;
                         }
                     }
                 }

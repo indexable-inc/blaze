@@ -41,7 +41,7 @@ struct Table<'a> {
 impl<'a> Table<'a> {
     fn new(file: &'a [u8], at: u64, size: u64, count: u64, minimum: u64, field: &'static str) -> Result<Self, DiffError> {
         if count == 0 {
-            return Ok(Self { bytes: &[], entry_size: minimum as usize });
+            return Ok(Self { bytes: &[], entry_size: usize::try_from(minimum).map_err(|cause| DiffError::Integer { field, cause })? });
         }
         if size < minimum {
             return Err(DiffError::Malformed(field));
@@ -276,11 +276,11 @@ fn relocs(
             continue;
         }
         let offset = get64(row, 0);
-        let info = get64(row, 8);
+        // ELF64 little-endian r_info stores the kind followed by the symbol index.
+        let kind = get32(row, 8);
         let addend = get64(row, 16).cast_signed();
-        let index = (info >> 32) as u32;
+        let index = get32(row, 12);
         let name = if index == 0 { "" } else { sym_name(symbols.row(index)?, strings)? };
-        let kind = info as u32;
         image.relocs.push(RelocInfo { offset, kind, symbol: String::from_str(name), addend, is_bind: index != 0 });
     }
     Ok(())
@@ -358,7 +358,7 @@ fn dynamic(
     }
     let terminator = bytes.chunks_exact(16).position(|row| get64(row, 0) == DT_NULL)
         .ok_or(DiffError::Malformed("ELF DT_NULL terminator"))?;
-    let entries = || bytes[..terminator * 16].chunks_exact(16).map(|row| (get64(row, 0), get64(row, 8)));
+    let entries = || bytes.chunks_exact(16).take(terminator).map(|row| (get64(row, 0), get64(row, 8)));
     let tag = |key| entries().find_map(|(kind, value)| (kind == key).then_some(value));
     let strings = if let Some(addr) = tag(DT_STRTAB) {
         let (load, _) = load_bytes(file, programs, addr)?;
@@ -381,7 +381,8 @@ fn dynamic(
     };
     let symbols = if let Some(addr) = tag(DT_SYMTAB) {
         let (load, offset) = load_bytes(file, programs, addr)?;
-        if let Some(section) = sections.rows().find(|row| get32(row, 4) == SHT_DYNSYM && get64(row, 24) == offset) {
+        let dynsym = sections.rows().find(|row| get32(row, 4) == SHT_DYNSYM && get64(row, 24) == offset);
+        if let Some(section) = dynsym {
             symbol_table(file, sections, section)?.0
         } else {
             let syment = tag(DT_SYMENT).unwrap_or(SYMBOL_SIZE);

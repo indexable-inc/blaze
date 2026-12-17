@@ -87,19 +87,45 @@
         "crates/blaze-native/src/tbd.rs",
         "crates/blaze-tbd/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H174",
+      "severity": "P1",
+      "summary": "Harden native object parsing and image layout while isolating archive and format readers.",
+      "mechanism": "Check archive splits, table indices, field conversions, segment ranges and image accesses. Translate shared string-table errors at the object boundary. Keep Platform available at the crate root.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/image.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "crates/blaze-native/src/synthetic.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
-    "split_candidates": [],
-    "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). blaze-unwind owns Mach-O and ELF unwind indexing (H126). blaze-tbd reads macOS SDK text stubs (H151)."
+    "split_candidates": [
+      "ar.rs with the shared string-table index",
+      "object.rs, elf.rs and macho.rs together"
+    ],
+    "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). blaze-unwind owns Mach-O and ELF unwind indexing (H126). blaze-tbd reads macOS SDK text stubs (H151). H174: ar.rs has no crate:: references. It uses blaze-own and blaze-coff's archive magic. Extraction must expose Names and NameError to object.rs. ELF and Mach-O consume only blaze-own and object IR, which owns Platform and dispatches to both readers. descriptor/so.rs retains DescriptorError, LEN and segment_range from descriptor.rs."
   },
   "conclusions": [
     "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873).",
     "Checked arithmetic, exhaustive finite-enum matching, and linear/indexed layout/unwind placement completed across all 12 blaze-native files in H21 (#3897, 42 files across blaze-native + blaze-export).",
     "H81 (#3933) preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate.",
     "H126 preserves the blaze_native::unwind path for existing callers.",
-    "H151 preserves blaze_native::tbd::{read, Stub, TbdError} for existing callers."
+    "H151 preserves blaze_native::tbd::{read, Stub, TbdError} for existing callers.",
+    "H174 found no unsafe code. The crate already enforces no_std and forbid(unsafe_code). COFF remains an external re-export.",
+    "H174 checked offset and size conversions, relocation and symbol lookups, descriptor mappings and image writes. Archive and descriptor boundary tests were added but not run in this lane.",
+    "H174 static scans found no allow attributes, let-chains or precise captures in src. Existing public entry points remain available."
   ]
 }

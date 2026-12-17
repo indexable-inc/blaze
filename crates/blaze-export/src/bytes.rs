@@ -4,21 +4,6 @@
 
 use blaze_own::{Alloc, cap::Vec};
 
-use crate::error::ExportError;
-
-/// Round a bounded writer offset up without allowing wraparound into the header.
-pub fn up(n: u64, to: u64) -> u64 {
-    n.checked_next_multiple_of(to).expect("invalid or overflowing image alignment")
-}
-
-pub fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
-    u64::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: u64::MAX })
-}
-
-pub fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
-    usize::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: n })
-}
-
 pub fn u8(out: &mut Vec<u8>, value: u8) using alloc: Alloc<'_> {
     out.push(value);
 }
@@ -57,19 +42,17 @@ pub fn sleb(out: &mut Vec<u8>, value: i64) using alloc: Alloc<'_> {
     out.extend_from_slice(&bytes[..len]);
 }
 
-/// A fixed-length name field (a segment's or section's 16 bytes), zero-padded.
-pub fn name16(out: &mut Vec<u8>, name: &str) using alloc: Alloc<'_> {
-    let mut field = [0u8; 16];
-    field[..name.len()].copy_from_slice(name.as_bytes());
-    out.extend_from_slice(&field);
+/// Refuse invalid alignment and unrepresentable buffer lengths before resizing.
+pub fn pad(out: &mut Vec<u8>, align: usize) -> Option<()> using alloc: Alloc<'_> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    let len = out.len().checked_next_multiple_of(align)?;
+    out.try_resize(len, 0).ok()
 }
 
-/// Zeros until `out.len()` is a multiple of `align` (a power of two).
-pub fn pad(out: &mut Vec<u8>, align: usize) using alloc: Alloc<'_> {
-    let len = out.len().checked_next_multiple_of(align).expect("invalid or overflowing buffer alignment");
-    out.resize(len, 0);
-}
-
+// Only use fixed-field accesses below on rows whose full size was established
+// by the enclosing parser or writer. For image-relative offsets use rd_u* below.
 pub fn set32(out: &mut [u8], at: usize, value: u32) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -117,4 +100,36 @@ pub fn rd_u64(bytes: &[u8], at: usize) -> Option<u64> {
 #[inline]
 pub fn eq_name16(field: &[u8], expected: &[u8]) -> bool {
     field.len() == 16 && field.strip_prefix(expected).is_some_and(|tail| tail.iter().all(|&b| b == 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Vec, pad, rd_u16, rd_u32, rd_u64};
+
+    #[test]
+    fn rejects_truncated_and_overflowing_fields() {
+        let bytes = [0u8; 8];
+        for start in [7, usize::MAX] {
+            assert_eq!(rd_u16(&bytes, start), None);
+            assert_eq!(rd_u32(&bytes, start), None);
+            assert_eq!(rd_u64(&bytes, start), None);
+        }
+        assert_eq!(rd_u64(&bytes, 0), Some(0));
+    }
+
+    #[test]
+    fn rejects_invalid_padding_before_growing() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut bytes = Vec::new();
+            bytes.push(1);
+            for align in [0, 3, 1usize << (usize::BITS - 1)] {
+                assert_eq!(pad(&mut bytes, align), None);
+                assert_eq!(bytes.as_slice(), &[1]);
+            }
+            assert_eq!(pad(&mut bytes, 4), Some(()));
+            assert_eq!(bytes.as_slice(), &[1, 0, 0, 0]);
+            bytes.free();
+        }
+    }
 }

@@ -92,7 +92,7 @@ pub(super) fn parse(file: &[u8], image: &mut BinaryImage) -> Result<(), DiffErro
     if let Some(blob) = fixups.filter(|blob| !blob.is_empty()) {
         chained_fixups(file, blob, &segments, symtab_len, image)?;
     }
-    size_symbols(image);
+    size_symbols(image)?;
     if let Some(command) = signature {
         let result = verify_signature(file, command, text, segments.iter().find(|seg| seg.linkedit));
         image.integrity.code_signature_valid = result == Some(None);
@@ -222,7 +222,7 @@ fn sort_symbols_by(
     rev_sorted.free();
 }
 
-fn size_symbols(image: &mut BinaryImage) using alloc: Alloc<'_> {
+fn size_symbols(image: &mut BinaryImage) -> Result<(), DiffError> using alloc: Alloc<'_> {
     sort_symbols_by(&mut image.symbols, |a, b| {
         (a.section_index, a.addr, a.name.as_str()).cmp(&(b.section_index, b.addr, b.name.as_str()))
     });
@@ -238,16 +238,19 @@ fn size_symbols(image: &mut BinaryImage) using alloc: Alloc<'_> {
             next = this;
             this = Some(key);
         }
-        let Some(section) = image.sections.get((symbol.section_index - 1) as usize) else { continue };
+        let index = usize::try_from(symbol.section_index - 1)
+            .map_err(|cause| DiffError::Integer { field: "Mach-O symbol section", cause })?;
+        let section = image.sections.get(index).ok_or(DiffError::Malformed("Mach-O symbol section"))?;
         let end = section.vaddr + section.size;
         let limit = next.filter(|&(index, _)| index == symbol.section_index).map_or(end, |(_, addr)| addr.min(end));
         symbol.size = limit.saturating_sub(symbol.addr);
     }
+    Ok(())
 }
 
 fn uleb(bytes: &mut &[u8]) -> Result<u64, DiffError> {
     let (value, len) = blaze_leb128::decode_u64(bytes).map_err(DiffError::ExportTrieLeb)?;
-    *bytes = &bytes[len..];
+    *bytes = bytes.get(len..).ok_or(DiffError::Malformed("Mach-O export ULEB length"))?;
     Ok(value)
 }
 
@@ -258,17 +261,17 @@ fn named_symbols<'a>(sorted: &'a [SymbolInfo], name: &str) -> &'a [SymbolInfo] {
 }
 
 struct TrieNode<'a> {
-    offset: u64,
+    offset: usize,
     name_len: usize,
     remaining: u8,
     children: &'a [u8],
 }
 
 fn export_node<'a>(
-    trie: &'a [u8], offset: u64, base: u64, name: &[u8], symtab_len: usize, image: &mut BinaryImage,
+    trie: &'a [u8], offset: usize, base: u64, name: &[u8], symtab_len: usize, image: &mut BinaryImage,
     sections: &[(u64, u64, u32)],
 ) -> Result<TrieNode<'a>, DiffError> using alloc: Alloc<'_> {
-    let mut bytes = tail(trie, offset, "Mach-O export trie node")?;
+    let mut bytes = trie.get(offset..).ok_or(DiffError::Malformed("Mach-O export trie node"))?;
     let terminal_size = uleb(&mut bytes)?;
     if terminal_size != 0 {
         let mut terminal = range(bytes, 0, terminal_size, "Mach-O export terminal")?;
@@ -334,7 +337,7 @@ fn export_trie(trie: &[u8], base: u64, symtab_len: usize, image: &mut BinaryImag
     let mut budget = trie.len();
     while let Some(node) = stack.last_mut() {
         if node.remaining == 0 {
-            active[node.offset as usize] = false;
+            *active.get_mut(node.offset).ok_or(DiffError::Malformed("Mach-O export trie node"))? = false;
             stack.pop();
             continue;
         }
@@ -348,6 +351,10 @@ fn export_trie(trie: &[u8], base: u64, symtab_len: usize, image: &mut BinaryImag
         node.children = &node.children[edge.len() + 1..];
         let child = uleb(&mut node.children)?;
         node.remaining -= 1;
+        // A path in a tree cannot contain more label bytes than the encoded tree.
+        if node.name_len > trie.len() - edge.len() {
+            return Err(DiffError::Malformed("Mach-O export trie name length"));
+        }
         name.truncate(node.name_len);
         name.extend_from_slice(edge);
         let index = usize::try_from(child).map_err(|cause| DiffError::Integer { field: "Mach-O trie offset", cause })?;
@@ -356,7 +363,7 @@ fn export_trie(trie: &[u8], base: u64, symtab_len: usize, image: &mut BinaryImag
             return Err(DiffError::Malformed("Mach-O export trie cycle"));
         }
         *visiting = true;
-        stack.push(export_node(trie, child, base, &name, symtab_len, image, &sections)?);
+        stack.push(export_node(trie, index, base, &name, symtab_len, image, &sections)?);
     }
     Ok(())
 }
@@ -379,23 +386,23 @@ fn chained_fixups(
     let starts = tail(blob, u64::from(get32(header, 4)), "Mach-O chained starts")?;
     let imports_at = u64::from(get32(header, 8));
     let names = tail(blob, u64::from(get32(header, 12)), "Mach-O chained symbol strings")?;
-    let import_stride = match get32(header, 20) {
+    let import_stride: u8 = match get32(header, 20) {
         1 => 4,
         2 => 8,
         3 => 16,
         _ => return Err(DiffError::Unsupported("Mach-O chained import format")),
     };
     let count = u64::from(get32(header, 16));
-    let rows = range(blob, imports_at, count * import_stride, "Mach-O chained imports")?;
+    let rows = range(blob, imports_at, count * u64::from(import_stride), "Mach-O chained imports")?;
     let mut imports = LinearGuard::new(Vec::new(), move |v: Vec<Import<'_>>| v.drop_with(alloc));
     let mut seen = LinearGuard::new(blaze_hash::cap::Set::<&str>::new(), move |m| m.drop_with(alloc));
-    for row in rows.chunks_exact(import_stride as usize) {
+    for row in rows.chunks_exact(usize::from(import_stride)) {
         let (offset, addend, lib_ordinal, weak_import) = if import_stride == 16 {
             let bits = get64(row, 0);
-            (bits >> 32, get64(row, 8).cast_signed(), bits as u16, bits & (1 << 16) != 0)
+            (bits >> 32, get64(row, 8).cast_signed(), get16(row, 0), bits & (1 << 16) != 0)
         } else {
             let bits = get32(row, 0);
-            let ordinal = (bits & 0xff) as u16;
+            let ordinal = u16::from(row[0]);
             // Dyld reserves the top fifteen ordinals for special lookups.
             let ordinal = if ordinal > 0xf0 { ordinal | 0xff00 } else { ordinal };
             let addend = if import_stride == 8 { i64::from(get32(row, 4).cast_signed()) } else { 0 };
@@ -480,7 +487,9 @@ fn walk_chain(
         }
         let is_bind = word >> 63 != 0;
         let (name, addend, reloc_kind) = if is_bind {
-            let import = imports.get((word & 0xff_ffff) as usize).ok_or(DiffError::Malformed("Mach-O bind ordinal"))?;
+            let ordinal = usize::try_from(word & 0xff_ffff)
+                .map_err(|cause| DiffError::Integer { field: "Mach-O bind ordinal", cause })?;
+            let import = imports.get(ordinal).ok_or(DiffError::Malformed("Mach-O bind ordinal"))?;
             let addend = bind_addend(word, import.addend)?;
             // Keep the full 16-bit library ordinal used by ADDEND64 imports.
             let reloc_kind = (u32::from(kind) << 17) | (u32::from(import.weak_import) << 16)
@@ -500,7 +509,7 @@ fn walk_chain(
 }
 
 pub(super) fn bind_addend(word: u64, import_addend: i64) -> Result<i64, DiffError> {
-    let inline_addend = i64::from(((word >> 24) & 0xff) as u8);
+    let inline_addend = i64::from(word.to_le_bytes()[3]);
     import_addend.checked_add(inline_addend).ok_or(DiffError::Malformed("Mach-O bind addend"))
 }
 
@@ -519,7 +528,7 @@ fn verify_signature(file: &[u8], command: &[u8], text: Option<Segment>, linkedit
     if get_be32(header, 0) != sign::SUPER_BLOB || get_be32(header, 8) == 0 || get_be32(header, 12) != 0 {
         return None;
     }
-    let blob = blob.get(..get_be32(header, 4) as usize)?;
+    let blob = blob.get(..usize::try_from(get_be32(header, 4)).ok()?)?;
     let directory_offset = u64::from(get_be32(header, 16));
     if directory_offset < 12 + 8 * u64::from(get_be32(header, 8)) {
         return None;
@@ -529,7 +538,7 @@ fn verify_signature(file: &[u8], command: &[u8], text: Option<Segment>, linkedit
     let slots = get_be32(directory_header, 28);
     let limit = u64::from(get_be32(directory_header, 32));
     if get_be32(directory_header, 0) != sign::CODE_DIRECTORY || get_be32(directory_header, 8) != sign::VERSION
-        || limit != at || directory_header[36] != sign::HASH as u8 || directory_header[37] != 2
+        || limit != at || usize::from(directory_header[36]) != sign::HASH || directory_header[37] != 2
         || directory_header[39] != 12 || u64::from(slots) != limit.div_ceil(sign::PAGE as u64)
         || get_be64(directory_header, 72) != text?.file_size || hash_offset < sign::DIRECTORY_HEADER as u64
     {
@@ -538,9 +547,9 @@ fn verify_signature(file: &[u8], command: &[u8], text: Option<Segment>, linkedit
     let directory = range(blob, directory_offset, u64::from(get_be32(directory_header, 4)), "Mach-O CodeDirectory length").ok()?;
     let hashes = range(directory, hash_offset, u64::from(slots) * sign::HASH as u64, "Mach-O page hashes").ok()?;
     let code = range(file, 0, limit, "Mach-O signed code").ok()?;
-    for (page, (actual, expected)) in code.chunks(sign::PAGE).zip(hashes.chunks_exact(sign::HASH)).enumerate() {
+    for (page, (actual, expected)) in (0..slots).zip(code.chunks(sign::PAGE).zip(hashes.chunks_exact(sign::HASH))) {
         if blaze_sha256::digest(actual) != expected {
-            return Some(Some(page as u32));
+            return Some(Some(page));
         }
     }
     Some(None)

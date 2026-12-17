@@ -55,17 +55,17 @@ fn within(file: &[u8], at: u64, len: u64, what: &'static str) -> Result<(), Chec
 
 fn r16(file: &[u8], at: u64, what: &'static str) -> Result<u16, CheckError> {
     within(file, at, 2, what)?;
-    Ok(get16(file, at as usize))
+    Ok(get16(file, file_index(what, at)?))
 }
 
 fn r32(file: &[u8], at: u64, what: &'static str) -> Result<u32, CheckError> {
     within(file, at, 4, what)?;
-    Ok(get32(file, at as usize))
+    Ok(get32(file, file_index(what, at)?))
 }
 
 fn r64(file: &[u8], at: u64, what: &'static str) -> Result<u64, CheckError> {
     within(file, at, 8, what)?;
-    Ok(get64(file, at as usize))
+    Ok(get64(file, file_index(what, at)?))
 }
 
 fn field(ok: bool, what: &'static str, value: u64) -> Result<(), CheckError> {
@@ -76,8 +76,9 @@ fn field(ok: bool, what: &'static str, value: u64) -> Result<(), CheckError> {
 }
 
 fn file_bytes<'a>(file: &'a [u8], at: u64, len: u64, what: &'static str) -> Result<&'a [u8], CheckError> {
-    within(file, at, len, what)?;
-    Ok(&file[at as usize..(at + len) as usize])
+    let end = at.checked_add(len).ok_or(CheckError::Bounds { what, at })?;
+    file.get(file_index(what, at)?..file_index(what, end)?)
+        .ok_or(CheckError::Bounds { what, at })
 }
 
 /// Extracts the non-allocated DWARF line section from an emitted little-endian ELF64 file.
@@ -96,7 +97,7 @@ pub fn elf_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
     field(shnum < 0xff00, "e_shnum", shnum)?;
     field(shstrndx > 0 && shstrndx < shnum, "e_shstrndx", shstrndx)?;
     let headers = file_bytes(file, shoff, shentsize * shnum, "the section headers")?;
-    let names_at = (shentsize * shstrndx) as usize;
+    let names_at = file_index("e_shstrndx", shentsize * shstrndx)?;
     let names_type = get32(headers, names_at + 4);
     field(names_type == 3, ".shstrtab's section type", u64::from(names_type))?;
     let names_off = get64(headers, names_at + 24);
@@ -108,7 +109,7 @@ pub fn elf_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
     for header in headers.chunks_exact(64).skip(1) {
         let name_offset = get32(header, 0);
         let name = names
-            .get(name_offset as usize..)
+            .get(file_index(".shstrtab name", u64::from(name_offset))?..)
             .filter(|tail| !tail.is_empty())
             .ok_or(CheckError::Bounds { what: "a section name in .shstrtab", at: u64::from(name_offset) })?;
         let flags = get64(header, 8);
@@ -191,7 +192,8 @@ pub fn macho_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
         if size < 8 || !size.is_multiple_of(8) || size > commands.len() as u64 {
             return Err(CheckError::Bounds { what: "a load command", at });
         }
-        let (command, remaining) = commands.split_at(size as usize);
+        let (command, remaining) = commands.split_at_checked(file_index("load command size", size)?)
+            .ok_or(CheckError::Bounds { what: "a load command", at })?;
         if kind == 0x19 {
             if let Some(section) = macho_dwarf_line(file, command, at)? {
                 field(line.is_none(), "duplicate __DWARF,__debug_line", at)?;
@@ -282,7 +284,7 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                     debug_line = Some(line);
                 }
                 let mut name = [0u8; 16];
-                name.copy_from_slice(&file[at as usize + 8..at as usize + 24]);
+                name.copy_from_slice(&command[8..24]);
                 let seg = MSeg {
                     name,
                     vm: r64(file, at + 24, "vmaddr")?,
@@ -349,8 +351,7 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
             0x26 => starts = Some((u64::from(r32(file, at + 8, "dataoff")?), u64::from(r32(file, at + 12, "datasize")?))),
             0x1B => {
                 let mut id = [0u8; 16];
-                within(file, at + 8, 16, "uuid")?;
-                id.copy_from_slice(&file[at as usize + 8..at as usize + 24]);
+                id.copy_from_slice(file_bytes(file, at + 8, 16, "uuid")?);
                 uuid = Some(id);
             }
             0x2 => {
@@ -438,9 +439,9 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
         }
         field(blob[index] != 0, "an import's name length", 0)?;
     }
-    let seg_count = r32(blob, starts_off, "seg_count")? as usize;
-    field(seg_count == segs.len(), "dyld_chained_starts_in_image.seg_count", seg_count as u64)?;
-    let mut starts_end = starts_off + 4 + 4 * seg_count as u64;
+    let seg_count = u64::from(r32(blob, starts_off, "seg_count")?);
+    field(seg_count == segs.len() as u64, "dyld_chained_starts_in_image.seg_count", seg_count)?;
+    let mut starts_end = starts_off + 4 + 4 * seg_count;
     field(starts_off >= 28 && starts_end <= imports_off, "chained starts table", starts_off)?;
     let image_end = link.vm + link.vm_size - text.vm;
     let (mut rebases, mut binds) = (0u32, 0u32);
@@ -456,8 +457,10 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
         let size = u64::from(r32(blob, at, "dyld_chained_starts_in_segment.size")?);
         field(at >= starts_end && at + size <= imports_off, "chained segment range", at)?;
         starts_end = at + size;
-        field(r16(blob, at + 4, "page_size")? == PAGE as u16, "page_size", u64::from(get16(blob, at as usize + 4)))?;
-        field(r16(blob, at + 6, "pointer_format")? == 6, "pointer_format", u64::from(get16(blob, at as usize + 6)))?;
+        let page_size = u64::from(r16(blob, at + 4, "page_size")?);
+        let pointer_format = u64::from(r16(blob, at + 6, "pointer_format")?);
+        field(page_size == PAGE, "page_size", page_size)?;
+        field(pointer_format == 6, "pointer_format", pointer_format)?;
         let segment_offset = r64(blob, at + 8, "segment_offset")?;
         field(seg.vm.checked_sub(text.vm) == Some(segment_offset), "segment_offset", segment_offset)?;
         field(seg.prot & 2 != 0, "the protection of a segment with fixups", u64::from(seg.prot))?;
@@ -478,7 +481,7 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                 let off = seg.file + relative;
                 let value = r64(file, off, "a chained fixup")?;
                 if value >> 63 == 1 {
-                    field(((value & 0xFF_FFFF) as u32) < imports_count, "a bind's ordinal", value & 0xFF_FFFF)?;
+                    field((value & 0xFF_FFFF) < u64::from(imports_count), "a bind's ordinal", value & 0xFF_FFFF)?;
                     binds += 1;
                 } else {
                     let target = value & 0xF_FFFF_FFFF;
@@ -502,7 +505,7 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     }
     field(sig + sig_len == file.len() as u64, "the code signature's end", sig + sig_len)?;
     in_link((sig, sig_len), "the code signature")?;
-    let blob = &file[sig as usize..];
+    let blob = file_bytes(file, sig, sig_len, "the code signature")?;
     within(blob, 0, sign::BLOB_HEADER as u64, "CS_SuperBlob")?;
     field(get_be32(blob, 0) == sign::SUPER_BLOB, "CS_SuperBlob.magic", u64::from(get_be32(blob, 0)))?;
     let blob = file_bytes(blob, 0, u64::from(get_be32(blob, 4)), "CS_SuperBlob.length")?;
@@ -511,8 +514,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     field(count >= 1 && get_be32(blob, 12) == 0, "the code directory's slot", u64::from(get_be32(blob, 12)))?;
     let cd = u64::from(get_be32(blob, 16));
     field(cd >= 12 + count * 8, "CS_CodeDirectory offset", cd)?;
-    within(blob, cd, sign::DIRECTORY_HEADER as u64, "CS_CodeDirectory")?;
-    let d = file_bytes(blob, cd, u64::from(get_be32(blob, cd as usize + 4)), "CS_CodeDirectory.length")?;
+    let header = file_bytes(blob, cd, sign::DIRECTORY_HEADER as u64, "CS_CodeDirectory")?;
+    let d = file_bytes(blob, cd, u64::from(get_be32(header, 4)), "CS_CodeDirectory.length")?;
     within(d, 0, sign::DIRECTORY_HEADER as u64, "CS_CodeDirectory header")?;
     field(get_be32(d, 0) == sign::CODE_DIRECTORY, "CS_CodeDirectory.magic", u64::from(get_be32(d, 0)))?;
     field(get_be32(d, 8) == sign::VERSION, "CS_CodeDirectory.version", u64::from(get_be32(d, 8)))?;
@@ -521,17 +524,14 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     let slots = get_be32(d, 28);
     let limit = u64::from(get_be32(d, 32));
     field(limit == sig, "CS_CodeDirectory.codeLimit", limit)?;
-    field(d[36] == sign::HASH as u8 && d[37] == 2 && d[39] == 12, "the hash size, type or page", u64::from(d[39]))?;
+    field(usize::from(d[36]) == sign::HASH && d[37] == 2 && d[39] == 12, "the hash size, type or page", u64::from(d[39]))?;
     field(u64::from(slots) == limit.div_ceil(sign::PAGE as u64), "CS_CodeDirectory.nCodeSlots", u64::from(slots))?;
     field(get_be64(d, 72) == text.file_size, "CS_CodeDirectory.execSegLimit", get_be64(d, 72))?;
-    within(d, hash_offset, u64::from(slots) * sign::HASH as u64, "the code directory's hashes")?;
-    for page in 0..slots as usize {
-        let from = page * sign::PAGE;
-        let to = (from + sign::PAGE).min(limit as usize);
-        let want = blaze_sha256::digest(&file[from..to]);
-        let at = hash_offset as usize + page * sign::HASH;
-        if d[at..at + sign::HASH] != want {
-            return Err(CheckError::PageHash { page: page as u32 });
+    let hashes = file_bytes(d, hash_offset, u64::from(slots) * sign::HASH as u64, "the code directory's hashes")?;
+    let code = file_bytes(file, 0, limit, "the signed pages")?;
+    for (page, (actual, expected)) in (0..slots).zip(code.chunks(sign::PAGE).zip(hashes.chunks_exact(sign::HASH))) {
+        if blaze_sha256::digest(actual) != expected {
+            return Err(CheckError::PageHash { page });
         }
     }
     Ok(MachoFacts { entry, rebases, binds, pages: slots, uuid, text: text_section, mod_init })

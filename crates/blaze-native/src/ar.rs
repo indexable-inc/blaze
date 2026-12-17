@@ -88,17 +88,19 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
     if u32::try_from(bytes.len()).is_err() {
         return Err(ArError::Header { at: 0, why: "an archive of 4 GiB or more (member offsets are 32-bit)" });
     }
+    let most = usize::try_from(MOST_MEMBERS).map_err(|_| ArError::TooMany { most: MOST_MEMBERS })?;
     let mut members = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut long_names = None;
     let mut at = GLOBAL_HEADER.len();
     while at < bytes.len() {
-        let at32 = offset32(at);
-        let header = bytes.get(at..at + HEADER_LEN).ok_or(ArError::Truncated { at: at32 })?;
+        let header_at = at;
+        let at32 = u32::try_from(at).map_err(|_| ArError::Truncated { at: u32::MAX })?;
+        let data_at = at.checked_add(HEADER_LEN).ok_or(ArError::Truncated { at: at32 })?;
+        let header = bytes.get(at..data_at).ok_or(ArError::Truncated { at: at32 })?;
         if &header[58..60] != FMAG {
             return Err(ArError::Header { at: at32, why: "ar_fmag is not \"`\\n\"" });
         }
         let size = decimal(&header[48..58]).ok_or(ArError::Header { at: at32, why: "ar_size is not a decimal number" })?;
-        let data_at = at + HEADER_LEN;
         let data_end = data_at.checked_add(size).ok_or(ArError::Truncated { at: at32 })?;
         let data: &'a [u8] = bytes.get(data_at..data_end).ok_or(ArError::Truncated { at: at32 })?;
         let raw = trim_end(&header[0..16], b' ');
@@ -113,22 +115,21 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
             if long_names.is_some() {
                 return Err(ArError::Header { at: at32, why: "a second GNU long-name table (`//`)" });
             }
-            let names = crate::object::Names::new(data, b'\n').map_err(|_| ArError::Alloc)?;
+            let names = Names::new(data, b'\n').map_err(|_| ArError::Alloc)?;
             long_names = Some(LinearGuard::new(names, |v| v.drop_with(alloc)));
             continue;
         }
         let (name, body) = if let Some(len) = raw.strip_prefix(b"#1/") {
             // BSD long name: the data's first `len` bytes, NUL-padded.
             let len = decimal(len).ok_or(ArError::Header { at: at32, why: "a BSD `#1/` name length is not a decimal number" })?;
-            if len > data.len() {
-                return Err(ArError::Header { at: at32, why: "a BSD `#1/` name is longer than its member" });
-            }
-            (trim_end(&data[..len], 0), &data[len..])
+            let (name, body) = data.split_at_checked(len)
+                .ok_or(ArError::Header { at: at32, why: "a BSD `#1/` name is longer than its member" })?;
+            (trim_end(name, 0), body)
         } else if let Some(offset) = raw.strip_prefix(b"/") {
             // GNU long name: `/<offset>` into the `//` table, ended by `\n` (after a `/`).
             let offset = decimal(offset).ok_or(ArError::Header { at: at32, why: "a GNU `/<offset>` name is not a decimal number" })?;
             let table = long_names.as_ref().ok_or(ArError::LongName { at: at32 })?;
-            let entry = table.at(offset, at32 as usize).map_err(|_| ArError::LongName { at: at32 })?;
+            let entry = table.at(offset, header_at).map_err(|_| ArError::LongName { at: at32 })?;
             (strip_slash(entry), data)
         } else {
             // A short name: BSD's as written, GNU's with its ending `/`.
@@ -137,18 +138,12 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         if SYMBOL_INDEXES.contains(&name) {
             continue;
         }
-        if members.len() >= MOST_MEMBERS as usize {
+        if members.len() >= most {
             return Err(ArError::TooMany { most: MOST_MEMBERS });
         }
         members.try_push(Member { name, offset: at32, bytes: body }).map_err(|_| ArError::Alloc)?;
     }
     Ok(Archive { members: LinearGuard::dismiss(members) })
-}
-
-/// `at` as a 32-bit offset: the archive was checked to be under 4 GiB, so every offset in it
-/// fits; `u32::MAX` would stand only for a position past that, which `read` never reaches.
-fn offset32(at: usize) -> u32 {
-    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
 /// A decimal ASCII field padded with spaces at its end; `None` when empty, not decimal, or
@@ -179,4 +174,74 @@ fn trim_end(bytes: &[u8], pad: u8) -> &[u8] {
 /// GNU's names end with one `/`; BSD's do not, and a name never ends with one otherwise.
 fn strip_slash(name: &[u8]) -> &[u8] {
     name.strip_suffix(b"/").unwrap_or(name)
+}
+
+/// Shared by GNU archive and object string tables. Each reader supplies its own
+/// diagnostic position and translates failures into its format's error type.
+#[derive(Debug)]
+pub(crate) enum NameError {
+    Alloc,
+    Malformed { what: &'static str, at: usize },
+}
+
+/// Index only long entries. Repeated or suffix references scan at most one cache line
+/// before looking up the next long entry's terminator.
+#[blaze::linear]
+pub(crate) struct Names<'a> {
+    table: &'a [u8],
+    terminator: u8,
+    ends: Vec<usize>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Names<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.ends.drop_with(alloc);
+    }
+}
+
+impl<'a> Names<'a> {
+    const SHORT: usize = 64;
+
+    pub(crate) fn new(table: &'a [u8], terminator: u8) -> Result<Self, NameError> using alloc: Alloc<'_> {
+        let mut ends = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+        let mut start = 0;
+        for (i, &byte) in table.iter().enumerate() {
+            if byte == terminator {
+                if i - start >= Self::SHORT {
+                    ends.try_push(i).map_err(|_| NameError::Alloc)?;
+                }
+                start = i + 1;
+            }
+        }
+        Ok(Self { table, terminator, ends: LinearGuard::dismiss(ends) })
+    }
+
+    pub(crate) fn at(&self, offset: usize, at: usize) -> Result<&'a [u8], NameError> {
+        let rest = self.table.get(offset..).ok_or(NameError::Malformed { what: "a name's offset is outside its string table", at })?;
+        if let Some(len) = rest.iter().take(Self::SHORT).position(|&b| b == self.terminator) {
+            return Ok(&rest[..len]);
+        }
+        let i = self.ends.partition_point(|&end| end < offset);
+        let end = *self.ends.get(i).ok_or(NameError::Malformed { what: "a name runs past the end of its string table", at })?;
+        self.table.get(offset..end).ok_or(NameError::Malformed { what: "invalid name range", at })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_names_stop_at_the_terminator_and_reject_missing_ends() {
+        let mut table = [b'x'; 130];
+        table[64] = b'\n';
+        let alloc = blaze_own::testing::heap().alloc();
+        let names = with alloc = alloc { Names::new(&table, b'\n').expect("name index") };
+        let names = LinearGuard::new(names, |v| v.drop_with(alloc));
+        assert_eq!(names.at(0, 0).expect("indexed"), &table[..64]);
+        assert_eq!(names.at(1, 0).expect("short suffix"), &table[1..64]);
+        assert!(matches!(names.at(65, 7), Err(NameError::Malformed { at: 7, .. })));
+        assert!(matches!(names.at(usize::MAX, 8), Err(NameError::Malformed { at: 8, .. })));
+    }
 }

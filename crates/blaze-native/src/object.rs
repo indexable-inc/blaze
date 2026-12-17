@@ -14,7 +14,26 @@ use core::ops::Range;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith};
 
-use crate::Platform;
+/// The platform a native object is built for: it fixes the one object format accepted
+/// (Mach-O on macOS, ELF on Linux) and the architecture (arm64 or x86-64).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    MacosArm64,
+    LinuxArm64,
+    LinuxX86_64,
+}
+
+impl Platform {
+    /// Whether this platform uses Linux ELF64 conventions (unprefixed C names, `.so`, glibc).
+    pub const fn is_linux(self) -> bool {
+        matches!(self, Platform::LinuxArm64 | Platform::LinuxX86_64)
+    }
+
+    /// Whether this platform targets System V AMD64 (`x86_64`).
+    pub const fn is_x86_64(self) -> bool {
+        matches!(self, Platform::LinuxX86_64)
+    }
+}
 
 /// One relocatable object, borrowing its bytes.
 #[blaze::linear]
@@ -280,47 +299,14 @@ pub(crate) fn offset(a: usize, b: usize, c: usize, field_at: usize) -> Result<us
     b.checked_mul(c).and_then(|bc| a.checked_add(bc)).ok_or(ReadError::Truncated { at: at32(field_at) })
 }
 
-/// Index only long entries. Repeated or suffix references scan at most one cache line
-/// before looking up the next long entry's terminator.
-#[blaze::linear]
-pub(crate) struct Names<'a> {
-    table: &'a [u8],
-    terminator: u8,
-    ends: Vec<usize>,
-}
+pub(crate) use crate::ar::Names;
 
-impl<'a> DropWith<Alloc<'a>> for Names<'_> {
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.ends.drop_with(alloc);
-    }
-}
-
-impl<'a> Names<'a> {
-    const SHORT: usize = 64;
-
-    pub(crate) fn new(table: &'a [u8], terminator: u8) -> Result<Self, ReadError> using alloc: Alloc<'_> {
-        let mut ends = blaze_own::LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
-        let mut start = 0;
-        for (i, &byte) in table.iter().enumerate() {
-            if byte == terminator {
-                if i - start >= Self::SHORT {
-                    push(&mut ends, i)?;
-                }
-                start = i + 1;
-            }
+impl From<crate::ar::NameError> for ReadError {
+    fn from(error: crate::ar::NameError) -> Self {
+        match error {
+            crate::ar::NameError::Alloc => Self::Alloc,
+            crate::ar::NameError::Malformed { what, at } => Self::Malformed { what, at: at32(at) },
         }
-        Ok(Self { table, terminator, ends: blaze_own::LinearGuard::dismiss(ends) })
-    }
-
-    pub(crate) fn at(&self, offset: usize, at: usize) -> Result<&'a [u8], ReadError> {
-        let rest = self.table.get(offset..).ok_or(ReadError::Malformed { what: "a name's offset is outside its string table", at: at32(at) })?;
-        if let Some(len) = rest.iter().take(Self::SHORT).position(|&b| b == self.terminator) {
-            return Ok(&rest[..len]);
-        }
-        let i = self.ends.partition_point(|&end| end < offset);
-        let end = *self.ends.get(i).ok_or(ReadError::Malformed { what: "a name runs past the end of its string table", at: at32(at) })?;
-        Ok(&self.table[offset..end])
     }
 }
 
@@ -355,21 +341,22 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], 
         if pair[0].section == pair[1].section && pair[0].offset == pair[1].offset {
             return Err(ReadError::Malformed { what: "two relocations at one place of a section", at: pair[1].offset });
         }
-        if pair[0].section == pair[1].section && ((pair[1].offset - pair[0].offset) as usize) < width(pair[0].kind, platform) {
+        if pair[0].section == pair[1].section && index(u64::from(pair[1].offset - pair[0].offset), 0)? < width(pair[0].kind, platform) {
             return Err(ReadError::Malformed { what: "overlapping relocation fields", at: pair[1].offset });
         }
     }
     let mut next = 0usize;
     for (number, section) in sections.iter_mut().enumerate() {
         let start = next;
-        while next < relocs.len() && relocs[next].section as usize == number {
+        let number = u32::try_from(number).map_err(|_| ReadError::Malformed { what: "too many sections", at: 0 })?;
+        while relocs.get(next).is_some_and(|r| r.section == number) {
             next += 1;
         }
         // Both fit: the count was checked above.
         section.relocs = at32(start)..at32(next);
     }
-    if next != relocs.len() {
-        return Err(ReadError::Malformed { what: "a relocation names a section past the last", at: relocs[next].offset });
+    if let Some(extra) = relocs.get(next) {
+        return Err(ReadError::Malformed { what: "a relocation names a section past the last", at: extra.offset });
     }
     Ok(())
 }

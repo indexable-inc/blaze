@@ -9,11 +9,10 @@
 //! No special slots: a linker's signature has no Info.plist, requirements or entitlements
 //! (to verify by the run test: macOS starts the file with exactly this directory).
 
-use blaze_own::{Alloc, cap::Vec};
+use core::ops::Range;
 
-use crate::ExportError;
-use crate::layout::PatchSpan;
-use crate::par::{BulkSliceWriter, EmitError, ExportRunner, SequentialExportRunner, for_each_job, usize_to_u64};
+pub use self::adapter::{sign, sign_par};
+pub(crate) use self::adapter::{hash_pages_with_overlay_par, write_signature_into, write_signature_via_writer};
 
 pub const SUPER_BLOB: u32 = 0xFADE_0CC0;
 pub const CODE_DIRECTORY: u32 = 0xFADE_0C02;
@@ -40,91 +39,45 @@ pub fn page_digest(page: &[u8]) -> [u8; HASH] {
 }
 
 /// Refresh one CodeDirectory hash in an already validated signature; return its write range.
-pub(crate) fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usize, page: usize, page_bytes: usize) -> core::ops::Range<usize> {
-    let start = page * page_bytes;
-    let end = (start + page_bytes).min(code_limit);
-    let digest = page_digest(&image[start..end]);
-    let slot = hash_table + page * HASH;
-    let written = slot..slot + HASH;
-    image[written.clone()].copy_from_slice(&digest);
-    written
+pub(crate) fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usize, page: usize, page_bytes: usize) -> Option<Range<usize>> {
+    if page_bytes != PAGE || hash_table < code_limit {
+        return None;
+    }
+    let start = page.checked_mul(page_bytes)?;
+    let end = start.checked_add(page_bytes)?.min(code_limit);
+    if start >= end {
+        return None;
+    }
+    let digest = page_digest(image.get(start..end)?);
+    let slot = hash_table.checked_add(page.checked_mul(HASH)?)?;
+    let written = slot..slot.checked_add(HASH)?;
+    image.get_mut(written.clone())?.copy_from_slice(&digest);
+    Some(written)
 }
 
 /// How long the signature of a file of `code_limit` bytes before it is, 16-aligned.
 pub fn len(identifier: &str, code_limit: u64) -> u64 {
-    let pages = code_limit.div_ceil(usize_to_u64(PAGE));
-    let header = usize_to_u64(BLOB_HEADER + DIRECTORY_HEADER + 1);
-    (header + usize_to_u64(identifier.len()) + pages * usize_to_u64(HASH)).next_multiple_of(usize_to_u64(ALIGNMENT))
-}
-
-/// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.
-/// `text_len` is `__TEXT`'s file size (it starts at offset 0); `main` marks an executable.
-/// Returns false without changing the file if the identifier or either 32-bit
-/// LC_CODE_SIGNATURE field is unrepresentable, or the signed size overflows.
-pub fn sign(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool) -> bool using alloc: Alloc<'_> {
-    sign_par(file, identifier, text_len, main, &SequentialExportRunner)
-        .expect("sequential signing has no worker joins")
-}
-
-/// Parallel [`sign`]: hashes every 4 KiB code page in `file[..limit]` across `runner` directly
-/// into the pre-allocated `CS_CodeDirectory` hash slots (bit-for-bit identical to [`sign`], Rule 25).
-/// A failed worker leaves the input bytes intact and returns the runner error.
-pub fn sign_par<R: ExportRunner>(
-    file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool, runner: &R,
-) -> Result<bool, ExportError> using alloc: Alloc<'_> {
-    let limit = file.len();
-    let size = len(identifier, usize_to_u64(limit));
-    if identifier.as_bytes().contains(&0) || u32::try_from(limit).is_err() || u32::try_from(size).is_err() {
-        return Ok(false);
-    }
-    let Ok(size) = usize::try_from(size) else { return Ok(false) };
-    let Some(end) = limit.checked_add(size) else { return Ok(false) };
-    if isize::try_from(end).is_err() {
-        return Ok(false);
-    }
-    file.resize(end, 0);
-    if let Err(error) = write_signature_into(file, limit, identifier, text_len, main, runner) {
-        file.truncate(limit);
-        return Err(error);
-    }
-    Ok(true)
-}
-
-/// Hash dirty pages in the supplied order, reading the unchanged bytes from the base image
-/// and the replacement bytes from the sorted, disjoint patch spans.
-pub(crate) fn hash_pages_with_overlay_par<R: ExportRunner>(
-    payload: &[u8],
-    spans: &[PatchSpan],
-    bytes: &[u8],
-    pages: &[usize],
-    digests: &mut [Option<[u8; HASH]>],
-    runner: &R,
-) -> Result<(), ExportError> {
-    runner.try_for_each_chunk_mut(digests, 1, |first, chunk| {
-        for (&page, digest) in pages[first..].iter().zip(chunk) {
-            *digest = hash_page_with_overlay(payload, spans, bytes, page);
-        }
-    }).map_err(|error| ExportError::Runner { what: "hash patched code pages", error })
+    // At most 2^52 pages and isize::MAX identifier bytes, so even including
+    // the fixed header and alignment padding the result fits in u64.
+    let pages = code_limit.div_ceil(PAGE as u64);
+    let header = (BLOB_HEADER + DIRECTORY_HEADER + 1) as u64;
+    (header + identifier.len() as u64 + pages * HASH as u64).next_multiple_of(ALIGNMENT as u64)
 }
 
 fn hash_page_with_overlay(
     payload: &[u8],
-    spans: &[PatchSpan],
+    patches: impl Iterator<Item = Option<(Range<usize>, Range<usize>)>>,
     bytes: &[u8],
-    page: usize,
+    start: usize,
 ) -> Option<[u8; HASH]> {
-    let start = page.checked_mul(PAGE)?;
     let end = start.checked_add(PAGE)?.min(payload.len());
     if start >= end {
         return None;
     }
-    let first = spans.partition_point(|span| {
-        span.file_offset.saturating_add(u64::from(span.data_len)) <= usize_to_u64(start)
-    });
     let mut hash = blaze_sha256::Sha256::new();
     let mut cursor = start;
-    for &span in &spans[first..] {
-        let (dest, source) = span.ranges()?;
+    for patch in patches {
+        let (dest, source) = patch?;
         if dest.start >= end {
             break;
         }
@@ -132,33 +85,33 @@ fn hash_page_with_overlay(
         let to = dest.end.min(end);
         hash.update(payload.get(cursor..from)?);
         let patch = bytes.get(source)?;
-        hash.update(patch.get(from - dest.start..to - dest.start)?);
+        hash.update(patch.get(from.checked_sub(dest.start)?..to.checked_sub(dest.start)?)?);
         cursor = to;
     }
     hash.update(payload.get(cursor..end)?);
     Some(hash.finish())
 }
 
-fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bool) -> [u8; BLOB_HEADER + DIRECTORY_HEADER] {
+fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bool) -> Option<[u8; BLOB_HEADER + DIRECTORY_HEADER]> {
     let pages = limit.div_ceil(PAGE);
-    let hashes_at = DIRECTORY_HEADER + identifier_len + 1;
-    let directory_len = hashes_at + pages * HASH;
+    let hashes_at = DIRECTORY_HEADER.checked_add(identifier_len)?.checked_add(1)?;
+    let directory_len = hashes_at.checked_add(pages.checked_mul(HASH)?)?;
     let mut header = [0; BLOB_HEADER + DIRECTORY_HEADER];
     let fields = [
         SUPER_BLOB,
-        (BLOB_HEADER + directory_len) as u32,
+        u32::try_from(BLOB_HEADER.checked_add(directory_len)?).ok()?,
         1, // super blob's count
         0, // CSSLOT_CODEDIRECTORY
         BLOB_HEADER as u32,
         CODE_DIRECTORY,
-        directory_len as u32,
+        u32::try_from(directory_len).ok()?,
         VERSION,
         ADHOC | LINKER_SIGNED,
-        hashes_at as u32,
+        u32::try_from(hashes_at).ok()?,
         DIRECTORY_HEADER as u32,
         0, // nSpecialSlots
-        pages as u32,
-        limit as u32,
+        u32::try_from(pages).ok()?,
+        u32::try_from(limit).ok()?,
         u32::from_be_bytes([HASH as u8, HASH_SHA256, 0, PAGE_SHIFT]),
         0, // spare2
         0, // scatterOffset
@@ -173,7 +126,7 @@ fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bo
     for (dst, field) in long_fields.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
         *dst = field.to_be_bytes();
     }
-    header
+    Some(header)
 }
 
 /// Accept only the single ad-hoc CodeDirectory we emit. Reconstruct its fixed fields
@@ -181,66 +134,164 @@ fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bo
 /// redirect of the hash array cannot overwrite the identifier or another directory.
 pub(crate) fn executable_hash_offset(blob: &[u8], limit: usize, text_len: u64) -> Option<usize> {
     let header = blob.get(..BLOB_HEADER + DIRECTORY_HEADER)?;
-    let offset = usize::try_from(crate::bytes::get_be32(header, BLOB_HEADER + 16)).ok()?;
+    let offset = usize::try_from(u32::from_be_bytes(header.get(BLOB_HEADER + 16..BLOB_HEADER + 20)?.try_into().ok()?)).ok()?;
     let hashes = BLOB_HEADER.checked_add(offset)?;
     let identifier = blob.get(header.len()..hashes)?.strip_suffix(&[0])?;
     let end = hashes.checked_add(limit.div_ceil(PAGE).checked_mul(HASH)?)?;
     if u32::try_from(limit).is_err() || u32::try_from(end).is_err()
         || identifier.contains(&0) || core::str::from_utf8(identifier).is_err()
         || end.checked_next_multiple_of(ALIGNMENT)? != blob.len()
-        || blob[end..].iter().any(|&byte| byte != 0)
-        || header != signature_header(limit, identifier.len(), text_len, true).as_slice()
+        || blob.get(end..)?.iter().any(|&byte| byte != 0)
+        || header != signature_header(limit, identifier.len(), text_len, true)?.as_slice()
     {
         return None;
     }
     Some(hashes)
 }
 
-pub(crate) fn write_signature_via_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
-    writer: &W, limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
-) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
-    const PAGES_PER_JOB: usize = 16;
-    let header = signature_header(limit, identifier.len(), text_len, main);
-    writer.write_slice_at(usize_to_u64(limit), &header).map_err(EmitError::Storage)?;
-    writer.write_slice_at(usize_to_u64(limit + header.len()), identifier.as_bytes()).map_err(EmitError::Storage)?;
-    let hash_table = limit + header.len() + identifier.len() + 1;
-    let stripe_bytes = PAGES_PER_JOB * PAGE;
-    for_each_job(runner, limit.div_ceil(stripe_bytes), |job| {
-        let start = job * stripe_bytes;
-        let mut scratch = [0; PAGES_PER_JOB * PAGE];
-        let payload = &mut scratch[..stripe_bytes.min(limit - start)];
-        writer.read_slice_at(usize_to_u64(start), payload).map_err(EmitError::Storage)?;
-        let mut hashes = [0; PAGES_PER_JOB * HASH];
-        for (page, slot) in payload.chunks(PAGE).zip(hashes.chunks_exact_mut(HASH)) {
-            slot.copy_from_slice(&page_digest(page));
+// Only the exporter adapter needs a runner, patch spans, storage and allocation.
+mod adapter {
+    use super::{HASH, PAGE, hash_page_with_overlay, len, page_digest, signature_header};
+    use blaze_own::{Alloc, cap::Vec};
+
+    use crate::ExportError;
+    use crate::layout::PatchSpan;
+    use crate::par::{BulkSliceWriter, EmitError, ExportRunner, SequentialExportRunner, for_each_job, usize_to_u64};
+
+    /// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.
+    /// `text_len` is `__TEXT`'s file size (it starts at offset 0); `main` marks an executable.
+    /// Returns false without changing the file if the identifier or either 32-bit
+    /// LC_CODE_SIGNATURE field is unrepresentable, or the signed size overflows.
+    pub fn sign(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool) -> bool using alloc: Alloc<'_> {
+        matches!(sign_par(file, identifier, text_len, main, &SequentialExportRunner), Ok(true))
+    }
+
+    /// Parallel [`sign`]: hashes every 4 KiB code page in `file[..limit]` across `runner` directly
+    /// into the pre-allocated `CS_CodeDirectory` hash slots (bit-for-bit identical to [`sign`], Rule 25).
+    /// A failed worker leaves the input bytes intact and returns the runner error.
+    pub fn sign_par<R: ExportRunner>(
+        file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool, runner: &R,
+    ) -> Result<bool, ExportError> using alloc: Alloc<'_> {
+        let limit = file.len();
+        let size = len(identifier, usize_to_u64(limit));
+        if identifier.as_bytes().contains(&0) || u32::try_from(limit).is_err() || u32::try_from(size).is_err() {
+            return Ok(false);
         }
-        let count = payload.len().div_ceil(PAGE);
-        writer.write_slice_at(
-            usize_to_u64(hash_table + job * PAGES_PER_JOB * HASH),
-            &hashes[..count * HASH],
-        ).map_err(EmitError::Storage)
-    })
+        let Ok(size) = usize::try_from(size) else { return Ok(false) };
+        let Some(end) = limit.checked_add(size) else { return Ok(false) };
+        if isize::try_from(end).is_err() {
+            return Ok(false);
+        }
+        file.try_resize(end, 0).map_err(|cause| ExportError::Allocation { what: "Mach-O code signature", cause })?;
+        if let Err(error) = write_signature_into(file, limit, identifier, text_len, main, runner) {
+            file.truncate(limit);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Hash dirty pages in the supplied order, reading the unchanged bytes from the base image
+    /// and the replacement bytes from the sorted, disjoint patch spans.
+    pub(crate) fn hash_pages_with_overlay_par<R: ExportRunner>(
+        payload: &[u8],
+        spans: &[PatchSpan],
+        bytes: &[u8],
+        pages: &[usize],
+        digests: &mut [Option<[u8; HASH]>],
+        runner: &R,
+    ) -> Result<(), ExportError> {
+        if pages.len() != digests.len() {
+            return Err(ExportError::TooLarge { what: "patched page digest table", len: usize_to_u64(pages.len()) });
+        }
+        runner.try_for_each_chunk_mut(digests, 1, |first, chunk| {
+            for (index, digest) in chunk.iter_mut().enumerate() {
+                *digest = first.checked_add(index).and_then(|i| pages.get(i)).and_then(|&page| {
+                    let start = page.checked_mul(PAGE)?;
+                    let first_span = spans.partition_point(|span| {
+                        span.file_offset.saturating_add(u64::from(span.data_len)) <= usize_to_u64(start)
+                    });
+                    hash_page_with_overlay(payload, spans.get(first_span..)?.iter().map(|span| span.ranges()), bytes, start)
+                });
+            }
+        }).map_err(|error| ExportError::Runner { what: "hash patched code pages", error })
+    }
+
+    fn signature_error(limit: usize) -> ExportError {
+        ExportError::TooLarge { what: "Mach-O code signature", len: usize_to_u64(limit) }
+    }
+
+    pub(crate) fn write_signature_via_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
+        writer: &W, limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
+    ) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
+        const PAGES_PER_JOB: usize = 16;
+        let header = signature_header(limit, identifier.len(), text_len, main).ok_or_else(|| signature_error(limit))?;
+        let id = limit.checked_add(header.len()).ok_or_else(|| signature_error(limit))?;
+        let hash_table = id.checked_add(identifier.len()).and_then(|at| at.checked_add(1))
+            .ok_or_else(|| signature_error(limit))?;
+        let hash_bytes = limit.div_ceil(PAGE).checked_mul(HASH).ok_or_else(|| signature_error(limit))?;
+        hash_table.checked_add(hash_bytes).ok_or_else(|| signature_error(limit))?;
+        writer.write_slice_at(usize_to_u64(limit), &header).map_err(EmitError::Storage)?;
+        writer.write_slice_at(usize_to_u64(id), identifier.as_bytes()).map_err(EmitError::Storage)?;
+        let stripe_bytes = PAGES_PER_JOB * PAGE;
+        for_each_job(runner, limit.div_ceil(stripe_bytes), |job| {
+            let start = job * stripe_bytes;
+            let mut scratch = [0; PAGES_PER_JOB * PAGE];
+            let payload = &mut scratch[..stripe_bytes.min(limit - start)];
+            writer.read_slice_at(usize_to_u64(start), payload).map_err(EmitError::Storage)?;
+            let mut hashes = [0; PAGES_PER_JOB * HASH];
+            for (page, slot) in payload.chunks(PAGE).zip(hashes.chunks_exact_mut(HASH)) {
+                slot.copy_from_slice(&page_digest(page));
+            }
+            let count = payload.len().div_ceil(PAGE);
+            writer.write_slice_at(
+                usize_to_u64(hash_table + job * PAGES_PER_JOB * HASH),
+                &hashes[..count * HASH],
+            ).map_err(EmitError::Storage)
+        })
+    }
+
+    pub(crate) fn write_signature_into<R: ExportRunner>(
+        file: &mut [u8], limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
+    ) -> Result<(), ExportError> {
+        let invalid = || signature_error(limit);
+        let fields = signature_header(limit, identifier.len(), text_len, main).ok_or_else(invalid)?;
+        let (payload, signature) = file.split_at_mut_checked(limit).ok_or_else(invalid)?;
+        let (header, tail) = signature.split_at_mut_checked(fields.len()).ok_or_else(invalid)?;
+        let (id, rest) = tail.split_at_mut_checked(identifier.len()).ok_or_else(invalid)?;
+        let (nul, slots) = rest.split_first_mut().ok_or_else(invalid)?;
+        let hash_bytes = limit.div_ceil(PAGE).checked_mul(HASH).ok_or_else(invalid)?;
+        let hash_slots = slots.get_mut(..hash_bytes).ok_or_else(invalid)?.as_chunks_mut::<HASH>().0;
+        header.copy_from_slice(&fields);
+        id.copy_from_slice(identifier.as_bytes());
+        *nul = 0;
+        if hash_slots.is_empty() {
+            return Ok(());
+        }
+        runner.try_for_each_chunk_mut(hash_slots, 32, |first_page, chunk| {
+            // One hash slot per page, with a possibly short final page.
+            for (slot, page) in chunk.iter_mut().zip(payload.chunks(PAGE).skip(first_page)) {
+                *slot = page_digest(page);
+            }
+        }).map_err(|error| ExportError::Runner { what: "sign Mach-O code pages", error })
+    }
 }
 
-pub(crate) fn write_signature_into<R: ExportRunner>(
-    file: &mut [u8], limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
-) -> Result<(), ExportError> {
-    let pages = limit.div_ceil(PAGE);
-    let (payload, signature) = file.split_at_mut(limit);
-    let (header, tail) = signature.split_at_mut(BLOB_HEADER + DIRECTORY_HEADER);
-    header.copy_from_slice(&signature_header(limit, identifier.len(), text_len, main));
-    tail[..identifier.len()].copy_from_slice(identifier.as_bytes());
-    if pages == 0 {
-        return Ok(());
-    }
-    let hash_offset = identifier.len() + 1;
-    let hash_slots = tail[hash_offset..hash_offset + pages * HASH].as_chunks_mut::<HASH>().0;
-    runner.try_for_each_chunk_mut(hash_slots, 32, |first_page, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            let page = first_page + k;
-            let from = page * PAGE;
-            let to = (from + PAGE).min(limit);
-            *slot = page_digest(&payload[from..to]);
+#[cfg(test)]
+mod tests {
+    use super::{BLOB_HEADER, DIRECTORY_HEADER, HASH, PAGE, refresh_page, signature_header, write_signature_into};
+    use crate::par::SequentialExportRunner;
+
+    #[test]
+    fn malformed_signature_ranges_fail_before_writing() {
+        let mut image = [0xa5; 1 + BLOB_HEADER + DIRECTORY_HEADER + 1 + HASH - 1];
+        let original = image;
+        for limit in [1, usize::MAX] {
+            assert!(write_signature_into(&mut image, limit, "", 1, true, &SequentialExportRunner).is_err());
+            assert_eq!(image, original);
         }
-    }).map_err(|error| ExportError::Runner { what: "sign Mach-O code pages", error })
+        assert!(refresh_page(&mut image, 1, usize::MAX, 0, PAGE).is_none());
+        assert!(refresh_page(&mut image, 1, 1, usize::MAX, PAGE).is_none());
+        assert_eq!(image, original);
+        assert!(signature_header(1, usize::MAX, 1, true).is_none());
+    }
 }

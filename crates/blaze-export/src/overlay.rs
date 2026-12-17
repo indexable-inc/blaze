@@ -262,14 +262,15 @@ type ManifestEntriesGuard<'a, 'b> =
     LinearGuard<(ManifestEntries<'b>, Alloc<'a>), fn((ManifestEntries<'b>, Alloc<'a>))>;
 
 impl<'b> ManifestEntries<'b> {
-    fn guarded<'a>(cap: usize, alloc: Alloc<'a>) -> ManifestEntriesGuard<'a, 'b> {
+    fn guarded<'a>(cap: usize, alloc: Alloc<'a>) -> Result<ManifestEntriesGuard<'a, 'b>, OverlayCodecError> {
         let state = Self { entries: CapVec::new() };
         let release: fn((Self, Alloc<'a>)) = Self::release;
         let mut guard = LinearGuard::new((state, alloc), release);
         with alloc = alloc {
-            guard.0.entries.reserve_exact(cap);
+            guard.0.entries.try_reserve_exact(cap)
+                .map_err(|_| OverlayCodecError::TooLarge { what: "overlay entries" })?;
         }
-        guard
+        Ok(guard)
     }
 
     fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
@@ -355,7 +356,7 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
             return Err(OverlayCodecError::Truncated { need, have: bytes.len() });
         }
 
-        let mut entries = ManifestEntries::guarded(entry_count, alloc);
+        let mut entries = ManifestEntries::guarded(entry_count, alloc)?;
         let mut prev_sym: Option<Symbol> = None;
         let min_align = if platform.is_x86_64() { 1u32 } else { 4u32 };
         for _ in 0..entry_count {
@@ -442,7 +443,8 @@ pub fn encode_overlay(
             .ok_or(OverlayCodecError::TooLarge { what: "overlay byte length" })?;
     }
 
-    let mut out = LinearGuard::new(CapVec::with_capacity(total), move |v| v.drop_with(alloc));
+    let mut out = LinearGuard::new(CapVec::try_with_capacity(total)
+        .map_err(|_| OverlayCodecError::TooLarge { what: "overlay byte length" })?, move |v| v.drop_with(alloc));
     let platform_tag: u32 = match platform {
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
@@ -520,15 +522,17 @@ type OverlayPlanBuffersGuard<'a> =
     LinearGuard<(OverlayPlanBuffers, Alloc<'a>), fn((OverlayPlanBuffers, Alloc<'a>))>;
 
 impl OverlayPlanBuffers {
-    fn guarded<'a>(code_cap: usize, swaps_cap: usize, alloc: Alloc<'a>) -> OverlayPlanBuffersGuard<'a> {
+    fn guarded<'a>(code_cap: usize, swaps_cap: usize, alloc: Alloc<'a>) -> Result<OverlayPlanBuffersGuard<'a>, OverlayApplyError> {
         let state = Self { code_bytes: CapVec::new(), got_swaps: CapVec::new() };
         let release: fn((Self, Alloc<'a>)) = Self::release;
         let mut guard = LinearGuard::new((state, alloc), release);
         with alloc = alloc {
-            guard.0.code_bytes.reserve_exact(code_cap);
-            guard.0.got_swaps.reserve_exact(swaps_cap);
+            guard.0.code_bytes.try_reserve_exact(code_cap)
+                .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay slab capacity" })?;
+            guard.0.got_swaps.try_reserve_exact(swaps_cap)
+                .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay GOT capacity" })?;
         }
-        guard
+        Ok(guard)
     }
 
     fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
@@ -654,7 +658,12 @@ pub fn measure_overlay_slab(
             if reloc.target == OWN_CODE {
                 continue;
             }
-            let target = entry.record.target(reloc.target as usize);
+            let target_index = usize::try_from(reloc.target)
+                .map_err(|cause| OverlayApplyError::Integer { what: "overlay target index", cause })?;
+            if target_index >= entry.record.targets() {
+                return Err(OverlayApplyError::AddressOverflow { what: "overlay target index" });
+            }
+            let target = entry.record.target(target_index);
             match target.space {
                 Space::Func => {
                     if manifest.entry_of(target.symbol).is_none() && view.slot_of(target.symbol).is_none() {
@@ -784,14 +793,20 @@ fn plan_overlay<'a>(
 
     // Pass 2: collect unique branch targets needing 64-bit veneers when out of direct branch reach.
     let mut veneer_targets = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-    for (idx, entry) in entries.iter().enumerate() {
-        let fn_addr = overlay_exec_base + entry_offsets[idx];
+    for (entry, &offset) in entries.iter().zip(entry_offsets.iter()) {
+        let fn_addr = overlay_exec_base.checked_add(offset)
+            .ok_or(OverlayApplyError::AddressOverflow { what: "overlay function address" })?;
         for k in 0..entry.record.relocs() {
             let reloc = entry.record.reloc(k);
             if !matches!(reloc.kind, RelocKind::Branch26 | RelocKind::Pc32) || reloc.target == OWN_CODE {
                 continue;
             }
-            let target = entry.record.target(reloc.target as usize);
+            let target_index = usize::try_from(reloc.target)
+                .map_err(|cause| OverlayApplyError::Integer { what: "overlay target index", cause })?;
+            if target_index >= entry.record.targets() {
+                return Err(OverlayApplyError::AddressOverflow { what: "overlay target index" });
+            }
+            let target = entry.record.target(target_index);
             let target_abs = match target.space {
                 Space::Func => {
                     let base = if let Some(addr) = overlay_addr_of(target.symbol) {
@@ -844,8 +859,10 @@ fn plan_overlay<'a>(
     veneer_targets.sort_unstable_by_key(|&(addr, _)| addr);
     crate::layout::dedup_by(&mut veneer_targets, |a, b| a.0 == b.0);
     let veneer_count = veneer_targets.len();
+    let veneer_bytes = usize_to_u64(veneer_count).checked_mul(OVERLAY_VENEER_LEN)
+        .ok_or(OverlayApplyError::AddressOverflow { what: "overlay veneer bytes" })?;
     let total_slab_u64 = code_end
-        .checked_add(usize_to_u64(veneer_count).saturating_mul(OVERLAY_VENEER_LEN))
+        .checked_add(veneer_bytes)
         .ok_or(OverlayApplyError::AddressOverflow { what: "overlay slab total" })?;
     let total_slab_len = usize::try_from(total_slab_u64)
         .map_err(|cause| OverlayApplyError::Integer { what: "overlay slab total", cause })?;
@@ -864,7 +881,7 @@ fn plan_overlay<'a>(
     // The unique input targets were already sorted by runtime address.
     drop(veneer_targets);
 
-    let mut buffers = OverlayPlanBuffers::guarded(total_slab_len, entries.len(), alloc);
+    let mut buffers = OverlayPlanBuffers::guarded(total_slab_len, entries.len(), alloc)?;
     buffers.0.code_bytes.resize(total_slab_len, 0);
     fill_traps(buffers.0.code_bytes.as_mut_slice(), x86);
 
@@ -884,13 +901,14 @@ fn plan_overlay<'a>(
         is_x86_64: x86,
     };
 
-    for (idx, entry) in entries.iter().enumerate() {
-        let off = usize::try_from(entry_offsets[idx])
+    for (entry, &offset) in entries.iter().zip(entry_offsets.iter()) {
+        let off = usize::try_from(offset)
             .map_err(|cause| OverlayApplyError::Integer { what: "overlay entry offset", cause })?;
         let end = off
             .checked_add(entry.record.code().len())
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay entry end" })?;
-        let exec_addr = overlay_exec_base + entry_offsets[idx];
+        let exec_addr = overlay_exec_base.checked_add(offset)
+            .ok_or(OverlayApplyError::AddressOverflow { what: "overlay function address" })?;
         let dst = buffers
             .0
             .code_bytes
@@ -929,7 +947,8 @@ fn plan_overlay<'a>(
             .0
             .code_bytes
             .as_mut_slice()
-            .get_mut(off..off + OVERLAY_VENEER_LEN as usize)
+            .get_mut(off..)
+            .and_then(|tail| tail.first_chunk_mut::<16>())
             .ok_or(OverlayApplyError::AddressOverflow { what: "veneer slice" })?;
         emit_abs64_veneer(slice, veneer.target_addr, x86);
     }
@@ -937,7 +956,7 @@ fn plan_overlay<'a>(
     Ok(OverlayPlan { slab_len: total_slab_len, veneer_count, buffers })
 }
 
-fn emit_abs64_veneer(out: &mut [u8], target_abs_addr: u64, is_x86_64: bool) {
+fn emit_abs64_veneer(out: &mut [u8; 16], target_abs_addr: u64, is_x86_64: bool) {
     if is_x86_64 {
         // jmp qword ptr [rip + 0]; .quad target_abs_addr; int3; int3
         out[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);

@@ -112,10 +112,11 @@ impl<'a> SlotDirectory<'a> {
     /// One linear pass, in symbol order. Only random lookup needs a prefix query.
     pub fn iter(&self) -> impl Iterator<Item = SlotRecord> + '_ {
         let mut first = 0u32;
-        (0..self.table.slots().len()).map(move |i| {
-            let slot = self.record(i, first).expect("validated slot directory");
-            first += slot.reloc_span.count;
-            slot
+        // Full metadata bounds slot widths, and new checked the final relocation prefix.
+        (0..self.table.slots().len()).map_while(move |i| {
+            let slot = self.record(i, first)?;
+            first = first.checked_add(slot.reloc_span.count)?;
+            Some(slot)
         })
     }
 
@@ -269,10 +270,7 @@ impl core::fmt::Debug for InPlacePatchOps<'_> {
 
 impl InPlacePatchOps<'_> {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (u64, &[u8])> + '_ {
-        self.writes.spans().iter().map(move |span| {
-            let (_, src) = span.ranges().expect("validated patch span");
-            (span.file_offset, &self.writes.bytes()[src])
-        })
+        self.writes.iter()
     }
 
     pub fn write_count(&self) -> usize { self.writes.spans().len() }
@@ -349,7 +347,7 @@ impl InPlacePatchOps<'_> {
             return Err(RelinkRequired::InvalidPatchOp);
         }
         for update in self.slot_updates() {
-            let idx = table.slot_index(Symbol(update.symbol_hash)).expect("validated slot update");
+            let idx = table.slot_index(Symbol(update.symbol_hash)).ok_or(RelinkRequired::IncompleteDirectory)?;
             table.update_slot(idx, u64::from(update.new_code_len), update.new_code_digest,
                 update.record_digest, update.new_reloc_count);
         }
@@ -446,21 +444,24 @@ fn append_span<'b>(
     len: u64,
     limit: usize,
     alloc: Alloc<'_>,
-) -> Result<&'b mut [u8], Refusal> {
+) -> Result<&'b mut [u8], PlanError> {
     let (spans, bytes) = batch.buffers_mut();
-    let data_offset = u32::try_from(bytes.len())
+    let start = bytes.len();
+    let data_offset = u32::try_from(start)
         .map_err(|error| Refusal::Integer { what: "patch data offset", error })?;
     let data_len = u32::try_from(len)
         .map_err(|error| Refusal::Integer { what: "patch data length", error })?;
     let end = data_offset.checked_add(data_len).ok_or(Refusal::ImageMismatch)?;
     if len == 0 || at.checked_add(len).is_none_or(|end| end > limit as u64) {
-        return Err(Refusal::ImageMismatch);
+        return Err(Refusal::ImageMismatch.into());
     }
+    let end = usize::try_from(end)
+        .map_err(|error| Refusal::Integer { what: "patch data end", error })?;
     with alloc = alloc {
+        bytes.try_resize(end, 0).map_err(|cause| ExportError::Allocation { what: "patch data", cause })?;
         spans.push(PatchSpan { file_offset: at, data_offset, data_len });
-        bytes.resize(end as usize, 0);
     }
-    Ok(&mut bytes.as_mut_slice()[data_offset as usize..end as usize])
+    bytes.as_mut_slice().get_mut(start..end).ok_or(PlanError::from(Refusal::ImageMismatch))
 }
 
 fn sort_spans(batch: &mut PatchWrites<'_>) -> Result<(), Refusal> {
@@ -557,7 +558,7 @@ fn inspect_layout(
     if platform == Platform::MacosArm64 {
         let parsed = macho::inspect_macho_for_patch(image, text_at, text_len)
             .map_err(Refusal::MachoPatchRefused)?;
-        if parsed.uuid_off.and_then(|at| image.get(at..at + 16)) != Some(identity.as_slice()) {
+        if parsed.uuid_off.and_then(|at| image.get(at..)?.get(..16)) != Some(identity.as_slice()) {
             return Err(Refusal::ImageMismatch);
         }
         if parsed.page_bytes != sign::PAGE {
@@ -565,7 +566,7 @@ fn inspect_layout(
         }
         Ok(Some(CodeSignatureLayout {
             signature_offset: parsed.code_limit as u64,
-            signature_len: (image.len() - parsed.code_limit) as u64,
+            signature_len: image.len().checked_sub(parsed.code_limit).ok_or(Refusal::ImageMismatch)? as u64,
             code_limit: parsed.code_limit as u64,
             hash_table_offset: parsed.hash_table_off as u64,
             code_slots: u32::try_from(parsed.n_code_slots)
@@ -662,7 +663,7 @@ impl BatchHoles<'_> {
         }
         let idx = self.descend(1, cap, false);
         let hole = self.rows[idx].1;
-        self.update(idx, FreeHole { at: hole.at + cap, cap: hole.cap - cap });
+        self.update(idx, FreeHole { at: hole.at.checked_add(cap)?, cap: hole.cap.checked_sub(cap)? });
         Some((hole.at, cap))
     }
 }
@@ -678,7 +679,11 @@ fn plan<'a, R: ExportRunner>(
     let platform = previous.platform();
     let x86 = platform.is_x86_64();
     let signature = inspect_image(image, previous, fixed)?;
-    let limit = signature.as_ref().map_or(image.len(), |sig| sig.code_limit as usize);
+    let limit = match signature {
+        Some(sig) => usize::try_from(sig.code_limit)
+            .map_err(|error| Refusal::Integer { what: "signature code limit", error })?,
+        None => image.len(),
+    };
     let mut updated = (!fixed).then(|| previous.clone_in(alloc));
     let mut link_times = crate::ExportLinkTimes::default();
     let mut ops = InPlacePatchOps {
@@ -768,11 +773,13 @@ fn plan<'a, R: ExportRunner>(
         let old = previous.slots()[idx];
         let meta = previous.slot_meta(idx);
         let len = record.code().len() as u64;
+        let alignment = 1u64.checked_shl(u32::from(record.code_align()))
+            .ok_or(Refusal::RelocLayoutChanged { symbol })?;
         if fixed {
             if record.is_x86_64() != x86 {
                 return Err(Failure::relocation(symbol, RelinkRequired::ArchitectureMismatch).into());
             }
-            if (!x86 && len % 4 != 0) || old.at % (1u64 << record.code_align()) != 0 {
+            if (!x86 && len % 4 != 0) || old.at % alignment != 0 {
                 return Err(Failure::relocation(symbol, RelinkRequired::UnalignedCode { symbol, len }).into());
             }
             if len > old.slot_cap {
@@ -851,7 +858,7 @@ fn plan<'a, R: ExportRunner>(
             moves.push((old, at));
             (at, cap)
         };
-        if record.is_x86_64() != x86 || at % (1u64 << record.code_align()) != 0 {
+        if record.is_x86_64() != x86 || at % alignment != 0 {
             return Err(Refusal::RelocLayoutChanged { symbol }.into());
         }
         let write_len = if fixed || previous.is_incremental_padded() { cap } else { old.code_len.max(len) };
@@ -878,10 +885,11 @@ fn plan<'a, R: ExportRunner>(
     let edits = edits.as_slice();
     let placements = placements.as_slice();
     runner.try_map_splits_mut(batch.buffers_mut().1.as_mut_slice(), splits.as_slice(), results.as_mut_slice(), |i, out| {
-        let edit = edits[i];
+        let edit = *edits.get(i).ok_or(Refusal::ImageMismatch)?;
         let (symbol, record) = (edit.symbol, edit.record);
-        let (_, at, _) = placements[i];
-        let (code, padding) = out.split_at_mut(record.code().len());
+        let &(_, at, _) = placements.get(i).ok_or(Refusal::ImageMismatch)?;
+        let (code, padding) = out.split_at_mut_checked(record.code().len()).ok_or(Refusal::ImageMismatch)?;
+        let address = base.checked_add(at).ok_or(Refusal::ImageMismatch)?;
         let sites = RelocationSites {
             target: &|t| (match t.space {
                 Space::Func => view.slot_of(t.symbol).map(|s| s.home_at),
@@ -893,7 +901,7 @@ fn plan<'a, R: ExportRunner>(
             veneers: &[],
             is_x86_64: x86,
         };
-        emit_function(symbol, record, base + at, 0, code, &sites)
+        emit_function(symbol, record, address, 0, code, &sites)
             .map_err(|error| {
                 use blaze_code::{image::ImageError, place::PlaceError};
                 let reason = if matches!(
@@ -949,12 +957,13 @@ fn plan<'a, R: ExportRunner>(
             emit_got_stub(out, 0, old.home_at, old.got_at, old.symbol, x86)
                 .map_err(|error| Refusal::GotStub { symbol: old.symbol, error })?;
         } else {
-            let old_end = old.at + old.slot_cap;
+            let old_end = old.at.checked_add(old.slot_cap).ok_or(Refusal::ImageMismatch)?;
             let holes = updated.as_ref().ok_or(Refusal::ImageMismatch)?.free_holes();
-            let first = holes.partition_point(|hole| hole.at + hole.cap <= old.at);
+            let first = holes.partition_point(|hole| hole.at.checked_add(hole.cap).is_some_and(|end| end <= old.at));
             for hole in holes[first..].iter().take_while(|hole| hole.at < old_end) {
                 let start = hole.at.max(old.at);
-                let len = (hole.at + hole.cap).min(old_end) - start;
+                let len = hole.at.checked_add(hole.cap).and_then(|end| end.min(old_end).checked_sub(start))
+                    .ok_or(Refusal::ImageMismatch)?;
                 fill_traps(append_span(batch, start, len, limit, alloc)?, x86);
             }
         }
@@ -993,13 +1002,15 @@ fn plan<'a, R: ExportRunner>(
             }
         }
         let mut digests = LinearGuard::new(Vec::<Option<[u8; sign::HASH]>>::from_elem(None, pages.len()), move |v| v.drop_with(alloc));
-        sign::hash_pages_with_overlay_par(&image[..limit], batch.spans(), batch.bytes(), &pages, &mut digests, runner)?;
+        let payload = image.get(..limit).ok_or(Refusal::ImageMismatch)?;
+        sign::hash_pages_with_overlay_par(payload, batch.spans(), batch.bytes(), &pages, &mut digests, runner)?;
         for (&page, digest) in pages.iter().zip(digests.iter()) {
             // The spans are already bounded and disjoint. A missing hash is
             // incomplete worker output, not a reason to retry with a full link.
             let hash = digest.ok_or(ExportError::IncompleteWorker { what: "hash patched code pages" })?;
-            let offset = sig.hash_table_offset as usize + page * sign::HASH;
-            append_span(batch, offset as u64, sign::HASH as u64, image.len(), alloc)?.copy_from_slice(&hash);
+            let offset = (page as u64).checked_mul(sign::HASH as u64)
+                .and_then(|delta| sig.hash_table_offset.checked_add(delta)).ok_or(Refusal::ImageMismatch)?;
+            append_span(batch, offset, sign::HASH as u64, image.len(), alloc)?.copy_from_slice(&hash);
         }
         ops.rehashed_pages = pages.len();
         link_times.sign_ns = runner.now_ns().saturating_sub(started);
@@ -1047,7 +1058,7 @@ fn validate_relocations(
             }
             if view.got_of(target.symbol).is_none() && (0..record.relocs()).any(|i| {
                 let reloc = record.reloc(i);
-                reloc.target as usize == index && matches!(reloc.kind,
+                usize::try_from(reloc.target) == Ok(index) && matches!(reloc.kind,
                     RelocKind::GotPc32 | RelocKind::GotPage21 | RelocKind::GotPageOff12)
             }) {
                 return Err(Failure::relocation(symbol, RelinkRequired::GotEntryRequired { symbol: target.symbol }));
@@ -1063,7 +1074,12 @@ fn validate_relocations(
         if reloc.target == OWN_CODE {
             continue;
         }
-        let target = record.target(reloc.target as usize);
+        let index = usize::try_from(reloc.target)
+            .map_err(|error| Refusal::Integer { what: "patch target index", error })?;
+        if index >= record.targets() {
+            return Err(Refusal::RelocLayoutChanged { symbol }.into());
+        }
+        let target = record.target(index);
         match target.space {
             Space::Func => {
                 let slot = view.slot_of(target.symbol)

@@ -23,7 +23,7 @@
 //! [`DescriptorError::Truncated`] naming the field, a value this reader refuses is
 //! [`DescriptorError::ElfField`] naming the field and holding what it held.
 
-use super::{Descriptor, DescriptorError, LEN, Names, descriptor_at};
+use super::{DescriptorError, LEN, segment_range};
 
 const MAGIC: u32 = u32::from_le_bytes([0x7f, b'E', b'L', b'F']);
 const ELFCLASS64: u8 = 2;
@@ -46,7 +46,7 @@ const DATA: &[u8] = b".data";
 fn bytes<'f>(file: &'f [u8], at: u64, len: u64, what: &'static str) -> Result<&'f [u8], DescriptorError> {
     let truncated = DescriptorError::Truncated { what, at };
     let start = usize::try_from(at).map_err(|_| truncated)?;
-    let end = at.checked_add(len).and_then(|e| usize::try_from(e).ok()).ok_or(truncated)?;
+    let end = usize::try_from(at.checked_add(len).ok_or(truncated)?).map_err(|_| truncated)?;
     file.get(start..end).ok_or(truncated)
 }
 
@@ -82,7 +82,8 @@ fn row(base: u64, index: u64, size: u16, what: &'static str) -> Result<u64, Desc
 }
 
 /// The header fields the reader uses, each checked.
-struct Header {
+pub(super) struct Header<'f> {
+    file: &'f [u8],
     phoff: u64,
     phnum: u64,
     shoff: u64,
@@ -90,7 +91,7 @@ struct Header {
     shstrndx: u64,
 }
 
-fn header(file: &[u8]) -> Result<Header, DescriptorError> {
+fn header(file: &[u8]) -> Result<Header<'_>, DescriptorError> {
     let magic = u32_at(file, 0, "e_ident")?;
     if magic != MAGIC {
         return refuse("e_ident[EI_MAG0..=EI_MAG3]", u64::from(magic));
@@ -152,11 +153,12 @@ fn header(file: &[u8]) -> Result<Header, DescriptorError> {
     bytes(file, shoff, sh_end - shoff, "the section headers")?;
     let ph_end = row(phoff, phnum, PHDR, "the program headers")?;
     bytes(file, phoff, ph_end - phoff, "the program headers")?;
-    Ok(Header { phoff, phnum, shoff, shnum, shstrndx })
+    Ok(Header { file, phoff, phnum, shoff, shnum, shstrndx })
 }
 
 /// The file offset of image address `at`, through the `PT_LOAD` program headers' file bytes.
-fn file_offset(file: &[u8], h: &Header, at: u64, what: &'static str) -> Result<(usize, usize), DescriptorError> {
+pub(super) fn file_offset(h: &Header<'_>, at: u64, what: &'static str) -> Result<(usize, usize), DescriptorError> {
+    let file = h.file;
     for k in 0..h.phnum {
         let p = row(h.phoff, k, PHDR, "a program header")?;
         if u32_at(file, p, "a program header's p_type")? != PT_LOAD {
@@ -170,15 +172,14 @@ fn file_offset(file: &[u8], h: &Header, at: u64, what: &'static str) -> Result<(
             if filesz > memsz || vaddr.checked_add(memsz).is_none() {
                 return Err(DescriptorError::Unmapped { what, at });
             }
-            bytes(file, offset, filesz, what)?;
-            return Ok(((offset + (at - vaddr)) as usize, (offset + filesz) as usize));
+            return segment_range(file, offset, filesz, at - vaddr, what);
         }
     }
     Err(DescriptorError::Unmapped { what, at })
 }
 
-/// The descriptor and the names table of a W5 shared object, read in place and checked.
-pub(super) fn read(file: &[u8]) -> Result<(Descriptor, Names<'_>), DescriptorError> {
+/// Locate the descriptor and retain the checked tables for mapping image addresses.
+pub(super) fn locate(file: &[u8]) -> Result<(usize, Header<'_>), DescriptorError> {
     let h = header(file)?;
     let names_sh = row(h.shoff, h.shstrndx, SHDR, "the section-name table's header")?;
     let names_kind = u32_at(file, names_sh + 4, "the section-name table's sh_type")?;
@@ -198,7 +199,8 @@ pub(super) fn read(file: &[u8]) -> Result<(Descriptor, Names<'_>), DescriptorErr
     for k in 1..h.shnum {
         let s = row(h.shoff, k, SHDR, "a section header")?;
         let name = u64::from(u32_at(file, s, "a section's sh_name")?);
-        let tail = usize::try_from(name).ok().and_then(|n| names.get(n..)).ok_or(DescriptorError::Truncated { what: "a section's sh_name", at: s })?;
+        let err = DescriptorError::Truncated { what: "a section's sh_name", at: s };
+        let tail = names.get(usize::try_from(name).map_err(|_| err)?..).ok_or(err)?;
         if tail.is_empty() {
             return Err(DescriptorError::Truncated { what: "a section's sh_name", at: s });
         }
@@ -222,9 +224,9 @@ pub(super) fn read(file: &[u8]) -> Result<(Descriptor, Names<'_>), DescriptorErr
     }
     bytes(file, offset, LEN, "the descriptor")?;
     let address = u64_at(file, s + 16, "`.data`'s sh_addr")?;
-    let (off, end) = file_offset(file, &h, address, "the descriptor")?;
+    let (off, end) = file_offset(&h, address, "the descriptor")?;
     if off as u64 != offset || end - off < LEN as usize {
         return Err(DescriptorError::Unmapped { what: "the descriptor", at: address });
     }
-    descriptor_at(file, off, |at, what| file_offset(file, &h, at, what))
+    Ok((off, h))
 }

@@ -895,7 +895,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
         let runner = ThreadExportRunner::new_forced(2 + tape.index(3, "export worker count"));
         with alloc = alloc {
             let dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             let plan = LinearGuard::new(
@@ -917,7 +917,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             assert_eq!(plan.stats.rodata_deduped_bytes, 16);
 
             let pinned_dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_ne!(pinned_dedup.rep[0], pinned_dedup.rep[1]);

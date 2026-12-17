@@ -482,3 +482,20 @@ impl fmt::Display for ExportError {
 }
 
 impl core::error::Error for ExportError {}
+
+/// Round an image offset up without wrapping into a preceding segment.
+pub(crate) fn up(n: u64, to: u64) -> Result<u64, ExportError> {
+    if !to.is_power_of_two() {
+        return Err(ExportError::TooLarge { what: "invalid image alignment", len: to });
+    }
+    n.checked_next_multiple_of(to)
+        .ok_or(ExportError::TooLarge { what: "aligned image offset", len: n })
+}
+
+pub(crate) fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
+    u64::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: u64::MAX })
+}
+
+pub(crate) fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
+    usize::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: n })
+}

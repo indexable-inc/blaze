@@ -18,9 +18,8 @@
 //! base, an import's address, a Rust word) is a [`Fixup`]; ELF thread-local GOT entries are
 //! [`TlsReloc`]s.
 //!
-//! Precondition: `plan` is what `resolve::plan` made of the same `inputs` (its object, symbol
-//! and input indices index them); a plan that breaks this is a bug of the caller's and panics
-//! at the index.
+//! Supply the plan produced by resolve::plan for these inputs. Layout checks object, input
+//! and section indices before using them.
 
 use blaze_code::a64::{BR_X16, adrp_to, lo12};
 use blaze_own::cap::Vec;
@@ -273,6 +272,16 @@ fn push<T>(v: &mut Vec<T>, value: T) -> Result<(), Full> using alloc: Alloc<'_> 
     v.try_push(value).map_err(|_| Full)
 }
 
+#[blaze::pure]
+fn index32<'a>(i: usize) -> Result<u32, LayoutError<'a>> {
+    u32::try_from(i).map_err(|_| LayoutError::Overflow)
+}
+
+#[blaze::pure]
+fn slot<'a>(i: u32) -> Result<usize, LayoutError<'a>> {
+    usize::try_from(i).map_err(|_| LayoutError::Overflow)
+}
+
 fn sort_unique<T: Copy + Ord>(values: &mut Vec<T>) {
     values.sort_unstable();
     let mut kept = 0;
@@ -461,13 +470,17 @@ fn pc_rel32(place: u64, to: u64, addend: i64) -> Option<u32> {
 
 /// A branch's word offset into a field of `bits` at bit `shift`.
 fn branch(insn: u32, place: u64, to: u64, bits: u32, shift: u32) -> Option<u32> {
+    if bits == 0 || bits.checked_add(shift)? > 32 {
+        return None;
+    }
     let d = i128::from(to) - i128::from(place);
-    let reach = 1i128 << (bits + 1);
+    let reach = 1i128.checked_shl(bits.checked_add(1)?)?;
     if d & 3 != 0 || !(-reach..reach).contains(&d) {
         return None;
     }
-    let mask = (1u32 << bits) - 1;
-    Some((insn & !(mask << shift)) | ((((d >> 2) as u32) & mask) << shift))
+    let mask = 1u32.checked_shl(bits)? - 1;
+    let words = i32::try_from(d >> 2).ok()?.cast_unsigned();
+    Some((insn & !mask.checked_shl(shift)?) | (words & mask).checked_shl(shift)?)
 }
 
 fn rd32(b: &[u8], at: usize) -> Option<u32> {
@@ -544,8 +557,14 @@ impl<'a> DropWith<Alloc<'a>> for Lay<'_, '_> {
 const NONSHARED_ORIGIN: Origin<'static> = Origin { package: "libc_nonshared", file: "libc_nonshared.a" };
 
 impl<'p, 'a> Lay<'p, 'a> {
-    fn origin(&self, o: u32) -> Origin<'a> {
-        self.inputs[self.plan.objects[o as usize].input as usize].from
+    fn origin(&self, o: u32) -> Result<Origin<'a>, LayoutError<'a>> {
+        // A synthetic libc_nonshared stub can be the only code in an image.
+        // classify verifies every real object's input before later passes run.
+        if self.plan.objects.is_empty() {
+            return Ok(NONSHARED_ORIGIN);
+        }
+        let pulled = self.plan.objects.get(slot(o)?).ok_or(LayoutError::Overflow)?;
+        Ok(self.inputs.get(slot(pulled.input)?).ok_or(LayoutError::Overflow)?.from)
     }
 
     fn far_nonshared(&self, what: &'static [u8], reach: Reach) -> LayoutError<'a> {
@@ -556,9 +575,9 @@ impl<'p, 'a> Lay<'p, 'a> {
         let mut off = 0u64;
         for &(s, _) in self.nonshared.iter() {
             if s == stub {
-                return Some(self.nonshared_at + off);
+                return self.nonshared_at.checked_add(off);
             }
-            off += s.len_for(self.image.platform);
+            off = off.checked_add(s.len_for(self.image.platform))?;
         }
         None
     }
@@ -578,13 +597,9 @@ impl<'p, 'a> Lay<'p, 'a> {
         };
         match res {
             Resolution::Defined { object, symbol } => {
-                let def = self
-                    .plan
-                    .objects
-                    .get(usize::try_from(object).unwrap_or(usize::MAX))
-                    .and_then(|p| p.object.symbols.get(usize::try_from(symbol).unwrap_or(usize::MAX)))
-                    .map(|s| s.def);
-                def.and_then(|d| Self::def_target(object, d, 0)).ok_or_else(unplaced)
+                let pulled = self.plan.objects.get(slot(object)?).ok_or_else(unplaced)?;
+                let def = pulled.object.symbols.get(slot(symbol)?).ok_or_else(unplaced)?.def;
+                Self::def_target(object, def, 0).ok_or_else(unplaced)
             }
             Resolution::Common { .. } => Ok(Target::Common { entry, offset: 0 }),
             Resolution::Rust { word } => Ok(Target::Rust { word }),
@@ -596,31 +611,44 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// The refusal of relocation `r` of section (o, s): its member, section and target named.
     fn far(&self, o: u32, s: u32, r: &Reloc, reach: Reach) -> LayoutError<'a> {
-        let pulled = &self.plan.objects[o as usize];
+        let (Ok(object), Ok(section_index), Ok(from)) = (slot(o), slot(s), self.origin(o)) else {
+            return LayoutError::Overflow;
+        };
+        let Some(pulled) = self.plan.objects.get(object) else { return LayoutError::Overflow };
         let obj = &pulled.object;
         let none: &'a [u8] = &[];
-        let (segment, section) = obj.sections.get(s as usize).map_or((none, none), |x| (x.segment, x.name));
+        let (segment, section) = obj.sections.get(section_index).map_or((none, none), |x| (x.segment, x.name));
         let symbol = match r.to {
-            RelocTo::Symbol(i) => obj.symbols.get(i as usize).map_or(none, |x| x.name),
-            RelocTo::Section(t) => obj.sections.get(t as usize).map_or(none, |x| x.name),
+            RelocTo::Symbol(i) => usize::try_from(i).ok().and_then(|i| obj.symbols.get(i)).map_or(none, |x| x.name),
+            RelocTo::Section(t) => usize::try_from(t).ok().and_then(|t| obj.sections.get(t)).map_or(none, |x| x.name),
         };
-        LayoutError::OutOfRange(Far { kind: r.kind, from: self.origin(o), member: pulled.name, segment, section, offset: r.offset, symbol, reach })
+        LayoutError::OutOfRange(Far { kind: r.kind, from, member: pulled.name, segment, section, offset: r.offset, symbol, reach })
     }
 
     /// The refusal of a field the layout writes itself (`what`: a stub, a veneer, a GOT entry).
     fn far_own(&self, kind: RelocKind, what: &'static [u8], reach: Reach) -> LayoutError<'a> {
-        LayoutError::OutOfRange(Far { kind, from: self.origin(0), member: what, segment: b"", section: b"", offset: 0, symbol: b"", reach })
+        let Ok(from) = self.origin(0) else { return LayoutError::Overflow };
+        LayoutError::OutOfRange(Far { kind, from, member: what, segment: b"", section: b"", offset: 0, symbol: b"", reach })
+    }
+
+    fn sec_index(&self, o: u32, s: u32) -> Option<usize> {
+        let object = usize::try_from(o).ok()?;
+        let i = usize::try_from(self.first.get(object)?.checked_add(s)?).ok()?;
+        if let Some(&end) = self.first.get(object.checked_add(1)?) {
+            if i >= usize::try_from(end).ok()? {
+                return None;
+            }
+        }
+        Some(i)
     }
 
     fn sec(&self, o: u32, s: u32) -> Option<Sec> {
-        let i = self.first.get(o as usize)?.checked_add(s)? as usize;
-        let end = self.first.get(o as usize + 1).map_or(self.secs.len(), |&e| e as usize);
-        if i < end { Some(self.secs[i]) } else { None }
+        self.secs.get(self.sec_index(o, s)?).copied()
     }
 
-    fn sec_mut(&mut self, o: u32, s: u32) -> &mut Sec {
-        let i = self.first[o as usize] as usize + s as usize;
-        &mut self.secs[i]
+    fn sec_mut(&mut self, o: u32, s: u32) -> Result<&mut Sec, LayoutError<'a>> {
+        let i = self.sec_index(o, s).ok_or(LayoutError::Overflow)?;
+        self.secs.get_mut(i).ok_or(LayoutError::Overflow)
     }
 
     /// Each section's class (NATIVE.md W3's region order; `Other` and term functions refused).
@@ -632,7 +660,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         u32::try_from(plan.objects.len()).map_err(|_| LayoutError::Overflow)?;
         let mut end = 0u32;
         for (o, pulled) in plan.objects.iter().enumerate() {
-            if self.inputs.get(pulled.input as usize).is_none() {
+            if self.inputs.get(slot(pulled.input)?).is_none() {
                 return Err(LayoutError::Overflow);
             }
             let obj = &pulled.object;
@@ -641,14 +669,14 @@ impl<'p, 'a> Lay<'p, 'a> {
             end = first.checked_add(count).ok_or(LayoutError::Overflow)?;
             push(&mut self.first, first)?;
             for (s, sec) in obj.sections.iter().enumerate() {
-                let relocs = obj.relocs.get(sec.relocs.start as usize..sec.relocs.end as usize).ok_or(LayoutError::Overflow)?;
+                let relocs = obj.relocs.get(slot(sec.relocs.start)?..slot(sec.relocs.end)?).ok_or(LayoutError::Overflow)?;
                 let mut next = 0;
                 let mut absolute = false;
                 for r in relocs {
                     let start = u64::from(r.offset);
                     let end = start + crate::object::width(r.kind, self.image.platform) as u64;
-                    if r.section as usize != s || start < next || end > sec.size {
-                        return Err(LayoutError::Section { from: self.origin(o as u32), segment: sec.segment, name: sec.name });
+                    if slot(r.section)? != s || start < next || end > sec.size {
+                        return Err(LayoutError::Section { from: self.origin(index32(o)?)?, segment: sec.segment, name: sec.name });
                     }
                     next = end;
                     absolute |= r.kind == RelocKind::Abs64;
@@ -666,25 +694,24 @@ impl<'p, 'a> Lay<'p, 'a> {
                     SectionKind::ThreadVars => Class::Lay(Region::ThreadVars),
                     SectionKind::InitPointers => Class::Lay(Region::Inits),
                     SectionKind::TermPointers if sec.size == 0 => Class::Skip,
-                    SectionKind::TermPointers => return Err(LayoutError::TermFunctions { from: self.origin(o as u32) }),
+                    SectionKind::TermPointers => return Err(LayoutError::TermFunctions { from: self.origin(index32(o)?)? }),
                     SectionKind::EhFrame => Class::EhFrame,
                     // Its rows are read from `Object::unwind`.
                     SectionKind::CompactUnwind | SectionKind::Skip => Class::Skip,
                     SectionKind::Other => {
-                        return Err(LayoutError::Section { from: self.origin(o as u32), segment: sec.segment, name: sec.name });
+                        return Err(LayoutError::Section { from: self.origin(index32(o)?)?, segment: sec.segment, name: sec.name });
                     }
                 };
                 // Initializer pointers are 8-byte cells laid back to back (Image::inits counts
                 // them): a size or alignment that breaks that is refused by the section's name.
                 if class == Class::Lay(Region::Inits) && (sec.size % 8 != 0 || sec.align_log2 > 3) {
-                    return Err(LayoutError::Section { from: self.origin(o as u32), segment: sec.segment, name: sec.name });
+                    return Err(LayoutError::Section { from: self.origin(index32(o)?)?, segment: sec.segment, name: sec.name });
                 }
                 push(&mut self.secs, Sec { class, at: NOT_PLACED })?;
             }
         }
         for &(o, s) in plan.dropped.iter() {
-            self.sec(o, s).ok_or(LayoutError::Overflow)?;
-            self.sec_mut(o, s).class = Class::Dropped;
+            self.sec_mut(o, s)?.class = Class::Dropped;
         }
         // If a named `(segment, name)` section appears in both `Region::Const` (e.g. a 0-byte
         // `linkme` sentinel with no relocations) and `Region::Data` (e.g. sibling elements with
@@ -694,7 +721,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         let mut data_names = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         for (o, pulled) in plan.objects.iter().enumerate() {
             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(Region::Data)) {
+                if self.sec(index32(o)?, index32(s)?).map(|x| x.class) == Some(Class::Lay(Region::Data)) {
                     let key = (sec.segment, sec.name);
                     data_names.try_get_or_insert_with(&key, |k| (*k, ())).map_err(|_| Full)?;
                 }
@@ -703,7 +730,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         if !data_names.is_empty() {
             for (o, pulled) in plan.objects.iter().enumerate() {
                 for (s, sec) in pulled.object.sections.iter().enumerate() {
-                    let x = self.sec_mut(o as u32, s as u32);
+                    let x = self.sec_mut(index32(o)?, index32(s)?)?;
                     if x.class == Class::Lay(Region::Const) && data_names.contains_key(&(sec.segment, sec.name)) {
                         x.class = Class::Lay(Region::Data);
                     }
@@ -723,10 +750,11 @@ impl<'p, 'a> Lay<'p, 'a> {
         }
     }
 
+    // In-place relocation addends are modulo 2^64 and may carry a high-byte tag.
     fn def_target(o: u32, def: Def, addend: i64) -> Option<Target> {
         match def {
-            Def::In { section, offset } => Some(Target::Place { object: o, section, offset: (offset as i64).wrapping_add(addend) }),
-            Def::Absolute(v) => Some(Target::Absolute(v.wrapping_add(addend as u64))),
+            Def::In { section, offset } => Some(Target::Place { object: o, section, offset: offset.cast_signed().wrapping_add(addend) }),
+            Def::Absolute(v) => Some(Target::Absolute(v.wrapping_add(addend.cast_unsigned()))),
             Def::Undefined | Def::Common { .. } => None,
         }
     }
@@ -735,15 +763,15 @@ impl<'p, 'a> Lay<'p, 'a> {
     /// symbol by its own definition, a global one by the plan's resolution of its name.
     fn target_raw(&self, o: u32, to: RelocTo, addend: i64) -> Result<(Target, &'a [u8]), LayoutError<'a>> {
         let plan = self.plan;
-        let obj = &plan.objects[o as usize].object;
-        let from = self.origin(o);
+        let obj = &plan.objects.get(slot(o)?).ok_or(LayoutError::Overflow)?.object;
+        let from = self.origin(o)?;
         match to {
             RelocTo::Section(s) => {
-                let name = obj.sections.get(s as usize).map_or(&b""[..], |x| x.name);
+                let name = obj.sections.get(slot(s)?).map_or(&b""[..], |x| x.name);
                 Ok((Target::Place { object: o, section: s, offset: addend }, name))
             }
             RelocTo::Symbol(i) => {
-                let Some(sym) = obj.symbols.get(i as usize) else {
+                let Some(sym) = obj.symbols.get(slot(i)?) else {
                     return Err(LayoutError::Unplaced { name: b"", from });
                 };
                 let name = sym.name;
@@ -755,14 +783,15 @@ impl<'p, 'a> Lay<'p, 'a> {
                 };
                 let t = match plan.names[k].1 {
                     Resolution::Defined { object, symbol } => {
-                        let def = plan.objects.get(object as usize).and_then(|p| p.object.symbols.get(symbol as usize)).map(|s| s.def);
+                        let symbol = slot(symbol)?;
+                        let def = plan.objects.get(slot(object)?).and_then(|p| p.object.symbols.get(symbol)).map(|s| s.def);
                         def.and_then(|d| Self::def_target(object, d, addend)).ok_or(LayoutError::Unplaced { name, from })?
                     }
-                    Resolution::Common { .. } => Target::Common { entry: k as u32, offset: addend },
+                    Resolution::Common { .. } => Target::Common { entry: index32(k)?, offset: addend },
                     Resolution::Rust { word } if addend == 0 => Target::Rust { word },
                     Resolution::Rust { .. } => return Err(LayoutError::RustDirectAddress { name, from }),
                     Resolution::Import { index, .. } => Target::Import { index, addend },
-                    Resolution::Linker => Target::Linker { entry: k as u32, offset: addend },
+                    Resolution::Linker => Target::Linker { entry: index32(k)?, offset: addend },
                     Resolution::Nonshared { stub, .. } => Target::Nonshared { stub, offset: addend },
                 };
                 Ok((t, name))
@@ -789,7 +818,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     fn target(&self, o: u32, to: RelocTo, addend: i64) -> Result<(Target, &'a [u8]), LayoutError<'a>> {
         let (t, name) = self.target_raw(o, to, addend)?;
         if !self.laid(t) {
-            return Err(LayoutError::Unplaced { name, from: self.origin(o) });
+            return Err(LayoutError::Unplaced { name, from: self.origin(o)? });
         }
         Ok((t, name))
     }
@@ -803,11 +832,11 @@ impl<'p, 'a> Lay<'p, 'a> {
         let (RelocKind::Delta32 { minus } | RelocKind::Delta64 { minus }) = r.kind else {
             return Ok(None);
         };
-        let obj = &self.plan.objects[o as usize].object;
+        let obj = &self.plan.objects.get(slot(o)?).ok_or(LayoutError::Overflow)?.object;
         let (section, from) = match minus {
             RelocTo::Section(s) => (s, 0u64),
             RelocTo::Symbol(i) => {
-                let Some((Bind::Local, Def::In { section, offset })) = obj.symbols.get(i as usize).map(|s| (s.bind, s.def)) else {
+                let Some((Bind::Local, Def::In { section, offset })) = obj.symbols.get(slot(i)?).map(|s| (s.bind, s.def)) else {
                     return Ok(None);
                 };
                 (section, offset)
@@ -816,21 +845,16 @@ impl<'p, 'a> Lay<'p, 'a> {
         if section != r.section || !matches!(self.sec(o, section), Some(Sec { class: Class::EhFrame, .. })) {
             return Ok(None);
         }
+        let origin = self.origin(o)?;
         let shift = i64::try_from(i128::from(r.offset) - i128::from(from)).map_err(|_| LayoutError::Unwind {
-            from: self.origin(o),
+            from: origin,
             why: "an eh_frame delta whose place minus symbol exceeds a signed 64-bit offset",
         })?;
         let addend = r.addend.checked_add(shift).ok_or_else(|| LayoutError::Unwind {
-            from: self.origin(o),
+            from: origin,
             why: "an eh_frame delta whose adjusted addend exceeds a signed 64-bit offset",
         })?;
         self.target_raw(o, r.to, addend).map(Some)
-    }
-
-    fn relocs_of(&self, o: u32, s: u32) -> &'p [Reloc] {
-        let obj = &self.plan.objects[o as usize].object;
-        let sec = &obj.sections[s as usize];
-        &obj.relocs[sec.relocs.start as usize..sec.relocs.end as usize]
     }
 
     /// Merges every laid `__eh_frame`/`.eh_frame` by record: CIEs deduplicated, FDEs whose
@@ -844,25 +868,25 @@ impl<'p, 'a> Lay<'p, 'a> {
         let mut cies = Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None });
         let plan = self.plan;
         for (o, pulled) in plan.objects.iter().enumerate() {
-            let o = o as u32;
+            let o = index32(o)?;
             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                let s = s as u32;
+                let s = index32(s)?;
                 if !matches!(self.sec(o, s), Some(Sec { class: Class::EhFrame, .. })) {
                     continue;
                 }
-                let from = self.origin(o);
+                let from = self.origin(o)?;
                 let fail = |why: &'static str| LayoutError::Unwind { from, why };
                 let b = sec.bytes;
-                let relocs = self.relocs_of(o, s);
+                let relocs = pulled.object.relocs.get(slot(sec.relocs.start)?..slot(sec.relocs.end)?).ok_or(LayoutError::Overflow)?;
                 let mut at = 0u32;
-                while (at as usize) < b.len() {
+                while slot(at)? < b.len() {
                     let truncated = fail("an eh_frame record runs past its section");
-                    let length = rd32(b, at as usize).ok_or(truncated)?;
+                    let length = rd32(b, slot(at)?).ok_or(truncated)?;
                     if length == 0 {
                         if relocs.last().is_some_and(|r| r.offset >= at) {
                             return Err(fail("a relocation at or after an eh_frame terminator"));
                         }
-                        if b[at as usize..].iter().any(|&x| x != 0) {
+                        if b.get(slot(at)?..).ok_or(truncated)?.iter().any(|&x| x != 0) {
                             return Err(fail("bytes after an eh_frame terminator"));
                         }
                         break;
@@ -873,11 +897,11 @@ impl<'p, 'a> Lay<'p, 'a> {
                     let too_large = fail("an eh_frame record extends beyond the 32-bit section offset limit");
                     let len = length.checked_add(4).ok_or(too_large)?;
                     let end = at.checked_add(len).ok_or(too_large)?;
-                    let record = b.get(at as usize..end as usize).ok_or(truncated)?;
+                    let record = b.get(slot(at)?..slot(end)?).ok_or(truncated)?;
                     let id = rd32(record, 4).ok_or(truncated)?;
                     let lo = relocs.partition_point(|r| r.offset < at);
                     let hi = relocs.partition_point(|r| r.offset < end);
-                    let mine = &relocs[lo..hi];
+                    let mine = relocs.get(lo..hi).ok_or(truncated)?;
                     // Records move independently. A write spanning two input records
                     // could otherwise overwrite unrelated bytes after CIE folding.
                     if mine.iter().any(|r| r.offset < at + 8 || u64::from(r.offset) + crate::object::width(r.kind, self.image.platform) as u64 > u64::from(end)) {
@@ -895,7 +919,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                             for r in mine {
                                 let target = self.target_raw(o, r.to, r.addend)?.0;
                                 let key = (prefix, r.offset - at, r.kind, target);
-                                let fresh = prefixes.len() + 1;
+                                let fresh = prefixes.len().checked_add(1).ok_or(LayoutError::Overflow)?;
                                 prefix = *prefixes.try_get_or_insert_with(&key, |k| (*k, fresh)).map_err(|_| Full)?;
                             }
                             *cies.try_get_or_insert_with(&(record, prefix), |k| (*k, next)).map_err(|_| Full)?
@@ -939,7 +963,8 @@ impl<'p, 'a> Lay<'p, 'a> {
                         out.checked_add(len).ok_or(merged_full)?;
                         let pointer = (out + 4).checked_sub(cie).ok_or(fail("an FDE's merged CIE is after its pointer"))?.to_le_bytes();
                         self.eh.try_extend_from_slice(record).map_err(|_| Full)?;
-                        self.eh[out as usize + 4..out as usize + 8].copy_from_slice(&pointer);
+                        let start = slot(out)?;
+                        self.eh.get_mut(start + 4..start + 8).ok_or(merged_full)?.copy_from_slice(&pointer);
                         push(&mut self.pieces, piece(out, true, false))?;
                         push(&mut self.fdes, Fde { function, out, range })?;
                     }
@@ -956,7 +981,8 @@ impl<'p, 'a> Lay<'p, 'a> {
         let offset = u32::try_from(offset).ok()?;
         let after = self.pieces.partition_point(|p| (p.object, p.section, p.start) <= (o, s, offset));
         let p = *self.pieces.get(after.checked_sub(1)?)?;
-        (p.object == o && p.section == s && offset < p.start + p.len && p.out != DROPPED).then(|| (p, u64::from(offset - p.start)))
+        let inside = offset.checked_sub(p.start)?;
+        (p.object == o && p.section == s && inside < p.len && p.out != DROPPED).then_some((p, u64::from(inside)))
     }
 
     /// Every laid relocation, `f(object, section, reloc)`; the relocations of a duplicate CIE
@@ -964,15 +990,15 @@ impl<'p, 'a> Lay<'p, 'a> {
     fn each_reloc(&self, mut f: impl FnMut(&Self, u32, u32, u32, &'p Reloc) -> Result<(), LayoutError<'a>>) -> Result<(), LayoutError<'a>> {
         let plan = self.plan;
         for (o, pulled) in plan.objects.iter().enumerate() {
-            let o = o as u32;
+            let o = index32(o)?;
             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                let s = s as u32;
+                let s = index32(s)?;
                 let class = self.sec(o, s).map(|x| x.class);
                 if !matches!(class, Some(Class::Lay(_) | Class::EhFrame)) {
                     continue;
                 }
                 for index in sec.relocs.clone() {
-                    let r = &pulled.object.relocs[index as usize];
+                    let r = pulled.object.relocs.get(slot(index)?).ok_or(LayoutError::Overflow)?;
                     if class == Some(Class::EhFrame) && !self.piece(o, s, i64::from(r.offset)).is_some_and(|(p, _)| p.primary) {
                         continue;
                     }
@@ -1042,7 +1068,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                     let (t, _) = me.target(o, r.to, 0)?;
                     push(&mut cells, Cell::TlsIe(t))?;
                 }
-                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TlsLe32 => return Err(LayoutError::TlsLocalExec { from: me.origin(o) }),
+                RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TlsLe32 => return Err(LayoutError::TlsLocalExec { from: me.origin(o)? }),
                 RelocKind::Abs64 | RelocKind::Abs32 | RelocKind::Rel32 | RelocKind::Rel64
                 | RelocKind::Delta32 { .. } | RelocKind::Delta64 { .. } | RelocKind::Page21
                 | RelocKind::PageOff12 { .. } | RelocKind::TlsDescCall => {}
@@ -1052,9 +1078,10 @@ impl<'p, 'a> Lay<'p, 'a> {
         // A compact unwind row's personality is read through a pointer cell.
         let plan = self.plan;
         for (o, pulled) in plan.objects.iter().enumerate() {
+            let o = index32(o)?;
             for row in pulled.object.unwind.iter() {
                 if let Some(p) = row.personality {
-                    let (t, _) = self.target(o as u32, p, 0)?;
+                    let (t, _) = self.target(o, p, 0)?;
                     if !matches!(t, Target::Rust { .. }) {
                         push(&mut cells, Cell::Plain(t))?;
                     }
@@ -1083,7 +1110,7 @@ impl<'p, 'a> Lay<'p, 'a> {
         Ok(())
     }
 
-    fn region_align(&self, region: Region) -> u8 {
+    fn region_align(&self, region: Region) -> Result<u8, LayoutError<'a>> {
         let plan = self.plan;
         let mut most = match region {
             Region::Text | Region::UnwindInfo => 2,
@@ -1091,8 +1118,10 @@ impl<'p, 'a> Lay<'p, 'a> {
             Region::Const | Region::EhFrame | Region::ThreadData | Region::ThreadZero | Region::Zero => 0,
         };
         for (o, pulled) in plan.objects.iter().enumerate() {
+            let o = index32(o)?;
             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
+                let s = index32(s)?;
+                if self.sec(o, s).map(|x| x.class) == Some(Class::Lay(region)) {
                     most = most.max(sec.align_log2);
                 }
             }
@@ -1104,7 +1133,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
         }
-        most
+        Ok(most)
     }
 
     /// Places region `region`'s sections from `at` (aligned to the region); returns its end.
@@ -1116,7 +1145,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     /// symbols (`__start_<sec>`/`__stop_<sec>`, `section$start$`/`section$end$`) bracket one
     /// exact, contiguous element array across all pulled objects.
     fn place(&mut self, region: Region, at: u64) -> Result<u64, LayoutError<'a>> using alloc: Alloc<'_> {
-        let log2 = self.regions[ri(region)].2.max(self.region_align(region));
+        let log2 = self.regions[ri(region)].2.max(self.region_align(region)?);
         let start = align(at, log2)?;
         let mut at = start;
         let plan = self.plan;
@@ -1125,25 +1154,26 @@ impl<'p, 'a> Lay<'p, 'a> {
                 Platform::LinuxArm64 | Platform::LinuxX86_64 => {
                     let mut order = LinearGuard::new(Vec::<(u32, u32, u32)>::new(), |v| v.drop_with(alloc));
                     for (o, pulled) in plan.objects.iter().enumerate() {
+                        let o = index32(o)?;
                         for (s, sec) in pulled.object.sections.iter().enumerate() {
-                            if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
+                            let s = index32(s)?;
+                            if self.sec(o, s).map(|x| x.class) == Some(Class::Lay(region)) {
                                 let priority = elf_init_array_priority(self.image.platform, sec.name).unwrap_or(u32::MAX);
-                                push(&mut order, (priority, o as u32, s as u32))?;
+                                push(&mut order, (priority, o, s))?;
                             }
                         }
                     }
                     order.sort_unstable();
                     for &(_, o, s) in order.iter() {
-                        let sec = &plan.objects[o as usize].object.sections[s as usize];
-                        at = align(at, sec.align_log2)?;
-                        self.sec_mut(o, s).at = at;
-                        at = at.checked_add(sec.size).ok_or(LayoutError::Overflow)?;
+                        at = self.place_section(o, s, at)?;
                     }
                 }
                 Platform::MacosArm64 => {
                     for (o, pulled) in plan.objects.iter().enumerate() {
+                        let o = index32(o)?;
                         for (s, sec) in pulled.object.sections.iter().enumerate() {
-                            let x = self.sec_mut(o as u32, s as u32);
+                            let s = index32(s)?;
+                            let x = self.sec_mut(o, s)?;
                             if x.class == Class::Lay(region) {
                                 at = align(at, sec.align_log2)?;
                                 x.at = at;
@@ -1167,17 +1197,19 @@ impl<'p, 'a> Lay<'p, 'a> {
             let mut groups = LinearGuard::new(Vec::<Group>::new(), |v| v.drop_with(alloc));
             let mut members = LinearGuard::new(Vec::<(u32, u32, Option<usize>)>::new(), |v| v.drop_with(alloc));
             for (o, pulled) in plan.objects.iter().enumerate() {
+                let o = index32(o)?;
                 for (s, sec) in pulled.object.sections.iter().enumerate() {
-                    if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
+                    let s = index32(s)?;
+                    if self.sec(o, s).map(|x| x.class) == Some(Class::Lay(region)) {
                         let key = (sec.segment, sec.name);
                         let id = *index.try_get_or_insert_with(&key, |k| (*k, groups.len())).map_err(|_| Full)?;
                         let i = members.len();
-                        push(&mut members, (o as u32, s as u32, None))?;
+                        push(&mut members, (o, s, None))?;
                         if id == groups.len() {
                             push(&mut groups, Group { first: i, last: i, align_log2: sec.align_log2 })?;
                         } else {
-                            let group = &mut groups[id];
-                            members[group.last].2 = Some(i);
+                            let group = groups.get_mut(id).ok_or(LayoutError::Overflow)?;
+                            members.get_mut(group.last).ok_or(LayoutError::Overflow)?.2 = Some(i);
                             group.last = i;
                             group.align_log2 = group.align_log2.max(sec.align_log2);
                         }
@@ -1188,17 +1220,23 @@ impl<'p, 'a> Lay<'p, 'a> {
                 at = align(at, group.align_log2)?;
                 let mut next = Some(group.first);
                 while let Some(i) = next {
-                    let (o, s, following) = members[i];
-                    let sec = &plan.objects[o as usize].object.sections[s as usize];
-                    at = align(at, sec.align_log2)?;
-                    self.sec_mut(o, s).at = at;
-                    at = at.checked_add(sec.size).ok_or(LayoutError::Overflow)?;
+                    let (o, s, following) = *members.get(i).ok_or(LayoutError::Overflow)?;
+                    at = self.place_section(o, s, at)?;
                     next = following;
                 }
             }
         }
         self.regions[ri(region)] = (start, at - start, log2);
         Ok(at)
+    }
+
+    fn place_section(&mut self, o: u32, s: u32, at: u64) -> Result<u64, LayoutError<'a>> {
+        let object = &self.plan.objects.get(slot(o)?).ok_or(LayoutError::Overflow)?.object;
+        let sec = object.sections.get(slot(s)?).ok_or(LayoutError::Overflow)?;
+        let start = align(at, sec.align_log2)?;
+        let end = start.checked_add(sec.size).ok_or(LayoutError::Overflow)?;
+        self.sec_mut(o, s)?.at = start;
+        Ok(end)
     }
 
     fn set_region(&mut self, region: Region, start: u64, len: u64, log2: u8) -> Result<u64, LayoutError<'a>> {
@@ -1213,24 +1251,27 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// The image address of a target that has one (a place or a common).
     fn address(&self, t: Target, o: u32, name: &'a [u8]) -> Result<u64, LayoutError<'a>> {
-        let none = || LayoutError::Unplaced { name, from: self.origin(o) };
+        let from = self.origin(o)?;
+        let none = || LayoutError::Unplaced { name, from };
         match t {
             Target::Place { object, section, offset } => {
                 let sec = self.sec(object, section).ok_or_else(none)?;
                 match sec.class {
                     Class::EhFrame => {
                         let (p, inside) = self.piece(object, section, offset).ok_or_else(none)?;
-                        Ok(self.region_at(Region::EhFrame) + u64::from(p.out) + inside)
+                        self.region_at(Region::EhFrame).checked_add(u64::from(p.out))
+                            .and_then(|at| at.checked_add(inside)).ok_or(LayoutError::Overflow)
                     }
-                    Class::Lay(_) if sec.at != NOT_PLACED => Ok(sec.at.wrapping_add(offset as u64)),
+                    // Relocation addends operate modulo 2^64, including tagged pointers.
+                    Class::Lay(_) if sec.at != NOT_PLACED => Ok(sec.at.wrapping_add(offset.cast_unsigned())),
                     Class::Lay(_) | Class::Skip | Class::Dropped => Err(none()),
                 }
             }
             Target::Common { entry, offset } => {
                 let k = self.commons.binary_search_by_key(&entry, |c| c.0).map_err(|_| none())?;
-                Ok(self.commons[k].1.wrapping_add(offset as u64))
+                Ok(self.commons[k].1.wrapping_add(offset.cast_unsigned()))
             }
-            Target::Linker { entry, offset } => Ok(self.linker_at(entry, o)?.wrapping_add(offset as u64)),
+            Target::Linker { entry, offset } => Ok(self.linker_at(entry, o)?.wrapping_add(offset.cast_unsigned())),
             Target::Nonshared { stub, offset } => self
                 .nonshared_addr(stub)
                 .map(|a| a.wrapping_add(offset.cast_unsigned()))
@@ -1253,9 +1294,9 @@ impl<'p, 'a> Lay<'p, 'a> {
     ///   of zero-fill.
     fn linker_at(&self, entry: u32, o: u32) -> Result<u64, LayoutError<'a>> {
         use crate::synthetic::{self, Synthetic};
-        let none: &'a [u8] = &[];
-        let name = self.plan.names.get(entry as usize).map_or(none, |n| n.0);
-        let refuse = |why| LayoutError::Linker(Unmade { name, from: self.origin(o), why });
+        let name = self.plan.names.get(slot(entry)?).ok_or(LayoutError::Overflow)?.0;
+        let from = self.origin(o)?;
+        let refuse = |why| LayoutError::Linker(Unmade { name, from, why });
         match synthetic::of(self.image.platform, name).ok_or_else(|| refuse(NoAddress::Platform))? {
             Synthetic::DsoHandle | Synthetic::DylibHeader => Ok(0),
             Synthetic::OtherHeader { kind } => Err(refuse(NoAddress::OtherKind { kind })),
@@ -1306,8 +1347,10 @@ impl<'p, 'a> Lay<'p, 'a> {
         }
         let mut placed = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         for (o, pulled) in self.plan.objects.iter().enumerate() {
+            let o = index32(o)?;
             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                if let Some(Sec { class: Class::Lay(_), at }) = self.sec(o as u32, s as u32) {
+                let s = index32(s)?;
+                if let Some(Sec { class: Class::Lay(_), at }) = self.sec(o, s) {
                     if at != NOT_PLACED {
                         let hi = at.checked_add(sec.size).ok_or(LayoutError::Overflow)?;
                         push(&mut placed, (at, hi, (sec.segment, sec.name)))?;
@@ -1324,7 +1367,7 @@ impl<'p, 'a> Lay<'p, 'a> {
             if i == self.section_runs.len() {
                 push(&mut self.section_runs, SectionRun { key, lo, hi, split: None })?;
             } else {
-                let run = &mut self.section_runs[i];
+                let run = self.section_runs.get_mut(i).ok_or(LayoutError::Overflow)?;
                 if let Some((end, (other_segment, other_section))) = previous {
                     if end > run.hi && run.split.is_none() {
                         run.split = Some(NoAddress::Split { other_segment, other_section });
@@ -1354,20 +1397,21 @@ impl<'p, 'a> Lay<'p, 'a> {
     }
 
     fn stub(&self, t: Target) -> Option<u64> {
-        self.stubs.binary_search(&t).ok().map(|i| self.stubs_at + STUB_LEN * i as u64)
+        let i = self.stubs.binary_search(&t).ok()?;
+        self.stubs_at.checked_add(STUB_LEN.checked_mul(i as u64)?)
     }
 
     /// Rust words serve as their own pointer cells.
     fn plain_cell(&self, t: Target) -> Option<u64> {
         match t {
-            Target::Rust { word } => Some(self.words_at + 8 * u64::from(word)),
+            Target::Rust { word } => self.words_at.checked_add(8 * u64::from(word)),
             Target::Place { .. } | Target::Common { .. } | Target::Absolute(_)
             | Target::Import { .. } | Target::Linker { .. } | Target::Nonshared { .. } => self.cell(Cell::Plain(t)),
         }
     }
 
     fn cell(&self, c: Cell) -> Option<u64> {
-        self.cells.binary_search(&c).ok().map(|i| self.cell_at[i])
+        self.cell_at.get(self.cells.binary_search(&c).ok()?).copied()
     }
 
     /// Where a branch to `t` lands before any veneer: a stub for a word or an import, else
@@ -1432,10 +1476,10 @@ impl<'p, 'a> Lay<'p, 'a> {
         let plan = self.plan;
         let mut covered = LinearGuard::new(Vec::<Target>::new(), |v| v.drop_with(alloc));
         for (o, pulled) in plan.objects.iter().enumerate() {
-            let o = o as u32;
-            let from = self.origin(o);
+            let o = index32(o)?;
+            let from = self.origin(o)?;
             for row in pulled.object.unwind.iter() {
-                let function = Target::Place { object: o, section: row.function.section, offset: row.function.offset as i64 };
+                let function = Target::Place { object: o, section: row.function.section, offset: i64::try_from(row.function.offset).map_err(|_| LayoutError::Overflow)? };
                 let start = self.address(function, o, b"")?;
                 push(&mut covered, function)?;
                 let mut encoding = row.encoding;
@@ -1468,7 +1512,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 };
                 let lsda = match row.lsda {
                     None => None,
-                    Some(l) if real => Some(self.address(Target::Place { object: o, section: l.section, offset: l.offset as i64 }, o, b"")?),
+                    Some(l) if real => Some(self.address(Target::Place { object: o, section: l.section, offset: i64::try_from(l.offset).map_err(|_| LayoutError::Overflow)? }, o, b"")?),
                     Some(_) => Some(0),
                 };
                 push(rows, (Row { start, length: row.length, encoding, personality, lsda }, o))?;
@@ -1480,11 +1524,11 @@ impl<'p, 'a> Lay<'p, 'a> {
                 continue;
             }
             let Target::Place { object, .. } = fde.function else {
-                return Err(LayoutError::Unwind { from: self.origin(0), why: "an FDE whose pc_begin names no place of the image" });
+                return Err(LayoutError::Unwind { from: self.origin(0)?, why: "an FDE whose pc_begin names no place of the image" });
             };
             let start = self.address(fde.function, object, b"")?;
             if fde.out > DWARF_OFFSET_MASK {
-                return Err(LayoutError::Unwind { from: self.origin(object), why: "an FDE past 16 MiB of __eh_frame (a DWARF-mode row holds 24 bits)" });
+                return Err(LayoutError::Unwind { from: self.origin(object)?, why: "an FDE past 16 MiB of __eh_frame (a DWARF-mode row holds 24 bits)" });
             }
             let row = Row { start, length: fde.range, encoding: UNWIND_ARM64_MODE_DWARF | fde.out, personality: None, lsda: None };
             push(rows, (row, object))?;
@@ -1499,7 +1543,8 @@ impl<'p, 'a> Lay<'p, 'a> {
             UnwindInfoError::TooManyPersonalities { .. } => 0,
         };
         let o = rows.iter().find(|(r, _)| r.start == at).map_or(0, |(_, o)| *o);
-        LayoutError::Unwind { from: self.origin(o), why: unwind_why(e) }
+        let Ok(from) = self.origin(o) else { return LayoutError::Overflow };
+        LayoutError::Unwind { from, why: unwind_why(e) }
     }
 
     /// The size of the unwind index: `__unwind_info` from stand-in rows on Mach-O,
@@ -1531,28 +1576,27 @@ impl<'p, 'a> Lay<'p, 'a> {
         }
     }
 
-    fn put32(&mut self, at: u64, value: u32) {
-        let i = (at - self.image.file_start) as usize;
-        self.image.bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
+    fn put32(&mut self, at: u64, value: u32) -> Option<()> {
+        self.put_bytes(at, &value.to_le_bytes())
     }
 
-    fn put64(&mut self, at: u64, value: u64) {
-        let i = (at - self.image.file_start) as usize;
-        self.image.bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
+    fn put64(&mut self, at: u64, value: u64) -> Option<()> {
+        self.put_bytes(at, &value.to_le_bytes())
     }
 
-    fn get32(&self, at: u64) -> u32 {
-        let i = (at - self.image.file_start) as usize;
-        u32::from_le_bytes([self.image.bytes[i], self.image.bytes[i + 1], self.image.bytes[i + 2], self.image.bytes[i + 3]])
+    fn get32(&self, at: u64) -> Result<u32, LayoutError<'a>> {
+        let offset = at.checked_sub(self.image.file_start).ok_or(LayoutError::Overflow)?;
+        let i = usize::try_from(offset).map_err(|_| LayoutError::Overflow)?;
+        rd32(&self.image.bytes, i).ok_or(LayoutError::Overflow)
     }
 
     /// Writes one 12-byte `adrp x16; <second> x16; br x16` at `at` reaching `to`.
     fn write_x16(&mut self, at: u64, second: u32, to: u64, scale: u8) -> Option<()> {
         let a = adrp_to(X16_ADRP, at, to).ok()?;
         let b = lo12(second, to, scale)?;
-        self.put32(at, a);
-        self.put32(at + 4, b);
-        self.put32(at + 8, BR_X16);
+        self.put32(at, a)?;
+        self.put32(at.checked_add(4)?, b)?;
+        self.put32(at.checked_add(8)?, BR_X16)?;
         Some(())
     }
 
@@ -1560,8 +1604,8 @@ impl<'p, 'a> Lay<'p, 'a> {
     fn write_got_load(&mut self, at: u64, adrp: u32, ldr: u32, cell: u64) -> Option<()> {
         let a = adrp_to(adrp, at, cell).ok()?;
         let b = lo12(ldr, cell, 3)?;
-        self.put32(at, a);
-        self.put32(at + 4, b);
+        self.put32(at, a)?;
+        self.put32(at.checked_add(4)?, b)?;
         Some(())
     }
 
@@ -1574,7 +1618,7 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// Writes an x86-64 6-byte `jmp qword ptr [rip + disp32]` at `at` targeting GOT cell `cell`.
     fn write_x64_jmp_got(&mut self, at: u64, cell: u64) -> Option<()> {
-        let disp = pc_rel32(at + 6, cell, 0)?;
+        let disp = pc_rel32(at.checked_add(6)?, cell, 0)?;
         let d = disp.to_le_bytes();
         self.put_bytes(at, &[0xFF, 0x25, d[0], d[1], d[2], d[3]])
     }
@@ -1582,12 +1626,12 @@ impl<'p, 'a> Lay<'p, 'a> {
     /// Writes a 12-byte x86-64 PLT stub (`jmp qword ptr [rip + disp32]; int3 * 6`) at `at`.
     fn write_x64_stub(&mut self, at: u64, cell: u64) -> Option<()> {
         self.write_x64_jmp_got(at, cell)?;
-        self.put_bytes(at + 6, &[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC])
+        self.put_bytes(at.checked_add(6)?, &[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC])
     }
 
     /// Writes a 7-byte x86-64 `mov r64, qword ptr [rip + disp32]` at `at` loading GOT cell `cell`.
     fn write_x64_mov_rip(&mut self, at: u64, rex: u8, modrm: u8, cell: u64) -> Option<()> {
-        let disp = pc_rel32(at + 7, cell, 0)?;
+        let disp = pc_rel32(at.checked_add(7)?, cell, 0)?;
         let d = disp.to_le_bytes();
         self.put_bytes(at, &[rex, 0x8B, modrm, d[0], d[1], d[2], d[3]])
     }
@@ -1609,14 +1653,14 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// Applies relocation `r` of section (o, s) to the bytes, or records its fixup.
     fn apply(&mut self, o: u32, s: u32, r: &Reloc) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
-        let from = self.origin(o);
+        let from = self.origin(o)?;
         // The refusal naming this relocation's member, section and target (rule 19).
         let far = |me: &Self, reach: Reach| me.far(o, s, r, reach);
         let place = self.site(o, s, r)?;
         let sec = self.sec(o, s).ok_or_else(|| far(self, Reach::NotLaid))?;
         let plan = self.plan;
-        let obj = &plan.objects[o as usize].object;
-        let section = &obj.sections[s as usize];
+        let obj = &plan.objects.get(slot(o)?).ok_or(LayoutError::Overflow)?.object;
+        let section = obj.sections.get(slot(s)?).ok_or(LayoutError::Overflow)?;
         let refuse_section = LayoutError::Section { from, segment: section.segment, name: section.name };
         if matches!(sec.class, Class::Lay(Region::ThreadZero | Region::Zero)) {
             return Err(refuse_section);
@@ -1631,12 +1675,12 @@ impl<'p, 'a> Lay<'p, 'a> {
                 if section.kind == SectionKind::ThreadVars && r.offset % TLV_DESCRIPTOR_LEN == 16 {
                     // The descriptor's offset word: the variable's offset in the TLV template.
                     let v = self.tls_offset(t).ok_or_else(|| far(self, Reach::ThreadLocalOutside))?;
-                    self.put64(place, v);
+                    self.put64(place, v).ok_or(LayoutError::Overflow)?;
                     return Ok(());
                 }
                 if section.kind == SectionKind::ThreadVars && r.offset % TLV_DESCRIPTOR_LEN == 0 {
                     let bootstrap = matches!(t, Target::Import { index, addend: 0 }
-                        if plan.imports.get(index as usize).is_some_and(|n| *n == TLV_BOOTSTRAP));
+                        if plan.imports.get(slot(index)?).is_some_and(|n| *n == TLV_BOOTSTRAP));
                     if !bootstrap {
                         return Err(refuse_section);
                     }
@@ -1665,16 +1709,16 @@ impl<'p, 'a> Lay<'p, 'a> {
                             }
                             to
                         };
-                        self.put64(place, v);
+                        self.put64(place, v).ok_or(LayoutError::Overflow)?;
                         self.image.fixups.try_push(Fixup { at: place, to }).map_err(|_| Full)?;
                     }
-                    Target::Absolute(v) => self.put64(place, v),
+                    Target::Absolute(v) => self.put64(place, v).ok_or(LayoutError::Overflow)?,
                     Target::Import { index, addend } => {
-                        self.put64(place, 0);
+                        self.put64(place, 0).ok_or(LayoutError::Overflow)?;
                         self.image.fixups.try_push(Fixup { at: place, to: FixTo::Import { index, addend } }).map_err(|_| Full)?;
                     }
                     Target::Rust { word } => {
-                        self.put64(place, 0);
+                        self.put64(place, 0).ok_or(LayoutError::Overflow)?;
                         self.image.fixups.try_push(Fixup { at: place, to: FixTo::Word { index: word } }).map_err(|_| Full)?;
                     }
                 }
@@ -1707,12 +1751,12 @@ impl<'p, 'a> Lay<'p, 'a> {
                 };
                 let width: u8 = if matches!(r.kind, RelocKind::Rel32 | RelocKind::Delta32 { .. }) {
                     let v = pc_rel32(minus, to, 0).ok_or_else(|| far(self, Reach::Distance { place: minus, to }))?;
-                    self.put32(place, v);
+                    self.put32(place, v).ok_or(LayoutError::Overflow)?;
                     4
                 } else {
                     let delta = i64::try_from(i128::from(to) - i128::from(minus))
                         .map_err(|_| far(self, Reach::Distance { place: minus, to }))?;
-                    self.put64(place, delta.cast_unsigned());
+                    self.put64(place, delta.cast_unsigned()).ok_or(LayoutError::Overflow)?;
                     8
                 };
                 // Kept as data (Image::eh_pointers): an executable writer that moves the
@@ -1730,7 +1774,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 } else {
                     (14, 5)
                 };
-                let i = insn(self);
+                let i = insn(self)?;
                 let patched = match branch(i, place, dest, bits, shift) {
                     Some(p) => p,
                     None if r.kind == RelocKind::Branch26 => {
@@ -1740,7 +1784,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                     }
                     None => return Err(far(self, Reach::Distance { place, to: dest })),
                 };
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             RelocKind::Page21 | RelocKind::PageOff12 { .. } => {
                 let (t, name) = self.target(o, r.to, r.addend)?;
@@ -1750,37 +1794,37 @@ impl<'p, 'a> Lay<'p, 'a> {
                 // An import's or an absolute symbol's address is not a place of this image; a
                 // linker name's is (`___dso_handle`: the header, address 0).
                 let to = self.reached(t, o, s, r, name)?;
-                let i = insn(self);
+                let i = insn(self)?;
                 let patched = page_field(r.kind, i, place, to).map_err(|reach| far(self, reach))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32 | RelocKind::TlvPage21 | RelocKind::TlvPageOff12 => {
                 let (t, _) = self.target(o, r.to, r.addend)?;
                 let cell = self.plain_cell(t).ok_or_else(|| far(self, Reach::NoCell))?;
-                let i = insn(self);
+                let i = insn(self)?;
                 let patched = if r.kind == RelocKind::GotRel32 {
                     pc_rel32(place, cell, 0).ok_or(Reach::Distance { place, to: cell })
                 } else {
                     page_field(r.kind, i, place, cell)
                 };
                 let patched = patched.map_err(|reach| far(self, reach))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             RelocKind::TlsDescPage21 | RelocKind::TlsDescLo12 | RelocKind::TlsDescAdd => {
                 let (t, _) = self.target(o, r.to, r.addend)?;
                 let pair = self.cell(Cell::TlsDesc(t)).ok_or_else(|| far(self, Reach::NoCell))?;
-                let i = insn(self);
+                let i = insn(self)?;
                 let patched = page_field(r.kind, i, place, pair).map_err(|reach| far(self, reach))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             // The `blr` of a TLS descriptor sequence: nothing to patch (no relaxation).
             RelocKind::TlsDescCall => {}
             RelocKind::TlsIePage21 | RelocKind::TlsIeLo12 => {
                 let (t, _) = self.target(o, r.to, r.addend)?;
                 let cell = self.cell(Cell::TlsIe(t)).ok_or_else(|| far(self, Reach::NoCell))?;
-                let i = insn(self);
+                let i = insn(self)?;
                 let patched = page_field(r.kind, i, place, cell).map_err(|reach| far(self, reach))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12 | RelocKind::TlsLe32 => return Err(LayoutError::TlsLocalExec { from }),
             RelocKind::Plt32 => {
@@ -1795,25 +1839,25 @@ impl<'p, 'a> Lay<'p, 'a> {
                     Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } => return Err(far(self, Reach::NotCode)),
                 };
                 let patched = pc_rel32(place, dest, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: dest }))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             RelocKind::GotPcRel32 => {
                 let (t, _) = self.target(o, r.to, 0)?;
                 let cell = self.plain_cell(t).ok_or_else(|| far(self, Reach::NoCell))?;
                 let patched = pc_rel32(place, cell, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: cell }))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             RelocKind::TlsIePcRel32 => {
                 let (t, _) = self.target(o, r.to, 0)?;
                 let cell = self.cell(Cell::TlsIe(t)).ok_or_else(|| far(self, Reach::NoCell))?;
                 let patched = pc_rel32(place, cell, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: cell }))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             RelocKind::TlsDescPcRel32 => {
                 let (t, _) = self.target(o, r.to, 0)?;
                 let pair = self.cell(Cell::TlsDesc(t)).ok_or_else(|| far(self, Reach::NoCell))?;
                 let patched = pc_rel32(place, pair, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to: pair }))?;
-                self.put32(place, patched);
+                self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
         }
         Ok(())
@@ -1823,7 +1867,7 @@ impl<'p, 'a> Lay<'p, 'a> {
     fn fill_got(&mut self) -> Result<(), LayoutError<'a>> using alloc: Alloc<'_> {
         let mut k = 0;
         while k < self.cells.len() {
-            let (c, at) = (self.cells[k], self.cell_at[k]);
+            let (c, at) = (self.cells[k], *self.cell_at.get(k).ok_or(LayoutError::Overflow)?);
             k += 1;
             match c {
                 Cell::Plain(t) => match t {
@@ -1833,7 +1877,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                         let Some(address) = Addr56::new(v).filter(|a| a.get() <= self.image.end) else {
                             return Err(self.far_own(RelocKind::GotPage21, b"(a GOT entry)", Reach::Rebase { to: v, addend: offset, end: self.image.end }));
                         };
-                        self.put64(at, v);
+                        self.put64(at, v).ok_or(LayoutError::Overflow)?;
                         self.image.fixups.try_push(Fixup { at, to: FixTo::Rebase { address, high8: 0 } }).map_err(|_| Full)?;
                     }
                     Target::Common { offset, .. } | Target::Linker { offset, .. } | Target::Nonshared { offset, .. } => {
@@ -1846,10 +1890,10 @@ impl<'p, 'a> Lay<'p, 'a> {
                             };
                             FixTo::Rebase { address, high8: 0 }
                         };
-                        self.put64(at, v);
+                        self.put64(at, v).ok_or(LayoutError::Overflow)?;
                         self.image.fixups.try_push(Fixup { at, to }).map_err(|_| Full)?;
                     }
-                    Target::Absolute(v) => self.put64(at, v),
+                    Target::Absolute(v) => self.put64(at, v).ok_or(LayoutError::Overflow)?,
                     Target::Import { index, addend } => self.image.fixups.try_push(Fixup { at, to: FixTo::Import { index, addend } }).map_err(|_| Full)?,
                     // Rust names use their word as the cell; `collect` never makes one.
                     Target::Rust { .. } => {}
@@ -1870,7 +1914,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 Cell::DsoHandle => {
                     // Image header at address 0: rebased to `so_base` in standalone `.so`, or
                     // kept at `exe_base + 0` when merged into an executable (`native_merge`).
-                    self.put64(at, 0);
+                    self.put64(at, 0).ok_or(LayoutError::Overflow)?;
                     self.image.fixups.try_push(Fixup { at, to: FixTo::DsoHandle }).map_err(|_| Full)?;
                 }
             }
@@ -1885,8 +1929,8 @@ pub fn lay<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout, alloc: All
 
 fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Result<Image<'a>, LayoutError<'a>> using alloc: Alloc<'a> {
     let platform = layout.platform().ok_or(LayoutError::UnknownLayout { page: layout.page, header_reserve: layout.header_reserve })?;
-    u32::try_from(plan.names.len()).map_err(|_| LayoutError::Overflow)?;
-    let words = u32::try_from(plan.words.len()).map_err(|_| LayoutError::Overflow)?;
+    index32(plan.names.len())?;
+    let words = index32(plan.words.len())?;
     // Build directly into the externally owned Image. Only scratch storage belongs to Lay.
     let image = Image {
         platform,
@@ -1963,7 +2007,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     // Data: on a new page after a non-empty Got (so a writer maps the Got alone, read-only once
     // bound: W4's `__DATA_CONST`, W5's `PT_GNU_RELRO`), the descriptor first, then the members'
     // data. An empty Got leaves `at` on its page already.
-    let data_log2 = me.region_align(Region::Data);
+    let data_log2 = me.region_align(Region::Data)?;
     let data_page = at.checked_next_multiple_of(layout.page).ok_or(LayoutError::Overflow)?;
     let descriptor_at = align(data_page, data_log2.max(3))?;
     me.regions[ri(Region::Data)].2 = data_log2.max(3);
@@ -1974,7 +2018,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     let mut names_len = name_rows;
     for w in plan.words.iter() {
         let offset = u32::try_from(names_len).map_err(|_| LayoutError::Overflow)?;
-        let len = u32::try_from(w.len()).map_err(|_| LayoutError::Overflow)?;
+        let len = index32(w.len())?;
         names_len = u64::from(offset) + u64::from(len);
     }
     let pointers = me.count_word_pointers()?;
@@ -1993,7 +2037,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     let inits = u32::try_from(me.regions[ri(Region::Inits)].1 / 8).map_err(|_| LayoutError::Overflow)?;
     at = me.place(Region::ThreadVars, at)?;
     // The TLV template is ThreadData then ThreadZero: aligned to the larger of the two.
-    let tls_log2 = me.region_align(Region::ThreadData).max(me.region_align(Region::ThreadZero));
+    let tls_log2 = me.region_align(Region::ThreadData)?.max(me.region_align(Region::ThreadZero)?);
     me.regions[ri(Region::ThreadData)].2 = tls_log2;
     at = me.place(Region::ThreadData, at)?;
     let init_end = at;
@@ -2005,7 +2049,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     for (entry, (_, res)) in plan.names.iter().enumerate() {
         if let Resolution::Common { size, align_log2, .. } = *res {
             at = align(at, align_log2)?;
-            push(&mut me.commons, (entry as u32, at))?;
+            push(&mut me.commons, (index32(entry)?, at))?;
             at = at.checked_add(size).ok_or(LayoutError::Overflow)?;
         }
     }
@@ -2017,7 +2061,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     // The file bytes, from the end of the header to the end of initialized data.
     let file_len = init_end.checked_sub(layout.header_reserve).ok_or(LayoutError::Overflow)?;
     let file_len = usize::try_from(file_len).map_err(|_| LayoutError::Overflow)?;
-    if file_len > isize::MAX as usize {
+    if isize::try_from(file_len).is_err() {
         return Err(LayoutError::Overflow);
     }
     me.image.bytes.try_reserve_exact(file_len).map_err(|_| Full)?;
@@ -2025,18 +2069,20 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     for (o, pulled) in plan.objects.iter().enumerate() {
         for (s, sec) in pulled.object.sections.iter().enumerate() {
             // Every section has a row (classify made one per section).
-            let Some(x) = me.sec(o as u32, s as u32) else { continue };
+            let o = index32(o)?;
+            let s = index32(s)?;
+            let x = me.sec(o, s).ok_or(LayoutError::Overflow)?;
             if matches!(x.class, Class::Lay(region) if !matches!(region, Region::ThreadZero | Region::Zero)) {
-                let i = (x.at - layout.header_reserve) as usize;
-                let n = sec.bytes.len().min(sec.size as usize);
-                me.image.bytes[i..i + n].copy_from_slice(&sec.bytes[..n]);
+                let size = usize::try_from(sec.size).map_err(|_| LayoutError::Overflow)?;
+                let n = sec.bytes.len().min(size);
+                me.put_bytes(x.at, &sec.bytes[..n]).ok_or(LayoutError::Overflow)?;
             }
         }
     }
-    let i = (eh_at - layout.header_reserve) as usize;
-    let n = me.eh.len();
-    let (bytes, eh) = (&mut me.image.bytes, &me.eh);
-    bytes[i..i + n].copy_from_slice(eh);
+    let eh_offset = eh_at.checked_sub(layout.header_reserve).ok_or(LayoutError::Overflow)?;
+    let eh_start = usize::try_from(eh_offset).map_err(|_| LayoutError::Overflow)?;
+    let eh_end = eh_start.checked_add(me.eh.len()).ok_or(LayoutError::Overflow)?;
+    me.image.bytes.get_mut(eh_start..eh_end).ok_or(LayoutError::Overflow)?.copy_from_slice(&me.eh);
     // Stubs: a word's stub loads its word; an import's loads its GOT cell.
     let mut k = 0;
     while k < me.stubs.len() {
@@ -2044,7 +2090,9 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
         let stub_at = me.stubs_at + STUB_LEN * k as u64;
         k += 1;
         // `collect` made a cell for every import a stub loads.
-        let cell = me.plain_cell(t).ok_or(LayoutError::Unplaced { name: b"", from: me.origin(0) })?;
+        let Some(cell) = me.plain_cell(t) else {
+            return Err(LayoutError::Unplaced { name: b"", from: me.origin(0)? });
+        };
         let wrote = if platform.is_x86_64() {
             me.write_x64_stub(stub_at, cell)
         } else {
@@ -2061,9 +2109,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     let mut nonshared_cur = me.nonshared_at;
     let mut k = 0;
     while k < me.nonshared.len() {
-        let Some(&(stub, backing)) = me.nonshared.get(k) else {
-            break;
-        };
+        let &(stub, backing) = me.nonshared.get(k).ok_or(LayoutError::Overflow)?;
         k += 1;
         let cell = me.plain_cell(backing).ok_or(LayoutError::Unplaced { name: stub.backing(), from: NONSHARED_ORIGIN })?;
         if platform.is_x86_64() {
@@ -2081,7 +2127,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
                     }
                     // xor esi, esi (arg2 = NULL); mov rdx, [rip + dso_got] (arg3); jmp [rip + __cxa_atexit_got]; int3
                     NonsharedStub::Atexit => {
-                        let _ = me.put_bytes(nonshared_cur, &[0x31, 0xF6]);
+                        me.put_bytes(nonshared_cur, &[0x31, 0xF6]).ok_or(LayoutError::Overflow)?;
                         if me.write_x64_mov_rip(nonshared_cur + 2, 0x48, 0x15, dso_cell).is_none() {
                             return Err(me.far_nonshared(b"(nonshared __dso_handle)", Reach::Distance { place: nonshared_cur + 2, to: dso_cell }));
                         }
@@ -2105,7 +2151,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
             let end_at = nonshared_cur + stub.len_for(platform);
             let mut pad_at = tail_at + 6;
             while pad_at < end_at {
-                let _ = me.put_bytes(pad_at, &[0xCC]);
+                me.put_bytes(pad_at, &[0xCC]).ok_or(LayoutError::Overflow)?;
                 pad_at += 1;
             }
             nonshared_cur = end_at;
@@ -2117,7 +2163,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
                 let (load_at, adrp, ldr, next_at) = match stub {
                     NonsharedStub::PthreadAtfork => (nonshared_cur, ADRP_X3, LDR_X3, nonshared_cur + 8),
                     NonsharedStub::Atexit => {
-                        me.put32(nonshared_cur, MOVZ_X1_0);
+                        me.put32(nonshared_cur, MOVZ_X1_0).ok_or(LayoutError::Overflow)?;
                         (nonshared_cur + 4, ADRP_X2, LDR_X2, nonshared_cur + 12)
                     }
                     NonsharedStub::AtQuickExit => (nonshared_cur, ADRP_X1, LDR_X1, nonshared_cur + 8),
@@ -2157,26 +2203,28 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
         name_at,
     };
     let d = descriptor.to_bytes();
-    let i = (descriptor_at - layout.header_reserve) as usize;
-    me.image.bytes[i..i + d.len()].copy_from_slice(&d);
+    me.put_bytes(descriptor_at, &d).ok_or(LayoutError::Overflow)?;
     // The names table: row k is (offset from `name_at`, length) of word k's name.
     // The sizing pass checked each offset and length against its BNL2 field.
     let mut text = name_rows;
     for (k, w) in plan.words.iter().enumerate() {
         let row = name_at + NAME_ROW_LEN * k as u64;
-        me.put32(row, text as u32);
-        me.put32(row + 4, w.len() as u32);
-        let j = (name_at + text - layout.header_reserve) as usize;
-        me.image.bytes[j..j + w.len()].copy_from_slice(w);
-        text += w.len() as u64;
+        let offset = u32::try_from(text).map_err(|_| LayoutError::Overflow)?;
+        let len = index32(w.len())?;
+        me.put32(row, offset).ok_or(LayoutError::Overflow)?;
+        me.put32(row + 4, len).ok_or(LayoutError::Overflow)?;
+        me.put_bytes(name_at.checked_add(text).ok_or(LayoutError::Overflow)?, w).ok_or(LayoutError::Overflow)?;
+        text += u64::from(len);
     }
 
     // Every relocation, then the GOT.
     let mut sites = LinearGuard::new(Vec::<(u32, u32, u32)>::new(), |v| v.drop_with(alloc));
     me.each_reloc(|_, o, s, index, _| push(&mut sites, (o, s, index)).map_err(LayoutError::from))?;
     for &(o, s, index) in sites.iter() {
-        let r = plan.objects[o as usize].object.relocs[index as usize];
-        me.apply(o, s, &r)?;
+        let obj = &plan.objects.get(slot(o)?).ok_or(LayoutError::Overflow)?.object;
+        let r = obj.relocs.get(slot(index)?)
+            .ok_or(LayoutError::Overflow)?;
+        me.apply(o, s, r)?;
     }
     me.fill_got()?;
     // BNL2's pointer rows: each `FixTo::Word` cell (C data holding a Rust function's address),
@@ -2188,16 +2236,16 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
             push(&mut rows, (f.at, index))?;
         }
     }
-    let found = u32::try_from(rows.len()).map_err(|_| LayoutError::Overflow)?;
+    let found = index32(rows.len())?;
     if found != pointers {
         return Err(LayoutError::PointerRows { counted: pointers, found });
     }
     rows.sort_unstable();
     for (k, &(cell, word)) in rows.iter().enumerate() {
         let row = pointer_at + POINTER_ROW_LEN * k as u64;
-        me.put64(row, cell);
-        me.put32(row + 8, word);
-        me.put32(row + 12, 0);
+        me.put64(row, cell).ok_or(LayoutError::Overflow)?;
+        me.put32(row + 8, word).ok_or(LayoutError::Overflow)?;
+        me.put32(row + 12, 0).ok_or(LayoutError::Overflow)?;
     }
 
     // The unwind index, now that every address is known; its rows are also kept as data
@@ -2205,7 +2253,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     let unwind_at = me.region_at(Region::UnwindInfo);
     if unwind_len > 0 {
         let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
-        out.try_reserve_exact(unwind_len as usize).map_err(|_| Full)?;
+        out.try_reserve_exact(usize::try_from(unwind_len).map_err(|_| LayoutError::Overflow)?).map_err(|_| Full)?;
         match platform {
             Platform::MacosArm64 => {
                 let mut rows = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
@@ -2218,16 +2266,14 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
                     .map_err(|e| me.unwind_error(&rows, e))?;
             }
             Platform::LinuxArm64 | Platform::LinuxX86_64 => {
-                let i = (eh_at - layout.header_reserve) as usize;
-                let eh = &me.image.bytes[i..i + me.eh.len()];
+                let eh = me.image.bytes.get(eh_start..eh_end).ok_or(LayoutError::Overflow)?;
                 unwind::eh_frame_hdr(eh, eh_at, unwind_at, &mut out).map_err(|e| me.unwind_error(&[], e))?;
             }
         }
         if out.len() as u64 != unwind_len {
             return Err(LayoutError::Remeasured { what: "the unwind index", measured: unwind_len, written: out.len() as u64 });
         }
-        let i = (unwind_at - layout.header_reserve) as usize;
-        me.image.bytes[i..i + out.len()].copy_from_slice(&out);
+        me.put_bytes(unwind_at, &out).ok_or(LayoutError::Overflow)?;
     }
 
     // What the writers bind and export.
@@ -2236,28 +2282,26 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     }
     for (_, res) in plan.names.iter() {
         if let Resolution::Import { index, weak } = *res {
-            if let Some(import) = me.image.imports.get_mut(index as usize) {
-                import.weak = weak;
-            }
+            me.image.imports.get_mut(slot(index)?).ok_or(LayoutError::Overflow)?.weak = weak;
         }
     }
     for (entry, (name, res)) in plan.names.iter().enumerate() {
         let t = match *res {
             Resolution::Defined { object, symbol } => {
-                let def = plan.objects.get(object as usize)
-                    .and_then(|p| p.object.symbols.get(symbol as usize))
+                let obj = &plan.objects.get(slot(object)?).ok_or(LayoutError::Overflow)?.object;
+                let def = obj.symbols.get(slot(symbol)?)
                     .ok_or(LayoutError::Overflow)?.def;
                 let Some(t @ Target::Place { .. }) = Lay::def_target(object, def, 0) else {
                     continue;
                 };
                 t
             }
-            Resolution::Common { .. } => Target::Common { entry: entry as u32, offset: 0 },
+            Resolution::Common { .. } => Target::Common { entry: index32(entry)?, offset: 0 },
             // Export section boundary symbols (`__start_<sec>`/`__stop_<sec>`, `section$start$`/`section$end$`)
             // so Rust callers / `native_merge` / `dlsym` can observe native custom section bounds.
             // Header/DSO/segment linker names stay image-internal (`___dso_handle` is private extern).
             Resolution::Linker if matches!(crate::synthetic::of(platform, *name), Some(crate::synthetic::Synthetic::Section { .. })) => {
-                Target::Linker { entry: entry as u32, offset: 0 }
+                Target::Linker { entry: index32(entry)?, offset: 0 }
             }
             // Synthesized `libc_nonshared.a` stubs are exported below under every non-overridden
             // alias in `stub.export_names()`.
@@ -2268,9 +2312,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
         me.image.exports.try_push((*name, at)).map_err(|_| Full)?;
     }
     for &(stub, _) in me.nonshared.iter() {
-        let Some(at) = me.nonshared_addr(stub) else {
-            continue;
-        };
+        let at = me.nonshared_addr(stub).ok_or(LayoutError::Overflow)?;
         for &alias in stub.export_names() {
             let overridden = plan
                 .names
@@ -2295,16 +2337,16 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     for k in 0..me.fdes.len() {
         let fde = me.fdes[k];
         let Target::Place { object, section, .. } = fde.function else {
-            return Err(LayoutError::Unwind { from: me.origin(0), why: "an FDE whose pc_begin names no place of the image" });
+            return Err(LayoutError::Unwind { from: me.origin(0)?, why: "an FDE whose pc_begin names no place of the image" });
         };
         let start = me.address(fde.function, object, b"")?;
         let (text, text_len, _) = me.regions[ri(Region::Text)];
         let end = start.checked_add(u64::from(fde.range)).ok_or(LayoutError::Overflow)?;
-        if me.sec(object, section).map(|s| s.class) != Some(Class::Lay(Region::Text)) || start < text || end > text + text_len {
-            return Err(LayoutError::Unwind { from: me.origin(object), why: "an FDE's function range lies outside the text region" });
+        if me.sec(object, section).map(|s| s.class) != Some(Class::Lay(Region::Text)) || start < text || end > text.checked_add(text_len).ok_or(LayoutError::Overflow)? {
+            return Err(LayoutError::Unwind { from: me.origin(object)?, why: "an FDE's function range lies outside the text region" });
         }
         let at = eh_at.checked_add(u64::from(fde.out)).ok_or(LayoutError::Overflow)?;
-        let len = me.get32(at).checked_add(4).ok_or(LayoutError::Overflow)?;
+        let len = me.get32(at)?.checked_add(4).ok_or(LayoutError::Overflow)?;
         me.image.frames.try_push(Frame { at, len, start, range: fde.range }).map_err(|_| Full)?;
     }
     me.image.frames.sort_unstable_by_key(|f| f.at);

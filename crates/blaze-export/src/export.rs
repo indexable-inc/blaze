@@ -323,16 +323,18 @@ fn count_bound_imports(
     is_dylib: bool,
     native_direct: &[(u32, u64)],
     native_imports: usize,
-) -> usize {
+) -> Result<usize, ExportError> {
     let mut kept = 0usize;
     for (k, imp) in laid.imports.iter().enumerate() {
-        let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
+        let k_u32 = u32::try_from(k).map_err(|cause| ExportError::Integer {
+            cause, what: "import index", len: usize_to_u64(k),
+        })?;
         let in_native = native_direct.binary_search_by_key(&k_u32, |&(row, _)| row).is_ok();
         if !in_native && laid.resolve_synthetic(platform, is_dylib, imp.name).is_none() {
             kept += 1;
         }
     }
-    kept.saturating_add(native_imports)
+    kept.checked_add(native_imports).ok_or(ExportError::TooLarge { what: "bound imports", len: u64::MAX })
 }
 
 /// Exports `program` (`bzcode10` [`RecordView`] records) for `platform`: the file's bytes replace
@@ -676,14 +678,19 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         with alloc = alloc { s.free() }
     });
     let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, &[]), move |v| v.drop_with(alloc),
+        sorted_export_symbols(program.exports, &[])?, move |v| v.drop_with(alloc),
     );
     let init_plan = InitPlan::for_export(program, start.tls_init, platform, sections, pinned_exports.as_slice())?;
-    let mut members = LinearGuard::new(Vec::<Member<'_>>::with_capacity(program.functions.len() + start.records.len()), move |v| v.drop_with(alloc));
+    let count = combined_count::<Member<'_>>(program.functions.len(), start.records.len(), "export members")?;
+    let mut members = LinearGuard::new(
+        Vec::<Member<'_>>::try_with_capacity(count)
+            .map_err(|cause| ExportError::Allocation { what: "export members", cause })?,
+        move |v| v.drop_with(alloc));
     for f in program.functions {
         members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     }
-    for (symbol, record) in start.views() {
+    for result in start.try_views() {
+        let (symbol, record) = result?;
         members.push(Member { symbol, record, tier: None });
     }
     // The native image (native_merge.rs): its libraries first, as header / `.dynamic` room depends on them.
@@ -760,7 +767,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         start.entry,
         program.profile,
         plan,
-        room.saturating_add(ver_tail),
+        room.checked_add(ver_tail).ok_or(ExportError::TooLarge { what: "unwind and producer", len: u64::MAX })?,
         tls_plan,
         init_plan,
         platform.is_x86_64(),
@@ -854,7 +861,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &[],
                 #[cfg(not(feature = "native"))]
                 0,
-            );
+            )?;
             let aux_digest = if capture_slots {
                 macho::macho_aux_digest(&eh, program.symbol_names, program.name, alloc)
             } else {
@@ -922,7 +929,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &[],
                 #[cfg(not(feature = "native"))]
                 0,
-            );
+            )?;
             let mut observed = ObservedImageSink {
                 sink,
                 observe: |image: &OutputImage<'_, S::Error>, len| capture(image, len, [0; 32], bound, eh.functions),
@@ -951,7 +958,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             #[cfg(feature = "native")]
             drop(natives);
             let arch = pe::PeArch::of_platform(platform).ok_or(ExportError::UnsupportedPlatform)?;
-            let bound = count_bound_imports(&laid, platform, false, &[], 0);
+            let bound = count_bound_imports(&laid, platform, false, &[], 0)?;
             let mut observed = ObservedImageSink {
                 sink,
                 observe: |image: &OutputImage<'_, S::Error>, len| capture(image, len, [0; 32], bound, 0),
@@ -1045,7 +1052,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     );
     let tls_init_sym = tls_init_rec.as_ref().map(|(sym, _)| *sym);
     let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, exported_symbols), move |v| v.drop_with(alloc),
+        sorted_export_symbols(program.exports, exported_symbols)?, move |v| v.drop_with(alloc),
     );
     let init_plan = InitPlan::for_export(program, tls_init_sym, platform, sections, pinned_exports.as_slice())?;
     let layout_entry = exported_symbols
@@ -1059,7 +1066,11 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
         .or(tls_init_sym)
         .ok_or(ExportError::NoEntry { symbol: main_of(program.entry) })?;
 
-    let mut members = LinearGuard::new(Vec::<Member<'_>>::with_capacity(program.functions.len() + usize::from(tls_init_rec.is_some())), move |v| v.drop_with(alloc));
+    let count = combined_count::<Member<'_>>(program.functions.len(), usize::from(tls_init_rec.is_some()), "export members")?;
+    let mut members = LinearGuard::new(
+        Vec::<Member<'_>>::try_with_capacity(count)
+            .map_err(|cause| ExportError::Allocation { what: "export members", cause })?,
+        move |v| v.drop_with(alloc));
     for f in program.functions {
         members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     }
@@ -1139,7 +1150,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
         layout_entry,
         program.profile,
         plan,
-        room.saturating_add(ver_tail),
+        room.checked_add(ver_tail).ok_or(ExportError::TooLarge { what: "unwind and producer", len: u64::MAX })?,
         tls_plan,
         init_plan,
         platform.is_x86_64(),
@@ -1218,14 +1229,24 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
             // macOS C ABI: Apple's `dlsym(handle, c_name)` always prepends `_` when searching
             // `LC_DYLD_EXPORTS_TRIE`, so every exported C symbol name gets a single leading `_`.
-            let mut prefixed_names = LinearGuard::new(Vec::<String>::with_capacity(resolved.len()), move |v| v.drop_with_alloc_elems(alloc));
+            let mut prefixed_names = LinearGuard::new(
+                Vec::<String>::try_with_capacity(resolved.len())
+                    .map_err(|cause| ExportError::Allocation { what: "export names", cause })?,
+                move |v| v.drop_with_alloc_elems(alloc));
             for &(c_name, _, _) in resolved.iter() {
-                let mut s = String::with_capacity(c_name.len().saturating_add(1));
+                let len = c_name.len().checked_add(1).ok_or(ExportError::TooLarge {
+                    what: "prefixed export name", len: u64::MAX,
+                })?;
+                let mut s = String::try_with_capacity(len)
+                    .map_err(|cause| ExportError::Allocation { what: "prefixed export name", cause })?;
                 s.push('_');
                 s.push_str(c_name);
                 prefixed_names.push(s);
             }
-            let mut macho_exports = LinearGuard::new(Vec::<macho::DylibExport<'_>>::with_capacity(resolved.len()), move |v| v.drop_with(alloc));
+            let mut macho_exports = LinearGuard::new(
+                Vec::<macho::DylibExport<'_>>::try_with_capacity(resolved.len())
+                    .map_err(|cause| ExportError::Allocation { what: "Mach-O exports", cause })?,
+                move |v| v.drop_with(alloc));
             for (name, &(_, at, _)) in prefixed_names.iter().zip(resolved.iter()) {
                 macho_exports.push(macho::DylibExport { name: name.as_bytes(), at });
             }
@@ -1260,7 +1281,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
                 &[],
                 #[cfg(not(feature = "native"))]
                 0,
-            );
+            )?;
             (eh.functions, identity, bound)
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
@@ -1323,7 +1344,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
                 &[],
                 #[cfg(not(feature = "native"))]
                 0,
-            );
+            )?;
             (eh.functions, identity, bound)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => {
@@ -1349,7 +1370,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
                 runner,
                 &mut times,
             )?;
-            let bound = count_bound_imports(&laid, platform, true, &[], 0);
+            let bound = count_bound_imports(&laid, platform, true, &[], 0)?;
             (unwind_fns, identity, bound)
         }
     };
@@ -1358,11 +1379,28 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     })
 }
 
+fn combined_count<T>(a: usize, b: usize, what: &'static str) -> Result<usize, ExportError> {
+    let count = a.checked_add(b).ok_or(ExportError::TooLarge { what, len: u64::MAX })?;
+    core::alloc::Layout::array::<T>(count)
+        .map(|_| count)
+        .map_err(|_| ExportError::TooLarge { what, len: usize_to_u64(count) })
+}
+
+#[cfg(test)]
+#[test]
+fn combined_count_rejects_count_and_allocation_overflow() {
+    assert!(combined_count::<u8>(usize::MAX, 1, "count").is_err());
+    assert!(combined_count::<Symbol>(usize::MAX / 2, 0, "layout").is_err());
+    assert_eq!(combined_count::<Symbol>(1, 2, "layout"), Ok(3));
+}
+
 fn sorted_export_symbols(
     exports: &[CExport<'_>],
     exported_symbols: &[(&str, Symbol)],
-) -> Vec<Symbol> using alloc: Alloc<'_> {
-    let mut symbols = Vec::with_capacity(exports.len().saturating_add(exported_symbols.len()));
+) -> Result<Vec<Symbol>, ExportError> using alloc: Alloc<'_> {
+    let count = combined_count::<Symbol>(exports.len(), exported_symbols.len(), "export symbols")?;
+    let mut symbols = Vec::try_with_capacity(count)
+        .map_err(|cause| ExportError::Allocation { what: "export symbols", cause })?;
     for export in exports {
         symbols.push(export.symbol);
     }
@@ -1371,7 +1409,7 @@ fn sorted_export_symbols(
     }
     symbols.sort_unstable();
     dedup_by(&mut symbols, |a, b| a == b);
-    symbols
+    Ok(symbols)
 }
 
 fn summarize_exported(
@@ -1386,6 +1424,10 @@ fn summarize_exported(
     identity: [u8; 16],
 ) -> Result<Exported, ExportError> {
     let panics = panics_of(panic, eh_functions);
+    // Every report counter is bounded by the total number of placements.
+    u32::try_from(laid.placed.len()).map_err(|cause| ExportError::Integer {
+        cause, what: "placement count", len: usize_to_u64(laid.placed.len()),
+    })?;
     let (mut functions, mut fast, mut optimized, mut made) = (0u32, 0u32, 0u32, 0u32);
     let mut folded = 0u32;
     for p in laid.placed.iter() {
@@ -2078,7 +2120,7 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
 
     for &idx in order.iter() {
         let Some(&(symbol, record)) = changed.get(idx) else {
-            continue;
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::ImageMismatch));
         };
         let Some(slot_idx) = prev_slots.slot_index(symbol) else {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }));
@@ -2149,6 +2191,12 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
         let Some(next_total) = total_staging.checked_add(write_len) else {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
         };
+        // The writes must be disjoint ranges of this image, even for growing slots.
+        if next_total > prev_binary.len()
+            || crate::inplace_patch::image_range(prev_binary, prev_slot.at, write_len_u64).is_none()
+        {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::ImageMismatch));
+        }
         total_staging = next_total;
         splits.push(total_staging);
         let raw_digest = hash_raw_record(record.bytes());
@@ -2233,7 +2281,9 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
     patches.sort_unstable_by_key(|p| p.file_offset);
     for win in patches.as_slice().windows(2) {
         if let [a, b] = *win {
-            if a.file_offset == b.file_offset {
+            if a.file_offset == b.file_offset
+                || a.file_offset.checked_add(a.slot_cap).is_none_or(|end| end > b.file_offset)
+            {
                 return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: a.symbol }));
             }
         }
@@ -2303,6 +2353,9 @@ fn summarize_incremental(
 ) -> Result<Exported, ExportError> {
     let functions = u32::try_from(tiers.len())
         .map_err(|cause| ExportError::Integer { cause, what: "function count", len: usize_to_u64(tiers.len()) })?;
+    u32::try_from(slots.slots().len()).map_err(|cause| ExportError::Integer {
+        cause, what: "slot count", len: usize_to_u64(slots.slots().len()),
+    })?;
     let mut fast = 0u32;
     let mut optimized = 0u32;
     for tier in tiers {

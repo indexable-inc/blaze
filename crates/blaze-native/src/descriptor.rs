@@ -135,12 +135,12 @@ pub enum DescriptorError {
 pub struct Names<'r> {
     /// From `name_at` to the end of its file-backed segment.
     table: &'r [u8],
-    count: u32,
+    count: usize,
 }
 
 impl<'r> Names<'r> {
     pub fn len(&self) -> usize {
-        self.count as usize
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
@@ -157,8 +157,8 @@ impl<'r> Names<'r> {
             return None;
         }
         let row = self.table.get(i.checked_mul(NAME_ROW_LEN as usize)?..)?;
-        let offset = u32::from_le_bytes(row.get(..4)?.try_into().ok()?) as usize;
-        let len = u32::from_le_bytes(row.get(4..8)?.try_into().ok()?) as usize;
+        let offset = usize::try_from(u32::from_le_bytes(row.get(..4)?.try_into().ok()?)).ok()?;
+        let len = usize::try_from(u32::from_le_bytes(row.get(4..8)?.try_into().ok()?)).ok()?;
         Some(offset..offset.checked_add(len)?)
     }
 }
@@ -171,8 +171,12 @@ const SEGMENT_LEN: usize = 72;
 const SECTION_LEN: usize = 80;
 
 fn u32_at(b: &[u8], at: usize, what: &'static str) -> Result<u32, DescriptorError> {
-    let bytes = b.get(at..at + 4).ok_or(DescriptorError::Truncated { what, at: at as u64 })?;
+    let bytes = b.get(at..).and_then(|tail| tail.get(..4)).ok_or(DescriptorError::Truncated { what, at: at as u64 })?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn index_at(b: &[u8], at: usize, what: &'static str) -> Result<usize, DescriptorError> {
+    usize::try_from(u32_at(b, at, what)?).map_err(|_| DescriptorError::Truncated { what, at: at as u64 })
 }
 
 fn u64_at(b: &[u8], at: usize, what: &'static str) -> Result<u64, DescriptorError> {
@@ -180,7 +184,7 @@ fn u64_at(b: &[u8], at: usize, what: &'static str) -> Result<u64, DescriptorErro
 }
 
 fn name16(b: &[u8], at: usize, want: &[u8]) -> bool {
-    match b.get(at..at + 16) {
+    match b.get(at..).and_then(|tail| tail.get(..16)) {
         Some(field) => {
             let end = field.iter().position(|&c| c == 0).unwrap_or(16);
             &field[..end] == want
@@ -202,18 +206,18 @@ fn each_command<T>(
         return Err(DescriptorError::NotDylib);
     }
     let ncmds = u32_at(file, 16, "the Mach-O header")?;
-    let size = u32_at(file, 20, "the Mach-O header")? as usize;
+    let size = index_at(file, 20, "the Mach-O header")?;
     let file = HEADER_LEN.checked_add(size).and_then(|end| file.get(..end))
         .ok_or(DescriptorError::Truncated { what: "the load commands", at: HEADER_LEN as u64 })?;
     let mut at = HEADER_LEN;
     for _ in 0..ncmds {
         let cmd = u32_at(file, at, "a load command")?;
-        let size = u32_at(file, at + 4, "a load command")? as usize;
+        let size = index_at(file, at + 4, "a load command")?;
         if size < 8 || size > file.len() - at {
             return Err(DescriptorError::Truncated { what: "a load command", at: at as u64 });
         }
         if cmd == LC_SEGMENT_64 && (size < SEGMENT_LEN
-            || u32_at(file, at + 64, "a segment command")? as usize > (size - SEGMENT_LEN) / SECTION_LEN)
+            || index_at(file, at + 64, "a segment command")? > (size - SEGMENT_LEN) / SECTION_LEN)
         {
             return Err(DescriptorError::Truncated { what: "a segment and its sections", at: at as u64 });
         }
@@ -223,6 +227,18 @@ fn each_command<T>(
         at += size;
     }
     Ok(None)
+}
+
+/// Translate a segment-relative byte offset for either format. The returned
+/// pair bounds the remaining file-backed bytes, even on a narrower host.
+fn segment_range(file: &[u8], base: u64, size: u64, delta: u64, what: &'static str) -> Result<(usize, usize), DescriptorError> {
+    let err = DescriptorError::Truncated { what, at: base };
+    let end = usize::try_from(base.checked_add(size).ok_or(err)?).map_err(|_| err)?;
+    let off = usize::try_from(base.checked_add(delta).ok_or(err)?).map_err(|_| err)?;
+    if off >= end || end > file.len() {
+        return Err(DescriptorError::Truncated { what, at: off as u64 });
+    }
+    Ok((off, end))
 }
 
 /// The file offset of image address `at` (an address inside some segment's file bytes).
@@ -237,17 +253,11 @@ fn file_offset(file: &[u8], at: u64, what: &'static str) -> Result<(usize, usize
         if at < vmaddr || at - vmaddr >= filesize {
             return Ok(None);
         }
-        let err = DescriptorError::Truncated { what, at: fileoff };
         let vmsize = u64_at(file, c + 32, "a segment command")?;
         if filesize > vmsize || vmaddr.checked_add(vmsize).is_none() {
             return Err(DescriptorError::Unmapped { what, at });
         }
-        let end = usize::try_from(fileoff.checked_add(filesize).ok_or(err)?).map_err(|_| err)?;
-        let off = (fileoff + (at - vmaddr)) as usize; // strictly below the checked end
-        if end > file.len() {
-            return Err(DescriptorError::Truncated { what, at: off as u64 });
-        }
-        Ok(Some((off, end)))
+        segment_range(file, fileoff, filesize, at - vmaddr, what).map(Some)
     })?;
     found.ok_or(DescriptorError::Unmapped { what, at })
 }
@@ -258,21 +268,24 @@ fn file_offset(file: &[u8], at: u64, what: &'static str) -> Result<(usize, usize
 pub fn read(file: &[u8], platform: Platform) -> Result<(Descriptor, Names<'_>), DescriptorError> {
     match platform {
         Platform::MacosArm64 => {}
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => return so::read(file),
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => {
+            let (off, header) = so::locate(file)?;
+            return descriptor_at(file, off, |at, what| so::file_offset(&header, at, what));
+        }
     }
     // `__DATA,__data`'s address: the descriptor is its first 48 bytes (layout.rs).
     let data = each_command(file, |c, cmd| {
         if cmd != LC_SEGMENT_64 || !name16(file, c + 8, b"__DATA") {
             return Ok(None);
         }
-        let nsects = u32_at(file, c + 64, "a segment command")? as usize;
+        let nsects = index_at(file, c + 64, "a segment command")?;
         for k in 0..nsects {
             let s = c + SEGMENT_LEN + k * SECTION_LEN;
             if name16(file, s, b"__data") && name16(file, s + 16, b"__DATA") {
                 if u64_at(file, s + 40, "a section")? < LEN {
                     return Err(DescriptorError::Truncated { what: "the descriptor section", at: s as u64 });
                 }
-                return Ok(Some((u64_at(file, s + 32, "a section")?, u32_at(file, s + 48, "a section")? as usize)));
+                return Ok(Some((u64_at(file, s + 32, "a section")?, index_at(file, s + 48, "a section")?)));
             }
         }
         Ok(None)
@@ -305,10 +318,12 @@ fn descriptor_at<'f>(
     }
     let (names_off, end) = map(d.name_at, "the names table")?;
     let table = file.get(names_off..end).ok_or(DescriptorError::Truncated { what: "the names table", at: names_off as u64 })?;
-    if d.words as usize > table.len() / NAME_ROW_LEN as usize {
-        return Err(DescriptorError::Truncated { what: "the names table rows", at: names_off as u64 });
+    let rows_err = DescriptorError::Truncated { what: "the names table rows", at: names_off as u64 };
+    let count = usize::try_from(d.words).map_err(|_| rows_err)?;
+    if count > table.len() / NAME_ROW_LEN as usize {
+        return Err(rows_err);
     }
-    let names = Names { table, count: d.words };
+    let names = Names { table, count };
     // The writer packs the strings after the rows. Reject aliases that would
     // multiply the bytes hashed by consumers of the name list.
     let mut text = names.len() * NAME_ROW_LEN as usize;
@@ -324,6 +339,14 @@ fn descriptor_at<'f>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_mapping_checks_both_ends() {
+        let file = [0u8; 8];
+        assert_eq!(segment_range(&file, 4, 4, 3, "cell"), Ok((7, 8)));
+        assert_eq!(segment_range(&file, 4, 4, 4, "cell"), Err(DescriptorError::Truncated { what: "cell", at: 8 }));
+        assert_eq!(segment_range(&file, u64::MAX, 1, 0, "cell"), Err(DescriptorError::Truncated { what: "cell", at: u64::MAX }));
+    }
 
     /// The descriptor's bytes read back as written; BNL1 is refused by its tag, another tag by
     /// its value. Prints "descriptor: BNL2 round-trips in 48 bytes; BNL1 refused as Old".

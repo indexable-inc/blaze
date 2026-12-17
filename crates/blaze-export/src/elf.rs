@@ -28,9 +28,9 @@ use blaze_native::image::{Image, Region};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{String, Vec};
 
-use crate::bytes::{self, u64_of, up, usize_of};
+use crate::bytes;
 use crate::eh_out::EhSections;
-use crate::error::ExportError;
+use crate::error::{ExportError, u64_of, up, usize_of};
 use crate::input::{DEFAULT_PRODUCER, ElfLinkMode, Platform};
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
 #[cfg(feature = "native")]
@@ -421,22 +421,23 @@ pub(crate) fn tls_root_offset_for(arch: ElfArch, natives: Option<&Image<'_>>) ->
     if c_memsz > 1 << 32 {
         return Err(MergeError::TooLarge { what: "native TLS template", len: c_memsz });
     }
-    Ok(tls_root_offset_for_template(arch, c_memsz, align))
+    let overflow = MergeError::TooLarge { what: "native TLS root", len: c_memsz };
+    let root = c_memsz.checked_next_multiple_of(8).ok_or(overflow)?;
+    match arch {
+        ElfArch::Aarch64 => align.checked_add(root).ok_or(overflow),
+        ElfArch::X86_64 => {
+            let total = root.checked_add(TLS_ROOT_MEMSZ)
+                .and_then(|n| n.checked_next_multiple_of(align)).ok_or(overflow)?;
+            Ok(root.wrapping_sub(total)) // Negative TP displacement in two's complement.
+        }
+    }
 }
 
 #[cfg(not(feature = "native"))]
 pub(crate) fn tls_root_offset_without_native(arch: ElfArch) -> u64 {
-    tls_root_offset_for_template(arch, 0, TLS_ROOT_ALIGN)
-}
-
-fn tls_root_offset_for_template(arch: ElfArch, c_memsz: u64, align: u64) -> u64 {
-    let root_in_block = up(c_memsz, 8);
     match arch {
-        ElfArch::Aarch64 => align + root_in_block,
-        ElfArch::X86_64 => {
-            let total = up(root_in_block + TLS_ROOT_MEMSZ, align);
-            0u64.wrapping_sub(total).wrapping_add(root_in_block)
-        }
+        ElfArch::Aarch64 => TLS_ROOT_ALIGN,
+        ElfArch::X86_64 => 0u64.wrapping_sub(TLS_ROOT_MEMSZ.next_multiple_of(TLS_ROOT_ALIGN)),
     }
 }
 
@@ -846,10 +847,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let has_data = !laid.data.is_empty() || laid.zero_len > 0;
     let konst_len = u64_of(laid.konst.len(), "the const region")?;
     let data_len = u64_of(laid.data.len(), "the data region")?;
-    let const_mem = up(konst_len, page);
+    let const_mem = up(konst_len, page)?;
     let mut file_end = laid.const_at + const_mem;
     if !laid.data.is_empty() {
-        file_end = laid.data_at + up(data_len, page);
+        file_end = laid.data_at + up(data_len, page)?;
     }
     #[cfg(feature = "native")]
     let mut vm_end = laid.end;
@@ -866,10 +867,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         if m.end > 1 << 32 || m.text_at > m.data_at || m.data_at > m.end || m.file_end > m.end {
             return Err(ExportError::TooLarge { what: "ELF native load range", len: m.end });
         }
-        native_file = up(file_end, page);
+        native_file = up(file_end, page)?;
         native_code_len = m.data_at - m.text_at;
         native_data_filesz = m.file_end.saturating_sub(m.data_at);
-        file_end = up(native_file + native_code_len + native_data_filesz, page);
+        file_end = up(native_file + native_code_len + native_data_filesz, page)?;
         vm_end = m.end;
     }
     let meta_off = file_end;
@@ -966,9 +967,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         dynstr_at = u64_of(meta.len(), "meta offset")?;
         dynstr_len = u64_of(dynstr.len(), "DT_STRSZ")?;
         meta.extend_from_slice(&dynstr);
-        bytes::pad(&mut meta, 8);
+        bytes::pad(&mut meta, 8).ok_or(bad_range)?;
         hash_at = u64_of(meta.len(), "meta offset")?;
-        let total_syms = export_sym_base.saturating_add(exports.len());
+        let total_syms = export_sym_base.checked_add(exports.len()).ok_or(bad_range)?;
         let nbucket = u32_of(exports.len().max(1), "DT_HASH nbucket")?;
         let nsyms = u32_of(total_syms, "DT_HASH nchain")?;
         let mut buckets = LinearGuard::new(Vec::<u32>::with_capacity(usize_of(u64::from(nbucket), "DT_HASH nbucket")?), move |v| v.drop_with(alloc));
@@ -976,17 +977,12 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let mut chains = LinearGuard::new(Vec::<u32>::with_capacity(total_syms), move |v| v.drop_with(alloc));
         chains.resize(total_syms, 0);
         for (idx, exp) in exports.iter().enumerate() {
-            let sym_idx = export_sym_base.saturating_add(idx);
+            let sym_idx = export_sym_base + idx; // below total_syms
             let sym_idx_u32 = u32_of(sym_idx, "DT_HASH symbol index")?;
             let b = usize_of(u64::from(elf_sysv_hash(exp.name.as_bytes()) % nbucket), "DT_HASH bucket")?;
-            if let Some(&prev) = buckets.get(b) {
-                if let Some(chain_slot) = chains.get_mut(sym_idx) {
-                    *chain_slot = prev;
-                }
-            }
-            if let Some(bucket_slot) = buckets.get_mut(b) {
-                *bucket_slot = sym_idx_u32;
-            }
+            let bucket = buckets.get_mut(b).ok_or(bad_range)?;
+            *chains.get_mut(sym_idx).ok_or(bad_range)? = *bucket;
+            *bucket = sym_idx_u32;
         }
         bytes::u32(&mut meta, nbucket);
         bytes::u32(&mut meta, nsyms);
@@ -996,7 +992,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         for &c in chains.iter() {
             bytes::u32(&mut meta, c);
         }
-        bytes::pad(&mut meta, 8);
+        bytes::pad(&mut meta, 8).ok_or(bad_range)?;
     }
     let rela_at = u64_of(meta.len(), "meta offset")?;
     let got_at = laid.got_at;
@@ -1048,7 +1044,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                                     what: "a program import index",
                                     len: u64::from(import),
                                 })?;
-                                if direct_of_slice.get(idx).copied().flatten().is_some() {
+                                if direct_of_slice.get(idx).ok_or(ExportError::TooLarge {
+                                    what: "a program import index", len: u64::from(import),
+                                })?.is_some() {
                                     rel_c += 1;
                                 } else {
                                     bind_c += 1;
@@ -1108,7 +1106,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                             }
                         };
                         if let Some(target) = target_opt {
-                            slice[pos..pos + RELA_BYTES].copy_from_slice(&rela(f.at, rel_relative, target));
+                            slice.get_mut(pos..pos + RELA_BYTES).ok_or(bad_range)?.copy_from_slice(&rela(f.at, rel_relative, target));
                             pos += RELA_BYTES;
                         }
                     }
@@ -1130,13 +1128,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let block = first / RELA_BLOCK;
         // Relative entries preserve program fixup order. Use the prefix of this block
         // plus the relative fixups earlier in the block to locate the first GOT entry.
-        let before = prog_fixups[block * RELA_BLOCK..first].iter().filter(|fix| match fix.to {
+        let before = prog_fixups.get(block * RELA_BLOCK..first).ok_or(invalid)?.iter().filter(|fix| match fix.to {
             FixTo::Rebase { .. } => true,
             FixTo::Bind { import } => usize::try_from(import).ok()
                 .and_then(|idx| direct_of_slice.get(idx).copied().flatten()).is_some(),
         }).count();
-        let first_rela = rel_splits[block] + before * RELA_BYTES;
-        let rel_cells = &meta[rela_start_usize..rela_start_usize + prog_rel_total * RELA_BYTES];
+        let first_rela = *rel_splits.get(block).ok_or(invalid)? + before * RELA_BYTES;
+        let rel_cells = meta.get(rela_start_usize..rela_start_usize + prog_rel_total * RELA_BYTES).ok_or(invalid)?;
+        if laid.fn_got_count > prog_rel_total {
+            return Err(invalid);
+        }
         for k in 0..laid.fn_got_count {
             let at = first_rela + k * RELA_BYTES;
             let cell = rel_cells.get(at..at + RELA_BYTES).ok_or(invalid)?;
@@ -1155,7 +1156,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     #[cfg(feature = "native")]
     if let Some(m) = native {
         for &(at, target) in m.relative.iter() {
-            meta[cur_rela..cur_rela + RELA_BYTES].copy_from_slice(&rela(at, rel_relative, target));
+            meta.get_mut(cur_rela..cur_rela + RELA_BYTES).ok_or(bad_range)?.copy_from_slice(&rela(at, rel_relative, target));
             cur_rela += RELA_BYTES;
         }
     }
@@ -1185,7 +1186,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
                             };
                             let sym = u64::from(row) + 1;
-                            slice[pos..pos + RELA_BYTES].copy_from_slice(&rela(f.at, (sym << 32) | kind, 0));
+                            slice.get_mut(pos..pos + RELA_BYTES).ok_or(bad_range)?.copy_from_slice(&rela(f.at, (sym << 32) | kind, 0));
                             pos += RELA_BYTES;
                         }
                     }
@@ -1205,13 +1206,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             let (info, addend) = match r.kind {
                 ElfRelaKind::Import { import, addend, got } => {
                     let kind = if got && addend == 0 { rel_glob_dat } else { rel_abs64 };
+                    if usize_of(u64::from(import), "ELF native import")? >= m.imports.len() {
+                        return Err(ExportError::TooLarge { what: "ELF native import", len: u64::from(import) });
+                    }
                     let sym = native_sym_base + u64::from(import);
                     ((sym << 32) | kind, addend.cast_unsigned())
                 }
                 ElfRelaKind::TlsDesc { offset } => (rel_tlsdesc, offset),
                 ElfRelaKind::TlsTpRel { offset } => (rel_tls_tprel, offset),
             };
-            meta[cur_rela..cur_rela + RELA_BYTES].copy_from_slice(&rela(r.at, info, addend));
+            meta.get_mut(cur_rela..cur_rela + RELA_BYTES).ok_or(bad_range)?.copy_from_slice(&rela(r.at, info, addend));
             cur_rela += RELA_BYTES;
         }
     }
@@ -1244,17 +1248,17 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 return Err(ExportError::Native(MergeError::Shape { what: "invalid native TLS template", at: c_tls.vaddr }));
             }
             let align = if has_rust_tls { c_tls.align.max(TLS_ROOT_ALIGN) } else { c_tls.align };
-            let memsz = if has_rust_tls { up(c_tls.memsz, 8) + TLS_ROOT_MEMSZ } else { c_tls.memsz };
+            let memsz = if has_rust_tls { up(c_tls.memsz, 8)? + TLS_ROOT_MEMSZ } else { c_tls.memsz };
             let filesz = c_tls.filesz;
             let (offset, vaddr) = if filesz == 0 {
                 (native_file + native_code_len, m.data_at)
             } else if c_tls.vaddr.is_multiple_of(align) {
-                (m.file_of(c_tls.vaddr, native_file), c_tls.vaddr)
+                (m.file_of(c_tls.vaddr, native_file).map_err(ExportError::Native)?, c_tls.vaddr)
             } else {
                 // Copy `.tdata` into read-only `meta` at an `align`-aligned offset so
                 // `p_vaddr % p_align == 0` and `p_offset % p_align == 0` always hold.
                 let align_usize = usize_of(align, "PT_TLS alignment")?;
-                bytes::pad(&mut meta, align_usize);
+                bytes::pad(&mut meta, align_usize).ok_or(bad_range)?;
                 let in_meta = u64_of(meta.len(), "meta offset")?;
                 let src_at = usize_of(c_tls.vaddr - m.text_at, "native .tdata offset")?;
                 let src_len = usize_of(filesz, "native .tdata length")?;
@@ -1396,7 +1400,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let native_missing = match (native.is_some(), has_native_text) {
         (true, true) => 0u64,
         (true, false) => 1u64,
-        (false, _) => 2u64,
+        (false, false) | (false, true) => 2u64,
     };
     #[cfg(not(feature = "native"))]
     let native_missing = 2;
@@ -1572,11 +1576,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             out.copy(native_file, m.bytes, runner)?;
             // RELA addends are in Elf64_Rela, so the file cells start at zero.
             for &(at, _) in m.relative.iter() {
-                out.copy(m.file_of(at, native_file), &[0; 8], runner)?;
+                out.copy(m.file_of(at, native_file).map_err(ExportError::Native)?, &[0; 8], runner)?;
             }
             for r in m.other.iter() {
                 let zeros = if matches!(r.kind, ElfRelaKind::TlsDesc { .. }) { &[0; 16][..] } else { &[0; 8][..] };
-                out.copy(m.file_of(r.at, native_file), zeros, runner)?;
+                out.copy(m.file_of(r.at, native_file).map_err(ExportError::Native)?, zeros, runner)?;
             }
         }
         out.copy(meta_off, &meta, runner)?;
