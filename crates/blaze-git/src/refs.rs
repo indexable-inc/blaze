@@ -51,12 +51,12 @@ fn parse_ref(bytes: &[u8], file: GitFile) -> Result<HeadFile<'_>, GitError> {
 
 /// Validate Git ref syntax, including one-level names such as HEAD.
 pub fn ref_name_safe(name: &str) -> bool {
-    name != "@"
-        && !name.ends_with('.')
+    crate::valid_worktree_path(name.as_bytes())
+        && name != "@"
         && !name.contains("..")
         && !name.contains("@{")
-        && !name.bytes().any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
-        && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+        && !name.bytes().any(|b| b <= b' ' || b == 127 || b"~^?*[".contains(&b))
+        && name.split('/').all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 pub(crate) fn valid_ref_name(name: &[u8]) -> bool {
@@ -71,7 +71,7 @@ pub fn parse_gitdir_file(bytes: &[u8]) -> Result<&str, GitError> {
     let target = first
         .strip_prefix("gitdir:")
         .map(|s| s.trim_start_matches(|c| c == ' ' || c == '\t'))
-        .filter(|s| !s.is_empty() && !s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')))
+        .filter(|s| !s.is_empty() && s.len() <= crate::MAX_PATH_BYTES && !s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')))
         .ok_or(GitError { file: GitFile::GitPointer, at: 0, kind: ErrorKind::Malformed })?;
     Ok(target)
 }
@@ -175,6 +175,9 @@ impl<'a> RepoConfig<'a> {
     pub fn upstream_ref(&self, alloc: Alloc<'a>) -> Option<UpstreamRef<'a>> {
         let remote = self.branch_remote.as_ref()?.0.as_str();
         let merge = self.branch_merge.as_ref()?.0.as_str();
+        if !valid_ref_name(merge.as_bytes()) || (remote != "." && !ref_name_safe(remote)) {
+            return None;
+        }
         let short_branch = merge.strip_prefix("refs/heads/").unwrap_or(merge);
         with alloc = alloc {
             let ref_path = if remote != "." && merge.starts_with("refs/heads/") {
@@ -273,21 +276,15 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
                     } else if let Some(b) = parse_bool(val) {
                         cfg.autocrlf = if b { AutoCrlf::True } else { AutoCrlf::False };
                     }
-                } else if key.eq_ignore_ascii_case(b"excludesfile") && !val.is_empty() && !val.contains(&0) {
-                    if let Ok(s) = core::str::from_utf8(val) {
-                        cfg.excludes_file = Some(config_string(s));
-                    }
+                } else if key.eq_ignore_ascii_case(b"excludesfile") {
+                    cfg.excludes_file = config_path(val);
                 }
             }
             Section::TargetBranch => {
                 if key.eq_ignore_ascii_case(b"remote") {
-                    if let Ok(s) = core::str::from_utf8(val) {
-                        cfg.branch_remote = Some(config_string(s));
-                    }
+                    cfg.branch_remote = config_path(val);
                 } else if key.eq_ignore_ascii_case(b"merge") {
-                    if let Ok(s) = core::str::from_utf8(val) {
-                        cfg.branch_merge = Some(config_string(s));
-                    }
+                    cfg.branch_merge = config_path(val);
                 }
             }
             Section::Other => {}
@@ -295,6 +292,16 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
     }
 
     cfg
+}
+
+fn config_path<'a>(val: &[u8]) -> Option<Guarded<'a, String>> using alloc: Alloc<'a> {
+    if val.is_empty() || val.len() > crate::MAX_PATH_BYTES || val.contains(&0) {
+        return None;
+    }
+    match core::str::from_utf8(val) {
+        Ok(s) => Some(config_string(s)),
+        Err(_) => None,
+    }
 }
 
 fn parse_branch_section(header: &[u8]) -> Option<&[u8]> {

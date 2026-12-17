@@ -189,7 +189,8 @@ impl fmt::Display for Unread<'_> {
 
 /// `bytes` read as JSON, then as a `T`, both in `alloc`.
 pub(crate) fn read_json<'a, T: FromValue<Alloc<'a>>>(bytes: &[u8], alloc: Alloc<'a>) -> Result<T, Unread<'a>> {
-    let value = blaze_json::read_in(bytes, blaze_json::Limits::DEFAULT, alloc).map_err(Unread::Json)?;
+    let limits = blaze_json::Limits { most_bytes: FILE_MOST as usize, ..blaze_json::Limits::DEFAULT };
+    let value = blaze_json::read_in(bytes, limits, alloc).map_err(Unread::Json)?;
     Cursor::root(&value, alloc).get().map_err(Unread::Shape)
 }
 
@@ -218,19 +219,56 @@ pub(crate) struct Whole<'a> {
     pub(crate) mode: u32,
 }
 
+/// Walk from the local root outward, never probing a child beneath a known link.
+/// Missing components are allowed for staging. Callers must control concurrent renames.
+pub(crate) fn reject_symlinks(path: &std::path::Path) -> std::io::Result<()> {
+    use std::{io::{Error, ErrorKind}, path::Component};
+    let invalid = || Error::new(ErrorKind::InvalidInput, "unsafe cache path component");
+    if path.as_os_str().len() > 32768 {
+        return Err(invalid());
+    }
+    let mut prefixes = blaze_own::FixedVec::<_, 256>::new();
+    for prefix in path.ancestors() {
+        match prefix.components().next_back() {
+            Some(Component::ParentDir) => return Err(invalid()),
+            Some(Component::Normal(name)) => {
+                if !name::valid_component(name.as_encoded_bytes()) {
+                    return Err(invalid());
+                }
+                prefixes.try_push(prefix).map_err(|_| invalid())?;
+            }
+            Some(Component::RootDir | Component::CurDir | Component::Prefix(_)) | None => {}
+        }
+    }
+    while let Some(prefix) = prefixes.pop() {
+        match std::fs::symlink_metadata(prefix) {
+            Ok(meta) if meta.is_symlink() => return Err(Error::new(ErrorKind::InvalidInput, "symlink in cache path")),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// The file at `path` read whole into `alloc`, at most `most` bytes; `None` when there is no
 /// such file. The mode is the opened file's own (no second lookup of the name).
 pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>) -> Result<Option<Whole<'a>>, FileWhy> {
     use std::io::Read;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    reject_symlinks(path).map_err(FileWhy::Io)?;
     let file = match std::fs::File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(FileWhy::Io(e)),
         Ok(file) => file,
     };
+    let metadata = file.metadata().map_err(FileWhy::Io)?;
+    if !metadata.is_file() {
+        return Err(FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected a regular cache file")));
+    }
     #[cfg(unix)]
-    let mode = file.metadata().map_err(FileWhy::Io)?.permissions().mode();
+    let mode = metadata.permissions().mode();
     let mut bytes = Vec::new_in(alloc);
     let mut chunk = [0u8; 8192];
     // One byte past the bound, so a file past it is seen to be.
@@ -260,7 +298,7 @@ pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>
 pub(crate) fn joined<'a>(dir: &std::path::Path, file: &str, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     use std::os::unix::ffi::OsStrExt;
     let dir = dir.as_os_str().as_bytes();
-    let mut out = Vec::with_capacity_in(dir.len() + 1 + file.len(), alloc);
+    let mut out = Vec::new_in(alloc);
     out.extend_from_slice(dir);
     if !dir.is_empty() && !dir.ends_with(b"/") {
         out.push(b'/');
@@ -482,6 +520,12 @@ fn env_text<'a>(env: Env<'_>, name: &'static str, alloc: Alloc<'a>) -> Result<Op
         Err(_) => Err(SettingsError::NotUtf8 { var: name }),
         Ok(None) => Ok(None),
         Ok(Some(value)) if value.is_empty() => Ok(None),
+        Ok(Some(value)) if value.len() > FILE_MOST as usize => Err(SettingsError::Name(BadName {
+            what: name,
+            name: name::cut_to("<redacted>"),
+            len: value.len(),
+            why: name::NameWhy::TooLong,
+        })),
         Ok(Some(value)) => Ok(Some(String::from_str_in(value, alloc))),
     }
 }
@@ -549,6 +593,7 @@ impl<'a> Settings<'a> {
     /// The settings of `root` and `env`, kept in `alloc`.
     pub fn read(root: &'a std::path::Path, env: Env<'_>, alloc: Alloc<'a>) -> Result<Settings<'a>, SettingsError<'a>> {
         let at = Place { dir: root, file: FILE };
+        reject_symlinks(root).map_err(|e| SettingsError::File { at, why: FileWhy::Io(e) })?;
         let form: FileForm<'a> = match read_whole(as_path(&joined(root, FILE, alloc)), FILE_MOST, alloc) {
             Err(why) => return Err(SettingsError::File { at, why }),
             Ok(None) => FileForm::absent(alloc),
@@ -629,6 +674,14 @@ impl<'a> Settings<'a> {
             Some(it) => Some(Signer::from_hex("the signing seed (BLAZE_CACHE_SIGNING_SEED)", &it).map_err(SettingsError::Seed)?),
         };
         let key_list = one("key_list (BLAZE_CACHE_KEY_LIST)", creds.key_list, env_text(env, "BLAZE_CACHE_KEY_LIST", alloc)?, &mut from)?;
+        if let Some(text) = key_list.as_ref() {
+            let path = std::path::Path::new(text.as_str());
+            if !name::valid_relative(text) {
+                let why = FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid key_list path"));
+                return Err(SettingsError::File { at: cat, why });
+            }
+            reject_symlinks(path).map_err(|e| SettingsError::File { at: cat, why: FileWhy::Io(e) })?;
+        }
         let root_name = form.root.unwrap_or_else(|| String::from_str_in("main", alloc));
         name::part("root", &root_name)?;
         Ok(Settings {

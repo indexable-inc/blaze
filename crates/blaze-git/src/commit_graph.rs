@@ -18,6 +18,9 @@ use crate::{
 
 const PARENT_NONE: u32 = 0x7000_0000;
 const EDGE_MASK: u32 = 0x8000_0000;
+pub(crate) const MAX_GRAPH_BYTES: usize = 512 << 20;
+const MAX_LAYERS: usize = 256; // One tip plus a u8 count of base layers.
+pub(crate) const MAX_PARENTS: usize = 65_536;
 
 /// One parsed `CGPH` v1 commit-graph layer, zero-copy over its mapped bytes.
 #[derive(Clone, Copy)]
@@ -79,6 +82,9 @@ impl<'b> CommitGraphLayer<'b> {
     /// Parse a single `CGPH` v1 file. `base_offset` is 0 for a monolithic graph or the sum of
     /// counts of lower layers in a split chain.
     pub fn parse(bytes: &'b [u8], base_offset: u32) -> Result<CommitGraphLayer<'b>, GitError> {
+        if bytes.len() > MAX_GRAPH_BYTES {
+            return Err(err(0, ErrorKind::BudgetExceeded));
+        }
         // 8-byte header + at least 1 sentinel chunk entry (12B) + 20-byte trailer.
         if bytes.len() < 8 + 12 + 20 || &bytes[..4] != b"CGPH" {
             return Err(err(0, ErrorKind::Malformed));
@@ -206,6 +212,10 @@ impl<'b> CommitGraphLayer<'b> {
                 }
                 let list_start = edge_cursor;
                 loop {
+                    // The first parent lives in CDAT, all others in EDGE.
+                    if edge_cursor - list_start >= (MAX_PARENTS - 1) * 4 {
+                        return Err(err(edge_start + edge_cursor, ErrorKind::BudgetExceeded));
+                    }
                     if edge_len - edge_cursor < 4 {
                         return Err(err(edge_start + edge_cursor, ErrorKind::Malformed));
                     }
@@ -388,6 +398,9 @@ pub(crate) struct OwnedCommitGraph<'a> {
 impl<'a> OwnedCommitGraph<'a> {
     pub(crate) fn parse(raw: Scratch<'a, Scratch<'a, u8>>) -> Result<Self, GitError>
     using alloc: Alloc<'a> {
+        if raw.len() > MAX_LAYERS {
+            return Err(err(7, ErrorKind::Malformed));
+        }
         let mut layouts = Scratch::with_capacity(raw.len());
         let total = {
             let mut slices = Scratch::with_capacity(raw.len());
@@ -425,12 +438,14 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
     /// Build from one or more ordered layers (oldest base layer first, newest tip layer last).
     pub fn from_layers(raw_layers: &[&'b [u8]], alloc: Alloc<'a>) -> Result<CommitGraph<'b, 'a>, GitError> {
         with alloc = alloc {
-            if raw_layers.len() > 256 {
+            if raw_layers.len() > MAX_LAYERS {
                 return Err(err(7, ErrorKind::Malformed));
             }
             let mut layers = guard(Vec::<CommitGraphLayer<'b>>::with_capacity(raw_layers.len()), alloc);
             let mut total = 0u32;
+            let mut remaining = MAX_GRAPH_BYTES;
             for (i, &raw) in raw_layers.iter().enumerate() {
+                remaining = remaining.checked_sub(raw.len()).ok_or_else(|| err(0, ErrorKind::BudgetExceeded))?;
                 let layer = CommitGraphLayer::parse(raw, total)?;
                 let (start, len) = layer.layout.base_hashes;
                 if len != i * 20 {
@@ -517,16 +532,19 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
 pub fn parse_graph_chain<'a>(bytes: &[u8]) -> Result<Guarded<'a, Vec<Oid>>, GitError>
     using alloc: Alloc<'a>
 {
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() > MAX_LAYERS * 42 {
         return Err(err(0, ErrorKind::Malformed));
     }
-    let mut out = guard(Vec::new(), alloc);
+    let mut out = guard(Vec::<Oid>::new(), alloc);
     let text = core::str::from_utf8(bytes).map_err(|_| err(0, ErrorKind::Malformed))?;
     for line in text.lines() {
-        if line.len() != 40 || out.0.len() >= 256 {
+        if line.len() != 40 || out.0.len() >= MAX_LAYERS {
             return Err(err(0, ErrorKind::Malformed));
         }
         let oid = Oid::parse_hex(line.as_bytes()).ok_or_else(|| err(0, ErrorKind::Malformed))?;
+        if out.0.contains(&oid) {
+            return Err(err(0, ErrorKind::Malformed));
+        }
         out.0.push(oid);
     }
     Ok(out)

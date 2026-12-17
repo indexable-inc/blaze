@@ -32,7 +32,7 @@ use crate::{
     guarded::{Guarded, Scratch, guard},
     pack_write::format_usize_dec,
     plant::GitEnginePlant,
-    slab::SlabPayload,
+    slab::{MAX_OBJECT_BYTES, SlabPayload},
     storage::{ObjectStore, Signature, ZERO_OID, encode_commit_into, git_tree_name_cmp, u16_le, u32_le, u64_le},
 };
 
@@ -118,7 +118,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 impl fmt::Display for B3Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hex = self.hex();
-        let s = core::str::from_utf8(&hex).expect("ascii hex");
+        let s = core::str::from_utf8(&hex).map_err(|_| fmt::Error)?;
         f.write_str(s)
     }
 }
@@ -126,7 +126,7 @@ impl fmt::Display for B3Id {
 impl fmt::Debug for B3Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hex = self.hex();
-        let s = core::str::from_utf8(&hex[..16]).expect("ascii hex");
+        let s = core::str::from_utf8(&hex[..16]).map_err(|_| fmt::Error)?;
         write!(f, "B3Id({s}..)")
     }
 }
@@ -188,6 +188,9 @@ pub const B3_TREE_HEADER_LEN: usize = 16;
 /// Layout: `mode u32 | name_off u32 | name_len u16 | pad u16 | child_b3 [u8; 32] | child_sha1 [u8; 20]`.
 pub const B3_TREE_ENTRY_LEN: usize = 64;
 
+// One decoded directory also needs sort indices and owned VFS entries.
+pub(crate) const MAX_TREE_ENTRIES: usize = 1 << 20;
+
 /// Borrowed input entry for encoding a canonical `B3Tree`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct B3TreeBuildEntry<'b> {
@@ -248,7 +251,8 @@ pub fn tree_name_valid(name: &[u8]) -> bool {
 }
 
 fn valid_tree_child(mode: u32, name: &[u8], b3: B3Id, sha1: Oid) -> bool {
-    tree_name_valid(name)
+    name.len() <= usize::from(u16::MAX)
+        && crate::valid_git_entry(name, mode)
         && !b3.is_zero()
         && sha1 != ZERO_OID
         && matches!(mode, 0o040000 | 0o100644 | 0o100755 | 0o120000 | 0o160000)
@@ -270,6 +274,9 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     out: &mut CapVec<u8>,
     plant: P,
 ) -> Result<DualId, GitError> using alloc: Alloc<'_> {
+    if entries.len() > MAX_TREE_ENTRIES {
+        return Err(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::BudgetExceeded });
+    }
     let count = u32::try_from(entries.len()).map_err(|_| GitError {
         file: GitFile::MerkleTree,
         at: 0,
@@ -347,7 +354,7 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     let total_bytes = entries.len().checked_mul(B3_TREE_ENTRY_LEN)
         .and_then(|n| n.checked_add(B3_TREE_HEADER_LEN))
         .and_then(|n| n.checked_add(names_total))
-        .filter(|&n| n <= isize::MAX as usize)
+        .filter(|&n| n <= MAX_OBJECT_BYTES)
         .ok_or(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::BudgetExceeded })?;
     out.clear();
     out.reserve(total_bytes);
@@ -423,6 +430,9 @@ impl<'b> B3TreeView<'b> {
             });
         }
         let count = u32_le(bytes, 0);
+        if count as usize > MAX_TREE_ENTRIES || bytes.len() > MAX_OBJECT_BYTES {
+            return Err(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::BudgetExceeded });
+        }
         let subtree_files = u32_le(bytes, 4);
         let subtree_bytes = u64_le(bytes, 8);
         let table_bytes = (count as usize).checked_mul(B3_TREE_ENTRY_LEN).ok_or(GitError {
@@ -543,8 +553,10 @@ impl<'b> B3TreeView<'b> {
                 kind: ErrorKind::Malformed,
             });
         }
-        let child_b3 = B3Id(self.bytes[off + 12..off + 44].try_into().expect("32 bytes"));
-        let child_sha1 = Oid(self.bytes[off + 44..off + 64].try_into().expect("20 bytes"));
+        let mut child_b3 = B3Id::ZERO;
+        child_b3.0.copy_from_slice(&self.bytes[off + 12..off + 44]);
+        let mut child_sha1 = ZERO_OID;
+        child_sha1.0.copy_from_slice(&self.bytes[off + 44..off + 64]);
         Ok(B3TreeEntry { mode, name: &self.bytes[name_start..name_end], child_b3, child_sha1 })
     }
 
@@ -739,6 +751,9 @@ pub fn encode_b3_commit_planted<P: Planted<GitEnginePlant>>(
         kind: ErrorKind::BudgetExceeded,
     })?;
 
+    if input.raw_git_commit.len() > MAX_OBJECT_BYTES {
+        return Err(GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
+    }
     let stripped_opt = if plant.has(GitEnginePlant::DropCommitExtraHeaders) {
         Some(strip_extra_commit_headers(input.raw_git_commit))
     } else {
@@ -747,7 +762,7 @@ pub fn encode_b3_commit_planted<P: Planted<GitEnginePlant>>(
     let git_body = stripped_opt.as_ref().map_or(input.raw_git_commit, |buf| buf.as_slice());
 
     let total = git_body.len().checked_add(B3_COMMIT_PREFIX_LEN + input.parent_b3s.len() * 32)
-        .filter(|&n| n <= isize::MAX as usize)
+        .filter(|&n| n <= MAX_OBJECT_BYTES)
         .ok_or(GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded })?;
     out.clear();
     out.reserve(total);
@@ -761,6 +776,31 @@ pub fn encode_b3_commit_planted<P: Planted<GitEnginePlant>>(
     canonical_id(ObjectKind::Commit, out.as_slice())
 }
 
+pub(crate) fn check_commit_size(
+    parent_count: usize,
+    author: Signature<'_>,
+    committer: Signature<'_>,
+    message: &str,
+) -> Result<(), GitError> {
+    let limit = GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded };
+    if parent_count > usize::from(u16::MAX) {
+        return Err(limit);
+    }
+    // Tree line, blank line, and one native ID plus Git parent line per parent.
+    let mut total = B3_COMMIT_PREFIX_LEN + 46 + 1 + parent_count * (32 + 48);
+    for (prefix, sig) in [("author ", author), ("committer ", committer)] {
+        // Six separator bytes and at most twenty bytes for a signed i64 timestamp.
+        total = total.saturating_add(prefix.len() + 6 + 20)
+            .saturating_add(sig.name.len())
+            .saturating_add(sig.email.len())
+            .saturating_add(sig.tz.len());
+    }
+    if total.saturating_add(message.len()) > MAX_OBJECT_BYTES {
+        return Err(limit);
+    }
+    Ok(())
+}
+
 /// Helper building a fresh `B3Commit` from structured fields into `out` and returning its [`DualId`].
 pub fn build_b3_commit(
     tree: DualId,
@@ -770,9 +810,7 @@ pub fn build_b3_commit(
     message: &str,
     out: &mut CapVec<u8>,
 ) -> Result<DualId, GitError> using alloc: Alloc<'_> {
-    if parents.len() > usize::from(u16::MAX) {
-        return Err(GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
-    }
+    check_commit_size(parents.len(), author, committer, message)?;
     let mut parent_sha1s = Scratch::with_capacity(parents.len());
     let mut parent_b3s = Scratch::with_capacity(parents.len());
     parent_sha1s.extend_from_iter(parents.iter().map(|p| p.sha1));
@@ -799,6 +837,9 @@ pub struct B3CommitView<'b> {
 
 impl<'b> B3CommitView<'b> {
     pub fn parse(bytes: &'b [u8]) -> Result<B3CommitView<'b>, GitError> {
+        if bytes.len() > MAX_OBJECT_BYTES {
+            return Err(GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
+        }
         if bytes.len() < B3_COMMIT_PREFIX_LEN {
             return Err(GitError {
                 file: GitFile::CommitObject(ZERO_OID),
@@ -826,7 +867,9 @@ impl<'b> B3CommitView<'b> {
 
     #[inline]
     pub fn tree_b3(&self) -> B3Id {
-        B3Id(self.bytes[0..32].try_into().expect("32 bytes"))
+        let mut tree = B3Id::ZERO;
+        tree.0.copy_from_slice(&self.bytes[..32]);
+        tree
     }
 
     #[inline]
@@ -840,7 +883,9 @@ impl<'b> B3CommitView<'b> {
             return None;
         }
         let off = B3_COMMIT_PREFIX_LEN + idx * 32;
-        Some(B3Id(self.bytes[off..off + 32].try_into().expect("32 bytes")))
+        let mut parent = B3Id::ZERO;
+        parent.0.copy_from_slice(&self.bytes[off..off + 32]);
+        Some(parent)
     }
 
     #[inline]
@@ -858,14 +903,18 @@ pub struct B3TagInput<'b> {
 }
 
 /// Encodes a canonical `B3Tag` record into `out` (cleared first) and returns its [`DualId`].
+/// If the record exceeds the object size limit, leaves `out` empty and returns [`DualId::ZERO`].
 pub fn encode_b3_tag(input: &B3TagInput<'_>, out: &mut CapVec<u8>) -> DualId using alloc: Alloc<'_> {
+    out.clear();
+    if input.raw_git_tag.len() > MAX_OBJECT_BYTES - B3_TAG_PREFIX_LEN {
+        return DualId::ZERO;
+    }
     let mut b3_h = blaze_blake3::Hasher::new_derive_key(TAG_DOMAIN);
     b3_h.update(&input.target_b3.0);
     b3_h.update(input.raw_git_tag);
     let b3 = B3Id(b3_h.finalize());
     let sha1 = oid_of(ObjectKind::Tag, input.raw_git_tag);
 
-    out.clear();
     out.reserve(B3_TAG_PREFIX_LEN + input.raw_git_tag.len());
     out.extend_from_slice(&input.target_b3.0);
     out.extend_from_slice(input.raw_git_tag);
@@ -880,6 +929,9 @@ pub struct B3TagView<'b> {
 
 impl<'b> B3TagView<'b> {
     pub fn parse(bytes: &'b [u8]) -> Result<B3TagView<'b>, GitError> {
+        if bytes.len() > MAX_OBJECT_BYTES {
+            return Err(GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
+        }
         if bytes.len() < B3_TAG_PREFIX_LEN || bytes[..B3_TAG_PREFIX_LEN] == [0u8; 32] {
             return Err(GitError {
                 file: GitFile::TagObject(ZERO_OID),
@@ -894,7 +946,9 @@ impl<'b> B3TagView<'b> {
 
     #[inline]
     pub fn target_b3(&self) -> B3Id {
-        B3Id(self.bytes[0..32].try_into().expect("32 bytes"))
+        let mut target = B3Id::ZERO;
+        target.0.copy_from_slice(&self.bytes[..32]);
+        target
     }
 
     #[inline]
@@ -906,6 +960,9 @@ impl<'b> B3TagView<'b> {
 /// Rebuild both identities from the canonical record, preserving the v1 DAG hash format.
 /// Git SHA-1 covers the verbatim body, including the references replaced by native IDs in BLAKE3.
 pub(crate) fn canonical_id(kind: ObjectKind, body: &[u8]) -> Result<DualId, GitError> {
+    if body.len() > MAX_OBJECT_BYTES {
+        return Err(GitError { file: GitFile::Slab, at: 0, kind: ErrorKind::BudgetExceeded });
+    }
     match kind {
         ObjectKind::Blob => Ok(blob_dual_id(body)),
         ObjectKind::Tree => {
@@ -1029,7 +1086,7 @@ pub trait DualObjectStore<'a> {
 
     /// Stores a raw blob payload, computing both `file_b3(raw)` and Git SHA-1.
     fn write_blob(&mut self, raw: &[u8]) -> Result<DualId, GitError> {
-        let id = blob_dual_id(raw);
+        let id = canonical_id(ObjectKind::Blob, raw)?;
         if !already_stored(self, id)? {
             self.write_raw_dual(id, ObjectKind::Blob, raw)?;
         }
@@ -1104,6 +1161,13 @@ pub trait DualObjectStore<'a> {
 
     /// Encodes and stores a canonical `B3Tag`.
     fn write_tag(&mut self, tag: &B3TagInput<'_>, alloc: Alloc<'a>) -> Result<DualId, GitError> {
+        if tag.raw_git_tag.len() > MAX_OBJECT_BYTES - B3_TAG_PREFIX_LEN {
+            return Err(GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
+        }
+        if tag.target_b3.is_zero() {
+            return Err(GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::Malformed });
+        }
+        crate::storage::parse_tag_body(ZERO_OID, tag.raw_git_tag)?;
         with alloc = alloc {
             let mut buf = Scratch::new();
             let id = encode_b3_tag(tag, &mut buf);
@@ -1248,9 +1312,10 @@ impl<'a> SimDualStore<'a> {
         };
         // Seed canonical empty tree so empty roots always resolve cleanly.
         with alloc = alloc {
-            let mut empty_buf = Scratch::new();
-            let empty_id = encode_b3_tree_into_planted(&[], &mut empty_buf, NoPlant).expect("empty tree");
-            store.write_raw_dual(empty_id, ObjectKind::Tree, &empty_buf).expect("canonical empty tree");
+            let id = empty_tree_dual();
+            let body = Scratch::from_slice_in(&[0u8; B3_TREE_HEADER_LEN], alloc);
+            store.by_b3.0.insert(id.b3, StoredDual { sha1: id.sha1, kind: ObjectKind::Tree, body });
+            store.sha1_index.0.insert(id.sha1, id.b3);
         }
         store
     }

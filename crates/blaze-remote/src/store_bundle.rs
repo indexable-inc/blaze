@@ -89,7 +89,7 @@ pub struct StoreBundleHeader {
     pub digest: ContentId,
 }
 
-/// Caller-enforced upper bounds checked BEFORE allocating during [`unpack_store_bundle`].
+/// Callers may tighten the default format limits before unpacking.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StoreBundleLimits {
     pub max_segments: u32,
@@ -226,6 +226,13 @@ fn pack_store_bundle_impl<A: Allocator + Copy>(
     name::part("target", meta.target)?;
     name::part("cfg", meta.cfg)?;
 
+    if segments.len() > SEGMENTS_MOST {
+        return Err(StoreBundleError::TooLarge {
+            what: "bundle segment count",
+            len: segments.len() as u64,
+            most: SEGMENTS_MOST as u64,
+        });
+    }
     // Validate every segment once, deduplicate by digest, and sort canonically ascending.
     let mut unique: Vec<(Described, usize), A> = Vec::try_with_capacity_in(segments.len(), alloc)?;
     for (idx, &raw_seg) in segments.iter().enumerate() {
@@ -247,17 +254,24 @@ fn pack_store_bundle_impl<A: Allocator + Copy>(
         }
         unique.as_mut_slice().sort_unstable_by_key(|(_, idx)| *idx);
     }
-    if unique.len() > SEGMENTS_MOST {
-        return Err(StoreBundleError::TooLarge {
-            what: "bundle segment count",
-            len: unique.len() as u64,
-            most: SEGMENTS_MOST as u64,
-        });
-    }
-
+    let mut total_raw_bytes = 0u64;
     let mut executable_len = 0u64;
     for &(described, idx) in unique.as_slice() {
         let raw_seg = segments[idx];
+        total_raw_bytes = total_raw_bytes.checked_add(raw_seg.len() as u64).ok_or(
+            StoreBundleError::TooLarge {
+                what: "bundle total raw bytes",
+                len: u64::MAX,
+                most: StoreBundleLimits::DEFAULT.max_total_raw_bytes,
+            },
+        )?;
+        if total_raw_bytes > StoreBundleLimits::DEFAULT.max_total_raw_bytes {
+            return Err(StoreBundleError::TooLarge {
+                what: "bundle total raw bytes",
+                len: total_raw_bytes,
+                most: StoreBundleLimits::DEFAULT.max_total_raw_bytes,
+            });
+        }
         let invalid_index = || StoreBundleError::Malformed {
             what: "BLPS index outside segment", at: described.index_at,
         };
@@ -286,28 +300,16 @@ fn pack_store_bundle_impl<A: Allocator + Copy>(
     out.try_extend_from_slice(&[0; MANIFEST_HEADER_LEN])?;
     out.try_extend_from_slice(&meta.namespace.0.to_le_bytes())?;
     out.try_extend_from_slice(&startup_segments.to_le_bytes())?;
-    let raw_at = out.len();
-    out.try_extend_from_slice(&[0; 8])?;
+    out.try_extend_from_slice(&total_raw_bytes.to_le_bytes())?;
     push_padded_64(out, meta.toolchain)?;
     push_padded_64(out, meta.target)?;
     push_padded_64(out, meta.cfg)?;
     out.try_extend_from_slice(&executable_len.to_le_bytes())?;
     out.resize(payload_at, 0);
     let mut seg_wire: Vec<u8, A> = Vec::new_in(alloc);
-    let mut total_raw_bytes: u64 = 0;
 
     for (index, &(described, seg_idx)) in unique.as_slice().iter().enumerate() {
         let digest = described.digest;
-        let raw_len = u64::try_from(segments[seg_idx].len()).map_err(|_| StoreBundleError::TooLarge {
-            what: "segment length",
-            len: u64::MAX,
-            most: SEGMENT_MOST,
-        })?;
-        total_raw_bytes = total_raw_bytes.checked_add(raw_len).ok_or(StoreBundleError::TooLarge {
-            what: "bundle total raw bytes",
-            len: u64::MAX,
-            most: u64::MAX,
-        })?;
         encoder
             .encode(segments[seg_idx], &mut seg_wire)
             .map_err(|error| StoreBundleError::Wire { segment: digest, error })?;
@@ -336,7 +338,6 @@ fn pack_store_bundle_impl<A: Allocator + Copy>(
         most: u64::from(u32::MAX),
     })?;
 
-    out.as_mut_slice()[raw_at..raw_at + 8].copy_from_slice(&total_raw_bytes.to_le_bytes());
     let header = UnifiedExtentManifest::encode(
         ExtentManifestMode::InlineStream,
         ManifestRole::StoreBundle,
@@ -428,18 +429,20 @@ fn check_expected(
 }
 
 fn check_limits(header: &StoreBundleHeader, limits: StoreBundleLimits) -> Result<(), StoreBundleError> {
-    if header.segment_count > limits.max_segments {
+    let max_segments = limits.max_segments.min(StoreBundleLimits::DEFAULT.max_segments);
+    let max_raw = limits.max_total_raw_bytes.min(StoreBundleLimits::DEFAULT.max_total_raw_bytes);
+    if header.segment_count > max_segments {
         return Err(StoreBundleError::TooLarge {
             what: "bundle segment count",
             len: u64::from(header.segment_count),
-            most: u64::from(limits.max_segments),
+            most: u64::from(max_segments),
         });
     }
-    if header.total_raw_bytes > limits.max_total_raw_bytes {
+    if header.total_raw_bytes > max_raw {
         return Err(StoreBundleError::TooLarge {
             what: "bundle total raw bytes",
             len: header.total_raw_bytes,
-            most: limits.max_total_raw_bytes,
+            most: max_raw,
         });
     }
     Ok(())
@@ -752,11 +755,13 @@ pub fn plan_missing_segment_ranges<A: Allocator + Copy>(
     coalesce_gap_bytes: u64,
     alloc: A,
 ) -> Result<RangePullPlan<A>, StoreBundleError> {
-    u32::try_from(dir.len()).map_err(|_| StoreBundleError::TooLarge {
-        what: "bundle segment count",
-        len: dir.len() as u64,
-        most: u64::from(u32::MAX),
-    })?;
+    if dir.len() > SEGMENTS_MOST {
+        return Err(StoreBundleError::TooLarge {
+            what: "bundle segment count",
+            len: dir.len() as u64,
+            most: SEGMENTS_MOST as u64,
+        });
+    }
     let mut ranges: Vec<CoalescedSegmentRange<A>, A> = Vec::new_in(alloc);
     let mut cached_segments: u32 = 0;
     let mut missing_segments: u32 = 0;
@@ -1104,7 +1109,6 @@ impl<A: Allocator + Copy> StreamBundleDecoder<A> {
         check_limits(&header, self.limits)?;
         // Reuse the payload buffer for the bounded prefix. No segment is emitted
         // before the same authenticated parse used by one-shot and range consumers.
-        self.seg_buf.try_reserve(header.prefix_len)?;
         self.seg_buf.try_extend_from_slice(&self.hdr_buf)?;
         self.header = Some(header);
         self.state = StreamState::Directory;
@@ -1594,6 +1598,21 @@ mod tests {
                 assert!(matches!(result, Err(StoreBundleError::TooLarge { what: "bundle total raw bytes", .. })));
             }
         }
+
+        // A caller cannot remove the format limits by passing integer maxima.
+        let loose = StoreBundleLimits { max_segments: u32::MAX, max_total_raw_bytes: u64::MAX };
+        let mut oversized = inspect_store_bundle(bundle.as_slice()).expect("bundle header");
+        oversized.total_raw_bytes = StoreBundleLimits::DEFAULT.max_total_raw_bytes + 1;
+        assert!(matches!(
+            validate_bundle_header(&oversized, None, loose),
+            Err(StoreBundleError::TooLarge { what: "bundle total raw bytes", .. })
+        ));
+        oversized.segment_count = StoreBundleLimits::DEFAULT.max_segments + 1;
+        oversized.total_raw_bytes = summary.total_raw_bytes;
+        assert!(matches!(
+            validate_bundle_header(&oversized, None, loose),
+            Err(StoreBundleError::TooLarge { what: "bundle segment count", .. })
+        ));
 
         // Size limit enforced BEFORE allocation.
         let tight = StoreBundleLimits { max_segments: 2, max_total_raw_bytes: summary.total_raw_bytes - 1 };

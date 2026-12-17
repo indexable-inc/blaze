@@ -113,7 +113,7 @@ mod lay {
     use blaze_own::{Alloc, Vec};
 
     use super::{Class, Publishable, publishable};
-    use crate::read::form::PAGE_ENTRIES_MOST;
+    use crate::read::form::{COUNT_MOST, PAGE_ENTRIES_MOST, ROWS_MOST};
     use crate::read::{PublishError, Sealed, publish_bound};
     use crate::segment::make;
     use crate::trust::Signer;
@@ -171,7 +171,7 @@ mod lay {
                     write!(f, " (tags {} and {}): the key misses an input of its value", tags.0, tags.1)
                 }
                 LayOutError::Layout { what, value } => write!(f, "a layout of {what} {value}: not one a reader takes"),
-                LayOutError::TooMany { records } => write!(f, "{records} records, past the {} a layout counts", u32::MAX),
+                LayOutError::TooMany { records } => write!(f, "{records} records, past the layout limit of {COUNT_MOST}"),
                 LayOutError::Seal(error) => write!(f, "{error}"),
                 LayOutError::Publish(error) => write!(f, "{error}"),
             }
@@ -196,7 +196,7 @@ mod lay {
         if !(1..=PAGE_ENTRIES_MOST).contains(&layout.page_entries) {
             return Err(LayOutError::Layout { what: "entries a page", value: u64::from(layout.page_entries) });
         }
-        if candidates.len() > u32::MAX as usize {
+        if candidates.len() > COUNT_MOST as usize {
             return Err(LayOutError::TooMany { records: candidates.len() as u64 });
         }
         // 1. Kept by the proof alone.
@@ -239,6 +239,10 @@ mod lay {
             let len = candidate.bytes.len() as u64;
             if !records.is_empty() && held.checked_add(len).is_none_or(|total| total > layout.segment_bytes) {
                 segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
+                // The current candidate already needs another manifest row.
+                if segments.len() >= ROWS_MOST as usize {
+                    return Err(LayOutError::Publish(PublishError::TooMany { segments: segments.len() as u64 + 1 }));
+                }
                 records.clear();
                 held = 0;
             }

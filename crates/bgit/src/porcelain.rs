@@ -22,7 +22,7 @@ use bstd::cli::Matches;
 use crate::{
     IoStreams,
     disk::{
-        BgitDiskStore, delete_ref_in_git, locate_git_dir, mirror_head_to_git,
+        BgitDiskStore, delete_ref_in_git, ensure_directory, locate_git_dir, mirror_head_to_git,
         mirror_overlay_objects_to_git, mirror_ref_to_git, open_or_infect, valid_ref_name,
         worktree_target, write_file_atomic,
     },
@@ -53,7 +53,9 @@ pub(crate) fn open_repo_from_cwd<'a>(
             format!("not a git or bgit repository (or any parent up to /): {}", cwd.display()),
         )
     })?;
-    if root.join(".bgit/VERSION").is_file() {
+    let version = root.join(".bgit/VERSION");
+    crate::check_file(&version).map_err(io::Error::other)?;
+    if version.try_exists()? {
         refresh_bgit_if_git_refs_newer(&root, false, alloc)?;
     }
     let store = open_or_infect(&root, alloc)?;
@@ -923,7 +925,9 @@ pub(crate) fn cmd_commit<'a>(
     }
 
     // Notify auto-merging downstream worktrees if this repo uses `bgit worktree`.
-    if repo_root.join(".bgit/worktrees.bgwt").is_file() {
+    let worktrees = repo_root.join(".bgit/worktrees.bgwt");
+    crate::check_file(&worktrees).map_err(io::Error::other)?;
+    if worktrees.try_exists()? {
         if let Some(full_ref) = current_head_ref(&store, alloc)? {
             drop(store);
             on_branch_merged(&repo_root, Some(full_ref.as_str()), "", true, false, alloc, io)?;
@@ -1686,6 +1690,16 @@ fn restore_paths_inner<'a>(
 // 9. `bgit rm` & 10. `bgit mv`
 // ============================================================================
 
+// A symlink is a tracked leaf, even if its destination is a directory.
+fn worktree_type(root: &Path, rel: &str) -> io::Result<Option<fs::FileType>> {
+    let path = if rel.is_empty() { root.to_path_buf() } else { worktree_target(root, rel)? };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn cmd_rm<'a>(
     matches: &Matches<'_, Alloc<'a>>,
     cwd: &Path,
@@ -1703,7 +1717,7 @@ pub(crate) fn cmd_rm<'a>(
     let mut filters = Vec::with_capacity(pos.len());
     for &p in pos {
         let rel = to_repo_relative(&repo_root, cwd, p)?;
-        if !recursive && repo_root.join(&rel).is_dir() {
+        if !recursive && worktree_type(&repo_root, &rel)?.is_some_and(|ty| ty.is_dir()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("not removing '{p}' recursively without -r"),
@@ -1775,8 +1789,7 @@ pub(crate) fn cmd_mv<'a>(
 
     let src_rel = to_repo_relative(&repo_root, cwd, src_raw)?;
     let mut dst_rel = to_repo_relative(&repo_root, cwd, dst_raw)?;
-    let dst_abs_check = repo_root.join(&dst_rel);
-    if dst_abs_check.is_dir() {
+    if worktree_type(&repo_root, &dst_rel)?.is_some_and(|ty| ty.is_dir()) {
         if let Some(fname) = Path::new(&src_rel).file_name() {
             dst_rel = if dst_rel.is_empty() {
                 fname.to_string_lossy().into_owned()
@@ -1788,17 +1801,22 @@ pub(crate) fn cmd_mv<'a>(
 
     let src_abs = worktree_target(&repo_root, &src_rel)?;
     let dst_abs = worktree_target(&repo_root, &dst_rel)?;
-    if !src_abs.exists() && !src_abs.is_symlink() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("bad source '{src_raw}'")));
-    }
-    if (dst_abs.exists() || dst_abs.is_symlink()) && !force {
+    let src_meta = fs::symlink_metadata(&src_abs)?;
+    if !force && worktree_type(&repo_root, &dst_rel)?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("destination '{dst_rel}' already exists (pass -f to overwrite)"),
         ));
     }
+    if !dst_abs.file_name().is_some_and(|name| {
+        blaze_git::git_name_allows_kind(name.as_encoded_bytes(), src_meta.is_file())
+    }) || index.get(&src_rel).is_some_and(|entry| {
+        !blaze_git::valid_entry_path(dst_rel.as_bytes(), entry.mode)
+    }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid move destination {dst_rel:?}")));
+    }
     if let Some(parent) = dst_abs.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_directory(parent)?;
     }
     fs::rename(&src_abs, &dst_abs)?;
 
@@ -2187,8 +2205,10 @@ fn stash_log_path(repo_root: &Path) -> PathBuf {
     repo_root.join(".bgit/stash.log")
 }
 
+const MAX_STASH_LOG: u64 = 16 * 1024 * 1024;
+
 fn read_stash_entries(repo_root: &Path) -> io::Result<Vec<(Oid, String)>> {
-    let raw = match fs::read_to_string(stash_log_path(repo_root)) {
+    let raw = match crate::read_bounded_text(&stash_log_path(repo_root), MAX_STASH_LOG) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -2304,8 +2324,16 @@ pub(crate) fn cmd_stash<'a>(
                 .map_err(|e| io::Error::other(format!("{e}")))?;
 
             let mut entries = read_stash_entries(&repo_root)?;
-            apply_single_ref_update(&mut store, &repo_root, "refs/stash", stash_oid, alloc)?;
             entries.insert(0, (stash_oid, label.lines().next().unwrap_or("").to_owned()));
+            // Only push grows the log. Budget the 40 hex digits, space and newline
+            // per entry before publishing the new stash ref.
+            let mut remaining = MAX_STASH_LOG as usize;
+            for (_, msg) in &entries {
+                remaining = remaining.checked_sub(msg.len().saturating_add(42)).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "stash log too large")
+                })?;
+            }
+            apply_single_ref_update(&mut store, &repo_root, "refs/stash", stash_oid, alloc)?;
             write_stash_entries(&repo_root, &entries)?;
 
             // Restore working tree & index cleanly back to HEAD.
@@ -2404,6 +2432,7 @@ pub(crate) fn cmd_stash<'a>(
     }
 }
 
+#[cfg(test)]
 #[test]
 fn stash_push_preserves_edits_after_rm_cached() {
     use std::alloc::Global;
@@ -2591,7 +2620,7 @@ pub(crate) fn cmd_clean<'a>(
     let index = load_index(&repo_root, alloc)?;
     let wt_files = walk_working_tree(&repo_root, include_ignored, alloc)?;
     for rel in wt_files {
-        if index.contains_key(&rel) {
+        if index.contains_key(&rel) || under_gitlink(&index, &rel) {
             continue;
         }
         if dry_run {
@@ -2761,7 +2790,9 @@ pub(crate) fn cmd_pull<'a>(
     };
 
     apply_single_ref_update(&mut store, &repo_root, &full_branch_ref, final_oid, alloc)?;
-    if repo_root.join(".bgit/worktrees.bgwt").is_file() {
+    let worktrees = repo_root.join(".bgit/worktrees.bgwt");
+    crate::check_file(&worktrees).map_err(io::Error::other)?;
+    if worktrees.try_exists()? {
         drop(store);
         on_branch_merged(
             &repo_root,

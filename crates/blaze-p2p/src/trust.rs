@@ -43,7 +43,7 @@ pub const MAX_STATEMENT_SIGNING_BYTES: usize =
 /// Typed errors returned when constructing trust policies or refusing untrusted artifacts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrustError {
-    /// Namespace was empty, exceeded [`MAX_NAMESPACE_LEN`], or was not valid UTF-8.
+    /// Namespace was not a bounded, canonical slash-separated UTF-8 name.
     InvalidNamespace,
     /// Policy `max_record_bytes` must be at least 1 byte.
     ZeroMaxRecordBytes,
@@ -75,7 +75,7 @@ impl fmt::Display for TrustError {
         match self {
             TrustError::InvalidNamespace => write!(
                 f,
-                "blaze-p2p::trust: namespace must be valid non-empty UTF-8 of at most {MAX_NAMESPACE_LEN} bytes"
+                "blaze-p2p::trust: expected a canonical relative UTF-8 namespace of at most {MAX_NAMESPACE_LEN} bytes"
             ),
             TrustError::ZeroMaxRecordBytes => {
                 f.write_str("blaze-p2p::trust: policy max_record_bytes must be non-zero")
@@ -128,14 +128,29 @@ pub fn namespace_hash(namespace: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
-fn validate_namespace(namespace: &[u8]) -> Result<u8, TrustError> {
+/// Names are signed byte-for-byte. Reject ambiguous components before hashing or signing.
+pub(crate) fn validate_namespace(namespace: &[u8]) -> Result<u8, TrustError> {
     if namespace.is_empty() || namespace.len() > MAX_NAMESPACE_LEN {
         return Err(TrustError::InvalidNamespace);
     }
-    if core::str::from_utf8(namespace).is_err() {
+    let name = core::str::from_utf8(namespace).map_err(|_| TrustError::InvalidNamespace)?;
+    if name.chars().any(|c| c.is_control() || c == '\\' || c == ':')
+        || name.split('/').any(|part| {
+            part.is_empty() || part == "." || part == ".." || part.trim() != part
+        })
+    {
         return Err(TrustError::InvalidNamespace);
     }
     u8::try_from(namespace.len()).map_err(|_| TrustError::InvalidNamespace)
+}
+
+// Both private buffers are immutable copies of validated UTF-8. Keep this display-only
+// conversion total and use an invalid name to signal an internal invariant violation.
+fn display_namespace(bytes: &[u8]) -> &str {
+    match core::str::from_utf8(bytes) {
+        Ok(name) => name,
+        Err(_) => "invalid: namespace UTF-8",
+    }
 }
 
 /// Encodes the canonical Ed25519 signing preimage for a `CodeRecord` statement into `out`.
@@ -245,7 +260,7 @@ impl SignedRecordStatement {
     #[inline]
     #[must_use]
     pub fn namespace_str(&self) -> &str {
-        core::str::from_utf8(self.namespace_bytes()).expect("validated statement namespace")
+        display_namespace(self.namespace_bytes())
     }
 
     /// Writes the exact canonical bytes signed by `ed25519_sig` into `out` and returns the length.
@@ -330,7 +345,7 @@ impl TrustedNamespacePolicy {
     #[inline]
     #[must_use]
     pub fn namespace_str(&self) -> &str {
-        core::str::from_utf8(self.namespace_bytes()).expect("validated policy namespace")
+        display_namespace(self.namespace_bytes())
     }
 
     /// Domain-separated 32-byte BLAKE3 hash of the policy's namespace.

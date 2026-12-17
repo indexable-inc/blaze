@@ -34,16 +34,19 @@ use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Scratch, Text, guard},
     objects::{TreeIter, parse_commit},
-    pack_write::{PackWriteOpts, format_usize_dec, UnpackStats, unpack_pack_into_store_planted, write_pack_from_store_planted},
+    pack_write::{PackWriteOpts, format_usize_dec, UnpackStats, unpack_pack_into_store_planted, write_pack_bounded},
     plant::GitEnginePlant,
     refs::valid_ref_name,
     storage::{
-        ObjectStore, RefTarget, RefUpdate, RefUpdateStatus, RepoStore, ZERO_OID, parse_tag,
+        ObjectStore, RefEntry, RefTarget, RefUpdate, RefUpdateStatus, RepoStore, ZERO_OID, parse_tag,
         peel_tag,
     },
 };
 
 pub const SERVER_AGENT: &[u8] = b"agent=blaze-git/1";
+
+// Bound control records separately from the (potentially much larger) pack.
+const MAX_CONTROL_BYTES: usize = 64 << 20;
 
 /// Framing mode for wire protocol advertisements.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +77,17 @@ impl WireLimits {
         most_pack_bytes: 2 << 30,
         pack: PackLimits::SHIPPED,
     };
+
+    fn bounded(self) -> Self {
+        Self {
+            most_objects: self.most_objects.min(Self::SHIPPED.most_objects),
+            most_wants: self.most_wants.min(Self::SHIPPED.most_wants),
+            most_haves: self.most_haves.min(Self::SHIPPED.most_haves),
+            most_commands: self.most_commands.min(Self::SHIPPED.most_commands),
+            most_pack_bytes: self.most_pack_bytes.min(Self::SHIPPED.most_pack_bytes),
+            pack: self.pack,
+        }
+    }
 
     fn pack_limits(self) -> PackLimits {
         PackLimits { most_objects: self.most_objects.min(self.pack.most_objects), ..self.pack }
@@ -140,6 +154,7 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
 ) -> Result<(), GitError> using alloc: Alloc<'a> {
     out.clear();
     boundary.clear();
+    let limits = limits.bounded();
     if wants.len() > limits.most_wants || haves.len() > limits.most_haves {
         return Err(wire_budget(0));
     }
@@ -277,6 +292,27 @@ fn write_sideband(band: u8, payload: &[u8], out: &mut CodecVec<u8, impl Allocato
     Ok(())
 }
 
+fn advertised_refs<'a, S: RepoStore<'a> + ?Sized>(
+    store: &S,
+    alloc: Alloc<'a>,
+) -> Result<Scratch<'a, RefEntry<'a>>, GitError> {
+    let mut refs = Scratch::new_in(alloc);
+    with alloc = alloc { store.list_refs_into("", &mut refs) }?;
+    if refs.len() > WireLimits::SHIPPED.most_commands {
+        return Err(wire_budget(0));
+    }
+    for r in &refs {
+        let valid_target = match &r.target {
+            RefTarget::Direct(oid) => *oid != ZERO_OID,
+            RefTarget::Symbolic(sym) => valid_ref_name(sym.as_str().as_bytes()),
+        };
+        if !valid_target || !valid_ref_name(r.name.as_str().as_bytes()) || r.peeled == Some(ZERO_OID) {
+            return Err(pkt_err(0));
+        }
+    }
+    Ok(refs)
+}
+
 fn wire_budget(at: usize) -> GitError {
     GitError { file: GitFile::Wire, at: at as u64, kind: ErrorKind::BudgetExceeded }
 }
@@ -332,6 +368,10 @@ impl UploadPackServer {
         plant: P,
     ) -> Result<(), GitError> {
         out.clear();
+        let limits = limits.bounded();
+        if request.len() > MAX_CONTROL_BYTES {
+            return Err(wire_budget(0));
+        }
         let mut lines = Lines::new(request);
         let mut command: Option<&[u8]> = None;
 
@@ -385,7 +425,7 @@ impl UploadPackServer {
                                 } else if t == b"unborn" {
                                     unborn = true;
                                 } else if let Some(pfx) = t.strip_prefix(b"ref-prefix ") {
-                                    if prefixes.len() >= limits.most_commands {
+                                    if prefixes.len() >= limits.most_commands || pfx.len() > crate::MAX_PATH_BYTES {
                                         return Err(wire_budget(lines.offset()));
                                     }
                                     prefixes.push(core::str::from_utf8(pfx).map_err(|_| pkt_err(lines.offset()))?);
@@ -478,18 +518,15 @@ impl UploadPackServer {
                     let mut effective_opts = pack_opts;
                     effective_opts.use_ofs_delta = pack_opts.use_ofs_delta && ofs_delta;
                     let mut pack_bytes = CodecVec::new_in(alloc);
-                    write_pack_from_store_planted(
+                    write_pack_bounded(
                         store,
                         &closure,
                         effective_opts,
                         alloc,
                         &mut pack_bytes,
                         plant,
+                        limits.most_pack_bytes,
                     )?;
-
-                    if pack_bytes.len() as u64 > limits.most_pack_bytes {
-                        return Err(wire_budget(lines.offset()));
-                    }
                     // Optional shallow-info section if `deepen` was requested.
                     if !shallow_oids.is_empty() {
                         pkt::data(b"shallow-info\n", out).map_err(|_| pkt_err(0))?;
@@ -528,10 +565,19 @@ impl UploadPackServer {
         if let Some(head) = head {
             match &head {
                 RefTarget::Direct(oid) => {
+                    if *oid == ZERO_OID {
+                        return Err(pkt_err(0));
+                    }
                     pkt::line(&[&oid.hex(), b" HEAD\n"], out).map_err(|_| pkt_err(0))?;
                 }
                 RefTarget::Symbolic(sym) => {
+                    if !valid_ref_name(sym.as_str().as_bytes()) {
+                        return Err(pkt_err(0));
+                    }
                     if let Some(resolved) = store.resolve_ref("HEAD")? {
+                        if resolved == ZERO_OID {
+                            return Err(pkt_err(0));
+                        }
                         if symrefs {
                             pkt::line(
                                 &[&resolved.hex(), b" HEAD symref-target:", sym.as_str().as_bytes(), b"\n"],
@@ -557,11 +603,7 @@ impl UploadPackServer {
             }
         }
 
-        let refs = with alloc = alloc {
-            let mut refs = Scratch::new();
-            store.list_refs_into("", &mut refs)?;
-            refs
-        };
+        let refs = advertised_refs(store, alloc)?;
         for r in refs.iter() {
             if !matches_prefix(r.name.as_str()) {
                 continue;
@@ -598,6 +640,9 @@ impl UploadPackServer {
                 line
             };
             pkt::data(&line, out).map_err(|_| pkt_err(0))?;
+            if out.len() + 4 > MAX_CONTROL_BYTES {
+                return Err(wire_budget(0));
+            }
         }
         pkt::flush(out).map_err(|_| pkt_err(0))?;
         Ok(())
@@ -638,11 +683,7 @@ impl ReceivePackServer {
             pkt::data(b"# service=git-receive-pack\n", out).map_err(|_| pkt_err(0))?;
             pkt::flush(out).map_err(|_| pkt_err(0))?;
         }
-        let refs = with alloc = alloc {
-            let mut refs = Scratch::new();
-            store.list_refs_into("", &mut refs)?;
-            refs
-        };
+        let refs = advertised_refs(store, alloc)?;
         let mut emitted = 0usize;
         for r in refs.iter() {
             let oid = match &r.target {
@@ -663,6 +704,9 @@ impl ReceivePackServer {
                     .map_err(|_| pkt_err(0))?;
             }
             emitted += 1;
+            if out.len() + 4 > MAX_CONTROL_BYTES {
+                return Err(wire_budget(0));
+            }
         }
         if emitted == 0 {
             pkt::line(&[&ZERO_OID.hex(), b" capabilities^{}\0", RECEIVE_CAPS, b"\n"], out)
@@ -694,6 +738,7 @@ impl ReceivePackServer {
         plant: P,
     ) -> Result<PushHandled, GitError> {
         out.clear();
+        let limits = limits.bounded();
         let mut lines = Lines::new(request);
         with alloc = alloc {
             let mut updates = Scratch::new();
@@ -707,7 +752,7 @@ impl ReceivePackServer {
                 match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
                     Pkt::Flush => break,
                     Pkt::Data(line) => {
-                        if updates.len() >= limits.most_commands || updates.len() >= u32::MAX as usize {
+                        if updates.len() >= limits.most_commands || lines.offset() > MAX_CONTROL_BYTES {
                             return Err(wire_budget(lines.offset()));
                         }
                         let (cmd_part, caps_part) = match line.iter().position(|&b| b == 0) {
@@ -927,6 +972,9 @@ impl WireClient {
     /// Builds a Protocol v2 `ls-refs` request body.
     pub fn encode_ls_refs(prefixes: &[&str], out: &mut CodecVec<u8, impl Allocator>) -> Result<(), GitError> {
         out.clear();
+        if prefixes.len() > WireLimits::SHIPPED.most_commands {
+            return Err(wire_budget(0));
+        }
         pkt::data(b"command=ls-refs\n", out).map_err(|_| pkt_err(0))?;
         pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|_| pkt_err(0))?;
         pkt::data(b"object-format=sha1\n", out).map_err(|_| pkt_err(0))?;
@@ -934,7 +982,13 @@ impl WireClient {
         pkt::data(b"peel\n", out).map_err(|_| pkt_err(0))?;
         pkt::data(b"symrefs\n", out).map_err(|_| pkt_err(0))?;
         for p in prefixes {
+            if p.len() > crate::MAX_PATH_BYTES {
+                return Err(wire_budget(0));
+            }
             pkt::line(&[b"ref-prefix ", p.as_bytes(), b"\n"], out).map_err(|_| pkt_err(0))?;
+            if out.len() + 4 > MAX_CONTROL_BYTES {
+                return Err(wire_budget(0));
+            }
         }
         pkt::flush(out).map_err(|_| pkt_err(0))?;
         Ok(())
@@ -944,8 +998,12 @@ impl WireClient {
     pub fn parse_ls_refs<'a>(
         body: &[u8],
     ) -> Result<Scratch<'a, RemoteRef<'a>>, GitError> using alloc: Alloc<'a> {
+        if body.len() > MAX_CONTROL_BYTES {
+            return Err(wire_budget(0));
+        }
         let mut lines = Lines::new(body);
         let mut out = Scratch::new();
+        let mut saw_head = false;
         loop {
             match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
                 Pkt::Flush => break,
@@ -956,11 +1014,19 @@ impl WireClient {
                     let oid = if first == b"unborn" {
                         None
                     } else {
-                        Some(Oid::parse_hex(first).ok_or_else(|| pkt_err(lines.offset()))?)
+                        Some(Oid::parse_hex(first).filter(|oid| *oid != ZERO_OID).ok_or_else(|| pkt_err(lines.offset()))?)
                     };
                     let name_b = parts.next().ok_or_else(|| pkt_err(lines.offset()))?;
                     let name_s = core::str::from_utf8(name_b).map_err(|_| pkt_err(lines.offset()))?;
-                    if name_s != "HEAD" && !valid_ref_name(name_b) {
+                    // The server emits HEAD separately from its bounded refs list.
+                    if name_s == "HEAD" {
+                        if saw_head {
+                            return Err(pkt_err(lines.offset()));
+                        }
+                        saw_head = true;
+                    } else if out.len() - usize::from(saw_head) >= WireLimits::SHIPPED.most_commands {
+                        return Err(wire_budget(lines.offset()));
+                    } else if !valid_ref_name(name_b) {
                         return Err(pkt_err(lines.offset()));
                     }
                     let mut symref_target = None;
@@ -976,7 +1042,7 @@ impl WireClient {
                             if peeled.is_some() || oid.is_none() {
                                 return Err(pkt_err(lines.offset()));
                             }
-                            peeled = Some(Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?);
+                            peeled = Some(Oid::parse_hex(hex).filter(|oid| *oid != ZERO_OID).ok_or_else(|| pkt_err(lines.offset()))?);
                         }
                     }
                     out.push(RemoteRef {
@@ -1005,6 +1071,9 @@ impl WireClient {
         out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         out.clear();
+        if wants.len() > WireLimits::SHIPPED.most_wants || haves.len() > WireLimits::SHIPPED.most_haves {
+            return Err(wire_budget(0));
+        }
         pkt::data(b"command=fetch\n", out).map_err(|_| pkt_err(0))?;
         pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|_| pkt_err(0))?;
         pkt::data(b"object-format=sha1\n", out).map_err(|_| pkt_err(0))?;
@@ -1059,6 +1128,7 @@ impl WireClient {
         limits: WireLimits,
         alloc: Alloc<'a>,
     ) -> Result<UnpackStats, GitError> {
+        let limits = limits.bounded();
         let mut pack = CodecVec::new_in(alloc);
         blaze_git_fetch::fetched_pack(body, limits.most_pack_bytes, &mut pack)
             .map_err(|_| pkt_err(0))?;
@@ -1069,6 +1139,9 @@ impl WireClient {
     pub fn parse_receive_pack_advert<'a>(
         body: &[u8],
     ) -> Result<ReceivePackAdvert<'a>, GitError> using alloc: Alloc<'a> {
+        if body.len() > MAX_CONTROL_BYTES {
+            return Err(wire_budget(0));
+        }
         let mut lines = Lines::new(body);
         let mut first = lines.expect_line().map_err(|_| pkt_err(lines.offset()))?;
         if matches!(first, Pkt::Data(line) if pkt::text(line) == b"# service=git-receive-pack") {
@@ -1136,6 +1209,9 @@ impl WireClient {
                             if oid == ZERO_OID || (name_s != "HEAD" && !valid_ref_name(name_s.as_bytes())) {
                                 return Err(pkt_err(lines.offset()));
                             }
+                            if advert.refs.len() >= WireLimits::SHIPPED.most_commands {
+                                return Err(wire_budget(lines.offset()));
+                            }
                             advert.refs.push(RemoteRef {
                                 name: Text::from_str_in(name_s, alloc),
                                 oid: Some(oid),
@@ -1169,6 +1245,7 @@ impl WireClient {
         out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         out.clear();
+        let limits = limits.bounded();
         with alloc = alloc {
             let mut caps = Scratch::new();
             if advert.report_status {
@@ -1222,6 +1299,9 @@ impl WireClient {
                     )
                     .map_err(|_| pkt_err(0))?;
                 }
+                if out.len() + 4 > MAX_CONTROL_BYTES {
+                    return Err(wire_budget(0));
+                }
             }
             pkt::flush(out).map_err(|_| pkt_err(0))?;
 
@@ -1229,6 +1309,9 @@ impl WireClient {
                 let mut haves = Scratch::new();
                 for r in &advert.refs {
                     if let Some(o) = r.oid {
+                        if haves.len() >= limits.most_haves {
+                            return Err(wire_budget(0));
+                        }
                         haves.push(o);
                     }
                 }
@@ -1237,10 +1320,7 @@ impl WireClient {
                 let mut pack_bytes = CodecVec::new_in(alloc);
                 let mut opts = pack_opts;
                 opts.use_ofs_delta = pack_opts.use_ofs_delta && advert.ofs_delta;
-                write_pack_from_store_planted(store, &closure, opts, alloc, &mut pack_bytes, NoPlant)?;
-                if pack_bytes.len() as u64 > limits.most_pack_bytes {
-                    return Err(wire_budget(0));
-                }
+                write_pack_bounded(store, &closure, opts, alloc, &mut pack_bytes, NoPlant, limits.most_pack_bytes)?;
                 out.extend_from_slice(&pack_bytes);
             }
             Ok(())
@@ -1252,6 +1332,9 @@ impl WireClient {
         body: &[u8],
         sideband: bool,
     ) -> Result<PushReport<'a>, GitError> using alloc: Alloc<'a> {
+        if body.len() > MAX_CONTROL_BYTES {
+            return Err(wire_budget(0));
+        }
         let mut inner = CodecVec::new_in(alloc);
         let raw = if sideband {
             let mut lines = Lines::new(body);
@@ -1278,6 +1361,9 @@ impl WireClient {
             match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
                 Pkt::Flush => break,
                 Pkt::Data(line) => {
+                    if refs.len() >= WireLimits::SHIPPED.most_commands {
+                        return Err(wire_budget(lines.offset()));
+                    }
                     let t = core::str::from_utf8(pkt::text(line)).map_err(|_| pkt_err(lines.offset()))?;
                     let (name, ok, message) = if let Some(name) = t.strip_prefix("ok ") {
                         (name, true, None)
@@ -1328,6 +1414,7 @@ pub fn parse_http_request<'a>(
     bytes: &[u8],
     max_body: usize,
 ) -> Result<HttpParse<'a>, GitError> using alloc: Alloc<'a> {
+    let max_body = max_body.min(WireLimits::SHIPPED.most_pack_bytes as usize);
     let Some(hdr_end) = find_subslice(bytes, b"\r\n\r\n") else {
         if bytes.len() > 64 * 1024 {
             return Err(pkt_err(0));
@@ -1382,8 +1469,14 @@ pub fn parse_http_request<'a>(
         let mut pos = 0usize;
         loop {
             let Some(crlf) = find_subslice(&rest[pos..], b"\r\n") else {
+                if rest.len() - pos > 64 * 1024 {
+                    return Err(wire_budget(pos));
+                }
                 return Ok(HttpParse::Incomplete);
             };
+            if crlf > 64 * 1024 {
+                return Err(wire_budget(pos));
+            }
             let size_line = core::str::from_utf8(&rest[pos..pos + crlf]).map_err(|_| pkt_err(pos))?;
             let size_hex = size_line.split(';').next().ok_or_else(|| pkt_err(pos))?;
             if !size_hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {

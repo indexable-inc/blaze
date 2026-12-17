@@ -913,6 +913,7 @@ pub fn verify_fetched_record_planted<'a>(
 ) -> Result<VerifiedRemoteRecord<'a>, RemoteCasError> {
     expected_ns.validate()?;
 
+    let max_bytes = max_bytes.min(DEFAULT_MAX_RECORD_BYTES);
     let actual_len = u64::try_from(payload_bytes.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
     if actual_len > max_bytes {
         return Err(RemoteCasError::PayloadTooLarge { actual: actual_len, max: max_bytes });
@@ -922,7 +923,7 @@ pub fn verify_fetched_record_planted<'a>(
         return Err(RemoteCasError::UnsignedPublicRecord { key: *expected_key });
     }
 
-    if !plant.has(RemoteCasPlant::SkipRecordDigestCheck) {
+    if !cfg!(test) || !plant.has(RemoteCasPlant::SkipRecordDigestCheck) {
         let actual_digest = blaze_ids::b3::hash(payload_bytes);
         if !ct_eq_32(&actual_digest, expected_key) {
             return Err(RemoteCasError::RecordDigestMismatch {
@@ -1542,6 +1543,9 @@ impl RemoteCasSync {
 
     pub fn drain_actions(&mut self) -> Result<Vec<RemoteCasAction>, RemoteCasError> using alloc: Alloc<'_> {
         let pending = self.delta.pending_actions();
+        if pending.len() > MAX_BATCH_PAYLOAD_BYTES / core::mem::size_of::<RemoteCasAction>() {
+            return Err(RemoteCasError::DeltaSync(DeltaSyncError::BatchLimitExceeded));
+        }
         let mut actions = LinearGuard::new(
             Vec::try_with_capacity(pending.len()).map_err(|_| RemoteCasError::AllocFailure)?,
             move |v: Vec<RemoteCasAction>| v.drop_with(alloc),
@@ -1708,6 +1712,7 @@ fn batch_count(count: usize, kind: u8) -> Result<u16, RemoteCasError> {
 }
 
 fn add_payload(total: usize, len: usize, max: usize) -> Result<usize, RemoteCasError> {
+    let max = max.min(MAX_BATCH_PAYLOAD_BYTES);
     let actual = total.checked_add(len).ok_or(RemoteCasError::LengthOverflow)?;
     if actual > max {
         return Err(RemoteCasError::BatchPayloadTooLarge { actual, max });
@@ -1796,6 +1801,12 @@ fn decode_items<'a, T: Copy, M>(
 ) -> Result<(Vec<T>, [u8; 32]), RemoteCasError> using alloc: Alloc<'_> {
     let (count, body, trailer) = parse_batch_envelope(bytes, kind)?;
     batch_count(count, kind)?;
+    let headers = count.checked_mul(ITEM_HEADER_BYTES).ok_or(RemoteCasError::LengthOverflow)?;
+    let payload_bytes = body.len().checked_sub(headers).ok_or(RemoteCasError::TruncatedFrame {
+        actual: bytes.len(),
+        expected_min: BATCH_HEADER_BYTES + headers + BATCH_TRAILER_BYTES,
+    })?;
+    add_payload(0, payload_bytes, max_payload_bytes)?;
     let mut items = LinearGuard::new(
         Vec::try_with_capacity(count)
             .map_err(|_| RemoteCasError::AllocFailure)?,
@@ -1835,6 +1846,13 @@ fn parse_batch_envelope<'a>(
     expected_kind: u8,
 ) -> Result<(usize, &'a [u8], [u8; 32]), RemoteCasError> {
     let min_len = BATCH_HEADER_BYTES + BATCH_TRAILER_BYTES;
+    let max_len = min_len + MAX_BATCH_KEYS * ITEM_HEADER_BYTES + MAX_BATCH_PAYLOAD_BYTES;
+    if bytes.len() > max_len {
+        return Err(RemoteCasError::BatchPayloadTooLarge {
+            actual: bytes.len() - min_len - MAX_BATCH_KEYS * ITEM_HEADER_BYTES,
+            max: MAX_BATCH_PAYLOAD_BYTES,
+        });
+    }
     if bytes.len() < min_len {
         return Err(RemoteCasError::TruncatedFrame {
             actual: bytes.len(),

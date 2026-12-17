@@ -296,10 +296,16 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
         let Self { dir, bytes, state, plant } = self;
         match state {
             State::Init { lock_path, ref_path, oid_buf } => {
-                // OpenWrite truncates its target. It must never open the live ref.
-                if lock_path == ref_path {
+                // OpenWrite truncates its target. Only open the sibling lock of
+                // this ref, whether the caller scoped the directory at .git or above.
+                let path = ref_path.as_str();
+                let name = path.strip_prefix(".git/").unwrap_or(path);
+                if lock_path.as_str().strip_suffix(".lock") != Some(path)
+                    || !crate::valid_path(name.as_bytes())
+                    || !blaze_git::refs::ref_name_safe(name)
+                {
                     oid_buf.release();
-                    return Turn::Fail(RefUpdateError::UnexpectedState("ref and lock paths coincide"));
+                    return Turn::Fail(RefUpdateError::UnexpectedState("invalid ref or lock path"));
                 }
                 let line = oid_buf.as_slice();
                 if line.len() != 41 || line[40] != b'\n'

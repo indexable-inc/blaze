@@ -169,6 +169,11 @@ pub fn url_in<'a>(release: &str, name: &str, alloc: Alloc<'a>) -> Result<String<
             what: "native archive URL", len: capacity, additional: name.len(),
         })?;
     }
+    if capacity > 64 << 10 {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "native archive URL", len: release.len(), additional: capacity - release.len(),
+        });
+    }
     let mut url = String::try_with_capacity_in(capacity, alloc)?;
     url.push_str(release);
     for byte in name.bytes() {
@@ -188,8 +193,9 @@ pub fn url_in<'a>(release: &str, name: &str, alloc: Alloc<'a>) -> Result<String<
 /// A pin's archive checked against `limits` before anything is fetched: the most a download of
 /// it may take is its pinned size.
 pub fn admit(archive: &Archive<'_>, limits: &Limits) -> Result<Format, NativeError> {
-    if archive.size > limits.most_archive {
-        return Err(NativeError::TooBig { pinned: archive.size, most: limits.most_archive });
+    let most = limits.most_archive.min(Limits::REAL.most_archive);
+    if archive.size > most {
+        return Err(NativeError::TooBig { pinned: archive.size, most });
     }
     Format::of(archive.name.as_str())
 }
@@ -198,7 +204,6 @@ pub fn admit(archive: &Archive<'_>, limits: &Limits) -> Result<Format, NativeErr
 pub struct Verified<'b> {
     bytes: &'b [u8],
     sha256: [u8; 32],
-    format: Format,
 }
 
 impl Verified<'_> {
@@ -210,7 +215,7 @@ impl Verified<'_> {
 /// `bytes` checked against `archive`'s pin: its format and limit ([`admit`]), then its exact
 /// length, then its SHA-256. Nothing of it is decoded here.
 pub fn verify<'b>(bytes: &'b [u8], archive: &Archive<'_>, limits: &Limits) -> Result<Verified<'b>, NativeError> {
-    let format = admit(archive, limits)?;
+    admit(archive, limits)?;
     let got = bytes.len() as u64;
     if got != archive.size {
         return Err(NativeError::Size { pinned: archive.size, got });
@@ -219,7 +224,7 @@ pub fn verify<'b>(bytes: &'b [u8], archive: &Archive<'_>, limits: &Limits) -> Re
     if sha256 != archive.sha256 {
         return Err(NativeError::Digest { pinned: archive.sha256, got: sha256 });
     }
-    Ok(Verified { bytes, sha256, format })
+    Ok(Verified { bytes, sha256 })
 }
 
 /// The record of a verified native archive, written into `out`, its tree compared to the
@@ -232,15 +237,33 @@ pub fn record_in<'a, S: Sink>(
     alloc: Alloc<'a>,
 ) -> Result<(S, Made), NativeError> {
     let bytes = verified.bytes;
-    let most_unpacked = limits.most_unpacked.min((bytes.len() as u64).saturating_mul(limits.most_ratio));
-    let tar_limits = unpack::tar_limits(limits.pack, limits.pack.most_bytes, most_unpacked);
-    let builder = Builder::with_sink(pack::Kind::Tree, verified.sha256, limits.pack, archive.size, out, alloc)
+    // The caller can supply a different pin or tighter limits after verification.
+    let format = admit(archive, limits)?;
+    if archive.size != bytes.len() as u64 {
+        return Err(NativeError::Size { pinned: archive.size, got: bytes.len() as u64 });
+    }
+    if archive.sha256 != verified.sha256 {
+        return Err(NativeError::Digest { pinned: archive.sha256, got: verified.sha256 });
+    }
+    let most_ratio = limits.most_ratio.min(Limits::REAL.most_ratio);
+    let most_unpacked = limits.most_unpacked.min(Limits::REAL.most_unpacked)
+        .min(archive.size.saturating_mul(most_ratio));
+    let pack = pack::Limits {
+        most_files: limits.pack.most_files.min(Limits::REAL.pack.most_files),
+        most_bytes: limits.pack.most_bytes.min(most_unpacked),
+        most_path: limits.pack.most_path.min(Limits::REAL.pack.most_path),
+    };
+    let tar_limits = unpack::tar_limits(pack, pack.most_bytes, most_unpacked);
+    let builder = Builder::with_sink(pack::Kind::Tree, verified.sha256, pack, archive.size, out, alloc)
         .map_err(|e| NativeError::Unpack(UnpackError::Pack(e)))?;
     let mut into = unpack::TarInto::new(Reader::new_in(tar_limits, alloc), builder, archive.top.as_ref().map(|top| top.as_str()));
-    match verified.format {
+    match format {
+        Format::Tar if archive.size > most_unpacked => {
+            return Err(NativeError::TooBig { pinned: archive.size, most: most_unpacked });
+        }
         Format::Tar => into.take(bytes).map_err(NativeError::Unpack)?,
         Format::TarGz => {
-            let inflate = Inflate { most_out: most_unpacked, most_ratio: limits.most_ratio, most_header: 4096 };
+            let inflate = Inflate { most_out: most_unpacked, most_ratio, most_header: 4096 };
             unpack::gzip_member(bytes, inflate, alloc, |piece| into.take(piece), |why| why).map_err(|why| match why {
                 UnpackError::AfterGzip { extra } => NativeError::After { extra },
                 other => NativeError::Unpack(other),
@@ -291,7 +314,7 @@ pub fn record_in<'a, S: Sink>(
             // Whole, under the bound: a streaming zstd reader is the "Open" piece of the spec
             // for archives whose tar does not fit the task's frame.
             let zstd = blaze_zstd::ZstdLimits {
-                most_output_bytes: usize::try_from(most_unpacked).unwrap_or(usize::MAX),
+                most_output_bytes: usize::try_from(most_unpacked).unwrap_or(usize::MAX).min(512 << 20),
                 most_window_bytes: 128 << 20,
                 most_frames: 1_024,
             };

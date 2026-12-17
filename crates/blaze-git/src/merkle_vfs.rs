@@ -20,19 +20,19 @@ use crate::{
     guarded::{Guarded, Scratch, Text, guard},
     merge::{BlobMerge, ConflictKind, MergeOpts, copy_bytes, merge_blobs},
     merkle::{
-        B3CommitInput, B3Id, B3TreeBuildEntry, B3TreeEntry, DualId, DualObjectStore,
+        B3CommitInput, B3Id, B3TreeBuildEntry, B3TreeEntry, DualId, DualObjectStore, MAX_TREE_ENTRIES,
         already_stored, empty_tree_b3, read_verified_b3,
         empty_tree_dual, encode_b3_tree_into_planted, tree_name_valid,
     },
     plant::GitEnginePlant,
-    slab::SlabPayload,
+    slab::{MAX_OBJECT_BYTES, SlabPayload},
     ssh_sign::{Ed25519SigningKey, sign_git_commit_ssh},
     storage::{Signature, encode_commit_into, git_tree_name_cmp},
     vfs::VfsError,
 };
 
 /// Maximum directory nesting depth enforced on all Merkle VFS walks (rule `bounded-progress`).
-pub const MAX_VFS_DEPTH: u16 = 128;
+pub const MAX_VFS_DEPTH: u16 = crate::MAX_PATH_DEPTH as u16;
 
 /// One file, symlink, submodule, or directory entry returned by [`MerkleVfs::lookup`] / `list_dir`.
 #[derive(PartialEq, Eq, Debug)]
@@ -133,8 +133,14 @@ fn split_path<'a, 'p>(path: &'p str) -> Result<Scratch<'a, &'p str>, VfsError> u
     if path.is_empty() {
         return Ok(parts);
     }
-    for comp in path.split('/') {
-        if !tree_name_valid(comp.as_bytes()) || !crate::valid_worktree_component(comp.as_bytes()) {
+    if path.len() > crate::MAX_PATH_BYTES {
+        return Err(VfsError::NameTooLong);
+    }
+    let mut components = path.split('/').peekable();
+    while let Some(comp) = components.next() {
+        if !tree_name_valid(comp.as_bytes())
+            || !crate::git_name_allows_kind(comp.as_bytes(), components.peek().is_none())
+        {
             return Err(VfsError::Inval);
         }
         if parts.len() >= usize::from(MAX_VFS_DEPTH) {
@@ -168,6 +174,52 @@ fn verify_child<'a>(store: &impl DualObjectStore<'a>, entry: B3TreeEntry<'_>) ->
         return Ok(());
     }
     Err(missing_object())
+}
+
+fn check_link<'a>(
+    store: &impl DualObjectStore<'a>,
+    id: B3Id,
+    parent_depth: usize,
+) -> Result<(), VfsError> using alloc: Alloc<'a> {
+    if store.blob_len_b3(&id).ok_or_else(missing_object)? > crate::MAX_PATH_BYTES as u64 {
+        return Err(VfsError::NameTooLong);
+    }
+    let mut target = Scratch::new();
+    read_blob_into(store, &id, &mut target)?;
+    if !crate::valid_symlink_target(&target, parent_depth) {
+        return Err(VfsError::Inval);
+    }
+    Ok(())
+}
+
+// A move can change both the available path length and how far a link may climb.
+fn check_destination<'a>(
+    store: &impl DualObjectStore<'a>,
+    tree: B3Id,
+    depth: usize,
+    prefix_len: usize,
+    remaining: &mut usize,
+) -> Result<(), VfsError> using alloc: Alloc<'a> {
+    if tree == empty_tree_b3() {
+        return Ok(());
+    }
+    let mut buf = Scratch::new();
+    let view = store.read_tree_b3_into(&tree, &mut buf)?.ok_or_else(missing_object)?;
+    *remaining = remaining.checked_sub(view.len() as usize).ok_or(VfsError::NoSpc)?;
+    for i in 0..view.len() {
+        let e = view.entry(i)?;
+        let len = prefix_len + usize::from(prefix_len != 0) + e.name.len();
+        if depth >= crate::MAX_PATH_DEPTH || len > crate::MAX_PATH_BYTES {
+            return Err(VfsError::NameTooLong);
+        }
+        verify_child(store, e)?;
+        if e.is_dir() {
+            check_destination(store, e.child_b3, depth + 1, len, remaining)?;
+        } else if e.mode == 0o120000 {
+            check_link(store, e.child_b3, depth)?;
+        }
+    }
+    Ok(())
 }
 
 /// Owned mutable tree entry used during O(depth) CoW path-copying edits.
@@ -206,6 +258,7 @@ fn load_tree_entries<'a>(
     };
     out.reserve(view.len() as usize);
     let mut child_buf = Scratch::new();
+    let mut totals = (0u32, 0u64);
     for i in 0..view.len() {
         let e = view.entry(i)?;
         verify_child(store, e)?;
@@ -226,6 +279,8 @@ fn load_tree_entries<'a>(
         } else {
             (1, store.blob_len_b3(&e.child_b3).ok_or_else(missing_object)?)
         };
+        totals.0 = totals.0.checked_add(sub_files).ok_or(VfsError::NoSpc)?;
+        totals.1 = totals.1.checked_add(sub_bytes).ok_or(VfsError::NoSpc)?;
         let name = copy_bytes(e.name);
         out.push(OwnedB3Entry {
             mode: e.mode,
@@ -236,6 +291,12 @@ fn load_tree_entries<'a>(
             subtree_bytes: sub_bytes,
         });
     }
+    // Native and Git tree hashes cover edges, not the cached subtree counters.
+    if totals != (view.subtree_files(), view.subtree_bytes()) {
+        return Err(VfsError::Io(GitError {
+            file: GitFile::MerkleTree, at: 0, kind: ErrorKind::ChecksumMismatch,
+        }));
+    }
     Ok(out)
 }
 
@@ -245,6 +306,9 @@ fn write_owned_tree_planted<'a, P: Planted<GitEnginePlant>>(
     old_root_sha1: Option<Oid>,
     plant: P,
 ) -> Result<DualId, VfsError> using alloc: Alloc<'a> {
+    if entries.len() > MAX_TREE_ENTRIES {
+        return Err(VfsError::NoSpc);
+    }
     let mut build = Scratch::with_capacity(entries.len());
     for e in entries {
         build.push(B3TreeBuildEntry {
@@ -317,6 +381,9 @@ impl MerkleVfs {
                     return Ok(None);
                 };
                 verify_child(store, entry)?;
+                if entry.mode == 0o120000 {
+                    (with alloc = alloc { check_link(store, entry.child_b3, i) })?;
+                }
                 (entry.mode, entry.child_b3, entry.child_sha1, entry.is_dir())
             };
             let (mode, b3, sha1, is_dir) = found;
@@ -418,9 +485,16 @@ impl MerkleVfs {
         };
         out.reserve(view.len() as usize);
         let mut sub_buf = Scratch::new();
+        let depth = if dir.is_empty() { 0 } else { dir.split('/').count() };
         for i in 0..view.len() {
             let e = view.entry(i)?;
+            if depth >= crate::MAX_PATH_DEPTH || dir.len() + usize::from(depth != 0) + e.name.len() > crate::MAX_PATH_BYTES {
+                return Err(VfsError::NameTooLong);
+            }
             verify_child(store, e)?;
+            if e.mode == 0o120000 {
+                check_link(store, e.child_b3, depth)?;
+            }
             let name_str = core::str::from_utf8(e.name).map_err(|_| VfsError::Inval)?;
             let (size, sub_files, sub_bytes) = if e.is_dir() {
                 if e.child_b3 == empty_tree_b3() {
@@ -479,6 +553,7 @@ impl MerkleVfs {
             return Err(VfsError::IsDir);
         }
         if !matches!(mode, 0o100644 | 0o100755 | 0o120000)
+            || !crate::git_name_allows_kind(parts[parts.len() - 1].as_bytes(), mode != 0o120000)
             || (mode == 0o120000 && !crate::valid_symlink_target(bytes, parts.len() - 1))
         {
             return Err(VfsError::Inval);
@@ -505,6 +580,9 @@ impl MerkleVfs {
         if parts.is_empty() {
             let sha1 = tree_sha1(store, root)?;
             return Ok(DualId { b3: root, sha1 });
+        }
+        if !crate::git_name_allows_kind(parts[parts.len() - 1].as_bytes(), false) {
+            return Err(VfsError::Inval);
         }
         let empty = empty_tree_dual();
         if !store.has_b3(&empty.b3) {
@@ -544,7 +622,7 @@ impl MerkleVfs {
         }
     }
 
-    /// Renames/moves `src` to `dst` in O(depth) without touching any child blobs!
+    /// Moves `src` to `dst`, validating nested paths and link targets before editing.
     pub fn rename_path<'a>(
         store: &mut impl DualObjectStore<'a>,
         root: B3Id,
@@ -565,6 +643,10 @@ impl MerkleVfs {
         let Some(found) = MerkleVfs::lookup(store, root, src, alloc)? else {
             return Err(VfsError::NoEnt);
         };
+        let dst_name = dst_parts[dst_parts.len() - 1].as_bytes();
+        if !crate::git_name_allows_kind(dst_name, matches!(found.mode, 0o100644 | 0o100755)) {
+            return Err(VfsError::Inval);
+        }
         if src_parts == dst_parts {
             return Ok(DualId { b3: root, sha1: tree_sha1(store, root)? });
         }
@@ -586,12 +668,19 @@ impl MerkleVfs {
             subtree_files: found.subtree_files,
             subtree_bytes: found.subtree_bytes,
         };
+        if found.is_dir {
+            let mut remaining = MAX_TREE_ENTRIES;
+            (with alloc = alloc {
+                check_destination(store, found.b3, dst_parts.len(), dst.len(), &mut remaining)
+            })?;
+        } else if found.mode == 0o120000 {
+            (with alloc = alloc { check_link(store, found.b3, dst_parts.len() - 1) })?;
+        }
         let after_rm = MerkleVfs::remove_path(store, root, src, true, alloc)?;
         insert_rec_planted(store, after_rm.b3, &dst_parts, leaf, true, alloc, NoPlant)
     }
 
-    /// Copies a file or subtree at `path` from `src_root` into `dst_root` in O(depth) (or removes
-    /// it from `dst_root` if absent in `src_root`) — powers O(K) `bgit vfs add <path>`!
+    /// Copies a file or validated subtree, or removes it when absent from the source.
     pub fn sync_path_between_trees<'a>(
         store: &mut impl DualObjectStore<'a>,
         src_root: B3Id,
@@ -601,11 +690,19 @@ impl MerkleVfs {
     ) -> Result<DualId, VfsError> {
         let parts = (with alloc = alloc { split_path(path) })?;
         if parts.is_empty() {
+            let mut remaining = MAX_TREE_ENTRIES;
+            (with alloc = alloc { check_destination(store, src_root, 0, 0, &mut remaining) })?;
             let sha1 = tree_sha1(store, src_root)?;
             return Ok(DualId { b3: src_root, sha1 });
         }
         match MerkleVfs::lookup(store, src_root, path, alloc)? {
             Some(found) => {
+                if found.is_dir {
+                    let mut remaining = MAX_TREE_ENTRIES;
+                    (with alloc = alloc {
+                        check_destination(store, found.b3, parts.len(), path.len(), &mut remaining)
+                    })?;
+                }
                 let leaf = LeafInsert {
                     mode: found.mode,
                     child_b3: found.b3,
@@ -633,7 +730,8 @@ impl MerkleVfs {
         root: B3Id,
         alloc: Alloc<'a>,
     ) -> Result<DualId, VfsError> {
-        match prune_empty_rec(store, root, 0, alloc)? {
+        let mut remaining = MAX_TREE_ENTRIES;
+        match prune_empty_rec(store, root, 0, 0, &mut remaining, alloc)? {
             Some(dual) => Ok(dual),
             None => {
                 let empty = empty_tree_dual();
@@ -665,9 +763,8 @@ impl MerkleVfs {
         plant: P,
     ) -> Result<(), VfsError> using alloc: Alloc<'a> {
         out.clear();
-        diff_trees_rec(store, Some(old_root), Some(new_root), "", 0, &mut |entry| {
-            with alloc = alloc { out.push(entry); }
-        }, plant)?;
+        let mut remaining = MAX_TREE_ENTRIES;
+        diff_trees_rec(store, Some(old_root), Some(new_root), "", 0, out, &mut remaining, plant)?;
         out.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
         Ok(())
     }
@@ -686,6 +783,7 @@ impl MerkleVfs {
         let mut conflicts = with alloc = alloc { Scratch::new() };
         let mut subtrees_skipped = 0u32;
         let mut blobs_merged = 0u32;
+        let mut remaining = MAX_TREE_ENTRIES;
         let merged = with alloc = alloc {
             merge_trees_rec(
                 store,
@@ -698,6 +796,7 @@ impl MerkleVfs {
                 &mut conflicts,
                 &mut subtrees_skipped,
                 &mut blobs_merged,
+                &mut remaining,
             )
         }?;
         let tree = match merged {
@@ -993,6 +1092,7 @@ fn write_signed_or_unsigned_commit<'a>(
     if tree != empty_tree_dual() && !already_stored(store, tree)? {
         return Err(missing_object());
     }
+    crate::merkle::check_commit_size(parents.len(), author, committer, message)?;
     let mut parent_sha1s = Scratch::with_capacity(parents.len());
     let mut parent_b3s = Scratch::with_capacity(parents.len());
     for p in parents {
@@ -1209,6 +1309,8 @@ fn prune_empty_rec<'a>(
     store: &mut impl DualObjectStore<'a>,
     tree_b3: B3Id,
     depth: u16,
+    prefix_len: usize,
+    remaining: &mut usize,
     alloc: Alloc<'a>,
 ) -> Result<Option<DualId>, VfsError> {
     if depth > MAX_VFS_DEPTH {
@@ -1222,13 +1324,21 @@ fn prune_empty_rec<'a>(
         return Ok(None);
     }
     let mut entries = (with alloc = alloc { load_tree_entries(store, tree_b3) })?;
+    *remaining = remaining.checked_sub(entries.len()).ok_or(VfsError::NoSpc)?;
     let mut changed = false;
     let mut sub_buf = with alloc = alloc { Scratch::new() };
     let mut index = 0;
     while index < entries.len() {
         let e = &mut entries[index];
+        let len = prefix_len + usize::from(depth != 0) + e.name.len();
+        if depth >= MAX_VFS_DEPTH || len > crate::MAX_PATH_BYTES {
+            return Err(VfsError::NameTooLong);
+        }
+        if e.mode == 0o120000 {
+            (with alloc = alloc { check_link(store, e.child_b3, usize::from(depth)) })?;
+        }
         if e.is_dir() {
-            match prune_empty_rec(store, e.child_b3, depth + 1, alloc)? {
+            match prune_empty_rec(store, e.child_b3, depth + 1, len, remaining, alloc)? {
                 None => {
                     changed = true;
                     entries.remove_swap(index);
@@ -1266,7 +1376,11 @@ fn join_rel_path<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>
     using alloc: Alloc<'a>
 {
     let name_str = core::str::from_utf8(name).map_err(|_| VfsError::Inval)?;
-    let mut s = guard(CapString::with_capacity(prefix.len() + 1 + name_str.len()), alloc);
+    let len = prefix.len() + usize::from(!prefix.is_empty()) + name_str.len();
+    if len > crate::MAX_PATH_BYTES {
+        return Err(VfsError::NameTooLong);
+    }
+    let mut s = guard(CapString::with_capacity(len), alloc);
     if !prefix.is_empty() {
         s.0.push_str(prefix);
         s.0.push('/');
@@ -1281,7 +1395,8 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
     new_opt: Option<B3Id>,
     prefix: &str,
     depth: u16,
-    emit: &mut impl FnMut(MerkleDiffEntry<'a>),
+    out: &mut CapVec<MerkleDiffEntry<'a>>,
+    remaining: &mut usize,
     plant: P,
 ) -> Result<(), VfsError> using alloc: Alloc<'a> {
     if depth > MAX_VFS_DEPTH {
@@ -1315,6 +1430,10 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
     let mut j = 0u32;
 
     while i < old_len || j < new_len {
+        *remaining = remaining.checked_sub(1).ok_or(VfsError::NoSpc)?;
+        if depth >= MAX_VFS_DEPTH {
+            return Err(VfsError::NameTooLong);
+        }
         let old = old_view.filter(|v| i < v.len()).map(|v| v.entry(i)).transpose()?;
         let new = new_view.filter(|v| j < v.len()).map(|v| v.entry(j)).transpose()?;
         // Only consume the smaller name, or both when the two cursors agree.
@@ -1357,9 +1476,9 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
         let old_b3 = old.map(|e| e.child_b3);
         let new_b3 = new.map(|e| e.child_b3);
         if recurse {
-            diff_trees_rec(store, old_b3, new_b3, path.0.as_str(), depth + 1, emit, plant)?;
+            diff_trees_rec(store, old_b3, new_b3, path.0.as_str(), depth + 1, out, remaining, plant)?;
         } else {
-            emit(MerkleDiffEntry {
+            out.push(MerkleDiffEntry {
                 path: Text::from_guard(path),
                 kind,
                 old_mode: old.map_or(0, |e| e.mode),
@@ -1401,12 +1520,14 @@ fn merge_trees_rec<'a>(
     conflicts: &mut CapVec<MerkleMergeConflict<'a>>,
     subtrees_skipped: &mut u32,
     blobs_merged: &mut u32,
+    remaining: &mut usize,
 ) -> Result<Option<DualId>, VfsError> using alloc: Alloc<'a> {
-    if depth > opts.limits.most_tree_depth {
+    let most_depth = opts.limits.most_tree_depth.min(MAX_VFS_DEPTH);
+    if depth > most_depth {
         return Err(VfsError::Io(GitError {
             file: GitFile::MerkleTree,
             at: 0,
-            kind: ErrorKind::DepthExceeded { most: opts.limits.most_tree_depth },
+            kind: ErrorKind::DepthExceeded { most: most_depth },
         }));
     }
     let empty = empty_tree_b3();
@@ -1441,6 +1562,7 @@ fn merge_trees_rec<'a>(
     // virtual slash, so a mode change can move a name past its siblings.
     let mut entries = Scratch::new();
     for (side, slice) in [&b_entries, &o_entries, &t_entries].into_iter().enumerate() {
+        *remaining = remaining.checked_sub(slice.len()).ok_or(VfsError::NoSpc)?;
         entries.extend_from_iter(slice.iter().map(|e| (side, e)));
     }
     entries.sort_unstable_by(|a, b| a.1.name.as_slice().cmp(b.1.name.as_slice()));
@@ -1453,8 +1575,14 @@ fn merge_trees_rec<'a>(
 
     for group in entries.as_slice().chunk_by(|a, b| a.1.name.as_slice() == b.1.name.as_slice()) {
         let name_sl = group[0].1.name.as_slice();
+        if depth >= MAX_VFS_DEPTH || prefix.len() + usize::from(depth != 0) + name_sl.len() > crate::MAX_PATH_BYTES {
+            return Err(VfsError::NameTooLong);
+        }
         let mut sides = [None; 3];
         for &(side, entry) in group {
+            if entry.mode == 0o120000 {
+                check_link(store, entry.child_b3, usize::from(depth))?;
+            }
             sides[side] = Some(entry);
         }
         let [be, oe, te] = sides;
@@ -1494,6 +1622,7 @@ fn merge_trees_rec<'a>(
                 conflicts,
                 subtrees_skipped,
                 blobs_merged,
+                remaining,
             )? {
                 let (sf, sb) = if let Some(sv) = store.read_tree_b3_into(&sub.b3, &mut sub_buf)? {
                     (sv.subtree_files(), sv.subtree_bytes())
@@ -1637,7 +1766,7 @@ fn export_tar_rec<'a>(
     for i in 0..view.len() {
         let e = view.entry(i)?;
         verify_child(store, e)?;
-        if !crate::valid_worktree_component(e.name) {
+        if depth >= MAX_VFS_DEPTH || !crate::valid_git_entry(e.name, e.mode) {
             return Err(VfsError::Inval);
         }
         let rel = join_rel_path(prefix, e.name)?;
@@ -1701,8 +1830,8 @@ fn write_ustar_header(
     linkname: &[u8],
     out: &mut CapVec<u8>,
 ) -> Result<(), VfsError> using alloc: Alloc<'_> {
-    // The size field holds eleven octal digits and a terminating NUL.
-    if size >= 1u64 << 33 {
+    // Include the header, block padding and final two EOF blocks in the archive budget.
+    if size >= 1u64 << 33 || out.len() as u64 + 1536 + ((size + 511) & !511) > MAX_OBJECT_BYTES as u64 {
         return Err(VfsError::NoSpc);
     }
     let mut hdr = [0u8; 512];

@@ -20,6 +20,9 @@ use blaze_own::{Alloc, String, Vec, format_in, format_into};
 
 use crate::settings::Credentials;
 
+pub(crate) const XML_MOST: usize = 1 << 20;
+const FIELD_MOST: usize = 8192;
+
 /// A request to send: its address and headers (the host one included).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Signed<'a> {
@@ -53,7 +56,7 @@ fn encode_into(out: &mut String<Alloc<'_>>, text: &str, path: bool) {
 
 /// RFC 3986 encoding as SigV4 wants it: unreserved bytes kept, `/` kept when `path`.
 pub fn encode<'a>(text: &str, path: bool, alloc: Alloc<'a>) -> String<Alloc<'a>> {
-    let mut out = String::with_capacity_in(text.len(), alloc);
+    let mut out = String::with_capacity_in(text.len().min(FIELD_MOST), alloc);
     encode_into(&mut out, text, path);
     out
 }
@@ -81,6 +84,18 @@ pub fn host_of(endpoint: &str) -> &str {
     endpoint.trim_start_matches("https://").trim_end_matches('/')
 }
 
+// A generic S3 key can include interior spaces. Cache operations additionally
+// require the namespace and alphabet checked by name::valid_object.
+fn check_address(endpoint: &str, name: &str) -> Result<(), &'static str> {
+    if endpoint.len() > 512 || crate::settings::parse_origin(endpoint).is_none() {
+        return Err("invalid S3 origin");
+    }
+    if name.len() > 1024 || !crate::name::valid_relative(name) {
+        return Err("invalid S3 object key");
+    }
+    Ok(())
+}
+
 /// Signs `method` of `name` in `bucket` at `endpoint`, with `query` (unencoded pairs) and the
 /// conditional headers `extra`, over `body`.
 pub fn sign<'a>(
@@ -94,7 +109,24 @@ pub fn sign<'a>(
     credentials: &Credentials,
     unix_s: u64,
     alloc: Alloc<'a>,
-) -> Signed<'a> {
+) -> Result<Signed<'a>, &'static str> {
+    check_address(endpoint, name)?;
+    crate::name::part("bucket", bucket).map_err(|_| "invalid S3 bucket")?;
+    if credentials.access_key_id.is_empty() || credentials.access_key_id.len() > 1024
+        || !credentials.access_key_id.bytes().all(|b| b.is_ascii_graphic())
+        || credentials.secret.expose().len() > FIELD_MOST
+    {
+        return Err("invalid S3 signing credentials");
+    }
+    if query.len() > 128 || extra.len() > 128 || method.is_empty() || method.len() > 32
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || extra.iter().any(|(key, value)| key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.bytes().any(|b| b.is_ascii_control()))
+        || query.iter().chain(extra.iter()).any(|(key, value)| key.len() > 1024 || value.len() > FIELD_MOST)
+    {
+        return Err("invalid or oversized S3 method, query or headers");
+    }
     let host = host_of(endpoint);
     let date_time = amz_date(unix_s, alloc);
     let date = &date_time[..8];
@@ -154,15 +186,16 @@ pub fn sign<'a>(
         format_in!(alloc, "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}", credentials.access_key_id),
     ));
     let url = if canonical_query.is_empty() { format_in!(alloc, "https://{host}{uri}") } else { format_in!(alloc, "https://{host}{uri}?{canonical_query}") };
-    Signed { url, headers }
+    Ok(Signed { url, headers })
 }
 
 /// An unsigned address of a public object: `<public_url>/<name>`.
-pub fn public<'a>(public_url: &str, name: &str, alloc: Alloc<'a>) -> String<Alloc<'a>> {
+pub fn public<'a>(public_url: &str, name: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, &'static str> {
+    check_address(public_url, name)?;
     let mut out = String::from_str_in(public_url.trim_end_matches('/'), alloc);
     out.push('/');
     encode_into(&mut out, name, true);
-    out
+    Ok(out)
 }
 
 /// Skip whole comments, including any apparent tags. S3 may also send whitespace
@@ -178,6 +211,9 @@ fn skip_comments(mut text: &str) -> Option<&str> {
 /// Multipart results are flat. Consume each scalar and its matching end tag
 /// before looking for another field, and require the entire document to close.
 fn result_field<'a>(xml: &'a [u8], root: &str, field: &str) -> Option<&'a str> {
+    if xml.len() > XML_MOST {
+        return None;
+    }
     let mut text = core::str::from_utf8(xml).ok()?.trim_start();
     if let Some(declaration) = text.strip_prefix("<?xml ") {
         let (attributes, rest) = declaration.split_once("?>")?;
@@ -254,8 +290,11 @@ fn result_field<'a>(xml: &'a [u8], root: &str, field: &str) -> Option<&'a str> {
 /// The upload id in an `InitiateMultipartUploadResult`.
 pub fn upload_id<'a>(xml: &[u8], alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
     let id = result_field(xml, "InitiateMultipartUploadResult", "UploadId")?;
-    id.bytes().all(|b| b.is_ascii_graphic() && b != b'&')
-        .then(|| String::from_str_in(id, alloc))
+    valid_upload(id).then(|| String::from_str_in(id, alloc))
+}
+
+pub(crate) fn valid_upload(id: &str) -> bool {
+    (1..=4096).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic() && b != b'&')
 }
 
 /// `text` with `&` and `<` escaped as XML wants, appended to `out`.

@@ -2,7 +2,7 @@
 //! out, each held to [`Limits`] before it writes a byte past them, each writing every file's
 //! bytes once, straight into the record.
 //!
-//! - [`crate_record`]: a `.crate` whose SHA-256 the caller has already compared to the lock's.
+//! - [`crate_record`]: a `.crate` whose SHA-256 is compared to the lock's before decoding.
 //!   It is inflated a piece at a time (blaze-deflate's gzip, bounded in output and ratio) and
 //!   each piece read as tar (blaze-tar: checksums, no absolute path or `..`, no device, links
 //!   only inside, sizes bounded) into the record, so no whole tar is ever held. Every entry
@@ -66,6 +66,25 @@ impl Limits {
         },
         git_tree: TreeLimits { most_files: 200_000, most_path: 4096, most_depth: 128 },
     };
+
+    // Callers may tighten the shipped budgets, including when estimating a reservation.
+    fn bounded(mut self) -> Self {
+        let max = Self::REAL;
+        self.most_inflated = self.most_inflated.min(max.most_inflated);
+        self.most_ratio = self.most_ratio.min(max.most_ratio);
+        self.pack.most_files = self.pack.most_files.min(max.pack.most_files);
+        self.pack.most_path = self.pack.most_path.min(max.pack.most_path);
+        self.pack.most_bytes = self.pack.most_bytes.min(max.pack.most_bytes);
+        self.git_tree.most_files = self.git_tree.most_files.min(self.pack.most_files);
+        self.git_tree.most_path = self.git_tree.most_path.min(self.pack.most_path);
+        self.git_tree.most_depth = self.git_tree.most_depth.min(max.git_tree.most_depth);
+        self.git_pack.most_objects = self.git_pack.most_objects.min(max.git_pack.most_objects);
+        self.git_pack.most_object = self.git_pack.most_object.min(max.git_pack.most_object);
+        self.git_pack.most_total = self.git_pack.most_total.min(max.git_pack.most_total);
+        self.git_pack.most_depth = self.git_pack.most_depth.min(max.git_pack.most_depth);
+        self.git_pack.most_cache = self.git_pack.most_cache.min(max.git_pack.most_cache);
+        self
+    }
 }
 
 pub use blaze_pack::Cut;
@@ -219,6 +238,7 @@ pub struct CrateRoom {
 
 /// The room of the record of `archive`, under `limits`.
 pub fn crate_room(archive: &[u8], limits: &Limits) -> CrateRoom {
+    let limits = &limits.bounded();
     let stated = match archive.last_chunk::<4>() {
         Some(bytes) => u64::from(u32::from_le_bytes(*bytes)),
         None => 0,
@@ -231,6 +251,7 @@ pub fn crate_room(archive: &[u8], limits: &Limits) -> CrateRoom {
 /// The largest record of a git commit under `limits`, which a reservation is made at: its
 /// size is known only once the pack is indexed and the tree listed.
 pub fn git_room(limits: &Limits) -> u64 {
+    let limits = &limits.bounded();
     let per_file = u64::try_from(pack::ROW)
         .unwrap_or(u64::MAX)
         .saturating_add(u64::from(limits.pack.most_path));
@@ -241,7 +262,7 @@ pub fn git_room(limits: &Limits) -> u64 {
         .saturating_add(u64::from(limits.pack.most_files).saturating_mul(per_file))
 }
 
-/// The record of a `.crate` of `name` at `version` whose SHA-256, `sha256`, the caller checked.
+/// The record of a `.crate` of `name` at `version` checked against the pinned `sha256`.
 pub fn crate_record<'a>(
     name: &str,
     version: &str,
@@ -263,6 +284,43 @@ pub fn crate_record_in<'a, S: Sink>(
     out: S,
     alloc: Alloc<'a>,
 ) -> Result<(S, Made), UnpackError> {
+    let verified = VerifiedCrate::verify(archive, sha256)
+        .map_err(|_| UnpackError::Pack(PackRefused::Form { why: "crate archive SHA-256 mismatch" }))?;
+    verified_record_in(name, version, verified, limits, out, alloc)
+}
+
+/// The pin and the immutable bytes checked against it travel together until decoding.
+pub(crate) struct VerifiedCrate<'b> {
+    archive: &'b [u8],
+    sha256: [u8; 32],
+}
+
+impl<'b> VerifiedCrate<'b> {
+    pub(crate) fn verify(archive: &'b [u8], sha256: [u8; 32]) -> Result<Self, [u8; 32]> {
+        let got = blaze_sha256::digest(archive);
+        if got != sha256 && !planted(Plant::StoreBeforeChecksum)
+            && !crate::fetch::local_planted(crate::fetch::LocalPlant::AdoptBeforeChecksum)
+        {
+            return Err(got);
+        }
+        Ok(Self { archive, sha256 })
+    }
+
+    pub(crate) fn bytes(&self) -> &'b [u8] {
+        self.archive
+    }
+}
+
+pub(crate) fn verified_record_in<'a, S: Sink>(
+    name: &str,
+    version: &str,
+    verified: VerifiedCrate<'_>,
+    limits: &Limits,
+    out: S,
+    alloc: Alloc<'a>,
+) -> Result<(S, Made), UnpackError> {
+    let VerifiedCrate { archive, sha256 } = verified;
+    let limits = &limits.bounded();
     let planted_size = planted(Plant::SizeFromWire);
     let inflate = Inflate { most_out: limits.most_inflated, most_ratio: limits.most_ratio, most_header: 4096 };
     let most_entry = if planted_size { u64::MAX } else { limits.pack.most_bytes };
@@ -291,20 +349,25 @@ pub fn crate_record_in<'a, S: Sink>(
             what: "crate folder", len, additional,
         }))
     })?;
+    if capacity > usize::from(limits.pack.most_path) || name.contains('/') || version.contains('/') {
+        return Err(UnpackError::Outside { path: Cut::of(name.as_bytes()) });
+    }
     let mut top: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(capacity, alloc).map_err(UnpackError::Alloc)?;
     top.extend_from_slice(name.as_bytes());
     top.push(b'-');
     top.extend_from_slice(version.as_bytes());
-    let folder = core::str::from_utf8(&top).expect("two `str`s and a `-`");
+    let folder = core::str::from_utf8(&top).map_err(|_| UnpackError::Outside { path: Cut::of(&top) })?;
     let mut into = TarInto::new(reader, builder, Some(folder));
     gzip_member(archive, inflate, alloc, |piece| into.take(piece), |why| why)?;
     into.finish()
 }
 
+const MAX_META: u32 = 64 << 10;
+
 pub(crate) fn tar_limits(pack: pack::Limits, most_entry: u64, most_total: u64) -> blaze_tar::Limits {
     blaze_tar::Limits {
         most_path: u32::from(pack.most_path),
-        most_meta: 64 << 10,
+        most_meta: MAX_META,
         most_entry,
         most_total,
         most_entries: pack.most_files.saturating_mul(2).saturating_add(64),
@@ -409,18 +472,17 @@ pub enum TarGzError<E> {
     Callback(E),
 }
 
-/// Validates that a stripped relative path contains no leading/trailing slash, backslash, NUL, empty
-/// segment, `.`, or `..` component, and fits within `most_path`.
-fn check_stripped_rel(rel: &str, most_path: u16) -> bool {
-    if rel.len() > usize::from(most_path) || rel.contains('\\') || rel.as_bytes().contains(&0) {
-        return false;
+fn check_target(path: &str, bytes: &[u8]) -> Result<(), UnpackError> {
+    let outside = || UnpackError::Outside { path: Cut::of(path.as_bytes()) };
+    let target = core::str::from_utf8(bytes).map_err(|_| outside())?;
+    // The tar reader and pack builder resolve leading parents against the link's
+    // directory. Apply filename restrictions only to named target components.
+    if target.is_empty() || target.starts_with('/')
+        || target.split('/').any(|part| !matches!(part, "" | "." | "..") && crate::tree::bad_path(part).is_some())
+    {
+        return Err(outside());
     }
-    for comp in rel.split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." {
-            return false;
-        }
-    }
-    true
+    Ok(())
 }
 
 /// The tar reader removes trailing slashes before reporting entries. Follow only the
@@ -494,6 +556,9 @@ impl TarNameSuffix<'_> {
                     }
                     self.skip = (512 - size % 512) % 512;
                     if matches!(h[156], b'L' | b'x') {
+                        if size > u64::from(MAX_META) {
+                            return Err(UnpackError::Outside { path: Cut::of(&h[..100]) });
+                        }
                         self.meta.clear();
                         self.remaining = usize::try_from(size)
                             .map_err(|_| UnpackError::Outside { path: Cut::of(&h[..100]) })?;
@@ -528,6 +593,7 @@ pub fn stream_tar_gz_strip_first<'a, E, F>(
 where
     F: FnMut(TarGzEvent<'_>) -> Result<(), E>,
 {
+    let limits = &limits.bounded();
     let inflate = Inflate { most_out: limits.most_inflated, most_ratio: limits.most_ratio, most_header: 4096 };
     let tar_limits = tar_limits(limits.pack, limits.pack.most_bytes, limits.pack.most_bytes);
     let mut reader = Reader::new_in(tar_limits, alloc);
@@ -536,6 +602,11 @@ where
         header: [0; 512], have: 0, skip: 0, meta: Vec::new_in(alloc), remaining: 0,
         long_slash: None, pax_size: None, slash: false,
     };
+    // The tar reader checks exact duplicates. Also reject aliases before the callback
+    // can materialize them on a case- or normalization-insensitive volume.
+    let mut components: blaze_own::BTreeMap<_, (usize, Vec<u8, Alloc<'a>>), _> =
+        blaze_own::BTreeMap::new_in(alloc);
+    let mut path_bytes = 0usize;
     let mut in_file = false;
     let mut ended = false;
     let mut files = 0u32;
@@ -570,7 +641,7 @@ where
                     if suffix.slash && matches!(entry.kind, TarKind::File | TarKind::Symlink { .. }) {
                         return Err(outside());
                     }
-                    if entry.path.is_empty() || entry.path.starts_with('/') || entry.path.as_bytes().contains(&0) {
+                    if crate::tree::bad_path(entry.path).is_some() {
                         return Err(outside());
                     }
                     let (first, rest) = match entry.path.split_once('/') {
@@ -593,8 +664,31 @@ where
                         TarKind::Dir => rest.strip_suffix('/').unwrap_or(rest),
                         TarKind::File | TarKind::Symlink { .. } | TarKind::HardLink { .. } => rest,
                     };
-                    if !rel.is_empty() && !check_stripped_rel(rel, limits.pack.most_path) {
+                    path_bytes = path_bytes.saturating_add(rel.len());
+                    if path_bytes > crate::tree::MAX_PATH_BYTES {
                         return Err(outside());
+                    }
+                    let mut parent = 0usize;
+                    for part in rel.split('/').filter(|part| !part.is_empty()) {
+                        let folded = blaze_pack::tree::fold_in(part, alloc)
+                            .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
+                        let key = (parent, folded.into_bytes());
+                        if let Some((id, spelling)) = components.get(&key) {
+                            if spelling.as_slice() != part.as_bytes() {
+                                return Err(outside());
+                            }
+                            parent = *id;
+                        } else {
+                            if components.len() >= crate::tree::MAX_COMPONENTS {
+                                return Err(outside());
+                            }
+                            parent = components.len() + 1;
+                            let mut spelling = Vec::new_in(alloc);
+                            spelling.try_extend_from_slice(part.as_bytes())
+                                .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
+                            components.try_insert(key, (parent, spelling))
+                                .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e.why)))?;
+                        }
                     }
                     let mut count_file = || {
                         files = files.checked_add(1).filter(|&n| n <= limits.pack.most_files)
@@ -625,11 +719,9 @@ where
                             in_file = true;
                         }
                         TarKind::Symlink { target, resolved } => {
-                            let stays = !target.starts_with('/')
-                                && !target.contains('\\')
-                                && !target.as_bytes().contains(&0)
-                                && (resolved == first
-                                    || resolved.strip_prefix(first).is_some_and(|r| r.starts_with('/')));
+                            check_target(rel, target.as_bytes()).map_err(TarGzError::Unpack)?;
+                            let stays = resolved == first
+                                || resolved.strip_prefix(first).is_some_and(|r| r.starts_with('/'));
                             if !stays || rel.is_empty() {
                                 return Err(outside());
                             }
@@ -662,6 +754,9 @@ where
 /// folder passed over, and a hard link refused.
 pub(crate) fn place<S: Sink>(builder: &mut Builder<'_, S>, entry: &blaze_tar::Entry<'_>, folder: Option<&str>) -> Result<bool, UnpackError> {
     let outside = || UnpackError::Outside { path: Cut::of(entry.path.as_bytes()) };
+    if !entry.path.is_empty() && crate::tree::bad_path(entry.path).is_some() {
+        return Err(outside());
+    }
     let inside = match folder {
         None => Some(entry.path),
         Some(folder) if entry.path == folder => Some(""),
@@ -690,6 +785,7 @@ pub(crate) fn place<S: Sink>(builder: &mut Builder<'_, S>, entry: &blaze_tar::En
             if !stays || path.is_empty() {
                 return Err(outside());
             }
+            check_target(path, target.as_bytes())?;
             builder.file(path, Mode::Link, target.as_bytes()).map_err(UnpackError::Pack)?;
             Ok(false)
         }
@@ -714,6 +810,12 @@ struct Listed<T> {
 
 impl<T> Listed<T> {
     fn new(offset: usize, path: &str, mode: Mode, payload: T) -> Result<Self, UnpackError> {
+        if crate::tree::bad_path(path).is_some() {
+            return Err(UnpackError::Outside { path: Cut::of(path.as_bytes()) });
+        }
+        if offset.saturating_add(path.len()) > crate::tree::MAX_PATH_BYTES {
+            return Err(UnpackError::Pack(PackRefused::Form { why: "git path table too large" }));
+        }
         let (Ok(path_at), Ok(path_len)) = (u32::try_from(offset), u16::try_from(path.len())) else {
             return Err(UnpackError::Pack(PackRefused::Form { why: "path table offset or length overflow" }));
         };
@@ -764,6 +866,7 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
     out: S,
     alloc: Alloc<'a>,
 ) -> Result<(S, Made), UnpackError> {
+    let limits = &limits.bounded();
     let mut db = ObjectDb::new(packs, limits.git_pack, alloc).map_err(|(_, why)| UnpackError::GitStore(why))?;
     let mut listed: Vec<Listed<Oid>, Alloc<'a>> = Vec::new_in(alloc);
     let mut names: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
@@ -856,17 +959,20 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
             Ok(Some(GitKind::Blob)) => {}
             Ok(Some(_)) => {
                 return Err(UnpackError::GitTree(blaze_git_fetch::TreeError::new_for_store(
-                    path_bytes,
+                    path.as_bytes(),
                     blaze_git_fetch::TreeWhy::NotKind { oid: row.payload, want: GitKind::Blob },
                 )));
             }
             Ok(None) => {
                 return Err(UnpackError::GitTree(blaze_git_fetch::TreeError::new_for_store(
-                    path_bytes,
+                    path.as_bytes(),
                     blaze_git_fetch::TreeWhy::Missing { oid: row.payload },
                 )));
             }
             Err((_, why)) => return Err(UnpackError::GitStore(why)),
+        }
+        if row.mode == Mode::Link {
+            check_target(path, &blob)?;
         }
         builder.file(path, row.mode, &blob).map_err(UnpackError::Pack)?;
     }
@@ -895,6 +1001,7 @@ pub fn git_pack_record_in<'a, S: Sink>(
     out: S,
     alloc: Alloc<'a>,
 ) -> Result<(S, Made), UnpackError> {
+    let limits = &limits.bounded();
     let mut index = Index::new_in(pack, limits.git_pack, alloc).map_err(UnpackError::GitPack)?;
     // The commit is the lock's id, found only if an object of the pack hashes to it.
     let root = if planted(Plant::CommitFromServer) {
@@ -927,7 +1034,10 @@ pub fn git_pack_record_in<'a, S: Sink>(
             }
             // Unreachable from `blaze_git_fetch::files`, which only emits `None` for `Submodule`.
             (GitMode::File | GitMode::Exec | GitMode::Symlink, None)
-            | (GitMode::Submodule, Some(_)) => return,
+            | (GitMode::Submodule, Some(_)) => {
+                failed = Some(UnpackError::Pack(PackRefused::Form { why: "git mode and payload disagree" }));
+                return;
+            }
         };
         let row = match Listed::new(names.len(), file.path, mode, payload) {
             Ok(row) => row,
@@ -937,6 +1047,10 @@ pub fn git_pack_record_in<'a, S: Sink>(
             }
         };
         total = total.saturating_add(size);
+        if total > limits.pack.most_bytes {
+            failed = Some(UnpackError::Pack(PackRefused::BytesOver { most: limits.pack.most_bytes }));
+            return;
+        }
         if let Err(why) = names.try_extend_from_slice(file.path.as_bytes()) {
             failed = Some(UnpackError::Alloc(why));
         } else if let Err(refused) = listed.try_push(row) {
@@ -957,6 +1071,9 @@ pub fn git_pack_record_in<'a, S: Sink>(
             ListedPayload::Blob(object) => {
                 let slot = builder.slot(path, row.mode, object.size).map_err(UnpackError::Pack)?;
                 index.read(object, slot).map_err(UnpackError::GitPack)?;
+                if row.mode == Mode::Link {
+                    check_target(path, slot)?;
+                }
             }
             ListedPayload::Submodule(oid) => {
                 builder.file(path, Mode::Submodule, &oid.0).map_err(UnpackError::Pack)?;
@@ -991,7 +1108,7 @@ pub fn git_record_in<'a, S: Sink>(
     alloc: Alloc<'a>,
 ) -> Result<(S, Made), UnpackError> {
     let mut bytes = Vec::new_in(alloc);
-    blaze_git_fetch::fetched_pack(answer, most_pack, &mut bytes).map_err(UnpackError::GitAnswer)?;
+    blaze_git_fetch::fetched_pack(answer, most_pack.min(crate::fetch::Limits::REAL.git_most), &mut bytes).map_err(UnpackError::GitAnswer)?;
     let made = git_pack_record_in(commit, &bytes, limits, out, alloc);
     drop(bytes);
     made

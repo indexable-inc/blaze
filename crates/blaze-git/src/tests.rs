@@ -369,16 +369,19 @@ fn typed_object_hashes_cover_full_bodies_and_tree_components() {
     })));
     assert!(TreeIter::new(tree_oid, &[]).next_entry().is_err());
     assert!(TreeIter::new(oid_of(ObjectKind::Blob, &tree), &tree).next_entry().is_err());
-    for name in ["", ".", "..", ".GiT", "/a", "a/b"] {
+    for mode in [0o100644, 0o100755, 0o120000, 0o040000, 0o160000] {
+        let body = make_tree_body(&[(mode, ".GitModules", blob)]);
+        let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &body), &body);
+        if matches!(mode, 0o100644 | 0o100755) {
+            assert!(matches!(iter.next_entry(), Ok(Some(_))));
+        } else {
+            assert!(iter.next_entry().is_err());
+        }
+    }
+    for name in ["", ".", "..", ".GiT", ".BgiT", "/a", "a/b", "a\\b", "a:b"] {
         let body = make_tree_body(&[(0o100644, name, blob)]);
         let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &body), &body);
         assert!(iter.next_entry().is_err());
-    }
-    for name in ["a\\b", "a:b"] {
-        let body = make_tree_body(&[(0o100644, name, blob)]);
-        let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &body), &body);
-        assert_eq!(iter.next_entry().unwrap().unwrap().name, name.as_bytes());
-        assert!(!crate::valid_worktree_path(name.as_bytes()));
     }
     let duplicates = make_tree_body(&[(0o100644, "a", blob), (0o100644, "a", blob)]);
     let mut iter = TreeIter::new(oid_of(ObjectKind::Tree, &duplicates), &duplicates);
@@ -391,6 +394,18 @@ fn typed_object_hashes_cover_full_bodies_and_tree_components() {
     assert!(iter.next_entry().unwrap().is_some());
     assert!(iter.next_entry().unwrap().is_some());
     assert!(iter.next_entry().is_err());
+}
+
+#[test]
+fn worktree_path_bounds_are_inclusive() {
+    let mut path = "a/".repeat(crate::MAX_PATH_DEPTH - 1);
+    path.push('a');
+    assert!(crate::valid_worktree_path(path.as_bytes()));
+    path.push_str("/a");
+    assert!(!crate::valid_worktree_path(path.as_bytes()));
+    let bytes = [b'x'; crate::MAX_PATH_BYTES + 1];
+    assert!(crate::valid_worktree_path(&bytes[..crate::MAX_PATH_BYTES]));
+    assert!(!crate::valid_worktree_path(&bytes));
 }
 
 #[test]
@@ -421,7 +436,7 @@ fn staged_diff_batches_shared_trees_once_in_directory_order() {
     ]);
     let mut diff = crate::objects::StagedDiff::start(
         Some(oid_of(ObjectKind::Tree, &root)), index, crate::Detail::Counts,
-        Limits::SHIPPED, alloc, NoPlant,
+        Limits { most_worktree_entries: 0, ..Limits::SHIPPED }, alloc, NoPlant,
     );
     diff.step(index, |_| Some(root.as_slice())).expect("root diff");
     with alloc = alloc {
@@ -554,12 +569,20 @@ fn index_verifies_checksum_and_reconstructed_paths() {
         raw[12] ^= 1;
         let end = raw.len() - 20;
         raw[end..].fill(0);
-        assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok());
-        for path in ["a\\b", "a:b"] {
-            let raw = build_index(version, &[RawIdxEntry { path, ..entry.clone() }], None);
-            assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok());
+        assert!(matches!(
+            parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant),
+            Err(crate::GitError { kind: crate::ErrorKind::ChecksumMismatch, .. })
+        ));
+        for mode in [0o100644, 0o100755, 0o120000, 0o160000] {
+            let item = RawIdxEntry { path: "a/.GitModules", mode, ..entry.clone() };
+            let raw = build_index(version, &[item], None);
+            assert_eq!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_ok(),
+                matches!(mode, 0o100644 | 0o100755));
         }
-        for path in [".git/config", "a/../b", "a/", "a\0b"] {
+        for path in [
+            ".git/config", "a/.BGit/db", "a/.GitModules/x", "a/../b", "a/", "a\0b", "a\\b", "C:/a",
+            "\\\\host\\share", "/a",
+        ] {
             let raw = build_index(version, &[RawIdxEntry { path, ..entry.clone() }], None);
             assert!(parse_index(&raw, Limits::SHIPPED, test_alloc(), NoPlant).is_err());
         }
@@ -1082,7 +1105,7 @@ fn rebase_progress_and_symlinks_and_bare_repo() {
     let alloc = test_alloc();
 
     let mut repo = MemRepo::new();
-    let link_oid = oid_of(ObjectKind::Blob, b"../target");
+    let link_oid = oid_of(ObjectKind::Blob, b"in/target");
     let tree_oid = oid_of(ObjectKind::Tree, &make_tree_body(&[(0o120000, "sym", link_oid)]));
     let c0 = oid_of(ObjectKind::Commit, &make_commit_body(tree_oid, &[], 100));
     repo.put_common("objects/info/commit-graph", &build_commit_graph(&[(c0, tree_oid, StdVec::new(), 1, 100)]));
@@ -1100,7 +1123,7 @@ fn rebase_progress_and_symlinks_and_bare_repo() {
         100,
     );
     // Symlink target modified!
-    repo.put_link("sym", b"../moved", 60, 42);
+    repo.put_link("sym", b"in/moved", 60, 42);
 
     let st = repo.drive(StatusOpts::STARSHIP, alloc, NoPlant).expect("rebase ok");
     assert_eq!(st.state, RepoState::Rebase { interactive: true, step: Some(3), total: Some(7) });

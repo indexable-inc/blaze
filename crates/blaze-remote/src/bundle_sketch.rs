@@ -10,6 +10,7 @@ use blaze_cas::iblt::{Error, batch_len};
 use blaze_ids::crc32c::crc32c;
 use blaze_own::{Alloc, Vec};
 
+use crate::bundle::SEGMENTS_MOST;
 use crate::rlnc::{Decoder, Packet, Progress, Shape};
 
 #[cfg(feature = "sign")]
@@ -21,6 +22,8 @@ const SOURCES: usize = 8;
 const WIDTH: usize = 1024;
 const GROUP_BYTES: usize = SOURCES * WIDTH;
 const CRC_BYTES: usize = 4;
+// The last doubling frame contains half the maximum symbol stream.
+const FRAME_SYMBOLS_MOST: usize = symbol_limit(SEGMENTS_MOST) / 2;
 
 struct Group {
     count: usize,
@@ -29,11 +32,14 @@ struct Group {
 }
 
 impl Group {
-    fn new(len: usize) -> Self {
+    fn new(len: usize) -> Result<Self, Error> {
+        if len == 0 || len > GROUP_BYTES {
+            return Err(Error::Frame);
+        }
         let count = len.div_ceil(WIDTH);
         let width = len.div_ceil(count);
-        let shape = Shape::new(count as u16, width as u16).expect("bounded nonempty group");
-        Self { count, width, shape }
+        let shape = Shape::new(count as u16, width as u16).map_err(|_| Error::Frame)?;
+        Ok(Self { count, width, shape })
     }
 
     fn slots(&self) -> impl Iterator<Item = usize> + '_ {
@@ -43,16 +49,15 @@ impl Group {
     }
 }
 
-fn groups(len: usize) -> impl Iterator<Item = Group> {
-    (0..len).step_by(GROUP_BYTES).map(move |start| Group::new((len - start).min(GROUP_BYTES)))
-}
-
 pub(crate) fn frame_len(symbols: usize) -> Result<usize, Error> {
+    if symbols > FRAME_SYMBOLS_MOST {
+        return Err(Error::Capacity);
+    }
     let len = batch_len(symbols)?;
-    let full = Group::new(GROUP_BYTES).slots().sum::<usize>();
+    let full = Group::new(GROUP_BYTES)?.slots().sum::<usize>();
     let tail = match len % GROUP_BYTES {
         0 => 0,
-        rem => Group::new(rem).slots().sum::<usize>(),
+        rem => Group::new(rem)?.slots().sum::<usize>(),
     };
     (len / GROUP_BYTES).checked_mul(full)
         .and_then(|n| n.checked_add(tail))
@@ -61,21 +66,24 @@ pub(crate) fn frame_len(symbols: usize) -> Result<usize, Error> {
 
 #[cfg(feature = "sign")]
 pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), Error> {
+    if batch.len() > batch_len(FRAME_SYMBOLS_MOST)? {
+        return Err(Error::Capacity);
+    }
     let mut padded = [0; GROUP_BYTES];
     let mut payload = [0; WIDTH];
     let mut row = [0; SOURCES];
     let mut expanded = [0; SOURCES];
-    for (group, bytes) in groups(batch.len()).zip(batch.chunks(GROUP_BYTES)) {
+    for bytes in batch.chunks(GROUP_BYTES) {
+        let group = Group::new(bytes.len())?;
         let source = &mut padded[..group.count * group.width];
         source[..bytes.len()].copy_from_slice(bytes);
         source[bytes.len()..].fill(0);
         let encoder = rlnc::Encoder::new(group.shape, source).map_err(|_| Error::Frame)?;
-        let packets = || (0..group.count as u16).map(|index| encoder.systematic(index).expect("group index"));
-        let parity = rlnc::recode(group.shape, packets().map(|packet| (1, packet)), RecodeBuffer {
+        let parity = rlnc::recode(group.shape, encoder.systematics().map(|packet| (1, packet)), RecodeBuffer {
             output: PacketBuffer { row: &mut row[..group.count], payload: &mut payload[..group.width] },
             expanded: &mut expanded[..group.count],
         }).map_err(|_| Error::Frame)?;
-        for (packet, slot) in packets().chain(core::iter::once(parity)).zip(group.slots()) {
+        for (packet, slot) in encoder.systematics().chain(core::iter::once(parity)).zip(group.slots()) {
             out.try_reserve(slot).map_err(|_| Error::Capacity)?;
             let start = out.len();
             out.resize(start + slot, 0);
@@ -93,7 +101,8 @@ pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a
         return Err(Error::Frame);
     }
     let mut batch = Vec::try_with_capacity_in(len, alloc).map_err(|_| Error::Capacity)?;
-    for group in groups(len) {
+    for start in (0..len).step_by(GROUP_BYTES) {
+        let group = Group::new((len - start).min(GROUP_BYTES))?;
         let mut decoder = Decoder::new(group.shape, alloc).map_err(|_| Error::Capacity)?;
         let mut complete = false;
         for slot_len in group.slots() {
@@ -112,13 +121,16 @@ pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a
         let data = decoder.recovered().ok_or(Error::Incomplete)?;
         batch.extend_from_slice(&data[..data.len().min(len - batch.len())]);
     }
-    debug_assert!(bytes.is_empty());
+    if !bytes.is_empty() || batch.len() != len {
+        return Err(Error::Frame);
+    }
     Ok(batch)
 }
 
 /// Include room for both sides to hold disjoint sets the size of the bundle.
-pub(crate) fn symbol_limit(segments: usize) -> usize {
-    8 * segments.next_power_of_two()
+pub(crate) const fn symbol_limit(segments: usize) -> usize {
+    let bounded = if segments > SEGMENTS_MOST { SEGMENTS_MOST } else { segments };
+    8 * bounded.next_power_of_two()
 }
 
 pub(crate) fn frame_symbols(at: usize) -> usize {
@@ -127,6 +139,9 @@ pub(crate) fn frame_symbols(at: usize) -> usize {
 
 #[cfg(feature = "sign")]
 pub(crate) fn encode<'a>(keys: &[[u8; 32]], segments: usize, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, Error> {
+    if segments > SEGMENTS_MOST || keys.len() > segments {
+        return Err(Error::Capacity);
+    }
     let mut encoder = Encoder::new(keys, alloc)?;
     let mut bytes = Vec::new_in(alloc);
     let mut frame = Vec::new_in(alloc);
@@ -135,6 +150,7 @@ pub(crate) fn encode<'a>(keys: &[[u8; 32]], segments: usize, alloc: Alloc<'a>) -
     while at < symbol_limit(segments) {
         let count = frame_symbols(at);
         frame.clear();
+        frame.try_reserve(count).map_err(|_| Error::Capacity)?;
         for _ in 0..count {
             frame.push(encoder.next_symbol()?);
         }

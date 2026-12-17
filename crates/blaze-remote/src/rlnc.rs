@@ -218,15 +218,16 @@ impl<'a> Encoder<'a> {
     }
 
     pub fn systematic(&self, index: u16) -> Result<Packet<'a>, Error> {
-        if usize::from(index) >= self.shape.sources {
-            return Err(Error::Shape);
-        }
-        // Encoder::new checked the product for the entire source slice.
-        let offset = usize::from(index) * self.shape.width;
-        Ok(Packet {
-            shape: self.shape,
-            coefficients: Coefficients::Systematic(index),
-            payload: &self.sources[offset..offset + self.shape.width],
+        self.systematics().nth(usize::from(index)).ok_or(Error::Shape)
+    }
+
+    pub(crate) fn systematics(&self) -> impl Iterator<Item = Packet<'a>> + '_ {
+        let shape = self.shape;
+        // Encoder::new checked exactly shape.sources chunks, at most u16::MAX.
+        self.sources.chunks_exact(shape.width).enumerate().map(move |(index, payload)| Packet {
+            shape,
+            coefficients: Coefficients::Systematic(index as u16),
+            payload,
         })
     }
 

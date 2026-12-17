@@ -62,6 +62,9 @@ pub(crate) struct FileSig {
 /// Stat signature of `path`; `Ok(None)` when it does not exist (an absent `MERGE_HEAD` is a
 /// state, not a failure). Any other stat failure is an error, never "absent".
 fn file_sig(path: &Path) -> io::Result<Option<FileSig>> {
+    if let Some(parent) = path.parent() {
+        crate::check_dir(parent).map_err(io::Error::other)?;
+    }
     let m = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -100,7 +103,7 @@ pub(crate) fn compute_meta_stamp(
 ) -> io::Result<RepoMetaStamp> {
     let head_path = git_dir.join("HEAD");
     let head_sig = file_sig(&head_path)?;
-    let head_text = match fs::read_to_string(&head_path) {
+    let head_text = match crate::read_bounded_text(&head_path, 64 << 10) {
         Ok(s) => Some(s),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(fs_err(FsOp::ReadStateFile, &head_path)(e)),
@@ -110,6 +113,9 @@ pub(crate) fn compute_meta_stamp(
         .and_then(|s| s.trim().strip_prefix("ref:").map(|r| r.trim().to_owned()));
     // A symbolic HEAD's branch lives in the common dir, or (per-worktree refs) in the git dir.
     let head_ref_sig = match head_ref {
+        Some(rel) if !crate::disk::valid_ref_name(&rel) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid symbolic HEAD"));
+        }
         Some(rel) => match file_sig(&common_dir.join(&rel))? {
             Some(sig) => Some(sig),
             None => file_sig(&git_dir.join(&rel))?,
@@ -564,15 +570,24 @@ impl RepoMonitor {
                 }
                 continue;
             }
+            if !crate::valid_path(rel.as_bytes()) {
+                self.invalidate_all();
+                return;
+            }
             let is_ignore_or_submod = rel == ".gitignore"
                 || rel.ends_with("/.gitignore")
                 || rel == ".gitmodules"
                 || rel == ".gitattributes";
             if let Some(d) = self.diff_baseline.as_mut().filter(|d| !d.needs_full) {
-                d.pending_paths.insert(rel.to_owned());
+                if d.pending_paths.len() >= blaze_git::Limits::SHIPPED.most_worktree_entries as usize {
+                    d.needs_full = true;
+                    d.pending_paths.clear();
+                } else {
+                    d.pending_paths.insert(rel.to_owned());
+                }
             }
             if let Some(s) = self.status_baseline.as_mut().filter(|s| !s.needs_full) {
-                if is_ignore_or_submod {
+                if is_ignore_or_submod || s.pending_paths.len() >= MAX_INCREMENTAL_PATHS {
                     s.needs_full = true;
                 } else {
                     s.pending_paths.insert(rel.to_owned());
@@ -834,7 +849,7 @@ fn check_tracked_worktree_status(repo_root: &Path, e: &WritableIndexEntry) -> io
             Err(err) => return gone_or_err(err),
         }
     } else {
-        match fs::read(&full) {
+        match crate::read_bounded(&full, blaze_git::Limits::SHIPPED.most_object_bytes) {
             Ok(b) => b,
             Err(err) => return gone_or_err(err),
         }

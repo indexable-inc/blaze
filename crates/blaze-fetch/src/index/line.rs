@@ -37,7 +37,7 @@ pub const INDEX_V_MAX: u32 = 2;
 /// Every bound on one index file (rule 18).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct IndexLimits {
-    /// Bytes of one file; at most `u32::MAX`, so every offset of its record fits.
+    /// Bytes of one file; capped by `IndexLimits::REAL`, so every offset of its record fits.
     pub most_bytes: u64,
     /// Lines of one file.
     pub most_lines: u32,
@@ -57,43 +57,16 @@ const LINE_LIMITS: blaze_json::Limits = blaze_json::Limits {
     duplicates: blaze_json::Duplicates::Refuse,
 };
 
-/// A field of an index line.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Field {
-    /// The line itself: its JSON, or its shape.
-    Json,
-    Name,
-    Vers,
-    Deps,
-    Cksum,
-    Features,
-    Features2,
-    Yanked,
-    Links,
-    RustVersion,
-    Pubtime,
-    V,
-    /// An element of `deps` that is not an object.
-    Dep,
-    DepName,
-    DepReq,
-    DepFeatures,
-    DepOptional,
-    DepDefaultFeatures,
-    DepTarget,
-    DepKind,
-    DepRegistry,
-    DepPackage,
-    DepPublic,
-    DepArtifact,
-    /// The file as a whole (its size, its lines).
-    File,
-}
-
 // Order is the on-disk code (one-based). Keep each JSON key and its diagnostic spelling together.
 macro_rules! index_fields {
     ($($top:ident => $key:literal,)* ; $($dep:ident => $dep_key:literal,)*) => {
-        const FIELDS: [Field; 25] = [
+        /// A field of an index line.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Field {
+            Json, $($top,)* Dep, $($dep,)* File,
+        }
+
+        pub(super) const FIELDS: [Field; 25] = [
             Field::Json, $(Field::$top,)* Field::Dep, $(Field::$dep,)* Field::File,
         ];
 
@@ -155,12 +128,7 @@ index_fields! {
 impl Field {
     /// Its code in a record: from 1 (0 is "no field").
     pub(crate) fn code(self) -> u8 {
-        let at = FIELDS.iter().position(|it| *it == self).unwrap_or_else(|| unreachable!("every field is listed"));
-        (at + 1) as u8
-    }
-
-    pub(crate) fn from_code(code: u8) -> Option<Field> {
-        FIELDS.get(usize::from(code).checked_sub(1)?).copied()
+        self as u8 + 1
     }
 
     fn bit(self) -> u32 {
@@ -232,10 +200,11 @@ pub fn parse_in<'a>(
     limits: IndexLimits,
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, IndexRefused> {
-    let most = limits.most_bytes.min(u64::from(u32::MAX));
+    let most = limits.most_bytes.min(IndexLimits::REAL.most_bytes);
     if bytes.len() as u64 > most {
         return Err(refused(0, Field::File, Bad::TooLarge { len: bytes.len() as u64, most }));
     }
+    let most_lines = limits.most_lines.min(IndexLimits::REAL.most_lines);
     let mut table = Table::new_in(alloc);
     let mut parsed: Vec<(blaze_semver::Version<Alloc<'a>>, u32, &[u8]), Alloc<'a>> = Vec::new_in(alloc);
     let mut scratch = String::new_in(alloc);
@@ -248,9 +217,9 @@ pub fn parse_in<'a>(
             continue;
         }
         let row = u32::try_from(parsed.len())
-            .map_err(|_| refused(no, Field::File, Bad::TooManyLines { most: limits.most_lines }))?;
-        if row >= limits.most_lines {
-            return Err(refused(no, Field::File, Bad::TooManyLines { most: limits.most_lines }));
+            .map_err(|_| refused(no, Field::File, Bad::TooManyLines { most: most_lines }))?;
+        if row >= most_lines {
+            return Err(refused(no, Field::File, Bad::TooManyLines { most: most_lines }));
         }
         let version = Line { table: &mut table, scratch: &mut scratch, no, len: line.len(), alloc }.read(name, line)?;
         parsed.push((version, row, line));

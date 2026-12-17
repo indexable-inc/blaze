@@ -40,6 +40,7 @@ pub struct IgnoreStack<'a> {
     folders: Guarded<'a, Vec<IgnoreFile<'a>>>,
     total_rules: u32,
     max_rules: u32,
+    remaining_bytes: usize,
     pub rules_capped: bool,
 }
 
@@ -50,7 +51,8 @@ impl<'a> IgnoreStack<'a> {
             global_exclude: None,
             folders: guard(Vec::new(), alloc),
             total_rules: 0,
-            max_rules: limits.most_ignore_rules,
+            max_rules: limits.most_ignore_rules.min(Limits::SHIPPED.most_ignore_rules),
+            remaining_bytes: Limits::SHIPPED.most_object_bytes as usize,
             rules_capped: false,
         }
     }
@@ -73,12 +75,24 @@ impl<'a> IgnoreStack<'a> {
         bytes: &[u8],
         plant: impl Planted<GitStatusPlant>,
     ) {
+        if !base_dir.is_empty() && !crate::valid_entry_path(base_dir.as_bytes(), 0o040000) {
+            self.rules_capped = true;
+            return;
+        }
         let alloc = self.folders.1;
         with alloc = alloc {
             let rules = self.parse_rules(bytes, plant);
             match self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base_dir.as_bytes())) {
                 Ok(at) => self.folders.0[at].rules = rules,
                 Err(at) => {
+                    if rules.is_empty() {
+                        return;
+                    }
+                    if base_dir.len() > self.remaining_bytes {
+                        self.rules_capped = true;
+                        return;
+                    }
+                    self.remaining_bytes -= base_dir.len();
                     self.folders.0.insert_shift(
                         at,
                         IgnoreFile {
@@ -98,6 +112,11 @@ impl<'a> IgnoreStack<'a> {
     ) -> Scratch<'a, IgnoreRule<'a>> using alloc: Alloc<'a> {
         let mut out = Scratch::new();
         for line in crate::metadata_lines(bytes) {
+            if line.len() > self.remaining_bytes {
+                self.rules_capped = true;
+                break;
+            }
+            self.remaining_bytes -= line.len();
             if let Some(rule) = parse_rule_line(line, plant) {
                 if self.total_rules >= self.max_rules {
                     self.rules_capped = true;

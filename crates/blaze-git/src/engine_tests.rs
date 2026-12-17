@@ -220,6 +220,9 @@ fn storage_rejects_ambiguous_tree_and_tag_headers() {
     let tag = blaze_git_fetch::oid_of(ObjectKind::Tag, body);
     assert!(matches!(crate::storage::parse_tag(tag, body), Err(e) if e.kind == ErrorKind::Malformed));
     assert!(matches!(crate::storage::parse_tag(oid, body), Err(e) if e.kind == ErrorKind::ChecksumMismatch));
+    let body = b"object 1111111111111111111111111111111111111111\ntype blob\ntag @\n\n";
+    let tag = blaze_git_fetch::oid_of(ObjectKind::Tag, body);
+    assert!(matches!(crate::storage::parse_tag(tag, body), Ok(parsed) if parsed.name == b"@"));
 }
 
 #[test]
@@ -548,7 +551,9 @@ fn merge_blobs_ort_trees_lca_renames_and_crisscross() {
     let tb = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o100644, name: b"x", oid: bin_b }], alloc);
     let to = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o100644, name: b"x", oid: bin_o }], alloc);
     let tt = mk_tree(&mut store, &[TreeBuildEntry { mode: 0o040000, name: b"x", oid: untouched_tree }], alloc);
-    let df = merge_trees(&mut store, Some(tb), Some(to), Some(tt), MergeOpts::DEFAULT, alloc).unwrap();
+    let mut root_only = MergeOpts::DEFAULT;
+    root_only.limits.most_tree_depth = 0;
+    let df = merge_trees(&mut store, Some(tb), Some(to), Some(tt), root_only, alloc).unwrap();
     assert_eq!(df.status, MergeStatus::Conflicted);
     assert_eq!(df.conflicts.len(), 1);
     assert_eq!(df.conflicts[0].kind, ConflictKind::DirectoryFile);
@@ -1137,9 +1142,17 @@ fn lazy_vfs_preserves_unloaded_moves_and_gitlinks() {
     assert_eq!(vfs.lookup(new, "file", &store).unwrap().0, ino);
     assert!(vfs.symlink(ROOT_INO, "escape", b"../file", 7, &store).is_err());
     let (link, _) = vfs.symlink(new, "link", b"../file", 7, &store).unwrap();
+    assert!(vfs.rename(new, "link", ROOT_INO, "escape", 8, &store).is_err());
+    assert_eq!(vfs.lookup(new, "link", &store).unwrap().0, link);
+    assert!(vfs.lookup(ROOT_INO, "escape", &store).is_err());
     let mut target = Scratch::new_in(alloc);
     with alloc = alloc { vfs.readlink(link, &store, &mut target).unwrap(); }
     assert_eq!(target.as_slice(), b"../file");
+    assert!(vfs.symlink(new, ".GitModules", b"file", 9, &store).is_err());
+    assert!(vfs.mkdir(new, ".GitModules", 9, &store).is_err());
+    assert!(vfs.rename(new, "link", new, ".GitModules", 9, &store).is_err());
+    assert!(vfs.create(new, ".GitModules", 0o100644, true, 9, &store).is_ok());
+    assert!(vfs.write_tree(&mut store).is_ok());
 }
 
 #[test]
@@ -1356,6 +1369,9 @@ fn malformed_ref_import_preserves_staged_refs() {
     assert_eq!(builder.store().ref_count(), 0);
     assert!(builder.feed_packed_refs(b"^1111111111111111111111111111111111111111\n").is_err());
     assert!(builder.feed_loose_ref("config", b"1111111111111111111111111111111111111111").is_err());
+    for name in ["refs/heads/../x", "refs/heads/a\\b", "refs/heads/a@{b", "refs/heads/a.lock/x"] {
+        assert!(builder.feed_loose_ref(name, b"1111111111111111111111111111111111111111").is_err());
+    }
     assert_eq!(builder.store().ref_count(), 0);
 }
 
@@ -1391,7 +1407,7 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
     // 1. BGWT v1 manifest round-trip & CRC corruption rejection.
     let mut rec = WorktreeRecord {
         name: Text::from_str_in("wt-feat", alloc),
-        path: Text::from_str_in("/tmp/a:b", alloc),
+        path: Text::from_str_in("/tmp/a-b", alloc),
         branch: Text::from_str_in("refs/heads/feat", alloc),
         track_branch: Text::from_str_in("refs/heads/main", alloc),
         base_commit: c0,
@@ -1524,6 +1540,14 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
         alloc,
     ).unwrap();
     assert_eq!(type_change.conflicts[0].kind, FsConflictKind::ContentConflict);
+
+    let outside = mk_blob(&mut store, b"../outside");
+    let unsafe_tree = mk_tree(
+        &mut store,
+        &[TreeBuildEntry { mode: 0o120000, name: b"link", oid: outside }],
+        alloc,
+    );
+    assert!(plan_worktree_fs_update(&store, t0, unsafe_tree, |_| None, MergeOpts::DEFAULT, alloc).is_err());
 
     // 5. `feat` makes its own commit c2, then `main` merges `feat` in c3 -> MergedIntoTracked (auto-delete)!
     let b_feat = mk_blob(&mut store, b"feat work\n");

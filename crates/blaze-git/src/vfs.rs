@@ -176,6 +176,7 @@ enum NodeBody<'a> {
 struct VfsNode<'a> {
     ino: u64,
     parent: u64,
+    name_len: usize,
     mtime_sec: u32,
     ctime_sec: u32,
     body: NodeBody<'a>,
@@ -192,11 +193,17 @@ pub struct LazyVfs<'a> {
 impl<'a> LazyVfs<'a> {
     /// Mount `root_tree` lazily in **O(1)** (0 objects read, 0 files materialized).
     pub fn new(root_tree: Option<Oid>, opts: VfsOpts, alloc: Alloc<'a>) -> LazyVfs<'a> {
+        // Callers may tighten the limits, including the recursion bound.
+        let mut opts = opts;
+        opts.limits.most_inodes = opts.limits.most_inodes.min(VfsLimits::SHIPPED.most_inodes);
+        opts.limits.most_file_bytes = opts.limits.most_file_bytes.min(VfsLimits::SHIPPED.most_file_bytes);
+        opts.limits.most_dir_depth = opts.limits.most_dir_depth.min(VfsLimits::SHIPPED.most_dir_depth);
         let nodes = with alloc = alloc {
             let mut nodes = Scratch::with_capacity(64);
             nodes.push(VfsNode {
                 ino: ROOT_INO,
                 parent: ROOT_INO,
+                name_len: 0,
                 mtime_sec: opts.base_mtime_sec,
                 ctime_sec: opts.base_mtime_sec,
                 body: NodeBody::Dir(DirState {
@@ -242,27 +249,40 @@ impl<'a> LazyVfs<'a> {
         Ok(idx)
     }
 
-    fn directory_depth(&self, mut ino: u64) -> Result<usize, VfsError> {
+    fn directory_position(&self, mut ino: u64) -> Result<(usize, usize), VfsError> {
+        // Prefix length includes the slash before a potential child.
+        let mut prefix = 0;
         for depth in 0..self.nodes.len() {
             let node = &self.nodes[self.slot(ino)?];
             if !matches!(node.body, NodeBody::Dir(_)) {
                 return Err(VfsError::NotDir);
             }
             if ino == ROOT_INO {
-                return Ok(depth);
+                return Ok((depth, prefix));
             }
+            prefix += node.name_len + 1;
             ino = node.parent;
         }
         Err(VfsError::Inval)
     }
 
-    fn alloc_node(&mut self, parent: u64, now_sec: u32, body: NodeBody<'a>) -> Result<u64, VfsError> {
+    fn check_child(&self, depth: usize, path_len: usize, directory: bool) -> Result<(), VfsError> {
+        if path_len > crate::MAX_PATH_BYTES
+            || depth >= crate::MAX_PATH_DEPTH
+            || (directory && depth >= usize::from(self.opts.limits.most_dir_depth))
+        {
+            return Err(VfsError::NameTooLong);
+        }
+        Ok(())
+    }
+
+    fn alloc_node(&mut self, parent: u64, name_len: usize, now_sec: u32, body: NodeBody<'a>) -> Result<u64, VfsError> {
         if self.nodes.len() >= self.opts.limits.most_inodes {
             return Err(VfsError::NoSpc);
         }
         let ino = (self.nodes.len() as u64) + 1;
         with alloc = self.alloc {
-            self.nodes.push(VfsNode { ino, parent, mtime_sec: now_sec, ctime_sec: now_sec, body });
+            self.nodes.push(VfsNode { ino, parent, name_len, mtime_sec: now_sec, ctime_sec: now_sec, body });
         }
         self.stats.total_inodes = self.nodes.len() as u64;
         Ok(ino)
@@ -351,6 +371,10 @@ impl<'a> LazyVfs<'a> {
         let alloc = self.alloc;
         let capacity = self.opts.limits.most_inodes.saturating_sub(self.nodes.len());
         let base_children = self.read_base_children(oid, capacity, store, alloc)?;
+        let (depth, prefix) = self.directory_position(dir_ino)?;
+        for te in &base_children {
+            self.check_child(depth, prefix + te.name.0.len(), te.mode == 0o040000)?;
+        }
         let mut live_children = with alloc = alloc { Scratch::new() };
         let base_mtime = self.opts.base_mtime_sec;
         for te in &base_children {
@@ -391,7 +415,7 @@ impl<'a> LazyVfs<'a> {
                     dirty: false,
                 })
             };
-            let child_ino = self.alloc_node(dir_ino, base_mtime, body)?;
+            let child_ino = self.alloc_node(dir_ino, name_str.len(), base_mtime, body)?;
             with alloc = alloc {
                 live_children.push((guard(CapString::from_str(name_str), alloc), child_ino));
             }
@@ -506,7 +530,7 @@ impl<'a> LazyVfs<'a> {
     }
 
     /// Read directory entries starting strictly after `after_cookie` (`0` starts at `.`).
-    /// Returns `(entries, eof)`.
+    /// Returns `(entries, eof)`, at most 65,536 entries per page.
     pub fn readdir(
         &mut self,
         dir_ino: u64,
@@ -523,7 +547,7 @@ impl<'a> LazyVfs<'a> {
         };
         let total = 2 + dir.children.len();
         let start = after_cookie.min(total as u64) as usize;
-        let end = start.saturating_add(max_entries.max(1)).min(total);
+        let end = start.saturating_add(max_entries.clamp(1, 65_536)).min(total);
 
         with alloc = self.alloc {
             let mut out = Scratch::with_capacity(end - start);
@@ -550,10 +574,11 @@ impl<'a> LazyVfs<'a> {
     fn read_base_blob(
         &mut self,
         oid: Oid,
+        limit: usize,
         store: &impl ObjectStore<'a>,
     ) -> Result<Scratch<'a, u8>, VfsError> {
         let size = store.object_size(&oid, self.alloc)?.ok_or(VfsError::NoEnt)?;
-        if size > self.opts.limits.most_file_bytes.min(isize::MAX as usize) as u64 {
+        if size > limit.min(self.opts.limits.most_file_bytes) as u64 {
             return Err(VfsError::NoSpc);
         }
         let mut bytes = Scratch::new_in(self.alloc);
@@ -594,7 +619,7 @@ impl<'a> LazyVfs<'a> {
         let Some(oid) = base_oid else {
             return Ok(true);
         };
-        let whole = self.read_base_blob(oid, store)?;
+        let whole = self.read_base_blob(oid, self.opts.limits.most_file_bytes, store)?;
         if let NodeBody::File(ref mut f) = self.nodes[idx].body {
             f.size_hint = Some(whole.len() as u64);
         }
@@ -617,7 +642,7 @@ impl<'a> LazyVfs<'a> {
             return Err(VfsError::Inval);
         };
         // Renaming the link or an ancestor can change the allowed depth.
-        let depth = self.directory_depth(self.nodes[idx].parent)?;
+        let depth = self.directory_position(self.nodes[idx].parent)?.0;
         if let Some(ref target) = link.overlay_target {
             if !crate::valid_symlink_target(target, depth) {
                 return Err(VfsError::Inval);
@@ -626,7 +651,7 @@ impl<'a> LazyVfs<'a> {
             return Ok(());
         }
         let oid = link.base_oid.ok_or(VfsError::Inval)?;
-        let target = self.read_base_blob(oid, store)?;
+        let target = self.read_base_blob(oid, crate::MAX_PATH_BYTES, store)?;
         if !crate::valid_symlink_target(&target, depth) {
             return Err(VfsError::Inval);
         }
@@ -646,7 +671,7 @@ impl<'a> LazyVfs<'a> {
             NodeBody::Symlink(_) => return Err(VfsError::Inval),
         };
         let buf = match base_oid {
-            Some(oid) if !skip_read => self.read_base_blob(oid, store)?,
+            Some(oid) if !skip_read => self.read_base_blob(oid, self.opts.limits.most_file_bytes, store)?,
             Some(_) | None => Scratch::new_in(self.alloc),
         };
         if let NodeBody::File(ref mut f) = self.nodes[idx].body {
@@ -787,7 +812,7 @@ impl<'a> LazyVfs<'a> {
         store: &impl ObjectStore<'a>,
     ) -> Result<(u64, VfsAttr), VfsError> {
         if target.len() > self.opts.limits.most_file_bytes
-            || !crate::valid_symlink_target(target, self.directory_depth(dir_ino)?)
+            || !crate::valid_symlink_target(target, self.directory_position(dir_ino)?.0)
         {
             return Err(VfsError::Inval);
         }
@@ -806,6 +831,9 @@ impl<'a> LazyVfs<'a> {
             return Err(VfsError::ReadOnly);
         }
         validate_component(name)?;
+        if !crate::git_name_allows_kind(name.as_bytes(), matches!(&child, NewChild::File { .. })) {
+            return Err(VfsError::Inval);
+        }
         self.ensure_dir_loaded(dir_ino, store)?;
         let dir_idx = self.slot(dir_ino)?;
         let NodeBody::Dir(dir) = &self.nodes[dir_idx].body else {
@@ -826,6 +854,8 @@ impl<'a> LazyVfs<'a> {
             }
             Err(pos) => pos,
         };
+        let (depth, prefix) = self.directory_position(dir_ino)?;
+        self.check_child(depth, prefix + name.len(), matches!(&child, NewChild::Dir))?;
         let body = match child {
             NewChild::File { mode, .. } => NodeBody::File(FileState {
                 base_oid: None,
@@ -848,7 +878,7 @@ impl<'a> LazyVfs<'a> {
                 overlay_target: Some(with alloc = self.alloc { copy_bytes(target) }),
             }),
         };
-        let child_ino = self.alloc_node(dir_ino, now_sec, body)?;
+        let child_ino = self.alloc_node(dir_ino, name.len(), now_sec, body)?;
         if let NodeBody::Dir(ref mut d) = self.nodes[dir_idx].body {
             with alloc = self.alloc { d.children.insert_shift(pos, (guard(CapString::from_str(name), self.alloc), child_ino)); }
             d.dir_dirty = true;
@@ -935,6 +965,37 @@ impl<'a> LazyVfs<'a> {
         Ok(())
     }
 
+    // Moving a subtree can invalidate previously safe relative links and path lengths.
+    // Validate the new placement before removing either directory entry.
+    fn check_move(
+        &mut self,
+        ino: u64,
+        depth: usize,
+        path_len: usize,
+        store: &impl ObjectStore<'a>,
+    ) -> Result<(), VfsError> {
+        let idx = self.slot(ino)?;
+        let directory = matches!(&self.nodes[idx].body, NodeBody::Dir(d) if d.gitlink.is_none());
+        self.check_child(depth, path_len, directory)?;
+        if directory {
+            self.ensure_dir_loaded(ino, store)?;
+            let NodeBody::Dir(d) = &self.nodes[idx].body else { return Err(VfsError::NotDir) };
+            for pos in 0..d.children.len() {
+                let NodeBody::Dir(dir) = &self.nodes[idx].body else { return Err(VfsError::NotDir) };
+                let (name, child) = &dir.children[pos];
+                let (child, len) = (*child, path_len + 1 + name.0.len());
+                self.check_move(child, depth + 1, len, store)?;
+            }
+        } else if matches!(&self.nodes[idx].body, NodeBody::Symlink(_)) {
+            let mut target = Scratch::new_in(self.alloc);
+            (with alloc = self.alloc { self.readlink(ino, store, &mut target) })?;
+            if !crate::valid_symlink_target(&target, depth) {
+                return Err(VfsError::Inval);
+            }
+        }
+        Ok(())
+    }
+
     /// Rename `from_dir/from_name` to `to_dir/to_name` (supports atomic overwrite of target file).
     pub fn rename(
         &mut self,
@@ -965,7 +1026,11 @@ impl<'a> LazyVfs<'a> {
             NodeBody::File(_) | NodeBody::Symlink(_) => return Err(VfsError::NotDir),
         };
 
-        let src_is_dir = matches!(self.nodes[self.slot(src_ino)?].body, NodeBody::Dir(_));
+        let src_body = &self.nodes[self.slot(src_ino)?].body;
+        if !crate::git_name_allows_kind(to_name.as_bytes(), matches!(src_body, NodeBody::File(_))) {
+            return Err(VfsError::Inval);
+        }
+        let src_is_dir = matches!(src_body, NodeBody::Dir(_));
 
         if from_dir == to_dir && from_name == to_name {
             return Ok(());
@@ -979,6 +1044,12 @@ impl<'a> LazyVfs<'a> {
                 }
                 ancestor = self.nodes[self.slot(ancestor)?].parent;
             }
+        }
+
+        let (old_depth, old_prefix) = self.directory_position(from_dir)?;
+        let (depth, prefix) = self.directory_position(to_dir)?;
+        if !src_is_dir || depth != old_depth || prefix + to_name.len() > old_prefix + from_name.len() {
+            self.check_move(src_ino, depth, prefix + to_name.len(), store)?;
         }
 
         // Check destination overwrite rules.
@@ -1033,6 +1104,7 @@ impl<'a> LazyVfs<'a> {
 
         let src_node_idx = self.slot(src_ino)?;
         self.nodes[src_node_idx].parent = to_dir;
+        self.nodes[src_node_idx].name_len = to_name.len();
         self.nodes[src_node_idx].ctime_sec = now_sec;
         // Moving an unhydrated directory preserves its original tree object.
         self.nodes[from_idx].mtime_sec = now_sec;
@@ -1056,8 +1128,19 @@ impl<'a> LazyVfs<'a> {
     ) -> Result<(StatusCounts, Scratch<'a, StatusEntry<'a>>), VfsError> {
         let mut counts = StatusCounts::default();
         let mut entries = Scratch::new_in(alloc);
+        let mut remaining = MAX_OVERLAY_BYTES - BGOV_FIXED_BYTES - crate::MAX_PATH_BYTES;
         self.collect_dir_status(
-            ROOT_INO, None, "", 0, untracked, store, alloc, &mut counts, &mut |entry| entries.push_in(entry),
+            ROOT_INO, None, "", 0, untracked, store, alloc, &mut counts, &mut |entry: StatusEntry<'a>| {
+                if !valid_overlay_path(entry.path.as_str(), entry.worktree) {
+                    return Err(VfsError::Inval);
+                }
+                if entries.len() >= VfsLimits::SHIPPED.most_inodes {
+                    return Err(VfsError::NoSpc);
+                }
+                remaining = remaining.checked_sub(7 + entry.path.len()).ok_or(VfsError::NoSpc)?;
+                entries.push_in(entry);
+                Ok(())
+            },
         )?;
         entries.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
         Ok((counts, entries))
@@ -1073,7 +1156,7 @@ impl<'a> LazyVfs<'a> {
         store: &impl ObjectStore<'a>,
         alloc: Alloc<'a>,
         counts: &mut StatusCounts,
-        emit: &mut impl FnMut(StatusEntry<'a>),
+        emit: &mut impl FnMut(StatusEntry<'a>) -> Result<(), VfsError>,
     ) -> Result<(), VfsError> {
         if depth > self.opts.limits.most_dir_depth {
             return Err(VfsError::NameTooLong);
@@ -1118,7 +1201,7 @@ impl<'a> LazyVfs<'a> {
                 core::cmp::Ordering::Less => {
                     // Present in base tree, deleted in overlay!
                     let b = &base[bi];
-                    let path = with alloc = alloc { join_path(prefix, b.name.0.as_str()) };
+                    let path = (with alloc = alloc { join_path(prefix, b.name.0.as_str()) })?;
                     if b.mode == 0o040000 {
                         self.collect_base_tree(
                             b.oid,
@@ -1137,7 +1220,7 @@ impl<'a> LazyVfs<'a> {
                             index: FileStatus::Unmodified,
                             worktree: FileStatus::Deleted,
                             unmerged: false,
-                        });
+                        })?;
                     }
                     bi += 1;
                 }
@@ -1145,7 +1228,7 @@ impl<'a> LazyVfs<'a> {
                     // Newly added in overlay (untracked)!
                     let (ref lname, child_ino) = d.children[li];
                     if untracked != UntrackedMode::Off {
-                        let path = with alloc = alloc { join_path(prefix, lname.0.as_str()) };
+                        let path = (with alloc = alloc { join_path(prefix, lname.0.as_str()) })?;
                         let c_idx = self.slot(child_ino)?;
                         match &self.nodes[c_idx].body {
                             NodeBody::Dir(cd) if cd.gitlink.is_none() => {
@@ -1159,7 +1242,7 @@ impl<'a> LazyVfs<'a> {
                                             index: FileStatus::Untracked,
                                             worktree: FileStatus::Untracked,
                                             unmerged: false,
-                                        });
+                                        })?;
                                     }
                                 } else {
                                     self.collect_all_untracked(
@@ -1180,7 +1263,7 @@ impl<'a> LazyVfs<'a> {
                                     index: FileStatus::Untracked,
                                     worktree: FileStatus::Untracked,
                                     unmerged: false,
-                                });
+                                })?;
                             }
                         }
                     }
@@ -1189,7 +1272,7 @@ impl<'a> LazyVfs<'a> {
                 core::cmp::Ordering::Equal => {
                     let b = &base[bi];
                     let child_ino = d.children[li].1;
-                    let path = with alloc = alloc { join_path(prefix, b.name.0.as_str()) };
+                    let path = (with alloc = alloc { join_path(prefix, b.name.0.as_str()) })?;
                     let c_idx = self.slot(child_ino)?;
                     let base_is_dir = b.mode == 0o040000;
                     let base_is_symlink = (b.mode & 0o170000) == 0o120000;
@@ -1202,7 +1285,7 @@ impl<'a> LazyVfs<'a> {
                                     index: FileStatus::Unmodified,
                                     worktree: FileStatus::Modified,
                                     unmerged: false,
-                                });
+                                })?;
                             }
                         }
                         NodeBody::Dir(cd) if base_is_dir && cd.gitlink.is_none() => {
@@ -1236,7 +1319,7 @@ impl<'a> LazyVfs<'a> {
                                     index: FileStatus::Unmodified,
                                     worktree: FileStatus::Modified,
                                     unmerged: false,
-                                });
+                                })?;
                             }
                         }
                         NodeBody::Symlink(s) if base_is_symlink => {
@@ -1252,7 +1335,7 @@ impl<'a> LazyVfs<'a> {
                                     index: FileStatus::Unmodified,
                                     worktree: FileStatus::Modified,
                                     unmerged: false,
-                                });
+                                })?;
                             }
                         }
                         NodeBody::Dir(_) | NodeBody::File(_) | NodeBody::Symlink(_) => {
@@ -1263,7 +1346,7 @@ impl<'a> LazyVfs<'a> {
                                 index: FileStatus::Unmodified,
                                 worktree: FileStatus::TypeChanged,
                                 unmerged: false,
-                            });
+                            })?;
                         }
                     }
                     bi += 1;
@@ -1283,7 +1366,7 @@ impl<'a> LazyVfs<'a> {
         store: &impl ObjectStore<'a>,
         alloc: Alloc<'a>,
         count: &mut u32,
-        emit: &mut impl FnMut(StatusEntry<'a>),
+        emit: &mut impl FnMut(StatusEntry<'a>) -> Result<(), VfsError>,
     ) -> Result<(), VfsError> {
         if depth > self.opts.limits.most_dir_depth {
             return Err(VfsError::NameTooLong);
@@ -1298,7 +1381,7 @@ impl<'a> LazyVfs<'a> {
         while let Some(te) = iter.next_entry()? {
             let name = core::str::from_utf8(te.name).map_err(|_| VfsError::Inval)?;
             validate_component(name)?;
-            let path = with alloc = alloc { join_path(prefix, name) };
+            let path = (with alloc = alloc { join_path(prefix, name) })?;
             if te.is_dir() {
                 self.collect_base_tree(
                     te.oid,
@@ -1317,7 +1400,7 @@ impl<'a> LazyVfs<'a> {
                     index: status.0,
                     worktree: status.1,
                     unmerged: false,
-                });
+                })?;
             }
         }
         Ok(())
@@ -1362,7 +1445,7 @@ impl<'a> LazyVfs<'a> {
         store: &impl ObjectStore<'a>,
         alloc: Alloc<'a>,
         counts: &mut StatusCounts,
-        emit: &mut impl FnMut(StatusEntry<'a>),
+        emit: &mut impl FnMut(StatusEntry<'a>) -> Result<(), VfsError>,
     ) -> Result<(), VfsError> {
         if depth > self.opts.limits.most_dir_depth {
             return Err(VfsError::NameTooLong);
@@ -1387,7 +1470,7 @@ impl<'a> LazyVfs<'a> {
             return Ok(());
         }
         for (name, child_ino) in d.children.iter() {
-            let path = with alloc = alloc { join_path(prefix, name.0.as_str()) };
+            let path = (with alloc = alloc { join_path(prefix, name.0.as_str()) })?;
             let c_idx = self.slot(*child_ino)?;
             match &self.nodes[c_idx].body {
                 NodeBody::Dir(cd) if cd.gitlink.is_none() => {
@@ -1408,7 +1491,7 @@ impl<'a> LazyVfs<'a> {
                         index: FileStatus::Untracked,
                         worktree: FileStatus::Untracked,
                         unmerged: false,
-                    });
+                    })?;
                 }
             }
         }
@@ -1503,15 +1586,18 @@ fn validate_component(name: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
-fn join_path<'a>(prefix: &str, name: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+fn join_path<'a>(prefix: &str, name: &str) -> Result<Guarded<'a, CapString>, VfsError> using alloc: Alloc<'a> {
+    if prefix.len() + usize::from(!prefix.is_empty()) + name.len() > crate::MAX_PATH_BYTES {
+        return Err(VfsError::NameTooLong);
+    }
     if prefix.is_empty() {
-        return guard(CapString::from_str(name), alloc);
+        return Ok(guard(CapString::from_str(name), alloc));
     }
     let mut s = guard(CapString::with_capacity(prefix.len() + 1 + name.len()), alloc);
     s.0.push_str(prefix);
     s.0.push('/');
     s.0.push_str(name);
-    s
+    Ok(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -1520,6 +1606,8 @@ fn join_path<'a>(prefix: &str, name: &str) -> Guarded<'a, CapString> using alloc
 
 const BGOV_MAGIC: &[u8; 4] = b"BGOV";
 const BGOV_VERSION: u32 = 1;
+const BGOV_FIXED_BYTES: usize = 4 + 4 + 8 + 21 + 5 + 20 + 4;
+const MAX_OVERLAY_BYTES: usize = 256 << 20;
 
 /// Decoded `BGOV` v1 VFS overlay status manifest.
 #[derive(PartialEq, Eq, Debug)]
@@ -1531,9 +1619,18 @@ pub struct OverlayStatusManifest<'a> {
     pub entries: Scratch<'a, StatusEntry<'a>>,
 }
 
+fn valid_overlay_path(path: &str, worktree: FileStatus) -> bool {
+    if worktree == FileStatus::Untracked {
+        if let Some(dir) = path.strip_suffix('/') {
+            return crate::valid_entry_path(dir.as_bytes(), 0o040000);
+        }
+    }
+    crate::valid_worktree_path(path.as_bytes())
+}
+
 /// Encode a `BGOV` v1 overlay status manifest protected by a trailing CRC-32 checksum.
 ///
-/// Leaves `out` empty if a length or count cannot be represented in BGOV v1.
+/// Leaves `out` empty for invalid paths or refs, or when the manifest exceeds its limits.
 pub fn encode_overlay_status(
     generation: u64,
     branch: Option<&str>,
@@ -1543,6 +1640,11 @@ pub fn encode_overlay_status(
     out: &mut CapVec<u8>,
 ) using alloc: Alloc<'_> {
     out.clear();
+    if entries.len() > VfsLimits::SHIPPED.most_inodes
+        || branch.is_some_and(|b| b.len() > crate::MAX_PATH_BYTES || !crate::refs::ref_name_safe(b))
+    {
+        return;
+    }
     let Ok(count) = u32::try_from(entries.len()) else { return };
     let Ok(branch_len) = u32::try_from(branch.map_or(0, str::len)) else { return };
     out.extend_from_slice(BGOV_MAGIC);
@@ -1579,6 +1681,10 @@ pub fn encode_overlay_status(
     out.extend_from_slice(&count.to_le_bytes());
 
     for e in entries {
+        if !valid_overlay_path(e.path.as_str(), e.worktree) || out.len() + 11 + e.path.len() > MAX_OVERLAY_BYTES {
+            out.clear();
+            return;
+        }
         out.push(encode_file_status(e.index));
         out.push(encode_file_status(e.worktree));
         out.push(u8::from(e.unmerged));
@@ -1600,7 +1706,7 @@ pub fn decode_overlay_status<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OverlayStatusManifest<'a>, GitError> {
     let mal = |at: usize| GitError { file: GitFile::Slab, at: at as u64, kind: ErrorKind::Malformed };
-    if bytes.len() < 4 + 4 + 8 + 21 + 5 + 20 + 4 {
+    if bytes.len() > MAX_OVERLAY_BYTES || bytes.len() < BGOV_FIXED_BYTES {
         return Err(mal(0));
     }
     if &bytes[0..4] != BGOV_MAGIC {
@@ -1641,7 +1747,7 @@ pub fn decode_overlay_status<'a>(
     at += 1;
     let branch_len = crate::storage::u32_le(bytes, at) as usize;
     at += 4;
-    if branch_len > body_end - at || (!has_branch && branch_len != 0) {
+    if branch_len > crate::MAX_PATH_BYTES || branch_len > body_end - at || (!has_branch && branch_len != 0) {
         return Err(mal(at));
     }
     let branch = if has_branch {
@@ -1666,7 +1772,7 @@ pub fn decode_overlay_status<'a>(
     let entry_count = crate::storage::u32_le(bytes, at + 16) as usize;
     at += 20;
 
-    if entry_count > (body_end - at) / 8 {
+    if entry_count > VfsLimits::SHIPPED.most_inodes || entry_count > (body_end - at) / 8 {
         return Err(mal(at));
     }
     let mut entries = Scratch::with_capacity_in(entry_count.min(1 << 20), alloc);
@@ -1684,8 +1790,7 @@ pub fn decode_overlay_status<'a>(
             return Err(mal(at));
         }
         let p = core::str::from_utf8(&bytes[at..at + plen]).map_err(|_| mal(at))?;
-        let path = if worktree == FileStatus::Untracked { p.strip_suffix('/').unwrap_or(p) } else { p };
-        if !crate::valid_worktree_path(path.as_bytes()) {
+        if !valid_overlay_path(p, worktree) {
             return Err(mal(at));
         }
         at += plen;

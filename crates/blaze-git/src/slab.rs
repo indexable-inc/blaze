@@ -26,6 +26,7 @@ use blaze_zstd::{CompressOpts, ZstdLimits, compress_in, decompress_in};
 
 use crate::{
     ErrorKind, GitError, GitFile,
+    commit_graph::MAX_PARENTS,
     guarded::{Scratch, Text, guard},
     plant::GitEnginePlant,
     refs::valid_ref_name,
@@ -38,6 +39,9 @@ pub const BGRF_MAGIC: &[u8; 4] = b"BGRF";
 pub const SLAB_HEADER_LEN: usize = 16;
 pub const RECORD_HEADER_LEN: usize = 36;
 pub(crate) const MAX_OBJECT_BYTES: usize = 512 << 20;
+// Bound secondary tables even when the caller supplies a permissive limit.
+pub(crate) const MAX_ROWS: usize = crate::Limits::SHIPPED.most_index_entries as usize;
+const MAX_GRAPH_PARENTS: usize = 4 * MAX_ROWS;
 
 /// Storage compression codec for one record in a `BGOB` slab.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -191,7 +195,9 @@ pub(crate) fn write_record(
     let rec_len = hdr.len().checked_add(payload.len()).ok_or(budget)?;
     let padded = align8(rec_len).ok_or(budget)?;
     let padded_len = u32::try_from(padded).map_err(|_| budget)?;
-    if padded > isize::MAX as usize - out.len() {
+    if padded > isize::MAX as usize - out.len()
+        || (file == GitFile::Wal && out.len() + padded > crate::wal::MAX_WAL_BYTES)
+    {
         return Err(budget);
     }
     out.try_reserve(padded).map_err(|_| budget)?;
@@ -265,7 +271,7 @@ impl<'a> SlabWriter<'a> {
         body: &[u8],
     ) -> Result<SlabIndexEntry, GitError> {
         let offset = self.buf.len() as u64;
-        if offset >= (1u64 << 48) {
+        if offset >= (1u64 << 48) || self.entries.len() >= MAX_ROWS {
             return Err(GitError {
                 file: GitFile::Slab,
                 at: offset,
@@ -397,6 +403,10 @@ impl<'b> SlabReader<'b> {
         let original_len = out.len();
         let mut pos = SLAB_HEADER_LEN;
         while pos < self.bytes.len() {
+            if out.len() - original_len >= MAX_ROWS {
+                out.truncate(original_len);
+                return Err(GitError { file: GitFile::Slab, at: pos as u64, kind: ErrorKind::BudgetExceeded });
+            }
             let offset = pos as u64;
             let result = RecordHeader::parse(self.bytes, offset, RECORD_HEADER_LEN, GitFile::Slab)
                 .and_then(|rec| {
@@ -520,7 +530,9 @@ impl<'b> RecordHeader<'b> {
         mut write: impl FnMut(&[u8]),
     ) -> Result<(SlabCodec, SlabPayload<'b>, usize), GitError> {
         let codec = self.codec()?;
-        if self.raw_len as usize > max_bytes || self.raw_len as usize > isize::MAX as usize {
+        if self.raw_len as usize > max_bytes.min(MAX_OBJECT_BYTES)
+            || self.stored_len as usize > MAX_OBJECT_BYTES
+        {
             return Err(self.error(self.hdr.len() - 12, ErrorKind::BudgetExceeded));
         }
         let payload = self.payload()?;
@@ -617,6 +629,7 @@ pub(crate) fn index_count(
     let file = GitFile::SlabIndex;
     verify_header(bytes, min_len, BGIX_MAGIC, version, file)?;
     let count = u32_le(bytes, 8);
+    let most = most.min(MAX_ROWS as u32);
     if count > most {
         return Err(GitError { file, at: 8, kind: ErrorKind::TooManyEntries { count, most } });
     }
@@ -677,6 +690,9 @@ fn encode_slab_index_into(
     out: &mut cap::Vec<u8>,
 ) -> Result<u32, GitError> using alloc: Alloc<'_> {
     out.clear();
+    if entries.len() > MAX_ROWS {
+        return Err(GitError { file: GitFile::SlabIndex, at: 8, kind: ErrorKind::BudgetExceeded });
+    }
     let mut order = Scratch::with_capacity(entries.len());
     order.extend_from_iter(0..entries.len());
     order.sort_unstable_by_key(|&i| (entries[i].oid, i));
@@ -687,8 +703,16 @@ fn encode_slab_index_into(
         if e.offset < SLAB_HEADER_LEN as u64 || e.offset >= 1u64 << 48 || e.offset % 8 != 0 {
             return Err(GitError { file: GitFile::SlabIndex, at: e.offset, kind: ErrorKind::Malformed });
         }
-        if unique.last().is_some_and(|prev| prev.oid == e.oid) {
-            continue;
+        if e.raw_len as usize > MAX_OBJECT_BYTES {
+            return Err(GitError { file: GitFile::SlabIndex, at: e.offset, kind: ErrorKind::BudgetExceeded });
+        }
+        if let Some(prev) = unique.last() {
+            if prev.oid == e.oid {
+                if prev.raw_len != e.raw_len {
+                    return Err(GitError { file: GitFile::SlabIndex, at: e.offset, kind: ErrorKind::CasMismatch });
+                }
+                continue;
+            }
         }
         unique.push(e);
     }
@@ -766,9 +790,10 @@ impl<'b> SlabIndex<'b> {
             let end = u32_be(bytes, BGIX_HEADER_LEN + bucket * 4);
             while i < end {
                 let key = idx.oid_at(i);
-                let offset = idx.loc_at(i).offset;
+                let loc = idx.loc_at(i);
                 if usize::from(key[0]) != bucket || (i > 0 && idx.oid_at(i - 1) >= key)
-                    || offset < SLAB_HEADER_LEN as u64 || offset % 8 != 0
+                    || loc.offset < SLAB_HEADER_LEN as u64 || loc.offset % 8 != 0
+                    || loc.raw_len as usize > MAX_OBJECT_BYTES
                 {
                     return Err(GitError {
                         file: GitFile::SlabIndex,
@@ -855,6 +880,9 @@ fn encode_reftable_into(
     out: &mut cap::Vec<u8>,
 ) -> Result<(), GitError> using alloc: Alloc<'_> {
     out.clear();
+    if refs.len() > MAX_ROWS {
+        return Err(GitError { file: GitFile::RefTable, at: 8, kind: ErrorKind::BudgetExceeded });
+    }
     let mut order = Scratch::with_capacity(refs.len());
     for i in 0..refs.len() {
         order.push(i);
@@ -933,6 +961,11 @@ fn encode_reftable_into(
             at: out.len() as u64,
             kind: ErrorKind::BudgetExceeded,
         })?;
+        // Include this row, the entire offset table, and the CRC trailer.
+        let extra = 6 + name_b.len() + target_b.len() + if r.peeled.is_some() { 20 } else { 0 };
+        if out.len() + extra + order.len() * 4 + 4 > MAX_OBJECT_BYTES {
+            return Err(GitError { file: GitFile::RefTable, at: out.len() as u64, kind: ErrorKind::BudgetExceeded });
+        }
         out.extend_from_slice(&name_len.to_le_bytes());
         out.push(kind_b);
         out.push(u8::from(r.peeled.is_some()));
@@ -999,6 +1032,10 @@ impl<'b> RefTableView<'b> {
             });
         }
         let count = u32_le(bytes, 8);
+        if bytes.len() > MAX_OBJECT_BYTES {
+            return Err(GitError { file: GitFile::RefTable, at: 0, kind: ErrorKind::BudgetExceeded });
+        }
+        let max_refs = max_refs.min(MAX_ROWS as u32);
         if count > max_refs {
             return Err(GitError {
                 file: GitFile::RefTable,
@@ -1373,9 +1410,18 @@ fn encode_commit_graph_into<'a>(
 
     let malformed = |at| GitError { file: GitFile::CommitGraph, at, kind: ErrorKind::Malformed };
     let budget = GitError { file: GitFile::CommitGraph, at: 0, kind: ErrorKind::BudgetExceeded };
+    if commit_count > MAX_ROWS {
+        return Err(budget);
+    }
     // Sort indices by commit OID and deduplicate.
     let mut order = Scratch::with_capacity(commit_count);
+    let mut remaining = MAX_GRAPH_PARENTS;
     for i in 0..commit_count {
+        let parents = commit_at(i).parents.len();
+        if parents > MAX_PARENTS {
+            return Err(budget);
+        }
+        remaining = remaining.checked_sub(parents).ok_or(budget)?;
         order.push(i);
     }
     order.sort_unstable_by_key(|&i| (commit_at(i).oid, i));
@@ -1562,6 +1608,8 @@ fn build_commit_graph_from_store_into<'a, S: ObjectStore<'a> + ?Sized>(
     store.list_oids_into(&mut oids)?;
     let mut obj_buf = Scratch::new();
     let mut commits = Scratch::new();
+    let mut remaining = MAX_GRAPH_PARENTS;
+    let budget = GitError { file: GitFile::CommitGraph, at: 0, kind: ErrorKind::BudgetExceeded };
     for &oid in oids.iter() {
         let Some(kind) = store.read_object_into(&oid, &mut obj_buf)? else {
             return Err(GitError {
@@ -1576,9 +1624,18 @@ fn build_commit_graph_from_store_into<'a, S: ObjectStore<'a> + ?Sized>(
             }
             continue;
         }
+        if commits.len() >= MAX_ROWS || obj_buf.len() > MAX_OBJECT_BYTES {
+            return Err(budget);
+        }
         let parsed = crate::objects::parse_commit(oid, &obj_buf)?;
         let mut parents = Scratch::new();
-        parents.extend_from_iter(parsed.parents());
+        for parent in parsed.parents() {
+            if parents.len() >= MAX_PARENTS {
+                return Err(budget);
+            }
+            remaining = remaining.checked_sub(1).ok_or(budget)?;
+            parents.push(parent);
+        }
         commits.push((
             oid,
             parsed.tree,

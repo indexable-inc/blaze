@@ -294,9 +294,17 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// The default key, page and aggregate payload budgets are also the hard memory
+    /// ceilings. A caller can tighten them and tune coalescing and concurrency separately.
     pub fn new_in(namespace: Namespace, check: &'a dyn HeadCheck, limits: Limits, alloc: Alloc<'a>) -> Reader<'a> {
         // At least one ask in flight, or no batch could end.
-        let limits = Limits { in_flight_most: limits.in_flight_most.max(1), ..limits };
+        let limits = Limits {
+            keys_most: limits.keys_most.min(Limits::DEFAULT.keys_most),
+            pages_most: limits.pages_most.min(Limits::DEFAULT.pages_most),
+            batch_bytes_most: limits.batch_bytes_most.min(Limits::DEFAULT.batch_bytes_most),
+            in_flight_most: limits.in_flight_most.max(1),
+            ..limits
+        };
         Reader {
             alloc,
             limits,
@@ -403,14 +411,19 @@ impl<'a> Reader<'a> {
         alloc: Alloc<'_>,
         f: impl FnOnce(&mut [super::origin::BatchRead<'_>]) -> R,
     ) -> R {
-        // Reverse insertion gives repeated ids their first rank, with one borrow per slot.
+        // Only live slots need space, even if the caller supplied many stale ids.
         let mut ranks = BTreeMap::new_in(alloc);
+        for slot in self.slots.iter() {
+            ranks.insert(slot.ask.id, None);
+        }
         for (rank, &id) in ids.iter().enumerate().rev() {
-            ranks.insert(id, rank);
+            if let Some(place) = ranks.get_mut(&id) {
+                *place = Some(rank);
+            }
         }
         let mut ranked = Vec::with_capacity_in(ids.len().min(self.slots.len()), alloc);
         for slot in self.slots.iter_mut() {
-            if let Some(&rank) = ranks.get(&slot.ask.id) {
+            if let Some(&Some(rank)) = ranks.get(&slot.ask.id) {
                 ranked.push((rank, slot));
             }
         }
@@ -757,6 +770,15 @@ impl<'a> Reader<'a> {
                 match &self.summaries[row] {
                     Held::Yes(summary) => {
                         if let Some(page) = summary.page_of(&self.keys[key]) {
+                            // A filter may match every key in every row. Bound both
+                            // the probes and the parallel list of pages before growing.
+                            const PROBES_MOST: usize = 1 << 20;
+                            if self.probes.len() >= PROBES_MOST {
+                                self.fail_all(Unfetched::Limit {
+                                    what: "key and page pairs", len: PROBES_MOST as u64 + 1, most: PROBES_MOST as u64,
+                                });
+                                return;
+                            }
                             self.probes.push(Probe { key: key as u32, row: row as u32, page });
                         }
                     }

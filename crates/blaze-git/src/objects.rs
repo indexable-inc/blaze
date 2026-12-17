@@ -44,8 +44,18 @@ pub(crate) fn parse_commit_body(oid: Oid, body: &[u8]) -> Result<blaze_git_fetch
     let malformed = |at| GitError {
         file: GitFile::CommitObject(oid), at: at as u64, kind: ErrorKind::Malformed,
     };
-    if parsed.tree == crate::storage::ZERO_OID || parsed.parents().any(|p| p == crate::storage::ZERO_OID) {
+    if parsed.tree == crate::storage::ZERO_OID {
         return Err(malformed(0usize));
+    }
+    for (i, parent) in parsed.parents().enumerate() {
+        if i >= crate::commit_graph::MAX_PARENTS {
+            return Err(GitError {
+                file: GitFile::CommitObject(oid), at: i as u64, kind: ErrorKind::BudgetExceeded,
+            });
+        }
+        if parent == crate::storage::ZERO_OID {
+            return Err(malformed(0usize));
+        }
     }
     let mut pos = 0usize;
     let mut extensions = false;
@@ -132,7 +142,7 @@ impl<'b> TreeIter<'b> {
         let bad_name = GitError {
             file: GitFile::TreeObject(self.tree_oid), at: name_start as u64, kind: ErrorKind::Malformed,
         };
-        if !crate::valid_git_component(name) {
+        if !crate::valid_git_entry(name, mode) {
             return Err(bad_name);
         }
         if let Some(prev) = self.previous {
@@ -224,6 +234,11 @@ pub struct DiffDir<'a> {
 
 impl<'a> DiffDir<'a> {
     fn child_path(&self, name: &[u8]) -> Result<Guarded<'a, String>, GitError> using alloc: Alloc<'a> {
+        if self.prefix.0.len() + usize::from(!self.prefix.0.is_empty()) + name.len() > crate::MAX_PATH_BYTES {
+            return Err(GitError {
+                file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::BudgetExceeded,
+            });
+        }
         let name = core::str::from_utf8(name).map_err(|_| GitError {
             file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::Malformed,
         })?;
@@ -244,7 +259,7 @@ pub struct StagedDiff<'a> {
     pub staged_entries: Guarded<'a, Vec<(Guarded<'a, String>, FileStatus)>>,
     detail: Detail,
     limits: Limits,
-    remaining_dirs: u32,
+    remaining_entries: u32,
 }
 
 impl<'a> StagedDiff<'a> {
@@ -278,7 +293,8 @@ impl<'a> StagedDiff<'a> {
             staged_entries: guard(Vec::new(), alloc),
             detail,
             limits,
-            remaining_dirs: limits.most_worktree_entries,
+            // The caller's untracked scan budget does not apply to staged paths.
+            remaining_entries: Limits::SHIPPED.most_worktree_entries,
         };
         if plant.has(GitStatusPlant::SkipStagedDiff) {
             return diff;
@@ -429,6 +445,12 @@ impl<'a> StagedDiff<'a> {
                 None
             };
 
+            // Repeated subtrees can expand into many more files than directory nodes.
+            if next_tree.is_some() || idx_group.is_some() {
+                self.remaining_entries = self.remaining_entries.checked_sub(1).ok_or(GitError {
+                    file: GitFile::TreeObject(dir.tree_oid), at: 0, kind: ErrorKind::BudgetExceeded,
+                })?;
+            }
             match (next_tree, idx_group) {
                 (None, None) => break,
                 (Some(te), None) => {
@@ -578,16 +600,14 @@ impl<'a> StagedDiff<'a> {
         index_end: usize,
     ) -> Result<(), GitError> using alloc: Alloc<'a>
     {
-        if parent.depth >= self.limits.most_dir_depth {
+        let most = self.limits.most_dir_depth.min(crate::MAX_PATH_DEPTH as u16 - 1);
+        if parent.depth >= most {
             return Err(GitError {
                 file: GitFile::TreeObject(tree_oid),
                 at: 0,
-                kind: ErrorKind::DepthExceeded { most: self.limits.most_dir_depth },
+                kind: ErrorKind::DepthExceeded { most },
             });
         }
-        self.remaining_dirs = self.remaining_dirs.checked_sub(1).ok_or(GitError {
-            file: GitFile::TreeObject(tree_oid), at: 0, kind: ErrorKind::BudgetExceeded,
-        })?;
         self.queue.0.push(DiffDir {
             prefix: parent.child_path(name)?,
             tree_oid,
@@ -759,7 +779,7 @@ impl<'a> AheadBehindWalker<'a> {
             pending_push,
             non_common_in_heap: 0,
             explored: 0,
-            most_commits: limits.most_commits,
+            most_commits: limits.most_commits.min(crate::merge::MergeLimits::SHIPPED.most_commits),
             done,
             scratch_parents,
         }
@@ -772,7 +792,9 @@ impl<'a> AheadBehindWalker<'a> {
     /// Supply `CommitInfo` parsed from loose/pack commit objects for previously requested OIDs.
     pub fn supply_commit(&mut self, oid: Oid, info: CommitInfo) {
         with alloc = self.info_cache.1 {
-            self.info_cache.0.insert(oid, info);
+            if self.colors.0.get(&oid).is_some() {
+                self.info_cache.0.insert(oid, info);
+            }
         }
     }
 

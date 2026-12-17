@@ -128,8 +128,10 @@ fn an_escaping_entry_is_refused() {
     let linked = tar_gz(&[(TOP, None)], Some((&link, "../../../etc/passwd")));
     let got = record(&linked, &pin_of(&linked, TreePin::Pending));
     assert!(matches!(got, Err(NativeError::Unpack(UnpackError::Tar(_) | UnpackError::Outside { .. }))), "{got:?}");
-    // The control: the same archive without the planted entry reaches the tree check.
-    let bytes = honest();
+    // A parent step that stays inside the stripped tree reaches the tree check.
+    let link = std::format!("{TOP}/bin/tool");
+    let file = std::format!("{TOP}/lib/tool");
+    let bytes = tar_gz(&[(TOP, None), (&file, Some(b"x"))], Some((&link, "../lib/tool")));
     assert!(matches!(record(&bytes, &pin_of(&bytes, TreePin::Pending)), Err(NativeError::TreePending { .. })));
 }
 

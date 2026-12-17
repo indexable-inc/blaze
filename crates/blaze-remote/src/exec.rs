@@ -38,10 +38,9 @@ use core::fmt;
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
 pub use blaze_keyed::exec::{Action, NotAnInput, RecordRef};
-use blaze_keyed::{
-    kind::{ActionInputs, ActionResult, Kind, Tag, ToolId},
-    store::StoreError,
-};
+use blaze_keyed::kind::{ActionInputs, ActionResult, Kind, Tag, ToolId};
+#[cfg(any(feature = "sign", test))]
+use blaze_keyed::store::StoreError;
 use blaze_own::{Alloc, BTreeMap, Vec};
 
 use crate::{
@@ -300,34 +299,33 @@ impl<'a> Outcome<'a> {
         if status != 0 && segments != 0 {
             return Err(ExecRefused::SegmentsForNothing);
         }
+        // Validate the entire frame before allocating, including the optional record.
         // The limits above bound the product and the sum even on 32-bit targets.
-        if bytes.len() - 72 < segments * ROW + log {
+        let logs_at = 72 + segments * ROW;
+        let end = logs_at + log;
+        let expected = end + usize::from(status == 1) * 36;
+        if bytes.len() < expected {
             return Err(ExecRefused::CutShort);
         }
-        let mut at = 72;
-        let mut refs = Vec::with_capacity_in(segments, alloc);
-        for _ in 0..segments {
-            let row = bytes.get(at..at + ROW).ok_or(ExecRefused::CutShort)?;
-            refs.push(SegmentRef::decode(row).map_err(|_| ExecRefused::MalformedSegment)?);
-            at += ROW;
+        if bytes.len() > expected {
+            return Err(ExecRefused::OutcomeTrailing);
         }
-        let logs = Vec::from_slice_in(bytes.get(at..at + log).ok_or(ExecRefused::CutShort)?, alloc);
-        let logs = Bounded::new(logs).map_err(|_| ExecRefused::OutcomePastBounds)?;
-        at += log;
-        let refs = Bounded::new(refs).map_err(|_| ExecRefused::OutcomePastBounds)?;
         let status = match status {
-            0 => Status::Made(refs),
+            0 => {
+                let mut refs = Vec::with_capacity_in(segments, alloc);
+                for row in bytes[72..logs_at].chunks_exact(ROW) {
+                    refs.push(SegmentRef::decode(row).map_err(|_| ExecRefused::MalformedSegment)?);
+                }
+                Status::Made(Bounded::new(refs).map_err(|_| ExecRefused::OutcomePastBounds)?)
+            }
             1 => {
-                let asked = ref_at(bytes, at).ok_or(ExecRefused::CutShort)?;
-                at += 36;
+                let asked = ref_at(bytes, end).ok_or(ExecRefused::CutShort)?;
                 Status::NotAnInput(NotAnInput { asked, action })
             }
             2 => Status::Failed,
             other => return Err(ExecRefused::UnknownStatus(other)),
         };
-        if at != bytes.len() {
-            return Err(ExecRefused::OutcomeTrailing);
-        }
+        let logs = Bounded::new(Vec::from_slice_in(&bytes[logs_at..end], alloc)).map_err(|_| ExecRefused::OutcomePastBounds)?;
         Ok(Outcome { action: action.key, status, logs, usage: Usage { cpu_ns: u64_at(bytes, 56), peak_bytes: u64_at(bytes, 64) } })
     }
 
@@ -379,10 +377,13 @@ pub type Task<'t, 'a> = &'t dyn Fn(&Inputs<'_, 'a>, Alloc<'a>) -> Result<Vec<u8,
 pub fn run<'a>(batch: &Batch<'_>, records: &Records<'a>, task: Task<'_, 'a>, alloc: Alloc<'a>) -> Result<(Vec<u8, Alloc<'a>>, Vec<Outcome<'a>, Alloc<'a>>), StoreError> {
     let mut made = Vec::with_capacity_in(batch.actions.len(), alloc);
     let mut outcomes = Vec::with_capacity_in(batch.actions.len(), alloc);
+    let mut remaining = blaze_keyed::store::SEGMENT_MOST;
     for sent in &batch.actions {
         let inputs = Inputs::new(sent.as_action(), records);
         let status = match task(&inputs, alloc) {
             Ok(bytes) => {
+                remaining = remaining.checked_sub(bytes.len() as u64)
+                    .ok_or(StoreError::Other { what: "action outputs exceed one store segment" })?;
                 made.push((sent.made, bytes));
                 Status::Made(Bounded::empty(alloc))
             }

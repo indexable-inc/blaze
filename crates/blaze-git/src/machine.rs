@@ -26,6 +26,7 @@ use crate::{
     ignore::IgnoreStack,
     index::{IndexEntry, IndexView, OwnedIndex},
     objects::{AheadBehindWalker, CommitInfo, StagedDiff, WalkStep},
+    pack_write::{MAX_PACK, format_usize_dec},
     refs::{
         AutoCrlf, HeadFile, RepoConfig, StateFiles, UpstreamRef, count_stashes, detect_repo_state,
         find_packed_tag_for_oid, lookup_packed_ref, parse_config, parse_head, parse_loose_ref,
@@ -279,7 +280,6 @@ struct PendingPackObj<'a> {
     offset: u64,
     /// Accumulated delta frames to apply once a whole base is decoded: innermost base last.
     deltas: Scratch<'a, (Oid, Guarded<'a, cap::Vec<u8>>)>,
-    depth: usize,
 }
 
 /// Batched sans-IO Git prompt and status state machine.
@@ -361,6 +361,7 @@ pub struct StatusMachine<'a, P: Planted<GitStatusPlant>> {
     pack_offsets: Scratch<'a, Scratch<'a, (u64, u32)>>,
     pack_sizes: Scratch<'a, u64>,
     pending_pack_objs: Scratch<'a, PendingPackObj<'a>>,
+    pending_delta_bytes: u64,
     /// Expected byte lengths and index rows in request order.
     pack_range_map: Scratch<'a, (u64, u32)>,
 }
@@ -400,8 +401,15 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         }
     }
 
-    fn with_alloc(opts: StatusOpts, worktree_kind: WorktreeKind, plant: P) -> Self
+    fn with_alloc(mut opts: StatusOpts, worktree_kind: WorktreeKind, plant: P) -> Self
     using alloc: Alloc<'a> {
+        let limits = &mut opts.limits;
+        let shipped = crate::Limits::SHIPPED;
+        limits.most_delta_depth = limits.most_delta_depth.min(shipped.most_delta_depth);
+        limits.most_object_bytes = limits.most_object_bytes.min(MAX_PACK.most_object);
+        limits.most_dir_depth = limits.most_dir_depth.min(shipped.most_dir_depth);
+        limits.most_worktree_entries = limits.most_worktree_entries.min(shipped.most_worktree_entries);
+        limits.most_packs = limits.most_packs.min(shipped.most_packs);
         StatusMachine {
             opts,
             worktree_kind,
@@ -452,6 +460,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             pack_offsets: Scratch::new(),
             pack_sizes: Scratch::new(),
             pending_pack_objs: Scratch::new(),
+            pending_delta_bytes: 0,
             pack_range_map: Scratch::new(),
         }
     }
@@ -567,9 +576,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     for entry in view.entries.iter() {
                         let path = view.path_bytes(entry);
                         let valid = if entry.is_sparse_dir() {
-                            path.strip_suffix(b"/").is_some_and(crate::valid_worktree_path)
+                            path.strip_suffix(b"/").is_some_and(|dir| crate::valid_entry_path(dir, entry.mode))
                         } else {
-                            crate::valid_worktree_path(path)
+                            crate::valid_entry_path(path, entry.mode)
                         };
                         if !valid {
                             return Err(GitError {
@@ -620,6 +629,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             p.0.push('/');
                         }
                         p.0.push_str(".gitignore");
+                        if !crate::valid_worktree_path(p.0.as_bytes()) {
+                            return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::BudgetExceeded });
+                        }
                         files.push(ScopedPath { scope: PathScope::Worktree, path: Text::from_guard(p) });
                     }
                     return Ok(Step::Need(Want::ReadFiles(files)));
@@ -700,6 +712,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
                 Phase::ObjectsReadPackRanges => {
                     let mut reads = Scratch::new();
+                    let mut remaining = MAX_PACK.most_object;
                     self.pack_range_map.clear();
                     for pending in self.pending_pack_objs.iter() {
                         let pack_oid = self.pack_oids[pending.pack_idx];
@@ -715,6 +728,12 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         let len = end.checked_sub(pending.offset).ok_or(GitError {
                             file: GitFile::PackIndex(pack_oid), at: pending.offset, kind: ErrorKind::Malformed,
                         })?;
+                        if len > crate::Limits::SHIPPED.most_object_bytes * 2 || len > remaining {
+                            return Err(GitError {
+                                file: GitFile::PackData(pack_oid), at: pending.offset, kind: ErrorKind::BudgetExceeded,
+                            });
+                        }
+                        remaining -= len;
                         let hex = pack_oid.hex();
                         let mut p = guard(cap::String::from_str("objects/pack/pack-"), alloc);
                         for &byte in hex.iter() { p.0.push(char::from(byte)); }
@@ -935,7 +954,10 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     };
                     // Check if a non-root directory has a `.gitignore` file to load before processing!
-                    if !wd.path.0.is_empty() && entries.has_name(b".gitignore") {
+                    if !wd.path.0.is_empty() && entries.entries
+                        .binary_search_by(|e| entries.name_bytes(e).cmp(b".gitignore"))
+                        .is_ok_and(|i| entries.entries[i].stat.kind == FileKind::File)
+                    {
                         self.pending_ignore_dirs
                             .push(guard(cap::String::from_str(wd.path.0.as_str()), alloc));
                     }
@@ -977,7 +999,17 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     core::mem::replace(&mut self.stat_pending_indices, Scratch::new());
                 for (&idx, st) in pending.iter().zip(stats.iter()) {
                     let entry = &view.entries[idx];
-                    self.check_tracked_stat(idx, entry, view.path_bytes(entry), st.stat);
+                    let path = view.path_bytes(entry);
+                    if !matches!(st.stat.kind, FileKind::Gone | FileKind::File)
+                        && path.rsplit(|&b| b == b'/').next().is_some_and(|name| {
+                            !crate::git_name_allows_kind(name, false)
+                        })
+                    {
+                        return Err(GitError {
+                            file: GitFile::Worktree, at: u64::from(entry.path_start), kind: ErrorKind::Malformed,
+                        });
+                    }
+                    self.check_tracked_stat(idx, entry, path, st.stat);
                 }
                 self.index = Some(owned_idx);
                 self.phase = Phase::HashFiles;
@@ -1037,6 +1069,12 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         self.record_worktree_entry(path_bytes, FileStatus::TypeChanged);
                         continue;
                     };
+                    let depth = path_bytes.iter().filter(|&&b| b == b'/').count();
+                    if !crate::valid_symlink_target(target, depth) {
+                        return Err(GitError {
+                            file: GitFile::Worktree, at: u64::from(entry.path_start), kind: ErrorKind::Malformed,
+                        });
+                    }
                     if oid_of(ObjectKind::Blob, target) != entry.oid {
                         self.counts.modified = self.counts.modified.saturating_add(1);
                         self.record_sample_bytes(path_bytes, ChangeKind::Modified);
@@ -1101,6 +1139,12 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             .and_then(|s| s.strip_suffix(".pack"))
                             .and_then(|hex| Oid::parse_hex(hex.as_bytes()))
                         {
+                            if entry.stat.kind != FileKind::File {
+                                return Err(GitError { file: GitFile::PackData(oid), at: 0, kind: ErrorKind::Malformed });
+                            }
+                            if pack_sizes_map.0.len() >= self.opts.limits.most_packs {
+                                return Err(GitError { file: GitFile::PackData(oid), at: 0, kind: ErrorKind::BudgetExceeded });
+                            }
                             pack_sizes_map.0.insert(oid, entry.stat.size);
                         }
                     }
@@ -1111,6 +1155,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             .and_then(|hex| Oid::parse_hex(hex.as_bytes()))
                         else { continue };
                         if let Some(&pack_size) = pack_sizes_map.0.get(&oid) {
+                            if entry.stat.kind != FileKind::File {
+                                return Err(GitError { file: GitFile::PackIndex(oid), at: 0, kind: ErrorKind::Malformed });
+                            }
                             if self.pack_oids.len() >= self.opts.limits.most_packs {
                                 break;
                             }
@@ -1149,7 +1196,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         at,
                         kind: ErrorKind::ObjectStore(why),
                     };
-                    let idx = Idx::parse(&bytes, u32::MAX).map_err(error)?;
+                    let idx = Idx::parse(&bytes, MAX_PACK.most_objects).map_err(error)?;
                     idx.verify_checksum().map_err(error)?;
                     idx.verify_ordering().map_err(error)?;
                     // Both index versions end in the pack digest followed by the index digest.
@@ -1303,7 +1350,12 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 if name_bytes.eq_ignore_ascii_case(b".git") || name_bytes.eq_ignore_ascii_case(b".bgit") {
                     continue;
                 }
-                if !crate::valid_worktree_component(name_bytes) || core::str::from_utf8(name_bytes).is_err() {
+                if !crate::valid_worktree_component(name_bytes)
+                    || !crate::git_name_allows_kind(name_bytes, entry.stat.kind == FileKind::File)
+                    || prefix_len + name_bytes.len() > crate::MAX_PATH_BYTES
+                    || usize::from(wd.depth) >= crate::MAX_PATH_DEPTH
+                    || core::str::from_utf8(name_bytes).is_err()
+                {
                     return Err(GitError {
                         file: GitFile::Worktree,
                         at: u64::from(entry.name_start),
@@ -1841,7 +1893,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         for (p_idx, idx_raw) in self.pack_idx_bytes.iter().enumerate() {
             let file = GitFile::PackIndex(self.pack_oids[p_idx]);
             let error = |(at, why)| GitError { file, at, kind: ErrorKind::ObjectStore(why) };
-            let idx = Idx::parse(idx_raw, u32::MAX).map_err(error)?;
+            let idx = Idx::parse(idx_raw, MAX_PACK.most_objects).map_err(error)?;
             if let Ok(pos) = idx.search(oid) {
                 let end = self.pack_sizes[p_idx].saturating_sub(20);
                 return Ok(Some((p_idx, idx.offset(pos, end).map_err(error)?)));
@@ -1867,7 +1919,6 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 pack_idx,
                 offset,
                 deltas: Scratch::new(),
-                depth: 0,
             });
         }
         self.phase = Phase::ObjectsReadPackRanges;
@@ -1893,7 +1944,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 return Err(unexpected_reply(GitFile::PackData(pack_oid)));
             }
             let raw = &self.pack_idx_bytes[pending.pack_idx];
-            let idx = Idx::parse(raw, u32::MAX).map_err(|(at, why)| GitError {
+            let idx = Idx::parse(raw, MAX_PACK.most_objects).map_err(|(at, why)| GitError {
                 file: GitFile::PackIndex(pack_oid),
                 at,
                 kind: ErrorKind::ObjectStore(why),
@@ -1915,16 +1966,13 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 at: pending.offset,
                 kind: ErrorKind::ObjectStore(why),
             })?;
-            buf.clear();
-            store::inflate_entry(window, &head, self.opts.limits.most_object_bytes, &mut buf)
-                .map_err(|why| GitError {
-                    file: GitFile::PackData(pack_oid),
-                    at: pending.offset,
-                    kind: ErrorKind::ObjectStore(why),
-                })?;
-
             if !matches!(head.base, Base::Whole(_)) {
-                if pending.depth >= self.opts.limits.most_delta_depth {
+                if pending.deltas.iter().any(|frame| frame.0 == expected) {
+                    return Err(GitError {
+                        file: GitFile::PackData(pack_oid), at: pending.offset, kind: ErrorKind::Malformed,
+                    });
+                }
+                if pending.deltas.len() >= self.opts.limits.most_delta_depth {
                     return Err(GitError {
                         file: GitFile::PackData(pack_oid),
                         at: pending.offset,
@@ -1934,8 +1982,20 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         },
                     });
                 }
-                pending.depth += 1;
+                if head.size > MAX_PACK.most_cache - self.pending_delta_bytes {
+                    return Err(GitError {
+                        file: GitFile::PackData(pack_oid), at: pending.offset, kind: ErrorKind::BudgetExceeded,
+                    });
+                }
+                self.pending_delta_bytes += head.size;
             }
+            buf.clear();
+            store::inflate_entry(window, &head, self.opts.limits.most_object_bytes, &mut buf)
+                .map_err(|why| GitError {
+                    file: GitFile::PackData(pack_oid),
+                    at: pending.offset,
+                    kind: ErrorKind::ObjectStore(why),
+                })?;
             let (kind, mut current) = match head.base {
                 Base::Whole(kind) => {
                     if oid_of(kind, &buf) != expected {
@@ -1983,6 +2043,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             let mut scratch = StoreVec::new_in(self.alloc);
             // Apply accumulated deltas in reverse (deepest base first).
             for (want, delta) in pending.deltas.iter().rev() {
+                self.pending_delta_bytes -= delta.0.len() as u64;
                 scratch.clear();
                 store::apply_delta(
                     &current,
@@ -2127,17 +2188,20 @@ pub fn hash_worktree_blob(bytes: &[u8], autocrlf: AutoCrlf) -> Oid using alloc: 
     if autocrlf == AutoCrlf::False || memchr(b'\r', bytes).is_none() || is_binary(bytes) {
         return oid_of(ObjectKind::Blob, bytes);
     }
-    let mut cleaned = Scratch::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            i += 1;
-            continue;
+    // Git hashes the normalized length before the body. Count CRLFs first
+    // and stream the unchanged spans without allocating a second file.
+    let len = bytes.len() - bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
+    let mut digits = [0u8; 20];
+    let mut hash = blaze_sha1::Sha1::new();
+    hash.update(b"blob ").update(format_usize_dec(len, &mut digits)).update(b"\0");
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if let Some(body) = line.strip_suffix(b"\r\n") {
+            hash.update(body).update(b"\n");
+        } else {
+            hash.update(line);
         }
-        cleaned.push(bytes[i]);
-        i += 1;
     }
-    oid_of(ObjectKind::Blob, &cleaned)
+    Oid(hash.finish())
 }
 
 /// Git's standard binary sniff (`buffer_is_binary`): NUL byte in the first 8000 bytes.

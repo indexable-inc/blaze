@@ -36,7 +36,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, Box, FixedString, Int as _, String, V
 use blaze_text::{Put, Show, Writes as _};
 
 use super::line::{self, IndexLimits, IndexRefused};
-use super::record::{IndexView, Validator, ViewRefused};
+use super::record::{IndexView, MAX_RECORD_BYTES, Validator, ViewRefused};
 use super::request::{self, AnswerKind, INDEX_HEADERS, NameRefused, RegistryKey};
 use crate::auth::{AuthToken, ResolveOutcome, ResolvedCredential, UnauthorizedInfo, fixed_truncate};
 use crate::fetch::{Limits, NetFailure, StoreFailure};
@@ -44,6 +44,7 @@ use crate::fetch::{Limits, NetFailure, StoreFailure};
 /// The most spellings of one name an [`QueryKind::AlternativeNames`] ask reads (cargo's bound
 /// on `UncanonicalizedIter`).
 pub const MOST_SPELLINGS: u32 = 1024;
+const MAX_BATCH_FILES: u32 = 65_536;
 
 /// How an ask matches: cargo's `QueryKind`, variant for variant.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -210,18 +211,18 @@ pub enum FileEnd {
 /// A batch the machine refuses to start: the driver's mistake, named (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refused {
-    /// The index URL is not `sparse+https://…/`.
+    /// The index URL is malformed or a request exceeds the URL limit.
     Url,
     /// Ask `ask`'s name has no index file.
     Name { ask: u32, why: NameRefused },
-    /// More files than a `u32` counts.
+    /// Too many asks or expanded spellings for one batch.
     TooManyFiles,
 }
 
 impl Show for Refused {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
-            Refused::Url => out.str("an index URL that is not `sparse+https://…/`"),
+            Refused::Url => out.str("expected `sparse+https://…/` with request URLs up to ").int(request::MAX_URL_BYTES).str(" bytes"),
             Refused::Name { ask, why } => out.str("ask ").int(*ask).str(": ").show(why),
             Refused::TooManyFiles => out.str("more index files than a batch counts"),
         };
@@ -357,7 +358,12 @@ impl<'a> Index<'a> {
         let Some(base) = index_url.strip_prefix("sparse+").filter(|it| it.starts_with("https://") && it.ends_with('/')) else {
             return Err(Refused::Url);
         };
-        u32::try_from(asks.len()).map_err(|_| Refused::TooManyFiles)?;
+        if base.len() > request::MAX_URL_BYTES {
+            return Err(Refused::Url);
+        }
+        if asks.len() > MAX_BATCH_FILES as usize {
+            return Err(Refused::TooManyFiles);
+        }
         let mut index = Index {
             index_url: String::from_str_in(index_url, alloc),
             base: String::from_str_in(base, alloc),
@@ -397,7 +403,9 @@ impl<'a> Index<'a> {
                 QueryKind::Exact | QueryKind::RejectedVersions | QueryKind::Normalized => 1,
             };
             // Each new file consumes one slot in this run, so its ID fits as well.
-            first.checked_add(spellings).ok_or(Refused::TooManyFiles)?;
+            if spellings > MAX_BATCH_FILES - first {
+                return Err(Refused::TooManyFiles);
+            }
             for combo in 0..spellings {
                 spelling.clear();
                 let mut remaining = combo;
@@ -415,7 +423,7 @@ impl<'a> Index<'a> {
                     (String::from_str_in(name, alloc), next)
                 });
                 if file == next {
-                    index.add_file(file, spelling.as_str()).map_err(refused)?;
+                    index.add_file(file, spelling.as_str(), ask_id)?;
                 }
                 // Different combos differ at a separator, so a single ask never repeats a file.
                 index.ask_files.push(file);
@@ -426,9 +434,12 @@ impl<'a> Index<'a> {
     }
 
     /// Queue the first read in discovery order.
-    fn add_file(&mut self, at: u32, spelling: &str) -> Result<(), NameRefused> {
+    fn add_file(&mut self, at: u32, spelling: &str, ask: u32) -> Result<(), Refused> {
         let mut path = String::new_in(self.alloc);
-        request::index_path_in(spelling, &mut path)?;
+        request::index_path_in(spelling, &mut path).map_err(|why| Refused::Name { ask, why })?;
+        if path.len() > request::MAX_URL_BYTES - self.base.len() {
+            return Err(Refused::Url);
+        }
         self.files.push(File {
             spelling: String::from_str_in(spelling, self.alloc),
             path,
@@ -475,6 +486,9 @@ impl<'a> Index<'a> {
         self.reads_left -= 1;
         self.files[file as usize].phase = Phase::Ready;
         if let Some(bytes) = record {
+            if bytes.len() as u64 > MAX_RECORD_BYTES {
+                return self.fail(file, IndexWhy::TooBig { most: MAX_RECORD_BYTES, got: bytes.len() as u64 });
+            }
             match IndexView::open(bytes) {
                 Ok(view) if view.name() != self.files[file as usize].spelling.as_str() => {
                     self.fail(file, IndexWhy::Cache(ViewRefused::OtherFile));
@@ -545,7 +559,7 @@ impl<'a> Index<'a> {
             headers: &INDEX_HEADERS,
             condition,
             authorization,
-            most: self.file_limits.most_bytes,
+            most: self.file_limits.most_bytes.min(IndexLimits::REAL.most_bytes),
             deadline_ns: deadline,
         }
     }
@@ -571,7 +585,7 @@ impl<'a> Index<'a> {
         };
         match request::answer_kind(status) {
             AnswerKind::New => {
-                let most = self.file_limits.most_bytes;
+                let most = self.file_limits.most_bytes.min(IndexLimits::REAL.most_bytes);
                 if bytes.len() as u64 > most {
                     return self.fail(file, IndexWhy::TooBig { most, got: bytes.len() as u64 });
                 }
@@ -631,7 +645,8 @@ impl<'a> Index<'a> {
 
     /// How many files the batch reads.
     pub fn files(&self) -> u32 {
-        u32::try_from(self.files.len()).expect("each file occupies a slot in a checked spelling run")
+        // Each file occupies a slot in a batch capped at MAX_BATCH_FILES.
+        self.files.len() as u32
     }
 
     /// Ask `ask`'s files, in its spellings' order.

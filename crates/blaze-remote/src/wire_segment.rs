@@ -48,6 +48,8 @@ use blaze_keyed::kind::{CodeRecord, ItemRows, Kind as _, SpanTable, Tag, TestInd
 use blaze_keyed::store::StoreError;
 use blaze_own::{AllocFailure, Vec};
 
+use crate::read::form::COUNT_MOST;
+
 /// Wire segment magic (`BZS1`).
 pub const MAGIC: [u8; 4] = *b"BZS1";
 /// Wire segment format version (v3: unified `BZWC01` structured wire codec).
@@ -60,8 +62,10 @@ pub const STREAM_DIR_ENTRY: usize = 24;
 pub const WIRE_MIN_LEN: u64 = 75;
 /// Maximum valid wire segment length bounded above `SEGMENT_MOST` for raw fallback framing.
 pub const WIRE_MOST: u64 = SEGMENT_MOST + (64 << 20);
-/// Maximum record count accepted on decode (matching `read::form::COUNT_MOST`).
-const COUNT_MOST: u32 = 1 << 26;
+// Permit highly repetitive small segments. Larger segments must also be
+// bounded by the bytes actually delivered, even with a permissive caller.
+const EXPANSION_FLOOR: u64 = 64 << 20;
+const EXPANSION_RATIO: u64 = 256;
 /// Zero padding bytes for 16-byte `BLPS` payload alignment.
 const ZEROS: [u8; 16] = [0; 16];
 
@@ -300,6 +304,9 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
     /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
     pub fn encode(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireSegmentError> {
         let described = check_segment(raw_blps)?;
+        if described.count > COUNT_MOST {
+            return Err(WireSegmentError::TooLarge { what: "record count", len: u64::from(described.count), most: u64::from(COUNT_MOST) });
+        }
         if raw_blps.get(..HEADER) != Some(header(described.namespace).as_slice()) {
             return Err(WireSegmentError::NonCanonical { what: "header differs from canonical format-4 prefix", at: 0 });
         }
@@ -504,7 +511,11 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
             let use_bzwc = if raw_stream.len() > wire_codec::HEADER_LEN {
                 wire_codec::encode_payload(kind, raw_stream, &mut self.scratch, self.alloc)
                     .map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
+                // The uncompressed keys already cover the index and alignment
+                // overhead within the ratio. Keep each payload stream within it too.
+                let compressed = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
                 self.scratch.len() < raw_stream.len()
+                    && (raw_len <= EXPANSION_FLOOR || meta.raw_bytes <= compressed.saturating_mul(EXPANSION_RATIO))
             } else {
                 false
             };
@@ -587,7 +598,8 @@ fn decode_columns<'w, A: Allocator + Copy>(
     let digest_arr: [u8; 32] = digest_slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "digest bytes", at: 32 })?;
     let claimed = ContentId(digest_arr);
 
-    let effective_max = max_raw_len.min(SEGMENT_MOST);
+    let expansion_max = wire_len.saturating_mul(EXPANSION_RATIO).max(EXPANSION_FLOOR);
+    let effective_max = max_raw_len.min(SEGMENT_MOST).min(expansion_max);
     let min_blps = u64::try_from(HEADER + FOOTER).unwrap_or(176);
     if raw_len > effective_max {
         return Err(WireSegmentError::TooLarge { what: "raw segment length", len: raw_len, most: effective_max });
@@ -660,7 +672,6 @@ fn decode_columns<'w, A: Allocator + Copy>(
     let mut stream_wire_cursor = dir_end;
     let mut dir_record_sum: u64 = 0;
     let mut dir_raw_sum: u64 = 0;
-    let mut decoded_total: usize = 0;
     let max_payload_budget = raw_len - min_for_count;
 
     for s in 0..stream_count {
@@ -697,18 +708,6 @@ fn decode_columns<'w, A: Allocator + Copy>(
         let wire_end = stream_wire_cursor.checked_add(wire_bytes_usize).ok_or(WireSegmentError::Malformed { what: "stream wire end overflow", at: u64::try_from(entry_at).unwrap_or(u64::MAX) })?;
         if wire_end > wire.len() {
             return Err(WireSegmentError::Malformed { what: "wire truncated inside tag payload stream", at: u64::try_from(stream_wire_cursor).unwrap_or(u64::MAX) });
-        }
-        if codec == Codec::Bzwc01 {
-            let raw_usize = usize::try_from(raw_bytes).map_err(|_| WireSegmentError::TooLarge {
-                what: "tag stream raw bytes",
-                len: raw_bytes,
-                most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-            })?;
-            decoded_total = decoded_total.checked_add(raw_usize).ok_or(WireSegmentError::TooLarge {
-                what: "decoded streams buffer",
-                len: u64::MAX,
-                most: max_payload_budget,
-            })?;
         }
         streams.try_push(StreamDir { tag, codec, record_count, raw_bytes, wire_bytes, wire_start: stream_wire_cursor }).map_err(|r| r.why)?;
         stream_wire_cursor = wire_end;
@@ -769,7 +768,8 @@ fn decode_columns<'w, A: Allocator + Copy>(
         }
     }
 
-    let mut decoded_streams: Vec<u8, A> = Vec::try_with_capacity_in(decoded_total, alloc)?;
+    // Grow only after each compressed frame passes its length and digest checks.
+    let mut decoded_streams: Vec<u8, A> = Vec::new_in(alloc);
     let mut stream_scratch: Vec<u8, A> = Vec::new_in(alloc);
     let mut stream_slices: Vec<StreamSlice, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
     for dir in streams.as_slice() {
@@ -1113,6 +1113,19 @@ pub(crate) mod tests {
             assert!(decode_wire_segment(wire.as_slice(), SEGMENT_MOST, &mut decoded, alloc).is_err());
             assert!(decode_wire_segment_verified(wire.as_slice(), SEGMENT_MOST, alloc).is_err());
         }
+    }
+
+    #[test]
+    fn tiny_wire_cannot_claim_large_output() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut wire = [0u8; WIRE_HEADER];
+        wire[..4].copy_from_slice(&MAGIC);
+        wire[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        wire[24..32].copy_from_slice(&(EXPANSION_FLOOR + 1).to_le_bytes());
+        assert!(matches!(
+            decode_wire_segment_verified(&wire, SEGMENT_MOST, alloc),
+            Err(WireSegmentError::TooLarge { what: "raw segment length", most: EXPANSION_FLOOR, .. })
+        ));
     }
 
     #[test]

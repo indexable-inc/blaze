@@ -25,7 +25,7 @@ mod worktree_driver;
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     time::Instant,
@@ -139,6 +139,97 @@ pub fn ensure_fsmonitor_watching(cwd: &Path) -> io::Result<bool> {
 pub(crate) struct IoStreams<'w> {
     pub(crate) out: &'w mut dyn Write,
     pub(crate) err: &'w mut dyn Write,
+}
+
+/// Check repository bytes before native path parsing can fold separators or dots.
+pub(crate) fn valid_path(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/').all(|part| {
+        !part.is_empty()
+            && !part.ends_with(b".")
+            && !part.ends_with(b" ")
+            && !part.iter().any(|&b| matches!(b, 0 | b'\\' | b':'))
+            && !part.eq_ignore_ascii_case(b".git")
+            && !part.eq_ignore_ascii_case(b".bgit")
+    })
+}
+
+/// Match the path constraints shared by blaze-git's DIRC and BGWT readers.
+pub(crate) use blaze_git::valid_worktree_path as valid_stored_path;
+
+/// Walk from the root outwards so even a dangling link is rejected before
+/// probing its children. Missing components may be created by the caller.
+pub(crate) fn check_dir(path: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            // Host paths (not repository entries) include Git's relative
+            // commondir. Never fold '..' across a missing or linked prefix.
+            Component::ParentDir | Component::Normal(_) => {
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) if meta.is_dir() => {}
+                    #[cfg(target_os = "macos")]
+                    Ok(meta) if meta.is_symlink()
+                        && (prefix == Path::new("/tmp") || prefix == Path::new("/var")) =>
+                    {
+                        let target = fs::read_link(&prefix)
+                            .map_err(|e| format!("{}: {e}", prefix.display()))?;
+                        let expected = Path::new("/private").join(component.as_os_str());
+                        if target != expected && Path::new("/").join(&target) != expected {
+                            return Err(format!("unexpected system link {}", prefix.display()));
+                        }
+                        check_dir(&expected)?;
+                    }
+                    Ok(_) => return Err(format!("not a real directory: {}", prefix.display())),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound
+                        && component != Component::ParentDir => {}
+                    Err(e) => return Err(format!("{}: {e}", prefix.display())),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A regular file may be opened in place only after checking its parents.
+pub(crate) fn check_file(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| format!("invalid file path: {}", path.display()))?;
+    check_dir(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!("not a regular file: {}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Check the opened file's length and enforce the same limit if it grows.
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    check_file(path).map_err(io::Error::other)?;
+    let file = fs::File::open(path)?;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {limit} bytes", path.display()),
+        )
+    };
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_bounded_text(path: &Path, limit: u64) -> io::Result<String> {
+    String::from_utf8(read_bounded(path, limit)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
 }
 
 pub(crate) fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -543,7 +634,8 @@ fn try_git_rev_parse_in_process<'a>(
                 Ok(dir) => dir,
                 Err(e) => return Some(ExecOutput::fatal(e)),
             };
-            let raw = match fs::read_to_string(git_dir.join("HEAD")) {
+            let head = git_dir.join("HEAD");
+            let raw = match read_bounded_text(&head, 64 << 10) {
                 Ok(text) => text,
                 Err(e) => return Some(ExecOutput::fatal(e)),
             };
@@ -825,7 +917,7 @@ fn shallow_boundaries(bgit_dir: &Path) -> io::Result<BTreeSet<Oid>> {
     let mut boundaries = BTreeSet::new();
     let mut read = |dir: &Path| -> io::Result<()> {
         let path = dir.join("shallow");
-        let contents = match fs::read_to_string(&path) {
+        let contents = match read_bounded_text(&path, 64 << 20) {
             Ok(contents) => contents,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
@@ -1119,11 +1211,16 @@ fn dispatch<'a>(
         }
         "clone" => {
             let url = required_positional(matches, 0, "URL")?;
-            let dest_raw = matches
-                .positional(1)
-                .map(str::to_owned)
-                .unwrap_or_else(|| default_clone_dir_name(url));
-            let dest = resolve_path(cwd, &dest_raw);
+            let dest = match matches.positional(1) {
+                Some(raw) => resolve_path(cwd, raw),
+                None => {
+                    let name = default_clone_dir_name(url);
+                    if !valid_path(name.as_bytes()) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid clone directory name"));
+                    }
+                    cwd.join(name)
+                }
+            };
             let depth = matches
                 .opt_parse::<u32>("depth")
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;

@@ -1,8 +1,8 @@
 //! Cache-line split-block / double-hashed BLAKE3 Bloom filter for 1-RTT P2P delta sync.
 //!
 //! A [`RecordBloom`] summarizes a peer's available `CodeRecord` digests in `1024..=4096` bytes
-//! (`1..=4` UDP packets under the 1200-byte MTU). Each lookup hashes `seed || digest` with a
-//! single 40-byte BLAKE3 compression (`~46 ns`) to select one 64-byte (512-bit) cache-line block
+//! (`1..=4` UDP packets under the 1200-byte MTU). Each lookup hashes `domain || seed || digest` with a
+//! single 48-byte BLAKE3 compression to select one 64-byte (512-bit) cache-line block
 //! and probes `k` distinct bit positions inside that single block using Kirsch-Mitzenmacher
 //! double hashing (`h1 + i * h2 mod 512`, odd `h2`).
 
@@ -190,7 +190,8 @@ impl RecordBloom {
         self.item_count = self.item_count.saturating_add(1);
     }
 
-    /// Returns `true` if `digest` may be present in the peer's cache (`false` = definitely absent).
+    /// Tests membership in the advertised filter. Peer inventories are unsigned routing hints,
+    /// so neither result proves anything about the peer's actual cache.
     #[must_use]
     pub fn contains(&self, digest: &[u8; 32]) -> bool {
         let num_blocks = usize::from(self.byte_len) / BLOOM_BLOCK_BYTES;

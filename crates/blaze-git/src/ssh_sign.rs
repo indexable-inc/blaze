@@ -25,6 +25,10 @@ use crate::{guarded::{Scratch, Text, guard}, storage::u64_le};
 
 const MASK51: u64 = (1u64 << 51) - 1;
 
+// Even the largest accepted comment fits with armor and line breaks in 128 KiB.
+const MAX_COMMENT: usize = 64 << 10;
+const MAX_KEY_PEM: usize = 128 << 10;
+
 #[derive(Clone, Copy)]
 struct Fe([u64; 5]);
 
@@ -503,15 +507,17 @@ impl Ed25519SigningKey {
 
     /// Encodes the OpenSSH public key line (`ssh-ed25519 AAAA... <comment>\n`), ready for
     /// `gh ssh-key add --type signing` and GitHub Settings -> SSH and GPG keys (Signing Key).
-    /// Returns empty text if the line cannot fit in an addressable string.
+    /// Returns empty text for multiline, NUL-containing or oversized comments.
     pub fn encode_openssh_public_key<'a>(&self, comment: &str) -> Text<'a> using alloc: Alloc<'a> {
         let blob = ed25519_blob(&self.public_key);
         let b64 = encode_base64(blob.as_slice());
-        if comment.len() > isize::MAX as usize - b64.len() - b"ssh-ed25519  \n".len() {
+        if comment.len() > MAX_COMMENT || comment.contains(['\r', '\n', '\0']) {
             return Text::new("");
         }
         let mut out = guard(String::from_str("ssh-ed25519 "), alloc);
-        out.0.push_str(core::str::from_utf8(b64.as_slice()).expect("base64 ascii"));
+        for &byte in b64.as_slice() {
+            out.0.push(char::from(byte));
+        }
         if !comment.is_empty() {
             out.0.push(' ');
             out.0.push_str(comment);
@@ -522,23 +528,21 @@ impl Ed25519SigningKey {
 
     /// Encodes this unencrypted Ed25519 key in standard OpenSSH `openssh-key-v1` PEM format
     /// (`-----BEGIN OPENSSH PRIVATE KEY-----`), usable by both `bgit` and standard `ssh-keygen`.
-    /// Returns empty text if the comment makes the SSH record or PEM unrepresentable.
+    /// Returns empty text for multiline, NUL-containing or oversized comments.
     pub fn encode_openssh_private_key<'a>(
         &self,
         comment: &str,
         checkint: u32,
     ) -> Text<'a> using alloc: Alloc<'a> {
+        if comment.len() > MAX_COMMENT || comment.contains(['\r', '\n', '\0']) {
+            return Text::new("");
+        }
         let pub_blob = ed25519_blob(&self.public_key);
 
         let mut priv_sec = Scratch::with_capacity(160);
         priv_sec.extend_from_slice(&checkint.to_be_bytes());
         priv_sec.extend_from_slice(&checkint.to_be_bytes());
         priv_sec.extend_from_slice(&pub_blob);
-        // Include both string lengths, the secret key and alignment padding.
-        let private_len = (priv_sec.len() + 4 + 64 + 4 + comment.len() + 7) & !7usize;
-        if u32::try_from(private_len).is_err() {
-            return Text::new("");
-        }
         let mut raw = Scratch::with_capacity(256);
         raw.extend_from_slice(b"openssh-key-v1\0");
         push_ssh_str(&mut raw, b"none");
@@ -548,12 +552,6 @@ impl Ed25519SigningKey {
         push_ssh_str(&mut raw, &pub_blob);
         const BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
         const END: &str = "-----END OPENSSH PRIVATE KEY-----\n";
-        let Some(encoded) = STANDARD.encoded_len(raw.len() + 4 + private_len) else {
-            return Text::new("");
-        };
-        if encoded > isize::MAX as usize - encoded.div_ceil(70) - BEGIN.len() - END.len() {
-            return Text::new("");
-        }
         let mut sk64 = [0u8; 64];
         sk64[0..32].copy_from_slice(&self.seed);
         sk64[32..64].copy_from_slice(&self.public_key);
@@ -582,6 +580,9 @@ impl Ed25519SigningKey {
         pem: &[u8],
         alloc: Alloc<'a>,
     ) -> Result<Ed25519SigningKey, SshKeyError> {
+        if pem.len() > MAX_KEY_PEM {
+            return Err(SshKeyError::Malformed);
+        }
         let raw = with alloc = alloc {
             decode_pem_block(
                 pem,
@@ -630,9 +631,9 @@ impl Ed25519SigningKey {
         }
         let (pk_bytes, p_rest) = read_ssh_str(p_rest)?;
         let (sk_bytes, p_rest) = read_ssh_str(p_rest)?;
-        let (_, padding) = read_ssh_str(p_rest)?;
+        let (comment, padding) = read_ssh_str(p_rest)?;
         if pk_bytes.len() != 32 || sk_bytes.len() != 64
-            || padding.len() >= 8
+            || comment.len() > MAX_COMMENT || padding.len() >= 8
             || padding.iter().enumerate().any(|(i, &b)| usize::from(b) != i + 1)
         {
             return Err(SshKeyError::Malformed);
@@ -655,7 +656,8 @@ fn ed25519_blob<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
 
 #[inline]
 fn push_ssh_str(out: &mut Vec<u8>, s: &[u8]) using alloc: Alloc<'_> {
-    let len = u32::try_from(s.len()).expect("SSH string exceeds u32 wire length");
+    // All fields are fixed-size except the bounded comment and its enclosing record.
+    let len = s.len() as u32;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(s);
 }
@@ -679,18 +681,17 @@ fn final_ssh_str(buf: &[u8]) -> Result<&[u8], SshKeyError> {
     Ok(field)
 }
 
-pub(crate) fn encode_base64<'a>(input: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
-    let len = STANDARD.encoded_len(input.len()).expect("base64 length overflow");
-    let mut out = Scratch::with_capacity(len);
-    out.resize(len, 0);
-    STANDARD.encode_into(input, out.as_mut_slice()).expect("base64 output sized");
+pub(crate) fn encode_base64<'a>(input: &[u8]) -> blaze_own::Vec<u8, Alloc<'a>> using alloc: Alloc<'a> {
+    let mut out = blaze_own::Vec::new_in(alloc);
+    STANDARD.encode_append_bytes(input, &mut out);
     out
 }
 
 fn append_wrapped_70(bytes: &[u8], out: &mut String) using alloc: Alloc<'_> {
     for chunk in bytes.chunks(70) {
-        let line = core::str::from_utf8(chunk).expect("base64 ascii");
-        out.push_str(line);
+        for &byte in chunk {
+            out.push(char::from(byte));
+        }
         out.push('\n');
     }
 }
@@ -849,7 +850,7 @@ pub fn sign_git_commit_ssh(
     let armored = guard(sign_sshsig_git(key, unsigned_commit), alloc);
 
     let capacity = unsigned_commit.len() + armored.0.len() + 32;
-    if capacity > isize::MAX as usize {
+    if capacity > crate::slab::MAX_OBJECT_BYTES {
         return Err(SshKeyError::Malformed);
     }
     out.clear();

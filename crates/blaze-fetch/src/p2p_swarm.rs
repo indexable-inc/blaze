@@ -45,9 +45,13 @@ use blaze_text::{Put, Show, Writes};
 
 use crate::delta_sync::{DeltaSyncError, DeltaSyncLimits, RecordTrust, verify_record_for_cas};
 use crate::digest::ct_eq_32;
-use crate::remote_cas::{BloomBlock, BloomHaveIndex, RecordNamespace, bloom_blocks_might_have};
+use crate::remote_cas::{
+    BLOOM_BLOCK_BYTES, BloomBlock, BloomHaveIndex, MAX_BATCH_PAYLOAD_BYTES, RecordNamespace,
+    bloom_blocks_might_have,
+};
 use crate::stream_exec::{
-    ActionSink, ChunkDesc, ChunkPriority, ChunkState, FaultResolution, LaunchMode, MAX_URL_BYTES, MerkleProof,
+    ActionSink, ChunkDesc, ChunkPriority, ChunkState, FaultResolution, LaunchMode, MAX_CHUNKS,
+    MAX_URL_BYTES, MerkleProof, STREAM_CHUNK_SIZE,
     SecurityFailure, StreamAction, StreamExecError, StreamExecMachine, StreamExecPlant,
     VerifiedChunk, VerifiedStreamHeader, store_url,
 };
@@ -717,6 +721,15 @@ impl<'id> SwarmPeerScheduler<'id> {
         chunk_count: u32,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
+        if chunk_count != self.machine.header().chunk_count()
+            || u32::try_from(words.len()) != Ok(chunk_count.div_ceil(64))
+        {
+            return Err(StreamExecError::InvalidHeader);
+        }
+        // Re-registration also appends a span. Bound retained history, not just live peers.
+        if self.bitset_words.len().saturating_add(words.len()) > MAX_SWARM_PEERS * words.len() {
+            return Err(StreamExecError::AllocFailure);
+        }
         let word_offset = u32::try_from(self.bitset_words.len())
             .map_err(|_| StreamExecError::AllocFailure)?;
         let word_len = u32::try_from(words.len()).map_err(|_| StreamExecError::AllocFailure)?;
@@ -748,6 +761,11 @@ impl<'id> SwarmPeerScheduler<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
         let blocks = bloom.blocks();
+        if self.bloom_blocks.len().saturating_add(blocks.len())
+            > MAX_BATCH_PAYLOAD_BYTES / BLOOM_BLOCK_BYTES
+        {
+            return Err(StreamExecError::AllocFailure);
+        }
         let block_offset = u32::try_from(self.bloom_blocks.len())
             .map_err(|_| StreamExecError::AllocFailure)?;
         let block_count =
@@ -1915,8 +1933,19 @@ impl SpeculativeRaceCoordinator {
     /// Cloudflare R2 (`BZWC01`/HTTP/3) edge simultaneously (zero sequential LAN-probe barrier).
     pub fn race_fetch(&mut self, spec: RaceFetchSpec) -> Result<RaceStartStatus, RaceError>
     using alloc: Alloc<'_> {
-        if let RaceTargetKind::CodeRecord { namespace } = spec.kind {
-            namespace.validate().map_err(|_| RaceError::InvalidNamespace)?;
+        let max_bytes = match spec.kind {
+            RaceTargetKind::StartupSpine { .. } => u64::from(STREAM_CHUNK_SIZE),
+            RaceTargetKind::CodeRecord { namespace } => {
+                namespace.validate().map_err(|_| RaceError::InvalidNamespace)?;
+                self.limits.max_record_bytes.min(DeltaSyncLimits::SHIPPED.max_record_bytes)
+            }
+            // BZEX01 directory validation bounds the segment. Its wire length can
+            // exceed the single-record limit and must fit this transport's u32.
+            RaceTargetKind::StoreBundleSegment => u64::from(u32::MAX),
+        };
+        let len = u64::from(spec.byte_len);
+        if len == 0 || len > max_bytes || spec.byte_offset.checked_add(len).is_none() {
+            return Err(RaceError::UntrustedPayload);
         }
         if let Some(existing_idx) = self.find_target(&spec.digest, spec.kind) {
             if self.targets.as_slice()[existing_idx].verified {
@@ -1930,6 +1959,10 @@ impl SpeculativeRaceCoordinator {
         }
 
         let target_idx = self.targets.len();
+        // At most two live legs per target. Completed targets remain for deduplication.
+        if target_idx >= usize::try_from(MAX_CHUNKS).map_err(|_| RaceError::AllocFailure)? {
+            return Err(RaceError::AllocFailure);
+        }
         self.targets
             .try_push(RaceTargetState {
                 digest: spec.digest,
@@ -2159,6 +2192,15 @@ impl SpeculativeRaceCoordinator {
         (leg, target)
     }
 
+    fn reserve_actions(&mut self, additional: usize) -> Result<(), RaceError> using alloc: Alloc<'_> {
+        if self.actions.len().saturating_add(additional)
+            > MAX_BATCH_PAYLOAD_BYTES / core::mem::size_of::<RaceAction>()
+        {
+            return Err(RaceError::AllocFailure);
+        }
+        self.actions.try_reserve(additional).map_err(|_| RaceError::AllocFailure)
+    }
+
     fn commit_winner(
         &mut self,
         leg: RaceInFlightLeg,
@@ -2173,9 +2215,7 @@ impl SpeculativeRaceCoordinator {
         } else {
             usize::from(target.active_legs)
         };
-        self.actions
-            .try_reserve(losers_count.saturating_add(1))
-            .map_err(|_| RaceError::AllocFailure)?;
+        self.reserve_actions(losers_count.saturating_add(1))?;
 
         // First verified winner! Update stats, immediately cancel & prune ALL losers, and commit!
         let elapsed_us = now_us.saturating_sub(leg.dispatched_us).max(1);
@@ -2269,8 +2309,7 @@ impl SpeculativeRaceCoordinator {
                 let cancellations = self.in_flight.as_slice().iter()
                     .filter(|other| other.source_id == leg.source_id)
                     .count();
-                self.actions.try_reserve(cancellations.saturating_add(1))
-                    .map_err(|_| RaceError::AllocFailure)?;
+                self.reserve_actions(cancellations.saturating_add(1))?;
                 for src in self.sources.as_mut_slice() {
                     if src.source_id == leg.source_id {
                         if src.stats.state != PeerState::BannedTamper {
@@ -2346,7 +2385,7 @@ impl SpeculativeRaceCoordinator {
         // Reserve both legs before publishing either. A failed start can then remove its target
         // without leaving a dispatched leg pointing into the removed slot.
         self.in_flight.try_reserve(usize::from(legs)).map_err(|_| RaceError::AllocFailure)?;
-        self.actions.try_reserve(usize::from(legs)).map_err(|_| RaceError::AllocFailure)?;
+        self.reserve_actions(usize::from(legs))?;
         if let Some(lan_id) = best_lan {
             self.emit_leg(target_idx, lan_id, RaceTransport::LanIxtp01UdpFec, now_us)?;
         }

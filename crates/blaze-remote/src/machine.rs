@@ -392,6 +392,7 @@ impl RemoteCacheMachine<NoPlant> {
 
 impl<P: Planted<RemoteMachinePlant>> RemoteCacheMachine<P> {
     /// Creates a [`RemoteCacheMachine`] carrying a planted-bug seam for DST controls.
+    #[cfg(test)]
     #[inline]
     pub const fn with_plant(spec: RemoteCacheSpec, plant: P) -> Self {
         Self { spec, state: State::Init, plant }

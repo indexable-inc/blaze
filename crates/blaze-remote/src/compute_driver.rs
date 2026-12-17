@@ -133,6 +133,13 @@ impl MemBlobStore {
         digest: Digest,
         bytes: &[u8],
     ) -> Result<(), TransportError> using alloc: Alloc<'_> {
+        // Every blob in this store must fit one BZQC01 BlobChunk.
+        if bytes.len() > MAX_BLOB_BYTES {
+            return Err(TransportError::Protocol(ProtocolError::BlobTooLarge {
+                len: bytes.len(),
+                limit: MAX_BLOB_BYTES,
+            }));
+        }
         let insert_at = match self.index.as_slice().binary_search_by(|(d, _, _)| d.cmp(&digest)) {
             Ok(_) => return Ok(()),
             Err(at) => at,

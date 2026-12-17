@@ -733,8 +733,12 @@ fn merkle_symlinks_resolve_relative_to_their_containing_directory() {
     let alloc = test_alloc();
     let mut store = SimDualStore::new(alloc);
     let root = MerkleVfs::put_file(&mut store, empty_tree_b3(), "link", 0o120000, b"./README", alloc).unwrap();
-    assert!(MerkleVfs::put_file(&mut store, root.b3, "dir/link", 0o120000, b"../README", alloc).is_ok());
+    let nested = MerkleVfs::put_file(&mut store, root.b3, "dir/link", 0o120000, b"../README", alloc).unwrap();
+    assert!(MerkleVfs::rename_path(&mut store, nested.b3, "dir/link", "escape", alloc).is_err());
+    assert!(MerkleVfs::lookup(&store, nested.b3, "dir/link", alloc).unwrap().is_some());
     assert!(MerkleVfs::put_file(&mut store, root.b3, "link", 0o120000, b"../README", alloc).is_err());
+    // The first component may resolve to the root, even from a nested directory.
+    assert!(MerkleVfs::put_file(&mut store, root.b3, "dir/link", 0o120000, b"alias/../x", alloc).is_err());
 }
 
 #[test]
@@ -742,9 +746,17 @@ fn merkle_directory_moves_preserve_contents_and_reject_invalid_paths() {
     let alloc = test_alloc();
     let mut store = SimDualStore::new(alloc);
     let root = MerkleVfs::put_file(&mut store, empty_tree_b3(), "a/x", 0o100644, b"x", alloc).unwrap();
-    for path in ["/a", "a/", "a//x", "a/..", "a/.GiT", "a\\x", "a\0x"] {
+    for path in ["/a", "a/", "a//x", "a/..", "a/.GiT", "a/.BGit", "a/.GitModules/x", "a\\x", "a\0x", "C:/x"] {
         assert!(MerkleVfs::lookup(&store, root.b3, path, alloc).is_err());
     }
+    let path = "a/.GitModules";
+    for mode in [0o100644, 0o100755] {
+        let tree = MerkleVfs::put_file(&mut store, root.b3, path, mode, b"x", alloc).unwrap();
+        assert_eq!(MerkleVfs::lookup(&store, tree.b3, path, alloc).unwrap().unwrap().mode, mode);
+    }
+    assert!(MerkleVfs::put_file(&mut store, root.b3, path, 0o120000, b"x", alloc).is_err());
+    assert!(MerkleVfs::mkdir(&mut store, root.b3, path, alloc).is_err());
+    assert!(MerkleVfs::rename_path(&mut store, root.b3, "a", ".gitmodules", alloc).is_err());
     let root = MerkleVfs::mkdir(&mut store, root.b3, "b", alloc).unwrap();
     let moved = MerkleVfs::rename_path(&mut store, root.b3, "a", "b", alloc).unwrap();
     assert!(MerkleVfs::lookup(&store, moved.b3, "b/x", alloc).unwrap().is_some());

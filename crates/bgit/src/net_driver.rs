@@ -319,13 +319,24 @@ impl<'a> UploadPackClient<'a> {
 
     fn fetch_into_store(
         &mut self,
-        wants: &[Oid],
+        tips: &[Oid],
         haves: &[Oid],
         params: FetchParams<'_>,
         clone_shallow: Option<&Path>,
         store: &mut BgitDiskStore<'a>,
         alloc: Alloc<'a>,
     ) -> io::Result<u32> {
+        // An index hit alone does not verify a tip. The store checks the object
+        // digest on read, both for local tips and for the objects just unpacked.
+        let mut buf = Scratch::new_in(alloc);
+        let mut wants = Scratch::new_in(alloc);
+        for oid in tips {
+            let kind = with alloc = alloc { store.read_object_into(oid, &mut buf) }
+                .map_err(git_err(GitOp::ReadObject(*oid)))?;
+            if kind.is_none() {
+                wants.push_in(*oid);
+            }
+        }
         if wants.is_empty() {
             return Ok(0);
         }
@@ -335,7 +346,7 @@ impl<'a> UploadPackClient<'a> {
         // `thin-pack` works whenever `haves` exist in `store`!
         let thin_pack = !haves.is_empty();
         WireClient::encode_fetch_with_opts(
-            wants,
+            &wants,
             haves,
             params.depth,
             params.filter,
@@ -361,8 +372,10 @@ impl<'a> UploadPackClient<'a> {
             .map_err(|e| io::Error::other(format!("fetch unpack: {e}")))?;
         // A valid PACK checksum proves the transfer was intact, not that the remote
         // actually supplied the tips that we are about to publish.
-        for oid in wants {
-            if !store.has_object(oid) {
+        for oid in &wants {
+            let kind = with alloc = alloc { store.read_object_into(oid, &mut buf) }
+                .map_err(git_err(GitOp::ReadObject(*oid)))?;
+            if kind.is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("fetch omitted requested object {oid}")));
             }
         }
@@ -382,6 +395,9 @@ impl<'a> UploadPackClient<'a> {
                             break;
                         }
                         if let Some(hex) = line.strip_prefix(b"shallow ") {
+                            if boundaries.len().saturating_add(hex.len()) >= 64 << 20 {
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, "shallow file exceeds 64 MiB"));
+                            }
                             boundaries.extend_from_slice(hex);
                             boundaries.push(b'\n');
                         }
@@ -436,10 +452,19 @@ pub(crate) fn remote_ls_remote<'a>(
 }
 
 pub(crate) fn validate_clone_destination(dest: &Path) -> io::Result<()> {
-    if dest.file_name().is_some_and(|name| name == ".bgit") {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "clone destination cannot be .bgit"));
+    for component in dest.components() {
+        let invalid = match component {
+            std::path::Component::Normal(name) => !crate::valid_path(name.as_encoded_bytes()),
+            // Explicit host destinations can name a sibling. check_dir below
+            // verifies every prefix before traversing a parent component.
+            std::path::Component::ParentDir |
+            std::path::Component::Prefix(_) | std::path::Component::RootDir | std::path::Component::CurDir => false,
+        };
+        if invalid {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid destination {}", dest.display())));
+        }
     }
-    Ok(())
+    crate::check_dir(dest).map_err(|cause| io::Error::new(io::ErrorKind::InvalidInput, cause))
 }
 
 /// Clones a remote Git repository via Protocol v2 (HTTP/2+TLS 1.3 or SSH) into a native `.bgit`
@@ -487,6 +512,10 @@ pub(crate) fn remote_clone<'a>(
         }
     }
     let wants = if params.depth.is_some() {
+        // Only HEAD will be fetched. Never publish a different advertised branch tip.
+        if remote_refs.iter().any(|r| Some(r.name.as_str()) == head_sym && r.oid != head_oid) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shallow clone branch disagrees with HEAD"));
+        }
         Scratch::from_slice_in(head_oid.as_slice(), alloc)
     } else {
         // Skip GitHub's internal pull-request refs on clone.
@@ -625,7 +654,7 @@ pub(crate) fn remote_fetch<'a>(
         }))
     };
     let wants = with alloc = alloc {
-        WireClient::unique_tips(remote_refs.iter().filter_map(|r| r.oid).filter(|oid| !store.has_object(oid)))
+        WireClient::unique_tips(remote_refs.iter().filter_map(|r| r.oid))
     };
 
     let unpacked_count = session.fetch_into_store(&wants, &haves, params, None, &mut store, alloc)?;

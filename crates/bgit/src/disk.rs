@@ -42,7 +42,15 @@ use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, store as git_store};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Erased, Vec as OwnVec};
 
+use crate::{check_dir, check_file, read_bounded, read_bounded_text, valid_path};
 use crate::error::{BgitError, FsOp, GitOp, fs_err, git_err, remove_file_if_present};
+
+// Keep the driver aligned with the private blaze_git::slab::{MAX_ROWS,
+// MAX_OBJECT_BYTES} and blaze_git::wal::MAX_WAL_BYTES format limits.
+const MAX_ROWS: u32 = blaze_git::Limits::SHIPPED.most_index_entries;
+const MAX_OBJECT_BYTES: usize = 512 << 20;
+const MAX_WAL_BYTES: usize = 1 << 30;
+const MAX_WORKSPACE_BYTES: u64 = blaze_git::wal::BGWS_FIXED_LEN as u64 + u16::MAX as u64 + 4;
 
 pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -56,6 +64,7 @@ pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn ensure_directory(dir: &Path) -> io::Result<()> {
+    check_dir(dir).map_err(io::Error::other)?;
     let mut missing = Vec::new();
     for path in dir.ancestors() {
         if path.as_os_str().is_empty() || path.is_dir() {
@@ -68,7 +77,9 @@ pub(crate) fn ensure_directory(dir: &Path) -> io::Result<()> {
     for (dir, parent) in missing.into_iter().rev() {
         match fs::create_dir(dir) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                check_dir(dir).map_err(io::Error::other)?;
+            }
             Err(e) => return Err(fs_err(FsOp::CreateDir, dir)(e)),
         }
         sync_directory(parent)?;
@@ -79,6 +90,7 @@ pub(crate) fn ensure_directory(dir: &Path) -> io::Result<()> {
 pub(crate) struct FileLock(PathBuf);
 
 pub(crate) fn acquire_lock(path: &Path) -> io::Result<FileLock> {
+    check_file(path).map_err(io::Error::other)?;
     fs::OpenOptions::new().write(true).create_new(true).open(path)
         .map_err(|e| io::Error::new(e.kind(), format!("cannot lock {}: {e}", path.display())))?;
     Ok(FileLock(path.to_path_buf()))
@@ -86,7 +98,7 @@ pub(crate) fn acquire_lock(path: &Path) -> io::Result<FileLock> {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_file(&self.0) {
+        if let Err(e) = remove_file_if_present(&self.0, FsOp::RemoveFile) {
             drop(writeln!(io::stderr(), "bgit: cannot remove lock {}: {e}", self.0.display()));
         }
     }
@@ -178,6 +190,7 @@ impl NewStore {
     fn stage(target: PathBuf) -> io::Result<Self> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        check_dir(&target).map_err(io::Error::other)?;
         if target.try_exists()? && fs::read_dir(&target)?.next().transpose()?.is_some() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("nonempty store {}", target.display())));
         }
@@ -200,6 +213,7 @@ impl NewStore {
     fn publish(mut self, version: &[u8]) -> io::Result<PathBuf> {
         write_file_atomic(&self.path.join("VERSION"), version)?;
         let target = self.target.as_ref().ok_or_else(|| io::Error::other("missing store target"))?;
+        check_dir(target).map_err(io::Error::other)?;
         fs::rename(&self.path, target).map_err(fs_err(FsOp::RenameIntoPlace, target))?;
         let target = self.target.take().ok_or_else(|| io::Error::other("missing published target"))?;
         let parent = target.parent().ok_or_else(|| io::Error::new(
@@ -213,7 +227,9 @@ impl NewStore {
 impl Drop for NewStore {
     fn drop(&mut self) {
         if self.target.is_some() {
-            if let Err(e) = fs::remove_dir_all(&self.path) {
+            let cleanup = check_dir(&self.path).map_err(io::Error::other)
+                .and_then(|()| fs::remove_dir_all(&self.path));
+            if let Err(e) = cleanup {
                 drop(writeln!(io::stderr(), "bgit: cannot remove staged store {}: {e}", self.path.display()));
             }
         }
@@ -224,14 +240,17 @@ impl Drop for NewStore {
 pub(crate) fn locate_git_dir(repo_root: &Path) -> io::Result<PathBuf> {
     let dot_git = repo_root.join(".git");
     if dot_git.is_dir() {
+        check_dir(&dot_git).map_err(io::Error::other)?;
         return Ok(dot_git);
     }
     if dot_git.is_file() {
-        let raw = fs::read(&dot_git)?;
+        let raw = read_bounded(&dot_git, 64 << 10)?;
         let target = parse_gitdir_file(&raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
         let p = Path::new(target);
-        return Ok(if p.is_absolute() { p.to_path_buf() } else { repo_root.join(p) });
+        let dir = if p.is_absolute() { p.to_path_buf() } else { repo_root.join(p) };
+        check_dir(&dir).map_err(io::Error::other)?;
+        return Ok(dir);
     }
     if !repo_root.join(".bgit/VERSION").try_exists()?
         && repo_root.join("HEAD").is_file() && repo_root.join("objects").is_dir()
@@ -254,7 +273,7 @@ pub(crate) fn bgit_dir_for(repo_root: &Path) -> PathBuf {
     if repo_root.file_name().is_some_and(|n| n == ".bgit")
         || (repo_root.join("refs.bgref").is_file()
             && fs::metadata(&version).is_ok_and(|m| m.is_file() && m.len() == 9)
-            && fs::read(version).is_ok_and(|v| v == b"BGIT0001\n" || v == b"BGIT0002\n"))
+            && read_bounded(&version, 9).is_ok_and(|v| v == b"BGIT0001\n" || v == b"BGIT0002\n"))
     {
         repo_root.to_path_buf()
     } else {
@@ -262,10 +281,21 @@ pub(crate) fn bgit_dir_for(repo_root: &Path) -> PathBuf {
     }
 }
 
+fn check_pack_size(bytes: u64) -> io::Result<()> {
+    if bytes > PackLimits::SHIPPED.most_total {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "pack exceeds input budget"));
+    }
+    Ok(())
+}
+
 /// Maps a non-empty file read-only via `blaze_core::Mapping::map_file` (zero heap copy, page-cache
 /// backed, shared across processes without charging `phys_footprint`).
 fn map_readonly(path: &Path) -> io::Result<Mapping> {
+    check_file(path).map_err(io::Error::other)?;
     let meta = fs::metadata(path)?;
+    if path.extension().is_some_and(|ext| ext == "pack") {
+        check_pack_size(meta.len())?;
+    }
     if meta.len() == 0 {
         return Ok(Mapping::copy(&[]));
     }
@@ -289,7 +319,7 @@ struct ObjectIndex {
 
 impl ObjectIndex {
     fn parse(bytes: &[u8]) -> io::Result<Self> {
-        let idx = SlabIndex::parse(bytes, 4_000_000)
+        let idx = SlabIndex::parse(bytes, MAX_ROWS)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("index.bgix: {e}")))?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(idx.len() as usize).map_err(io::Error::other)?;
@@ -339,7 +369,7 @@ impl<'a> ObjectStore<'a> for MappedSlabView<'_> {
             return Err(GitError { file: GitFile::Slab, at: loc.offset, kind: ErrorKind::Missing });
         };
         let reader = SlabReader::parse(slab_b)?;
-        let (record, kind) = reader.read_into(loc.offset, 512 << 20, alloc, out)?;
+        let (record, kind) = reader.read_into(loc.offset, MAX_OBJECT_BYTES, alloc, out)?;
         // SlabReader verifies header + body against the record ID. Bind that
         // verified ID to the requested index key as well.
         if record != *oid || out.len() != loc.raw_len as usize {
@@ -420,7 +450,7 @@ impl<'a> BgitDiskStore<'a> {
     pub(crate) fn open(repo_root: &Path, alloc: Alloc<'a>) -> io::Result<BgitDiskStore<'a>> {
         let bgit_dir = bgit_dir_for(repo_root);
         let ver_path = bgit_dir.join("VERSION");
-        if fs::read(&ver_path)? != b"BGIT0001\n" {
+        if read_bounded(&ver_path, 9)? != b"BGIT0001\n" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported store version at {}", ver_path.display()),
@@ -429,6 +459,7 @@ impl<'a> BgitDiskStore<'a> {
 
         let mut slabs: Vec<(u16, Mapping)> = Vec::new();
         let obj_dir = bgit_dir.join("objects");
+        check_dir(&obj_dir).map_err(io::Error::other)?;
         if obj_dir.is_dir() {
             let mut slab_files: Vec<(u16, PathBuf)> = Vec::new();
             for entry in fs::read_dir(&obj_dir)? {
@@ -488,7 +519,7 @@ impl<'a> BgitDiskStore<'a> {
         load_refs(&self.bgit_dir, self.alloc)?;
         if self.index.is_some() {
             let mapped = map_readonly(&self.bgit_dir.join("objects/index.bgix"))?;
-            SlabIndex::parse(mapped.bytes(), 4_000_000)
+            SlabIndex::parse(mapped.bytes(), MAX_ROWS)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("index.bgix: {e}")))?;
         }
         let mut checked = 0u32;
@@ -502,7 +533,7 @@ impl<'a> BgitDiskStore<'a> {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("slab-{id:04}: {e}")))?;
             for e in entries.iter() {
                 let rec = reader
-                    .read_at(e.offset, 512 << 20, self.alloc, &mut scratch)
+                    .read_at(e.offset, MAX_OBJECT_BYTES, self.alloc, &mut scratch)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("slab-{id:04} @{}: {err}", e.offset)))?;
                 let bytes: &[u8] = match rec.payload {
                     SlabPayload::Borrowed(s) => s,
@@ -674,8 +705,10 @@ impl<'a> BgitDiskStore<'a> {
                     let layer = blaze_git::commit_graph::CommitGraphLayer::parse(cg_mapped.bytes(), 0)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("graph.bggp: {e}")))?;
                     let old_n = layer.len();
-                    let mut all_commits =
-                        Scratch::with_capacity_in(old_n as usize + new_commits.len(), self.alloc);
+                    let count = (old_n as usize).checked_add(new_commits.len())
+                        .filter(|&n| n <= MAX_ROWS as usize)
+                        .ok_or_else(|| io::Error::other("commit graph exceeds index limit"))?;
+                    let mut all_commits = Scratch::with_capacity_in(count, self.alloc);
                     for i in 0..old_n {
                         let oid = layer.oid_at_local(i);
                         let gc = layer.commit_at_local(i);
@@ -929,7 +962,7 @@ pub(crate) fn resolve_common_git_dir(repo_root: &Path) -> io::Result<Option<Path
         return Ok(Some(dot_git));
     }
     if meta.is_file() {
-        let raw = fs::read(&dot_git).map_err(fs_err(FsOp::ReadGitdirFile, &dot_git))?;
+        let raw = read_bounded(&dot_git, 64 << 10).map_err(fs_err(FsOp::ReadGitdirFile, &dot_git))?;
         let target = parse_gitdir_file(&raw).map_err(|source| {
             io::Error::from(BgitError::Fs {
                 op: FsOp::ReadGitdirFile,
@@ -943,7 +976,7 @@ pub(crate) fn resolve_common_git_dir(repo_root: &Path) -> io::Result<Option<Path
         };
         let common = gd.join("commondir");
         if common.try_exists()? {
-            let c = fs::read_to_string(&common).map_err(fs_err(FsOp::ReadCommondirFile, &common))?;
+            let c = read_bounded_text(&common, 64 << 10).map_err(fs_err(FsOp::ReadCommondirFile, &common))?;
             let c = c.trim();
             if c.is_empty() || c.contains(['\r', '\n', '\0']) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid {}", common.display())));
@@ -969,7 +1002,7 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
         return Ok(());
     };
     let obj_root = git_dir.join("objects");
-    reject_symlink_dir(&obj_root)?;
+    check_dir(&obj_root).map_err(io::Error::other)?;
     let mut oids = Scratch::new_in(alloc);
     with alloc = alloc { store.overlay_oids(&mut oids) }.map_err(git_err(GitOp::ListOverlayObjects))?;
     let mut body = Scratch::new_in(alloc);
@@ -981,7 +1014,7 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
             .ok_or_else(|| io::Error::other("invalid loose object ID"))?;
         let dir = obj_root.join(fanout);
         let dst = dir.join(name);
-        reject_symlink_dir(&dir)?;
+        check_dir(&dir).map_err(io::Error::other)?;
         let kind = with alloc = alloc { store.read_object_into(&oid, &mut body) }
             .map_err(git_err(GitOp::ReadObject(oid)))?
             .ok_or_else(|| io::Error::from(BgitError::OverlayObjectMissing { oid }))?;
@@ -1002,7 +1035,7 @@ pub(crate) fn mirror_ref_to_git(repo_root: &Path, full_ref: &str, oid: Oid) -> i
     if !valid_ref_name(full_ref) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid ref {full_ref:?}")));
     }
-    let ref_path = worktree_target(&git_dir, full_ref)?;
+    let ref_path = git_dir.join(full_ref);
     write_file_atomic(&ref_path, format!("{oid}\n").as_bytes())
         .map_err(|e| ref_write_error(FsOp::WriteRef, &ref_path, e))
 }
@@ -1021,10 +1054,11 @@ pub(crate) fn delete_ref_in_git(repo_root: &Path, full_ref: &str) -> io::Result<
     if !valid_ref_name(full_ref) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid ref {full_ref:?}")));
     }
-    let ref_path = worktree_target(&git_dir, full_ref)?;
+    let ref_path = git_dir.join(full_ref);
+    check_file(&ref_path).map_err(|e| ref_write_error(FsOp::RemoveRef, &ref_path, io::Error::other(e)))?;
     // Also strip from `.git/packed-refs` if present.
     let packed = git_dir.join("packed-refs");
-    let raw = match fs::read_to_string(&packed) {
+    let raw = match read_bounded_text(&packed, 128 << 20) {
         Ok(raw) => Some(raw),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(fs_err(FsOp::ReadPackedRefs, &packed)(e)),
@@ -1146,9 +1180,20 @@ impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
     }
 
     fn write_object(&mut self, kind: ObjectKind, body: &[u8]) -> Result<Oid, GitError> {
+        if body.len() > MAX_OBJECT_BYTES {
+            return Err(GitError { file: GitFile::Slab, at: 0, kind: ErrorKind::BudgetExceeded });
+        }
         let oid = blaze_git_fetch::oid_of(kind, body);
         if self.has_object(&oid) {
+            let mut prior = Scratch::new_in(self.alloc);
+            let existing = with alloc = self.alloc { self.read_object_into(&oid, &mut prior) }?;
+            if existing != Some(kind) || prior.as_slice() != body {
+                return Err(GitError { file: GitFile::LooseObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch });
+            }
             return Ok(oid);
+        }
+        if self.object_count() >= MAX_ROWS as usize {
+            return Err(GitError { file: GitFile::SlabIndex, at: 0, kind: ErrorKind::BudgetExceeded });
         }
         self.dirty_objects = true;
         self.overlay.write_object(kind, body)
@@ -1169,7 +1214,7 @@ impl<'a> ObjectStore<'a> for BgitDiskStore<'a> {
 
 fn load_refs<'a>(dir: &Path, alloc: Alloc<'a>) -> io::Result<MemStore<'a>> {
     let mapped = map_readonly(&dir.join("refs.bgref"))?;
-    let mut decoded = decode_reftable(mapped.bytes(), 1_000_000, alloc)
+    let mut decoded = decode_reftable(mapped.bytes(), MAX_ROWS, alloc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("refs.bgref: {e}")))?;
     let mut store = MemStore::new(alloc);
     if let Some(head) = decoded.head {
@@ -1311,22 +1356,14 @@ pub(crate) fn infect_repo_on_disk<'a>(
     let common_dir = resolve_common_git_dir(repo_root)?.unwrap_or_else(|| git_dir.clone());
     let workers = thread::available_parallelism().map_or(1, |n| n.get()).min(16);
 
-    // Local disk `.git` repositories (e.g. monorepos with dozens of packfiles) can exceed the 2 GiB
-    // untrusted network fetch cap; use an explicit monorepo-sized ingest budget here.
-    let local_pack_limits = PackLimits {
-        most_objects: 16_000_000,
-        most_object: 1 << 30,
-        most_total: 64 << 30,
-        most_depth: 4096,
-        most_cache: 128 << 20,
-    };
-    let mut builder = InfectBuilder::new(local_pack_limits, alloc);
+    let mut builder = InfectBuilder::new(PackLimits::SHIPPED, alloc);
     let mut loose_count = 0u32;
     let mut packfiles_in = 0u32;
     let mut packed_objects_in = 0u32;
 
     // 1. Collect packfiles and unpack via `InfectBuilder` (objects live in `common_dir` for linked worktrees).
     let pack_dir = common_dir.join("objects").join("pack");
+    check_dir(&pack_dir).map_err(io::Error::other)?;
     if pack_dir.try_exists()? {
         let mut packs: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(&pack_dir)? {
@@ -1342,6 +1379,9 @@ pub(crate) fn infect_repo_on_disk<'a>(
             let n = builder
                 .feed_packfile(mapped.bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", pack_path.display())))?;
+            if builder.store().object_count() > MAX_ROWS as usize {
+                return Err(io::Error::other("packed object count exceeds index limit"));
+            }
             packfiles_in = packfiles_in.checked_add(1).ok_or_else(|| io::Error::other("pack count overflow"))?;
             packed_objects_in = packed_objects_in.checked_add(n).ok_or_else(|| io::Error::other("packed object count overflow"))?;
         }
@@ -1350,6 +1390,7 @@ pub(crate) fn infect_repo_on_disk<'a>(
     // 2. Collect loose object paths and inflate + SHA-1 verify them IN PARALLEL across cores!
     let mut loose_paths: Vec<(Oid, PathBuf)> = Vec::new();
     let objects_dir = common_dir.join("objects");
+    check_dir(&objects_dir).map_err(io::Error::other)?;
     if objects_dir.try_exists()? {
         for fan in fs::read_dir(&objects_dir)? {
             let fan = fan?;
@@ -1370,13 +1411,17 @@ pub(crate) fn infect_repo_on_disk<'a>(
                 }
                 let full_hex = format!("{fan_str}{rest_str}");
                 if let Some(oid) = Oid::parse_hex(full_hex.as_bytes()) {
+                    if loose_paths.len() >= MAX_ROWS as usize - builder.store().object_count() {
+                        return Err(io::Error::other("loose object count exceeds index limit"));
+                    }
                     loose_paths.push((oid, obj.path()));
                 }
             }
         }
     }
 
-    // Inflate loose objects in parallel!
+    // Reserve against one aggregate budget before retaining worker output.
+    let loose_budget = std::sync::atomic::AtomicU64::new(PackLimits::SHIPPED.most_total);
     let extra_objects = if loose_paths.is_empty() {
         Vec::new()
     } else {
@@ -1386,13 +1431,14 @@ pub(crate) fn infect_repo_on_disk<'a>(
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(chunks.len());
             for chunk in chunks {
+                let budget = &loose_budget;
                 handles.push(thread::Builder::new().spawn_scoped(s, move || -> io::Result<Vec<(Oid, ObjectKind, Vec<u8>)>> {
                     let erased = Erased::new(Global);
                     let w_alloc = erased.handle();
                     let mut whole = OwnVec::new_in(w_alloc);
                     let mut out = Vec::with_capacity(chunk.len());
                     for (oid, path) in chunk {
-                        let compressed = fs::read(path)?;
+                        let compressed = read_bounded(path, 513 << 20)?;
                         let (kind, body_start) = git_store::loose(
                             &compressed,
                             oid,
@@ -1406,6 +1452,9 @@ pub(crate) fn infect_repo_on_disk<'a>(
                         let body = whole.as_slice().get(body_start..).ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, format!("invalid body offset for {oid}"))
                         })?;
+                        use std::sync::atomic::Ordering::Relaxed;
+                        budget.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(body.len() as u64))
+                            .map_err(|_| io::Error::other("loose objects exceed import budget"))?;
                         out.push((*oid, kind, body.to_vec()));
                     }
                     Ok(out)
@@ -1418,14 +1467,14 @@ pub(crate) fn infect_repo_on_disk<'a>(
     // 3. Ingest HEAD (worktree-local `git_dir`), packed-refs, and loose refs (`common_dir`).
     let head_path = git_dir.join("HEAD");
     {
-        let head_bytes = fs::read(&head_path)?;
+        let head_bytes = read_bounded(&head_path, 64 << 10)?;
         builder
             .feed_head(&head_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("HEAD: {e}")))?;
     }
     let packed_refs_path = common_dir.join("packed-refs");
     if packed_refs_path.try_exists()? {
-        let pr_bytes = fs::read(&packed_refs_path)?;
+        let pr_bytes = read_bounded(&packed_refs_path, 128 << 20)?;
         builder
             .feed_packed_refs(&pr_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("packed-refs: {e}")))?;
@@ -1637,14 +1686,8 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
 
     // 1. Ingest only newly written packfiles (`mtime >= cutoff`).
     let pack_dir = common_dir.join("objects").join("pack");
+    check_dir(&pack_dir).map_err(io::Error::other)?;
     if pack_dir.try_exists()? {
-        let local_pack_limits = PackLimits {
-            most_objects: 16_000_000,
-            most_object: 1 << 30,
-            most_total: 64 << 30,
-            most_depth: 4096,
-            most_cache: 128 << 20,
-        };
         for entry in fs::read_dir(&pack_dir)? {
             let entry = entry?;
             let p = entry.path();
@@ -1657,7 +1700,7 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
                 }
             }
             let mapped = map_readonly(&p)?;
-            let mut tmp = InfectBuilder::new(local_pack_limits, alloc);
+            let mut tmp = InfectBuilder::new(PackLimits::SHIPPED, alloc);
             tmp.feed_packfile(mapped.bytes())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", p.display())))?;
             let mut oids = Scratch::new_in(alloc);
@@ -1684,6 +1727,7 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
     //    only inflate objects missing from `index.bgix` (`!store.has_object(&oid)`). Never relies
     //    on parent-dir mtimes (which `git` does not bump when freshening an existing loose object!).
     let objects_dir = common_dir.join("objects");
+    check_dir(&objects_dir).map_err(io::Error::other)?;
     if objects_dir.try_exists()? {
         let mut whole = OwnVec::new_in(alloc);
         for fan in fs::read_dir(&objects_dir)? {
@@ -1710,7 +1754,7 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
                 if store.has_object(&oid) {
                     continue;
                 }
-                let compressed = fs::read(obj.path())?;
+                let compressed = read_bounded(&obj.path(), 513 << 20)?;
                 whole.clear();
                 let (kind, body_start) = git_store::loose(
                     &compressed,
@@ -1739,14 +1783,14 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
     let mut ref_builder = InfectBuilder::new(PackLimits::SHIPPED, alloc);
     let head_path = git_dir.join("HEAD");
     {
-        let head_bytes = fs::read(&head_path)?;
+        let head_bytes = read_bounded(&head_path, 64 << 10)?;
         ref_builder
             .feed_head(&head_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("HEAD: {e}")))?;
     }
     let packed_refs_path = common_dir.join("packed-refs");
     if packed_refs_path.try_exists()? {
-        let pr_bytes = fs::read(&packed_refs_path)?;
+        let pr_bytes = read_bounded(&packed_refs_path, 128 << 20)?;
         ref_builder
             .feed_packed_refs(&pr_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("packed-refs: {e}")))?;
@@ -1781,7 +1825,7 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
 fn ensure_bgit_excluded_in_git(git_dir: &Path) -> io::Result<()> {
     let info_dir = git_dir.join("info");
     let exclude_path = info_dir.join("exclude");
-    let existing = match fs::read_to_string(&exclude_path) {
+    let existing = match read_bounded_text(&exclude_path, 16 << 20) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
@@ -1793,7 +1837,6 @@ fn ensure_bgit_excluded_in_git(git_dir: &Path) -> io::Result<()> {
     if already {
         return Ok(());
     }
-    fs::create_dir_all(&info_dir)?;
     let mut updated = existing;
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
@@ -1803,6 +1846,7 @@ fn ensure_bgit_excluded_in_git(git_dir: &Path) -> io::Result<()> {
 }
 
 fn walk_loose_refs<'a>(dir: &Path, prefix: &str, builder: &mut InfectBuilder<'a>) -> io::Result<()> {
+    check_dir(dir).map_err(io::Error::other)?;
     let mut stack = vec![(dir.to_path_buf(), prefix.to_owned(), fs::read_dir(dir)?)];
     while let Some((dir, prefix, entries)) = stack.last_mut() {
         let Some(entry) = entries.next() else {
@@ -1827,7 +1871,7 @@ fn walk_loose_refs<'a>(dir: &Path, prefix: &str, builder: &mut InfectBuilder<'a>
             if !valid_ref_name(&full_ref) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid ref {full_ref:?}")));
             }
-            let bytes = fs::read(entry.path())?;
+            let bytes = read_bounded(&entry.path(), 64 << 10)?;
             builder
                 .feed_loose_ref(&full_ref, &bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{full_ref}: {e}")))?;
@@ -1923,42 +1967,26 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
 }
 
 fn valid_component(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && !name.contains(['/', '\\', ':', '\0'])
-        && !name.eq_ignore_ascii_case(".git")
-        && !name.eq_ignore_ascii_case(".bgit")
+    !name.contains('/') && valid_path(name.as_bytes())
 }
 
 pub(crate) fn validate_worktree_path(rel: &str) -> io::Result<()> {
-    if !rel.split('/').all(valid_component) {
+    if !crate::valid_stored_path(rel.as_bytes()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid worktree path {rel:?}")));
     }
     Ok(())
 }
 
-fn reject_symlink_dir(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(m) if m.is_symlink() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput, format!("symlink directory {}", dir.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 pub(crate) fn worktree_target(root: &Path, rel: &str) -> io::Result<PathBuf> {
     validate_worktree_path(rel)?;
-    let mut path = root.to_path_buf();
-    for part in rel.split('/') {
-        reject_symlink_dir(&path)?;
-        path.push(part);
-    }
+    let path = root.join(rel);
+    let parent = path.parent().ok_or_else(|| io::Error::other("missing worktree parent"))?;
+    check_dir(parent).map_err(io::Error::other)?;
     Ok(path)
 }
 
 pub(crate) fn valid_ref_name(name: &str) -> bool {
-    name.starts_with("refs/") && blaze_git::refs::ref_name_safe(name)
+    name.starts_with("refs/") && valid_path(name.as_bytes()) && blaze_git::refs::ref_name_safe(name)
 }
 
 /// All checkout and diff paths must agree on which tree names can be represented.
@@ -1986,21 +2014,23 @@ pub(crate) fn open_or_infect<'a>(repo_root: &Path, alloc: Alloc<'a>) -> io::Resu
 
 /// Resolves the Virtual-First `.bgit` database directory containing `vfs.bgws`, walking upward
 /// from `start` if needed (recognizes both standalone `<repo>.bgit/` and co-located `<dir>/.bgit/`).
-pub(crate) fn locate_vfs_bgit_dir(start: &Path) -> Option<PathBuf> {
-    let mut cur = fs::canonicalize(start).ok().unwrap_or_else(|| start.to_path_buf());
+pub(crate) fn locate_vfs_bgit_dir(start: &Path) -> io::Result<Option<PathBuf>> {
+    check_dir(start).map_err(io::Error::other)?;
+    let mut cur = fs::canonicalize(start)?;
     for _ in 0..64 {
-        if cur.join("vfs.bgws").is_file() {
-            return Some(cur);
-        }
         let nested = cur.join(".bgit");
-        if nested.join("vfs.bgws").is_file() {
-            return Some(nested);
+        for dir in [cur.as_path(), nested.as_path()] {
+            let state = dir.join("vfs.bgws");
+            check_file(&state).map_err(io::Error::other)?;
+            if state.try_exists()? {
+                return Ok(Some(dir.to_path_buf()));
+            }
         }
         if !cur.pop() {
-            break;
+            return Ok(None);
         }
     }
-    None
+    Err(io::Error::other("VFS database search exceeds 64 directories"))
 }
 
 /// Decode once per mapping. Reattaching a detached proof hashes the entire mapping,
@@ -2014,7 +2044,7 @@ struct VfsIndex {
 impl VfsIndex {
     fn open(path: &Path) -> io::Result<Self> {
         let mapping = map_readonly(path)?;
-        let index = DualIndex::parse(mapping.bytes(), 4_000_000)
+        let index = DualIndex::parse(mapping.bytes(), MAX_ROWS)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
         let count = usize::try_from(index.len()).map_err(io::Error::other)?;
         // DualIndex::parse requires the B3 keys to be strictly sorted in dense row order.
@@ -2143,7 +2173,7 @@ impl<'a> BgitVfsDiskStore<'a> {
     /// Opens an existing Virtual-First `BGIT0002` VFS database, verifying `vfs.bgws` CRC-32 and
     /// recovering the exact committed `wal.bgwl[..wal_valid_len]` prefix (ignoring any torn tail!).
     pub(crate) fn open(start: &Path, alloc: Alloc<'a>) -> io::Result<BgitVfsDiskStore<'a>> {
-        let bgit_dir = locate_vfs_bgit_dir(start).ok_or_else(|| {
+        let bgit_dir = locate_vfs_bgit_dir(start)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -2153,17 +2183,18 @@ impl<'a> BgitVfsDiskStore<'a> {
             )
         })?;
 
-        if fs::read(bgit_dir.join("VERSION"))? != b"BGIT0002\n" {
+        if read_bounded(&bgit_dir.join("VERSION"), 9)? != b"BGIT0002\n" {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported VFS store version"));
         }
         let ws_path = bgit_dir.join("vfs.bgws");
-        let ws_bytes = fs::read(&ws_path).map_err(fs_err(FsOp::ReadStateFile, &ws_path))?;
+        let ws_bytes = read_bounded(&ws_path, MAX_WORKSPACE_BYTES).map_err(fs_err(FsOp::ReadStateFile, &ws_path))?;
         let superblock = WorkspaceSuperblock::decode(&ws_bytes, alloc).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("vfs.bgws corrupt: {e}"))
         })?;
 
         let obj_dir = bgit_dir.join("objects");
         let mut slabs: Vec<(u16, Mapping)> = Vec::new();
+        check_dir(&obj_dir).map_err(io::Error::other)?;
         if obj_dir.is_dir() {
             let mut slab_files: Vec<(u16, PathBuf)> = Vec::new();
             for entry in fs::read_dir(&obj_dir)? {
@@ -2193,8 +2224,12 @@ impl<'a> BgitVfsDiskStore<'a> {
         };
 
         let wal_path = obj_dir.join("wal.bgwl");
-        let raw_wal = fs::read(&wal_path).map_err(fs_err(FsOp::ReadStateFile, &wal_path))?;
-        let wal_reader = WalReader::parse(&raw_wal, superblock.wal_valid_len).map_err(|e| {
+        if superblock.wal_valid_len > MAX_WAL_BYTES as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL exceeds byte limit"));
+        }
+        // Map the file so uncommitted bytes after the watermark never enter the heap.
+        let raw_wal = map_readonly(&wal_path).map_err(fs_err(FsOp::ReadStateFile, &wal_path))?;
+        let wal_reader = WalReader::parse(raw_wal.bytes(), superblock.wal_valid_len).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("wal.bgwl recovery failed: {e}"))
         })?;
         let mut wal_entries = Scratch::new_in(alloc);
@@ -2202,6 +2237,9 @@ impl<'a> BgitVfsDiskStore<'a> {
             io::Error::new(io::ErrorKind::InvalidData, format!("wal.bgwl CRC/record error: {e}"))
         })?;
 
+        if wal_entries.len() > MAX_ROWS as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL exceeds index limit"));
+        }
         let wal_buf = Scratch::from_slice_in(wal_reader.committed_bytes(), alloc);
         let mut wal_by_b3 = Map::new(MapOpts {
             hasher: BuildKeyHasher::default(),
@@ -2231,7 +2269,7 @@ impl<'a> BgitVfsDiskStore<'a> {
             wal_by_b3,
             wal_by_sha1,
             wal_record_count,
-            wal_dirty: raw_wal.len() as u64 != superblock.wal_valid_len,
+            wal_dirty: raw_wal.bytes().len() as u64 != superblock.wal_valid_len,
             superblock,
             refs_store,
             refs_dirty: false,
@@ -2241,6 +2279,9 @@ impl<'a> BgitVfsDiskStore<'a> {
 
     fn persist_wal(&mut self) -> io::Result<()> {
         if self.wal_dirty {
+            if self.wal_buf.len() > MAX_WAL_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL exceeds byte limit"));
+            }
             // A crash before the superblock flip must preserve its entire previous prefix.
             let wal_path = self.bgit_dir.join("objects").join("wal.bgwl");
             write_file_atomic(&wal_path, self.wal_buf.as_slice())?;
@@ -2298,14 +2339,14 @@ impl<'a> BgitVfsDiskStore<'a> {
         }
         let next_slab_id = next_slab_id(&self.slabs)?;
         let existing_idx = self.index.as_ref()
-            .map(|idx| DualIndex::parse(idx.mapping.bytes(), 4_000_000))
+            .map(|idx| DualIndex::parse(idx.mapping.bytes(), MAX_ROWS))
             .transpose()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("index.bgix: {e}")))?;
         let wal_reader = WalReader::parse(self.wal_buf.as_slice(), self.wal_buf.len() as u64)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
         let compacted = compact_wal_to_slab_v2(existing_idx, wal_reader, next_slab_id, self.alloc)
             .map_err(|e| io::Error::other(format!("{e}")))?;
-        DualIndex::parse(compacted.index_bytes.as_slice(), 4_000_000)
+        DualIndex::parse(compacted.index_bytes.as_slice(), MAX_ROWS)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("compacted index: {e}")))?;
 
         let obj_dir = self.bgit_dir.join("objects");
@@ -2370,7 +2411,7 @@ impl<'a> BgitVfsDiskStore<'a> {
 
     pub(crate) fn read_tx_superblock(&self) -> io::Result<Option<WorkspaceSuperblock<'a>>> {
         let p = self.tx_superblock_path();
-        let bytes = match fs::read(&p) {
+        let bytes = match read_bounded(&p, MAX_WORKSPACE_BYTES) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(fs_err(FsOp::ReadStateFile, &p)(e)),
@@ -2408,14 +2449,8 @@ impl<'a> BgitVfsDiskStore<'a> {
 
     /// 2-pass streaming Git PACK v2/v3 ingest directly into this dual-hash VFS store.
     pub(crate) fn import_pack_bytes(&mut self, pack: &[u8]) -> io::Result<DualUnpackStats> {
-        let local_limits = PackLimits {
-            most_objects: 16_000_000,
-            most_object: 1 << 30,
-            most_total: 64 << 30,
-            most_depth: 4096,
-            most_cache: 128 << 20,
-        };
-        unpack_pack_into_dual_store(pack, self, local_limits, self.alloc)
+        check_pack_size(pack.len() as u64)?;
+        unpack_pack_into_dual_store(pack, self, PackLimits::SHIPPED, self.alloc)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))
     }
 
@@ -2464,7 +2499,7 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
     ) -> Result<Option<(ObjectKind, SlabPayload<'s>)>, GitError> using alloc: Alloc<'a> {
         let (rec, expected, raw_len, file, at) = if let Some(e) = self.wal_by_b3.get(id) {
             let wal = WalReader::parse(self.wal_buf.as_slice(), self.wal_buf.len() as u64)?;
-            let rec = wal.read_at(e.offset, 512 << 20, alloc, out)?;
+            let rec = wal.read_at(e.offset, MAX_OBJECT_BYTES, alloc, out)?;
             (rec, e.id, e.raw_len, GitFile::Wal, e.offset)
         } else if let Some(row) = self.index.as_ref().and_then(|idx| idx.lookup_b3(id)) {
             let Some(slab_bytes) = find_slab(&self.slabs, row.slab_id).map(|m| m.bytes()) else {
@@ -2475,7 +2510,7 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
                 });
             };
             let reader = SlabV2Reader::parse(slab_bytes)?;
-            let rec = reader.read_at(row.offset, 512 << 20, alloc, out)?;
+            let rec = reader.read_at(row.offset, MAX_OBJECT_BYTES, alloc, out)?;
             (rec, row.id, row.raw_len, GitFile::Slab, row.offset)
         } else {
             return Ok(None);
@@ -2502,7 +2537,7 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
         kind: ObjectKind,
         canonical_body: &[u8],
     ) -> Result<(), GitError> {
-        if canonical_body.len() > 512 << 20 || self.wal_record_count == u32::MAX {
+        if canonical_body.len() > MAX_OBJECT_BYTES {
             return Err(GitError { file: GitFile::Wal, at: self.wal_buf.len() as u64, kind: ErrorKind::BudgetExceeded });
         }
         if self.has_b3(&id.b3) {
@@ -2515,7 +2550,15 @@ impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
             }
             return Ok(());
         }
-        // append_wal_record verifies both IDs before it appends any bytes.
+        if self.has_sha1(&id.sha1) {
+            return Err(GitError { file: GitFile::Wal, at: self.wal_buf.len() as u64, kind: ErrorKind::ChecksumMismatch });
+        }
+        let indexed = self.index.as_ref().map_or(0, |index| index.rows.len());
+        if indexed + self.wal_record_count as usize >= MAX_ROWS as usize {
+            return Err(GitError { file: GitFile::Wal, at: self.wal_buf.len() as u64, kind: ErrorKind::BudgetExceeded });
+        }
+        // append_wal_record verifies both IDs and checks the exact compressed,
+        // padded record against MAX_WAL_BYTES before reserving or appending.
         let rec = append_wal_record(
             id,
             kind,

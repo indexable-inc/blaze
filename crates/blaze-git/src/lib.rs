@@ -60,28 +60,47 @@ pub mod worktree;
 
 pub mod guarded;
 
-/// Git stores raw byte names independently of the checkout host.
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_PATH_DEPTH: usize = 128;
+
+/// Keep raw byte names portable across Git trees and checkout hosts.
 pub(crate) fn valid_git_component(name: &[u8]) -> bool {
     !name.is_empty()
-        && name != b"."
-        && name != b".."
+        && name.len() <= MAX_PATH_BYTES
+        && !name.ends_with(b".")
+        && !name.ends_with(b" ")
         && !name.eq_ignore_ascii_case(b".git")
-        && !name.iter().any(|&b| matches!(b, 0 | b'/'))
-}
-
-pub(crate) fn valid_worktree_component(name: &[u8]) -> bool {
-    valid_git_component(name)
         && !name.eq_ignore_ascii_case(b".bgit")
-        && !name.iter().any(|&b| matches!(b, b'\\' | b':'))
+        && !name.iter().any(|&b| matches!(b, 0 | b'/' | b'\\' | b':'))
 }
 
-pub(crate) fn valid_worktree_path(path: &[u8]) -> bool {
-    path.split(|&b| b == b'/').all(valid_worktree_component)
+pub(crate) use valid_git_component as valid_worktree_component;
+
+/// Only a regular file may carry Git's submodule configuration.
+pub fn git_name_allows_kind(name: &[u8], regular: bool) -> bool {
+    regular || !name.eq_ignore_ascii_case(b".gitmodules")
+}
+
+pub(crate) fn valid_git_entry(name: &[u8], mode: u32) -> bool {
+    valid_git_component(name) && git_name_allows_kind(name, matches!(mode, 0o100644 | 0o100755))
+}
+
+/// Validate a relative path before the leaf's type is known.
+pub fn valid_worktree_path(path: &[u8]) -> bool {
+    valid_entry_path(path, 0o100644)
+}
+
+/// Check path constraints with the supplied leaf mode and directory ancestors.
+pub fn valid_entry_path(path: &[u8], mode: u32) -> bool {
+    path.len() <= MAX_PATH_BYTES && path.rsplit(|&b| b == b'/').enumerate()
+        .all(|(depth, part)| {
+            depth < MAX_PATH_DEPTH && valid_git_entry(part, if depth == 0 { mode } else { 0o040000 })
+        })
 }
 
 /// Resolve relative components lexically from the directory containing the link.
 pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
-    if target.is_empty() || target.starts_with(b"/") {
+    if target.is_empty() || target.len() > MAX_PATH_BYTES || target.starts_with(b"/") {
         return false;
     }
     let mut depth = parent_depth;
@@ -89,7 +108,9 @@ pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
         match part {
             b"" | b"." => {}
             b".." if depth > 0 => depth -= 1,
-            name if valid_worktree_component(name) => depth = depth.saturating_add(1),
+            // A named component could itself be a symlink to the root. Only
+            // leading parent steps have a known, safe starting directory.
+            name if valid_worktree_component(name) => depth = 0,
             _ => return false,
         }
     }
@@ -353,7 +374,10 @@ impl ShortOid {
 
     pub fn as_str(&self) -> &str {
         // Hex digits from `Oid::hex` are guaranteed ASCII.
-        core::str::from_utf8(&self.buf[..usize::from(self.len)]).expect("ascii hex")
+        match core::str::from_utf8(&self.buf[..usize::from(self.len)]) {
+            Ok(hex) => hex,
+            Err(_) => "<invalid oid>",
+        }
     }
 }
 

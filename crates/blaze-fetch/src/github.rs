@@ -240,6 +240,8 @@ fn parse_rev(rev: &str) -> Result<RemoteRev<'_>, RemoteSpecError<'_>> {
         }
     }
     if rev.is_empty()
+        || rev.len() > 4096
+        || rev.split('/').any(|part| part.starts_with('.'))
         || rev.starts_with('-')
         || rev.starts_with('/')
         || rev.ends_with('/')
@@ -571,8 +573,8 @@ pub fn tarball_url<'a>(
     sha: Oid,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let hex_bytes = sha.hex();
-    let hex_str = core::str::from_utf8(&hex_bytes).expect("Oid::hex emits ASCII");
+    let mut hex_bytes = [0; 40];
+    let hex_str = blaze_hex::encode_array_str::<20, 40>(&sha.0, &mut hex_bytes);
     push_parts(
         &["https://codeload.github.com/", spec.owner, "/", spec.repo, "/tar.gz/", hex_str],
         alloc,
@@ -581,7 +583,7 @@ pub fn tarball_url<'a>(
 
 pub(crate) fn push_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
     let cap = parts.iter().try_fold(0usize, |len, part| {
-        len.checked_add(part.len()).ok_or(AllocFailure::CapacityOverflow {
+        len.checked_add(part.len()).filter(|&n| n <= crate::index::request::MAX_URL_BYTES).ok_or(AllocFailure::CapacityOverflow {
             what: "URL or git ref", len, additional: part.len(),
         })
     })?;

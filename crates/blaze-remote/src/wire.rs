@@ -11,24 +11,32 @@ use blaze_own::Vec;
 
 use crate::trust::Why;
 
+// Callers have already checked the enclosing header or row. Derive both
+// the source width and destination width from the field type.
+fn field<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    let mut value = [0; N];
+    value.copy_from_slice(&bytes[at..][..N]);
+    value
+}
+
 pub(crate) fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+    u32::from_le_bytes(field(bytes, at))
 }
 
 pub(crate) fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+    u64::from_le_bytes(field(bytes, at))
 }
 
 pub(crate) fn id_at(bytes: &[u8], at: usize) -> ContentId {
-    ContentId(bytes[at..at + 32].try_into().expect("32 bytes"))
+    ContentId(field(bytes, at))
 }
 
 pub(crate) fn key_at(bytes: &[u8], at: usize) -> [u8; 32] {
-    bytes[at..at + 32].try_into().expect("32 bytes")
+    field(bytes, at)
 }
 
 pub(crate) fn sig_at(bytes: &[u8], at: usize) -> [u8; 64] {
-    bytes[at..at + 64].try_into().expect("64 bytes")
+    field(bytes, at)
 }
 
 pub(crate) fn put_u32<A: Allocator>(out: &mut Vec<u8, A>, value: u32) {

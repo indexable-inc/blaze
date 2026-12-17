@@ -131,7 +131,7 @@ impl<'a, T> Scratch<'a, T> {
         with alloc = alloc { Self::new() }
     }
 
-    /// Reserve room for the given number of elements at a driver boundary.
+    /// Reserve up to 64 MiB initially. Larger hints grow as elements arrive.
     pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
         with alloc = alloc { Self::with_capacity(capacity) }
     }
@@ -158,7 +158,8 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        let max_hint = (64 << 20) / core::mem::size_of::<T>().max(1);
+        Self(guard(Vec::with_capacity(capacity.min(max_hint)), alloc))
     }
 }
 

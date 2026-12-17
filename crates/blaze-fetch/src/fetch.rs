@@ -272,14 +272,14 @@ thread_local! {
 
 /// Whether `plant` is planted: only ever in this crate's tests.
 #[cfg(test)]
-fn local_planted(plant: LocalPlant) -> bool {
+pub(crate) fn local_planted(plant: LocalPlant) -> bool {
     LOCAL_PLANT.get() == plant
 }
 
 /// Whether `plant` is planted: never, outside tests.
 #[cfg(not(test))]
 #[inline(always)]
-fn local_planted(_plant: LocalPlant) -> bool {
+pub(crate) fn local_planted(_plant: LocalPlant) -> bool {
     false
 }
 
@@ -544,12 +544,18 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     /// it, so a command whose `Fetch` tasks stand on their records asks for nothing, and one
     /// that runs a few shares one budget and one set of in-flight limits among them.
     pub fn wanting(units: &'p [Unit<'l, 'a>], limits: Limits, alloc: Alloc<'a>) -> Machine<'p, 'l, 'a> {
-        let mut states = Vec::with_capacity_in(units.len(), alloc);
-        let mut outcomes = Vec::with_capacity_in(units.len(), alloc);
-        let mut crate_origins = Vec::with_capacity_in(units.len(), alloc);
-        let mut unauthorized = Vec::with_capacity_in(units.len(), alloc);
-        let mut tried = Vec::with_capacity_in(units.len(), alloc);
-        let mut wan_deferred = Vec::with_capacity_in(units.len(), alloc);
+        let mut limits = limits;
+        limits.crate_most = limits.crate_most.min(Limits::REAL.crate_most);
+        limits.advert_most = limits.advert_most.min(Limits::REAL.advert_most);
+        limits.git_most = limits.git_most.min(Limits::REAL.git_most);
+        // One slot per materialized unit, never preallocate from a wire count.
+        let initial = units.len().min(65_536);
+        let mut states = Vec::with_capacity_in(initial, alloc);
+        let mut outcomes = Vec::with_capacity_in(initial, alloc);
+        let mut crate_origins = Vec::with_capacity_in(initial, alloc);
+        let mut unauthorized = Vec::with_capacity_in(initial, alloc);
+        let mut tried = Vec::with_capacity_in(initial, alloc);
+        let mut wan_deferred = Vec::with_capacity_in(initial, alloc);
         for _ in units {
             states.push(State {
                 phase: Phase::Idle,
@@ -722,7 +728,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 match self.ask(unit, step, most, now) {
                     Ok(effect) => return Some(effect),
                     Err(why) => {
-                        self.fail(unit, Why::Git(why));
+                        self.wan_fail_or_wait(unit, why);
                         continue;
                     }
                 }
@@ -944,7 +950,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 .wan_deferred
                 .get_mut(idx)
                 .and_then(Option::take)
-                .expect("WaitingPeer retains its WAN failure");
+                .unwrap_or(Why::Net { failure: NetFailure::Refused });
             self.fail(unit, why);
         }
     }
@@ -1074,6 +1080,9 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         match found {
             LocalArchive::Absent => self.to_network(unit, Miss::Absent, None),
             LocalArchive::Unreadable { why } => self.to_network(unit, Miss::Unreadable, Some(why)),
+            LocalArchive::Found if archive.len() as u64 > self.limits.crate_most => {
+                self.to_network(unit, Miss::Unreadable, Some("local archive exceeds download limit"));
+            }
             LocalArchive::Found => {
                 let room = unpack::crate_room(archive, &self.limits.unpack);
                 if room.stated >= self.limits.reserve_from {
@@ -1110,6 +1119,10 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             return None;
         }
         let room = self.take_room(unit, state.held, room)?;
+        if archive.len() as u64 > state.held {
+            self.to_network(unit, Miss::Unreadable, Some("local archive grew after reservation"));
+            return None;
+        }
         match self.adopt(unit, archive, Fixed::new(room)) {
             Ok((out, made)) => {
                 let len = out.written();
@@ -1129,11 +1142,6 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     /// inflated.
     fn adopt<S: Sink>(&self, unit: u32, archive: &[u8], out: S) -> Result<(S, Made), AdoptRefused> {
         let unit = &self.units[unit as usize];
-        if local_planted(LocalPlant::AdoptBeforeChecksum) {
-            let Unit::Crate { name, version, sha256, .. } = unit else { return Err(AdoptRefused::NotACrate) };
-            return unpack::crate_record_in(name, version.as_str(), *sha256, archive, &self.limits.unpack, out, self.alloc)
-                .map_err(AdoptRefused::Unpack);
-        }
         local::adopt_in(unit, archive, &self.limits.unpack, out, self.alloc)
     }
 
@@ -1228,7 +1236,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             }
             Reply::Body { status, .. } if status != 200 => self.wan_fail_or_wait(unit, Why::Status { status }),
             Reply::Body { bytes, .. } => {
-                let most = self.most(step);
+                let most = state.most;
                 let got_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 if got_len > most {
                     self.wan_fail_or_wait(unit, Why::TooBig { most, got: got_len });
@@ -1253,7 +1261,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         match reply {
             Reply::Body { status: 200, bytes } => {
                 let got_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                if got_len > self.limits.crate_most {
+                if got_len > pf.most {
                     self.ban_peer(pf.peer.ip());
                     self.finish_peer_failure(unit);
                     return;
@@ -1262,12 +1270,11 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                     self.finish_peer_failure(unit);
                     return;
                 };
-                let got = blaze_sha256::digest(bytes);
-                if got != sha256 && !planted(Plant::StoreBeforeChecksum) {
+                let Ok(verified) = unpack::VerifiedCrate::verify(bytes, sha256) else {
                     self.ban_peer(pf.peer.ip());
                     self.finish_peer_failure(unit);
                     return;
-                }
+                };
                 // SHA-256 verified! Cancel the racing WAN request and unpack this `.crate`.
                 let Some(st) = self.states.get_mut(idx) else { return };
                 match st.phase {
@@ -1293,7 +1300,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 if let Some(st) = self.states.get_mut(idx) {
                     st.down += got_len;
                 }
-                self.unpack_verified_crate(unit, bytes);
+                self.unpack_verified_crate(unit, verified);
             }
             Reply::Body { status, .. } if (300..400).contains(&status) => {
                 // Redirects from a LAN peer are forbidden (SSRF vector) -> permanent ban.
@@ -1306,7 +1313,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 self.finish_peer_failure(unit);
             }
             Reply::Failed(NetFailure::TooBig { said: Some(said) })
-                if pf.most < self.limits.crate_most && said > pf.most && said <= self.limits.crate_most =>
+                if pf.most == self.first_most(Step::Crate) && said > pf.most && said <= self.limits.crate_most =>
             {
                 if !self.is_peer_banned(pf.peer.ip()) {
                     self.states[idx].pending_peer = Some(PendingPeer {
@@ -1325,17 +1332,18 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     }
 
     /// Unpacks a `.crate` whose SHA-256 has ALREADY been verified against the lock.
-    fn unpack_verified_crate(&mut self, unit: u32, bytes: &[u8]) {
+    fn unpack_verified_crate(&mut self, unit: u32, verified: unpack::VerifiedCrate<'_>) {
+        let bytes = verified.bytes();
         let Ok(idx) = usize::try_from(unit) else { return };
         let limits = self.limits.unpack;
-        let Some(Unit::Crate { name, version, sha256, .. }) = self.units.get(idx) else { return };
+        let Some(Unit::Crate { name, version, .. }) = self.units.get(idx) else { return };
         let room = unpack::crate_room(bytes, &limits);
         if room.stated >= self.limits.reserve_from {
             let body_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             self.reserve(unit, body_len, room.most);
             return;
         }
-        match unpack::crate_record(name, version, *sha256, bytes, &limits, self.alloc) {
+        match unpack::verified_record_in(name, version, verified, &limits, Vec::new_in(self.alloc), self.alloc) {
             Ok((record, made)) => self.queue_record(unit, record, made),
             Err(why) => self.fail(unit, Why::Unpack(why)),
         }
@@ -1438,7 +1446,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         }
     }
 
-    fn ask(&mut self, unit: u32, step: Step, most: u64, now: u64) -> Result<Effect<'a>, PktWhy> {
+    fn ask(&mut self, unit: u32, step: Step, most: u64, now: u64) -> Result<Effect<'a>, Why> {
         let alloc = self.alloc;
         let idx = unit.widen_to::<usize>();
         let mut url = String::new_in(alloc);
@@ -1447,10 +1455,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         let (method, headers): (Method, &'static [(&'static str, &'static str)]) = match (self.units.get(idx), step) {
             (Some(Unit::Crate { name, version, sha256, .. }), Step::Crate | Step::Advert | Step::GitFetch) => {
                 if let Some(origin) = self.origin_for(idx) {
-                    if request::crate_url_in(origin.dl.as_str(), name, version.as_str(), sha256, &mut url).is_err() {
-                        url.clear();
-                        url.str(origin.dl.as_str()).str("/").str(name).str("/").str(version.as_str()).str("/download");
-                    }
+                    request::crate_url_in(origin.dl.as_str(), name, version.as_str(), sha256, &mut url)
+                        .map_err(|_| Why::Net { failure: NetFailure::Refused })?;
                     if !planted(Plant::DropAuth)
                         && request::should_authenticate(
                             origin.index_url.as_str(),
@@ -1461,18 +1467,32 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                         authorization = origin.credential.as_ref().map(|cred| Box::new_in(cred.token.clone_in(alloc), alloc));
                     }
                 } else {
+                    request::check_name(name).map_err(|_| Why::Net { failure: NetFailure::Refused })?;
+                    let fixed = CRATES.len() + 2 * name.len() + "/-.crate".len();
+                    if version.len() > request::MAX_URL_BYTES.saturating_sub(fixed) {
+                        return Err(Why::Net { failure: NetFailure::Refused });
+                    }
                     url.str(CRATES).str(name).str("/").str(name).str("-").str(version).str(".crate");
                 }
                 (Method::Get, &[])
             }
-            (Some(Unit::Git { repo, .. }), Step::Advert) => {
-                url.str(repo.trim_end_matches('/')).str("/info/refs?service=git-upload-pack");
-                (Method::Get, &ADVERTISE)
-            }
-            (Some(Unit::Git { repo, commit, .. }), Step::Crate | Step::GitFetch) => {
-                url.str(repo.trim_end_matches('/')).str("/git-upload-pack");
-                blaze_git_fetch::fetch_request(*commit, 1, &mut body)?;
-                (Method::Post, &UPLOAD)
+            (Some(Unit::Git { repo, commit, .. }), step) => {
+                let base = repo.trim_end_matches('/');
+                let suffix = match step {
+                    Step::Advert => "/info/refs?service=git-upload-pack",
+                    Step::Crate | Step::GitFetch => "/git-upload-pack",
+                };
+                if base.len() > request::MAX_URL_BYTES - suffix.len() {
+                    return Err(Why::Net { failure: NetFailure::Refused });
+                }
+                url.str(base).str(suffix);
+                match step {
+                    Step::Advert => (Method::Get, &ADVERTISE[..]),
+                    Step::Crate | Step::GitFetch => {
+                        blaze_git_fetch::fetch_request(*commit, 1, &mut body).map_err(Why::Git)?;
+                        (Method::Post, &UPLOAD[..])
+                    }
+                }
             }
             (None, Step::Crate | Step::Advert | Step::GitFetch) => (Method::Get, &[]),
         };
@@ -1506,13 +1526,15 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     fn take(&mut self, unit: u32, step: Step, bytes: &[u8]) {
         match (&self.units[unit as usize], step) {
             (Unit::Crate { sha256, .. }, Step::Crate | Step::Advert | Step::GitFetch) => {
-                let got = blaze_sha256::digest(bytes);
-                if got != *sha256 && !planted(Plant::StoreBeforeChecksum) {
-                    self.wan_fail_or_wait(unit, Why::Mismatch { want: *sha256, got });
-                    return;
-                }
+                let verified = match unpack::VerifiedCrate::verify(bytes, *sha256) {
+                    Ok(verified) => verified,
+                    Err(got) => {
+                        self.wan_fail_or_wait(unit, Why::Mismatch { want: *sha256, got });
+                        return;
+                    }
+                };
                 self.cancel_peer_flight(unit);
-                self.unpack_verified_crate(unit, bytes);
+                self.unpack_verified_crate(unit, verified);
             }
             (Unit::Git { .. }, Step::Advert) => match blaze_git_fetch::check_advertisement(bytes) {
                 Ok(()) => {
@@ -1557,6 +1579,10 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             return None;
         };
         let room = self.take_room(unit, state.held, room)?;
+        if body.len() as u64 > state.held {
+            self.fail(unit, Why::TooBig { most: state.held, got: body.len() as u64 });
+            return None;
+        }
         let limits = self.limits.unpack;
         let out = Fixed::new(room);
         let made = match &self.units[unit as usize] {
