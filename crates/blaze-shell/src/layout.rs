@@ -2381,11 +2381,11 @@ fn layout_value(
             layout_error_panel(scene, &block.source, err, x0, y0, width, m, clip_id)
         }
         Value::String(s) if depth == 0 => match open_target_filename(&block.source) {
-            Some(fname) => preview(scene, fname, s.as_ref().as_bytes(), if block.folded { 520.0 } else { 16000.0 }),
+            Some(fname) => preview(scene, &fname, s.as_ref().as_bytes(), if block.folded { 520.0 } else { 16000.0 }),
             None => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
         },
         Value::Binary(b) if depth == 0 => match open_target_filename(&block.source) {
-            Some(fname) => preview(scene, fname, b.as_ref(), 540.0),
+            Some(fname) => preview(scene, &fname, b.as_ref(), 540.0),
             None => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
         },
         Value::Output(out) => {
@@ -2437,20 +2437,28 @@ fn with_cached_open_preview<R>(
 
 /// Extract `<file>` when a command line is a direct `open <file>` (without pipes), so `open`
 /// shares the exact same `blaze-preview` display engine as `y` and hover previews!
-fn open_target_filename(source: &str) -> Option<&str> {
-    let trimmed = source.trim();
-    if trimmed.contains('|') || trimmed.contains(';') {
+fn open_target_filename(source: &str) -> Option<String> {
+    if !source.trim_start().starts_with("open") {
         return None;
     }
-    let mut parts = trimmed.split_whitespace();
-    if parts.next()? != "open" {
+    let Ok(words) = crate::term_server::split_shell_tokens(source.trim_start()) else {
+        return None;
+    };
+    first_path_argument(words, "open")
+}
+
+fn first_path_argument(words: Vec<String>, command: &str) -> Option<String> {
+    let mut parts = words.into_iter();
+    if parts.next()? != command {
         return None;
     }
-    for tok in parts {
-        if tok.starts_with('-') {
-            continue;
+    while let Some(tok) = parts.next() {
+        if tok == "--" {
+            return parts.next().filter(|path| !path.is_empty());
         }
-        return Some(tok.trim_matches(|c| c == '"' || c == '\''));
+        if !tok.starts_with('-') {
+            return (!tok.is_empty()).then_some(tok);
+        }
     }
     None
 }
@@ -2465,37 +2473,31 @@ fn is_file_table(table: &Table<'_>) -> bool {
 
 /// If a block's command starts with `ls <dir>` (ignoring flags), return `<dir>` so dragging
 /// a file out of that listing inserts `<dir>/<name>` cleanly.
-fn resolve_block_dir_prefix(source: &str) -> Option<&str> {
-    let stage = source.split(['|', ';', '\n']).next()?.trim();
-    let mut parts = stage.split_whitespace();
-    if parts.next()? != "ls" {
+fn resolve_block_dir_prefix(source: &str) -> Option<String> {
+    if !source.trim_start().starts_with("ls") {
         return None;
     }
-    for tok in parts {
-        if tok.starts_with('-') {
-            continue;
-        }
-        let cleaned = tok.trim_matches(|c| c == '"' || c == '\'').trim_end_matches('/');
-        if !cleaned.is_empty() && cleaned != "." {
-            return Some(cleaned);
-        }
-    }
-    None
+    let Ok(words) = crate::term_server::split_first_stage(source.trim_start()) else {
+        return None;
+    };
+    let mut path = first_path_argument(words, "ls")?;
+    path.truncate(path.trim_end_matches('/').len().max(1));
+    (path != ".").then_some(path)
 }
 
-fn drag_path_for_entry(block_source: &str, entry_name: &str) -> String {
-    if entry_name.contains('/') || entry_name.starts_with('~') {
+fn drag_path_for_entry(prefix: Option<&str>, entry_name: &str) -> String {
+    if entry_name.starts_with('/') || entry_name.trim_end_matches('/').contains('/') {
         return entry_name.to_owned();
     }
-    if let Some(dir) = resolve_block_dir_prefix(block_source) {
-        format!("{dir}/{entry_name}")
+    if let Some(dir) = prefix {
+        format!("{}/{entry_name}", dir.trim_end_matches('/'))
     } else {
         entry_name.to_owned()
     }
 }
 
-fn full_path_for_entry(block_cwd: &str, block_source: &str, entry_name: &str) -> String {
-    let rel = drag_path_for_entry(block_source, entry_name);
+fn full_path_for_entry(block_cwd: &str, prefix: Option<&str>, entry_name: &str) -> String {
+    let rel = drag_path_for_entry(prefix, entry_name);
     if rel.starts_with('/') {
         return rel;
     }
@@ -2511,23 +2513,19 @@ fn full_path_for_entry(block_cwd: &str, block_source: &str, entry_name: &str) ->
     }
 }
 
-fn resolve_ls_target_dir(block_cwd: &str, block_source: &str) -> std::path::PathBuf {
-    if let Some(prefix) = resolve_block_dir_prefix(block_source) {
-        if prefix.starts_with('/') {
-            return std::path::PathBuf::from(prefix);
+fn resolve_ls_target_dir(block_cwd: &str, prefix: Option<&str>) -> std::path::PathBuf {
+    let path = prefix.unwrap_or(".");
+    if path == "~" || path.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return crate::host::resolve_path(path, block_cwd, &home);
         }
-        if let Some(rest) = prefix.strip_prefix("~/") {
-            if let Ok(home) = std::env::var("HOME") {
-                return std::path::PathBuf::from(home).join(rest);
-            }
-        }
-        return std::path::PathBuf::from(block_cwd).join(prefix);
     }
-    std::path::PathBuf::from(block_cwd)
+    crate::host::resolve_path(path, block_cwd, "")
 }
 
 fn cached_ls_git_statuses(
     block: &Block,
+    ls_prefix: Option<&str>,
     entries: &[(String, bool)],
 ) -> Option<Vec<GitFileStatus>> {
     use core::cell::RefCell;
@@ -2548,7 +2546,7 @@ fn cached_ls_git_statuses(
     if let Some(hit) = cached {
         return hit;
     }
-    let dir = resolve_ls_target_dir(block.state_after.cwd.as_ref(), &block.source);
+    let dir = resolve_ls_target_dir(block.state_after.cwd.as_ref(), ls_prefix);
     let computed =
         crate::prompt::git_ls_entry_statuses(&dir, entries, block.prompt_snapshot.git_status.as_ref());
     CACHE.with(|c| {
@@ -2681,7 +2679,9 @@ fn layout_file_grid(
         raw_entries.push((raw.to_owned(), is_dir));
         items.push(GridItem { raw: raw.to_owned(), label, icon, is_dir, git: None, w_px: 0.0 });
     }
-    let git_statuses = cached_ls_git_statuses(block, &raw_entries);
+    let dir_prefix = resolve_block_dir_prefix(&block.source);
+    let ls_prefix = dir_prefix.as_deref();
+    let git_statuses = cached_ls_git_statuses(block, ls_prefix, &raw_entries);
     let has_any_badge = git_statuses
         .as_ref()
         .is_some_and(|v| v.iter().any(|st| git_status_style(*st, false).2.is_some()));
@@ -2740,7 +2740,7 @@ fn layout_file_grid(
             let cw = best_col_widths[c];
             if let Some(item) = items.get(idx) {
                 let max_ch = ((cw - icon_s - icon_gap - badge_pad).max(m.cw * 3.0) / m.cw).floor() as usize;
-                let full_p = full_path_for_entry(block.state_after.cwd.as_ref(), &block.source, &item.raw);
+                let full_p = full_path_for_entry(block.state_after.cwd.as_ref(), ls_prefix, &item.raw);
                 let entity = crate::term_server::lookup_global_path_entity(std::path::Path::new(&full_p));
                 let eff_label = entity
                     .as_ref()
@@ -2794,7 +2794,7 @@ fn layout_file_grid(
                     clip_id,
                     DragPayload {
                         label: item.label.clone(),
-                        insert_text: drag_path_for_entry(&block.source, &item.raw),
+                        insert_text: drag_path_for_entry(ls_prefix, &item.raw),
                         icon: Some(item.icon),
                     },
                 );
@@ -2900,6 +2900,8 @@ fn layout_table(
         scene.text(x0, y0, "Table exceeds display limits", theme::INK_4, false, true, clip_id);
         return m.ch;
     }
+    let dir_prefix = resolve_block_dir_prefix(&block.source);
+    let ls_prefix = dir_prefix.as_deref();
     let row_h_est = m.ch + 7.0;
     let pane_h = scene
         .clips
@@ -2953,7 +2955,7 @@ fn layout_table(
                 });
             let is_dir = fk.is_some_and(blaze_sniff::is_dir_label) || raw.ends_with('/');
             if is_dir && !raw.is_empty() {
-                let full_p = full_path_for_entry(block.state_after.cwd.as_ref(), &block.source, &raw);
+                let full_p = full_path_for_entry(block.state_after.cwd.as_ref(), ls_prefix, &raw);
                 if let Some(prog) = crate::dust_driver::request_dir_size(std::path::Path::new(&full_p))
                 {
                     if prog.bytes > dust_max_bytes {
@@ -3354,7 +3356,7 @@ fn layout_table(
         && file_entry_col.is_some()
         && table.col_index("commit").is_none()
     {
-        let dir = resolve_ls_target_dir(block.state_after.cwd.as_ref(), &block.source);
+        let dir = resolve_ls_target_dir(block.state_after.cwd.as_ref(), ls_prefix);
         crate::git_meta_driver::request_dir_commits(&dir)
             .filter(|snap| !snap.entries.is_empty())
     } else {
@@ -3564,7 +3566,7 @@ fn layout_table(
             let is_dir = fk.is_some_and(blaze_sniff::is_dir_label) || raw.ends_with('/');
             raw_entries.push((raw, is_dir));
         }
-        cached_ls_git_statuses(block, &raw_entries)
+        cached_ls_git_statuses(block, ls_prefix, &raw_entries)
     } else {
         None
     };
@@ -3585,7 +3587,7 @@ fn layout_table(
                 .unwrap_or_default();
             let is_dir = fk.is_some_and(blaze_sniff::is_dir_label) || raw.ends_with('/');
             if is_dir && !raw.is_empty() {
-                let full_p = full_path_for_entry(&block.prompt_snapshot.cwd, &block.source, &raw);
+                let full_p = full_path_for_entry(&block.prompt_snapshot.cwd, ls_prefix, &raw);
                 if let Some(prog) = crate::dust_driver::request_dir_size(std::path::Path::new(&full_p))
                 {
                     if prog.bytes > dust_max_bytes {
@@ -3655,7 +3657,7 @@ fn layout_table(
                             clip_id,
                             DragPayload {
                                 label: path.clone(),
-                                insert_text: drag_path_for_entry(&block.source, path),
+                                insert_text: drag_path_for_entry(ls_prefix, path),
                                 icon: Some(icon_name),
                             },
                         );
@@ -3665,7 +3667,7 @@ fn layout_table(
                             HoverKind::FileEntry {
                                 full_path: full_path_for_entry(
                                     &block.prompt_snapshot.cwd,
-                                    &block.source,
+                                    ls_prefix,
                                     path,
                                 ),
                                 name: path.to_owned(),
@@ -3802,7 +3804,7 @@ fn layout_table(
                                 name_col = recent_name_color(name_col, is_dir);
                                 let tree_full_path = full_path_for_entry(
                                     block.state_after.cwd.as_ref(),
-                                    &block.source,
+                                    ls_prefix,
                                     rel_path,
                                 );
                                 let tree_entity = crate::term_server::lookup_global_path_entity(
@@ -3854,7 +3856,7 @@ fn layout_table(
                                     clip_id,
                                     DragPayload {
                                         label: display_name.clone(),
-                                        insert_text: drag_path_for_entry(&block.source, rel_path),
+                                        insert_text: drag_path_for_entry(ls_prefix, rel_path),
                                         icon: Some(icon_name),
                                     },
                                 );
@@ -3907,7 +3909,7 @@ fn layout_table(
                                 }
                                 let entry_full_path = full_path_for_entry(
                                     &block.prompt_snapshot.cwd,
-                                    &block.source,
+                                    ls_prefix,
                                     &raw_name,
                                 );
                                 let entry_entity = crate::term_server::lookup_global_path_entity(
@@ -3991,7 +3993,7 @@ fn layout_table(
                                     clip_id,
                                     DragPayload {
                                         label: display_name.clone(),
-                                        insert_text: drag_path_for_entry(&block.source, &raw_name),
+                                        insert_text: drag_path_for_entry(ls_prefix, &raw_name),
                                         icon: Some(icon_name),
                                     },
                                 );
@@ -4983,8 +4985,11 @@ fn layout_command_output(
     // Flatten time-ordered chunks into display lines tagged with `(arrival_ns, stream)`,
     // preserving ANSI SGR codes so external CLIs (`rg`, `cargo`, `git`, `gh`, `bun`, `pytest`)
     // render with full terminal colors!
-    let mut lines: Vec<(i64, blaze_sh::OutputStream, String)> = Vec::new();
-    let mut prev_ended_nl = true;
+    // A read can split a UTF-8 scalar or escape sequence. Continue the open
+    // line on each stream even when the other stream writes in between.
+    let mut lines: Vec<(i64, blaze_sh::OutputStream, Vec<u8>)> = Vec::new();
+    let mut stdout_line: Option<usize> = None;
+    let mut stderr_line: Option<usize> = None;
     // Help recognizes at most 500 lines and the plain view draws at most 400.
     let mut remaining = 1024 * 1024usize;
     let mut truncated = false;
@@ -4993,47 +4998,59 @@ fn layout_command_output(
         let take = bytes.len().min(remaining);
         remaining -= take;
         truncated |= take < bytes.len();
-        // A preview boundary can bisect a valid UTF-8 scalar. Keep lossy decoding
-        // for invalid output, but don't manufacture a replacement character here.
-        let mut end = take;
+        let open_line = match ch.stream {
+            blaze_sh::OutputStream::Stdout => &mut stdout_line,
+            blaze_sh::OutputStream::Stderr => &mut stderr_line,
+        };
+        for seg in bytes[..take].split_inclusive(|&b| b == b'\n') {
+            let index = match *open_line {
+                Some(index) => index,
+                None => {
+                    if lines.len() >= 501 {
+                        truncated = true;
+                        break 'chunks;
+                    }
+                    lines.push((ch.at.0, ch.stream, Vec::new()));
+                    lines.len() - 1
+                }
+            };
+            *open_line = if let Some(text) = seg.strip_suffix(b"\n") {
+                lines[index].2.extend_from_slice(text);
+                None
+            } else {
+                lines[index].2.extend_from_slice(seg);
+                Some(index)
+            };
+        }
         if truncated {
-            for start in take.saturating_sub(3)..take {
-                let mut chunks = bytes[start..bytes.len().min(take + 3)].utf8_chunks();
-                if let Some(chunk) = chunks.next() {
-                    if chunk.valid().chars().next().is_some_and(|c| c.len_utf8() > take - start) {
-                        end = start;
+            break;
+        }
+    }
+    if truncated {
+        for index in [stdout_line, stderr_line].into_iter().flatten() {
+            let last = &mut lines[index].2;
+            // Discard an incomplete scalar at the preview boundary only.
+            for start in last.len().saturating_sub(3)..last.len() {
+                if let Err(err) = core::str::from_utf8(&last[start..]) {
+                    if err.error_len().is_none() {
+                        last.truncate(start + err.valid_up_to());
                         break;
                     }
                 }
             }
         }
-        let text = String::from_utf8_lossy(&bytes[..end]);
-        let ends_nl = text.ends_with('\n');
-        let mut first_seg = true;
-        for seg in text.split('\n') {
-            let s = seg.trim_end_matches('\r');
-            if first_seg && !prev_ended_nl {
-                if let Some(last) = lines.last_mut().filter(|last| last.1 == ch.stream) {
-                    last.2.push_str(s);
-                    first_seg = false;
-                    continue;
-                }
-            }
-            if lines.len() >= 501 {
-                truncated = true;
-                break 'chunks;
-            }
-            lines.push((ch.at.0, ch.stream, s.to_owned()));
-            first_seg = false;
-        }
-        if ends_nl && lines.last().is_some_and(|l| l.2.is_empty()) {
-            lines.pop();
-        }
-        prev_ended_nl = ends_nl;
-        if truncated {
-            break;
-        }
     }
+    let mut lines: Vec<_> = lines
+        .into_iter()
+        .map(|(at, stream, bytes)| {
+            let mut line = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            };
+            line.truncate(line.trim_end_matches('\r').len());
+            (at, stream, line)
+        })
+        .collect();
     while lines.last().is_some_and(|l| l.2.is_empty()) {
         lines.pop();
     }
@@ -5054,7 +5071,8 @@ fn layout_command_output(
     // Structured interactive CLI Help / Man-Page rendering (`git --help`, `rg --help`,
     // `blaze --help`, `man ...`, etc.) with syntax-highlighted Usage, runnable Examples,
     // categorized subcommand/flag tables, inline Markdown chips, and one-click drill-down.
-    if !truncated && lines.len() <= 500 {
+    let plain = |line: &str| !line.chars().any(|ch| ch.is_control() && ch != '\t');
+    if !truncated && lines.len() <= 500 && lines.iter().all(|(_, _, line)| plain(line)) {
         let all_refs: Vec<&str> = lines.iter().map(|(_, _, s)| s.as_str()).collect();
         let help_h = with_cached_help_doc(
             block_id,
@@ -5085,7 +5103,7 @@ fn layout_command_output(
     }
 
     let first_is_diag_card = lines.first().is_some_and(|(_, s, l)| {
-        if l.contains('\x1b') {
+        if !plain(l) {
             return false;
         }
         if *s == blaze_sh::OutputStream::Stderr {
@@ -5093,7 +5111,7 @@ fn layout_command_output(
         }
         let first_stdout_group: Vec<(i64, &str)> = lines
             .iter()
-            .take_while(|(_, st, ln)| *st == blaze_sh::OutputStream::Stdout && !ln.contains('\x1b'))
+            .take_while(|(_, st, ln)| *st == blaze_sh::OutputStream::Stdout && plain(ln))
             .map(|(at, _, ln)| (*at, ln.as_str()))
             .collect();
         crate::diag_view::looks_like_diagnostic_output(&first_stdout_group, out.exit_code)
@@ -5119,13 +5137,14 @@ fn layout_command_output(
         // `blaze check`, `rustc`, `clippy` emitting `note:`, `warning[...]`, `error[...]`,
         // `fix:`, `--> loc`) — render as crisp monospace diagnostic cards with clickable
         // inline Markdown `` `code` `` chips and clean word-boundary wrapping!
-        if !raw_line.contains('\x1b') {
+        let style_state = if is_err { &mut stderr_style } else { &mut stdout_style };
+        if style_state.control_string.is_none() && plain(raw_line) {
             let group_start = li;
             let mut end = li;
             let mut group: Vec<(i64, &str)> = Vec::new();
             while end < display_lines.len()
                 && display_lines[end].1 == *stream
-                && !display_lines[end].2.contains('\x1b')
+                && plain(&display_lines[end].2)
             {
                 group.push((display_lines[end].0, display_lines[end].2.as_str()));
                 end += 1;
@@ -5158,7 +5177,6 @@ fn layout_command_output(
         } else {
             theme::INK_1
         };
-        let style_state = if is_err { &mut stderr_style } else { &mut stdout_style };
         let spans = parse_ansi_sgr_spans(raw_line, style_state);
         let line_x = if is_err { x0 + 8.0 } else { x0 };
         let block_y0 = cur_y;
@@ -5284,6 +5302,8 @@ fn layout_command_output(
 
 #[derive(Clone, Copy, Default)]
 struct AnsiStyle {
+    // OSC/DCS/SOS/PM/APC can span lines. Keep each output stream independent.
+    control_string: Option<u8>,
     fg: Option<[f32; 4]>,
     bg: Option<[f32; 4]>,
     bold: bool,
@@ -5317,19 +5337,27 @@ fn ansi_256_color(n: u8) -> [f32; 4] {
     theme::rgb(ch(r), ch(g), ch(b))
 }
 
-fn apply_sgr_params(params: &str, style: &mut AnsiStyle) {
+fn apply_sgr_params(params: &str, target: &mut AnsiStyle) {
     if params.is_empty() {
-        *style = AnsiStyle::default();
+        *target = AnsiStyle::default();
         return;
     }
     // Ignore an oversized control sequence as a unit, without applying a partial style.
-    if params.len() > 1024 {
+    if params.len() > 1024 || !params.bytes().all(|b| b.is_ascii_digit() || b == b';') {
         return;
     }
-    let nums: Vec<u16> = params
-        .split(';')
-        .map(|p| p.parse::<u16>().unwrap_or(0))
-        .collect();
+    let mut nums = Vec::new();
+    for field in params.split(';') {
+        if field.is_empty() {
+            nums.push(0);
+        } else if let Ok(n) = field.parse::<u16>() {
+            nums.push(n);
+        } else {
+            return;
+        }
+    }
+    let mut pending = *target;
+    let style = &mut pending;
     let mut i = 0usize;
     while i < nums.len() {
         match nums[i] {
@@ -5370,12 +5398,16 @@ fn apply_sgr_params(params: &str, style: &mut AnsiStyle) {
                         style.bg = Some(col);
                     }
                     i += 4;
+                } else {
+                    // An incomplete colour must not reinterpret its components as SGR.
+                    return;
                 }
             }
             _ => {}
         }
         i += 1;
     }
+    *target = pending;
 }
 
 /// Parse one line of external command output into styled ANSI SGR spans, cleanly discarding
@@ -5386,15 +5418,33 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            match bytes[i + 1] {
+        if let Some(kind) = style.control_string {
+            if bytes[i..].starts_with(b"\x1b\\") || bytes[i..].starts_with(b"\xc2\x9c") {
+                style.control_string = None;
+                i += 2;
+            } else {
+                if matches!(bytes[i], 0x18 | 0x1a) || (kind == b']' && bytes[i] == 0x07) {
+                    style.control_string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // UTF-8 C1 controls have the same meaning as their ESC-prefixed forms.
+        let escape = bytes.get(i..i + 2).and_then(|pair| match pair {
+            [0x1b, next] => Some(*next),
+            [0xc2, next @ 0x80..=0x9f] => Some(*next - 0x40),
+            _ => None,
+        });
+        if let Some(code) = escape {
+            match code {
                 b'[' => {
                     let start = i + 2;
                     let mut j = start;
-                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                    while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
                         j += 1;
                     }
-                    if j < bytes.len() {
+                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
                         if bytes[j] == b'm' {
                             if !cur.is_empty() {
                                 out.push(StyledSpan {
@@ -5408,31 +5458,20 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
                         }
                         i = j + 1;
                     } else {
-                        i = bytes.len();
+                        // Resume at the first invalid byte, including a new ESC
+                        // or the leading byte of a complete Unicode scalar.
+                        i = j;
                     }
                     continue;
                 }
-                b']' => {
-                    // Skip OSC sequences (`\x1b]...\x07` or `\x1b]...\x1b\\`).
-                    let mut j = i + 2;
-                    while j < bytes.len() {
-                        if bytes[j] == 0x07 {
-                            j += 1;
-                            break;
-                        }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    i = j;
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    style.control_string = Some(code);
+                    i += 2;
                     continue;
                 }
                 next => {
-                    // Only ASCII can complete a two-byte escape. Leave a following
-                    // Unicode scalar intact for the normal text path.
-                    i += if next.is_ascii() { 2 } else { 1 };
+                    // Preserve a new ESC or Unicode scalar after an invalid escape.
+                    i += if (0x20..=0x7e).contains(&next) { 2 } else { 1 };
                     continue;
                 }
             }
@@ -10316,6 +10355,17 @@ mod tests {
     use super::{GitTreeRow, GitTreeRowKind, git_status_tree_rows, parse_tree_prefix};
 
     #[test]
+    fn quoted_file_targets_keep_spaces_operators_and_root() {
+        assert_eq!(super::open_target_filename("open 'a | b.md'").as_deref(), Some("a | b.md"));
+        assert!(super::open_target_filename("open a | other").is_none());
+        let dir = super::resolve_block_dir_prefix("ls -l 'a | b/' | head");
+        assert_eq!(super::drag_path_for_entry(dir.as_deref(), "x"), "a | b/x");
+        assert_eq!(super::drag_path_for_entry(dir.as_deref(), "x/"), "a | b/x/");
+        let root = super::resolve_block_dir_prefix("ls /");
+        assert_eq!(super::drag_path_for_entry(root.as_deref(), "x"), "/x");
+    }
+
+    #[test]
     fn lone_escape_before_unicode_keeps_text_and_subsequent_style() {
         let mut style = super::AnsiStyle::default();
         let spans = super::parse_ansi_sgr_spans("a\x1bé\x1b🦀\x1b[1mb", &mut style);
@@ -10324,6 +10374,26 @@ mod tests {
         assert!(!spans[0].style.bold);
         assert_eq!(spans[1].text, "b");
         assert!(spans[1].style.bold);
+    }
+
+    #[test]
+    fn malformed_csi_preserves_text_and_does_not_apply_partial_styles() {
+        let mut style = super::AnsiStyle::default();
+        let spans = super::parse_ansi_sgr_spans("\x1b[1m\x1b[0;38;2;1m\x1b[99999m\x1b[3éz", &mut style);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "éz");
+        assert!(spans[0].style.bold);
+        assert!(!spans[0].style.dim);
+    }
+
+    #[test]
+    fn control_payloads_stay_hidden_across_lines() {
+        let mut style = super::AnsiStyle::default();
+        assert!(super::parse_ansi_sgr_spans("\u{9d}title", &mut style).is_empty());
+        let spans = super::parse_ansi_sgr_spans("hidden\u{9c}a\x1bP\x1b[1mhidden\x1b\\b", &mut style);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "ab");
+        assert!(!spans[0].style.bold);
     }
 
     #[test]

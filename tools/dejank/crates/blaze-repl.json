@@ -80,6 +80,29 @@
         "crates/blaze-repl/src/runs.rs",
         "crates/blaze-repl/src/session.rs"
       ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Bound single-line session payloads and escaped JSON allocation.",
+      "mechanism": "Discount a complete LF or CRLF before enforcing the cap, reject embedded line breaks, and budget escaped request, diagnostic and reply text before serialization.",
+      "files": [
+        "crates/blaze-repl/src/session_wire.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Reject control characters before eval dispatch and snapshot restoration.",
+      "mechanism": "Validate source on both sides of the session codec while preserving tabs and line endings. Reject control characters in persisted bindings, closure parameters, captures and capability names.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/session_wire.rs",
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -92,6 +115,7 @@
     "H40 static review confirmed that bare evaluation responses and wrapped session replies share bounded frame decoding (#3898).",
     "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898).",
     "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989).",
-    "H190 bounded both recursive operations and teardown for nested values. No P0 or P1 findings remain."
+    "H190 bounded both recursive operations and teardown for nested values. No P0 or P1 findings remain.",
+    "H217 static review tightened session framing and source validation. No targeted Stage-0 constructs or process and FD handling were found in this sans-IO crate."
   ]
 }

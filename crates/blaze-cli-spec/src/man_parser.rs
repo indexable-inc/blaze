@@ -4,7 +4,7 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, replace_linear};
 
 use crate::help_parser::{deduplicate, strip_ansi_and_overstrike_in};
-use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
+use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec, literal_name};
 
 /// Parse Fish `complete -c <cmd> -s <short> -l <long> -d '<desc>'` text in `alloc`.
 pub fn parse_fish_completions_in<'a>(cmd: &str, src: &str, alloc: Alloc<'a>) -> CliSpec<'a> {
@@ -15,7 +15,9 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Fish, alloc);
     for raw_line in src.lines() {
         let line = raw_line.trim();
-        if line.split_whitespace().next() != Some("complete") {
+        if line.split_whitespace().next() != Some("complete")
+            || line.chars().any(|c| c.is_control() && c != '\t')
+        {
             continue;
         }
         let tokens = split_shell_words(line);
@@ -36,12 +38,14 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                     matches_command |= words.next() == Some(cmd);
                 }
                 "-s" | "--short-option" => {
-                    if let Some(s) = words.next().filter(|s| s.len() == 1) {
+                    if let Some(s) = words.next().filter(|s| {
+                        s.len() == 1 && (s.as_bytes()[0].is_ascii_alphanumeric() || *s == "?")
+                    }) {
                         short = Some(s);
                     }
                 }
                 "-l" | "--long-option" | "-o" | "--old-option" => {
-                    if let Some(l) = words.next().filter(|l| !l.is_empty()) {
+                    if let Some(l) = words.next().filter(|l| literal_name(l)) {
                         let prefix = if matches!(option, "-o" | "--old-option") { "-" } else { "--" };
                         long = Some((prefix, l));
                     }
@@ -88,8 +92,7 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 description: String::from_str(desc),
             });
         } else if let Some(arg) = sub_arg.filter(|arg| {
-            is_top_subcmd_cond && !arg.is_empty() && !arg.contains(char::is_whitespace)
-                && !arg.starts_with('-') && !arg.starts_with('(')
+            is_top_subcmd_cond && !arg.starts_with('-') && literal_name(arg)
         }) {
             spec.subcommands.push(SubcommandSpec {
                 name: String::from_str(arg),
@@ -410,9 +413,13 @@ complete --command=other -l ignored
 complete --command fd -o legacy -d 'Don\'t split me' # -l comment
 complete -c fd -d '' -l quiet
 complete -c fd -l unfinished -d 'partial
+complete -c fd -l 'two words'
+complete -c fd -l 'bad;echo'
+complete -c fd -n __fish_use_subcommand -a 'show|more'
 "#;
         let spec = parse_fish_completions_in("fd", fish, alloc);
         assert_eq!(spec.flags.len(), 4);
+        assert!(spec.subcommands.is_empty());
         assert_eq!(spec.flags[0].long.as_deref(), Some("--hidden"));
         assert_eq!(spec.flags[0].short.as_deref(), Some("-H"));
         assert_eq!(spec.flags[2].long.as_deref(), Some("-legacy"));

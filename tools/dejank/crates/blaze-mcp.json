@@ -45,6 +45,26 @@
       "files": [
         "crates/blaze-mcp/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Prevent malformed initialize requests and notifications from changing MCP state.",
+      "mechanism": "Validate supplied protocol version, capabilities and client information. Share metadata validation with notifications/initialized and accept only absent params or an object containing at most _meta. Invalid notifications stay silent.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Reject invalid identifiers and eval input before dispatch.",
+      "mechanism": "Reject NUL IDs and controls in methods, cursors and progress tokens. Apply REPL source validation before forwarding reset. Preserve valid IDs on errors.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,8 +75,8 @@
   },
   "conclusions": [
     "H40 covered complete LF and CRLF frames, deep results and encoding errors in PR #3898.",
-    "Track the out-of-scope reader bug in blaze-tool-mcp’s own lane and ledger. In crates/blaze-tool-mcp/src/main.rs, read_bounded_line uses max_keep = MAX_MESSAGE_BYTES + 1, truncating the trailing '\\n' on a valid MAX_MESSAGE_BYTES payload terminated by CRLF ('\\r\\n').",
     "H108 cross-crate seam audit verified JSON-RPC/MCP framing, _meta handling, nonzero RPC failure fidelity, and diagnostic coordinate parsing across blaze-mcp <-> blaze-api <-> blaze-repl (#3989).",
-    "H190 verified RPC framing and JSON depth limits. No P0 or P1 findings remain."
+    "H190 verified RPC framing and JSON depth limits. No P0 or P1 findings remain.",
+    "H217 audited newline framing and Stage-0 syntax in the core. Notifications with control characters in the method remain silent. Requests with the same method receive an error with their valid ID."
   ]
 }

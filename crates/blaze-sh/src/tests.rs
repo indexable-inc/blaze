@@ -40,6 +40,17 @@ fn invalid_unicode_escape_has_whole_scalar_spans() {
 }
 
 #[test]
+fn unquoted_c1_control_has_a_whole_scalar_span() {
+    let src = "echo \u{9b}31m";
+    let err = crate::lex::tokenize(src, alloc()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Lex);
+    assert_eq!(err.span, Span::new(5, 7));
+    assert!(highlight(src, alloc()).iter().any(|s| {
+        s.kind == crate::lex::HighlightKind::Error && s.span == err.span
+    }));
+}
+
+#[test]
 fn interpolation_shares_submission_budget() {
     use crate::lex::tokenize_with_limit;
     let src = r#""(1)(2)""#;
@@ -936,16 +947,51 @@ fn external_command_returns_structured_timed_output() {
 }
 
 #[test]
+fn csv_validates_attached_and_separate_separators() {
+    let mut host = FakeHost::new();
+    for src in ["'a;b' | from csv -s ';'", "'a;b' | from csv --separator=';'"] {
+        let out = host.run(src, base_state());
+        assert!(matches!(out.value, Value::Table(t) if t.ncols() == 2), "{src}");
+    }
+    for src in ["'a;b' | from csv -s", "'a;b' | from csv --separator ';;'"] {
+        let out = host.run(src, base_state());
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Type), "{src}");
+    }
+}
+
+#[test]
+fn regex_parses_escaped_class_members_and_validates_every_branch() {
+    let mut host = FakeHost::new();
+    for src in [r"']' =~ '^[a\]|]$'", r"'|' =~ '^[a\]|]$'", r"'a|b' =~ '^a\|b$'"] {
+        assert_eq!(host.run(src, base_state()).value, Value::Bool(true), "{src}");
+    }
+    for src in ["'a' =~ 'a|['", "'a' !~ 'a|[z-a]'", r"'a' =~ 'a|\'"] {
+        let out = host.run(src, base_state());
+        assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Format), "{src}");
+    }
+}
+
+#[test]
 fn external_argv_preserves_attached_flag_values_and_separate_words() {
     let mut machine = Machine::new(
-        "^tool --format='one 二' -f='' --output 'a b' -- --literal=ok",
+        "^tool --format='one 二' -f='' --output 'a b' ./dest -- --literal=ok",
         base_state(),
     );
     let Step::Need(Request::SpawnExternal { args, .. }) = machine.step() else {
         panic!("expected external command");
     };
     let argv: StdVec<&str> = args.iter().map(|arg| arg.as_str()).collect();
-    assert_eq!(argv, ["--format=one 二", "-f=", "--output", "a b", "--", "--literal=ok"]);
+    assert_eq!(argv, ["--format=one 二", "-f=", "--output", "a b", "./dest", "--", "--literal=ok"]);
+}
+
+#[test]
+fn external_argv_rejects_adjacent_fragments_and_embedded_nul_before_spawn() {
+    for src in ["^tool 'path'--flag", "^tool prefix'path'"] {
+        assert_eq!(crate::parse(src, alloc()).unwrap_err().kind, ErrorKind::Parse);
+    }
+    let mut machine = Machine::new(r#"^tool "a\0b""#, base_state());
+    let Step::Done(out) = machine.step() else { panic!("unexpected host effect") };
+    assert!(matches!(out.value, Value::Error(e) if e.kind == ErrorKind::Format));
 }
 
 #[test]

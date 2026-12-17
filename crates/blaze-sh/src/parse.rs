@@ -1022,6 +1022,15 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 return Err(self.err_budget(self.cur_span(), "command argument limit exceeded"));
             }
             let arg_span = self.cur_span();
+            // Each supported compound word (a path, --flag=value, etc.) is
+            // consumed by one parse_call_arg. Never silently turn a touching
+            // suffix such as the --flag in 'path'--flag into another argument.
+            if arg_span.start == end.end {
+                return Err(self.err(
+                    arg_span,
+                    "separate arguments with whitespace or quote the whole argument",
+                ));
+            }
             let mut arg = self.nested(arg_span, |p| p.parse_call_arg())?;
             if accepts_zero_param_block {
                 if let CallArg::Positional(Expr { kind: ExprKind::Block(body), span: bspan }) = arg {
@@ -1792,8 +1801,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let mut total_ops = 0usize;
 
         while let Some(tok) = self.peek() {
-            if !matches!(tok.kind, TokKind::Dot | TokKind::QuestionDot)
-                && !(matches!(tok.kind, TokKind::LBracket) && tok.span.start == base.span.end)
+            // A separated `.` or `./path` starts a new command argument.
+            if tok.span.start != base.span.end
+                || !matches!(tok.kind, TokKind::Dot | TokKind::QuestionDot | TokKind::LBracket)
             {
                 break;
             }
@@ -2103,6 +2113,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     using alloc: Alloc<'a>
     {
         let tok = self.peek()?;
+        if tok.span.start != dot_span.end {
+            return None;
+        }
         let mut step_end = tok.span;
         let key = if let TokKind::Int(n) = tok.kind {
             let Ok(idx) = usize::try_from(n) else { return None };
@@ -2225,7 +2238,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let mut steps = Scoped::new(Vec::new(), alloc);
                 let mut end = span;
                 while let Some(t) = self.peek() {
-                    if !matches!(t.kind, TokKind::Dot | TokKind::QuestionDot) {
+                    if t.span.start != end.end || !matches!(t.kind, TokKind::Dot | TokKind::QuestionDot) {
                         break;
                     }
                     let optional = matches!(t.kind, TokKind::QuestionDot);

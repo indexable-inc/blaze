@@ -27,7 +27,8 @@ use blaze_own::{Alloc, String, Vec, cap};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    decode_tab, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none, take_vec_or_empty,
+    decode_tab, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none,
+    take_optional_text, take_vec_or_empty,
 };
 
 /// Type alias for [`BuildSpec`] over an erased [`Alloc`] handle.
@@ -1015,6 +1016,7 @@ fn take_workers_opt<A: Allocator + Clone>(
 /// and treats a standalone `--` as the start of passthrough arguments.
 #[blaze::pure]
 pub fn validate_target_entry(entry: &str) -> Result<(), &'static str> {
+    crate::validate_wire_text(entry)?;
     if entry == "--" {
         return Err("a target triple cannot be the passthrough separator '--'");
     }
@@ -1024,17 +1026,18 @@ pub fn validate_target_entry(entry: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn take_packages<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    alloc: A,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    crate::take_text_list(f, "packages", alloc, "package name", crate::validate_wire_text)
+}
+
 fn take_targets<A: Allocator + Clone>(
     f: &Fields<'_, '_, '_, A>,
     alloc: A,
 ) -> Result<Vec<String<A>, A>, ShapeError<A>> {
-    let targets = take_vec_or_empty::<String<A>, A>(f, "targets", alloc)?;
-    for (index, target) in targets.iter().enumerate() {
-        if let Err(msg) = validate_target_entry(target.as_str()) {
-            return Err(f.cursor("targets")?.index(index)?.invalid("target triple", &msg));
-        }
-    }
-    Ok(targets)
+    crate::take_text_list(f, "targets", alloc, "target triple", validate_target_entry)
 }
 
 impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
@@ -1045,7 +1048,7 @@ impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
             if let Err(msg) = crate::validate_package_names(&packages) {
                 return Err(f.cursor("packages")?.invalid("BuildSpec.packages", &msg));
             }
-            let bin = f.take_opt("bin")?;
+            let bin = take_optional_text(f, "bin")?;
             let profile = match f.cursor_opt("profile")? {
                 Some(pc) => pc.get::<Profile>()?,
                 None => Profile::Dev,
@@ -1055,9 +1058,9 @@ impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
                 None => EmitMode::Jit,
             };
             let targets = take_targets(f, alloc)?;
-            let out: Option<String<A>> = f.take_opt("out")?;
-            let out_dir: Option<String<A>> = f.take_opt("out_dir")?;
-            let pgo_profile = f.take_opt("pgo_profile")?;
+            let out = take_optional_text(f, "out")?;
+            let out_dir = take_optional_text(f, "out_dir")?;
+            let pgo_profile = take_optional_text(f, "pgo_profile")?;
             let opt_all = take_bool_or_false(f, "opt_all")?;
             let allow_unsafe = take_bool_or_false(f, "allow_unsafe")?;
             let workers = take_workers_opt(f)?;
@@ -1126,7 +1129,7 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for BuildSpec<A> {
 impl<A: Allocator + Clone> FromValue<A> for TestSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
-            let packages = take_vec_or_empty::<String<A>, A>(f, "packages", c.alloc().clone())?;
+            let packages = take_packages(f, c.alloc().clone())?;
             let filter = crate::take_test_filter(f)?;
             let workers = take_workers_opt(f)?;
             let lib = take_bool_or_false(f, "lib")?;
@@ -1188,7 +1191,7 @@ impl<A: Allocator + Clone> FromValue<A> for CheckSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
             let alloc = c.alloc().clone();
-            let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
+            let packages = take_packages(f, alloc.clone())?;
             let targets = take_targets(f, alloc)?;
             let verify = f.take_opt("verify")?;
             let certify = take_bool_or_false(f, "certify")?;
@@ -1246,10 +1249,10 @@ impl<A: Allocator + Clone> FromValue<A> for RunSpec<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| {
             let alloc = c.alloc().clone();
-            let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
-            let bin = f.take_opt("bin")?;
-            let args = take_vec_or_empty::<String<A>, A>(f, "args", alloc)?;
-            let pgo_profile = f.take_opt("pgo_profile")?;
+            let packages = take_packages(f, alloc.clone())?;
+            let bin = take_optional_text(f, "bin")?;
+            let args = crate::take_args(f, alloc)?;
+            let pgo_profile = take_optional_text(f, "pgo_profile")?;
             let allow_unsafe = take_bool_or_false(f, "allow_unsafe")?;
             let workers = take_workers_opt(f)?;
             let debug = take_debug_or_none(f)?;
@@ -1330,7 +1333,7 @@ pub fn decode_build_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<BuildSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, alloc)
+    decode_tab(tab, crate::TabLimits::SHIPPED.most_bytes, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1362,7 +1365,7 @@ pub fn decode_test_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<TestSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, alloc)
+    decode_tab(tab, crate::TabLimits::SHIPPED.most_bytes, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1395,7 +1398,7 @@ pub fn decode_check_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<CheckSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, alloc)
+    decode_tab(tab, crate::TabLimits::SHIPPED.most_bytes, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.

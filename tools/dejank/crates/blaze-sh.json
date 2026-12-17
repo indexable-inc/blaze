@@ -100,6 +100,42 @@
         "crates/blaze-sh/src/state.rs",
         "crates/blaze-sh/src/value.rs"
       ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Preserve shell argument boundaries and reject unsafe control characters.",
+      "mechanism": "Reject touching argument fragments and unexpected unquoted controls, keep separated paths distinct, align :rs completion with CR termination and highlight rejected controls. Escape diagnostic controls and measure the escaped underline. Add argument and control-span regressions.",
+      "files": [
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/parse.rs",
+        "crates/blaze-sh/src/error.rs",
+        "crates/blaze-sh/src/value.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Prevent invalid text, paths and environment entries from reaching host operations.",
+      "mechanism": "Decode complete stdout and binary values strictly for arguments and interpolation and propagate formatting limits. Reject empty or NUL-containing paths before normalization, missing HOME or OLDPWD during expansion, invalid environment names and NUL in OS strings. Charge environment bytes, bound complete flags and cell paths by their rendered lengths and cover pre-spawn rejection.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/value.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P2",
+      "summary": "Reject malformed regex alternatives and ambiguous CSV fields.",
+      "mechanism": "Parse alternation with class and escape handling, reject reversed ranges and validate branches after a match. Reject malformed CSV quoting and missing or invalid separators in attached and separate forms. Add regex and CSV regressions.",
+      "files": [
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -112,6 +148,7 @@
     "H40 static review confirmed that folded expressions count toward depth without summing sibling depths and that replay accounting preserves per-pass fuel (#3898).",
     "Regression cases cover split UTF-8 output, recursive defaults, sparse table padding, and final-branch map lookups (#3898).",
     "H108 cross-crate seam audit aligned blaze-sh <-> blaze-shell execution, piping, rollback, schema-view bounds, and lexer whitespace boundaries (#3989).",
-    "H190 covered shell input, execution and output under shared resource budgets. No P0 or P1 findings remain."
+    "H190 covered shell input, execution and output under shared resource budgets. No P0 or P1 findings remain.",
+    "H217 static audit tightened argument, path, text, diagnostic, regex and CSV handling. This sans-IO crate delegates PTYs, descriptors and child processes to its host. No targeted Stage-0 incompatibilities found."
   ]
 }

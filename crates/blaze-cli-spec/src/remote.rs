@@ -247,7 +247,7 @@ pub fn detect_remote_context<'a>(
         (last.raw, last.start)
     };
 
-    if active_text.starts_with('-') || is_local_path_or_url(active_text) {
+    if active_text.starts_with('-') || active_text.chars().any(char::is_control) || is_local_path_or_url(active_text) {
         return None;
     }
 
@@ -339,9 +339,12 @@ fn current_command_segment(line: &str) -> (usize, &str) {
                     i += 1;
                 }
             }
-            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
-                seg_start = i + 2;
+            b'>' | b'<' if bytes.get(i + 1) == Some(&b'&') => {
                 i += 2;
+            }
+            b'&' if bytes.get(i + 1) != Some(&b'>') => {
+                i += if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
+                seg_start = i;
             }
             _ => {
                 i += 1;
@@ -444,15 +447,13 @@ fn skip_env_and_wrappers(tokens: &[Token<'_>]) -> usize {
 }
 
 fn is_local_path_or_url(tok: &str) -> bool {
-    tok.starts_with("./")
+    tok.contains(['\\', '\'', '"'])
+        || tok.contains("://")
+        || tok.as_bytes().get(1) == Some(&b':')
+        || tok.starts_with("./")
         || tok.starts_with("../")
         || tok.starts_with('/')
         || tok.starts_with("~/")
-        || tok.starts_with("file://")
-        || tok.starts_with("http://")
-        || tok.starts_with("https://")
-        || tok.starts_with("ssh://")
-        || tok.starts_with("git://")
         || tok.starts_with("git@")
 }
 
@@ -724,7 +725,7 @@ pub fn build_endpoint<'a>(
 }
 
 fn endpoint<'a>(provider: RemoteProvider, q: &str) -> Option<RemoteEndpoint<'a>> using alloc: Alloc<'a> {
-    if q.len() < 2 {
+    if q.len() < 2 || q.chars().any(char::is_control) {
         return None;
     }
     let (prefix, suffix, namespace) = match provider {
@@ -846,7 +847,13 @@ pub fn parse_response<'a>(
             RemoteProvider::Homebrew => parse_formula(&mut scanner, &mut emit),
         }
     };
-    if !parsed || scanner.peek_non_ws().is_some() {
+    if !parsed || scanner.peek_non_ws().is_some() || out.iter().any(|row| {
+        // Names are inserted verbatim as one shell argument. Git clone URLs
+        // are built from the validated name, never copied from the response.
+        row.label.starts_with('-')
+            || row.label.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || !row.label.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@' | '/'))
+    }) {
         out.drop_with(alloc);
         return Err(RemoteParseError { provider, at: scanner.pos, len: body.len() });
     }
@@ -865,7 +872,6 @@ fn parse_github_item<'a>(
     let mut language = String::new();
     let ok = scanner.visit_object(|key, sc| match key {
         "full_name" => sc.read_text(&mut row.label),
-        "clone_url" => sc.read_text(&mut row.insert),
         "description" => sc.read_text(&mut row.doc),
         "stargazers_count" => sc.read_count(&mut row.popularity),
         "language" => sc.read_text(&mut language),
@@ -879,13 +885,12 @@ fn parse_github_item<'a>(
         _ => sc.skip_value(),
     });
     if ok && !row.label.is_empty() {
-        if !insert_git_url {
-            row.insert.clear();
-            row.insert.push_str(&row.label);
-        } else if row.insert.is_empty() {
+        if insert_git_url {
             row.insert.push_str("https://github.com/");
             row.insert.push_str(&row.label);
             row.insert.push_str(".git");
+        } else {
+            row.insert.push_str(&row.label);
         }
         row.detail.push_str("★ ");
         row.detail.push_str(format_compact_count(row.popularity).as_str());
@@ -1200,7 +1205,11 @@ impl<'b> JsonScanner<'b> {
     fn read_text(&mut self, text: &mut String) -> bool using alloc: Alloc<'_> {
         text.clear();
         if self.peek_non_ws() == Some(b'"') {
-            self.decode_string(text).is_some()
+            self.scan_string(|chunk| {
+                for ch in chunk.chars() {
+                    text.push(if ch.is_control() { ' ' } else { ch });
+                }
+            }).is_some()
         } else {
             self.skip_value()
         }
@@ -1257,25 +1266,15 @@ impl<'b> JsonScanner<'b> {
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
-                            // High surrogate: consume paired low surrogate if present.
-                            if self.input.get(self.pos..)?.starts_with(b"\\u") {
-                                let saved = self.pos;
-                                self.pos += 2;
-                                if let Some(low) = self.parse_hex4().filter(|low| (0xDC00..=0xDFFF).contains(low))
-                                {
-                                    let combined = 0x10000
-                                        + ((u32::from(code) - 0xD800) << 10)
-                                        + (u32::from(low) - 0xDC00);
-                                    char::from_u32(combined)?
-                                } else {
-                                    self.pos = saved;
-                                    '\u{FFFD}'
-                                }
-                            } else {
-                                '\u{FFFD}'
+                            if !self.input.get(self.pos..)?.starts_with(b"\\u") {
+                                return None;
                             }
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            '\u{FFFD}'
+                            self.pos += 2;
+                            let low = self.parse_hex4().filter(|low| (0xDC00..=0xDFFF).contains(low))?;
+                            let combined = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            char::from_u32(combined)?
                         } else {
                             char::from_u32(u32::from(code))?
                         }
@@ -1514,6 +1513,11 @@ mod tests {
 
             // Local paths, explicit URLs, and flags must NOT trigger.
             assert!(detect_remote_context("git clone ./local", alloc).is_none());
+            assert!(detect_remote_context("git clone './local", alloc).is_none());
+            assert!(detect_remote_context("git clone C:\\local", alloc).is_none());
+            assert!(detect_remote_context("echo done & git clone rip", alloc).is_some());
+            assert!(detect_remote_context(r"echo \>& git clone rip", alloc).is_some());
+            assert!(detect_remote_context("echo >& git clone rip", alloc).is_none());
             assert!(detect_remote_context("git clone ../local", alloc).is_none());
             assert!(detect_remote_context("git clone /tmp/repo", alloc).is_none());
             assert!(detect_remote_context("git clone ~/repo", alloc).is_none());
@@ -1773,7 +1777,7 @@ mod tests {
                     {
                         "id": 123,
                         "full\u005Fname": "BurntSushi/ripgrep",
-                        "clone_url": "https://github.com/BurntSushi/ripgrep.git",
+                        "clone_url": "https://example.invalid/other.git; echo ignored",
                         "description": "Fast \"grep\" tool \u2728 \uD83E\uDD80\\n",
                         "stargazers_count": 52431,
                         "language": "Rust",
@@ -1823,7 +1827,7 @@ mod tests {
             );
             assert_eq!(git_items[0].popularity, 52431);
 
-            // Fallback clone_url synthesized from full_name, no language, avatar without '?'.
+            // URL synthesized from full_name, no language, avatar without '?'.
             assert_eq!(
                 git_items[1].insert.as_str(),
                 "https://github.com/foo/bar.git"
@@ -1956,6 +1960,10 @@ mod tests {
             for invalid in [
                 br#"{"crates":[{"name":"bad","downloads":1e+}]}"#.as_slice(),
                 br#"{"crates":[],"other":"\q"}"#.as_slice(),
+                br#"{"crates":[],"other":"\uD800"}"#.as_slice(),
+                br#"{"crates":[{"name":"\uDC00"}]}"#.as_slice(),
+                br#"{"crates":[{"name":"bad\u001bname"}]}"#.as_slice(),
+                br#"{"crates":[{"name":"bad;echo"}]}"#.as_slice(),
                 b"{\"crates\":[],\"other\":\"\xff\"}".as_slice(),
             ] {
                 assert!(parse_response(RemoteProvider::CratesIo, invalid, alloc).map(count).is_err());

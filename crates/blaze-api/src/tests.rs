@@ -343,6 +343,54 @@ fn unknown_keys_and_illegal_variant_fields_refused_with_exact_paths() {
 }
 
 #[test]
+fn request_byte_limit_includes_whitespace_before_decoding() {
+    let a = heap();
+    let most = 1024 * 1024;
+    let mut text = String::from_str_in(r#"{"cmd":"check"}"#, a);
+    for _ in text.as_str().len()..most {
+        text.push(' ');
+    }
+    decode_request_json(text.as_str(), a).expect("exactly 1 MiB");
+    text.push(' ');
+    match decode_request_json(text.as_str(), a).expect_err("oversized JSON") {
+        ApiDecodeError::Syntax(e) => {
+            assert_eq!(e.what, blaze_json::What::TooLarge { len: most + 1, most });
+        }
+        ApiDecodeError::Schema(e) => panic!("parsed oversized JSON: {e}"),
+    }
+    match decode_request_tab(text.as_str(), a).expect_err("oversized TAB") {
+        crate::ApiTabDecodeError::Syntax(e) => {
+            assert_eq!(e.what, blaze_tab::What::TooLarge { len: most + 1, most });
+        }
+        crate::ApiTabDecodeError::Schema(e) => panic!("parsed oversized TAB: {e}"),
+    }
+}
+
+#[test]
+fn escaped_controls_in_request_selectors_and_nul_in_arguments_are_refused() {
+    let a = heap();
+    for (json, expected) in [
+        (r#"{"cmd":"check","target":{"kind":"package","name":"a\u0000b"}}"#, "target.name"),
+        (r#"{"cmd":"why","query":{"kind":"target","target":"a\nb"}}"#, "query.target"),
+        (r#"{"cmd":"run","args":["ok","a\u0000b"]}"#, "args[1]"),
+    ] {
+        let (path, shape, _) = expect_schema_err(json);
+        assert_eq!(path.as_str(), expected);
+        assert!(matches!(shape, Shape::Invalid { .. }));
+    }
+    let err = decode_build_spec_json(r#"{"out":"a\rb"}"#, a).expect_err("invalid path");
+    assert_eq!(err.path(), Some("out"));
+    let err = decode_test_spec_json(r#"{"filter":"a\u007fb"}"#, a).expect_err("invalid filter");
+    assert_eq!(err.path(), Some("filter"));
+    let err = decode_check_spec_json(r#"{"packages":["a\tb"]}"#, a).expect_err("invalid name");
+    assert_eq!(err.path(), Some("packages[0]"));
+    let err = decode_run_spec_json(r#"{"args":["\u0000"]}"#, a).expect_err("invalid argv");
+    assert_eq!(err.path(), Some("args[0]"));
+    let spec = decode_run_spec_json(r#"{"args":["a\nb"]}"#, a).expect("multiline argument");
+    assert_eq!(spec.args[0].as_str(), "a\nb");
+}
+
+#[test]
 fn syntax_errors_and_duplicate_keys_are_refused() {
     let a = heap();
 

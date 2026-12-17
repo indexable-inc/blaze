@@ -207,8 +207,8 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
         let mut entries = Vec::new();
         if let Ok(rd) = fs::read_dir(cwd) {
             for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.is_empty() || name.starts_with('.') || !is_bare_data_file(&name) {
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                if name.starts_with('.') || !is_bare_data_file(&name) || !is_bare_shell_word(&name) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
@@ -922,6 +922,9 @@ impl Editor {
         }
         self.clamp_cursor();
         let before = &self.text[..self.cursor];
+        if is_inside_comment_or_quotes(before) {
+            return false;
+        }
         let token_start = token_start_offset(before);
         let token = &before[token_start..];
         if token.is_empty() {
@@ -1209,11 +1212,12 @@ impl Editor {
 
     /// Insert a drag-and-dropped file/folder/value token with automatic shell quoting and spacing.
     pub fn insert_dropped_token(&mut self, raw_token: &str) {
-        let trimmed = raw_token.trim();
-        if trimmed.is_empty() {
+        self.clamp_cursor();
+        let start = self.selection_range().map_or(self.cursor, |(s, _)| s);
+        if raw_token.is_empty() || is_inside_comment_or_quotes(&self.text[..start]) {
             return;
         }
-        let quoted = shell_quote_if_needed(trimmed);
+        let quoted = shell_quote_if_needed(raw_token);
         self.push_undo(EditOp::Other);
         self.delete_selection_raw();
         self.clamp_cursor();
@@ -1644,7 +1648,10 @@ impl Editor {
             self.history_entries.drain(0..drop_n);
         }
         if let Some(path) = &self.history_file {
-            append_history_jsonl(path, &entry);
+            if let Err(error) = append_history_jsonl(path, &entry) {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: cannot append history to {path:?}: {error}");
+            }
         }
     }
 
@@ -1653,7 +1660,10 @@ impl Editor {
     pub fn load_persistent_history(&mut self, home: &str) {
         let dir = PathBuf::from(home).join(".local/share/blaze-shell");
         let path = dir.join("history.jsonl");
-        let _ = fs::create_dir_all(&dir);
+        if let Err(error) = fs::create_dir_all(&dir) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "blaze-shell: cannot create history directory {dir:?}: {error}");
+        }
         self.zoxide.load(home);
         if let Some(raw) = crate::agent_probe::read_file_tail(&path, 16 * 1024 * 1024) {
             for line in raw.lines().rev().take(4000).collect::<Vec<_>>().into_iter().rev() {
@@ -2146,8 +2156,8 @@ impl Editor {
                     if bins.len() >= MAX_PATH_BINS {
                         break;
                     }
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.is_empty() || name.starts_with('.') || seen.contains(&name) {
+                    let Ok(name) = entry.file_name().into_string() else { continue };
+                    if name.starts_with('.') || !is_bare_shell_word(&name) || seen.contains(&name) {
                         continue;
                     }
                     let is_exec = entry
@@ -2351,6 +2361,7 @@ impl Editor {
             longest_common_prefix(&self.completions)
         };
         if lcp.len() > prefix.len()
+            && !is_inside_comment_or_quotes(&lcp)
             && lcp
                 .get(..prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
@@ -2415,7 +2426,7 @@ impl Editor {
         if let Some(rest) = cur.strip_prefix("ssh ") {
             let home = state.get_env("HOME").unwrap_or("");
             for (alias, _, _) in collect_ssh_hosts(home) {
-                if alias.len() > rest.len() && alias.starts_with(rest) {
+                if alias.len() > rest.len() && alias.starts_with(rest) && is_bare_shell_word(&alias) {
                     return Some(alias[rest.len()..].to_owned());
                 }
             }
@@ -2433,7 +2444,7 @@ impl Editor {
                 } else {
                     format!("{}:{}", top.host, top.path)
                 };
-                if target.len() > rest.len() && target.starts_with(rest) {
+                if target.len() > rest.len() && target.starts_with(rest) && is_bare_shell_word(&target) {
                     return Some(target[rest.len()..].to_owned());
                 }
             }
@@ -2479,6 +2490,9 @@ impl Editor {
             return Vec::new();
         }
         let before = &self.text[..self.cursor];
+        if is_inside_comment_or_quotes(before) || is_inside_comment_or_quotes(&before[..token_start]) {
+            return Vec::new();
+        }
         let prev_non_ws = before[..token_start].trim_end();
         let stage_words = completed_words(&before[..token_start]);
         let at_cmd_pos = stage_words.is_empty();
@@ -2741,6 +2755,9 @@ impl Editor {
             if matches!(cmd_base, "sort" | "sort-by") && !prefix.starts_with("--") {
                 let col_query = prefix.trim_start_matches('-');
                 for (col_name, col_ty) in infer_pipeline_columns(before, state, recent_cols) {
+                    if !is_bare_shell_word(&col_name) {
+                        continue;
+                    }
                     if let Some((score, mut idxs)) = fuzzy_match_score(&col_name, col_query) {
                         for i in &mut idxs {
                             *i += 1; // offset past `-`
@@ -3060,7 +3077,7 @@ impl Editor {
                             score + 70,
                             CompletionItem {
                                 label,
-                                insert,
+                                insert: shell_quote_if_needed(&insert),
                                 detail,
                                 doc,
                                 kind: CompletionKind::External,
@@ -3209,15 +3226,14 @@ impl Editor {
                 for (col_name, col_ty) in cols {
                     if let Some((score, idxs)) = fuzzy_match_score(&col_name, prefix) {
                         added_col = true;
-                        scored.push((
-                            score + 55,
-                            CompletionKind::Column.matched(
-                                col_name.clone(),
-                                format!("col · {col_ty}"),
-                                format!("column `{col_name}` · {col_ty}"),
-                                idxs,
-                            ),
-                        ));
+                        let mut item = CompletionKind::Column.matched(
+                            col_name.clone(),
+                            format!("col · {col_ty}"),
+                            format!("column `{col_name}` · {col_ty}"),
+                            idxs,
+                        );
+                        item.insert = shell_quote_if_needed(&col_name);
+                        scored.push((score + 55, item));
                     }
                 }
                 if added_col {
@@ -3489,6 +3505,14 @@ impl Editor {
         let mut seen_inserts: HashSet<String> = HashSet::new();
         let mut items: Vec<CompletionItem> = Vec::new();
         for (_, item) in scored {
+            // Help text and user overrides supply names, never shell expressions.
+            let name = item.insert.trim_end_matches(' ');
+            if matches!(item.kind, CompletionKind::Flag | CompletionKind::Subcommand)
+                && name != "--"
+                && !is_bare_shell_word(name.trim_start_matches('-').trim_end_matches('='))
+            {
+                continue;
+            }
             let dup_insert = matches!(item.kind, CompletionKind::Dir | CompletionKind::File)
                 && !item.insert.is_empty()
                 && !seen_inserts.insert(item.insert.clone());
@@ -3517,6 +3541,8 @@ impl Editor {
         let start = self.completion_replace_start;
         if self.text.get(start..self.cursor) != Some(self.completion_prefix.as_str())
             || self.text.get(..self.cursor).map(token_start_offset) != Some(start)
+            || is_inside_comment_or_quotes(&self.text[..start])
+            || is_inside_comment_or_quotes(&self.text[..self.cursor])
         {
             self.dismiss_completions();
             return false;
@@ -3559,15 +3585,14 @@ fn collect_branch_completions(cwd: &str, prefix: &str, scored: &mut Vec<(i32, Co
     let branches = crate::prompt::read_local_branches_for_cwd(cwd, 32);
     for br in branches {
         if let Some((score, idxs)) = fuzzy_match_score(&br, prefix) {
-            scored.push((
-                score + 60,
-                CompletionKind::Keyword.matched(
-                    br.clone(),
-                    "branch".to_owned(),
-                    format!("local git branch `{br}`"),
-                    idxs,
-                ),
-            ));
+            let mut item = CompletionKind::Keyword.matched(
+                br.clone(),
+                "branch".to_owned(),
+                format!("local git branch `{br}`"),
+                idxs,
+            );
+            item.insert = shell_quote_if_needed(&br);
+            scored.push((score + 60, item));
         }
     }
 }
@@ -3679,10 +3704,15 @@ pub fn parse_nuon_abbreviations(src: &str) -> Vec<(String, String)> {
             continue;
         };
         let after_colon = after_colon.trim_start();
-        let Some((val, _)) = parse_quoted_str(after_colon) else {
+        let Some((val, tail)) = parse_quoted_str(after_colon) else {
             continue;
         };
-        if !key.is_empty() && !val.is_empty() {
+        let tail = tail.trim_start();
+        let tail = tail.strip_prefix(',').unwrap_or(tail).trim_start();
+        if (tail.is_empty() || tail.starts_with('#'))
+            && !key.is_empty() && !val.is_empty()
+            && blaze_shell_config::single_line(&key) && blaze_shell_config::single_line(&val)
+        {
             out.push((key, val));
         }
     }
@@ -3703,7 +3733,8 @@ fn parse_quoted_str(s: &str) -> Option<(String, &str)> {
                 'n' => buf.push('\n'),
                 't' => buf.push('\t'),
                 'r' => buf.push('\r'),
-                other => buf.push(other),
+                '\\' | '"' | '\'' => buf.push(ch),
+                _ => return None,
             }
             escaped = false;
         } else if ch == '\\' && open == '"' {
@@ -3717,17 +3748,44 @@ fn parse_quoted_str(s: &str) -> Option<(String, &str)> {
     None
 }
 
+fn is_bare_shell_word(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-')
+        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '~' | '+'))
+}
+
+/// Encode one blaze-sh string. An unescaped opening parenthesis starts interpolation.
+pub fn shell_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(2).min(MAX_INITIAL_TEXT_BYTES));
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' | '\\' | '(' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Shell-quote a token when it contains whitespace or shell metacharacters.
 pub fn shell_quote_if_needed(s: &str) -> String {
-    let needs_quote = s.is_empty()
-        || s.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '|' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '$')
-        });
-    if !needs_quote {
-        return s.to_owned();
+    // A syntactically bare argument can still parse as a scalar or range.
+    if is_bare_shell_word(s)
+        && !matches!(s, "true" | "false" | "null" | "nothing")
+        && !s.strip_prefix("..").unwrap_or(s).starts_with(|ch: char| ch.is_ascii_digit())
+        && !s.starts_with("..-")
+    {
+        s.to_owned()
+    } else {
+        shell_literal(s)
     }
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
 }
 
 /// The popup replaces the whole token, while the provider replaces only
@@ -3739,7 +3797,7 @@ fn remote_insert(
     mut insert: String,
 ) -> Option<String> {
     insert.insert_str(0, before.get(token_start..context.replace_start)?);
-    Some(insert)
+    Some(shell_quote_if_needed(&insert))
 }
 
 /// Share quote, escape and pipeline boundaries with remote CLI completion.
@@ -3773,10 +3831,15 @@ fn expects_column_arg(before_cursor: &str) -> bool {
 }
 
 fn is_inside_comment_or_quotes(before: &str) -> bool {
+    let mut in_comment = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     for ch in before.chars() {
+        if in_comment {
+            in_comment = ch != '\n';
+            continue;
+        }
         if escaped {
             escaped = false;
             continue;
@@ -3796,13 +3859,13 @@ fn is_inside_comment_or_quotes(before: &str) -> bool {
             continue;
         }
         match ch {
-            '#' => return true,
+            '#' => in_comment = true,
             '\'' => in_single = true,
             '"' => in_double = true,
             _ => {}
         }
     }
-    in_single || in_double
+    in_single || in_double || in_comment
 }
 
 fn is_pure_number_token(s: &str) -> bool {
@@ -3986,40 +4049,25 @@ fn update_reverse_search(rs: &mut ReverseSearch, entries: &[HistoryEntry]) {
     rs.matched_text = rs.results.get(rs.selected).map(|m| m.entry.command.clone());
 }
 
-fn append_history_jsonl(path: &Path, e: &HistoryEntry) {
+fn append_history_jsonl(path: &Path, e: &HistoryEntry) -> std::io::Result<()> {
+    use crate::term_server::json_quote;
     use std::io::Write as _;
-    let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) else {
-        return;
-    };
-    let esc = |s: &str| {
-        let mut out = String::with_capacity(s.len().min(MAX_INITIAL_TEXT_BYTES));
-        for ch in s.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c => out.push(c),
-            }
-        }
-        out
-    };
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
     let branch_json = match &e.git_branch {
-        Some(b) => format!("\"{}\"", esc(b)),
+        Some(b) => json_quote(b),
         None => "null".to_owned(),
     };
-    let _ = writeln!(
-        f,
-        "{{\"cmd\":\"{}\",\"host\":\"{}\",\"cwd\":\"{}\",\"branch\":{},\"dur\":{},\"exit\":{},\"ts\":{}}}",
-        esc(&e.command),
-        esc(&e.host),
-        esc(&e.cwd),
+    let line = format!(
+        "{{\"cmd\":{},\"host\":{},\"cwd\":{},\"branch\":{},\"dur\":{},\"exit\":{},\"ts\":{}}}\n",
+        json_quote(&e.command),
+        json_quote(&e.host),
+        json_quote(&e.cwd),
         branch_json,
         e.duration_ms,
         e.exit_code,
         e.timestamp_ns,
     );
+    f.write_all(line.as_bytes())
 }
 
 fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
@@ -4699,10 +4747,8 @@ fn read_ssh_include_pattern(
     if *remaining == 0 {
         return Vec::new();
     }
-    let expanded = if let Some(rest) = raw_pat.strip_prefix("~/") {
-        PathBuf::from(home).join(rest)
-    } else if raw_pat.starts_with('/') {
-        PathBuf::from(raw_pat)
+    let expanded = if raw_pat.starts_with("~/") {
+        crate::host::resolve_path(raw_pat, home, home)
     } else {
         ssh_dir.join(raw_pat)
     };
@@ -4764,7 +4810,7 @@ fn collect_path_completions(
     };
     let show_hidden = file_prefix.starts_with('.');
     for entry in rd.take(MAX_DIRECTORY_ENTRIES).flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(name) = entry.file_name().into_string() else { continue };
         if !show_hidden && name.starts_with('.') {
             continue;
         }
@@ -5240,15 +5286,7 @@ fn is_bare_data_file(tok: &str) -> bool {
 }
 
 fn resolve_preview_path(cwd: &str, raw: &str, home: Option<&str>) -> PathBuf {
-    if let (Some(rest), Some(h)) = (raw.strip_prefix("~/"), home) {
-        return PathBuf::from(h).join(rest);
-    }
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(cwd).join(p)
-    }
+    crate::host::resolve_path(raw, cwd, home.unwrap_or_default())
 }
 
 fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
@@ -5471,7 +5509,11 @@ fn collect_value_path_completions(
             let mut insert = String::with_capacity(capacity.min(MAX_INITIAL_TEXT_BYTES));
             insert.push_str(&built_prefix);
             insert.push('.');
-            insert.push_str(key);
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                insert.push_str(key);
+            } else {
+                insert.push_str(&shell_literal(key));
+            }
             if is_container {
                 insert.push('.');
             }
@@ -6000,6 +6042,40 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserted_text_lexes_as_one_literal() {
+        for raw in [
+            "", " (echo hi) ", "\\(\"雪\")", "a#b", "x>y", "$env.X", "a\n\t\r\0b",
+            "001", "1..3", "..7", "..-1", "1kb", "true", "false", "null", "nothing",
+        ] {
+            let src = shell_quote_if_needed(raw);
+            let tokens = blaze_sh::lex::tokenize(&src, blaze_own::testing::heap().alloc()).unwrap();
+            assert_eq!(tokens.len(), 2);
+            assert!(matches!(&tokens[0].kind, blaze_sh::lex::TokKind::Str(s) if s.as_ref() == raw));
+        }
+    }
+
+    #[test]
+    fn editor_respects_quoted_text_and_comment_boundaries() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("echo \"foo | l".to_owned());
+        assert!(!ed.try_expand_abbreviation());
+        ed.insert_dropped_token("a | b");
+        assert_eq!(ed.text, "echo \"foo | l");
+        ed.set_text_initial("# \"ignored\nopen ".to_owned());
+        ed.insert_dropped_token(" x ");
+        assert_eq!(ed.text, "# \"ignored\nopen \" x \" ");
+    }
+
+    #[test]
+    fn abbreviation_parser_rejects_partial_values() {
+        let src = "\"a\": \"echo\" trailing\n\"b\": \"a\\q\"\n\"c\": \"ls\", # note";
+        assert_eq!(parse_nuon_abbreviations(src), vec![("c".to_owned(), "ls".to_owned())]);
+        for src in ["\"a\": \"ls\\nexit\"", "\"a\\t\": \"ls\"", "'a': 'ls\u{2028}exit'"] {
+            assert!(parse_nuon_abbreviations(src).is_empty());
+        }
+    }
 
     #[test]
     fn completion_token_matches_shell_whitespace() {

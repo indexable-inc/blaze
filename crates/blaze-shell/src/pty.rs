@@ -1,14 +1,15 @@
-//! Pseudo-terminal child process management on macOS: `forkpty`, non-blocking reads, writes,
+//! Pseudo-terminal child process management on macOS: `/dev/ptmx`, non-blocking reads, writes,
 //! window resize (`TIOCSWINSZ`), non-blocking `waitpid` exit status, and clean FD teardown.
 //! Calls `libSystem` directly with zero `libc` dependency.
 
 use std::collections::VecDeque;
-use std::ffi::{CString, c_char, c_int, c_void};
-use std::fs::File;
+use std::ffi::{CStr, CString, OsStr, c_char, c_int};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStringExt;
-use std::sync::Mutex;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::{Mutex, mpsc};
 
 #[repr(C)]
 struct Winsize {
@@ -40,12 +41,9 @@ struct Passwd {
 
 // SAFETY: Darwin libSystem signatures. Winsize and Passwd follow util.h and pwd.h.
 unsafe extern "C" {
-    fn forkpty(
-        master: *mut c_int,
-        name: *mut c_char,
-        termp: *const c_void,
-        winp: *const Winsize,
-    ) -> c_int;
+    fn fork() -> c_int;
+    fn setsid() -> c_int;
+    fn dup2(fd: c_int, target: c_int) -> c_int;
     fn execve(file: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     fn chdir(path: *const c_char) -> c_int;
     fn _exit(code: c_int) -> !;
@@ -64,11 +62,14 @@ unsafe extern "C" {
     fn getuid() -> u32;
 }
 
-const F_SETFD: c_int = 2;
-const FD_CLOEXEC: c_int = 1;
-const F_GETFL: c_int = 3;
-const F_SETFL: c_int = 4;
+const F_DUPFD_CLOEXEC: c_int = 67;
+const O_CLOEXEC: c_int = 0x0100_0000;
+const O_NOCTTY: c_int = 0x0002_0000;
 const O_NONBLOCK: c_int = 4;
+const TIOCPTYGRANT: u64 = 0x2000_7454;
+const TIOCPTYUNLK: u64 = 0x2000_7452;
+const TIOCPTYGNAME: u64 = 0x4080_7453;
+const TIOCSCTTY: u64 = 0x2000_7461;
 const TIOCSWINSZ: u64 = 0x8008_7467;
 const MAX_EXEC_BYTES: usize = 1024 * 1024;
 const E2BIG: c_int = 7;
@@ -76,6 +77,7 @@ const ERANGE: c_int = 34;
 const EINVAL: c_int = 22;
 const ENOENT: c_int = 2;
 const ENOEXEC: c_int = 8;
+const ECHILD: c_int = 10;
 const EACCES: c_int = 13;
 const ENOTDIR: c_int = 20;
 const ENAMETOOLONG: c_int = 63;
@@ -128,7 +130,7 @@ pub enum PtyError {
     NulInArgument { index: usize },
     /// The working directory's path holds a NUL byte.
     NulInDir,
-    /// `forkpty` or master setup failed with `errno`.
+    /// PTY setup or fork failed with `errno`.
     Forkpty { errno: i32 },
 }
 
@@ -162,6 +164,7 @@ pub enum Read {
 pub struct Pty {
     master: File,
     pid: c_int,
+    reaper: mpsc::SyncSender<c_int>,
     exit: Mutex<Option<i32>>,
     pending: Mutex<VecDeque<u8>>,
 }
@@ -169,21 +172,43 @@ pub struct Pty {
 fn wait_child(pid: c_int, options: c_int) -> Option<i32> {
     loop {
         let mut status = 0;
-        // SAFETY: status is writable and pid is the owned forkpty child.
+        // SAFETY: status is writable and pid is the owned PTY child.
         let rc = unsafe { waitpid(pid, &mut status, options) };
         if rc == 0 {
             return None;
         }
         if rc == pid {
             let sig = status & 0x7f;
+            // Darwin reports both stops and continuations with _WSTOPPED.
+            if sig == 0x7f {
+                continue;
+            }
             return Some(if sig == 0 { (status >> 8) & 0xff } else { 128 + sig });
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            let _ = writeln!(io::stderr(), "blaze-shell: waitpid({pid}) failed: {error}");
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        let _ = writeln!(io::stderr(), "blaze-shell: waitpid({pid}) failed: {error}");
+        if error.raw_os_error() == Some(ECHILD) {
             return Some(125);
         }
+        // An unexpected error does not prove the child was reaped.
+        return None;
     }
+}
+
+// Reserve the worker before fork. The only message transfers wait ownership
+// when a live PTY is dropped. Fork failure or an observed exit closes the
+// channel without sending anything.
+fn pty_reaper() -> io::Result<mpsc::SyncSender<c_int>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("pty-wait".to_owned()).spawn(move || {
+        if let Ok(pid) = receiver.recv() {
+            let _ = wait_child(pid, 0);
+        }
+    })?;
+    Ok(sender)
 }
 
 // A paste can fill the kernel queue while its echo waits for the same UI thread to read.
@@ -332,41 +357,56 @@ impl Pty {
         shell_argv.push(b"--\0".as_ptr().cast());
         shell_argv.push(core::ptr::null());
         shell_argv.extend_from_slice(&ptrs[1..]);
-        // forkpty lacks an atomic CLOEXEC option. Keep concurrent PTY children
-        // from inheriting this master before configure_master sets the flag.
-        static FORK_LOCK: Mutex<()> = Mutex::new(());
-        let _fork_guard = FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut fd: c_int = -1;
-        // SAFETY: `fd` and `ws` outlive `forkpty`; in the child branch only async-signal-safe
-        // calls touch buffers prepared before the fork.
-        let pid = unsafe { forkpty(&mut fd, core::ptr::null_mut(), core::ptr::null(), &ws) };
+        file[search.len()] = b'/';
+        let file_ptr = file.as_mut_ptr();
+        let shell = shell_argv[0];
+        let shell_ptr = shell_argv.as_mut_ptr();
+        let prefixes = search.split(|&byte| byte == b':');
+        let reaper = pty_reaper().map_err(|e| PtyError::Forkpty {
+            errno: e.raw_os_error().unwrap_or(EINVAL),
+        })?;
+        let (master, slave) = open_pty(&ws).map_err(|e| PtyError::Forkpty {
+            errno: e.raw_os_error().unwrap_or(EINVAL),
+        })?;
+        let slave_fd = slave.as_raw_fd();
+        // SAFETY: both descriptors are already close-on-exec. Only the parent
+        // unwinds this stack; the child reaches execve or _exit below.
+        let pid = unsafe { fork() };
         if pid < 0 {
-            // SAFETY: `__error` returns this thread's `errno`, set by the failed `forkpty`.
+            // SAFETY: `__error` returns this thread's `errno`, set by the failed fork.
             return Err(PtyError::Forkpty { errno: unsafe { *__error() } });
         }
         if pid == 0 {
-            // SAFETY: the parent prepared every C string and all null-terminated
-            // pointer arrays. No allocation, locking or environment mutation after fork.
+            // SAFETY: TIOCSCTTY is a direct Darwin tty syscall with no data
+            // argument. slave_fd is above stderr, so dup2 always clears CLOEXEC
+            // on the three intended stdio descriptors. Both originals close on
+            // exec or _exit. All string and pointer storage was prepared above.
             unsafe {
-                if chdir(dir.as_ptr()) != 0 {
+                if setsid() < 0
+                    || ioctl(slave_fd, TIOCSCTTY, 0usize) < 0
+                    || dup2(slave_fd, 0) < 0
+                    || dup2(slave_fd, 1) < 0
+                    || dup2(slave_fd, 2) < 0
+                    || chdir(dir.as_ptr()) != 0
+                {
                     _exit(126);
                 }
-                for prefix in search.split(|&byte| byte == b':') {
-                    // Every prefix fits before the slash at search.len().
-                    let offset = if prefix.is_empty() {
-                        start
+                for prefix in prefixes {
+                    // Every prefix is a subslice of search and fits immediately
+                    // before the slash. file and search are disjoint allocations.
+                    let candidate: *const c_char = if prefix.is_empty() {
+                        file_ptr.add(start).cast()
                     } else {
-                        let offset = search.len() - prefix.len();
-                        file[offset..search.len()].copy_from_slice(prefix);
-                        file[search.len()] = b'/';
-                        offset
+                        let dest = file_ptr.add(search.len()).sub(prefix.len());
+                        core::ptr::copy_nonoverlapping(prefix.as_ptr(), dest, prefix.len());
+                        dest.cast()
                     };
-                    let candidate = file[offset..].as_ptr().cast();
                     execve(candidate, ptrs.as_ptr(), envp.as_ptr());
                     match *__error() {
                         ENOEXEC => {
-                            shell_argv[2] = candidate;
-                            execve(shell_argv[0], shell_argv.as_ptr(), envp.as_ptr());
+                            // Slot two was reserved for the script name.
+                            shell_ptr.add(2).write(candidate);
+                            execve(shell, shell_ptr, envp.as_ptr());
                             _exit(126);
                         }
                         ENOENT | ENOTDIR | EACCES | ENAMETOOLONG => {}
@@ -376,23 +416,8 @@ impl Pty {
                 _exit(127);
             }
         }
-        // SAFETY: successful forkpty transfers one open master descriptor to the parent.
-        let master = unsafe { File::from_raw_fd(fd) };
-        let pty = Pty { master, pid, exit: Mutex::new(None), pending: Mutex::new(VecDeque::new()) };
-        if let Err(error) = configure_master(|cmd, flags| {
-            // SAFETY: fd is the live master; GETFL ignores the integer argument.
-            let result = unsafe { fcntl(fd, cmd, flags) };
-            if result < 0 {
-                // SAFETY: errno belongs to this thread and fcntl just failed.
-                Err(PtyError::Forkpty { errno: unsafe { *__error() } })
-            } else {
-                Ok(result)
-            }
-        }) {
-            pty.hangup();
-            return Err(error);
-        }
-        Ok(pty)
+        drop(slave);
+        Ok(Pty { master, pid, reaper, exit: Mutex::new(None), pending: Mutex::new(VecDeque::new()) })
     }
 
     /// OS process ID of the spawned child process.
@@ -445,7 +470,7 @@ impl Pty {
     pub fn hangup(&self) {
         let exit = self.exit.lock().unwrap_or_else(|e| e.into_inner());
         if self.pid > 0 && exit.is_none() {
-            // SAFETY: `self.pid` is a child PID spawned by `forkpty`.
+            // SAFETY: `self.pid` is an unreaped child PID under the exit lock.
             unsafe {
                 kill(self.pid, SIGHUP);
             }
@@ -458,22 +483,52 @@ impl Drop for Pty {
         // The master closes automatically after this nonblocking reaping setup.
         if self.try_wait().is_none() {
             let pid = self.pid;
-            if let Err(error) = std::thread::Builder::new()
-                .name(format!("pty-wait-{pid}"))
-                .spawn(move || wait_child(pid, 0))
-            {
-                let _ = writeln!(io::stderr(), "blaze-shell: failed to start PTY reaper for {pid}: {error}");
+            if let Err(error) = self.reaper.send(pid) {
+                let _ = writeln!(io::stderr(), "blaze-shell: PTY reaper lost child {pid}: {error}");
             }
         }
     }
 }
 
-fn configure_master(mut control: impl FnMut(c_int, c_int) -> Result<c_int, PtyError>) -> Result<(), PtyError> {
-    // Later shells must not keep earlier PTYs alive across exec.
-    control(F_SETFD, FD_CLOEXEC)?;
-    let flags = control(F_GETFL, 0)?;
-    control(F_SETFL, flags | O_NONBLOCK)?;
-    Ok(())
+fn open_pty_end(path: &OsStr, flags: c_int) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).write(true)
+        .custom_flags(O_CLOEXEC | O_NOCTTY | flags)
+        .open(path)?;
+    if file.as_raw_fd() > 2 {
+        return Ok(file);
+    }
+    // SAFETY: request a new, independently owned fd above all stdio slots.
+    let dup = unsafe { fcntl(file.as_raw_fd(), F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl transferred exactly one new descriptor. The original
+    // file drops here, restoring the previously closed stdio slot.
+    Ok(unsafe { File::from_raw_fd(dup) })
+}
+
+fn open_pty(ws: &Winsize) -> io::Result<(File, File)> {
+    let master = open_pty_end(OsStr::new("/dev/ptmx"), O_NONBLOCK)?;
+    let fd = master.as_raw_fd();
+    let mut name = [0u8; 128];
+    // SAFETY: fd is an owned ptmx descriptor. Only TIOCPTYGNAME writes
+    // through its argument, into the 128-byte buffer from sys/ttycom.h.
+    unsafe {
+        if ioctl(fd, TIOCPTYGRANT, 0usize) < 0
+            || ioctl(fd, TIOCPTYUNLK, 0usize) < 0
+            || ioctl(fd, TIOCPTYGNAME, name.as_mut_ptr()) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let path = CStr::from_bytes_until_nul(&name)
+        .map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
+    let slave = open_pty_end(OsStr::from_bytes(path.to_bytes()), 0)?;
+    // SAFETY: ws points to the Darwin winsize layout for the live slave.
+    if unsafe { ioctl(slave.as_raw_fd(), TIOCSWINSZ, ws as *const Winsize) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((master, slave))
 }
 
 #[cfg(test)]
@@ -558,21 +613,19 @@ mod tests {
     }
 
     #[test]
-    fn master_must_be_nonblocking() {
-        let failure = PtyError::Forkpty { errno: 9 };
-        assert!(configure_master(|_, _| Err(failure)) == Err(failure));
-        let result = configure_master(|cmd, flags| {
-            if cmd == F_SETFD {
-                assert_eq!(flags, FD_CLOEXEC);
-                return Ok(0);
-            }
-            if cmd == F_GETFL {
-                return Ok(2);
-            }
-            assert_eq!((cmd, flags), (F_SETFL, 2 | O_NONBLOCK));
-            Err(failure)
-        });
-        assert!(result == Err(failure));
+    fn both_ends_close_on_exec_and_master_is_nonblocking() {
+        const F_GETFD: c_int = 1;
+        const FD_CLOEXEC: c_int = 1;
+        const F_GETFL: c_int = 3;
+        let (master, slave) = open_pty(&Winsize::new(80, 24, (0, 0))).unwrap();
+        for file in [&master, &slave] {
+            // SAFETY: F_GETFD reads the flags of a live descriptor.
+            let flags = unsafe { fcntl(file.as_raw_fd(), F_GETFD) };
+            assert!(flags >= 0 && flags & FD_CLOEXEC != 0);
+        }
+        // SAFETY: F_GETFL reads the status of the live master.
+        let flags = unsafe { fcntl(master.as_raw_fd(), F_GETFL) };
+        assert!(flags >= 0 && flags & O_NONBLOCK != 0);
     }
 
     #[test]

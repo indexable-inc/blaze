@@ -180,45 +180,10 @@ impl CleanLine<'_> {
 
 /// Strip ANSI CSI/OSC escape sequences so colored `--help` output parses cleanly.
 fn strip_ansi_in<'s>(s: &'s str) -> CleanLine<'s> using alloc: Alloc<'_> {
-    if !s.contains('\x1b') {
+    if !s.chars().any(char::is_control) {
         return CleanLine::Borrowed(s);
     }
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                i += 2;
-                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-                continue;
-            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != 0x07 {
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == 0x07 {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        let Some(ch) = s[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    CleanLine::Owned(out)
+    CleanLine::Owned(crate::help_parser::strip_ansi_and_overstrike_in(s))
 }
 
 fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
@@ -239,7 +204,7 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 /// True when `cmd_source` is a direct help/man invocation (not piped into another command).
 pub fn is_help_invocation(cmd_source: &str) -> bool {
     let trimmed = cmd_source.trim();
-    if trimmed.is_empty() || trimmed.contains('|') || trimmed.contains('>') {
+    if trimmed.is_empty() || trimmed.contains(['|', '>', '<', '&', ';', '\n', '\r', '\0']) {
         return false;
     }
     let mut toks = trimmed.split_whitespace();
@@ -780,7 +745,7 @@ pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Allo
                             || inner
                                 .strip_prefix(root)
                                 .is_some_and(|rest| rest.starts_with(' ')));
-                    if matches_root || inner.starts_with('-') {
+                    if (matches_root || inner.starts_with('-')) && inner.split(' ').all(crate::literal_name) {
                         out.push('`');
                         out.push_str(inner);
                         out.push('`');
@@ -804,14 +769,16 @@ pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Allo
 pub fn primary_flag_token(spec: &str) -> &str {
     for part in spec.split([',', '|']) {
         let tok = part.split_whitespace().next().unwrap_or("").trim();
-        if tok.starts_with("--") {
-            return tok.split('=').next().unwrap_or(tok);
+        let name = tok.split('=').next().unwrap_or(tok);
+        if name.starts_with("--") && crate::literal_name(name) {
+            return name;
         }
     }
-    spec.split_whitespace()
+    let first = spec.split_whitespace()
         .next()
         .unwrap_or(spec)
-        .trim_end_matches(',')
+        .trim_end_matches(',');
+    if first == "-?" || (first.starts_with('-') && crate::literal_name(first)) { first } else { "" }
 }
 
 #[cfg(test)]
@@ -834,6 +801,10 @@ mod tests {
         assert!(!is_help_invocation("git status"));
         assert!(!is_help_invocation("git --help | head -n 5"));
         assert!(!is_help_invocation("git --help > out.txt"));
+        assert!(!is_help_invocation("git --help; echo --help"));
+        assert!(!is_help_invocation("git --help\nother"));
+        assert!(crate::is_unsafe_to_exec_help("/usr/bin/ssh"));
+        assert!(crate::is_unsafe_to_exec_help("./rm"));
     }
 
     #[test]
@@ -1004,6 +975,7 @@ mod tests {
         assert_eq!(primary_flag_token("-C <path>"), "-C");
         assert_eq!(primary_flag_token("-v,"), "-v");
         assert_eq!(primary_flag_token(""), "");
+        assert_eq!(primary_flag_token("--bad;echo"), "");
     }
 
     #[test]

@@ -13,6 +13,7 @@
   "conclusions": [
     "H40 audited blaze-query in PR #3898 and found no P0/P1 issues. No files changed.",
     "Answer distinguishes a known absence from a pending query. Terminal errors travel separately through Result.",
-    "H190 verified allocation-free combinators and exhaustive matches. The audit found no Stage-0 traps and required no source edits. No P0 or P1 findings remain."
+    "H190 verified allocation-free combinators and exhaustive matches. The audit found no Stage-0 traps and required no source edits. No P0 or P1 findings remain.",
+    "H217 found no wire or process handling in this sans-IO crate. Local enum matches are exhaustive and the Stage-0 audit required no source changes."
   ]
 }

@@ -480,9 +480,11 @@ fn fetch_avatar_bg(
         let _ = fs::create_dir_all(cache_dir);
         let tmp_path = cache_dir.join(format!("{key}.img.tmp"));
         let final_path = cache_dir.join(format!("{key}.img"));
-        let ok = Command::new("curl")
+        let mut command = Command::new("curl");
+        command
             .args([
                 "-fsSL",
+                "--globoff",
                 "--max-time",
                 "5",
                 "--max-filesize",
@@ -497,9 +499,8 @@ fn fetch_avatar_bg(
             .arg(&sized_url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+            .stderr(Stdio::null());
+        let ok = crate::run_to_exit(&mut command).is_ok_and(|s| s.success());
         if ok && verify_image_magic(&tmp_path) && fs::rename(&tmp_path, &final_path).is_ok() {
             status = AvatarCacheStatus::Ok;
         } else {
@@ -541,17 +542,14 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
             "api",
             &endpoint,
             "--jq",
-            r#"(.author.login // "") + "\t" + (.author.avatar_url // "")"#,
+            "{author: .author}",
         ])
         .stdin(Stdio::null());
     if let Ok(out) = capture_command(command, Duration::from_secs(10), CaptureLimit::Complete(64 * 1024))
     {
         if out.status.success() {
-            let line = String::from_utf8_lossy(&out.stdout);
-            if let Some((login, url)) = line.trim_end().split_once('\t') {
-                if url.starts_with("https://") {
-                    return Some((login.trim().to_owned(), url.trim().to_owned()));
-                }
+            if let Some(author) = parse_commit_author(&out.stdout) {
+                return Some(author);
             }
         }
     }
@@ -561,6 +559,7 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
     command
         .args([
             "-fsSL",
+            "--globoff",
             "--max-time",
             "4",
             "--connect-timeout",
@@ -577,25 +576,37 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
     if !out.status.success() {
         return None;
     }
-    let body = String::from_utf8_lossy(&out.stdout);
-    let author_pos = body.find("\"author\"")?;
-    let slice = &body[author_pos..];
-    let avatar_url = extract_json_str_field(slice, "avatar_url")?;
-    if !avatar_url.starts_with("https://") {
-        return None;
-    }
-    let login = extract_json_str_field(slice, "login").unwrap_or_default();
-    Some((login, avatar_url))
+    parse_commit_author(&out.stdout)
 }
 
-fn extract_json_str_field(haystack: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = haystack.find(&needle)? + needle.len();
-    let rest = haystack[idx..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+fn parse_commit_author(bytes: &[u8]) -> Option<(String, String)> {
+    let Ok(commit) = blaze_json::read_in(bytes, blaze_json::Limits::SHIPPED, Alloc::global()) else {
+        return None;
+    };
+    let author = commit.get("author")?;
+    let url = author.get("avatar_url")?.as_str()?;
+    let login = author.get("login")?.as_str()?;
+    // The login goes into a TSV row and the URL becomes one curl argument.
+    if !url.starts_with("https://") || login.len() > 100
+        || login.chars().chain(url.chars()).any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some((login.to_owned(), url.to_owned()))
+}
+
+#[cfg(test)]
+#[test]
+fn avatar_fields_are_decoded_from_the_top_level_author_only() {
+    let body = br#"{
+        "commit":{"author":{"login":"nested"}},
+        "author":{"login":"dev","avatar_url":"https:\/\/example.org\/u"}
+    }"#;
+    assert_eq!(parse_commit_author(body), Some(("dev".to_owned(), "https://example.org/u".to_owned())));
+    let missing = br#"{"author":null,"committer":{"login":"other","avatar_url":"https://example.org"}}"#;
+    let invalid = br#"{"author":{"login":"dev\tbad","avatar_url":"https://example.org"}}"#;
+    assert!(parse_commit_author(missing).is_none());
+    assert!(parse_commit_author(invalid).is_none());
 }
 
 /// Verify downloaded bytes start with a valid raster image header (PNG, JPEG, GIF, WebP) so an

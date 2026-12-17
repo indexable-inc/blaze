@@ -960,26 +960,32 @@ fn ext_lowercase<'a>(path: &str, alloc: Alloc<'a>) -> Option<Scoped<'a, String>>
 // =============================================================================
 
 /// Resolve a user-supplied path against `cwd` and optional `home`, normalizing `.` and `..`.
-pub(crate) fn resolve_path<'a>(
+fn resolve_path<'a>(
     cwd: &str,
     raw: &str,
     home: Option<&str>,
+    span: Span,
     alloc: Alloc<'a>,
-) -> Scoped<'a, String> {
+) -> Result<Scoped<'a, String>, Control<'a>> {
     with alloc = alloc {
-        let (base, suffix) = if raw == "~" {
-            (home.unwrap_or(cwd), "")
-        } else if let Some(rest) = raw.strip_prefix("~/") {
-            match home {
-                Some(h) => (h, rest),
-                None => (cwd, raw),
-            }
+        if raw.is_empty() {
+            return Err(type_err("empty path", span, alloc));
+        }
+        let (base, suffix) = if raw == "~" || raw.starts_with("~/") {
+            let home = home.filter(|h| !h.is_empty()).ok_or_else(|| {
+                Control::Error(ShellError::new(ErrorKind::Undefined, span, "HOME is unset or empty", alloc))
+            })?;
+            (home, raw.strip_prefix("~/").unwrap_or(""))
         } else if raw.starts_with('/') {
             ("", raw)
         } else {
             (cwd, raw)
         };
 
+        // Reject invalid input before a later ".." can erase the offending component.
+        if base.contains('\0') || suffix.contains('\0') {
+            return Err(type_err("path contains NUL", span, alloc));
+        }
         // Pop directly from the normalized path, avoiding a vector per component.
         let mut out = Scoped::new(String::new(), alloc);
         for seg in base.split('/').chain(suffix.split('/')) {
@@ -1000,7 +1006,7 @@ pub(crate) fn resolve_path<'a>(
         if out.is_empty() {
             out.push('/');
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1170,11 +1176,19 @@ pub(crate) fn parse_csv<'a>(
                         field.push('"');
                     } else {
                         in_quotes = false;
+                        if let Some(&next) = chars.peek() {
+                            if next != sep && next != '\r' && next != '\n' {
+                                return Err(ShellError::new(ErrorKind::Format, span, "text after closing CSV quote", alloc));
+                            }
+                        }
                     }
                 } else {
                     field.push(ch);
                 }
-            } else if at_field_start && ch == '"' {
+            } else if ch == '"' {
+                if !at_field_start {
+                    return Err(ShellError::new(ErrorKind::Format, span, "quote inside unquoted CSV field", alloc));
+                }
                 in_quotes = true;
                 at_field_start = false;
             } else if ch == sep {
@@ -1200,6 +1214,9 @@ pub(crate) fn parse_csv<'a>(
                 field.push(ch);
                 at_field_start = false;
             }
+        }
+        if in_quotes {
+            return Err(ShellError::new(ErrorKind::Format, span, "unterminated quoted CSV field", alloc));
         }
         if !at_field_start || !cur_row.is_empty() || !field.is_empty() {
             if fields_left == 0 {
@@ -1553,50 +1570,47 @@ impl<'a> EvalArgs<'a> {
     }
 }
 
-fn value_as_word<'a>(v: &Value<'a>, alloc: Alloc<'a>) -> Option<Scoped<'a, String>> {
+pub(crate) fn require_string<'a>(
+    v: &Value<'a>,
+    what: &str,
+    span: Span,
+    alloc: Alloc<'a>,
+) -> Result<Scoped<'a, String>, ShellError<'a>> {
     with alloc = alloc {
         match v {
             Value::String(s) | Value::Path { path: s, .. } => {
                 if s.len() > crate::MAX_BYTES {
-                    return None;
+                    return Err(budget_err(span, "word exceeds byte limit", alloc));
                 }
-                Some(Scoped::new(String::from_str(s.as_ref()), alloc))
+                Ok(Scoped::new(String::from_str(s.as_ref()), alloc))
             }
-            Value::Output(o) => {
-                if !o.fits_capture() {
-                    return None;
-                }
-                Some(o.stdout_string(alloc))
-            }
+            Value::Output(o) => o.try_stdout_string(span, alloc),
             Value::CellPath(path) => {
                 if path.len() > crate::MAX_ITEMS {
-                    return None;
+                    return Err(budget_err(span, "cell path exceeds item limit", alloc));
                 }
                 let mut out = Scoped::new(String::new(), alloc);
                 for (i, m) in path.iter().enumerate() {
-                    let width = match m {
-                        PathMember::Field { name, .. } => name.len(),
-                        PathMember::Index { .. } => 20,
-                    };
-                    if out.len().checked_add(usize::from(i > 0))?.checked_add(width)? > crate::MAX_BYTES {
-                        return None;
-                    }
+                    let mut writer = BoundedWriter(&mut out);
+                    let too_long = |_: core::fmt::Error| budget_err(span, "cell path exceeds byte limit", alloc);
                     if i > 0 {
-                        out.push('.');
+                        writer.write_char('.').map_err(too_long)?;
                     }
                     match m {
-                        PathMember::Field { name, .. } => out.push_str(name.as_ref()),
-                        PathMember::Index { index, .. } => {
-                            let _ = write!(out, "{index}");
-                        }
-                    }
+                        PathMember::Field { name, .. } => writer.write_str(name.as_ref()),
+                        PathMember::Index { index, .. } => write!(writer, "{index}"),
+                    }.map_err(too_long)?;
                 }
-                Some(out)
+                Ok(out)
             }
             Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Size(_)
             | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
             | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::Error(_) => None,
+            | Value::Error(_) => Err(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("expected string for {what}, got {}", v.type_name()),
+                alloc,
+            )),
         }
     }
 }
@@ -1628,22 +1642,6 @@ fn value_as_col_name<'a>(v: &Value<'a>, span: Span, alloc: Alloc<'a>) -> Result<
         return Err(budget_err(span, "column name exceeds byte limit", alloc));
     }
     Ok(Scoped::new(with alloc = alloc { String::from_str(name) }, alloc))
-}
-
-fn require_string<'a>(
-    v: &Value<'a>,
-    what: &str,
-    span: Span,
-    alloc: Alloc<'a>,
-) -> Result<Scoped<'a, String>, ShellError<'a>> {
-    if let Some(s) = value_as_word(v, alloc) {
-        return Ok(s);
-    }
-    Err(ShellError::formatted(
-        ErrorKind::Type, span,
-        format_args!("expected string for {what}, got {}", v.type_name()),
-        alloc,
-    ))
 }
 
 fn require_int<'a>(v: &Value<'a>, what: &str, span: Span, alloc: Alloc<'a>) -> Result<i64, ShellError<'a>> {
@@ -1726,8 +1724,8 @@ pub(crate) fn dispatch_builtin<'a>(
                 }
                 return Err(arity_err(head, "missing subcommand", span, alloc));
             }
-            let sub = value_as_word(&args.pos[0].0, alloc)
-                .ok_or_else(|| type_err("subcommand must be a word", args.pos[0].1, alloc))?;
+            let sub = require_string(&args.pos[0].0, "subcommand", args.pos[0].1, alloc)
+                .map_err(Control::Error)?;
             args.skip_first_pos();
             return dispatch_subcommand(eval, head, sub.as_str(), args, input, span).map(Some);
         }
@@ -1866,7 +1864,7 @@ fn builtin_ls<'a>(
     let home = eval.state().get_env("HOME");
     let path = if let Some((v, s)) = args.pos.first() {
         let raw = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
-        resolve_path(cwd.as_ref(), raw.as_str(), home, alloc)
+        resolve_path(cwd.as_ref(), raw.as_str(), home, *s, alloc)?
     } else {
         Scoped::new(String::from_str(cwd.as_ref()), alloc)
     };
@@ -1994,7 +1992,7 @@ fn builtin_tree<'a>(
     let home = eval.state().get_env("HOME");
     let root_abs = if let Some((v, s)) = args.pos.first() {
         let raw = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
-        resolve_path(cwd.as_ref(), raw.as_str(), home, alloc)
+        resolve_path(cwd.as_ref(), raw.as_str(), home, *s, alloc)?
     } else {
         Scoped::new(String::from_str(cwd.as_ref()), alloc)
     };
@@ -2155,44 +2153,15 @@ fn builtin_cd<'a>(
     let target = if let Some((v, s)) = args.pos.first() {
         let raw = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
         if raw.as_str() == "-" {
-            match eval.state().get_env("OLDPWD") {
-                Some(old) => Scoped::new(String::from_str(old), alloc),
-                None => {
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::Undefined,
-                        span,
-                        "OLDPWD is not set",
-                        alloc,
-                    )));
-                }
-            }
-        } else if raw.as_str() == "~" || raw.as_str().is_empty() {
-            match home {
-                Some(h) => Scoped::new(String::from_str(h), alloc),
-                None => {
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::Undefined,
-                        span,
-                        "HOME environment variable is not set",
-                        alloc,
-                    )));
-                }
-            }
+            let old = eval.state().get_env("OLDPWD").filter(|p| !p.is_empty()).ok_or_else(|| {
+                Control::Error(ShellError::new(ErrorKind::Undefined, *s, "OLDPWD is unset or empty", alloc))
+            })?;
+            Scoped::new(String::from_str(old), alloc)
         } else {
-            resolve_path(cwd.as_ref(), raw.as_str(), home, alloc)
+            resolve_path(cwd.as_ref(), raw.as_str(), home, *s, alloc)?
         }
     } else {
-        match home {
-            Some(h) => Scoped::new(String::from_str(h), alloc),
-            None => {
-                return Err(Control::Error(ShellError::new(
-                    ErrorKind::Undefined,
-                    span,
-                    "HOME environment variable is not set",
-                    alloc,
-                )));
-            }
-        }
+        resolve_path(cwd.as_ref(), "~", home, span, alloc)?
     };
 
     let ans = eval.request(Request::ChangeDir { path: target }, span)?;
@@ -2250,7 +2219,7 @@ fn builtin_open<'a>(
     let raw_path = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.share();
     let home = eval.state().get_env("HOME");
-    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home, alloc);
+    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home, *s, alloc)?;
     let path_for_sniff = path.clone();
     let ans = eval.request(Request::ReadFile { path }, span)?;
     let Answer::FileBytes(bytes) = ans else {
@@ -2337,7 +2306,7 @@ fn builtin_save<'a>(
     let raw_path = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.share();
     let home = eval.state().get_env("HOME");
-    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home, alloc);
+    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home, *s, alloc)?;
     let ext = ext_lowercase(path.as_str(), alloc);
 
     let bytes = match &input {
@@ -2398,7 +2367,7 @@ fn resolve_arg_path<'a>(
     let raw = require_string(val, "path", span, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.as_ref();
     let home = eval.state().get_env("HOME");
-    let path = resolve_path(cwd, raw.as_str(), home, alloc);
+    let path = resolve_path(cwd, raw.as_str(), home, span, alloc)?;
     eval.charge_bytes(path.len(), span)?;
     Ok(path)
 }
@@ -2719,8 +2688,8 @@ fn builtin_where<'a>(
         }
     } else if pos_exprs.len() == 3 {
         let op_val = eval.eval_expr(pos_exprs[1], Value::Nothing)?;
-        let op_word = value_as_word(&op_val, alloc)
-            .ok_or_else(|| type_err("expected comparison operator in `where`", pos_exprs[1].span, alloc))?;
+        let op_word = require_string(&op_val, "comparison operator in `where`", pos_exprs[1].span, alloc)
+            .map_err(Control::Error)?;
         let op = parse_binop_word(op_word.as_str())
             .ok_or_else(|| type_err("unknown comparison operator in `where`", pos_exprs[1].span, alloc))?;
         let rhs = eval.eval_expr(pos_exprs[2], Value::Nothing)?;
@@ -5163,7 +5132,7 @@ fn map_str_or_list<'a>(
     match input {
         Value::String(s) | Value::Path { path: s, .. } => f(s.as_ref(), alloc),
         Value::Output(o) => {
-            let s = o.stdout_string(alloc);
+            let s = o.try_stdout_string(span, alloc).map_err(Control::Error)?;
             f(s.as_str(), alloc)
         }
         Value::List(items) => {
@@ -5395,7 +5364,7 @@ fn builtin_lines<'a>(
     let text = match &input {
         Value::String(s) | Value::Path { path: s, .. } => s.as_ref(),
         Value::Output(o) => {
-            owned = o.stdout_string(alloc);
+            owned = o.try_stdout_string(span, alloc).map_err(Control::Error)?;
             owned.as_str()
         }
         Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
@@ -5429,7 +5398,7 @@ fn builtin_split_row<'a>(
     let text = match &input {
         Value::String(s) | Value::Path { path: s, .. } => s.as_ref(),
         Value::Output(o) => {
-            owned = o.stdout_string(alloc);
+            owned = o.try_stdout_string(span, alloc).map_err(Control::Error)?;
             owned.as_str()
         }
         Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
@@ -5485,7 +5454,7 @@ fn builtin_split_column<'a>(
                 if lines.len() >= crate::MAX_ITEMS {
                     return Err(Control::Error(budget_err(span, "too many split rows", alloc)));
                 }
-                lines.push(element.to_display_string(alloc));
+                lines.push(element.try_display_string(span, alloc).map_err(Control::Error)?);
             }
         }
         other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
@@ -5680,7 +5649,7 @@ fn builtin_parse<'a>(
         Value::List(items) => {
             for element in items.iter() {
                 eval.charge(1, span)?;
-                let line = element.to_display_string(alloc);
+                let line = element.try_display_string(span, alloc).map_err(Control::Error)?;
                 eval.charge_cells(width, 1, span)?;
                 eval.charge_bytes(pattern.len(), span)?;
                 attempts = attempts.checked_sub(1).ok_or_else(|| {
@@ -5960,7 +5929,7 @@ fn convert_into_scalar<'a>(
                 | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
                 | Value::Range(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
                 | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
-                let s = other.to_display_string(alloc);
+                let s = other.try_display_string(span, alloc).map_err(Control::Error)?;
                 Ok(Value::string(s.as_str(), alloc))
             }
         },
@@ -6140,7 +6109,7 @@ fn builtin_to<'a>(
 fn builtin_from<'a>(
     eval: &mut Evaluator<'a, '_>,
     sub: &str,
-    args: EvalArgs<'a>,
+    mut args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
 ) -> Result<Value<'a>, Control<'a>> {
@@ -6177,7 +6146,7 @@ fn builtin_from<'a>(
                     ))
                 })?,
                 Value::Output(o) => {
-                    owned_out = o.stdout_string(alloc);
+                    owned_out = o.try_stdout_string(span, alloc).map_err(Control::Error)?;
                     owned_out.as_str()
                 }
                 other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
@@ -6195,10 +6164,20 @@ fn builtin_from<'a>(
         }
         "csv" => {
             let no_headers = args.has_flag("noheaders", "n");
-            let sep = match args.flag_value("separator", "s") {
+            let sep = match args.take_flag_value("separator", "s") {
                 Some(v) => {
-                    let s = require_string(v, "--separator", span, alloc).map_err(Control::Error)?;
-                    s.as_str().chars().next().unwrap_or(',')
+                    let s = require_string(&v, "--separator", span, alloc).map_err(Control::Error)?;
+                    let mut chars = s.as_str().chars();
+                    let Some(ch) = chars.next() else {
+                        return Err(type_err("empty CSV separator", span, alloc));
+                    };
+                    if chars.next().is_some() || matches!(ch, '"' | '\r' | '\n' | '\0') {
+                        return Err(type_err("expected one CSV separator other than quote, CR, LF or NUL", span, alloc));
+                    }
+                    ch
+                }
+                None if args.has_flag("separator", "s") => {
+                    return Err(type_err("missing CSV separator", span, alloc));
                 }
                 None => ',',
             };
@@ -6214,7 +6193,7 @@ fn builtin_from<'a>(
                     ))
                 })?,
                 Value::Output(o) => {
-                    owned_out = o.stdout_string(alloc);
+                    owned_out = o.try_stdout_string(span, alloc).map_err(Control::Error)?;
                     owned_out.as_str()
                 }
                 other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)

@@ -22,6 +22,24 @@
       "files": [
         "crates/blaze-shell-config/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Keep control characters and shell syntax out of verbatim completions.",
+      "mechanism": "Reject decoded controls and line separators in prompt and editor text. Accept only single-word flag and subcommand names.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P2",
+      "summary": "Match project directories without trimming significant spaces.",
+      "mechanism": "Normalize trailing slashes only and distinguish a missing home directory from the filesystem root when expanding ~/ rules.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -32,6 +50,7 @@
   },
   "conclusions": [
     "H40 added regression coverage for retained buffers and the distinction between TOML dates and quoted command strings (#3898).",
-    "H190 verified the TOML limits of 64 levels and 64 MiB. No P0 or P1 findings remain."
+    "H190 verified the TOML limits of 64 levels and 64 MiB. No P0 or P1 findings remain.",
+    "H217 reviewed decoded TOML text, project matching and Stage-0 syntax by inspection."
   ]
 }

@@ -11,7 +11,6 @@
 //! - Errors automatically roll back `EngineState` transactionally to the pre-line snapshot.
 
 use core::cmp::Ordering;
-use core::fmt::Write as _;
 
 use blaze_own::cap::{String, Vec};
 use blaze_own::{ARc, Alloc, Rc, Share};
@@ -28,7 +27,7 @@ use crate::builtins::{
 };
 use crate::error::{ErrorKind, ShellError};
 use crate::persist::{PMap, PVec};
-use crate::protocol::{Answer, EvalOutcome, ExternalMode, ExternalResult, Request, Step, StreamChunk};
+use crate::protocol::{Answer, EvalOutcome, ExternalMode, ExternalResult, FsOp, Request, Step, StreamChunk};
 use crate::span::Span;
 use crate::state::{DefData, EngineState, VarSlot};
 use crate::value::{
@@ -488,6 +487,32 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         span: Span,
     ) -> Result<Answer<'a>, Control<'a>> {
         self.charge(1, span)?;
+        // Validate the final OS strings, including interpolations and inherited
+        // state. Binary stdin and file contents may contain arbitrary bytes.
+        let invalid = match &req {
+            Request::ReadDir { path, .. } | Request::Stat { path }
+            | Request::ReadFile { path } | Request::WriteFile { path, .. }
+            | Request::ChangeDir { path } | Request::Which { name: path }
+            | Request::EvalRust { cwd: path, .. }
+            | Request::FsOp(FsOp::Rm { path, .. } | FsOp::Mkdir { path, .. } | FsOp::Touch { path }) => {
+                path.as_str().contains('\0')
+            }
+            Request::FsOp(FsOp::Cp { src, dst, .. } | FsOp::Mv { src, dst }) => {
+                src.as_str().contains('\0') || dst.as_str().contains('\0')
+            }
+            Request::SpawnExternal { program, args, cwd, env, .. } => {
+                program.as_str().contains('\0') || cwd.as_str().contains('\0')
+                    || args.iter().any(|arg| arg.as_str().contains('\0'))
+                    || env.iter().any(|(key, value)| invalid_env_pair(key.as_ref(), value.as_ref()))
+            }
+            Request::Now | Request::Sleep { .. } | Request::SysInfo
+            | Request::ProcessList | Request::ForkSession { .. } => false,
+        };
+        if invalid {
+            return Err(Control::Error(ShellError::new(
+                ErrorKind::Format, span, "embedded NUL in OS string or invalid environment name", self.alloc,
+            )));
+        }
         let answers = self.answers;
         if let Some((answer, failure_code, bytes)) = answers.get(self.answer_cursor) {
             self.answer_cursor += 1;
@@ -788,13 +813,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     )));
                 }
                 let new_text = match op {
-                    AssignOp::Set => rhs.to_display_string(alloc),
+                    AssignOp::Set => rhs.try_display_string(span, alloc).map_err(Control::Error)?,
                     AssignOp::AddSet | AssignOp::AppendSet => {
                         let current = self.state.get_env(key.as_ref()).unwrap_or("");
                         let mut s = Scoped::new(with alloc = alloc { String::from_str(current) }, alloc);
-                        rhs.format_cell(&mut s).map_err(|_| Control::Error(ShellError::new(
-                            ErrorKind::Format, span, "cannot format environment value", alloc,
-                        )))?;
+                        let suffix = rhs.try_display_string(span, alloc).map_err(Control::Error)?;
+                        with alloc = alloc { s.push_str(suffix.as_str()); }
                         s
                     }
                     AssignOp::SubSet | AssignOp::MulSet | AssignOp::DivSet => {
@@ -807,6 +831,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     }
                 };
                 self.charge_bytes(new_text.len(), span)?;
+                if invalid_env_pair(key.as_ref(), new_text.as_str()) {
+                    return Err(Control::Error(ShellError::new(
+                        ErrorKind::Format, span, "invalid environment name or value", alloc,
+                    )));
+                }
                 self.state.set_env(key.as_ref(), new_text.as_str());
                 return Ok(());
             }
@@ -1036,9 +1065,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         InterpPart::Literal(lit) => with alloc = alloc { out.push_str(lit.as_ref()) },
                         InterpPart::Expr(e) => {
                             let v = self.eval_expr_inner(e, None, false)?;
-                            v.format_cell(&mut out).map_err(|_| Control::Error(ShellError::new(
-                                ErrorKind::Format, e.span, "cannot format interpolation", alloc,
-                            )))?;
+                            let text = v.try_display_string(e.span, alloc).map_err(Control::Error)?;
+                            with alloc = alloc { out.push_str(text.as_str()); }
                         }
                     }
                     if out.len() > MAX_BYTES {
@@ -2361,14 +2389,18 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             match arg {
                 CallArg::Positional(e) => {
                     let v = self.eval_expr_inner(e, None, false)?;
-                    let arg = with alloc = alloc { value_to_ext_arg(&v) };
+                    let arg = with alloc = alloc { value_to_ext_arg(&v, e.span) }?;
                     self.charge_bytes(arg.len(), e.span)?;
                     with alloc = alloc { ext_args.push(arg); }
                 }
                 CallArg::Flag { name, short, value, .. } => {
-                    self.charge_bytes(name.len().saturating_add(2), call.head_span)?;
+                    let prefix = if *short { "-" } else { "--" };
+                    let flag_bytes = prefix.len().saturating_add(name.len());
+                    if value.is_none() {
+                        self.charge_bytes(flag_bytes, call.head_span)?;
+                    }
                     let mut flag = with alloc = alloc {
-                        let mut flag = Scoped::new(String::from_str(if *short { "-" } else { "--" }), alloc);
+                        let mut flag = Scoped::new(String::from_str(prefix), alloc);
                         flag.push_str(name.as_ref());
                         flag
                     };
@@ -2376,8 +2408,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     // argument remains positional, including after an alias expansion.
                     if let Some(ve) = value {
                         let v = self.eval_expr_inner(ve, None, false)?;
-                        let arg = with alloc = alloc { value_to_ext_arg(&v) };
-                        self.charge_bytes(arg.len(), ve.span)?;
+                        let arg = with alloc = alloc { value_to_ext_arg(&v, ve.span) }?;
+                        self.charge_bytes(flag_bytes.saturating_add(1).saturating_add(arg.len()), ve.span)?;
                         with alloc = alloc {
                             flag.push('=');
                             flag.push_str(arg.as_str());
@@ -2414,6 +2446,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         self.charge_cells(self.state.env.len(), 1, call.head_span)?;
         let mut env_pairs = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.env.len()) }, alloc);
         with alloc = alloc { self.state.env.collect_entries(&mut env_pairs); }
+        let env_bytes = env_pairs.iter().fold(0usize, |n, (key, value)| {
+            n.saturating_add(key.len()).saturating_add(value.len())
+        });
+        self.charge_bytes(env_bytes, call.head_span)?;
         env_pairs.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
 
         // The PTY consumes terminal input. A pipeline must deliver its own stdin,
@@ -2741,24 +2777,17 @@ fn concat_text<'a>(left: &str, right: &str) -> Value<'a> using alloc: Alloc<'a> 
     Value::string(out.as_str(), alloc)
 }
 
-fn value_to_ext_arg<'a>(v: &Value<'a>) -> Scoped<'a, String> using alloc: Alloc<'a> {
+fn invalid_env_pair(key: &str, value: &str) -> bool {
+    key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0')
+}
+
+fn value_to_ext_arg<'a>(
+    v: &Value<'a>,
+    span: Span,
+) -> Result<Scoped<'a, String>, Control<'a>> using alloc: Alloc<'a> {
     match v {
-        Value::CellPath(path) => {
-            let mut out = Scoped::new(String::new(), alloc);
-            for (i, m) in path.iter().enumerate() {
-                if i > 0 {
-                    out.push('.');
-                }
-                match m {
-                    PathMember::Field { name, .. } => out.push_str(name.as_ref()),
-                    PathMember::Index { index, .. } => {
-                        let _ = write!(out, "{index}");
-                    }
-                }
-            }
-            out
-        }
-        other => other.to_display_string(alloc),
+        Value::CellPath(_) => crate::builtins::require_string(v, "argument", span, alloc).map_err(Control::Error),
+        other => other.try_display_string(span, alloc).map_err(Control::Error),
     }
 }
 
@@ -2888,68 +2917,38 @@ fn match_pattern_str<'a>(
 
     let mut chars = Scoped::new(Vec::new(), alloc);
     chars.extend_from_iter(text.chars());
-    for branch in split_unescaped_pipes(pat) {
-        if match_regex_branch(chars.as_slice(), branch, span)? {
-            return Ok(true);
+    let mut pattern = Scoped::new(Vec::new(), alloc);
+    pattern.extend_from_iter(pat.chars());
+    let mut rest = pattern.as_slice();
+    let mut matched = false;
+    loop {
+        // Only the parser knows whether a pipe is escaped or inside a class.
+        // Parse every branch so malformed suffixes always report an error.
+        let (hit, used) = match_regex_branch(chars.as_slice(), rest, span)?;
+        matched |= hit;
+        if used == rest.len() {
+            return Ok(matched);
         }
+        rest = &rest[used + 1..];
     }
-    Ok(false)
-}
-
-fn split_unescaped_pipes(pat: &str) -> impl Iterator<Item = &str> {
-    let mut in_class = false;
-    let mut escaped = false;
-    pat.split(move |ch| {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '[' {
-            in_class = true;
-        } else if ch == ']' {
-            in_class = false;
-        } else if ch == '|' && !in_class {
-            return true;
-        }
-        false
-    })
 }
 
 fn match_regex_branch<'a>(
     text: &[char],
-    branch: &str,
+    bchars: &[char],
     span: Span,
-) -> Result<bool, Control<'a>> using alloc: Alloc<'a> {
-    let mut bchars = Scoped::new(Vec::new(), alloc);
-    bchars.extend_from_iter(branch.chars());
-    let mut at = 0usize;
-    let anchored_start = if bchars.first() == Some(&'^') {
-        at = 1;
-        true
-    } else {
-        false
-    };
-    let mut end_len = bchars.len();
-    let anchored_end = if end_len > at && bchars[end_len - 1] == '$' {
-        // Count preceding backslashes to ensure `$` is unescaped.
-        let mut bs = 0usize;
-        let mut k = end_len - 1;
-        while k > at && bchars[k - 1] == '\\' {
-            bs += 1;
-            k -= 1;
-        }
-        if bs % 2 == 0 {
-            end_len -= 1;
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
+) -> Result<(bool, usize), Control<'a>> using alloc: Alloc<'a> {
+    let anchored_start = bchars.first() == Some(&'^');
+    let mut at = if anchored_start { 1 } else { 0 };
+    let end_len = bchars.len();
+    let mut anchored_end = false;
     let mut terms = Scoped::new(Vec::new(), alloc);
-    while at < end_len {
+    while at < end_len && bchars[at] != '|' {
+        if bchars[at] == '$' && (at + 1 == end_len || bchars[at + 1] == '|') {
+            anchored_end = true;
+            at += 1;
+            break;
+        }
         let atom = match bchars[at] {
             '.' => {
                 at += 1;
@@ -2989,6 +2988,26 @@ fn match_regex_branch<'a>(
                     false
                 };
                 let mut ranges = Scoped::new(Vec::new(), alloc);
+                let endpoint = |pos: &mut usize| -> Result<char, Control<'a>> {
+                    let c = bchars[*pos];
+                    *pos += 1;
+                    if c != '\\' {
+                        return Ok(c);
+                    }
+                    if *pos == end_len {
+                        return Err(Control::Error(ShellError::new(
+                            ErrorKind::Format, span, "trailing backslash in character class", alloc,
+                        )));
+                    }
+                    let escaped = bchars[*pos];
+                    *pos += 1;
+                    Ok(match escaped {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        other => other,
+                    })
+                };
                 let mut closed = false;
                 while at < end_len {
                     if bchars[at] == ']' && !ranges.is_empty() {
@@ -2996,11 +3015,15 @@ fn match_regex_branch<'a>(
                         closed = true;
                         break;
                     }
-                    let lo = bchars[at];
-                    at += 1;
+                    let lo = endpoint(&mut at)?;
                     if at + 1 < end_len && bchars[at] == '-' && bchars[at + 1] != ']' {
-                        let hi = bchars[at + 1];
-                        at += 2;
+                        at += 1;
+                        let hi = endpoint(&mut at)?;
+                        if lo > hi {
+                            return Err(Control::Error(ShellError::new(
+                                ErrorKind::Format, span, "reversed range in character class", alloc,
+                            )));
+                        }
                         ranges.push((lo, hi));
                     } else {
                         ranges.push((lo, lo));
@@ -3044,7 +3067,7 @@ fn match_regex_branch<'a>(
         terms.push(RegexTerm { atom, quant });
     }
 
-    Ok(dp_match(text, terms.as_slice(), anchored_start, anchored_end))
+    Ok((dp_match(text, terms.as_slice(), anchored_start, anchored_end), at))
 }
 
 /// Advance all possible match starts together, reusing two rows per branch.

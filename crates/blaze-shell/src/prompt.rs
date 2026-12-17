@@ -1427,12 +1427,14 @@ fn commit_authors(cwd: &str) -> impl FnMut(&str, &str, i64) -> blaze_sh::Value<'
 /// are passed). Returns structured typed `blaze_sh::Value` tables with IntelliJ SVG file icons,
 /// proportional byte size bars, hover file previews, and clickable header sorting!
 pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'static>> {
-    let trimmed = src.trim();
-    // Respect `^git ...` explicit external escape hatch and pipelines/redirections handled by blaze-sh.
-    if trimmed.starts_with('^') || trimmed.contains('|') || trimmed.contains(';') || trimmed.contains('>') {
+    // Only plain words can be split here. Leave quoting, expansion, redirections,
+    // comments and statement boundaries to blaze-sh, including for `git blame`.
+    if !src.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'-' | b'_' | b'.' | b'/')
+    }) {
         return None;
     }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let parts: Vec<&str> = src.split_ascii_whitespace().collect();
     let cmd = parts.first().copied()?;
     if cmd != "git" && cmd != "bgit" {
         return None;

@@ -36,6 +36,39 @@
         "crates/blaze-cli-spec/src/help_doc.rs",
         "crates/blaze-cli-spec/src/remote.rs"
       ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Prevent provider text from injecting shell syntax or malformed Unicode into completions.",
+      "mechanism": "Reject unsafe names, path segments and unmatched surrogate escapes, build GitHub URLs from validated names, normalize control characters in displayed fields and exclude quoted local paths from remote queries.",
+      "files": [
+        "crates/blaze-cli-spec/src/remote.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Keep shell syntax and terminal controls out of completion names, cache records and clickable help.",
+      "mechanism": "Validate literal names in Fish, cache and help parsing, share CSI and OSC stripping, and apply the help exclusion list to executable basenames.",
+      "files": [
+        "crates/blaze-cli-spec/src/codec.rs",
+        "crates/blaze-cli-spec/src/help_doc.rs",
+        "crates/blaze-cli-spec/src/help_parser.rs",
+        "crates/blaze-cli-spec/src/lib.rs",
+        "crates/blaze-cli-spec/src/man_parser.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P2",
+      "summary": "Keep command context from crossing background and line separators.",
+      "mechanism": "Split unquoted background commands while preserving redirections, reset explanations at newlines and reject compound direct-help invocations.",
+      "files": [
+        "crates/blaze-cli-spec/src/explain.rs",
+        "crates/blaze-cli-spec/src/help_doc.rs",
+        "crates/blaze-cli-spec/src/remote.rs"
+      ]
     }
   ],
   "open": [],
@@ -46,6 +79,7 @@
   },
   "conclusions": [
     "The v2 cache regression checks every truncated prefix, including cuts between complete rows (#3898).",
-    "H190 verified the 64-level JSON recursion cap. No P0 or P1 findings remain."
+    "H190 verified the 64-level JSON recursion cap. No P0 or P1 findings remain.",
+    "H217 reviewed completion boundaries, Unicode and controls. No owned descriptors, child processes or targeted Stage-0 constructs were found."
   ]
 }

@@ -73,6 +73,8 @@
     "Walsh selection remains O(n log U) via <=64 linear passes per rank with zero quadratic storage (#3894).",
     "Empty-input guards, zero-duration rejection, total-order sorting, #![no_std], #![forbid(unsafe_code)], and Stage-0 compatibility verified (#3894).",
     "H108 cross-crate seam audit verified blaze-bench <-> blaze-meter <-> blaze-sysmon unit, overflow, and finiteness contracts (#3989). Out-of-scope follow-up in blaze-std/src/telemetry/report.rs: use saturating_add when combining worker wait counters before Waited::gathered.",
-    "H190 covered calibration and square root arithmetic. No P0 or P1 findings remain."
+    "H190 covered calibration and square root arithmetic. No P0 or P1 findings remain.",
+    "Known P2 limitation in stats.rs: standalone wilcoxon_signed_rank considers only the first 2,048 samples.",
+    "H217 static audit found no child or descriptor ownership and no targeted Stage-0 syntax. Native clock calls read counters only."
   ]
 }

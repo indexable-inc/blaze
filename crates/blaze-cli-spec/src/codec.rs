@@ -71,8 +71,8 @@ pub fn decode_cache_in<'a>(
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Help, alloc);
     with alloc = alloc {
         for line in lines {
-            // The encoder replaces carriage returns in every field.
-            if line.contains('\r') {
+            // Only separators may contain control characters.
+            if line.chars().any(|ch| ch.is_control() && ch != '\t') {
                 return None;
             }
             let mut parts = line.split('\t');
@@ -82,7 +82,10 @@ pub fn decode_cache_in<'a>(
                     let short = parts.next()?;
                     let hint = parts.next()?;
                     let desc = parts.next()?;
-                    if parts.next().is_some() || (long.is_empty() && short.is_empty()) {
+                    if parts.next().is_some() || (long.is_empty() && short.is_empty())
+                        || (!long.is_empty() && !crate::literal_name(long))
+                        || (!short.is_empty() && short != "-?" && !crate::literal_name(short))
+                    {
                         return None;
                     }
                     spec.flags.push(FlagSpec {
@@ -95,7 +98,7 @@ pub fn decode_cache_in<'a>(
                 Some("S") => {
                     let name = parts.next()?;
                     let desc = parts.next()?;
-                    if parts.next().is_some() || name.is_empty() {
+                    if parts.next().is_some() || !crate::literal_name(name) {
                         return None;
                     }
                     spec.subcommands.push(SubcommandSpec {
@@ -112,7 +115,7 @@ pub fn decode_cache_in<'a>(
 
 fn push_sanitized(out: &mut String, s: &str) using alloc: Alloc<'_> {
     for ch in s.chars() {
-        if matches!(ch, '\t' | '\n' | '\r') {
+        if ch.is_control() {
             out.push(' ');
         } else {
             out.push(ch);
@@ -151,6 +154,8 @@ mod tests {
             "v2\t0\t0\nS\tshow\nE\n",
             "v2\t0\t0\nS\tshow\t\textra\nE\n",
             "v2\t0\t0\nS\tshow\tShow it\r\nE\n",
+            "v2\t0\t0\nS\tshow\t\x1b[2J\nE\n",
+            "v2\t0\t0\nS\tshow\u{85}\tdesc\nE\n",
             "v2\t0\t0\nF\t\t\t\tmissing name\nE\n",
             "v2\t0\t0\nS\t\tmissing name\nE\n",
             "v2\t0\t0\nX\tshow\t\nE\n",

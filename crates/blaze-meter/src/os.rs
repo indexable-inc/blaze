@@ -93,28 +93,38 @@ pub(crate) fn process() -> Process {
 mod perf {
     use core::cell::Cell;
 
+    use blaze_sys::Errno;
+    use blaze_sys::linux::{PerfCounters, perf_counters_open, perf_counters_read};
+
     use crate::{Reading, Why};
 
-    /// This thread's perf group: None before its first snapshot, then its leader's descriptor
-    /// (which can be 0) or the reason it was refused, so it is asked once a thread. The
-    /// descriptors are this thread's for its life: a thread-local has no destructor here (the
-    /// allocator reaches these cells), so a thread's two descriptors close with the process.
+    /// Keep both owners together so a failed read closes the entire group. A successful
+    /// group still lives until process exit: native thread locals have no exit destructor.
     #[thread_local]
-    static GROUP: Cell<Option<Result<blaze_sys::Fd, blaze_sys::Errno>>> = Cell::new(None);
+    static GROUP: Cell<Option<Result<PerfCounters, Errno>>> = Cell::new(None);
 
     pub(super) fn read() -> (Reading, Reading) {
-        let group = GROUP.get().unwrap_or_else(|| {
-            let opened = blaze_sys::linux::perf_counters_open().map(|counters| {
-                // Keep both descriptors open. Only the leader is read.
-                let _member = counters.cycles.into_raw();
-                blaze_sys::Fd::new(counters.instructions.into_raw())
-            });
-            GROUP.set(Some(opened));
-            opened
+        let group = GROUP.take().unwrap_or_else(|| loop {
+            match perf_counters_open() {
+                Err(Errno::Intr) => {}
+                Err(errno) => break Err(errno),
+                Ok(counters) => break Ok(counters),
+            }
         });
-        match group.and_then(blaze_sys::linux::perf_counters_read) {
-            Ok((instructions, cycles)) => (Reading::Got(instructions), Reading::Got(cycles)),
+        let counts = group.and_then(|counters| loop {
+            match perf_counters_read(counters.instructions.fd()) {
+                Err(Errno::Intr) => {}
+                Err(errno) => break Err(errno),
+                Ok(pair) => break Ok((counters, pair)),
+            }
+        });
+        match counts {
+            Ok((counters, (instructions, cycles))) => {
+                GROUP.set(Some(Ok(counters)));
+                (Reading::Got(instructions), Reading::Got(cycles))
+            }
             Err(errno) => {
+                GROUP.set(Some(Err(errno)));
                 let why = Reading::Unavailable(Why::Refused(errno.name()));
                 (why, why)
             }

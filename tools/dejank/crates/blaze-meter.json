@@ -25,6 +25,15 @@
         "crates/blaze-meter/src/lib.rs",
         "crates/blaze-meter/src/print.rs"
       ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Close the Linux perf group on a permanent read failure.",
+      "mechanism": "Retain both owned descriptors, retry interrupted opens and reads, and cache the errno while dropping the group on other read failures.",
+      "files": [
+        "crates/blaze-meter/src/os.rs"
+      ]
     }
   ],
   "open": [
@@ -45,6 +54,7 @@
   },
   "conclusions": [
     "System counter deltas saturate, percentage divisors are guarded, perf errors remain typed, and Stage-0 compatibility is verified (#3894).",
-    "H190 reviewed narrowing conversions in measurement and reporting. No P0 or P1 findings remain."
+    "H190 reviewed narrowing conversions in measurement and reporting. No P0 or P1 findings remain.",
+    "H217 found no targeted Stage-0 constructs or shell execution. Linux perf opens both descriptors with CLOEXEC. Successful groups remain open after thread exit until process exit because native thread locals lack destructors. The earlier P2 limitation remains: live wait and lock rows use modular deltas, so reports cannot reconstruct a full counter wrap within one interval."
   ]
 }
