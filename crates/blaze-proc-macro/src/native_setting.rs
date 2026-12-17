@@ -1233,7 +1233,7 @@ fn hash_pinned_tree(
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "link leaves pinned sysroot"));
                 }
                 sha.update(b"L");
-                sha.update(fs::read_link(path)?.as_os_str().as_encoded_bytes());
+                sha.update(crate::sandbox::os_bytes(fs::read_link(path)?.as_os_str()));
                 sha.update(&[0]);
             }
             SysrootEntryKind::Other => return Err(io::Error::new(io::ErrorKind::InvalidInput, "special file in pinned sysroot")),

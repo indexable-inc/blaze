@@ -363,7 +363,7 @@ fn private_dir(package: &str, dir: &Path) -> Result<u32, ScriptError> {
         }
         #[cfg(target_os = "macos")]
         {
-            let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| ScriptError {
+            let cpath = std::ffi::CString::new(crate::sandbox::os_bytes(dir.as_os_str())).map_err(|_| ScriptError {
                 package: package.to_owned(),
                 why: ScriptWhy::Load(format!("{}: path contains NUL", dir.display())),
             })?;
@@ -524,7 +524,7 @@ impl ScriptRuntime {
         // Direct facts cover the full live checkout and executable permissions.
         let mut run = blaze_ids::Hasher::new("blaze direct native build script 5");
         match &script.tree {
-            Tree::Dir(root) => { run.part(b"workspace").part(root.path().as_os_str().as_encoded_bytes()); }
+            Tree::Dir(root) => { run.part(b"workspace").part(crate::sandbox::os_bytes(root.path().as_os_str())); }
             Tree::Mem { files, .. } => {
                 let mut tree = blaze_ids::Hasher::new("blaze direct materialized package 1");
                 for (path, bytes) in files.iter() {
@@ -833,7 +833,7 @@ pub(crate) fn direct_answer(
             Err(e) => return Err(io(e)),
         }
         let target = fs::read_link(&path).map_err(io)?;
-        return Ok((ContentId::of("blaze direct link", target.as_os_str().as_encoded_bytes()), None));
+        return Ok((ContentId::of("blaze direct link", crate::sandbox::os_bytes(target.as_os_str())), None));
     }
     if kind.is_dir() {
         if fs::canonicalize(&path).map_err(io)? != path {
@@ -844,16 +844,17 @@ pub(crate) fn direct_answer(
             if listing.len() == remaining {
                 return Err(ScriptWhy::Load(format!("workspace exceeds READS_CAP under {}", path.display())));
             }
-            let name = entry.map_err(io)?.file_name().into_string()
-                .map_err(|name| ScriptWhy::Load(format!("non-UTF-8 entry {name:?} in {}", path.display())))?;
-            enqueue(if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") });
-            listing.push(name);
+            listing.push(entry.map_err(io)?.file_name());
         }
         // Each child's own domain identifies its kind.
         listing.sort_unstable();
         let mut names = blaze_ids::Hasher::new("blaze direct directory");
         for name in listing {
+            // Discovery order also determines which invalid path is reported first.
+            let name = name.into_string()
+                .map_err(|name| ScriptWhy::Load(format!("non-UTF-8 entry {name:?} in {}", path.display())))?;
             names.update(name.as_bytes()).update(&[0]);
+            enqueue(if rel.is_empty() { name } else { format!("{rel}/{name}") });
         }
         return Ok((names.finish(), None));
     }

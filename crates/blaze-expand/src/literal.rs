@@ -364,8 +364,15 @@ pub(crate) fn concat_piece(
         }
         LitKind::Integer => {
             let value = integer_value(body)?;
-            let digits = value.checked_ilog10().map_or(1, |n| n + 1);
-            out.check_output(digits as usize + usize::from(negative)).map_err(|_| LitError::OutputTooLarge)?;
+            // Reserve the whole spelling before writing the sign. Even u128::MAX
+            // takes only 39 digits, and zero still needs one.
+            let mut digits = 1usize;
+            let mut rest = value;
+            while rest >= 10 {
+                rest /= 10;
+                digits += 1;
+            }
+            out.check_output(digits + usize::from(negative)).map_err(|_| LitError::OutputTooLarge)?;
             if negative {
                 out.push_str("-");
             }

@@ -330,7 +330,9 @@ impl ConfinedWorker {
             Ok((tag, payload)) => match WorkerTag::from_byte(tag) {
                 Some(WorkerTag::ReadyOk) if payload.is_empty() => Ok(worker),
                 Some(WorkerTag::ReadyErr) => {
-                    let msg = String::from_utf8_lossy(&payload).into_owned();
+                    let msg = String::from_utf8(payload).unwrap_or_else(|error| {
+                        format!("invalid UTF-8 in worker ReadyErr: {}", error.utf8_error())
+                    });
                     let status = worker.reap_after_failure(&mut stderr_tail);
                     Err(SandboxError::Init {
                         module: module.to_owned(),
@@ -789,7 +791,16 @@ impl ConfinedWorkerPool {
                     break;
                 }
                 WorkerTag::ExpandDonePanic => {
-                    let msg = String::from_utf8_lossy(&req).into_owned();
+                    let msg = match String::from_utf8(req) {
+                        Ok(msg) => msg,
+                        Err(error) => {
+                            call_ctx.stop.get_or_insert_with(|| {
+                                Stop(format!("invalid UTF-8 in worker ExpandDonePanic: {}", error.utf8_error()))
+                            });
+                            let _ = worker.reap_after_failure(&mut stderr_tail);
+                            break;
+                        }
+                    };
                     call_result = Err(Box::new(msg));
                     clean_done = true;
                     break;
@@ -1209,7 +1220,18 @@ fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()
         return Err(());
     }
     let tag = HostTag::from_byte(tag[0]).ok_or(())?;
-    let mut payload = vec![0u8; body_len - 1];
+    let len = body_len - 1;
+    let valid = match tag {
+        // Export index, three global spans and one or two stream handles, all u32.
+        HostTag::Expand => matches!(len, 20 | 24),
+        HostTag::Shutdown | HostTag::Abort | HostTag::OutputAck => len == 0,
+        HostTag::DispatchReply | HostTag::EnvVarReply | HostTag::CurrentDirReply
+        | HostTag::ComptimeFrameReply => len != 0,
+    };
+    if !valid {
+        return Err(());
+    }
+    let mut payload = vec![0u8; len];
     if !worker_read_exact(fd, &mut payload)? {
         return Err(());
     }
@@ -1315,11 +1337,7 @@ unsafe extern "C" fn worker_cb_output(ctx_ptr: *mut u8, bytes: *const u8, len: u
         ctx.aborted = true;
         return;
     };
-    if let Some(ack) = ctx.request(WorkerTag::Output, slice, HostTag::OutputAck) {
-        if !ack.is_empty() {
-            ctx.aborted = true;
-        }
-    }
+    let _ = ctx.request(WorkerTag::Output, slice, HostTag::OutputAck);
 }
 
 #[cfg(unix)]
@@ -1507,11 +1525,14 @@ pub fn run_worker_main() -> i32 {
         match frame {
             (HostTag::Shutdown, _) | (HostTag::Abort, _) => return 0,
             (HostTag::Expand, payload) => {
-                if payload.len() < 4 {
-                    return 1;
-                }
-                let index = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let mut reader = crate::wire::Reader::new(&payload);
+                let Ok(index) = reader.u32() else { return 1 };
                 let input = &payload[4..];
+                while !reader.is_empty() {
+                    if reader.handle().is_err() {
+                        return 1;
+                    }
+                }
                 let mut call_ctx = WorkerCallCtx {
                     fd,
                     reply_buf: Vec::new(),
@@ -1607,6 +1628,28 @@ mod tests {
         }
         assert!(ctx.aborted);
         assert_eq!(dst, [0, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_checks_payload_lengths_before_dispatch() {
+        use std::{io::Write as _, os::fd::AsRawFd as _, os::unix::net::UnixStream};
+        let accepts = |tag: HostTag, payload: &[u8]| {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&encode_frame(tag as u8, payload).unwrap()).unwrap();
+            drop(writer);
+            matches!(worker_read_frame(blaze_sys::Fd::new(reader.as_raw_fd())), Ok(Some(_)))
+        };
+        for tag in [HostTag::Shutdown, HostTag::Abort, HostTag::OutputAck] {
+            assert!(accepts(tag, &[]));
+            assert!(!accepts(tag, &[0]));
+        }
+        assert!(!accepts(HostTag::DispatchReply, &[]));
+        assert!(accepts(HostTag::DispatchReply, &[0]));
+        let binary = [1u8; 25];
+        for len in 0..=25 {
+            assert_eq!(accepts(HostTag::Expand, &binary[..len]), matches!(len, 20 | 24));
+        }
     }
 
     #[cfg(unix)]

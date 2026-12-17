@@ -2034,7 +2034,7 @@ pub fn run_traced_inproc<'a>(
 
     #[cfg(target_os = "macos")]
     for checked in [parent, path] {
-        let name = std::ffi::CString::new(checked.as_os_str().as_encoded_bytes())
+        let name = std::ffi::CString::new(crate::sandbox::os_bytes(checked.as_os_str()))
             .map_err(|error| fail(format!("{}: {error}", checked.display())))?;
         if blaze_sys::macos::has_extended_acl(&name)
             .map_err(|error| fail(format!("{}: ACL check failed (errno {})", checked.display(), error.raw())))?

@@ -158,6 +158,17 @@
         "crates/blaze-expand/src/rules/mod.rs",
         "crates/blaze-expand/src/tokens.rs"
       ]
+    },
+    {
+      "lane": "H290",
+      "severity": "P1",
+      "summary": "Stabilize derive contexts and recover separate lifetime name marks",
+      "mechanism": "Intern derive path contexts in source order before any call-site lookup. When the lexer gives a quote and a lifetime name one range, prefer a separate name mark and otherwise inherit the quote mark. Reserve decimal concat output by counting digits without checked_ilog10. Added in-source regression cases for reversed derive lookup and both lifetime mark layouts. Static review only, no compilation or test execution.",
+      "files": [
+        "crates/blaze-expand/src/item.rs",
+        "crates/blaze-expand/src/literal.rs",
+        "crates/blaze-expand/src/tokens.rs"
+      ]
     }
   ],
   "open": [],

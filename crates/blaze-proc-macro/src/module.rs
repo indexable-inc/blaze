@@ -382,7 +382,7 @@ fn walk_package_entries<'a>(
         for entry in read_dir(&folder).map_err(|e| io_err(&folder, e))? {
             let entry = entry.map_err(|e| io_err(&folder, e))?;
             let file_name = entry.file_name();
-            let raw_name = file_name.as_encoded_bytes();
+            let raw_name = crate::sandbox::os_bytes(&file_name);
             let path = entry.path();
             let kind = entry.file_type().map_err(|e| io_err(&path, e))?;
             let place = if relative.is_empty() { InPackage::Root } else { InPackage::Beneath };

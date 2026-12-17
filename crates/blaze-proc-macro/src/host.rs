@@ -133,6 +133,8 @@ pub enum RuntimeError {
     Linker(String),
     /// The native shared library could not be opened via `dlopen` or lacked required symbols via `dlsym`.
     Compile { module: String, why: String },
+    /// A concurrent loader already rendered the complete failure for this module.
+    PreviousLoad(String),
     /// A file of the module record could not be read or inspected.
     Io { path: PathBuf, error: std::io::Error },
     /// The module's folder or shared library can be written by group or others (or has a
@@ -156,6 +158,7 @@ impl core::fmt::Display for RuntimeError {
             RuntimeError::Engine(why) => write!(f, "the proc-macro runtime could not initialize: {why}"),
             RuntimeError::Linker(why) => write!(f, "the proc-macro host's calls could not be prepared: {why}"),
             RuntimeError::Compile { module, why } => write!(f, "the native module of {module} does not load: {why}"),
+            RuntimeError::PreviousLoad(message) => f.write_str(message),
             RuntimeError::Io { path, error } => write!(f, "{}: {error}", path.display()),
             RuntimeError::OpenStore { dir, mode } => {
                 write!(f, "{}: mode {mode:o} lets group or others write it (or owner mismatch), so no native module is loaded from it", dir.display())
@@ -664,7 +667,7 @@ impl Runtime {
             if let Some(outcome) = slot.result.get() {
                 return match outcome {
                     SlotOutcome::Ready(loaded) => Ok(loaded.share_arc()),
-                    SlotOutcome::Failed(why) => Err(RuntimeError::Compile { module: label(), why: why.clone() }),
+                    SlotOutcome::Failed(why) => Err(RuntimeError::PreviousLoad(why.clone())),
                 };
             }
             match blaze_core::wait::wait_shared("proc_macro.host.slot.done", &slot.state, 0, deadline, &clock) {
@@ -853,7 +856,7 @@ fn private_dir(dir: &Path) -> Result<u32, RuntimeError> {
         }
         #[cfg(target_os = "macos")]
         {
-            let cpath = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| RuntimeError::Io {
+            let cpath = CString::new(crate::sandbox::os_bytes(dir.as_os_str())).map_err(|_| RuntimeError::Io {
                 path: dir.to_owned(),
                 error: io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"),
             })?;
@@ -1433,6 +1436,14 @@ pub enum CallError {
 }
 
 impl CallError {
+    /// The client decodes one handle for expand1 and two for expand2.
+    pub(crate) fn check_kind(expected: blaze_expand::ProcKind, call: &ProcCall<'_>) -> Result<(), Self> {
+        if expected != call.kind {
+            return Err(Self::Failed(format!("a {:?} call targets a {expected:?} export", call.kind)));
+        }
+        Ok(())
+    }
+
     /// The error `blaze-expand` takes.
     pub fn host_error(&self) -> HostError {
         let why = match self {
@@ -1536,6 +1547,44 @@ impl Runtime {
         self.expand(loaded, export, call, edition, package, limits, alloc)
     }
 
+    fn prepare_call(
+        &self,
+        export: &Exported,
+        call: &ProcCall<'_>,
+        edition: Edition,
+        package: Arc<Package>,
+        limits: Limits,
+        mark: &mut crate::parts::Mark<'_>,
+    ) -> Result<(CallContext, Vec<u8>), CallError> {
+        CallError::check_kind(export.kind, call)?;
+        let mut run_input = Vec::new();
+        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| {
+            if let ServerError::Limit(limit) = error {
+                CallError::Limit { limit, why: error.to_string() }
+            } else {
+                CallError::Failed(format!("its input could not be served: {error}"))
+            }
+        })?;
+        mark.lap(Part::Serve);
+
+        let call_ctx = CallContext {
+            server,
+            sandbox: Sandbox::new(package),
+            output_limit: limits.output,
+            reply: Vec::new(),
+            comptime_reply: crate::guarded::guard(blaze_own::cap::Vec::new(), self.heap.alloc()),
+            output: None,
+            stop: None,
+            server_error: None,
+            over_output: false,
+            requests: 0,
+            clock: self.parts.clock(),
+            bridge_nanos: 0,
+        };
+        mark.lap(Part::Setup);
+        Ok((call_ctx, run_input))
+    }
+
     /// Runs `export` inside `pool`'s OS-confined worker child over FD 4, driving the exact same
     /// [`CallContext`] (`Server` + `Sandbox` + `resolve_outcome` + `Reads`) as in-process runs.
     fn expand_confined<'a>(
@@ -1556,31 +1605,8 @@ impl Runtime {
         };
         let failed = |why: String| named(CallError::Failed(why));
         let mut mark = self.parts.start();
-        let mut run_input = Vec::new();
-        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| {
-            if let ServerError::Limit(limit) = error {
-                named(CallError::Limit { limit, why: error.to_string() })
-            } else {
-                failed(format!("its input could not be served: {error}"))
-            }
-        })?;
-        mark.lap(Part::Serve);
-
-        let mut call_ctx = CallContext {
-            server,
-            sandbox: Sandbox::new(package),
-            output_limit: limits.output,
-            reply: Vec::new(),
-            comptime_reply: crate::guarded::guard(blaze_own::cap::Vec::new(), self.heap.alloc()),
-            output: None,
-            stop: None,
-            server_error: None,
-            over_output: false,
-            requests: 0,
-            clock: self.parts.clock(),
-            bridge_nanos: 0,
-        };
-        mark.lap(Part::Setup);
+        let (mut call_ctx, run_input) = self.prepare_call(export, call, edition, package, limits, &mut mark)
+            .map_err(&named)?;
 
         let call_result = pool
             .expand(&mut call_ctx, export.index, &run_input, WORKER_EXPAND_DEADLINE, self.heap.alloc())
@@ -1622,31 +1648,8 @@ impl Runtime {
         };
         let failed = |why: String| named(CallError::Failed(why));
         let mut mark = self.parts.start();
-        let mut run_input = Vec::new();
-        let server = Server::new(edition, limits.server, call, self.heap.alloc(), &mut run_input).map_err(|error| {
-            if let ServerError::Limit(limit) = error {
-                named(CallError::Limit { limit, why: error.to_string() })
-            } else {
-                failed(format!("its input could not be served: {error}"))
-            }
-        })?;
-        mark.lap(Part::Serve);
-
-        let mut call_ctx = CallContext {
-            server,
-            sandbox: Sandbox::new(package),
-            output_limit: limits.output,
-            reply: Vec::new(),
-            comptime_reply: crate::guarded::guard(blaze_own::cap::Vec::new(), self.heap.alloc()),
-            output: None,
-            stop: None,
-            server_error: None,
-            over_output: false,
-            requests: 0,
-            clock: self.parts.clock(),
-            bridge_nanos: 0,
-        };
-        mark.lap(Part::Setup);
+        let (mut call_ctx, run_input) = self.prepare_call(export, call, edition, package, limits, &mut mark)
+            .map_err(&named)?;
 
         let callbacks = BlazePmHostCallbacks {
             ctx: core::ptr::addr_of_mut!(call_ctx).cast::<u8>(),

@@ -359,7 +359,7 @@ printf '%s' "$value" > "$OUT_DIR/result"
     let run = rt.run(&loaded, request.clone(), &env, alloc).expect("direct run");
     assert_eq!(run.outputs.file("result"), Some(&b"abc"[..]));
     let subjects: Vec<&str> = run.reads.iter().map(|r| r.subject.as_str()).collect();
-    assert_eq!(run.outputs.file("root"), Some(root.as_os_str().as_encoded_bytes()));
+    assert_eq!(run.outputs.file("root"), Some(crate::sandbox::os_bytes(root.as_os_str())));
     assert_eq!(subjects, [
         "direct:", "direct:.blaze", "direct:.blaze/input", "direct:alias", "direct:empty",
         "direct:inner", "direct:inner/.input", "direct:link", "direct:loop", "direct:target",

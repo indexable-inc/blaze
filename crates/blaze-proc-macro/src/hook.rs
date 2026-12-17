@@ -572,15 +572,18 @@ impl<'r> ProcMacros<'r> {
         let mut kept = KeptAll::default();
         // Group once instead of scanning all packages again for every table.
         let mut slots = blaze_own::Vec::from_iter_in(self.slots.iter(), self.runtime.heap().shared());
-        slots.sort_unstable_by_key(|slot| Arc::as_ptr(&slot.results));
+        // Visit tables by crate identity so the first write failure is independent
+        // of allocation addresses and which worker registered its package first.
+        slots.sort_unstable_by_key(|slot| slot.results.krate().0);
         let mut verdicts = blaze_own::Vec::new_in(self.runtime.heap().shared());
-        for results in self.tables.iter() {
-            let wanted = Arc::as_ptr(results);
-            let first = slots.as_slice().partition_point(|slot| Arc::as_ptr(&slot.results) < wanted);
+        let mut remaining = slots.as_slice();
+        while let Some(first) = remaining.first() {
+            let results = &first.results;
             verdicts.clear();
-            for slot in slots.as_slice().iter().skip(first).take_while(|slot| Arc::ptr_eq(&slot.results, results)) {
+            for slot in remaining.iter().take_while(|slot| Arc::ptr_eq(&slot.results, results)) {
                 verdicts.push(&slot.verdicts);
             }
+            remaining = &remaining[verdicts.len()..];
             if let Kept::Written { rows, bytes } = results.keep(self.store, verdicts.as_slice())? {
                 kept.tables += 1;
                 kept.rows += rows;
@@ -697,11 +700,14 @@ impl<'r> ProcMacros<'r> {
 
     /// The findings so far, taken, with the compiled records the runtime refused.
     pub fn take_findings(&self) -> Vec<Finding> {
-        let mut findings: Vec<Finding> = Default::default();
-        self.findings.drain_into(|finding| findings.push(finding));
-        findings.reverse();
-        findings.extend(self.runtime.take_findings().into_iter().map(Finding::Compiled));
-        findings
+        let mut findings = Vec::new();
+        let keyed = |finding: Finding| (finding.to_string(), finding);
+        self.findings.drain_into(|finding| findings.push(keyed(finding)));
+        findings.extend(self.runtime.take_findings().into_iter().map(Finding::Compiled).map(keyed));
+        // Consumers report the first finding per kind. Worker completion order
+        // must not decide which diagnostic is shown.
+        findings.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        findings.into_iter().map(|(_, finding)| finding).collect()
     }
 
     /// Every registered crate's module loaded on `workers` threads before any expansion
@@ -806,6 +812,10 @@ impl<'r> ProcMacros<'r> {
         let refused = RunRefused::bare(HostWhy::Refused);
         let failed = RunRefused::bare(HostWhy::Failed);
         let MacroKind::ProcMacro { krate, kind } = def.kind() else { return Err(refused) };
+        CallError::check_kind(kind, call).map_err(|error| RunRefused {
+            host: error.host_error(),
+            call: Some(error),
+        })?;
         let Some(macro_crate) = self.crates.iter().find(|it| it.key == krate) else {
             self.report(Finding::UnknownCrate { krate });
             return Err(refused);

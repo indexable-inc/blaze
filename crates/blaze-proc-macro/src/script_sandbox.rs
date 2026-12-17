@@ -353,7 +353,7 @@ pub(crate) fn disk_node(root: &RealRoot, rel: impl AsRef<Path>, plant: impl blaz
     // sees (blaze_build_script::served): absent, reached by name or through a link. Without
     // this a run read `.blaze/profile.txt`, which every command rewrites (turso c1851p).
     if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next()) {
-        if !served_at_root(root, first.as_encoded_bytes())? {
+        if !served_at_root(root, crate::sandbox::os_bytes(first))? {
             return Ok(None);
         }
     }
@@ -543,7 +543,7 @@ impl Tree {
                     for entry in dir {
                         let entry = entry.map_err(|error| fault("list", error))?;
                         let name = entry.file_name();
-                        if real.as_path() == root.path() && !served_at_root(root, name.as_encoded_bytes())? {
+                        if real.as_path() == root.path() && !served_at_root(root, crate::sandbox::os_bytes(&name))? {
                             continue;
                         }
                         if entries.len() >= MAX_DIRECTORY_ENTRIES {
@@ -556,7 +556,7 @@ impl Tree {
                         } else {
                             kind.is_dir()
                         };
-                        entries.push((name.into_encoded_bytes(), if is_dir { Filetype::Directory } else { Filetype::RegularFile }));
+                        entries.push((crate::sandbox::into_os_bytes(name), if is_dir { Filetype::Directory } else { Filetype::RegularFile }));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     return Ok(Some(Node::Folder(entries)));
@@ -2206,7 +2206,7 @@ impl GitFiles for GitView<'_> {
             std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound => git::LinkUnread::NotALink,
             _ => git::LinkUnread::Unreadable,
         })?;
-        into.extend_from_slice(target.as_os_str().as_encoded_bytes());
+        into.extend_from_slice(crate::sandbox::os_bytes(target.as_os_str()));
         Ok(())
     }
 }

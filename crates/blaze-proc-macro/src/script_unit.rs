@@ -1711,7 +1711,8 @@ fn order_after(items: &[UnitId], inputs: &[Vec<UnitId>]) -> Result<Vec<UnitId>, 
     }
     let mut ready: std::collections::BTreeSet<usize> = (0..items.len()).filter(|i| waiting[*i] == 0).collect();
     let mut order = Vec::with_capacity(items.len());
-    while let Some(i) = ready.pop_first() {
+    while let Some(i) = ready.iter().next().copied() {
+        ready.remove(&i);
         order.push(items[i]);
         for &d in &dependents[i] {
             waiting[d] -= 1;
