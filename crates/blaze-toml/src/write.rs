@@ -10,7 +10,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Map, Order, Step, Value, Visit, Walk, write_step};
-use blaze_own::{Alloc, DropWith, Erased, String, cap, cap::Vec, replace_linear};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, cap, cap::Vec, replace_linear};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// How [`write_document`] lays a document out.
@@ -433,7 +433,7 @@ fn entry<'v, A: Allocator>(value: &'v Value<A>, path: Path, options: DocumentOpt
     // A nonzero cursor is reached only after checking this immutable list once.
     match value {
         Value::Map(map) => Entry::Table(map),
-        Value::List(list) if element != 0 || (!list.is_empty() && list.iter().all(|v| matches!(v, Value::Map(_)))) => {
+        Value::List(list) if element != 0 || (!list.is_empty() && list.as_slice().iter().all(|v| matches!(v, Value::Map(_)))) => {
             Entry::Tables(list.as_slice().get(element).and_then(Value::as_map))
         }
         Value::List(_) | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
@@ -468,9 +468,10 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
     options: DocumentOptions,
 ) -> Result<(), WriteError<B>> {
     let erased = Erased::new(out.allocator().clone());
-    with alloc = erased.handle() {
-        let mut steps = Vec::<Step<'_>>::new();
-        let mut stack = Vec::new();
+    let scratch = erased.handle();
+    with alloc = scratch {
+        let mut steps = LinearGuard::new(Vec::<Step<'_>>::new(), |v| v.drop_with(scratch));
+        let mut stack = LinearGuard::new(Vec::new(), |v| v.drop_with(scratch));
         let root = Path { depth: 0 };
         plain(map, root, out, options, &mut steps)?;
         stack.push(Table { map, next: 0, element: 0 });

@@ -81,7 +81,7 @@ impl core::error::Error for NameError<'_> {}
 mod tests {
     use alloc::string::ToString;
 
-    use super::*;
+    use super::{NameError, NameFault, package_name};
 
     #[test]
     fn package_names_as_cargo_reads_them() {
@@ -101,9 +101,9 @@ mod tests {
         }
         // The message cargo prints, word for word (as blaze-resolve's test held it).
         assert_eq!(
-            package_name("1x").unwrap_err().to_string(),
-            "invalid character `1` in package name: `1x`, the name cannot start with a digit"
+            package_name("1x").map_err(|error| error.to_string()),
+            Err("invalid character `1` in package name: `1x`, the name cannot start with a digit".to_string())
         );
-        assert_eq!(package_name("").unwrap_err().to_string(), "package name cannot be empty");
+        assert_eq!(package_name("").map_err(|error| error.to_string()), Err("package name cannot be empty".to_string()));
     }
 }

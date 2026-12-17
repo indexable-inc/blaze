@@ -612,7 +612,7 @@ fn read_c_unit<'a>(
             for (index, define) in defines.iter().enumerate() {
                 names.push(cx, (define.name.as_str(), index));
             }
-            names.sort_unstable();
+            names.as_mut_slice().sort_unstable();
             for (left, right) in names.iter().zip(names.iter().skip(1)) {
                 if left.0 == right.0 {
                     return Err(c.field(DEFINES)?.index(right.1)?.invalid("C definition", &Says("name already defined")));

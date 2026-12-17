@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
-use blaze_own::{Alloc, DropWith, Int as _, String, Vec, cap};
+use blaze_own::{Alloc, DropWith, Int as _, String, cap};
 
 use crate::{
     Duplicates, Expected, FromTabError, KeyOrder, Limits, ReadError, Style, TableMode, What, WriteError, WriteOptions,
@@ -20,7 +20,7 @@ fn heap() -> Alloc<'static> {
 type V = Value<Alloc<'static>>;
 
 #[track_caller]
-fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+fn ok<#[blaze::linear] T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
     match result {
         Ok(value) => value,
         Err(error) => panic!("expected success, got {error:?}"),
@@ -53,6 +53,7 @@ fn round_trip(v: &V) -> String<Alloc<'static>> {
         appended.push_str("prefix:");
         ok(crate::write_into(v, &mut appended, WriteOptions::COMPACT));
         assert_eq!(appended.as_str().strip_prefix("prefix:"), Some(text.as_str()));
+        appended.free();
     };
     let back = ok(read(text.as_bytes(), Limits::SHIPPED, heap()));
     assert_eq!(&back, v, "compact round-trip mismatch; text:\n{}", text.as_str());
@@ -83,8 +84,8 @@ fn lossless_round_trip_all_value_variants() {
     root.insert(String::from_str_in("float_min_pos", a), V::Float(f64::MIN_POSITIVE));
     root.insert(String::from_str_in("float_max", a), V::Float(f64::MAX));
     root.insert(String::from_str_in("float_min", a), V::Float(f64::MIN));
-    root.insert(String::from_str_in("bytes_empty", a), V::Bytes(Vec::new_in(a)));
-    root.insert(String::from_str_in("bytes_all", a), V::Bytes(Vec::from_iter_in(0u8..=255, a)));
+    root.insert(String::from_str_in("bytes_empty", a), V::bytes_from([], a));
+    root.insert(String::from_str_in("bytes_all", a), V::bytes_from(0u8..=255, a));
     root.insert(String::from_str_in("text_bare", a), V::Text(String::from_str_in("src/main.rs", a)));
     root.insert(String::from_str_in("text_url", a), V::Text(String::from_str_in("http://localhost:8080/v1", a)));
     root.insert(String::from_str_in("text_empty", a), V::Text(String::from_str_in("", a)));
@@ -399,18 +400,14 @@ impl<A: Allocator + Clone> ToValue<A> for Diagnostic<A> {
     }
 }
 
-#[blaze::linear]
-struct Diagnostics<'a>(cap::Vec<Diagnostic<Alloc<'a>>>);
+struct Diagnostics<'a>([Diagnostic<Alloc<'a>>; 2]);
 
 impl<'a> FromValue<Alloc<'a>> for Diagnostics<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        with alloc = *c.alloc() {
-            let mut rows = cap::Vec::new();
-            for index in 0..c.list()?.len() {
-                rows.push(c.index(index)?.get::<Diagnostic<Alloc<'a>>>()?);
-            }
-            Ok(Self(rows))
+        if c.list()?.len() != 2 {
+            return Err(c.invalid("Diagnostics", &"expected two diagnostics"));
         }
+        Ok(Self([c.index(0)?.get()?, c.index(1)?.get()?]))
     }
 }
 
@@ -442,6 +439,7 @@ fn typed_api_round_trip_and_strict_errors() {
         let pretty = ok(write_typed_pretty(list.as_slice()));
         assert!(compact.as_str().starts_with("[["));
         assert!(pretty.as_str().contains('\n'));
+        pretty.free();
         let shallow = WriteOptions { most_depth: 1, ..WriteOptions::COMPACT };
         match crate::write_typed_with(list.as_slice(), shallow) {
             Err(err) => assert_eq!(err.what, WriteWhat::TooDeep { most: 1 }),
@@ -451,8 +449,8 @@ fn typed_api_round_trip_and_strict_errors() {
             }
         }
 
-        let Diagnostics(back) = ok(read_typed(compact.as_bytes(), Limits::SHIPPED, a));
-        let [error, warning] = back.as_slice() else { panic!("expected two diagnostics") };
+        list.free();
+        let Diagnostics([error, warning]) = ok(read_typed(compact.as_bytes(), Limits::SHIPPED, a));
         assert_eq!(error.code.as_ref().map(String::as_str), Some("E0308"));
         assert!(error.suggestion.is_none());
         assert!(warning.code.is_none());
@@ -704,10 +702,9 @@ fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
 
     let json_len = json_text.len();
     let tab_len = tab_text.len();
-    let savings_pct = ((json_len - tab_len) * 100) / json_len;
     assert!(
-        tab_len * 100 <= json_len * 60,
-        "expected blaze-tab ({tab_len} B) to be >= 40% smaller than compact JSON ({json_len} B), actual savings: {savings_pct}%"
+        tab_len.widen_to::<u128>() * 100 <= json_len.widen_to::<u128>() * 60,
+        "expected blaze-tab ({tab_len} B) to be >= 40% smaller than compact JSON ({json_len} B)"
     );
     // Pin exact byte counts (4,381 B vs 7,949 B = 44.9% smaller) to catch accidental format bloat.
     assert_eq!((tab_len, json_len), (4381, 7949));

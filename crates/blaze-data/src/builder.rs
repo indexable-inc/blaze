@@ -29,6 +29,11 @@ impl<A: Allocator + Clone> Value<A> {
         Self::Map(Map::new_in(alloc))
     }
 
+    /// Collect bytes into a binary value in iteration order.
+    pub fn bytes_from<I: IntoIterator<Item = u8>>(items: I, alloc: A) -> Self {
+        Self::Bytes(Vec::from_iter_in(items, alloc))
+    }
+
     /// Move values into a list in iteration order.
     pub fn array_from<I: IntoIterator<Item = Value<A>>>(items: I, alloc: A) -> Self {
         let iter = items.into_iter();

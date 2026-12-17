@@ -10,6 +10,9 @@ use blaze_own::{Erased, String, cap};
 
 use crate::doc::{Document, Item, Kind};
 
+/// Bound the first allocation for either kind of container.
+const INITIAL_CAPACITY: usize = 32;
+
 impl Document<'_, '_> {
     /// The whole document as a map in `alloc`.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
@@ -45,12 +48,12 @@ impl Item<'_, '_, '_> {
     // are staged, so if scratch allocation fails ordinary insertion can still fill every
     // entry in order, with the same infallible allocation policy as the other containers.
     fn table_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
-        const SMALL: usize = 32;
-        if self.len() <= SMALL {
-            return Map::with_capacity_in(self.len().min(SMALL), alloc);
+        let len = self.len();
+        if len <= INITIAL_CAPACITY {
+            return Map::with_capacity_in(len, alloc);
         }
         let mut build = Build::new_in(alloc.clone(), alloc.clone());
-        build.start_map(SMALL);
+        build.start_map(INITIAL_CAPACITY);
         for child in self.children() {
             if build.alloc_failed() {
                 break;
@@ -75,7 +78,7 @@ impl Item<'_, '_, '_> {
                         let container = if item.is_table() {
                             Container::Table(item.table_in(owner.clone()))
                         } else {
-                            Container::Array(ArrayBuilder::with_capacity(item.len().min(32), owner.clone()))
+                            Container::Array(ArrayBuilder::with_capacity(item.len().min(INITIAL_CAPACITY), owner.clone()))
                         };
                         let mut children = item.children();
                         if let Some(first) = children.next() {
@@ -104,6 +107,7 @@ impl Item<'_, '_, '_> {
                 };
                 loop {
                     let Some((parent, mut children, mut container)) = stack.pop() else {
+                        stack.free();
                         return value;
                     };
                     match &mut container {

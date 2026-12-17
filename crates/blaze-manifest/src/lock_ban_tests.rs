@@ -65,7 +65,7 @@ using alloc: Alloc<'_> {
             }
         }
     }
-    out.sort_unstable();
+    out.as_mut_slice().sort_unstable();
     Ok((files, saw_reader))
 }
 

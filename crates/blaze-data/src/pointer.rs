@@ -22,7 +22,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, AllocFailure, Erased, Provide, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec};
 
 use crate::{Map, Value, map::{INITIAL_ITEMS, MapBuildError, MapBuilder}};
 
@@ -631,7 +631,7 @@ fn merge_frame<A: Allocator + Copy>(
     for ((key, _), slot) in patch.into_entries().into_iter().zip(pending.iter_mut()) {
         slot.0 = key;
     }
-    pending.reverse();
+    crate::map::reverse_linear(pending);
     Ok(MergeFrame { parent_key, target_map, pending_start })
 }
 
@@ -671,7 +671,7 @@ pub fn merge_patch<A: Allocator + Copy>(
     };
     let storage = alloc;
     let erased = Erased::new(&storage);
-    with alloc = erased.provide() {
+    with alloc = erased.handle() {
         merge_maps(root_target_map, root_patch_map, max_depth, storage)
     }
 }
@@ -682,8 +682,8 @@ fn merge_maps<A: Allocator + Copy>(
     max_depth: usize,
     storage: A,
 ) -> Result<Value<A>, PointerError> using alloc: Alloc<'_> {
-    let mut stack = CapVec::<MergeFrame<A>>::new();
-    let mut pending = CapVec::new();
+    let mut stack = LinearGuard::new(CapVec::<MergeFrame<A>>::new(), move |v| v.drop_with(alloc));
+    let mut pending = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     stack
         .try_push(merge_frame(None, root_target_map, root_patch_map, &mut pending, storage)?)
         .map_err(|r| PointerError::Alloc(r.why))?;
@@ -789,8 +789,9 @@ pub fn query<'a, A: Allocator + Copy>(
     out_alloc: A,
 ) -> Result<Vec<&'a Value<A>, A>, PointerError> {
     let erased = Erased::new(&out_alloc);
-    with alloc = erased.handle() {
-        let mut steps = CapVec::new();
+    let scratch = erased.handle();
+    with alloc = scratch {
+        let mut steps = LinearGuard::new(CapVec::new(), move |v| v.drop_with(scratch));
         parse_jsonpath_into(expr, limits.most_segments, &mut steps)?;
         eval_parsed_path(root, steps.as_slice(), expr, limits, out_alloc)
     }
@@ -812,8 +813,8 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
         return Err(PointerError::TooManyMatches { limit: 0 });
     }
     let mut result = Vec::new_in(storage);
-    let mut scratch = CapVec::new();
-    let mut worklist = CapVec::new();
+    let mut scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut worklist = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     // Alternate frontiers so the last step always writes directly into the public result.
     let mut in_result = steps.len() % 2 == 0;
     if in_result {

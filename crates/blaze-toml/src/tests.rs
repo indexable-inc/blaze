@@ -27,7 +27,7 @@ fn heap() -> Alloc<'static> {
 }
 
 #[track_caller]
-fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+fn ok<#[blaze::linear] T, E: fmt::Debug>(result: Result<T, E>) -> T {
     match result {
         Ok(value) => value,
         Err(error) => panic!("unexpected error: {error:?}"),
@@ -236,6 +236,7 @@ fn datetimes_are_typed_and_checked() {
                     shown.as_slice(),
                     ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
                 );
+                shown.free();
             }
             assert_eq!(some(doc.root().get("ld")).kind(), Kind::Datetime);
             assert_eq!(doc.to_value_in(heap()).get("lt"), Some(&Value::text("00:32:00.5", heap())), "lowered as RFC 3339 text");
@@ -345,6 +346,7 @@ fn toml_1_1_forms_read() {
             let mut shown = cap::Vec::new();
             shown.extend_from_iter(doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))));
             assert_eq!(shown.as_slice(), ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
+            shown.free();
         }
     });
 }
@@ -498,6 +500,7 @@ fn dotted_keys_multiply_inline_depth_without_recursing() {
             let mut out = cap::String::new();
             ok(write_inline(some(value.get("a")), &mut out));
             assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
+            out.free();
         }
     });
 }
@@ -512,6 +515,7 @@ fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
             let mut out = cap::String::new();
             ok(write_inline(some(value.get("a")), &mut out));
             assert_eq!(out.as_str(), inner.as_str(), "write(lower(read(text))) is the text");
+            out.free();
         }
         let mut document = String::new_in(heap());
         ok(write_document(some(value.as_map()), &mut document, DocumentOptions::CARGO));
@@ -521,6 +525,7 @@ fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
             let mut out = cap::String::new();
             ok(write_inline(some(again.get("a")), &mut out));
             assert_eq!(out.as_str(), inner.as_str(), "the document written reads back the same");
+            out.free();
         }
         drop(again);
         let past = format(heap(), format_args!("a = {}\n", nested_toml(n + 1)));
@@ -698,6 +703,7 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
         assert!(out.is_empty());
         ok(write_string_in_form("a\nb", StringForm::MultiLineLiteral, &mut out));
         assert_eq!(out.as_str(), "'''\na\nb'''");
+        out.free();
     }
 
     let key = |parts: &[&str]| with alloc = heap() {
@@ -709,7 +715,9 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
             v = some(some(v.as_map()).get(part)).clone();
         }
         assert_eq!(v, Value::from_in(&1, heap()), "{line:?}");
-        String::from_str_in(out.as_str(), heap())
+        let key = String::from_str_in(out.as_str(), heap());
+        out.free();
+        key
     };
     assert_eq!(key(&["a-b_1"]), "a-b_1");
     assert_eq!(key(&["a b"]), "\"a b\"");
@@ -830,6 +838,7 @@ fn the_writer_writes_cargo_layout() {
         let floats = Value::from_in(&[1.0f64, -0.0, 1e300, f64::NAN, f64::NEG_INFINITY], heap());
         ok(write_inline(&floats, &mut out));
         assert_eq!(out.as_str(), "[1.0, -0.0, 1e300, nan, -inf]");
+        out.free();
     }
 }
 
@@ -846,6 +855,7 @@ fn the_writer_refuses_by_path() {
         let mut out = cap::String::new();
         let error = err(write_inline(&Value::from_in(&u64::MAX, heap()), &mut out));
         assert_eq!((error.path(), error.what), ("", Unwritable::Integer(u64::MAX)));
+        out.free();
     }
     let mut map = Map::new_in(heap());
     map.insert(String::from_str_in("x", heap()), Value::Bytes(blaze_own::Vec::from_array_in([1u8], heap())));
@@ -1125,9 +1135,10 @@ fn draw_text(tape: &Tape) -> (TestString, Measures) {
                     text.push_str(&float);
                 }
             }
-            for &array in opens.iter().rev() {
+            for &array in opens.as_slice().iter().rev() {
                 text.push_str(if array { "]" } else { " }" });
             }
+            opens.free();
         }
         text.push('\n');
     }

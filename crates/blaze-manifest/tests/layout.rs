@@ -7,55 +7,68 @@
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
+use std::io;
 use std::path::Path;
 
 use blaze_data::Value;
-use blaze_manifest::layout::{DepKind, Entry, GitRef, Layout, Need, Pass, Source, Units};
+use blaze_manifest::layout::{DepKind, Entry, GitRef, Layout, LayoutError, Member, Need, Pass, Source, Units};
 use blaze_own::Alloc;
 
 type Json = Value<Alloc<'static>>;
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn fixtures() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
 }
 
 /// The layout of the workspace whose start is `start`, under the anchor `anchor`.
-fn read(anchor: &Path, start: &str) -> Units<'static> {
+fn read(anchor: &Path, start: &str) -> TestResult<Units<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut layout = Layout::new(start, alloc).unwrap();
+    let mut layout = Layout::new(start, alloc)?;
     for _ in 0..64 {
-        match layout.pass().unwrap() {
-            Pass::Done(units) => return units,
+        match layout.pass()? {
+            Pass::Done(units) => return Ok(units),
             Pass::Need(needs) => {
                 for need in needs.iter() {
                     match need {
                         Need::Manifest(path) => {
-                            let text = std::fs::read_to_string(anchor.join(path.as_str())).ok();
-                            layout.manifest(path, text.as_deref()).unwrap();
+                            let text = optional(std::fs::read_to_string(anchor.join(path.as_str())))?;
+                            layout.manifest(path, text.as_deref())?;
                         }
                         Need::Listing(dir) => {
-                            let names: Option<Vec<(String, bool)>> = std::fs::read_dir(anchor.join(dir.as_str())).ok().map(|entries| {
-                                entries
-                                    .map(|entry| {
-                                        let entry = entry.unwrap();
-                                        (entry.file_name().into_string().unwrap(), entry.file_type().unwrap().is_dir())
-                                    })
-                                    .collect()
-                            });
-                            let entries: Option<Vec<Entry<'_>>> =
-                                names.as_ref().map(|names| names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect());
-                            layout.listing(dir, entries.as_deref());
+                            let mut names = Vec::new();
+                            if let Some(entries) = optional(std::fs::read_dir(anchor.join(dir.as_str())))? {
+                                for entry in entries {
+                                    let entry = entry?;
+                                    let name = entry.file_name().into_string().map_err(|name| format!("non-UTF-8 entry {name:?}"))?;
+                                    names.push((name, entry.file_type()?.is_dir()));
+                                }
+                            } else {
+                                layout.listing(dir, None);
+                                continue;
+                            }
+                            let entries: Vec<Entry<'_>> = names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect();
+                            layout.listing(dir, Some(&entries));
                         }
                     }
                 }
             }
         }
     }
-    panic!("the reader did not finish in 64 passes");
+    Err("the reader did not finish in 64 passes".into())
 }
 
-fn text(value: &Json) -> Option<String> {
-    value.as_str().map(str::to_owned)
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn strings(value: &Json) -> TestResult<Vec<String>> {
+    let list = value.as_list().ok_or("expected an array")?;
+    list.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| "expected a string".into())).collect()
 }
 
 /// A target as `(kind, name, root)`, kind `lib`, `proc-macro` or `bin`.
@@ -64,40 +77,45 @@ type TargetRow = (String, String, String);
 /// features, features, source, path.
 type DepRow = (String, Option<String>, Option<String>, Option<String>, String, bool, bool, Vec<String>, Option<String>, Option<String>);
 
-fn expected_targets(package: &Json) -> BTreeSet<TargetRow> {
+fn expected_targets(package: &Json) -> TestResult<BTreeSet<TargetRow>> {
     let mut out = BTreeSet::new();
-    for target in package.get("targets").unwrap().as_list().unwrap() {
-        let kinds: Vec<&str> = target.get("kind").unwrap().as_list().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+    for target in package.get("targets").and_then(Json::as_list).ok_or("missing targets array")? {
+        let kinds = target.get("kind").and_then(Json::as_list).ok_or("missing target kinds")?;
+        let kinds: Vec<&str> = kinds.iter().map(Json::as_str).collect::<Option<_>>().ok_or("non-string target kind")?;
         let kind = match kinds.as_slice() {
             ["bin"] => "bin",
             ["proc-macro"] => "proc-macro",
             kinds if kinds.iter().any(|k| ["lib", "rlib", "dylib", "cdylib", "staticlib"].contains(k)) => "lib",
-            _ => continue,
+            ["example" | "test" | "bench" | "custom-build"] => continue,
+            other => return Err(format!("unknown target kinds {other:?}").into()),
         };
-        out.insert((kind.to_owned(), text(target.get("name").unwrap()).unwrap(), text(target.get("src_path").unwrap()).unwrap()));
+        let name = target.get("name").and_then(Json::as_str).ok_or("missing target name")?;
+        let path = target.get("src_path").and_then(Json::as_str).ok_or("missing target path")?;
+        out.insert((kind.to_owned(), name.to_owned(), path.to_owned()));
     }
-    out
+    Ok(out)
 }
 
-fn expected_deps(package: &Json) -> BTreeSet<DepRow> {
+fn expected_deps(package: &Json) -> TestResult<BTreeSet<DepRow>> {
     let mut out = BTreeSet::new();
-    for dep in package.get("dependencies").unwrap().as_list().unwrap() {
-        let mut features: Vec<String> = dep.get("features").unwrap().as_list().unwrap().iter().map(|f| text(f).unwrap()).collect();
+    for dep in package.get("dependencies").and_then(Json::as_list).ok_or("missing dependencies array")? {
+        let field = |key| dep.get(key).ok_or_else(|| format!("missing dependency field {key}"));
+        let mut features = strings(field("features")?)?;
         features.sort();
         out.insert((
-            text(dep.get("name").unwrap()).unwrap(),
-            text(dep.get("rename").unwrap()),
-            text(dep.get("kind").unwrap()),
-            text(dep.get("target").unwrap()),
-            text(dep.get("req").unwrap()).unwrap(),
-            dep.get("optional").unwrap().as_bool().unwrap(),
-            dep.get("uses_default_features").unwrap().as_bool().unwrap(),
+            field("name")?.as_str().ok_or("invalid dependency name")?.to_owned(),
+            field("rename")?.as_str().map(str::to_owned),
+            field("kind")?.as_str().map(str::to_owned),
+            field("target")?.as_str().map(str::to_owned),
+            field("req")?.as_str().ok_or("invalid dependency requirement")?.to_owned(),
+            field("optional")?.as_bool().ok_or("invalid optional flag")?,
+            field("uses_default_features")?.as_bool().ok_or("invalid default features flag")?,
             features,
-            text(dep.get("source").unwrap()),
-            dep.get("path").and_then(text),
+            field("source")?.as_str().map(str::to_owned),
+            dep.get("path").and_then(Json::as_str).map(str::to_owned),
         ));
     }
-    out
+    Ok(out)
 }
 
 /// cargo's printed requirement: none is `*`; a bare version is a caret one.
@@ -116,17 +134,17 @@ fn rooted(dir: &str) -> String {
     }
 }
 
-fn actual_deps(units: &Units<'_>, index: usize) -> BTreeSet<DepRow> {
+fn actual_deps(units: &Units<'_>, member: &Member<'_>) -> TestResult<BTreeSet<DepRow>> {
     let mut out = BTreeSet::new();
-    for dep in units.members[index].dependencies.iter() {
+    for dep in member.dependencies.iter() {
         let (req_text, source, path) = match &dep.source {
-            Source::Member(i) => (req(None), None, Some(rooted(&units.members[*i].dir))),
+            Source::Member(i) => (req(None), None, Some(rooted(&units.members.get(*i).ok_or("invalid member index")?.dir))),
             Source::Path(dir) => (req(None), None, Some(rooted(dir))),
             Source::Registry { req: written, registry } => {
                 assert!(registry.is_none(), "no fixture names a registry");
                 (req(written.as_deref()), Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()), None)
             }
-            Source::Outside(path) => panic!("no fixture has a path dependency out of its directory: {}", path.as_str()),
+            Source::Outside(path) => return Err(format!("unexpected dependency outside fixture: {}", path.as_str()).into()),
             Source::Git { url, reference } => {
                 let query = match reference {
                     GitRef::DefaultBranch => String::new(),
@@ -158,41 +176,30 @@ fn actual_deps(units: &Units<'_>, index: usize) -> BTreeSet<DepRow> {
             path,
         ));
     }
-    out
+    Ok(out)
 }
 
-fn check(fixture: &str, start: &str) {
+fn check(fixture: &str, start: &str) -> TestResult<()> {
     let root = fixtures().join(fixture);
-    let expected_text = std::fs::read(root.join("expected.json")).unwrap();
-    let expected: Json = blaze_json::read_in(&expected_text, blaze_json::Limits::DEFAULT, blaze_own::testing::heap().alloc()).unwrap();
-    let units = read(&root, start);
+    let expected_text = std::fs::read(root.join("expected.json"))?;
+    let expected: Json = blaze_json::read_in(&expected_text, blaze_json::Limits::DEFAULT, blaze_own::testing::heap().alloc())?;
+    let units = read(&root, start)?;
 
-    let packages = expected.get("packages").unwrap().as_list().unwrap();
-    let members: Vec<String> = expected
-        .get("workspace_members")
-        .unwrap()
-        .as_list()
-        .unwrap()
-        .iter()
-        .map(|id| {
-            let id = id.as_str().unwrap();
-            let package = packages.iter().find(|p| p.get("id").unwrap().as_str() == Some(id)).unwrap();
-            text(package.get("name").unwrap()).unwrap()
-        })
-        .collect();
-    let names: Vec<String> = units.members.iter().map(|m| m.name.as_str().to_owned()).collect();
-    assert_eq!(names, members, "{fixture}: members");
-
-    for (index, member) in units.members.iter().enumerate() {
-        let package = packages.iter().find(|p| p.get("name").unwrap().as_str() == Some(member.name.as_str())).unwrap();
+    let packages = expected.get("packages").and_then(Json::as_list).ok_or("missing packages array")?;
+    let ids = expected.get("workspace_members").and_then(Json::as_list).ok_or("missing workspace members")?;
+    assert_eq!(units.members.len(), ids.len(), "{fixture}: member count");
+    for (member, id) in units.members.iter().zip(ids) {
+        let id = id.as_str().ok_or("invalid workspace member id")?;
+        let package = packages.iter().find(|p| p.get("id").and_then(Json::as_str) == Some(id)).ok_or_else(|| format!("unknown id {id}"))?;
+        assert_eq!(package.get("name").and_then(Json::as_str), Some(member.name.as_str()), "{fixture}: member {id}");
         assert_eq!(
-            text(package.get("manifest_path").unwrap()).unwrap(),
+            package.get("manifest_path").and_then(Json::as_str).ok_or("missing manifest path")?,
             format!("{}/Cargo.toml", rooted(&member.dir)),
             "{fixture}: {} manifest",
             member.name.as_str()
         );
         assert_eq!(
-            package.get("edition").unwrap().as_str().unwrap(),
+            package.get("edition").and_then(Json::as_str).ok_or("missing edition")?,
             member.edition.syntax.to_string(),
             "{fixture}: {} edition",
             member.name.as_str()
@@ -205,59 +212,44 @@ fn check(fixture: &str, start: &str) {
         for bin in member.bins.iter() {
             targets.insert(("bin".to_owned(), bin.name.as_str().to_owned(), rooted(&bin.root)));
         }
-        assert_eq!(targets, expected_targets(package), "{fixture}: {} targets", member.name.as_str());
-        assert_eq!(actual_deps(&units, index), expected_deps(package), "{fixture}: {} dependencies", member.name.as_str());
+        assert_eq!(targets, expected_targets(package)?, "{fixture}: {} targets", member.name.as_str());
+        assert_eq!(actual_deps(&units, member)?, expected_deps(package)?, "{fixture}: {} dependencies", member.name.as_str());
 
         let features: BTreeSet<(String, Vec<String>)> = member
             .features
             .iter()
             .map(|f| (f.name.as_str().to_owned(), f.enables.iter().map(|e| e.as_str().to_owned()).collect()))
             .collect();
-        let expected_features: BTreeSet<(String, Vec<String>)> = package
-            .get("features")
-            .unwrap()
-            .as_map()
-            .unwrap()
-            .iter()
-            .map(|(name, enables)| (name.to_owned(), enables.as_list().unwrap().iter().map(|e| text(e).unwrap()).collect()))
-            .collect();
+        let mut expected_features = BTreeSet::new();
+        for (name, enables) in package.get("features").and_then(Json::as_map).ok_or("missing features map")?.iter() {
+            expected_features.insert((name.to_owned(), strings(enables)?));
+        }
         assert_eq!(features, expected_features, "{fixture}: {} features", member.name.as_str());
     }
+    Ok(())
 }
 
 #[test]
-fn discovery() {
-    check("discovery", "crates/app");
+fn discovery() -> TestResult<()> {
+    check("discovery", "crates/app")
 }
 
 #[test]
-fn inherit() {
-    check("inherit", "");
+fn inherit() -> TestResult<()> {
+    check("inherit", "")
 }
 
 #[test]
-fn single() {
-    check("single", "");
+fn single() -> TestResult<()> {
+    check("single", "")
 }
 
 #[test]
-fn not_a_member() {
+fn not_a_member() -> TestResult<()> {
     let root = fixtures().join("not-a-member");
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut layout = Layout::new("stray", alloc).unwrap();
-    let error = loop {
-        match layout.pass() {
-            Err(error) => break error,
-            Ok(Pass::Done(_)) => panic!("cargo refuses a package its root does not list"),
-            Ok(Pass::Need(needs)) => {
-                for need in needs.iter() {
-                    if let Need::Manifest(path) = need {
-                        let text = std::fs::read_to_string(root.join(path.as_str())).ok();
-                        layout.manifest(path, text.as_deref()).unwrap();
-                    }
-                }
-            }
-        }
+    let Err(error) = read(&root, "stray") else {
+        return Err("cargo refuses a package its root does not list".into());
     };
-    assert!(matches!(error, blaze_manifest::layout::LayoutError::NotAMember { .. }), "{error}");
+    assert!(matches!(error.downcast_ref::<LayoutError<'static>>(), Some(LayoutError::NotAMember { .. })), "{error}");
+    Ok(())
 }

@@ -47,7 +47,7 @@ mod plant;
 #[cfg(feature = "data")]
 mod write;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "data"))]
 mod tests;
 
 pub use doc::{Children, Date, Datetime, Document, Item, Kind, Offset, Origin, Time};

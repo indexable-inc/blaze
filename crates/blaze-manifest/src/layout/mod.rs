@@ -513,9 +513,12 @@ pub struct Layout<'a> {
 
 impl Drop for Layout<'_> {
     fn drop(&mut self) {
-        replace_linear(&mut self.manifests, CapVec::new()).drop_with(self.alloc);
-        for entries in self.listings.values_mut() {
-            take_option(entries).drop_with(self.alloc);
+        let alloc = self.alloc;
+        replace_linear(&mut self.manifests, CapVec::new()).drop_with(alloc);
+        with alloc = alloc {
+            for entries in self.listings.values_mut() {
+                take_option(entries).drop_with(alloc);
+            }
         }
     }
 }
@@ -595,10 +598,12 @@ impl<'a> Layout<'a> {
             return;
         };
         let alloc = self.alloc;
-        let slot = self.listings.entry(dir).or_insert(None);
-        take_option(slot).drop_with(alloc);
-        let Some(entries) = entries else { return };
         with alloc = alloc {
+            let slot = self.listings.entry(dir).or_insert(None);
+            let Some(entries) = entries else {
+                take_option(slot).drop_with(alloc);
+                return;
+            };
             let mut out = LinearGuard::new(
                 CapVec::with_capacity(entries.len().min(crate::MAX_INITIAL_CAPACITY)),
                 |rows: CapVec<(Text<'a>, bool)>| rows.drop_with(alloc),
@@ -612,13 +617,13 @@ impl<'a> Layout<'a> {
                 out.push((String::from_str_in(entry.name, self.alloc), entry.is_dir));
             }
             // glob reads a directory's entries in name order; so do members and binaries here.
-            out.sort_unstable();
+            out.as_mut_slice().sort_unstable();
             // Repeated entries must not multiply the frontier at every glob component.
-            out.dedup();
+            out.dedup_with(drop);
             if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
                 self.invalid_listing = true;
             }
-            *slot = Some(LinearGuard::dismiss(out));
+            replace_linear(slot, Some(LinearGuard::dismiss(out))).drop_with(alloc);
         }
     }
 
