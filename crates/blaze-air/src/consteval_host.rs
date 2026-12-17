@@ -883,7 +883,13 @@ fn evaluate<R>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CachedComptimeType, ComptimeEvalLimits, ComptimeType, ComptimeTypeArena, ComptimeTypeKey,
+        ConstEvalHost, ContentId, DropWith, EnumRepr, Error, Expr, FieldDesc, FieldVis, Hasher,
+        LinearGuard, MAX_CACHED_SYNTH_DEPS, MAX_CYCLE_VISITS, StructDesc, StructRepr,
+        StructTransformKind, TypeKey, TypeSynthesisError, Value, comptime_invocation_key,
+        eval_comptime_type_fn, eval_comptime_type_only, hash_comptime_type_args,
+    };
     use blaze_comptime::PrimType;
     use blaze_own::testing::heap;
 

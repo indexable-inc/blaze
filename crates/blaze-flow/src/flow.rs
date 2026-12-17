@@ -1500,7 +1500,10 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BorrowKind, FieldMask, FlowBuilder, Local, Operand, Place, PlaceMark, Point, Proj, Span,
+        StmtKind,
+    };
 
     #[test]
     fn a_dropping_position_keeps_a_shared_origin_live_in_either_order() {

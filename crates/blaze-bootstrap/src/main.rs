@@ -1709,9 +1709,30 @@ fn write_err(text: &str) -> io::Result<()> {
     err.write_all(text.as_bytes())
 }
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(all(test, not(mblaze)))]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 #[cfg(all(test, not(mblaze)))]
 mod run_tests {
-    use super::*;
+    use super::{
+        BootstrapError, CliAction, Heap, HeapArena, PathBuf, StageWorkspace, TargetSpec, capture_tree,
+        drive, fs, jit, parse_args, read_capture,
+    };
 
     #[test]
     fn run_rejects_cross_target_before_opening_the_manifest() {
@@ -1722,9 +1743,11 @@ mod run_tests {
             TargetSpec::MacosArm64 => TargetSpec::LinuxArm64,
             TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => TargetSpec::MacosArm64,
         };
-        let CliAction::Run(command) = parse_args(&[
+        let args = [
             "run", "--manifest-path", "nonexistent/Cargo.toml", "--target", other.triple(),
-        ], heap.alloc()).unwrap() else { panic!("expected run") };
+        ];
+        let CliAction::Run(command) = crate::must_ok(parse_args(&args, heap.alloc()), "parse cross-target run")
+        else { panic!("expected run") };
         let result = drive(&command.build, Some(&command), &arena, heap);
         assert!(matches!(result, Err(BootstrapError::Target(msg)) if msg.contains(host.triple())));
     }
@@ -1733,34 +1756,43 @@ mod run_tests {
 
     impl Drop for Workspace {
         fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).expect("remove the private JIT test workspace");
+            crate::must_ok(fs::remove_dir_all(&self.0), "remove the private JIT test workspace");
         }
     }
 
     #[test]
     fn capture_excludes_driver_files_but_preserves_siblings_and_rejects_overlap() {
         let root = std::env::temp_dir().join(format!("bootstrap-inputs-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        crate::must_ok(fs::create_dir(&root), "create input workspace");
         let workspace = Workspace(root);
         let root = &workspace.0;
         let arena = HeapArena::new();
         let bump = arena.bump();
         let tree = StageWorkspace { root, bump };
         let outputs = [root.join("records"), root.join("bin/app"), root.join("cache")];
-        let before = capture_tree(&tree, Some(&outputs)).unwrap().0;
-        fs::create_dir_all(outputs[0].join("build/pkg")).unwrap();
-        fs::create_dir(root.join("bin")).unwrap();
-        fs::write(&outputs[1], b"image").unwrap();
-        fs::create_dir(&outputs[2]).unwrap();
-        fs::write(outputs[2].join("entry"), b"cached").unwrap();
+        let before = crate::must_ok(capture_tree(&tree, Some(&outputs)), "capture inputs").0;
+        crate::must_ok(fs::create_dir_all(outputs[0].join("build/pkg")), "create build records");
+        crate::must_ok(fs::create_dir(root.join("bin")), "create binary directory");
+        crate::must_ok(fs::write(&outputs[1], b"image"), "write binary image");
+        crate::must_ok(fs::create_dir(&outputs[2]), "create cache directory");
+        crate::must_ok(fs::write(outputs[2].join("entry"), b"cached"), "write cache entry");
         for input in [".", "records/build", "bin", "./bin/app", "cache/entry"] {
-            fs::write(outputs[0].join("build/pkg/output"), format!("cargo:rerun-if-changed={input}\n")).unwrap();
+            crate::must_ok(
+                fs::write(outputs[0].join("build/pkg/output"), format!("cargo:rerun-if-changed={input}\n")),
+                "write build output",
+            );
             let result = read_capture(&outputs[0], "build/pkg", before, bump);
             assert!(matches!(result, Err(BootstrapError::Units(msg)) if msg.contains("overlaps")));
         }
-        assert_eq!(before.digest, capture_tree(&tree, Some(&outputs)).unwrap().0.digest);
-        fs::write(root.join("bin/app.rs"), b"source").unwrap();
-        assert_ne!(before.digest, capture_tree(&tree, Some(&outputs)).unwrap().0.digest);
+        assert_eq!(
+            before.digest,
+            crate::must_ok(capture_tree(&tree, Some(&outputs)), "capture with outputs").0.digest,
+        );
+        crate::must_ok(fs::write(root.join("bin/app.rs"), b"source"), "write sibling source");
+        assert_ne!(
+            before.digest,
+            crate::must_ok(capture_tree(&tree, Some(&outputs)), "capture with sibling").0.digest,
+        );
     }
 
     #[cfg(unix)]
@@ -1768,39 +1800,42 @@ mod run_tests {
     fn capture_rejects_links_and_special_files() {
         // Keep the socket path within the platform's sockaddr_un limit.
         let root = PathBuf::from(format!("/tmp/bootstrap-special-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        crate::must_ok(fs::create_dir(&root), "create special file workspace");
         let workspace = Workspace(root);
         let arena = HeapArena::new();
         let tree = StageWorkspace { root: &workspace.0, bump: arena.bump() };
         let path = tree.root.join("entry");
-        std::os::unix::fs::symlink(".", &path).unwrap();
+        crate::must_ok(std::os::unix::fs::symlink(".", &path), "link workspace entry");
         assert!(matches!(capture_tree(&tree, None), Err(BootstrapError::Io(_))));
-        fs::remove_file(&path).unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        crate::must_ok(fs::remove_file(&path), "remove workspace link");
+        let _socket = crate::must_ok(
+            std::os::unix::net::UnixListener::bind(&path),
+            "bind workspace socket",
+        );
         assert!(matches!(capture_tree(&tree, None), Err(BootstrapError::Io(_))));
     }
 
     #[test]
     fn lazy_run_reuses_disk_records_skips_cold_code_and_matches_native_status() {
         let root = std::env::temp_dir().join(format!("bootstrap-jit-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        crate::must_ok(fs::create_dir(&root), "create JIT workspace");
         let workspace = Workspace(root);
         let root = &workspace.0;
         let manifest = root.join("Cargo.toml");
         let cache = root.join("cache");
-        fs::create_dir(root.join("src")).unwrap();
-        fs::write(&manifest, r#"[package]
+        crate::must_ok(fs::create_dir(root.join("src")), "create source directory");
+        crate::must_ok(fs::write(&manifest, r#"[package]
 name = "seed"
 version = "0.1.0"
 edition = "2021"
-"#).unwrap();
-        fs::write(root.join("Cargo.lock"), r#"version = 3
+"#), "write manifest");
+        crate::must_ok(fs::write(root.join("Cargo.lock"), r#"version = 3
 
 [[package]]
 name = "seed"
 version = "0.1.0"
-"#).unwrap();
-        fs::write(root.join("src/main.rs"), r#"
+"#), "write lockfile");
+        crate::must_ok(fs::write(root.join("src/main.rs"), r#"
 #![no_std]
 #![no_main]
 extern "C" { fn strlen(text: *const u8) -> usize; }
@@ -1817,16 +1852,23 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     let len = unsafe { strlen(*argv) };
     used_fn(argc, 4.5) + used_fn(len as i32, 4.5)
 }
-"#).unwrap();
+"#), "write guest source");
         let heap = Heap::process();
-        let CliAction::Run(command) = parse_args(&[
-            "run", "--manifest-path", manifest.to_str().unwrap(), "-p", "seed",
-            "--bin", "seed", "--cache-dir", cache.to_str().unwrap(), "--", "--guest",
-        ], heap.alloc()).unwrap() else { panic!("expected run") };
+        let manifest_path = crate::must_some(manifest.to_str(), "UTF-8 manifest path");
+        let cache_path = crate::must_some(cache.to_str(), "UTF-8 cache path");
+        let run_args = [
+            "run", "--manifest-path", manifest_path, "-p", "seed",
+            "--bin", "seed", "--cache-dir", cache_path, "--", "--guest",
+        ];
+        let CliAction::Run(command) = crate::must_ok(parse_args(&run_args, heap.alloc()), "parse run")
+        else { panic!("expected run") };
 
         for hits in [0, 3] {
             let arena = HeapArena::new();
-            let code = drive(&command.build, Some(&command), &arena, heap).unwrap();
+            let code = crate::must_ok(
+                drive(&command.build, Some(&command), &arena, heap),
+                "run cached guest",
+            );
             assert_eq!(code, 42);
             let stats = jit::last_stats();
             // main, used_fn, leaf_fn and the cold branch each have a stub.
@@ -1841,8 +1883,11 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         // Reuse the selected target and cache. The sibling's missing import
         // must never enter scope verification. Foreign names must bind to
         // guest storage, even before the uncalled owner's body is lowered.
-        fs::create_dir(root.join("src/bin")).unwrap();
-        fs::write(root.join("src/bin/unrelated.rs"), "use nonexistent::Thing; fn main() {}").unwrap();
+        crate::must_ok(fs::create_dir(root.join("src/bin")), "create sibling directory");
+        crate::must_ok(
+            fs::write(root.join("src/bin/unrelated.rs"), "use nonexistent::Thing; fn main() {}"),
+            "write unrelated binary",
+        );
         let static_guest = r#"
 #![no_std]
 #[no_mangle]
@@ -1874,10 +1919,13 @@ fn uncalled() {
         // Keep the JIT cases together because the resolver records process-wide
         // statistics. Rebuild the same target so stale entry shims are visible.
         let executable = root.join("native");
-        let CliAction::Build(build) = parse_args(&[
-            "build", "--manifest-path", manifest.to_str().unwrap(), "--bin", "seed",
-            "--out", executable.to_str().unwrap(), "--cache-dir", cache.to_str().unwrap(),
-        ], heap.alloc()).unwrap() else { panic!("expected build") };
+        let output_path = crate::must_some(executable.to_str(), "UTF-8 executable path");
+        let build_args = [
+            "build", "--manifest-path", manifest_path, "--bin", "seed",
+            "--out", output_path, "--cache-dir", cache_path,
+        ];
+        let CliAction::Build(build) = crate::must_ok(parse_args(&build_args, heap.alloc()), "parse build")
+        else { panic!("expected build") };
         let cases: &[(&str, i32)] = &[
             (static_guest, 53),
             (r#"#![no_std]
@@ -1915,21 +1963,27 @@ fn uncalled() {
               fn main() -> <() as Output>::Value { () }", 0),
         ];
         for &(source, expected) in cases {
-            fs::write(root.join("src/main.rs"), source).unwrap();
+            crate::must_ok(fs::write(root.join("src/main.rs"), source), "write guest source");
             {
                 let arena = HeapArena::new();
-                let code = drive(&command.build, Some(&command), &arena, heap).unwrap();
+                let code = crate::must_ok(
+                    drive(&command.build, Some(&command), &arena, heap),
+                    "run guest",
+                );
                 assert_eq!(code, expected, "JIT: {source}");
             }
             {
                 let arena = HeapArena::new();
-                assert_eq!(drive(&build, None, &arena, heap).unwrap(), 0, "build: {source}");
+                assert_eq!(crate::must_ok(drive(&build, None, &arena, heap), "build guest"), 0, "build: {source}");
             }
-            let status = std::process::Command::new(&executable).status().unwrap();
+            let status = crate::must_ok(
+                std::process::Command::new(&executable).status(),
+                "run native executable",
+            );
             assert_eq!(status.code(), Some(expected), "AOT: {source}");
         }
 
-        fs::write(root.join("src/main.rs"), r#"
+        crate::must_ok(fs::write(root.join("src/main.rs"), r#"
 #![no_std]
 #[export_name = "seed_collision"]
 pub extern "C" fn function() {}
@@ -1938,7 +1992,7 @@ fn uncalled() {
     static DATA: i32 = 3;
 }
 fn main() {}
-"#).unwrap();
+"#), "write conflicting exports");
         let arena = HeapArena::new();
         let result = drive(&build, None, &arena, heap);
         assert!(matches!(result, Err(BootstrapError::Front(msg))

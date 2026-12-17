@@ -245,7 +245,11 @@ pub fn decode_cache_entry<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        COMPILER_CODEGEN_VERSION, Declares, Named, Names, Outside, RefKind, RoutinePlaces,
+        Space, Target, TargetSpec, Tier, TrapSource, compute_fn_cache_key, decode_cache_entry,
+        encode_cache_entry,
+    };
     use blaze_code::record::{Symbol, TrapKind};
     use blaze_lir::builder::{DataPosition, Param, Variadic};
     use blaze_lir::func::{Conv, PositionField};
@@ -293,14 +297,14 @@ mod tests {
         let call = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &result);
         let value = b.call(Flags::NONE, callee, call, &[ptr]);
         b.ret(&[value]);
-        let func = b.finish_verified().unwrap();
+        let func = crate::must_ok(b.finish_verified(), "verify cache test function");
 
         let trap = TrapSource {
             ordinal: 0, kind: TrapKind::LetElse, site: Some((11, 5)), subject: None,
         };
         let key = |version: &str, target, tier, callee, declaration: &'static [u8], line, col, source| {
             let dir = Directory { callee, declaration };
-            compute_fn_cache_key(
+            let result = compute_fn_cache_key(
                 version, target, tier, func.verified(), &dir, &dir, &[source],
                 |item, site| {
                     if item == 9 {
@@ -312,7 +316,8 @@ mod tests {
                     }
                 },
                 alloc,
-            ).unwrap()
+            );
+            crate::must_ok(result, "compute function cache key")
         };
         let version = COMPILER_CODEGEN_VERSION;
         let target = TargetSpec::LinuxX86_64;
@@ -321,8 +326,11 @@ mod tests {
         let original = key(version, target, tier, symbol, b"a", 1, 1, trap);
         let mut record = Emitted::new_in(alloc);
         with alloc = alloc { record.code.push(0xc3); }
-        let bytes = encoded(&seal_x86_64(record).unwrap(), alloc);
-        let frame = encode_cache_entry(&original, bytes.as_slice(), alloc).unwrap();
+        let bytes = encoded(&crate::must_ok(seal_x86_64(record), "seal x86-64 record"), alloc);
+        let frame = crate::must_ok(
+            encode_cache_entry(&original, bytes.as_slice(), alloc),
+            "encode cache entry",
+        );
         assert!(decode_cache_entry(&original, &frame, alloc).is_some());
         for changed in [
             key("blaze-bootstrap-codegen-v2", target, tier, symbol, b"a", 1, 1, trap),

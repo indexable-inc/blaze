@@ -491,7 +491,7 @@ fn dynamic_buckets_keep_principals_separate_and_merge_blankets_in_order() {
     let a = Shape::Dynamic(Some(ItemKey(11)));
     let b = Shape::Dynamic(Some(ItemKey(12)));
     for (key, shape) in [(5, a), (2, b), (3, Shape::Param), (1, a), (4, b)] {
-        buckets.insert_impl(ItemKey(key), LoweredImplHeader {
+        let header = LoweredImplHeader {
             generics: 0,
             self_ty: PTy(0),
             self_shape: shape,
@@ -501,10 +501,20 @@ fn dynamic_buckets_keep_principals_separate_and_merge_blankets_in_order() {
             polarity: ImplPolarity::Positive,
             predicates: Buffer::new_in(alloc),
             const_params: Buffer::new_in(alloc),
-        }).unwrap();
+        };
+        crate::must_ok(buckets.insert_impl(ItemKey(key), header), "insert test impl");
     }
     buckets.finalize();
-    assert_eq!(buckets.impls_of(tr, a).unwrap(), &[ItemKey(1), ItemKey(3), ItemKey(5)]);
-    assert_eq!(buckets.impls_of(tr, b).unwrap(), &[ItemKey(2), ItemKey(3), ItemKey(4)]);
-    assert_eq!(buckets.impls_of(tr, Shape::Dynamic(None)).unwrap(), &[ItemKey(3)]);
+    assert_eq!(
+        crate::must_ok(buckets.impls_of(tr, a), "lookup first principal"),
+        &[ItemKey(1), ItemKey(3), ItemKey(5)],
+    );
+    assert_eq!(
+        crate::must_ok(buckets.impls_of(tr, b), "lookup second principal"),
+        &[ItemKey(2), ItemKey(3), ItemKey(4)],
+    );
+    assert_eq!(
+        crate::must_ok(buckets.impls_of(tr, Shape::Dynamic(None)), "lookup without principal"),
+        &[ItemKey(3)],
+    );
 }

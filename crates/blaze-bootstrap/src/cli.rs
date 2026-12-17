@@ -405,7 +405,7 @@ fn take_value<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BootstrapError, BuildArgs, CheckItem, CliAction, ItemKey, Text, parse_args, parse_changes};
 
     #[test]
     fn opt_only_selects_optimized_jit_before_the_run_separator() {
@@ -414,13 +414,13 @@ mod tests {
         let blocks = Counting::new(TestHeap);
         let erased = blaze_own::Erased::new(&blocks);
         let alloc = erased.handle();
-        let CliAction::Run(command) = parse_args(&["run", "--opt"], alloc).unwrap()
+        let CliAction::Run(command) = crate::must_ok(parse_args(&["run", "--opt"], alloc), "parse optimized run")
             else { panic!("expected optimized run") };
         assert!(command.opt);
         drop(command);
         blocks.assert_empty();
 
-        let CliAction::Run(command) = parse_args(&["run", "--", "--opt"], alloc).unwrap()
+        let CliAction::Run(command) = crate::must_ok(parse_args(&["run", "--", "--opt"], alloc), "parse guest option")
             else { panic!("expected fast run") };
         assert!(!command.opt);
         assert_eq!(command.args[0].as_str(), "--opt");
@@ -439,10 +439,12 @@ mod tests {
         let blocks = Counting::new(TestHeap);
         let erased = blaze_own::Erased::new(&blocks);
         let alloc = erased.handle();
-        let CliAction::Run(command) = parse_args(&[
+        let action = parse_args(&[
             "run", "-p", "mypkg", "--bin", "mybin", "--cache-dir", "/tmp/c",
             "--", "arg1", "--flag", "arg2", "--help", "--", "", "a b",
-        ], alloc).unwrap() else { panic!("expected run arguments") };
+        ], alloc);
+        let CliAction::Run(command) = crate::must_ok(action, "parse guest arguments")
+            else { panic!("expected run arguments") };
         assert_eq!(command.build.package.as_deref(), Some("mypkg"));
         assert_eq!(command.build.bin.as_deref(), Some("mybin"));
         assert_eq!(command.build.cache_dir.as_deref(), Some("/tmp/c"));
@@ -452,7 +454,8 @@ mod tests {
         blocks.assert_empty();
 
         for flag in ["-h", "--help"] {
-            assert_eq!(parse_args(&["run", "-p", "demo", flag], alloc).unwrap(), CliAction::Help);
+            let help = parse_args(&["run", "-p", "demo", flag], alloc);
+            assert_eq!(crate::must_ok(help, "parse run help"), CliAction::Help);
             blocks.assert_empty();
         }
         let invalid: &[&[&str]] = &[
@@ -477,14 +480,16 @@ mod tests {
     #[test]
     fn run_defaults_to_empty_arguments_and_accepts_shared_options() {
         let arena = blaze_own::HeapArena::new();
-        let CliAction::Run(defaults) = parse_args(&["run"], arena.alloc()).unwrap()
+        let CliAction::Run(defaults) = crate::must_ok(parse_args(&["run"], arena.alloc()), "parse run defaults")
             else { panic!("expected run defaults") };
         assert_eq!(defaults.build, BuildArgs::empty());
         assert!(defaults.args.is_empty());
-        let CliAction::Run(command) = parse_args(&[
+        let action = parse_args(&[
             "run", "--manifest-path", "demo/Cargo.toml", "--sysroot=/offline", "--package=pkg",
             "--target", "aarch64-apple-darwin", "--",
-        ], arena.alloc()).unwrap() else { panic!("expected run arguments") };
+        ], arena.alloc());
+        let CliAction::Run(command) = crate::must_ok(action, "parse shared run options")
+            else { panic!("expected run arguments") };
         assert_eq!(command.build.manifest_path.as_deref(), Some("demo/Cargo.toml"));
         assert_eq!(command.build.sysroot.as_deref(), Some("/offline"));
         assert_eq!(command.build.package.as_deref(), Some("pkg"));
@@ -499,13 +504,16 @@ mod tests {
         let blocks = Counting::new(TestHeap);
         let erased = blaze_own::Erased::new(&blocks);
         let alloc = erased.handle();
-        let command = parse_args(&["build", "--check-item", "a::f,b::g"], alloc).unwrap();
+        let command = crate::must_ok(
+            parse_args(&["build", "--check-item", "a::f,b::g"], alloc),
+            "parse build selectors",
+        );
         assert!(matches!(&command, CliAction::Build(_)));
         assert!(blocks.live() > 0);
         drop(command);
         blocks.assert_empty();
 
-        let help = parse_args(&["build", "--package", "demo", "--help"], alloc).unwrap();
+        let help = crate::must_ok(parse_args(&["build", "--package", "demo", "--help"], alloc), "parse build help");
         assert_eq!(help, CliAction::Help);
         blocks.assert_empty();
 
@@ -527,7 +535,7 @@ mod tests {
             &["build", "--cache-dir=fn cache"],
         ];
         for args in valid {
-            let CliAction::Build(parsed) = parse_args(args, alloc).unwrap() else {
+            let CliAction::Build(parsed) = crate::must_ok(parse_args(args, alloc), "parse cache directory") else {
                 panic!("expected build arguments")
             };
             assert_eq!(parsed.cache_dir.as_deref(), Some("fn cache"));
@@ -557,11 +565,12 @@ mod tests {
             &["build", "--check-changes=changes.tsv", "--out-dir=records"],
         ];
         for args in cases {
-            let CliAction::Build(parsed) = parse_args(args, arena.alloc()).unwrap() else {
+            let action = parse_args(args, arena.alloc());
+            let CliAction::Build(parsed) = crate::must_ok(action, "parse change manifest options") else {
                 panic!("expected build arguments")
             };
-            assert_eq!(parsed.check_changes.as_ref().unwrap().as_str(), "changes.tsv");
-            assert_eq!(parsed.out_dir.as_ref().unwrap().as_str(), "records");
+            assert_eq!(crate::must_some(parsed.check_changes.as_ref(), "change manifest").as_str(), "changes.tsv");
+            assert_eq!(crate::must_some(parsed.out_dir.as_ref(), "output directory").as_str(), "records");
             assert!(parsed.check_items.is_none());
         }
     }
@@ -591,7 +600,7 @@ mod tests {
         let arena = blaze_own::HeapArena::new();
         let alloc = arena.alloc();
         let text = "src/a b.rs\t1\t2\r\nmain.rs\t0\t0\nmain.rs\t9\t0";
-        let spans = parse_changes("changes.tsv", text, alloc).unwrap();
+        let spans = crate::must_ok(parse_changes("changes.tsv", text, alloc), "parse change spans");
         assert_eq!(spans.as_slice(), &[
             CheckItem::Span { path: Text::from_str_in("src/a b.rs", alloc), start: 1, count: 2 },
             CheckItem::Span { path: Text::from_str_in("main.rs", alloc), start: 0, count: 0 },
@@ -629,19 +638,23 @@ mod tests {
     fn check_item_accepts_both_selector_forms_and_offline_records() {
         let arena = blaze_own::HeapArena::new();
         let alloc = arena.alloc();
-        let CliAction::Build(named) = parse_args(
+        let action = parse_args(
             &["build", "--check-item", "demo::work", "--out-dir", "records"], alloc,
-        ).unwrap() else { panic!("expected build arguments") };
+        );
+        let CliAction::Build(named) = crate::must_ok(action, "parse named selector")
+            else { panic!("expected build arguments") };
         let Some([CheckItem::Named { krate, name }]) = named.check_items.as_deref() else {
             panic!("expected a named selector")
         };
         assert_eq!(krate.as_str(), "demo");
         assert_eq!(name.as_str(), "work");
-        assert_eq!(named.out_dir.as_ref().unwrap().as_str(), "records");
-        let CliAction::Build(keyed) = parse_args(
+        assert_eq!(crate::must_some(named.out_dir.as_ref(), "output directory").as_str(), "records");
+        let action = parse_args(
             &["build", "--check-item=0123456789ABCDEF0123456789abcdef"], alloc,
-        ).unwrap() else { panic!("expected build arguments") };
-        assert_eq!(keyed.check_items.as_deref().unwrap(), &[
+        );
+        let CliAction::Build(keyed) = crate::must_ok(action, "parse key selector")
+            else { panic!("expected build arguments") };
+        assert_eq!(crate::must_some(keyed.check_items.as_deref(), "key selector"), &[
             CheckItem::Key(ItemKey(0x0123456789abcdef0123456789abcdef)),
         ]);
     }
@@ -650,9 +663,11 @@ mod tests {
     fn check_item_preserves_mixed_selector_order() {
         let arena = blaze_own::HeapArena::new();
         let alloc = arena.alloc();
-        let CliAction::Build(args) = parse_args(
+        let action = parse_args(
             &["build", "--check-item=demo::work,0123456789abcdef0123456789abcdef,helper::two"], alloc,
-        ).unwrap() else { panic!("expected build arguments") };
+        );
+        let CliAction::Build(args) = crate::must_ok(action, "parse mixed selectors")
+            else { panic!("expected build arguments") };
         let Some([
             CheckItem::Named { krate, name },
             CheckItem::Key(key),

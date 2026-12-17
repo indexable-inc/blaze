@@ -752,8 +752,11 @@ use core::mem::offset_of;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::{AirBodyRecordError, AirRecordView, open_air_record};
+    use super::{
+        AirRecord, AirRecordError, FormatError, Head, ItemMetadata, Layout, LirMetaRecord,
+        OpenAirRecord, PlaceRecord, Placed, Rel, STAGE_B_SCHEMA, Writer, offset_of, open_stage_b_record,
+    };
     use blaze_format::{Header, Own, WriterOpts};
     use blaze_lir::func::LirTables;
 

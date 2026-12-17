@@ -302,7 +302,10 @@ pub fn solve_gen_kill_squaring(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BitMatrixMut, BitMatrixView, alloc_bit_matrix, apply_closure_to_rows, guarded,
+        reflexive_transitive_closure, solve_gen_kill_squaring, squaring_limit,
+    };
     use crate::test_alloc;
     use std::{vec, vec::Vec as TestVec};
 

@@ -113,7 +113,8 @@
     "H420 external callers block two changes. VerifiedLowering::with_tys still panics on scratch allocation failure because blaze-build/src/lower_lir.rs expects the callback result directly. encode_air_record and its LirMetaRecord::write helper use infallible blaze-format Writer operations. blaze-ladder/src/front2/borrows.rs and blaze-cli/src/engine_body_record.rs expect a buffer. Direct unwrap, expect and unchecked indexing sites are in tests.",
     "H483 The shared record and field macros are invocations. The expansion preserves the existing production allocation failure behavior.",
     "H483 PR #4314 static audit found no caller or ownership defect. VerifiedLowering::with_tys still borrows owned types or guards all three copied columns for blaze-build. The record writer still returns the buffer expected by blaze-ladder and blaze-cli. Existing allocation failure behavior is unchanged. No build or test ran.",
-    "H516 adds two sans-IO modules and leaves existing AIR record layouts and tags unchanged. Fix pass 1 received static review only. No builds or tests ran."
+    "H516 adds two sans-IO modules and leaves existing AIR record layouts and tags unchanged. Fix pass 1 received static review only. No builds or tests ran.",
+    "H564e replaced all 9 wildcard imports with explicit imports in lib.rs (5 production, 1 test), record.rs, comptime_type.rs and consteval_host.rs. Static review only."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
