@@ -2,7 +2,7 @@
   "crate": "blaze-expand",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3967,
+  "last_pr": 4042,
   "fixed": [
     {
       "pr": 3876,
@@ -47,7 +47,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P1",
       "summary": "Reject inconsistent parser projections, crossed delimiters, and invalid atom boundaries",
@@ -72,7 +72,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P1",
       "summary": "Compose macro-visible names while retaining source tokens",
@@ -91,7 +91,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P2",
       "summary": "Preserve sealed contexts and validate source indexes in expansion records",

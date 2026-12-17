@@ -2,7 +2,7 @@
   "crate": "blaze-proc-macro",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3967,
+  "last_pr": 4042,
   "fixed": [
     {
       "pr": 3866,
@@ -130,7 +130,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P1",
       "summary": "Verify native objects, package trees, toolchain members and installed sysroots",
@@ -149,7 +149,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P1",
       "summary": "Publish the bytes hashed from a single open output and retain directory handles for native writes",
@@ -162,7 +162,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P1",
       "summary": "Track the directory runner and reject incomplete sandbox reads",
@@ -176,7 +176,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P0",
       "summary": "Respect callback buffer contracts and stop after rejected exchanges",
@@ -193,7 +193,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P1",
       "summary": "Apply bridge normalization consistently across identifier entry points",
@@ -205,7 +205,7 @@
       ]
     },
     {
-      "pr": 3967,
+      "pr": 4042,
       "lane": "H131",
       "severity": "P2",
       "summary": "Repair unreadable cached executables",
