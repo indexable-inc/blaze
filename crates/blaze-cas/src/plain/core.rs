@@ -9281,31 +9281,30 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         by_stream.sort_unstable_by_key(|&(stream, i)| (stream, i));
         let mut rows = crate::scratch_vec::<TierRow>(segs.len(), scratch);
-        let mut at = crate::scratch_vec::<usize>(segs.len(), scratch);
+        let mut best = None;
         let mut rest = by_stream.as_slice();
         while let Some((stream, _)) = rest.first() {
             let count = rest.iter().take_while(|row| row.0 == *stream).count();
             let (group, next) = rest.split_at(count);
             rest = next;
             rows.clear();
-            at.clear();
             // complexity-proof: disjoint stream chunks partition `segs`, total iterations == `segs.len()`
             for &(_, i) in group {
                 let Some(seg) = segs.get(i) else { return Vec::new_in(self.alloc.clone()) };
                 with (alloc = scratch) { rows.push(TierRow { len: self.merge_len(seg), mergeable: mergeable(seg) }); }
-                with (alloc = scratch) { at.push(i); }
             }
             let merge = tiers.merge(&rows, &self.alloc);
             let Some(&start) = merge.rows.first() else { continue };
-            let Some(&first) = at.get(start) else { continue };
+            let Some(&(_, first)) = group.get(start) else { continue };
             if first < oldest {
                 oldest = first;
-                out.clear();
-                for &row in merge.rows.iter() {
-                    let Some(&seg) = at.get(row).and_then(|&i| segs.get(i)) else { return Vec::new_in(self.alloc.clone()) };
-                    out.push(seg);
-                }
+                best = Some((group, merge));
             }
+        }
+        let Some((group, merge)) = best else { return out };
+        for &row in merge.rows.iter() {
+            let Some(&seg) = group.get(row).and_then(|&(_, i)| segs.get(i)) else { return Vec::new_in(self.alloc.clone()) };
+            out.push(seg);
         }
         out
     }
@@ -12990,6 +12989,11 @@ impl<A: Allocator + Clone> Plain<A> {
         self.carry_rounds += 1;
         let carrying = core::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
         let mut streams: Vec<Batch, A> = self.alloc_vec();
+        let mut stream_idx: Map<(u64, u8), usize, BuildKeyHasher, A> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc: self.alloc.clone(),
+            capacity: None,
+        });
         let mut extents = self.alloc_vec();
         for &(segment, key) in carrying.iter() {
             // A miss in the original mapping cannot be filled from another namespace.
@@ -13026,13 +13030,21 @@ impl<A: Allocator + Clone> Plain<A> {
                 extents.push(batch);
                 continue;
             }
-            let out = match streams.iter_mut().find(|batch| batch.namespace == namespace && batch.temperature == Some(temperature)) {
-                Some(batch) => batch,
-                None => {
+            let stream = (namespace.0, match temperature {
+                format::Temperature::Cold => 0u8,
+                format::Temperature::Warm => 1u8,
+                format::Temperature::Hot => 2u8,
+            });
+            let idx = match stream_idx.entry(stream) {
+                HashEntry::Occupied(occupied) => *occupied.get(),
+                HashEntry::Vacant(vacant) => {
+                    let idx = streams.len();
                     streams.push(Batch::new(namespace).with_temperature(temperature));
-                    let Some(batch) = streams.last_mut() else { return self.commit_refused(scope, StoreError::Unfinished { what: "missing carry stream" }, roots, segs, effects) };
-                    batch
+                    *vacant.insert(idx)
                 }
+            };
+            let Some(out) = streams.get_mut(idx) else {
+                return self.commit_refused(scope, StoreError::Unfinished { what: "missing carry stream" }, roots, segs, effects);
             };
             if let Err(error) = out.put_known(&entry, mapped.payload(&entry)) {
                 return self.commit_refused(scope, error.into_store(entry.tag), roots, segs, effects);

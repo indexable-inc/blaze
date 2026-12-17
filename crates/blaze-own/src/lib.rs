@@ -102,8 +102,8 @@
 // Rule 83's defaulted tunables in an options struct.
 #![feature(default_field_values)]
 #![register_tool(blaze)]
-// Below bstd: only the host imports below need std.
-#![deny(blaze::std_use)]
+// The ambient lint reads crate attributes. Outside tests, no_std keeps std scoped to mod host.
+#![expect(blaze::std_use, reason = "the std feature bridges std::alloc::Global, OsStr, and Path in mod host")]
 #![blaze::trust(
     unsafe,
     reason = "the owning types themselves: a buffer's allocation and its initialized prefix (`RawBuf`, `soa::RawSoa`), a box's block, a counted block's header and value; each block names the invariant it relies on"
@@ -114,7 +114,6 @@
 extern crate std;
 
 #[cfg(any(test, feature = "std"))]
-#[allow(blaze::std_use, reason = "the process allocator and host path types have no core equivalents")]
 mod host {
     extern crate std;
 

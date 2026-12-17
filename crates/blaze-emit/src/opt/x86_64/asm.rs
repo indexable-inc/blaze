@@ -295,7 +295,8 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
     let mut used = in_used | out_used;
     for abcd in [true, false] {
         let pool: &[XReg] = if abcd { &ABCD_POOL } else { &REG_POOL };
-        for p in block.placed.iter_mut().flatten() {
+        let mut cursor = 0usize;
+        'operand: for p in block.placed.iter_mut().flatten() {
             let constrained = match p.class {
                 Some(Class::Abcd) => true,
                 Some(Class::Reg | Class::Byte) => false,
@@ -304,10 +305,15 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
             if constrained != abcd {
                 continue;
             }
-            let reg = pool.iter().copied().find(|&r| used & (1 << r) == 0);
-            let reg = reg.ok_or("an x86-64 `asm!` block of more class operands than the class has free registers")?;
-            used |= 1 << reg;
-            p.reg = reg;
+            while let Some(&r) = pool.get(cursor) {
+                cursor += 1;
+                if used & (1 << r) == 0 {
+                    used |= 1 << r;
+                    p.reg = r;
+                    continue 'operand;
+                }
+            }
+            return Err("an x86-64 `asm!` block of more class operands than the class has free registers");
         }
     }
     Ok(block)
@@ -493,8 +499,8 @@ pub(super) fn emit<'a>(
             n += 1;
         }
     }
-    let inputs = moves.get_mut(..n).ok_or(refused(inst, "invalid x86-64 input move count"))?;
-    parallel_move(&mut (&mut *code, alloc), inputs);
+    let inputs = moves.get(..n).ok_or(refused(inst, "invalid x86-64 input move count"))?;
+    parallel_move(&mut (&mut *code, alloc), inputs).map_err(|why| refused(inst, why))?;
     for p in block.placed.iter().flatten() {
         let Some(v) = p.input else { continue };
         match at_loc(ctx.loc_of, to_idx(v)) {
@@ -578,41 +584,65 @@ fn project(ctx: &X64EmitCtx<'_, '_>, code: &mut cap::Vec<u8>, inst: usize, src: 
 
 /// The moves `(dst, src)` of general registers at once (distinct destinations): each one whose
 /// destination no other move reads, then each cycle left by `xchg`.
-fn parallel_move(code: &mut impl blaze_code::ByteSink, mut moves: &mut [(XReg, XReg)]) {
-    while !moves.is_empty() {
-        // Remove identities before identifying cycles. Preserve swap-removal order.
-        let mut i = 0;
-        while let Some(&(dst, src)) = moves.get(i) {
-            if dst != src {
-                i += 1;
-            } else {
-                let Some((last, rest)) = moves.split_last_mut() else { return };
-                if let Some(slot) = rest.get_mut(i) {
-                    *slot = *last;
-                }
-                moves = rest;
-            }
+fn parallel_move(code: &mut impl blaze_code::ByteSink, moves: &[(XReg, XReg)]) -> Result<(), &'static str> {
+    let mut src_of: [Option<XReg>; 16] = [None; 16];
+    let mut readers = [0u8; 16];
+    let mut order: [XReg; 16] = [0; 16];
+    let mut order_len = 0usize;
+    let mut seen_dst = 0u16;
+    for &(dst, src) in moves {
+        let slot = src_of.get_mut(usize::from(dst)).ok_or("invalid x86-64 move destination")?;
+        let count = readers.get_mut(usize::from(src)).ok_or("invalid x86-64 move source")?;
+        let bit = 1u16 << dst;
+        if seen_dst & bit != 0 {
+            return Err("duplicate x86-64 move destination");
         }
-        let sources = moves.iter().fold(0u16, |bits, &(_, src)| bits | (1u16 << src));
-        let ready = moves.iter().position(|&(dst, _)| sources & (1u16 << dst) == 0);
-        let Some((last, rest)) = moves.split_last_mut() else { return };
-        let (d, s) = match rest.get_mut(ready.unwrap_or(0)) {
-            Some(slot) => core::mem::replace(slot, *last),
-            None => *last,
-        };
-        if ready.is_some() {
-            x64::mov_rr(code, true, d, s);
-        } else {
-            // Only cycles remain. The move that read d now reads s.
-            x64::xchg_rr(code, true, d, s);
-            for m in rest.iter_mut() {
-                if m.1 == d {
-                    m.1 = s;
-                }
-            }
+        seen_dst |= bit;
+        if dst == src {
+            continue;
         }
-        moves = rest;
+        *slot = Some(src);
+        *count += 1;
+        *order.get_mut(order_len).ok_or("too many x86-64 move destinations")? = dst;
+        order_len += 1;
     }
+
+    // Each destination becomes ready once, when its last reader has run.
+    let order = order.get(..order_len).ok_or("invalid x86-64 move count")?;
+    let mut ready: [XReg; 16] = [0; 16];
+    let mut ready_len = 0usize;
+    for &d in order {
+        if readers.get(usize::from(d)) == Some(&0) {
+            *ready.get_mut(ready_len).ok_or("too many ready x86-64 moves")? = d;
+            ready_len += 1;
+        }
+    }
+    while ready_len != 0 {
+        ready_len -= 1;
+        let &d = ready.get(ready_len).ok_or("invalid ready x86-64 move count")?;
+        let s = src_of.get_mut(usize::from(d)).and_then(Option::take).ok_or("missing x86-64 move source")?;
+        x64::mov_rr(code, true, d, s);
+        let count = readers.get_mut(usize::from(s)).ok_or("invalid x86-64 move source")?;
+        *count = count.checked_sub(1).ok_or("x86-64 move reader count underflow")?;
+        if *count == 0 && src_of.get(usize::from(s)).is_some_and(Option::is_some) {
+            *ready.get_mut(ready_len).ok_or("too many ready x86-64 moves")? = s;
+            ready_len += 1;
+        }
+    }
+
+    // Every remaining destination has exactly one reader, so cycles are disjoint.
+    for &start in order {
+        if let Some(mut next) = src_of.get_mut(usize::from(start)).and_then(Option::take) {
+            let mut cur = start;
+            while next != start {
+                x64::xchg_rr(code, true, cur, next);
+                let Some(following) = src_of.get_mut(usize::from(next)).and_then(Option::take) else { break };
+                cur = next;
+                next = following;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

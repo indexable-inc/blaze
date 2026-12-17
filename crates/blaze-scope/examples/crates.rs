@@ -485,6 +485,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
     let library = fresh.join("library");
     let mut packs = Packages::default();
     let mut notes = Vec::new();
+    let mut notes_seen: BTreeSet<String> = BTreeSet::new();
     let core = packs.at(&library.join("core"));
     let mut roots = vec![core];
     let alloc = (set != "core").then(|| packs.at(&library.join("alloc")));
@@ -526,7 +527,12 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
             let p = reached[at];
             let member = packs.member(p);
             let member_name = member.name.as_str().to_string();
-            let table: Vec<(String, Vec<String>)> = member.features.iter().map(|f| (f.name.as_str().to_string(), f.enables.iter().map(|e| e.as_str().to_string()).collect())).collect();
+            let mut table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for f in member.features.iter() {
+                table.entry(f.name.as_str().to_string()).or_insert_with(|| {
+                    f.enables.iter().map(|e| e.as_str().to_string()).collect()
+                });
+            }
             let dependencies: Vec<blaze_manifest::layout::Dependency<'static>> = member.dependencies.iter().cloned().collect();
             let mut asked: Vec<String> = on.iter().filter(|(q, _)| *q == p).map(|(_, f)| f.clone()).collect();
             if defaults.contains(&p) {
@@ -534,7 +540,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
             }
             while let Some(f) = asked.pop() {
                 on.insert((p, f.clone()));
-                let Some((_, enables)) = table.iter().find(|it| it.0 == f) else { continue };
+                let Some(enables) = table.get(&f) else { continue };
                 for e in enables {
                     let e = e.as_str();
                     if let Some(dep) = e.strip_prefix("dep:") {
@@ -573,7 +579,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
                 }
                 let Some(t) = packs.dep_of(p, &d.source, package, &library) else {
                     let note = format!("{member_name}: dependency `{name}` left out: not in blaze's workspace or library/ (third-party)");
-                    if !notes.contains(&note) {
+                    if notes_seen.insert(note.clone()) {
                         notes.push(note);
                     }
                     continue;
