@@ -695,7 +695,7 @@ impl BoundaryMode {
     /// Resolves a signed 1D stencil coordinate `idx` into `[0, extent)` according to `self`.
     #[inline]
     pub const fn resolve_index(self, idx: i32, extent: u32) -> usize {
-        let magnitude = u64_from_u32(idx.unsigned_abs()).cast_signed();
+        let magnitude = i64::from_ne_bytes(u64_from_u32(idx.unsigned_abs()).to_ne_bytes());
         self.resolve_index_wide(if idx < 0 { -magnitude } else { magnitude }, extent)
     }
 
@@ -705,7 +705,7 @@ impl BoundaryMode {
         if extent <= 1 {
             return 0;
         }
-        let n = u64_from_u32(extent).cast_signed();
+        let n = i64::from_ne_bytes(u64_from_u32(extent).to_ne_bytes());
         let resolved = match self {
             Self::Clamp => {
                 if idx < 0 {
@@ -724,7 +724,7 @@ impl BoundaryMode {
             }
         };
         // Every mode yields a coordinate in [0, extent), so narrowing loses no bits.
-        u32_to_usize(u64_low_u32(resolved.cast_unsigned()))
+        u32_to_usize(u64_low_u32(resolved.unsigned_abs()))
     }
 }
 

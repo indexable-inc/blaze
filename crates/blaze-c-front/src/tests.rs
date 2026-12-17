@@ -432,6 +432,97 @@ GLOG("e", 9)
 }
 
 #[test]
+fn macro_parameters_and_stringification_are_validated_at_definition() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("define.h").expect("path");
+        for dialect in CDialect::ALL {
+            for source in [
+                &b"#define F(x) #\n"[..],
+                &b"#define F(x) #1\n"[..],
+                &b"#define F(x) #other\n"[..],
+                &b"#define F(__VA_ARGS__, ...) __VA_ARGS__\n"[..],
+            ] {
+                let mut pp = Preprocessor::new();
+                let result = pp.preprocess_buffer(arm64_macos_target(), dialect, Lang::C, path, source);
+                assert!(matches!(result, Err(PpError::MalformedDirective { .. })));
+                pp.drop_with(alloc);
+            }
+            let mut pp = Preprocessor::new();
+            pp.preprocess_buffer(
+                arm64_macos_target(), dialect, Lang::C, path,
+                b"#define HASH #\n#define STR(...) #__VA_ARGS__\nHASH STR(word)\n",
+            ).expect("object hash and variadic stringification");
+            let text = render_tokens(&pp);
+            assert_eq!(text.as_str(), "# \"word\"");
+            text.drop_with(alloc);
+            pp.drop_with(alloc);
+
+            let mut pp = Preprocessor::new();
+            let result = pp.preprocess_buffer(
+                arm64_macos_target(), dialect, Lang::C, path,
+                b"#define STR(args...) #args\nSTR(word)\n",
+            );
+            match dialect {
+                CDialect::C11 | CDialect::C17 | CDialect::C23 => {
+                    assert!(matches!(result, Err(PpError::MalformedDirective { .. })));
+                }
+                CDialect::Gnu11 | CDialect::Gnu17 | CDialect::Gnu23 => {
+                    result.expect("GNU named variadic parameter");
+                    let text = render_tokens(&pp);
+                    assert_eq!(text.as_str(), "\"word\"");
+                    text.drop_with(alloc);
+                }
+            }
+            pp.drop_with(alloc);
+        }
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn variadic_omission_and_comma_elision_follow_the_dialect() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("variadic.h").expect("path");
+        for dialect in CDialect::ALL {
+            let mut pp = Preprocessor::new();
+            let result = pp.preprocess_buffer(
+                arm64_macos_target(), dialect, Lang::C, path,
+                b"#define F(x, ...) x , ## __VA_ARGS__\nF(one)\n",
+            );
+            match dialect {
+                CDialect::C11 | CDialect::C17 => {
+                    assert!(matches!(result, Err(PpError::MacroArgCountMismatch {
+                        expected: 2, got: 1, ..
+                    })));
+                }
+                CDialect::C23 | CDialect::Gnu11 | CDialect::Gnu17 | CDialect::Gnu23 => {
+                    result.expect("omitted variadic tail");
+                    let text = render_tokens(&pp);
+                    assert_eq!(text.as_str(), if dialect == CDialect::C23 { "one ," } else { "one" });
+                    text.drop_with(alloc);
+                }
+            }
+            pp.drop_with(alloc);
+
+            let mut pp = Preprocessor::new();
+            pp.preprocess_buffer(
+                arm64_macos_target(), dialect, Lang::C, path,
+                b"#define F(x, ...) x , ## __VA_ARGS__\nF(two,)\n",
+            ).expect("explicit empty variadic tail");
+            let text = render_tokens(&pp);
+            assert_eq!(text.as_str(), "two ,");
+            text.drop_with(alloc);
+            pp.drop_with(alloc);
+        }
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn object_rescan_limits_hide_set_growth() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -1517,7 +1608,13 @@ fn ast_rejects_invalid_roots_and_truncated_payloads() {
         ] {
             let id = ast.push_node(kind, 0, lhs, rhs, Span::SYNTHETIC).expect("raw row");
             assert_eq!(ast.max_depth(id), Err(AstError::InvalidNode { id }));
+            assert_eq!(ast.node_range(id), None);
         }
+        let payload = ast.push_extra(&[0, u32::MAX, 2, 0]).expect("invalid parameter range");
+        let decl = ast.push_node(NodeKind::FnDecl, 0, 0, payload.0, Span::SYNTHETIC).expect("decl");
+        assert!(ast.fn_decl(decl).is_none());
+        let ty = ast.push_node(NodeKind::TyFunction, 0, 0, payload.0 + 1, Span::SYNTHETIC).expect("type");
+        assert!(ast.function_ty(ty).is_none());
         ast.drop_with(alloc);
     }
     counting.assert_empty();
@@ -1584,6 +1681,39 @@ fn parser_marks_packed_definitions_after_pack_is_restored() {
         }
         counting.assert_empty();
     }
+}
+
+#[test]
+fn parser_checks_function_declarators_before_parameter_adjustment() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("declarators.c").expect("path");
+        let mut front = AroFrontEnd::new();
+        front.preprocess_and_parse(
+            arm64_macos_target(), CDialect::C11, Lang::C, path,
+            b"int (*table[2])(void *); int (*factory(void))(int); int (*row(void))[2];",
+        ).expect("pointers separate function and array operators");
+        front.drop_with(alloc);
+        for source in [
+            b"int f(void)[2];".as_slice(),
+            b"int (f(void))(int);",
+            b"int table[2](void);",
+            b"int f(int table[2](void));",
+            b"int f(void x);",
+            b"int f(int, void);",
+            b"int f(...);",
+        ] {
+            let mut front = AroFrontEnd::new();
+            assert!(matches!(
+                front.preprocess_and_parse(arm64_macos_target(), CDialect::C11, Lang::C, path, source),
+                Err(FrontParseError::Parse(ParseError::Syntax { .. }))
+            ));
+            assert!(front.ast().is_empty());
+            front.drop_with(alloc);
+        }
+    }
+    counting.assert_empty();
 }
 
 #[test]

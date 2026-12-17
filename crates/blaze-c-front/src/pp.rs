@@ -1477,6 +1477,10 @@ impl Preprocessor {
         self.install_predefined_macros(target, model, dialect, lang)
     }
 
+    fn gnu_extensions(&self) -> bool {
+        matches!(self.dialect, CDialect::Gnu11 | CDialect::Gnu17 | CDialect::Gnu23)
+    }
+
     fn install_predefined_macros(
         &mut self,
         target: CTarget<'_>,
@@ -1510,7 +1514,7 @@ impl Preprocessor {
         if lang == Lang::C {
             self.define_simple_text("__STDC_VERSION__", stdc_ver)?;
         }
-        if matches!(dialect, CDialect::C11 | CDialect::C17 | CDialect::C23) {
+        if !self.gnu_extensions() {
             self.define_simple_text("__STRICT_ANSI__", "1")?;
         }
         self.define_simple_text("__GNUC__", "4")?;
@@ -1665,7 +1669,7 @@ impl Preprocessor {
         } else if triple.contains("linux") {
             self.define_simple_text("__linux__", "1")?;
             self.define_simple_text("__linux", "1")?;
-            if matches!(dialect, CDialect::Gnu11 | CDialect::Gnu17 | CDialect::Gnu23) {
+            if self.gnu_extensions() {
                 self.define_simple_text("linux", "1")?;
             }
             self.define_simple_text("__unix__", "1")?;
@@ -2422,12 +2426,15 @@ impl Preprocessor {
                         }
                         break;
                     } else if t.kind == TokenKind::Ident {
-                        if params.as_slice().contains(&t.sym) {
+                        if t.sym == self.sym_va_args || params.as_slice().contains(&t.sym) {
                             return Err(PpError::MalformedDirective { span: t.span });
                         }
                         idx += 1;
                         // GNU named variadic: `args...`
                         if line.get(idx).is_some_and(|t| t.kind == TokenKind::Ellipsis) {
+                            if self.lang == Lang::C && !self.gnu_extensions() {
+                                return Err(PpError::MalformedDirective { span: t.span });
+                            }
                             variadic = Some(t.sym);
                             idx += 1;
                             if line.get(idx).is_some_and(|t| t.kind == TokenKind::RParen) {
@@ -2464,6 +2471,14 @@ impl Preprocessor {
         let replacement = line.as_slice().get(idx..)
             .ok_or(PpError::MalformedDirective { span: hash_span })?;
         for (k, &tok) in replacement.iter().enumerate() {
+            if is_fn && tok.kind == TokenKind::Hash
+                && !replacement.get(k + 1).is_some_and(|target| {
+                    target.kind == TokenKind::Ident
+                        && (Some(target.sym) == variadic || params.as_slice().contains(&target.sym))
+                })
+            {
+                return Err(PpError::MalformedDirective { span: tok.span });
+            }
             if tok.kind == TokenKind::HashHash
                 && (k == 0 || k + 1 == replacement.len()
                     || body.last().is_some_and(|t| t.kind == TokenKind::HashHash))
@@ -3048,13 +3063,18 @@ impl Preprocessor {
                         raw_arg_count
                     };
 
-                    // A variadic invocation may omit the trailing variadic argument (GNU/C23).
-                    if actual_args < formal_count || (!is_variadic && actual_args > formal_count) {
+                    // C11/C17 require an argument for the ellipsis, even if empty.
+                    // F(x,) supplies one more range than F(x).
+                    let require_tail = is_variadic && self.lang == Lang::C
+                        && !self.gnu_extensions() && !self.dialect.is_c23();
+                    let expected = params_len.checked_add(u32::from(require_tail))
+                        .ok_or(PpError::ExpansionLimitExceeded { span: cur.tok.span })?;
+                    if actual_args < expected as usize || (!is_variadic && actual_args > formal_count) {
                         let got = u32::try_from(actual_args)
                             .map_err(|_| PpError::ExpansionLimitExceeded { span: cur.tok.span })?;
                         return Err(PpError::MacroArgCountMismatch {
                             span: cur.tok.span,
-                            expected: params_len,
+                            expected,
                             got,
                         });
                     }
@@ -3474,9 +3494,9 @@ impl Preprocessor {
                 continue;
             }
 
-            // GNU comma elision: `, ## __VA_ARGS__` (or named variadic) drops the comma when
-            // variadic args are empty!
-            if variadic.is_some()
+            // GNU drops the comma for an omitted tail, but keeps it for an explicit
+            // empty tail. ISO C uses the ordinary ## placemaker rules in both cases.
+            if self.gnu_extensions() && variadic.is_some()
                 && t.kind == TokenKind::Comma
                 && i + 2 < flat_len
                 && flat(i + 1)?.kind == TokenKind::HashHash

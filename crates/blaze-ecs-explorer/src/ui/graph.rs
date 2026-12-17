@@ -436,7 +436,7 @@ pub fn step_and_pack(
 
     // Pack WebGPU node instances + JSON labels
     let mut sorted_hits = guard(CapVec::<u32>::new(), alloc);
-    let hits = if find_hits.is_sorted() {
+    let hits = if find_hits.windows(2).all(|pair| pair[0] <= pair[1]) {
         find_hits
     } else {
         if sorted_hits.0.try_extend_from_slice(find_hits).is_err() {
@@ -578,7 +578,7 @@ pub(super) fn pick_highlighted(
         let dy = wy - ny;
         let d = blaze_math::sqrtf(dx * dx + dy * dy);
         // A later instance is drawn over an earlier one at the same position.
-        if nr > 0.0 && d <= nr + pad && best.is_none_or(|(_, bd)| d <= bd) {
+        if nr > 0.0 && d <= nr + pad && best.map_or(true, |(_, bd)| d <= bd) {
             best = Some((e.slot, d));
         }
     }
@@ -707,6 +707,13 @@ mod tests {
                 Some(42),
             );
             assert_eq!(pick_node(&world, &entries, mode, 25.0, -33.0, f32::INFINITY), None);
+            for hits in [[1, 42, 42], [42, 1, 1]] {
+                step_and_pack(
+                    &mut world, &entries, "A", mode, 0.016, None, None,
+                    &hits, None, false, &mut gpu,
+                );
+                assert_eq!(gpu.nodes.as_slice()[3], 3.0);
+            }
             gpu.free();
             world.free();
         }

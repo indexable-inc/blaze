@@ -2126,6 +2126,34 @@ fn flecs_4_2_sparse_components_and_can_toggle_zero_archetype_moves() {
 }
 
 #[test]
+fn with_rules_do_not_expand_through_despawned_pair_targets() {
+    let a = alloc();
+    with alloc = a {
+        let mut w = World::new().expect("world");
+        let trigger = w.spawn().expect("trigger");
+        let rel = w.spawn().expect("relation");
+        let target = w.spawn().expect("target");
+        let implied = w.spawn().expect("implied");
+        let sibling = w.spawn().expect("sibling");
+        let pair = Id::Pair(rel, target);
+        w.add_with_trait(Id::Tag(trigger), pair).expect("first hop");
+        w.add_with_trait(pair, Id::Tag(implied)).expect("second hop");
+        w.add_with_trait(Id::Tag(trigger), Id::Tag(sibling)).expect("direct rule");
+        w.despawn(target).expect("remove intermediate target");
+        let holder = w.spawn().expect("holder");
+        assert!(matches!(
+            w.add_with_trait(Id::Tag(trigger), pair),
+            Err(EcsError::DeadEntity(dead)) if dead == target
+        ));
+        w.add_tag(holder, trigger).expect("trigger");
+        assert!(!w.has_tag(holder, implied).expect("no stale implication"));
+        assert!(w.has_tag(holder, sibling).expect("live rule survives"));
+        w.verify_invariants().expect("invariants");
+        w.free();
+    }
+}
+
+#[test]
 fn flecs_4_2_monitor_data_bearing_pairs_and_relationship_traits() {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     struct Amount(u32);
@@ -2366,7 +2394,7 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() {
         assert_eq!(bytes1.as_slice(), bytes2.as_slice(), "binary snapshot must be deterministic");
 
         let mut w2 = World::new().expect("world 2");
-        let _ = w2.register_copy_codec::<Pos>().expect("Pos");
+        let restored_pos = w2.register_copy_codec::<Pos>().expect("Pos");
         let _ = w2.register_copy_codec::<Vel>().expect("Vel");
         let _ = w2.register_toggleable::<Vel>().expect("toggle Vel");
         let _ = w2.register_copy_codec::<Health>().expect("Health");
@@ -2375,7 +2403,19 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() {
         // The missing sparse codec fails after the dense rows have replayed.
         let original = w2.spawn_named("Original").expect("existing entity");
         w2.set(original, Pos { x: 7, y: 9 }).expect("existing position");
+        let mut cached = CachedQuery::new(
+            QuerySpec::new().with_component(restored_pos).expect("position query"),
+        );
+        let prefix = w2.table_count();
+        assert_eq!(w2.sync_query(&mut cached).expect("prime"), prefix);
+        let mut dsl = w2.compile_cached_dsl_query("changed(Pos)").expect("cached DSL");
+        let mut explicit = w2.compile_cached_dsl_query("changed(Pos)").expect("explicit DSL");
+        assert_eq!(w2.exec_cached_dsl_query(&mut dsl, |_| Ok(())).expect("prime DSL"), 1);
+        let prior_tick = w2.tick();
         assert!(w2.restore_snapshot(bytes1.as_slice()).is_err());
+        assert_eq!(w2.sync_query(&mut cached).expect("failed restore keeps tables"), 0);
+        dsl.sync(&w2).expect("sync after rejected snapshot");
+        assert_eq!(dsl.last_exec_tick(), prior_tick);
         assert_eq!(w2.entity_by_name("Original"), Some(original));
         assert_eq!(w2.get::<Pos>(original).expect("unchanged"), Some(&Pos { x: 7, y: 9 }));
         assert_eq!(w2.entity_by_name("Hero"), None);
@@ -2389,6 +2429,16 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() {
         ));
 
         w2.restore_snapshot(bytes1.as_slice()).expect("restore_snapshot");
+        assert_eq!(w2.sync_query(&mut cached).expect("scan appended tables"), w2.table_count() - prefix);
+        assert_eq!(w2.sync_query(&mut cached).expect("steady"), 0);
+        dsl.sync(&w2).expect("sync restored timeline");
+        assert_eq!(dsl.last_exec_tick(), 0);
+        assert!(w2.exec_cached_dsl_query(&mut dsl, |_| Ok(())).expect("restored rows") > 0);
+        explicit.set_changed_since(w2.tick());
+        assert_eq!(w2.exec_cached_dsl_query(&mut explicit, |_| Ok(())).expect("override"), 0);
+        explicit.free();
+        dsl.free();
+        cached.free();
         assert!(!w2.is_alive(original));
         w2.verify_invariants().expect("restored invariants");
 

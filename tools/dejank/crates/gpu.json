@@ -104,6 +104,20 @@
         "crates/gpu/src/schedule.rs",
         "crates/gpu/src/worklist.rs"
       ]
+    },
+    {
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Correct per-axis tile coverage, workgroup geometry, invalid ray hits and differentiation behavior.",
+      "mechanism": "Remove 22 Stage-0 divisibility calls including the worklist test. Validate both tile axes, group blocked CPU rows by lane and block, and limit workgroup X to 256 while preserving thread count. Reject invalid ray intervals, nonfinite hits and procedural commits outside the candidate. Share shader builtin names, preserve bitcasts and short-circuit Boolean evaluations.",
+      "files": [
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/ray.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -120,6 +134,7 @@
     "Device callers of Out must use one consistent partition and dimensions per output across all lanes of a launch. Bounds checks alone cannot guarantee disjoint writes across mixed partitions.",
     "target-features now rejects incompatible architecture tables for recognized triples and architecture aliases before resolving explicit SIMD levels or CPU models with no features. The source review found no additional bitset or transitive closure defect. NVPTX closure and architecture mismatches have regression cases.",
     "H185 source audit — Standalone host derivatives model a uniform quad. Use cpu::QuadCtx for varying lane values. Production code was reviewed by source inspection only. No builds or tests ran.",
-    "H213 source audit — Shader layout checks preserve the packed host ABI. Generic emitters check per-function byte arithmetic. Scheduling checks target memory limits. Regression tests were added but no builds or tests ran."
+    "H213 source audit — Shader layout checks preserve the packed host ABI. Generic emitters check per-function byte arithmetic. Scheduling checks target memory limits. Regression tests were added but no builds or tests ran.",
+    "H237 source audit — Checked blaze-gpu-emit, blaze-hw-probe, blaze-lir, blaze-own, blaze-silicon, gpu-macros and dev dependency blaze-sim. No direct source calls to declared dependencies blaze-cad-field or blaze-units were found. Binding and layout generation showed no unordered hash iteration. The X-only staging path rejects multi-axis workgroups. No compilation or tests ran."
   ]
 }

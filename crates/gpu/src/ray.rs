@@ -440,6 +440,16 @@ impl<'a> RayQuery<'a> {
     /// Starts a new inline ray query with an explicit 8-bit instance mask.
     #[inline]
     pub fn with_mask(tlas: &'a Tlas, ray: Ray, flags: RayFlags, mask: u32) -> Self {
+        // Infinite range endpoints are valid, but unordered bounds and
+        // non-finite coordinates cannot describe a traversal.
+        let valid = ray.tmin <= ray.tmax
+            && ray.origin.x.is_finite()
+            && ray.origin.y.is_finite()
+            && ray.origin.z.is_finite()
+            && ray.dir.x.is_finite()
+            && ray.dir.y.is_finite()
+            && ray.dir.z.is_finite()
+            && (ray.dir.x != 0.0 || ray.dir.y != 0.0 || ray.dir.z != 0.0);
         Self {
             tlas,
             ray,
@@ -447,7 +457,7 @@ impl<'a> RayQuery<'a> {
             mask: mask & 0xFF,
             tri_cursor: 0,
             aabb_cursor: 0,
-            done: ray.tmin > ray.tmax,
+            done: !valid,
             pending: None,
             committed: None,
             current_tmax: ray.tmax,
@@ -545,16 +555,17 @@ impl<'a> RayQuery<'a> {
         }
     }
 
-    /// Commits the current [`Candidate::Procedural`] candidate at ray parameter `t`.
+    /// Commits a finite hit inside the current [`Candidate::Procedural`] interval.
     pub fn commit_at(&mut self, t: f32) {
         if let Some(Candidate::Procedural {
             instance_index,
             instance_custom_index,
             geometry_index,
             primitive_index,
-            ..
+            tmin,
+            tmax,
         }) = self.pending {
-            if !(t >= self.ray.tmin && t <= self.current_tmax) {
+            if self.done || !t.is_finite() || t < tmin || t > tmax || t > self.current_tmax {
                 return;
             }
             self.current_tmax = t;
@@ -593,7 +604,7 @@ fn intersect_triangle(
     let e2 = tri.v2 - tri.v0;
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
-    if abs(det) < EPS {
+    if !det.is_finite() || abs(det) < EPS {
         return None;
     }
     let front_face = det > 0.0;
@@ -605,11 +616,11 @@ fn intersect_triangle(
     }
     let qvec = tvec.cross(e1);
     let v = dir.dot(qvec) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    if !(v >= 0.0 && u + v <= 1.0) {
         return None;
     }
     let t = e2.dot(qvec) * inv_det;
-    if t < tmin || t > tmax {
+    if !t.is_finite() || t < tmin || t > tmax {
         return None;
     }
     Some((t, vec2(u, v), front_face))
@@ -629,14 +640,18 @@ fn intersect_aabb(
         (origin.z, dir.z, aabb.min.z, aabb.max.z),
     ];
     for (o, d, bmin, bmax) in axes {
-        if abs(d) < 1e-12 {
+        if !bmin.is_finite() || !bmax.is_finite() || bmin > bmax {
+            return None;
+        }
+        if d == 0.0 {
             if o < bmin || o > bmax {
                 return None;
             }
         } else {
-            let inv = 1.0 / d;
-            let mut t0 = (bmin - o) * inv;
-            let mut t1 = (bmax - o) * inv;
+            // Direct division keeps a slab boundary at zero even when the
+            // reciprocal of a tiny, nonzero direction would overflow.
+            let mut t0 = (bmin - o) / d;
+            let mut t1 = (bmax - o) / d;
             if t0 > t1 {
                 core::mem::swap(&mut t0, &mut t1);
             }

@@ -2790,6 +2790,8 @@ pub struct CachedDslQuery {
     compiled: CompiledEcsQuery,
     matched_tables: CapVec<TableId>,
     last_table_count: usize,
+    /// None for an explicit baseline, otherwise the timeline of the last execution.
+    restore_epoch: Option<u64>,
     last_exec_tick: u64,
     table_sync_hits: u64,
 }
@@ -2822,6 +2824,7 @@ impl CachedDslQuery {
     /// Override the baseline tick used by `changed(Comp)` terms on the next execution.
     #[inline]
     pub fn set_changed_since(&mut self, tick: u64) {
+        self.restore_epoch = None;
         self.last_exec_tick = tick;
         self.compiled.changed_since = tick;
     }
@@ -2829,6 +2832,11 @@ impl CachedDslQuery {
     /// Incrementally sync newly created tables since the last sync.
     pub fn sync(&mut self, world: &World<'_>) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
         let tables = world.tables();
+        if self.restore_epoch.is_some_and(|epoch| epoch != world.restore_epoch) {
+            self.last_exec_tick = 0;
+            self.compiled.changed_since = 0;
+            self.restore_epoch = Some(world.restore_epoch);
+        }
         if self.last_table_count > tables.len() {
             self.matched_tables.clear();
             self.last_table_count = 0;
@@ -3680,6 +3688,7 @@ impl<'a> World<'a> {
                 compiled,
                 matched_tables: CapVec::new(),
                 last_table_count: 0,
+                restore_epoch: Some(self.restore_epoch),
                 last_exec_tick: 0,
                 table_sync_hits: 0,
             },
@@ -3724,6 +3733,7 @@ impl<'a> World<'a> {
         );
         if res.is_ok() {
             cached.last_exec_tick = self.tick();
+            cached.restore_epoch = Some(self.restore_epoch);
         }
         res
     }

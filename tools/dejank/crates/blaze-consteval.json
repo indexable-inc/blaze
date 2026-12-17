@@ -102,6 +102,20 @@
         "crates/blaze-consteval/src/tests/transmute_unchecked.rs",
         "crates/blaze-consteval/src/tests/ub_checks.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Validate imported records and preserve generic arguments for associated constant patterns",
+      "mechanism": "Charge for relocation and metadata scans, check the blaze-build allocation form before resolving targets and require strictly increasing function, vtable and type ID keys. Read Checked::pat_const_args when selecting constant instances in patterns. Supply the eight missing BodyView fields in the record and union fixture.",
+      "files": [
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/lib.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/tests/records_unions.rs"
+      ]
     }
   ],
   "open": [
@@ -128,6 +142,8 @@
     "notes": "Constant evaluation, memory and validity remain together. H170 guards the evaluator boundary while retaining blaze-build as the owner of layout and drop facts. No known open in-crate P0/P1 findings after Wave 4."
   },
   "conclusions": [
+    "H237 reviewed blaze-typeck, blaze-ty, blaze-comptime, blaze-build, blaze-own, blaze-ids, blaze-hash and optional blaze-zir. Additional dev dependencies include blaze-consteval, blaze-sim, blaze-mem, blaze-expand, blaze-id, blaze-surface and blaze-std.",
+    "H237 found sorted read keys and allocation numbering by first discovery. Let-chains in evaluator input strings exercise the language being evaluated. Source review only. No compilation or tests ran.",
     "H199 was source-only. The existing repr(u128) successor already crosses i128::MAX and rejects overflow at u128::MAX as in #4014. Added regression cases for these boundaries and wasm32. No compilation or tests ran.",
     "CTFE targets little-endian 32-bit and 64-bit layouts. Big-endian and 16-bit targets are unsupported. ConstWorld::is_static does not distinguish immutable and mutable static roots. Both blaze-bootstrap and blaze-ladder now consult ConstRecord::init_masks.",
     "The fixture module is exposed by the testing feature and cfg(test). The H170 review preserved World::build and int_of, checked callers under crates/, and added source regressions for padded divisors, NaN casts, long literals, relocation reset and wasm32 bounds.",

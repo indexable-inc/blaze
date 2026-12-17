@@ -704,7 +704,10 @@ fn split_column<'t, 'a>(
     idx: usize,
     cid: ComponentId,
 ) -> Result<(&'t [TableColumn<'a>], &'t mut TableColumn<'a>, &'t mut [TableColumn<'a>]), EcsError> {
-    let (before, tail) = cols.split_at_mut_checked(idx).ok_or(EcsError::MissingComponent(cid))?;
+    if idx >= cols.len() {
+        return Err(EcsError::MissingComponent(cid));
+    }
+    let (before, tail) = cols.split_at_mut(idx);
     let (col, after) = tail.split_first_mut().ok_or(EcsError::MissingComponent(cid))?;
     Ok((before, col, after))
 }

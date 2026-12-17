@@ -692,6 +692,15 @@ fn explorer_rejects_ambiguous_component_writes_and_escapes_schema_types() {
         assert_eq!(response.status, 400);
         response.free();
         assert_eq!(w.get::<Score>(e).expect("score"), Some(&Score(9)));
+        for path in [
+            "/api/query?with=Missing,Score",
+            "/api/query?with=Score,Missing",
+            "/api/query?with=Missing&without=%zz",
+        ] {
+            let response = super::handle_request(&mut w, "GET", path, b"").expect("query");
+            assert_eq!(response.status, 400);
+            response.free();
+        }
         w.free();
 
         let mut app = super::ui::ExplorerApp::new().expect("app");

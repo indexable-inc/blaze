@@ -202,6 +202,8 @@ pub struct World<'a> {
     relation_by_type: CapFlatMap<TypeId, Entity>,
     prefab_by_type: CapFlatMap<TypeId, Entity>,
     tables: CapVec<Table<'a>>,
+    /// A successful restore replaces the timeline used by cached change filters.
+    pub(crate) restore_epoch: u64,
     table_by_archetype: CapFlatMap<ArchetypeKey, TableId>,
     observers: CapVec<Observer<'a>>,
     // Append-only registration order within each exact or wildcard filter.
@@ -466,6 +468,7 @@ impl<'a> World<'a> {
                 monitors: CapVec::new(),
                 tick: 1,
                 structure_epoch: 1,
+                restore_epoch: 0,
                 archetype_moves: 0,
                 children_index: CapFlatMap::new(),
                 parent_children_index: CapFlatMap::new(),
@@ -2238,18 +2241,18 @@ impl<'a> World<'a> {
         }
 
         // 3. Collect dangling archetype pairs/tags referencing any entity in `scheduled` on survivors.
+        let references_dead = |id: Id| match id {
+            Id::Component(_) => false,
+            Id::Tag(t) => scheduled.0.contains(&t),
+            Id::Pair(r, t) => scheduled.0.contains(&r) || scheduled.0.contains(&t),
+        };
         let mut cleanup_ids = guard(CapVec::<(Entity, Id)>::new(), alloc);
         for table in self.tables.as_slice() {
             if table.is_empty() {
                 continue;
             }
             for &id in table.archetype() {
-                let references_dead = match id {
-                    Id::Component(_) => false,
-                    Id::Tag(t) => scheduled.0.contains(&t),
-                    Id::Pair(r, t) => scheduled.0.contains(&r) || scheduled.0.contains(&t),
-                };
-                if references_dead {
+                if references_dead(id) {
                     for &holder in table.entities() {
                         if !scheduled.0.contains(&holder) {
                             cleanup_ids
@@ -2336,6 +2339,15 @@ impl<'a> World<'a> {
         self.one_of_scope.retain(|rel, scope| {
             !scheduled.0.contains(rel) && !scheduled.0.contains(&*scope)
         });
+        // A dead intermediate pair must not forward a With rule to a live tag.
+        self.with_rules.retain(|trigger, required| {
+            required.retain_mut(|id| !references_dead(*id));
+            if references_dead(*trigger) || required.is_empty() {
+                replace_linear(required, CapVec::new()).free();
+                return false;
+            }
+            true
+        });
         self.pair_data.retain(|&(_, target), _| !scheduled.0.contains(&target));
         // Probe the smaller side of each intersection. Walk backwards so
         // swap-removing a row never skips an unvisited entity.
@@ -2371,9 +2383,6 @@ impl<'a> World<'a> {
                 old_bind.free();
             }
 
-            if let Some((_, old_wr)) = flatmap_remove_entry(&mut self.with_rules, &Id::Tag(dead)) {
-                old_wr.free();
-            }
             if let Some((_, old_tag_set)) = flatmap_remove_entry(&mut self.sparse_tags, &dead) {
                 old_tag_set.free();
             }
@@ -3139,6 +3148,20 @@ impl<'a> World<'a> {
     /// (a tag or pair) is automatically attached as well.
     pub fn add_with_trait(&mut self, trigger: Id, required: Id) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
+        for id in [trigger, required] {
+            match id {
+                Id::Tag(tag) => {
+                    self.live_slot(tag)?;
+                }
+                Id::Pair(rel, target) => {
+                    self.live_slot(rel)?;
+                    self.live_slot(target)?;
+                }
+                Id::Component(cid) => {
+                    self.component_meta(cid).ok_or(EcsError::UnknownComponent(cid))?;
+                }
+            }
+        }
         if let Some(list) = flatmap_get_mut(&mut self.with_rules, &trigger) {
             if !list.as_slice().contains(&required) {
                 list.try_push(required).map_err(|r| EcsError::Alloc(r.why))?;
@@ -4976,6 +4999,8 @@ impl<'a> World<'a> {
         }
         let mut staged = guard_in(Self::new()?, alloc);
         let dst = &mut staged.0;
+        dst.restore_epoch = self.restore_epoch.checked_add(1)
+            .ok_or(EcsError::InvalidSnapshot { reason: "restore epoch exhausted" })?;
         // Copy the registry, including erased codec factories, without moving
         // any live values or sharing ownership of the component names.
         for meta in self.components.as_slice() {

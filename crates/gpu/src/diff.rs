@@ -29,7 +29,9 @@
 
 use core::fmt::{self, Write};
 
-use crate::emit::{IrBinOp, IrExpr, IrFn, IrStmt, IrTy, IrUnaryOp, StackWriter};
+use crate::emit::{
+    IrBinOp, IrExpr, IrFn, IrStmt, IrTy, IrUnaryOp, StackWriter, msl_builtin_name, wgsl_builtin_name,
+};
 use crate::math;
 use crate::vec::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
 
@@ -1860,6 +1862,9 @@ impl<'a> DiffArena<'a> {
             }
             SymNode::Binary(op, lhs, rhs) => {
                 let a = self.eval_with_tangents(lhs, primals, tangents)?;
+                if short_circuits(op, a) {
+                    return Ok(a);
+                }
                 let b = self.eval_with_tangents(rhs, primals, tangents)?;
                 eval_binary(op, a, b)
             }
@@ -1925,6 +1930,9 @@ impl<'a> DiffArena<'a> {
             }
             SymNode::Binary(op, lhs, rhs) => {
                 let a = self.eval_with_tape(lhs, tape, slot_vals, adj_vals)?;
+                if short_circuits(op, a) {
+                    return Ok(a);
+                }
                 let b = self.eval_with_tape(rhs, tape, slot_vals, adj_vals)?;
                 eval_binary(op, a, b)
             }
@@ -1981,7 +1989,9 @@ fn combine_arith_ty(a: IrTy, b: IrTy) -> IrTy {
 
 fn infer_call_ret_ty(name: &str, args: &[SymId], arena: &DiffArena<'_>) -> IrTy {
     match name {
-        "dot" | "length" | "distance" => IrTy::F32,
+        "dot" | "length" | "distance" | "asfloat" => IrTy::F32,
+        "asuint" => IrTy::U32,
+        "asint" => IrTy::I32,
         "cross" => IrTy::Vec3,
         _ => args.first().map_or(IrTy::F32, |&id| arena.live_ty(id)),
     }
@@ -3064,25 +3074,6 @@ fn write_float_lit(lang: DiffLang, out: &mut dyn Write, v: f32) -> fmt::Result {
     Ok(())
 }
 
-fn msl_builtin_name(name: &str) -> &str {
-    match name {
-        "lerp" => "mix",
-        "frac" => "fract",
-        "ln" => "log",
-        other => other,
-    }
-}
-
-fn wgsl_builtin_name(name: &str) -> &str {
-    match name {
-        "lerp" => "mix",
-        "frac" => "fract",
-        "rsqrt" => "inverseSqrt",
-        "ln" => "log",
-        other => other,
-    }
-}
-
 fn bin_op_str(op: IrBinOp) -> &'static str {
     match op {
         IrBinOp::Add => "+",
@@ -3129,6 +3120,11 @@ fn eval_unary(op: IrUnaryOp, v: EvalVal) -> Result<EvalVal, DiffError> {
             | EvalVal::BoolVec3(_) | EvalVal::BoolVec4(_) | EvalVal::Vec2(_)
             | EvalVal::Vec3(_) | EvalVal::Vec4(_)) => Err(DiffError::UnsupportedExpr("eval unary")),
     }
+}
+
+// Match the emitted && and || before evaluating a potentially invalid RHS.
+fn short_circuits(op: IrBinOp, lhs: EvalVal) -> bool {
+    matches!((op, lhs), (IrBinOp::And, EvalVal::Bool(false)) | (IrBinOp::Or, EvalVal::Bool(true)))
 }
 
 fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError> {
@@ -3215,6 +3211,8 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
             Ok(EvalVal::BoolVec4([x.x >= y.x, x.y >= y.y, x.z >= y.z, x.w >= y.w]))
         }
 
+        (IrBinOp::Eq, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x == y)),
+        (IrBinOp::Ne, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x != y)),
         (IrBinOp::And, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x && y)),
         (IrBinOp::Or, EvalVal::Bool(x), EvalVal::Bool(y)) => Ok(EvalVal::Bool(x || y)),
 
@@ -3454,6 +3452,15 @@ fn map_binary_f32(a: EvalVal, b: EvalVal, f: fn(f32, f32) -> f32) -> Result<Eval
 }
 
 fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
+    if let ("asfloat", [EvalVal::U32(bits)]) = (name, args) {
+        return Ok(EvalVal::F32(math::asfloat(*bits)));
+    }
+    if let ("asuint", [EvalVal::F32(x)]) = (name, args) {
+        return Ok(EvalVal::U32(math::asuint(*x)));
+    }
+    if let ("asint", [EvalVal::F32(x)]) = (name, args) {
+        return Ok(EvalVal::I32(math::asint(*x)));
+    }
     match (name, args.len()) {
         ("sin", 1) => map_unary_f32(args[0], math::sin),
         ("cos", 1) => map_unary_f32(args[0], math::cos),
@@ -6485,12 +6492,51 @@ fn empty_loop_nests_consume_gradient_work_budget() {
 }
 
 #[test]
+fn primal_bitcasts_preserve_nan_payloads_and_signed_zero() {
+    for bits in [0xffc0_1234u32, 0x8000_0000, 0x7f80_0000] {
+        let input = [IrExpr::LitU32(bits)];
+        let float = [IrExpr::Call("asfloat", &input)];
+        let mut arena = DiffArena::new();
+        let env = TypeEnv::new();
+        let value = arena.lower_expr(&float[0], &env).unwrap();
+        assert_eq!(arena.ty(value), Ok(IrTy::F32));
+        let unsigned = arena.lower_expr(&IrExpr::Call("asuint", &float), &env).unwrap();
+        let signed = arena.lower_expr(&IrExpr::Call("asint", &float), &env).unwrap();
+        assert_eq!(arena.ty(unsigned), Ok(IrTy::U32));
+        assert_eq!(arena.ty(signed), Ok(IrTy::I32));
+        assert_eq!(arena.eval(unsigned, &[]), Ok(EvalVal::U32(bits)));
+        assert_eq!(arena.eval(signed, &[]), Ok(EvalVal::I32(i32::from_ne_bytes(bits.to_ne_bytes()))));
+        for (lang, prefix) in [
+            (DiffLang::Msl, "as_type<uint>(as_type<float>("),
+            (DiffLang::Wgsl, "bitcast<u32>(bitcast<f32>("),
+        ] {
+            let mut out = StackWriter::<64>::new();
+            arena.emit_expr(lang, unsigned, &mut out).unwrap();
+            assert!(out.as_str().starts_with(prefix));
+        }
+    }
+}
+
+#[test]
 fn cpu_primal_numeric_edges() {
     use EvalVal::{F32, I32, U32};
     let mut arena = DiffArena::new();
     let zero = arena.lit_i32(0).unwrap();
     let div = arena.binary(IrBinOp::Div, zero, zero).unwrap();
     assert!(arena.eval(div, &[]).is_err());
+    let rhs = arena.binary(IrBinOp::Eq, div, zero).unwrap();
+    for (op, skip) in [(IrBinOp::And, false), (IrBinOp::Or, true)] {
+        let lhs = arena.lit_bool(skip).unwrap();
+        let guarded = arena.binary(op, lhs, rhs).unwrap();
+        assert_eq!(arena.eval(guarded, &[]), Ok(EvalVal::Bool(skip)));
+        let equal = arena.binary(IrBinOp::Eq, guarded, lhs).unwrap();
+        let unequal = arena.binary(IrBinOp::Ne, guarded, lhs).unwrap();
+        assert_eq!(arena.eval(equal, &[]), Ok(EvalVal::Bool(true)));
+        assert_eq!(arena.eval(unequal, &[]), Ok(EvalVal::Bool(false)));
+        let other = arena.lit_bool(!skip).unwrap();
+        let required = arena.binary(op, other, rhs).unwrap();
+        assert!(arena.eval(required, &[]).is_err());
+    }
     assert_eq!(eval_binary(IrBinOp::Div, I32(i32::MIN), I32(-1)).unwrap(), I32(i32::MIN));
     assert_eq!(eval_binary(IrBinOp::Shr, I32(-2), U32(33)).unwrap(), I32(-1));
     assert_eq!(eval_binary(IrBinOp::Shl, U32(1), U32(32)).unwrap(), U32(1));

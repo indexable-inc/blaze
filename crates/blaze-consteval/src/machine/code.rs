@@ -1473,10 +1473,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// item, as for a call (the pinned core, library/core/src/mem/mod.rs: `size_of::<T>()`
     /// is `<T as SizedTypeProperties>::SIZE`, which has a value only at a ground `T`).
     ///
-    /// `List::EMPTY` for every other path (`NAME`, `Ty::NAME`, `Self::NAME`, `<Q>::NAME`,
-    /// `<Q as Trait>::Assoc::NAME`): the checker selected by type there and a checked body
-    /// records no arguments for a constant path (owed in blaze-typeck: `Checked` holds
-    /// `Def::Const(key)` alone), so such a path names its constant at no arguments, as before.
+    /// Called only when the checker recorded no arguments. Every other path gives `List::EMPTY`.
     /// A trait parameter after `Self` that the path does not write (a default, or one the
     /// checker inferred) is not in the list: the world's `resolve` is asked with what is
     /// written and refuses a list it cannot select by, never a guessed impl.
@@ -1505,23 +1502,32 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         self.ground.intern_list(&all).map_err(|_| malformed("the ground table is full"))
     }
 
-    /// The arguments the check recorded for constant path `e` (blaze-typeck
-    /// `Checked::const_args`: `Self::NAME` in a trait's default is `[Self]`), each grounded at
-    /// this instance's arguments; `List::EMPTY` for a path with no row (a constant with no
-    /// generics). The Reference, "Associated Items", "Associated constants": "definitions that
-    /// include generic parameters are evaluated after monomorphization", so `Self::SIZE` in
-    /// `SizedTypeProperties::IS_ZST` at `Self = u8` is `u8`'s.
-    fn recorded_const_args(&mut self, cc: &Cc<'w, '_>, e: ExprId) -> R<'a, List> {
-        let t = &cc.typed;
-        let Some(i) = rows(t.const_args.0, e).next() else { return Ok(List::EMPTY) };
-        let recorded = t.types.list(t.const_args.1[i]).map_err(|_| malformed("a constant path's arguments past the record's types"))?;
-        let no_ground = "a constant path's recorded arguments with no ground form (a hole `_`, an alias, an opaque type)";
-        let mut all: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(recorded.len(), self.alloc);
-        for &ty in recorded {
-            all.push(blaze_build::ground(t.types, ty, &cc.args, self.ground, self.alloc, self.world)
-                .map_err(|e| Stop::Refused(layout::ground_refusal(&e, None, Refusal::Unsupported { what: no_ground })))?);
-        }
-        self.ground.intern_list(&all).map_err(|_| malformed("the ground table is full"))
+    /// Expression and pattern paths must name the same instance after substitution.
+    /// The checker records inferred arguments as well as those written on the path.
+    fn const_path<A: Allocator + Clone>(
+        &mut self, cc: &mut Cc<'w, '_>, code: &mut Code<A>, item: ItemKey,
+        path: blaze_typeck::PathIdx, recorded: List, ty: PTy,
+    ) -> R<'a, Reg> {
+        let args = if recorded.len == 0 {
+            self.qualified_const_args(cc, path)?
+        } else {
+            let types = cc.typed.types;
+            let recorded = types.list(recorded).map_err(|_| malformed("a constant path's arguments past the record's types"))?;
+            let no_ground = "a constant path's recorded arguments with no ground form (a hole `_`, an alias, an opaque type)";
+            let mut all: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(recorded.len(), self.alloc);
+            for &arg in recorded {
+                all.push(blaze_build::ground(types, arg, &cc.args, self.ground, self.alloc, self.world)
+                    .map_err(|e| Stop::Refused(layout::ground_refusal(&e, None, Refusal::Unsupported { what: no_ground })))?);
+            }
+            self.ground.intern_list(&all).map_err(|_| malformed("the ground table is full"))?
+        };
+        let (item, args) = if args.len == 0 { (item, List::EMPTY) } else { self.resolve(item, args)? };
+        let key = RecordKey::of(self.instance(item, args)?);
+        let k = code_index(code.consts.len())?;
+        code.consts.push((item, args, key));
+        let dst = self.reg(cc, Kind::P);
+        self.emit(code, cc, Op::Const { dst, k, ty });
+        Ok(dst)
     }
 
     /// The value of const generic parameter `i` at this instance: its ground argument, a
@@ -2700,24 +2706,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let t = self.ety_c(cc, e)?;
                 match self.expr_def_c(cc, e) {
                     Some(Def::Const(k)) => {
-                        // `<Q as Trait>::NAME` names the trait's constant at `Self = Q`
-                        // ([`Self::qualified_const_args`]): the impl is selected for the
-                        // ground `Q`, as a call's callee is. Any other path stays at no
-                        // arguments.
-                        // The check's recorded arguments first (`Self::NAME`, `T::NAME` and
-                        // inferred trait arguments included); a path with no row keeps what it
-                        // writes.
-                        let recorded = self.recorded_const_args(cc, e)?;
-                        let written = if recorded.len != 0 { recorded } else { self.qualified_const_args(cc, p)? };
-                        // No impl selected is `Refusal::Missing`, a pending stop: this code
-                        // is not complete (machine/late.rs), so a world that then makes the
-                        // trait's impls and asks again has it compiled again.
-                        let (k, args) = if written.len == 0 { (k, List::EMPTY) } else { self.resolve(k, written)? };
-                        let key = RecordKey::of(self.instance(k, args)?);
-                        code.consts.push((k, args, key));
-                        let dst = self.reg(cc, Kind::P);
-                        let k = code_index(code.consts.len() - 1)?;
-                        self.emit(code, cc, Op::Const { dst, k, ty: t });
+                        let (ids, args) = typed.const_args;
+                        let recorded = rows(ids, e).next().map_or(List::EMPTY, |i| args[i]);
+                        let dst = self.const_path(cc, code, k, p, recorded, t)?;
                         cc.rs.push(dst);
                     }
                     Some(Def::Static(k, m)) => {
@@ -3875,13 +3866,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let src = if neg { src.trim_start().strip_prefix('-').ok_or(malformed("a negative literal pattern with no minus"))?.trim_start() } else { src };
                 self.lit_op(cc, code, l, src, t, neg)
             }
-            Pat::Path(_) => {
+            Pat::Path(path) => {
                 let Some(Def::Const(k)) = self.pat_def_c(cc, p) else { return Err(malformed("a pattern's value that is not a constant")) };
-                let key = RecordKey::of(self.instance(k, List::EMPTY)?);
-                code.consts.push((k, List::EMPTY, key));
-                let cp = self.reg(cc, Kind::P);
-                let k = code_index(code.consts.len() - 1)?;
-                self.emit(code, cc, Op::Const { dst: cp, k, ty: t });
+                let (ids, args) = typed.pat_const_args;
+                let recorded = rows(ids, p).next().map_or(List::EMPTY, |i| args[i]);
+                let cp = self.const_path(cc, code, k, path, recorded, t)?;
                 self.as_value(cc, code, cp, t)
             }
             Pat::Missing | Pat::Wild | Pat::Bind { .. } | Pat::Tuple { .. } | Pat::Ref { .. }

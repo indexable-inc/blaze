@@ -1025,11 +1025,13 @@ impl Ast {
             _ => return None,
         };
         let [ret_ty, start, len, body] = self.extra_words(ExtraIdx(row.rhs))?;
+        let params = NodeRange { start, len };
+        self.checked_list(params)?;
         Some(FnDecl {
             name: Sym(row.lhs),
             safety,
             ret_ty: NodeId(ret_ty),
-            params: NodeRange { start, len },
+            params,
             body: NodeId(body),
         })
     }
@@ -1041,9 +1043,11 @@ impl Ast {
             return None;
         }
         let [start, len] = self.extra_words(ExtraIdx(row.rhs))?;
+        let params = NodeRange { start, len };
+        self.checked_list(params)?;
         Some(FunctionTy {
             ret_ty: NodeId(row.lhs),
-            params: NodeRange { start, len },
+            params,
             variadic: row.flags != 0,
         })
     }
@@ -1066,13 +1070,13 @@ impl Ast {
     /// Reads the child list of a translation unit, block, initializer, record, or call.
     pub fn node_range(&self, id: NodeId) -> Option<NodeRange> {
         let row = self.get(id)?;
-        match row.kind {
+        let range = match row.kind {
             NodeKind::TranslationUnit | NodeKind::StmtCompound | NodeKind::ExprInitList => {
-                Some(NodeRange { start: row.lhs, len: row.rhs })
+                NodeRange { start: row.lhs, len: row.rhs }
             }
             NodeKind::RecordDecl | NodeKind::ExprCall => {
                 let [start, len] = self.extra_words(ExtraIdx(row.rhs))?;
-                Some(NodeRange { start, len })
+                NodeRange { start, len }
             }
             NodeKind::TypedefDecl | NodeKind::VarDecl | NodeKind::FnDecl | NodeKind::ParamDecl
             | NodeKind::FieldDecl | NodeKind::EnumDecl | NodeKind::EnumeratorDecl
@@ -1093,8 +1097,10 @@ impl Ast {
             | NodeKind::ExprCompoundLit | NodeKind::ExprDesignatedInit
             | NodeKind::ExprSizeofExpr | NodeKind::ExprSizeofType | NodeKind::ExprAlignofType
             | NodeKind::ExprOffsetof | NodeKind::ExprGeneric | NodeKind::ExprStmtExpr
-            | NodeKind::ExprVaArg => None,
-        }
+            | NodeKind::ExprVaArg => return None,
+        };
+        self.checked_list(range)?;
+        Some(range)
     }
 
     /// Reads the branch children of an if statement at `id`.

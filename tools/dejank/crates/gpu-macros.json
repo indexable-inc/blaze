@@ -45,6 +45,16 @@
         "crates/gpu-macros/src/ir.rs",
         "crates/gpu-macros/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Preserve helper signatures and reject silently discarded shader syntax.",
+      "mechanism": "Use the shared function parser and field type lowering for helper arrays, paths and unit returns. Evaluate array lengths at the helper definition so self:: and super:: retain their scope. Reject unsupported signatures, extra arguments and vertex struct updates. Recognize discard only as an empty call and qualify generated Option constructors.",
+      "files": [
+        "crates/gpu-macros/src/ir.rs",
+        "crates/gpu-macros/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -56,6 +66,7 @@
   "conclusions": [
     "H89 source audit — ShaderStruct and Varyings metadata alone cannot establish byte validity for a Pod implementation.",
     "H185 source audit — Expression lowering accepts up to 1024 parser steps per expression. Resource operands must lower to named variables. The generated Pod and array length assertions are compile-time checks. No builds or tests were run.",
-    "H213 source audit — Each parsed input allows 65536 tokens and 64 nested groups. Generated gpu::check validates workgroup dimensions. Literal checks do not evaluate dynamic operands. No builds or tests were run."
+    "H213 source audit — Each parsed input allows 65536 tokens and 64 nested groups. Generated gpu::check validates workgroup dimensions. Literal checks do not evaluate dynamic operands. No builds or tests were run.",
+    "H237 source audit — No manifest dependencies. Checked generated paths against gpu entry and emit definitions. Expansion follows token order with no unordered hash iteration or listed Stage-0 forms. Non-vertex struct constructors still require fields in declaration order because their IR arguments are positional. No compilation or tests ran."
   ]
 }

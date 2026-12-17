@@ -324,15 +324,17 @@ impl<'v, 'r> R<'v, 'r> {
         k
     }
 
-    /// Whether `k` is const-qualified, through typedefs.
+    /// Array qualification follows the element through every dimension, stopping
+    /// at a pointer's own qualifiers even when its pointee is const.
     fn is_const(&self, mut k: u32) -> bool {
-        for _ in 0..MOST_DEPTH {
+        for _ in 0..=MOST_DEPTH {
             let row = self.ty(k);
             if row.quals & Quals::CONST.0 != 0 {
                 return true;
             }
             match row.kind {
                 tag::TYPEDEF => k = self.v.typedefs[at(row.a)].ty,
+                tag::ARRAY | tag::VA_LIST => k = row.a,
                 _ => return false,
             }
         }
@@ -1171,7 +1173,8 @@ impl<'v, 'r> R<'v, 'r> {
         };
         // An entry is a pointer (C's `void *` tables); the macro casts it.
         let cast_ty = self.ty(self.resolve(m.ty));
-        if self.ty(self.resolve(elem)).kind != tag::POINTER || cast_ty.kind != tag::POINTER
+        let entry = self.ty(self.resolve(elem));
+        if entry.kind != tag::POINTER || cast_ty.kind != tag::POINTER
             || (table.kind == tag::ARRAY && table.flags & tag::INCOMPLETE == 0 && m.value >= join(table.b, table.c))
             || m.value >= self.max_object_size() / u64::from(self.v.abi.pointer_size)
         {
@@ -1209,7 +1212,9 @@ impl<'v, 'r> R<'v, 'r> {
             ));
         }
         let null_check = check.as_str();
-        if !function {
+        // Function-pointer entries are Option<fn>, which cannot be cast with
+        // `as`. Use the same pointer-sized conversion as a variadic slot.
+        if !function && self.ty(self.resolve(entry.a)).kind != tag::FUNCTION {
             append(out, core::format_args!(
                 "#[inline]\npub unsafe fn {name}() -> {} {{\n    let table = {};\n{null_check}    (unsafe {{ table.add({index}).read() }}) as {}\n}}\n",
                 cast.as_str(),
@@ -1219,10 +1224,10 @@ impl<'v, 'r> R<'v, 'r> {
             return Ok(());
         }
         let fty = self.ty(pointee);
-        if fty.flags & tag::PROTOTYPED == 0 {
+        if function && fty.flags & tag::PROTOTYPED == 0 {
             return Err(fail(Unexpressed::Unprototyped));
         }
-        if fty.flags & tag::VARIADIC != 0 {
+        if !function || fty.flags & tag::VARIADIC != 0 {
             // A Rust function cannot pass `...` on: the entry itself, a function pointer.
             append(out, core::format_args!(
                 "#[inline]\npub unsafe fn {name}() -> {} {{\n    let table = {};\n{null_check}    unsafe {{ ::core::mem::transmute(table.add({index}).read()) }}\n}}\n",

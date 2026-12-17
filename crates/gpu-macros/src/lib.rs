@@ -89,10 +89,10 @@ pub fn derive_shader_struct(input: TokenStream) -> TokenStream {
 /// Compile a plain Rust GPU helper function to both runnable CPU Rust and `pub mod <name> { pub const IR: gpu::emit::IrFn }`.
 #[proc_macro_attribute]
 pub fn helper(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    if let Err(e) = check_input(&item) {
-        return e.into_tokens();
+    match parse_fn(item.clone(), "helper") {
+        Ok(parsed) => ir::expand_helper(item, parsed),
+        Err(error) => error.into_tokens(),
     }
-    ir::expand_helper(item)
 }
 
 // Bound the whole tree before collecting slices or lowering groups. Per-frame
@@ -528,7 +528,7 @@ fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
         // Entry slot constants share a scope with the generated metadata and
         // Result patterns. A constant in a pattern would shadow the binding.
         let plain = param_name.strip_prefix("r#").unwrap_or(&param_name);
-        if matches!(plain, "PARAMS" | "NAMES" | "KINDS" | "ENTRY" | "__gpu_value" | "__gpu_error") {
+        if attr != "helper" && matches!(plain, "PARAMS" | "NAMES" | "KINDS" | "ENTRY" | "__gpu_value" | "__gpu_error") {
             return Err(Error::new(ident.span(), format!("{what}: `{plain}` is reserved for binding metadata")));
         }
         params.push(ParsedParam { name: param_name, ident, ty: ty.to_vec() });
@@ -555,7 +555,7 @@ fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
         if let Some(tt) = rest.first().filter(|tt| is_ident(tt, "where")) {
             return Err(Error::new(tt.span(), format!("{what}: an entry point is not generic")));
         }
-        if attr == "kernel" {
+        if matches!(attr, "kernel" | "helper") {
             let mut g = Group::new(Delimiter::Parenthesis, TokenStream::new());
             g.set_span(name.span());
             ret_ty.push(TokenTree::Group(g));

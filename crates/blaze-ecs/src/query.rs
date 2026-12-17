@@ -248,7 +248,7 @@ impl<C: crate::guarded::Release> DropWith<C> for QuerySpec {
     }
 }
 
-/// Incrementally cached archetype query (zero stored allocator bytes).
+/// Incrementally cached archetype query for a single world (zero stored allocator bytes).
 #[blaze::linear]
 pub struct CachedQuery {
     spec: QuerySpec,

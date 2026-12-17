@@ -91,6 +91,26 @@
         "crates/blaze-gpu-emit/src/numeric.rs",
         "crates/blaze-gpu-emit/src/verify.rs"
       ]
+    },
+    {
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Guard GPU buffer formats, tensor indices, uniform identities and floating-point conversions.",
+      "mechanism": "Replace 13 Stage-0 integer casts. Check the storage type of direct kernel inputs and outputs, reject literal tensor indices outside the logical shape and require unique uniform field names. Guard SPIR-V and Metal integer conversions before truncation and map WGSL NaNs to zero. Propagate NaNs through softmax normalization and LIR maxima, skip masked attention keys and preserve zero rows.",
+      "files": [
+        "crates/blaze-gpu-emit/src/compute_gpu.rs",
+        "crates/blaze-gpu-emit/src/compute_lir.rs",
+        "crates/blaze-gpu-emit/src/compute_ptx.rs",
+        "crates/blaze-gpu-emit/src/eval.rs",
+        "crates/blaze-gpu-emit/src/gpu.rs",
+        "crates/blaze-gpu-emit/src/hot_gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_lir.rs",
+        "crates/blaze-gpu-emit/src/lower_spirv.rs",
+        "crates/blaze-gpu-emit/src/numeric.rs",
+        "crates/blaze-gpu-emit/src/sim_dst.rs",
+        "crates/blaze-gpu-emit/src/verify.rs"
+      ]
     }
   ],
   "open": [],
@@ -110,6 +130,7 @@
     "SPIR-V and PTX scalar buffer paths do not establish a general aggregate ABI. No unsafe Rust sites in blaze-gpu-emit. No builds, shader execution or tests ran. Device floating-point behavior and relaxed exp error bounds remain unmeasured. Incompatible cooperative tensor layouts exit without writing output.",
     "H213 extended H185 (#4047). SPIR-V validation checks operand widths, alignment literals, UTF-8 padding and branches to entry blocks. SPIR-V and PTX mask shift counts. AIR and PTX charge shared allocation padding. AIR rejects out-of-bounds literal shared indices and constant integer division or remainder by zero or with signed overflow.",
     "H213 added lexical checks for shader identifiers and checked uniform field bounds, alignment and overlap. Metal attention uses coordinate masks and aligned staging. Cooperative lowering checks actual dataflow. Evaluation propagates NaNs and constant gradients no longer depend on multiplying primal values by zero.",
-    "H213 uses map_or in placement.rs to preserve hardware ranking on Stage-0. Review was source-only. No builds, tests or device execution ran. Opaque field hashes leave aggregate strides to the producer. Dynamic divisors and indices remain unproven."
+    "H213 uses map_or in placement.rs to preserve hardware ranking on Stage-0. Review was source-only. No builds, tests or device execution ran. Opaque field hashes leave aggregate strides to the producer. Dynamic divisors and indices remain unproven.",
+    "H237 source audit — Checked blaze-blake3, blaze-hw-probe, blaze-ids, blaze-lir, blaze-own and dev dependency blaze-sim against workspace sources. SPIR-V interning uses ordered maps. The CPU LIR rational exponential still differs from exp even under STRICT, giving 0.4 at -1 instead of approximately 0.367879. Dynamic indices remain producer obligations. No compilation or tests ran."
   ]
 }

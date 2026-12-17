@@ -104,10 +104,12 @@ mod tests {
         let error = super::features(darwin, "apple-m99").unwrap_err();
         let unknown = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "{error}");
         assert!(unknown.contains("apple-m99") && unknown.contains(darwin), "{unknown}");
-        assert!(super::table::TARGETS.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(super::table::TARGETS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for (triple, cpus) in super::table::TARGETS {
-            assert!(cpus.names.is_sorted_by(|a, b| a.0 < b.0), "{triple}");
-            assert!(cpus.sets.iter().all(|it| it.is_sorted_by(|a, b| a < b)), "{triple}");
+            assert!(cpus.names.windows(2).all(|pair| pair[0].0 < pair[1].0), "{triple}");
+            for set in cpus.sets {
+                assert!(set.windows(2).all(|pair| pair[0] < pair[1]), "{triple}");
+            }
         }
     }
 }

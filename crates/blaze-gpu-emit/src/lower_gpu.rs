@@ -2586,7 +2586,55 @@ fn emit_simple_stmt(
                     };
                     let cast_s = lang_value_ty(lang, cast_ty)?;
                     let src = module.val_ty(arg).and_then(AirGpuTy::scalar);
-                    if lang == GpuLang::Wgsl && src == Some(ScalarTy::Bool) {
+                    if dst.is_int() && src.is_some_and(ScalarTy::is_float) {
+                        // AIR maps NaN to zero and saturates at integer bounds.
+                        // WGSL saturates finite conversions. Metal must avoid
+                        // evaluating an out-of-range cast in the first place.
+                        match lang {
+                            GpuLang::Wgsl => {
+                                out.push_str(cast_s);
+                                out.push_str("(select(f32(");
+                                push_val(out, arg);
+                                out.push_str("), 0.0, (bitcast<u32>(f32(");
+                                push_val(out, arg);
+                                out.push_str(")) & 0x7fffffffu) > 0x7f800000u))");
+                            }
+                            GpuLang::Msl => {
+                                let signed = dst.is_signed_int();
+                                let power = dst.bit_width() - u32::from(signed);
+                                let top = f32::from_bits((127 + power) << 23);
+                                out.push_str("(as_type<uint>(float(");
+                                push_val(out, arg);
+                                out.push_str(")) & 0x7fffffffu) > 0x7f800000u ? ");
+                                out.push_str(cast_s);
+                                out.push_str("(0) : float(");
+                                push_val(out, arg);
+                                out.push_str(") >= ");
+                                push_f32_lit(out, top, lang);
+                                out.push_str(" ? ");
+                                out.push_str(cast_s);
+                                out.push('(');
+                                push_u64(out, u64::MAX >> (64 - power));
+                                out.push_str(if power > 32 { "ul) : float(" } else { "u) : float(" });
+                                push_val(out, arg);
+                                out.push_str(") < ");
+                                push_f32_lit(out, if signed { -top } else { 0.0 }, lang);
+                                out.push_str(" ? ");
+                                out.push_str(cast_s);
+                                out.push('(');
+                                if signed {
+                                    push_signed_literal(out, lang, dst, i64::MIN >> (63 - power));
+                                } else {
+                                    out.push('0');
+                                }
+                                out.push_str(") : ");
+                                out.push_str(cast_s);
+                                out.push('(');
+                                push_val(out, arg);
+                                out.push(')');
+                            }
+                        }
+                    } else if lang == GpuLang::Wgsl && src == Some(ScalarTy::Bool) {
                         if dst == ScalarTy::Bool {
                             push_val(out, arg);
                         } else {

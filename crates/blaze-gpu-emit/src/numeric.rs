@@ -162,11 +162,11 @@ pub(crate) fn f64_to_f32(value: f64) -> f32 {
         128.. => 0x7f80_0000,
         ..=-151 => 0,
         -150..=-127 => {
-            let shift = (-exponent - 97).cast_unsigned();
+            let shift = (-exponent - 97).unsigned_abs();
             u64_low_u32(round_shift((1_u64 << 52) | fraction, shift))
         }
         -126..=127 => {
-            let biased = (exponent + 127).cast_unsigned();
+            let biased = (exponent + 127).unsigned_abs();
             (biased << 23) + u64_low_u32(round_shift(fraction, 29))
         }
     };
@@ -174,7 +174,7 @@ pub(crate) fn f64_to_f32(value: f64) -> f32 {
 }
 
 fn f64_exponent(bits: u64) -> i32 {
-    (u64_high_u32(bits) >> 20 & 0x7ff).cast_signed() - 1023
+    i32::from(u32_low_u16(u64_high_u32(bits) >> 20 & 0x7ff)) - 1023
 }
 
 /// Truncate toward zero, mapping NaN to zero and clamping magnitude to the u64 range.
@@ -183,7 +183,7 @@ pub(crate) fn f32_trunc_integer(value: f32) -> i128 {
         return 0;
     }
     let bits = value.to_bits();
-    let exponent = (bits >> 23 & 0xff).cast_signed() - 127;
+    let exponent = i32::from(u32_low_u16(bits >> 23 & 0xff)) - 127;
     let significand = u64::from((bits & ((1_u32 << 23) - 1)) | (1_u32 << 23));
     signed_truncated_integer(significand, exponent, 23, value.is_sign_negative())
 }

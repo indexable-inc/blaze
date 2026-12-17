@@ -369,9 +369,10 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     };
     let enum_key = |k: usize| {
         let row = model.enums[k];
-        let first = match row.consts_len {
-            0 => NONE,
-            _ => nm(model.consts[at(row.consts_start)].name),
+        let first = if row.name == NONE && row.consts_len != 0 {
+            nm(model.consts[at(row.consts_start)].name)
+        } else {
+            NONE
         };
         (ns(row.ns), nm(row.name), first)
     };
@@ -402,11 +403,10 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
         (ns(row.ns), nm(row.name), nm(row.symbol))
     };
     // Rows of one function (one key) are its declarations and at most one definition: sorted
-    // with the definition first, then by place, so the row kept below (the first) does not
-    // depend on the order the front end gave them in.
-    let fn_place = |k: usize| {
-        let row = model.fns[k];
-        (fn_key(k), core::cmp::Reverse(row.body), opt(&header_map, row.header), row.at, row.len)
+    // with the definition first, then by place. Break ties by parameter spelling, since
+    // compatible declarations can name the same parameter differently.
+    let fn_place = |headers: &[u32], row: FnRow| {
+        (core::cmp::Reverse(row.body), opt(headers, row.header), row.at, row.len)
     };
     let fn_order = {
         let mut order = crate::scoped(Vec::<u32>::new());
@@ -414,7 +414,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
             order.push(count(k, "functions")?);
         }
         if !plant.has(CanonPlant::FunctionsInBuilderOrder) {
-            order.sort_unstable_by_key(|k| fn_place(at(*k)));
+            order.sort_unstable_by_key(|k| (fn_key(at(*k)), fn_place(&header_map, model.fns[at(*k)])));
         }
         order
     };
@@ -488,7 +488,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     // One row a function: a declaration repeated (C allows any number of compatible ones) or
     // given before its definition (a `static inline` forward declaration whose body is in a
     // later header) is the one row, the definition's. Rows of one key are merged only when
-    // their types (as numbered here: structurally equal is equal) and linkages agree and at
+    // their types, linkage, method, owner and safety attributes agree and at
     // most one has a body; anything else is two declarations, refused.
     let mut fn_kept = crate::scoped(Vec::<u32>::with_capacity(fn_order.len()));
     let mut fn_types = crate::scoped(Vec::<u32>::with_capacity(fn_order.len()));
@@ -499,13 +499,21 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
             c.record(row.owner)?;
         }
         c.drain()?;
-        if let (Some(&prev), Some(&prev_ty)) = (fn_kept.last(), fn_types.last()) {
-            if fn_keys[at(prev)] == fn_keys[at(*old)] {
-                let first = model.fns[at(prev)];
-                let agree = prev_ty == ty && first.linkage == row.linkage && first.method == row.method && first.owner == row.owner;
+        if let (Some(prev), Some(&prev_ty)) = (fn_kept.last_mut(), fn_types.last()) {
+            if fn_keys[at(*prev)] == fn_keys[at(*old)] {
+                let first = model.fns[at(*prev)];
+                let agree = prev_ty == ty && first.linkage == row.linkage && first.method == row.method
+                    && first.owner == row.owner && first.attrs == row.attrs;
                 // Sorted definition first: a second body is a second row with `body` 1.
                 if !agree || row.body == 1 {
                     return Err(ModelError::Redeclared { name: Name(row.name) });
+                }
+                if fn_place(&c.header_map, first) == fn_place(&c.header_map, row) {
+                    let params = |f: FnRow| rows(&model.name_lists, f.params_start, f.params_len, "parameter names");
+                    let name = |n: &u32| opt(&c.name_map, *n);
+                    if params(row)?.iter().map(name).cmp(params(first)?.iter().map(name)).is_lt() {
+                        *prev = *old;
+                    }
                 }
                 continue;
             }

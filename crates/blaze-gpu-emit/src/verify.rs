@@ -1116,7 +1116,17 @@ fn verify_node(
             let idx_ty = checked_index(buf, idx)?;
             let elem = if let AirGpuTy::Ptr { elem, .. } = base_ty {
                 idx_ty.scalar().is_some_and(ScalarTy::is_int).then_some(elem)
-            } else if let AirGpuTy::Tensor { elem, .. } = base_ty {
+            } else if let AirGpuTy::Tensor { elem, shape, .. } = base_ty {
+                // Tensor loads index the logical shape before lowering applies any tile padding.
+                if let Some(index) = const_int_val(module, idx) {
+                    if index < 0 || index >= i128::from(shape.elem_count()) {
+                        return Err(GpuAirVerifyError::TypeMismatch {
+                            region,
+                            node: Some(node),
+                            what: "Constant tensor index outside logical shape",
+                        });
+                    }
+                }
                 (matches!(kind, NodeKind::Load { .. }) && idx_ty == AirGpuTy::U32).then_some(elem)
             } else {
                 None
@@ -3260,6 +3270,47 @@ fn static_for_trip_count(
         return None;
     };
     Some(count)
+}
+
+#[cfg(test)]
+#[test]
+fn constant_tensor_load_checks_logical_extent() {
+    use crate::gpu::{EffectMask, NumericPolicy};
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for index in [5, 6, u32::MAX] {
+            let mut m = AirGpuModule::new();
+            let u = Uniformity::Uniform;
+            let pure = EffectMask::PURE;
+            let read = EffectMask::READ_MEM;
+            let tensor = AirGpuTy::Tensor {
+                elem: ScalarTy::F32,
+                shape: Shape::d2(2, 3),
+                tile: None,
+            };
+            let root = m.create_region(
+                RegionKind::FuncRoot, &[(tensor, u, pure), (AirGpuTy::State, u, pure)],
+            );
+            let buf = m.region_params(root)[0];
+            let state = m.region_params(root)[1];
+            let literal = m.push_node(
+                NodeKind::ConstU32(index), pure, u, NumericPolicy::STRICT, &[(AirGpuTy::U32, u, pure)],
+            );
+            let idx = m.node_outputs(literal)[0];
+            let load = m.push_node(
+                NodeKind::Load { buf, idx, state }, read, u, NumericPolicy::STRICT,
+                &[(AirGpuTy::F32, u, pure), (AirGpuTy::State, u, read)],
+            );
+            m.seal_region(root, &[literal, load], &[]);
+            m.push_func("tensor_load", root, true, [1, 1, 1]);
+            assert_eq!(verify_module(&m).is_ok(), index < 6);
+            m.free();
+        }
+    }
+    counting.assert_empty();
 }
 
 #[cfg(test)]

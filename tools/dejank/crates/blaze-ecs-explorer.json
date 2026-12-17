@@ -3,7 +3,20 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Validate query filters in either order and restore Stage-0 compatibility",
+      "mechanism": "Continue validating filters after an unknown required term so ambiguous names and malformed percent encoding still return HTTP 400. Use map_or for generation checks and picking ties. Check adjacent hit slots before binary search, preserving duplicates and sorting only unsorted inputs.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/explorer.rs",
+        "crates/blaze-ecs-explorer/src/tests.rs",
+        "crates/blaze-ecs-explorer/src/ui/graph.rs"
+      ]
+    }
+  ],
   "open": [
     {
       "severity": "P2",
@@ -23,6 +36,7 @@
   "conclusions": [
     "The explorer module and crate root expose the HTTP handlers, ExplorerResponse and EXPLORER_HTML.",
     "blaze-ecs-wasm imports ExplorerApp from blaze_ecs_explorer::ui and MAX_NODE_RADIUS from blaze_ecs_explorer::ui::graph.",
-    "Ten tests moved with the API, including HTTP framing, generation checks, reflection and WebGPU buffer coverage. Two more tests moved with ui/graph.rs."
+    "Ten tests moved with the API, including HTTP framing, generation checks, reflection and WebGPU buffer coverage. Two more tests moved with ui/graph.rs.",
+    "H237 reviewed blaze-data, blaze-ecs, blaze-hex, blaze-int, blaze-json, blaze-math, blaze-own and blaze-tab calls. Query results sort by entity slot and reflected maps retain insertion order. Source review only. No compilation or tests ran."
   ]
 }

@@ -696,7 +696,8 @@ pub fn exp_f32(x: f32) -> f32 {
     let p = 1.0 + r * p;
 
     // The reduced exponent is always in the normal f64 range.
-    let pow2 = f64::from_bits((i64::from(k) + 1023).cast_unsigned() << 52);
+    let exponent = u64::from_ne_bytes((i64::from(k) + 1023).to_ne_bytes());
+    let pow2 = f64::from_bits(exponent << 52);
     f64_to_f32(p * pow2)
 }
 

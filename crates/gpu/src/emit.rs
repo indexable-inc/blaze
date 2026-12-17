@@ -866,7 +866,7 @@ fn write_f32_lit(out: &mut dyn Write, lang: ShaderLang, v: f32) -> fmt::Result {
     }
 }
 
-fn msl_builtin_name(name: &str) -> &str {
+pub(crate) fn msl_builtin_name(name: &str) -> &str {
     match name {
         "lerp" => "mix",
         "frac" => "fract",
@@ -1511,7 +1511,7 @@ fn write_wgsl_ty_inner(out: &mut dyn Write, ty: IrTy, depth: usize) -> fmt::Resu
     }
 }
 
-fn wgsl_builtin_name(name: &str) -> &str {
+pub(crate) fn wgsl_builtin_name(name: &str) -> &str {
     match name {
         "lerp" => "mix",
         "frac" => "fract",

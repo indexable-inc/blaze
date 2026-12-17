@@ -683,7 +683,7 @@ impl<'a> SpvCtx<'a> {
             SpvConstKey::I32(v) => {
                 let ty = self.intern_type(SpvTyKey::Int { width: 32, signed: 1 });
                 let cid = self.fresh_id();
-                emit_inst(self.sec_types, OP_CONSTANT, &[ty, cid, v.cast_unsigned()]);
+                emit_inst(self.sec_types, OP_CONSTANT, &[ty, cid, u32::from_le_bytes(v.to_le_bytes())]);
                 cid
             }
             SpvConstKey::U64(v) => {
@@ -699,7 +699,7 @@ impl<'a> SpvCtx<'a> {
             SpvConstKey::I64(v) => {
                 let ty = self.intern_type(SpvTyKey::Int { width: 64, signed: 1 });
                 let cid = self.fresh_id();
-                let u = v.cast_unsigned();
+                let u = u64::from_le_bytes(v.to_le_bytes());
                 emit_inst(
                     self.sec_types,
                     OP_CONSTANT,
@@ -1164,8 +1164,62 @@ impl<'a> SpvCtx<'a> {
         match (src_s.is_float(), dst_s.is_float()) {
             (true, true) => emit_inst(self.sec_body, OP_F_CONVERT, &[dst_ty, res, a]),
             (true, false) => {
-                let op = if dst_s.is_signed_int() { OP_CONVERT_F_TO_S } else { OP_CONVERT_F_TO_U };
-                emit_inst(self.sec_body, op, &[dst_ty, res, a]);
+                // OpConvertFTo* is undefined outside the destination range. Use
+                // exact powers of two for the exclusive upper bound, since MAX
+                // itself may round up. Ordered comparisons send NaN to zero.
+                let signed = dst_s.is_signed_int();
+                let power = dst_s.bit_width() - u32::from(signed);
+                let (lo, hi, zero) = if src_s == ScalarTy::F32 {
+                    let top = (127 + power) << 23;
+                    (
+                        SpvConstKey::F32(if signed { top | (1 << 31) } else { 0 }),
+                        SpvConstKey::F32(top),
+                        SpvConstKey::F32(0),
+                    )
+                } else {
+                    let top = (1023 + u64::from(power)) << 52;
+                    (
+                        SpvConstKey::F64(if signed { top | (1 << 63) } else { 0 }),
+                        SpvConstKey::F64(top),
+                        SpvConstKey::F64(0),
+                    )
+                };
+                let (min, max) = match dst_s {
+                    ScalarTy::I32 => (SpvConstKey::I32(i32::MIN), SpvConstKey::I32(i32::MAX)),
+                    ScalarTy::I64 => (SpvConstKey::I64(i64::MIN), SpvConstKey::I64(i64::MAX)),
+                    ScalarTy::U32 => (SpvConstKey::U32(0), SpvConstKey::U32(u32::MAX)),
+                    ScalarTy::U64 => (SpvConstKey::U64(0), SpvConstKey::U64(u64::MAX)),
+                    ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16 | ScalarTy::U8
+                    | ScalarTy::U16 | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16
+                    | ScalarTy::F32 | ScalarTy::F64 => {
+                        return Err(LowerGpuError::UnsupportedType { ty: dst_s, target: "SPIR-V" });
+                    }
+                };
+                let lo = self.intern_const(lo);
+                let hi = self.intern_const(hi);
+                let zero = self.intern_const(zero);
+                let min = self.intern_const(min);
+                let max = self.intern_const(max);
+                let bool_ty = self.ty_bool();
+                let src_ty = self.ty_scalar(src_s)?;
+                let ge_lo = self.fresh_id();
+                let lt_hi = self.fresh_id();
+                let valid = self.fresh_id();
+                let safe = self.fresh_id();
+                let converted = self.fresh_id();
+                let below = self.fresh_id();
+                let above = self.fresh_id();
+                let lower = self.fresh_id();
+                emit_inst(self.sec_body, OP_F_ORD_GREATER_THAN_EQUAL, &[bool_ty, ge_lo, a, lo]);
+                emit_inst(self.sec_body, OP_F_ORD_LESS_THAN, &[bool_ty, lt_hi, a, hi]);
+                emit_inst(self.sec_body, OP_LOGICAL_AND, &[bool_ty, valid, ge_lo, lt_hi]);
+                emit_inst(self.sec_body, OP_SELECT, &[src_ty, safe, valid, a, zero]);
+                let op = if signed { OP_CONVERT_F_TO_S } else { OP_CONVERT_F_TO_U };
+                emit_inst(self.sec_body, op, &[dst_ty, converted, safe]);
+                emit_inst(self.sec_body, OP_F_ORD_LESS_THAN, &[bool_ty, below, a, lo]);
+                emit_inst(self.sec_body, OP_F_ORD_GREATER_THAN_EQUAL, &[bool_ty, above, a, hi]);
+                emit_inst(self.sec_body, OP_SELECT, &[dst_ty, lower, below, min, converted]);
+                emit_inst(self.sec_body, OP_SELECT, &[dst_ty, res, above, max, lower]);
             }
             (false, true) => {
                 let op = if src_s.is_signed_int() { OP_CONVERT_S_TO_F } else { OP_CONVERT_U_TO_F };
@@ -3395,6 +3449,67 @@ mod tests {
                 validate_spirv(words.as_slice()),
                 Err(SpirvValidationError::DominanceViolation { use_id: 6, .. })
             ));
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn float_integer_conversions_guard_the_source_before_truncation() {
+        use crate::lower_gpu::{emit_msl, emit_wgsl};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            for src in [ScalarTy::F32, ScalarTy::F64] {
+                for dst in [ScalarTy::I32, ScalarTy::U32, ScalarTy::I64, ScalarTy::U64] {
+                    let mut m = AirGpuModule::new();
+                    let u = Uniformity::Uniform;
+                    let pure = EffectMask::PURE;
+                    let root = m.create_region(RegionKind::FuncRoot, &[(AirGpuTy::Scalar(src), u, pure)]);
+                    let arg = m.region_params(root)[0];
+                    let cast = m.push_node(
+                        NodeKind::Unary { op: UnaryOp::Cast(dst), arg },
+                        pure, u, NumericPolicy::STRICT, &[(AirGpuTy::Scalar(dst), u, pure)],
+                    );
+                    m.seal_region(root, &[cast], &[]);
+                    m.push_func("guarded_cast", root, true, [1, 1, 1]);
+                    let verified = verify_module(&m).expect("verify cast");
+                    let spv = emit_spirv(&m, &verified, 0, GpuEmitOpts::new()).expect("SPIR-V cast");
+                    let words = spv.as_words();
+                    validate_spirv(words).expect("validate guarded conversion");
+                    let mut at = 5;
+                    let mut selected = 0;
+                    let mut converted = false;
+                    while at < words.len() {
+                        let len = u32_to_usize(words[at] >> 16);
+                        let inst = &words[at..at + len];
+                        let op = u32_low_u16(inst[0]);
+                        if op == OP_SELECT {
+                            selected = inst[2];
+                        } else if op == OP_CONVERT_F_TO_S || op == OP_CONVERT_F_TO_U {
+                            assert_eq!(op == OP_CONVERT_F_TO_S, dst.is_signed_int());
+                            assert_ne!(selected, 0);
+                            assert_eq!(inst[3], selected);
+                            converted = true;
+                        }
+                        at += len;
+                    }
+                    assert!(converted);
+                    spv.free();
+                    if src == ScalarTy::F32 {
+                        let metal = emit_msl(&m, &verified, 0, GpuEmitOpts::new()).expect("MSL cast");
+                        assert!(metal.as_str().contains("0x7f800000u ? "));
+                        assert!(metal.as_str().contains(") >= "));
+                        metal.free();
+                        if dst.bit_width() == 32 {
+                            let wgsl = emit_wgsl(&m, &verified, 0, GpuEmitOpts::new()).expect("WGSL cast");
+                            assert!(wgsl.as_str().contains("select(f32("));
+                            assert!(wgsl.as_str().contains("0x7f800000u"));
+                            wgsl.free();
+                        }
+                    }
+                    m.free();
+                }
+            }
         }
         counting.assert_empty();
     }

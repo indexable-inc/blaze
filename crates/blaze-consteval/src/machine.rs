@@ -2540,8 +2540,29 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         self.charge_steps(rec.allocs.len() as u64)?;
         self.charge_steps(record.type_ids.len() as u64)?;
         self.charge_steps(record.mut_statics.len() as u64)?;
+        self.charge_steps(record.fns.len() as u64)?;
+        self.charge_steps(record.vtables.len() as u64)?;
+        // Validate the builder's allocation form before resolving any target.
+        // In particular, a bad relocation must not register a static or fn.
+        for a in rec.allocs.iter() {
+            self.charge_steps(a.relocs.len() as u64)?;
+            if !a.relocs.is_empty() && self.layout.ptr_bytes() != 8 {
+                return Err(unsupported("constant record relocations require 64-bit pointers"));
+            }
+        }
+        rec.check().map_err(|_| malformed("a record that breaks blaze-build's data form"))?;
+        // The record's binary searches need a unique row for each key.
         if !record.mut_statics.windows(2).all(|w| w[0] < w[1]) {
             return Err(malformed("a record with unsorted or duplicate mutable static targets"));
+        }
+        if !record.fns.windows(2).all(|w| w[0].key < w[1].key) {
+            return Err(malformed("a record with unsorted or duplicate function keys"));
+        }
+        if !record.vtables.windows(2).all(|w| w[0].key < w[1].key) {
+            return Err(malformed("a record with unsorted or duplicate vtable keys"));
+        }
+        if !record.type_ids.windows(2).all(|w| w[0].bits < w[1].bits) {
+            return Err(malformed("a record with unsorted or duplicate type ids"));
         }
         // The `TypeId`s its bytes hold, learned: a reflection intrinsic asked of one resolves it
         // here as if this evaluation had made it (the bits are the type's, in every evaluation).
@@ -2566,10 +2587,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         let mut relocs: Vec<(u64, AllocId), Alloc<'a>> = Vec::new_in(self.alloc);
         for ((a, &id), mask) in rec.allocs.iter().zip(ids.iter()).zip(record.init_masks.iter()) {
-            self.charge_steps(a.relocs.len() as u64)?;
-            if !a.relocs.is_empty() && self.layout.ptr_bytes() != 8 {
-                return Err(unsupported("constant record relocations require 64-bit pointers"));
-            }
             relocs.clear();
             for r in a.relocs.iter() {
                 let target = match r.target {
@@ -5736,6 +5753,12 @@ fn a_principal_vtable_cannot_prove_other_existential_predicates() {
     assert!(matches!(machine.dyn_vtable(with_auto, meta), Ok(vt) if vt == named.vtable));
     assert!(machine.dyn_vtable(with_proj, meta).is_err());
 
+    record.vtables.push(bounded);
+    machine.work.reset(Limits::DEFAULT.memory);
+    assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed {
+        what: "a record with unsorted or duplicate vtable keys",
+    }))));
+    record.vtables.truncate(1);
     record.vtables[0].object = with_proj;
     machine.work.reset(Limits::DEFAULT.memory);
     assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed {
@@ -5745,7 +5768,7 @@ fn a_principal_vtable_cannot_prove_other_existential_predicates() {
 
 #[cfg(test)]
 #[test]
-fn record_readers_reject_invalid_masks_and_mutable_static_order() {
+fn record_readers_reject_invalid_masks_layout_and_metadata_order() {
     // A relocation can carry an arbitrary offset, including one whose
     // exclusive end cannot be represented by the host.
     assert!(matches!(word(&[0; 8], u64::MAX), Err(Stop::Refused(Refusal::Malformed { .. }))));
@@ -5768,6 +5791,26 @@ fn record_readers_reject_invalid_masks_and_mutable_static_order() {
         assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed { .. }))));
     }
     record.mut_statics.clear();
+    let align = record.data.allocs[0].align;
+    record.data.allocs[0].align = blaze_build::data::MOST_ALIGN + 1;
+    assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed { .. }))));
+    record.data.allocs[0].align = align;
+    let instance = Instance { item, args: List::EMPTY };
+    for byte in [2, 1] {
+        record.fns.push(ConstFn { key: InstanceKey(ContentId([byte; 32])), instance });
+    }
+    assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed {
+        what: "a record with unsorted or duplicate function keys",
+    }))));
+    record.fns.clear();
+    let ty = machine.ground.intern(PNode::Bool).unwrap();
+    let id = ConstTypeId { bits: 1, target: TypeIdTarget::Ty(ty) };
+    record.type_ids.push(id);
+    record.type_ids.push(id);
+    assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed {
+        what: "a record with unsorted or duplicate type ids",
+    }))));
+    assert!(machine.work.type_ids.is_empty());
     record.init_masks[0][0] = 0x7f;
     assert_eq!(len_of(&record, 8), Err(Refusal::Uninit { offset: 7 }));
     assert!(matches!(len_of(&record, 4), Err(Refusal::Malformed { .. })));
