@@ -11,7 +11,7 @@ use blaze_build_script::guarded::GuardedString;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump, DropWith, replace_linear};
-use blaze_scope::units::{toolchain_edition, toolchain_unit_hasher};
+use blaze_scope::units::{toolchain_edition, toolchain_features, toolchain_unit_hasher};
 use blaze_surface::Edition;
 use blaze_toolchain::record::RecordRefused;
 use blaze_toolchain::{Role, Shelf, ToolchainId, UnitKind};

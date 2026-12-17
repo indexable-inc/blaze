@@ -1,6 +1,4 @@
 //! Scoped cleanup for capability storage that must survive a function return.
-//! A typed Drop impl keeps borrowed elements covariant. A stored fn(T) would
-//! also use T contravariantly and prevent shortening a borrow of parser data.
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
@@ -73,7 +71,7 @@ impl<T: Copy> Guarded<'_, Vec<T>, false> {
 
 impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T, true> {
     pub(crate) fn alloc(&self) -> Alloc<'a> {
-        self.alloc
+        self.inner.1
     }
 
     // Never expose a mutable container independently of its teardown allocator.
@@ -84,13 +82,7 @@ impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T, true> {
 
 impl<T: DropWith<A>, A, const MUT: bool> Scoped<T, A, MUT> {
     pub(crate) fn value_mut(&mut self) -> &mut T {
-        self.value.as_mut().expect("guard holds its value until drop")
-    }
-}
-
-impl<'a, T: DropWith<Alloc<'a>>, const MUT: bool> Drop for Guarded<'a, T, MUT> {
-    fn drop(&mut self) {
-        blaze_own::take_option(&mut self.value).drop_with(self.alloc);
+        &mut self.inner.0
     }
 }
 
@@ -98,7 +90,7 @@ impl<T: DropWith<A>, A, const MUT: bool> Deref for Scoped<T, A, MUT> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.value.as_ref().expect("guard holds its value until drop")
+        &self.inner.0
     }
 }
 
@@ -128,7 +120,7 @@ impl<const MUT: bool> fmt::Debug for Guarded<'_, String, MUT> {
 
 impl fmt::Write for Guarded<'_, String, true> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        with alloc = self.alloc {
+        with alloc = self.alloc() {
             self.push_str(text);
         }
         Ok(())

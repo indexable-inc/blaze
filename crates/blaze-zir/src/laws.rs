@@ -143,8 +143,10 @@ pub fn extract_trait_laws<'a>(
     if view.extensions.is_none() {
         return CapVec::new();
     }
+    let Some(body) = clause_body(view, trait_item, ItemKind::Trait) else { return CapVec::new() };
     let mut out = crate::scratch::vector::<ZirTraitLaw<'a>>(alloc);
-    for (inst, toks, start, words) in clauses(view, trait_item, ItemKind::Trait) {
+    for row in body.start..body.end {
+        let Some((inst, toks, start, words)) = clause(view, trait_item, row) else { continue };
         let end = toks.as_range().end;
         if words.len() < 6 {
             continue;
@@ -255,8 +257,10 @@ pub fn extract_impl_proofs<'a>(
     if view.extensions.is_none() {
         return CapVec::new();
     }
+    let Some(body) = clause_body(view, impl_item, ItemKind::Impl) else { return CapVec::new() };
     let mut out = crate::scratch::vector::<ZirImplProof<'a>>(alloc);
-    for (inst, toks, start, words) in clauses(view, impl_item, ItemKind::Impl) {
+    for row in body.start..body.end {
+        let Some((inst, toks, start, words)) = clause(view, impl_item, row) else { continue };
         let end = toks.as_range().end;
         if words.len() < 5 {
             continue;
