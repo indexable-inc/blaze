@@ -269,6 +269,11 @@ impl<'a> Lock<'a> {
                     }
                     let field = |key: &str| table.get(key).and_then(|it| it.as_str());
                     let Some(name) = field("name") else { return Err(bad(line, "", "has no `name`", "", alloc)) };
+                    // A lock selector splits on spaces. Invalid names could alias its
+                    // version field or make an otherwise unreferenced package invisible.
+                    if crate::names::package_name(name).is_err() {
+                        return Err(bad(line, name, "has an invalid package name", "", alloc));
+                    }
                     let Some(spelling) = field("version") else { return Err(bad(line, name, "has no `version`", "", alloc)) };
                     let version = match Version::parse_in(spelling, blaze_semver::Limits::CARGO, alloc) {
                         Ok(version) => version,
@@ -342,6 +347,9 @@ impl<'a> Lock<'a> {
             let mut lock = Lock { format, packages, index };
             // Legacy checksums may fill a missing value only for a unique package.
             if let Some(metadata) = root.get("metadata") {
+                if !metadata.is_table() {
+                    return Err(bad(metadata.line_col().0, "", "expected a metadata table", "", alloc));
+                }
                 for entry in metadata.children() {
                     let Some(rest) = entry.key().strip_prefix("checksum ") else { continue };
                     let line = lines.at(text, entry.span().start);
@@ -617,17 +625,14 @@ fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<L
     if source.is_empty() {
         return Some(LockSource::Path);
     }
-    if let Some(url) = source.strip_prefix("registry+") {
-        if url.is_empty() {
+    if let Some(url) = source.strip_prefix("registry+").or_else(|| source.strip_prefix("sparse+")) {
+        // Validate the repository part like a git index. Keep any query and
+        // fragment in the identity, including when matching a selector.
+        let base = url.split(['?', '#']).next()?;
+        if !is_git_url(base) || url.contains(|ch: char| ch.is_control() || ch.is_whitespace()) {
             return None;
         }
-        return Some(LockSource::Registry { url: String::from_str_in(url, alloc), sparse: false });
-    }
-    if let Some(url) = source.strip_prefix("sparse+") {
-        if url.is_empty() {
-            return None;
-        }
-        return Some(LockSource::Registry { url: String::from_str_in(url, alloc), sparse: true });
+        return Some(LockSource::Registry { url: String::from_str_in(url, alloc), sparse: source.starts_with("sparse+") });
     }
     let rest = source.strip_prefix("git+")?;
     let (rest, commit) = rest.split_once('#')?;
@@ -892,6 +897,63 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     const SUM: &str = "6a6b1679d49b24bbfe0c803429aa1874472f50d9b363131f0e89fc356b544d03";
     const RAND_073: &str = "[[package]]\nname = 'rand'\nversion = '0.7.3'\nsource = 'registry+https://example.org'";
     const RAND_085: &str = "[[package]]\nname = 'rand'\nversion = '0.8.5'";
+
+    #[test]
+    fn malformed_toml_never_yields_a_partial_lock() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for tail in [
+            "[[package]",
+            "[[package]]\nname = 'unterminated",
+            "[[package]]\nname = \"bad\\q\"",
+            "[[package]]\nname = 'a'\nname = 'b'\nversion = '1.0.0'",
+            "dependencies = ['rand'",
+            "other = 9223372036854775808",
+        ] {
+            let text = format!("{RAND_073}\n{tail}");
+            assert!(matches!(Lock::read(text.as_bytes(), alloc), Err(LockRefused::NotToml(_))), "{tail}");
+        }
+        let deep = format!("{RAND_073}\nother = {}0{}", "[".repeat(4096), "]".repeat(4096));
+        assert!(matches!(Lock::read(deep.as_bytes(), alloc), Err(LockRefused::NotToml(_))));
+    }
+
+    #[test]
+    fn invalid_fields_and_duplicate_identities_are_refused_even_without_edges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for text in [
+            "version = 4294967296",
+            "metadata = []",
+            "package = [1]",
+            "[[package]]\nversion = '1.0.0'",
+            "[[package]]\nname = 'app'",
+            "[[package]]\nname = ''\nversion = '1.0.0'",
+            "[[package]]\nname = 'lib 1.0.0'\nversion = '1.0.0'",
+            "[[package]]\nname = \"lib\\u0000\"\nversion = '1.0.0'",
+            "[[package]]\nname = '../lib'\nversion = '1.0.0'",
+            "[[package]]\nname = 'lib'\nversion = '1.0'",
+            "[[package]]\nname = 'lib'\nversion = '1.0.0-01'",
+            "[[package]]\nname = 'lib'\nversion = '18446744073709551616.0.0'",
+            "[[package]]\nname = 'lib'\nversion = '1.0.0'\ndependencies = [1]",
+        ] {
+            assert!(matches!(Lock::read(text.as_bytes(), alloc), Err(LockRefused::Bad { .. })), "{text}");
+        }
+        let duplicate = format!("{RAND_073}\n{RAND_073}");
+        assert!(matches!(Lock::read(duplicate.as_bytes(), alloc), Err(LockRefused::Bad { line: 5, .. })));
+    }
+
+    #[test]
+    fn registry_sources_need_a_url_and_preserve_selector_suffixes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for prefix in ["registry+", "sparse+"] {
+            for url in ["", "relative", "https://", "https://host:70000", "https://host/i?x=bad value", "https://host/#\\u0000"] {
+                let text = format!("{RAND_085}\nsource = \"{prefix}{url}\"");
+                assert!(matches!(Lock::read(text.as_bytes(), alloc), Err(LockRefused::Bad { .. })), "{text}");
+            }
+            let source = format!("{prefix}https://host/index?x=1#ref");
+            let text = format!("{RAND_085}\nsource = '{source}'");
+            let lock = Lock::read(text.as_bytes(), alloc).unwrap();
+            assert_eq!(lock.entry(&format!("rand 0.8.5 ({source})")), Some(super::LockId(0)));
+        }
+    }
 
     #[test]
     fn legacy_metadata_fills_only_the_selected_package() {

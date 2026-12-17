@@ -374,7 +374,7 @@ pub(super) fn emit_sans_io_machine(
 // read has already become an explicit effect failure). Ignore trivia and
 // ordinary literals, including format strings that quote Rust code.
 pub(super) fn portable_machine(code: &str, mode: SmAllocMode) -> bool {
-    if !crate::source_fits(code) {
+    if crate::rust_source_issue(code).is_some() {
         return false;
     }
     let lex = LexedStr::new(Edition::CURRENT, code);

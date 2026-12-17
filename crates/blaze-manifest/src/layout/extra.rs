@@ -131,8 +131,7 @@ pub enum TargetRefused<'a> {
     NoFile { path: Text<'a> },
     /// A second target of this kind and name; the first's line.
     Duplicate { first: Span },
-    /// Both `.bl` and `.rs` files exist for the same auto-discovered target (e.g. `tests/a.bl`
-    /// and `tests/a.rs`).
+    /// Several files provide the same target (e.g. `tests/a.rs` and `tests/a/main.rs`).
     Ambiguous { first: Text<'a>, second: Text<'a> },
 }
 
@@ -177,7 +176,7 @@ impl fmt::Debug for TargetRefused<'_> {
 }
 
 /// `autotests` (`autoexamples`, `autobenches`) as written.
-fn auto_written(package: &RawPackage<'_>, kind: ExtraKind) -> Option<bool> {
+pub(super) fn auto_written(package: &RawPackage<'_>, kind: ExtraKind) -> Option<bool> {
     match kind {
         ExtraKind::Test => package.autotests,
         ExtraKind::Example => package.autoexamples,
@@ -222,11 +221,15 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             let auto = auto_written(package, kind).unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && any_written));
             // The found files are needed even with discovery off: a written table with no
             // `path` takes the found file of its name.
-            let Some(found_extras) = self.inferred(&found.dir, kind) else {
+            let Some(mut found_extras) = self.inferred(&found.dir, kind) else {
                 pending = true;
                 continue;
             };
+            let paths = package.extras.iter().filter(|raw| raw.kind == kind && raw.name.is_some())
+                .filter_map(|raw| raw.path.as_ref().map(|p| p.as_str()));
+            found_extras.exclude_written(&found.dir, paths);
             let mut names: BTreeMap<Text<'a>, Span, Alloc<'a>> = BTreeMap::new_in(alloc);
+            let mut reported = BTreeMap::new_in(alloc);
             let mut roots = BTreeMap::new_in(alloc);
             let scratch = self.scratch;
             let mut duplicates = LinearGuard::new(BrandedVec::new(), |v| v.free(&scratch));
@@ -247,12 +250,17 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                             out.push(target);
                         }
                     }
-                    Err(refusal) => refused.push(refusal),
+                    Err(refusal) => {
+                        if matches!(&refusal.why, TargetRefused::Ambiguous { .. }) {
+                            reported.insert(refusal.target.clone_in(alloc), ());
+                        }
+                        refused.push(refusal);
+                    }
                 }
             }
             if auto {
                 for (name, first, second) in found_extras.ambiguous.iter() {
-                    if !names.contains_key(name.as_str()) {
+                    if !names.contains_key(name.as_str()) && !reported.contains_key(name.as_str()) {
                         refused.push(RefusedTarget {
                             kind,
                             target: name.clone_in(alloc),
@@ -296,7 +304,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     }
 
     /// The targets of `kind` found by their files under the package directory `dir`, each
-    /// (name, anchor-relative root) in name-byte order, plus any `.bl`/`.rs` collisions;
+    /// (name, anchor-relative root) in name-byte order, plus any name collisions;
     /// `None` while a listing is still to come.
     fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<TargetIndex<'a, 'id>> {
         let alloc = self.alloc();

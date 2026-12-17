@@ -12,7 +12,7 @@ use blaze_fetch::{Algo, Digest};
 use blaze_semver::{Limits, Op};
 use blaze_sim::{Config, Tape};
 
-use crate::advisory::{Advisory, AdvisoryRefused, Database, MOST_ADVISORY_BYTES, MOST_DATABASE_BYTES};
+use crate::advisory::{Advisory, AdvisoryRefused, Database, MOST_ADVISORIES, MOST_ADVISORY_BYTES, MOST_DATABASE_BYTES};
 use crate::audit::{DatabaseInput, Index, Input, verify_database};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, testing::heap};
 use crate::report::Report;
@@ -343,11 +343,88 @@ fn a_malformed_advisory_is_refused_by_name() {
 }
 
 #[test]
+fn advisory_requires_complete_fields_and_a_nonempty_heading() {
+    let file = "crates/foo/RUSTSEC-2026-0101.md";
+    let (front, _) = ADVISORY.split_once("# Out-of-bounds").unwrap();
+    for partial in [b"".as_slice(), b"\xff", b"```toml\n[advisory]", front.as_bytes()] {
+        assert!(matches!(read_advisory(file, partial), Err(AdvisoryRefused::Bad { .. })));
+    }
+    for invalid in [
+        format!("{front}#  \t\nbody"),
+        format!("{front}# title\0tail"),
+        ADVISORY.replace("[versions]", "[versions"),
+        ADVISORY.replace("id = \"RUSTSEC-2026-0101\"", ""),
+        ADVISORY.replace("package = \"foo\"", ""),
+        ADVISORY.replace("date = \"2026-10-01\"", ""),
+        ADVISORY.replace("RUSTSEC-2026-0101", "RUSTSEC-2026-0é1"),
+        ADVISORY.replace("2026-10-01", "1900-02-29"),
+        ADVISORY.replace("[advisory]", "[advisory]\nwithdrawn = '2026-09-30'"),
+        ADVISORY.replace("[advisory]", "[advisory]\npackage = 'foo'"),
+        ADVISORY.replace("[\"linux\"]", &format!("{}0{}", "[".repeat(256), "]".repeat(256))),
+    ] {
+        assert!(refused(file, &invalid).contains(file));
+    }
+}
+
+#[test]
+fn advisory_validates_every_range_before_indexing() {
+    let file = "crates/foo/RUSTSEC-2026-0101.md";
+    for invalid in ["", "=>1", ">=18446744073709551616", ">=2, <1", ">1.2.3, <=1.2.3"] {
+        for (old, field) in [
+            (">= 1.2.4", "versions.patched"),
+            ("< 1.0.0", "versions.unaffected"),
+            ("< 1.2.4", "affected.functions.foo::parse"),
+        ] {
+            let said = refused(file, &ADVISORY.replace(old, invalid));
+            assert!(said.contains(field), "{said}");
+        }
+    }
+    let all = ADVISORY.replace(">= 1.2.4", "*");
+    assert!(read_advisory(file, all.as_bytes()).is_ok());
+}
+
+#[test]
+fn large_function_table_keeps_each_paths_ranges() {
+    let functions = (1..=1024).rev().map(|n| format!("\"foo::f{n:04}\" = [\"={n}.0.0\"]"))
+        .collect::<Vec<_>>().join(", ");
+    let text = ADVISORY.replace("\"foo::parse\" = [\"< 1.2.4\"]", &functions);
+    let advisory = read_advisory("crates/foo/RUSTSEC-2026-0101.md", text.as_bytes()).unwrap();
+    assert_eq!(advisory.functions.len(), 1024);
+    for (n, (path, ranges)) in (1..).zip(advisory.functions.iter()) {
+        assert_eq!(path, &format!("foo::f{n:04}"));
+        assert_eq!(ranges.as_slice(), &[format!("={n}.0.0")]);
+    }
+}
+
+#[test]
+fn database_indexes_many_ids_and_refuses_duplicate_paths_before_decoding() {
+    let rows: Vec<_> = (1..=1024).rev().map(|n| {
+        let id = format!("RUSTSEC-2026-{n:04}");
+        let file = format!("crates/foo/{id}.md");
+        let text = format!("```toml\n[advisory]\nid='{id}'\npackage='foo'\ndate='2026-01-01'\n[versions]\n```\n# Title");
+        (file, text)
+    }).collect();
+    let mut files: Vec<_> = rows.iter().map(|(file, text)| (file.as_str(), text.as_bytes())).collect();
+    let db = read_database(&files).unwrap();
+    let found = db.of("FOO");
+    assert_eq!(found.len(), 1024);
+    assert!(found.iter().zip(found.iter().skip(1)).all(|(a, b)| a.id < b.id));
+    assert!(db.of("other").is_empty());
+    files.push(("crates/foo/RUSTSEC-2026-0512.md", b"truncated"));
+    assert!(matches!(read_database(&files), Err(AdvisoryRefused::Bad { why, .. }) if why.contains("more than once")));
+    let many = vec![("crates/foo/a.md", b"".as_slice()); MOST_ADVISORIES + 1];
+    assert!(matches!(read_database(&many), Err(AdvisoryRefused::TooMany { .. })));
+}
+
+#[test]
 fn withdrawn_advisories_still_reserve_their_ids() {
     let foo = "crates/foo/RUSTSEC-2026-0101.md";
     let bar = "crates/bar/RUSTSEC-2026-0101.md";
     let withdrawn = ADVISORY.replace("[advisory]", "[advisory]\nwithdrawn = \"2026-10-02\"");
     let other = withdrawn.replace("foo", "bar");
+    let active = ADVISORY.replace("foo", "bar");
+    let duplicate = read_database(&[(bar, active.as_bytes()), (foo, ADVISORY.as_bytes())]);
+    assert!(matches!(duplicate, Err(AdvisoryRefused::Bad { why, .. }) if why.contains("RUSTSEC-2026-0101")));
     let db = read_database(&[(bar, other.as_bytes())]).unwrap();
     assert!(db.advisories.is_empty());
     assert_eq!(db.withdrawn, ["RUSTSEC-2026-0101"]);
@@ -563,6 +640,22 @@ fn registry_checksum_conflicts_and_yanks_are_independent() {
         });
         assert_eq!(report.findings.iter().any(|it| it.rule == WEAK_SOURCE_PIN), conflict);
         assert_eq!(report.findings.iter().any(|it| it.rule == YANKED), conflict);
+    }
+}
+
+#[test]
+fn malformed_index_rows_never_clear_the_locked_version() {
+    let locked = version("1.2.3");
+    for row in [
+        r#"{"name":"foo","vers":"1.2.3""#,
+        r#"{"vers":"1.2.3"}"#,
+        r#"{"name":"foo","vers":"1.2.3","yanked":"false"}"#,
+        r#"{"name":"foo","vers":"1.2.3","yanked":true,"yanked":false}"#,
+        r#"{"name":"foo","vers":"18446744073709551616.2.3"}"#,
+        r#"{"name":"foo","vers":"1.2.3-01"}"#,
+        r#"{"name":"foo","vers":"1.2.3+bad..build"}"#,
+    ] {
+        assert!(matches!(yanked("foo", &locked, row.as_bytes()), Yanked::NotChecked(why) if why.contains("line 1")));
     }
 }
 

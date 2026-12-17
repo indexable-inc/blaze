@@ -484,6 +484,19 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// manifests or cloning `Package` trees when following a workspace resolution with a
     /// `for_host_units` pass over the same lock.
     pub fn move_packages_into(&mut self, dst: &mut Resolution<'_, 'a>) -> Result<(), UnitError<'a>> {
+        // IDs are table offsets. A matching name alone can still select another
+        // version or source. Verify the table before consuming even one answer.
+        if !core::ptr::eq(self.lock, dst.lock) {
+            // LockPackage::line is diagnostic provenance and can shift with comments.
+            let from = self.lock.packages.as_slice();
+            let to = dst.lock.packages.as_slice();
+            if from.len() != to.len() || from.iter().zip(to).any(|(a, b)| {
+                a.name != b.name || a.version != b.version || a.source != b.source
+                    || a.source_text != b.source_text || a.checksum != b.checksum || a.deps != b.deps
+            }) {
+                return Err(UnitError::IncompatibleLocks);
+            }
+        }
         for (idx, slot) in self.answers.iter_mut().enumerate() {
             let id = u32::try_from(idx).map_err(UnitError::IndexOverflow)?;
             match blaze_own::replace_linear(slot, Answer::Pending) {
@@ -524,6 +537,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
     fn record_package(&mut self, id: LockId, mut package: Package<'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
         // Per-package caches and node bitsets use compact, u32-sized rows.
         let me = self.lock.get_package(id).ok_or(UnitError::RootUnanswered { root: id })?;
+        if package.name != me.name {
+            return Err(UnitError::PackageMismatch { id, locked: me.name.clone(), supplied: package.name });
+        }
         if u32::try_from(package.deps.len()).is_err() || u32::try_from(package.features.len()).is_err()
             || u32::try_from(me.deps.len()).is_err() {
             return Err(UnitError::RootUnanswered { root: id });
@@ -531,6 +547,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
         for &child in me.deps.iter() {
             if child.index() >= self.answers.len() {
                 return Err(UnitError::RootUnanswered { root: child });
+            }
+        }
+        // Public Package values can also come directly from a driver. Binary
+        // search and feature bit positions must agree before caching an answer.
+        package.features.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        for (left, right) in package.features.iter().zip(package.features.iter().skip(1)) {
+            if left.name == right.name {
+                return Err(UnitError::DuplicateFeature { package: package.name.clone(), feature: left.name.clone() });
             }
         }
         // Unit keys use target indices. Give explicit [[bin]] tables and

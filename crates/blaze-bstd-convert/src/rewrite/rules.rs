@@ -9,7 +9,7 @@ use alloc::{
 };
 
 use syntax::{
-    AstNode, SourceFile, SyntaxKind,
+    AstNode, AstToken, SourceFile, SyntaxKind,
     ast::{self, HasArgList, HasGenericArgs, HasName},
 };
 
@@ -116,7 +116,9 @@ fn rewrite_use(
         || tree.syntax().descendants().any(|n| n.kind() == SyntaxKind::NAME_REF && n.text().to_string() == "self")
         || tree.syntax().descendants().filter_map(ast::UseTreeList::cast).any(|l| l.use_trees().next().is_none())
     {
-        return (raw.contains("std"), false);
+        // Both passes inspect the remaining identifiers after editing. A
+        // comment on an untouched import is not evidence of a std dependency.
+        return (false, false);
     }
     let mut leaves = Vec::new();
     flatten_use_tree("", &tree, &mut leaves);
@@ -236,6 +238,24 @@ fn has_std_tokens(root: &SourceFile) -> bool {
     })
 }
 
+// Also cover path overrides nested in cfg_attr, ignoring doc text and comments.
+fn parent_path_attribute(node: &syntax::SyntaxNode) -> bool {
+    let Some(attr) = ast::Attr::cast(node.clone()) else { return false };
+    for meta in attr.skip_cfg_attrs() {
+        if !matches!(meta.simple_name().as_deref(), Some("path" | "r#path")) {
+            continue;
+        }
+        let ast::Meta::KeyValueMeta(pair) = meta else { continue };
+        let Some(ast::Expr::Literal(expr)) = pair.expr() else { return true };
+        let Some(literal) = expr.syntax().first_token().and_then(ast::String::cast) else { return true };
+        let Ok(path) = literal.value() else { return true };
+        if path.split(['/', '\\']).any(|component| component == "..") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Rewrite one Rust source file to `#![no_std]` (`core::` + `alloc::`), preserving whitespace
 /// inside generic arguments and splitting grouped `use std::{...};` imports cleanly.
 /// Returns `(rewritten_source, edits_applied, has_remaining_std_use, needs_alloc_extern)`.
@@ -274,8 +294,7 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
             continue;
         }
         if node.kind() == SyntaxKind::ATTR {
-            let txt = node.text().to_string();
-            has_remaining_std |= txt.contains("path") && txt.contains("..");
+            has_remaining_std |= parent_path_attribute(&node);
         } else if let Some(item) = ast::Use::cast(node.clone()) {
             let (remaining, alloc) = rewrite_use(&item, None, &[], &mut budget, &mut edits);
             has_remaining_std |= remaining;
@@ -434,7 +453,7 @@ pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
                 edits.push(SpanEdit {
                     start: range.start().into(),
                     end: range.end().into(),
-                    replacement: String::new(),
+                    replacement: super::comments_from(attr.syntax(), range.start()),
                 });
             }
             _ => {}
@@ -738,8 +757,7 @@ pub(super) fn rewrite_rust_source_expressions(
                 covered_until = end;
             }
         } else if node.kind() == SyntaxKind::ATTR {
-            let txt = node.text().to_string();
-            has_remaining_std |= txt.contains("path") && txt.contains("..");
+            has_remaining_std |= parent_path_attribute(&node);
             covered_until = end;
         } else if let Some(item) = ast::Use::cast(node.clone()) {
             has_remaining_std |= rewrite_use(&item, Some(alloc_strategy), crate_rewrites, &mut budget, &mut edits).0;

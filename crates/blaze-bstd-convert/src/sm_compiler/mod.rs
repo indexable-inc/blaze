@@ -125,7 +125,7 @@ pub fn compile_file_functions_opts<'a>(
     alloc_mode: SmAllocMode,
 ) -> Result<LinearGuard<Vec<CompiledStateMachine>, impl FnOnce(Vec<CompiledStateMachine>) + 'a>, SmRefusal>
 using alloc: Alloc<'a> {
-    if !crate::source_fits(source) || name_prefix.is_some_and(|prefix| !crate::source_fits(prefix)) {
+    if crate::rust_source_issue(source).is_some() || name_prefix.is_some_and(|prefix| !crate::source_fits(prefix)) {
         return Err(SmRefusal::unsupported("<file>".to_owned(), String::new()));
     }
     let parse = SourceFile::parse(source, Edition::CURRENT);
@@ -176,7 +176,7 @@ using alloc: Alloc<'a> {
 /// Compile a single [`ast::Fn`] into an explicit sans-IO state machine if it performs any effects.
 /// `Ok(None)` for a function with no effect to lift.
 pub fn compile_fn(source: &str, func: &ast::Fn) -> Result<Option<CompiledStateMachine>, SmRefusal> {
-    if !crate::source_fits(source) {
+    if crate::rust_source_issue(source).is_some() {
         return Err(SmRefusal::unsupported("<file>".to_owned(), String::new()));
     }
     let parse = SourceFile::parse(source, Edition::CURRENT);
@@ -200,7 +200,7 @@ pub fn compile_fn(source: &str, func: &ast::Fn) -> Result<Option<CompiledStateMa
 fn compile_fn_with_context(
     source: &LineIndex,
     func: &ast::Fn,
-    fn_sigs: &BTreeMap<String, String>,
+    fn_sigs: &BTreeMap<String, ast::Type>,
     name_prefix: Option<&str>,
     alloc_mode: SmAllocMode,
 ) -> Result<Option<CompiledStateMachine>, SmRefusal> {
@@ -279,14 +279,13 @@ fn compile_fn_with_context(
     }))
 }
 
-fn collect_file_fn_signatures(root: &SourceFile) -> BTreeMap<String, String> {
+fn collect_file_fn_signatures(root: &SourceFile) -> BTreeMap<String, ast::Type> {
     let mut map = BTreeMap::new();
     for node in root.syntax().descendants() {
         if let Some(f) = ast::Fn::cast(node) {
             if let Some(name) = f.name().map(|n| n.text().to_string()) {
                 if let Some(ret) = f.ret_type().and_then(|r| r.ty()) {
-                    let ty = ret.syntax().text().to_string().trim().to_owned();
-                    map.insert(name, ty);
+                    map.insert(name, ret);
                 }
             }
         }
@@ -314,5 +313,29 @@ pub fn to_pascal_case(s: &str) -> String {
         "Machine".to_owned()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compile_file_functions;
+
+    #[test]
+    fn save_format_captures_but_leave_literal_write_data_alone() {
+        let source = r###"
+fn log(live: &str, dead: &str) {
+    println!("start");
+    println!(r#"{live} {}"#, "{dead}");
+    let _ = std::fs::write("out", r##"{dead} /* std:: */ "Vec::new()" "##);
+}
+"###;
+        let machines = with alloc = blaze_own::testing::heap().alloc() {
+            compile_file_functions(source, None)
+        }.expect("lift log");
+        let machine = machines.iter().next().expect("log");
+        let saved = &machine.liveness.saved_at_suspend;
+        assert_eq!(saved.get(&0).expect("before format"), &vec!["live".to_owned()]);
+        assert!(saved.get(&1).expect("before write").is_empty());
+        assert!(machine.sans_io_code.contains(r###"r##"{dead} /* std:: */ "Vec::new()" "##"###));
     }
 }

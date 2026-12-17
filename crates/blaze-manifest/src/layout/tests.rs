@@ -1644,6 +1644,133 @@ fn overlapping_members_and_cyclic_paths_preserve_first_discovery() {
 }
 
 #[test]
+fn inheritance_must_reach_an_offering_workspace() {
+    for field in ["edition.workspace = true", "version.workspace = true", "[dependencies]\nx.workspace = true"] {
+        let text = format!("[package]\nname = 'p'\n{field}\n");
+        let tree = Tree { files: &[("Cargo.toml", text.as_str())] };
+        assert!(matches!(tree.read(""), Err(LayoutError::NotInherited { .. })), "{field}");
+    }
+    let cycle = Tree {
+        files: &[
+            ("a/Cargo.toml", "[package]\nname='a'\nworkspace='../b'"),
+            ("b/Cargo.toml", "[package]\nname='b'\nworkspace='../a'"),
+        ],
+    };
+    assert!(matches!(cycle.read("a"), Err(LayoutError::NotARoot { .. })));
+    let self_member = Tree {
+        files: &[
+            ("Cargo.toml", "[workspace]\nmembers=['a']"),
+            ("a/Cargo.toml", "[package]\nname='a'\nworkspace='.'"),
+        ],
+    };
+    assert!(matches!(self_member.read(""), Err(LayoutError::Expected { key: "package.workspace", .. })));
+}
+
+#[test]
+fn target_and_member_paths_stay_under_the_anchor() {
+    let deep = "../".repeat(4096);
+    for text in [
+        format!("[workspace]\nmembers=['{deep}pkg']"),
+        format!("[package]\nname='p'\nworkspace='{deep}pkg'"),
+        format!("[package]\nname='p'\n[lib]\npath='{deep}lib.rs'"),
+        "[package]\nname='p'\nbuild='/build.rs'".to_owned(),
+        "[package]\nname='p'\n[lib]\npath=\"src/\\u0000.rs\"".to_owned(),
+    ] {
+        let tree = Tree { files: &[("p/Cargo.toml", text.as_str())] };
+        assert!(tree.read("p").is_err());
+    }
+    let tree = Tree { files: &[("p/Cargo.toml", "[package]\nname='p'\n[lib]\npath='../shared/./lib.rs'")] };
+    let (units, _) = tree.read("p").unwrap();
+    assert_eq!(units.members[0].lib.as_ref().unwrap().root.as_str(), "shared/lib.rs");
+}
+
+#[test]
+fn discovery_rejects_two_rust_roots_until_one_is_claimed() {
+    let package = "[package]\nname='p'\nedition='2021'\n";
+    let tree = Tree { files: &[("Cargo.toml", package), ("src/bin/x.rs", ""), ("src/bin/x/main.rs", "")] };
+    assert!(matches!(tree.read(""), Err(LayoutError::AmbiguousTarget { .. })));
+    let renamed = format!("{package}[[bin]]\nname='other'\npath='src/bin/x.rs'\n[[example]]\nname='show'");
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", renamed.as_str()),
+            ("src/bin/x.rs", ""),
+            ("src/bin/x/main.rs", ""),
+            ("examples/show.rs", ""),
+            ("examples/show/main.rs", ""),
+        ],
+    };
+    let (units, _) = tree.read_as("", true).unwrap();
+    let member = &units.members[0];
+    assert!(member.bins.iter().map(|bin| bin.name.as_str()).eq(["other", "x"]));
+    assert_eq!(member.bins[1].root.as_str(), "src/bin/x/main.rs");
+    assert!(member.extras.is_empty());
+    assert_eq!(member.refused_targets.len(), 1);
+    assert!(matches!(member.refused_targets[0].why, super::TargetRefused::Ambiguous { .. }));
+    // Pathless tables also need the remaining root, even when the claim comes later.
+    let claimed = format!("{package}[[bin]]\nname='x'\n[[bin]]\nname='other'\npath='src/bin/x.rs'\n[[example]]\nname='show'\n[[example]]\nname='alias'\npath='examples/show.rs'");
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", claimed.as_str()),
+            ("src/bin/x.rs", ""),
+            ("src/bin/x/main.rs", ""),
+            ("examples/show.rs", ""),
+            ("examples/show/main.rs", ""),
+        ],
+    };
+    let (units, _) = tree.read_as("", true).unwrap();
+    let member = &units.members[0];
+    assert_eq!(member.bins[0].root.as_str(), "src/bin/x/main.rs");
+    assert!(member.refused_targets.is_empty());
+    assert_eq!(member.extras[1].root.as_str(), "examples/show/main.rs");
+    let text = format!("{package}[[example]]\nname='show'\npath='a.rs'\n[[example]]\nname='show'\npath='b.rs'");
+    let tree = Tree { files: &[("Cargo.toml", text.as_str())] };
+    let (units, _) = tree.read_as("", true).unwrap();
+    assert_eq!(units.members[0].extras.len(), 1);
+    assert!(matches!(units.members[0].refused_targets[0].why, super::TargetRefused::Duplicate { .. }));
+}
+
+#[test]
+fn hidden_blaze_files_cannot_change_edition_or_disable_build_scripts() {
+    let package = "[package]\nname='p'\nautolib=false\nautobins=false\nautoexamples=false\n";
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", package),
+            ("build.rs", ""),
+            ("src/lib.bl", ""),
+            ("src/main.bl", ""),
+            ("src/bin/tool/main.bl", ""),
+            ("examples/demo.bl", ""),
+        ],
+    };
+    let (units, _) = tree.read_as("", true).unwrap();
+    assert_eq!(units.members[0].edition, edition::PackageEdition::DEFAULT);
+    assert!(units.members[0].build.is_some());
+    let text = format!("{package}[[bin]]\nname='tool'");
+    let tree = Tree { files: &[("Cargo.toml", text.as_str()), ("src/bin/tool/main.bl", "")] };
+    let (units, _) = tree.read("").unwrap();
+    assert_eq!(units.members[0].edition, edition::PackageEdition::BLAZE_DEFAULT);
+}
+
+#[test]
+fn optional_aliases_need_an_activation_even_in_feature_cycles() {
+    let package = "[package]\nname='p'\n[dependencies]\nx={version='1',optional=true}\ny='1'\n[features]\n";
+    for features in [
+        "x=[]", "x=['x?/f']", "a=['dep:y']", "a=['y?/f']", "a=['dep:']", "a=['x?/']",
+        "a=['dep:x/f']", "a=['x/f/g']", "a=['x','dep:x']", "a=['missing']",
+    ] {
+        let text = format!("{package}{features}");
+        let tree = Tree { files: &[("Cargo.toml", text.as_str())] };
+        assert!(tree.read("").is_err(), "{features}");
+    }
+    for activation in ["dep:x", "x/f"] {
+        let text = format!("{package}x=['a']\na=['x','x?/debug','{activation}']");
+        let tree = Tree { files: &[("Cargo.toml", text.as_str())] };
+        let (units, _) = tree.read("").unwrap();
+        assert_eq!(units.members[0].features.len(), 2);
+    }
+}
+
+#[test]
 fn a_patch_also_required_by_path_cannot_hide_missing_descendants() {
     let app = "[package]\nname = 'app'\n[dependencies]\np = { path = 'p' }\n[patch.crates-io]\np = { path = 'p' }\n";
     let patch = "[package]\nname = 'p'\n[dependencies]\nmissing = { path = '../missing' }\n";

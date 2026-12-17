@@ -8,7 +8,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use syntax::{AstNode, Edition, LexedStr, SyntaxKind, ast::{self, HasLoopBody, HasName, HasVisibility}};
+use syntax::{AstNode, Edition, LexedStr, SyntaxKind, ast::{self, HasGenericArgs, HasLoopBody, HasName, HasVisibility}};
 
 use crate::analyze::LineIndex;
 use super::{
@@ -18,7 +18,7 @@ use super::{
 
 struct CfgBuilder<'a> {
     source: &'a LineIndex,
-    fn_sigs: &'a BTreeMap<String, String>,
+    fn_sigs: &'a BTreeMap<String, ast::Type>,
     blocks: Vec<BasicBlock>,
     cur: BlockId,
     local_types: BTreeMap<String, String>,
@@ -30,7 +30,7 @@ struct CfgBuilder<'a> {
 }
 
 impl<'a> CfgBuilder<'a> {
-    fn new(source: &'a LineIndex, fn_sigs: &'a BTreeMap<String, String>) -> Self {
+    fn new(source: &'a LineIndex, fn_sigs: &'a BTreeMap<String, ast::Type>) -> Self {
         let entry = BasicBlock { id: BlockId(0), stmts: Vec::new(), term: Terminator::Open };
         Self {
             source,
@@ -661,7 +661,7 @@ pub(super) fn lower_fn_to_cfg(
     source: &LineIndex,
     func: &ast::Fn,
     body: &ast::BlockExpr,
-    fn_sigs: &BTreeMap<String, String>,
+    fn_sigs: &BTreeMap<String, ast::Type>,
     name_prefix: Option<&str>,
 ) -> Option<SmCfg> {
     let fn_name = func.name()?.text().to_string();
@@ -786,7 +786,7 @@ fn own_param_type(ty: &str) -> String {
 fn infer_expr_type(
     expr: &ast::Expr,
     env: &BTreeMap<String, String>,
-    fn_sigs: &BTreeMap<String, String>,
+    fn_sigs: &BTreeMap<String, ast::Type>,
 ) -> Option<String> {
     let txt = expr.syntax().text().to_string();
     let t = txt.trim();
@@ -907,11 +907,9 @@ fn infer_expr_type(
             let fn_leaf = callee.rsplit("::").next().unwrap_or(callee);
             if let Some(sig_ret) = fn_sigs.get(fn_leaf) {
                 if unwraps {
-                    if let Some(inner) = unwrap_result_or_option(sig_ret) {
-                        return Some(inner);
-                    }
+                    return unwrap_result_or_option(sig_ret);
                 }
-                return Some(sig_ret.clone());
+                return Some(sig_ret.syntax().text().to_string());
             }
         }
     }
@@ -919,26 +917,32 @@ fn infer_expr_type(
     None
 }
 
-fn unwrap_result_or_option(ty: &str) -> Option<String> {
-    let t = ty.trim();
-    if let Some(rest) = t.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
-        return Some(rest.trim().to_owned());
-    }
-    if let Some(rest) = t
-        .strip_prefix("Result<")
-        .or_else(|| t.strip_prefix("core::result::Result<"))
-        .and_then(|s| s.strip_suffix('>'))
+// Commas and angle brackets inside comments, const arguments or function
+// pointers do not delimit the payload. Use the original parsed argument.
+fn unwrap_result_or_option(ty: &ast::Type) -> Option<String> {
+    let ast::Type::PathType(output) = ty else { return None };
+    let path = output.path()?;
+    let segment = path.segment()?;
+    let name = segment.name_ref()?.text().to_string();
+    let owner = path.qualifier().map(|p| crate::analyze::compact_path(p.syntax()));
+    let owner = owner.as_deref().map(|p| p.strip_prefix("::").unwrap_or(p));
+    if !matches!((owner, name.as_str()),
+        (None | Some("core::result" | "std::result"), "Result")
+        | (None | Some("core::option" | "std::option"), "Option"))
     {
-        // Split at the top-level comma (depth 0 in `<...>`).
-        let mut depth = 0usize;
-        for (idx, ch) in rest.char_indices() {
-            match ch {
-                '<' | '(' | '[' => depth = depth.checked_add(1)?,
-                '>' | ')' | ']' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => return Some(rest.get(..idx)?.trim().to_owned()),
-                _ => {}
-            }
-        }
+        return None;
     }
-    None
+    let args = segment.generic_arg_list()?;
+    let ast::GenericArg::TypeArg(arg) = args.generic_args().next()? else { return None };
+    Some(arg.ty()?.syntax().text().to_string())
+}
+
+#[test]
+fn signature_payload_ignores_punctuation_in_trivia_and_nested_types() {
+    let source = "fn make() -> ::core::result::Result</* , > */ (fn() -> u8, u16), String> { loop {} }";
+    let parsed = syntax::SourceFile::parse(source, Edition::CURRENT);
+    let file = syntax::SourceFile::cast(parsed.syntax_node()).expect("file");
+    let signatures = super::collect_file_fn_signatures(&file);
+    let ty = signatures.get("make").expect("make");
+    assert_eq!(unwrap_result_or_option(ty).as_deref(), Some("(fn() -> u8, u16)"));
 }

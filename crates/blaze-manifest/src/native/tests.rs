@@ -85,6 +85,16 @@ fn one_variable_set_by_two_inputs_is_refused() {
 }
 
 #[test]
+fn a_date_is_not_a_pin_path() {
+    let suffix = "env = 'X_DIR'\npackages = ['x']\n";
+    let header = "[workspace.metadata.blaze.native.x]";
+    let text = format_in!(heap().alloc(), "{header}\npin = 2026-01-02\n{suffix}");
+    assert!(read(&text).unwrap_err().contains("found a datetime"));
+    let quoted = format_in!(heap().alloc(), "{header}\npin = '2026-01-02'\n{suffix}");
+    assert_eq!(read(&quoted), Ok(1));
+}
+
+#[test]
 fn a_pin_path_that_leaves_the_workspace_is_refused() {
     for pin in ["../pins/cef.json", "/etc/cef.json", "pins//cef.json", "pins/./cef.json", "pins/C:/cef.json", r"pins\\cef.json"] {
         let text = format_in!(heap().alloc(), "[workspace.metadata.blaze.native.x]\npin = \"{pin}\"\nenv = \"X_DIR\"\npackages = [\"x\"]\n");

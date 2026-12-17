@@ -41,7 +41,7 @@ use alloc::{
 };
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
-use syntax::{AstNode, Edition, SourceFile, SyntaxKind, ast::{self, HasName}};
+use syntax::{AstNode, AstToken, Edition, SourceFile, SyntaxKind, ast::{self, HasName}};
 
 use crate::{
     analyze::{CrateAnalysis, DepSection, WorkspaceAnalysis, WorkspaceSnapshot},
@@ -292,7 +292,7 @@ pub fn convert_workspace(
 const MAX_EXPANSION_BYTES: usize = 64 << 20;
 
 fn parsed_source(src: &str) -> Option<SourceFile> {
-    if !crate::source_fits(src) {
+    if crate::rust_source_issue(src).is_some() {
         return None;
     }
     let parsed = SourceFile::parse(src, Edition::CURRENT);
@@ -375,6 +375,19 @@ fn needs_std_prelude(root: &SourceFile) -> bool {
     false
 }
 
+/// Keep comments in syntax being removed. A newline also terminates a line
+/// comment before the next generated token.
+fn comments_from(node: &syntax::SyntaxNode, start: syntax::TextSize) -> String {
+    let mut text = String::new();
+    for token in node.descendants_with_tokens().filter_map(|item| item.into_token()) {
+        if token.text_range().start() >= start && ast::AnyComment::can_cast(token.kind()) {
+            text.push_str(token.text());
+            text.push('\n');
+        }
+    }
+    text
+}
+
 // Use the same explicit low-bit semantics as Rust integer casts. Never infer
 // a narrowing policy for an unknown operand or silently drop a lint attribute.
 pub(crate) fn rewrite_expressions(
@@ -423,10 +436,14 @@ pub(crate) fn rewrite_expressions(
             core::cmp::Ordering::Equal => return None,
         };
         let range = cast.syntax().text_range();
+        if range.start() != span.start() {
+            return None;
+        }
+        let comments = comments_from(cast.syntax(), span.end());
         edits.push(SpanEdit {
             start: range.start().into(),
             end: range.end().into(),
-            replacement: format!("bstd::int::Cast::<{source}, {target}>::{method}({value})"),
+            replacement: format!("bstd::int::Cast::<{source}, {target}>::{method}({value}{comments})"),
         });
     }
     let total = count.saturating_add(edits.len());
@@ -886,4 +903,58 @@ pub fn rewrite_rust_source(
     }
     let [file] = bufs;
     (file.src, count_a.saturating_add(count_b), has_remaining_std)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AllocStrategy, parsed_source, rewrite_rust_source};
+
+    #[test]
+    fn cast_keeps_comments_on_both_sides_of_as() {
+        let source = "fn widen(n: u8) -> u32 { n /* Vec::new /* std:: */ λ */ as // fs::write\n u32 }";
+        let (code, count, _) = rewrite_rust_source(source, &[], AllocStrategy::ExplicitAllocHandle);
+        assert_eq!(count, 1, "{code}");
+        assert!(code.contains("Cast::<u8, u32>::widen(n/* Vec::new /* std:: */ λ */\n// fs::write\n)"), "{code}");
+        assert!(parsed_source(&code).is_some());
+    }
+
+    #[test]
+    fn vector_macro_preserves_opaque_payload_during_conversion() {
+        let payload = r##"(r"macro_rules!", r#"Vec::new"#, br#"std::"#, cr#"UnmanagedVec"#,
+            '\'', "escaped \"HashMap\"", /* outer /* blaze_own::Vec */ */ 1) // fs::write
+        "##;
+        let source = format!("fn data() {{ let values = vec![{payload}]; }}");
+        let (code, _, _) = rewrite_rust_source(&source, &[], AllocStrategy::ExplicitAllocHandle);
+        assert!(code.contains(&format!("[{payload}].into_iter().fold(bstd::cap::Vec::new()")), "{code}");
+        assert!(parsed_source(&code).is_some());
+    }
+
+    #[test]
+    fn doc_text_and_import_comments_do_not_require_std() {
+        let source = "#![doc = \"path ../std::\"]\nuse core::{/* std:: */ fmt, mem};";
+        let (code, edits, remaining) = rewrite_rust_source(source, &[], AllocStrategy::ExplicitAllocHandle);
+        assert_eq!(code, source);
+        assert_eq!(edits, 0);
+        assert!(!remaining);
+        let (code, edits, remaining, _) = super::rewrite_rust_no_std_core(source);
+        assert_eq!(code, source);
+        assert_eq!(edits, 0);
+        assert!(!remaining);
+        for local in [
+            r#"#[path = "dir/foo..rs"] mod other;"#,
+            r#"#[custom(path = "../other.rs")] mod other;"#,
+            r#"#[cfg_attr(unix, custom(path = "../other.rs"))] mod other;"#,
+        ] {
+            assert!(!rewrite_rust_source(local, &[], AllocStrategy::ExplicitAllocHandle).2);
+            assert!(!super::rewrite_rust_no_std_core(local).2);
+        }
+        for source in [
+            r#"#[path /* keep */ = "../other.rs"] mod other;"#,
+            r#"#[cfg_attr(unix, path = "\x2e\x2e/other.rs")] mod other;"#,
+            "use std::{/* keep */ fmt, mem};",
+        ] {
+            assert!(rewrite_rust_source(source, &[], AllocStrategy::ExplicitAllocHandle).2);
+            assert!(super::rewrite_rust_no_std_core(source).2);
+        }
+    }
 }

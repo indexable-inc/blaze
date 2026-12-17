@@ -16,7 +16,7 @@ use syntax::{AstNode, ast::{self, HasName}};
 
 use blaze_bstd_convert::{
     Decisions, SmAllocMode, WorkspaceSnapshot, analyze_workspace, build_questions,
-    compile_file_functions_opts, convert_workspace,
+    MAX_SOURCE_BYTES, compile_file_functions_opts, convert_workspace, rust_source_issue,
     report::{
         render_analysis_json, render_analysis_markdown, render_conversion_markdown,
         render_questions_markdown,
@@ -379,8 +379,6 @@ fn load_analysis_inputs(root: &Path, alloc: blaze_own::Alloc<'_>) -> Result<Work
     Ok(snapshot)
 }
 
-const MAX_SOURCE_BYTES: usize = 64 << 20;
-
 // Bound the read itself, even for sparse files or inputs that grow after open.
 fn read_text(path: &Path, limit: usize) -> Result<String, String> {
     if !fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?.is_file() {
@@ -704,14 +702,18 @@ fn require_modern_source(path: &str, text: &str) -> Result<syntax::SourceFile, S
 }
 
 fn require_valid_source(path: &str, content: &str) -> Result<syntax::SourceFile, String> {
-    if content.len() > MAX_SOURCE_BYTES {
-        return Err(format!("{path} exceeds {MAX_SOURCE_BYTES} bytes"));
+    parse_source(content).map_err(|(offset, detail)| format!("parse {path} at byte {offset}: {detail}"))
+}
+
+fn parse_source(content: &str) -> Result<syntax::SourceFile, (usize, String)> {
+    if let Some(issue) = rust_source_issue(content) {
+        return Err(issue);
     }
     let parsed = syntax::SourceFile::parse(content, syntax::Edition::CURRENT);
     if let Some(error) = parsed.errors_with_bodies().first() {
-        return Err(format!("parse {path}: {error}"));
+        return Err((error.range().start().into(), error.to_string()));
     }
-    syntax::SourceFile::cast(parsed.syntax_node()).ok_or_else(|| format!("invalid syntax root in {path}"))
+    syntax::SourceFile::cast(parsed.syntax_node()).ok_or_else(|| (0, "invalid syntax root".to_owned()))
 }
 
 fn has_no_std_header(file: &syntax::SourceFile) -> bool {
@@ -744,35 +746,33 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
             }
         } else if rel.ends_with(".rs") {
             rs_total += 1;
-            let parsed = syntax::SourceFile::parse(content, syntax::Edition::CURRENT);
-            let tree = syntax::SourceFile::cast(parsed.syntax_node())
-                .ok_or_else(|| format!("invalid syntax root in {rel}"))?;
-            let errors = parsed.errors_with_bodies();
-            if let Some(first) = errors.first() {
-                rs_parse_errors += 1;
-                if rs_error_samples.len() < 10 && !rel.ends_with("/sans_io_machines.rs") {
-                    let off: usize = first.range().start().into();
-                    let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
-                    let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
-                    with alloc = alloc { rs_error_samples.try_push(format!("{rel}:{line}: {first} | `{snippet}`")) }
-                        .map_err(|e| format!("record diagnostic for {rel}: {}", e.why))?;
-                }
+            let machine = rel.ends_with("/sans_io_machines.rs");
+            if machine {
+                sm_files += 1;
             }
+            let tree = match parse_source(content) {
+                Ok(tree) => tree,
+                Err((off, detail)) => {
+                    rs_parse_errors += 1;
+                    let samples = if machine {
+                        sm_parse_errors += 1;
+                        &mut sm_error_samples
+                    } else {
+                        &mut rs_error_samples
+                    };
+                    if samples.len() < 10 {
+                        let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
+                        let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
+                        with alloc = alloc { samples.try_push(format!("{rel}:{line}: {detail} | `{snippet}`")) }
+                            .map_err(|e| format!("record diagnostic for {rel}: {}", e.why))?;
+                    }
+                    continue;
+                }
+            };
             if (rel == "src/lib.rs" || rel.ends_with("/src/lib.rs")) && has_no_std_header(&tree) {
                 no_std_crates += 1;
             }
-            if rel.ends_with("/sans_io_machines.rs") {
-                sm_files += 1;
-                if let Some(first) = errors.first() {
-                    sm_parse_errors += 1;
-                    if sm_error_samples.len() < 10 {
-                        let off: usize = first.range().start().into();
-                        let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
-                        let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
-                        with alloc = alloc { sm_error_samples.try_push(format!("{rel}:{line}: {first} | `{snippet}`")) }
-                            .map_err(|e| format!("record machine diagnostic for {rel}: {}", e.why))?;
-                    }
-                }
+            if machine {
                 if tree.syntax().descendants().filter_map(ast::MacroCall::cast)
                     .any(|call| call.syntax().text().to_string().starts_with("unreachable!(\"bounded CFG")) {
                     sm_bounded_unreachables += 1;

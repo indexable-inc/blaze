@@ -99,6 +99,43 @@ pub fn within(req: &VersionReq<Global>, version: &Version<Global>) -> bool {
     req.comparators.iter().all(|c| admits(c, version))
 }
 
+/// At equal versions a strict bound wins, independent of comparator order.
+fn strongest_low(req: &VersionReq<Global>) -> Option<End> {
+    req.comparators.iter().filter_map(|c| bounds(c).0).max_by(|a, b| {
+        a.at.cmp_precedence(&b.at).then_with(|| b.inclusive.cmp(&a.inclusive))
+    })
+}
+
+fn next_release(v: &Version<Global>) -> Option<Version<Global>> {
+    v.patch.checked_add(1).map(|p| at(v.major, v.minor, p))
+        .or_else(|| v.minor.checked_add(1).map(|m| at(v.major, m, 0)))
+        .or_else(|| v.major.checked_add(1).map(|m| at(m, 0, 0)))
+}
+
+/// The least version above all lower bounds must also satisfy all upper bounds.
+/// SemVer is discrete: the immediate successor of a pre-release appends `.0`,
+/// and that of a release is the next release line's `-0`.
+fn first_match(req: &VersionReq<Global>, low: Option<End>) -> Option<Version<Global>> {
+    let (base, pre) = match low {
+        None => (at(0, 0, 0), Prerelease::new_in("0", Global)),
+        Some(End { at: v, inclusive: true }) => return within(req, &v).then_some(v),
+        Some(End { at: v, inclusive: false }) if v.pre.is_empty() => {
+            (next_release(&v)?, Prerelease::new_in("0", Global))
+        }
+        Some(End { at: v, inclusive: false }) => {
+            let pre = Prerelease::new_in(&alloc::format!("{}.0", v.pre.as_str()), Global);
+            (v, pre)
+        }
+    };
+    let Ok(pre) = pre else { return None };
+    let first = Version { pre, ..base };
+    within(req, &first).then_some(first)
+}
+
+pub(crate) fn has_matches(req: &VersionReq<Global>) -> bool {
+    first_match(req, strongest_low(req)).is_some()
+}
+
 /// Whether `version` is affected: in no `patched` and no `unaffected` range.
 pub fn affected(patched: &[VersionReq<Global>], unaffected: &[VersionReq<Global>], version: &Version<Global>) -> bool {
     !patched.iter().chain(unaffected).any(|req| within(req, version))
@@ -120,16 +157,18 @@ pub fn compatible(a: &Version<Global>, b: &Version<Global>) -> bool {
 pub fn fix(patched: &[VersionReq<Global>], version: &Version<Global>) -> Option<(Version<Global>, bool)> {
     let mut least: Option<Version<Global>> = None;
     for req in patched {
-        // Where the range starts: its highest low end, the pre-release floor `-0` dropped
-        // (no one publishes `-0`; the release is what a person asks for).
-        let Some(low) = req.comparators.iter()
-            .filter_map(|c| bounds(c).0.map(|it| it.at))
-            .max_by(Version::cmp_precedence)
-        else {
-            continue;
+        let Some(start) = strongest_low(req) else { continue };
+        let prefer_release = !start.inclusive || start.at.pre.as_str() == "0";
+        let Some(low) = first_match(req, Some(start)) else { continue };
+        // Never suggest an excluded endpoint. Prefer the corresponding release
+        // to a synthetic pre-release, but keep an explicitly required `-0`.
+        let low = if prefer_release {
+            let release = at(low.major, low.minor, low.patch);
+            if within(req, &release) { release } else { low }
+        } else {
+            low
         };
-        let low = if low.pre.as_str() == "0" { Version { pre: Prerelease::EMPTY, ..low } } else { low };
-        if within(req, &low) && low.cmp_precedence(version).is_gt()
+        if low.cmp_precedence(version).is_gt()
             && least.as_ref().map_or(true, |it| low.cmp_precedence(it).is_lt())
         {
             least = Some(low);
@@ -138,4 +177,48 @@ pub fn fix(patched: &[VersionReq<Global>], version: &Version<Global>) -> Option<
     let first = least?;
     let same = compatible(version, &first);
     Some((first, same))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_versions_and_comparators_are_refused() {
+        for text in ["", "1.2", "1.2.3-01", "1.2.3+", "1.2.3+a..b", "1.18446744073709551616.0"] {
+            assert!(Version::<Global>::parse(text).is_err(), "{text}");
+        }
+        for text in ["", " ", "=>1", "==1", "!=1", "><1", "1,", "1.2.18446744073709551616", "=1.2.3-01"] {
+            assert!(VersionReq::<Global>::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn empty_ranges_account_for_strict_endpoints_and_pre_release_gaps() {
+        for text in [
+            "<0", ">=2, <1", ">1.2.3, <=1.2.3", ">=1.2.3, >1.2.3, <1.2.4",
+            ">1.2.3-alpha, <1.2.3-alpha.0", ">18446744073709551615.18446744073709551615.18446744073709551615",
+        ] {
+            assert!(!has_matches(&VersionReq::parse(text).unwrap()), "{text}");
+        }
+        for text in ["*", "<0.0.0-alpha", ">=1.2.3+a, <=1.2.3+b", ">1.2.3-alpha, <=1.2.3-alpha.0", ">1.2.3, <1.2.4-rc"] {
+            assert!(has_matches(&VersionReq::parse(text).unwrap()), "{text}");
+        }
+    }
+
+    #[test]
+    fn strict_fixes_advance_without_wrapping_or_recommending_excluded_versions() {
+        for (text, want) in [
+            (">1.2.3, >=1.2.3", "1.2.4"),
+            (">=1.2.3, >1.2.3", "1.2.4"),
+            (">1.2.18446744073709551615", "1.3.0"),
+            (">1.2.3-rc.1+local", "1.2.3"),
+            (">1.2.3-alpha, <=1.2.3-alpha.0", "1.2.3-alpha.0"),
+            (">1.2.3, <1.2.4-rc", "1.2.4-0"),
+            ("=1.2.3-0", "1.2.3-0"),
+        ] {
+            let req = VersionReq::parse(text).unwrap();
+            assert_eq!(fix(&[req], &at(1, 0, 0)), Some((Version::<Global>::parse(want).unwrap(), true)), "{text}");
+        }
+    }
 }
