@@ -25,7 +25,7 @@ use blaze_own::{Alloc, String, Vec, cap};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    decode_tab, encode_json, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none,
+    clone_str_vec, decode_tab, encode_json, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none,
     take_optional_text, take_vec_or_empty,
 };
 
@@ -306,11 +306,11 @@ impl<A: Allocator> BuildSpec<A> {
     /// Deep-clone into another allocator `alloc`.
     pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> BuildSpec<B> {
         BuildSpec {
-            packages: clone_str_vec(&self.packages, alloc.clone()),
+            packages: clone_str_vec(&self.packages, &alloc),
             bin: self.bin.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
             profile: self.profile,
             emit: self.emit,
-            targets: clone_str_vec(&self.targets, alloc.clone()),
+            targets: clone_str_vec(&self.targets, &alloc),
             out: self.out.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
             out_dir: self.out_dir.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
             pgo_profile: self
@@ -371,7 +371,7 @@ impl<A: Allocator> BuildSpec<A> {
         } else if let [package] = self.packages.as_slice() {
             Target::package(package.as_str(), alloc.clone())
         } else {
-            Target::Packages(clone_str_vec(&self.packages, alloc.clone()))
+            Target::Packages(clone_str_vec(&self.packages, &alloc))
         };
         let mut safety = SafetyPolicy::strict_in(alloc.clone());
         safety.allow_all_unsafe = self.allow_unsafe;
@@ -459,11 +459,11 @@ impl<A: Allocator + Clone> Clone for BuildSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<BuildSpec<B>> for BuildSpec<A> {
     fn eq(&self, other: &BuildSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
+        self.packages == other.packages
             && opt_str_eq(&self.bin, &other.bin)
             && self.profile == other.profile
             && self.emit == other.emit
-            && str_vec_eq(&self.targets, &other.targets)
+            && self.targets == other.targets
             && opt_str_eq(&self.out, &other.out)
             && opt_str_eq(&self.out_dir, &other.out_dir)
             && opt_str_eq(&self.pgo_profile, &other.pgo_profile)
@@ -526,7 +526,7 @@ impl<A: Allocator> TestSpec<A> {
     /// Deep-clone into another allocator `alloc`.
     pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> TestSpec<B> {
         TestSpec {
-            packages: clone_str_vec(&self.packages, alloc.clone()),
+            packages: clone_str_vec(&self.packages, &alloc),
             filter: self.filter.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
             workers: self.workers,
             lib: self.lib,
@@ -590,7 +590,7 @@ impl<A: Allocator + Clone> Clone for TestSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<TestSpec<B>> for TestSpec<A> {
     fn eq(&self, other: &TestSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
+        self.packages == other.packages
             && opt_str_eq(&self.filter, &other.filter)
             && self.workers == other.workers
             && self.lib == other.lib
@@ -688,8 +688,8 @@ impl<A: Allocator> CheckSpec<A> {
     /// Deep-clone into another allocator `alloc`.
     pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> CheckSpec<B> {
         CheckSpec {
-            packages: clone_str_vec(&self.packages, alloc.clone()),
-            targets: clone_str_vec(&self.targets, alloc),
+            packages: clone_str_vec(&self.packages, &alloc),
+            targets: clone_str_vec(&self.targets, &alloc),
             verify: self.verify,
             certify: self.certify,
             matrix: self.matrix,
@@ -752,8 +752,8 @@ impl<A: Allocator + Clone> Clone for CheckSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<CheckSpec<B>> for CheckSpec<A> {
     fn eq(&self, other: &CheckSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
-            && str_vec_eq(&self.targets, &other.targets)
+        self.packages == other.packages
+            && self.targets == other.targets
             && self.verify == other.verify
             && self.certify == other.certify
             && self.matrix == other.matrix
@@ -843,9 +843,9 @@ impl<A: Allocator + Clone> Clone for RunSpec<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<RunSpec<B>> for RunSpec<A> {
     fn eq(&self, other: &RunSpec<B>) -> bool {
-        str_vec_eq(&self.packages, &other.packages)
+        self.packages == other.packages
             && opt_str_eq(&self.bin, &other.bin)
-            && str_vec_eq(&self.args, &other.args)
+            && self.args == other.args
             && opt_str_eq(&self.pgo_profile, &other.pgo_profile)
             && self.allow_unsafe == other.allow_unsafe
             && self.workers == other.workers
@@ -1411,24 +1411,6 @@ pub fn encode_run_spec_json<A: Allocator, B: Allocator + Clone>(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-fn clone_str_vec<A: Allocator, B: Allocator + Clone>(
-    src: &Vec<String<A>, A>,
-    alloc: B,
-) -> Vec<String<B>, B> {
-    let mut out = Vec::with_capacity_in(src.len().min(crate::MAX_INITIAL_ITEMS), alloc.clone());
-    for item in src.iter() {
-        out.push(String::from_str_in(item.as_str(), alloc.clone()));
-    }
-    out
-}
-
-fn str_vec_eq<A: Allocator, B: Allocator>(
-    a: &Vec<String<A>, A>,
-    b: &Vec<String<B>, B>,
-) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_str() == y.as_str())
-}
 
 fn push_s<B: Allocator + Clone>(out: &mut Vec<String<B>, B>, s: &str, alloc: &B) {
     out.push(String::from_str_in(s, alloc.clone()));

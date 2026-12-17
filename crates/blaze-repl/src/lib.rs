@@ -31,7 +31,7 @@ use blaze_api::{Diagnostic, DiagnosticSeverity};
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
 use blaze_json::{FromJsonError, WriteOptions as JsonWriteOptions, to_string_in};
 use blaze_own::cap::{CompactString, CompactVec};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, String as WireString, Vec as WireVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as WireString, Vec as WireVec};
 
 pub mod pipeline;
 pub mod pipeline_data;
@@ -361,9 +361,11 @@ pub fn decode_eval_response_json<'a>(
 fn decode_eval_response<'a>(
     cursor: &Cursor<'_, '_, Alloc<'a>>,
 ) -> Result<EvalResponse, ShapeError<Alloc<'a>>> using alloc: Alloc<'a> {
-    // Strict field validation can fail after the callback returns. Only construct
-    // linear owners once the cursor has also checked for unknown fields.
-    let (ok, turn, value, stdout, stderr, api_diags, wall_ms) = cursor.fields(|f| {
+    // Unknown fields can still invalidate the response after the callback.
+    let mut diagnostics = LinearGuard::new(CompactVec::<EvalDiagnostic>::new(), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
+    let (ok, turn, value, stdout, stderr, wall_ms) = cursor.fields(|f| {
         let ok: bool = f.take("ok")?;
         let turn: u64 = f.take("turn")?;
         let value = match f.cursor_opt("value")? {
@@ -372,24 +374,24 @@ fn decode_eval_response<'a>(
         };
         let stdout = f.cursor("stdout")?.text()?;
         let stderr = f.cursor("stderr")?.text()?;
-        let api_diags = match f.cursor_opt("diagnostics")? {
-            Some(dc) => dc.get::<WireVec<Diagnostic<Alloc<'a>>, Alloc<'a>>>()?,
-            None => WireVec::new_in(alloc),
-        };
+        if let Some(dc) = f.cursor_opt("diagnostics")? {
+            diagnostics.reserve(dc.list()?.len().min(MAX_PREALLOC));
+            dc.each(|item| {
+                let diag: Diagnostic<Alloc<'a>> = item.get()?;
+                diagnostics.push(EvalDiagnostic::from_api(&diag));
+                Ok::<(), ShapeError<Alloc<'a>>>(())
+            })?;
+        }
         let wall_ms: u64 = f.take("wall_ms")?;
-        Ok::<_, ShapeError<Alloc<'a>>>((ok, turn, value, stdout, stderr, api_diags, wall_ms))
+        Ok::<_, ShapeError<Alloc<'a>>>((ok, turn, value, stdout, stderr, wall_ms))
     })?;
-    let mut diagnostics = CompactVec::with_capacity(api_diags.len().min(MAX_PREALLOC));
-    for d in api_diags.iter() {
-        diagnostics.push(EvalDiagnostic::from_api(d));
-    }
     Ok(EvalResponse {
         ok,
         turn,
         value: value.map(|s| CompactString::from_str(s)),
         stdout: CompactString::from_str(stdout),
         stderr: CompactString::from_str(stderr),
-        diagnostics,
+        diagnostics: LinearGuard::dismiss(diagnostics),
         wall_ms,
     })
 }

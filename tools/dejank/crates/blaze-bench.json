@@ -79,6 +79,7 @@
     "H244 static audit confirmed SplitMix64 and Linux, macOS and Windows clock signatures. Replaced two div_ceil calls and six f64::midpoint calls for Stage-0 compatibility.",
     "H267 verified total-order sample sorting, pooled tied ranks and run-local results on clock errors. No unordered output or targeted Stage-0 traps found.",
     "H302 replaced unchecked sample, scratch and report buffer access in the harness, math, statistics and reporting code.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 confirmed fixed-size scratch storage and typed clock, statistics and silicon errors. No legacy allocator containers or dead helpers found."
   ]
 }

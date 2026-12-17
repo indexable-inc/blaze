@@ -74,6 +74,15 @@
       "files": [
         "crates/blaze-mcp/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove redundant MCP string allocations.",
+      "mechanism": "Borrow eval code until validation, move formatted errors directly into Value::Text and format the bounded i32 exit status inline.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -90,6 +99,7 @@
     "H244 static review found no signature mismatches in REPL evaluation, API RPC, allocator, data or JSON calls. Diagnostic truncation no longer requires floor_char_boundary.",
     "H267 verified sorted JSON keys, fixed tool order and validation before initialization or eval dispatch. Cancellation retains no pending work in the core. No targeted Stage-0 traps found.",
     "H302 replaced unchecked diagnostic truncation with checked byte and UTF-8 ranges.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static audit retained DataVec for wire lists and DataString for blaze-data and blaze-json boundaries. Public signatures are unchanged."
   ]
 }

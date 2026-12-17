@@ -792,7 +792,7 @@ mod tests {
         // Inserting past capacity evicts expired entries first and keeps newest entry.
         let t1 = t0 + Duration::from_secs(301);
         for i in 0..=MAX_QUERY_CACHE_ENTRIES {
-            let ts = t1 + Duration::from_millis(i as u64);
+            let ts = t1 + Duration::from_millis(u64::try_from(i).unwrap());
             cache.insert(
                 format!("crates:pkg{i}"),
                 vec![sample_candidate(&format!("pkg{i}"))],

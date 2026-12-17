@@ -36,7 +36,7 @@ use blaze_json::{
     FromJsonError, Limits as JsonLimits, WriteOptions as JsonWriteOptions, from_slice_in,
     to_string_of_in,
 };
-use blaze_own::{Alloc, String, Vec, cap};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String, Vec, cap};
 use blaze_tab::{FromTabError, Limits as TabLimits, read_typed, write_typed};
 
 mod build_spec;
@@ -147,13 +147,7 @@ impl<A: Allocator> Target<A> {
         match self {
             Self::Workspace => Target::Workspace,
             Self::Package(name) => Target::Package(String::from_str_in(name.as_str(), alloc)),
-            Self::Packages(names) => {
-                let mut out = Vec::with_capacity_in(names.len().min(MAX_INITIAL_ITEMS), alloc.clone());
-                for name in names.iter() {
-                    out.push(String::from_str_in(name.as_str(), alloc.clone()));
-                }
-                Target::Packages(out)
-            }
+            Self::Packages(names) => Target::Packages(clone_str_vec(names, &alloc)),
             Self::Bin { package, name } => Target::Bin {
                 package: package.as_ref().map(|p| String::from_str_in(p.as_str(), alloc.clone())),
                 name: String::from_str_in(name.as_str(), alloc),
@@ -183,9 +177,7 @@ impl<A: Allocator, B: Allocator> PartialEq<Target<B>> for Target<A> {
         match (self, other) {
             (Self::Workspace, Target::Workspace) => true,
             (Self::Package(a), Target::Package(b)) => a.as_str() == b.as_str(),
-            (Self::Packages(a), Target::Packages(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_str() == y.as_str())
-            }
+            (Self::Packages(a), Target::Packages(b)) => a == b,
             (Self::Bin { package: pa, name: na }, Target::Bin { package: pb, name: nb }) => {
                 opt_str_eq(pa, pb) && na.as_str() == nb.as_str()
             }
@@ -438,10 +430,7 @@ impl<A: Allocator> Request<A> {
                 debug: *debug,
             },
             Self::Run { target, args, safety, debug } => {
-                let mut cloned_args = Vec::with_capacity_in(args.len().min(MAX_INITIAL_ITEMS), alloc.clone());
-                for arg in args.iter() {
-                    cloned_args.push(String::from_str_in(arg.as_str(), alloc.clone()));
-                }
+                let cloned_args = clone_str_vec(args, &alloc);
                 Request::Run {
                     target: target.clone_in(alloc.clone()),
                     args: cloned_args,
@@ -991,6 +980,17 @@ fn take_test_filter<A: Allocator + Clone>(
     Ok(filter)
 }
 
+fn clone_str_vec<A: Allocator, B: Allocator + Clone>(
+    src: &[String<A>],
+    alloc: &B,
+) -> Vec<String<B>, B> {
+    let mut out = Vec::with_capacity_in(src.len().min(MAX_INITIAL_ITEMS), alloc.clone());
+    for item in src.iter() {
+        out.push(String::from_str_in(item.as_str(), alloc.clone()));
+    }
+    out
+}
+
 // An empty selection is valid for a build spec. Only the packages target requires names.
 fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
     for name in names.iter() {
@@ -1003,15 +1003,18 @@ fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(),
         return Ok(());
     }
     // Sort borrowed names so validation leaves the requested package order intact.
-    let mut sorted = Vec::with_capacity_in(names.len().min(MAX_INITIAL_ITEMS), names.allocator());
-    for name in names.iter() {
-        sorted.push(name.as_str());
-    }
-    sorted.as_mut_slice().sort_unstable();
-    if sorted.iter().zip(sorted.iter().skip(1)).any(|(left, right)| left == right) {
-        return Err("package names must be distinct");
-    }
-    Ok(())
+    BrandedAlloc::scope(names.allocator(), |cx| {
+        let scratch = cap::BrandedVec::with_capacity_in(cx, names.len().min(MAX_INITIAL_ITEMS));
+        let mut sorted = LinearGuard::new(scratch, |v| v.free(cx));
+        for name in names.iter() {
+            sorted.push(cx, name.as_str());
+        }
+        sorted.as_mut_slice().sort_unstable();
+        if sorted.iter().zip(sorted.iter().skip(1)).any(|(left, right)| left == right) {
+            return Err("package names must be distinct");
+        }
+        Ok(())
+    })
 }
 
 impl<A: Allocator + Clone> FromValue<A> for Target<A> {

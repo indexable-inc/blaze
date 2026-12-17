@@ -1449,10 +1449,9 @@ mod tests {
         );
         // Large tick count that would overflow u64 * 125 without u128 intermediate math.
         let huge_ticks = u64::MAX / 10;
-        let expected = ((u128::from(huge_ticks) * 125) / 3).min(u64::MAX as u128) as u64;
         assert_eq!(
             ticks_to_ns(huge_ticks, MachTimebase { numer: 125, denom: 3 }),
-            expected
+            u64::MAX
         );
     }
 

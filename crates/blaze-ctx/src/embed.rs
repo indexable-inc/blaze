@@ -6,8 +6,9 @@
 use core::fmt;
 
 use blaze_data::{Map, ToValue, Value};
-use blaze_own::{ABTreeMap, Alloc, Vec as DataVec};
-use blaze_tool_rt::guarded::Scratch;
+use blaze_own::cap::BTreeMap;
+use blaze_own::{Alloc, Vec as DataVec};
+use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 
 use crate::Text;
 use crate::format::DataFields;
@@ -78,19 +79,18 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f64, EmbedError> {
 /// Optional fixed-dimension dense vector store keyed by canonical node ID (`crate:...`, `doc:...`, `note:...`).
 pub struct EmbeddingStore<'a> {
     dim: usize,
-    vectors: ABTreeMap<'a, Text<'a>, Scratch<'a, f32>>,
-    alloc: Alloc<'a>,
+    vectors: Guarded<'a, BTreeMap<Text<'a>, Scratch<'a, f32>>>,
 }
 
 impl<'a> EmbeddingStore<'a> {
     /// Creates an empty store; the first [`insert`](Self::insert) fixes its dimension.
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { dim: 0, vectors: ABTreeMap::new_in(alloc), alloc }
+        Self::with_dim_in(0, alloc)
     }
 
     /// Creates an empty store pre-configured with an expected vector dimension.
     pub fn with_dim_in(dim: usize, alloc: Alloc<'a>) -> Self {
-        Self { dim, vectors: ABTreeMap::new_in(alloc), alloc }
+        Self { dim, vectors: guard(BTreeMap::new(), alloc) }
     }
 
     /// Fixed vector dimension (`0` when empty and unconfigured).
@@ -100,21 +100,21 @@ impl<'a> EmbeddingStore<'a> {
 
     /// Number of stored node embeddings.
     pub fn len(&self) -> usize {
-        self.vectors.len()
+        self.vectors.0.len()
     }
 
     /// Whether the store holds no vectors.
     pub fn is_empty(&self) -> bool {
-        self.vectors.is_empty()
+        self.vectors.0.is_empty()
     }
 
     /// Inserts or replaces the embedding vector for `node_id`.
     pub fn insert(&mut self, node_id: &str, vec: &[f32]) -> Result<(), EmbedError> {
         self.validate_query(vec)?;
-        with alloc = self.alloc {
+        with alloc = self.vectors.1 {
             let mut owned = Scratch::with_capacity(vec.len().min(MAX_CACHE_RESERVE));
             owned.extend_from_slice(vec);
-            self.vectors.insert(Text::from_str(node_id), owned);
+            self.vectors.0.insert(Text::from_str(node_id), owned);
         }
         self.dim = vec.len();
         Ok(())
@@ -122,7 +122,7 @@ impl<'a> EmbeddingStore<'a> {
 
     /// Looks up the embedding vector for `node_id`.
     pub fn get(&self, node_id: &str) -> Option<&[f32]> {
-        self.vectors.get(node_id).map(|v| v.as_slice())
+        self.vectors.0.get(node_id).map(|v| v.as_slice())
     }
 
     /// Validates a dense query vector against this store's dimension.
@@ -155,8 +155,8 @@ impl<'a> EmbeddingStore<'a> {
     pub fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
         let mut root = Map::with_capacity_in(2, alloc);
         root.field("dim", self.dim.to_value(alloc), alloc);
-        let mut vecs = Map::with_capacity_in(self.vectors.len().min(MAX_CACHE_RESERVE), alloc);
-        for (k, v) in self.vectors.iter() {
+        let mut vecs = Map::with_capacity_in(self.vectors.0.len().min(MAX_CACHE_RESERVE), alloc);
+        for (k, v) in self.vectors.0.iter() {
             let byte_len = core::mem::size_of_val(v.as_slice());
             let mut bytes = DataVec::with_capacity_in(byte_len.min(MAX_CACHE_RESERVE), alloc);
             for &f in v.as_slice() {
@@ -206,7 +206,7 @@ impl<'a> EmbeddingStore<'a> {
                     }
                     floats.push(value);
                 }
-                store.vectors.insert(Text::from_str(k), floats);
+                store.vectors.0.insert(Text::from_str(k), floats);
             }
         }
         Ok(store)
@@ -225,10 +225,10 @@ impl<'a> EmbeddingStore<'a> {
     ) -> EmbeddingStore<'b> {
         let mut out = EmbeddingStore::with_dim_in(self.dim, alloc);
         with alloc = alloc {
-            for (k, v) in self.vectors.iter().filter(|(k, _)| keep(k.as_str())) {
+            for (k, v) in self.vectors.0.iter().filter(|(k, _)| keep(k.as_str())) {
                 let mut owned = Scratch::with_capacity(v.len().min(MAX_CACHE_RESERVE));
                 owned.extend_from_slice(v.as_slice());
-                out.vectors.insert(Text::from_str(k.as_str()), owned);
+                out.vectors.0.insert(Text::from_str(k.as_str()), owned);
             }
         }
         out

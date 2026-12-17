@@ -18,6 +18,7 @@
     "H244 static review found only core imports, consistent Try and FromResidual signatures and exhaustive matches. No edition or Stage-0 syntax issues were found.",
     "H267 found no unordered collections, ranked outputs, persistent state or targeted Stage-0 traps in the query combinators or inline tests.",
     "H302 found no production panic paths, unchecked indexing, lossy casts, unbounded allocation or recursion, ordering issues, enum wildcards or Stage-0 traps. No source edits were needed.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 found allocation-free query combinators, no dead helpers or lint allowances and no discarded error details."
   ]
 }

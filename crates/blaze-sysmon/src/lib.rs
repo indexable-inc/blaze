@@ -20,8 +20,8 @@ extern crate std;
 
 use core::cmp::Ordering;
 
-use blaze_own::cap::{String, Vec};
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, replace_linear};
+use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
+use blaze_own::{ABTreeMap, Alloc, DropWith, LinearGuard, replace_linear};
 
 /// Per-core cumulative CPU tick counters from the OS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -567,11 +567,12 @@ struct MonitorState<'a> {
     ascending: bool,
     paused: bool,
     filter: String,
-    collapsed: ABTreeSet<'a, u32>,
+    collapsed: BTreeSet<u32>,
     sample_count: u64,
     prev_timestamp_ns: Option<u64>,
     wall_time_secs: u64,
     prev_cores: Vec<CoreTicks>,
+    // Carries the engine allocator across calls and into release_monitor.
     prev_procs: ABTreeMap<'a, u32, PrevProcCounters>,
     core_utils: Vec<f32>,
     total_cpu_pct: f32,
@@ -601,12 +602,12 @@ impl<'a> SysMonEngine<'a> {
             ascending: false,
             paused: false,
             filter: String::new(),
-            collapsed: BTreeSet::new_in(alloc),
+            collapsed: BTreeSet::new(),
             sample_count: 0,
             prev_timestamp_ns: None,
             wall_time_secs: 0,
             prev_cores: Vec::new(),
-            prev_procs: BTreeMap::new_in(alloc),
+            prev_procs: ABTreeMap::new_in(alloc),
             core_utils: Vec::new(),
             total_cpu_pct: 0.0,
             gpu: RawGpuSample::empty(),
@@ -663,8 +664,11 @@ impl<'a> SysMonEngine<'a> {
 
     /// Toggles collapse state for `pid` in tree mode, rebuilding rows immediately.
     pub fn toggle_collapse(&mut self, pid: u32) {
-        if !self.state.collapsed.remove(&pid) {
-            self.state.collapsed.insert(pid);
+        let alloc = *self.state.prev_procs.allocator();
+        with alloc = alloc {
+            if !self.state.collapsed.remove(&pid) {
+                self.state.collapsed.insert(pid);
+            }
         }
         self.state.rebuild_rows();
     }
@@ -804,19 +808,17 @@ impl<'a> SysMonEngine<'a> {
             };
         }
 
-        // First occurrence wins for duplicate PIDs.
-        let mut by_pid: ABTreeMap<'b, u32, &ComputedProc> = BTreeMap::new_in(alloc);
-        for proc in self.state.computed_procs.iter() {
-            by_pid.entry(proc.pid).or_insert(proc);
+        // Insert in reverse so the first occurrence wins for duplicate PIDs.
+        let mut by_pid = BTreeMap::new();
+        for proc in self.state.computed_procs.iter().rev() {
+            by_pid.insert(proc.pid, proc);
         }
 
         // Index pane root PID -> ShellPanePid and identify panes whose root cwd is in `folder`.
-        let mut pane_by_pid: ABTreeMap<'b, u32, ShellPanePid> = BTreeMap::new_in(alloc);
-        let mut panes_in_folder: ABTreeSet<'b, u64> = BTreeSet::new_in(alloc);
-        for &root in pane_roots {
-            if !pane_by_pid.contains_key(&root.pid) {
-                pane_by_pid.insert(root.pid, root);
-            }
+        let mut pane_by_pid = BTreeMap::new();
+        let mut panes_in_folder = BTreeSet::new();
+        for &root in pane_roots.iter().rev() {
+            pane_by_pid.insert(root.pid, root);
             if let Some(root_proc) = by_pid.get(&root.pid) {
                 if path_is_within(root_proc.cwd.as_str(), folder) {
                     panes_in_folder.insert(root.pane_id);
@@ -1006,6 +1008,10 @@ impl<'a> SysMonEngine<'a> {
             });
         }
 
+        panes_in_folder.drop_with(alloc);
+        pane_by_pid.drop_with(alloc);
+        by_pid.drop_with(alloc);
+
         // Slice sorting permutes the owners and never discards one.
         fn sort_entries<T>(#[blaze::consumes] rows: &mut [T], compare: impl FnMut(&T, &T) -> Ordering) {
             rows.sort_unstable_by(compare);
@@ -1053,6 +1059,7 @@ fn release_monitor(#[blaze::consumes] state: MonitorState<'_>) {
     state.gpu.drop_with(alloc);
     state.core_utils.drop_with(alloc);
     state.prev_cores.drop_with(alloc);
+    state.collapsed.drop_with(alloc);
     state.filter.drop_with(alloc);
 }
 
@@ -1097,7 +1104,7 @@ impl<'a> MonitorState<'a> {
             .prev_timestamp_ns
             .map(|prev| snap.timestamp_ns.saturating_sub(prev))
             .unwrap_or(0);
-        let mut next_prev_procs: ABTreeMap<'a, u32, PrevProcCounters> = BTreeMap::new_in(alloc);
+        let mut next_prev_procs = ABTreeMap::new_in(alloc);
         while let Some(proc) = self.computed_procs.pop() {
             proc.drop_with(alloc);
         }
@@ -1285,11 +1292,9 @@ impl<'a> MonitorState<'a> {
         let filtering = !query.is_empty();
 
         // 1. Map PID -> index (first occurrence wins if duplicates exist).
-        let mut pid_to_idx: ABTreeMap<'a, u32, usize> = BTreeMap::new_in(alloc);
-        for (i, proc) in self.computed_procs.iter().enumerate() {
-            if !pid_to_idx.contains_key(&proc.pid) {
-                pid_to_idx.insert(proc.pid, i);
-            }
+        let mut pid_to_idx = BTreeMap::new();
+        for (i, proc) in self.computed_procs.iter().enumerate().rev() {
+            pid_to_idx.insert(proc.pid, i);
         }
 
         // 2. Resolve parent index per node, treating ppid == 0 or self-parent as root.
@@ -1303,6 +1308,7 @@ impl<'a> MonitorState<'a> {
             };
             parent_idx.push(parent);
         }
+        pid_to_idx.drop_with(alloc);
 
         // 3. Break any multi-node parent cycles defensively so the graph is a strict forest.
         // state: 0 = unvisited, 1 = on current path, 2 = verified acyclic.
@@ -2224,19 +2230,15 @@ mod tests {
         assert_eq!(engine.rows()[2].pid, 11);
 
         // Verify SortColumn u8 conversions.
-        for (i, col) in [
+        for (i, col) in (0u8..).zip([
             SortColumn::Cpu,
             SortColumn::Gpu,
             SortColumn::Mem,
             SortColumn::Pid,
             SortColumn::Name,
-        ]
-        .iter()
-        .copied()
-        .enumerate()
-        {
-            assert_eq!(col.as_u8(), i as u8);
-            assert_eq!(SortColumn::from_u8(i as u8), col);
+        ]) {
+            assert_eq!(col.as_u8(), i);
+            assert_eq!(SortColumn::from_u8(i), col);
         }
         assert_eq!(SortColumn::from_u8(99), SortColumn::Name);
     }

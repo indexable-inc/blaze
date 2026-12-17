@@ -91,6 +91,19 @@
         "crates/blaze-ctx/src/tree.rs",
         "crates/blaze-ctx/src/bin/blaze-ctx.rs"
       ]
+    },
+    {
+      "lane": "H342",
+      "severity": "P2",
+      "summary": "Remove stored-allocator trees from context indexing and retrieval and retain CLI parse errors.",
+      "mechanism": "Guard capability maps and sets through early exits, move sorted entries with pop_first and reuse the embedding guard's allocator. Report budget parse and UTF-8 causes.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs",
+        "crates/blaze-ctx/src/embed.rs",
+        "crates/blaze-ctx/src/graph.rs",
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -120,6 +133,7 @@
     "H244 static review found no dependency signature mismatches, including the CLI's bstd walk, stat, read_all and publish calls and blaze-tool-rt Scratch usage. No targeted Stage-0 constructs remain in src, including inline tests.",
     "H267 verified ordered maps, total score comparisons with stable tie-breakers and H244 Stage-0 compatibility. Cache publication now rejects duplicate node IDs before replacement.",
     "H302 static review verified checked cache and source access, direct candidate references and bounded reservations.",
-    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
+    "H342 static audit retained the public extract_trigrams set and blaze_data map keys and byte vectors. Private trees use guarded cap containers."
   ]
 }

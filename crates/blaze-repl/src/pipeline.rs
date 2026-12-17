@@ -37,7 +37,7 @@ use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
 };
 use blaze_own::cap::{BTreeMap, BTreeSet, CompactString, CompactVec};
-use blaze_own::{Alloc, DropWith, String as DataString, Vec as DataVec, replace_linear};
+use blaze_own::{Alloc, DropWith, LinearGuard, String as DataString, Vec as DataVec, replace_linear};
 
 use crate::{MAX_PREALLOC, ReplEdition};
 use crate::pipeline_data::{
@@ -4188,9 +4188,9 @@ pub fn decode_session_snapshot_json(
 
     let mut built_snapshot: Option<(ReplEdition, u64, [u8; 32], PipelineEnv)> = None;
     let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
-        let magic: DataString<Alloc<'_>> = f.take("magic")?;
-        if magic.as_str() != SNAPSHOT_MAGIC {
-            return Err(f.cursor("magic")?.invalid("BLZREPL1.magic", &"unsupported snapshot magic"));
+        let magic = f.cursor("magic")?;
+        if magic.text()? != SNAPSHOT_MAGIC {
+            return Err(magic.invalid("BLZREPL1.magic", &"unsupported snapshot magic"));
         }
         let version: u32 = f.take("version")?;
         if version != SNAPSHOT_VERSION {
@@ -4200,8 +4200,7 @@ pub fn decode_session_snapshot_json(
         }
         let edition: ReplEdition = f.take("edition")?;
         let turn: u64 = f.take("turn")?;
-        let fp_str: DataString<Alloc<'_>> = f.take("workspace_fingerprint")?;
-        let fp = decode_hex_32(fp_str.as_str()).ok_or_else(|| {
+        let fp = decode_hex_32(f.cursor("workspace_fingerprint")?.text()?).ok_or_else(|| {
             cursor.invalid("workspace_fingerprint", &"expected 64 lowercase hex chars")
         })?;
 
@@ -4436,6 +4435,18 @@ fn encode_pipeline_value<'a>(
     Some(Value::Map(m))
 }
 
+fn decode_text_list<'a>(
+    cursor: &Cursor<'_, '_, Alloc<'a>>,
+) -> Result<CompactVec<CompactString>, ShapeError<Alloc<'a>>> using alloc: Alloc<'a> {
+    let items = CompactVec::<CompactString>::with_capacity(cursor.list()?.len().min(MAX_PREALLOC));
+    let mut items = LinearGuard::new(items, |v| v.drop_with_alloc_elems(alloc));
+    cursor.each(|item| {
+        items.push(CompactString::from_str(item.text()?));
+        Ok::<(), ShapeError<Alloc<'a>>>(())
+    })?;
+    Ok(LinearGuard::dismiss(items))
+}
+
 fn decode_pipeline_value<'a>(
     c: &Cursor<'_, '_, Alloc<'a>>,
     catalog: &WorkspaceCatalog,
@@ -4462,10 +4473,7 @@ fn decode_pipeline_value<'a>(
             1 => PipelineValue::Bool(f.cursor("v")?.bool()?),
             2 => PipelineValue::Int(f.take("v")?),
             9 => PipelineValue::Float(f.cursor("v")?.f64_or_int()?),
-            3 => {
-                let s: DataString<Alloc<'_>> = f.take("v")?;
-                PipelineValue::Text(CompactString::from_str(s.as_str()))
-            }
+            3 => PipelineValue::Text(CompactString::from_str(f.cursor("v")?.text()?)),
             4 => {
                 let items = f.cursor("items")?.list()?;
                 let mut out = CompactVec::with_capacity(items.len().min(MAX_PREALLOC));
@@ -4482,7 +4490,10 @@ fn decode_pipeline_value<'a>(
                 PipelineValue::List(out)
             }
             5 => {
-                let type_tag: Option<DataString<Alloc<'_>>> = f.take_opt("type_tag")?;
+                let type_tag = match f.cursor_opt("type_tag")? {
+                    Some(t) if !t.is_null() => Some(t.text()?),
+                    Some(_) | None => None,
+                };
                 let flist = f.cursor("fields")?.list()?;
                 let mut fields: CompactVec<RecordField> =
                     CompactVec::with_capacity(flist.len().min(MAX_PREALLOC));
@@ -4531,43 +4542,43 @@ fn decode_pipeline_value<'a>(
                 }
                 keys.free();
                 PipelineValue::Record {
-                    type_tag: type_tag.map(|t| CompactString::from_str(t.as_str())),
+                    type_tag: type_tag.map(|t| CompactString::from_str(t)),
                     fields,
                 }
             }
             6 => {
-                let pkgs: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = f.take("packages")?;
-                if pkgs.len() > catalog.len() {
+                let pkgs = f.cursor("packages")?;
+                let count = pkgs.list()?.len();
+                let refs = CompactVec::with_capacity(count.min(MAX_PREALLOC));
+                let mut refs = LinearGuard::new(refs, |v| v.drop_with(alloc));
+                pkgs.each(|p| {
+                    refs.push(p.text()?);
+                    Ok::<(), ShapeError<Alloc<'a>>>(())
+                })?;
+                if count > catalog.len() {
                     return Err(c.invalid("packages", &"unknown or duplicate crate in snapshot"));
                 }
-                let mut refs = CompactVec::with_capacity(pkgs.len().min(MAX_PREALLOC));
-                for p in pkgs.iter() {
-                    refs.push(p.as_str());
-                }
                 let cs = CrateSet::from_names(catalog, refs.as_slice());
-                refs.free();
-                if cs.len() != pkgs.len() {
+                if cs.len() != count {
                     cs.free();
                     return Err(c.invalid("packages", &"unknown or duplicate crate in snapshot"));
                 }
                 PipelineValue::CrateSet(cs)
             }
             7 => {
-                // Validate and borrow all cursors BEFORE allocating linear columns/rows!
-                let cols_v: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = f.take("columns")?;
+                let columns = LinearGuard::new(decode_text_list(&f.cursor("columns")?)?, |v| {
+                    v.drop_with_alloc_elems(alloc)
+                });
                 let rows_v = f.cursor("rows")?.list()?;
                 let mut names = BTreeSet::new();
-                for col in cols_v.iter() {
+                for col in columns.iter() {
                     if !names.insert(col.as_str()) {
                         names.free();
                         return Err(c.invalid("table.columns", &"duplicate column name"));
                     }
                 }
                 names.free();
-                let mut columns = CompactVec::with_capacity(cols_v.len().min(MAX_PREALLOC));
-                for col in cols_v.iter() {
-                    columns.push(CompactString::from_str(col.as_str()));
-                }
+                let columns = LinearGuard::dismiss(columns);
                 let mut rows: CompactVec<CompactVec<CellValue>> =
                     CompactVec::with_capacity(rows_v.len().min(MAX_PREALLOC));
                 for r in rows_v {
@@ -4595,10 +4606,11 @@ fn decode_pipeline_value<'a>(
                 PipelineValue::Table(TableValue::new(columns, rows))
             }
             8 => {
-                // Validate all field cursors BEFORE allocating linear buffers (zero leak on `?`).
-                let params_v: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = f.take("params")?;
-                let body_s: DataString<Alloc<'_>> = f.take("body_src")?;
-                match pipeline_tokens(body_s.as_str()) {
+                let params = LinearGuard::new(decode_text_list(&f.cursor("params")?)?, |v| {
+                    v.drop_with_alloc_elems(alloc)
+                });
+                let body_s = f.cursor("body_src")?.text()?;
+                match pipeline_tokens(body_s) {
                     Ok(toks) => toks.free(),
                     Err(err) => {
                         let cause = c.invalid("closure.body_src", &err);
@@ -4610,23 +4622,21 @@ fn decode_pipeline_value<'a>(
                     Some(cc) => Some(cc.list()?),
                     None => None,
                 };
-                let using_v: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = match f.cursor_opt("using_caps")? {
-                    Some(uc) => uc.get()?,
-                    None => DataVec::new_in(alloc),
+                let using_caps = match f.cursor_opt("using_caps")? {
+                    Some(uc) => decode_text_list(&uc)?,
+                    None => CompactVec::new(),
                 };
+                let using_caps = LinearGuard::new(using_caps, |v| v.drop_with_alloc_elems(alloc));
                 let comp_cursor = f.cursor_opt("compiled")?;
-
-                let mut params = CompactVec::with_capacity(params_v.len().min(MAX_PREALLOC));
-                for p in params_v.iter() {
-                    params.push(CompactString::from_str(p.as_str()));
-                }
-                let mut captures = CompactVec::new();
+                let mut captures = LinearGuard::new(CompactVec::<CapturedBinding>::new(), |v| {
+                    v.drop_with_alloc_elems(alloc)
+                });
                 if let Some(cap_list) = cap_list_opt {
                     for cap in cap_list {
                         let ic = Cursor::root(cap, alloc);
-                        let mut built_cap: Option<(DataString<Alloc<'_>>, PipelineValue)> = None;
+                        let mut built_cap: Option<(&str, PipelineValue)> = None;
                         let pair = ic.fields(|cf| {
-                            let name: DataString<Alloc<'_>> = cf.take("name")?;
+                            let name = cf.cursor("name")?.text()?;
                             let vc = cf.cursor("value")?;
                             let v = decode_pipeline_value(&vc, catalog, depth + 1)?;
                             if let Some((_, old_v)) =
@@ -4639,13 +4649,11 @@ fn decode_pipeline_value<'a>(
                         match pair {
                             Ok(()) => {
                                 let Some((name, value)) = built_cap else {
-                                    params.drop_with_alloc_elems(alloc);
-                                    captures.drop_with_alloc_elems(alloc);
                                     return Err(ic.invalid("captures", &"missing closure capture"));
                                 };
                                 captures.push(
                                     CapturedBinding {
-                                        name: CompactString::from_str(name.as_str()),
+                                        name: CompactString::from_str(name),
                                         value,
                                     },
                                 );
@@ -4654,37 +4662,27 @@ fn decode_pipeline_value<'a>(
                                 if let Some((_, v)) = built_cap {
                                     v.free();
                                 }
-                                params.drop_with_alloc_elems(alloc);
-                                captures.drop_with_alloc_elems(alloc);
                                 return Err(e);
                             }
                         }
                     }
                 }
-                let mut using_caps = CompactVec::with_capacity(using_v.len().min(MAX_PREALLOC));
-                for u in using_v.iter() {
-                    using_caps.push(CompactString::from_str(u.as_str()));
-                }
                 let compiled = if let Some(comp_c) = comp_cursor {
                     let mut built_comp: Option<CompiledClosureRef> = None;
                     let parsed_comp = comp_c.fields(|cf| {
-                        let cid_s: DataString<Alloc<'_>> = cf.take("code_id")?;
-                        let code_id = decode_hex_32(cid_s.as_str()).ok_or_else(|| {
+                        let code_id = decode_hex_32(cf.cursor("code_id")?.text()?).ok_or_else(|| {
                             comp_c.invalid("compiled.code_id", &"expected 64 hex chars")
                         })?;
-                        let env_hex: DataString<Alloc<'_>> = cf.take("env_hex")?;
+                        let env_hex = cf.cursor("env_hex")?.text()?;
                         let base_offset: u64 = cf.take("base_offset")?;
-                        let ulist: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = cf.take("using_caps")?;
-                        let Some(env_bytes) = decode_hex_bytes(env_hex.as_str()) else {
+                        let cucaps = decode_text_list(&cf.cursor("using_caps")?)?;
+                        let Some(env_bytes) = decode_hex_bytes(env_hex) else {
+                            cucaps.drop_with_alloc_elems(alloc);
                             return Err(comp_c.invalid(
                                 "compiled.env_hex",
                                 &"expected even-length hex string",
                             ));
                         };
-                        let mut cucaps = CompactVec::with_capacity(ulist.len().min(MAX_PREALLOC));
-                        for u in ulist.iter() {
-                            cucaps.push(CompactString::from_str(u.as_str()));
-                        }
                         if let Some(old_comp) = replace_linear(
                             &mut built_comp,
                             Some(CompiledClosureRef {
@@ -4701,9 +4699,6 @@ fn decode_pipeline_value<'a>(
                     match parsed_comp {
                         Ok(()) => {
                             let Some(comp) = built_comp else {
-                                params.drop_with_alloc_elems(alloc);
-                                captures.drop_with_alloc_elems(alloc);
-                                using_caps.drop_with_alloc_elems(alloc);
                                 return Err(comp_c.invalid("compiled", &"missing compiled closure"));
                             };
                             Some(comp)
@@ -4712,9 +4707,6 @@ fn decode_pipeline_value<'a>(
                             if let Some(comp) = built_comp {
                                 comp.free();
                             }
-                            params.drop_with_alloc_elems(alloc);
-                            captures.drop_with_alloc_elems(alloc);
-                            using_caps.drop_with_alloc_elems(alloc);
                             return Err(e);
                         }
                     }
@@ -4722,10 +4714,10 @@ fn decode_pipeline_value<'a>(
                     None
                 };
                 PipelineValue::Closure(PersistedClosure {
-                    params,
-                    body_src: CompactString::from_str(body_s.as_str()),
-                    captures,
-                    using_caps,
+                    params: LinearGuard::dismiss(params),
+                    body_src: CompactString::from_str(body_s),
+                    captures: LinearGuard::dismiss(captures),
+                    using_caps: LinearGuard::dismiss(using_caps),
                     compiled,
                 })
             }

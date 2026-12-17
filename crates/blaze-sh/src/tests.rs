@@ -189,7 +189,7 @@ impl FakeHost {
                         name: Scoped::new(String::from_str(p), alloc),
                         kind: FileKind::File,
                         analysis: None,
-                        size: Bytes(bytes.len() as i64),
+                        size: Bytes(i64::try_from(bytes.len()).expect("fixture length fits i64")),
                         modified: self.now,
                         readonly: false,
                     })
@@ -636,7 +636,7 @@ fn uniq_checks_numeric_collisions_in_input_order() {
     let mut items = crate::PVec::new(alloc());
     let n = 1i64 << 53;
     for v in [
-        Value::Int(n), Value::Int(n + 1), Value::Float(n as f64),
+        Value::Int(n), Value::Int(n + 1), Value::Float(9_007_199_254_740_992.0),
         Value::Float(-0.0), Value::Int(0), Value::Float(f64::NAN), Value::Float(f64::NAN),
     ] {
         items.push(v);
@@ -757,7 +757,7 @@ fn repeated_assignments_cannot_build_unbounded_lists() {
 fn mixed_numbers_compare_without_rounding_large_integers() {
     use core::cmp::Ordering;
     let n = Value::Int(i64::MAX);
-    let rounded = Value::Float(i64::MAX as f64);
+    let rounded = Value::Float(9_223_372_036_854_775_808.0);
     assert_ne!(n, rounded);
     assert_eq!(n.compare(&rounded), Some(Ordering::Less));
     assert_eq!(rounded.compare(&n), Some(Ordering::Greater));
@@ -872,7 +872,7 @@ fn hostile_input_never_panics_and_stays_bounded() {
         let len = tape.int_in(1..=16usize, "pieces");
         let mut src = StdString::new();
         for _ in 0..len {
-            let idx = tape.below(TOKENS.len() as u64, "tok") as usize;
+            let idx = tape.index(TOKENS.len(), "tok");
             src.push_str(TOKENS[idx]);
         }
         let a = alloc();

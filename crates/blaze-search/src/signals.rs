@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, Vec, cap, replace_linear};
 
 use crate::model::{ActorKind, DocId, EventKind, SignalEvent};
 use crate::{narrow, u64_to_f64};
@@ -194,17 +194,28 @@ fn navboost_event_weight(kind: EventKind) -> f32 {
 /// Append-only behavioral signal ledger with exponential-decay frecency, Navboost voting,
 /// and BLAKE3-verified `BSG1` binary serialization.
 pub struct SignalLedger<A: Allocator + Clone> {
-    events: Vec<SignalEvent, A>,
+    events: cap::Vec<SignalEvent>,
     // Sparse IDs, with positions in append order to preserve floating-point summation order.
-    by_doc: Map<DocId, Vec<usize, A>, FixedState, A>,
+    by_doc: Map<DocId, cap::Vec<usize>, FixedState, A>,
     alloc: A,
+}
+
+impl<A: Allocator + Clone> Drop for SignalLedger<A> {
+    fn drop(&mut self) {
+        let owner = Erased::new(&self.alloc);
+        let alloc = owner.handle();
+        for (_, positions) in self.by_doc.drain() {
+            positions.drop_with(alloc);
+        }
+        replace_linear(&mut self.events, cap::Vec::new()).drop_with(alloc);
+    }
 }
 
 impl<A: Allocator + Clone> SignalLedger<A> {
     /// Creates an empty signal ledger in `alloc`.
     pub fn new_in(alloc: A) -> Self {
         Self {
-            events: Vec::new_in(alloc.clone()),
+            events: cap::Vec::new(),
             by_doc: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
             alloc,
         }
@@ -231,12 +242,12 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     /// Appends a raw behavioral event.
     #[inline]
     pub fn record_event(&mut self, event: SignalEvent) {
-        self.events.reserve(1);
-        self.by_doc
-            .entry(event.doc_id)
-            .or_insert_with(|| Vec::new_in(self.alloc.clone()))
-            .push(self.events.len());
-        self.events.push(event);
+        let owner = Erased::new(&self.alloc);
+        with alloc = owner.handle() {
+            self.events.reserve(1);
+            self.by_doc.entry(event.doc_id).or_insert_with(cap::Vec::new).push(self.events.len());
+            self.events.push(event);
+        }
     }
 
     fn doc_events(&self, doc_id: DocId) -> impl Iterator<Item = &SignalEvent> {
@@ -397,7 +408,12 @@ impl<A: Allocator + Clone> SignalLedger<A> {
         // A decoded event is larger than its wire record. Check addressability
         // and limit speculative space until record tags and v1 filtering are known.
         core::alloc::Layout::array::<SignalEvent>(count).map_err(|_| LedgerError::Truncated)?;
-        ledger.events.reserve_exact(count.min(4096));
+        {
+            let owner = Erased::new(&ledger.alloc);
+            with alloc = owner.handle() {
+                ledger.events.reserve_exact(count.min(4096));
+            }
+        }
         let records = body.get(BSG1_HEADER_LEN..).ok_or(LedgerError::Truncated)?;
         for chunk in records.chunks_exact(BSG1_RECORD_LEN) {
             let ts_ms = read_u64_le(chunk, 0).ok_or(LedgerError::Truncated)?;

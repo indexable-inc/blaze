@@ -782,7 +782,7 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
 fn parse_codepoint_arg(s: &str) -> Result<u32, String> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("U+").or_else(|| t.strip_prefix("u+")).or_else(|| t.strip_prefix("0x")).or_else(|| t.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex codepoint `{s}`"))
+        u32::from_str_radix(hex, 16).map_err(|error| format!("invalid hex codepoint `{s}`: {error}"))
     } else if let Ok(v) = t.parse::<u32>() {
         Ok(v)
     } else {
@@ -1030,8 +1030,6 @@ fn exec_symbol_subcommand(
             );
             for s in syms {
                 let ch = char::from_u32(s.codepoint).unwrap_or('?');
-                let mut preview = String::new();
-                preview.push(ch);
                 let kind = match &s.source {
                     SymbolSourceSnapshot::Svg { monochrome: true, .. } => "svg (mono)",
                     SymbolSourceSnapshot::Svg { monochrome: false, .. } => "svg",
@@ -1041,7 +1039,7 @@ fn exec_symbol_subcommand(
                     SymbolSourceSnapshot::Text { .. } => "text",
                 };
                 tbl.push_row_values(&[
-                    str_val(&preview),
+                    str_val(ch.encode_utf8(&mut [0; 4])),
                     str_val(&s.name),
                     str_val(&format!("U+{:04X}", s.codepoint)),
                     str_val(kind),
@@ -1118,7 +1116,7 @@ fn exec_symbol_subcommand(
                     "--width" => {
                         i += 1;
                         let raw = args.get(i).ok_or("--width requires 1 or 2")?;
-                        width_cells = raw.parse::<u8>().map_err(|_| format!("invalid --width `{raw}`"))?;
+                        width_cells = raw.parse::<u8>().map_err(|error| format!("invalid --width `{raw}`: {error}"))?;
                     }
                     "--mono" | "--monochrome" => {
                         monochrome = true;
@@ -1176,12 +1174,10 @@ fn exec_symbol_subcommand(
 
             let snap = server.register_symbol(name, requested_cp, width_cells, source)?;
             let ch = char::from_u32(snap.codepoint).unwrap_or('?');
-            let mut utf8 = String::new();
-            utf8.push(ch);
             Ok(make_record(&[
                 ("name", str_val(&snap.name)),
                 ("codepoint", str_val(&format!("U+{:04X}", snap.codepoint))),
-                ("preview", str_val(&utf8)),
+                ("preview", str_val(ch.encode_utf8(&mut [0; 4]))),
                 ("width", Value::Int(i64::from(snap.width_cells))),
                 ("revision", Value::Int(i64::try_from(snap.revision).unwrap_or(i64::MAX))),
             ]))

@@ -1963,11 +1963,10 @@ fn builtin_tree<'a>(
     let max_depth = if let Some(val) = args.take_flag_value("depth", "L") {
         let n = match &val {
             Value::Int(n) => *n,
-            Value::String(s) => s.as_ref().parse::<i64>().map_err(|_| {
-                Control::Error(ShellError::new(
-                    ErrorKind::Type,
-                    span,
-                    "expected integer for `-L`/`--depth`",
+            Value::String(s) => s.as_ref().parse::<i64>().map_err(|error| {
+                Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("expected integer for `-L`/`--depth`: {error}"),
                     alloc,
                 ))
             })?,
@@ -2253,6 +2252,21 @@ pub fn parse_open_preview<'a>(path: &str, bytes: &[u8], alloc: Alloc<'a>) -> Opt
     }
 }
 
+fn decode_utf8<'a, 'b>(
+    bytes: &'b [u8],
+    source: &str,
+    span: Span,
+    alloc: Alloc<'a>,
+) -> Result<&'b str, ShellError<'a>> {
+    core::str::from_utf8(bytes).map_err(|error| {
+        ShellError::formatted(
+            ErrorKind::Format, span,
+            format_args!("{source} is not valid UTF-8: {error}"),
+            alloc,
+        )
+    })
+}
+
 fn parse_structured_file<'a>(
     path: &str,
     bytes: &[u8],
@@ -2269,15 +2283,11 @@ fn parse_structured_file<'a>(
         "JSONL" => read_json_lines(bytes, lines, span, alloc)?,
         "TOML" | "Cargo manifest" | "Cargo lock" | "uv lock" | "Blaze lock"
         | "Clippy config" | "Rustfmt config" | "Python proj" | "Rust pin" => {
-            let text = core::str::from_utf8(bytes).map_err(|_| {
-                ShellError::new(ErrorKind::Format, span, "TOML file is not valid UTF-8", alloc)
-            })?;
+            let text = decode_utf8(bytes, "TOML file", span, alloc)?;
             from_toml_str(text, span, alloc)?
         }
         "CSV" | "TSV" => {
-            let text = core::str::from_utf8(bytes).map_err(|_| {
-                ShellError::new(ErrorKind::Format, span, "delimited file is not valid UTF-8", alloc)
-            })?;
+            let text = decode_utf8(bytes, "delimited file", span, alloc)?;
             let sep = if sniff.label == "TSV" { '\t' } else { ',' };
             Value::Table(parse_csv(text, false, sep, span, alloc)?)
         }
@@ -5934,11 +5944,10 @@ fn convert_into_scalar<'a>(
         "float" => match v {
             Value::Float(f) => Ok(Value::Float(*f)),
             Value::Int(n) => Ok(Value::Float(crate::int_float(*n))),
-            Value::String(s) => s.as_ref().trim().parse::<f64>().map(Value::Float).map_err(|_| {
-                Control::Error(ShellError::new(
-                    ErrorKind::Format,
-                    span,
-                    "cannot parse string as float",
+            Value::String(s) => s.as_ref().trim().parse::<f64>().map(Value::Float).map_err(|error| {
+                Control::Error(ShellError::formatted(
+                    ErrorKind::Format, span,
+                    format_args!("cannot parse string as float: {error}"),
                     alloc,
                 ))
             }),
@@ -5955,16 +5964,9 @@ fn convert_into_scalar<'a>(
         },
         "string" => match v {
             Value::String(s) => Ok(Value::String(s.share())),
-            Value::Binary(b) => core::str::from_utf8(b.as_ref())
+            Value::Binary(b) => decode_utf8(b.as_ref(), "binary", span, alloc)
                 .map(|s| Value::string(s, alloc))
-                .map_err(|_| {
-                    Control::Error(ShellError::new(
-                        ErrorKind::Format,
-                        span,
-                        "binary is not valid UTF-8",
-                        alloc,
-                    ))
-                }),
+                .map_err(Control::Error),
             other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
                 | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
                 | Value::Range(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
@@ -6177,14 +6179,7 @@ fn builtin_from<'a>(
             let owned_out;
             let text = match &input {
                 Value::String(s) => s.as_ref(),
-                Value::Binary(b) => core::str::from_utf8(b.as_ref()).map_err(|_| {
-                    Control::Error(ShellError::new(
-                        ErrorKind::Format,
-                        span,
-                        "TOML input is not valid UTF-8",
-                        alloc,
-                    ))
-                })?,
+                Value::Binary(b) => decode_utf8(b.as_ref(), "TOML input", span, alloc).map_err(Control::Error)?,
                 Value::Output(o) => {
                     owned_out = o.try_stdout_string(span, alloc).map_err(Control::Error)?;
                     owned_out.as_str()
@@ -6224,14 +6219,7 @@ fn builtin_from<'a>(
             let owned_out;
             let text = match &input {
                 Value::String(s) => s.as_ref(),
-                Value::Binary(b) => core::str::from_utf8(b.as_ref()).map_err(|_| {
-                    Control::Error(ShellError::new(
-                        ErrorKind::Format,
-                        span,
-                        "CSV input is not valid UTF-8",
-                        alloc,
-                    ))
-                })?,
+                Value::Binary(b) => decode_utf8(b.as_ref(), "CSV input", span, alloc).map_err(Control::Error)?,
                 Value::Output(o) => {
                     owned_out = o.try_stdout_string(span, alloc).map_err(Control::Error)?;
                     owned_out.as_str()

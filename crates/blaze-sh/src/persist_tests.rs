@@ -65,7 +65,7 @@ fn check_pmap_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
 
     let n_ops = tape.int_in(1..=80usize, "ops");
     for _ in 0..n_ops {
-        let b = tape.below(maps.len() as u64, "branch") as usize;
+        let b = tape.index(maps.len(), "branch");
         let kind = tape.below(4, "op");
         match kind {
             0 => {
@@ -163,7 +163,7 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
 
     let n_ops = tape.int_in(1..=120usize, "ops");
     for _ in 0..n_ops {
-        let b = tape.below(vecs.len() as u64, "branch") as usize;
+        let b = tape.index(vecs.len(), "branch");
         let kind = tape.below(5, "op");
         match kind {
             0 | 1 => {
@@ -188,7 +188,7 @@ fn check_pvec_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                 }
             }
             3 if !models[b].is_empty() => {
-                let idx = tape.below(models[b].len() as u64, "idx") as usize;
+                let idx = tape.index(models[b].len(), "idx");
                 let v = tape.int_in(0..=10_000u32, "new_val");
                 let old_got = vecs[b].set(idx, v);
                 let old_want = Some(core::mem::replace(&mut models[b][idx], v));
