@@ -6,7 +6,7 @@ use crate::{
     T,
     ast::expr_ext::{
         binary_details, block_modifier, first_two, is_block_like, leading_token, literal_kind,
-        range_details, standalone_block, unary_op,
+        pipe_has_placeholder, range_details, standalone_block, unary_op,
     },
     ast::node_ext::{block_head, second_or_first},
     match_ast,
@@ -74,6 +74,13 @@ impl<'t> AstNode<'t> for ElseBranch<'t> {
     }
 }
 
+impl<'t> ast::MatchExpr<'t> {
+    /// True for `value.match { ... }`, distinct from `value |> match { ... }`.
+    pub fn is_postfix(self) -> bool {
+        self.dot_token().is_some()
+    }
+}
+
 impl<'t> ast::IfExpr<'t> {
     pub fn condition(self) -> Option<ast::Expr<'t>> {
         block_head::<ast::Expr<'t>>(support::children::<ast::Expr<'t>>(self.syntax), |expr| {
@@ -103,6 +110,11 @@ impl<'t> ast::PrefixExpr<'t> {
 }
 
 impl<'t> ast::BinExpr<'t> {
+    /// Whether the pipe target has a direct `_` argument, excluding nested calls.
+    pub fn has_placeholder(self) -> bool {
+        pipe_has_placeholder!(self)
+    }
+
     pub fn op_details(self) -> Option<(Token<'t>, BinaryOp)> {
         binary_details!(self.syntax)
     }

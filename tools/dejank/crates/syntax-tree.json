@@ -102,6 +102,17 @@
         "crates/syntax-tree/src/flat.rs",
         "crates/syntax-tree/src/flat/block.rs"
       ]
+    },
+    {
+      "lane": "H337",
+      "severity": "P2",
+      "summary": "Check packed element indices, column lengths and record alignment",
+      "mechanism": "Compare long-token indices at pointer width, widen kind and hash-size inputs with From, check column ends with isize::try_from and validate the record pointer with align_offset.",
+      "files": [
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/block.rs",
+        "crates/syntax-tree/src/flat/image.rs"
+      ]
     }
   ],
   "open": [],
@@ -116,6 +127,7 @@
     "SyntaxText slicing, flat block allocations, sourced tokens, splices, and empty-range pointer lookup are bounds- and UTF-8-checked (#3926).",
     "Cross-crate seam audit verified flat/image zero-padding invariants alongside syntax/src/image.rs lazy-block framing and sourced-subtree relative SyntaxText slicing (#3963).",
     "H183 static review found no remaining P0 or P1 issues. Direct infallible builder, splice and indexing APIs retain their preconditions. No compilation or tests ran.",
-    "H286 static review only. No nested vector or box teardown found."
+    "H286 static review only. No nested vector or box teardown found.",
+    "H337 postfix .match and |> match reuse MATCH_EXPR and existing punctuation. The generic tree preserves source order without a new kind or image layout. Static review covered narrowing, bounds, indexing, unwraps, error handling, dead code and unsafe comments. Packed hash halves, bounded offsets and infallible builder and cursor preconditions remain. No compilation or tests ran."
   ]
 }

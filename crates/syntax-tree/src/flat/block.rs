@@ -111,7 +111,7 @@ fn column_range<T>(bytes: usize, len: usize) -> core::ops::Range<usize> {
         .pad_to_align()
         .size();
     let end = at.checked_add(size)
-        .filter(|&end| end <= isize::MAX as usize)
+        .filter(|&end| isize::try_from(end).is_ok())
         .expect("column end exceeds isize::MAX");
     at..end
 }

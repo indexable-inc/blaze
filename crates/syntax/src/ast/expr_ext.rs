@@ -30,7 +30,9 @@ macro_rules! is_block_like {
                 | ast::Expr::ForExpr(_)
                 | ast::Expr::WhileExpr(_)
                 | ast::Expr::BlockExpr(_)
-                | ast::Expr::MatchExpr(_)
+        ) || matches!(
+            $expr,
+            ast::Expr::MatchExpr(m) if !m.is_postfix() && m.pipe_gt_token().is_none()
         )
     };
 }
@@ -78,6 +80,13 @@ impl AstNode for ElseBranch {
             ElseBranch::Block(block_expr) => block_expr.syntax(),
             ElseBranch::IfExpr(if_expr) => if_expr.syntax(),
         }
+    }
+}
+
+impl ast::MatchExpr {
+    /// True for `value.match { ... }`, distinct from `value |> match { ... }`.
+    pub fn is_postfix(&self) -> bool {
+        self.dot_token().is_some()
     }
 }
 
@@ -266,7 +275,25 @@ macro_rules! binary_details {
 }
 pub(crate) use binary_details;
 
+macro_rules! pipe_has_placeholder {
+    ($bin:expr) => {
+        $bin.op_kind() == Some(BinaryOp::Pipe)
+            && $bin.rhs().is_some_and(|rhs| {
+                CallableExpr::can_cast(rhs.syntax().kind())
+                    && support::child::<ast::ArgList>(rhs.syntax()).is_some_and(|list| {
+                        list.args().any(|arg| matches!(arg, ast::Expr::UnderscoreExpr(_)))
+                    })
+            })
+    };
+}
+pub(crate) use pipe_has_placeholder;
+
 impl ast::BinExpr {
+    /// Whether the pipe target has a direct `_` argument, excluding nested calls.
+    pub fn has_placeholder(&self) -> bool {
+        pipe_has_placeholder!(self)
+    }
+
     pub fn op_details(&self) -> Option<(SyntaxToken, BinaryOp)> {
         binary_details!(self.syntax())
     }

@@ -60,6 +60,58 @@ fn main() {
 }
 
 #[test]
+fn match_forms_share_the_scrutinee_and_arms() {
+    for (text, dot, pipe) in [
+        ("match x.foo() { 0 => 1, _ => 2 }", false, false),
+        ("x.foo().match { 0 => 1, _ => 2 }", true, false),
+        ("x.foo() |> match { 0 => 1, _ => 2 }", false, true),
+    ] {
+        let expr = ast::Expr::parse(text, Edition::CURRENT).ok().unwrap();
+        let ast::Expr::MatchExpr(m) = expr else { panic!("{text}") };
+        assert_eq!(m.is_postfix(), dot);
+        assert_eq!(m.dot_token().is_some(), dot);
+        assert_eq!(m.pipe_gt_token().is_some(), pipe);
+        assert_eq!(m.match_token().unwrap().text(), "match");
+        assert_eq!(m.expr().unwrap().syntax().text(), "x.foo()");
+        assert_eq!(m.match_arm_list().unwrap().arms().count(), 2);
+        assert_eq!(m.syntax().text(), text);
+    }
+}
+
+#[test]
+fn pipe_placeholder_is_a_direct_argument_of_the_target() {
+    for (text, expected) in [
+        ("x |> f", false),
+        ("x |> f(a)", false),
+        ("x |> f(a, _)", true),
+        ("x |> obj.f(_, a)", true),
+        ("x |> f(g(_))", false),
+        ("x + f(_)", false),
+    ] {
+        let expr = ast::Expr::parse(text, Edition::CURRENT).ok().unwrap();
+        let ast::Expr::BinExpr(bin) = expr else { panic!("{text}") };
+        assert_eq!(bin.has_placeholder(), expected, "{text}");
+    }
+}
+
+#[test]
+fn pipes_group_left_between_assignment_and_logic() {
+    for assignment in ["=", "+="] {
+        let text = format!("out {assignment} a + b < c || d |> f |> g");
+        let expr = ast::Expr::parse(&text, Edition::CURRENT).ok().unwrap();
+        let ast::Expr::BinExpr(assign) = expr else { panic!("{text}") };
+        assert_eq!(assign.op_token().unwrap().text(), assignment);
+        let Some(ast::Expr::BinExpr(outer)) = assign.rhs() else { panic!("{text}") };
+        assert_eq!(outer.op_kind(), Some(ast::BinaryOp::Pipe));
+        assert_eq!(outer.rhs().unwrap().syntax().text(), "g");
+        let Some(ast::Expr::BinExpr(inner)) = outer.lhs() else { panic!("{text}") };
+        assert_eq!(inner.op_kind(), Some(ast::BinaryOp::Pipe));
+        assert_eq!(inner.lhs().unwrap().syntax().text(), "a + b < c || d");
+        assert_eq!(inner.rhs().unwrap().syntax().text(), "f");
+    }
+}
+
+#[test]
 fn statements_that_are_no_expression_parse_as_macro_statements() {
     let text = "let x = 1; x + 1";
     assert!(!ast::Expr::parse(text, Edition::CURRENT).errors().is_empty());

@@ -124,6 +124,22 @@
         "crates/syntax/src/view/node_ext.rs",
         "crates/syntax/src/view/traits.rs"
       ]
+    },
+    {
+      "lane": "H337",
+      "severity": "P2",
+      "summary": "Expose postfix and piped match syntax in both tree views",
+      "mechanism": "Distinguish .match and |> match by direct tokens on MatchExpr. Align precedence with the parser, retain BinaryOp::Pipe and detect direct _ arguments in pipe targets. Check inline string length with u8::try_from.",
+      "files": [
+        "crates/syntax/src/ast/expr_ext.rs",
+        "crates/syntax/src/ast/prec.rs",
+        "crates/syntax/src/node_schema.rs",
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/syntax/src/small_str.rs",
+        "crates/syntax/src/tests.rs",
+        "crates/syntax/src/view/expr_ext.rs",
+        "crates/syntax/src/view/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -138,6 +154,10 @@
     "Incremental reparsing handles frontmatter fences, token jointness, outline bodies, and coalesced edits without quadratic rescanning; AST/view metadata and precedence walks are iterative (#3926).",
     "Cross-crate seam audit across syntax, syntax-tree, blaze-tokens, blaze-text, blaze-text-size, blaze-unicode, and blaze-proc-macro verified 7-bit extension masks, checked TextSize/TextRange bounds, eager contract reparsing, stored image tag/lazy-body/brace invariants, and Unicode numeric suffix boundaries (#3963).",
     "H183 static review found no remaining P0 or P1 issues. Direct infallible AST accessors still require the documented root, parent and token shapes. No compilation or tests ran.",
-    "H286 static review only. In crates/syntax/src/raw.rs, reserve the checked byte length with Vec::with_capacity, append UTF-8 with extend_from_slice and verify the final length. Arc::from(bytes) adds a copy into shared storage and avoids uninitialized slice APIs. No cap vector or box teardown found."
+    "H286 static review only. In crates/syntax/src/raw.rs, reserve the checked byte length with Vec::with_capacity, append UTF-8 with extend_from_slice and verify the final length. Arc::from(bytes) adds a copy into shared storage and avoids uninitialized slice APIs. No cap vector or box teardown found.",
+    "H337 exhaustive SyntaxKind coverage in crates/blaze-tool-prove/src/prove_command.rs uses proof_syntax! at 2092, including PIPE_GT at 2205. The proof_syntax!(remaining) arms are at 2268, 2395, 2477, 2580, 2633, 2768, 2845, 3081, 3102, 3301, 3702, 4016, 4168, 4546, 4592, 4620, 4690, 4698, 7600.",
+    "H337 exhaustive BinaryOp matches are in crates/blaze-fmt/src/parse/lower/expr.rs:282,971, with view::Expr at line 71. Exhaustive ast::Expr matches are in crates/blaze-bstd-convert/src/sm_compiler/effects.rs:139 and crates/blaze-bstd-convert/src/sm_compiler/lower.rs:250. Reusing existing variants avoids changes to those matches.",
+    "H337 downstream limits remain. MATCH_EXPR keeps the first expression child as the scrutinee for ZIR. The formatter normalizes matches to prefix form (crates/blaze-fmt/src/parse/lower/expr.rs:222) and rejects PIPE_GT (crates/blaze-fmt/src/parse/lower/mod.rs:42). ZIR pipe_op prepends the input without replacing _ (crates/blaze-zir/src/body/desugar.rs:282,317).",
+    "H337 static safety review covered casts, indexing, error paths, overflow, dead code and unsafe blocks. Production unsafe blocks have SAFETY comments. No compilation or tests ran."
   ]
 }

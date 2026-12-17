@@ -90,6 +90,16 @@
       "files": [
         "crates/blaze-lex/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H337",
+      "severity": "P2",
+      "summary": "Check pipe and postfix match token boundaries and use lossless delimiter conversions",
+      "mechanism": "Extend the scalar and SIMD reference fixture with x.match, |> and spaced | >. Use const Cast::widen for signed bracket deltas and idx for test counters.",
+      "files": [
+        "crates/blaze-lex/src/monoid.rs",
+        "crates/blaze-lex/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -107,7 +117,8 @@
     "Zero open P0/P1 defects remain inside blaze-lex after Wave-3 cross-crate tuple audit (#3952).",
     "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
     "H215 static review only. Comment and literal scans already use iterative or bounded traversal. Compilation and runtime checks remain pending.",
-    "H286 static review only. No nested vector or box teardown found."
+    "H286 static review only. No nested vector or box teardown found.",
+    "H337 static audit only. Both lexer paths emit Or and Gt separately for parser joint recognition as PIPE_GT. Postfix .match uses Dot and an identifier classified downstream. Reviewed cursor, stack and SIMD bounds, error paths, casts and dead code. Unsafe blocks have SAFETY comments. No compilation or test execution."
   ],
-  "lane": "H286"
+  "lane": "H337"
 }

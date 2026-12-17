@@ -861,6 +861,36 @@ fn loops_and_args() {
 // region: expr_ext
 
 #[test]
+fn match_and_pipe_views() {
+    use ast::prec::ExprPrecedence::{Pipe, Postfix, Unambiguous};
+
+    let f = Fixture::new(
+        "fn f() { match x {} x.match {}; x |> match {}; x |> f(a, _); x |> obj.f(g(_)); }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
+    assert_eq!(forms.len(), 3);
+    for ((h, v), prec) in forms.into_iter().zip([Unambiguous, Postfix, Pipe]) {
+        assert_eq!(h.is_postfix(), v.is_postfix());
+        assert_eq!(hto(h.dot_token()), vto(v.dot_token()));
+        assert_eq!(hto(h.pipe_gt_token()), vto(v.pipe_gt_token()));
+        assert_eq!(ho(h.expr()), vo(v.expr()));
+        assert_eq!(ho(h.match_arm_list()), vo(v.match_arm_list()));
+        let (h, v) = (ast::Expr::MatchExpr(h), view::Expr::MatchExpr(v));
+        assert_eq!(h.is_block_like(), prec == Unambiguous);
+        assert_eq!(v.is_block_like(), h.is_block_like());
+        assert_eq!(h.precedence(), prec);
+        assert_eq!(v.precedence(), prec);
+    }
+    let pipes = f.nodes::<ast::BinExpr, view::BinExpr<'_>>();
+    assert_eq!(pipes.len(), 2);
+    for ((h, v), expected) in pipes.into_iter().zip([true, false]) {
+        assert_eq!(h.has_placeholder(), expected);
+        assert_eq!(v.has_placeholder(), expected);
+    }
+}
+
+#[test]
 fn expressions() {
     let f = Fixture::source();
     for (h, v) in some(f.nodes::<ast::Expr, view::Expr<'_>>()) {
@@ -1171,6 +1201,22 @@ fn digits_value_is_from_str_radix() {
 // endregion
 
 // region: prec
+
+#[test]
+fn postfix_match_preserves_jump_operands() {
+    let f = Fixture::new(
+        "fn f() { (return).match {}; (break).match {}; (yield).match {}; (continue).match {}; }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
+    assert_eq!(forms.len(), 4);
+    for ((h, v), needed) in forms.into_iter().zip([true, true, true, false]) {
+        let Some(ast::Expr::ParenExpr(hp)) = h.expr() else { panic!() };
+        let Some(view::Expr::ParenExpr(vp)) = v.expr() else { panic!() };
+        assert_eq!(hp.expr().unwrap().needs_parens_in_place_of(h.syntax(), hp.syntax()), needed);
+        assert_eq!(vp.expr().unwrap().needs_parens_in_place_of(v.syntax(), vp.syntax()), needed);
+    }
+}
 
 #[test]
 fn precedence_and_parens() {

@@ -177,6 +177,18 @@
         "crates/parser/src/tests.rs",
         "crates/parser/src/tests/outline_lex.rs"
       ]
+    },
+    {
+      "lane": "H337",
+      "severity": "P2",
+      "summary": "Parse postfix and piped matches and align pipe precedence",
+      "mechanism": "Share MATCH_EXPR arm parsing across prefix, .match and |> match. Keep joint PIPE_GT left-associative between ranges and logical OR. Check the error index with u32::try_from before reserving the event tag bit.",
+      "files": [
+        "crates/parser/src/grammar/expressions.rs",
+        "crates/parser/src/grammar/expressions/atom.rs",
+        "crates/parser/src/output.rs",
+        "crates/parser/src/tests/kotlin_ergonomics.rs"
+      ]
     }
   ],
   "open": [],
@@ -194,7 +206,11 @@
     "Zero open P0/P1 defects remain inside parser after Wave-3 cross-crate tuple audit (#3952).",
     "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
     "H215 static review only. Reviewed recursion guards and iterative recovery. Compilation and runtime checks remain pending.",
-    "H286 static review only. No nested vector or box teardown found."
+    "H286 static review only. No nested vector or box teardown found.",
+    "H337 exhaustive SyntaxKind coverage in crates/blaze-tool-prove/src/prove_command.rs uses proof_syntax! at 2092, including PIPE_GT at 2205. The proof_syntax!(remaining) arms are at 2268, 2395, 2477, 2580, 2633, 2768, 2845, 3081, 3102, 3301, 3702, 4016, 4168, 4546, 4592, 4620, 4690, 4698, 7600.",
+    "H337 exhaustive BinaryOp matches are in crates/blaze-fmt/src/parse/lower/expr.rs:282,971, with view::Expr at line 71. Exhaustive ast::Expr matches are in crates/blaze-bstd-convert/src/sm_compiler/effects.rs:139 and crates/blaze-bstd-convert/src/sm_compiler/lower.rs:250. Reusing existing variants avoids changes to those matches.",
+    "H337 downstream limits remain. MATCH_EXPR keeps the first expression child as the scrutinee for ZIR. The formatter normalizes matches to prefix form (crates/blaze-fmt/src/parse/lower/expr.rs:222) and rejects PIPE_GT (crates/blaze-fmt/src/parse/lower/mod.rs:42). ZIR pipe_op prepends the input without replacing _ (crates/blaze-zir/src/body/desugar.rs:282,317).",
+    "H337 static safety review covered casts, indexing, error paths, overflow, dead code and unsafe blocks. Production unsafe blocks have SAFETY comments. No compilation or tests ran."
   ],
-  "lane": "H286"
+  "lane": "H337"
 }

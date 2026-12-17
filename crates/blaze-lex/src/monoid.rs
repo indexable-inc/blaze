@@ -1,6 +1,6 @@
 //! Ordered summaries of delimiters after cancelling matching open/close pairs.
 
-use blaze_int::idx;
+use blaze_int::{Cast, idx};
 
 use crate::lexer::{Cursor, Plant};
 use crate::{Cpu, TokenKind};
@@ -65,7 +65,7 @@ impl StackMonoid {
     }
 
     pub const fn net_delta(self) -> i64 {
-        self.open as i64 - self.close as i64
+        Cast::<u32, i64>::widen(self.open) - Cast::<u32, i64>::widen(self.close)
     }
 }
 
@@ -490,7 +490,7 @@ mod tests {
             let text = core::str::from_utf8(&bytes).expect("ASCII");
             let short = scan_brackets_checked(Cpu::SCALAR, &text[..end]);
             assert_eq!(short.error, Some(BracketScanError::NestingLimit { at: end - 1 }));
-            assert_eq!(short.result.summary.paren.open, STACK_CAPACITY as u32);
+            assert_eq!(idx(short.result.summary.paren.open), STACK_CAPACITY);
             assert_eq!(short.result.max_depths, [0, STACK_CAPACITY, 0]);
             assert_eq!(short, scan_brackets_checked(Cpu::SCALAR, &text[..end + 32]));
         }
@@ -640,7 +640,7 @@ mod tests {
         let mut at = 0;
         for token in rustc_lexer::tokenize(text, ReferenceFrontmatter::No) {
             let offset = at;
-            at += token.len as usize;
+            at += idx(token.len);
             let (index, open) = match &text[offset..at] {
                 "{" => (0, true),
                 "}" => (0, false),
@@ -654,7 +654,7 @@ mod tests {
                 stack[depth] = index;
                 depth += 1;
                 opens[index] += 1;
-                max_depths[index] = max_depths[index].max(opens[index] as usize);
+                max_depths[index] = max_depths[index].max(idx(opens[index]));
             } else {
                 let top = if depth == 0 {
                     None

@@ -101,7 +101,7 @@ const KEEP: u64 = 4096;
 /// element is what hashing it reads.
 #[inline]
 fn keeps(text: u32, size: u32) -> bool {
-    text as u64 + 4 * size as u64 >= KEEP
+    u64::from(text) + 4 * u64::from(size) >= KEEP
 }
 
 /// The domain of [`FlatTree::subtree_hash`], which `hir-def` reads as a body's or a
@@ -559,8 +559,8 @@ impl Packer {
         // count and preorder index narrowed while constructing the packed columns.
         assert!(self.words.len() < (NO_PARENT - 1) as usize, "a tree of 2^32 - 1 elements or more");
         let at = self.words.len() as u32;
-        let kind = match (kind.0 as u32) < FAR_KIND {
-            true => kind.0 as u32,
+        let kind = match u32::from(kind.0) < FAR_KIND {
+            true => u32::from(kind.0),
             false => {
                 self.kinds.push((at, kind.0));
                 FAR_KIND
@@ -675,7 +675,7 @@ fn marks_of(words: &[u32], big: &[(u32, u32)], base: u32, marks: &mut Vec<u32>) 
         }
         if word & TAG != NODE {
             offset += match (word >> VALUE) & LONG {
-                LONG => big.find(|it| it.0 == at as u32).expect("a length in the side table").1,
+                LONG => big.find(|it| it.0 as usize == at).expect("a length in the side table").1,
                 len => len,
             };
         }
