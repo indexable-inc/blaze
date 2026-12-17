@@ -21,7 +21,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure};
 
 use crate::{item, slot};
 use crate::ids::{VertexPair, VertexId};
@@ -73,9 +73,9 @@ pub(crate) fn tipsify<'s>(view: &MeshView<'_>, k: u32, s: Alloc<'s>) -> Result<V
     }
     let mut stamp = filled(at(n), 0u64, s)?;
     let mut emitted = filled(tris.len(), false, s)?;
-    let mut dead_end: V<'_, u32> = Vec::try_with_capacity_in(adj.tris.len(), s)?;
-    let mut touched: V<'_, u32> = Vec::new_in(s);
-    let mut order: V<'s, u32> = Vec::try_with_capacity_in(tris.len(), s)?;
+    let mut dead_end: V<'_, u32> = V::try_with_capacity_in(adj.tris.len(), s)?;
+    let mut touched: V<'_, u32> = V::new_in(s);
+    let mut order: V<'s, u32> = V::try_with_capacity_in(tris.len(), s)?;
     let k64 = u64::from(k);
     let mut time = k64 + 1;
     let mut cursor = 0u32;
@@ -164,7 +164,7 @@ pub fn optimize_vertex_fetch<'a>(view: &MeshView<'_>, opts: FetchOpts<'a, '_>) -
     let s = opts.scratch;
     let n = view.vertex_count();
     let mut new_index = filled(at(n), NONE, s)?;
-    let mut old_of: V<'_, u32> = Vec::try_with_capacity_in(at(n), s)?;
+    let mut old_of: V<'_, u32> = V::try_with_capacity_in(at(n), s)?;
     // Append unreferenced vertices in their original order after first-use order.
     for v in view.triangles().iter().flatten().copied().chain(0..n) {
         let index = slot(&mut new_index, at(v))?;

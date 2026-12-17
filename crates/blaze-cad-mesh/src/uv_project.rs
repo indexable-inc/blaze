@@ -13,7 +13,7 @@
 
 use blaze_math::atan2;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure};
 use blaze_units::Length;
 
 use crate::geom::{D3, narrow_f32, sub, tri_normal, unit, wide};
@@ -170,14 +170,14 @@ pub fn project_uvs_planted<'a>(
 
     // For each triangle corner, compute `(chart_id, uv)` in f64.
     let corner_count = tris.len() * 3;
-    let mut corner_chart: V<'_, u8> = Vec::try_with_capacity_in(corner_count, s)?;
-    let mut corner_uv: V<'_, [f32; 2]> = Vec::try_with_capacity_in(corner_count, s)?;
+    let mut corner_chart: V<'_, u8> = V::try_with_capacity_in(corner_count, s)?;
+    let mut corner_uv: V<'_, [f32; 2]> = V::try_with_capacity_in(corner_count, s)?;
 
     // Track per-chart 2D bounds for BoxAtlas packing.
     let bad_chart = ProjectUvError::InvalidParameter { arg: "chart index" };
     let mut chart_min = [[f64::INFINITY; 2]; 6];
     let mut chart_max = [[f64::NEG_INFINITY; 2]; 6];
-    let mut raw_atlas_uv: V<'_, [f64; 2]> = Vec::new_in(s);
+    let mut raw_atlas_uv: V<'_, [f64; 2]> = V::new_in(s);
     if matches!(opts.mode, UvMode::BoxAtlas { .. }) {
         raw_atlas_uv.try_reserve(corner_count)?;
     }
@@ -368,7 +368,7 @@ pub fn project_uvs_planted<'a>(
 
     // Deduplicate vertices by `(old_vertex, chart_id)` deterministically, splitting only at
     // chart boundaries.
-    let mut keys: V<'_, (u32, u8, u32)> = Vec::try_with_capacity_in(corner_count, s)?;
+    let mut keys: V<'_, (u32, u8, u32)> = V::try_with_capacity_in(corner_count, s)?;
     for (ti, tri) in tris.iter().enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             let c = len32(ti * 3 + k);

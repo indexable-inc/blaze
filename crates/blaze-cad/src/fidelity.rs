@@ -36,6 +36,7 @@ use crate::surface::{to_v3, triangle_values};
 use crate::region::{checked_m, checked_point};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
+use crate::VecGuard;
 use blaze_own::{Alloc, Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
@@ -702,7 +703,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 
     let skip_features = plant.has(FidelityPlant::IgnoreFeatureTargets);
     let base_part_tol = o.hole_tolerance.min(o.surface_tolerance);
-    let mut feat_accs: Vec<FeatureAcc, Alloc<'_>> = Vec::new_in(s);
+    let mut feat_accs: VecGuard<'_, FeatureAcc> = VecGuard::new(s);
     if !skip_features && !o.features.is_empty() {
         feat_accs.try_reserve(o.features.len()).map_err(|_| ModelError::Alloc { what: "fidelity feature targets" })?;
         for &ft in o.features {
@@ -741,7 +742,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         }
     }
     let feature_index = crate::check::spatial_index(feat_accs.iter().map(|fa| fa.target.region.aabb()), s)?;
-    let mut active_feats: Vec<usize, Alloc<'_>> = Vec::new_in(s);
+    let mut active_feats: VecGuard<'_, usize> = VecGuard::new(s);
 
     let mut max_outside = 0.0f64;
     let mut max_inside = 0.0f64;
@@ -757,7 +758,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     let mut worst_clip: Option<(Vec3, f64)> = None;
     let mut worst_bevel: Option<(Vec3, f64, f64)> = None;
 
-    let mut stack: Vec<([Vec3; 3], u8), Alloc<'_>> = Vec::new_in(s);
+    let mut stack: VecGuard<'_, ([Vec3; 3], u8)> = VecGuard::new(s);
     let skip_subdiv = plant.has(FidelityPlant::SkipVoidSubdivision);
     let skip_normal = plant.has(FidelityPlant::IgnoreNormalDeviation);
 

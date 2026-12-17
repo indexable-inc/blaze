@@ -43,6 +43,17 @@
 #[cfg(test)]
 extern crate std;
 
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
+
+/// Release scratch storage through its original allocator on every exit path.
+fn work_vec<'a, T: 'a>(
+    capacity: usize,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a>, AllocFailure> {
+    let buf = with alloc = alloc { cap::Vec::try_with_capacity(capacity)? };
+    Ok(LinearGuard::new(buf, move |v: cap::Vec<T>| v.drop_with(alloc)))
+}
+
 macro_rules! alloc_error {
     ($error:ident) => {
         impl From<blaze_own::AllocFailure> for $error {

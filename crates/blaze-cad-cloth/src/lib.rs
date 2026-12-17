@@ -27,7 +27,7 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Vec, cap, replace_linear};
 
 // Bound generated mesh columns and solver passes before growing scratch storage.
 const MAX_ELEMENTS: usize = 1 << 22;
@@ -46,9 +46,95 @@ impl From<AllocFailure> for ClothError {
     }
 }
 
+/// Keep the grant live for cleanup even when a fallible operation returns early.
+/// Nested scratch columns each release their own elements and backing storage.
+struct Scratch<'a, T> {
+    values: cap::Vec<T>,
+    grant: Alloc<'a>,
+}
+
+impl<'a, T> Scratch<'a, T> {
+    fn new(grant: Alloc<'a>) -> Self {
+        Self { values: cap::Vec::new(), grant }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.values.pop()
+    }
+
+    fn dedup(&mut self)
+    where
+        T: Copy + PartialEq,
+    {
+        self.values.dedup();
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        with alloc = self.grant { self.values.try_reserve_exact(additional) }
+    }
+
+    fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), AllocFailure>
+    where
+        T: Clone,
+    {
+        with alloc = self.grant { self.values.try_extend_from_slice(src) }
+    }
+}
+
+impl<T> Drop for Scratch<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.grant);
+    }
+}
+
+impl<T> core::ops::Deref for Scratch<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<T> core::ops::DerefMut for Scratch<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.values.as_mut_slice()
+    }
+}
+
+/// Shared fallible writes to public output columns and scoped scratch columns.
+trait Push<T> {
+    fn append_one(&mut self, value: T) -> Result<(), AllocFailure>;
+}
+
+impl<T> Push<T> for Scratch<'_, T> {
+    #[inline]
+    fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
+        with alloc = self.grant { self.values.try_push(value).map_err(|e| e.why) }
+    }
+}
+
+impl<T> Push<T> for Vec<T, Alloc<'_>> {
+    #[inline]
+    fn append_one(&mut self, value: T) -> Result<(), AllocFailure> {
+        self.try_push(value).map_err(|e| e.why)
+    }
+}
+
 #[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|e| e.why)
+fn push<T>(v: &mut impl Push<T>, x: T) -> Result<(), AllocFailure> {
+    v.append_one(x)
 }
 
 #[inline]
@@ -86,29 +172,38 @@ fn trunc_i64(value: f64) -> i64 {
 }
 
 /// Byte sink shared by the SVG and glTF writers. Preserve the first allocation error.
-struct BytePut<'a> {
-    buf: Vec<u8, Alloc<'a>>,
+struct BytePut<B> {
+    buf: B,
     failed: Option<AllocFailure>,
 }
 
-impl<'a> BytePut<'a> {
+impl<'a> BytePut<Vec<u8, Alloc<'a>>> {
     fn new(alloc: Alloc<'a>) -> Self {
         Self { buf: Vec::new_in(alloc), failed: None }
     }
+}
+
+impl<'a> BytePut<Scratch<'a, u8>> {
+    fn scratch(alloc: Alloc<'a>) -> Self {
+        Self { buf: Scratch::new(alloc), failed: None }
+    }
+}
+
+impl<B: Push<u8>> BytePut<B> {
     fn push_str(&mut self, s: &str) {
         if self.failed.is_some() {
             return;
         }
         for &b in s.as_bytes() {
-            if let Err(e) = self.buf.try_push(b) {
-                self.failed = Some(e.why);
+            if let Err(e) = push(&mut self.buf, b) {
+                self.failed = Some(e);
                 return;
             }
         }
     }
 }
 
-impl blaze_text::Put for BytePut<'_> {
+impl<B: Push<u8>> blaze_text::Put for BytePut<B> {
     fn put_str(&mut self, text: &str) {
         self.push_str(text);
     }

@@ -67,6 +67,18 @@
         "crates/blaze-pbr/src/texture.rs",
         "crates/blaze-pbr/src/tonemap.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Move five bloom, denoising and procedural texture scratch buffers to blaze_own::cap::Vec.",
+      "mechanism": "LinearGuard calls DropWith using the original scratch allocator on success and early return. Public texture and pixel outputs retain their allocator-owning vectors.",
+      "files": [
+        "crates/blaze-pbr/src/bloom.rs",
+        "crates/blaze-pbr/src/cc0.rs",
+        "crates/blaze-pbr/src/denoise.rs"
+      ]
     }
   ],
   "open": [
@@ -94,6 +106,7 @@
     "H255 (P2) Replace as_chunks in RGBA sampling. Count complete four-byte pixels and fetch each texel with a checked byte range, ignoring trailing partial pixels. Reviewed texture.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 In the GGX sampling test in lib.rs, replaced fract with x - x.floor(). Stage-0 supports floor and the nonnegative sample inputs make it equivalent to truncation. Static review only. No builds or tests ran.",
-    "H326 Remove unchecked pixel and channel indexing and narrowing casts. Static review of all six production safety rules only. No compilation or tests ran."
+    "H326 Remove unchecked pixel and channel indexing and narrowing casts. Static review of all six production safety rules only. No compilation or tests ran.",
+    "H345 static verification found no production numeric or raw-pointer as casts. No compilation or tests ran."
   ]
 }

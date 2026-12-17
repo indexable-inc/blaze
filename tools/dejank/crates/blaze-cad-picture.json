@@ -42,6 +42,19 @@
       "files": [
         "crates/blaze-cad-picture/src/lib.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Migrate render scratch, BVH and texture buffers to cap::Vec",
+      "mechanism": "LinearGuard releases render scratch on every exit and groups prepared geometry and texture buffers under one allocator for teardown. Public pixel and depth outputs retain their existing types.",
+      "files": [
+        "crates/blaze-cad-picture/src/compare.rs",
+        "crates/blaze-cad-picture/src/lib.rs",
+        "crates/blaze-cad-picture/src/mesh.rs",
+        "crates/blaze-cad-picture/src/quad.rs"
+      ]
     }
   ],
   "open": [
@@ -79,6 +92,7 @@
     "H255 (P2) Replace five div_ceil calls and one is_none_or in rendering. Use u32 quotients and remainder flags for row and tile counts. Preserve slab rejection with map_or(true, ...). Reviewed compare.rs, lib.rs, mesh.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 In tests.rs, view converts both azimuth and elevation to radians by multiplying each f64 angle by (PI / 180.0). Static review only. No builds or tests ran.",
-    "H326 (#4160) Checked ray packets, texture reads, frame writes and BVH traversal, bounded scene reservations and replaced narrowing pixel, channel and sample conversions. Six-rule static audit only. No builds or tests ran."
+    "H326 (#4160) Checked ray packets, texture reads, frame writes and BVH traversal, bounded scene reservations and replaced narrowing pixel, channel and sample conversions. Six-rule static audit only. No builds or tests ran.",
+    "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran."
   ]
 }

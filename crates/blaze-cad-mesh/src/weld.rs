@@ -17,7 +17,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure};
 
 use crate::{MeshLimits, slot};
 use crate::geom::{P3, plus_zeros, point_order};
@@ -101,7 +101,7 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
     let mut order = counting(len32(corners), scratch)?;
     order.sort_unstable_by(|&a, &b| point_order(corner_at(a), corner_at(b)).then(a.cmp(&b)));
     let mut vertex_of = filled(corners, 0u32, scratch)?;
-    let mut positions: V<'_, P3> = Vec::new_in(scratch);
+    let mut positions: V<'_, P3> = V::new_in(scratch);
     for &c in order.iter() {
         let p = corner_at(c);
         if positions.last().map_or(true, |&q| point_order(p, q).is_ne()) {
@@ -110,7 +110,7 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
         *slot(&mut vertex_of, at(c))? = len32(positions.len()).saturating_sub(1);
     }
     let mut degenerate = 0u32;
-    let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = Vec::try_with_capacity_in(t, scratch)?;
+    let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = V::try_with_capacity_in(t, scratch)?;
     for ((vertices, &part), &role) in vertex_of.chunks_exact(3).zip(soup.parts).zip(soup.roles) {
         let &[a, b, c] = vertices else {
             return Err(WeldError::Length { column: Column::Triangles, len: vertices.len(), want: 3 });
@@ -123,12 +123,12 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
     }
     keyed.sort_unstable();
     let before = keyed.len();
-    keyed.dedup_by(|b, a| a.0 == b.0);
+    keyed.dedup_by_key(|x| x.0);
     let duplicates = len32(before - keyed.len());
     let mut keep = filled(keyed.len(), true, scratch)?;
     let mut twins = 0u32;
     if opts.twins == Twins::Remove {
-        let mut sets: V<'_, ([u32; 3], u32)> = Vec::try_with_capacity_in(keyed.len(), scratch)?;
+        let mut sets: V<'_, ([u32; 3], u32)> = V::try_with_capacity_in(keyed.len(), scratch)?;
         for (i, k) in keyed.iter().enumerate() {
             let mut s = k.0;
             s.sort_unstable();

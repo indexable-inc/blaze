@@ -66,7 +66,7 @@ use blaze_cad_mesh::geom::{Aabb, P3, narrow, plus_zero, plus_zeros, round_even, 
 use blaze_cad_mesh::{Columns, Dequantize, MaterialRole, MeshView, QuantError, QuantOpts, ShapeError, Within, quantize_positions};
 use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 use blaze_text::Put;
 use blaze_units::Length;
 
@@ -78,9 +78,7 @@ use crate::scene::{
     Children, Collider, ImageData, ImageId, Material, MaterialTextures, Matrix, Part, Scene, TexturePack, TextureRef, Transform, Up, turn,
     turn_extent, turn_rotation, turn_tensor,
 };
-use crate::sink::Bytes;
-
-type V<'a, T> = Vec<T, Alloc<'a>>;
+use crate::sink::ScratchBytes;
 
 /// The `asset.generator` written.
 pub const GENERATOR: &str = "blaze-cad-out 1";
@@ -312,12 +310,12 @@ fn count32(n: usize) -> Result<u32, GlbError> {
 
 /// The BIN chunk as it is laid out, with the views, accessors, primitives and meshes in it.
 struct Bin<'s, P> {
-    bytes: V<'s, u8>,
+    bytes: cap::Vec<u8>,
     most: u64,
-    views: V<'s, ViewRec>,
-    accs: V<'s, AccRec>,
-    prims: V<'s, PrimRec>,
-    meshes: V<'s, MeshRec>,
+    views: cap::Vec<ViewRec>,
+    accs: cap::Vec<AccRec>,
+    prims: cap::Vec<PrimRec>,
+    meshes: cap::Vec<MeshRec>,
     scratch: Alloc<'s>,
     plant: P,
     /// Which planted bug has fired (each fires once): misaligned view, accessor past view,
@@ -339,7 +337,7 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
 
     fn put(&mut self, bytes: &[u8]) -> Result<(), GlbError> {
         self.check_space(bytes.len().widen_to())?;
-        self.bytes.try_extend_from_slice(bytes)?;
+        with alloc = self.scratch { self.bytes.try_extend_from_slice(bytes)? };
         Ok(())
     }
 
@@ -361,7 +359,10 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
 
     fn end_view(&mut self, start: u32, stride: u32, target: Option<u64>) -> Result<u32, GlbError> {
         let end = count32(self.bytes.len())?;
-        self.views.try_push(ViewRec { offset: start, length: end - start, stride, target }).map_err(|r| r.why)?;
+        with alloc = self.scratch {
+            self.views.try_push(ViewRec { offset: start, length: end - start, stride, target })
+                .map_err(|r| r.why)?;
+        };
         self.pad()?;
         count32(self.views.len() - 1)
     }
@@ -371,7 +372,7 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
             self.past_view = true;
             acc.count = acc.count.saturating_add(1);
         }
-        self.accs.try_push(acc).map_err(|r| r.why)?;
+        with alloc = self.scratch { self.accs.try_push(acc).map_err(|r| r.why)? };
         count32(self.accs.len() - 1)
     }
 
@@ -460,16 +461,16 @@ fn put_mesh<P: Planted<GlbPlant>>(
     };
     let triangle_bytes: u64 = if nv > 65_535 { 12 } else { 6 };
     bin.check_space(u64::from(nv) * vertex_bytes + u64::from(view.triangle_count()) * triangle_bytes)?;
-    let mut positions: V<'_, P3> = Vec::try_with_capacity_in(view.positions().len(), s)?;
+    let mut positions = crate::work_vec::<P3>(view.positions().len(), s)?;
     for &p in view.positions() {
-        positions.try_push(turn_p3(p, ctx.up)).map_err(|r| r.why)?;
+        with alloc = s { positions.try_push(turn_p3(p, ctx.up)).map_err(|r| r.why)? };
     }
-    let mut units: V<'_, [f64; 3]> = Vec::try_with_capacity_in(view.normals().len(), s)?;
+    let mut units = crate::work_vec::<[f64; 3]>(view.normals().len(), s)?;
     for (v, &n) in view.normals().iter().enumerate() {
         let Some(u) = unit(wide(turn_p3(n, ctx.up))) else {
             return Err(GlbError::ZeroNormal { part, mesh: slot, vertex: count32(v)? });
         };
-        units.try_push(u).map_err(|r| r.why)?;
+        with alloc = s { units.try_push(u).map_err(|r| r.why)? };
     }
     let (position, normal, dequant) = match ctx.encoding {
         Encoding::Float => {
@@ -604,10 +605,10 @@ fn put_mesh<P: Planted<GlbPlant>>(
     let first_prim = count32(bin.prims.len())?;
     let wide_indices = nv > 65_535;
     let triangles = view.triangles();
-    let mut order: V<'_, (u32, u32)> = Vec::try_with_capacity_in(triangles.len(), s)?;
+    let mut order = crate::work_vec::<(u32, u32)>(triangles.len(), s)?;
     for (t, role) in view.roles().iter().enumerate() {
         let key = if ctx.materials.is_some() { role.0 } else { 0 };
-        order.try_push((key, count32(t)?)).map_err(|r| r.why)?;
+        with alloc = s { order.try_push((key, count32(t)?)).map_err(|r| r.why)? };
     }
     order.sort_unstable();
     let mut remaining = order.iter().peekable();
@@ -648,10 +649,13 @@ fn put_mesh<P: Planted<GlbPlant>>(
             kind: AccType::Scalar,
             bounds: Bounds::None,
         })?;
-        bin.prims.try_push(PrimRec { indices, material }).map_err(|r| r.why)?;
+        with alloc = s { bin.prims.try_push(PrimRec { indices, material }).map_err(|r| r.why)? };
     }
     let prims = (first_prim, count32(bin.prims.len())?);
-    bin.meshes.try_push(MeshRec { part, slot, position, normal, texcoord, tangent, color, prims }).map_err(|r| r.why)?;
+    with alloc = s {
+        bin.meshes.try_push(MeshRec { part, slot, position, normal, texcoord, tangent, color, prims })
+            .map_err(|r| r.why)?;
+    };
     Ok((count32(bin.meshes.len() - 1)?, dequant))
 }
 
@@ -894,13 +898,13 @@ fn check_textures(scene: &Scene<'_>, textures: &TexturePack<'_>) -> Result<(), G
 }
 
 /// Count even refused writes so an oversized JSON chunk never needs to be buffered.
-struct GlbText<'a> {
-    bytes: Bytes<'a>,
+struct GlbText<'b, 's> {
+    bytes: ScratchBytes<'b, 's>,
     length: u64,
     limit: u64,
 }
 
-impl Put for GlbText<'_> {
+impl Put for GlbText<'_, '_> {
     fn put_str(&mut self, text: &str) {
         self.length = self.length.saturating_add(text.len().widen_to());
         if self.length <= self.limit {
@@ -976,29 +980,36 @@ fn write_glb<'a>(
     let n = parts.len();
 
     // Node numbers: each part, then its `.mesh` node when quantized.
-    let mut node_of: V<'_, u32> = Vec::try_with_capacity_in(n, s)?;
+    let mut node_of = crate::work_vec::<u32>(n, s)?;
     let mut next = 0u32;
     for part in parts {
-        node_of.try_push(next).map_err(|r| r.why)?;
+        with alloc = s { node_of.try_push(next).map_err(|r| r.why)? };
         next += 1 + u32::from(quantized && part.mesh.is_some());
     }
     let children = Children::new(parts, s, GlbError::Json(JsonFault::Unbalanced))?;
 
     // The BIN chunk, part by part: main mesh, levels of detail, hulls.
-    let mut bin = Bin {
-        bytes: Vec::new_in(s),
+    let bin = Bin {
+        bytes: cap::Vec::new(),
         most,
-        views: Vec::new_in(s),
-        accs: Vec::new_in(s),
-        prims: Vec::new_in(s),
-        meshes: Vec::new_in(s),
+        views: cap::Vec::new(),
+        accs: cap::Vec::new(),
+        prims: cap::Vec::new(),
+        meshes: cap::Vec::new(),
         scratch: s,
         plant,
         misaligned: false,
         past_view: false,
         wrong_bounds: false,
     };
-    let mut recs: V<'_, PartRec> = Vec::try_with_capacity_in(n, s)?;
+    let mut bin = LinearGuard::new(bin, |bin| {
+        bin.bytes.drop_with(bin.scratch);
+        bin.views.drop_with(bin.scratch);
+        bin.accs.drop_with(bin.scratch);
+        bin.prims.drop_with(bin.scratch);
+        bin.meshes.drop_with(bin.scratch);
+    });
+    let mut recs = crate::work_vec::<PartRec>(n, s)?;
     for (i, part) in parts.iter().enumerate() {
         let pi = count32(i)?;
         let within = if quantized { part_box(part, opts.up) } else { None };
@@ -1040,16 +1051,21 @@ fn write_glb<'a>(
             }
         }
         let hull_end = count32(bin.meshes.len())?;
-        recs.try_push(PartRec { main, lods: (lod_start, hull_start), hulls: (hull_start, hull_end), dequant })
-            .map_err(|r| r.why)?;
+        with alloc = s {
+            recs.try_push(PartRec { main, lods: (lod_start, hull_start), hulls: (hull_start, hull_end), dequant })
+                .map_err(|r| r.why)?;
+        };
     }
     let image_count = usize::try_from(image_count).map_err(|_| GlbError::TooLarge { bytes: minimum, most })?;
-    let mut image_views: V<'_, (u32, &'static str, bool)> = Vec::try_with_capacity_in(image_count, s)?;
+    let mut image_views = crate::work_vec::<(u32, &'static str, bool)>(image_count, s)?;
     for (i, &img) in textures.png_images.iter().enumerate() {
         let start = bin.begin_view()?;
         bin.put(img)?;
         let iv = bin.end_view(start, 0, None)?;
-        image_views.try_push((iv, "image/png", png_alpha.get(i).copied().unwrap_or(false))).map_err(|r| r.why)?;
+        with alloc = s {
+            image_views.try_push((iv, "image/png", png_alpha.get(i).copied().unwrap_or(false)))
+                .map_err(|r| r.why)?;
+        };
     }
     let scene_img_base = count32(textures.png_images.len())?;
     for img in scene.images {
@@ -1085,14 +1101,15 @@ fn write_glb<'a>(
             ImageData::Rgba8 { pixels, .. } => pixels.iter().skip(3).step_by(4).any(|&a| a < 255),
             ImageData::Png(_) | ImageData::Jpeg(_) => false,
         };
-        image_views.try_push((iv, mime, translucent)).map_err(|r| r.why)?;
+        with alloc = s { image_views.try_push((iv, mime, translucent)).map_err(|r| r.why)? };
     }
     bin.pad()?;
 
     // The JSON chunk.
     let bin_len = bin.bytes.len();
     let fixed = 20 + if bin_len > 0 { 8 + bin_len.widen_to::<u64>() } else { 0 };
-    let mut text = GlbText { bytes: Bytes::new(s), length: 0, limit: most - fixed };
+    let mut json_bytes = crate::work_vec::<u8>(0, s)?;
+    let mut text = GlbText { bytes: ScratchBytes::new(&mut json_bytes, s), length: 0, limit: most - fixed };
     {
         let doc = Doc {
             scene,
@@ -1119,7 +1136,7 @@ fn write_glb<'a>(
     if total > most {
         return Err(GlbError::TooLarge { bytes: total, most });
     }
-    let text = text.bytes.finish()?;
+    text.bytes.finish()?;
     // At most `most_glb_bytes`, a `u32`.
     let total32 = u32::try_from(total).map_err(|_| GlbError::TooLarge { bytes: total, most })?;
     let json32 = u32::try_from(json_padded).map_err(|_| GlbError::TooLarge { bytes: json_padded, most })?;
@@ -1129,7 +1146,7 @@ fn write_glb<'a>(
     out.try_extend_from_slice(&total32.to_le_bytes())?;
     out.try_extend_from_slice(&json32.to_le_bytes())?;
     out.try_extend_from_slice(b"JSON")?;
-    out.try_extend_from_slice(&text)?;
+    out.try_extend_from_slice(&json_bytes)?;
     while out.len() % 4 != 0 {
         out.try_extend_from_slice(b" ")?;
     }

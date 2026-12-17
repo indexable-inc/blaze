@@ -26,7 +26,7 @@ use crate::pose_sweep::JointRot;
 use crate::collider::MeshCollider;
 use crate::detail::GarmentMesh;
 use crate::gltf_io::{JointDef, LoadedGlb};
-use crate::{ClothError, at, at_mut, push};
+use crate::{ClothError, Scratch, at, at_mut, push};
 use crate::ClothError::Invalid;
 
 pub(crate) use crate::detail::finite_point as finite;
@@ -208,7 +208,7 @@ pub fn transfer_skin_weights<'a>(
     }
 
     // Dense weight matrix during projection & smoothing (n_verts * n_joints floats in scratch).
-    let mut dense = Vec::new_in(scratch);
+    let mut dense = Scratch::new(scratch);
     for _ in 0..cells {
         push(&mut dense, 0.0f32)?;
     }
@@ -257,7 +257,7 @@ pub fn transfer_skin_weights<'a>(
     // skin-weight smoothing flows seamlessly across every sewn seam (`front_fly`, `jacket_cf_zip`,
     // `armscye`, `collar`) and two sewn panels NEVER tear apart during animation!
     if smooth_iters > 0 && n_verts > 0 {
-        let mut adj_edges = Vec::new_in(scratch);
+        let mut adj_edges = Scratch::new(scratch);
         for &[a, b, c] in garment.triangles.iter() {
             let ra = garment.weld_of(a);
             let rb = garment.weld_of(b);
@@ -270,12 +270,12 @@ pub fn transfer_skin_weights<'a>(
             push(&mut adj_edges, (ra, rc))?;
         }
         adj_edges.sort_unstable();
-        let mut row_start = Vec::new_in(scratch);
+        let mut row_start = Scratch::new(scratch);
         for _ in 0..=n_verts {
             push(&mut row_start, 0usize)?;
         }
         // Compact unique adjacency edges.
-        let mut unique_nbrs = Vec::new_in(scratch);
+        let mut unique_nbrs = Scratch::new(scratch);
         let mut prev = (u32::MAX, u32::MAX);
         for &(u, v) in adj_edges.iter() {
             if u != v && (u, v) != prev {
@@ -290,7 +290,7 @@ pub fn transfer_skin_weights<'a>(
             *count = offset;
         }
 
-        let mut next_dense = Vec::new_in(scratch);
+        let mut next_dense = Scratch::new(scratch);
         for &x in dense.iter() {
             push(&mut next_dense, x)?;
         }
@@ -531,7 +531,7 @@ pub fn pose_fit_check(
     };
 
     // Skin body vertices into the test pose and build posed body collider.
-    let mut posed_body_pos = Vec::new_in(scratch);
+    let mut posed_body_pos = Scratch::new(scratch);
     for ((&point, &joints), &weights) in body_glb.positions.iter()
         .zip(body_glb.joints_0.iter()).zip(body_glb.weights_0.iter()) {
         let p = lbs_point(point, joints, weights, &skin_mats)
@@ -618,8 +618,8 @@ pub(crate) fn pose_joints<'a>(
         return Err(Invalid("joint rotation work budget"));
     }
     let order = joint_order(&body_glb.joints, alloc)?;
-    let mut world = Vec::new_in(alloc);
-    let mut affected = Vec::new_in(alloc);
+    let mut world = Scratch::new(alloc);
+    let mut affected = Scratch::new(alloc);
     for _ in 0..n_joints {
         push(&mut world, [0.0; 16])?;
         push(&mut affected, false)?;
@@ -859,9 +859,9 @@ fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 // Each parent chain stops at a previously emitted joint. A second visit to a
 // pending joint identifies a cycle without recursion or repeated full scans.
-fn joint_order<'a>(joints: &[JointDef<'_>], alloc: Alloc<'a>) -> Result<Vec<usize, Alloc<'a>>, ClothError> {
-    let mut order = Vec::new_in(alloc);
-    let mut state = Vec::new_in(alloc);
+fn joint_order<'a>(joints: &[JointDef<'_>], alloc: Alloc<'a>) -> Result<Scratch<'a, usize>, ClothError> {
+    let mut order = Scratch::new(alloc);
+    let mut state = Scratch::new(alloc);
     for j in joints {
         let norm = j.rotation.iter().fold(0.0f64, |a, &x| a + x * x);
         if !norm.is_finite() || (norm - 1.0).abs() > 1e-3 || j.scale.iter().any(|&v| !v.is_finite() || v == 0.0)
@@ -897,9 +897,9 @@ fn compute_arm_drop_skin_matrices<'a>(
     joints: &[JointDef<'_>],
     arm_drop_rad: f64,
     alloc: Alloc<'a>,
-) -> Result<Vec<Mat4, Alloc<'a>>, ClothError> {
+) -> Result<Scratch<'a, Mat4>, ClothError> {
     let n = joints.len();
-    let mut world = Vec::new_in(alloc);
+    let mut world = Scratch::new(alloc);
     for _ in 0..n {
         push(&mut world, [0.0; 16])?;
     }
@@ -920,7 +920,7 @@ fn compute_arm_drop_skin_matrices<'a>(
         *at_mut(&mut world, i)? = transform;
     }
 
-    let mut skin = Vec::new_in(alloc);
+    let mut skin = Scratch::new(alloc);
     for (&transform, joint) in world.iter().zip(joints) {
         let m = mat4_mul(transform, joint.inverse_bind.map(f64::from));
         if m.iter().any(|x| !x.is_finite()) { return Err(Invalid("invalid arm skin matrix")); }

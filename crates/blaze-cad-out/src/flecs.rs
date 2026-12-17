@@ -106,9 +106,9 @@ fn write_prefab<'a>(
 
     // Precompute deterministic mesh indices matching `glb.rs` (for each part: main mesh, then
     // LODs, then collider hulls).
-    let mut main_mesh_idx: Vec<Option<u32>, Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
-    let mut lod_first_idx: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
-    let mut hull_ranges: Vec<(u32, u32), Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
+    let mut main_mesh_idx = crate::work_vec::<Option<u32>>(n, opts.scratch)?;
+    let mut lod_first_idx = crate::work_vec::<u32>(n, opts.scratch)?;
+    let mut hull_ranges = crate::work_vec::<(u32, u32)>(n, opts.scratch)?;
     let mut next_mesh = 0u32;
     for (i, part) in scene.parts.iter().enumerate() {
         let (extra_lods, extra_hulls) = auxiliary(i);
@@ -119,8 +119,8 @@ fn write_prefab<'a>(
         } else {
             None
         };
-        main_mesh_idx.try_push(m).map_err(|r| r.why)?;
-        lod_first_idx.try_push(next_mesh).map_err(|r| r.why)?;
+        with alloc = opts.scratch { main_mesh_idx.try_push(m).map_err(|r| r.why)? };
+        with alloc = opts.scratch { lod_first_idx.try_push(next_mesh).map_err(|r| r.why)? };
         let lods = u32::try_from(part.lods.len()).map_err(|_| FlecsError::IndexOverflow)?;
         next_mesh = next_mesh.checked_add(lods).and_then(|m| m.checked_add(extra_lods)).ok_or(FlecsError::IndexOverflow)?;
         let retained = match part.collider {
@@ -128,7 +128,7 @@ fn write_prefab<'a>(
             Some(Collider::Box { .. } | Collider::Sphere { .. } | Collider::Mesh) | None => 0,
         };
         let count = retained.checked_add(extra_hulls).ok_or(FlecsError::IndexOverflow)?;
-        hull_ranges.try_push((next_mesh, count)).map_err(|r| r.why)?;
+        with alloc = opts.scratch { hull_ranges.try_push((next_mesh, count)).map_err(|r| r.why)? };
         next_mesh = next_mesh.checked_add(count).ok_or(FlecsError::IndexOverflow)?;
     }
 
@@ -206,10 +206,10 @@ fn write_prefab<'a>(
         w.line("cad.MaterialWear: { wear: 0.0, grime: 0.0, wetness: 0.0, dust: 0.0 }");
 
         // Emit root parts and recursively (iteratively via explicit stack — rule 18) their subtrees.
-        let mut stack: Vec<(usize, usize, bool), Alloc<'_>> = Vec::new_in(opts.scratch);
+        let mut stack = crate::work_vec::<(usize, usize, bool)>(0, opts.scratch)?;
         for (i, part) in scene.parts.iter().enumerate().rev() {
             if part.parent.is_none() {
-                stack.try_push((i, 1, false)).map_err(|r| r.why)?;
+                with alloc = opts.scratch { stack.try_push((i, 1, false)).map_err(|r| r.why)? };
             }
         }
         // Earlier-parent order gives a forest with exactly one open and one close per part.
@@ -228,9 +228,9 @@ fn write_prefab<'a>(
             write_part_components(&mut w, scene, part_idx, depth + 1, &opts, &meshes, &plant)?;
 
             // Push closing brace before children so children emit inside this scope.
-            stack.try_push((part_idx, depth, true)).map_err(|r| r.why)?;
+            with alloc = opts.scratch { stack.try_push((part_idx, depth, true)).map_err(|r| r.why)? };
             for &kid in children.get(part_idx).ok_or(FlecsError::IndexOverflow)?.iter().rev() {
-                stack.try_push((idx(kid), depth + 1, false)).map_err(|r| r.why)?;
+                with alloc = opts.scratch { stack.try_push((idx(kid), depth + 1, false)).map_err(|r| r.why)? };
             }
         }
         if !stack.is_empty() {

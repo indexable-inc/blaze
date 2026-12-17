@@ -24,6 +24,7 @@ use blaze_cad_picture::{
 };
 use blaze_math::Aabb3;
 use blaze_own::planted::{NoPlant, Planted, Plants};
+use crate::VecGuard;
 use blaze_own::{Alloc, BTreeSet, Vec};
 use crate::NameKey;
 use blaze_text::{Put, Show, Writes};
@@ -942,8 +943,8 @@ impl GameAsset<'_> {
         scratch: Alloc<'s>,
         colors: bool,
         what: &'static str,
-    ) -> Result<Vec<MeshScenePart<'_>, Alloc<'s>>, ModelError> {
-        let mut scene_parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(scratch);
+    ) -> Result<VecGuard<'s, MeshScenePart<'_>>, ModelError> {
+        let mut scene_parts: VecGuard<'_, MeshScenePart<'_>> = VecGuard::new(scratch);
         scene_parts.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what })?;
         for (i, p) in self.parts.iter().enumerate() {
             scene_parts
@@ -965,11 +966,11 @@ impl GameAsset<'_> {
         &'m self,
         materials: &[Material<'m>],
         scratch: Alloc<'s>,
-    ) -> Result<Option<Vec<Material<'m>, Alloc<'s>>>, ModelError> {
+    ) -> Result<Option<VecGuard<'s, Material<'m>>>, ModelError> {
         if !self.parts.iter().any(|p| p.baked.is_some() || p.baked_role.is_some()) {
             return Ok(None);
         }
-        let mut palette = Vec::new_in(scratch);
+        let mut palette = VecGuard::new(scratch);
         palette.try_extend_from_slice(materials).map_err(|_| ModelError::Alloc { what: "asset materials" })?;
         let mut next = None;
         for p in self.parts.iter() {
@@ -1002,8 +1003,8 @@ impl GameAsset<'_> {
         palette_len: Option<usize>,
         overrides: &[MaterialMaps<'m>],
         scratch: Alloc<'s>,
-    ) -> Result<Vec<MaterialMaps<'m>, Alloc<'s>>, ModelError> {
-        let mut maps = Vec::new_in(scratch);
+    ) -> Result<VecGuard<'s, MaterialMaps<'m>>, ModelError> {
+        let mut maps = VecGuard::new(scratch);
         if let Some(len) = palette_len {
             maps.try_extend_from_slice(overrides).map_err(|_| ModelError::Alloc { what: "preview maps" })?;
             while maps.len() < len {
@@ -1122,8 +1123,8 @@ impl GameAsset<'_> {
         if sockets.iter().any(|ps| for_part(&names, ps.part).is_empty()) {
             return Err(ModelError::Argument { function: "export_flecs_prefab", arg: "sockets", accepted: "an existing part name" });
         }
-        let mut all_sockets: Vec<Socket<'_>, Alloc<'_>> = Vec::new_in(s);
-        let mut sock_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
+        let mut all_sockets: VecGuard<'_, Socket<'_>> = VecGuard::new(s);
+        let mut sock_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
         sock_ranges.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
         let by_part = part_index(sockets, |ps| ps.part, s)?;
         for ep in self.parts.iter() {
@@ -1137,7 +1138,7 @@ impl GameAsset<'_> {
             sock_ranges.try_push((start, all_sockets.len())).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
         }
 
-        let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
+        let mut nodes: VecGuard<'_, blaze_cad_out::Part<'_>> = VecGuard::new(s);
         nodes.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "flecs nodes" })?;
         for (i, ep) in self.parts.iter().enumerate() {
             let (ss, se) = *sock_ranges.get(i).ok_or(MeshError::OutOfRange)?;
@@ -1222,6 +1223,20 @@ pub fn allocate_budgets<'a>(
     min_part_triangles: u32,
     alloc: Alloc<'a>,
 ) -> Result<Vec<u32, Alloc<'a>>, ModelError> {
+    allocate_budgets_in(
+        inputs, total_budget, min_part_triangles, Vec::new_in(alloc), Vec::try_reserve, Vec::try_push,
+    )
+}
+
+// Write directly into the public result or the guarded export scratch buffer.
+fn allocate_budgets_in<V: core::ops::DerefMut<Target = [u32]>>(
+    inputs: &[BudgetInput],
+    total_budget: u32,
+    min_part_triangles: u32,
+    mut out: V,
+    reserve: impl Fn(&mut V, usize) -> Result<(), blaze_own::AllocFailure>,
+    push: impl Fn(&mut V, u32) -> Result<(), blaze_own::Refused<u32>>,
+) -> Result<V, ModelError> {
     let n = inputs.len();
     if u32::try_from(n).is_err() {
         return Err(ModelError::TooManyParts { most: u32::MAX });
@@ -1229,18 +1244,17 @@ pub fn allocate_budgets<'a>(
     if inputs.iter().any(|inp| !inp.weight.is_finite() || inp.weight <= 0.0) {
         return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite and positive" });
     }
-    let mut out: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    out.try_reserve(n).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
+    reserve(&mut out, n).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
 
     let mut fixed_sum = 0u64;
     let mut auto_natural_sum = 0u64;
     for inp in inputs {
         if let Some(cap) = inp.explicit_cap {
             let take = inp.natural_triangles.min(cap);
-            out.try_push(take).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
+            push(&mut out, take).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
             fixed_sum += u64::from(take);
         } else {
-            out.try_push(inp.natural_triangles).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
+            push(&mut out, inp.natural_triangles).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
             auto_natural_sum += u64::from(inp.natural_triangles);
         }
     }
@@ -1259,7 +1273,7 @@ pub fn allocate_budgets<'a>(
     }
     // The sum of the individually rounded-down floors cannot exceed remaining.
     let mut assigned = 0u32;
-    for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
+    for (inp, count) in inputs.iter().zip(out.iter_mut()) {
         if inp.explicit_cap.is_none() {
             let floor = inp.natural_triangles.min(min_part_triangles);
             // Both factors fit in u32, and scaling down cannot exceed the floor.
@@ -1295,7 +1309,7 @@ pub fn allocate_budgets<'a>(
         }
         let mut added_any = false;
         let pool = f64::from(surplus);
-        for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
+        for (inp, count) in inputs.iter().zip(out.iter_mut()) {
             if inp.explicit_cap.is_none() && *count < inp.natural_triangles {
                 let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
@@ -1317,7 +1331,7 @@ pub fn allocate_budgets<'a>(
         }
         if !added_any {
             // Distribute remaining fractional triangles deterministically (+1 each in part order).
-            for (inp, count) in inputs.iter().zip(out.as_mut_slice().iter_mut()) {
+            for (inp, count) in inputs.iter().zip(out.iter_mut()) {
                 if surplus == 0 {
                     break;
                 }
@@ -1337,8 +1351,8 @@ fn part_index<'a, T>(
     items: &[T],
     name: impl Fn(&T) -> Name,
     alloc: Alloc<'a>,
-) -> Result<Vec<(NameKey, usize), Alloc<'a>>, ModelError> {
-    let mut index = Vec::new_in(alloc);
+) -> Result<VecGuard<'a, (NameKey, usize)>, ModelError> {
+    let mut index = VecGuard::new(alloc);
     index.try_reserve(items.len()).map_err(|_| ModelError::Alloc { what: "asset part index" })?;
     for (i, item) in items.iter().enumerate() {
         index.try_push((NameKey(name(item)), i)).map_err(|_| ModelError::Alloc { what: "asset part index" })?;
@@ -1351,7 +1365,7 @@ fn unique_part_index<'a, T>(
     parts: &[T],
     name: impl Fn(&T) -> Name,
     alloc: Alloc<'a>,
-) -> Result<Vec<(NameKey, usize), Alloc<'a>>, ModelError> {
+) -> Result<VecGuard<'a, (NameKey, usize)>, ModelError> {
     let names = part_index(parts, name, alloc)?;
     for pair in names.windows(2) {
         if let [(key, _), (next, _)] = pair {
@@ -1468,13 +1482,13 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         .unwrap_or_else(|| o.preset.default_max_normal_error());
 
     // Stage 1: resolve per-part tessellation settings, per-feature zones, and mesh each part.
-    let mut part_tols: Vec<Length, Alloc<'_>> = Vec::new_in(s);
-    let mut part_grids: Vec<GridSizing, Alloc<'_>> = Vec::new_in(s);
-    let mut part_max_errs: Vec<Option<Length>, Alloc<'_>> = Vec::new_in(s);
-    let mut meshes: Vec<Meshed<'_>, Alloc<'_>> = Vec::new_in(s);
-    let mut part_feats: Vec<FeatureTarget, Alloc<'_>> = Vec::new_in(s);
-    let mut part_zones: Vec<FeatureZone, Alloc<'_>> = Vec::new_in(s);
-    let mut feat_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
+    let mut part_tols: VecGuard<'_, Length> = VecGuard::new(s);
+    let mut part_grids: VecGuard<'_, GridSizing> = VecGuard::new(s);
+    let mut part_max_errs: VecGuard<'_, Option<Length>> = VecGuard::new(s);
+    let mut meshes: VecGuard<'_, Meshed<'_>> = VecGuard::new(s);
+    let mut part_feats: VecGuard<'_, FeatureTarget> = VecGuard::new(s);
+    let mut part_zones: VecGuard<'_, FeatureZone> = VecGuard::new(s);
+    let mut feat_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
     part_tols.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset part tolerances" })?;
     part_grids.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset part grids" })?;
     part_max_errs.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset part ceilings" })?;
@@ -1527,14 +1541,14 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     // Stage 2: Phase-1 decimation (assign per-part multi-material regions first so role borders
     // survive simplification, honor explicit per-part cap, preserve marked feature zones, and
     // eliminate flat/coplanar redundancy).
-    let mut decimated: Vec<Decimated<'_>, Alloc<'_>> = Vec::new_in(s);
-    let mut budget_inputs: Vec<BudgetInput, Alloc<'_>> = Vec::new_in(s);
-    let mut part_has_regions: Vec<bool, Alloc<'_>> = Vec::new_in(s);
+    let mut decimated: VecGuard<'_, Decimated<'_>> = VecGuard::new(s);
+    let mut budget_inputs: VecGuard<'_, BudgetInput> = VecGuard::new(s);
+    let mut part_has_regions: VecGuard<'_, bool> = VecGuard::new(s);
     decimated.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset phase-1 decimation" })?;
     budget_inputs.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset budget inputs" })?;
     part_has_regions.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset region flags" })?;
 
-    let mut reg_buf: Vec<MaterialRegion, Alloc<'_>> = Vec::new_in(s);
+    let mut reg_buf: VecGuard<'_, MaterialRegion> = VecGuard::new(s);
     for (i, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
         let tol = *part_tols.get(i).ok_or(MeshError::OutOfRange)?;
         let cap = part.budget.explicit_cap();
@@ -1581,12 +1595,14 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     // Stage 3: Total-budget allocation and incremental Phase-2 decimation continuing directly from
     // the Phase-1 result (50–100× faster than restarting from raw meshed triangles while
     // keeping a sound triangle-inequality Hausdorff bound and hard-pinning `Pinned` features).
-    let allocated: Option<Vec<u32, Alloc<'_>>> = match o.total_budget {
-        Some(TriangleBudget(total)) => Some(allocate_budgets(&budget_inputs, total, o.min_part_triangles, s)?),
+    let allocated = match o.total_budget {
+        Some(TriangleBudget(total)) => Some(allocate_budgets_in(
+            &budget_inputs, total, o.min_part_triangles, VecGuard::new(s), VecGuard::try_reserve, VecGuard::try_push,
+        )?),
         None => None,
     };
     if let Some(ref alloc_caps) = allocated {
-        let mut stage3_zones: Vec<FeatureZone, Alloc<'_>> = Vec::new_in(s);
+        let mut stage3_zones: VecGuard<'_, FeatureZone> = VecGuard::new(s);
         for (i, current) in decimated.as_mut_slice().iter_mut().enumerate() {
             let cur = current.mesh.view().triangle_count();
             let target_cap = *alloc_caps.get(i).ok_or(MeshError::OutOfRange)?;
@@ -1629,12 +1645,12 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let mut exported_parts: Vec<ExportedPart<'a>, Alloc<'a>> = Vec::new_in(o.alloc);
     exported_parts.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset exported parts" })?;
 
-    let mut ready_lods: Vec<ReadyLod<'_>, Alloc<'_>> = Vec::new_in(s);
-    let mut lod_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
+    let mut ready_lods: VecGuard<'_, ReadyLod<'_>> = VecGuard::new(s);
+    let mut lod_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
     lod_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset lod ranges" })?;
 
-    let mut ready_hulls: Vec<Mesh<'_>, Alloc<'_>> = Vec::new_in(s);
-    let mut hull_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
+    let mut ready_hulls: VecGuard<'_, Mesh<'_>> = VecGuard::new(s);
+    let mut hull_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
     hull_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset hull ranges" })?;
 
     let mut part_reports: Vec<PartReport, Alloc<'a>> = Vec::new_in(o.alloc);
@@ -1655,7 +1671,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     };
     let input_role_count = u32::try_from(o.materials.len()).map_err(|_| too_many_materials)?;
     let mut next_baked_role = input_role_count;
-    let mut part_decals_buf: Vec<Decal<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut part_decals_buf: VecGuard<'_, Decal<'_>> = VecGuard::new(s);
 
     for (i, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
         let part_index = u32::try_from(i).map_err(|_| MeshError::OutOfRange)?;
@@ -1946,8 +1962,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         &ready_lods, &ready_hulls, s, "asset lod views", "asset hull views",
     )?;
 
-    let mut all_sockets: Vec<Socket<'_>, Alloc<'_>> = Vec::new_in(s);
-    let mut sock_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
+    let mut all_sockets: VecGuard<'_, Socket<'_>> = VecGuard::new(s);
+    let mut sock_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
     sock_ranges.try_reserve(exported_parts.len()).map_err(|_| ModelError::Alloc { what: "asset socket ranges" })?;
     for ep in exported_parts.iter() {
         let start = all_sockets.len();
@@ -1960,7 +1976,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         sock_ranges.try_push((start, all_sockets.len())).map_err(|_| ModelError::Alloc { what: "asset socket ranges" })?;
     }
 
-    let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut nodes: VecGuard<'_, blaze_cad_out::Part<'_>> = VecGuard::new(s);
     nodes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset glb nodes" })?;
     for (i, (ep, m)) in exported_parts.iter().zip(meshes.iter()).enumerate() {
         let (ls, le) = *lod_ranges.get(i).ok_or(MeshError::OutOfRange)?;
@@ -1997,10 +2013,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
 
     let has_any_baked = exported_parts.iter().any(|ep| ep.baked.is_some());
     let glb_bytes = if has_any_baked {
-        let mut all_mats: Vec<Material<'_>, Alloc<'_>> = Vec::new_in(s);
-        let mut mat_tex: Vec<MaterialTextures, Alloc<'_>> = Vec::new_in(s);
-        let mut png_images: Vec<&'_ [u8], Alloc<'_>> = Vec::new_in(s);
-        let mut png_alpha = Vec::new_in(s);
+        let mut all_mats: VecGuard<'_, Material<'_>> = VecGuard::new(s);
+        let mut mat_tex: VecGuard<'_, MaterialTextures> = VecGuard::new(s);
+        let mut png_images: VecGuard<'_, &'_ [u8]> = VecGuard::new(s);
+        let mut png_alpha = VecGuard::new(s);
         for &mat in o.materials {
             all_mats.try_push(mat).map_err(|_| ModelError::Alloc { what: "asset materials" })?;
             mat_tex.try_push(MaterialTextures::NONE).map_err(|_| ModelError::Alloc { what: "asset material textures" })?;
@@ -2038,6 +2054,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         glb(&scene, GlbOpts { encoding: o.encoding, up: o.up, limits: o.limits, alloc: o.alloc, scratch: s })
             .map_err(ModelError::Glb)?
     };
+
+    drop(nodes);
 
     let total_budget_u32 = o.total_budget.map(|b| b.0);
     if matches!(total_budget_u32, Some(tb) if total_written > u64::from(tb)) {

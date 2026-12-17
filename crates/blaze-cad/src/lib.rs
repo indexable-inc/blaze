@@ -156,8 +156,84 @@ use blaze_cad_mesh::{CacheError, DecimateError, DecomposeError, HullError, LodEr
 use blaze_cad_out::{GlbError, PngError, StlError, SvgError};
 use blaze_cad_picture::PictureError;
 use blaze_own::planted::{NoPlant, Plants};
-use blaze_own::{Alloc, BTreeSet, Vec};
+use blaze_own::{Alloc, BTreeSet, DropWith, cap::Vec, replace_linear};
 use blaze_units::Length;
+
+use scratch::VecGuard;
+
+mod scratch {
+    use blaze_own::{Alloc, AllocFailure, DropWith, Refused, cap::Vec, replace_linear};
+    use core::ops::{Deref, DerefMut};
+
+    /// Keep the growth and release grant paired across early returns. Only
+    /// expose slices so callers cannot swap buffers between different grants.
+    pub(super) struct VecGuard<'a, T> {
+        values: Vec<T>,
+        alloc: Alloc<'a>,
+    }
+
+    impl<'a, T> VecGuard<'a, T> {
+        pub(super) fn new(alloc: Alloc<'a>) -> Self {
+            Self { values: Vec::new(), alloc }
+        }
+
+        pub(super) fn try_with_capacity(capacity: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+            let values = with alloc = alloc { Vec::try_with_capacity(capacity) }?;
+            Ok(Self { values, alloc })
+        }
+
+        pub(super) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+            with alloc = self.alloc { self.values.try_reserve(additional) }
+        }
+
+        pub(super) fn try_push(&mut self, #[blaze::consumes] value: T) -> Result<(), Refused<T>> {
+            with alloc = self.alloc { self.values.try_push(value) }
+        }
+
+        pub(super) fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocFailure>
+        where
+            T: Clone,
+        {
+            with alloc = self.alloc { self.values.try_extend_from_slice(other) }
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.values.clear();
+        }
+
+        pub(super) fn pop(&mut self) -> Option<T> {
+            self.values.pop()
+        }
+
+        pub(super) fn as_slice(&self) -> &[T] {
+            self.values.as_slice()
+        }
+
+        pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+            self.values.as_mut_slice()
+        }
+    }
+
+    impl<T> Deref for VecGuard<'_, T> {
+        type Target = [T];
+
+        fn deref(&self) -> &[T] {
+            self.as_slice()
+        }
+    }
+
+    impl<T> DerefMut for VecGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut [T] {
+            self.as_mut_slice()
+        }
+    }
+
+    impl<T> Drop for VecGuard<'_, T> {
+        fn drop(&mut self) {
+            replace_linear(&mut self.values, Vec::new()).drop_with(self.alloc);
+        }
+    }
+}
 
 // Truncate a binary64 significand toward zero. Negative values and NaNs map to
 // zero, and a magnitude above the unsigned range saturates at the upper bound.
@@ -392,11 +468,20 @@ impl PartialOrd for NameKey {
 /// keeps which of them are parts, under unique names, and where each sits.
 pub struct Model<'a> {
     graph: Graph<'a, NoPlant>,
-    parts: Vec<Part, Alloc<'a>>,
-    features: Vec<PartFeature, Alloc<'a>>,
+    parts: Vec<Part>,
+    features: Vec<PartFeature>,
     names: BTreeSet<NameKey, Alloc<'a>>,
     feature_names: BTreeSet<(NameKey, NameKey), Alloc<'a>>,
     most_parts: u32,
+}
+
+impl Drop for Model<'_> {
+    fn drop(&mut self) {
+        // Snapshot restoration rebuilds the name sets with this same grant.
+        let alloc = *self.names.allocator();
+        replace_linear(&mut self.parts, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.features, Vec::new()).drop_with(alloc);
+    }
 }
 
 impl<'a> Model<'a> {
@@ -404,8 +489,8 @@ impl<'a> Model<'a> {
     pub fn new(o: ModelOpts<'a>) -> Model<'a> {
         Model {
             graph: Graph::new(blaze_cad_field::GraphOpts { alloc: o.alloc, limits: o.limits }),
-            parts: Vec::new_in(o.alloc),
-            features: Vec::new_in(o.alloc),
+            parts: Vec::new(),
+            features: Vec::new(),
             names: BTreeSet::new_in(o.alloc),
             feature_names: BTreeSet::new_in(o.alloc),
             most_parts: o.most_parts,
@@ -434,9 +519,11 @@ impl<'a> Model<'a> {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
         let part = Part::new(&mut self.graph, o)?;
-        self.parts.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
-        self.names.try_insert(NameKey(name)).map_err(|_| ModelError::Alloc { what: "the model's part names" })?;
-        self.parts.push(part.weaken::<Bound>());
+        with alloc = *self.names.allocator() {
+            self.parts.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
+            self.names.try_insert(NameKey(name)).map_err(|_| ModelError::Alloc { what: "the model's part names" })?;
+            self.parts.push(part.weaken::<Bound>());
+        }
         Ok((PartId(id), part))
     }
 
@@ -491,13 +578,15 @@ impl<'a> Model<'a> {
     pub fn mark_feature(&mut self, id: PartId, target: FeatureTarget) -> Result<(), ModelError> {
         let part_name = self.part(id)?.name;
         asset::validate_feature_target(part_name, &target)?;
-        self.features.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
-        if !self.feature_names.try_insert((NameKey(part_name), NameKey(target.name)))
-            .map_err(|_| ModelError::Alloc { what: "the model's feature names" })?
-        {
-            return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
+        with alloc = *self.names.allocator() {
+            self.features.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+            if !self.feature_names.try_insert((NameKey(part_name), NameKey(target.name)))
+                .map_err(|_| ModelError::Alloc { what: "the model's feature names" })?
+            {
+                return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
+            }
+            self.features.push(PartFeature { part: part_name, target });
         }
-        self.features.push(PartFeature { part: part_name, target });
         Ok(())
     }
 
@@ -553,7 +642,7 @@ impl<'a> Model<'a> {
         if parts.len() > usize::try_from(self.most_parts).unwrap_or(usize::MAX) {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
-        let alloc = *self.parts.allocator();
+        let alloc = *self.names.allocator();
         let mut names = BTreeSet::new_in(alloc);
         let mut feature_names = BTreeSet::new_in(alloc);
         for (i, part) in parts.iter().enumerate() {
@@ -583,16 +672,18 @@ impl<'a> Model<'a> {
             }
         }
         // Reserve both lists before changing either one. A refused rollback leaves the model intact.
-        self.parts
-            .try_reserve(parts.len().saturating_sub(self.parts.len()))
-            .map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
-        self.features
-            .try_reserve(features.len().saturating_sub(self.features.len()))
-            .map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
-        self.parts.clear();
-        self.parts.extend_from_slice(parts);
-        self.features.clear();
-        self.features.extend_from_slice(features);
+        with alloc = alloc {
+            self.parts
+                .try_reserve(parts.len().saturating_sub(self.parts.len()))
+                .map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
+            self.features
+                .try_reserve(features.len().saturating_sub(self.features.len()))
+                .map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+            self.parts.clear();
+            self.parts.extend_from_slice(parts);
+            self.features.clear();
+            self.features.extend_from_slice(features);
+        }
         self.names = names;
         self.feature_names = feature_names;
         Ok(())

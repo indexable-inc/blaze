@@ -58,6 +58,15 @@ mod mesh;
 mod quad;
 mod shade;
 
+/// Keep scratch storage paired with its grant through early returns and unwinding.
+fn work_vec<'a, T: Copy + 'a>(
+    capacity: usize,
+    scratch: Alloc<'a>,
+) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a>, AllocFailure> {
+    let values = with alloc = scratch { cap::Vec::try_with_capacity(capacity) }?;
+    Ok(LinearGuard::new(values, move |v: cap::Vec<T>| v.drop_with(scratch)))
+}
+
 #[inline]
 fn idx(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
@@ -94,7 +103,7 @@ use blaze_cad_field::{EvalError, Lanes, Points, Scratch, Tape, eval_box, eval_gr
 use blaze_cad_out::{Image, PngError, PngKind, PngOpts};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 use blaze_units::{Angle, Length};
 
 use crate::shade::{RGSS_2X2, ShadeContext, resolve_samples, shade_classic_u8, shade_hit_sample, validate_shading};

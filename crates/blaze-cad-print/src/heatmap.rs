@@ -21,7 +21,7 @@ use crate::dfm::{
     boxes_overlap, measure_face_wall_m, mesh_point, overhang_degrees, validate_opts, validate_rotation, wall_severity,
     with_tri_geom, with_triangle_adjacency,
 };
-use crate::{MAX_VERTICES, PrintError, PrintLimits, f64_floor_to_i32, f64_to_u8_clamped, filled, push};
+use crate::{MAX_VERTICES, PrintError, PrintLimits, f64_floor_to_i32, f64_to_u8_clamped, filled, push, work_vec};
 
 /// No detected face issue: emerald green RGBA8.
 pub const COLOR_PASS: [u8; 4] = [46, 204, 113, 255];
@@ -168,7 +168,7 @@ pub fn classify_faces_oriented<'a>(
                     || tmax.y > depth + 1e-7
                     || tmax.z > height + 1e-7;
                 if out_of_vol {
-                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::OutOfVolume))?;
+                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::OutOfVolume)).map_err(|r| r.why)?;
                     continue;
                 }
 
@@ -176,17 +176,17 @@ pub fn classify_faces_oriented<'a>(
                     let [zmin, zmax] = zone.bounds_m();
                     boxes_overlap(tmin, tmax, zmin, zmax)
                 }) {
-                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::ExclusionZone))?;
+                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::ExclusionZone)).map_err(|r| r.why)?;
                     continue;
                 }
 
                 if !opts.material.self_supporting_powder && island {
-                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::FloatingIsland))?;
+                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::FloatingIsland)).map_err(|r| r.why)?;
                     continue;
                 }
 
                 if !opts.material.self_supporting_powder && ceiling {
-                    push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::UnsupportedCeiling))?;
+                    out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::UnsupportedCeiling)).map_err(|r| r.why)?;
                     continue;
                 }
 
@@ -194,7 +194,7 @@ pub fn classify_faces_oriented<'a>(
                 if !opts.material.self_supporting_powder && tmax.z > plate_z && normal.z < 0.0 {
                     let deg = overhang_degrees(normal.z);
                     if deg > max_deg + 10.0 {
-                        push(&mut out, FaceAudit::new(DfmSeverity::Fail, FaceIssue::SevereOverhang))?;
+                        out.try_push(FaceAudit::new(DfmSeverity::Fail, FaceIssue::SevereOverhang)).map_err(|r| r.why)?;
                         continue;
                     }
                     if deg > max_deg + 0.5 {
@@ -211,7 +211,7 @@ pub fn classify_faces_oriented<'a>(
                     }
                 }
 
-                push(&mut out, audit)?;
+                out.try_push(audit).map_err(|r| r.why)?;
             }
 
             Ok(out)
@@ -238,7 +238,7 @@ fn face_colors<'a, T>(
     let mut out = Vec::new_in(alloc);
     out.try_reserve_exact(audits.len())?;
     for a in audits {
-        push(&mut out, color(a.rgba))?;
+        out.try_push(color(a.rgba)).map_err(|r| r.why)?;
     }
     Ok(out)
 }
@@ -314,11 +314,10 @@ pub fn render_heatmap_rgba<'a>(
     let up = fwd.cross(right);
 
     // Transform positions once and measure orthographic projection bounds.
-    let mut cam_pts: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
-    cam_pts.try_reserve_exact(vcount)?;
+    let mut cam_pts = work_vec::<Vec3>(vcount, scratch)?;
     for &p in view.positions() {
         let wp = opts.rotation.apply(mesh_point(p));
-        push(&mut cam_pts, Vec3::new(wp.dot(right), wp.dot(up), wp.dot(fwd)))?;
+        push(scratch, &mut cam_pts, Vec3::new(wp.dot(right), wp.dot(up), wp.dot(fwd)))?;
     }
     // Frame the same indexed surface that the printer places on the plate.
     let mut min_x = f64::INFINITY;
@@ -350,11 +349,11 @@ pub fn render_heatmap_rgba<'a>(
     rgba.try_reserve_exact(npix * 4)?;
     for _ in 0..npix {
         for channel in opts.background {
-            push(&mut rgba, channel)?;
+            rgba.try_push(channel).map_err(|r| r.why)?;
         }
     }
 
-    let mut zbuf: Vec<f64, Alloc<'_>> = filled(npix, f64::NEG_INFINITY, scratch)?;
+    let mut zbuf = filled::<f64>(npix, f64::NEG_INFINITY, scratch)?;
 
     let light_dir = Vec3::new(0.35, 0.55, 0.75).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     let w_i32 = opts.width.saturate::<i32>();

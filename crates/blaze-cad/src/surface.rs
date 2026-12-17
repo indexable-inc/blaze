@@ -34,6 +34,7 @@ use blaze_cad_picture::{MaterialMaps, TextureMap};
 use blaze_deflate::Level;
 use blaze_math::{Aabb3, Vec2, Vec3};
 use blaze_own::planted::Planted;
+use crate::VecGuard;
 use blaze_own::{Alloc, Vec};
 use blaze_units::{Angle, Length};
 
@@ -1673,7 +1674,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     scratch: Alloc<'_>,
 ) -> Result<Mesh<'a>, ModelError> {
     // Pre-compile tapes for any SolidMask or RecessDepth rules once in `scratch`.
-    let mut rule_tapes: Vec<Option<Tape<'_>>, Alloc<'_>> = Vec::new_in(scratch);
+    let mut rule_tapes: VecGuard<'_, Option<Tape<'_>>> = VecGuard::new(scratch);
     rule_tapes
         .try_reserve(regions.len())
         .map_err(|_| ModelError::Alloc { what: "material region tapes" })?;
@@ -1695,8 +1696,8 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
 
     // Only finite local regions admit spatial pruning. A field value need not be an
     // exact distance outside a solid, so keep field and directional predicates global.
-    let mut local = Vec::new_in(scratch);
-    let mut global = Vec::new_in(scratch);
+    let mut local = VecGuard::new(scratch);
+    let mut global = VecGuard::new(scratch);
     for (ri, reg) in regions.iter().enumerate() {
         if let MaterialRule::Region(fr) = reg.rule {
             let b = fr.aabb();
@@ -2227,8 +2228,8 @@ fn filled_rgba<'a>(pixels: usize, fill: [u8; 4], alloc: Alloc<'a>, what: &'stati
 }
 
 /// Allocate a zero-filled `u8` buffer in `alloc`.
-fn filled_u8<'a>(len: usize, alloc: Alloc<'a>, what: &'static str) -> Result<Vec<u8, Alloc<'a>>, ModelError> {
-    let mut v: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+fn filled_u8<'a>(len: usize, alloc: Alloc<'a>, what: &'static str) -> Result<VecGuard<'a, u8>, ModelError> {
+    let mut v: VecGuard<'a, u8> = VecGuard::new(alloc);
     v.try_reserve(len).map_err(|_| ModelError::Alloc { what })?;
     for _ in 0..len {
         v.try_push(0).map_err(|_| ModelError::Alloc { what })?;
@@ -2426,7 +2427,7 @@ pub fn bake_surface_maps<'a>(
     let total_px = usize::try_from(total_px_u64).map_err(|_| ModelError::Alloc { what: "baked texture pixels" })?;
 
     // Pre-parse any SVG decals once in scratch + precompute conservative world AABBs for culling.
-    let mut parsed_svgs: Vec<Option<SvgPath2D<'_>>, Alloc<'_>> = Vec::new_in(s);
+    let mut parsed_svgs: VecGuard<'_, Option<SvgPath2D<'_>>> = VecGuard::new(s);
     parsed_svgs
         .try_reserve(decals.len())
         .map_err(|_| ModelError::Alloc { what: "baked decal SVG paths" })?;
@@ -2445,7 +2446,7 @@ pub fn bake_surface_maps<'a>(
         decals.iter().zip(parsed_svgs.iter()).map(|(dec, path)| decal_world_aabb(dec, path.as_ref())),
         s,
     )?;
-    let mut finish_order = Vec::new_in(s);
+    let mut finish_order = VecGuard::new(s);
     for (index, finish) in finishes.iter().enumerate() {
         finish_order.try_push((finish.role.0, index))
             .map_err(|_| ModelError::Alloc { what: "baked finish index" })?;
@@ -2458,7 +2459,7 @@ pub fn bake_surface_maps<'a>(
     let mut covered = filled_u8(total_px, s, "baked coverage mask")?;
     let mut decal_mask = filled_u8(total_px, s, "baked decal mask")?;
 
-    let mut active_decals: Vec<usize, Alloc<'_>> = Vec::new_in(s);
+    let mut active_decals: VecGuard<'_, usize> = VecGuard::new(s);
     active_decals
         .try_reserve(decals.len())
         .map_err(|_| ModelError::Alloc { what: "baked active decals" })?;

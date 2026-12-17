@@ -60,7 +60,8 @@ use blaze_cad_field::{
 };
 use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, FixedVec, Vec, Xxh64};
+use crate::VecGuard;
+use blaze_own::{Alloc, FixedVec, Xxh64};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
@@ -824,8 +825,8 @@ fn walk_surface<'s, W>(
 ) -> Result<Checked<W>, ModelError> {
     let root = s_tape.aabb();
     let floor = leaf / f64::from(1u32 << SPLIT_LEVELS);
-    let mut frames: Vec<TapeFrame<'_>, Alloc<'_>> = Vec::new_in(scratch);
-    let mut stack: Vec<(Aabb3, bool), Alloc<'_>> = Vec::new_in(scratch);
+    let mut frames: VecGuard<'_, TapeFrame<'_>> = VecGuard::new(scratch);
+    let mut stack: VecGuard<'_, (Aabb3, bool)> = VecGuard::new(scratch);
     stack.try_push((root, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
     let mut samples: u64 = 0;
     let mut open: u64 = 0;
@@ -1037,7 +1038,7 @@ pub(crate) struct PartNode {
     subtree: Aabb3,
 }
 
-pub(crate) fn spatial_index<'a>(boxes: impl Iterator<Item = Aabb3>, alloc: Alloc<'a>) -> Result<Vec<PartNode, Alloc<'a>>, ModelError> {
+pub(crate) fn spatial_index<'a>(boxes: impl Iterator<Item = Aabb3>, alloc: Alloc<'a>) -> Result<VecGuard<'a, PartNode>, ModelError> {
     fn build(nodes: &mut [PartNode]) {
         if nodes.is_empty() {
             return;
@@ -1064,7 +1065,7 @@ pub(crate) fn spatial_index<'a>(boxes: impl Iterator<Item = Aabb3>, alloc: Alloc
         }
     }
 
-    let mut nodes = Vec::new_in(alloc);
+    let mut nodes = VecGuard::new(alloc);
     for (index, bounds) in boxes.enumerate() {
         if bounds.is_empty() {
             return Err(ModelError::EmptySolid { function: "spatial_index", arg: "bounds" });
@@ -1127,7 +1128,7 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
     let s = o.scratch;
     let n = parts.len();
     u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
-    let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::new(s);
 
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, s)?;
@@ -1158,7 +1159,7 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
     let mut first_unknown: Option<Unsettled> = None;
 
     let tree = spatial_index(tapes.iter().map(|t| t.aabb()), s)?;
-    let mut candidates = Vec::new_in(s);
+    let mut candidates = VecGuard::new(s);
     let part_id = |i: usize| u32::try_from(i).map_err(|_| ModelError::TooManyParts { most: u32::MAX });
     for (i, (part, tape)) in parts.iter().zip(tapes.iter()).enumerate() {
         candidates.clear();
@@ -1261,8 +1262,8 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
     }
     let tol = o.tolerance.as_m();
     let mut sc = Scratch::new(o.scratch);
-    let mut frames: Vec<TapeFrame<'_>, Alloc<'_>> = Vec::new_in(o.scratch);
-    let mut stack: Vec<Aabb3, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut frames: VecGuard<'_, TapeFrame<'_>> = VecGuard::new(o.scratch);
+    let mut stack: VecGuard<'_, Aabb3> = VecGuard::new(o.scratch);
     push(&mut stack, root)?;
     let mut boxes: u64 = 0;
     let mut points: u64 = 0;
@@ -1349,7 +1350,7 @@ const INVALID_HEAP: ModelError = ModelError::Argument {
     function: "min_along", arg: "heap", accepted: "a complete binary heap",
 };
 
-fn min_heap_push(h: &mut Vec<MinNode, Alloc<'_>>, node: MinNode) -> Result<(), ModelError> {
+fn min_heap_push(h: &mut VecGuard<'_, MinNode>, node: MinNode) -> Result<(), ModelError> {
     let mut i = h.len();
     h.try_push(node).map_err(|_| ModelError::Alloc { what: "a check's extent heap" })?;
     while i > 0 {
@@ -1365,7 +1366,7 @@ fn min_heap_push(h: &mut Vec<MinNode, Alloc<'_>>, node: MinNode) -> Result<(), M
     Ok(())
 }
 
-fn min_heap_pop(h: &mut Vec<MinNode, Alloc<'_>>) -> Result<Option<MinNode>, ModelError> {
+fn min_heap_pop(h: &mut VecGuard<'_, MinNode>) -> Result<Option<MinNode>, ModelError> {
     let Some(last) = h.pop() else { return Ok(None) };
     let Some(&top) = h.first() else { return Ok(Some(last)) };
     let mut i = 0;
@@ -1406,7 +1407,7 @@ fn min_along(
     sc: &mut Scratch<'_>,
     scratch: Alloc<'_>,
 ) -> Result<MinExtent, ModelError> {
-    let mut heap: Vec<MinNode, Alloc<'_>> = Vec::new_in(scratch);
+    let mut heap: VecGuard<'_, MinNode> = VecGuard::new(scratch);
     min_heap_push(&mut heap, MinNode { lb: box_dot(root.lo, root.hi, u), side: root.longest_side(), b: root })?;
     let mut ub = f64::INFINITY;
     while let Some(node) = min_heap_pop(&mut heap)? {
@@ -1789,7 +1790,7 @@ pub fn draft_angle_check_planted<K: Ex, P: Planted<CadPlant>>(
 
 // ---- common helpers ----------------------------------------------------------------------
 
-fn push(stack: &mut Vec<Aabb3, Alloc<'_>>, b: Aabb3) -> Result<(), ModelError> {
+fn push(stack: &mut VecGuard<'_, Aabb3>, b: Aabb3) -> Result<(), ModelError> {
     stack.try_push(b).map_err(|_| ModelError::Alloc { what: "a check's box stack" })
 }
 

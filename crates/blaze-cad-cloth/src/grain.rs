@@ -184,7 +184,7 @@ pub fn set_garment_texture_uv_transform(
     // Mark all selected vertices in one triangle pass. Validate the transformed values
     // before writing so overflow cannot leave a partially transformed panel.
     let n = garment.uvs.len();
-    let mut bits = Vec::new_in(*garment.uvs.allocator());
+    let mut bits = crate::Scratch::new(*garment.uvs.allocator());
     if let Some(target) = panel_name {
         if n > crate::MAX_ELEMENTS {
             return Err(ClothError::Invalid("UV selection vertex limit"));
@@ -519,8 +519,8 @@ pub fn relax_compression_zones<'a>(
         b: u32,
         rest_len: f64,
     }
-    let mut raw_edges = Vec::new_in(opts.scratch);
-    let mut is_soft_root = Vec::new_in(opts.scratch);
+    let mut raw_edges = crate::Scratch::new(opts.scratch);
+    let mut is_soft_root = crate::Scratch::new(opts.scratch);
     for _ in 0..n_verts {
         push(&mut is_soft_root, false)?;
     }
@@ -553,7 +553,7 @@ pub fn relax_compression_zones<'a>(
     // Multiple panel edges can weld to one pair. Fix the floating-point summation order.
     raw_edges.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then_with(|| x.2.total_cmp(&y.2)));
 
-    let mut edges = Vec::new_in(opts.scratch);
+    let mut edges = crate::Scratch::new(opts.scratch);
     let mut sorted = raw_edges.iter().copied().peekable();
     while let Some((lo, hi, mut rl_sum)) = sorted.next() {
         // At most three edges per triangle and MAX_ELEMENTS triangles.
@@ -589,7 +589,7 @@ pub fn relax_compression_zones<'a>(
         neighbor_sum: Vec3::ZERO,
         neighbors: 0,
     };
-    let mut gathered = Vec::new_in(opts.scratch);
+    let mut gathered = crate::Scratch::new(opts.scratch);
     for _ in 0..n_verts {
         push(&mut gathered, empty)?;
     }

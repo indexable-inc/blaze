@@ -4,34 +4,30 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, Vec, cap};
 use blaze_text::{Put, Writes};
 
 pub(crate) struct Bytes<'a> {
     buf: Vec<u8, Alloc<'a>>,
-    failed: Option<AllocFailure>,
+    status: Result<(), AllocFailure>,
 }
 
 impl<'a> Bytes<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> Bytes<'a> {
-        Bytes { buf: Vec::new_in(alloc), failed: None }
+        Bytes { buf: Vec::new_in(alloc), status: Ok(()) }
     }
 
     /// `bytes` at the end, unless an earlier write was refused.
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        if self.failed.is_none() {
-            if let Err(e) = self.buf.try_extend_from_slice(bytes) {
-                self.failed = Some(e);
-            }
+        if self.status.is_ok() {
+            self.status = self.buf.try_extend_from_slice(bytes);
         }
     }
 
     /// The bytes, or the first refusal.
     pub(crate) fn finish(self) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
-        match self.failed {
-            Some(e) => Err(e),
-            None => Ok(self.buf),
-        }
+        self.status?;
+        Ok(self.buf)
     }
 }
 
@@ -42,13 +38,39 @@ impl Put for Bytes<'_> {
     }
 }
 
+/// Borrow the writer's guarded buffer for the duration of a text pass.
+pub(crate) struct ScratchBytes<'b, 's> {
+    buf: &'b mut cap::Vec<u8>,
+    alloc: Alloc<'s>,
+    status: Result<(), AllocFailure>,
+}
+
+impl<'b, 's> ScratchBytes<'b, 's> {
+    pub(crate) fn new(buf: &'b mut cap::Vec<u8>, alloc: Alloc<'s>) -> Self {
+        Self { buf, alloc, status: Ok(()) }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), AllocFailure> {
+        self.status
+    }
+}
+
+impl Put for ScratchBytes<'_, '_> {
+    #[inline]
+    fn put_str(&mut self, text: &str) {
+        if self.status.is_ok() {
+            self.status = with alloc = self.alloc { self.buf.try_extend_from_slice(text.as_bytes()) };
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn canon(x: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x }
 }
 
 /// Write XML 1.0 text, replacing disallowed characters with spaces.
-pub(crate) fn xml_escape(text: &str, out: &mut Bytes<'_>) {
+pub(crate) fn xml_escape(text: &str, out: &mut impl Put) {
     for c in text.chars() {
         let escaped = match c {
             '&' => "&amp;",

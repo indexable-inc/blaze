@@ -149,28 +149,28 @@ pub fn blueprint<'a>(
 
     // Compute per-triangle unit normals.
     let n_tris = view.triangle_count();
-    let mut tri_normals: Vec<D3, Alloc<'_>> = Vec::try_with_capacity_in(idx(n_tris), s)?;
+    let mut tri_normals = crate::work_vec::<D3>(idx(n_tris), s)?;
     let edge_count = idx(n_tris).checked_mul(3).ok_or(BlueprintError::CountOverflow)?;
-    let mut half_edges: Vec<HalfEdge, Alloc<'_>> = Vec::try_with_capacity_in(edge_count, s)?;
+    let mut half_edges = crate::work_vec::<HalfEdge>(edge_count, s)?;
     for t in 0..n_tris {
         let [a, b, c] = view.corners(TriId(t)).map(wide);
         let n = unit(tri_normal(a, b, c))
             .ok_or(BlueprintError::DegenerateTriangle { triangle: t })?;
-        tri_normals.try_push(n).map_err(|r| r.why)?;
+        with alloc = s { tri_normals.try_push(n) }.map_err(|r| r.why)?;
         let &[i, j, k] = view.triangles().get(idx(t)).ok_or(BlueprintError::CountOverflow)?;
         let spot = |v| spot_of.get(idx(v)).copied().ok_or(BlueprintError::CountOverflow);
         let (s0, s1, s2) = (spot(i)?, spot(j)?, spot(k)?);
         for &(a, b) in &[(s0, s1), (s1, s2), (s2, s0)] {
             if a != b {
                 let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                half_edges.try_push(HalfEdge { lo, hi, tri: t }).map_err(|r| r.why)?;
+                with alloc = s { half_edges.try_push(HalfEdge { lo, hi, tri: t }) }.map_err(|r| r.why)?;
             }
         }
     }
     half_edges.sort_unstable();
 
     // Collapse half-edge runs into unique geometric edges with their incident triangles.
-    let mut geom_edges: Vec<GeomEdge, Alloc<'_>> = Vec::new_in(s);
+    let mut geom_edges = crate::work_vec::<GeomEdge>(0, s)?;
     let mut edges = half_edges.iter().peekable();
     while let Some(&HalfEdge { lo, hi, tri: t0 }) = edges.next() {
         let mut t1 = None;
@@ -179,7 +179,7 @@ pub fn blueprint<'a>(
         }
         let lo = *spots.first.get(idx(lo)).ok_or(BlueprintError::CountOverflow)?;
         let hi = *spots.first.get(idx(hi)).ok_or(BlueprintError::CountOverflow)?;
-        geom_edges.try_push(GeomEdge { lo, hi, t0, t1 }).map_err(|r| r.why)?;
+        with alloc = s { geom_edges.try_push(GeomEdge { lo, hi, t0, t1 }) }.map_err(|r| r.why)?;
     }
 
     // 2. Define the 4 canonical views and compute shared orthogonal scale.
@@ -294,7 +294,7 @@ pub fn blueprint<'a>(
     out.str("  </g>\n");
 
     // Reusable scratch buffer for projected segments.
-    let mut segs: Vec<ProjSeg, Alloc<'_>> = Vec::new_in(s);
+    let mut segs = crate::work_vec::<ProjSeg>(0, s)?;
     let unit_scale = opts.unit.length_scale();
     let unit_str = opts.unit.unit_str();
     let dec = opts.unit.decimals();
@@ -322,6 +322,7 @@ pub fn blueprint<'a>(
             &geometry,
             dims.map(|(u, v)| (u * unit_scale, v * unit_scale, unit_str, dec)),
             &mut segs,
+            s,
         )?;
     }
 
@@ -551,7 +552,8 @@ fn emit_view(
     scale: f64,
     geometry: &ViewGeometry<'_>,
     dims: Option<(f64, f64, &str, usize)>,
-    segs: &mut Vec<ProjSeg, Alloc<'_>>,
+    segs: &mut blaze_own::cap::Vec<ProjSeg>,
+    s: Alloc<'_>,
 ) -> Result<(), BlueprintError> {
     segs.clear();
     let cx = spec.box_x + spec.box_w * 0.5 - if dims.is_some() { 18.0 } else { 0.0 };
@@ -593,7 +595,7 @@ fn emit_view(
         if dx * dx + dy * dy < 1e-4 {
             continue;
         }
-        segs.try_push(ProjSeg::canonical(is_visible, x1, y1, x2, y2)).map_err(|r| r.why)?;
+        with alloc = s { segs.try_push(ProjSeg::canonical(is_visible, x1, y1, x2, y2)) }.map_err(|r| r.why)?;
     }
 
     segs.sort_unstable_by(|a, b| a.cmp_canon(b));

@@ -101,8 +101,8 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     let tris = view.triangles();
     let spots = spots(view.positions(), scratch)?;
     let spot = &spots.of_vertex;
-    let mut face: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), scratch)?;
-    let mut unit_face: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), scratch)?;
+    let mut face: V<'_, D3> = V::try_with_capacity_in(tris.len(), scratch)?;
+    let mut unit_face: V<'_, D3> = V::try_with_capacity_in(tris.len(), scratch)?;
     for t in 0..view.triangle_count() {
         let n = area_vector(view, TriId(t))?;
         let Some(u) = unit(n) else {
@@ -111,7 +111,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
         push(&mut face, n)?;
         push(&mut unit_face, u)?;
     }
-    let mut marked: V<'_, (u32, u32)> = Vec::try_with_capacity_in(view.creases().len(), scratch)?;
+    let mut marked: V<'_, (u32, u32)> = V::try_with_capacity_in(view.creases().len(), scratch)?;
     for edge in view.creases() {
         let (a, b) = (item(spot, edge.lo().index())?, item(spot, edge.hi().index())?);
         push(&mut marked, if a <= b { (a, b) } else { (b, a) })?;
@@ -140,7 +140,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     }
     // Each group's area-weighted normal sum, kept at the group's root corner.
     let mut sum = filled(at(corners), [0.0f64; 3], scratch)?;
-    let mut keys: V<'_, (u32, u32, u32)> = Vec::try_with_capacity_in(at(corners), scratch)?;
+    let mut keys: V<'_, (u32, u32, u32)> = V::try_with_capacity_in(at(corners), scratch)?;
     for (t, tri) in tris.iter().enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             let corner = len32(t * 3 + k);

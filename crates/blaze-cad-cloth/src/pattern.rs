@@ -18,7 +18,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
 use blaze_units::Length;
 
-use crate::{BytePut, MAX_ELEMENTS};
+use crate::{BytePut, MAX_ELEMENTS, Scratch};
 use crate::fabric::Fabric;
 use crate::grain::FabricGrain;
 
@@ -440,8 +440,8 @@ impl<'a> PanelSpec<'a> {
     }
 
     /// Walk subedges once, recording a shared endpoint only on the preceding edge.
-    pub(crate) fn sample_side<'s>(&self, side: Side, alloc: Alloc<'s>) -> Result<Vec<Vec2, Alloc<'s>>, AllocFailure> {
-        let mut points = Vec::new_in(alloc);
+    pub(crate) fn sample_side<'s>(&self, side: Side, alloc: Alloc<'s>) -> Result<Scratch<'s, Vec2>, AllocFailure> {
+        let mut points = Scratch::new(alloc);
         // Count the endpoint in the same u32 domain as grid vertices. A saturated
         // segment total cannot represent a full side, even on a 64-bit host.
         let count = self.side_segments(side);
@@ -591,8 +591,8 @@ pub enum SeamEaseFinding {
 
 /// Resolve names once for bulk operations. Panel indices refer to the unfiltered pattern set.
 pub(crate) struct PatternIndex<'a> {
-    panels: Vec<(&'static str, usize), Alloc<'a>>,
-    edges: Vec<((usize, &'static str), Side, u32, &'a SubEdge), Alloc<'a>>,
+    panels: Scratch<'a, (&'static str, usize)>,
+    edges: Scratch<'a, ((usize, &'static str), Side, u32, &'a SubEdge)>,
 }
 
 impl<'a> PatternIndex<'a> {
@@ -602,7 +602,7 @@ impl<'a> PatternIndex<'a> {
                 what: "pattern panels", len: 0, additional: patterns.panels.len(),
             }));
         }
-        let mut index = Self { panels: Vec::new_in(alloc), edges: Vec::new_in(alloc) };
+        let mut index = Self { panels: Scratch::new(alloc), edges: Scratch::new(alloc) };
         for (i, panel) in patterns.panels.iter().enumerate() {
             crate::push(&mut index.panels, (panel.name, i)).map_err(SeamEaseFinding::Alloc)?;
             for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
@@ -701,7 +701,7 @@ pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding>
     Ok(())
 }
 
-impl BytePut<'_> {
+impl BytePut<Vec<u8, Alloc<'_>>> {
     fn push_f64(&mut self, v: f64) {
         if self.failed.is_some() {
             return;
@@ -789,7 +789,7 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
 
         out.push_str("<path d=\"");
         let mut first = true;
-        let emit_pt = |p: Vec2, is_first: &mut bool, o: &mut BytePut<'a>| {
+        let emit_pt = |p: Vec2, is_first: &mut bool, o: &mut BytePut<Vec<u8, Alloc<'a>>>| {
             let x = ox + (p.x - cu) * scale;
             let y = oy - (p.y - cv) * scale;
             o.push_str(if *is_first { "M " } else { "L " });

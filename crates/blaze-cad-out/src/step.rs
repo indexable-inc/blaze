@@ -260,13 +260,13 @@ fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) ->
     let world_axis = w.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
 
     // 3. Emit each solid body.
-    let mut solid_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(shapes.len(), opts.scratch)?;
+    let mut solid_ids = crate::work_vec::<u64>(shapes.len(), opts.scratch)?;
     for (shape_idx, item) in shapes.iter().enumerate() {
         let label = if item.name.is_empty() { product_name } else { item.name };
         match item.shape {
             StepShape::Analytic(prim) => {
                 let solid_id = emit_primitive(&mut w, shape_idx, label, prim)?;
-                solid_ids.try_push(solid_id).map_err(|r| r.why)?;
+                with alloc = opts.scratch { solid_ids.try_push(solid_id) }.map_err(|r| r.why)?;
             }
             StepShape::Mesh(mesh) => emit_verified_mesh(&mut w, shape_idx, label, mesh, opts.scratch, &mut solid_ids)?,
         }
@@ -841,7 +841,7 @@ fn emit_verified_mesh(
     name: &str,
     mesh: &Verified<'_>,
     scratch: Alloc<'_>,
-    solid_ids: &mut Vec<u64, Alloc<'_>>,
+    solid_ids: &mut blaze_own::cap::Vec<u64>,
 ) -> Result<(), StepError> {
     let view = mesh.view();
     let spots = mesh.spots(scratch)?;
@@ -858,7 +858,7 @@ fn emit_verified_mesh(
     let n_tris = view.triangle_count();
 
     // 1. Share VERTEX_POINT and EDGE_CURVE across shading seams exactly as the verifier does.
-    let mut vert_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(spots.first.len(), scratch)?;
+    let mut vert_ids = crate::work_vec::<u64>(spots.first.len(), scratch)?;
     for &vertex in spots.first.iter() {
         let pm = position(vertex)?;
         let scaled = scale(pm, w.scale);
@@ -866,25 +866,25 @@ fn emit_verified_mesh(
             return Err(StepError::DegenerateFace { shape, triangle: 0 });
         }
         let vp = w.emit_vertex(pm);
-        vert_ids.try_push(vp).map_err(|r| r.why)?;
+        with alloc = scratch { vert_ids.try_push(vp) }.map_err(|r| r.why)?;
     }
 
     // 2. Collect and deduplicate undirected mesh edges deterministically via sort.
     let n_tris_usize = idx(n_tris);
     let edge_count = n_tris_usize.checked_mul(3).ok_or(StepError::CountOverflow)?;
-    let mut edges_key: Vec<UndirEdge, Alloc<'_>> = Vec::try_with_capacity_in(edge_count, scratch)?;
+    let mut edges_key = crate::work_vec::<UndirEdge>(edge_count, scratch)?;
     for t in 0..n_tris {
         let [a, b, c] = triangle(t)?;
         for &(a, b) in &[(a, b), (b, c), (c, a)] {
             let (key, _) = UndirEdge::new(a, b);
-            edges_key.try_push(key).map_err(|r| r.why)?;
+            with alloc = scratch { edges_key.try_push(key) }.map_err(|r| r.why)?;
         }
     }
     edges_key.sort_unstable();
     edges_key.dedup();
 
     // 3. Emit one LINE + EDGE_CURVE per unique undirected edge.
-    let mut edge_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(edges_key.len(), scratch)?;
+    let mut edge_ids = crate::work_vec::<u64>(edges_key.len(), scratch)?;
     for &e in edges_key.iter() {
         let p0 = point(e.lo)?;
         let p1 = point(e.hi)?;
@@ -893,16 +893,31 @@ fn emit_verified_mesh(
         let ec = w
             .emit_line_edge(p0, p1, v0, v1)
             .ok_or(StepError::DegenerateFace { shape, triangle: 0 })?;
-        edge_ids.try_push(ec).map_err(|r| r.why)?;
+        with alloc = scratch { edge_ids.try_push(ec) }.map_err(|r| r.why)?;
     }
 
     // 4. A CLOSED_SHELL must be connected. Split only when the proof
     // identifies multiple components, retaining triangle order within each.
     let count = mesh.proof().components();
     let components = if count > 1 { Some(blaze_cad_mesh::components(&view, scratch)?) } else { None };
-    let mut shells: Vec<Vec<u64, Alloc<'_>>, Alloc<'_>> = Vec::try_with_capacity_in(idx(count), scratch)?;
-    for _ in 0..count {
-        shells.try_push(Vec::new_in(scratch)).map_err(|r| r.why)?;
+    // Prefix sums give each shell its own range in one face buffer. As we
+    // append in triangle order, the write cursors become exclusive ends.
+    let mut cursors = crate::work_vec::<usize>(idx(count), scratch)?;
+    let mut faces = crate::work_vec::<u64>(n_tris_usize, scratch)?;
+    with alloc = scratch {
+        cursors.try_resize(idx(count), 0)?;
+        faces.try_resize(n_tris_usize, 0)?;
+    }
+    if let Some(c) = &components {
+        for &shell in c.of_triangle.iter() {
+            *cursors.get_mut(idx(shell)).ok_or(StepError::CountOverflow)? += 1;
+        }
+        let mut start = 0;
+        for cursor in cursors.iter_mut() {
+            let len = *cursor;
+            *cursor = start;
+            start += len;
+        }
     }
     for t in 0..n_tris {
         let [a, b, c] = triangle(t)?;
@@ -929,12 +944,16 @@ fn emit_verified_mesh(
             Some(c) => idx(*c.of_triangle.get(idx(t)).ok_or(StepError::CountOverflow)?),
             None => 0,
         };
-        let faces = shells.get_mut(shell).ok_or(StepError::CountOverflow)?;
-        faces.try_push(face).map_err(|r| r.why)?;
+        let cursor = cursors.get_mut(shell).ok_or(StepError::CountOverflow)?;
+        *faces.get_mut(*cursor).ok_or(StepError::CountOverflow)? = face;
+        *cursor += 1;
     }
 
-    for faces in shells.iter() {
-        solid_ids.try_push(w.emit_solid(name, faces)).map_err(|r| r.why)?;
+    let mut start = 0;
+    for &end in cursors.iter() {
+        let shell = faces.get(start..end).ok_or(StepError::CountOverflow)?;
+        with alloc = scratch { solid_ids.try_push(w.emit_solid(name, shell)) }.map_err(|r| r.why)?;
+        start = end;
     }
     Ok(())
 }

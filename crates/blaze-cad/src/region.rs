@@ -20,6 +20,7 @@ use blaze_cad_field::{
 use blaze_cad_mesh::{FeatureProtect, FeatureRegion, RedistanceOpts, solve_redistance};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
+use crate::VecGuard;
 use blaze_own::{Alloc, Vec};
 use blaze_units::{Angle, Length, Plain};
 
@@ -865,7 +866,7 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
         | SweepCrossSection::VGroove => 0,
     };
 
-    let mut frames: Vec<SweepFrame, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut frames: VecGuard<'_, SweepFrame> = VecGuard::new(o.scratch);
     frames
         .try_reserve(curve.points.len())
         .map_err(|_| ModelError::Alloc { what: "surface sweep frames" })?;
@@ -1087,7 +1088,7 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
 
     let boundary_tape = compile(g, eroded_local.id(), CompileOpts { alloc: o.scratch, detail: Detail::Shape, .. })?;
     let proj_h = checked_nm(o.projection_depth.as_nm().checked_mul(2))?;
-    let mut elements: Vec<Solid<Bound>, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut elements: VecGuard<'_, Solid<Bound>> = VecGuard::new(o.scratch);
 
     match o.pattern {
         SurfacePattern::Ribs { pitch, width, angle, .. } | SurfacePattern::Knurl { pitch, width, angle, .. } => {
@@ -1635,7 +1636,7 @@ fn append_rib_family<P: Planted<CadPlant>>(
     proj_h: Length,
     angle: Angle,
     trim: TrimMode,
-    elements: &mut Vec<Solid<Bound>, Alloc<'_>>,
+    elements: &mut VecGuard<'_, Solid<Bound>>,
     sc: &mut Scratch<'_>,
 ) -> Result<(), ModelError> {
     let [u0, v0, u1, v1] = uv_bounds;
@@ -1754,7 +1755,7 @@ fn push_complete_rib<P: Planted<CadPlant>>(
     width: Length,
     proj_h: Length,
     rot: &Placement,
-    elements: &mut Vec<Solid<Bound>, Alloc<'_>>,
+    elements: &mut VecGuard<'_, Solid<Bound>>,
 ) -> Result<(), ModelError> {
     let len_m = t_end - t_start;
     if len_m < width.as_m() {

@@ -24,7 +24,7 @@ use crate::detail::GarmentMesh;
 use crate::gltf_io::LoadedGlb;
 use crate::pose_sweep::{JointRot, rifle_aim_rotations};
 use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, blended_mat4, invert_affine_point, mul_point, pose_joints};
-use crate::{at, at_mut, push, trunc_i64};
+use crate::{Scratch, at, at_mut, push, trunc_i64};
 
 /// Canonical gameplay articulation poses used to generate pose-space corrective morph targets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,7 +79,7 @@ fn pose_head<'a>(
     body: &LoadedGlb<'_>,
     head: &LoadedGlb<'_>,
     posed: &PosedMannequin<'_>,
-    out: &mut Vec<Vec3, Alloc<'a>>,
+    out: &mut Scratch<'a, Vec3>,
 ) -> Result<(), ClothError> {
     let rigid = if !head.positions.is_empty() && head.joints_0.is_empty() {
         let j = body.joints.iter().position(|j| j.name.as_slice() == b"head")
@@ -179,8 +179,8 @@ pub fn compute_psd_corrective_deltas<'a>(
 
     // Build COMPLETE posed body + POSED head/neck collider (skinning `head_glb` with the exact
     // same `posed.skin_mats` so cheek-weld neck tilt & head turn are physically collided!).
-    let mut col_pos = Vec::new_in(scratch);
-    let mut col_tris = Vec::new_in(scratch);
+    let mut col_pos = Scratch::new(scratch);
+    let mut col_tris = Scratch::new(scratch);
     for &p in posed.positions.iter() {
         push(&mut col_pos, p)?;
     }
@@ -198,8 +198,8 @@ pub fn compute_psd_corrective_deltas<'a>(
     //    - `is_cloth_root`: belongs to soft-cloth shell (`tri_layer <= 2`) with `rigid_anchor.is_none()`.
     //    - `is_patch_root`: stitched surface patch (`tri_layer == 3`, e.g., yoke/epaulette/pockets)
     //      with `rigid_anchor.is_none()`; follows its host soft cloth smoothly after XPBD relaxation!
-    let mut in_cloth_layer = Vec::new_in(scratch);
-    let mut in_patch_layer = Vec::new_in(scratch);
+    let mut in_cloth_layer = Scratch::new(scratch);
+    let mut in_patch_layer = Scratch::new(scratch);
     for _ in 0..n_verts {
         push(&mut in_cloth_layer, false)?;
         push(&mut in_patch_layer, false)?;
@@ -213,12 +213,12 @@ pub fn compute_psd_corrective_deltas<'a>(
 
     // Skin garment into target pose via exact LBS on canonical welded roots (`weld_rep`)
     // so PSD morph deltas stay bit-for-bit identical across every UV-split sewn seam!
-    let mut posed_pos = Vec::new_in(scratch);
-    let mut prev_pos = Vec::new_in(scratch);
-    let mut lbs_pos = Vec::new_in(scratch);
-    let mut vert_mats = Vec::new_in(scratch);
-    let mut is_cloth_root = Vec::new_in(scratch);
-    let mut is_patch_root = Vec::new_in(scratch);
+    let mut posed_pos = Scratch::new(scratch);
+    let mut prev_pos = Scratch::new(scratch);
+    let mut lbs_pos = Scratch::new(scratch);
+    let mut vert_mats = Scratch::new(scratch);
+    let mut is_cloth_root = Scratch::new(scratch);
+    let mut is_patch_root = Scratch::new(scratch);
     for i in 0..n_verts {
         let r = idx(bind_garment.weld_of(u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?));
         let m = blended_mat4(at(&weights.joints_0, r)?, at(&weights.weights_0, r)?, &posed.skin_mats)?;
@@ -242,7 +242,7 @@ pub fn compute_psd_corrective_deltas<'a>(
         b: u32,
         rest_len: f64,
     }
-    let mut tri_edges = Vec::new_in(scratch);
+    let mut tri_edges = Scratch::new(scratch);
     for (&[a, b, c], &layer) in bind_garment.triangles.iter().zip(bind_garment.tri_layer.iter()) {
         if layer > 2 {
             continue;
@@ -259,8 +259,8 @@ pub fn compute_psd_corrective_deltas<'a>(
     }
     tri_edges.sort_unstable();
 
-    let mut edges = Vec::new_in(scratch);
-    let mut bend_edges = Vec::new_in(scratch);
+    let mut edges = Scratch::new(scratch);
+    let mut bend_edges = Scratch::new(scratch);
     let mut sorted = tri_edges.iter().copied().peekable();
     while let Some((lo, hi, opp0)) = sorted.next() {
         let same_edge = |&(a, b, _): &(u32, u32, u32)| (a, b) == (lo, hi);
@@ -294,10 +294,10 @@ pub fn compute_psd_corrective_deltas<'a>(
     let max_delta = 0.055;
 
     let mut initial_pen = 0u32;
-    let mut motion_zone = Vec::new_in(scratch);
-    let mut signed_dist = Vec::new_in(scratch);
-    let mut sum_pos = Vec::new_in(scratch);
-    let mut cnt = Vec::new_in(scratch);
+    let mut motion_zone = Scratch::new(scratch);
+    let mut signed_dist = Scratch::new(scratch);
+    let mut sum_pos = Scratch::new(scratch);
+    let mut cnt = Scratch::new(scratch);
     for i in 0..n_verts {
         let mut act = 0.0f64;
         let mut sd = 1.0f64;
@@ -514,7 +514,7 @@ pub fn compute_psd_corrective_deltas<'a>(
 
     // 6. Compute exact inverse-LBS bind-pose deltas on canonical cloth roots (clamped to `max_delta`).
     let mut rem_pen = 0u32;
-    let mut root_deltas = Vec::new_in(scratch);
+    let mut root_deltas = Scratch::new(scratch);
     let mut active_verts = 0u32;
     let mut max_delta_m = 0.0f64;
 
@@ -558,7 +558,7 @@ pub fn compute_psd_corrective_deltas<'a>(
         };
         Ok((coordinate(p.x)?, coordinate(p.y)?, coordinate(p.z)?))
     };
-    let mut cloth_grid = Vec::new_in(scratch);
+    let mut cloth_grid = Scratch::new(scratch);
     for i in 0..n_verts {
         if at(&is_cloth_root, i)? {
             let id = u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?;
@@ -668,7 +668,7 @@ pub fn verify_posed_collar_clearance(
     check_skin(bind_garment.positions.len(), &weights.joints_0, &weights.weights_0, body_glb.joints.len())
         .map_err(clearance_failure)?;
     let posed = pose_body_canonical(body_glb, pose, scratch).map_err(clearance_failure)?;
-    let mut head_pos = Vec::new_in(scratch);
+    let mut head_pos = Scratch::new(scratch);
     pose_head(body_glb, head_glb, &posed, &mut head_pos).map_err(clearance_failure)?;
     let head_col = MeshCollider::build(&head_pos, &head_glb.triangles, false, scratch).map_err(clearance_failure)?;
 

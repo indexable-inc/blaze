@@ -33,6 +33,7 @@ use blaze_cad_picture::{
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
+use crate::VecGuard;
 use blaze_own::{Alloc, Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
@@ -455,7 +456,7 @@ pub fn check_camera_fidelity_planted<'a>(
     let lin = placement.linear();
 
     // Validate cameras up front.
-    let mut frames: Vec<CameraFrame, Alloc<'_>> = Vec::new_in(s);
+    let mut frames: VecGuard<'_, CameraFrame> = VecGuard::new(s);
     frames
         .try_reserve(o.cameras.len())
         .map_err(|_| ModelError::Alloc { what: "camera fidelity frames" })?;
@@ -466,7 +467,7 @@ pub fn check_camera_fidelity_planted<'a>(
     }
 
     // Validate seams and precompute world-space centers.
-    let mut seam_world_centers: Vec<Vec3, Alloc<'_>> = Vec::new_in(s);
+    let mut seam_world_centers: VecGuard<'_, Vec3> = VecGuard::new(s);
     seam_world_centers
         .try_reserve(o.seams.len())
         .map_err(|_| ModelError::Alloc { what: "camera fidelity seams" })?;
@@ -504,7 +505,7 @@ pub fn check_camera_fidelity_planted<'a>(
     }
 
     // Validate decals and precompute world-space centers & unit normals.
-    let mut decal_world: Vec<(Vec3, Vec3), Alloc<'_>> = Vec::new_in(s);
+    let mut decal_world: VecGuard<'_, (Vec3, Vec3)> = VecGuard::new(s);
     decal_world
         .try_reserve(o.decals.len())
         .map_err(|_| ModelError::Alloc { what: "camera fidelity decals" })?;
@@ -560,9 +561,9 @@ pub fn check_camera_fidelity_planted<'a>(
     let ignore_decal = plant.has(CameraFidelityPlant::IgnoreDecalBreakup);
 
     let mut sc = Scratch::new(s);
-    let mut tri_normals: Vec<Option<Vec3>, Alloc<'_>> = Vec::new_in(s);
-    let mut half_edges: Vec<HalfEdge, Alloc<'_>> = Vec::new_in(s);
-    let mut seam_tri_counts: Vec<u32, Alloc<'_>> = Vec::new_in(s);
+    let mut tri_normals: VecGuard<'_, Option<Vec3>> = VecGuard::new(s);
+    let mut half_edges: VecGuard<'_, HalfEdge> = VecGuard::new(s);
+    let mut seam_tri_counts: VecGuard<'_, u32> = VecGuard::new(s);
 
     // Precompute per-LOD edge adjacency and seam triangle counts, then iterate cameras so output
     // rows follow deterministic `(camera, lod)` order.
@@ -1084,20 +1085,20 @@ pub struct GlbRevisionComparison<'a> {
 
 /// Borrowed mesh parts, scalar materials, and decoded texture maps bound to a [`GlbWithMaterials`].
 struct GlbSceneBindings<'m, 's> {
-    parts: Vec<MeshScenePart<'m>, Alloc<'s>>,
-    materials: Vec<Material<'m>, Alloc<'s>>,
-    material_maps: Vec<MaterialMaps<'m>, Alloc<'s>>,
+    parts: VecGuard<'s, MeshScenePart<'m>>,
+    materials: VecGuard<'s, Material<'m>>,
+    material_maps: VecGuard<'s, MaterialMaps<'m>>,
 }
 
 fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc<'s>) -> Result<GlbSceneBindings<'m, 's>, ModelError> {
     let loaded = source.scene();
-    let mut parts: Vec<MeshScenePart<'m>, Alloc<'s>> = Vec::new_in(scratch);
+    let mut parts: VecGuard<'s, MeshScenePart<'m>> = VecGuard::new(scratch);
     parts
         .try_reserve(loaded.parts.len())
         .map_err(|_| ModelError::Alloc { what: "glb preview scene parts" })?;
     // The reader guarantees parent-before-child order, including empty groups.
     // Compose each ancestor once even in a deeply nested scene.
-    let mut worlds: Vec<Matrix, Alloc<'s>> = Vec::new_in(scratch);
+    let mut worlds: VecGuard<'s, Matrix> = VecGuard::new(scratch);
     worlds.try_reserve(loaded.parts.len()).map_err(|_| ModelError::Alloc { what: "glb world matrices" })?;
     for part in loaded.parts.iter() {
         let local = part.local_matrix();
@@ -1127,11 +1128,11 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
             .map_err(|_| ModelError::Alloc { what: "glb preview scene parts" })?;
     }
 
-    let mut materials: Vec<Material<'m>, Alloc<'s>> = Vec::new_in(scratch);
+    let mut materials: VecGuard<'s, Material<'m>> = VecGuard::new(scratch);
     materials
         .try_reserve(loaded.materials.len())
         .map_err(|_| ModelError::Alloc { what: "glb preview materials" })?;
-    let mut material_maps: Vec<MaterialMaps<'m>, Alloc<'s>> = Vec::new_in(scratch);
+    let mut material_maps: VecGuard<'s, MaterialMaps<'m>> = VecGuard::new(scratch);
     material_maps
         .try_reserve(loaded.materials.len())
         .map_err(|_| ModelError::Alloc { what: "glb preview material maps" })?;
@@ -1223,7 +1224,7 @@ pub fn render_glb_views<'a>(
             .map_err(|_| ModelError::Alloc { what: "glb rendered views" })?;
     }
 
-    let mut panel_refs: Vec<&Picture<'a>, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut panel_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
     panel_refs
         .try_reserve(rendered.len())
         .map_err(|_| ModelError::Alloc { what: "glb contact sheet panels" })?;
@@ -1233,6 +1234,7 @@ pub fn render_glb_views<'a>(
             .map_err(|_| ModelError::Alloc { what: "glb contact sheet panels" })?;
     }
     let contact_sheet = compose_grid(&panel_refs, 2, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
+    drop(panel_refs);
     let contact_sheet_png = contact_sheet.png(PngOpts {
         level: blaze_deflate::Level::Fast,
         limits: o.limits,
@@ -1329,7 +1331,7 @@ pub fn compare_glb_revisions<'a>(
             .map_err(|_| ModelError::Alloc { what: "glb revision comparison views" })?;
     }
 
-    let mut row_refs: Vec<&Picture<'a>, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut row_refs: VecGuard<'_, &Picture<'a>> = VecGuard::new(o.scratch);
     row_refs
         .try_reserve(compared.len())
         .map_err(|_| ModelError::Alloc { what: "glb revision comparison sheet panels" })?;
@@ -1339,6 +1341,7 @@ pub fn compare_glb_revisions<'a>(
             .map_err(|_| ModelError::Alloc { what: "glb revision comparison sheet panels" })?;
     }
     let sheet = compose_grid(&row_refs, 1, CONTACT_SHEET_GAP_PX, CONTACT_SHEET_BG, o.alloc)?;
+    drop(row_refs);
     let sheet_png = sheet.png(PngOpts {
         level: blaze_deflate::Level::Fast,
         limits: o.limits,

@@ -30,7 +30,8 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use blaze_ecs_explorer::ui::ExplorerApp;
 #[cfg(target_arch = "wasm32")]
 use blaze_own::Erased;
-use blaze_own::{Alloc, Box as OwnBox, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Box as OwnBox, DropWith, LinearGuard, String as OwnString, replace_linear};
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 #[panic_handler]
@@ -155,7 +156,7 @@ fn new_arena() -> Option<*mut Registry> {
             registry.write(Registry {
                 alloc,
                 capability: provider.handle(),
-                slots: OwnVec::new_in(alloc),
+                slots: Vec::new(),
                 vacant: None,
             });
             Some(registry)
@@ -191,7 +192,7 @@ unsafe impl Allocator for WasmAlloc {
         let st = unsafe { &mut *self.0 };
         // The incoming link is either the class head or the previous node's next.
         let mut link = st.free_lists.get_mut(cls).ok_or(AllocError)?;
-        while !link.is_null() && (*link as usize) % align != 0 {
+        while !link.is_null() && (*link).addr() % align != 0 {
             // SAFETY: each linked node is initialized, exclusive to this free
             // list, and disjoint from the link that points to it.
             link = unsafe { &mut (**link).next };
@@ -229,7 +230,7 @@ unsafe impl Allocator for WasmAlloc {
         let Some(head_slot) = st.free_lists.get_mut(cls) else { return };
         // Recover the full external WASM block, even if the client returned
         // a pointer reborrowed from a slice shorter than a FreeNode.
-        let node = ptr::with_exposed_provenance_mut::<FreeNode>(ptr.as_ptr() as usize);
+        let node = ptr::with_exposed_provenance_mut::<FreeNode>(ptr.as_ptr().expose_provenance());
         // SAFETY: memory_grow supplies external linear memory. The caller
         // relinquished this entire class block, at least 16 bytes in both
         // size and alignment, and no live allocation overlaps it.
@@ -254,8 +255,18 @@ struct Slot {
 struct Registry {
     alloc: WasmAlloc,
     capability: Alloc<'static>,
-    slots: OwnVec<Slot, WasmAlloc>,
+    slots: Vec<Slot>,
     vacant: Option<usize>,
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        replace_linear(&mut self.slots, Vec::new()).drop_with_fn(self.capability, |slot| {
+            if let Some(handle) = slot.live {
+                OwnBox::into_inner(handle).free();
+            }
+        });
+    }
 }
 
 impl Registry {
@@ -267,7 +278,7 @@ impl Registry {
         }
         if self.vacant.is_none() {
             let empty = Slot { generation: 1, next: None, live: None };
-            if self.slots.try_push(empty).is_err() {
+            if (with alloc = self.capability { self.slots.try_push(empty) }).is_err() {
                 OwnBox::into_inner(handle).free();
                 return ptr::null_mut();
             }
@@ -285,7 +296,7 @@ impl Registry {
         // This is an integer token. Odd slot numbers are valid, and no
         // address, alignment or provenance is ever taken from the host.
         if token.is_null() { return None; }
-        let bits = token as usize;
+        let bits = token.addr();
         let slot = self.slots.as_mut_slice().get_mut(bits & 0xffff)?;
         if usize::from(slot.generation) != bits >> 16 {
             return None;
@@ -300,7 +311,7 @@ impl Registry {
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             slot.next = vacant;
-            self.vacant = Some((token as usize) & 0xffff);
+            self.vacant = Some(token.addr() & 0xffff);
         }
         OwnBox::into_inner(handle).free();
     }
@@ -348,27 +359,42 @@ impl Drop for Access {
     }
 }
 
-type Input = OwnVec<u8, WasmAlloc>;
+type Input = Vec<u8>;
 
 // Reserve room for the supported 256 MiB world snapshot. Limit the
 // registration table separately because even empty inputs own a block.
 const MAX_INPUT_BYTES: usize = 256 << 20;
 const MAX_LIVE_INPUTS: usize = 1 << 16;
 
+struct Inputs {
+    capability: Alloc<'static>,
+    buffers: Vec<Input>,
+}
+
+impl Inputs {
+    fn as_slice(&self) -> &[Input] {
+        self.buffers.as_slice()
+    }
+}
+
+impl Drop for Inputs {
+    fn drop(&mut self) {
+        replace_linear(&mut self.buffers, Vec::new()).drop_with_alloc_elems(self.capability);
+    }
+}
+
 /// Opaque WASM Explorer handle owning the client-side ECS world.
 pub struct Handle {
-    alloc: WasmAlloc,
-    capability: Alloc<'static>,
     app: ExplorerApp<'static>,
     wgsl_buf: OwnString<WasmAlloc>,
     out_ptr: *const u8,
-    inputs: OwnVec<Input, WasmAlloc>,
+    inputs: Inputs,
 }
 
 impl Handle {
     #[blaze::consumes]
     fn free(self) {
-        with alloc = self.capability {
+        with alloc = self.inputs.capability {
             self.app.free();
         }
     }
@@ -395,12 +421,10 @@ pub extern "C" fn explorer_new() -> *mut Handle {
     };
     let boxed = OwnBox::try_new_in(
         Handle {
-            alloc,
-            capability,
             app,
             wgsl_buf: OwnString::new_in(alloc),
             out_ptr: ptr::null(),
-            inputs: OwnVec::new_in(alloc),
+            inputs: Inputs { capability, buffers: Vec::new() },
         },
         alloc,
     );
@@ -424,20 +448,26 @@ pub extern "C" fn explorer_new() -> *mut Handle {
 pub unsafe extern "C" fn explorer_alloc(h: *mut Handle, len: usize) -> *mut u8 {
     let Some(mut access) = Access::acquire(false) else { return ptr::null_mut() };
     let Some(handle) = access.handle(h) else { return ptr::null_mut() };
-    if len > MAX_INPUT_BYTES || handle.inputs.len() >= MAX_LIVE_INPUTS {
+    if len > MAX_INPUT_BYTES || handle.inputs.buffers.len() >= MAX_LIVE_INPUTS {
         return ptr::null_mut();
     }
-    let Ok(mut input) = Input::try_with_capacity_in(len.max(1), handle.alloc) else {
-        return ptr::null_mut();
-    };
-    // The fallible reservation above covers every byte, including the
-    // distinct one-byte allocation used to identify an empty input.
-    input.resize(len, 0);
-    let ptr = input.as_mut_ptr();
-    if handle.inputs.try_push(input).is_err() {
-        return ptr::null_mut();
+    let capability = handle.inputs.capability;
+    with alloc = capability {
+        let Ok(input) = Input::try_with_capacity(len.max(1)) else {
+            return ptr::null_mut();
+        };
+        // Empty inputs also need a distinct allocation for host lookup.
+        let mut input = LinearGuard::new(input, |v| v.drop_with(capability));
+        if input.try_resize(len, 0).is_err() {
+            return ptr::null_mut();
+        }
+        let ptr = input.as_mut_ptr();
+        if let Err(refused) = handle.inputs.buffers.try_push(LinearGuard::dismiss(input)) {
+            refused.value.free();
+            return ptr::null_mut();
+        }
+        ptr
     }
-    ptr
 }
 
 /// Free a buffer previously returned by [`explorer_alloc`].
@@ -453,7 +483,7 @@ pub unsafe extern "C" fn explorer_free(h: *mut Handle, ptr: *mut u8, len: usize)
         b.as_slice().as_ptr() == ptr.cast_const() && b.len() == len
     });
     if let Some(index) = index {
-        drop(handle.inputs.remove_swap(index));
+        handle.inputs.buffers.remove_swap(index).drop_with(handle.inputs.capability);
     }
 }
 
@@ -478,7 +508,7 @@ pub unsafe extern "C" fn explorer_load_world(h: *mut Handle, ptr: *const u8, len
     let Some(mut access) = Access::acquire(false) else { return 0 };
     let Some(handle) = access.handle(h) else { return 0 };
     let Some(bytes) = input_bytes(handle.inputs.as_slice(), ptr, len) else { return 0 };
-    with alloc = handle.capability {
+    with alloc = handle.inputs.capability {
         i32::from(handle.app.load_world_json(bytes))
     }
 }
@@ -493,7 +523,7 @@ pub unsafe extern "C" fn explorer_action(h: *mut Handle, ptr: *const u8, len: us
     let Some(mut access) = Access::acquire(false) else { return 0 };
     let Some(handle) = access.handle(h) else { return 0 };
     let Some(bytes) = input_bytes(handle.inputs.as_slice(), ptr, len) else { return 0 };
-    with alloc = handle.capability {
+    with alloc = handle.inputs.capability {
         i32::from(handle.app.apply_action_json(bytes))
     }
 }
@@ -506,7 +536,7 @@ pub unsafe extern "C" fn explorer_action(h: *mut Handle, ptr: *const u8, len: us
 pub unsafe extern "C" fn explorer_render_sidebar(h: *mut Handle) -> usize {
     let Some(mut access) = Access::acquire(false) else { return 0 };
     let Some(handle) = access.handle(h) else { return 0 };
-    let ptr_len = with alloc = handle.capability {
+    let ptr_len = with alloc = handle.inputs.capability {
         let s = handle.app.render_sidebar();
         (s.as_ptr(), s.len())
     };
@@ -522,7 +552,7 @@ pub unsafe extern "C" fn explorer_render_sidebar(h: *mut Handle) -> usize {
 pub unsafe extern "C" fn explorer_render_main(h: *mut Handle) -> usize {
     let Some(mut access) = Access::acquire(false) else { return 0 };
     let Some(handle) = access.handle(h) else { return 0 };
-    let ptr_len = with alloc = handle.capability {
+    let ptr_len = with alloc = handle.inputs.capability {
         let s = handle.app.render_main();
         (s.as_ptr(), s.len())
     };
@@ -538,7 +568,7 @@ pub unsafe extern "C" fn explorer_render_main(h: *mut Handle) -> usize {
 pub unsafe extern "C" fn explorer_render_status(h: *mut Handle) -> usize {
     let Some(mut access) = Access::acquire(false) else { return 0 };
     let Some(handle) = access.handle(h) else { return 0 };
-    let ptr_len = with alloc = handle.capability {
+    let ptr_len = with alloc = handle.inputs.capability {
         let s = handle.app.render_status_json();
         (s.as_ptr(), s.len())
     };
@@ -554,7 +584,7 @@ pub unsafe extern "C" fn explorer_render_status(h: *mut Handle) -> usize {
 pub unsafe extern "C" fn explorer_fit_graph(h: *mut Handle) -> usize {
     let Some(mut access) = Access::acquire(false) else { return 0 };
     let Some(handle) = access.handle(h) else { return 0 };
-    let ptr_len = with alloc = handle.capability {
+    let ptr_len = with alloc = handle.inputs.capability {
         let s = handle.app.fit_graph_json();
         (s.as_ptr(), s.len())
     };
@@ -627,7 +657,7 @@ pub unsafe extern "C" fn explorer_graph_step(h: *mut Handle, dt: f32) {
     let Some(mut access) = Access::acquire(false) else { return };
     let Some(handle) = access.handle(h) else { return };
     if !dt.is_finite() || dt < 0.0 { return; }
-    with alloc = handle.capability {
+    with alloc = handle.inputs.capability {
         handle.app.step_graph(dt);
     }
 }

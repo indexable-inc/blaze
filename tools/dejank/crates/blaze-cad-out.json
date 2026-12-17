@@ -66,6 +66,27 @@
         "crates/blaze-cad-out/src/glb_read.rs",
         "crates/blaze-cad-out/src/png.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Migrate CAD reader and writer scratch storage to guarded cap::Vec buffers",
+      "mechanism": "LinearGuard releases temporary buffers on every exit. STEP groups faces by shell in one flat buffer. Public outputs and buffers required by blaze-deflate retain their existing types.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/lib.rs",
+        "crates/blaze-cad-out/src/png.rs",
+        "crates/blaze-cad-out/src/scene.rs",
+        "crates/blaze-cad-out/src/sink.rs",
+        "crates/blaze-cad-out/src/step.rs",
+        "crates/blaze-cad-out/src/summary.rs",
+        "crates/blaze-cad-out/src/svg.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ]
     }
   ],
   "open": [
@@ -105,6 +126,7 @@
     "H255 (P2) Replace three is_none_or calls in material validation tests. Use map_or(true, ...) to accept absent optional fields and validate present factors as before. Reviewed tests.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 Reviewed mesh geometry, welding, quantization and blaze-own APIs. No source changes. Static review only. No builds or tests ran.",
-    "H326 (#4160) Checked scene, mesh and wire access, bounded metadata reservations, validated GLB alignment and replaced narrowing conversions across import and export. Six-rule static audit only. No builds or tests ran."
+    "H326 (#4160) Checked scene, mesh and wire access, bounded metadata reservations, validated GLB alignment and replaced narrowing conversions across import and export. Six-rule static audit only. No builds or tests ran.",
+    "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran."
   ]
 }

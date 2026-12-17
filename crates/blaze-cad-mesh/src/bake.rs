@@ -707,7 +707,7 @@ fn dilate_rgba8(
     let h = at(height);
     // 0 = unseen, 1 = available for averaging, 2 = queued. Each texel enters
     // the queue at most once. The pixel cap keeps every offset in u32.
-    let mut queue: V<'_, u32> = Vec::new_in(scratch);
+    let mut queue: V<'_, u32> = V::new_in(scratch);
     for i in 0..mask.len() {
         if mask.get(i) == Some(&0) && neighbours(i, w, h).any(|j| mask.get(j) == Some(&1)) {
             *mask.get_mut(i).ok_or(PIXEL_ERROR)? = 2;
