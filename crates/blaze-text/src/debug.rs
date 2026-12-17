@@ -340,9 +340,9 @@ fn field_name(name: &'static str, plant: TextPlant) -> &'static str {
 /// # Safety
 ///
 /// SAFETY: `at` points at a live, possibly packed shared field of the type
-/// `write` is for, valid throughout the call.
-unsafe fn field(at: *const u8, write: DynMetadata<dyn Reflect>, out: &mut dyn Put, plant: TextPlant) {
-    if at.align_offset(write.align_of()) != 0 {
+/// `f.write` is for, valid throughout the call.
+unsafe fn field(at: *const u8, f: &Field, out: &mut dyn Put, plant: TextPlant) {
+    if at.addr() % f.align != 0 {
         out.put_str("<unaligned>");
         return;
     }
