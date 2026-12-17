@@ -203,7 +203,7 @@ mod tests {
             drop(lockfile); // Release the HTTP client before waiting for the peer's keep-alive connection.
             peer_task.join(cx).unwrap_or_else(|e| panic!("the peer server ends without a failure: {e:?}"));
             scope.join(cx).unwrap_or_else(|e| panic!("the test's scope: {e:?}"));
-            assert_eq!(peer_result, (u64::from(!corrupt), corrupt));
+            assert_eq!(peer_result, Some((u64::from(!corrupt), corrupt)));
             let outcome = match did {
                 Did::Done(record) if record.findings.is_empty() => LoopbackDid::DoneClean,
                 Did::Done(_) => LoopbackDid::DoneWithFindings,

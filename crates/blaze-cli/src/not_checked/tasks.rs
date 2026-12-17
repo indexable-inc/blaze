@@ -64,18 +64,17 @@ mod tests {
     /// its exact count, never a line a task. Prints "test ... ok". Control: print one line a
     /// task in `lines` (`end = at + 1`): five lines come out and the assertion fails.
     #[test]
-    fn one_cause_is_one_line_with_its_count() {
-        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a test frame");
+    fn one_cause_is_one_line_with_its_count() -> Result<(), std::boxed::Box<dyn core::error::Error>> {
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)?;
         let mut kept: super::GuardedVec<'_, NotRun<'_>> = super::GuardedVec::new_in(frame.arena().alloc());
         for cause in ["the crates' inputs", "the crates' inputs", "a lock", "the crates' inputs"] {
-            keep(&mut kept, Kind::BodyCheck, cause.as_bytes()).expect("one cause");
+            keep(&mut kept, Kind::BodyCheck, cause.as_bytes())?;
         }
         let mut out = std::vec::Vec::new();
         let n = lines(&kept, &frame, &mut |line| {
             out.push(std::string::String::from(line));
             Ok(())
-        })
-        .expect("lines");
+        })?;
         let body = Kind::BodyCheck.name();
         assert_eq!(n, 4);
         assert_eq!(
@@ -88,5 +87,6 @@ mod tests {
             Err(other) => panic!("words of another form were refused otherwise: {other}"),
             Ok(()) => panic!("words of another form were counted"),
         }
+        Ok(())
     }
 }

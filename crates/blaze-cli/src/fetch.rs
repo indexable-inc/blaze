@@ -1682,9 +1682,9 @@ mod net {
     #[cfg(test)]
     impl super::Lockfile<'_> {
         /// A registry failure alone cannot prove the peer was exercised.
-        pub(crate) fn peer_result(&self, ip: core::net::IpAddr) -> (u64, bool) {
-            let machine = &self.net.as_ref().expect("peer fetch must start the network machine").machine;
-            (machine.peer_wins(), machine.is_peer_banned(ip))
+        pub(crate) fn peer_result(&self, ip: core::net::IpAddr) -> Option<(u64, bool)> {
+            let machine = &self.net.as_ref()?.machine;
+            Some((machine.peer_wins(), machine.is_peer_banned(ip)))
         }
     }
 

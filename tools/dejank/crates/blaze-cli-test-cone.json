@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H530 extracted the test reachability map, reverse dependency traversal and record codec. The CLI binds records to checkout identity and store roots.",
-    "H530 used static review only. No builds or tests ran."
+    "H530 used static review only. No builds or tests ran.",
+    "H544 shrunk ByteCursor (24->16 B) and added its guarded 64-bit size pin. Static review only."
   ]
 }

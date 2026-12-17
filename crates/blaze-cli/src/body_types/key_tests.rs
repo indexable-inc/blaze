@@ -16,13 +16,14 @@ fn id(byte: u8) -> ContentId {
 /// One `fn same` written alike in two crates' `src/lib.rs`: its `Signature` names differ (the
 /// file subject is the real path, which holds the crate's directory), and a rerun names it alike.
 #[test]
-fn equal_text_in_two_crates_gives_two_signatures() {
+fn equal_text_in_two_crates_gives_two_signatures() -> Result<(), &'static str> {
     let outline = blaze_zir::file_items::outline(TEXT, Edition::E2021, blaze_own::testing::heap().alloc());
-    let item = outline.items().iter().find(|i| matches!(i.kind(), ItemKind::Function)).expect("the outline lists `fn same`");
+    let item = outline.items().iter().find(|i| matches!(i.kind(), ItemKind::Function)).ok_or("outline omitted `fn same`")?;
     let a = signature_name(file_subject("a/src/lib.rs"), &outline, item, TEXT);
     let b = signature_name(file_subject("b/src/lib.rs"), &outline, item, TEXT);
     assert_ne!(a, b, "one head text in two crates is two `Signature`s");
     assert_eq!(a, signature_name(file_subject("a/src/lib.rs"), &outline, item, TEXT), "a rerun names it alike");
+    Ok(())
 }
 
 /// A macro call at module level is a `Signature` entry of its own (the heads its expansion

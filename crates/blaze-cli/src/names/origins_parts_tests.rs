@@ -85,7 +85,7 @@ fn a_store_loads_origins_are_two_parts_and_no_copy() {
                         }
                     }
                     // A text that keeps none: an empty call part (the trait's docs).
-                    _ => assert!(call_part.is_empty(), "crate '{}' call {call:?}: a text with no origins handed a call part", c.name),
+                    Ok(_) | Err(_) => assert!(call_part.is_empty(), "crate '{}' call {call:?}: a text with no origins handed a call part", c.name),
                 }
             }
         }

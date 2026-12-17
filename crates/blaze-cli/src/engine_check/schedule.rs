@@ -67,7 +67,7 @@ pub(crate) fn private_heads<'a>(
 }
 
 #[test]
-fn only_unattributed_private_free_functions_yield_to_api_heads() {
+fn only_unattributed_private_free_functions_yield_to_api_heads() -> Result<(), std::string::String> {
     let text = "fn hidden() {} pub(crate) fn local() {} pub fn api() {} type Alias = u8;
                 pub use api as exported; impl S { fn method() {} } #[expand] fn entry() {}
                 fn nested() { struct Local; } fn main() {}
@@ -76,11 +76,12 @@ fn only_unattributed_private_free_functions_yield_to_api_heads() {
     let alloc = blaze_own::testing::heap().alloc();
     let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
     let bytes = outline.to_file_items(text, blaze_ids::ContentId::of("head tiers", text.as_bytes()), alloc)
-        .expect("serialize outline");
-    let view = blaze_surface::FileItemsView::read(&bytes).expect("open outline");
+        .map_err(|err| std::format!("serialize outline: {err:?}"))?;
+    let view = blaze_surface::FileItemsView::read(&bytes).map_err(|err| std::format!("open outline: {err:?}"))?;
     let private: std::vec::Vec<_> = view.items().filter(|entry| private_function(view, *entry))
         .map(|entry| entry.name).collect();
     assert_eq!(private.as_slice(), &["hidden", "local", "restricted"]);
+    Ok(())
 }
 
 struct Row {
@@ -601,12 +602,17 @@ impl<T> BodyEmitScheduler<T> {
 
     #[cfg(test)]
     pub(crate) fn admit(&mut self, row: usize, limit: usize) -> core::ops::Range<usize> {
-        self.try_admit(row, limit).expect("valid body emission window")
+        match self.try_admit(row, limit) {
+            Ok(range) => range,
+            Err(err) => panic!("invalid body emission window: {err:?}"),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) {
-        self.try_push(row, needs_body, weight, job).expect("valid body emission job");
+        if let Err(err) = self.try_push(row, needs_body, weight, job) {
+            panic!("invalid body emission job: {err:?}");
+        }
     }
 
     pub(crate) fn dispatch(&mut self) -> Option<T> {
@@ -626,70 +632,79 @@ mod stream_tests {
     use blaze_typeck::ItemKey;
     use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COLS, HEADER_LEN};
 
-    fn columns() -> [u8; HEADER_LEN] {
+    fn columns() -> Result<[u8; HEADER_LEN], std::string::String> {
         let mut raw = [0; HEADER_LEN];
         let start = CHECKED_RECORD_MAGIC.len();
         raw[..start].copy_from_slice(&CHECKED_RECORD_MAGIC);
-        raw[start..start + 4].copy_from_slice(&u32::try_from(COLS.len()).expect("column count").to_le_bytes());
-        raw
+        let count = u32::try_from(COLS.len()).map_err(|err| std::format!("column count: {err}"))?;
+        raw[start..start + 4].copy_from_slice(&count.to_le_bytes());
+        Ok(raw)
     }
 
     #[test]
-    fn cancellation_discards_prior_and_late_checked_columns() {
+    fn cancellation_discards_prior_and_late_checked_columns() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
         let key = Key(ContentId([1; 32]));
         let check = Name::new(Kind::BodyCheck, key.0);
-        let pending = stream.stage(ItemKey(1), check, &columns()).expect("first producer");
-        let bytes = stream.front.get_typed_bytes(ItemKey(1)).expect("visible before facts and join");
-        assert_eq!(bytes.as_slice(), columns().as_slice());
+        let pending = stream.stage(ItemKey(1), check, &columns).ok_or("missing first producer")?;
+        let bytes = stream.front.get_typed_bytes(ItemKey(1))
+            .ok_or("columns missing before facts and join")?;
+        assert_eq!(bytes.as_slice(), columns.as_slice());
         assert_eq!(stream.front.typed_len(), 1);
         stream.cancel();
         pending.confirm(key);
         assert!(stream.witnesses.lock().is_empty());
-        assert!(stream.stage(ItemKey(2), check, &columns()).is_none());
+        assert!(stream.stage(ItemKey(2), check, &columns).is_none());
         assert_eq!(stream.front.typed_len(), 1);
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("cancelled front escaped"));
-        assert!(result.expect("finish cancelled stream").is_none());
+        assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
+        Ok(())
     }
 
     #[test]
-    fn duplicate_producers_discard_the_front_in_both_orders() {
+    fn duplicate_producers_discard_the_front_in_both_orders() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
         for confirm_first in [false, true] {
             let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
-            let pending = stream.stage(ItemKey(1), check, &columns()).expect("first producer");
+            let pending = stream.stage(ItemKey(1), check, &columns).ok_or("missing first producer")?;
             let facts = Key(ContentId([1; 32]));
             if confirm_first {
                 pending.confirm(facts);
-                assert!(stream.stage(ItemKey(1), check, &columns()).is_none());
+                assert!(stream.stage(ItemKey(1), check, &columns).is_none());
             } else {
-                assert!(stream.stage(ItemKey(1), check, &columns()).is_none());
+                assert!(stream.stage(ItemKey(1), check, &columns).is_none());
                 pending.confirm(facts);
             }
             let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("ambiguous item escaped"));
-            assert!(result.expect("finish duplicate stream").is_none());
+            assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
         }
+        Ok(())
     }
 
     #[test]
-    fn insertion_without_a_witness_cannot_escape() {
+    fn insertion_without_a_witness_cannot_escape() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
-        assert!(stream.stage(ItemKey(1), check, &columns()).is_some());
+        assert!(stream.stage(ItemKey(1), check, &columns).is_some());
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("unwitnessed item escaped"));
-        assert!(result.expect("finish unwitnessed stream").is_none());
+        assert!(result.map_err(|err| std::format!("finish: {err:?}"))?.is_none());
+        Ok(())
     }
 
     #[test]
-    fn checked_columns_require_the_winning_facts_in_item_order() {
+    fn checked_columns_require_the_winning_facts_in_item_order() -> Result<(), std::string::String> {
+        let columns = columns()?;
         let heap = blaze_own::testing::heap();
         for order in [[1u8, 2], [2, 1]] {
             for superseded in [false, true] {
                 let stream = BodyReadyStream::new(heap.shared());
                 for id in order {
                     let key = Key(ContentId([id; 32]));
-                    stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), &columns())
-                        .expect("unique producer").confirm(key);
+                    stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), &columns)
+                        .ok_or("expected a unique producer")?.confirm(key);
                 }
                 let mut next = 0u8;
                 let front = blaze_own::Box::into_inner(stream).finish(|item, name, facts| {
@@ -697,16 +712,18 @@ mod stream_tests {
                     assert_eq!(item, ItemKey(u128::from(next)));
                     assert_eq!(name.subject, facts.0);
                     Ok(facts == Key(ContentId([next; 32])) && !(superseded && next == 2))
-                }).expect("validate");
+                }).map_err(|err| std::format!("validate: {err:?}"))?;
                 assert_eq!(next, 2);
                 assert_eq!(front.is_none(), superseded);
                 if let Some(front) = front {
                     for id in order {
-                        let bytes = front.get_typed_bytes(ItemKey(u128::from(id))).expect("staged");
-                        blaze_typeck::checked_record::decode(bytes.as_slice(), heap.alloc()).expect("walk input");
+                        let bytes = front.get_typed_bytes(ItemKey(u128::from(id))).ok_or("missing staged columns")?;
+                        blaze_typeck::checked_record::decode(bytes.as_slice(), heap.alloc())
+                            .map_err(|err| std::format!("walk input: {err:?}"))?;
                     }
                 }
             }
         }
+        Ok(())
     }
 }

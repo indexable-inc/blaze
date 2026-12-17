@@ -395,12 +395,14 @@ mod tests {
     }
 
     #[test]
-    fn external_path_miss_reports_all_candidates_and_rejects_invalid_tokens() {
+    fn external_path_miss_reports_all_candidates_and_rejects_invalid_tokens() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for sub in ["../foo", "--foo", "", "external-ok"] {
-            let searched = resolve_external_with(
+            let Err(searched) = resolve_external_with(
                 sub, Some("/out/blaze"), Some("/home"), None, Some("/bin:/out:/bin::"), "", |_| false, alloc,
-            ).expect_err("no match");
+            ) else {
+                return Err("external command resolved despite no matching candidate");
+            };
             if sub == "external-ok" {
                 assert_eq!(searched.paths.len(), 3);
                 assert_eq!(searched.paths[2].as_str(), "/bin/blaze-external-ok");
@@ -408,6 +410,7 @@ mod tests {
                 assert!(searched.paths.is_empty());
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -430,7 +433,7 @@ mod tests {
             } else {
                 guarded::format_scratch(alloc, format_args!("blaze build -p blaze-tool-{package}"))
             };
-            let missing = resolve_tool_with(
+            let Err(missing) = resolve_tool_with(
                 tool,
                 Some("/tmp/nonexistent/blaze"),
                 None,
@@ -439,8 +442,9 @@ mod tests {
                 "",
                 |_| false,
                 alloc,
-            )
-            .expect_err("absent tool must return MissingTool");
+            ) else {
+                return Err("absent tool must return MissingTool");
+            };
 
             assert_eq!(missing.tool, tool);
             assert_eq!(missing.binary_name(), expected_bin.as_str());

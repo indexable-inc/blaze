@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H519 moved compile statistics and engine timing reports from blaze-cli into this no_std library.",
-    "H519 used static review only. No builds or tests ran."
+    "H519 used static review only. No builds or tests ran.",
+    "H544 saved 16 B per PhaseTime by storing overlap once in Accounts (+8 B once) and added a guarded 64-bit size pin for Interval (16 B). Static review only."
   ]
 }

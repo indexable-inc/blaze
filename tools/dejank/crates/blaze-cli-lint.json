@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H530 extracted lint configuration, sparse unit planning and record codecs. The CLI retains checkout and fix handling.",
-    "H530 used static review only. No builds or tests ran."
+    "H530 used static review only. No builds or tests ran.",
+    "H544 verified 0 finite-enum wildcards and added guarded 64-bit size pins for LintCounts (64 B) and SiteTok (12 B). Static review only."
   ]
 }

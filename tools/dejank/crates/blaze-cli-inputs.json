@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H530 moved data_include, graph_payload and signature here, with test-support for CLI fixtures.",
-    "H530 used static review only. No builds or tests ran."
+    "H530 used static review only. No builds or tests ran.",
+    "H544 audited hot struct layouts and added guarded 64-bit size pins for DataInclude (24 B) and Sections (32 B). Static review only."
   ]
 }

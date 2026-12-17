@@ -262,7 +262,7 @@ mod tests {
     /// one place are one path or one beneath another; the checkout's names are beneath its
     /// state's row; a live helper's socket is kept.
     #[test]
-    fn every_writers_path_is_a_row() {
+    fn every_writers_path_is_a_row() -> Result<(), &'static str> {
         let blaze = crate::store::HOME_FOLDER;
         let v2 = crate::scripts::STORE_UNDER_HOME;
         let home_paths = [
@@ -280,7 +280,7 @@ mod tests {
             std::format!("{blaze}/{}", crate::macros::MODULE_LISTING),
             std::format!("{v2}/{}", blaze_proc_macro::module::COMPILED_DIR),
             std::format!("{v2}/{}", crate::proc_runner::EXPANSIONS),
-            std::string::String::from(crate::proc_runner::ANSWERS_STORE.strip_prefix("<home>/").expect("the expansions' words begin `<home>/`")),
+            std::string::String::from(crate::proc_runner::ANSWERS_STORE.strip_prefix("<home>/").ok_or("the expansions' words must begin `<home>/`")?),
             std::format!("{blaze}/{}", crate::scripts::MODULE_LISTING),
             std::format!("{v2}/{}", blaze_build_script::outputs::FILE_AREA),
             std::format!("{blaze}/{}", crate::roster::ROSTER),
@@ -289,8 +289,7 @@ mod tests {
             std::format!("{blaze}/{}", crate::store::OLD_HOME[1]),
         ];
         for path in home_paths.iter() {
-            let row = row_of(Place::Home, path).unwrap_or_else(|| panic!("the home's {path} is written and in no row"));
-            assert_eq!(row.path, path.as_str(), "the home's {path} is beneath a row, not one");
+            assert_eq!(row_of(Place::Home, path).map(|row| row.path), Some(path.as_str()), "missing home row for {path}");
         }
         for folder in [
             blaze_paths::home::names::INFLIGHT,
@@ -300,8 +299,8 @@ mod tests {
             let path = std::format!("{}/{folder}", crate::clean::HOME_STORE);
             assert_eq!(row_of(Place::Home, &path).map(|row| row.scope), Some(Scope::Store));
         }
-        let clang = row_of(Place::Home, blaze_proc_macro::native_setting::SHELF_DIR).expect("the shelf's clang");
-        assert_eq!(clang.path, crate::toolchain::SHELF, "the clang shelf is not beneath the toolchain shelf");
+        let clang = row_of(Place::Home, blaze_proc_macro::native_setting::SHELF_DIR);
+        assert_eq!(clang.map(|row| row.path), Some(crate::toolchain::SHELF), "the clang shelf is not beneath the toolchain shelf");
         assert_eq!(row_of(Place::Checkout, crate::clean::CHECKOUT_STATE).map(|row| row.path), Some(crate::clean::CHECKOUT_STATE));
         assert_eq!(row_of(Place::Checkout, crate::sweep::HOME_IGNORE).map(|row| row.scope), Some(Scope::Checkout));
         assert_eq!(row_of(Place::Checkout, crate::engine_check::CAUSAL).map(|row| row.scope), Some(Scope::Checkout));
@@ -316,11 +315,12 @@ mod tests {
         }
         assert_eq!(of(Scope::Checkout).map(|row| row.path).collect::<std::vec::Vec<_>>(), [crate::clean::CHECKOUT_STATE]);
         assert_eq!(of(Scope::Store).map(|row| row.path).collect::<std::vec::Vec<_>>(), [crate::clean::HOME_STORE]);
-        let journal = row_of(Place::Home, &std::format!("{blaze}/{}/0123456789abcdef.sock", crate::journal_wire::helper::SOCKET_FOLDER)).expect("the journal's socket");
-        assert_eq!(journal.scope, Scope::Kept(Why::LiveHelper), "a live helper's socket would be removed");
+        let journal = row_of(Place::Home, &std::format!("{blaze}/{}/0123456789abcdef.sock", crate::journal_wire::helper::SOCKET_FOLDER));
+        assert_eq!(journal.map(|row| row.scope), Some(Scope::Kept(Why::LiveHelper)), "a live helper's socket would be removed");
         for row in LAYOUT.iter() {
             std::println!("{:?} {} {:?} rebuildable={}: {}", row.place, row.path, row.scope, row.rebuildable, row.holds);
         }
+        Ok(())
     }
 
     /// A home written by a previous layout (with or without `.blaze/daemon`) still has every
@@ -328,8 +328,8 @@ mod tests {
     #[test]
     fn previous_layout_without_daemon_folder_is_handled() {
         let blaze = crate::store::HOME_FOLDER;
-        let daemon = row_of(Place::Home, &std::format!("{blaze}/daemon/0123456789abcdef.sock")).expect("the retired daemon's socket row");
-        assert_eq!(daemon.scope, Scope::All);
+        let daemon = row_of(Place::Home, &std::format!("{blaze}/daemon/0123456789abcdef.sock"));
+        assert_eq!(daemon.map(|row| row.scope), Some(Scope::All));
         let journal_sock = std::format!("{}/0123456789abcdef.sock", blaze_paths::home::JOURNAL);
         for prev in [
             journal_sock.as_str(),

@@ -208,7 +208,7 @@ mod tests {
             let key = Key(ContentId([byte; 32]));
             let item = item_key_from_content_id(key.0);
             assert_eq!(world.rows[ordinal].0, key);
-            assert_eq!(usize::try_from(world.view.lookup_item(item).expect("indexed head").0).expect("fixture ordinal"), ordinal);
+            assert_eq!(world.view.lookup_item(item).map(|id| usize::try_from(id.0)), Some(Ok(ordinal)));
             assert_eq!(world.head(key), Some([byte].as_slice()));
 
             let mut collision = key;
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn heads_keep_append_order_and_require_the_full_key_before_and_after_finish() {
+    fn heads_keep_append_order_and_require_the_full_key_before_and_after_finish() -> Result<(), crate::CliError> {
         let mut builder = Builder::new(blaze_own::testing::heap());
         let file = Name::new(Kind::FileItems, ContentId([0; 32]));
         // The canonical signature order deliberately differs from record-key order.
@@ -234,9 +234,10 @@ mod tests {
                 },
                 key: Key(source),
             };
-            builder.append(&task, Key(ContentId([byte; 32])), &[byte], None).expect("append head");
+            builder.append(&task, Key(ContentId([byte; 32])), &[byte], None)?;
         }
-        check_heads(builder.view().expect("live world"));
-        check_heads(builder.finish().expect("seal world").view());
+        check_heads(builder.view()?);
+        check_heads(builder.finish()?.view());
+        Ok(())
     }
 }

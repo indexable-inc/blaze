@@ -130,9 +130,8 @@ impl<K: SketchKey, const CAP: usize, const BUCKETS: usize> Slots<K, CAP, BUCKETS
 }
 
 struct Marks<const CAP: usize> {
-    epochs: [u32; CAP],
-    current_epoch: u32,
     unmarked_slots: [u16; CAP],
+    // Inverse of the live prefix, or EMPTY_SLOT for a marked slot.
     unmarked_pos: [u16; CAP],
     unmarked_len: u16,
     rng_state: u64,
@@ -141,23 +140,22 @@ struct Marks<const CAP: usize> {
 impl<const CAP: usize> Marks<CAP> {
     fn new(seed: u64) -> Self {
         Self {
-            epochs: [0; CAP],
-            current_epoch: 0,
             unmarked_slots: [0; CAP],
-            unmarked_pos: [0; CAP],
+            unmarked_pos: [EMPTY_SLOT; CAP],
             unmarked_len: 0,
             rng_state: seed,
         }
     }
 
     fn mark(&mut self, slot: usize) {
-        if self.epochs[slot] != self.current_epoch {
-            self.epochs[slot] = self.current_epoch;
+        let pos = self.unmarked_pos[slot];
+        if pos != EMPTY_SLOT {
             self.unmarked_len -= 1;
             let last = self.unmarked_slots[usize::from(self.unmarked_len)];
-            let pos = self.unmarked_pos[slot];
             self.unmarked_slots[usize::from(pos)] = last;
             self.unmarked_pos[usize::from(last)] = pos;
+            // Clear after updating the inverse in case last == slot.
+            self.unmarked_pos[slot] = EMPTY_SLOT;
         }
     }
 
@@ -171,9 +169,6 @@ impl<const CAP: usize> Marks<CAP> {
 
     fn victim(&mut self) -> usize {
         if self.unmarked_len == 0 {
-            let previous_epoch = self.current_epoch;
-            self.current_epoch = self.current_epoch.wrapping_add(1);
-            self.epochs.fill(previous_epoch);
             for i in 0..CAP {
                 self.unmarked_slots[i] = Cast::<usize, u16>::truncate(i);
                 self.unmarked_pos[i] = Cast::<usize, u16>::truncate(i);
@@ -441,6 +436,15 @@ pub type PgoContextGuard = GuardCache<CallContextKey, 32, 64>;
 const _: () = assert!(core::mem::size_of::<PgoBodyGuard>() <= 5 * 1024);
 const _: () = assert!(core::mem::size_of::<PgoContextGuard>() <= 12 * 1024);
 
+// Two u16 arrays, a u16 length and a u64 seed, rounded to eight bytes.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Marks<32>>() == 144);
+// Three slot tables, two heat heaps, two mark sets and 80 bytes of policy state.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PgoBodyGuard>() == 4616);
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PgoContextGuard>() == 10760);
+
 impl<const CAP: usize, const BUCKETS: usize> GuardCache<[u8; 32], CAP, BUCKETS> {
     pub fn admit_from_body_sketch(
         &mut self,
@@ -472,7 +476,7 @@ impl<const CAP: usize, const BUCKETS: usize> GuardCache<CallContextKey, CAP, BUC
 mod tests {
     use super::{
         AdviceCache, DEFAULT_GUARD_LAMBDA_MILLI, GuardCache, GuardDecision, GuardMode, GuardPolicy,
-        PgoBodyGuard, PgoContextGuard, RATIO_SCALE, guard_competitive_ratio_bound_milli,
+        Marks, PgoBodyGuard, PgoContextGuard, RATIO_SCALE, guard_competitive_ratio_bound_milli,
         harmonic_milli,
     };
     use crate::key::CallContextKey;
@@ -487,6 +491,28 @@ mod tests {
     const PROBES: usize = 24;
     const ROUND: usize = 4 * (CAP - 1) + 1;
     type TestGuard = GuardCache<u16, CAP, BUCKETS>;
+
+    #[test]
+    fn marking_is_idempotent_across_rounds() {
+        let mut marks = Marks::<3>::new(0);
+        marks.mark(0);
+        assert_eq!(marks.unmarked_len, 0);
+        for _ in 0..2 {
+            assert!(marks.victim() < 3);
+            assert_eq!(marks.unmarked_len, 3);
+            // Removing 0 moves 2 into its place. Removing 1 then removes the tail.
+            marks.mark(0);
+            marks.mark(0);
+            assert_eq!(marks.unmarked_len, 2);
+            marks.mark(1);
+            marks.mark(1);
+            assert_eq!(marks.unmarked_len, 1);
+            assert_eq!(marks.victim(), 2);
+            marks.mark(2);
+            marks.mark(2);
+            assert_eq!(marks.unmarked_len, 0);
+        }
+    }
 
     impl SketchKey for u16 {
         const EMPTY: Self = 0;

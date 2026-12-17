@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H530 extracted attestation policy, streaming verification and fetch-gated range racing. The CLI handles store integration and launch.",
-    "H530 used static review only. No builds or tests ran."
+    "H530 used static review only. No builds or tests ran.",
+    "H544 verified 0 finite-enum wildcards and added a guarded 64-bit size pin for LazyFaultOutcome (12 B). Static review only."
   ]
 }

@@ -1129,7 +1129,7 @@ mod runs_dst {
                     let keep_ns = match r.meta {
                         Some((_, true)) if home.viewer => VIEWER_DEAD_GRACE_NS,
                         Some((_, true)) => 0,
-                        _ => ORPHAN_GRACE_NS,
+                        Some((_, false)) | None => ORPHAN_GRACE_NS,
                     };
                     (age_ns < keep_ns).then(|| RunsBroken::YoungRemoved { file: file(), age_ns, keep_ns })
                 }
@@ -1218,7 +1218,7 @@ mod runs_dst {
             let run = usize::try_from(pid.saturating_sub(FIRST_PID)).unwrap_or(usize::MAX);
             match self.home.borrow().runs.get(run) {
                 Some(run) if run.live => PidState::Alive,
-                _ => PidState::Dead,
+                Some(_) | None => PidState::Dead,
             }
         }
     }

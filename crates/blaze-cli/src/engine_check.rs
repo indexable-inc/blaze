@@ -898,7 +898,7 @@ fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolc
                 at += 1;
                 flags.origin_key = Some(raw);
             }
-            _ => return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE)),
+            (_, Some(_) | None) => return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE)),
         }
     }
     flags.validate_offline_origin()?;
@@ -8112,9 +8112,14 @@ fn checking<'f, 's: 'f>(
             let graph = discovered.get(Name::unit_graph()).and_then(|one| one.made.as_ref().ok().map(|record| blaze_drive::Input { name: one.name, at: tools.key(one.name, &one.source), out: record.out }));
             let plan_list = names.as_ref().and_then(|stage| stage.names.as_ref()).map(|world| world.list());
             #[cfg(test)]
-            let stored_list = match (crate::engine_units::PLAN_PLANT.with(core::cell::Cell::get), graph) {
-                (crate::engine_units::PlanPlant::ReachFromStore, Some(graph)) => Some(bodies.kept.list(cx, &mut store, &graph, frame)?),
-                _ => None,
+            let stored_list = {
+                use crate::engine_units::{PLAN_PLANT, PlanPlant};
+                match (PLAN_PLANT.with(core::cell::Cell::get), graph) {
+                    (PlanPlant::ReachFromStore, Some(graph)) => Some(bodies.kept.list(cx, &mut store, &graph, frame)?),
+                    (PlanPlant::ReachFromStore, None)
+                    | (PlanPlant::Built | PlanPlant::Discover | PlanPlant::SealsFlipped { .. }
+                        | PlanPlant::WorldAtReadBack | PlanPlant::ReadyLaysOut, _) => None,
+                }
             };
             #[cfg(test)]
             let plan_list = match &stored_list {

@@ -208,28 +208,29 @@ mod tests {
     use bstd::test::BUDGET;
 
     use super::{Frame, HomeRoot, HomeShelf, MAP_FROM, Path, SHELF, Shelf};
+    use crate::test_support::{must_err, must_ok};
 
     /// A shelf beneath the start folder opens the manifest named by its id, and one it lacks is
     /// named by its digest and folder.
     #[test]
     fn the_shelf_beneath_the_start_opens_its_manifest_and_names_what_it_lacks() {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let cx = must_ok(io.cx(BUDGET, TASK_FRAME), "a root context");
         let frame = cx.frame();
-        let fs = io.need_fs().expect("files");
+        let fs = must_ok(io.need_fs(), "files");
         // In the test's root frame, from its context: no allocator is reached for.
         let erased = blaze_own::Erased::new(frame);
         let alloc = erased.handle();
-        let manifest = record::write(&[], &[], alloc).expect("a record");
+        let manifest = must_ok(record::write(&[], &[], alloc), "a record");
         let id = ToolchainView::id_of_bytes(&manifest);
         // The simulation keeps the home beneath its one root (`Fs::home`).
-        let path = Path::new(&format!("u/me/{SHELF}/{id}")).expect("a path");
-        fs.root().publish(&cx, &path, Content::bytes(&manifest), Durable::No).expect("write");
-        let mut home = HomeShelf::open(&cx, &fs, "/u/me", frame).expect("the shelf");
-        let opened = shelf::open_manifest(&mut home, id).expect("the manifest");
+        let path = must_ok(Path::new(&format!("u/me/{SHELF}/{id}")), "a path");
+        must_ok(fs.root().publish(&cx, &path, Content::bytes(&manifest), Durable::No), "write");
+        let mut home = must_ok(HomeShelf::open(&cx, &fs, "/u/me", frame), "the shelf");
+        let opened = must_ok(shelf::open_manifest(&mut home, id), "the manifest");
         assert_eq!(opened.as_ref(), &manifest[..]);
         let other = ToolchainId([3; 32]);
-        let error = shelf::open_manifest(&mut home, other).expect_err("not there");
+        let error = must_err(shelf::open_manifest(&mut home, other), "not there");
         assert_eq!((error.why, error.shelf), (Why::Absent, shelf::ShelfAt::Home));
     }
 
@@ -241,30 +242,30 @@ mod tests {
     #[test]
     fn a_pack_sized_shelf_file_is_mapped_not_copied() {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let cx = must_ok(io.cx(BUDGET, TASK_FRAME), "a root context");
         let frame = cx.frame();
-        let fs = io.need_fs().expect("files");
-        let large: std::vec::Vec<u8> = (0..MAP_FROM * 4).map(|i| u8::try_from(i % 251).expect("byte pattern")).collect();
+        let fs = must_ok(io.need_fs(), "files");
+        let large: std::vec::Vec<u8> = (0..MAP_FROM * 4).map(|i| must_ok(u8::try_from(i % 251), "byte pattern")).collect();
         let small = [7u8; 100];
         let (big_name, small_name) = ("a".repeat(64), "b".repeat(64));
         for (name, bytes) in [(&big_name, &large[..]), (&small_name, &small[..])] {
-            let path = Path::new(&format!("u/me/{SHELF}/{name}")).expect("a path");
-            fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No).expect("write");
+            let path = must_ok(Path::new(&format!("u/me/{SHELF}/{name}")), "a path");
+            must_ok(fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No), "write");
         }
-        let mut home = HomeShelf::open(&cx, &fs, "/u/me", frame).expect("the shelf");
+        let mut home = must_ok(HomeShelf::open(&cx, &fs, "/u/me", frame), "the shelf");
         let before = frame.used();
-        let held = home.read(&big_name, bstd::int::Cast::<usize, u64>::widen(large.len())).expect("the large file");
+        let held = must_ok(home.read(&big_name, bstd::int::Cast::<usize, u64>::widen(large.len())), "the large file");
         assert!(held.mapped(), "a file of {} bytes is held as its mapping", large.len());
         assert_eq!(held.as_ref(), &large[..], "the mapping is the file's bytes");
         assert_eq!(frame.used(), before, "the large file was copied into the frame");
-        let held = home.read(&small_name, bstd::int::Cast::<usize, u64>::widen(small.len())).expect("the small file");
+        let held = must_ok(home.read(&small_name, bstd::int::Cast::<usize, u64>::widen(small.len())), "the small file");
         assert!(!held.mapped(), "a file of 100 bytes is read into the frame");
         assert_eq!(held.as_ref(), &small[..]);
     }
 
     #[test]
     fn format_shelf_place_handles_posix_and_blaze_home_roots() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let posix = HomeRoot::UserHome("/u/me/");
         assert_eq!(
             posix.format_subpath(blaze_paths::home::names::TOOLCHAIN, &frame).as_str(),

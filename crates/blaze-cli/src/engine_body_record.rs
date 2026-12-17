@@ -790,7 +790,14 @@ pub(crate) mod tests {
             let rows: u32 = match col {
                 Col::TyNodes => 2,
                 Col::ExprTy => expr_count,
-                _ => 0,
+                Col::TyLists | Col::TyListRows | Col::PatTy | Col::LocalTy | Col::Adjusts
+                | Col::Callees | Col::ExprDefs | Col::ConstArgs | Col::PatConstArgs | Col::PatDefs
+                | Col::Fields | Col::Captures | Col::Closures | Col::Hidden | Col::Promoted
+                | Col::CoroutineWitnesses | Col::Awaited | Col::Selected | Col::FruFields
+                | Col::DefaultFields | Col::IndexMut | Col::NeedQuestions | Col::NeedMissing
+                | Col::NeedFirst | Col::CapturePlaces | Col::CaptureProjs | Col::TyRecordSchemas
+                | Col::TyRecordNames | Col::UnionPats | Col::BoundsElided | Col::CallUsingArgs
+                | Col::LocalRegionOwners => 0,
             };
             raw.extend_from_slice(&rows.to_le_bytes());
         }

@@ -263,7 +263,7 @@ impl Machine for Model {
         // Followed: the SDK link's target is a folder of the model's own, never one it names.
         Ok(Some(match (follow, node.link) {
             (true, Some(_)) => Stat { mode: DIR, ..node.stat },
-            _ => node.stat,
+            (false, Some(_)) | (_, None) => node.stat,
         }))
     }
 

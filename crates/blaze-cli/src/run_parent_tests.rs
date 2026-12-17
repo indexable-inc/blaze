@@ -1092,7 +1092,16 @@ pub(super) fn statics_before_publish(bytes: &[u8], folder: &ToyFolder) -> Result
                 }
                 published += 1;
             }
-            _ => {}
+            Down::Declare { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::Bytes { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => {}
         }
         at += len;
     }
@@ -1264,10 +1273,21 @@ fn a_record_naming_a_vtable_stands_on_its_datum() {
     let mut sent = Covariant::new(CapVec::new(), alloc);
     let mut at = 0;
     while let Some((item, len)) = split(&out[at..]).expect("the frames") {
-        match Down::decode(item).expect("a message") {
-            (_, Down::Declare { pairs }) => assert!(pairs.iter().any(|it| it.symbol == symbol_of(LEAF)), "the method word's instance was not declared: {said:?}"),
-            (_, Down::Data { data }) => with alloc = alloc { sent.extend_from_iter(data.iter().map(|it| (it.symbol, it.record))) },
-            _ => {}
+        match Down::decode(item).expect("a message").1 {
+            Down::Declare { pairs } => assert!(pairs.iter().any(|it| it.symbol == symbol_of(LEAF)), "the method word's instance was not declared: {said:?}"),
+            Down::Data { data } => with alloc = alloc { sent.extend_from_iter(data.iter().map(|it| (it.symbol, it.record))) },
+            Down::Publish { .. }
+            | Down::Positioned { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::ThreadLocals { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::Bytes { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => {}
         }
         at += len;
     }
@@ -1721,7 +1741,16 @@ fn publish_precomputed_emits_bytes_declare_data_publish_and_answers_later_needs_
             Down::Declare { .. } => "Declare",
             Down::Data { .. } => "Data",
             Down::Publish { .. } => "Publish",
-            _ => "Other",
+            Down::Positioned { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::ThreadLocals { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => "Other",
         };
         with alloc = alloc { seen.push(kind); }
         rest = &rest[len..];
@@ -1975,7 +2004,7 @@ fn begin_pooled_demand_unknown_symbol_settles_promptly_after_in_flight_window_dr
     let unknown_sym = Symbol([0xFE; 32]);
     let first_wait = match must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "probe unknown 1") {
         PooledLookup::AlreadyInFlight { waiting_on } => waiting_on,
-        _ => panic!("expected AlreadyInFlight while in_flight is non-empty"),
+        PooledLookup::Ready | PooledLookup::Unknown | PooledLookup::Begun(_) => panic!("expected AlreadyInFlight while in_flight is non-empty"),
     };
 
     // Finish `first_wait` cleanly so its row transitions `How::Making -> How::Done`.
@@ -2003,7 +2032,7 @@ fn begin_pooled_demand_unknown_symbol_settles_promptly_after_in_flight_window_dr
     // Next probe waits on `second_sym` (still in the original in-flight window).
     let second_wait = match must_ok(lazy.begin_pooled_demand(&unknown_sym, shared), "probe unknown 2") {
         PooledLookup::AlreadyInFlight { waiting_on } => waiting_on,
-        _ => panic!("expected AlreadyInFlight on remaining original in-flight job"),
+        PooledLookup::Ready | PooledLookup::Unknown | PooledLookup::Begun(_) => panic!("expected AlreadyInFlight on remaining original in-flight job"),
     };
     assert_eq!(second_wait, second_sym);
 
@@ -3454,7 +3483,17 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
             }
             Down::Publish { slot, record, .. } => published.push((slot, record)),
             Down::Positioned { slot, record, values, .. } => positioned.push((slot, record, values.to_vec())),
-            _ => {}
+            Down::Declare { .. }
+            | Down::Failed { .. }
+            | Down::Personality { .. }
+            | Down::Native { .. }
+            | Down::Data { .. }
+            | Down::ThreadLocals { .. }
+            | Down::Hooks { .. }
+            | Down::Promote { .. }
+            | Down::SlotSig { .. }
+            | Down::PatchSlot { .. }
+            | Down::UpdateBlob { .. } => {}
         }
         at += len;
     }
@@ -3780,7 +3819,7 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
             .iter()
             .filter_map(|l| match l {
                 Line::Code(r) => Some(r.symbol.0),
-                _ => None,
+                Line::Datum(_) | Line::Named(_) | Line::Values(_) => None,
             })
             .collect();
         assert_eq!(

@@ -56,6 +56,9 @@ struct Interval {
     end: u64,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Interval>() == 16);
+
 impl Interval {
     fn cover(self, other: Self) -> Self {
         Self { start: self.start.min(other.start), end: self.end.max(other.end) }
@@ -277,7 +280,7 @@ impl<'a> Times<'a> {
             *slot = Some(*row);
         }
         self.rows.clear();
-        PhaseTime { phase, bounds, wall: bounds.map_or(0, Interval::duration), cpu, merge, put, timed, slowest, beside_scripts: None, queued, queued_most, account: None }
+        PhaseTime { phase, bounds, wall: bounds.map_or(0, Interval::duration), cpu, merge, put, timed, slowest, queued, queued_most, account: None }
     }
 
     /// Keep the overlap once in the returned profile, and account each Scripts and Names row's
@@ -299,7 +302,7 @@ impl<'a> Times<'a> {
             };
             *slot = most_at_once(own.iter().map(|one| one.1), self.alloc);
         }
-        if let Some(row) = phases.iter_mut().find(|one| one.phase.stage == Stage::Names) {
+        let beside_scripts = if phases.iter().any(|one| one.phase.stage == Stage::Names) {
             let mut names: SVec<'_, Interval> = SVec::with_capacity_in(self.names.len(), self.alloc);
             names.extend(self.names.iter().map(|one| one.1));
             let mut scripts: SVec<'_, Interval> = SVec::with_capacity_in(self.scripts.len(), self.alloc);
@@ -311,9 +314,11 @@ impl<'a> Times<'a> {
                 overlap += names.end.min(script.end).saturating_sub(names.start.max(script.start));
                 if names.end <= script.end { n += 1; } else { s += 1; }
             }
-            row.beside_scripts = Some(overlap);
-        }
-        Accounts { names, scripts, path, jobs, most }
+            overlap
+        } else {
+            0
+        };
+        Accounts { names, scripts, path, jobs, most, beside_scripts }
     }
 
     /// Each barrier step's jobs of `stage` ([`Times::job`]) folded into its floor; `None`: the
@@ -936,6 +941,8 @@ impl Account {
 pub struct Accounts {
     pub names: Option<Account>,
     pub scripts: Option<Account>,
+    /// Nanoseconds when Names and Scripts ran concurrently.
+    beside_scripts: u64,
     /// The Names stage's critical path and timeline.
     path: Option<NamesPath>,
     /// Each stage's jobs by barrier step ([`Times::job`]), by `Stage::ALL`'s order.
@@ -949,7 +956,6 @@ pub struct Accounts {
 pub struct PhaseTime {
     pub phase: Phase,
     bounds: Option<Interval>,
-    beside_scripts: Option<u64>,
     /// Time from the first task's start to the last task's end.
     pub wall: u64,
     /// The tasks' times summed, each on its worker.
@@ -1153,8 +1159,7 @@ pub fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Accounts, work
             floors[index] = (wall, cpu, largest);
         }
     }
-    let overlap = times.iter().find_map(|one| one.beside_scripts).unwrap_or(0);
-    writeln!(text, "Names ran {:.1} s beside Scripts", metric(overlap) / 1e9)?;
+    writeln!(text, "Names ran {:.1} s beside Scripts", metric(accounts.beside_scripts) / 1e9)?;
     // Rule 67: each stage's floor. A task's ms is its thread's wall from its start to its end
     // (preemption in it), and a narrowed scope's jobs run on every pool worker and on the
     // joiner (blaze-std `Scope::narrow_workers` sets a count; `may_overlap` runs a job on

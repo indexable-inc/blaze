@@ -152,6 +152,9 @@ pub struct MachoFastResign {
     pub page_size: u32,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MachoFastResign>() == 24);
+
 /// Inspects a thin 64-bit Mach-O binary's load commands and `LC_CODE_SIGNATURE` superblob.
 /// Returns `Ok(Some(layout))` when the binary uses a standard 1-blob ad-hoc SHA-256
 /// `CS_CodeDirectory` covering `0..sig_off` (eligible for O(1) 4-page delta re-hashing), or
@@ -410,6 +413,9 @@ pub struct LauncherGeometry {
     pub launcher_digest: [u8; 32],
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LauncherGeometry>() == 72);
+
 impl LauncherGeometry {
     /// Serializes this geometry into a fixed 128-byte buffer with a trailing BLAKE3 integrity tag.
     pub fn encode(&self) -> [u8; GEOM_BYTES] {
@@ -553,6 +559,9 @@ pub struct ExpectedLauncher<'a> {
     bytes: &'a [u8],
     digest: [u8; 32],
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ExpectedLauncher<'_>>() == 48);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputProbe {

@@ -377,7 +377,10 @@ fn check_archive_row(io: &Io, fetch: blaze_drive::Name) -> std::vec::Vec<(blaze_
                 match id.of.kind {
                     Kind::CrateScope => assert!(rows[&id.of].defines.iter().any(|(cell, _)| *cell == CELLS), "redundant dependency names read {id:?}"),
                     Kind::ImplBucket => assert_ne!(id.cell, WHOLE, "redundant dependency tables read {id:?}"),
-                    _ => {}
+                    Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope
+                    | Kind::Group | Kind::Expansion | Kind::Signature | Kind::BodyCheck | Kind::Code
+                    | Kind::Test | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script
+                    | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => {}
                 }
             }
         }

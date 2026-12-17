@@ -309,13 +309,25 @@ struct Kept {
     tag: u64,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Kept>() == 16);
+
+/// Keep the coverage flag beside the place discriminant. A covered ask arrived
+/// before the outstanding flush was requested and can use its completion.
+#[derive(Clone, Copy)]
+enum WaitingSince {
+    WithPlace { since: Place, covered: bool },
+    WithoutPlace { covered: bool },
+}
+
 #[derive(Clone, Copy)]
 struct Waiting {
     id: AskId,
-    since: Option<Place>,
-    /// The flush out was asked after this ask came: its completion answers it.
-    covered: bool,
+    since: WaitingSince,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Waiting>() == 32);
 
 /// The change watcher's core (the module's doc).
 pub(crate) struct Watcher<A: Allocator + Copy> {
@@ -431,8 +443,12 @@ impl<A: Allocator + Copy> Watcher<A> {
             return Ok(Step::default());
         }
         let covered = !self.flush_out || self.plant == SincePlant::JoinOutstandingFlush;
+        let since = match since {
+            Some(since) => WaitingSince::WithPlace { since, covered },
+            None => WaitingSince::WithoutPlace { covered },
+        };
         // Within the capacity reserved when made: checked above.
-        self.waiting.push(Waiting { id, since, covered });
+        self.waiting.push(Waiting { id, since });
         if self.flush_out {
             return Ok(Step::default());
         }
@@ -457,13 +473,17 @@ impl<A: Allocator + Copy> Watcher<A> {
         let count = self.waiting.len();
         for at in 0..count {
             let mut ask = self.waiting[at];
-            if !ask.covered {
-                ask.covered = true;
+            let (since, covered) = match &mut ask.since {
+                WaitingSince::WithPlace { since, covered } => (Some(*since), covered),
+                WaitingSince::WithoutPlace { covered } => (None, covered),
+            };
+            if !*covered {
+                *covered = true;
                 self.waiting[kept] = ask;
                 kept += 1;
                 continue;
             }
-            let answer = self.answer_for(ask.since, place);
+            let answer = self.answer_for(since, place);
             if let Err(error) = self.answer(ask.id, answer) {
                 self.waiting.as_mut_slice().copy_within(at + 1.., kept);
                 self.waiting.truncate(kept + (count - at - 1));

@@ -1035,12 +1035,12 @@ fn edition_text(edition: edition::PackageEdition) -> String {
 }
 
 struct CutUnit {
-    krate: CrateKey,
-    kind: UnitKind,
-    for_host: bool,
     root: String,
     features: Vec<String>,
     deps: Vec<(String, u32)>,
+    krate: CrateKey,
+    kind: UnitKind,
+    for_host: bool,
     sysroot: Option<ImplicitSysroot>,
 }
 

@@ -206,8 +206,8 @@ mod tests {
         let older = current(blaze_paths::checkout::LEAVES, b"BCL1rest", b"BCL2");
         assert_eq!(older, Err(Older { file: blaze_paths::checkout::LEAVES, found: *b"BCL1", writes: b"BCL2" }));
         assert_eq!(
-            std::format!("{}", older.unwrap_err()),
-            std::format!("`{}` is form BCL1, not this build's BCL2: rebuilding it", blaze_paths::checkout::LEAVES)
+            older.map_err(|error| std::format!("{error}")),
+            Err(std::format!("`{}` is form BCL1, not this build's BCL2: rebuilding it", blaze_paths::checkout::LEAVES))
         );
         assert_eq!(current("f", b"BCL2rest", b"BCL2"), Ok(&b"BCL2rest"[..]));
         assert_eq!(current("f", b"BC", b"BCL2"), Ok(&b"BC"[..]), "too short to name a form: the reader refuses it");
@@ -215,12 +215,12 @@ mod tests {
 
     /// Only build-bound producers change keys across otherwise identical images.
     #[test]
-    fn kind_and_engine_keys_follow_their_stage_across_builds() {
+    fn kind_and_engine_keys_follow_their_stage_across_builds() -> Result<(), &'static str> {
         let rules = crate::lints::Lints::NONE.rules;
-        let check = |table: fn(&[u8]) -> Producers, stable: bool| {
-            let one = tools(&table(b"one build"), rules);
-            let other = tools(&table(b"another build"), rules);
-            assert_eq!(one, tools(&table(b"one build"), rules));
+        let check = |table: fn(&[u8]) -> Result<Producers, &'static str>, stable: bool| {
+            let one = tools(&table(b"one build")?, rules);
+            let other = tools(&table(b"another build")?, rules);
+            assert_eq!(one, tools(&table(b"one build")?, rules));
             let first = crate::engine_store::tools(&one);
             let second = crate::engine_store::tools(&other);
             for kind in Kind::ALL {
@@ -229,9 +229,10 @@ mod tests {
                 assert_eq!(one[i] == other[i], stable, "{kind:?}");
                 assert_eq!(first.0[i] == second.0[i], stable, "engine {kind:?}");
             }
+            Ok(())
         };
-        check(Producers::of_build, false);
-        check(|id| crate::producers::table(id).expect("producer table"), option_env!("BLAZE_STAGE_SCHEMA").is_some());
+        check(|id| Ok(Producers::of_build(id)), false)?;
+        check(crate::producers::table, option_env!("BLAZE_STAGE_SCHEMA").is_some())
     }
 
     /// Rule 21 / Rule 54 proof: bumping any record format `VERSION` (`items_record::VERSION`,
@@ -239,8 +240,8 @@ mod tests {
     /// `head_record::VERSION`, `extended_head_record`, `tables::head::VERSION`) moves the exact
     /// CAS keys that read or write that format, including `Kind::FileItems`.
     #[test]
-    fn bumping_record_versions_moves_file_items_and_neighboring_keys() {
-        let producers = crate::producers::table(b"version-check").expect("producer table");
+    fn bumping_record_versions_moves_file_items_and_neighboring_keys() -> Result<(), &'static str> {
+        let producers = crate::producers::table(b"version-check")?;
         let rules = crate::lints::Lints::NONE.rules;
         let base = tools_with_versions(&producers, rules, RecordVersions::CURRENT);
         assert_eq!(base, tools(&producers, rules));
@@ -337,5 +338,6 @@ mod tests {
         for kind in [Kind::CrateScope, Kind::ModuleScope, Kind::Group, Kind::BodyCheck] {
             assert_ne!(base[kind.index()], bumped_held_bodies[kind.index()]);
         }
+        Ok(())
     }
 }

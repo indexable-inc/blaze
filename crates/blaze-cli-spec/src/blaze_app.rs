@@ -3171,6 +3171,7 @@ mod tests {
     };
 
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
+    use crate::test_support::{must_err, must_ok, must_some};
 
     #[test]
     fn shell_projection_preserves_nested_commands_and_canonical_aliases() {
@@ -3272,17 +3273,21 @@ mod tests {
     #[test]
     fn size_and_doctor_accept_their_documented_options() {
         let alloc = blaze_own::testing::heap().alloc();
-        let ParseOutcome::Matched(size) = parse_in(
+        let ParseOutcome::Matched(size) = must_ok(parse_in(
             &BLAZE_APP, &["size", "a.out", "--save-baseline", "new.json", "--diff", "old.json", "--json"], alloc,
-        ).expect("size command") else { panic!("expected size matches") };
+        )) else {
+            panic!("expected size matches")
+        };
         bstd::test::assert_eq!(size.positional(0), Some("a.out"));
         bstd::test::assert_eq!(size.opt("save-baseline"), Some("new.json"));
         bstd::test::assert_eq!(size.opt("diff"), Some("old.json"));
         assert!(size.flag("json"));
         assert!(parse_in(&BLAZE_APP, &["size", "--json"], alloc).is_err());
-        let ParseOutcome::Matched(doctor) = parse_in(
+        let ParseOutcome::Matched(doctor) = must_ok(parse_in(
             &BLAZE_APP, &["doctor", "--verify-store", "--json"], alloc,
-        ).expect("doctor command") else { panic!("expected doctor matches") };
+        )) else {
+            panic!("expected doctor matches")
+        };
         assert!(doctor.flag("verify-store"));
         assert!(doctor.flag("json"));
         assert!(parse_in(&BLAZE_APP, &["doctor", "--", "extra"], alloc).is_err());
@@ -3292,16 +3297,25 @@ mod tests {
     fn stack_protector_modes_are_validated_for_build_run_and_test() {
         let alloc = blaze_own::testing::heap().alloc();
         for command in ["build", "run", "test"] {
-            let ParseOutcome::Matched(defaults) = parse_in(&BLAZE_APP, &[command], alloc)
-                .expect("command defaults") else { panic!("expected command matches") };
+            let ParseOutcome::Matched(defaults) =
+                must_ok(parse_in(&BLAZE_APP, &[command], alloc))
+            else {
+                panic!("expected command matches")
+            };
             bstd::test::assert_eq!(defaults.opt("stack-protector"), Some("none"));
             for mode in ["none", "strong", "all"] {
-                let ParseOutcome::Matched(parsed) = parse_in(&BLAZE_APP, &[command, "--stack-protector", mode], alloc)
-                    .expect("stack protector mode") else { panic!("expected command matches") };
+                let ParseOutcome::Matched(parsed) =
+                    must_ok(parse_in(&BLAZE_APP, &[command, "--stack-protector", mode], alloc))
+                else {
+                    panic!("expected command matches")
+                };
                 bstd::test::assert_eq!(parsed.opt("stack-protector"), Some(mode));
             }
-            let ParseOutcome::Matched(inline) = parse_in(&BLAZE_APP, &[command, "--stack-protector=strong"], alloc)
-                .expect("inline stack protector mode") else { panic!("expected command matches") };
+            let ParseOutcome::Matched(inline) =
+                must_ok(parse_in(&BLAZE_APP, &[command, "--stack-protector=strong"], alloc))
+            else {
+                panic!("expected command matches")
+            };
             bstd::test::assert_eq!(inline.opt("stack-protector"), Some("strong"));
             assert!(parse_in(&BLAZE_APP, &[command, "--stack-protector", "invalid"], alloc).is_err());
         }
@@ -3396,9 +3410,8 @@ mod tests {
             Err(CliError::UnknownFlag { flag: "deny-stubs", .. })
         ));
 
-        let build = find_subcommand("build").expect("build subcommand");
-        let help = format_help_with_path_in(build.spec, &["blaze", "build"], false, alloc)
-            .expect("render build help");
+        let build = must_some(find_subcommand("build"));
+        let help = must_ok(format_help_with_path_in(build.spec, &["blaze", "build"], false, alloc));
         assert!(help.as_str().contains("--jit"));
         assert!(help.as_str().contains("--compile-all"));
         assert!(help.as_str().contains("--aot-experimental"));
@@ -3483,9 +3496,9 @@ mod tests {
                 panic!("expected Matched for {sub}");
             };
             assert!(parsed.flag("allow-unsafe"));
-            let specs = parsed.opt_all("grants", alloc).expect("grants");
+            let specs = must_ok(parsed.opt_all("grants", alloc));
             assert_eq!(specs.as_slice(), &["@policy.json", "@-"]);
-            let grants = parsed.opt_all("grant", alloc).expect("grant");
+            let grants = must_ok(parsed.opt_all("grant", alloc));
             assert_eq!(grants.as_slice(), &["all", "time"]);
         }
     }
@@ -3524,8 +3537,7 @@ mod tests {
         ));
 
         // Dynamic completion triggers
-        let gh_plan = plan_completions_in(&BLAZE_APP, &["blaze", "run", "github:rip"], 2, alloc)
-            .expect("gh plan");
+        let gh_plan = must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "run", "github:rip"], 2, alloc));
         assert_eq!(
             gh_plan.dynamic.as_slice(),
             &[
@@ -3534,52 +3546,47 @@ mod tests {
             ]
         );
 
-        let run_target_plan = plan_completions_in(&BLAZE_APP, &["blaze", "run", "ripg"], 2, alloc)
-            .expect("run target plan");
+        let run_target_plan = must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "run", "ripg"], 2, alloc));
         assert_eq!(
             run_target_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "run-target", query: "ripg", trigger_prefix: None }]
         );
 
-        let tilde_plan = plan_completions_in(&BLAZE_APP, &["blaze", "run", "~fd"], 2, alloc)
-            .expect("tilde target plan");
+        let tilde_plan = must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "run", "~fd"], 2, alloc));
         assert_eq!(
             tilde_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "run-target", query: "~fd", trigger_prefix: None }]
         );
 
         let pkg_plan =
-            plan_completions_in(&BLAZE_APP, &["blaze", "build", "-p", "bl"], 3, alloc)
-                .expect("pkg plan");
+            must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "build", "-p", "bl"], 3, alloc));
         assert_eq!(
             pkg_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "workspace-package", query: "bl", trigger_prefix: None }]
         );
 
         let grant_plan =
-            plan_completions_in(&BLAZE_APP, &["blaze", "run", "--grant", "f"], 3, alloc)
-                .expect("grant plan");
+            must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "run", "--grant", "f"], 3, alloc));
         assert_eq!(
             grant_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "grant-shorthand", query: "f", trigger_prefix: None }]
         );
 
         // Man pages and all 4 shell completion scripts render cleanly.
-        let pages = render_all_man_pages_in(&BLAZE_APP, &ManOptions::default(), alloc)
-            .expect("all man pages");
+        let pages = must_ok(render_all_man_pages_in(&BLAZE_APP, &ManOptions::default(), alloc));
         assert!(pages.len() >= 15);
         assert_eq!(pages[0].filename.as_str(), "blaze.1");
         assert!(!pages.iter().any(|p| p.filename.as_str().contains("__complete")));
 
         for shell in [Shell::Fish, Shell::Nushell, Shell::Bash, Shell::Zsh] {
-            let script = render_completions_in(&BLAZE_APP, shell, alloc).expect("completions");
+            let script = must_ok(render_completions_in(&BLAZE_APP, shell, alloc));
             assert!(script.as_str().contains("blaze"));
             assert!(script.as_str().contains("__complete"));
         }
 
         // Legacy CliSpec bridge and usage helper stay in sync.
         let mut usage = FixedString::<4096>::new();
-        render_usage(&mut usage).expect("usage");
+        must_ok(render_usage(&mut usage));
         assert!(usage.as_str().contains("commands: check, build, patch, run, install, profile, test"));
         let root_cli = to_cli_spec_in(None, alloc);
         assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "completions"));
@@ -3611,9 +3618,9 @@ mod tests {
             panic!("expected Matched for test --lib --test --bin");
         };
         assert!(parsed.flag("lib"));
-        let tests = parsed.opt_all("test", alloc).expect("test targets");
+        let tests = must_ok(parsed.opt_all("test", alloc));
         assert_eq!(tests.as_slice(), &["smoke", "poly"]);
-        let bins = parsed.opt_all("bin", alloc).expect("bin targets");
+        let bins = must_ok(parsed.opt_all("bin", alloc));
         assert_eq!(bins.as_slice(), &["tool"]);
         assert_eq!(parsed.passthrough(), &["poly_canon"]);
 
@@ -3626,22 +3633,25 @@ mod tests {
             Err(CliError::UnknownFlag { flag: "test", .. })
         ));
 
-        let test_cmd = find_subcommand("test").expect("test subcommand");
-        let help = format_help_with_path_in(test_cmd.spec, &["blaze", "test"], false, alloc)
-            .expect("render test help");
+        let test_cmd = must_some(find_subcommand("test"));
+        let help = must_ok(format_help_with_path_in(test_cmd.spec, &["blaze", "test"], false, alloc));
         assert!(help.as_str().contains("--lib"));
         assert!(help.as_str().contains("--test <NAME>"));
         assert!(help.as_str().contains("--bin <NAME>"));
         assert!(help.as_str().contains("--fail-fast"));
         assert!(help.as_str().contains("--no-fail-fast"));
 
-        let ParseOutcome::Matched(ff) = parse_in(&BLAZE_APP, &["test", "--fail-fast"], alloc).expect("test --fail-fast") else {
+        let ParseOutcome::Matched(ff) =
+            must_ok(parse_in(&BLAZE_APP, &["test", "--fail-fast"], alloc))
+        else {
             panic!("expected Matched for test --fail-fast");
         };
         assert!(ff.flag("fail-fast"));
         assert!(!ff.flag("no-fail-fast"));
 
-        let ParseOutcome::Matched(nff) = parse_in(&BLAZE_APP, &["test", "--no-fail-fast"], alloc).expect("test --no-fail-fast") else {
+        let ParseOutcome::Matched(nff) =
+            must_ok(parse_in(&BLAZE_APP, &["test", "--no-fail-fast"], alloc))
+        else {
             panic!("expected Matched for test --no-fail-fast");
         };
         assert!(!nff.flag("fail-fast"));
@@ -3653,13 +3663,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         for sub in ["check", "build", "run", "test"] {
-            let entry = find_subcommand(sub).expect("core subcommand");
-            let opt = entry
-                .spec
-                .opts
-                .iter()
-                .find(|o| o.long == "manifest-path")
-                .expect("--manifest-path opt");
+            let entry = must_some(find_subcommand(sub));
+            let opt = must_some(entry.spec.opts.iter().find(|o| o.long == "manifest-path"));
             assert_eq!(opt.short, None, "{sub} --manifest-path must have zero short alias");
             assert_eq!(
                 entry.spec.opts.iter().filter(|o| o.long.contains("manifest")).count(),
@@ -3690,8 +3695,7 @@ mod tests {
                 Err(CliError::UnknownShort { flag: 'm', suggestion: Some("manifest-path") })
             ));
 
-            let help = format_help_with_path_in(entry.spec, &["blaze", sub], false, alloc)
-                .expect("render help");
+            let help = must_ok(format_help_with_path_in(entry.spec, &["blaze", sub], false, alloc));
             assert!(
                 help.as_str().contains("--manifest-path <PATH>"),
                 "{sub} help must document --manifest-path <PATH>:\n{}",
@@ -3704,7 +3708,7 @@ mod tests {
     fn rpc_subcommand_parses_optional_json_positional_and_has_zero_aliases() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        let entry = find_subcommand("rpc").expect("rpc subcommand");
+        let entry = must_some(find_subcommand("rpc"));
         assert!(entry.aliases.is_empty(), "rpc must have zero aliases");
         assert!(entry.spec.flags.is_empty());
         assert!(entry.spec.opts.is_empty());
@@ -3728,7 +3732,7 @@ mod tests {
         ));
 
         let mut usage = FixedString::<4096>::new();
-        render_usage(&mut usage).expect("usage");
+        must_ok(render_usage(&mut usage));
         assert!(usage.as_str().contains("rpc"));
         let root_cli = to_cli_spec_in(None, alloc);
         assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "rpc"));
@@ -3738,7 +3742,7 @@ mod tests {
     fn deploy_subcommand_parses_options_flags_and_positional() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        let entry = find_subcommand("deploy").expect("deploy subcommand");
+        let entry = must_some(find_subcommand("deploy"));
         assert!(entry.aliases.is_empty(), "deploy must have zero aliases");
 
         let Ok(ParseOutcome::Matched(bare)) = parse_in(&BLAZE_APP, &["deploy"], alloc) else {
@@ -3801,8 +3805,7 @@ mod tests {
             Err(CliError::UnknownFlag { flag: "unknown-flag", .. })
         ));
 
-        let help = format_help_with_path_in(entry.spec, &["blaze", "deploy"], false, alloc)
-            .expect("render deploy help");
+        let help = must_ok(format_help_with_path_in(entry.spec, &["blaze", "deploy"], false, alloc));
         assert!(help.as_str().contains("--app <NAME>"));
         assert!(help.as_str().contains("--server <URL>"));
         assert!(help.as_str().contains("--domain <DOMAIN>"));
@@ -3814,7 +3817,7 @@ mod tests {
         assert!(help.as_str().contains("--no-supervisor"));
 
         let mut usage = FixedString::<4096>::new();
-        render_usage(&mut usage).expect("usage");
+        must_ok(render_usage(&mut usage));
         assert!(usage.as_str().contains("deploy"));
         let root_cli = to_cli_spec_in(None, alloc);
         assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "deploy"));
@@ -3848,17 +3851,16 @@ mod tests {
 
         // Full command-line preservation + TTY `╭─ fix ──╮` vs plain non-TTY rendering.
         let args = &["tun", "--", "seize"];
-        let err = parse_in(&BLAZE_APP, args, alloc).expect_err("tun");
-        let rich = bstd::cli::format_error_in(
+        let err = must_err(parse_in(&BLAZE_APP, args, alloc));
+        let rich = must_ok(bstd::cli::format_error_in(
             &BLAZE_APP,
             args,
             &err,
             bstd::cli::ErrorRenderOpts::RICH,
             alloc,
-        )
-        .expect("rich");
+        ));
         assert!(bstd::ansi::has_ansi(rich.as_str()));
-        let rich_stripped = bstd::ansi::strip_in(rich.as_str(), alloc).expect("strip");
+        let rich_stripped = must_ok(bstd::ansi::strip_in(rich.as_str(), alloc));
         let rp = rich_stripped.as_str();
         let expected_tty_plain = concat!(
             "error  unknown command tun\n",
@@ -3878,14 +3880,13 @@ mod tests {
         assert!(!rp.contains("bstd::cli:"), "\n{rp}");
         assert!(!rp.contains('`'), "\n{rp}");
 
-        let plain = bstd::cli::format_error_in(
+        let plain = must_ok(bstd::cli::format_error_in(
             &BLAZE_APP,
             args,
             &err,
             bstd::cli::ErrorRenderOpts::PLAIN,
             alloc,
-        )
-        .expect("plain");
+        ));
         let p = plain.as_str();
         assert!(!bstd::ansi::has_ansi(p));
         assert!(!p.contains('╭') && !p.contains('│') && !p.contains('╰'));
@@ -3899,23 +3900,21 @@ mod tests {
         assert!(!p.contains("bstd::cli:"), "\n{p}");
 
         // Gibberish omits `Did you mean` and `╭─ fix` in both modes.
-        let gib = parse_in(&BLAZE_APP, &["zzzzzz"], alloc).expect_err("zzzzzz");
-        let gib_rich = bstd::cli::format_error_in(
+        let gib = must_err(parse_in(&BLAZE_APP, &["zzzzzz"], alloc));
+        let gib_rich = must_ok(bstd::cli::format_error_in(
             &BLAZE_APP,
             &["zzzzzz"],
             &gib,
             bstd::cli::ErrorRenderOpts::RICH,
             alloc,
-        )
-        .expect("gib rich");
-        let gib_plain = bstd::cli::format_error_in(
+        ));
+        let gib_plain = must_ok(bstd::cli::format_error_in(
             &BLAZE_APP,
             &["zzzzzz"],
             &gib,
             bstd::cli::ErrorRenderOpts::PLAIN,
             alloc,
-        )
-        .expect("gib plain");
+        ));
         assert!(!gib_rich.as_str().contains("Did you mean") && !gib_rich.as_str().contains("╭─ fix"));
         assert!(!gib_plain.as_str().contains("Did you mean") && !gib_plain.as_str().contains("fix:"));
     }
@@ -3950,7 +3949,7 @@ mod tests {
     fn top_subcommand_parses_once_format_theme_interval_and_sort() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        let entry = find_subcommand("top").expect("top subcommand");
+        let entry = must_some(find_subcommand("top"));
         assert!(entry.aliases.is_empty());
 
         let Ok(ParseOutcome::Matched(bare)) = parse_in(&BLAZE_APP, &["top"], alloc) else {
@@ -3986,8 +3985,7 @@ mod tests {
         assert_eq!(full.opt("interval-ms"), Some("100"));
         assert_eq!(full.opt("sort"), Some("footprint"));
 
-        let help = format_help_with_path_in(entry.spec, &["blaze", "top"], false, alloc)
-            .expect("render top help");
+        let help = must_ok(format_help_with_path_in(entry.spec, &["blaze", "top"], false, alloc));
         assert!(help.as_str().contains("--once"));
         assert!(help.as_str().contains("--format <FMT>"));
         assert!(help.as_str().contains("--theme <NAME>"));
@@ -4044,7 +4042,7 @@ mod tests {
         assert_eq!(caps.opt("allow-net"), Some("api.github.com:443,loopback"));
         assert_eq!(caps.opt("allow-env"), Some("RUST_LOG,APP_MODE"));
         assert_eq!(caps.opt("allow-run"), Some("git,rg"));
-        let reads = caps.opt_all("allow-read", alloc).expect("opt_all allow-read");
+        let reads = must_ok(caps.opt_all("allow-read", alloc));
         assert_eq!(reads.as_slice(), &["/tmp/in,/var/data", "/opt/assets"]);
         assert_eq!(caps.passthrough(), ["--app-arg"]);
 
@@ -4126,7 +4124,7 @@ mod tests {
         ) else {
             panic!("expected Matched for `run --peer`");
         };
-        let peers = run_peers.opt_all("peer", alloc).expect("opt_all peer");
+        let peers = must_ok(run_peers.opt_all("peer", alloc));
         assert_eq!(peers.as_slice(), &["http://10.0.0.5:41729", "https://peer.example.com"]);
         assert!(parse_in(&BLAZE_APP, &["check", "--peer", "http://10.0.0.5:41729"], alloc).is_err());
     }
@@ -4171,7 +4169,7 @@ mod tests {
         );
         assert!(full.active_command().positionals[0].value_hint == bstd::cli::ValueHint::FilePath);
         for name in ["launcher", "fact-shim"] {
-            let opt = full.active_command().opts.iter().find(|opt| opt.long == name).expect("companion option");
+            let opt = must_some(full.active_command().opts.iter().find(|opt| opt.long == name));
             assert!(opt.value_hint == bstd::cli::ValueHint::FilePath);
         }
     }
@@ -4252,7 +4250,7 @@ mod tests {
             };
             assert!(command.name == name);
             assert!(path.as_slice() == ["blaze", "self", name]);
-            let help = format_help_with_path_in(command, path.as_slice(), false, alloc).expect("nested help");
+            let help = must_ok(format_help_with_path_in(command, path.as_slice(), false, alloc));
             assert!(help.as_str().contains("--json"));
         }
         let Ok(ParseOutcome::Matched(hot_build)) = parse_in(

@@ -207,7 +207,7 @@ fn bodies_by_cause(checked: &engine_check::Checked) -> (u32, u32) {
         match (group.cause, group.definer.map(|name| name.kind)) {
             ("key moved", None) => key += *count,
             ("read moved", Some(blaze_drive::Kind::Signature)) => head += *count,
-            _ => {}
+            (_, None | Some(_)) => {}
         }
     }
     (key, head)

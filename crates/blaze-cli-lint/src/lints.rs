@@ -639,6 +639,9 @@ pub struct LintCounts {
     pub batches: u64,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LintCounts>() == 64);
+
 impl LintCounts {
     /// The counts as one row, in the order the fields are written: the one list a sum reads.
     pub const fn row(&self) -> [u64; 8] {
@@ -735,6 +738,9 @@ struct SiteTok {
     end: u32,
     g: SiteG,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SiteTok>() == 12);
 
 /// Matches `blaze-lint`'s `variants.rs::int_value` (`MIN_COUNT = 3`): true iff `lit` parses as an
 /// integer literal in `3..=u32::MAX`.

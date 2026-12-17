@@ -887,7 +887,7 @@ pub(crate) fn run_profile(
                     .map_err(|_| CliError::Usage("--keep-ancestors expects an unsigned integer"))?,
                 dry_run: matches.flag("dry-run"),
             },
-            _ => return Err(CliError::Usage("blaze profile expects list, switch, rollback, pin, gc, or resolve")),
+            Some(_) | None => return Err(CliError::Usage("blaze profile expects list, switch, rollback, pin, gc, or resolve")),
         };
         let cwd = profile_cwd(cx, env)?;
         let home = Home::of_env(cx, fs, env)?;

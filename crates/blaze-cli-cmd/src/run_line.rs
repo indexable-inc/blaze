@@ -220,6 +220,9 @@ struct LaunchInfo {
     cmd: LineBuf<LAUNCH_CMD_BYTES>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LaunchInfo>() == 1168);
+
 impl LaunchInfo {
     fn new(package: &str, bin: &str, args: &[&str]) -> Self {
         let mut pkg_buf = LineBuf::<LAUNCH_PKG_BYTES>::new();
@@ -446,32 +449,31 @@ struct Line<'a> {
 struct CoreLoadSampler {
     prev_ticks: [blaze_sys::CoreTicks; blaze_sys::MAX_CORES],
     prev_count: usize,
-    has_prev: bool,
-    last_sample_ms: Option<u64>,
+    last_sample_ms: u64,
     worker_duty: blaze_screen::WorkerDutyTracker,
 }
+
+// 128 four-counter samples, two words and 66 bytes of worker history and counts.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CoreLoadSampler>() == 4184);
 
 impl CoreLoadSampler {
     fn new() -> Self {
         let mut prev_ticks = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
-        let (prev_count, has_prev) = match blaze_sys::sample_per_core_ticks(&mut prev_ticks) {
-            Ok(n) => (n, n > 0),
-            Err(_) => (0, false),
+        let prev_count = match blaze_sys::sample_per_core_ticks(&mut prev_ticks) {
+            Ok(n) => n,
+            Err(_) => 0,
         };
         Self {
             prev_ticks,
             prev_count,
-            has_prev,
-            last_sample_ms: None,
+            last_sample_ms: 0,
             worker_duty: blaze_screen::WorkerDutyTracker::EMPTY,
         }
     }
 
     fn is_due(&self, now_ms: u64) -> bool {
-        match self.last_sample_ms {
-            None => now_ms >= CORE_SAMPLE_EVERY_MS,
-            Some(prev) => now_ms.saturating_sub(prev) >= CORE_SAMPLE_EVERY_MS,
-        }
+        now_ms.saturating_sub(self.last_sample_ms) >= CORE_SAMPLE_EVERY_MS
     }
 
     fn sample(
@@ -479,7 +481,7 @@ impl CoreLoadSampler {
         now_ms: u64,
         workers: Option<blaze_screen::WorkerCounts>,
     ) -> Option<blaze_screen::CoreUtilization> {
-        self.last_sample_ms = Some(now_ms);
+        self.last_sample_ms = now_ms;
         let mut util = blaze_screen::CoreUtilization::EMPTY;
 
         if let Some(wc) = workers {
@@ -493,7 +495,7 @@ impl CoreLoadSampler {
 
         let mut curr = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
         if let Ok(n @ 1..) = blaze_sys::sample_per_core_ticks(&mut curr) {
-            if self.has_prev && self.prev_count == n {
+            if self.prev_count == n {
                 let mut pcts = [0u8; blaze_sys::MAX_CORES];
                 let got = blaze_sys::compute_per_core_pct(&self.prev_ticks[..n], &curr[..n], &mut pcts);
                 if got > 0 {
@@ -502,7 +504,6 @@ impl CoreLoadSampler {
             }
             self.prev_ticks[..n].copy_from_slice(&curr[..n]);
             self.prev_count = n;
-            self.has_prev = true;
         }
 
         if util.is_empty() { None } else { Some(util) }
@@ -606,6 +607,9 @@ struct Watching<'l, 'a> {
     line: &'l Line<'a>,
     cx: &'l Cx,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Watching<'_, '_>>() == 16);
 
 impl Watch for Watching<'_, '_> {
     fn see(&self, step: Step<'_>) {
@@ -757,6 +761,9 @@ impl RunStatusOut<'_, '_> {
 struct ProgressSink<'l, 'a> {
     line: Option<&'l Line<'a>>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ProgressSink<'_, '_>>() == 8);
 
 impl ProgressSink<'_, '_> {
     const NONE: ProgressSink<'static, 'static> = ProgressSink { line: None };

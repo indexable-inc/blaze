@@ -348,6 +348,9 @@ pub struct HaveSegzRef<'a> {
     payload: &'a [u8],
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<HaveSegzRef<'_>>() == 32);
+
 impl<'a> HaveSegzRef<'a> {
     pub fn len(&self) -> usize {
         self.count
@@ -750,15 +753,20 @@ const BZS1_SHARD_SMALL_TARGET: usize = 2;
 const BZS1_SHARD_MAIN_TARGET: usize = BZS1_SHARD_MAX_ENTRIES - BZS1_SHARD_SMALL_TARGET;
 
 /// Fixed-capacity O(1) circular ring buffer (zero heap allocations, zero O(N) `remove_shift(0)`).
-struct FixedRing<T: Copy, const N: usize> {
-    buf: [Option<T>; N],
+struct FixedRing<const N: usize> {
+    // Only the `len` slots starting at `head` are live. Every digest and length is valid.
+    buf: [(ContentId, usize); N],
     head: usize,
     len: usize,
 }
 
-impl<T: Copy, const N: usize> FixedRing<T, N> {
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FixedRing<BZS1_SHARD_RING_CAP>>() == 656);
+
+impl<const N: usize> FixedRing<N> {
     const fn new() -> Self {
-        Self { buf: [None; N], head: 0, len: 0 }
+        const { assert!(N.is_power_of_two()) };
+        Self { buf: [(ContentId([0; 32]), 0); N], head: 0, len: 0 }
     }
 
     #[inline]
@@ -772,28 +780,28 @@ impl<T: Copy, const N: usize> FixedRing<T, N> {
     }
 
     #[inline]
-    fn push_back(&mut self, item: T) -> Option<T> {
+    fn push_back(&mut self, item: (ContentId, usize)) -> Option<(ContentId, usize)> {
         if self.len == N {
-            let evicted = self.buf[self.head].replace(item);
+            let evicted = core::mem::replace(&mut self.buf[self.head], item);
             self.head = (self.head + 1) & (N - 1);
-            evicted
+            Some(evicted)
         } else {
             let tail = (self.head + self.len) & (N - 1);
-            self.buf[tail] = Some(item);
+            self.buf[tail] = item;
             self.len += 1;
             None
         }
     }
 
     #[inline]
-    fn pop_front(&mut self) -> Option<T> {
+    fn pop_front(&mut self) -> Option<(ContentId, usize)> {
         if self.len == 0 {
             return None;
         }
-        let item = self.buf[self.head].take();
+        let item = self.buf[self.head];
         self.head = (self.head + 1) & (N - 1);
         self.len -= 1;
-        item
+        Some(item)
     }
 }
 
@@ -839,10 +847,14 @@ struct Bzs1Entry {
 }
 
 struct S3FifoShard {
-    small: FixedRing<(ContentId, usize), BZS1_SHARD_RING_CAP>,
-    main: FixedRing<(ContentId, usize), BZS1_SHARD_RING_CAP>,
+    small: FixedRing<BZS1_SHARD_RING_CAP>,
+    main: FixedRing<BZS1_SHARD_RING_CAP>,
     ghost: GhostRing<BZS1_SHARD_RING_CAP>,
 }
+
+// Two FIFOs plus 16 individually tagged ghost digests and an eight-byte cursor.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<S3FifoShard>() == 1848);
 
 impl S3FifoShard {
     const fn new() -> Self {
@@ -2766,6 +2778,20 @@ mod tests {
             let _ = fs.root().remove(cx, &Path::new(seg2_rel.as_str()).unwrap_or_else(|e| panic!("p: {e:?}")), Durable::No);
             let _ = fs.root().remove(cx, &Path::new(cargo_marker_rel.as_str()).unwrap_or_else(|e| panic!("p: {e:?}")), Durable::No);
         });
+    }
+
+    #[test]
+    fn ring_wraps_and_drains_with_zero_digest_and_length() {
+        let mut ring = super::FixedRing::<2>::new();
+        let zero = (ContentId([0; 32]), 0);
+        let other = (ContentId([1; 32]), 1);
+        assert_eq!(ring.pop_front(), None);
+        assert_eq!(ring.push_back(zero), None);
+        assert_eq!(ring.push_back(other), None);
+        assert_eq!(ring.push_back(zero), Some(zero));
+        assert_eq!(ring.pop_front(), Some(other));
+        assert_eq!(ring.pop_front(), Some(zero));
+        assert_eq!(ring.pop_front(), None);
     }
 
     #[test]

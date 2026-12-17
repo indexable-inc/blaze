@@ -120,7 +120,7 @@ fn run<'o>(mode: CallScratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
 }
 
 #[test]
-fn the_metered_call_scratch_resets_after_each_call() {
+fn the_metered_call_scratch_resets_after_each_call() -> Result<(), core::num::TryFromIntError> {
     let frame = Frame::new(Tag::Nameres).unwrap_or_else(|e| panic!("the test's frame: {e:?}"));
     let erased = Erased::new(&frame);
     let out = erased.handle();
@@ -147,13 +147,13 @@ macro_rules! named {
     let reset = run(CallScratch::Reset, text.0.as_str(), out);
     // The control ran no call in the scratch; the driver's ran every call in it.
     assert_eq!(kept.scratch_calls, 0, "the control's Metered runs no work in its scratch");
-    assert!(reset.scratch_calls >= u64::try_from(CALLS).expect("fixture call count"), "every call ran in the scratch ({} of {CALLS})", reset.scratch_calls);
+    assert!(reset.scratch_calls >= u64::try_from(CALLS)?, "every call ran in the scratch ({} of {CALLS})", reset.scratch_calls);
     assert!(kept.expansions >= CALLS, "every call expanded ({} of {CALLS})", kept.expansions);
     // Same bytes out (rule 25).
     let record_equal = kept.record.0[..] == reset.record.0[..];
     let texts_equal = kept.texts[..] == reset.texts[..];
-    let reset_bytes = u128::try_from(reset.peak).expect("frame peak") + u128::from(reset.scratch_peak);
-    let kept_bytes = u128::try_from(kept.peak).expect("control frame peak");
+    let reset_bytes = u128::try_from(reset.peak)? + u128::from(reset.scratch_peak);
+    let kept_bytes = u128::try_from(kept.peak)?;
     assert!(kept_bytes > 0, "the control must allocate a crate frame");
     let thousandths = (reset_bytes * 1000 + kept_bytes / 2) / kept_bytes;
     let ratio = std::format!("{}.{:03}", thousandths / 1000, thousandths % 1000);
@@ -169,4 +169,5 @@ macro_rules! named {
     // The profile's row names the scratch.
     let named = format_scratch(out, format_args!("call scratch peak {} over {} calls", reset.scratch_peak, reset.scratch_calls));
     assert!(reset.row.0.as_str().contains(named.0.as_str()), "the row names the call scratch: {}", reset.row.0.as_str());
+    Ok(())
 }

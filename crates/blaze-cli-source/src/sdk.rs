@@ -80,6 +80,9 @@ pub struct XcrunEnv<'e> {
     pub toolchains: Option<&'e str>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<XcrunEnv<'_>>() == 64);
+
 impl<'e> XcrunEnv<'e> {
     /// The variables xcrun is started with, by name: the one list the spawn ([`xcrun`]) passes
     /// and the key ([`key_of`]) digests, so neither can leave out what the other has.
@@ -278,11 +281,14 @@ impl SdkHow {
 pub struct Stat {
     pub dev: u64,
     pub ino: u64,
-    pub mode: u32,
     /// Ns since the Unix epoch, on the file system's clock (the wall clock's).
     pub mtime_ns: u64,
     pub ctime_ns: u64,
+    pub mode: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Stat>() == 40);
 
 impl Stat {
     fn executable_file(&self) -> bool {
@@ -1159,6 +1165,9 @@ pub struct LinuxSysrootEnv<'e> {
     pub nix_ldflags: Option<&'e str>,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LinuxSysrootEnv<'_>>() == 48);
+
 /// Resolved Linux host C library sysroot: header root (`include/features.h`) plus optional
 /// split libc runtime link inputs (e.g. NixOS `/nix/store/<hash>-glibc-<ver>/lib`, ELF dynamic
 /// linker path, and preserved `-rpath` directories from `nix-support/libc-ldflags` / `NIX_LDFLAGS`)
@@ -1170,6 +1179,9 @@ pub struct LinuxHostSysroot<'f> {
     pub dynamic_linker: Option<&'f str>,
     pub rpaths: &'f [&'f str],
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<LinuxHostSysroot<'_>>() == 64);
 
 /// Resolved Linux host sysroot together with its canonical roots and 32-byte content identity
 /// (`sdk_version` SHA-256) computed once at the command's edge for `Script` task keying and native
@@ -1189,6 +1201,9 @@ pub struct ResolvedLinuxHost<'f> {
     pub sdk_version: &'f str,
     pub id: [u8; 32],
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<ResolvedLinuxHost<'_>>() == 224);
 
 impl<'f> ResolvedLinuxHost<'f> {
     /// Borrows this already-verified Linux host sysroot record for
@@ -1392,6 +1407,9 @@ struct NixLinkMeta<'f> {
     dynamic_linker: Option<&'f str>,
     rpaths: &'f [&'f str],
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<NixLinkMeta<'_>>() == 48);
 
 /// Resolves split NixOS glibc runtime link inputs (`lib_dir` holding `crt1.o`/`libc.so`, ELF
 /// `dynamic_linker` from `nix-support/dynamic-linker` or `libc-ldflags`/`NIX_LDFLAGS`, and
@@ -2304,6 +2322,7 @@ mod tests;
 
 #[cfg(test)]
 mod home_dir_tests {
+    use crate::test_support::must_ok;
     use super::{
         Ask, COMMAND_LINE_TOOLS, Cx, Kept, Machine, NoPlant, SdkFrom, SdkHow, Stat, Unread, Unseen,
         XcrunEnv, XcrunFailed, resolve_on, resolve_on_in_home,
@@ -2351,29 +2370,29 @@ mod home_dir_tests {
     #[test]
     fn resolve_on_in_home_shares_exact_answers_dir_with_resolve_on() {
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("fs");
-        let home = blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs).expect("home");
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let cx = must_ok(io.cx(BUDGET, TASK_FRAME), "root cx");
+        let fs = must_ok(io.need_fs(), "fs");
+        let home = must_ok(blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs), "home");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let env = XcrunEnv { path: Some("/usr/bin"), developer_dir: None, home: Some("/h"), toolchains: None };
         let machine = FakeMachine { xcrun_calls: core::cell::Cell::new(0) };
 
         // 1. Cold resolve via already-opened `Dir` writes `v2/sdk-answers/<hex>`.
         let (sdk1, how1) = resolve_on_in_home(&cx, &fs, Some(&home), &machine, None, &env, SdkFrom::Recorded, NoPlant, &frame);
-        let sdk1 = sdk1.expect("first sdk");
+        let sdk1 = must_ok(sdk1, "first sdk");
         assert_eq!(machine.xcrun_calls.get(), 1);
         assert_eq!(how1, SdkHow::Asked { why: Ask::NoRecord, kept: Kept::Kept });
 
         // 2. Warm resolve via `resolve_on` (`Answers::open`) hits the exact same record (0 xcrun calls).
         let (sdk2, how2) = resolve_on(&cx, &fs, &machine, None, &env, SdkFrom::Recorded, NoPlant, &frame);
-        let sdk2 = sdk2.expect("second sdk");
+        let sdk2 = must_ok(sdk2, "second sdk");
         assert_eq!(machine.xcrun_calls.get(), 1);
         assert_eq!(how2, SdkHow::Recorded);
         assert_eq!(sdk1, sdk2);
 
         // 3. Warm resolve via `resolve_on_in_home(Some(&home))` also hits Recorded (0 xcrun calls).
         let (sdk3, how3) = resolve_on_in_home(&cx, &fs, Some(&home), &machine, None, &env, SdkFrom::Recorded, NoPlant, &frame);
-        let sdk3 = sdk3.expect("third sdk");
+        let sdk3 = must_ok(sdk3, "third sdk");
         assert_eq!(machine.xcrun_calls.get(), 1);
         assert_eq!(how3, SdkHow::Recorded);
         assert_eq!(sdk1, sdk3);
@@ -2382,6 +2401,7 @@ mod home_dir_tests {
 
 #[cfg(test)]
 mod linux_sysroot_tests {
+    use crate::test_support::{must_err, must_ok, must_some};
     use super::{
         Content, Durable, GuardedVec, LinuxHostFs, LinuxHostSysroot, LinuxSysrootEnv, LinuxSysrootError,
         Path, guarded, held_str, realpath_on, resolve_linux_host_sysroot, resolve_linux_host_sysroot_on,
@@ -2473,7 +2493,7 @@ mod linux_sysroot_tests {
 
     #[test]
     fn fhs_linux_prefers_usr_when_features_h_exists() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let mut fs = FakeLinuxFs::new(&frame);
         fs.file("/usr/include/features.h", "#define __GLIBC__ 2\n");
         let env = LinuxSysrootEnv {
@@ -2489,7 +2509,7 @@ mod linux_sysroot_tests {
 
     #[test]
     fn nix_cflags_compile_resolves_first_dir_with_features_h() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let mut fs = FakeLinuxFs::new(&frame);
         // First candidate has no features.h; second candidate does.
         fs.file("/nix/store/bbb-glibc-2.44-dev/include/features.h", "#define __GLIBC__ 2\n");
@@ -2533,7 +2553,7 @@ mod linux_sysroot_tests {
 
     #[test]
     fn nixos_cc_wrapper_symlink_chain_resolves_libc_cflags() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let mut fs = FakeLinuxFs::new(&frame);
         // Realistic NixOS profile -> store -> clang-wrapper symlink chain (both absolute and relative hops).
         fs.link("/home/ix/.nix-profile", "/home/ix/.local/state/nix/profiles/profile");
@@ -2586,7 +2606,7 @@ mod linux_sysroot_tests {
 
     #[test]
     fn missing_features_h_returns_none() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let mut fs = FakeLinuxFs::new(&frame);
         // Candidate exists in libc-cflags, but `include/features.h` is cleanly absent (negative control).
         fs.file("/nix/store/cw/bin/cc", "#!/bin/sh\n");
@@ -2601,7 +2621,7 @@ mod linux_sysroot_tests {
 
     #[test]
     fn io_utf8_and_symlink_loop_errors_propagate_instead_of_falling_back() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
 
         // 1. Unreadable / non-UTF-8 `libc-cflags` stops immediately instead of falling through to a working `gcc`.
         let mut fs = FakeLinuxFs::new(&frame);
@@ -2681,7 +2701,7 @@ mod linux_sysroot_tests {
     }
 
     fn env_var<'e>(env: &'e bstd::env::Env, name: &str) -> Option<&'e str> {
-        let key = bstd::env::VarName::new(name).expect("var name");
+        let key = must_ok(bstd::env::VarName::new(name), "var name");
         env.get(&key).ok().flatten()
     }
 
@@ -2701,24 +2721,23 @@ mod linux_sysroot_tests {
         use std::fs::canonicalize;
 
         let base = blaze_core::temp::TempDir::for_test("blaze-nixos-clang-");
-        let io = bstd::test::native(base.path()).expect("native io");
-        let host_env = io.need_env().expect("env");
-        let home = env_var(&host_env, "HOME").expect("HOME");
+        let io = must_ok(bstd::test::native(base.path()), "native io");
+        let host_env = must_ok(io.need_env(), "env");
+        let home = must_some(env_var(&host_env, "HOME"), "HOME");
         let path_env = env_var(&host_env, "PATH");
         let nix_cflags = env_var(&host_env, "NIX_CFLAGS_COMPILE");
         let nix_ldflags = env_var(&host_env, "NIX_LDFLAGS");
-        let frame = Frame::with_reserve(4 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(4 << 20, bstd::mem::Tag::Other), "frame");
         let env = LinuxSysrootEnv {
             path: path_env,
             nix_cflags_compile: nix_cflags,
             nix_ldflags,
         };
-        let resolved = resolve_linux_host_sysroot(&env, &frame)
-            .expect("Linux host sysroot discovery must not hit I/O errors")
-            .expect("Linux host sysroot must resolve");
+        let resolved = must_ok(resolve_linux_host_sysroot(&env, &frame), "Linux host sysroot discovery must not hit I/O errors");
+        let resolved = must_some(resolved, "Linux host sysroot must resolve");
         let alloc = blaze_own::testing::heap().alloc();
 
-        let owned = command_native_setting_with_link(
+        let setting = command_native_setting_with_link(
             home,
             resolved.dir,
             LinuxLinkInputs {
@@ -2729,8 +2748,8 @@ mod linux_sysroot_tests {
             "test-nixos-sysroot",
             "aarch64-unknown-linux-gnu",
             alloc,
-        )
-        .expect("command_native_setting_with_link");
+        );
+        let owned = must_ok(setting, "command_native_setting_with_link");
         if !resolved.dir.ends_with("/usr") {
             assert!(owned.sdk_lib.is_some(), "NixOS host must resolve split glibc runtime lib dir");
             assert!(
@@ -2742,47 +2761,54 @@ mod linux_sysroot_tests {
 
         // Negative control: empty dir without `include/features.h` fails cleanly with `NoSdk`.
         let empty = blaze_core::temp::TempDir::for_test("blaze-nosdk-");
-        let err = command_native_setting(home, empty.path().to_str().expect("utf8"), "test-nixos-sysroot", "aarch64-unknown-linux-gnu", alloc)
-            .expect_err("empty dir must fail with NoSdk");
+        let empty_dir = must_some(empty.path().to_str(), "utf8");
+        let err = must_err(
+            command_native_setting(home, empty_dir, "test-nixos-sysroot", "aarch64-unknown-linux-gnu", alloc),
+            "empty dir must fail with NoSdk",
+        );
         assert!(matches!(err, NativeSettingError::NoSdk { .. }), "{err}");
         drop(empty);
 
         let pkg = base.join("pkg");
         let task_out = base.join("task");
         let area = base.join("area");
-        let io_cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("io cx");
-        let root_dir = io.need_fs().expect("fs").root();
-        root_dir.make_dir(&io_cx, &Path::new("pkg").expect("pkg"), Durable::No).expect("pkg");
-        root_dir.make_dir(&io_cx, &Path::new("pkg/src").expect("pkg/src"), Durable::No).expect("pkg/src");
-        root_dir.make_dir(&io_cx, &Path::new("task").expect("task"), Durable::No).expect("task");
-        root_dir.make_dir(&io_cx, &Path::new("area").expect("area"), Durable::No).expect("area");
-        root_dir
-            .publish(
+        let io_cx = must_ok(io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME), "io cx");
+        let root_dir = must_ok(io.need_fs(), "fs").root();
+        must_ok(root_dir.make_dir(&io_cx, &must_ok(Path::new("pkg"), "pkg"), Durable::No), "pkg");
+        must_ok(root_dir.make_dir(&io_cx, &must_ok(Path::new("pkg/src"), "pkg/src"), Durable::No), "pkg/src");
+        must_ok(root_dir.make_dir(&io_cx, &must_ok(Path::new("task"), "task"), Durable::No), "task");
+        must_ok(root_dir.make_dir(&io_cx, &must_ok(Path::new("area"), "area"), Durable::No), "area");
+        must_ok(
+            root_dir.publish(
                 &io_cx,
-                &Path::new("pkg/src/test.c").expect("test.c"),
+                &must_ok(Path::new("pkg/src/test.c"), "test.c"),
                 Content::bytes(b"#include <stddef.h>\n#include <stdarg.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <errno.h>\n#include <arm_neon.h>\nint add_errno(int x) { return x + EINVAL + (int)sizeof(uint64x2_t); }\n"),
                 Durable::No,
-            )
-            .expect("write test.c");
+            ),
+            "write test.c",
+        );
 
-        let pkg_real = canonicalize(&pkg).expect("canon pkg");
-        let task_real = canonicalize(&task_out).expect("canon task");
-        let area_real = canonicalize(&area).expect("canon area");
-        let clang_real = canonicalize(blaze_own::text::format(&frame, core::format_args!("{}/bin/clang", owned.shelf.as_str())).as_str()).expect("canon clang");
+        let pkg_real = must_ok(canonicalize(&pkg), "canon pkg");
+        let task_real = must_ok(canonicalize(&task_out), "canon task");
+        let area_real = must_ok(canonicalize(&area), "canon area");
+        let clang_real = must_ok(
+            canonicalize(blaze_own::text::format(&frame, core::format_args!("{}/bin/clang", owned.shelf.as_str())).as_str()),
+            "canon clang",
+        );
 
-        let world = bstd::test::native("/".as_ref()).expect("native root world");
-        let fs_root = world.need_fs().expect("fs").root();
-        let spawner = world.need_host().and_then(|h| h.spawner()).expect("spawner");
-        let clock = world.need_clock().expect("clock");
+        let world = must_ok(bstd::test::native("/".as_ref()), "native root world");
+        let fs_root = must_ok(world.need_fs(), "fs").root();
+        let spawner = must_ok(world.need_host().and_then(|h| h.spawner()), "spawner");
+        let clock = must_ok(world.need_clock(), "clock");
         let hermetic = bstd::procs::hermetic::Hermetic::new(bstd::procs::hermetic::HermeticCapOpts {
             spawner,
-            clock: world.need_clock().expect("clock2"),
+            clock: must_ok(world.need_clock(), "clock2"),
         });
-        let cx = world.cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME).expect("cx");
+        let cx = must_ok(world.cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME), "cx");
         let facts = DiskFacts::new(&fs_root, alloc);
         let sources = [Laid {
             guest: "/package",
-            host: pkg_real.to_str().expect("utf8"),
+            host: must_some(pkg_real.to_str(), "utf8"),
             digest: [1; 32],
             name: "package",
         }];
@@ -2796,7 +2822,7 @@ mod linux_sysroot_tests {
             hermetic: &hermetic,
             cx: &cx,
             clock: &clock,
-            clang: clang_real.to_str().expect("utf8"),
+            clang: must_some(clang_real.to_str(), "utf8"),
             shelf: Laid {
                 guest: "/toolchain/clang",
                 host: owned.shelf.as_str(),
@@ -2820,8 +2846,8 @@ mod linux_sysroot_tests {
                 deps: "/deps",
                 sysroot: "/sdk",
             },
-            task_out: task_real.to_str().expect("utf8"),
-            area: area_real.to_str().expect("utf8"),
+            task_out: must_some(task_real.to_str(), "utf8"),
+            area: must_some(area_real.to_str(), "utf8"),
             facts: &facts,
             fs_root: &fs_root,
             deadline: core::time::Duration::from_secs(60),
@@ -2837,7 +2863,7 @@ mod linux_sysroot_tests {
             args,
             searched: blaze_build_script::guarded::GuardedVec::new_in(alloc),
         };
-        let compiled = compiler.compile(&unit, alloc).expect("compile must not be refused by Landlock");
+        let compiled = must_ok(compiler.compile(&unit, alloc), "compile must not be refused by Landlock");
         let Compiled::Made { object, reads } = compiled else {
             panic!("expected Compiled::Made, got {compiled:?}");
         };
@@ -2847,9 +2873,8 @@ mod linux_sysroot_tests {
 
         let obj_bytes = with alloc = alloc {
             let mut bytes = guarded::Scratch::new();
-            FileArea { folder: area_real.to_str().expect("utf8") }
-                .read(object, &mut bytes)
-                .expect("read stored object");
+            let area = FileArea { folder: must_some(area_real.to_str(), "utf8") };
+            must_ok(area.read(object, &mut bytes), "read stored object");
             bytes
         };
         assert!(
@@ -2869,6 +2894,7 @@ mod linux_sysroot_tests {
 
 #[cfg(test)]
 mod async_sdk_tests {
+    use crate::test_support::{must_err, must_ok, must_some};
     use core::sync::atomic::{AtomicU32, Ordering};
     use core::time::Duration;
 
@@ -2946,10 +2972,10 @@ mod async_sdk_tests {
     fn async_sdk_cold_miss_overlaps_writes_record_and_warm_hit_spawns_no_thread() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(101, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("fs");
-        let home = blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs).expect("home");
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let cx = must_ok(io.cx(BUDGET, TASK_FRAME), "root cx");
+        let fs = must_ok(io.need_fs(), "fs");
+        let home = must_ok(blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs), "home");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let env = XcrunEnv { path: Some("/usr/bin"), developer_dir: None, home: Some("/h"), toolchains: None };
 
         let calls = OwnArc::new_in(AtomicU32::new(0), heap.shared());
@@ -2978,7 +3004,7 @@ mod async_sdk_tests {
             SdkFrom::Recorded,
             &frame,
         );
-        let sdk1 = sdk1.expect("cold async sdk resolves");
+        let sdk1 = must_ok(sdk1, "cold async sdk resolves");
         assert_eq!(sdk1.folder(), "/sdk/MacOSX.sdk");
         assert_eq!(how1, SdkHow::Asked { why: Ask::NoRecord, kept: Kept::Kept });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2994,7 +3020,7 @@ mod async_sdk_tests {
             SdkFrom::Recorded,
             &frame,
         );
-        assert_eq!(sdk1_again.expect("idempotent wait"), sdk1);
+        assert_eq!(must_ok(sdk1_again, "idempotent wait"), sdk1);
         assert_eq!(how1_again, SdkHow::Asked { why: Ask::NoRecord, kept: Kept::Kept });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -3021,7 +3047,7 @@ mod async_sdk_tests {
             SdkFrom::Recorded,
             &frame,
         );
-        assert_eq!(sdk2.expect("warm async sdk resolves"), sdk1);
+        assert_eq!(must_ok(sdk2, "warm async sdk resolves"), sdk1);
         assert_eq!(how2, SdkHow::Recorded);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -3048,7 +3074,7 @@ mod async_sdk_tests {
             SdkFrom::Recorded,
             &frame,
         );
-        assert_eq!(sdk3.expect("SDKROOT resolves").folder(), "/sdk/MacOSX.sdk");
+        assert_eq!(must_ok(sdk3, "SDKROOT resolves").folder(), "/sdk/MacOSX.sdk");
         assert_eq!(how3, SdkHow::SdkRoot);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -3057,10 +3083,10 @@ mod async_sdk_tests {
     fn async_sdk_wait_respects_bounded_deadline() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(102, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("fs");
-        let home = blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs).expect("home");
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let cx = must_ok(io.cx(BUDGET, TASK_FRAME), "root cx");
+        let fs = must_ok(io.need_fs(), "fs");
+        let home = must_ok(blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs), "home");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let env = XcrunEnv { path: Some("/usr/bin"), developer_dir: None, home: Some("/h"), toolchains: None };
 
         let calls = OwnArc::new_in(AtomicU32::new(0), heap.shared());
@@ -3106,10 +3132,10 @@ mod async_sdk_tests {
     fn async_sdk_worker_panic_wakes_waiter_with_typed_error() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(103, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("fs");
-        let home = blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs).expect("home");
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let cx = must_ok(io.cx(BUDGET, TASK_FRAME), "root cx");
+        let fs = must_ok(io.need_fs(), "fs");
+        let home = must_ok(blaze_tool_rt::home::HomeRoot::UserHome("/h").open_private(&cx, &fs), "home");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let env = XcrunEnv { path: Some("/usr/bin"), developer_dir: None, home: Some("/h"), toolchains: None };
 
         let calls = OwnArc::new_in(AtomicU32::new(0), heap.shared());
@@ -3154,11 +3180,11 @@ mod async_sdk_tests {
     /// when running natively on macOS with `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN` unset.
     #[test]
     fn pinned_darwin_sdk_resolves_from_linux_host_and_feeds_tbd_stubs() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let base = blaze_core::temp::TempDir::for_test("blaze-cross-darwin-sdk-");
-        let io = bstd::test::native(base.path()).expect("native io");
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("io cx");
-        let root_dir = io.need_fs().expect("fs").root();
+        let io = must_ok(bstd::test::native(base.path()), "native io");
+        let cx = must_ok(io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME), "io cx");
+        let root_dir = must_ok(io.need_fs(), "fs").root();
         for dir_rel in [
             "sysroots",
             "sysroots/aarch64-apple-darwin",
@@ -3168,37 +3194,40 @@ mod async_sdk_tests {
             "sysroots/aarch64-apple-darwin/usr",
             "sysroots/aarch64-apple-darwin/usr/lib",
         ] {
-            root_dir.make_dir(&cx, &Path::new(dir_rel).expect("dir"), Durable::No).expect("make dir");
+            must_ok(root_dir.make_dir(&cx, &must_ok(Path::new(dir_rel), "dir"), Durable::No), "make dir");
         }
-        root_dir
-            .publish(
+        must_ok(
+            root_dir.publish(
                 &cx,
-                &Path::new("sysroots/aarch64-apple-darwin/SDKSettings.json").expect("p"),
+                &must_ok(Path::new("sysroots/aarch64-apple-darwin/SDKSettings.json"), "p"),
                 Content::bytes(br#"{"Version": "15.2"}"#),
                 Durable::No,
-            )
-            .expect("settings");
-        root_dir
-            .publish(
+            ),
+            "settings",
+        );
+        must_ok(
+            root_dir.publish(
                 &cx,
-                &Path::new("sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist").expect("p"),
+                &must_ok(Path::new("sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist"), "p"),
                 Content::bytes(b"<plist><dict><key>ProductBuildVersion</key><string>24C101</string></dict></plist>"),
                 Durable::No,
-            )
-            .expect("system version");
-        root_dir
-            .publish(
+            ),
+            "system version",
+        );
+        must_ok(
+            root_dir.publish(
                 &cx,
-                &Path::new("sysroots/aarch64-apple-darwin/usr/lib/libSystem.B.tbd").expect("p"),
+                &must_ok(Path::new("sysroots/aarch64-apple-darwin/usr/lib/libSystem.B.tbd"), "p"),
                 Content::bytes(
                     b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
                 ),
                 Durable::No,
-            )
-            .expect("libSystem.B.tbd");
+            ),
+            "libSystem.B.tbd",
+        );
 
         let sdk_dir = base.join("sysroots/aarch64-apple-darwin");
-        let sdk_s = sdk_dir.to_str().expect("utf8 sdk");
+        let sdk_s = must_some(sdk_dir.to_str(), "utf8 sdk");
         let host = Host { wall_ns: 1_000_000 };
 
         // 1. Linux host + explicit `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`: resolves without `xcrun` or auto-fetch.
@@ -3216,7 +3245,7 @@ mod async_sdk_tests {
             },
         );
         assert!(!native_called, "Linux host must NEVER invoke native macOS xcrun fallback");
-        let sdk = res.expect("pinned Darwin SDK must resolve on Linux host");
+        let sdk = must_ok(res, "pinned Darwin SDK must resolve on Linux host");
         assert!(
             sdk.folder().ends_with("/sysroots/aarch64-apple-darwin"),
             "resolved Darwin SDK folder must end with expected sysroot suffix, got `{}`",
@@ -3226,16 +3255,15 @@ mod async_sdk_tests {
         assert!(phase.is_some_and(|p| p.contains("pinned Darwin sysroot")));
 
         // Verify `.tbd` stub is directly readable under `sdk.folder()` (same path `stubs_read` opens).
-        let sdk_io = bstd::test::native(sdk.folder().as_ref()).expect("sdk native io");
-        let sdk_cx = sdk_io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("sdk cx");
+        let sdk_io = must_ok(bstd::test::native(sdk.folder().as_ref()), "sdk native io");
+        let sdk_cx = must_ok(sdk_io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME), "sdk cx");
         let mut tbd_bytes = bstd::mem::Bytes::new_in(sdk_cx.frame(), "read tbd");
-        sdk_io
-            .need_fs()
-            .expect("sdk fs")
-            .root()
-            .read_all(&sdk_cx, &Path::new("usr/lib/libSystem.B.tbd").expect("tbd path"), &mut tbd_bytes)
-            .expect("read tbd");
-        let tbd = core::str::from_utf8(tbd_bytes.as_slice()).expect("utf8 tbd");
+        let tbd_path = must_ok(Path::new("usr/lib/libSystem.B.tbd"), "tbd path");
+        must_ok(
+            must_ok(sdk_io.need_fs(), "sdk fs").root().read_all(&sdk_cx, &tbd_path, &mut tbd_bytes),
+            "read tbd",
+        );
+        let tbd = must_ok(core::str::from_utf8(tbd_bytes.as_slice()), "utf8 tbd");
         assert!(tbd.contains("/usr/lib/libSystem.B.dylib"));
 
         // 2. Linux host + default `~/.blaze/sysroots/aarch64-apple-darwin` when env var unset.
@@ -3248,31 +3276,32 @@ mod async_sdk_tests {
             "fake-home/.blaze/sysroots/aarch64-apple-darwin/System/Library",
             "fake-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices",
         ] {
-            root_dir.make_dir(&cx, &Path::new(dir_rel).expect("dir"), Durable::No).expect("default sdk dir");
+            must_ok(root_dir.make_dir(&cx, &must_ok(Path::new(dir_rel), "dir"), Durable::No), "default sdk dir");
         }
-        root_dir
-            .publish(
+        must_ok(
+            root_dir.publish(
                 &cx,
-                &Path::new("fake-home/.blaze/sysroots/aarch64-apple-darwin/SDKSettings.json").expect("p"),
+                &must_ok(Path::new("fake-home/.blaze/sysroots/aarch64-apple-darwin/SDKSettings.json"), "p"),
                 Content::bytes(br#"{"Version": "15.1"}"#),
                 Durable::No,
-            )
-            .expect("settings");
-        root_dir
-            .publish(
+            ),
+            "settings",
+        );
+        must_ok(
+            root_dir.publish(
                 &cx,
-                &Path::new("fake-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist")
-                    .expect("p"),
+                &must_ok(Path::new("fake-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist"), "p"),
                 Content::bytes(b"<plist><dict><key>ProductBuildVersion</key><string>24B91</string></dict></plist>"),
                 Durable::No,
-            )
-            .expect("system version");
+            ),
+            "system version",
+        );
         let home_root = base.join("fake-home");
         let mut ensured_called = false;
         let (res_home, _) = resolve_darwin_sdk_on(
             false,
             None,
-            Some(home_root.to_str().expect("utf8 home")),
+            Some(must_some(home_root.to_str(), "utf8 home")),
             &host,
             &frame,
             |_| {
@@ -3282,21 +3311,21 @@ mod async_sdk_tests {
             || panic!("Linux host must never invoke native fallback"),
         );
         assert!(ensured_called, "home-default resolution must invoke ensure_sysroot hook");
-        let sdk_home = res_home.expect("default ~/.blaze/sysroots/aarch64-apple-darwin must resolve");
+        let sdk_home = must_ok(res_home, "default ~/.blaze/sysroots/aarch64-apple-darwin must resolve");
         bstd::test::assert_eq!(sdk_home.version_text(), "15.1");
 
         // 3. Linux host + missing sysroot: fails loudly naming `BLAZE_SYSROOT_AARCH64_APPLE_DARWIN`.
         let absent = base.join("absent-sdk");
         let (res_missing, _) = resolve_darwin_sdk_on(
             false,
-            Some(absent.to_str().expect("utf8")),
+            Some(must_some(absent.to_str(), "utf8")),
             None,
             &host,
             &frame,
             |_| panic!("explicit override must not invoke auto-fetch"),
             || panic!("Linux host must never invoke native fallback"),
         );
-        let err_msg = format!("{}", res_missing.expect_err("missing Darwin sysroot must fail loudly"));
+        let err_msg = format!("{}", must_err(res_missing, "missing Darwin sysroot must fail loudly"));
         assert!(err_msg.contains("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN"), "{err_msg}");
         assert!(err_msg.contains("~/.blaze/sysroots/aarch64-apple-darwin"), "{err_msg}");
 
@@ -3318,12 +3347,12 @@ mod async_sdk_tests {
 
         // 5. Linux host + empty home: `ensure_sysroot` populates `~/.blaze/sysroots/aarch64-apple-darwin`
         //    on demand and `resolve_darwin_sdk_on` immediately resolves it without `xcrun`.
-        root_dir.make_dir(&cx, &Path::new("auto-home").expect("auto home"), Durable::No).expect("auto home dir");
+        must_ok(root_dir.make_dir(&cx, &must_ok(Path::new("auto-home"), "auto home"), Durable::No), "auto home dir");
         let auto_home = base.join("auto-home");
         let (res_auto, _) = resolve_darwin_sdk_on(
             false,
             None,
-            Some(auto_home.to_str().expect("utf8 auto home")),
+            Some(must_some(auto_home.to_str(), "utf8 auto home")),
             &host,
             &frame,
             |_home_dir| {
@@ -3335,32 +3364,33 @@ mod async_sdk_tests {
                     "auto-home/.blaze/sysroots/aarch64-apple-darwin/System/Library",
                     "auto-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices",
                 ] {
-                    root_dir.make_dir(&cx, &Path::new(dir_rel).expect("dir"), Durable::No).expect("auto sdk dir");
+                    must_ok(root_dir.make_dir(&cx, &must_ok(Path::new(dir_rel), "dir"), Durable::No), "auto sdk dir");
                 }
-                root_dir
-                    .publish(
+                must_ok(
+                    root_dir.publish(
                         &cx,
-                        &Path::new("auto-home/.blaze/sysroots/aarch64-apple-darwin/SDKSettings.json").expect("p"),
+                        &must_ok(Path::new("auto-home/.blaze/sysroots/aarch64-apple-darwin/SDKSettings.json"), "p"),
                         Content::bytes(br#"{"Version":"15.0"}"#),
                         Durable::No,
-                    )
-                    .expect("settings");
-                root_dir
-                    .publish(
+                    ),
+                    "settings",
+                );
+                must_ok(
+                    root_dir.publish(
                         &cx,
-                        &Path::new("auto-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist")
-                            .expect("p"),
+                        &must_ok(Path::new("auto-home/.blaze/sysroots/aarch64-apple-darwin/System/Library/CoreServices/SystemVersion.plist"), "p"),
                         Content::bytes(
                             b"<plist><dict><key>ProductBuildVersion</key><string>BlazePublic15</string></dict></plist>",
                         ),
                         Durable::No,
-                    )
-                    .expect("plist");
+                    ),
+                    "plist",
+                );
                 Ok(())
             },
             || panic!("Linux host must never invoke native fallback"),
         );
-        let sdk_auto = res_auto.expect("auto-fetched Darwin sysroot must resolve immediately");
+        let sdk_auto = must_ok(res_auto, "auto-fetched Darwin sysroot must resolve immediately");
         bstd::test::assert_eq!(sdk_auto.version_text(), "15.0");
     }
 }

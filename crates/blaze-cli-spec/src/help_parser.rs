@@ -425,7 +425,7 @@ fn collapse_spaces(s: &str) -> String using alloc: Alloc<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse_help_output_in, strip_ansi_and_overstrike_in};
 
     #[test]
     fn controls_do_not_escape_help_or_erase_a_line_boundary() {

@@ -395,7 +395,7 @@ fn a_changed_row_requires_a_payload_decision() {
     let (effects, _) = finished.answer.commit(&close, Plant::None, heap.alloc()).expect("a body with an explicit recordless result can be published");
     let opened = AnswerView::open(effects.root(), |child| effects.writes().iter().find_map(|write| match write {
         blaze_answer::Write::Segment { at, bytes } if at == child => Some(bytes.as_slice()),
-        _ => None,
+        blaze_answer::Write::Segment { .. } | blaze_answer::Write::Root { .. } => None,
     }), Plant::None, heap.shared()).expect("the recordless row reopens");
     let row = opened.task(&task).and_then(|id| opened.row(id)).expect("the body still has a row");
     assert_eq!(row.record(), Key::default(), "a recordless row names no payload");
@@ -488,7 +488,9 @@ fn compare(memory: &Answer<'_>, rows: &RowsAnswer<'_>, r: u32, ran_all: bool) ->
     for ((name, here), (_, there)) in got.stands.iter().zip(mem.stands.iter()) {
         match (here, there) {
             (Some(false), Some(true)) => extras += 1,
-            _ => assert_eq!(here, there, "request {r}: whether {name:?} stands"),
+            (None, None | Some(_)) | (Some(_), None) | (Some(true), Some(_)) | (Some(false), Some(false)) => {
+                assert_eq!(here, there, "request {r}: whether {name:?} stands");
+            }
         }
     }
     for name in memory.rows.keys() {

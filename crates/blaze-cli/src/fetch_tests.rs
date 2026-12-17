@@ -259,7 +259,9 @@ fn a_tampered_archive_in_cargos_cache_is_refused_and_named() {
             want.str("; this build cannot fetch (built without `fetch`)");
             assert!(said.contains(want.as_str()), "the finding names every place tried: {said}");
         }
-        _ => panic!("the task did not answer with its finding"),
+        (Did::Failed(_) | Did::FailedSaying(..) | Did::Hole(..) | Did::Need(_), _) => {
+            panic!("the task did not answer with its finding")
+        }
     }
 }
 
@@ -718,7 +720,21 @@ fn dir_reserve_crash_faults_and_interleaving_dst() {
                     }
                 }
                 Done::Read(bytes) => return Some(bytes),
-                _ => continue,
+                Done::ReadInto { .. } | Done::ReadMany(_) | Done::Appended | Done::Synced
+                | Done::Ordered | Done::WrittenBack | Done::Truncated | Done::Written
+                | Done::Listed(_) | Done::Renamed | Done::Moded | Done::Private(_) | Done::Timed
+                | Done::Cloned | Done::Copied { .. } | Done::Prewarmed { .. } | Done::Linked
+                | Done::Stat(_) | Done::Removed | Done::Locked | Done::Contended | Done::Unlocked
+                | Done::Changed { .. } | Done::Journaled(_) | Done::Stamped(_) | Done::Entries(_)
+                | Done::Unwatched | Done::Pressed { .. } | Done::Flushed | Done::Fired
+                | Done::Mapped(_) | Done::MappedWrite(_) | Done::Exited(_) | Done::Accepted { .. }
+                | Done::Connected { .. } | Done::Unlistened | Done::Sent(_) | Done::HungUp
+                | Done::Broken { .. } | Done::Bound { .. } | Done::Datagrams(_)
+                | Done::SentDatagrams(_) | Done::DatagramsFailed { .. } | Done::Unbound
+                | Done::Resolved(_) | Done::Unresolved(_) | Done::Wall(_) | Done::Random(_)
+                | Done::Roots(_) | Done::Untrusted(_) | Done::MadeDir | Done::RemovedDir
+                | Done::Ancestors(_) | Done::Allocated | Done::Discarded | Done::Advised
+                | Done::Swapped | Done::WrittenMany { .. } | Done::Failed(_) => continue,
             }
         }
         None

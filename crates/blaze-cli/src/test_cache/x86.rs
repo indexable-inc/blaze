@@ -204,9 +204,15 @@ mod tests {
             rec.code.extend_from_slice(&[0; 4]);
             rec.code.extend_from_slice(after_disp);
             let target = rec.outside(name);
-            let at = u32::try_from(before_disp.len()).expect("short call fixture");
+            let Ok(at) = u32::try_from(before_disp.len()) else {
+                panic!("call fixture offset exceeds u32: {}", before_disp.len());
+            };
             rec.relocs.push(Reloc { at, kind, in_relro: false, target, addend: -4 });
-            let bytes = encoded(&seal(rec).expect("valid x86 call record"), alloc);
+            let sealed = match seal(rec) {
+                Ok(sealed) => sealed,
+                Err(error) => panic!("invalid x86 call record for {name}: {error}"),
+            };
+            let bytes = encoded(&sealed, alloc);
             let expected = if pure { Ok(()) } else { Err((NotKept::Foreign, PurityDetail::Symbol(name))) };
             assert_eq!(check_record_purity_with_grant(bytes.as_slice(), StdPurityGrant::None), expected);
         }
@@ -215,7 +221,9 @@ mod tests {
     #[test]
     fn sysconf_needs_a_constant_on_every_path_to_the_call() {
         for selector in [_SC_PAGESIZE, _SC_NPROCESSORS_ONLN] {
-            let n = u8::try_from(selector).expect("small selector");
+            let Ok(n) = u8::try_from(selector) else {
+                panic!("sysconf selector does not fit in one byte: {selector}");
+            };
             check("sysconf", &[0xbf, n, 0, 0, 0, 0xe8], &[0xc3], RelocKind::Pc32, true);
             check("sysconf", &[0xb8, n, 0, 0, 0, 0x89, 0xc7, 0xff, 0x15], &[0xc3], RelocKind::GotPc32, true);
             // Single-pass selector: mov r10d, n; spill to [rbp-8]; load rdi.

@@ -3588,7 +3588,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 (Some(n), Some(s)) => Some(n < s),
                 (Some(_), None) => Some(true),
                 (None, Some(_)) if !self.names.has_completion() => Some(false),
-                _ => None,
+                (None, Some(_)) | (None, None) => None,
             };
             #[cfg(not(test))]
             let virtual_order: Option<bool> = None;

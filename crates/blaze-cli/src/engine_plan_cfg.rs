@@ -121,7 +121,7 @@ fn attr_cut(kind: AttrKind, written: &str, edition: Edition, g: Alloc<'_>) -> Cu
     let under = |test: Tri| {
         let outcome = cfg_predicate_tri(&tokens, open + 1..close, g, &mut |name, value| match (name, value) {
             ("test", None) => test,
-            _ => Tri::Unknown,
+            (_, Some(_)) | (_, None) => Tri::Unknown,
         });
         outcome.unwrap_or(Tri::Unknown)
     };

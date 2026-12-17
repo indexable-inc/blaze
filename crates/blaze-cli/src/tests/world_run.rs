@@ -154,7 +154,7 @@ pub(super) fn groups(noted: &[Noted]) -> std::vec::Vec<(std::string::String, usi
     for one in grouped {
         match out.last_mut() {
             Some((of, count)) if *of == one.of => *count += 1,
-            _ => out.push((one.of.clone(), 1)),
+            Some(_) | None => out.push((one.of.clone(), 1)),
         }
     }
     out
@@ -442,7 +442,13 @@ impl Ran {
     pub(super) fn refused(&self) -> &Refused {
         match &self.exit {
             Exit::Refused(why) => why,
-            _ => panic!("a run that should have been refused at a call\n{}", self.said()),
+            Exit::Code(_)
+            | Exit::OutOfFuel
+            | Exit::Trapped(_)
+            | Exit::Undefined { .. }
+            | Exit::NotAStatus { .. }
+            | Exit::Unsupported(_)
+            | Exit::NotRun(_) => panic!("a run that should have been refused at a call\n{}", self.said()),
         }
     }
 }
@@ -620,7 +626,13 @@ fn least_fuel(once: &dyn Fn(u64) -> Exit, ceiling: u64) -> u64 {
         let mid = lo + (hi - lo) / 2;
         match once(mid) {
             Exit::OutOfFuel => lo = mid,
-            _ => hi = mid,
+            Exit::Code(_)
+            | Exit::Trapped(_)
+            | Exit::Undefined { .. }
+            | Exit::NotAStatus { .. }
+            | Exit::Refused(_)
+            | Exit::Unsupported(_)
+            | Exit::NotRun(_) => hi = mid,
         }
     }
     hi
@@ -644,7 +656,13 @@ pub(super) fn run_lir<A: Allocator + Clone, S: LirSource<A>>(source: &mut S, run
     let first = once(run.fuel);
     let used = match first {
         Exit::OutOfFuel => run.fuel,
-        _ => {
+        Exit::Code(_)
+        | Exit::Trapped(_)
+        | Exit::Undefined { .. }
+        | Exit::NotAStatus { .. }
+        | Exit::Refused(_)
+        | Exit::Unsupported(_)
+        | Exit::NotRun(_) => {
             let used = least_fuel(&once, run.fuel);
             let again = once(used);
             assert_eq!(again, first, "the run at its least fuel {used} ended otherwise than at its fuel {}", run.fuel);

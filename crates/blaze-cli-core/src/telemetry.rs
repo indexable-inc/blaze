@@ -28,6 +28,9 @@ pub struct SpanLabel {
     len: u8,
 }
 
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SpanLabel>() == 65);
+
 impl SpanLabel {
     pub const EMPTY: Self = Self { bytes: [0u8; SPAN_LABEL_BYTES], len: 0 };
 
@@ -181,6 +184,10 @@ pub struct PhaseSnapshot {
     pub rss_bytes: u64,
     pub elapsed_ns: u64,
 }
+
+// 13 words, six u32 counters, two u8 phases and two 65-byte labels, rounded to eight.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<PhaseSnapshot>() == 264);
 
 impl PhaseSnapshot {
     // make_body_entry_with_vtables delegates non-direct Fast LIR to
