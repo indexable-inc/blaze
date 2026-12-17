@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::byte_cursor::RevBitSlack8;
-use blaze_own::{ByteCursor, Int, RevBitCursor, SeqOp, Vec};
+use blaze_own::{Alloc, ByteCursor, Erased, Int, RevBitCursor, SeqOp, Vec, cap, replace_linear};
 
 use crate::dict::MAX_DICT_BYTES;
 use crate::fse::{
@@ -20,14 +20,12 @@ use crate::{
 
 /// Grow `lit_buf` (reused across blocks and calls) via a single `memset` into spare capacity.
 #[inline]
-fn grow_lit_buf<A: Allocator>(buf: &mut Vec<u8, A>, target: usize) -> Result<(), ZstdError> {
-    if buf.len() >= target {
-        return Ok(());
+fn grow_lit_buf(buf: &mut cap::Vec<u8>, target: usize) -> Result<(), ZstdError>
+using alloc: Alloc<'_>
+{
+    if buf.len() < target {
+        buf.try_resize(target, 0)?;
     }
-    let rem = target - buf.len();
-    let mut cur = buf.byte_cursor();
-    cur.try_fill_bytes(0, rem)?;
-    cur.finish();
     Ok(())
 }
 
@@ -53,8 +51,13 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn read_u8(&mut self) -> Result<u8, ZstdError> {
+        self.read_u8_or(ZstdError::Truncated)
+    }
+
+    #[inline]
+    fn read_u8_or(&mut self, error: ZstdError) -> Result<u8, ZstdError> {
         let Some((&b, rest)) = self.bytes.split_first() else {
-            return Err(ZstdError::Truncated);
+            return Err(error);
         };
         self.bytes = rest;
         Ok(b)
@@ -62,8 +65,13 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ZstdError> {
+        self.read_slice_or(len, ZstdError::Truncated)
+    }
+
+    #[inline]
+    fn read_slice_or(&mut self, len: usize, error: ZstdError) -> Result<&'a [u8], ZstdError> {
         if len > self.bytes.len() {
-            return Err(ZstdError::Truncated);
+            return Err(error);
         }
         let (slice, rest) = self.bytes.split_at(len);
         self.bytes = rest;
@@ -79,21 +87,27 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn read_u16_le(&mut self) -> Result<u16, ZstdError> {
         let bytes = self.read_slice(2)?;
-        let arr = bytes.try_into().map_err(|_| ZstdError::Truncated)?;
+        let Ok(arr) = bytes.try_into() else {
+            return Err(ZstdError::Truncated);
+        };
         Ok(u16::from_le_bytes(arr))
     }
 
     #[inline]
     fn read_u32_le(&mut self) -> Result<u32, ZstdError> {
         let bytes = self.read_slice(4)?;
-        let arr = bytes.try_into().map_err(|_| ZstdError::Truncated)?;
+        let Ok(arr) = bytes.try_into() else {
+            return Err(ZstdError::Truncated);
+        };
         Ok(u32::from_le_bytes(arr))
     }
 
     #[inline]
     fn read_u64_le(&mut self) -> Result<u64, ZstdError> {
         let bytes = self.read_slice(8)?;
-        let arr = bytes.try_into().map_err(|_| ZstdError::Truncated)?;
+        let Ok(arr) = bytes.try_into() else {
+            return Err(ZstdError::Truncated);
+        };
         Ok(u64::from_le_bytes(arr))
     }
 }
@@ -225,9 +239,15 @@ impl FrameState {
 /// eliminating per-frame table/scratch allocations.
 pub struct ZstdDecoder<A: Allocator + Copy> {
     state: FrameState,
-    lit_buf: Vec<u8, A>,
+    lit_buf: cap::Vec<u8>,
     dict_work: Vec<u8, A>,
     alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for ZstdDecoder<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.lit_buf, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy> ZstdDecoder<A> {
@@ -236,7 +256,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             state: FrameState::new(),
-            lit_buf: Vec::new_in(alloc),
+            lit_buf: cap::Vec::new(),
             dict_work: Vec::new_in(alloc),
             alloc,
         }
@@ -284,7 +304,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         out: &mut Vec<u8, O>,
     ) -> Result<(), ZstdError> {
         if dict.is_empty() {
-            return decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, false, &[]);
+            return self.decompress_into_inner(input, limits, out, false);
         }
         let dict_slice = dict
             .get(dict.len().saturating_sub(MAX_DICT_BYTES)..)
@@ -296,15 +316,18 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         } else {
             self.dict_work.truncate(dict_len);
         }
-        decompress_into_core(
-            &mut self.state,
-            &mut self.lit_buf,
-            input,
-            limits,
-            &mut self.dict_work,
-            false,
-            dict_slice,
-        )?;
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            decompress_into_core(
+                &mut self.state,
+                &mut self.lit_buf,
+                input,
+                limits,
+                &mut self.dict_work,
+                false,
+                dict_slice,
+            )?;
+        }
         let decoded = self.dict_work.as_slice().get(dict_len..).ok_or(ZstdError::CorruptSequences)?;
         out.try_extend_from_slice(decoded)?;
         Ok(())
@@ -317,19 +340,22 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         out: &mut Vec<u8, O>,
         skip_checksum: bool,
     ) -> Result<(), ZstdError> {
-        decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, skip_checksum, &[])
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, skip_checksum, &[])
+        }
     }
 }
 
-fn decompress_into_core<A: Allocator, O: Allocator>(
+fn decompress_into_core<O: Allocator>(
     state: &mut FrameState,
-    lit_buf: &mut Vec<u8, A>,
+    lit_buf: &mut cap::Vec<u8>,
     input: &[u8],
     limits: ZstdLimits,
     out: &mut Vec<u8, O>,
     skip_checksum: bool,
     dict: &[u8],
-) -> Result<(), ZstdError> {
+) -> Result<(), ZstdError> using alloc: Alloc<'_> {
     if input.is_empty() {
         return Err(ZstdError::Truncated);
     }
@@ -387,7 +413,9 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
             let mut writer = out.byte_cursor();
             loop {
                 let bh = cur.read_slice(3)?;
-                let [b0, b1, b2]: [u8; 3] = bh.try_into().map_err(|_| ZstdError::Truncated)?;
+                let &[b0, b1, b2] = bh else {
+                    return Err(ZstdError::Truncated);
+                };
                 let hdr_u32 = u32::from_le_bytes([b0, b1, b2, 0]);
                 let last_block = (hdr_u32 & 1) != 0;
                 let block_type = (hdr_u32 >> 1) & 0x03;
@@ -471,13 +499,13 @@ enum LiteralsRef<'a> {
     Buffered(usize),
 }
 
-fn decode_literals<'a, A: Allocator>(
+fn decode_literals<'a>(
     cur: &mut Cursor<'a>,
     state: &mut FrameState,
-    lit_buf: &mut Vec<u8, A>,
+    lit_buf: &mut cap::Vec<u8>,
     budget: &BlockBudget,
-) -> Result<LiteralsRef<'a>, ZstdError> {
-    let b0 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+) -> Result<LiteralsRef<'a>, ZstdError> using alloc: Alloc<'_> {
+    let b0 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
     let lit_type = b0 & 0x03;
     let size_format = (b0 >> 2) & 0x03;
 
@@ -486,21 +514,21 @@ fn decode_literals<'a, A: Allocator>(
             let regen_size: usize = match size_format {
                 0 | 2 => usize::from(b0 >> 3),
                 1 => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     (usize::from(b0) >> 4) | (usize::from(b1) << 4)
                 }
                 _ => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     (usize::from(b0) >> 4) | (usize::from(b1) << 4) | (usize::from(b2) << 12)
                 }
             };
             budget.check(regen_size)?;
             if lit_type == 0 {
-                let raw = cur.read_slice(regen_size).map_err(|_| ZstdError::CorruptLiterals)?;
+                let raw = cur.read_slice_or(regen_size, ZstdError::CorruptLiterals)?;
                 Ok(LiteralsRef::Borrowed(raw))
             } else {
-                let val = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                let val = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                 grow_lit_buf(lit_buf, regen_size)?;
                 let dst = lit_buf.as_mut_slice().get_mut(..regen_size).ok_or(ZstdError::CorruptLiterals)?;
                 dst.fill(val);
@@ -510,8 +538,8 @@ fn decode_literals<'a, A: Allocator>(
         _ => {
             let (num_streams, regen_size, comp_size) = match size_format {
                 0 | 1 => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     let v = u32::from_le_bytes([b0, b1, b2, 0]);
                     let regen = ((v >> 4) & 0x3FF).widen_to::<usize>();
                     let comp = ((v >> 14) & 0x3FF).widen_to::<usize>();
@@ -519,19 +547,19 @@ fn decode_literals<'a, A: Allocator>(
                     (streams, regen, comp)
                 }
                 2 => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b3 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b3 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     let v = u32::from_le_bytes([b0, b1, b2, b3]);
                     let regen = ((v >> 4) & 0x3FFF).widen_to::<usize>();
                     let comp = ((v >> 18) & 0x3FFF).widen_to::<usize>();
                     (4u8, regen, comp)
                 }
                 _ => {
-                    let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b2 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b3 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
-                    let b4 = cur.read_u8().map_err(|_| ZstdError::CorruptLiterals)?;
+                    let b1 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b2 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b3 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
+                    let b4 = cur.read_u8_or(ZstdError::CorruptLiterals)?;
                     let v = u64::from_le_bytes([b0, b1, b2, b3, b4, 0, 0, 0]);
                     let regen = ((v >> 4) & 0x3_FFFF).truncate_to::<usize>();
                     let comp = ((v >> 22) & 0x3_FFFF).truncate_to::<usize>();
@@ -540,7 +568,7 @@ fn decode_literals<'a, A: Allocator>(
             };
 
             budget.check(regen_size)?;
-            let comp_data = cur.read_slice(comp_size).map_err(|_| ZstdError::CorruptLiterals)?;
+            let comp_data = cur.read_slice_or(comp_size, ZstdError::CorruptLiterals)?;
 
             let stream_data = if lit_type == 2 {
                 let tree_bytes = state.huff.decode_description(comp_data)?;
@@ -589,7 +617,7 @@ fn load_seq_table(
             Ok(())
         }
         1 => {
-            let sym = cur.read_u8().map_err(|_| ZstdError::CorruptFse)?;
+            let sym = cur.read_u8_or(ZstdError::CorruptFse)?;
             if usize::from(sym) > max_sym {
                 return Err(ZstdError::CorruptFse);
             }
@@ -601,7 +629,7 @@ fn load_seq_table(
         }
         2 => {
             let used = scratch.decode_header_and_build(cur.rest(), max_sym, max_log)?;
-            cur.skip(used).map_err(|_| ZstdError::CorruptFse)?;
+            cur.read_slice_or(used, ZstdError::CorruptFse)?;
             *is_predef = false;
             tables.compile_from(scratch, kind)?;
             *has_table = true;
@@ -1258,13 +1286,13 @@ fn decode_sequences_fast<'a, A: Allocator>(
 }
 
 #[inline(never)]
-fn decode_compressed_block<A: Allocator, O: Allocator>(
+fn decode_compressed_block<O: Allocator>(
     block_bytes: &[u8],
     state: &mut FrameState,
-    lit_buf: &mut Vec<u8, A>,
+    lit_buf: &mut cap::Vec<u8>,
     writer: &mut ByteCursor<'_, O>,
     budget: &BlockBudget,
-) -> Result<(), ZstdError> {
+) -> Result<(), ZstdError> using alloc: Alloc<'_> {
     let mut cur = Cursor::new(block_bytes);
     let lit_ref = decode_literals(&mut cur, state, lit_buf, budget)?;
     let literals: &[u8] = match lit_ref {
@@ -1278,17 +1306,17 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
     };
 
     // Sequences section header (RFC 8878 §3.1.1.3.2)
-    let b0 = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+    let b0 = cur.read_u8_or(ZstdError::CorruptSequences)?;
     let num_seq: usize = if b0 == 0 {
         0
     } else if b0 < 128 {
         usize::from(b0)
     } else if b0 < 255 {
-        let b1 = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+        let b1 = cur.read_u8_or(ZstdError::CorruptSequences)?;
         ((usize::from(b0) - 128) << 8) + usize::from(b1)
     } else {
-        let lo = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
-        let hi = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+        let lo = cur.read_u8_or(ZstdError::CorruptSequences)?;
+        let hi = cur.read_u8_or(ZstdError::CorruptSequences)?;
         usize::from(u16::from_le_bytes([lo, hi])) + 0x7F00
     };
 
@@ -1304,7 +1332,7 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
     // The wire count is at most 0x7f00 + 0xffff and literals fit one block.
     budget.check(literals.len() + 3 * num_seq)?;
 
-    let modes = cur.read_u8().map_err(|_| ZstdError::CorruptSequences)?;
+    let modes = cur.read_u8_or(ZstdError::CorruptSequences)?;
     if (modes & 0x03) != 0 {
         return Err(ZstdError::ReservedBitSet);
     }

@@ -31,8 +31,9 @@ impl<const N: usize> Trailer<N> {
     pub(crate) fn from_tail(&mut self, tail: &[u8]) -> Result<(), Why> {
         let taken = self.take(tail);
         let mut over = FixedVec::new();
-        over.try_extend(tail.iter().skip(taken).copied())
-            .map_err(|_| Why::AfterEnd { extra: byte_count(tail.len() - taken) })?;
+        let Ok(()) = over.try_extend(tail.iter().skip(taken).copied()) else {
+            return Err(Why::AfterEnd { extra: byte_count(tail.len() - taken) });
+        };
         self.over = over;
         Ok(())
     }
@@ -240,14 +241,18 @@ impl ZlibInto {
             if !self.inflate.is_done() {
                 self.inflate.set_window(window);
                 let limit = Why::OutputOver { most: byte_count(out.len()) };
-                let before = usize::try_from(self.inflate.written()).map_err(|_| self.frame.fail(limit))?;
+                let Ok(before) = usize::try_from(self.inflate.written()) else {
+                    return Err(self.frame.fail(limit));
+                };
                 let rest = input.get(at..).ok_or_else(|| self.frame.fail(Why::Truncated))?;
                 let fed = self.inflate.feed(rest, out).map_err(|e| {
                     let error = e.framed(Format::Zlib, HEADER);
                     self.frame.stage = Stage::Failed(error);
                     error
                 })?;
-                let after = usize::try_from(self.inflate.written()).map_err(|_| self.frame.fail(limit))?;
+                let Ok(after) = usize::try_from(self.inflate.written()) else {
+                    return Err(self.frame.fail(limit));
+                };
                 let appended = out.get(before..after).ok_or_else(|| self.frame.fail(limit))?;
                 self.frame.adler.update(appended);
                 at += fed.consumed;

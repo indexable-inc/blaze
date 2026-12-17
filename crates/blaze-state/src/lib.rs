@@ -41,7 +41,15 @@ use core::fmt;
 
 use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
-use blaze_own::{AllocFailure, TextHead};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, TextHead, cap};
+
+fn scratch<'a, T>(alloc: Alloc<'a>) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a> {
+    LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc))
+}
+
+fn push_scratch<T>(storage: Alloc<'_>, items: &mut cap::Vec<T>, item: T) -> Result<(), StateError> {
+    with alloc = storage { items.try_push(item) }.map_err(|refused| StateError::Alloc(refused.why))
+}
 
 pub use diff::{
     AutoOp, AutoPlan, BreakingDelta, MAX_SCHEMA_WALK, MigrationPlan, MigrationPromptSpec,

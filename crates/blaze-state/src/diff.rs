@@ -11,9 +11,9 @@ use blaze_data::Value;
 use blaze_format_core::SchemaHash;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BTreeMap, BTreeSet, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Erased, String as OwnString, Vec as OwnVec, cap};
 
-use crate::StateError;
+use crate::{StateError, push_scratch, scratch};
 use crate::plant::StatePlant;
 use crate::schema::{FieldDesc, PrimTy, SchemaDesc, TypeDesc};
 
@@ -92,13 +92,15 @@ impl<A: Allocator + Clone> Clone for AutoOp<A> {
         let Self::EnumPreserve { variant_ops, .. } = self else {
             return self.clone_node();
         };
-        let mut parents = OwnVec::new_in(variant_ops.allocator());
+        let erased = Erased::new(variant_ops.allocator());
+        let storage = erased.handle();
+        let mut parents = scratch(storage);
         let mut next = self;
         'descend: loop {
             let mut node = next.clone_node();
             if let Self::EnumPreserve { variant_ops, .. } = next {
                 if let Some((first, rest)) = variant_ops.as_slice().split_first() {
-                    parents.push((node, rest));
+                    with alloc = storage { parents.push((node, rest)) };
                     next = first;
                     continue;
                 }
@@ -108,7 +110,7 @@ impl<A: Allocator + Clone> Clone for AutoOp<A> {
                     variant_ops.push(node);
                 }
                 if let Some((first, tail)) = rest.split_first() {
-                    parents.push((parent, tail));
+                    with alloc = storage { parents.push((parent, tail)) };
                     next = first;
                     continue 'descend;
                 }
@@ -161,8 +163,10 @@ impl<A: Allocator> PartialEq for AutoOp<A> {
         }
         let (Self::EnumPreserve { variant_ops: a, .. }, Self::EnumPreserve { variant_ops: b, .. })
             = (self, other) else { return true };
-        let mut stack = OwnVec::new_in(a.allocator());
-        stack.push(a.iter().zip(b.iter()));
+        let erased = Erased::new(a.allocator());
+        let storage = erased.handle();
+        let mut stack = scratch(storage);
+        with alloc = storage { stack.push(a.iter().zip(b.iter())) };
         while let Some(mut siblings) = stack.pop() {
             while let Some((left, right)) = siblings.next() {
                 if !left.same_node(right) {
@@ -171,8 +175,8 @@ impl<A: Allocator> PartialEq for AutoOp<A> {
                 if let (Self::EnumPreserve { variant_ops: x, .. }, Self::EnumPreserve { variant_ops: y, .. })
                     = (left, right)
                 {
-                    stack.push(siblings);
-                    stack.push(x.iter().zip(y.iter()));
+                    with alloc = storage { stack.push(siblings) };
+                    with alloc = storage { stack.push(x.iter().zip(y.iter())) };
                     break;
                 }
             }
@@ -233,8 +237,10 @@ impl<A: Allocator> fmt::Debug for AutoOp<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_node(f)?;
         let Self::EnumPreserve { variant_ops, .. } = self else { return Ok(()) };
-        let mut stack = OwnVec::new_in(variant_ops.allocator());
-        stack.push(variant_ops.iter().enumerate());
+        let erased = Erased::new(variant_ops.allocator());
+        let storage = erased.handle();
+        let mut stack = scratch(storage);
+        with alloc = storage { stack.push(variant_ops.iter().enumerate()) };
         while let Some(mut siblings) = stack.pop() {
             let Some((index, child)) = siblings.next() else {
                 f.write_str("] }")?;
@@ -243,10 +249,10 @@ impl<A: Allocator> fmt::Debug for AutoOp<A> {
             if index != 0 {
                 f.write_str(", ")?;
             }
-            stack.push(siblings);
+            with alloc = storage { stack.push(siblings) };
             child.fmt_node(f)?;
             if let Self::EnumPreserve { variant_ops, .. } = child {
-                stack.push(variant_ops.iter().enumerate());
+                with alloc = storage { stack.push(variant_ops.iter().enumerate()) };
             }
         }
         Ok(())
@@ -880,16 +886,16 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
 
     let mut auto_ops: OwnVec<AutoOp<A>, A> = OwnVec::new_in(alloc);
     let mut breaking: OwnVec<BreakingDelta<A>, A> = OwnVec::new_in(alloc);
-    let mut stack: OwnVec<DiffTask<'_, A>, A> = OwnVec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let storage = erased.handle();
+    let mut stack = scratch(storage);
     let mut steps = 0usize;
 
-    stack
-        .try_push(DiffTask::StructFields {
-            parent_path: OwnString::new_in(alloc),
-            v1_fields: v1.fields.as_slice(),
-            v2_fields: v2.fields.as_slice(),
-        })
-        .map_err(|r| StateError::Alloc(r.why))?;
+    push_scratch(storage, &mut stack, DiffTask::StructFields {
+        parent_path: OwnString::new_in(alloc),
+        v1_fields: v1.fields.as_slice(),
+        v2_fields: v2.fields.as_slice(),
+    })?;
 
     while let Some(task) = stack.pop() {
         tick_schema_walk(&mut steps)?;
@@ -902,6 +908,7 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                     &mut auto_ops,
                     &mut breaking,
                     &mut stack,
+                    storage,
                     &mut steps,
                     plant,
                     alloc,
@@ -936,24 +943,20 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                     DirectTypeCheck::NeedsWalk => match (v1_ty, v2_ty) {
                         (TypeDesc::Option(a), TypeDesc::Option(b)) => {
                             let path = join_dotted(path.as_str(), "?", alloc)?;
-                            stack
-                                .try_push(DiffTask::CompareTypes {
-                                    path,
-                                    v1_ty: a,
-                                    v2_ty: b,
-                                })
-                                .map_err(|r| StateError::Alloc(r.why))?;
+                            push_scratch(storage, &mut stack, DiffTask::CompareTypes {
+                                path,
+                                v1_ty: a,
+                                v2_ty: b,
+                            })?;
                         }
                         (TypeDesc::List(a), TypeDesc::List(b)) => {
                             let mut elem_path = OwnString::try_from_str_in(path.as_str(), alloc)?;
                             elem_path.try_push_str("[*]")?;
-                            stack
-                                .try_push(DiffTask::CompareTypes {
-                                    path: elem_path,
-                                    v1_ty: a,
-                                    v2_ty: b,
-                                })
-                                .map_err(|r| StateError::Alloc(r.why))?;
+                            push_scratch(storage, &mut stack, DiffTask::CompareTypes {
+                                path: elem_path,
+                                v1_ty: a,
+                                v2_ty: b,
+                            })?;
                         }
                         (
                             TypeDesc::Map { key: ka, value: va },
@@ -970,13 +973,11 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                             } else {
                                 let mut val_path = OwnString::try_from_str_in(path.as_str(), alloc)?;
                                 val_path.try_push_str(".*")?;
-                                stack
-                                    .try_push(DiffTask::CompareTypes {
-                                        path: val_path,
-                                        v1_ty: va,
-                                        v2_ty: vb,
-                                    })
-                                    .map_err(|r| StateError::Alloc(r.why))?;
+                                push_scratch(storage, &mut stack, DiffTask::CompareTypes {
+                                    path: val_path,
+                                    v1_ty: va,
+                                    v2_ty: vb,
+                                })?;
                             }
                         }
                         // Field operations require a single map and a single archive
@@ -997,13 +998,11 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                         }
                         (TypeDesc::Struct(s1), TypeDesc::Struct(s2)) => {
                             if s1.hash != s2.hash {
-                                stack
-                                    .try_push(DiffTask::StructFields {
-                                        parent_path: path,
-                                        v1_fields: s1.fields.as_slice(),
-                                        v2_fields: s2.fields.as_slice(),
-                                    })
-                                    .map_err(|r| StateError::Alloc(r.why))?;
+                                push_scratch(storage, &mut stack, DiffTask::StructFields {
+                                    parent_path: path,
+                                    v1_fields: s1.fields.as_slice(),
+                                    v2_fields: s2.fields.as_slice(),
+                                })?;
                             }
                         }
                         (TypeDesc::Enum(e1), TypeDesc::Enum(e2)) => {
@@ -1078,13 +1077,11 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                                             comp1.name.as_str(),
                                             alloc,
                                         )?;
-                                        stack
-                                            .try_push(DiffTask::StructFields {
-                                                parent_path: cpath,
-                                                v1_fields: comp1.fields.as_slice(),
-                                                v2_fields: comp2.fields.as_slice(),
-                                            })
-                                            .map_err(|r| StateError::Alloc(r.why))?;
+                                        push_scratch(storage, &mut stack, DiffTask::StructFields {
+                                            parent_path: cpath,
+                                            v1_fields: comp1.fields.as_slice(),
+                                            v2_fields: comp2.fields.as_slice(),
+                                        })?;
                                     }
                                 }
                             }
@@ -1143,7 +1140,8 @@ fn diff_field_list<'a, A: Allocator + Copy>(
     v2_fields: &'a [FieldDesc<A>],
     auto_ops: &mut OwnVec<AutoOp<A>, A>,
     breaking: &mut OwnVec<BreakingDelta<A>, A>,
-    stack: &mut OwnVec<DiffTask<'a, A>, A>,
+    stack: &mut cap::Vec<DiffTask<'a, A>>,
+    storage: Alloc<'_>,
     steps: &mut usize,
     plant: impl Planted<StatePlant>,
     alloc: A,
@@ -1219,12 +1217,13 @@ fn diff_field_list<'a, A: Allocator + Copy>(
         return Ok(());
     }
 
-    let mut v1_matched: OwnVec<bool, A> = OwnVec::try_with_capacity_in(v1_fields.len().min(256), alloc)?;
+    let mut v1_matched = scratch(storage);
+    with alloc = storage { v1_matched.try_reserve_exact(v1_fields.len().min(256)) }?;
     for _ in 0..v1_fields.len() {
-        v1_matched.try_push(false).map_err(|r| StateError::Alloc(r.why))?;
+        push_scratch(storage, &mut v1_matched, false)?;
     }
 
-    let mut added_required: OwnVec<&'a FieldDesc<A>, A> = OwnVec::new_in(alloc);
+    let mut added_required = scratch(storage);
 
     for f2 in v2_fields {
         tick_schema_walk(steps)?;
@@ -1318,13 +1317,11 @@ fn diff_field_list<'a, A: Allocator + Copy>(
                             })
                             .map_err(|r| StateError::Alloc(r.why))?;
                     }
-                    stack
-                        .try_push(DiffTask::CompareTypes {
-                            path: fpath,
-                            v1_ty: &f1.ty,
-                            v2_ty: &f2.ty,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, stack, DiffTask::CompareTypes {
+                        path: fpath,
+                        v1_ty: &f1.ty,
+                        v2_ty: &f2.ty,
+                    })?;
                 }
             }
         } else if let Some(def) = &f2.default {
@@ -1344,14 +1341,14 @@ fn diff_field_list<'a, A: Allocator + Copy>(
                 })
                 .map_err(|r| StateError::Alloc(r.why))?;
         } else {
-            added_required.try_push(f2).map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut added_required, f2)?;
         }
     }
 
-    let mut unmatched_removed: OwnVec<&'a FieldDesc<A>, A> = OwnVec::new_in(alloc);
+    let mut unmatched_removed = scratch(storage);
     for (idx, f1) in v1_fields.iter().enumerate() {
         if v1_matched.get(idx).copied() == Some(false) {
-            unmatched_removed.try_push(f1).map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut unmatched_removed, f1)?;
         }
     }
 

@@ -15,32 +15,89 @@ use crate::{Cast, Int, Narrowed, Value, len32};
 /// The 12 primitive integer types.
 const TYPES: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
 
-/// The values a pair `$s -> $t` is tried at, as an iterator of `$s`.
-macro_rules! edges {
-    ($s:ident, $t:ident) => {{
-        let around = |edge: Option<$s>| [edge, edge.map(|e| e.wrapping_add(1)), edge.map(|e| e.wrapping_sub(1))];
-        let [t_max, t_max_up, t_max_down] = around(<$s>::try_from(<$t>::MAX).ok());
-        let [t_min, t_min_up, t_min_down] = around(<$s>::try_from(<$t>::MIN).ok());
-        [
-            Some(<$s>::MIN),
-            Some(<$s>::MIN.wrapping_add(1)),
-            Some(<$s>::MAX.wrapping_sub(1)),
-            Some(<$s>::MAX),
-            Some(0),
-            Some(1),
-            Some(<$s>::wrapping_sub(0, 1)),
-            Some(<$s>::MAX / 2),
-            Some(<$s>::MAX / 2 + 1),
-            t_max,
-            t_max_up,
-            t_max_down,
-            t_min,
-            t_min_up,
-            t_min_down,
-        ]
-        .into_iter()
-        .flatten()
-    }};
+/// The source edges and arithmetic depend only on the primitive, not on the pair.
+trait Primitive: Int + core::fmt::Debug + Ord {
+    const NAME: &'static str;
+    const MIN: Self;
+    const MAX: Self;
+    const ZERO: Self;
+    const CASES: [Self; 9];
+
+    fn neighbors(self) -> [Self; 3];
+}
+
+fn edges<S: Primitive + TryFrom<T>, T: Primitive>() -> impl Iterator<Item = S> {
+    S::CASES.into_iter().chain(
+        [T::MAX, T::MIN]
+            .into_iter()
+            .filter_map(|limit| S::try_from(limit).ok())
+            .flat_map(S::neighbors),
+    )
+}
+
+fn check_widen<S, T>(widen: fn(S) -> T, oracle: fn(S) -> T)
+where
+    S: Primitive + TryFrom<T> + crate::Widen<T>,
+    T: Primitive,
+{
+    for v in edges::<S, T>() {
+        let wide = widen(v);
+        assert_eq!(wide, oracle(v), "{} -> {} widen of {v:?}", S::NAME, T::NAME);
+        assert_eq!(S::try_from(wide).ok(), Some(v), "{} -> {} lost {v:?}", S::NAME, T::NAME);
+        assert_eq!(v.widen_to::<T>(), wide);
+    }
+}
+
+fn check_narrow<S, T>(narrow: fn(S) -> Result<T, Narrowed>, saturate: fn(S) -> T, stop: fn(S) -> T)
+where
+    S: Primitive + TryFrom<T> + crate::Narrow<T> + crate::Saturate<T>,
+    T: Primitive + TryFrom<S>,
+    u128: TryFrom<S>,
+    i128: TryFrom<S>,
+{
+    let (from, to) = (S::NAME, T::NAME);
+    let mut failed = false;
+    for v in edges::<S, T>() {
+        let got = narrow(v);
+        let oracle = T::try_from(v).ok();
+        assert_eq!(got.ok(), oracle, "{from} -> {to} narrow of {v:?}");
+        assert_eq!(v.narrow::<T>(), got);
+        let clamped = oracle.unwrap_or(if v < S::ZERO { T::MIN } else { T::MAX });
+        assert_eq!(saturate(v), clamped, "{from} -> {to} saturate of {v:?}");
+        assert_eq!(v.saturate::<T>(), clamped);
+        match got {
+            Ok(it) => {
+                assert_eq!(v.narrow_or_stop::<T>(), it);
+                assert_eq!(stop(v), it);
+            }
+            Err(e) => {
+                failed = true;
+                let value = if S::MIN == S::ZERO {
+                    let Ok(wide) = u128::try_from(v) else { panic!("unsigned {from} {v:?} exceeds u128") };
+                    Value::Unsigned(wide)
+                } else {
+                    let Ok(wide) = i128::try_from(v) else { panic!("signed {from} {v:?} exceeds i128") };
+                    Value::Signed(wide)
+                };
+                assert_eq!(e, Narrowed { value, from, to });
+            }
+        }
+    }
+    // Pointer-sized pairs can fail only on the other supported width.
+    let pointer = [from, to].iter().any(|it| *it == "usize" || *it == "isize");
+    assert!(failed || pointer, "{from} -> {to} never fails at its edges: it is a widening");
+}
+
+fn check_truncate<S, T>(truncate: fn(S) -> T, oracle: fn(S) -> T)
+where
+    S: Primitive + TryFrom<T> + crate::Truncate<T>,
+    T: Primitive,
+{
+    assert!(core::mem::size_of::<T>() <= core::mem::size_of::<S>(), "{} -> {} grows", S::NAME, T::NAME);
+    for v in edges::<S, T>() {
+        assert_eq!(truncate(v), oracle(v), "{} -> {} truncate of {v:?}", S::NAME, T::NAME);
+        assert_eq!(v.truncate_to::<T>(), oracle(v));
+    }
 }
 
 macro_rules! check_pairs {
@@ -49,77 +106,39 @@ macro_rules! check_pairs {
             narrow [$($n:ident),*] truncate [$($t:ident),*];
     )*) => {
         $(
-            $( check_widen!($s, $w); )*
-            $(
-                #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
-                check_widen!($s, $p);
-            )*
-            $( check_narrow!($s $sign, $n); )*
-            $( check_truncate!($s, $t); )*
-            let named: &[&str] = &[$(stringify!($w),)* $(stringify!($p),)* $(stringify!($n),)*];
-            let narrowed: &[&str] = &[$(stringify!($n),)*];
-            let truncated: &[&str] = &[$(stringify!($t),)*];
-            each_other_once(stringify!($s), named);
-            for it in truncated {
-                assert!(narrowed.contains(it), "{} -> {it} truncates but is no narrowing", stringify!($s));
+            impl Primitive for $s {
+                const NAME: &'static str = stringify!($s);
+                const MIN: Self = <$s>::MIN;
+                const MAX: Self = <$s>::MAX;
+                const ZERO: Self = 0;
+                const CASES: [Self; 9] = [
+                    Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
+                    0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+                ];
+
+                fn neighbors(self) -> [Self; 3] {
+                    [self, self.wrapping_add(1), self.wrapping_sub(1)]
+                }
             }
         )*
-    };
-}
 
-macro_rules! check_widen {
-    ($s:ident, $t:ident) => {
-        for v in edges!($s, $t) {
-            let wide: $t = Cast::<$s, $t>::widen(v);
-            assert_eq!(wide, v as $t, "{} -> {} widen of {v} is not `as`", stringify!($s), stringify!($t));
-            assert_eq!(<$s>::try_from(wide).ok(), Some(v), "{} -> {} widen lost {v}", stringify!($s), stringify!($t));
-            assert_eq!(v.widen_to::<$t>(), wide);
-        }
-    };
-}
-
-macro_rules! check_narrow {
-    (@limit unsigned, $v:ident, $t:ident) => { <$t>::MAX };
-    (@limit signed, $v:ident, $t:ident) => { if $v < 0 { <$t>::MIN } else { <$t>::MAX } };
-    ($s:ident $sign:ident, $t:ident) => {
-        let mut failed = false;
-        for v in edges!($s, $t) {
-            let got = Cast::<$s, $t>::narrow(v);
-            let oracle = <$t>::try_from(v).ok();
-            assert_eq!(got.ok(), oracle, "{} -> {} narrow of {v} is not `TryFrom`'s", stringify!($s), stringify!($t));
-            assert_eq!(v.narrow::<$t>(), got);
-            let clamped = oracle.unwrap_or(check_narrow!(@limit $sign, v, $t));
-            assert_eq!(Cast::<$s, $t>::saturate(v), clamped, "{} -> {} saturate of {v}", stringify!($s), stringify!($t));
-            assert_eq!(v.saturate::<$t>(), clamped);
-            match got {
-                Ok(it) => {
-                    assert_eq!(v.narrow_or_stop::<$t>(), it);
-                    assert_eq!(Cast::<$s, $t>::narrow_or_stop(v), it);
+        fn check_all_pairs() {
+            $(
+                $( check_widen(Cast::<$s, $w>::widen, |v| v as $w); )*
+                $(
+                    #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
+                    check_widen(Cast::<$s, $p>::widen, |v| v as $p);
+                )*
+                $( check_narrow(Cast::<$s, $n>::narrow, Cast::<$s, $n>::saturate, Cast::<$s, $n>::narrow_or_stop); )*
+                $( check_truncate(Cast::<$s, $t>::truncate, |v| v as $t); )*
+                let named: &[&str] = &[$(stringify!($w),)* $(stringify!($p),)* $(stringify!($n),)*];
+                let narrowed: &[&str] = &[$(stringify!($n),)*];
+                let truncated: &[&str] = &[$(stringify!($t),)*];
+                each_other_once(stringify!($s), named);
+                for it in truncated {
+                    assert!(narrowed.contains(it), "{} -> {it} truncates but is no narrowing", stringify!($s));
                 }
-                Err(e) => {
-                    failed = true;
-                    let value = if <$s>::MIN == 0 {
-                        Value::Unsigned(u128::try_from(v).expect("an unsigned value"))
-                    } else {
-                        Value::Signed(i128::try_from(v).expect("a signed value"))
-                    };
-                    assert_eq!(e, Narrowed { value, from: stringify!($s), to: stringify!($t) });
-                }
-            }
-        }
-        // Only a pair with a pointer-sized side can never fail on this host (`u64 -> usize`
-        // on a 64-bit one): it narrows on the other width.
-        let pointer = [stringify!($s), stringify!($t)].iter().any(|it| *it == "usize" || *it == "isize");
-        assert!(failed || pointer, "{} -> {} never fails at its edges: it is a widening", stringify!($s), stringify!($t));
-    };
-}
-
-macro_rules! check_truncate {
-    ($s:ident, $t:ident) => {
-        assert!(<$t>::BITS <= <$s>::BITS, "{} -> {} truncates into more bits", stringify!($s), stringify!($t));
-        for v in edges!($s, $t) {
-            assert_eq!(Cast::<$s, $t>::truncate(v), v as $t, "{} -> {} truncate of {v} is not `as`", stringify!($s), stringify!($t));
-            assert_eq!(v.truncate_to::<$t>(), v as $t);
+            )*
         }
     };
 }
@@ -134,9 +153,11 @@ fn each_other_once(source: &str, named: &[&str]) {
     assert_eq!(named.len(), TYPES.len() - 1, "the table's row {source}: {named:?}");
 }
 
+table!(check_pairs);
+
 #[test]
 fn every_pair_at_its_edges() {
-    table!(check_pairs);
+    check_all_pairs();
 }
 
 #[test]

@@ -59,15 +59,29 @@ pub trait Bits:
     const EMPTY: Self;
 }
 
-macro_rules! bits {
-    ($($t:ty),*) => {
-        $(impl Bits for $t {
-            const EMPTY: $t = 0;
-        })*
-    };
+impl Bits for u8 {
+    const EMPTY: Self = 0;
 }
 
-bits!(u8, u16, u32, u64, u128, usize);
+impl Bits for u16 {
+    const EMPTY: Self = 0;
+}
+
+impl Bits for u32 {
+    const EMPTY: Self = 0;
+}
+
+impl Bits for u64 {
+    const EMPTY: Self = 0;
+}
+
+impl Bits for u128 {
+    const EMPTY: Self = 0;
+}
+
+impl Bits for usize {
+    const EMPTY: Self = 0;
+}
 
 /// A type `bitflags!` made: its integer and its named flags, in declaration order.
 pub trait Flags: Sized + 'static {

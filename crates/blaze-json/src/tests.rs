@@ -299,11 +299,9 @@ fn custom_base64_symbols_cannot_break_json_strings() {
     use blaze_base64::{Alphabet, Engine, Padding};
     const SPECIAL: Alphabet = Alphabet::new(b"\"\\\nDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
     const NUL: Alphabet = Alphabet::new(b"\0BCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
-    let mut bytes = blaze_own::Vec::new_in(heap());
     // Symbols 0, 1, 2, 0 followed by a full chunk boundary and a padded tail.
-    bytes.extend_from_slice(&[0, 16, 128]);
-    bytes.extend_from_slice(&[0; 46]);
-    let value = V::Bytes(bytes);
+    let bytes = [0, 16, 128].into_iter().chain([0; 46]);
+    let value = V::Bytes(blaze_own::Vec::from_iter_in(bytes, heap()));
     let options = |alphabet: &'static Alphabet| WriteOptions {
         bytes: BytesAs::Base64(Engine::new(alphabet, Padding::Padded)),
         ..WriteOptions::COMPACT
@@ -318,10 +316,8 @@ fn custom_base64_symbols_cannot_break_json_strings() {
 
 #[test]
 fn what_json_cannot_say_is_refused_by_path() {
-    let mut bytes = blaze_own::Vec::new_in(heap());
-    bytes.extend_from_slice(b"hi");
     let mut v = value!(in heap(); {"a": [0, null]});
-    v.get_mut("a").unwrap().as_list_mut().unwrap()[1] = Value::Bytes(bytes);
+    v.get_mut("a").unwrap().as_list_mut().unwrap()[1] = Value::Bytes(blaze_own::Vec::from_slice_in(b"hi", heap()));
     let error = to_string_in(&v, WriteOptions::COMPACT, heap()).unwrap_err();
     assert_eq!((error.path.as_str(), error.what), ("a[1]", Unwritable::Bytes));
     let base64 = WriteOptions { bytes: BytesAs::Base64(blaze_base64::STANDARD), ..WriteOptions::COMPACT };
@@ -386,11 +382,7 @@ fn draw_value(tape: &Tape, depth: u32) -> V {
         4 => Value::Text(String::from_str_in(&tape.text(0..=8, "text"), heap())),
         5 => {
             let items = tape.vec(0..=4, "list", |t| draw_value(t, depth - 1));
-            let mut list = blaze_own::Vec::new_in(heap());
-            for item in items {
-                list.push(item);
-            }
-            Value::List(list)
+            Value::List(blaze_own::Vec::from_iter_in(items, heap()))
         }
         _ => {
             let mut map = Map::new_in(heap());

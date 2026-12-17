@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, LinearGuard, cap::Vec, replace_linear};
 
 use super::parse::{AnchorKind, Ast, CharRange, Node, NodeId};
 use super::{Match, RegexError, RegexErrorKind, RegexLimits, RegexPlant};
@@ -50,12 +50,30 @@ enum Inst {
 }
 
 /// Compiled Thompson NFA.
-#[derive(Debug)]
 pub(crate) struct Nfa<A: Allocator> {
-    states: Vec<Inst, A>,
-    ranges: Vec<CharRange, A>,
+    storage: A,
+    states: Vec<Inst>,
+    ranges: Vec<CharRange>,
     start: StateId,
     num_groups: usize,
+}
+
+impl<A: Allocator> core::fmt::Debug for Nfa<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Nfa")
+            .field("states", &self.states)
+            .field("ranges", &self.ranges)
+            .field("start", &self.start)
+            .field("num_groups", &self.num_groups)
+            .finish()
+    }
+}
+
+impl<A: Allocator> Drop for Nfa<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.states, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.ranges, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<A: Allocator> Nfa<A> {
@@ -450,84 +468,87 @@ impl<A: Allocator> Nfa<A> {
         at_pos: usize,
         dest: &mut ThreadList<S>,
         work_slots: &mut [Option<usize>],
-        eps_stack: &mut Vec<EpsFrame, S>,
+        eps_stack: &mut Vec<EpsFrame>,
         remaining_steps: &mut usize,
         max_steps: usize,
     ) -> Result<(), RegexError> {
-        eps_stack.clear();
-        eps_stack.try_push(EpsFrame::Explore(start)).map_err(|r| RegexError::alloc(r.why))?;
+        let erased = Erased::new(&dest.storage);
+        with alloc = erased.handle() {
+            eps_stack.clear();
+            eps_stack.try_push(EpsFrame::Explore(start)).map_err(|r| RegexError::alloc(r.why))?;
 
-        while let Some(frame) = eps_stack.pop() {
-            match frame {
-                EpsFrame::RestoreSlot { slot, prev } => {
-                    if let Some(cell) = work_slots.get_mut(slot) {
-                        *cell = prev;
-                    }
-                }
-                EpsFrame::Explore(state_id) => {
-                    charge_step(remaining_steps, max_steps, at_pos)?;
-                    let Ok(idx) = usize::try_from(state_id.0) else {
-                        continue;
-                    };
-                    let Some(mark) = dest.visited.get_mut(idx) else {
-                        continue;
-                    };
-                    if *mark == dest.epoch {
-                        continue;
-                    }
-                    *mark = dest.epoch;
-
-                    let Some(inst) = self.state(state_id) else {
-                        continue;
-                    };
-                    match inst {
-                        Inst::Split { primary, secondary } => {
-                            // Push secondary first so primary is popped and explored first.
-                            eps_stack
-                                .try_push(EpsFrame::Explore(secondary))
-                                .map_err(|r| RegexError::alloc(r.why))?;
-                            eps_stack
-                                .try_push(EpsFrame::Explore(primary))
-                                .map_err(|r| RegexError::alloc(r.why))?;
+            while let Some(frame) = eps_stack.pop() {
+                match frame {
+                    EpsFrame::RestoreSlot { slot, prev } => {
+                        if let Some(cell) = work_slots.get_mut(slot) {
+                            *cell = prev;
                         }
-                        Inst::Save { slot, next } => {
-                            if let Ok(slot) = usize::try_from(slot) {
-                                if let Some(cell) = work_slots.get_mut(slot) {
-                                    let prev = cell.replace(at_pos);
-                                    eps_stack
-                                        .try_push(EpsFrame::RestoreSlot { slot, prev })
-                                        .map_err(|r| RegexError::alloc(r.why))?;
-                                }
+                    }
+                    EpsFrame::Explore(state_id) => {
+                        charge_step(remaining_steps, max_steps, at_pos)?;
+                        let Ok(idx) = usize::try_from(state_id.0) else {
+                            continue;
+                        };
+                        let Some(mark) = dest.visited.get_mut(idx) else {
+                            continue;
+                        };
+                        if *mark == dest.epoch {
+                            continue;
+                        }
+                        *mark = dest.epoch;
+
+                        let Some(inst) = self.state(state_id) else {
+                            continue;
+                        };
+                        match inst {
+                            Inst::Split { primary, secondary } => {
+                                // Push secondary first so primary is popped and explored first.
+                                eps_stack
+                                    .try_push(EpsFrame::Explore(secondary))
+                                    .map_err(|r| RegexError::alloc(r.why))?;
+                                eps_stack
+                                    .try_push(EpsFrame::Explore(primary))
+                                    .map_err(|r| RegexError::alloc(r.why))?;
                             }
-                            eps_stack
-                                .try_push(EpsFrame::Explore(next))
-                                .map_err(|r| RegexError::alloc(r.why))?;
-                        }
-                        Inst::Anchor { kind, next } => {
-                            if anchor_matches(kind, text, at_pos) {
+                            Inst::Save { slot, next } => {
+                                if let Ok(slot) = usize::try_from(slot) {
+                                    if let Some(cell) = work_slots.get_mut(slot) {
+                                        let prev = cell.replace(at_pos);
+                                        eps_stack
+                                            .try_push(EpsFrame::RestoreSlot { slot, prev })
+                                            .map_err(|r| RegexError::alloc(r.why))?;
+                                    }
+                                }
                                 eps_stack
                                     .try_push(EpsFrame::Explore(next))
                                     .map_err(|r| RegexError::alloc(r.why))?;
                             }
-                        }
-                        Inst::Char { .. }
-                        | Inst::AnyChar { .. }
-                        | Inst::Class { .. }
-                        | Inst::Match => {
-                            dest.states
-                                .try_push(state_id)
-                                .map_err(|r| RegexError::alloc(r.why))?;
-                            if !work_slots.is_empty() {
-                                dest.slots
-                                    .try_extend_from_slice(work_slots)
-                                    .map_err(RegexError::alloc)?;
+                            Inst::Anchor { kind, next } => {
+                                if anchor_matches(kind, text, at_pos) {
+                                    eps_stack
+                                        .try_push(EpsFrame::Explore(next))
+                                        .map_err(|r| RegexError::alloc(r.why))?;
+                                }
+                            }
+                            Inst::Char { .. }
+                            | Inst::AnyChar { .. }
+                            | Inst::Class { .. }
+                            | Inst::Match => {
+                                dest.states
+                                    .try_push(state_id)
+                                    .map_err(|r| RegexError::alloc(r.why))?;
+                                if !work_slots.is_empty() {
+                                    dest.slots
+                                        .try_extend_from_slice(work_slots)
+                                        .map_err(RegexError::alloc)?;
+                                }
                             }
                         }
                     }
                 }
             }
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -538,11 +559,20 @@ enum EpsFrame {
 }
 
 struct ThreadList<S: Allocator> {
-    states: Vec<StateId, S>,
-    slots: Vec<Option<usize>, S>,
-    visited: Vec<u32, S>,
+    storage: S,
+    states: Vec<StateId>,
+    slots: Vec<Option<usize>>,
+    visited: Vec<u32>,
     epoch: u32,
     slots_per_thread: usize,
+}
+
+impl<S: Allocator> Drop for ThreadList<S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.states, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.slots, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.visited, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<S: Allocator> ThreadList<S> {
@@ -550,14 +580,16 @@ impl<S: Allocator> ThreadList<S> {
     where
         S: Copy,
     {
-        let visited = try_fill_vec(num_states, 0u32, alloc)?;
-        Ok(Self {
-            states: Vec::new_in(alloc),
-            slots: Vec::new_in(alloc),
-            visited,
+        let mut list = Self {
+            storage: alloc,
+            states: Vec::new(),
+            slots: Vec::new(),
+            visited: Vec::new(),
             epoch: 1,
             slots_per_thread,
-        })
+        };
+        try_fill_vec(&mut list.visited, num_states, 0u32, alloc)?;
+        Ok(list)
     }
 
     fn clear_for_step(&mut self) {
@@ -609,12 +641,22 @@ impl FailedRun {
 
 /// Reusable scratch buffers for PikeVM execution (allocated once per search / `find_all` call).
 pub(crate) struct PikeVmScratch<S: Allocator> {
+    storage: S,
     curr: ThreadList<S>,
     next: ThreadList<S>,
-    work_slots: Vec<Option<usize>, S>,
-    best_slots: Vec<Option<usize>, S>,
-    eps_stack: Vec<EpsFrame, S>,
-    failed: Vec<FailedRun, S>,
+    work_slots: Vec<Option<usize>>,
+    best_slots: Vec<Option<usize>>,
+    eps_stack: Vec<EpsFrame>,
+    failed: Vec<FailedRun>,
+}
+
+impl<S: Allocator> Drop for PikeVmScratch<S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.work_slots, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.best_slots, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.eps_stack, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.failed, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<S: Allocator> PikeVmScratch<S> {
@@ -628,16 +670,18 @@ impl<S: Allocator> PikeVmScratch<S> {
     {
         let curr = ThreadList::new(num_states, slots_per_thread, alloc)?;
         let next = ThreadList::new(num_states, slots_per_thread, alloc)?;
-        let work_slots = try_fill_vec(slots_per_thread, None, alloc)?;
-        let best_slots = try_fill_vec(slots_per_thread, None, alloc)?;
-        Ok(Self {
+        let mut vm = Self {
+            storage: alloc,
             curr,
             next,
-            work_slots,
-            best_slots,
-            eps_stack: Vec::new_in(alloc),
-            failed: Vec::new_in(alloc),
-        })
+            work_slots: Vec::new(),
+            best_slots: Vec::new(),
+            eps_stack: Vec::new(),
+            failed: Vec::new(),
+        };
+        try_fill_vec(&mut vm.work_slots, slots_per_thread, None, alloc)?;
+        try_fill_vec(&mut vm.best_slots, slots_per_thread, None, alloc)?;
+        Ok(vm)
     }
 
     pub(crate) fn for_scan(
@@ -649,7 +693,7 @@ impl<S: Allocator> PikeVmScratch<S> {
         S: Copy,
     {
         let mut vm = Self::new(num_states, slots_per_thread, alloc)?;
-        vm.failed = try_fill_vec(num_states, FailedRun::EMPTY, alloc)?;
+        try_fill_vec(&mut vm.failed, num_states, FailedRun::EMPTY, alloc)?;
         Ok(vm)
     }
 
@@ -677,24 +721,28 @@ impl<S: Allocator> PikeVmScratch<S> {
         &self,
         num_groups: usize,
         alloc: S,
-    ) -> Result<Vec<Option<Match>, S>, RegexError> {
-        let mut groups = Vec::try_with_capacity_in(num_groups.min(crate::INITIAL_ITEMS), alloc)
-            .map_err(RegexError::alloc)?;
-        for g in 0..num_groups {
-            let base = g.checked_mul(2);
-            let entry = match (
-                base.and_then(|i| self.best_slots.get(i)).copied().flatten(),
-                base.and_then(|i| i.checked_add(1))
-                    .and_then(|i| self.best_slots.get(i))
-                    .copied()
-                    .flatten(),
-            ) {
-                (Some(start), Some(end)) => Some(Match { start, end }),
-                (None, None | Some(_)) | (Some(_), None) => None,
-            };
-            groups.try_push(entry).map_err(|r| RegexError::alloc(r.why))?;
+    ) -> Result<super::Captures<S>, RegexError> {
+        let mut captures = super::Captures { storage: alloc, groups: Vec::new() };
+        let erased = Erased::new(&captures.storage);
+        with alloc = erased.handle() {
+            captures.groups.try_reserve_exact(num_groups.min(crate::INITIAL_ITEMS))
+                .map_err(RegexError::alloc)?;
+            for g in 0..num_groups {
+                let base = g.checked_mul(2);
+                let entry = match (
+                    base.and_then(|i| self.best_slots.get(i)).copied().flatten(),
+                    base.and_then(|i| i.checked_add(1))
+                        .and_then(|i| self.best_slots.get(i))
+                        .copied()
+                        .flatten(),
+                ) {
+                    (Some(start), Some(end)) => Some(Match { start, end }),
+                    (None, None | Some(_)) | (Some(_), None) => None,
+                };
+                captures.groups.try_push(entry).map_err(|r| RegexError::alloc(r.why))?;
+            }
         }
-        Ok(groups)
+        Ok(captures)
     }
 }
 
@@ -737,17 +785,18 @@ enum CompileFrame {
 
 /// Compile a parsed [`Ast`] into a Thompson [`Nfa`] iteratively (zero recursion).
 pub(crate) fn compile_ast<A: Allocator + Copy>(
-    mut ast: Ast<A>,
+    ast: &mut Ast<A>,
     limits: RegexLimits,
-    alloc: A,
+    storage: A,
     plant: RegexPlant,
-) -> Result<Nfa<A>, RegexError> {
-    let mut states: Vec<Inst, A> = Vec::new_in(alloc);
-    let mut frames: Vec<CompileFrame, A> = Vec::new_in(alloc);
-    let mut results: Vec<StateId, A> = Vec::new_in(alloc);
+) -> Result<Nfa<A>, RegexError> using alloc: Alloc<'_> {
+    let mut states = LinearGuard::new(Vec::<Inst>::new(), move |v| v.drop_with_fn(&storage, drop));
+    let mut frames = LinearGuard::new(Vec::<CompileFrame>::new(), move |v| v.drop_with_fn(&storage, drop));
+    let mut results = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with_fn(&storage, drop));
     let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
-    let plan = plan_nodes(&mut ast, alloc, plant)?;
-    let root = usize::try_from(ast.root.0).map_err(|_| invalid)?;
+    let mut plan = LinearGuard::new(Vec::<NodePlan>::new(), move |v| v.drop_with_fn(&storage, drop));
+    plan_nodes(ast, &mut plan, plant)?;
+    let root = index_of(ast.root.0, invalid)?;
     let size = plan.get(root).ok_or(invalid)?.states.checked_add(3);
     if size.map_or(true, |n| n > limits.most_states || u32::try_from(n).is_err()) {
         return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit: limits.most_states }));
@@ -1037,13 +1086,13 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                     0,
                     RegexErrorKind::TooManyStates { limit: limits.most_states },
                 );
-                let idx = usize::try_from(split.0).map_err(|_| invalid_split)?;
+                let idx = index_of(split.0, invalid_split)?;
                 let slot = states.get_mut(idx).ok_or(invalid_split)?;
                 *slot = Inst::Split { primary, secondary };
                 // A greedy star whose body can match empty needs a distinct entry.
                 // Otherwise the visited mark on the loop suppresses the first empty
                 // iteration, losing its captures and priority over later alternatives.
-                let entry = usize::try_from(inner_entry.0).map_err(|_| invalid_split)?;
+                let entry = index_of(inner_entry.0, invalid_split)?;
                 let loop_entry = if !return_split {
                     inner_entry
                 } else if greedy
@@ -1052,7 +1101,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
                         states.get(entry),
                         Some(Inst::Save { .. } | Inst::Anchor { .. } | Inst::Split { .. })
                     )
-                    && plan.get(usize::try_from(inner.0).map_err(|_| invalid)?).ok_or(invalid)?.nullable
+                    && plan.get(index_of(inner.0, invalid)?).ok_or(invalid)?.nullable
                 {
                     push_state(&mut states, Inst::Split { primary, secondary }, limits.most_states)?
                 } else {
@@ -1079,7 +1128,16 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
     let start =
         push_state(&mut states, Inst::Save { slot: 0, next: root_entry }, limits.most_states)?;
 
-    Ok(Nfa { states, ranges: ast.ranges, start, num_groups: ast.num_groups })
+    drop(plan);
+    drop(results);
+    drop(frames);
+    Ok(Nfa {
+        storage,
+        ranges: Vec::try_from_slice(ast.ranges.as_slice()).map_err(RegexError::alloc)?,
+        states: LinearGuard::dismiss(states),
+        start,
+        num_groups: ast.num_groups,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1093,17 +1151,15 @@ struct NodePlan {
 // Saturation defers overflow to the root: a parent {0} can discard a huge body.
 fn plan_nodes<A: Allocator>(
     ast: &mut Ast<A>,
-    alloc: A,
+    plan: &mut Vec<NodePlan>,
     plant: RegexPlant,
-) -> Result<Vec<NodePlan, A>, RegexError> {
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
-    let mut plan: Vec<NodePlan, A> =
-        Vec::try_with_capacity_in(ast.nodes.len().min(crate::INITIAL_ITEMS), alloc)
-            .map_err(RegexError::alloc)?;
+    plan.try_reserve_exact(ast.nodes.len().min(crate::INITIAL_ITEMS)).map_err(RegexError::alloc)?;
     for index in 0..ast.nodes.len() {
         let node = *ast.nodes.get(index).ok_or(invalid)?;
         let child = |id: NodeId| {
-            let i = usize::try_from(id.0).map_err(|_| invalid)?;
+            let i = index_of(id.0, invalid)?;
             plan.get(i).copied().ok_or(invalid)
         };
         let mut simplified = node;
@@ -1117,10 +1173,10 @@ fn plan_nodes<A: Allocator>(
             }
             Node::Repeat { inner, min, max, greedy } => {
                 let body = child(inner)?;
-                let least = usize::try_from(min).map_err(|_| invalid)?;
+                let least = index_of(min, invalid)?;
                 let (copies, splits) = match max {
                     Some(bound) => {
-                        let count = usize::try_from(bound).map_err(|_| invalid)?;
+                        let count = index_of(bound, invalid)?;
                         (count, count.checked_sub(least).ok_or(invalid)?)
                     }
                     None => {
@@ -1145,8 +1201,8 @@ fn plan_nodes<A: Allocator>(
             }
             Node::Concat { children_start, children_len }
             | Node::Alt { children_start, children_len } => {
-                let start = usize::try_from(children_start).map_err(|_| invalid)?;
-                let len = usize::try_from(children_len).map_err(|_| invalid)?;
+                let start = index_of(children_start, invalid)?;
+                let len = index_of(children_len, invalid)?;
                 let end = start.checked_add(len).ok_or(invalid)?;
                 let ids = ast.children.get_mut(start..end).ok_or(invalid)?;
                 let concat = matches!(node, Node::Concat { .. });
@@ -1169,10 +1225,8 @@ fn plan_nodes<A: Allocator>(
                     simplified = if kept == 1 {
                         node_at(&ast.nodes, *ids.first().ok_or(invalid)?).ok_or(invalid)?
                     } else {
-                        Node::Concat {
-                            children_start,
-                            children_len: u32::try_from(kept).map_err(|_| invalid)?,
-                        }
+                        let Ok(children_len) = u32::try_from(kept) else { return Err(invalid) };
+                        Node::Concat { children_start, children_len }
                     };
                 }
                 (states, nullable)
@@ -1181,21 +1235,28 @@ fn plan_nodes<A: Allocator>(
         *ast.nodes.get_mut(index).ok_or(invalid)? = if states == 0 { Node::Empty } else { simplified };
         plan.try_push(NodePlan { states, nullable }).map_err(|r| RegexError::alloc(r.why))?;
     }
-    Ok(plan)
+    Ok(())
 }
 
-fn push_state<A: Allocator>(
-    states: &mut Vec<Inst, A>,
+fn push_state(
+    states: &mut Vec<Inst>,
     inst: Inst,
     limit: usize,
-) -> Result<StateId, RegexError> {
+) -> Result<StateId, RegexError> using alloc: Alloc<'_> {
     if states.len() >= limit {
         return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit }));
     }
-    let id = u32::try_from(states.len())
-        .map_err(|_| RegexError::new(0, RegexErrorKind::TooManyStates { limit }))?;
+    let Ok(id) = u32::try_from(states.len()) else {
+        return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit }));
+    };
     states.try_push(inst).map_err(|r| RegexError::alloc(r.why))?;
     Ok(StateId(id))
+}
+
+#[inline]
+fn index_of(value: u32, error: RegexError) -> Result<usize, RegexError> {
+    let Ok(index) = usize::try_from(value) else { return Err(error) };
+    Ok(index)
 }
 
 #[inline]
@@ -1208,7 +1269,7 @@ fn node_at(nodes: &[Node], id: NodeId) -> Option<Node> {
 fn child_at(children: &[NodeId], start: u32, offset: u32) -> Result<NodeId, RegexError> {
     let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
     let sum = start.checked_add(offset).ok_or(invalid)?;
-    let idx = usize::try_from(sum).map_err(|_| invalid)?;
+    let idx = index_of(sum, invalid)?;
     children.get(idx).copied().ok_or(invalid)
 }
 
@@ -1297,14 +1358,17 @@ fn copy_thread_slots(
 }
 
 fn try_fill_vec<T: Copy, A: Allocator>(
+    out: &mut Vec<T>,
     len: usize,
     value: T,
-    alloc: A,
-) -> Result<Vec<T, A>, RegexError> {
-    let mut out = Vec::try_with_capacity_in(len.min(crate::INITIAL_ITEMS), alloc)
-        .map_err(RegexError::alloc)?;
-    for _ in 0..len {
-        out.try_push(value).map_err(|r| RegexError::alloc(r.why))?;
+    storage: A,
+) -> Result<(), RegexError> {
+    let erased = Erased::new(storage);
+    with alloc = erased.handle() {
+        out.try_reserve_exact(len.min(crate::INITIAL_ITEMS)).map_err(RegexError::alloc)?;
+        for _ in 0..len {
+            out.try_push(value).map_err(|r| RegexError::alloc(r.why))?;
+        }
+        Ok(())
     }
-    Ok(out)
 }

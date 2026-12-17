@@ -347,12 +347,15 @@ fn dense_containers_share_one_value_budget() {
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let most = Limits::MOST_VALUES;
-    let mut bytes = Vec::with_capacity_in(most + 16, alloc);
+    let mut bytes = with alloc = alloc { test_bytes(most + 16) };
     // The root itself takes one slot. Every remaining byte is a complete item.
     for item in [0x00, 0x80] {
         bytes.clear();
-        crate::array(&mut bytes, crate::wide(most));
-        bytes.resize(bytes.len() + most, item);
+        with alloc = alloc {
+            bytes.extend_from_slice(Head::new(major::ARRAY, crate::wide(most)).as_bytes());
+            let end = bytes.len() + most;
+            bytes.resize(end, item);
+        }
         let error = Error { at: 0, why: why::TOO_MANY_VALUES };
         assert_eq!(crate::check(bytes.as_slice(), Limits::DEFAULT, alloc), Err(error));
         assert_eq!(read_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap_err(), error);
@@ -362,9 +365,12 @@ fn dense_containers_share_one_value_budget() {
     // Closing the map must not refund its entry to the next sibling.
     for len in [most - 4, most - 3] {
         bytes.clear();
-        bytes.extend_from_slice(&[0x82, 0xa1, 0x60, 0x00]);
-        crate::array(&mut bytes, crate::wide(len));
-        bytes.resize(bytes.len() + len, 0);
+        with alloc = alloc {
+            bytes.extend_from_slice(&[0x82, 0xa1, 0x60, 0x00]);
+            bytes.extend_from_slice(Head::new(major::ARRAY, crate::wide(len)).as_bytes());
+            let end = bytes.len() + len;
+            bytes.resize(end, 0);
+        }
         let mut decoder = Decoder::new_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap();
         for _ in 0..5 {
             assert!(decoder.next().unwrap().is_some());
@@ -458,13 +464,15 @@ fn events_stream_both_ways() {
     let alloc = erased.handle();
     let bytes = hex("a2 6161 01 6162 82 f6 43010203", alloc);
     let mut decoder = Decoder::new_in(&bytes, Limits::DEFAULT, alloc).unwrap();
-    let mut events = Vec::new_in(alloc);
-    while let Some(item) = decoder.next().unwrap() {
-        events.push((item.at, item.event));
+    let mut events = LinearGuard::new(cap::Vec::<(usize, Event<'_>)>::new(), move |v| v.drop_with(alloc));
+    with alloc = alloc {
+        while let Some(item) = decoder.next().unwrap() {
+            events.push((item.at, item.event));
+        }
     }
     assert_eq!(
-        events,
-        [
+        events.as_slice(),
+        &[
             (0, Event::StartMap { len: 2 }),
             (1, Event::Key("a")),
             (3, Event::Int(Int::from_u64(1))),
@@ -478,7 +486,7 @@ fn events_stream_both_ways() {
     );
     let mut out = Vec::new_in(alloc);
     let mut encoder = Encoder::new_in(&mut out, alloc);
-    for (_, event) in &events {
+    for (_, event) in events.as_slice() {
         encoder.event(event).unwrap();
     }
     encoder.finish().unwrap();

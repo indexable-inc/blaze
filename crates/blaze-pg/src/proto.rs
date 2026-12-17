@@ -178,7 +178,9 @@ impl<'b> Reader<'b> {
         };
         let text = self.take(end, field)?;
         self.take(1, field)?;
-        core::str::from_utf8(text).map_err(|_| What::NotUtf8 { field })?;
+        if core::str::from_utf8(text).is_err() {
+            return Err(What::NotUtf8 { field });
+        }
         Ok(text)
     }
 

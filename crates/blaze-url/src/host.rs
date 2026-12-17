@@ -53,25 +53,27 @@ pub struct HostPortError {
 /// `raw` as an error's given text, cut where it stops fitting.
 fn given_str(raw: &str) -> FixedString<GIVEN_MOST> {
     let mut given = FixedString::new();
-    // A cut is kept and marked (`is_refused`), and shown as cut by `HostPortError`'s Display.
-    let _ = given.try_push_str(raw);
+    let cut = given.try_push_str(raw).is_err();
+    debug_assert_eq!(cut, given.is_refused());
     given
 }
 
 /// `host:port` as an error's given text, cut where it stops fitting.
 fn given_host_port(host: &str, port: u16) -> FixedString<GIVEN_MOST> {
-    let mut given = FixedString::new();
-    // FixedString records the full needed length and cut mark across all writes.
-    let _ = given.try_push_str(host);
-    let _ = given.try_push_str(":");
-    let _ = write!(given, "{port}");
+    let mut given = given_str(host);
+    // Attempt both writes even after refusal so needed() counts the entire suffix.
+    let colon = given.try_push_str(":");
+    let digits = write!(given, "{port}");
+    debug_assert_eq!(colon.is_err() || digits.is_err(), given.is_refused());
     given
 }
 
 /// `host`, which [`refused_host`] passed, inline: it is at most [`HOST_MOST`] bytes.
 fn inline_host(host: &str) -> Result<FixedString<HOST_MOST>, HostPortWhy> {
     let mut inline = FixedString::new();
-    inline.try_push_str(host).map_err(|_| HostPortWhy::HostTooLong)?;
+    let Ok(()) = inline.try_push_str(host) else {
+        return Err(HostPortWhy::HostTooLong);
+    };
     Ok(inline)
 }
 

@@ -117,7 +117,10 @@ impl<'a> Reader<'a> {
             self.at = start;
             return self.fail(past);
         }
-        usize::try_from(len).map_err(|_| Error { at: start, why: past })
+        let Ok(len) = usize::try_from(len) else {
+            return Err(Error { at: start, why: past });
+        };
+        Ok(len)
     }
 
     /// A byte string of at most `most` bytes, borrowed; `what` says which field's cap it passed.

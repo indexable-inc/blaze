@@ -40,7 +40,7 @@ extern crate std;
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::Vec;
+use blaze_own::{Vec, blaze_int::Cast};
 
 #[cfg(test)]
 mod tests;
@@ -95,7 +95,7 @@ impl core::error::Error for LebError {}
 pub const fn len_u64(value: u64) -> usize {
     // Force at least one bit, then count the groups before the highest bit.
     let bits = u64::BITS - (value | 1).leading_zeros();
-    (1 + (bits - 1) / 7) as usize
+    Cast::<u32, usize>::widen(1 + (bits - 1) / 7)
 }
 
 /// How many bytes `value` takes signed: its bits past its sign, and the sign.
@@ -103,7 +103,7 @@ pub const fn len_u64(value: u64) -> usize {
 #[must_use]
 pub const fn len_i64(value: i64) -> usize {
     let bits_below_sign = u64::BITS - (value ^ (value >> 63)).leading_zeros();
-    (1 + bits_below_sign / 7) as usize
+    Cast::<u32, usize>::widen(1 + bits_below_sign / 7)
 }
 
 /// Spreads the low 56 bits of `value` 7 to a byte, each byte's top bit clear.
@@ -236,14 +236,14 @@ pub fn put_i64(place: &mut [u8], value: i64) -> Result<usize, LebError> {
 #[inline]
 #[must_use]
 pub const fn padded_u32(value: u32) -> [u8; PADDED] {
-    padded(value as u64)
+    padded(Cast::<u32, u64>::widen(value))
 }
 
 /// `value` signed in exactly [`PADDED`] bytes, as [`padded_u32`].
 #[inline]
 #[must_use]
 pub const fn padded_i32(value: i32) -> [u8; PADDED] {
-    padded(u64::from_ne_bytes((value as i64).to_ne_bytes()))
+    padded(u64::from_ne_bytes(Cast::<i32, i64>::widen(value).to_ne_bytes()))
 }
 
 #[inline]
@@ -322,7 +322,7 @@ pub fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
 /// The bytes up to and including the stop bit at `stop` of a word.
 #[inline]
 const fn byte_count(stop: u32) -> usize {
-    (stop / 8 + 1) as usize
+    Cast::<u32, usize>::widen(stop / 8 + 1)
 }
 
 /// A value in `rest`, fewer than 8 bytes: its bits, its length, and its bit count.
@@ -446,7 +446,9 @@ fn decode_32(bytes: &[u8], at: usize) -> Result<(u64, usize, u32), LebError> {
 #[inline]
 pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
     let (value, len, _) = decode_32(bytes, *at)?;
-    let value = u32::try_from(value).map_err(|_| LebError::Overflow)?;
+    let Ok(value) = u32::try_from(value) else {
+        return Err(LebError::Overflow);
+    };
     *at += len;
     Ok(value)
 }
@@ -456,7 +458,9 @@ pub fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
 pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
     let (value, len, bits) = decode_32(bytes, *at)?;
     let signed = sign_extend(value, bits);
-    let value = i32::try_from(signed).map_err(|_| LebError::Overflow)?;
+    let Ok(value) = i32::try_from(signed) else {
+        return Err(LebError::Overflow);
+    };
     *at += len;
     Ok(value)
 }

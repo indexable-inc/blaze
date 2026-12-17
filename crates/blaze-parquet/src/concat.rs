@@ -91,18 +91,24 @@ fn recode<A: Allocator + Copy>(
                 code: header.ty.into(),
             });
         }
-        let len = header.compressed_page_size.narrow::<usize>().map_err(|_| corrupt("a page of negative size"))?;
+        let Ok(len) = header.compressed_page_size.narrow::<usize>() else {
+            return Err(corrupt("a page of negative size"));
+        };
         let start = at.checked_add(header_len).ok_or_else(|| corrupt("page header offset overflow"))?;
         let end = start.checked_add(len).ok_or_else(|| corrupt("page body offset overflow"))?;
         let stored = raw.get(start..end).ok_or_else(|| corrupt("a page past its chunk"))?;
         at = end;
-        let size = header.uncompressed_page_size.narrow::<usize>().map_err(|_| corrupt("a page of negative size"))?;
+        let Ok(size) = header.uncompressed_page_size.narrow::<usize>() else {
+            return Err(corrupt("a page of negative size"));
+        };
         plain.clear();
         let body: &[u8] = if compress::decompress(name, codec, stored, size, plain)? { plain } else { stored };
         packed.clear();
         let body: &[u8] = if to.compress(body, packed)? { packed } else { body };
-        header.compressed_page_size =
-            body.len().narrow::<i32>().map_err(|_| ParquetError::TooLarge { column: crate::column_name(name), what: "a page past 2 GiB" })?;
+        let Ok(compressed) = body.len().narrow::<i32>() else {
+            return Err(ParquetError::TooLarge { column: crate::column_name(name), what: "a page past 2 GiB" });
+        };
+        header.compressed_page_size = compressed;
         if header.ty == meta::page::DICTIONARY_PAGE {
             if dictionary.is_some() || data.is_some() {
                 return Err(corrupt("a duplicate or misplaced dictionary page"));
@@ -171,7 +177,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
             let handed = self.handed;
             let offset = |at: usize| {
                 let absolute = handed.checked_add(at).ok_or_else(|| too_large("output offset overflow"))?;
-                i64::try_from(absolute).map_err(|_| too_large("output past i64::MAX"))
+                let Ok(offset) = i64::try_from(absolute) else {
+                    return Err(too_large("output past i64::MAX"));
+                };
+                Ok(offset)
             };
             let input = self.inputs.get(input_at).ok_or_else(|| failed("reading an input", ParquetError::SchemaDiffers))?;
             if group_at == 0 {
@@ -201,8 +210,12 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
                 let Some(column) = chunk.local_meta() else {
                     return Err(corrupt("a column chunk in another file"));
                 };
-                let start = column.start().narrow::<usize>().map_err(|_| corrupt("a chunk at a negative offset"))?;
-                let len = column.total_compressed_size.narrow::<usize>().map_err(|_| corrupt("a chunk of negative size"))?;
+                let Ok(start) = column.start().narrow::<usize>() else {
+                    return Err(corrupt("a chunk at a negative offset"));
+                };
+                let Ok(len) = column.total_compressed_size.narrow::<usize>() else {
+                    return Err(corrupt("a chunk of negative size"));
+                };
                 let raw = start
                     .checked_add(len)
                     .and_then(|end| bytes.get(start..end))
@@ -286,9 +299,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
             key_value.push(kv.clone_in(alloc));
         }
         let mut rows = String::new_in(alloc);
-        write!(rows, "{}", self.rows).map_err(|_| {
-            failed("writing the merged rows' count", ParquetError::TooLarge { column: crate::column_name(""), what: "a count" })
-        })?;
+        if write!(rows, "{}", self.rows).is_err() {
+            return Err(failed("writing the merged rows' count", ParquetError::TooLarge { column: crate::column_name(""), what: "a count" }));
+        }
         key_value.push(KeyValue { key: String::from_str_in(self.rows_key, alloc), value: Some(rows) });
         let footer = FileMeta {
             version: first.version,
@@ -301,9 +314,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
         };
         let start = self.out.len();
         meta::write_file_meta(&mut self.out, &footer);
-        let len = (self.out.len() - start)
-            .narrow::<u32>()
-            .map_err(|_| failed("ending", ParquetError::TooLarge { column: crate::column_name(""), what: "a footer past 4 GiB" }))?;
+        let Ok(len) = (self.out.len() - start).narrow::<u32>() else {
+            return Err(failed("ending", ParquetError::TooLarge { column: crate::column_name(""), what: "a footer past 4 GiB" }));
+        };
         self.out.extend_from_slice(&len.to_le_bytes());
         self.out.extend_from_slice(&MAGIC);
         Ok(())

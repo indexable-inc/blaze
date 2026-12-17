@@ -15,9 +15,10 @@ use core::ops::ControlFlow;
 use blaze_data::{Cursor, Int, Kind, Map, Shape, Value};
 use blaze_format_core::{Part, SCHEMA_DOMAIN, SchemaHash, schema_of};
 use blaze_ids::Hasher;
-use blaze_own::{Box as OwnBox, FixedString, FixedVec, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, Box as OwnBox, Erased, FixedString, FixedVec, String as OwnString, Vec as OwnVec};
 
-use crate::StateError;
+use crate::{StateError, push_scratch, scratch};
 use crate::diff::MAX_SCHEMA_WALK;
 
 /// Domain used to derive stable [`FieldId`]s from field names when no explicit `@id(N)` is given
@@ -164,7 +165,8 @@ impl<A: Allocator + Clone> TypeDesc<A> {
         }
     }
 
-    fn clone_level<'s, 'd>(&'s self, dst: &'d mut Self, slots: &mut CloneSlots<'s, 'd, A>) {
+    fn clone_level<'s, 'd>(&'s self, dst: &'d mut Self, slots: &mut CloneSlots<'s, 'd, A>)
+    using alloc: Alloc<'_> {
         let slot = |b: &OwnBox<Self, A>| {
             OwnBox::new_in(Self::Prim(PrimTy::Bool), OwnBox::allocator(b).clone())
         };
@@ -226,13 +228,13 @@ impl<A: Allocator + Clone> TypeDesc<A> {
     }
 }
 
-type CloneSlots<'s, 'd, A> = OwnVec<(&'s TypeDesc<A>, &'d mut TypeDesc<A>), &'s A>;
+type CloneSlots<'s, 'd, A> = CapVec<(&'s TypeDesc<A>, &'d mut TypeDesc<A>)>;
 
 fn queue_fields<'s, 'd, A: Allocator>(
     source: &'s [FieldDesc<A>],
     target: &'d mut [FieldDesc<A>],
     slots: &mut CloneSlots<'s, 'd, A>,
-) {
+) using alloc: Alloc<'_> {
     for (a, b) in source.iter().zip(target) {
         slots.push((&a.ty, &mut b.ty));
     }
@@ -245,24 +247,27 @@ impl<A: Allocator + Clone> Clone for TypeDesc<A> {
             ControlFlow::Continue(alloc) => alloc,
         };
         let mut out = Self::Prim(PrimTy::Bool);
-        let mut slots = OwnVec::new_in(alloc);
-        slots.push((self, &mut out));
-        while let Some((src, dst)) = slots.pop() {
-            src.clone_level(dst, &mut slots);
+        let erased = Erased::new(alloc);
+        let storage = erased.handle();
+        with alloc = storage {
+            let mut slots = scratch(storage);
+            slots.push((self, &mut out));
+            while let Some((src, dst)) = slots.pop() {
+                src.clone_level(dst, &mut slots);
+            }
         }
-        drop(slots);
         out
     }
 }
 
-type TypePairs<'a, A> = OwnVec<(&'a TypeDesc<A>, &'a TypeDesc<A>, usize), &'a A>;
+type TypePairs<'a, A> = CapVec<(&'a TypeDesc<A>, &'a TypeDesc<A>, usize)>;
 
 fn compare_fields<'a, A: Allocator>(
     a: &'a [FieldDesc<A>],
     b: &'a [FieldDesc<A>],
     depth: usize,
     pairs: &mut TypePairs<'a, A>,
-) -> bool {
+) -> bool using alloc: Alloc<'_> {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| {
         pairs.push((&x.ty, &y.ty, depth));
         // A depth-only probe need not traverse default values.
@@ -277,7 +282,7 @@ fn compare_schema<'a, A: Allocator>(
     b: &'a SchemaDesc<A>,
     depth: usize,
     pairs: &mut TypePairs<'a, A>,
-) -> bool {
+) -> bool using alloc: Alloc<'_> {
     a.name.as_str() == b.name.as_str() && a.version == b.version && a.hash == b.hash
         && compare_fields(a.fields.as_slice(), b.fields.as_slice(), depth, pairs)
 }
@@ -288,43 +293,47 @@ impl<A: Allocator> TypeDesc<A> {
             ControlFlow::Break(p) => return matches!(other, Self::Prim(q) if p == *q),
             ControlFlow::Continue(alloc) => alloc,
         };
-        let mut pairs = OwnVec::new_in(alloc);
-        pairs.push((self, other, 0usize));
-        while let Some((left, right, depth)) = pairs.pop() {
-            if depth >= limit {
-                return false;
+        let erased = Erased::new(alloc);
+        let storage = erased.handle();
+        with alloc = storage {
+            let mut pairs = scratch(storage);
+            pairs.push((self, other, 0usize));
+            while let Some((left, right, depth)) = pairs.pop() {
+                if depth >= limit {
+                    return false;
+                }
+                let next = depth + 1;
+                let same = match (left, right) {
+                    (Self::Prim(a), Self::Prim(b)) => a == b,
+                    (Self::Option(a), Self::Option(b)) | (Self::List(a), Self::List(b)) => {
+                        pairs.push((a.as_ref(), b.as_ref(), next));
+                        true
+                    }
+                    (Self::Map { key: ka, value: a }, Self::Map { key: kb, value: b }) => {
+                        pairs.push((a.as_ref(), b.as_ref(), next));
+                        ka == kb
+                    }
+                    (Self::Struct(a), Self::Struct(b)) => compare_schema(a, b, next, &mut pairs),
+                    (Self::Enum(a), Self::Enum(b)) => {
+                        a.name.as_str() == b.name.as_str() && a.variants.len() == b.variants.len()
+                            && a.variants.as_slice().iter().zip(b.variants.as_slice()).all(|(x, y)| {
+                                x.name.as_str() == y.name.as_str() && x.discriminant == y.discriminant
+                                    && compare_fields(x.fields.as_slice(), y.fields.as_slice(), next, &mut pairs)
+                            })
+                    }
+                    (Self::EcsWorld { components: a }, Self::EcsWorld { components: b }) => {
+                        a.len() == b.len() && a.as_slice().iter().zip(b.as_slice())
+                            .all(|(x, y)| compare_schema(x, y, next, &mut pairs))
+                    }
+                    (Self::Prim(_) | Self::Option(_) | Self::List(_) | Self::Map { .. }
+                    | Self::Struct(_) | Self::Enum(_) | Self::EcsWorld { .. }, _) => false,
+                };
+                if !same {
+                    return false;
+                }
             }
-            let next = depth + 1;
-            let same = match (left, right) {
-                (Self::Prim(a), Self::Prim(b)) => a == b,
-                (Self::Option(a), Self::Option(b)) | (Self::List(a), Self::List(b)) => {
-                    pairs.push((a.as_ref(), b.as_ref(), next));
-                    true
-                }
-                (Self::Map { key: ka, value: a }, Self::Map { key: kb, value: b }) => {
-                    pairs.push((a.as_ref(), b.as_ref(), next));
-                    ka == kb
-                }
-                (Self::Struct(a), Self::Struct(b)) => compare_schema(a, b, next, &mut pairs),
-                (Self::Enum(a), Self::Enum(b)) => {
-                    a.name.as_str() == b.name.as_str() && a.variants.len() == b.variants.len()
-                        && a.variants.as_slice().iter().zip(b.variants.as_slice()).all(|(x, y)| {
-                            x.name.as_str() == y.name.as_str() && x.discriminant == y.discriminant
-                                && compare_fields(x.fields.as_slice(), y.fields.as_slice(), next, &mut pairs)
-                        })
-                }
-                (Self::EcsWorld { components: a }, Self::EcsWorld { components: b }) => {
-                    a.len() == b.len() && a.as_slice().iter().zip(b.as_slice())
-                        .all(|(x, y)| compare_schema(x, y, next, &mut pairs))
-                }
-                (Self::Prim(_) | Self::Option(_) | Self::List(_) | Self::Map { .. }
-                | Self::Struct(_) | Self::Enum(_) | Self::EcsWorld { .. }, _) => false,
-            };
-            if !same {
-                return false;
-            }
+            true
         }
-        true
     }
 }
 
@@ -713,12 +722,15 @@ fn validate_scope<'a, A: Allocator, K: Copy + Ord>(
     if entries.len() > remaining {
         return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
     }
-    let mut keys = OwnVec::try_with_capacity_in(entries.len().min(64), alloc)?;
+    let erased = Erased::new(alloc);
+    let storage = erased.handle();
+    let mut keys = scratch(storage);
+    with alloc = storage { keys.try_reserve_exact(entries.len().min(64)) }?;
     for (name, id) in entries {
         if name.is_empty() || name.contains('.') || matches!(name, "*" | "?") || name.ends_with("[*]") {
             return Err(StateError::migration_failed(name, "ambiguous schema path segment"));
         }
-        keys.try_push((name, id)).map_err(|r| StateError::Alloc(r.why))?;
+        push_scratch(storage, &mut keys, (name, id))?;
     }
     keys.sort_unstable_by_key(|key| key.0);
     for (a, b) in keys.iter().zip(keys.iter().skip(1)) {
@@ -764,7 +776,9 @@ fn hash_struct_with_limit<A: Allocator + Copy>(
 
     let mut steps = MAX_SCHEMA_WALK - limit;
     for field in fields {
-        tick_walk(&mut steps).map_err(|_| StateError::WalkLimitExceeded { limit })?;
+        let Ok(()) = tick_walk(&mut steps) else {
+            return Err(StateError::WalkLimitExceeded { limit });
+        };
         let ty_hash = compute_type_hash(&field.ty, &mut steps, alloc).map_err(|err| {
             if matches!(err, StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK }) {
                 StateError::WalkLimitExceeded { limit }
@@ -803,9 +817,11 @@ pub fn compute_type_hash<A: Allocator + Copy>(
     // Charge each open container once, independently of the total work budget.
     const MAX_DEPTH: usize = 64;
     let mut depth = 0usize;
-    let mut stack: OwnVec<HashTask<'_, A>, A> = OwnVec::new_in(alloc);
-    let mut results: OwnVec<SchemaHash, A> = OwnVec::new_in(alloc);
-    stack.try_push(HashTask::Enter(ty)).map_err(|r| StateError::Alloc(r.why))?;
+    let erased = Erased::new(alloc);
+    let storage = erased.handle();
+    let mut stack = scratch(storage);
+    let mut results = scratch(storage);
+    push_scratch(storage, &mut stack, HashTask::Enter(ty))?;
 
     while let Some(task) = stack.pop() {
         tick_walk(steps)?;
@@ -823,24 +839,22 @@ pub fn compute_type_hash<A: Allocator + Copy>(
         match task {
             HashTask::Enter(node) => match node {
                 TypeDesc::Prim(p) => {
-                    results.try_push(p.type_hash()).map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut results, p.type_hash())?;
                 }
                 TypeDesc::Option(inner) => {
-                    stack.try_push(HashTask::FinishOption).map_err(|r| StateError::Alloc(r.why))?;
-                    stack.try_push(HashTask::Enter(inner)).map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::FinishOption)?;
+                    push_scratch(storage, &mut stack, HashTask::Enter(inner))?;
                 }
                 TypeDesc::List(inner) => {
-                    stack.try_push(HashTask::FinishList).map_err(|r| StateError::Alloc(r.why))?;
-                    stack.try_push(HashTask::Enter(inner)).map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::FinishList)?;
+                    push_scratch(storage, &mut stack, HashTask::Enter(inner))?;
                 }
                 TypeDesc::Map { key, value } => {
-                    stack
-                        .try_push(HashTask::FinishMap { key: *key })
-                        .map_err(|r| StateError::Alloc(r.why))?;
-                    stack.try_push(HashTask::Enter(value)).map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::FinishMap { key: *key })?;
+                    push_scratch(storage, &mut stack, HashTask::Enter(value))?;
                 }
                 TypeDesc::Struct(s) => {
-                    stack.try_push(HashTask::EnterStruct(s)).map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::EnterStruct(s))?;
                 }
                 TypeDesc::Enum(e) => {
                     validate_scope(
@@ -851,15 +865,13 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
                     hasher.part(b"state_enum");
                     hasher.part(e.name.as_bytes());
-                    stack
-                        .try_push(HashTask::FinishEnum {
-                            name: e.name.as_str(),
-                            variants: e.variants.as_slice(),
-                            v_idx: 0,
-                            f_idx: 0,
-                            hasher,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::FinishEnum {
+                        name: e.name.as_str(),
+                        variants: e.variants.as_slice(),
+                        v_idx: 0,
+                        f_idx: 0,
+                        hasher,
+                    })?;
                 }
                 TypeDesc::EcsWorld { components } => {
                     validate_scope(
@@ -869,13 +881,11 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                     )?;
                     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
                     hasher.part(b"ecs_world");
-                    stack
-                        .try_push(HashTask::FinishEcsWorld {
-                            components: components.as_slice(),
-                            next: 0,
-                            hasher,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::FinishEcsWorld {
+                        components: components.as_slice(),
+                        next: 0,
+                        hasher,
+                    })?;
                 }
             },
             HashTask::FinishOption => {
@@ -883,21 +893,21 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                 let inner = results.pop().ok_or_else(|| StateError::invalid_phase("missing option inner hash"))?;
                 let mut h = Hasher::new(SCHEMA_DOMAIN);
                 h.part(b"option").part(&inner.0.0);
-                results.try_push(SchemaHash(h.finish())).map_err(|r| StateError::Alloc(r.why))?;
+                push_scratch(storage, &mut results, SchemaHash(h.finish()))?;
             }
             HashTask::FinishList => {
                 depth -= 1;
                 let inner = results.pop().ok_or_else(|| StateError::invalid_phase("missing list inner hash"))?;
                 let mut h = Hasher::new(SCHEMA_DOMAIN);
                 h.part(b"list").part(&inner.0.0);
-                results.try_push(SchemaHash(h.finish())).map_err(|r| StateError::Alloc(r.why))?;
+                push_scratch(storage, &mut results, SchemaHash(h.finish()))?;
             }
             HashTask::FinishMap { key } => {
                 depth -= 1;
                 let val = results.pop().ok_or_else(|| StateError::invalid_phase("missing map value hash"))?;
                 let mut h = Hasher::new(SCHEMA_DOMAIN);
                 h.part(b"map").part(&key.type_hash().0.0).part(&val.0.0);
-                results.try_push(SchemaHash(h.finish())).map_err(|r| StateError::Alloc(r.why))?;
+                push_scratch(storage, &mut results, SchemaHash(h.finish()))?;
             }
             HashTask::EnterStruct(schema) => {
                 validate_scope(
@@ -909,28 +919,20 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                 hasher.part(b"state_struct");
                 hasher.part(schema.name.as_bytes());
                 hasher.part(&u64::from(schema.version).to_le_bytes());
-                stack
-                    .try_push(HashTask::FinishStruct { schema, next: 0, hasher })
-                    .map_err(|r| StateError::Alloc(r.why))?;
+                push_scratch(storage, &mut stack, HashTask::FinishStruct { schema, next: 0, hasher })?;
             }
             HashTask::FinishStruct { schema, next, hasher } => {
                 if let Some(field) = schema.fields.get(next) {
-                    stack
-                        .try_push(HashTask::FinishStruct {
-                            schema,
-                            next: next + 1,
-                            hasher,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
-                    stack
-                        .try_push(HashTask::FinishStructField {
-                            name: field.name.as_str(),
-                            id: field.id,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
-                    stack
-                        .try_push(HashTask::Enter(&field.ty))
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::FinishStruct {
+                        schema,
+                        next: next + 1,
+                        hasher,
+                    })?;
+                    push_scratch(storage, &mut stack, HashTask::FinishStructField {
+                        name: field.name.as_str(),
+                        id: field.id,
+                    })?;
+                    push_scratch(storage, &mut stack, HashTask::Enter(&field.ty))?;
                 } else {
                     depth -= 1;
                     let wanted = SchemaHash(hasher.finish());
@@ -940,7 +942,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                     if let Some(HashTask::FinishEcsWorld { hasher, .. }) = stack.last_mut() {
                         hasher.part(&wanted.0.0);
                     } else {
-                        results.try_push(wanted).map_err(|r| StateError::Alloc(r.why))?;
+                        push_scratch(storage, &mut results, wanted)?;
                     }
                 }
             }
@@ -966,40 +968,30 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                         hasher.part(&variant.discriminant.to_le_bytes());
                     }
                     if let Some(field) = variant.fields.get(f_idx) {
-                        stack
-                            .try_push(HashTask::FinishEnum {
-                                name,
-                                variants,
-                                v_idx,
-                                f_idx: f_idx + 1,
-                                hasher,
-                            })
-                            .map_err(|r| StateError::Alloc(r.why))?;
-                        stack
-                            .try_push(HashTask::FinishEnumField {
-                                name: field.name.as_str(),
-                                id: field.id,
-                            })
-                            .map_err(|r| StateError::Alloc(r.why))?;
-                        stack
-                            .try_push(HashTask::Enter(&field.ty))
-                            .map_err(|r| StateError::Alloc(r.why))?;
+                        push_scratch(storage, &mut stack, HashTask::FinishEnum {
+                            name,
+                            variants,
+                            v_idx,
+                            f_idx: f_idx + 1,
+                            hasher,
+                        })?;
+                        push_scratch(storage, &mut stack, HashTask::FinishEnumField {
+                            name: field.name.as_str(),
+                            id: field.id,
+                        })?;
+                        push_scratch(storage, &mut stack, HashTask::Enter(&field.ty))?;
                     } else {
-                        stack
-                            .try_push(HashTask::FinishEnum {
-                                name,
-                                variants,
-                                v_idx: v_idx + 1,
-                                f_idx: 0,
-                                hasher,
-                            })
-                            .map_err(|r| StateError::Alloc(r.why))?;
+                        push_scratch(storage, &mut stack, HashTask::FinishEnum {
+                            name,
+                            variants,
+                            v_idx: v_idx + 1,
+                            f_idx: 0,
+                            hasher,
+                        })?;
                     }
                 } else {
                     depth -= 1;
-                    results
-                        .try_push(SchemaHash(hasher.finish()))
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut results, SchemaHash(hasher.finish()))?;
                 }
             }
             HashTask::FinishEnumField { name, id } => {
@@ -1013,21 +1005,15 @@ pub fn compute_type_hash<A: Allocator + Copy>(
             }
             HashTask::FinishEcsWorld { components, next, hasher } => {
                 if let Some(comp) = components.get(next) {
-                    stack
-                        .try_push(HashTask::FinishEcsWorld {
-                            components,
-                            next: next + 1,
-                            hasher,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
-                    stack
-                        .try_push(HashTask::EnterStruct(comp))
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, HashTask::FinishEcsWorld {
+                        components,
+                        next: next + 1,
+                        hasher,
+                    })?;
+                    push_scratch(storage, &mut stack, HashTask::EnterStruct(comp))?;
                 } else {
                     depth -= 1;
-                    results
-                        .try_push(SchemaHash(hasher.finish()))
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut results, SchemaHash(hasher.finish()))?;
                 }
             }
         }
@@ -1235,9 +1221,9 @@ impl<const N: usize> StateBytes<N> {
     pub fn try_from_slice(src: &[u8]) -> Result<Self, StateError> {
         let mut bytes = FixedVec::new();
         for &b in src {
-            bytes.push(b).map_err(|_| {
-                StateError::migration_failed("bytes", "byte slice exceeds fixed capacity")
-            })?;
+            let Ok(_) = bytes.push(b) else {
+                return Err(StateError::migration_failed("bytes", "byte slice exceeds fixed capacity"));
+            };
         }
         Ok(Self { bytes })
     }
@@ -1278,52 +1264,144 @@ impl<const N: usize> StateValueCodec for StateBytes<N> {
     }
 }
 
-macro_rules! impl_prim_field_type {
-    ($ty:ty, $prim:ident) => {
-        impl StateFieldType for $ty {
-            const TYPE_HASH: SchemaHash = PrimTy::$prim.type_hash();
-
-            fn type_desc<A: Allocator + Copy>(_alloc: A) -> Result<TypeDesc<A>, StateError> {
-                Ok(TypeDesc::Prim(PrimTy::$prim))
-            }
-        }
-    };
+trait Primitive {
+    const KIND: PrimTy;
 }
 
-impl_prim_field_type!(bool, Bool);
-impl_prim_field_type!(char, Char);
-impl_prim_field_type!(u8, U8);
-impl_prim_field_type!(u16, U16);
-impl_prim_field_type!(u32, U32);
-impl_prim_field_type!(u64, U64);
-impl_prim_field_type!(u128, U128);
-impl_prim_field_type!(usize, Usize);
-impl_prim_field_type!(i8, I8);
-impl_prim_field_type!(i16, I16);
-impl_prim_field_type!(i32, I32);
-impl_prim_field_type!(i64, I64);
-impl_prim_field_type!(i128, I128);
-impl_prim_field_type!(isize, Isize);
-impl_prim_field_type!(f32, F32);
-impl_prim_field_type!(f64, F64);
+impl<T: Primitive> StateFieldType for T {
+    const TYPE_HASH: SchemaHash = T::KIND.type_hash();
 
-macro_rules! impl_std_codec {
-    ($($ty:ty),*) => {$(
-        impl StateValueCodec for $ty {
-            fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
-                Ok(blaze_data::ToValue::to_value(self, alloc))
-            }
-
-            fn decode_state_value<A: Allocator + Copy>(
-                cursor: &Cursor<'_, '_, A>,
-            ) -> Result<Self, StateError> {
-                Ok(<$ty as blaze_data::FromValue<A>>::from_value(cursor)?)
-            }
-        }
-    )*};
+    fn type_desc<A: Allocator + Copy>(_alloc: A) -> Result<TypeDesc<A>, StateError> {
+        Ok(TypeDesc::Prim(T::KIND))
+    }
 }
 
-impl_std_codec!(bool, u8, u16, u32, u64, usize, i8, i16, i32, i64, f64);
+impl Primitive for bool { const KIND: PrimTy = PrimTy::Bool; }
+impl Primitive for char { const KIND: PrimTy = PrimTy::Char; }
+impl Primitive for u8 { const KIND: PrimTy = PrimTy::U8; }
+impl Primitive for u16 { const KIND: PrimTy = PrimTy::U16; }
+impl Primitive for u32 { const KIND: PrimTy = PrimTy::U32; }
+impl Primitive for u64 { const KIND: PrimTy = PrimTy::U64; }
+impl Primitive for u128 { const KIND: PrimTy = PrimTy::U128; }
+impl Primitive for usize { const KIND: PrimTy = PrimTy::Usize; }
+impl Primitive for i8 { const KIND: PrimTy = PrimTy::I8; }
+impl Primitive for i16 { const KIND: PrimTy = PrimTy::I16; }
+impl Primitive for i32 { const KIND: PrimTy = PrimTy::I32; }
+impl Primitive for i64 { const KIND: PrimTy = PrimTy::I64; }
+impl Primitive for i128 { const KIND: PrimTy = PrimTy::I128; }
+impl Primitive for isize { const KIND: PrimTy = PrimTy::Isize; }
+impl Primitive for f32 { const KIND: PrimTy = PrimTy::F32; }
+impl Primitive for f64 { const KIND: PrimTy = PrimTy::F64; }
+
+impl StateValueCodec for bool {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for u8 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for u16 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for u32 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for u64 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for usize {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for i8 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for i16 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for i32 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for i64 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
+
+impl StateValueCodec for f64 {
+    fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
+        Ok(blaze_data::ToValue::to_value(self, alloc))
+    }
+
+    fn decode_state_value<A: Allocator + Copy>(cursor: &Cursor<'_, '_, A>) -> Result<Self, StateError> {
+        Ok(blaze_data::FromValue::from_value(cursor)?)
+    }
+}
 
 impl StateValueCodec for isize {
     fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
@@ -1334,8 +1412,10 @@ impl StateValueCodec for isize {
         cursor: &Cursor<'_, '_, A>,
     ) -> Result<Self, StateError> {
         let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
-        isize::try_from(n.as_i128())
-            .map_err(|_| StateError::from_shape(&cursor.error(Shape::OutOfRange { ty: "isize" })))
+        let Ok(value) = isize::try_from(n.as_i128()) else {
+            return Err(StateError::from_shape(&cursor.error(Shape::OutOfRange { ty: "isize" })));
+        };
+        Ok(value)
     }
 }
 
@@ -1497,9 +1577,11 @@ impl<const N: usize> StateValueCodec for FixedString<N> {
     ) -> Result<Self, StateError> {
         let s = cursor.text()?;
         let mut out = FixedString::new();
-        out.try_push_str(s).map_err(|_| {
-            StateError::from_shape(&cursor.invalid("FixedString", &"string exceeds fixed capacity"))
-        })?;
+        let Ok(()) = out.try_push_str(s) else {
+            return Err(StateError::from_shape(
+                &cursor.invalid("FixedString", &"string exceeds fixed capacity"),
+            ));
+        };
         Ok(out)
     }
 }
@@ -1565,11 +1647,11 @@ impl<T: StateValueCodec, const N: usize> StateValueCodec for FixedVec<T, N> {
         let mut out = FixedVec::new();
         cursor.each(|item_cursor| -> Result<(), StateError> {
             let val = T::decode_state_value(&item_cursor)?;
-            out.push(val).map_err(|_| {
-                StateError::from_shape(
+            let Ok(_) = out.push(val) else {
+                return Err(StateError::from_shape(
                     &item_cursor.invalid("FixedVec", &"list exceeds fixed capacity"),
-                )
-            })?;
+                ));
+            };
             Ok(())
         })?;
         Ok(out)

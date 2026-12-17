@@ -391,7 +391,9 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         let index = self.by_name.get(name.text, false).ok_or_else(|| {
             RenderError::NotInDescription { param: ParamName::new(name.text), span: name.span }
         })?;
-        let slot = u32::try_from(index).map_err(|_| RenderError::Inconsistent { span: name.span })?;
+        let Ok(slot) = u32::try_from(index) else {
+            return Err(RenderError::Inconsistent { span: name.span });
+        };
         Ok(ParamAt { index, slot })
     }
 

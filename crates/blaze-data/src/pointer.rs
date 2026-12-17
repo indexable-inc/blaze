@@ -22,7 +22,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, Erased, Provide, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Provide, String, Vec};
 
 use crate::{Map, Value, map::{INITIAL_ITEMS, MapBuildError, MapBuilder}};
 
@@ -604,7 +604,7 @@ fn unescape_token_to_string<A: Allocator + Copy>(
 struct MergeFrame<A: Allocator> {
     parent_key: Option<String<A>>,
     target_map: MapBuilder<A>,
-    pending: Vec<(String<A>, Value<A>, Value<A>), A>,
+    pending_start: usize,
 }
 
 // Partition the target in one pass. Scalar replacements keep their position,
@@ -613,16 +613,20 @@ fn merge_frame<A: Allocator + Copy>(
     parent_key: Option<String<A>>,
     target: Map<A>,
     mut patch: Map<A>,
-    alloc: A,
-) -> Result<MergeFrame<A>, PointerError> {
-    let mut target_map = MapBuilder::new(target.len(), alloc)?;
+    pending: &mut CapVec<(String<A>, Value<A>, Value<A>)>,
+    storage: A,
+) -> Result<MergeFrame<A>, PointerError> using alloc: Alloc<'_> {
+    let mut target_map = MapBuilder::new(target.len(), storage)?;
     // Keep the patch keys in place for lookup until the partition is complete.
-    let mut pending = Vec::try_with_capacity_in(patch.len().min(INITIAL_ITEMS), alloc)?;
+    // Each active frame owns a suffix until its child starts.
+    let pending_start = pending.len();
+    pending.try_reserve(patch.len().min(INITIAL_ITEMS))?;
     for (_, value) in patch.values_mut() {
         let patch_val = core::mem::replace(value, Value::Null);
-        pending.try_push((String::new_in(alloc), patch_val, Value::Null))
+        pending.try_push((String::new_in(storage), patch_val, Value::Null))
             .map_err(|r| PointerError::Alloc(r.why))?;
     }
+    let pending = pending.as_mut_slice().get_mut(pending_start..).ok_or(PointerError::InvalidArrayIndex)?;
     for (key, value) in target.into_entries() {
         if let Some(index) = patch.position(key.as_str()) {
             let (_, patch_val, prior) = pending.get_mut(index).ok_or(PointerError::InvalidArrayIndex)?;
@@ -637,7 +641,7 @@ fn merge_frame<A: Allocator + Copy>(
         slot.0 = key;
     }
     pending.reverse();
-    Ok(MergeFrame { parent_key, target_map, pending })
+    Ok(MergeFrame { parent_key, target_map, pending_start })
 }
 
 /// Apply an RFC 7396 JSON Merge Patch to `target`, iteratively up to `max_depth` nested objects.
@@ -674,17 +678,32 @@ pub fn merge_patch<A: Allocator + Copy>(
         Some(m) => m,
         None => Map::new_in(alloc),
     };
-    let mut stack: Vec<MergeFrame<A>, A> = Vec::new_in(alloc);
+    let storage = alloc;
+    let erased = Erased::new(&storage);
+    with alloc = erased.provide() {
+        merge_maps(root_target_map, root_patch_map, max_depth, storage)
+    }
+}
+
+fn merge_maps<A: Allocator + Copy>(
+    root_target_map: Map<A>,
+    root_patch_map: Map<A>,
+    max_depth: usize,
+    storage: A,
+) -> Result<Value<A>, PointerError> using alloc: Alloc<'_> {
+    let mut stack = LinearGuard::new(CapVec::<MergeFrame<A>>::new(), move |v| v.drop_with(alloc));
+    let mut pending = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     stack
-        .try_push(merge_frame(None, root_target_map, root_patch_map, alloc)?)
+        .try_push(merge_frame(None, root_target_map, root_patch_map, &mut pending, storage)?)
         .map_err(|r| PointerError::Alloc(r.why))?;
 
     loop {
         let depth = stack.len();
-        let Some(top) = stack.last_mut() else {
+        let Some(top) = stack.as_mut_slice().last_mut() else {
             break;
         };
-        if let Some((key, patch_val, prior)) = top.pending.pop() {
+        if pending.len() > top.pending_start {
+            let (key, patch_val, prior) = pending.pop().ok_or(PointerError::InvalidArrayIndex)?;
             match patch_val {
                 Value::Null => {}
                 Value::Map(_) => {
@@ -693,14 +712,14 @@ pub fn merge_patch<A: Allocator + Copy>(
                     }
                     let child_target_map = match prior.into_map() {
                         Some(m) => m,
-                        None => Map::new_in(alloc),
+                        None => Map::new_in(storage),
                     };
                     let child_patch_map = match patch_val.into_map() {
                         Some(m) => m,
-                        None => Map::new_in(alloc),
+                        None => Map::new_in(storage),
                     };
                     stack
-                        .try_push(merge_frame(Some(key), child_target_map, child_patch_map, alloc)?)
+                        .try_push(merge_frame(Some(key), child_target_map, child_patch_map, &mut pending, storage)?)
                         .map_err(|r| PointerError::Alloc(r.why))?;
                 }
                 Value::Bool(_)
@@ -717,7 +736,7 @@ pub fn merge_patch<A: Allocator + Copy>(
                 break;
             };
             let finished = Value::Map(done.target_map.finish()?);
-            match (done.parent_key, stack.last_mut()) {
+            match (done.parent_key, stack.as_mut_slice().last_mut()) {
                 (Some(key), Some(parent)) => {
                     parent.target_map.try_insert(key, finished)?;
                 }
@@ -728,7 +747,7 @@ pub fn merge_patch<A: Allocator + Copy>(
         }
     }
 
-    Ok(Value::Map(Map::new_in(alloc)))
+    Ok(Value::Map(Map::new_in(storage)))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -757,22 +776,6 @@ struct PathStep {
     selector: Selector,
 }
 
-#[blaze::linear]
-struct ParsedPath {
-    steps: CapVec<PathStep>,
-    names: CapString,
-}
-
-impl ParsedPath {
-    #[inline]
-    #[blaze::consumes]
-    fn free(self) using alloc: Alloc<'_> {
-        let Self { steps, names } = self;
-        steps.free();
-        names.free();
-    }
-}
-
 /// Evaluate a JSONPath expression over `root` within `limits`, returning matched value references.
 ///
 /// Supported syntax:
@@ -789,36 +792,51 @@ pub fn query<'a, A: Allocator + Copy>(
     out_alloc: A,
 ) -> Result<Vec<&'a Value<A>, A>, PointerError> {
     let erased = Erased::new(&out_alloc);
-    with alloc = erased.provide() {
-        let parsed = parse_jsonpath(expr, limits.most_segments)?;
-        let res = eval_parsed_path(root, &parsed, limits, out_alloc);
-        parsed.free();
-        res
+    let scratch = erased.handle();
+    with alloc = scratch {
+        let mut steps = LinearGuard::new(CapVec::new(), move |v| v.drop_with(scratch));
+        let mut names = LinearGuard::new(CapString::new(), move |v| v.drop_with(scratch));
+        parse_jsonpath_into(expr, limits.most_segments, &mut steps, &mut names)?;
+        eval_parsed_path(root, steps.as_slice(), names.as_str(), limits, out_alloc)
     }
+}
+
+enum Matches<'s, 'a, A: Allocator> {
+    Result(&'s mut Vec<&'a Value<A>, A>),
+    Scratch(&'s mut CapVec<&'a Value<A>>),
 }
 
 fn eval_parsed_path<'a, A: Allocator + Copy>(
     root: &'a Value<A>,
-    parsed: &ParsedPath,
+    steps: &[PathStep],
+    names: &str,
     limits: PathLimits,
-    alloc: A,
-) -> Result<Vec<&'a Value<A>, A>, PointerError> {
-    let mut current: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
+    storage: A,
+) -> Result<Vec<&'a Value<A>, A>, PointerError> using alloc: Alloc<'_> {
     if limits.most_matches == 0 {
         return Err(PointerError::TooManyMatches { limit: 0 });
     }
-    current
-        .try_push(root)
-        .map_err(|r| PointerError::Alloc(r.why))?;
-
-    let mut next: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
-    let mut worklist: Vec<&'a Value<A>, A> = Vec::new_in(alloc);
+    let mut result = Vec::new_in(storage);
+    let mut scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut worklist = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    // Alternate frontiers so the last step always writes directly into the public result.
+    let mut in_result = steps.len() % 2 == 0;
+    if in_result {
+        result.try_push(root).map_err(|r| PointerError::Alloc(r.why))?;
+    } else {
+        scratch.try_push(root).map_err(|r| PointerError::Alloc(r.why))?;
+    }
     let mut steps_used = 0usize;
-    let names = parsed.names.as_str();
 
-    for &step in parsed.steps.as_slice() {
-        next.clear();
-        for &node in current.as_slice() {
+    for &step in steps {
+        let (current, mut next) = if in_result {
+            scratch.clear();
+            (result.as_slice(), Matches::Scratch(&mut scratch))
+        } else {
+            result.clear();
+            (scratch.as_slice(), Matches::Result(&mut result))
+        };
+        for &node in current {
             if !step.descendant {
                 tick_step(&mut steps_used, limits.most_steps)?;
                 apply_selector(
@@ -886,13 +904,15 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                 }
             }
         }
-        core::mem::swap(&mut current, &mut next);
-        if current.is_empty() {
+        in_result = !in_result;
+        let empty = if in_result { result.is_empty() } else { scratch.is_empty() };
+        if empty {
+            result.clear();
             break;
         }
     }
 
-    Ok(current)
+    Ok(result)
 }
 
 #[inline]
@@ -906,25 +926,32 @@ fn tick_step(steps_used: &mut usize, limit: usize) -> Result<(), PointerError> {
 
 #[inline]
 fn push_match<'a, A: Allocator>(
-    out: &mut Vec<&'a Value<A>, A>,
+    out: &mut Matches<'_, 'a, A>,
     val: &'a Value<A>,
     most_matches: usize,
-) -> Result<(), PointerError> {
-    if out.len() >= most_matches {
+) -> Result<(), PointerError> using alloc: Alloc<'_> {
+    let len = match out {
+        Matches::Result(v) => v.len(),
+        Matches::Scratch(v) => v.len(),
+    };
+    if len >= most_matches {
         return Err(PointerError::TooManyMatches { limit: most_matches });
     }
-    out.try_push(val)
-        .map_err(|r| PointerError::Alloc(r.why))
+    match out {
+        Matches::Result(v) => v.try_push(val),
+        Matches::Scratch(v) => v.try_push(val),
+    }
+    .map_err(|r| PointerError::Alloc(r.why))
 }
 
 fn apply_selector<'a, A: Allocator>(
     node: &'a Value<A>,
     selector: Selector,
     names: &str,
-    out: &mut Vec<&'a Value<A>, A>,
+    out: &mut Matches<'_, 'a, A>,
     steps_used: &mut usize,
     limits: PathLimits,
-) -> Result<(), PointerError> {
+) -> Result<(), PointerError> using alloc: Alloc<'_> {
     match selector {
         Selector::Field { start, end } => match node {
             Value::Map(map) => {
@@ -1017,10 +1044,10 @@ fn apply_slice<'a, A: Allocator>(
     start: Option<isize>,
     end: Option<isize>,
     step: isize,
-    out: &mut Vec<&'a Value<A>, A>,
+    out: &mut Matches<'_, 'a, A>,
     steps_used: &mut usize,
     limits: PathLimits,
-) -> Result<(), PointerError> {
+) -> Result<(), PointerError> using alloc: Alloc<'_> {
     if step == 0 || items.is_empty() {
         return Ok(());
     }
@@ -1043,7 +1070,9 @@ fn apply_slice<'a, A: Allocator>(
         let mut i = lower;
         while i < upper {
             tick_step(steps_used, limits.most_steps)?;
-            let u = usize::try_from(i).map_err(|_| PointerError::InvalidArrayIndex)?;
+            let Ok(u) = usize::try_from(i) else {
+                return Err(PointerError::InvalidArrayIndex);
+            };
             let item = items.get(u).ok_or(PointerError::IndexOutOfBounds { index: u, len: items.len() })?;
             push_match(out, item, limits.most_matches)?;
             i += step_i;
@@ -1060,7 +1089,9 @@ fn apply_slice<'a, A: Allocator>(
         let mut i = upper;
         while i > lower {
             tick_step(steps_used, limits.most_steps)?;
-            let u = usize::try_from(i).map_err(|_| PointerError::InvalidArrayIndex)?;
+            let Ok(u) = usize::try_from(i) else {
+                return Err(PointerError::InvalidArrayIndex);
+            };
             let item = items.get(u).ok_or(PointerError::IndexOutOfBounds { index: u, len: items.len() })?;
             push_match(out, item, limits.most_matches)?;
             i += step_i;
@@ -1125,21 +1156,6 @@ fn parse_jsonpath_into(
     }
 
     Ok(())
-}
-
-fn parse_jsonpath(expr: &str, most_segments: usize) -> Result<ParsedPath, PointerError>
-using alloc: Alloc<'_>
-{
-    let mut steps = CapVec::new();
-    let mut names = CapString::new();
-    match parse_jsonpath_into(expr, most_segments, &mut steps, &mut names) {
-        Ok(()) => Ok(ParsedPath { steps, names }),
-        Err(err) => {
-            steps.free();
-            names.free();
-            Err(err)
-        }
-    }
 }
 
 fn skip_ascii_spaces(bytes: &[u8], pos: &mut usize) {
@@ -1384,7 +1400,7 @@ mod tests {
     }
 
     fn put<A: Allocator + Copy>(m: &mut Map<A>, k: &str, v: Value<A>, alloc: A) {
-        let _ = m.insert(OwnString::from_str_in(k, alloc), v);
+        drop(m.insert(OwnString::from_str_in(k, alloc), v));
     }
 
     #[test]

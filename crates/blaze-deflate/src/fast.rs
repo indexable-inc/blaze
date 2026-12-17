@@ -92,7 +92,9 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tre
     for &len in lens {
         if u32::from(len) > main {
             let code = probe.get_mut(usize::from(len)).ok_or(bad)?;
-            let rev = usize::try_from(reverse(*code, u32::from(len))).map_err(|_| bad)?;
+            let Ok(rev) = usize::try_from(reverse(*code, u32::from(len))) else {
+                return Err(bad);
+            };
             *code += 1;
             let slot = deepest.get_mut(rev & (size - 1)).ok_or(bad)?;
             *slot = (*slot).max(len);
@@ -105,7 +107,9 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tre
             let bits = u32::from(depth) - main;
             let end = free + (1 << bits);
             table.get_mut(free..end).ok_or(bad)?.fill(0);
-            let start = u16::try_from(free).map_err(|_| bad)?;
+            let Ok(start) = u16::try_from(free) else {
+                return Err(bad);
+            };
             *table.get_mut(prefix).ok_or(bad)? = SUB | (u32::from(start) << 16) | (bits << 8);
             free = end;
         }
@@ -116,7 +120,9 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tre
         }
         let code = next.get_mut(usize::from(len)).ok_or(bad)?;
         let len = u32::from(len);
-        let rev = usize::try_from(reverse(*code, len)).map_err(|_| bad)?;
+        let Ok(rev) = usize::try_from(reverse(*code, len)) else {
+            return Err(bad);
+        };
         *code += 1;
         let e = match entry(symbol) {
             0 => 0,
@@ -130,7 +136,9 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tre
             }
         } else {
             let pointer = *table.get(rev & (size - 1)).ok_or(bad)?;
-            let start = usize::try_from(pointer >> 16).map_err(|_| bad)?;
+            let Ok(start) = usize::try_from(pointer >> 16) else {
+                return Err(bad);
+            };
             let bits = (pointer >> 8) & 15;
             let mut i = rev >> main;
             while i < 1 << bits {

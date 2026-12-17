@@ -8,7 +8,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Erased, Vec as OwnVec};
 
 pub use blaze_math::Interval;
 
@@ -39,7 +39,9 @@ pub fn eval_intervals<A: Allocator + Copy>(
     var_bounds: &[Interval],
 ) -> Result<OwnVec<Option<Interval>, A>, AlgebraError> {
     g.node(root)?;
-    eval_interval_iter(g, root, var_bounds, g.len())
+    let mut memo = crate::output_table(g.len(), None, g.alloc())?;
+    eval_interval_iter(g, root, var_bounds, &mut memo)?;
+    Ok(memo)
 }
 
 /// Evaluate the conservative outward-rounded [`Interval`] enclosure of `root`.
@@ -48,7 +50,8 @@ pub fn eval_interval<A: Allocator + Copy>(
     root: ExprId,
     var_bounds: &[Interval],
 ) -> Result<Interval, AlgebraError> {
-    let memo = eval_interval_iter(g, root, var_bounds, g.root_len(root)?)?;
+    let mut memo = filled_table(g.root_len(root)?, None, g.alloc())?;
+    eval_interval_iter(g, root, var_bounds, &mut memo)?;
     Ok(memo.get(u32_to_usize(root.0)).copied().flatten().unwrap_or(Interval::ENTIRE))
 }
 
@@ -56,16 +59,14 @@ fn eval_interval_iter<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
     var_bounds: &[Interval],
-    n: usize,
-) -> Result<OwnVec<Option<Interval>, A>, AlgebraError> {
-    // Public eval_intervals returns one slot per graph node. Private callers
-    // need only the prefix ending at root, since every operand precedes it.
-    let mut memo: OwnVec<Option<Interval>, A> = filled_table(n, None, g.alloc())?;
+    memo: &mut [Option<Interval>],
+) -> Result<(), AlgebraError> {
     let get_iv = |memo: &[Option<Interval>], e: ExprId| -> Interval {
         memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(Interval::ENTIRE)
     };
-    let mut stack: OwnVec<EvalStep, A> = OwnVec::new_in(g.alloc());
-    stack.push(EvalStep::Visit(root));
+    let storage = Erased::new(g.alloc());
+    let mut stack = crate::scratch::<EvalStep, _>(g.alloc());
+    with alloc = storage.handle() { stack.push(EvalStep::Visit(root)); }
     while let Some(step) = stack.pop() {
         match step {
             EvalStep::Visit(id) => {
@@ -96,20 +97,20 @@ fn eval_interval_iter<A: Allocator + Copy>(
                     | Op::Ln(a)
                     | Op::Sqrt(a)
                     | Op::Tanh(a)
-                    | Op::Abs(a) => {
+                    | Op::Abs(a) => with alloc = storage.handle() {
                         stack.push(EvalStep::Finish(id));
                         stack.push(EvalStep::Visit(a));
-                    }
+                    },
                     Op::Add(a, b)
                     | Op::Sub(a, b)
                     | Op::Mul(a, b)
                     | Op::Div(a, b)
-                    | Op::Pow(a, b) => {
+                    | Op::Pow(a, b) => with alloc = storage.handle() {
                         stack.push(EvalStep::Finish(id));
                         stack.push(EvalStep::Visit(b));
                         stack.push(EvalStep::Visit(a));
-                    }
-                    Op::Select(c, t, e) => {
+                    },
+                    Op::Select(c, t, e) => with alloc = storage.handle() {
                         stack.push(EvalStep::SelectDispatch {
                             id,
                             cond: c,
@@ -117,21 +118,21 @@ fn eval_interval_iter<A: Allocator + Copy>(
                             else_id: e,
                         });
                         stack.push(EvalStep::Visit(c));
-                    }
-                    Op::Fma(a, b, c) => {
+                    },
+                    Op::Fma(a, b, c) => with alloc = storage.handle() {
                         stack.push(EvalStep::Finish(id));
                         stack.push(EvalStep::Visit(c));
                         stack.push(EvalStep::Visit(b));
                         stack.push(EvalStep::Visit(a));
-                    }
+                    },
                 }
             }
-            EvalStep::SelectDispatch { id, cond, then_id, else_id } => {
+            EvalStep::SelectDispatch { id, cond, then_id, else_id } => with alloc = storage.handle() {
                 let idx = u32_to_usize(id.0);
                 if memo.get(idx).copied().flatten().is_some() {
                     continue;
                 }
-                let ic = get_iv(memo.as_slice(), cond);
+                let ic = get_iv(memo, cond);
                 stack.push(EvalStep::Finish(id));
                 if ic.lo() > 0.0 {
                     stack.push(EvalStep::Visit(then_id));
@@ -141,7 +142,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
                     stack.push(EvalStep::Visit(else_id));
                     stack.push(EvalStep::Visit(then_id));
                 }
-            }
+            },
             EvalStep::Finish(id) => {
                 let idx = u32_to_usize(id.0);
                 if memo.get(idx).copied().flatten().is_some() {
@@ -150,7 +151,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
                 let op = g.node(id)?;
                 // ENTIRE also represents a possible NaN. Applying e.g. cos to it as a
                 // real interval would lose that possibility and could prove a false branch.
-                let finite = |e| is_finite(get_iv(memo.as_slice(), e));
+                let finite = |e| is_finite(get_iv(memo, e));
                 let bounded = match op {
                     Op::Const(_) | Op::Var(_) | Op::Select(_, _, _) => true,
                     Op::Neg(a) | Op::Sin(a) | Op::Cos(a) | Op::Tan(a) | Op::Exp(a)
@@ -171,14 +172,14 @@ fn eval_interval_iter<A: Allocator + Copy>(
                         .get(u32_to_usize(v.0))
                         .copied()
                         .unwrap_or(Interval::ENTIRE),
-                    Op::Neg(a) => get_iv(memo.as_slice(), a).neg(),
-                    Op::Add(a, b) => get_iv(memo.as_slice(), a).add(get_iv(memo.as_slice(), b)),
-                    Op::Sub(a, b) => get_iv(memo.as_slice(), a).sub(get_iv(memo.as_slice(), b)),
-                    Op::Mul(a, b) => get_iv(memo.as_slice(), a).mul(get_iv(memo.as_slice(), b)),
-                    Op::Div(a, b) => get_iv(memo.as_slice(), a).div(get_iv(memo.as_slice(), b)),
+                    Op::Neg(a) => get_iv(memo, a).neg(),
+                    Op::Add(a, b) => get_iv(memo, a).add(get_iv(memo, b)),
+                    Op::Sub(a, b) => get_iv(memo, a).sub(get_iv(memo, b)),
+                    Op::Mul(a, b) => get_iv(memo, a).mul(get_iv(memo, b)),
+                    Op::Div(a, b) => get_iv(memo, a).div(get_iv(memo, b)),
                     Op::Pow(a, b) => {
-                        let ia = get_iv(memo.as_slice(), a);
-                        let ib = get_iv(memo.as_slice(), b);
+                        let ia = get_iv(memo, a);
+                        let ib = get_iv(memo, b);
                         if ib.lo() == ib.hi() {
                             let k = ib.lo();
                             if k == 0.0 {
@@ -196,20 +197,20 @@ fn eval_interval_iter<A: Allocator + Copy>(
                             Interval::ENTIRE
                         }
                     }
-                    Op::Sin(a) => get_iv(memo.as_slice(), a).sin(),
-                    Op::Cos(a) => get_iv(memo.as_slice(), a).cos(),
+                    Op::Sin(a) => get_iv(memo, a).sin(),
+                    Op::Cos(a) => get_iv(memo, a).cos(),
                     Op::Tan(_) => Interval::ENTIRE,
-                    Op::Exp(a) => get_iv(memo.as_slice(), a).exp(),
+                    Op::Exp(a) => get_iv(memo, a).exp(),
                     Op::Ln(a) => {
-                        let ia = get_iv(memo.as_slice(), a);
+                        let ia = get_iv(memo, a);
                         if ia.lo() > 0.0 { ia.ln() } else { Interval::ENTIRE }
                     }
                     Op::Sqrt(a) => {
-                        let ia = get_iv(memo.as_slice(), a);
+                        let ia = get_iv(memo, a);
                         if ia.lo() >= 0.0 { ia.sqrt() } else { Interval::ENTIRE }
                     }
                     Op::Tanh(a) => {
-                        let ia = get_iv(memo.as_slice(), a);
+                        let ia = get_iv(memo, a);
                         // Enclose the intermediate rounding in det_tanh. Near zero
                         // subtraction loses far more than one ulp of the final value.
                         let one = Interval::point(1.0);
@@ -223,23 +224,23 @@ fn eval_interval_iter<A: Allocator + Copy>(
                             mag.hull(mag.neg())
                         }
                     }
-                    Op::Abs(a) => get_iv(memo.as_slice(), a).abs(),
+                    Op::Abs(a) => get_iv(memo, a).abs(),
                     Op::Select(c, t, e) => {
-                        let ic = get_iv(memo.as_slice(), c);
+                        let ic = get_iv(memo, c);
                         if ic.lo() > 0.0 {
-                            get_iv(memo.as_slice(), t)
+                            get_iv(memo, t)
                         } else if ic.hi() <= 0.0 {
-                            get_iv(memo.as_slice(), e)
+                            get_iv(memo, e)
                         } else {
-                            let it = get_iv(memo.as_slice(), t);
-                            let ie = get_iv(memo.as_slice(), e);
+                            let it = get_iv(memo, t);
+                            let ie = get_iv(memo, e);
                             it.hull(ie)
                         }
                     }
                     Op::Fma(a, b, c) => {
-                        let ia = get_iv(memo.as_slice(), a);
-                        let ib = get_iv(memo.as_slice(), b);
-                        let ic = get_iv(memo.as_slice(), c);
+                        let ia = get_iv(memo, a);
+                        let ib = get_iv(memo, b);
+                        let ic = get_iv(memo, c);
                         ia.mul(ib).add(ic)
                     }
                 };
@@ -249,7 +250,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
             }
         }
     }
-    Ok(memo)
+    Ok(())
 }
 
 /// Sound interval-guided simplification pass over `g`:
@@ -263,7 +264,8 @@ pub fn prune_branches<A: Allocator + Copy>(
     var_bounds: &[Interval],
 ) -> Result<ExprId, AlgebraError> {
     let n = g.root_len(root)?;
-    let intervals = eval_interval_iter(g, root, var_bounds, n)?;
+    let mut intervals = filled_table(n, None, g.alloc())?;
+    eval_interval_iter(g, root, var_bounds, &mut intervals)?;
     let mut memo = filled_table(n, None, g.alloc())?;
     prune_iter(g, root, &intervals, &mut memo)
 }
@@ -272,7 +274,7 @@ fn prune_iter<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
     intervals: &[Option<Interval>],
-    memo: &mut OwnVec<Option<ExprId>, A>,
+    memo: &mut [Option<ExprId>],
 ) -> Result<ExprId, AlgebraError> {
     let iv_of = |e: ExprId| -> Interval {
         intervals.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(Interval::ENTIRE)
@@ -280,8 +282,9 @@ fn prune_iter<A: Allocator + Copy>(
     let get_pruned = |memo: &[Option<ExprId>], e: ExprId| -> ExprId {
         memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(e)
     };
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, false));
+    let storage = Erased::new(g.alloc());
+    let mut stack = crate::scratch::<(ExprId, bool), _>(g.alloc());
+    with alloc = storage.handle() { stack.push((root, false)); }
     while let Some((id, ready)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if memo.get(idx).copied().flatten().is_some() {
@@ -303,20 +306,20 @@ fn prune_iter<A: Allocator + Copy>(
                 | Op::Ln(a)
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
-                | Op::Abs(a) => {
+                | Op::Abs(a) => with alloc = storage.handle() {
                     stack.push((id, true));
                     stack.push((a, false));
-                }
+                },
                 Op::Add(a, b)
                 | Op::Sub(a, b)
                 | Op::Mul(a, b)
                 | Op::Div(a, b)
-                | Op::Pow(a, b) => {
+                | Op::Pow(a, b) => with alloc = storage.handle() {
                     stack.push((id, true));
                     stack.push((b, false));
                     stack.push((a, false));
-                }
-                Op::Select(c, t, e) => {
+                },
+                Op::Select(c, t, e) => with alloc = storage.handle() {
                     let ic = iv_of(c);
                     stack.push((id, true));
                     if ic.lo() > 0.0 {
@@ -328,40 +331,40 @@ fn prune_iter<A: Allocator + Copy>(
                         stack.push((t, false));
                         stack.push((c, false));
                     }
-                }
-                Op::Fma(a, b, c) => {
+                },
+                Op::Fma(a, b, c) => with alloc = storage.handle() {
                     stack.push((id, true));
                     stack.push((c, false));
                     stack.push((b, false));
                     stack.push((a, false));
-                }
+                },
             }
             continue;
         }
         let out = match op {
             Op::Const(_) | Op::Var(_) => id,
             Op::Neg(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.neg(pa)
             }
             Op::Add(a, b) => {
-                let pa = get_pruned(memo.as_slice(), a);
-                let pb = get_pruned(memo.as_slice(), b);
+                let pa = get_pruned(memo, a);
+                let pb = get_pruned(memo, b);
                 g.add(pa, pb)
             }
             Op::Sub(a, b) => {
-                let pa = get_pruned(memo.as_slice(), a);
-                let pb = get_pruned(memo.as_slice(), b);
+                let pa = get_pruned(memo, a);
+                let pb = get_pruned(memo, b);
                 g.sub(pa, pb)
             }
             Op::Mul(a, b) => {
-                let pa = get_pruned(memo.as_slice(), a);
-                let pb = get_pruned(memo.as_slice(), b);
+                let pa = get_pruned(memo, a);
+                let pb = get_pruned(memo, b);
                 g.mul(pa, pb)
             }
             Op::Div(a, b) => {
-                let pa = get_pruned(memo.as_slice(), a);
-                let pb = get_pruned(memo.as_slice(), b);
+                let pa = get_pruned(memo, a);
+                let pb = get_pruned(memo, b);
                 let ib = iv_of(b);
                 if pa == pb && is_nonzero(ib) && is_finite(ib) {
                     g.lit(1.0)
@@ -370,41 +373,41 @@ fn prune_iter<A: Allocator + Copy>(
                 }
             }
             Op::Pow(a, b) => {
-                let pa = get_pruned(memo.as_slice(), a);
-                let pb = get_pruned(memo.as_slice(), b);
+                let pa = get_pruned(memo, a);
+                let pb = get_pruned(memo, b);
                 // Even on a positive domain, squaring a rounded root can change a comparison.
                 g.pow(pa, pb)
             }
             Op::Sin(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.sin(pa)
             }
             Op::Cos(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.cos(pa)
             }
             Op::Tan(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.tan(pa)
             }
             Op::Exp(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.exp(pa)
             }
             Op::Ln(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.ln(pa)
             }
             Op::Sqrt(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.sqrt(pa)
             }
             Op::Tanh(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 g.tanh(pa)
             }
             Op::Abs(a) => {
-                let pa = get_pruned(memo.as_slice(), a);
+                let pa = get_pruned(memo, a);
                 let ia = iv_of(a);
                 if ia.lo() > 0.0 {
                     pa
@@ -417,20 +420,20 @@ fn prune_iter<A: Allocator + Copy>(
             Op::Select(c, t, e) => {
                 let ic = iv_of(c);
                 if ic.lo() > 0.0 {
-                    get_pruned(memo.as_slice(), t)
+                    get_pruned(memo, t)
                 } else if ic.hi() <= 0.0 {
-                    get_pruned(memo.as_slice(), e)
+                    get_pruned(memo, e)
                 } else {
-                    let pc = get_pruned(memo.as_slice(), c);
-                    let pt = get_pruned(memo.as_slice(), t);
-                    let pe = get_pruned(memo.as_slice(), e);
+                    let pc = get_pruned(memo, c);
+                    let pt = get_pruned(memo, t);
+                    let pe = get_pruned(memo, e);
                     g.select(pc, pt, pe)
                 }
             }
             Op::Fma(a, b, c) => {
-                let pa = get_pruned(memo.as_slice(), a);
-                let pb = get_pruned(memo.as_slice(), b);
-                let pc = get_pruned(memo.as_slice(), c);
+                let pa = get_pruned(memo, a);
+                let pb = get_pruned(memo, b);
+                let pc = get_pruned(memo, c);
                 g.fma(pa, pb, pc)
             }
         };
@@ -438,5 +441,5 @@ fn prune_iter<A: Allocator + Copy>(
             *slot = Some(out);
         }
     }
-    Ok(get_pruned(memo.as_slice(), root))
+    Ok(get_pruned(memo, root))
 }

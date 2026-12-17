@@ -148,8 +148,10 @@ pub(crate) fn walk(input: &[u8], size: usize, mut output: Option<&mut [u8]>) -> 
             break;
         }
         let end = i.checked_add(2).ok_or(Corrupt("an offset past the block"))?;
-        let raw = input.get(i..end).ok_or(Corrupt("an offset past the block"))?;
-        let offset = usize::from(u16::from_le_bytes(raw.try_into().map_err(|_| Corrupt("an offset past the block"))?));
+        let Some(&[lo, hi]) = input.get(i..end) else {
+            return Err(Corrupt("an offset past the block"));
+        };
+        let offset = usize::from(u16::from_le_bytes([lo, hi]));
         i = end;
         let from = o.checked_sub(offset).ok_or(Corrupt("a match before the page's start"))?;
         if offset == 0 {

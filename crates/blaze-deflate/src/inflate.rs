@@ -49,7 +49,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Box, Vec,
+    Box, Erased, Vec, cap, replace_linear,
     planted::{NoPlant, Planted},
 };
 
@@ -176,8 +176,10 @@ impl Huffman {
         for (symbol, &len) in lens.iter().enumerate() {
             if len != 0 {
                 let slot = offsets.get_mut(usize::from(len)).ok_or(Why::BadCode(tree))?;
-                *self.symbols.get_mut(usize::from(*slot)).ok_or(Why::Oversubscribed(tree))? =
-                    u16::try_from(symbol).map_err(|_| Why::BadCode(tree))?;
+                let Ok(symbol) = u16::try_from(symbol) else {
+                    return Err(Why::BadCode(tree));
+                };
+                *self.symbols.get_mut(usize::from(*slot)).ok_or(Why::Oversubscribed(tree))? = symbol;
                 *slot += 1;
             }
         }
@@ -188,7 +190,9 @@ impl Huffman {
             for _ in 0..count {
                 let symbol = *symbols.next().ok_or(Why::BadCode(tree))?;
                 let entry = u32::from(symbol) | (len << 16);
-                let mut slot = usize::try_from(reverse(code, len)).map_err(|_| Why::BadCode(tree))?;
+                let Ok(mut slot) = usize::try_from(reverse(code, len)) else {
+                    return Err(Why::BadCode(tree));
+                };
                 while let Some(cell) = self.fast.get_mut(slot) {
                     *cell = entry;
                     slot += 1 << len;
@@ -314,7 +318,9 @@ impl<B: Allocator> Ring<'_, B> {
         if pending > WINDOW_BYTES {
             return Err(full);
         }
-        let pending = usize::try_from(pending).map_err(|_| full)?;
+        let Ok(pending) = usize::try_from(pending) else {
+            return Err(full);
+        };
         let start = window_offset(*self.flushed);
         let first = pending.min(WINDOW - start);
         let head = self.window.get(start..start + first).ok_or(full)?;
@@ -402,19 +408,26 @@ impl Out for Flat<'_> {
 
     fn put_byte(&mut self, at: u64, byte: u8) -> Result<(), Why> {
         let full = self.full();
-        *self.out.get_mut(usize::try_from(at).map_err(|_| full)?).ok_or(full)? = byte;
+        let Ok(at) = usize::try_from(at) else {
+            return Err(full);
+        };
+        *self.out.get_mut(at).ok_or(full)? = byte;
         Ok(())
     }
 
     fn put_bytes(&mut self, at: u64, bytes: &[u8]) -> Result<(), Why> {
         let full = self.full();
-        let at = usize::try_from(at).map_err(|_| full)?;
+        let Ok(at) = usize::try_from(at) else {
+            return Err(full);
+        };
         self.out.get_mut(at..).and_then(|dst| dst.get_mut(..bytes.len())).ok_or(full)?.copy_from_slice(bytes);
         Ok(())
     }
 
     fn put_match(&mut self, at: u64, distance: usize, length: usize) -> Result<(), Why> {
-        let dst = usize::try_from(at).map_err(|_| self.full())?;
+        let Ok(dst) = usize::try_from(at) else {
+            return Err(self.full());
+        };
         if dst > self.out.len() || length > self.out.len() - dst {
             return Err(self.full());
         }
@@ -547,7 +560,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         let partial = self.nbits % 8;
         self.skip(partial);
         self.tail = self.bits.to_le_bytes();
-        let whole = usize::try_from(self.nbits / 8).map_err(|_| Why::Truncated)?;
+        let Ok(whole) = usize::try_from(self.nbits / 8) else {
+            return Err(Why::Truncated);
+        };
         self.tail_len = self.tail.get(..whole).ok_or(Why::Truncated)?.len();
         self.bits = 0;
         self.nbits = 0;
@@ -621,7 +636,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                     if self.nbits >= 8 {
                         // The bytes the bit buffer read ahead come first, one by one.
                         self.room(1)?;
-                        let byte = u8::try_from(self.take(8)).map_err(|_| Why::Truncated)?;
+                        let Ok(byte) = u8::try_from(self.take(8)) else {
+                            return Err(Why::Truncated);
+                        };
                         out.put_byte(self.written, byte)?;
                         self.written += 1;
                         self.state = State::Stored { left: left - 1 };
@@ -637,7 +654,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                     if n == 0 {
                         return Ok(());
                     }
-                    let count = u16::try_from(n).map_err(|_| Why::Truncated)?;
+                    let Ok(count) = u16::try_from(n) else {
+                        return Err(Why::Truncated);
+                    };
                     self.taken = self.taken.saturating_add(u64::from(count));
                     self.room(u64::from(count))?;
                     out.put_bytes(self.written, input.get(*at..*at + n).ok_or(Why::Truncated)?)?;
@@ -669,7 +688,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                         }
                         let bad = Why::BadCode(Tree::Precode);
                         let index = *PRECODE_ORDER.get(usize::from(have)).ok_or(bad)?;
-                        let value = u8::try_from(self.take(3)).map_err(|_| bad)?;
+                        let Ok(value) = u8::try_from(self.take(3)) else {
+                            return Err(bad);
+                        };
                         *self.tables.pre_lens.get_mut(index).ok_or(bad)? = value;
                         have += 1;
                     }
@@ -691,8 +712,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                         };
                         if symbol < 16 {
                             self.skip(len);
-                            *self.tables.lens.get_mut(usize::from(have)).ok_or(Why::RepeatPastEnd)? =
-                                u8::try_from(symbol).map_err(|_| Why::BadCode(Tree::Precode))?;
+                            let Ok(length) = u8::try_from(symbol) else {
+                                return Err(Why::BadCode(Tree::Precode));
+                            };
+                            *self.tables.lens.get_mut(usize::from(have)).ok_or(Why::RepeatPastEnd)? = length;
                             have += 1;
                             continue;
                         }
@@ -767,7 +790,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             if symbol < 256 {
                 self.room(1)?;
                 self.skip(len);
-                out.put_byte(self.written, u8::try_from(symbol).map_err(|_| Why::BadCode(Tree::Literals))?)?;
+                let Ok(byte) = u8::try_from(symbol) else {
+                    return Err(Why::BadCode(Tree::Literals));
+                };
+                out.put_byte(self.written, byte)?;
                 self.written += 1;
                 continue;
             }
@@ -828,7 +854,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
     #[inline(never)]
     fn fast_codes(&mut self, input: &[u8], at: &mut usize, out: &mut [u8]) -> Result<(), Why> {
         let full = Why::OutputOver { most: byte_count(out.len()) };
-        let mut w = usize::try_from(self.written).map_err(|_| full)?;
+        let Ok(mut w) = usize::try_from(self.written) else {
+            return Err(full);
+        };
         let (lit, dist) = (&self.tables.lit_fast, &self.tables.dist_fast);
         let (mut bits, mut nbits, mut pos) = (self.bits, self.nbits, *at);
         // Bytes taken before this call's input, so `taken` is `base + pos` throughout.
@@ -842,7 +870,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             if nbits < 64 {
                 bits |= u64::from_le_bytes([a, b, c, d, e, f, g, h]) << nbits;
             }
-            pos += usize::try_from(n).map_err(|_| Why::Truncated)?;
+            let Ok(bytes) = usize::try_from(n) else {
+                return Err(Why::Truncated);
+            };
+            pos += bytes;
             nbits += 8 * n;
             let most = base.saturating_add(byte_count(pos)).saturating_mul(ratio).saturating_add(RATIO_SLACK).min(most_out);
             if byte_count(w + MAX_MATCH) > most {
@@ -851,7 +882,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             let e = lookup(lit, bits, LIT_BITS, Tree::Literals)?;
             let len = e & 15;
             if e & LITERAL != 0 {
-                *out.get_mut(w).ok_or(full)? = u8::try_from(e >> 16).map_err(|_| Why::BadCode(Tree::Literals))?;
+                let Ok(byte) = u8::try_from(e >> 16) else {
+                    return Err(Why::BadCode(Tree::Literals));
+                };
+                *out.get_mut(w).ok_or(full)? = byte;
                 w += 1;
                 bits >>= len;
                 nbits -= len;
@@ -859,7 +893,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 // (the next refill brings the buffer to where the careful decoder's would be).
                 let e = lookup(lit, bits, LIT_BITS, Tree::Literals)?;
                 if e & LITERAL != 0 {
-                    *out.get_mut(w).ok_or(full)? = u8::try_from(e >> 16).map_err(|_| Why::BadCode(Tree::Literals))?;
+                    let Ok(byte) = u8::try_from(e >> 16) else {
+                        return Err(Why::BadCode(Tree::Literals));
+                    };
+                    *out.get_mut(w).ok_or(full)? = byte;
                     w += 1;
                     let len = e & 15;
                     bits >>= len;
@@ -956,9 +993,16 @@ fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize, full: W
 /// (D165): shipped code names [`Inflate`], this with [`NoPlant`].
 pub struct PlantedInflate<A: Allocator, P> {
     core: Box<Core<P>, A>,
-    window: Vec<u8, A>,
+    window: cap::Vec<u8>,
+    storage: A,
     /// Bytes of the window already appended to the caller's output.
     flushed: u64,
+}
+
+impl<A: Allocator, P> Drop for PlantedInflate<A, P> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.window, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 /// The inflater as it ships: [`PlantedInflate`] with no plant.
@@ -976,7 +1020,11 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
     pub fn new_planted(limits: Limits, alloc: A, plant: P) -> PlantedInflate<A, P> {
         PlantedInflate {
             core: Box::new_in(Core::new(limits, Path::Careful, plant), alloc.clone()),
-            window: Vec::from_elem_in(0u8, WINDOW, alloc),
+            window: {
+                let storage = Erased::new(&alloc);
+                with alloc = storage.handle() { cap::Vec::from_elem(0u8, WINDOW) }
+            },
+            storage: alloc,
             flushed: 0,
         }
     }

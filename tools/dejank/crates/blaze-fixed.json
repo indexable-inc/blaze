@@ -32,6 +32,10 @@
       "summary": "Static review found no listed Stage-0 incompatibilities or capacity arithmetic defects. Added an inline case for zero-sized values at capacities zero and one, including full rejection and iterator exhaustion. No tests run."
     },
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 Static review found that remove_shift and remove_swap still panic on invalid indices because an empty vector cannot supply the required T."
+    "H330 Static review found that remove_shift and remove_swap still panic on invalid indices because an empty vector cannot supply the required T.",
+    {
+      "lane": "H376",
+      "summary": "Static review found no cleanup targets. FixedVec stores slots inline and depends only on core. Its try_push returns the rejected value to the caller."
+    }
   ]
 }

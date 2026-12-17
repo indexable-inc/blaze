@@ -91,12 +91,14 @@ impl Case {
     fn schema_text(&self) -> String {
         let mut out = String::new();
         for table in &self.tables {
-            let _ = write!(out, "\n    {} (", table.name);
+            write!(out, "\n    {} (", table.name)
+                .expect("writing to a String cannot fail");
             for (at, column) in table.columns.iter().enumerate() {
                 let sep = if at == 0 { "" } else { ", " };
                 let null = if column.nullable { " null" } else { "" };
                 let key = if column.primary_key { " pk" } else { "" };
-                let _ = write!(out, "{sep}{} {:?}{null}{key}", column.name, column.storage);
+                write!(out, "{sep}{} {:?}{null}{key}", column.name, column.storage)
+                    .expect("writing to a String cannot fail");
             }
             out.push(')');
         }
@@ -341,22 +343,26 @@ impl Gen<'_> {
         if self.chance(0.3) {
             let of = self.storage();
             let operand = self.expr(scope, of, d);
-            let _ = write!(text, " {operand}");
+            write!(text, " {operand}")
+                .expect("writing to a String cannot fail");
             for _ in 0..arms {
                 let when = self.operand_or_param(scope, of, d);
                 let then = self.expr(scope, storage, d);
-                let _ = write!(text, " when {when} then {then}");
+                write!(text, " when {when} then {then}")
+                    .expect("writing to a String cannot fail");
             }
         } else {
             for _ in 0..arms {
                 let when = self.expr(scope, Storage::Boolean, d);
                 let then = self.expr(scope, storage, d);
-                let _ = write!(text, " when {when} then {then}");
+                write!(text, " when {when} then {then}")
+                    .expect("writing to a String cannot fail");
             }
         }
         if self.chance(0.6) {
             let otherwise = self.expr(scope, storage, d);
-            let _ = write!(text, " else {otherwise}");
+            write!(text, " else {otherwise}")
+                .expect("writing to a String cannot fail");
         }
         text.push_str(" end)");
         text
@@ -535,14 +541,16 @@ impl Gen<'_> {
         if self.chance(0.5) {
             text.push_str(&self.param());
         } else {
-            let _ = write!(text, "{}", self.below(10));
+            write!(text, "{}", self.below(10))
+                .expect("writing to a String cannot fail");
         }
         if self.chance(0.3) {
             text.push_str(" offset ");
             if self.chance(0.5) {
                 text.push_str(&self.param());
             } else {
-                let _ = write!(text, "{}", self.below(4));
+                write!(text, "{}", self.below(4))
+                    .expect("writing to a String cannot fail");
             }
         }
         text
@@ -604,7 +612,8 @@ impl Gen<'_> {
                 let more = self.predicate(&scope, 1);
                 on = format!("({on} and {more})");
             }
-            let _ = write!(from, " {kind} {spelled}{alias_clause} on {on}");
+            write!(from, " {kind} {spelled}{alias_clause} on {on}")
+                .expect("writing to a String cannot fail");
             joined.push((table, alias));
         }
 
@@ -633,17 +642,20 @@ impl Gen<'_> {
             text.push_str(&self.filter(&scope));
             if !groups.is_empty() {
                 let list: Vec<&str> = groups.iter().map(|it| it.text.as_str()).collect();
-                let _ = write!(text, " group by {}", list.join(", "));
+                write!(text, " group by {}", list.join(", "))
+                    .expect("writing to a String cannot fail");
             }
             if self.chance(0.3) {
                 let bound =
                     if self.chance(0.5) { self.param() } else { format!("{}", self.below(3)) };
-                let _ = write!(text, " having (count(*) >= {bound})");
+                write!(text, " having (count(*) >= {bound})")
+                    .expect("writing to a String cannot fail");
             }
             if !groups.is_empty() && self.chance(0.4) {
                 let terms: Vec<String> =
                     groups.iter().map(|it| format!("{}{}", it.text, self.direction())).collect();
-                let _ = write!(text, " order by {}", terms.join(", "));
+                write!(text, " order by {}", terms.join(", "))
+                    .expect("writing to a String cannot fail");
             }
         } else {
             let distinct = self.chance(0.15);
@@ -673,7 +685,8 @@ impl Gen<'_> {
                     let column = scope[self.below(scope.len())].text.clone();
                     terms.push(format!("{column}{}", self.direction()));
                 }
-                let _ = write!(text, " order by {}", terms.join(", "));
+                write!(text, " order by {}", terms.join(", "))
+                    .expect("writing to a String cannot fail");
             }
         }
         text.push_str(&self.limit());

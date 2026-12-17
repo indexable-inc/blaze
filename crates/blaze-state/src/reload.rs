@@ -30,7 +30,8 @@ use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
 use blaze_machine::{DoStep, DoWorkflow, Request};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Arc, Vec as OwnVec, VecDeque};
+use blaze_own::cap::VecDeque;
+use blaze_own::{Arc, DropWith, Erased, Vec as OwnVec, replace_linear};
 
 use crate::StateError;
 use crate::diff::{AutoOp, BreakingDelta, MAX_SCHEMA_WALK, MigrationPlan};
@@ -465,11 +466,18 @@ pub struct ReloadHost<E, A: Allocator + Copy> {
     last_now_ns: u64,
     state: HostState<A>,
     owner: Option<Arc<(), A>>,
-    queued: VecDeque<(E, Arc<(), A>), A>,
+    queued: VecDeque<(E, Arc<(), A>)>,
     // Reserve both post-stage batches before handing the transaction to the driver.
     migration: OwnVec<ReloadEffect<E, A>, A>,
     completion: OwnVec<ReloadEffect<E, A>, A>,
     alloc: A,
+}
+
+impl<E, A: Allocator + Copy> Drop for ReloadHost<E, A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        replace_linear(&mut self.queued, VecDeque::new()).drop_with(storage.handle());
+    }
 }
 
 impl<E, A: Allocator + Copy> ReloadHost<E, A> {
@@ -490,7 +498,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
             last_now_ns: 0,
             state: HostState::Running,
             owner: None,
-            queued: VecDeque::new_in(alloc),
+            queued: VecDeque::new(),
             migration: OwnVec::new_in(alloc),
             completion: OwnVec::new_in(alloc),
             alloc,
@@ -551,8 +559,9 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
     }
 
     fn check_turn_capacity(&self, count: usize) -> Result<(), StateError> {
-        let count = u32::try_from(count)
-            .map_err(|_| StateError::invariant("turn batch exceeds u32"))?;
+        let Ok(count) = u32::try_from(count) else {
+            return Err(StateError::invariant("turn batch exceeds u32"));
+        };
         if self.in_flight.checked_add(count).is_none()
             || self.next_turn_id.checked_add(u64::from(count)).is_none()
         {
@@ -645,8 +654,8 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         .ok_or_else(|| StateError::invariant("reload batch too large"))?;
                     self.completion.try_reserve(batch)?;
                     let owner = self.turn_owner()?;
-                    self.queued
-                        .try_push_back((ev, owner))
+                    let storage = Erased::new(self.alloc);
+                    with alloc = storage.handle() { self.queued.try_push_back((ev, owner)) }
                         .map_err(|r| StateError::Alloc(r.why))?;
                 }
             },

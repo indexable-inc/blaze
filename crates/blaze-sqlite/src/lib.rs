@@ -1877,8 +1877,10 @@ fn is_placeholder(name: &[u8], k: usize) -> bool {
 /// `value` written out as a [`Text`].
 fn display(value: &dyn fmt::Display) -> Text {
     let mut text = Text::empty();
-    // Writing into a `Text` does not fail.
-    let _ = fmt::Write::write_fmt(&mut text, format_args!("{value}"));
+    // Text accepts every write, but a Display implementation can still fail.
+    if fmt::Write::write_fmt(&mut text, format_args!("{value}")).is_err() {
+        text.push_str("(SQLite diagnostic formatting failed)");
+    }
     text
 }
 
@@ -2051,39 +2053,112 @@ impl fmt::Debug for DebugError<'_> {
             return f.write_str("(nested SQLite error omitted)");
         }
         // Match the derived representation, passing depth only through the recursive fields.
-        macro_rules! debug_error {
-            ($($variant:ident { $($field:ident),+ }),+ $(,)?) => {
-                match self.0 {
-                    $(Error::$variant { $($field),+ } => f.debug_struct(stringify!($variant))
-                        $(.field(stringify!($field), $field))+
-                        .finish(),)+
-                    Error::Render(value) => f.debug_tuple("Render").field(value).finish(),
-                    Error::Prepare(value) => f.debug_tuple("Prepare").field(value).finish(),
-                    Error::Schema(value) => f.debug_tuple("Schema").field(value).finish(),
-                    Error::ColumnType(value) => f.debug_tuple("ColumnType").field(value).finish(),
-                    Error::Rollback { create, rollback } => f.debug_struct("Rollback")
-                        .field("create", &DebugError(create, self.1 + 1))
-                        .field("rollback", &DebugError(rollback, self.1 + 1))
-                        .finish(),
-                }
-            };
-        }
-        debug_error! {
-            Sqlite { call, code, code_text, message, statement },
-            Open { path, code, code_text, message },
-            Pragma { path, pragma, what },
-            Nul { what, text, at },
-            Ddl { table, source },
-            NotUtf8 { statement, column, index, source },
-            StorageClass { statement, index, class },
-            BindType { statement, placeholder, param, expected, got },
-            BindNan { statement, placeholder, param },
-            NoPlaceholder { statement, placeholder, count },
-            NoColumn { statement, index, width },
-            Unbound { statement, placeholder, param },
-            State { statement, call, state },
-            Changes { statement, count, source },
-            Range { statement, what, value, source },
+        match self.0 {
+            Error::Sqlite { call, code, code_text, message, statement } => f
+                .debug_struct("Sqlite")
+                .field("call", call)
+                .field("code", code)
+                .field("code_text", code_text)
+                .field("message", message)
+                .field("statement", statement)
+                .finish(),
+            Error::Open { path, code, code_text, message } => f
+                .debug_struct("Open")
+                .field("path", path)
+                .field("code", code)
+                .field("code_text", code_text)
+                .field("message", message)
+                .finish(),
+            Error::Pragma { path, pragma, what } => f
+                .debug_struct("Pragma")
+                .field("path", path)
+                .field("pragma", pragma)
+                .field("what", what)
+                .finish(),
+            Error::Nul { what, text, at } => f
+                .debug_struct("Nul")
+                .field("what", what)
+                .field("text", text)
+                .field("at", at)
+                .finish(),
+            Error::Ddl { table, source } => f
+                .debug_struct("Ddl")
+                .field("table", table)
+                .field("source", source)
+                .finish(),
+            Error::NotUtf8 { statement, column, index, source } => f
+                .debug_struct("NotUtf8")
+                .field("statement", statement)
+                .field("column", column)
+                .field("index", index)
+                .field("source", source)
+                .finish(),
+            Error::StorageClass { statement, index, class } => f
+                .debug_struct("StorageClass")
+                .field("statement", statement)
+                .field("index", index)
+                .field("class", class)
+                .finish(),
+            Error::BindType { statement, placeholder, param, expected, got } => f
+                .debug_struct("BindType")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("param", param)
+                .field("expected", expected)
+                .field("got", got)
+                .finish(),
+            Error::BindNan { statement, placeholder, param } => f
+                .debug_struct("BindNan")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("param", param)
+                .finish(),
+            Error::NoPlaceholder { statement, placeholder, count } => f
+                .debug_struct("NoPlaceholder")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("count", count)
+                .finish(),
+            Error::NoColumn { statement, index, width } => f
+                .debug_struct("NoColumn")
+                .field("statement", statement)
+                .field("index", index)
+                .field("width", width)
+                .finish(),
+            Error::Unbound { statement, placeholder, param } => f
+                .debug_struct("Unbound")
+                .field("statement", statement)
+                .field("placeholder", placeholder)
+                .field("param", param)
+                .finish(),
+            Error::State { statement, call, state } => f
+                .debug_struct("State")
+                .field("statement", statement)
+                .field("call", call)
+                .field("state", state)
+                .finish(),
+            Error::Changes { statement, count, source } => f
+                .debug_struct("Changes")
+                .field("statement", statement)
+                .field("count", count)
+                .field("source", source)
+                .finish(),
+            Error::Range { statement, what, value, source } => f
+                .debug_struct("Range")
+                .field("statement", statement)
+                .field("what", what)
+                .field("value", value)
+                .field("source", source)
+                .finish(),
+            Error::Render(value) => f.debug_tuple("Render").field(value).finish(),
+            Error::Prepare(value) => f.debug_tuple("Prepare").field(value).finish(),
+            Error::Schema(value) => f.debug_tuple("Schema").field(value).finish(),
+            Error::ColumnType(value) => f.debug_tuple("ColumnType").field(value).finish(),
+            Error::Rollback { create, rollback } => f
+                .debug_struct("Rollback")
+                .field("create", &DebugError(create, self.1 + 1))
+                .field("rollback", &DebugError(rollback, self.1 + 1))
+                .finish(),
         }
     }
 }

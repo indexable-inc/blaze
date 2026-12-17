@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 use core::{cell::RefCell, fmt, fmt::Write as _};
 
-use blaze_own::{BTreeSet, String, Vec};
+use blaze_own::{BTreeSet, Erased, String, Vec, cap, replace_linear};
 
 use crate::{FromValue, Kind, Map, Value};
 
@@ -75,7 +75,10 @@ impl<'p> At<'p> {
 
     pub(crate) fn render_in<A: Allocator>(&self, alloc: A) -> String<A> {
         let mut out = String::new_in(alloc);
-        let _ = self.write_into(&mut out);
+        if self.write_into(&mut out).is_err() {
+            out.truncate(0);
+            out.push_str("<could not format path>");
+        }
         out
     }
 }
@@ -172,7 +175,10 @@ impl<A: Allocator> ShapeError<A> {
         if self.shape == Shape::Missing {
             let near = map.iter().map(|(k, _)| k).find(|k| closest(k, core::iter::once(key)).is_some());
             if let Some(near) = near {
-                let _ = write!(self.note, "found unknown field {near:?}");
+                if write!(self.note, "found unknown field {near:?}").is_err() {
+                    self.note.truncate(0);
+                    self.note.push_str("could not format unknown field");
+                }
             }
         }
         self
@@ -187,23 +193,32 @@ enum FieldPolicy {
 
 /// Membership for decoding, with first-request order retained for diagnostics.
 pub(crate) struct Asked<A: Allocator> {
-    names: Vec<&'static str, A>,
+    names: cap::Vec<&'static str>,
     index: BTreeSet<&'static str, A>,
 }
 
 impl<A: Allocator> Asked<A> {
-    pub(crate) fn new(alloc: A) -> Self where A: Clone {
-        Self { names: Vec::new_in(alloc.clone()), index: BTreeSet::new_in(alloc) }
+    pub(crate) fn new(alloc: A) -> Self {
+        Self { names: cap::Vec::new(), index: BTreeSet::new_in(alloc) }
     }
 
     pub(crate) fn ask(&mut self, key: &'static str) {
         if self.index.insert(key) {
-            self.names.push(key);
+            let storage = Erased::new(self.index.allocator());
+            with alloc = storage.handle() {
+                self.names.push(key);
+            }
         }
     }
 
     pub(crate) fn contains(&self, key: &str) -> bool {
         self.index.contains(key)
+    }
+}
+
+impl<A: Allocator> Drop for Asked<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.names, cap::Vec::new()).drop_with_fn(self.index.allocator(), drop);
     }
 }
 
@@ -497,7 +512,10 @@ fn note_unknown<'k, A: Allocator>(
     names: &[&str],
     known: impl Iterator<Item = &'k str> + Clone,
 ) {
-    let _ = write_unknown(out, what, names, known);
+    if write_unknown(out, what, names, known).is_err() {
+        out.truncate(0);
+        out.push_str("could not format unknown names");
+    }
 }
 
 fn write_unknown<'k, A: Allocator>(

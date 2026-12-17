@@ -105,7 +105,9 @@ fn byte_count(len: usize) -> u64 {
 }
 
 fn whole(format: Format, len: usize, stream: u64) -> Result<(), Error> {
-    let len = u64::try_from(len).map_err(|_| Error::new(format, stream, Why::Truncated))?;
+    let Ok(len) = u64::try_from(len) else {
+        return Err(Error::new(format, stream, Why::Truncated));
+    };
     let extra = len.checked_sub(stream).ok_or(Error::new(format, stream, Why::Truncated))?;
     match extra {
         0 => Ok(()),
@@ -158,7 +160,10 @@ pub fn unzlib_prefix<A: Allocator + Clone, B: Allocator>(
     let mut z = ZlibDecoder::new_in(limits, alloc);
     z.feed(input, out)?;
     z.finish()?;
-    usize::try_from(z.stream_len()).map_err(|_| Error::new(Format::Zlib, z.stream_len(), Why::Truncated))
+    let Ok(len) = usize::try_from(z.stream_len()) else {
+        return Err(Error::new(Format::Zlib, z.stream_len(), Why::Truncated));
+    };
+    Ok(len)
 }
 
 /// The gzip member that is all of `input`, inflated into `out`.

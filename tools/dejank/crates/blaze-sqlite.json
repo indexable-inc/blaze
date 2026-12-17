@@ -62,6 +62,14 @@
       "files": [
         "crates/blaze-sqlite/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Expand the private Debug macro into a depth-bounded match and handle 14 formatting Results. No blaze-own or blaze-std dependency. Static review only.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/refine.rs"
+      ]
     }
   ],
   "open": [],

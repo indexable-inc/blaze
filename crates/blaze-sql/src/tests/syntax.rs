@@ -523,7 +523,7 @@ fn printed(tree: &Statement<'_, TestHeap>, planted: bool) -> Result<String, Stri
     } else {
         print::print(tree, &mut text)
     };
-    done.map_err(|_| format!("the printer refused {tree:#?}"))?;
+    done.map_err(|error| format!("the printer refused {tree:#?}: {error}"))?;
     Ok(text)
 }
 
@@ -692,17 +692,14 @@ fn refused(text: &str) -> (SyntaxErrorKind<'_>, String) {
     }
 }
 
-macro_rules! refuses {
-    ($text:expr, $kind:pat, $token:expr) => {{
-        let text: &str = $text;
-        let (kind, message) = refused(text);
-        assert!(matches!(kind, $kind), "`{text}` was refused as {kind:?}");
-        assert!(
-            message.contains($token),
-            "`{text}`: the message `{message}` does not quote {}",
-            $token
-        );
-    }};
+#[track_caller]
+fn refuses(text: &str, expected: fn(&SyntaxErrorKind<'_>) -> bool, token: &str) {
+    let (kind, message) = refused(text);
+    assert!(expected(&kind), "`{text}` was refused as {kind:?}");
+    assert!(
+        message.contains(token),
+        "`{text}`: the message `{message}` does not quote {token}"
+    );
 }
 
 #[test]
@@ -752,24 +749,48 @@ fn analytic_joins_and_set_operations_share_a_depth_bound() {
 
 #[test]
 fn comments_are_refused() {
-    refuses!("select 1 -- and the rest", SyntaxErrorKind::Comment("--"), "`--`");
-    refuses!("select /* a */ 1", SyntaxErrorKind::Comment("/*"), "`/*`");
+    refuses(
+        "select 1 -- and the rest",
+        |kind| matches!(kind, SyntaxErrorKind::Comment("--")),
+        "`--`",
+    );
+    refuses("select /* a */ 1", |kind| matches!(kind, SyntaxErrorKind::Comment("/*")), "`/*`");
 }
 
 #[test]
 fn a_keyword_as_a_name_is_refused_and_told_to_quote() {
-    refuses!("select order from t", SyntaxErrorKind::ReservedWord("order"), "`\"order\"`");
-    refuses!("select a from Select", SyntaxErrorKind::ReservedWord("Select"), "`Select`");
-    refuses!("select a as from from t", SyntaxErrorKind::ReservedWord("from"), "`from`");
-    refuses!("insert into t (a, end) values (1, 2)", SyntaxErrorKind::ReservedWord("end"), "`end`");
+    refuses(
+        "select order from t",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("order")),
+        "`\"order\"`",
+    );
+    refuses(
+        "select a from Select",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("Select")),
+        "`Select`",
+    );
+    refuses(
+        "select a as from from t",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("from")),
+        "`from`",
+    );
+    refuses(
+        "insert into t (a, end) values (1, 2)",
+        |kind| matches!(kind, SyntaxErrorKind::ReservedWord("end")),
+        "`end`",
+    );
     assert!(parse("select \"order\" from \"select\"", TestHeap).is_ok());
 }
 
 #[test]
 fn bad_quoted_names_are_refused() {
-    refuses!("select \"a\"\"b\" from t", SyntaxErrorKind::QuoteInName(_), "\"a\"\"b\"");
-    refuses!("select \"\" from t", SyntaxErrorKind::EmptyName, "`\"\"`");
-    refuses!("select \"abc", SyntaxErrorKind::UnterminatedName(_), "\"abc");
+    refuses(
+        "select \"a\"\"b\" from t",
+        |kind| matches!(kind, SyntaxErrorKind::QuoteInName(_)),
+        "\"a\"\"b\"",
+    );
+    refuses("select \"\" from t", |kind| matches!(kind, SyntaxErrorKind::EmptyName), "`\"\"`");
+    refuses("select \"abc", |kind| matches!(kind, SyntaxErrorKind::UnterminatedName(_)), "\"abc");
 }
 
 #[test]
@@ -780,24 +801,44 @@ fn positional_and_foreign_parameters_are_refused_by_name() {
         message,
         "positional parameter `$1` at byte 32: parameters are named, write `$name`"
     );
-    refuses!("select ?", SyntaxErrorKind::AnonymousParameter("?"), "`?`");
-    refuses!("select ?1", SyntaxErrorKind::NumberedQuestionParameter("?1"), "`?1`");
-    refuses!("select :name", SyntaxErrorKind::ColonParameter(":name"), "`:name`");
-    refuses!("select @name", SyntaxErrorKind::AtParameter("@name"), "`@name`");
-    refuses!("select $", SyntaxErrorKind::NamelessParameter, "`$`");
+    refuses("select ?", |kind| matches!(kind, SyntaxErrorKind::AnonymousParameter("?")), "`?`");
+    refuses(
+        "select ?1",
+        |kind| matches!(kind, SyntaxErrorKind::NumberedQuestionParameter("?1")),
+        "`?1`",
+    );
+    refuses(
+        "select :name",
+        |kind| matches!(kind, SyntaxErrorKind::ColonParameter(":name")),
+        "`:name`",
+    );
+    refuses(
+        "select @name",
+        |kind| matches!(kind, SyntaxErrorKind::AtParameter("@name")),
+        "`@name`",
+    );
+    refuses("select $", |kind| matches!(kind, SyntaxErrorKind::NamelessParameter), "`$`");
 }
 
 #[test]
 fn numbers_out_of_range_or_malformed_are_refused() {
-    refuses!(
+    refuses(
         "select 18446744073709551616",
-        SyntaxErrorKind::IntegerTooLarge("18446744073709551616"),
-        "18446744073709551616"
+        |kind| matches!(kind, SyntaxErrorKind::IntegerTooLarge("18446744073709551616")),
+        "18446744073709551616",
     );
-    refuses!("select 1e400", SyntaxErrorKind::RealNotFinite("1e400"), "1e400");
-    refuses!("select 12ab", SyntaxErrorKind::MalformedNumber("12ab"), "12ab");
-    refuses!("select 1e", SyntaxErrorKind::MalformedNumber("1e"), "1e");
-    refuses!("select 1.2.3", SyntaxErrorKind::MalformedNumber("1.2.3"), "1.2.3");
+    refuses(
+        "select 1e400",
+        |kind| matches!(kind, SyntaxErrorKind::RealNotFinite("1e400")),
+        "1e400",
+    );
+    refuses("select 12ab", |kind| matches!(kind, SyntaxErrorKind::MalformedNumber("12ab")), "12ab");
+    refuses("select 1e", |kind| matches!(kind, SyntaxErrorKind::MalformedNumber("1e")), "1e");
+    refuses(
+        "select 1.2.3",
+        |kind| matches!(kind, SyntaxErrorKind::MalformedNumber("1.2.3")),
+        "1.2.3",
+    );
 
     let Ok(Statement::Select(select)) =
         parse("select 18446744073709551615, 1.5, 1e300, 2.5e-3", TestHeap)
@@ -820,10 +861,10 @@ fn numbers_out_of_range_or_malformed_are_refused() {
 
 #[test]
 fn bad_text_and_blob_literals_are_refused() {
-    refuses!("select 'abc", SyntaxErrorKind::UnterminatedText(_), "'abc");
-    refuses!("select x'abc'", SyntaxErrorKind::BlobOddDigits(_), "x'abc'");
-    refuses!("select x'zz'", SyntaxErrorKind::BlobNotHex(_), "x'zz'");
-    refuses!("select x'ab", SyntaxErrorKind::UnterminatedBlob(_), "x'ab");
+    refuses("select 'abc", |kind| matches!(kind, SyntaxErrorKind::UnterminatedText(_)), "'abc");
+    refuses("select x'abc'", |kind| matches!(kind, SyntaxErrorKind::BlobOddDigits(_)), "x'abc'");
+    refuses("select x'zz'", |kind| matches!(kind, SyntaxErrorKind::BlobNotHex(_)), "x'zz'");
+    refuses("select x'ab", |kind| matches!(kind, SyntaxErrorKind::UnterminatedBlob(_)), "x'ab");
 
     let Ok(Statement::Select(select)) = parse("select 'it''s', X'0aFF'", TestHeap) else {
         panic!("the literals did not parse");
@@ -841,44 +882,64 @@ fn bad_text_and_blob_literals_are_refused() {
 
 #[test]
 fn a_byte_outside_the_subset_is_refused_by_name() {
-    refuses!("select #", SyntaxErrorKind::UnexpectedByte(b'#'), "`#`");
-    refuses!("select a | b", SyntaxErrorKind::UnexpectedByte(b'|'), "`|`");
-    refuses!("select é", SyntaxErrorKind::UnexpectedByte(0xC3), "\\xC3");
-    refuses!("select \u{1}", SyntaxErrorKind::UnexpectedByte(1), "\\x01");
+    refuses("select #", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(b'#')), "`#`");
+    refuses("select a | b", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(b'|')), "`|`");
+    refuses("select é", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(0xC3)), "\\xC3");
+    refuses("select \u{1}", |kind| matches!(kind, SyntaxErrorKind::UnexpectedByte(1)), "\\x01");
 }
 
 #[test]
 fn a_second_statement_is_refused() {
-    refuses!("select 1; select 2", SyntaxErrorKind::SecondStatement("select"), "second statement");
-    refuses!("select 1;;", SyntaxErrorKind::SecondStatement(";"), "`;`");
+    refuses(
+        "select 1; select 2",
+        |kind| matches!(kind, SyntaxErrorKind::SecondStatement("select")),
+        "second statement",
+    );
+    refuses("select 1;;", |kind| matches!(kind, SyntaxErrorKind::SecondStatement(";")), "`;`");
     assert!(parse("select 1;", TestHeap).is_ok());
     assert!(parse("select 1 ; ", TestHeap).is_ok());
 }
 
 #[test]
 fn comparisons_do_not_chain() {
-    refuses!("select a = b = c", SyntaxErrorKind::ChainedComparison("="), "parenthesize");
-    refuses!("select a < b is null", SyntaxErrorKind::ChainedComparison("is"), "`is`");
-    refuses!("select a like b not in (1)", SyntaxErrorKind::ChainedComparison("not"), "`not`");
+    refuses(
+        "select a = b = c",
+        |kind| matches!(kind, SyntaxErrorKind::ChainedComparison("=")),
+        "parenthesize",
+    );
+    refuses(
+        "select a < b is null",
+        |kind| matches!(kind, SyntaxErrorKind::ChainedComparison("is")),
+        "`is`",
+    );
+    refuses(
+        "select a like b not in (1)",
+        |kind| matches!(kind, SyntaxErrorKind::ChainedComparison("not")),
+        "`not`",
+    );
     assert!(parse("select (a = b) = c", TestHeap).is_ok());
 }
 
 #[test]
 fn parentheses_past_the_bound_are_refused() {
     let parens = format!("select {}1{}", "(".repeat(300), ")".repeat(300));
-    refuses!(&parens, SyntaxErrorKind::NestedTooDeeply, "nested too deeply");
+    refuses(&parens, |kind| matches!(kind, SyntaxErrorKind::NestedTooDeeply), "nested too deeply");
 }
 
 #[test]
 fn a_long_run_of_not_is_refused() {
     let nots = format!("select {}a", "not ".repeat(100_000));
-    refuses!(&nots, SyntaxErrorKind::NestedTooDeeply, "nested too deeply");
+    refuses(&nots, |kind| matches!(kind, SyntaxErrorKind::NestedTooDeeply), "nested too deeply");
 }
 
 #[test]
 fn a_long_run_of_negation_is_refused() {
     let negations = format!("select {}1", "- ".repeat(100_000));
-    refuses!(&negations, SyntaxErrorKind::NestedTooDeeply, "nested too deeply");
+    refuses(
+        &negations,
+        |kind| matches!(kind, SyntaxErrorKind::NestedTooDeeply),
+        "nested too deeply",
+    );
 }
 
 /// The texts of the long chains: 20,000 `and`-ed comparisons, and 20,000 additions.
@@ -1065,18 +1126,38 @@ fn a_tree_at_the_bound_uses_at_most_stack_most() {
 
 #[test]
 fn other_refusals_name_the_token() {
-    refuses!("select a in ()", SyntaxErrorKind::EmptyInList, "`in ()`");
-    refuses!("select cast(a as varchar)", SyntaxErrorKind::UnknownCastType("varchar"), "`varchar`");
-    refuses!("select a from t offset 1", SyntaxErrorKind::OffsetWithoutLimit, "`offset`");
-    refuses!("select a b from t", SyntaxErrorKind::Expected { found: "b", .. }, "`b`");
-    refuses!(
-        "insert into t values (1)",
-        SyntaxErrorKind::Expected { found: "values", .. },
-        "`values`"
+    refuses("select a in ()", |kind| matches!(kind, SyntaxErrorKind::EmptyInList), "`in ()`");
+    refuses(
+        "select cast(a as varchar)",
+        |kind| matches!(kind, SyntaxErrorKind::UnknownCastType("varchar")),
+        "`varchar`",
     );
-    refuses!("select", SyntaxErrorKind::Expected { found: "", .. }, "the end of the text");
-    refuses!("", SyntaxErrorKind::Expected { found: "", .. }, "a statement");
-    refuses!("select case end", SyntaxErrorKind::Expected { found: "end", .. }, "`when`");
+    refuses(
+        "select a from t offset 1",
+        |kind| matches!(kind, SyntaxErrorKind::OffsetWithoutLimit),
+        "`offset`",
+    );
+    refuses(
+        "select a b from t",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "b", .. }),
+        "`b`",
+    );
+    refuses(
+        "insert into t values (1)",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "values", .. }),
+        "`values`",
+    );
+    refuses(
+        "select",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "", .. }),
+        "the end of the text",
+    );
+    refuses("", |kind| matches!(kind, SyntaxErrorKind::Expected { found: "", .. }), "a statement");
+    refuses(
+        "select case end",
+        |kind| matches!(kind, SyntaxErrorKind::Expected { found: "end", .. }),
+        "`when`",
+    );
 }
 
 // Accepted spellings and precedence.

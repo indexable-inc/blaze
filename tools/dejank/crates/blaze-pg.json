@@ -73,6 +73,16 @@
         "crates/blaze-pg/src/conn.rs",
         "crates/blaze-pg/src/error.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Replace both simulation macros with typed errors, retain parse diagnostics in tests and handle wire truncation and invalid UTF-8 explicitly. No blaze-own or blaze-std dependency.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/tests.rs",
+        "crates/blaze-pg/src/tests/sim.rs"
+      ]
     }
   ],
   "open": [],

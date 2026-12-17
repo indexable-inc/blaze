@@ -59,6 +59,16 @@
         "crates/blaze-cbor/src/value.rs",
         "crates/blaze-cbor/src/write.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Move both codec stacks and two test buffers to cap::Vec.",
+      "mechanism": "Drop frames through their original allocator, guard test buffers and handle length conversion explicitly. Public writer outputs and Value payloads retain their required Vec types.",
+      "files": [
+        "crates/blaze-cbor/src/event.rs",
+        "crates/blaze-cbor/src/reader.rs",
+        "crates/blaze-cbor/src/tests.rs"
+      ]
     }
   ],
   "open": [],

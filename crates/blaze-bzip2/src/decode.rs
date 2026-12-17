@@ -40,7 +40,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Vec,
+    Erased, cap::Vec, replace_linear,
     planted::{NoPlant, Planted},
 };
 
@@ -197,9 +197,18 @@ pub struct PlantedDecoder<A: Allocator, P> {
     crc: Crc32Msb,
 
     // The working set, allocated at the first block's counts.
-    tt: Vec<u32, A>,
-    selectors: Vec<u8, A>,
-    huffman: Vec<Table, A>,
+    storage: A,
+    tt: Vec<u32>,
+    selectors: Vec<u8>,
+    huffman: Vec<Table>,
+}
+
+impl<A: Allocator, P> Drop for PlantedDecoder<A, P> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.tt, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.selectors, Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.huffman, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 /// The decoder as it ships: [`PlantedDecoder`] with no plant.
@@ -255,9 +264,10 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             copies: 0,
             copy_byte: 0,
             crc: Crc32Msb::new(),
-            tt: Vec::new_in(alloc.clone()),
-            selectors: Vec::new_in(alloc.clone()),
-            huffman: Vec::new_in(alloc),
+            storage: alloc,
+            tt: Vec::new(),
+            selectors: Vec::new(),
+            huffman: Vec::new(),
         }
     }
 
@@ -633,21 +643,26 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             }
             words = words.min(budget);
         }
-        let need = usize::try_from(words).map_err(|_| Why::BlockOver { most: self.block_max, run: 1 })?;
-        if self.tt.len() < need {
-            self.tt.try_reserve_exact(need - self.tt.len()).map_err(Why::Alloc)?;
-            self.tt.resize(need, 0);
-        }
-        let selectors = usize::from(MAX_SELECTORS);
-        if self.selectors.len() < selectors {
-            self.selectors.try_reserve_exact(selectors - self.selectors.len()).map_err(Why::Alloc)?;
-            self.selectors.resize(selectors, 0);
-        }
-        if self.huffman.len() < MAX_TABLES {
-            self.huffman.try_reserve_exact(MAX_TABLES - self.huffman.len()).map_err(Why::Alloc)?;
-            // Bounded: six tables, each pushed into the room just reserved.
-            while self.huffman.len() < MAX_TABLES {
-                self.huffman.push(Table::EMPTY);
+        let Ok(need) = usize::try_from(words) else {
+            return Err(Why::BlockOver { most: self.block_max, run: 1 });
+        };
+        let storage = Erased::new(&self.storage);
+        with alloc = storage.handle() {
+            if self.tt.len() < need {
+                self.tt.try_reserve_exact(need - self.tt.len()).map_err(Why::Alloc)?;
+                self.tt.resize(need, 0);
+            }
+            let selectors = usize::from(MAX_SELECTORS);
+            if self.selectors.len() < selectors {
+                self.selectors.try_reserve_exact(selectors - self.selectors.len()).map_err(Why::Alloc)?;
+                self.selectors.resize(selectors, 0);
+            }
+            if self.huffman.len() < MAX_TABLES {
+                self.huffman.try_reserve_exact(MAX_TABLES - self.huffman.len()).map_err(Why::Alloc)?;
+                // Bounded: six tables, each pushed into the room just reserved.
+                while self.huffman.len() < MAX_TABLES {
+                    self.huffman.push(Table::EMPTY);
+                }
             }
         }
         Ok(())
@@ -751,8 +766,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         if end > self.block_max {
             return Err(over);
         }
-        let start = usize::try_from(self.nblock).map_err(|_| over)?;
-        let stop = usize::try_from(end).map_err(|_| over)?;
+        let Ok(start) = usize::try_from(self.nblock) else { return Err(over) };
+        let Ok(stop) = usize::try_from(end) else { return Err(over) };
         let slots = self.tt.get_mut(start..stop).ok_or(Why::OutputOver { most: self.limits.most_out })?;
         slots.fill(u32::from(byte));
         // Each count is at most the total, bounded above by block_max.
@@ -779,7 +794,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         // Bounded: one pass over the block's `len` bytes.
         for i in 0..len {
             let bad = Why::Link { pos: i, len };
-            let index = usize::try_from(i).map_err(|_| bad)?;
+            let Ok(index) = usize::try_from(i) else { return Err(bad) };
             let [byte, ..] = self.tt.get(index).ok_or(bad)?.to_le_bytes();
             let slot = next.get_mut(usize::from(byte)).ok_or(bad)?;
             let pos = *slot;
@@ -788,12 +803,12 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                 return Err(Why::Link { pos, len });
             }
             let bad = Why::Link { pos, len };
-            let index = usize::try_from(pos).map_err(|_| bad)?;
+            let Ok(index) = usize::try_from(pos) else { return Err(bad) };
             let link = self.tt.get_mut(index).ok_or(bad)?;
             *link |= i << 8;
         }
         let bad = Why::Link { pos: self.orig_ptr, len };
-        let index = usize::try_from(self.orig_ptr).map_err(|_| bad)?;
+        let Ok(index) = usize::try_from(self.orig_ptr) else { return Err(bad) };
         let start = *self.tt.get(index).ok_or(bad)?;
         self.t_pos = start >> 8;
         self.left = len;
@@ -832,7 +847,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             if self.t_pos >= len {
                 return Err(bad);
             }
-            let index = usize::try_from(self.t_pos).map_err(|_| bad)?;
+            let Ok(index) = usize::try_from(self.t_pos) else { return Err(bad) };
             let entry = *self.tt.get(index).ok_or(bad)?;
             let [byte, ..] = entry.to_le_bytes();
             self.t_pos = entry >> 8;

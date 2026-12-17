@@ -59,6 +59,18 @@
         "crates/blaze-arrow-ipc/src/read.rs",
         "crates/blaze-arrow-ipc/src/write.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Migrate private Arrow IPC buffers to cap::Vec.",
+      "mechanism": "Guard temporary tables and footer buffers and release owned vectors in Drop. Replace internal integer macros and report conversion failures through existing IPC errors.",
+      "files": [
+        "crates/blaze-arrow-ipc/src/fb.rs",
+        "crates/blaze-arrow-ipc/src/read.rs",
+        "crates/blaze-arrow-ipc/src/tests.rs",
+        "crates/blaze-arrow-ipc/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -75,6 +87,7 @@
     "H234 static audit found matching workspace signatures, strict UTF-8 and offset checks, bit-preserving f64 and i64 encoding, and deterministic field, dictionary and metadata order.",
     "H260 static review retained legacy length prefixes, optional stream EOF, single-stream trailing-byte rejection and concatenated StreamReader semantics. Added inline framing, bitmap and nullable UTF-8 cases without running builds or tests.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static audit covered FlatBuffers access, dictionary bounds, writer reservations and footer sorting."
+    "H330 static audit covered FlatBuffers access, dictionary bounds, writer reservations and footer sorting.",
+    "H376 static review only. Public output types are unchanged. This crate has no blaze-std dependency."
   ]
 }

@@ -1,5 +1,6 @@
+use blaze_own::cap::String;
 use blaze_own::testing::heap;
-use blaze_own::{DropWith, LinearGuard, cap::String};
+use blaze_own::{DropWith, LinearGuard};
 
 use crate::{
     ColorScheme, HtmlLimits, RenderBlock, TextAlign, decode_entities, parse_html, render_html,

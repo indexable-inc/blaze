@@ -249,7 +249,9 @@ impl Url {
             } else {
                 HostPort::parse(host)
             };
-            let at = at.map_err(|_| refuse(UrlWhy::BadAuthority))?;
+            let Ok(at) = at else {
+                return Err(refuse(UrlWhy::BadAuthority));
+            };
             // clone: the origin's scheme, a refcount.
             Some(Origin { scheme: scheme.clone(), at })
         } else if scheme.default_port().is_some() {

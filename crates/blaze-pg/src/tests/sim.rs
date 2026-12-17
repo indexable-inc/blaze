@@ -45,12 +45,8 @@ const ROUNDS_MOST: usize = 10_000;
 const STATEMENTS_MOST: usize = 6;
 const EXECUTIONS_MOST: usize = 3;
 
-macro_rules! oracle {
-    ($($arg:tt)*) => { return Err(Broke::Oracle(format!($($arg)*))) };
-}
-
-macro_rules! harness {
-    ($($arg:tt)*) => { return Err(Broke::Harness(format!($($arg)*))) };
+fn oracle<T>(message: String) -> Result<T, Broke> {
+    Err(Broke::Oracle(message))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -346,8 +342,8 @@ fn statement_of(name: &[u8]) -> Result<usize, String> {
         .strip_prefix(b"blaze_")
         .ok_or_else(|| format!("a statement named {:?}", String::from_utf8_lossy(name)))?;
     let text =
-        core::str::from_utf8(digits).map_err(|_| "a statement name not UTF-8".to_string())?;
-    text.parse().map_err(|_| format!("a statement named blaze_{text}"))
+        core::str::from_utf8(digits).map_err(|e| format!("a statement name not UTF-8: {e}"))?;
+    text.parse().map_err(|e| format!("a statement named blaze_{text}: {e}"))
 }
 
 impl<'p> Peer<'p> {
@@ -399,14 +395,14 @@ impl<'p> Peer<'p> {
             (PeerStage::Startup, 0) => {
                 let protocol = reader.i32().map_err(bad)?;
                 if protocol != 3 << 16 {
-                    oracle!("the startup message asks for protocol {protocol:#x}");
+                    return oracle(format!("the startup message asks for protocol {protocol:#x}"));
                 }
                 let want: &[u8] = b"user\0app\0database\0db\0client_encoding\0UTF8\0\0";
                 if reader.0 != want {
-                    oracle!(
+                    return oracle(format!(
                         "the startup message's parameters are {:?}",
                         String::from_utf8_lossy(reader.0)
-                    );
+                    ));
                 }
                 match self.plan.auth {
                     AuthPlan::Trust => {
@@ -433,7 +429,7 @@ impl<'p> Peer<'p> {
                 let password = reader.cstr().map_err(bad)?;
                 reader.end().map_err(bad)?;
                 if password != PASSWORD.as_bytes() {
-                    oracle!("the client sent the password {:?}", String::from_utf8_lossy(password));
+                    return oracle("the client sent the wrong password".to_string());
                 }
                 authentication(&mut self.out, 0, &[]);
                 startup_done(&mut self.out);
@@ -442,13 +438,16 @@ impl<'p> Peer<'p> {
             (PeerStage::SaslInitial, b'p') => {
                 let mechanism = reader.cstr().map_err(bad)?;
                 if mechanism != b"SCRAM-SHA-256" {
-                    oracle!("the client chose {:?}", String::from_utf8_lossy(mechanism));
+                    return oracle(format!(
+                        "the client chose {:?}",
+                        String::from_utf8_lossy(mechanism)
+                    ));
                 }
                 let len = reader.i32().map_err(bad)?;
                 let first = reader.take(usize::try_from(len).unwrap_or(usize::MAX)).map_err(bad)?;
                 reader.end().map_err(bad)?;
                 let AuthPlan::Scram { iterations, .. } = self.plan.auth else {
-                    harness!("SASL without a SCRAM plan");
+                    return Err(Broke::Harness("SASL without a SCRAM plan".to_string()));
                 };
                 let server =
                     ScramServer::new(first, b"a salt of the server's", iterations).map_err(bad)?;
@@ -470,7 +469,10 @@ impl<'p> Peer<'p> {
                 | PeerStage::SaslResponse(_),
                 _,
             ) => {
-                oracle!("the client sent {:?} where the server did not expect it", tag as char)
+                return oracle(format!(
+                    "the client sent {:?} where the server did not expect it",
+                    char::from(tag)
+                ));
             }
         }
         Ok(())
@@ -866,14 +868,14 @@ impl<'p> Run<'p> {
     fn issued(&mut self, round: RoundOf) -> Result<&mut Issued, Broke> {
         match self.seen.issued.iter_mut().find(|it| it.round == round) {
             Some(issued) => Ok(issued),
-            None => oracle!("an event of {round:?}, which was not asked"),
+            None => oracle(format!("an event of {round:?}, which was not asked")),
         }
     }
 
     fn end(&mut self, round: RoundOf, end: End) -> Result<(), Broke> {
         let issued = self.issued(round)?;
         if let Some(first) = &issued.end {
-            oracle!("{round:?} ended twice: {first:?}, then {end:?}");
+            return oracle(format!("{round:?} ended twice: {first:?}, then {end:?}"));
         }
         issued.end = Some(end);
         Ok(())
@@ -883,7 +885,7 @@ impl<'p> Run<'p> {
         let k = (id.0 / 16) as usize;
         let j = (id.0 % 16) as usize;
         if k >= self.plan.statements.len() {
-            oracle!("an event of {id}, which was not asked");
+            return oracle(format!("an event of {id}, which was not asked"));
         }
         Ok(RoundOf::Query(k, j))
     }
@@ -896,7 +898,7 @@ impl<'p> Run<'p> {
             let closed = self.seen.closed.clone();
             let Some(event) = self.connection.next_event() else { break };
             if let Some((why, _)) = &closed {
-                oracle!("{event:?} after the close ({why})");
+                return oracle(format!("{event:?} after the close ({why})"));
             }
             // What the event says, owned, so the connection's borrow ends here.
             enum Said {
@@ -918,7 +920,11 @@ impl<'p> Run<'p> {
                     for value in columns.iter() {
                         match value {
                             Ok(value) => values.push(Owned::of(value)),
-                            Err(error) => oracle!("a value of {id}'s row does not decode: {error}"),
+                            Err(error) => {
+                                return oracle(format!(
+                                    "a value of {id}'s row does not decode: {error}"
+                                ));
+                            }
                         }
                     }
                     Said::Row(id, values)
@@ -939,7 +945,7 @@ impl<'p> Run<'p> {
                         | Fatal::SentTooMuch { .. } => false,
                     };
                     if !allowed {
-                        oracle!("the connection closed with an honest server: {why}");
+                        return oracle(format!("the connection closed with an honest server: {why}"));
                     }
                     Said::Close(why.to_string())
                 }
@@ -947,14 +953,14 @@ impl<'p> Run<'p> {
             match said {
                 Said::Ready => {
                     if ready {
-                        oracle!("Ready twice");
+                        return oracle("Ready twice".to_string());
                     }
                     self.seen.ready = true;
                 }
                 Said::Prepared(statement, end) => {
                     let k = statement.0 as usize;
                     let Some(asked) = self.asked.get_mut(k) else {
-                        oracle!("an outcome of {statement}, which was not prepared");
+                        return oracle(format!("an outcome of {statement}, which was not prepared"));
                     };
                     asked.outcome = Some(end == End::Prepared);
                     self.end(RoundOf::Prepare(k), end)?;
@@ -963,7 +969,7 @@ impl<'p> Run<'p> {
                     let round = self.query_round(id)?;
                     let issued = self.issued(round)?;
                     if issued.end.is_some() {
-                        oracle!("a row of {id} after it ended");
+                        return oracle(format!("a row of {id} after it ended"));
                     }
                     issued.rows.push(row);
                 }
@@ -978,7 +984,7 @@ impl<'p> Run<'p> {
         if self.seen.closed.is_some()
             && (self.connection.next_send().is_some() || self.connection.next_deadline().is_some())
         {
-            oracle!("the connection still sends or waits after its close");
+            return oracle("the connection still sends or waits after its close".to_string());
         }
         Ok(())
     }
@@ -987,12 +993,12 @@ impl<'p> Run<'p> {
     fn deadlines_kept(&self) -> Result<(), Broke> {
         for issued in &self.seen.issued {
             if issued.end.is_none() && issued.deadline <= self.now {
-                oracle!(
+                return oracle(format!(
                     "{:?} outlived its deadline {} (now {})",
                     issued.round,
                     issued.deadline,
                     self.now
-                );
+                ));
             }
         }
         Ok(())
@@ -1103,7 +1109,11 @@ impl<'p> Run<'p> {
                         rows: Vec::new(),
                         end: None,
                     }),
-                    Err(refused) => oracle!("the prepare of statement {k} was refused: {refused}"),
+                    Err(refused) => {
+                        return oracle(format!(
+                            "the prepare of statement {k} was refused: {refused}"
+                        ));
+                    }
                 }
             }
             Ask::Query(k) => {
@@ -1140,7 +1150,11 @@ impl<'p> Run<'p> {
                             end: None,
                         });
                     }
-                    Err(refused) => oracle!("{id} on a prepared statement was refused: {refused}"),
+                    Err(refused) => {
+                        return oracle(format!(
+                            "{id} on a prepared statement was refused: {refused}"
+                        ));
+                    }
                 }
             }
             Ask::Probe(k) => {
@@ -1157,16 +1171,16 @@ impl<'p> Run<'p> {
                 }
                 let got = self.connection.query(QueryId(u64::MAX), statement, &[], self.now + 1);
                 if got != Err(want) {
-                    oracle!(
+                    return oracle(format!(
                         "a query on statement {k} ({:?}) gave {got:?}, not {want:?}",
                         asked.outcome
-                    );
+                    ));
                 }
             }
             Ask::Close(k) => {
                 self.asked[k].closed = true;
                 if let Err(refused) = self.connection.close_statement(statement_id(k)) {
-                    oracle!("the close of statement {k} was refused: {refused}");
+                    return oracle(format!("the close of statement {k} was refused: {refused}"));
                 }
             }
         }
@@ -1237,7 +1251,9 @@ fn run(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
     loop {
         rounds += 1;
         if rounds > ROUNDS_MOST {
-            harness!("the exchange did not settle in {ROUNDS_MOST} rounds");
+            return Err(Broke::Harness(format!(
+                "the exchange did not settle in {ROUNDS_MOST} rounds"
+            )));
         }
         let asked = match run.asks().first() {
             Some(&ask) => {
@@ -1266,7 +1282,7 @@ fn check_ends(run: &Run<'_>) -> Result<(), Broke> {
     for issued in &seen.issued {
         let round = issued.round;
         let Some(end) = &issued.end else {
-            oracle!("{round:?} never ended");
+            return oracle(format!("{round:?} never ended"));
         };
         let own = planned_rows(run.plan, round);
         let whole = run.peer.end_of(round).is_some_and(|at| at <= read);
@@ -1275,12 +1291,12 @@ fn check_ends(run: &Run<'_>) -> Result<(), Broke> {
             (true, Some((want, rows))) => {
                 let rows = (*rows).min(own.len());
                 if end != want || issued.rows[..] != own[..rows] {
-                    oracle!(
+                    return oracle(format!(
                         "{round:?} was answered whole: it ended {end:?} with {} rows {:?}, and the plan \
                          says {want:?} with its first {rows} rows",
                         issued.rows.len(),
                         issued.rows
-                    );
+                    ));
                 }
             }
             (false, Some(_)) | (_, None) => {
@@ -1290,12 +1306,15 @@ fn check_ends(run: &Run<'_>) -> Result<(), Broke> {
                     want == end && !matches!(want, End::Done(_) | End::Prepared)
                 });
                 if !(matches!(end, End::Deadline | End::Closed) || own_failure) {
-                    oracle!("{round:?} was not answered whole and ended {end:?}");
+                    return oracle(format!("{round:?} was not answered whole and ended {end:?}"));
                 }
                 let prefix =
                     issued.rows.len() <= own.len() && issued.rows[..] == own[..issued.rows.len()];
                 if !prefix {
-                    oracle!("{round:?} got rows {:?}, not a prefix of its own", issued.rows);
+                    return oracle(format!(
+                        "{round:?} got rows {:?}, not a prefix of its own",
+                        issued.rows
+                    ));
                 }
             }
         }

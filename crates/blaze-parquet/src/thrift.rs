@@ -211,13 +211,17 @@ impl<'a> In<'a> {
     }
 
     pub(crate) fn i32(&mut self) -> Result<i32, ParquetError> {
-        let value = self.i64()?;
-        i32::try_from(value).map_err(|_| self.bad("an i32 out of range"))
+        let Ok(value) = i32::try_from(self.i64()?) else {
+            return Err(self.bad("an i32 out of range"));
+        };
+        Ok(value)
     }
 
     pub(crate) fn i16(&mut self) -> Result<i16, ParquetError> {
-        let value = self.i64()?;
-        i16::try_from(value).map_err(|_| self.bad("an i16 out of range"))
+        let Ok(value) = i16::try_from(self.i64()?) else {
+            return Err(self.bad("an i16 out of range"));
+        };
+        Ok(value)
     }
 
     pub(crate) fn i8(&mut self) -> Result<i8, ParquetError> {
@@ -226,8 +230,13 @@ impl<'a> In<'a> {
 
     // Compact sizes are nonnegative i32s encoded without zigzag.
     fn size(&mut self) -> Result<usize, ParquetError> {
-        let len = i32::try_from(self.varint()?).map_err(|_| self.bad("a size past i32"))?;
-        usize::try_from(len).map_err(|_| self.bad("a size past memory"))
+        let Ok(len) = i32::try_from(self.varint()?) else {
+            return Err(self.bad("a size past i32"));
+        };
+        let Ok(size) = usize::try_from(len) else {
+            return Err(self.bad("a size past memory"));
+        };
+        Ok(size)
     }
 
     pub(crate) fn binary(&mut self) -> Result<&'a [u8], ParquetError> {
@@ -240,7 +249,10 @@ impl<'a> In<'a> {
 
     pub(crate) fn string(&mut self) -> Result<&'a str, ParquetError> {
         let at = self.at;
-        core::str::from_utf8(self.binary()?).map_err(|_| ParquetError::Thrift { what: "a string not UTF-8", at })
+        let Ok(text) = core::str::from_utf8(self.binary()?) else {
+            return Err(ParquetError::Thrift { what: "a string not UTF-8", at });
+        };
+        Ok(text)
     }
 
     /// The next field's id and type, after `last`'s; `None` at the struct's end.

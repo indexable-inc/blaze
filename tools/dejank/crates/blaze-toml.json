@@ -66,6 +66,17 @@
         "crates/blaze-toml/src/parse.rs",
         "crates/blaze-toml/src/write.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Move six editor, lowering and writer buffers to cap::Vec. Parse decimal pairs directly and handle conversion errors explicitly.",
+      "mechanism": "Guard scratch buffers and release splices in Edit::drop. Keep the final Value::List and Value::Bytes payloads in their public types, including test fixtures.",
+      "files": [
+        "crates/blaze-toml/src/edit.rs",
+        "crates/blaze-toml/src/lower.rs",
+        "crates/blaze-toml/src/parse.rs",
+        "crates/blaze-toml/src/write.rs"
+      ]
     }
   ],
   "open": [],

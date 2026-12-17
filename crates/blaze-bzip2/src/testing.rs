@@ -14,7 +14,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Vec, cap};
 
 use crate::{
     crc::{Crc32Msb, combine},
@@ -80,13 +80,13 @@ pub struct EncodeOpts {
 }
 
 /// Bits out, MSB first.
-struct Bits<A: Allocator> {
-    out: Vec<u8, A>,
+struct Bits<'a, A: Allocator> {
+    out: &'a mut Vec<u8, A>,
     acc: u64,
     n: u32,
 }
 
-impl<A: Allocator> Bits<A> {
+impl<A: Allocator> Bits<'_, A> {
     /// The low `bits` (at most 48) of `value`.
     fn put(&mut self, value: u64, bits: u32) -> Result<(), AllocFailure> {
         let mask = (1u64 << bits) - 1;
@@ -111,11 +111,14 @@ impl<A: Allocator> Bits<A> {
     }
 }
 
-/// `len` copies of `value` in `alloc`.
-fn filled<T: Clone, A: Allocator>(len: usize, value: T, alloc: A) -> Result<Vec<T, A>, AllocFailure> {
-    let mut v = Vec::try_with_capacity_in(len, alloc)?;
-    v.resize(len, value);
-    Ok(v)
+/// Scratch stays paired with its grant through every encoder error.
+fn scratch<'a, T>(
+    capacity: usize,
+    storage: Alloc<'a>,
+) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a>, AllocFailure> {
+    with alloc = storage {
+        Ok(LinearGuard::new(cap::Vec::<T>::try_with_capacity(capacity)?, move |v| v.drop_with(storage)))
+    }
 }
 
 /// SplitMix64's step: the selectors' draw.
@@ -132,7 +135,17 @@ fn capacity(what: &'static str, len: usize) -> AllocFailure {
 
 /// `data` as one bzip2 stream with `opts`, in `alloc`.
 pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) -> Result<Vec<u8, A>, AllocFailure> {
-    let mut bits = Bits { out: Vec::new_in(alloc.clone()), acc: 0, n: 0 };
+    let mut out = Vec::new_in(alloc.clone());
+    let storage = Erased::new(alloc);
+    with alloc = storage.handle() {
+        encode_blocks(&mut Bits { out: &mut out, acc: 0, n: 0 }, data, opts)?;
+    }
+    Ok(out)
+}
+
+fn encode_blocks<A: Allocator>(bits: &mut Bits<'_, A>, data: &[u8], opts: EncodeOpts) -> Result<(), AllocFailure>
+using alloc: Alloc<'_>
+{
     let level = opts.level.clamp(1, 9);
     let magic = if opts.fault == Fault::Magic { *b"BZx" } else { *b"BZh" };
     let level_byte = if let Fault::Level(byte) = opts.fault { byte } else { b'0' + level };
@@ -140,9 +153,10 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
         bits.put(u64::from(byte), 8)?;
     }
     bits.put(u64::from(level_byte), 8)?;
-    let cap = usize::try_from(u32::from(level) * LEVEL_BYTES - 19)
-        .map_err(|_| capacity("bzip2 block", usize::MAX))?;
-    let mut block = Vec::try_with_capacity_in(cap.min(data.len()), alloc.clone())?;
+    let Ok(cap) = usize::try_from(u32::from(level) * LEVEL_BYTES - 19) else {
+        return Err(capacity("bzip2 block", usize::MAX));
+    };
+    let mut block = scratch(cap.min(data.len()), alloc)?;
     let mut stream_crc = 0u32;
     let mut first = true;
     let mut at = 0usize;
@@ -155,13 +169,13 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
             run += 1;
         }
         // A run of 4..=259 takes a count byte of 0..=255.
-        let count = u8::try_from(run.saturating_sub(4)).map_err(|_| capacity("bzip2 run", run))?;
+        let Ok(count) = u8::try_from(run.saturating_sub(4)) else { return Err(capacity("bzip2 run", run)) };
         let (four, one) = ([byte, byte, byte, byte, count], [byte]);
         let chunk: &[u8] = if run >= 4 { &four } else { &one };
         let taken = if run >= 4 { run } else { 1 };
         if block.len() + chunk.len() > cap {
             let block_crc = crc.finish();
-            write_block(&mut bits, &block, block_crc, first, last_was_run, opts, alloc.clone())?;
+            write_block(bits, &block, block_crc, first, last_was_run, opts)?;
             stream_crc = combine(stream_crc, block_crc);
             first = false;
             block.clear();
@@ -176,27 +190,27 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
     }
     if !block.is_empty() {
         let block_crc = crc.finish();
-        write_block(&mut bits, &block, block_crc, first, last_was_run, opts, alloc.clone())?;
+        write_block(bits, &block, block_crc, first, last_was_run, opts)?;
         stream_crc = combine(stream_crc, block_crc);
     }
     bits.put(END_MAGIC, 48)?;
     let stored = if opts.fault == Fault::StreamCrc { stream_crc ^ 1 } else { stream_crc };
     bits.put(u64::from(stored), 32)?;
-    bits.flush()?;
-    Ok(bits.out)
+    bits.flush()
 }
 
 /// The cyclic rotations of `s` sorted (prefix doubling): the last column and the row of the
 /// rotation that starts at 0.
-fn bwt<A: Allocator + Clone>(s: &[u8], alloc: A) -> Result<(Vec<u8, A>, u32), AllocFailure> {
+fn bwt(s: &[u8], last: &mut cap::Vec<u8>) -> Result<u32, AllocFailure> using alloc: Alloc<'_> {
     let n = s.len();
-    let mut rows: Vec<u32, A> = Vec::try_with_capacity_in(n, alloc.clone())?;
-    let mut rank: Vec<u32, A> = Vec::try_with_capacity_in(n, alloc.clone())?;
+    let mut rows = scratch::<u32>(n, alloc)?;
+    let mut rank = scratch::<u32>(n, alloc)?;
     for (i, &byte) in (0u32..).zip(s.iter()) {
         rows.try_extend_from_slice(&[i])?;
         rank.try_extend_from_slice(&[u32::from(byte)])?;
     }
-    let mut next = filled(n, 0u32, alloc.clone())?;
+    let mut next = scratch(n, alloc)?;
+    next.try_resize(n, 0u32)?;
     let overflow = capacity("bzip2 rotation", n);
     let mut k = 1usize;
     // Bounded: k doubles until it covers the block, at most 21 rounds.
@@ -218,25 +232,26 @@ fn bwt<A: Allocator + Clone>(s: &[u8], alloc: A) -> Result<(Vec<u8, A>, u32), Al
                 }
             }
             previous = Some(current);
-            let i = usize::try_from(row).map_err(|_| overflow)?;
+            let Ok(i) = usize::try_from(row) else { return Err(overflow) };
             *next.get_mut(i).ok_or(overflow)? = r;
         }
         core::mem::swap(&mut rank, &mut next);
-        if usize::try_from(r).map_err(|_| overflow)? + 1 == n || 2 * k >= n {
+        let Ok(rank_index) = usize::try_from(r) else { return Err(overflow) };
+        if rank_index + 1 == n || 2 * k >= n {
             break;
         }
         k *= 2;
     }
-    let mut last = Vec::try_with_capacity_in(n, alloc)?;
     let mut orig = 0u32;
     for (j, &row) in (0u32..).zip(rows.iter()) {
         if row == 0 {
             orig = j;
         }
-        let before = (usize::try_from(row).map_err(|_| overflow)? + n - 1) % n;
+        let Ok(index) = usize::try_from(row) else { return Err(overflow) };
+        let before = (index + n - 1) % n;
         last.try_extend_from_slice(&[*s.get(before).ok_or(overflow)?])?;
     }
-    Ok((last, orig))
+    Ok(orig)
 }
 
 /// Huffman lengths (at most 20) for `freq`, every symbol given a code.
@@ -314,15 +329,14 @@ fn codes(lens: &[u8], codes: &mut [u32]) -> u32 {
 }
 
 /// One block of first-run-length-coded bytes, its CRC (of the original bytes) given.
-fn write_block<A: Allocator + Clone>(
-    bits: &mut Bits<A>,
+fn write_block<A: Allocator>(
+    bits: &mut Bits<'_, A>,
     block: &[u8],
     block_crc: u32,
     first: bool,
     ends_in_run: bool,
     opts: EncodeOpts,
-    alloc: A,
-) -> Result<(), AllocFailure> {
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let fault = if first { opts.fault } else { Fault::None };
     let block = if fault == Fault::RunWithoutCount && ends_in_run {
         // Drop the count of the last run.
@@ -330,7 +344,8 @@ fn write_block<A: Allocator + Clone>(
     } else {
         block
     };
-    let (last, orig) = bwt(block, alloc.clone())?;
+    let mut last = scratch(block.len(), alloc)?;
+    let orig = bwt(block, &mut last)?;
 
     // The map and the move-to-front code with RUNA/RUNB runs.
     let alphabet_overflow = capacity("bzip2 alphabet", 256);
@@ -352,9 +367,9 @@ fn write_block<A: Allocator + Clone>(
     for (i, slot) in (0u16..).zip(mtf.iter_mut()) {
         *slot = i;
     }
-    let mut symbols: Vec<u16, A> = Vec::try_with_capacity_in(last.len() + 2, alloc.clone())?;
+    let mut symbols = scratch::<u16>(last.len() + 2, alloc)?;
     let mut zeros = 0u32;
-    let runs = |zeros: &mut u32, symbols: &mut Vec<u16, A>| -> Result<(), AllocFailure> {
+    let runs = |zeros: &mut u32, symbols: &mut cap::Vec<u16>| -> Result<(), AllocFailure> {
         // Bijective base 2, least digit first: RUNA is 1, RUNB is 2.
         while *zeros > 0 {
             *zeros -= 1;
@@ -372,7 +387,7 @@ fn write_block<A: Allocator + Clone>(
         }
         runs(&mut zeros, &mut symbols)?;
         mtf.get_mut(..=pos).ok_or(alphabet_overflow)?.rotate_right(1);
-        let symbol = u16::try_from(pos + 1).map_err(|_| alphabet_overflow)?;
+        let Ok(symbol) = u16::try_from(pos + 1) else { return Err(alphabet_overflow) };
         symbols.try_extend_from_slice(&[symbol])?;
     }
     runs(&mut zeros, &mut symbols)?;
@@ -391,7 +406,7 @@ fn write_block<A: Allocator + Clone>(
     let group_size = usize::from(GROUP);
     let groups = symbols.chunks(group_size).len();
     let selector_overflow = capacity("bzip2 selectors", groups);
-    let mut selectors: Vec<u8, A> = Vec::try_with_capacity_in(groups, alloc.clone())?;
+    let mut selectors = scratch::<u8>(groups, alloc)?;
     let mut freq = [[0u32; 258]; 6];
     for (g, piece) in (0u64..).zip(symbols.chunks(group_size)) {
         let table = if g == 0 && matches!(fault, Fault::Oversubscribed | Fault::BadCode) {
@@ -399,7 +414,10 @@ fn write_block<A: Allocator + Clone>(
         } else if g == 0 && fault == Fault::IncompleteTable {
             table_count - 1
         } else {
-            u8::try_from(mix(opts.seed ^ g) % u64::from(table_count)).map_err(|_| table_overflow)?
+            let Ok(table) = u8::try_from(mix(opts.seed ^ g) % u64::from(table_count)) else {
+                return Err(table_overflow);
+            };
+            table
         };
         selectors.try_extend_from_slice(&[table])?;
         let counts = freq.get_mut(usize::from(table)).ok_or(table_overflow)?;
@@ -433,7 +451,10 @@ fn write_block<A: Allocator + Clone>(
     bits.put(u64::from(stored_crc), 32)?;
     bits.put(u64::from(fault == Fault::Randomised), 1)?;
     let orig = if fault == Fault::OrigPtr {
-        u32::try_from(last.len()).map_err(|_| capacity("bzip2 original pointer", last.len()))?
+        let Ok(ptr) = u32::try_from(last.len()) else {
+            return Err(capacity("bzip2 original pointer", last.len()));
+        };
+        ptr
     } else {
         orig
     };
@@ -468,7 +489,8 @@ fn write_block<A: Allocator + Clone>(
     } else {
         groups
     };
-    bits.put(u64::try_from(sent_selectors).map_err(|_| selector_overflow)?, 15)?;
+    let Ok(sent_count) = u64::try_from(sent_selectors) else { return Err(selector_overflow) };
+    bits.put(sent_count, 15)?;
     if sent_selectors == 0 {
         return Ok(());
     }

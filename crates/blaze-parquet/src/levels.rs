@@ -122,13 +122,15 @@ pub(crate) fn pack_values<A: Allocator>(
 ) -> Result<(), Refused> {
     let start = out.len();
     let error = core::cell::Cell::new(None);
-    bits::pack(count, width, out, |i| match value(i) {
+    if bits::pack(count, width, out, |i| match value(i) {
         Ok(v) => v,
         Err(err) => {
             error.set(Some(err));
             0
         }
-    }).map_err(|_| Refused)?;
+    }).is_err() {
+        return Err(Refused);
+    }
     if let Some(err) = error.get() {
         out.truncate(start);
         return Err(err);
@@ -162,7 +164,9 @@ pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut
     let mut unpacked = [0u64; PIECE];
     while left > 0 {
         let header = read_varint(bytes, &mut at)?;
-        let run = usize::try_from(header >> 1).map_err(|_| LevelError::Header)?;
+        let Ok(run) = usize::try_from(header >> 1) else {
+            return Err(LevelError::Header);
+        };
         if run == 0 {
             return Err(LevelError::Header);
         }

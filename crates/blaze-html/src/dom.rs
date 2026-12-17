@@ -2,7 +2,7 @@
 //! handling, implicit tag closing, attribute queries, alignment extraction, and dark/light
 //! `<picture>` source selection.
 
-use blaze_own::cap::{BrandedVecIdx, String, Vec};
+use blaze_own::cap::{BrandedVec, String, Vec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::entities::decode_entities;
@@ -620,7 +620,7 @@ fn parse_html_scoped(
         kind: NodeKind::Document,
     });
     let mut doc = Document { nodes, attrs: Vec::new(), truncated: false };
-    let mut open = LinearGuard::new(BrandedVecIdx::<(NodeId, Tag), usize>::new(), |v| v.free(cx));
+    let mut open = LinearGuard::new(BrandedVec::<(NodeId, Tag)>::new(), |v| v.free(cx));
     open.push(cx, (NodeId::ROOT, Tag::Html));
 
     let mut tok = Tokenizer::new(src);
@@ -643,7 +643,9 @@ fn parse_html_scoped(
                     decode_entities(raw)
                 };
                 let parent = open.last().map_or(NodeId::ROOT, |&(id, _)| id);
-                let _ = doc.append_node(parent, NodeKind::Text(decoded));
+                if doc.append_node(parent, NodeKind::Text(decoded)).is_none() {
+                    break;
+                }
             }
             Token::StartTag { name, attrs, self_closing } => {
                 let tag = Tag::from_name(name);
@@ -681,13 +683,14 @@ fn parse_html_scoped(
                 }
 
                 let parent = open.last().map_or(NodeId::ROOT, |&(id, _)| id);
-                if let Some(new_id) = doc.append_node(
+                let Some(new_id) = doc.append_node(
                     parent,
                     NodeKind::Element { tag, tag_name, attr_start, attr_len: attr_count },
-                ) {
-                    if opens {
-                        open.push(cx, (new_id, tag));
-                    }
+                ) else {
+                    break;
+                };
+                if opens {
+                    open.push(cx, (new_id, tag));
                 }
             }
             Token::EndTag { name } => {
@@ -727,7 +730,7 @@ fn parse_html_scoped(
     doc
 }
 
-fn apply_implicit_closes(open: &mut BrandedVecIdx<'_, (NodeId, Tag), usize>, incoming: Tag) {
+fn apply_implicit_closes(open: &mut BrandedVec<'_, (NodeId, Tag)>, incoming: Tag) {
     if incoming.closes_p() && matches!(open.last(), Some(&(_, Tag::P))) {
         let _ = open.pop();
     }

@@ -6,9 +6,8 @@
 //! `verified-compiler`, rule 57).
 
 use core::alloc::Allocator;
-use core::fmt::Write as _;
 
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec, text::format_into};
 
 use crate::{PatNode, RewriteMode, RewriteRule};
 
@@ -333,29 +332,29 @@ fn fmt_pat_lean<A: Allocator + Copy>(
     pat: &[PatNode],
     root: usize,
     out: &mut OwnString<A>,
-    alloc: A,
-) -> Option<()> {
+) -> Option<()> using alloc: Alloc<'_> {
     // A shared subterm can have exponentially many paths from the root. Bind each
     // repeated non-leaf once, in postorder. Names are local to this side of the
     // equality and disjoint from pattern variables x0, x1, ...
-    let mut uses = OwnVec::with_capacity_in(pat.len().min(crate::INITIAL_CAPACITY), alloc);
+    let mut uses = crate::scratch::<u8, _>(alloc);
+    uses.reserve_exact(pat.len().min(crate::INITIAL_CAPACITY));
     for _ in pat {
         uses.push(0u8);
     }
-    let mut stack: OwnVec<LeanFmtStep, A> = OwnVec::new_in(alloc);
+    let mut stack = crate::scratch::<LeanFmtStep, _>(alloc);
     stack.push(LeanFmtStep::Node(root));
     for (idx, &node) in pat.iter().enumerate().rev() {
-        if idx != root && uses.get(idx) == Some(&0) {
+        if idx != root && uses.as_slice().get(idx) == Some(&0) {
             continue;
         }
         if matches!(node, PatNode::Var(_) | PatNode::Const(_)) {
             continue;
         }
-        if uses.get(idx).is_some_and(|&n| n > 1) {
+        if uses.as_slice().get(idx).is_some_and(|&n| n > 1) {
             stack.push(LeanFmtStep::Bind(idx));
         }
         for child in node.children().into_iter().flatten() {
-            let count = uses.get_mut(child)?;
+            let count = uses.get_mut_at(child)?;
             *count = count.saturating_add(1);
         }
     }
@@ -369,17 +368,17 @@ fn fmt_pat_lean<A: Allocator + Copy>(
             LeanFmtStep::Bind(idx) | LeanFmtStep::Node(idx) => {
                 let node = *pat.get(idx)?;
                 if matches!(step, LeanFmtStep::Bind(_)) {
-                    let _ = write!(out, "let p{idx} : ℝ := ");
+                    format_into(out, format_args!("let p{idx} : ℝ := "));
                     stack.push(LeanFmtStep::Str("; "));
-                } else if uses.get(idx).is_some_and(|&n| n > 1)
+                } else if uses.as_slice().get(idx).is_some_and(|&n| n > 1)
                     && !matches!(node, PatNode::Var(_) | PatNode::Const(_))
                 {
-                    let _ = write!(out, "p{idx}");
+                    format_into(out, format_args!("p{idx}"));
                     continue;
                 }
                 match node {
                     PatNode::Var(v) => {
-                        let _ = write!(out, "x{v}");
+                        format_into(out, format_args!("x{v}"));
                     }
                     PatNode::Const(bits) => {
                         let v = f64::from_bits(bits);
@@ -390,7 +389,7 @@ fn fmt_pat_lean<A: Allocator + Copy>(
                         } else if v == 2.0 {
                             out.push_str("(2 : ℝ)");
                         } else {
-                            let _ = write!(out, "({v} : ℝ)");
+                            format_into(out, format_args!("({v} : ℝ)"));
                         }
                     }
                     PatNode::Neg(a) => {
@@ -507,6 +506,7 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
     derivs: &[DerivRule],
     alloc: A,
 ) -> OwnString<A> {
+    let storage = Erased::new(alloc);
     let mut out = OwnString::new_in(alloc);
     out.push_str("/-\n");
     out.push_str("Generated directly from `blaze_algebra::rules` (`STANDARD_REWRITE_RULES` & `DERIV_RULES`).\n");
@@ -521,7 +521,7 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
     for r in rules {
         let invalid_pattern = || {
             let mut error = OwnString::from_str_in("import Lean\n", alloc);
-            let _ = writeln!(error, "-- Invalid rewrite {:?}", r.name);
+            format_into(&mut error, format_args!("-- Invalid rewrite {:?}\n", r.name));
             error.push_str("run_cmd Lean.throwError \"Empty pattern or forward or cyclic reference\"\n");
             error
         };
@@ -532,8 +532,8 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
         }
         out.push_str("/-- `");
         out.push_str(r.name);
-        let _ = writeln!(out, "`: {} -/", r.doc);
-        let _ = writeln!(out, "def rule_{} : Prop :=", r.name);
+        format_into(&mut out, format_args!("`: {} -/\n", r.doc));
+        format_into(&mut out, format_args!("def rule_{} : Prop :=\n", r.name));
         let max_v = max_pat_var(r.lhs).into_iter().chain(max_pat_var(r.rhs)).max();
         out.push_str("  ");
         if let Some(mv) = max_v {
@@ -542,19 +542,21 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
                 if v > 0 {
                     out.push(' ');
                 }
-                let _ = write!(out, "x{v}");
+                format_into(&mut out, format_args!("x{v}"));
             }
             out.push_str(" : ℝ), ");
         }
         if !r.requires.is_empty() {
-            let _ = write!(out, "{} → ", r.requires);
+            format_into(&mut out, format_args!("{} → ", r.requires));
         }
-        if fmt_pat_lean(r.lhs, r.lhs.len() - 1, &mut out, alloc).is_none() {
-            return invalid_pattern();
-        }
-        out.push_str(" = ");
-        if fmt_pat_lean(r.rhs, r.rhs.len() - 1, &mut out, alloc).is_none() {
-            return invalid_pattern();
+        with alloc = storage.handle() {
+            if fmt_pat_lean(r.lhs, r.lhs.len() - 1, &mut out).is_none() {
+                return invalid_pattern();
+            }
+            out.push_str(" = ");
+            if fmt_pat_lean(r.rhs, r.rhs.len() - 1, &mut out).is_none() {
+                return invalid_pattern();
+            }
         }
         out.push_str("\n\n");
     }
@@ -562,17 +564,17 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
     for d in derivs {
         out.push_str("/-- Derivative soundness for `");
         out.push_str(d.op);
-        let _ = writeln!(out, "` (arity {}). -/", d.arity);
-        let _ = writeln!(out, "def deriv_{} : Prop :=\n  {}\n", d.op, d.lean_stmt);
+        format_into(&mut out, format_args!("` (arity {}). -/\n", d.arity));
+        format_into(&mut out, format_args!("def deriv_{} : Prop :=\n  {}\n\n", d.op, d.lean_stmt));
     }
 
     out.push_str("/-- Proof witness bundle: one field per rewrite and derivative rule. -/\n");
     out.push_str("structure AllSound : Prop where\n");
     for r in rules {
-        let _ = writeln!(out, "  rule_{0} : rule_{0}", r.name);
+        format_into(&mut out, format_args!("  rule_{0} : rule_{0}\n", r.name));
     }
     for d in derivs {
-        let _ = writeln!(out, "  deriv_{0} : deriv_{0}", d.op);
+        format_into(&mut out, format_args!("  deriv_{0} : deriv_{0}\n", d.op));
     }
     out.push_str("\nend BlazeAlgebra.Verified\n");
     out

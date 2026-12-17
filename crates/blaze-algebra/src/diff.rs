@@ -5,7 +5,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Erased, Vec as OwnVec, cap};
 
 use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, det_tanh, filled_table, u32_to_usize};
 
@@ -169,7 +169,7 @@ pub fn eval_dual<A: Allocator + Copy>(
     wrt: VarId,
 ) -> Result<Dual, AlgebraError> {
     let n = g.root_len(root)?;
-    let mut cache: OwnVec<Option<Dual>, A> = filled_table(n, None, g.alloc())?;
+    let mut cache = filled_table::<Option<Dual>, _>(n, None, g.alloc())?;
     let get_d = |cache: &[Option<Dual>], e: ExprId| -> Dual {
         cache
             .get(u32_to_usize(e.0))
@@ -178,8 +178,9 @@ pub fn eval_dual<A: Allocator + Copy>(
             .unwrap_or(Dual::constant(f64::NAN))
     };
     // State: 0 = visit, 1 = evaluate op (or select condition), 2 = finalize select branch.
-    let mut stack: OwnVec<(ExprId, u8), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, 0));
+    let storage = Erased::new(g.alloc());
+    let mut stack = crate::scratch::<(ExprId, u8), _>(g.alloc());
+    with alloc = storage.handle() { stack.push((root, 0)); }
     while let Some((id, state)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if cache.get(idx).copied().flatten().is_some() {
@@ -209,29 +210,29 @@ pub fn eval_dual<A: Allocator + Copy>(
                 | Op::Ln(a)
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
-                | Op::Abs(a) => {
+                | Op::Abs(a) => with alloc = storage.handle() {
                     stack.push((id, 1));
                     stack.push((a, 0));
-                }
+                },
                 Op::Add(a, b)
                 | Op::Sub(a, b)
                 | Op::Mul(a, b)
                 | Op::Div(a, b)
-                | Op::Pow(a, b) => {
+                | Op::Pow(a, b) => with alloc = storage.handle() {
                     stack.push((id, 1));
                     stack.push((b, 0));
                     stack.push((a, 0));
-                }
-                Op::Select(c, _, _) => {
+                },
+                Op::Select(c, _, _) => with alloc = storage.handle() {
                     stack.push((id, 1));
                     stack.push((c, 0));
-                }
-                Op::Fma(a, b, c) => {
+                },
+                Op::Fma(a, b, c) => with alloc = storage.handle() {
                     stack.push((id, 1));
                     stack.push((c, 0));
                     stack.push((b, 0));
                     stack.push((a, 0));
-                }
+                },
             }
             continue;
         }
@@ -244,8 +245,10 @@ pub fn eval_dual<A: Allocator + Copy>(
                         *slot = Some(hit);
                     }
                 } else {
-                    stack.push((id, 2));
-                    stack.push((branch, 0));
+                    with alloc = storage.handle() {
+                        stack.push((id, 2));
+                        stack.push((branch, 0));
+                    }
                 }
                 continue;
             }
@@ -334,7 +337,7 @@ fn forward<A: Allocator + Copy>(
     seed: impl Fn(&mut ExprGraph<A>, VarId) -> ExprId,
 ) -> Result<ExprId, AlgebraError> {
     let n = g.root_len(root)?;
-    let mut cache: OwnVec<Option<ExprId>, A> = filled_table(n, None, g.alloc())?;
+    let mut cache = filled_table::<Option<ExprId>, _>(n, None, g.alloc())?;
     let zero = g.lit(0.0);
     let get_d = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
         cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(zero)
@@ -342,8 +345,9 @@ fn forward<A: Allocator + Copy>(
     let add_terms = |g: &mut ExprGraph<A>, a: ExprId, b: ExprId| {
         if a == zero { b } else if b == zero { a } else { g.add(a, b) }
     };
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, false));
+    let storage = Erased::new(g.alloc());
+    let mut stack = crate::scratch::<(ExprId, bool), _>(g.alloc());
+    with alloc = storage.handle() { stack.push((root, false)); }
     while let Some((id, ready)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if cache.get(idx).copied().flatten().is_some() {
@@ -361,29 +365,29 @@ fn forward<A: Allocator + Copy>(
                 | Op::Ln(u)
                 | Op::Sqrt(u)
                 | Op::Tanh(u)
-                | Op::Abs(u) => {
+                | Op::Abs(u) => with alloc = storage.handle() {
                     stack.push((id, true));
                     stack.push((u, false));
                     continue;
-                }
+                },
                 Op::Add(u, v)
                 | Op::Sub(u, v)
                 | Op::Mul(u, v)
                 | Op::Div(u, v)
                 | Op::Select(_, u, v)
-                | Op::Pow(u, v) => {
+                | Op::Pow(u, v) => with alloc = storage.handle() {
                     stack.push((id, true));
                     stack.push((v, false));
                     stack.push((u, false));
                     continue;
-                }
-                Op::Fma(a, b, c) => {
+                },
+                Op::Fma(a, b, c) => with alloc = storage.handle() {
                     stack.push((id, true));
                     stack.push((c, false));
                     stack.push((b, false));
                     stack.push((a, false));
                     continue;
-                }
+                },
             }
         }
         let out = match op {
@@ -589,17 +593,33 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     vars: &[VarId],
     plant: AlgebraPlant,
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
+    g.node(root)?;
+    let mut out = OwnVec::with_capacity_in(vars.len().min(crate::INITIAL_CAPACITY), g.alloc());
+    reverse_into(g, root, vars, plant, |d| {
+        out.push(d);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn reverse_into<A: Allocator + Copy>(
+    g: &mut ExprGraph<A>,
+    root: ExprId,
+    vars: &[VarId],
+    plant: AlgebraPlant,
+    mut emit: impl FnMut(ExprId) -> Result<(), AlgebraError>,
+) -> Result<(), AlgebraError> {
     let n = g.root_len(root)?;
     // 1. Collect reachable nodes in post-order (children always precede parents).
-    let mut visited: OwnVec<bool, A> = filled_table(n, false, g.alloc())?;
-    let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
+    let mut visited = filled_table(n, false, g.alloc())?;
+    let mut order = crate::scratch::<ExprId, _>(g.alloc());
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
     // 2. Initialize symbolic adjoint table over the original nodes `[0..n)`.
     // Store a path predicate alongside each adjoint. A numerically zero adjoint
     // alone cannot mask an inactive branch's singular local derivative.
     type Adjoint = Option<(ExprId, ExprId)>;
-    let mut adj: OwnVec<Adjoint, A> = filled_table(n, None, g.alloc())?;
+    let mut adj = filled_table::<Adjoint, _>(n, None, g.alloc())?;
     let always = g.lit(1.0);
     let zero = g.lit(0.0);
     if let Some(slot) = adj.get_mut(u32_to_usize(root.0)) {
@@ -746,27 +766,27 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     }
 
     // 4. Read off each requested variable's accumulated symbolic adjoint.
-    let mut out = OwnVec::with_capacity_in(vars.len().min(crate::INITIAL_CAPACITY), g.alloc());
     for &v in vars {
         let var_node = g.intern(Op::Var(v));
         let deriv = adj.get(u32_to_usize(var_node.0)).copied().flatten().map_or(zero, |(d, _)| d);
-        out.push(deriv);
+        emit(deriv)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(super) fn collect_reachable_postorder<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
-    visited: &mut OwnVec<bool, A>,
-    order: &mut OwnVec<ExprId, A>,
+    visited: &mut [bool],
+    order: &mut cap::Vec<ExprId>,
 ) -> Result<(), AlgebraError> {
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, false));
+    let storage = Erased::new(g.alloc());
+    let mut stack = crate::scratch::<(ExprId, bool), _>(g.alloc());
+    with alloc = storage.handle() { stack.push((root, false)); }
     while let Some((id, expanded)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if expanded {
-            order.push(id);
+            with alloc = storage.handle() { order.push(id); }
             continue;
         }
         if visited.get(idx).copied().unwrap_or(true) {
@@ -775,7 +795,7 @@ pub(super) fn collect_reachable_postorder<A: Allocator + Copy>(
         if let Some(slot) = visited.get_mut(idx) {
             *slot = true;
         }
-        stack.push((id, true));
+        with alloc = storage.handle() { stack.push((id, true)); }
         match g.node(id)? {
             Op::Const(_) | Op::Var(_) => {}
             Op::Neg(a)
@@ -786,16 +806,20 @@ pub(super) fn collect_reachable_postorder<A: Allocator + Copy>(
             | Op::Ln(a)
             | Op::Sqrt(a)
             | Op::Tanh(a)
-            | Op::Abs(a) => stack.push((a, false)),
-            Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
+            | Op::Abs(a) => with alloc = storage.handle() { stack.push((a, false)) },
+            Op::Add(a, b)
+            | Op::Sub(a, b)
+            | Op::Mul(a, b)
+            | Op::Div(a, b)
+            | Op::Pow(a, b) => with alloc = storage.handle() {
                 stack.push((b, false));
                 stack.push((a, false));
-            }
-            Op::Select(c, t, e) | Op::Fma(c, t, e) => {
+            },
+            Op::Select(c, t, e) | Op::Fma(c, t, e) => with alloc = storage.handle() {
                 stack.push((e, false));
                 stack.push((t, false));
                 stack.push((c, false));
-            }
+            },
         }
     }
     Ok(())
@@ -816,16 +840,19 @@ pub fn jacobian<A: Allocator + Copy>(
     let cells = outputs.len().checked_mul(vars.len())
         .filter(|&count| count <= limit)
         .ok_or(AlgebraError::SaturationBoundHit { limit })?;
-    let mut out = OwnVec::try_with_capacity_in(cells.min(crate::INITIAL_CAPACITY), g.alloc())
-        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    let Ok(mut out) = OwnVec::try_with_capacity_in(cells.min(crate::INITIAL_CAPACITY), g.alloc()) else {
+        return Err(AlgebraError::SaturationBoundHit { limit });
+    };
     if cells == 0 {
         return Ok(out);
     }
     for &f in outputs {
-        let row = grad_reverse(g, f, vars)?;
-        for &d in row.iter() {
-            out.try_push(d).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
-        }
+        reverse_into(g, f, vars, AlgebraPlant::None, |d| {
+            let Ok(()) = out.try_push(d) else {
+                return Err(AlgebraError::SaturationBoundHit { limit });
+            };
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -837,7 +864,14 @@ pub fn hessian<A: Allocator + Copy>(
     root: ExprId,
     vars: &[VarId],
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    let first = grad_reverse(g, root, vars)?;
+    g.node(root)?;
+    let storage = Erased::new(g.alloc());
+    let mut first = crate::scratch::<ExprId, _>(g.alloc());
+    with alloc = storage.handle() { first.reserve_exact(vars.len().min(crate::INITIAL_CAPACITY)); }
+    reverse_into(g, root, vars, AlgebraPlant::None, |d| {
+        with alloc = storage.handle() { first.push(d); }
+        Ok(())
+    })?;
     jacobian(g, &first, vars)
 }
 
@@ -888,11 +922,11 @@ pub fn active_vars<A: Allocator + Copy>(
     if nvars > limit {
         return Err(AlgebraError::SaturationBoundHit { limit });
     }
-    let mut visited: OwnVec<bool, A> = filled_table(n, false, g.alloc())?;
-    let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
+    let mut visited = filled_table(n, false, g.alloc())?;
+    let mut order = crate::scratch::<ExprId, _>(g.alloc());
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
-    let mut active = filled_table(nvars, false, g.alloc())?;
+    let mut active = crate::output_table(nvars, false, g.alloc())?;
     for &id in order.iter() {
         let Op::Var(v) = g.node(id)? else { continue };
         if let Some(slot) = active.get_mut(u32_to_usize(v.0)) {
@@ -919,7 +953,8 @@ pub fn taylor<A: Allocator + Copy>(
     let mut sum = g.substitute(deriv, wrt, center)?;
     // Horner form uses dx/k at each level instead of materializing k!
     // (infinite from 171 onward) and dx^k separately.
-    let mut lower = OwnVec::new_in(g.alloc());
+    let storage = Erased::new(g.alloc());
+    let mut lower = crate::scratch(g.alloc());
     for k in 1..=order {
         charge(g.root_len(deriv)?)?;
         deriv = diff(g, deriv, wrt)?;
@@ -927,7 +962,7 @@ pub fn taylor<A: Allocator + Copy>(
             break;
         }
         charge(g.root_len(deriv)?)?;
-        lower.push((k, sum));
+        with alloc = storage.handle() { lower.push((k, sum)); }
         sum = g.substitute(deriv, wrt, center)?;
     }
     while let Some((k, at_c)) = lower.pop() {

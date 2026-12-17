@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, Int as _, String, Vec, format_in};
+use blaze_own::{Alloc, Int as _, LinearGuard, String, Vec, cap, format_in};
 
 use crate::{
     Duplicates, Expected, FromTabError, KeyOrder, Limits, ReadError, Style, TableMode, What, WriteError, WriteOptions,
@@ -306,28 +306,30 @@ blaze_data::fields!(for<A> Diagnostic<A> { kind, file, line, col, message; code,
 #[test]
 fn typed_api_round_trip_and_strict_errors() {
     let a = heap();
-    let mut list = Vec::new_in(a);
-    list.push(Diagnostic {
-        kind: String::from_str_in("error", a),
-        file: String::from_str_in("src/lib.rs", a),
-        line: 42,
-        col: 9,
-        message: String::from_str_in("mismatched types", a),
-        code: Some(String::from_str_in("E0308", a)),
-        suggestion: None,
-    });
-    list.push(Diagnostic {
-        kind: String::from_str_in("warning", a),
-        file: String::from_str_in("src/read.rs", a),
-        line: 108,
-        col: 5,
-        message: String::from_str_in("unused variable", a),
-        code: None,
-        suggestion: Some(String::from_str_in("prefix with `_`", a)),
-    });
+    let mut list = LinearGuard::new(cap::Vec::new(), move |list| list.drop_with_fn(&a, drop));
+    with alloc = a {
+        list.push(Diagnostic {
+            kind: String::from_str_in("error", a),
+            file: String::from_str_in("src/lib.rs", a),
+            line: 42,
+            col: 9,
+            message: String::from_str_in("mismatched types", a),
+            code: Some(String::from_str_in("E0308", a)),
+            suggestion: None,
+        });
+        list.push(Diagnostic {
+            kind: String::from_str_in("warning", a),
+            file: String::from_str_in("src/read.rs", a),
+            line: 108,
+            col: 5,
+            message: String::from_str_in("unused variable", a),
+            code: None,
+            suggestion: Some(String::from_str_in("prefix with `_`", a)),
+        });
+    };
 
-    let compact = write_typed(&list, a).unwrap();
-    let pretty = write_typed_pretty(&list, a).unwrap();
+    let compact = write_typed(list.as_slice(), a).unwrap();
+    let pretty = write_typed_pretty(list.as_slice(), a).unwrap();
     assert!(compact.as_str().starts_with("[["));
     assert!(pretty.as_str().contains('\n'));
 

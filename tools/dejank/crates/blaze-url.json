@@ -67,6 +67,15 @@
         "crates/blaze-url/src/host.rs",
         "crates/blaze-url/src/url.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Handle diagnostic write refusals and host and authority errors explicitly. Generate test strings directly and check port narrowing.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs",
+        "crates/blaze-url/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -82,6 +91,7 @@
     "Wave 4 H234 static audit. Authority splits respect UTF-8 boundaries. Percent escapes are validated and preserved as written. Workspace signatures match.",
     "H260 static review found no listed Stage-0 incompatibilities. Raw targets preserve dot segments and validated escapes. Opaque schemes remain subject to caller policy. Added inline regressions without running builds or tests.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static review. check_literal still panics on invalid input to enforce host! literal validation."
+    "H330 static review. check_literal still panics on invalid input to enforce host! literal validation.",
+    "H376 static review only. No stored-allocator vectors or blaze-std dependency. Added coverage for full diagnostic length after overflow."
   ]
 }

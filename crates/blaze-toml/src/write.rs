@@ -10,7 +10,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Map, Order, Step, Value, Visit, Walk, write_step};
-use blaze_own::{String, Vec};
+use blaze_own::{Alloc, Erased, LinearGuard, String, cap::Vec};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// How [`write_document`] lays a document out.
@@ -421,13 +421,16 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
     out: &mut String<B>,
     options: DocumentOptions,
 ) -> Result<(), WriteError<B>> {
-    let scratch = out.allocator().clone();
-    let mut steps: Vec<Step<'_>, B> = Vec::new_in(scratch.clone());
-    let mut stack = Vec::new_in(scratch);
+    let erased = Erased::new(out.allocator().clone());
+    let scratch = erased.handle();
+    let mut steps = LinearGuard::new(Vec::<Step<'_>>::new(), move |v| v.drop_with_fn(scratch, drop));
+    let mut stack = LinearGuard::new(Vec::new(), move |v| v.drop_with_fn(scratch, drop));
     let root = Path { depth: 0 };
-    plain(map, root, out, options, &mut steps)?;
-    stack.push(Table { map, path: root, next: 0, element: 0, steps: 0 });
-    while let Some(top) = stack.last_mut() {
+    with alloc = scratch {
+        plain(map, root, out, options, &mut steps)?;
+        stack.push(Table { map, path: root, next: 0, element: 0, steps: 0 });
+    }
+    while let Some(top) = stack.as_mut_slice().last_mut() {
         let table = *top;
         let Some((key, value)) = table.map.entry_at(table.next) else {
             stack.pop();
@@ -456,7 +459,7 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
             },
         };
         steps.truncate(table.steps);
-        steps.push(Step::Key(key));
+        with alloc = scratch { steps.push(Step::Key(key)); }
         let header_due = match array {
             true => true,
             false => {
@@ -466,11 +469,13 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
         if header_due {
             header(out, steps.as_slice(), array);
         }
-        if array {
-            steps.push(Step::Index(table.element));
+        with alloc = scratch {
+            if array {
+                steps.push(Step::Index(table.element));
+            }
+            plain(child, path, out, options, &mut steps)?;
+            stack.push(Table { map: child, path, next: 0, element: 0, steps: steps.len() });
         }
-        plain(child, path, out, options, &mut steps)?;
-        stack.push(Table { map: child, path, next: 0, element: 0, steps: steps.len() });
     }
     Ok(())
 }
@@ -501,8 +506,8 @@ fn plain<'v, A: Allocator, B: Allocator + Clone>(
     path: Path,
     out: &mut String<B>,
     options: DocumentOptions,
-    steps: &mut Vec<Step<'v>, B>,
-) -> Result<(), WriteError<B>> {
+    steps: &mut Vec<Step<'v>>,
+) -> Result<(), WriteError<B>> using alloc: Alloc<'_> {
     for (key, value) in map.iter() {
         if let Entry::Plain = entry(value, path.child(), options, 0) {
             write_key(key, out);

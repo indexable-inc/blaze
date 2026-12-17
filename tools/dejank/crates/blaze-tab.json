@@ -66,6 +66,16 @@
         "crates/blaze-tab/src/read.rs",
         "crates/blaze-tab/src/write.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Move five internal vectors to cap::Vec while preserving Value and typed decoding APIs.",
+      "mechanism": "Share header storage across parser frames. Drop parser buffers and writer cells with their owners and guard the writer stack, cell construction and typed test input.",
+      "files": [
+        "crates/blaze-tab/src/read.rs",
+        "crates/blaze-tab/src/write.rs",
+        "crates/blaze-tab/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -81,6 +91,7 @@
     "Wave 4 H234 static audit. UTF-8 and surrogate checks, canonical NaN, signed infinities, negative zero, i64::MIN and deterministic map order match the TAB contract. Workspace signatures match.",
     "H260 source-only audit found no listed Stage-0 incompatibilities or production changes needed for table boundaries, arity, escaping or ordering. No builds or tests run.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static audit. Checked sparse row ordering, numeric scratch space and UTF-8 escaping."
+    "H330 static audit. Checked sparse row ordering, numeric scratch space and UTF-8 escaping.",
+    "H376 static review covered nested table ranges and early returns. Remaining stored vectors belong to blaze-data payloads and FromValue output. No blaze-std dependency."
   ]
 }

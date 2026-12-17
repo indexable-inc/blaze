@@ -12,9 +12,9 @@ use blaze_cbor::Limits as CborLimits;
 use blaze_data::{Int, Map, Value};
 use blaze_ids::ContentId;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Erased, String as OwnString, Vec as OwnVec};
 
-use crate::StateError;
+use crate::{StateError, push_scratch, scratch};
 use crate::diff::{AutoOp, AutoPlan, BreakingDelta, MigrationPromptSpec, WideningCast};
 use crate::plant::StatePlant;
 use crate::root::{
@@ -145,8 +145,9 @@ fn apply_auto_op<A: Allocator + Copy>(
                         "source field missing during copy",
                     ));
                 };
-                map.insert_new(OwnString::try_from_str_in(dst_name.as_str(), alloc)?, val)
-                    .map_err(|_| StateError::migration_failed(dst_name.as_str(), "target occupied"))?;
+                if map.insert_new(OwnString::try_from_str_in(dst_name.as_str(), alloc)?, val).is_err() {
+                    return Err(StateError::migration_failed(dst_name.as_str(), "target occupied"));
+                }
             }
             *applied_ops += 1;
             Ok(())
@@ -162,18 +163,20 @@ fn apply_auto_op<A: Allocator + Copy>(
             if let Some(cast) = widen {
                 apply_widening_cast(&mut val, *cast, to.as_str(), alloc)?;
             }
-            map.insert_new(OwnString::try_from_str_in(to.as_str(), alloc)?, val)
-                .map_err(|_| StateError::migration_failed(to.as_str(), "target occupied"))?;
+            if map.insert_new(OwnString::try_from_str_in(to.as_str(), alloc)?, val).is_err() {
+                return Err(StateError::migration_failed(to.as_str(), "target occupied"));
+            }
             *applied_ops += 1;
             Ok(())
         }
         AutoOp::InsertDefault { path, name, value } => {
             let map = navigate_map_mut(root, path.as_str())?;
-            map.insert_new(
+            if map.insert_new(
                 OwnString::try_from_str_in(name.as_str(), alloc)?,
                 value.copy_in(alloc),
-            )
-            .map_err(|_| StateError::migration_failed(name.as_str(), "default target occupied"))?;
+            ).is_err() {
+                return Err(StateError::migration_failed(name.as_str(), "default target occupied"));
+            }
             *applied_ops += 1;
             Ok(())
         }
@@ -184,9 +187,10 @@ fn apply_auto_op<A: Allocator + Copy>(
             })?;
             if *preserve_in_unknown && !plant.has(StatePlant::SkipUnknownPreserve) {
                 let dst_unknown = ensure_unknown_map_mut(preserved_unknown, path.as_str(), alloc)?;
-                dst_unknown
-                    .insert_new(OwnString::try_from_str_in(name.as_str(), alloc)?, removed)
-                    .map_err(|_| StateError::migration_failed(name.as_str(), "archive slot occupied"))?;
+                if dst_unknown
+                    .insert_new(OwnString::try_from_str_in(name.as_str(), alloc)?, removed).is_err() {
+                    return Err(StateError::migration_failed(name.as_str(), "archive slot occupied"));
+                }
                 *preserved_unknown_count += 1;
             }
             *applied_ops += 1;
@@ -275,7 +279,9 @@ fn widen_at_path<A: Allocator + Copy>(
 ) -> Result<(), StateError> {
     // A path from a verified schema fits within this bound, including the root field.
     const MAX_SEGMENTS: usize = CborLimits::SHIPPED.most_depth;
-    let mut segments: OwnVec<&str, A> = OwnVec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let storage = erased.handle();
+    let mut segments = scratch(storage);
     for raw in path.split('.') {
         if raw.is_empty() {
             continue;
@@ -289,10 +295,10 @@ fn widen_at_path<A: Allocator + Copy>(
             return Err(StateError::WalkLimitExceeded { limit: MAX_SEGMENTS });
         }
         if !prefix.is_empty() {
-            segments.try_push(prefix).map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut segments, prefix)?;
         }
         for _ in 0..selectors {
-            segments.try_push("[*]").map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut segments, "[*]")?;
         }
     }
 
@@ -302,20 +308,20 @@ fn widen_at_path<A: Allocator + Copy>(
         List(core::slice::IterMut<'a, Value<A>>),
         Map(I),
     }
-    let mut work = OwnVec::new_in(alloc);
-    work.try_push((Work::Node(root), 0usize)).map_err(|r| StateError::Alloc(r.why))?;
+    let mut work = scratch(storage);
+    push_scratch(storage, &mut work, (Work::Node(root), 0usize))?;
 
     while let Some((task, idx)) = work.pop() {
         let node: &mut Value<A> = match task {
             Work::Node(node) => node,
             Work::List(mut items) => {
                 let Some(item) = items.next() else { continue };
-                work.try_push((Work::List(items), idx)).map_err(|r| StateError::Alloc(r.why))?;
+                push_scratch(storage, &mut work, (Work::List(items), idx))?;
                 item
             }
             Work::Map(mut entries) => {
                 let Some((_, item)) = Iterator::next(&mut entries) else { continue };
-                work.try_push((Work::Map(entries), idx)).map_err(|r| StateError::Alloc(r.why))?;
+                push_scratch(storage, &mut work, (Work::Map(entries), idx))?;
                 item
             }
         };
@@ -325,20 +331,18 @@ fn widen_at_path<A: Allocator + Copy>(
         };
         if seg == "?" {
             if !node.is_null() {
-                work.try_push((Work::Node(node), idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
+                push_scratch(storage, &mut work, (Work::Node(node), idx + 1))?;
             }
         } else if seg == "[*]" {
             let Some(list) = node.as_list_mut() else {
                 return Err(StateError::migration_failed(path, "expected list for [*] widening"));
             };
-            work.try_push((Work::List(list.as_mut_slice().iter_mut()), idx + 1))
-                .map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut work, (Work::List(list.as_mut_slice().iter_mut()), idx + 1))?;
         } else if seg == "*" {
             let Some(map) = node.as_map_mut() else {
                 return Err(StateError::migration_failed(path, "expected map for .* widening"));
             };
-            work.try_push((Work::Map(map.values_mut()), idx + 1))
-                .map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut work, (Work::Map(map.values_mut()), idx + 1))?;
         } else {
             let Some(map) = node.as_map_mut() else {
                 return Err(StateError::migration_failed(path, "expected map while navigating path"));
@@ -346,7 +350,7 @@ fn widen_at_path<A: Allocator + Copy>(
             let Some(child) = map.get_mut(seg) else {
                 return Err(StateError::migration_failed(path, "missing field for widening"));
             };
-            work.try_push((Work::Node(child), idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut work, (Work::Node(child), idx + 1))?;
         }
     }
     Ok(())
@@ -568,7 +572,9 @@ fn truncate_sample_value<A: Allocator + Copy>(
     max_rows: usize,
     alloc: A,
 ) -> Result<Value<A>, StateError> {
-    let mut stack: OwnVec<SampleFrame<'_, A>, A> = OwnVec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let storage = erased.handle();
+    let mut stack = scratch(storage);
     let mut pending: Option<&Value<A>> = Some(value);
     let mut finished: Option<Value<A>> = None;
 
@@ -589,24 +595,20 @@ fn truncate_sample_value<A: Allocator + Copy>(
                 }
                 Value::List(items) => {
                     let take = items.len().min(max_rows);
-                    stack
-                        .try_push(SampleFrame::List {
-                            src: items.as_slice(),
-                            next: 0,
-                            out: OwnVec::try_with_capacity_in(take.min(64), alloc)?,
-                            limit: take,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, SampleFrame::List {
+                        src: items.as_slice(),
+                        next: 0,
+                        out: OwnVec::try_with_capacity_in(take.min(64), alloc)?,
+                        limit: take,
+                    })?;
                 }
                 Value::Map(map) => {
-                    stack
-                        .try_push(SampleFrame::Map {
-                            src: map,
-                            next: 0,
-                            out: Map::with_capacity_in(map.len().min(64), alloc),
-                            cur_key: None,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    push_scratch(storage, &mut stack, SampleFrame::Map {
+                        src: map,
+                        next: 0,
+                        out: Map::with_capacity_in(map.len().min(64), alloc),
+                        cur_key: None,
+                    })?;
                 }
             }
         }

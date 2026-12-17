@@ -5,7 +5,7 @@
 use core::alloc::Allocator;
 use core::{cmp::Ordering, fmt, ops::ControlFlow};
 
-use blaze_own::{String, Vec};
+use blaze_own::{Erased, LinearGuard, String, Vec, cap};
 
 use crate::{Map, Order, Visit, Walk, map::MapCopy};
 
@@ -363,7 +363,11 @@ impl<A: Allocator> Value<A> {
 
     /// A deep copy into `alloc`, walked without recursion (its stack in `alloc` too).
     pub fn copy_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut open = Vec::new_in(alloc.clone());
+        let storage = Erased::new(&alloc);
+        let scratch = storage.handle();
+        let mut open = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<CopyFrame<'_, A, B>>| {
+            v.drop_with_fn(scratch, drop);
+        });
         let mut next = self;
         // Each frame owns the copied prefix and the continuation for its pending child.
         'descend: loop {
@@ -381,7 +385,7 @@ impl<A: Allocator> Value<A> {
                 Value::List(list) => {
                     let out = Vec::with_capacity_in(list.len(), alloc.clone());
                     if let Some((first, rest)) = list.as_slice().split_first() {
-                        open.push(CopyFrame::List(rest, out));
+                        with alloc = scratch { open.push(CopyFrame::List(rest, out)); }
                         next = first;
                         continue;
                     }
@@ -389,7 +393,7 @@ impl<A: Allocator> Value<A> {
                 }
                 Value::Map(map) => match MapCopy::new_in(map, alloc.clone()).next_entry() {
                     ControlFlow::Continue((prefix, key, child)) => {
-                        open.push(CopyFrame::Map(prefix, key));
+                        with alloc = scratch { open.push(CopyFrame::Map(prefix, key)); }
                         next = child;
                         continue;
                     }
@@ -402,7 +406,7 @@ impl<A: Allocator> Value<A> {
                     Some(CopyFrame::List(rest, mut list)) => {
                         list.push(value);
                         if let Some((child, tail)) = rest.split_first() {
-                            open.push(CopyFrame::List(tail, list));
+                            with alloc = scratch { open.push(CopyFrame::List(tail, list)); }
                             next = child;
                             continue 'descend;
                         }
@@ -412,7 +416,7 @@ impl<A: Allocator> Value<A> {
                         prefix.push(key, value);
                         match prefix.next_entry() {
                             ControlFlow::Continue((prefix, key, child)) => {
-                                open.push(CopyFrame::Map(prefix, key));
+                                with alloc = scratch { open.push(CopyFrame::Map(prefix, key)); }
                                 next = child;
                                 continue 'descend;
                             }

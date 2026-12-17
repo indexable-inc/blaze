@@ -321,7 +321,10 @@ impl fmt::Display for Hex<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut piece = [0u8; 64];
         for chunk in self.0.chunks(32) {
-            f.write_str(encode_into(chunk, &mut piece).map_err(|_| fmt::Error)?)?;
+            let Ok(encoded) = encode_into(chunk, &mut piece) else {
+                return Err(fmt::Error);
+            };
+            f.write_str(encoded)?;
         }
         Ok(())
     }

@@ -43,6 +43,19 @@
         "crates/blaze-zstd/src/huffman.rs",
         "crates/blaze-zstd/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Migrate seven codec fields and five test buffers to cap::Vec and eliminate two FSE scratch vectors.",
+      "mechanism": "Use owner teardown and guarded test buffers, write weights into the Huffman payload, preserve typed read failures and compare hostile frame sizes with successful decodes. Keep stored vectors required by public APIs and blaze-own codec kernels. Static review only.",
+      "files": [
+        "crates/blaze-zstd/src/decode.rs",
+        "crates/blaze-zstd/src/dict.rs",
+        "crates/blaze-zstd/src/encode.rs",
+        "crates/blaze-zstd/src/fse.rs",
+        "crates/blaze-zstd/src/huffman.rs",
+        "crates/blaze-zstd/src/tests.rs"
+      ]
     }
   ],
   "open": [],

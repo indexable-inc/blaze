@@ -33,6 +33,15 @@
       "files": [
         "crates/blaze-hex/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Handle hex formatting errors explicitly.",
+      "mechanism": "Return fmt::Error if the chunk exceeds the output buffer and propagate formatter writes directly.",
+      "files": [
+        "crates/blaze-hex/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -47,6 +56,7 @@
     "H234 static review found no hex round-trip or workspace signature mismatch. Lowercase SIMD and uppercase scalar paths retain their digit order.",
     "H260 static review found no listed Stage-0 incompatibilities. Decoders reject odd lengths and invalid digits, and the default encoder uses lowercase for vector blocks and scalar tails. Added unit cases for non-ASCII bytes at both digit offsets. No tests run.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static review. encode_array and encode_array_str enforce their documented OUT == 2 * N contract at compile time. SIMD reads only complete chunks of 16 bytes."
+    "H330 static review. encode_array and encode_array_str enforce their documented OUT == 2 * N contract at compile time. SIMD reads only complete chunks of 16 bytes.",
+    "H376 static review only. The decode_in buffer is the public return value. No blaze-std dependency."
   ]
 }

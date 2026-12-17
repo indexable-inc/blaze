@@ -10,7 +10,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{AllocFailure, CloneIn, Vec as OwnVec};
+use blaze_own::{AllocFailure, CloneIn, Erased, cap, replace_linear};
 
 use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, expr_cost, u32_to_usize};
 
@@ -155,7 +155,7 @@ impl Rat {
         let num = if negative && mag == i128::MIN.unsigned_abs() {
             i128::MIN
         } else {
-            let n = i128::try_from(mag).map_err(|_| PolyError::Overflow)?;
+            let Ok(n) = i128::try_from(mag) else { return Err(PolyError::Overflow) };
             if negative { -n } else { n }
         };
         Ok(Self { num, den })
@@ -349,17 +349,25 @@ impl fmt::Display for Rat {
 }
 
 /// Canonical sparse monomial `x_0^e_0 * x_1^e_1 * ...`, sorted by ascending [`VarId`] with all
-/// exponents strictly positive. Uses [`blaze_own::CloneIn`] instead of storing a redundant
-/// allocator field beside its inner `Vec`.
+/// exponents strictly positive. The monomial owns the allocator used to release its powers.
 pub struct Monomial<A: Allocator + Copy> {
-    powers: OwnVec<(VarId, u32), A>,
+    powers: cap::Vec<(VarId, u32)>,
+    alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for Monomial<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.powers, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy, B: Allocator + Copy> CloneIn<B> for Monomial<A> {
     type In = Monomial<B>;
 
     fn try_clone_in(&self, alloc: B) -> Result<Monomial<B>, AllocFailure> {
-        Ok(Monomial { powers: self.powers.try_clone_in(alloc)? })
+        let storage = Erased::new(alloc);
+        let powers = with alloc = storage.handle() { self.powers.try_clone_in()? };
+        Ok(Monomial { powers, alloc })
     }
 }
 
@@ -373,15 +381,16 @@ impl<A: Allocator + Copy> Eq for Monomial<A> {}
 
 impl<A: Allocator + Copy> Monomial<A> {
     pub fn one_in(alloc: A) -> Self {
-        Self { powers: OwnVec::new_in(alloc) }
+        Self { powers: cap::Vec::new(), alloc }
     }
 
     pub fn var_in(var: VarId, exp: u32, alloc: A) -> Self {
-        let mut powers = OwnVec::new_in(alloc);
+        let mut out = Self::one_in(alloc);
         if exp > 0 {
-            powers.push((var, exp));
+            let storage = Erased::new(alloc);
+            with alloc = storage.handle() { out.powers.push((var, exp)); }
         }
-        Self { powers }
+        out
     }
 
     #[inline]
@@ -433,60 +442,68 @@ impl<A: Allocator + Copy> Monomial<A> {
     }
 
     pub fn mul_in<B: Allocator + Copy>(&self, other: &Self, alloc: B) -> Result<Monomial<B>, PolyError> {
-        let mut out = OwnVec::with_capacity_in(self.powers.len() + other.powers.len(), alloc);
-        let a = self.powers.as_slice();
-        let b = other.powers.as_slice();
-        let (mut i, mut j) = (0, 0);
-        let mut total_deg = 0u32;
-        while let (Some(&(va, ea)), Some(&(vb, eb))) = (a.get(i), b.get(j)) {
-            match va.cmp(&vb) {
-                Ordering::Less => {
-                    total_deg = total_deg.saturating_add(ea);
-                    out.push((va, ea));
-                    i += 1;
-                }
-                Ordering::Greater => {
-                    total_deg = total_deg.saturating_add(eb);
-                    out.push((vb, eb));
-                    j += 1;
-                }
-                Ordering::Equal => {
-                    let e = ea.saturating_add(eb);
-                    total_deg = total_deg.saturating_add(e);
-                    out.push((va, e));
-                    i += 1;
-                    j += 1;
+        let mut out = Monomial::one_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.powers.reserve_exact(self.powers.len() + other.powers.len());
+            let a = self.powers.as_slice();
+            let b = other.powers.as_slice();
+            let (mut i, mut j) = (0, 0);
+            let mut total_deg = 0u32;
+            while let (Some(&(va, ea)), Some(&(vb, eb))) = (a.get(i), b.get(j)) {
+                match va.cmp(&vb) {
+                    Ordering::Less => {
+                        total_deg = total_deg.saturating_add(ea);
+                        out.powers.push((va, ea));
+                        i += 1;
+                    }
+                    Ordering::Greater => {
+                        total_deg = total_deg.saturating_add(eb);
+                        out.powers.push((vb, eb));
+                        j += 1;
+                    }
+                    Ordering::Equal => {
+                        let e = ea.saturating_add(eb);
+                        total_deg = total_deg.saturating_add(e);
+                        out.powers.push((va, e));
+                        i += 1;
+                        j += 1;
+                    }
                 }
             }
+            for &(va, ea) in a.get(i..).unwrap_or(&[]) {
+                total_deg = total_deg.saturating_add(ea);
+                out.powers.push((va, ea));
+            }
+            for &(vb, eb) in b.get(j..).unwrap_or(&[]) {
+                total_deg = total_deg.saturating_add(eb);
+                out.powers.push((vb, eb));
+            }
+            if total_deg > MAX_POLY_DEGREE {
+                return Err(PolyError::DegreeLimitExceeded { degree: total_deg, limit: MAX_POLY_DEGREE });
+            }
         }
-        for &(va, ea) in a.get(i..).unwrap_or(&[]) {
-            total_deg = total_deg.saturating_add(ea);
-            out.push((va, ea));
-        }
-        for &(vb, eb) in b.get(j..).unwrap_or(&[]) {
-            total_deg = total_deg.saturating_add(eb);
-            out.push((vb, eb));
-        }
-        if total_deg > MAX_POLY_DEGREE {
-            return Err(PolyError::DegreeLimitExceeded { degree: total_deg, limit: MAX_POLY_DEGREE });
-        }
-        Ok(Monomial { powers: out })
+        Ok(out)
     }
 
     fn without_one_power_in<B: Allocator + Copy>(&self, var: VarId, alloc: B) -> Option<(u32, Monomial<B>)> {
         let mut found = None;
-        let mut out = OwnVec::with_capacity_in(self.powers.len(), alloc);
-        for &(v, e) in self.powers.iter() {
-            if v == var {
-                found = Some(e);
-                if e > 1 {
-                    out.push((v, e - 1));
+        let mut out = Monomial::one_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.powers.reserve_exact(self.powers.len());
+            for &(v, e) in self.powers.iter() {
+                if v == var {
+                    found = Some(e);
+                    if e > 1 {
+                        out.powers.push((v, e - 1));
+                    }
+                } else {
+                    out.powers.push((v, e));
                 }
-            } else {
-                out.push((v, e));
             }
         }
-        found.map(|e| (e, Monomial { powers: out }))
+        found.map(|e| (e, out))
     }
 }
 
@@ -496,19 +513,29 @@ impl<A: Allocator + Copy> Monomial<A> {
 /// a strictly nonzero [`Rat`] coefficient. Implements [`CloneIn`] for cross-allocator cloning
 /// (e.g. from a scratch frame into a persistent arena).
 pub struct Poly<A: Allocator + Copy> {
-    terms: OwnVec<(Monomial<A>, Rat), A>,
+    terms: cap::Vec<(Monomial<A>, Rat)>,
     alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for Poly<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.terms, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy, B: Allocator + Copy> CloneIn<B> for Poly<A> {
     type In = Poly<B>;
 
     fn try_clone_in(&self, alloc: B) -> Result<Poly<B>, AllocFailure> {
-        let mut terms = OwnVec::try_with_capacity_in(self.terms.len(), alloc)?;
-        for (m, c) in self.terms.iter() {
-            terms.try_push((m.try_clone_in(alloc)?, *c)).map_err(|r| r.why)?;
+        let mut out = Poly::zero_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.terms.try_reserve_exact(self.terms.len())?;
+            for (m, c) in self.terms.iter() {
+                out.terms.try_push((m.try_clone_in(out.alloc)?, *c)).map_err(|r| r.why)?;
+            }
         }
-        Ok(Poly { terms, alloc })
+        Ok(out)
     }
 }
 
@@ -528,21 +555,25 @@ impl<A: Allocator + Copy> Eq for Poly<A> {}
 
 impl<A: Allocator + Copy> Poly<A> {
     pub fn zero_in(alloc: A) -> Self {
-        Self { terms: OwnVec::new_in(alloc), alloc }
+        Self { terms: cap::Vec::new(), alloc }
     }
 
     pub fn constant_in(c: Rat, alloc: A) -> Self {
-        let mut terms = OwnVec::new_in(alloc);
+        let mut out = Self::zero_in(alloc);
         if !c.is_zero() {
-            terms.push((Monomial::one_in(alloc), c));
+            let storage = Erased::new(alloc);
+            with alloc = storage.handle() { out.terms.push((Monomial::one_in(out.alloc), c)); }
         }
-        Self { terms, alloc }
+        out
     }
 
     pub fn var_in(var: VarId, alloc: A) -> Self {
-        let mut terms = OwnVec::new_in(alloc);
-        terms.push((Monomial::var_in(var, 1, alloc), Rat::ONE));
-        Self { terms, alloc }
+        let mut out = Self::zero_in(alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            out.terms.push((Monomial::var_in(var, 1, out.alloc), Rat::ONE));
+        }
+        out
     }
 
     #[inline]
@@ -607,7 +638,7 @@ impl<A: Allocator + Copy> Poly<A> {
             if *cur_m == mono {
                 let sum = cur_c.checked_add(coeff)?;
                 if sum.is_zero() {
-                    let _ = self.terms.remove_shift(pos);
+                    drop(self.terms.remove_shift(pos));
                 } else {
                     *cur_c = sum;
                 }
@@ -620,16 +651,21 @@ impl<A: Allocator + Copy> Poly<A> {
                 limit: MAX_POLY_TERMS,
             });
         }
-        self.terms.insert_shift(pos, (mono, coeff));
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() { self.terms.insert_shift(pos, (mono, coeff)); }
         Ok(())
     }
 
     pub fn neg(&self) -> Result<Self, PolyError> {
-        let mut terms = OwnVec::with_capacity_in(self.terms.len(), self.alloc);
-        for (m, c) in self.terms.iter() {
-            terms.push((m.clone_in(self.alloc), c.checked_neg()?));
+        let mut out = Self::zero_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            out.terms.reserve_exact(self.terms.len());
+            for (m, c) in self.terms.iter() {
+                out.terms.push((m.clone_in(self.alloc), c.checked_neg()?));
+            }
         }
-        Ok(Self { terms, alloc: self.alloc })
+        Ok(out)
     }
 
     pub fn add(&self, rhs: &Self) -> Result<Self, PolyError> {
@@ -644,48 +680,56 @@ impl<A: Allocator + Copy> Poly<A> {
         // Both inputs are canonical. Merge once, counting the unconsumed left
         // suffix toward the same intermediate term budget as insertion.
         let capacity = (self.term_count() + rhs.term_count()).min(MAX_POLY_TERMS);
-        let mut terms = OwnVec::with_capacity_in(capacity, self.alloc);
-        let mut left = self.terms.as_slice();
-        for (m, c) in rhs.terms.iter() {
-            let mut lhs = Rat::ZERO;
-            while let Some(((lm, lc), tail)) = left.split_first() {
-                match lm.total_cmp(m) {
-                    Ordering::Less => break,
-                    Ordering::Greater => {
-                        terms.push((lm.clone_in(self.alloc), *lc));
-                        left = tail;
-                    }
-                    Ordering::Equal => {
-                        lhs = *lc;
-                        left = tail;
-                        break;
+        let mut out = Self::zero_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            out.terms.reserve_exact(capacity);
+            let mut left = self.terms.as_slice();
+            for (m, c) in rhs.terms.iter() {
+                let mut lhs = Rat::ZERO;
+                while let Some(((lm, lc), tail)) = left.split_first() {
+                    match lm.total_cmp(m) {
+                        Ordering::Less => break,
+                        Ordering::Greater => {
+                            out.terms.push((lm.clone_in(self.alloc), *lc));
+                            left = tail;
+                        }
+                        Ordering::Equal => {
+                            lhs = *lc;
+                            left = tail;
+                            break;
+                        }
                     }
                 }
-            }
-            let coeff = op(lhs, *c)?;
-            if !coeff.is_zero() {
-                let count = terms.len() + left.len() + 1;
-                if count > MAX_POLY_TERMS {
-                    return Err(PolyError::TermLimitExceeded { terms: count, limit: MAX_POLY_TERMS });
+                let coeff = op(lhs, *c)?;
+                if !coeff.is_zero() {
+                    let count = out.terms.len() + left.len() + 1;
+                    if count > MAX_POLY_TERMS {
+                        return Err(PolyError::TermLimitExceeded { terms: count, limit: MAX_POLY_TERMS });
+                    }
+                    out.terms.push((m.clone_in(self.alloc), coeff));
                 }
-                terms.push((m.clone_in(self.alloc), coeff));
+            }
+            for (m, c) in left {
+                out.terms.push((m.clone_in(self.alloc), *c));
             }
         }
-        for (m, c) in left {
-            terms.push((m.clone_in(self.alloc), *c));
-        }
-        Ok(Self { terms, alloc: self.alloc })
+        Ok(out)
     }
 
     pub fn scale(&self, factor: Rat) -> Result<Self, PolyError> {
         if factor.is_zero() {
             return Ok(Self::zero_in(self.alloc));
         }
-        let mut terms = OwnVec::with_capacity_in(self.terms.len(), self.alloc);
-        for (m, c) in self.terms.iter() {
-            terms.push((m.clone_in(self.alloc), c.checked_mul(factor)?));
+        let mut out = Self::zero_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            out.terms.reserve_exact(self.terms.len());
+            for (m, c) in self.terms.iter() {
+                out.terms.push((m.clone_in(self.alloc), c.checked_mul(factor)?));
+            }
         }
-        Ok(Self { terms, alloc: self.alloc })
+        Ok(out)
     }
 
     pub fn mul(&self, rhs: &Self) -> Result<Self, PolyError> {
@@ -729,6 +773,7 @@ impl<A: Allocator + Copy> Poly<A> {
     /// Exact polynomial differentiation with [`PolyPlant`] for oracle controls.
     pub fn diff_with_plant(&self, var: VarId, plant: PolyPlant) -> Result<Self, PolyError> {
         let mut out = Self::zero_in(self.alloc);
+        let storage = Erased::new(self.alloc);
         for (m, c) in self.terms.iter() {
             if let Some((e, reduced_m)) = m.without_one_power_in(var, self.alloc) {
                 let factor = if plant == PolyPlant::WrongPolyDiffCoeff {
@@ -739,7 +784,7 @@ impl<A: Allocator + Copy> Poly<A> {
                 let new_c = c.checked_mul(factor)?;
                 // Removing the same power preserves graded lexicographic order.
                 if !new_c.is_zero() {
-                    out.terms.push((reduced_m, new_c));
+                    with alloc = storage.handle() { out.terms.push((reduced_m, new_c)); }
                 }
             }
         }
@@ -888,14 +933,21 @@ pub fn expr_to_poly<A: Allocator + Copy>(
 ) -> Result<Option<Poly<A>>, AlgebraError> {
     let n = g.root_len(root)?;
     let alloc = g.alloc();
-    let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<Option<Option<Poly<A>>>>();
-    let mut cache: OwnVec<Option<Option<Poly<A>>>, A> = OwnVec::try_with_capacity_in(n.min(crate::INITIAL_CAPACITY), alloc)
-        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
-    for _ in 0..n {
-        cache.try_push(None).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    let limit = crate::table_limit::<Option<Option<Poly<A>>>>(n)?;
+    let storage = Erased::new(alloc);
+    let mut cache = crate::scratch::<Option<Option<Poly<A>>>, _>(alloc);
+    let mut stack = crate::scratch::<(ExprId, bool), _>(alloc);
+    with alloc = storage.handle() {
+        let Ok(()) = cache.try_reserve_exact(n.min(crate::INITIAL_CAPACITY)) else {
+            return Err(AlgebraError::SaturationBoundHit { limit });
+        };
+        for _ in 0..n {
+            let Ok(()) = cache.try_push(None) else {
+                return Err(AlgebraError::SaturationBoundHit { limit });
+            };
+        }
+        stack.push((root, false));
     }
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(alloc);
-    stack.push((root, false));
     while let Some((id, ready)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if matches!(cache.get(idx), Some(Some(_))) {
@@ -903,57 +955,59 @@ pub fn expr_to_poly<A: Allocator + Copy>(
         }
         let op = g.node(id)?;
         if !ready {
-            match op {
-                Op::Const(bits) => {
-                    let res = Rat::from_f64_exact(f64::from_bits(bits))
-                        .map(|r| Poly::constant_in(r, alloc));
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(res);
+            with alloc = storage.handle() {
+                match op {
+                    Op::Const(bits) => {
+                        let res = Rat::from_f64_exact(f64::from_bits(bits))
+                            .map(|r| Poly::constant_in(r, g.alloc()));
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(res);
+                        }
                     }
-                }
-                Op::Var(v) => {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(Some(Poly::var_in(v, alloc)));
+                    Op::Var(v) => {
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(Some(Poly::var_in(v, g.alloc())));
+                        }
                     }
-                }
-                Op::Neg(a) => {
-                    stack.push((id, true));
-                    stack.push((a, false));
-                }
-                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) => {
-                    stack.push((id, true));
-                    stack.push((b, false));
-                    stack.push((a, false));
-                }
-                Op::Pow(a, b) => {
-                    let valid_exp = g
-                        .node(b)?
-                        .as_const()
-                        .and_then(|exp_f| (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f));
-                    if valid_exp.is_some() {
+                    Op::Neg(a) => {
                         stack.push((id, true));
                         stack.push((a, false));
-                    } else if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(None);
                     }
-                }
-                Op::Fma(a, b, c) => {
-                    stack.push((id, true));
-                    stack.push((c, false));
-                    stack.push((b, false));
-                    stack.push((a, false));
-                }
-                Op::Sin(_)
-                | Op::Cos(_)
-                | Op::Tan(_)
-                | Op::Exp(_)
-                | Op::Ln(_)
-                | Op::Sqrt(_)
-                | Op::Tanh(_)
-                | Op::Abs(_)
-                | Op::Select(_, _, _) => {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(None);
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) => {
+                        stack.push((id, true));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                    }
+                    Op::Pow(a, b) => {
+                        let valid_exp = g
+                            .node(b)?
+                            .as_const()
+                            .and_then(|exp_f| (0..=MAX_POLY_DEGREE).find(|&k| f64::from(k) == exp_f));
+                        if valid_exp.is_some() {
+                            stack.push((id, true));
+                            stack.push((a, false));
+                        } else if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(None);
+                        }
+                    }
+                    Op::Fma(a, b, c) => {
+                        stack.push((id, true));
+                        stack.push((c, false));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                    }
+                    Op::Sin(_)
+                    | Op::Cos(_)
+                    | Op::Tan(_)
+                    | Op::Exp(_)
+                    | Op::Ln(_)
+                    | Op::Sqrt(_)
+                    | Op::Tanh(_)
+                    | Op::Abs(_)
+                    | Op::Select(_, _, _) => {
+                        if let Some(slot) = cache.get_mut(idx) {
+                            *slot = Some(None);
+                        }
                     }
                 }
             }

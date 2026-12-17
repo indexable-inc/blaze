@@ -869,17 +869,15 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         matches!((digits, self.peek_at(digits)), (4, Some(b'-')) | (2, Some(b':')))
     }
 
-    /// Exactly `n` digits at the cursor.
-    fn digits(&mut self, n: usize) -> Result<u32, Error> {
-        let mut value = 0;
-        for _ in 0..n {
-            match self.peek() {
-                Some(b @ b'0'..=b'9') => {
-                    value = value * 10 + u32::from(b - b'0');
-                    self.at += 1;
-                }
-                Some(_) | None => return Err(self.unexpected(self.at, Expected::DatetimePart)),
-            }
+    /// Two decimal digits, always in 0..=99.
+    fn datetime_pair(&mut self) -> Result<u8, Error> {
+        let mut value = 0u8;
+        for _ in 0..2 {
+            let Some(b @ b'0'..=b'9') = self.peek() else {
+                return Err(self.unexpected(self.at, Expected::DatetimePart));
+            };
+            value = value * 10 + (b - b'0');
+            self.at += 1;
         }
         Ok(value)
     }
@@ -898,15 +896,14 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     fn datetime(&mut self) -> Result<u64, Error> using alloc: Alloc<'_> {
         let start = self.at;
         let no_such = |p: &Self| p.err(start, What::NoSuchDatetime);
-        let narrow8 = |n: u32| u8::try_from(n).map_err(|_| Error { at: start, what: What::NoSuchDatetime });
         let mut dt = Datetime { date: None, time: None, offset: None };
         let mut want_time = true;
         if self.peek_at(4) == Some(b'-') {
-            let year = u16::try_from(self.digits(4)?).map_err(|_| no_such(self))?;
+            let year = u16::from(self.datetime_pair()?) * 100 + u16::from(self.datetime_pair()?);
             self.datetime_separator(b'-')?;
-            let month = narrow8(self.digits(2)?)?;
+            let month = self.datetime_pair()?;
             self.datetime_separator(b'-')?;
-            let day = narrow8(self.digits(2)?)?;
+            let day = self.datetime_pair()?;
             if month == 0 || day == 0 || day > days_in_month(year, month) {
                 return Err(no_such(self));
             }
@@ -928,15 +925,15 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             };
         }
         if want_time {
-            let hour = narrow8(self.digits(2)?)?;
+            let hour = self.datetime_pair()?;
             self.datetime_separator(b':')?;
-            let minute = narrow8(self.digits(2)?)?;
+            let minute = self.datetime_pair()?;
             let mut second = 0;
             let mut nanosecond = 0;
             // TOML 1.1: the seconds, and the fraction only they take, may be left out.
             if self.peek() == Some(b':') {
                 self.at += 1;
-                second = narrow8(self.digits(2)?)?;
+                second = self.datetime_pair()?;
                 if self.peek() == Some(b'.') {
                     self.at += 1;
                     if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
@@ -967,23 +964,25 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                     }
                     Some(sign @ (b'+' | b'-')) => {
                         self.at += 1;
-                        let hours = self.digits(2)?;
+                        let hours = self.datetime_pair()?;
                         self.datetime_separator(b':')?;
-                        let minutes = self.digits(2)?;
+                        let minutes = self.datetime_pair()?;
                         if hours > 23 || minutes > 59 {
                             return Err(no_such(self));
                         }
-                        let total = i16::try_from(hours * 60 + minutes).map_err(|_| no_such(self))?;
+                        let total = i16::from(hours) * 60 + i16::from(minutes);
                         Some(Offset::Minutes(if sign == b'-' { -total } else { total }))
                     }
                     Some(_) | None => None,
                 };
             }
         }
-        let index = self.doc.datetimes.len();
         let at = self.at;
+        let Ok(index) = u64::try_from(self.doc.datetimes.len()) else {
+            return Err(self.err(at, What::TooManyNodes { most: self.limits.most_nodes }));
+        };
         self.doc.datetimes.try_push(dt).map_err(|refused| Error { at, what: What::Memory(refused.why) })?;
-        u64::try_from(index).map_err(|_| self.err(at, What::TooManyNodes { most: self.limits.most_nodes }))
+        Ok(index)
     }
 
     /// Digits of `radix` with single `_`s between them, from `i`; the end.
@@ -1086,7 +1085,9 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 *slots.next().ok_or_else(|| self.err(start, What::NumberTooLong { most }))? = b;
                 len += 1;
             }
-            let written = core::str::from_utf8(buf.get(..len).ok_or(invalid)?).map_err(|_| invalid)?;
+            let Ok(written) = core::str::from_utf8(buf.get(..len).ok_or(invalid)?) else {
+                return Err(invalid);
+            };
             return match written.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok((Kind::Float, f.to_bits())),
                 Ok(_) => Err(self.err(start, What::FloatOutOfRange)),

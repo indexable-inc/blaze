@@ -37,8 +37,12 @@ pub use path::{PathPattern, PathPatternError};
 
 use core::alloc::Allocator;
 use core::fmt;
+use core::ops::Range;
 
-use blaze_own::{BTreeMap, BTreeSet, String as OwnString, Vec as OwnVec};
+use blaze_own::{
+    Alloc, BTreeMap, BTreeSet, DropWith, Erased, LinearGuard, String as OwnString,
+    Vec as OwnVec, cap, replace_linear,
+};
 
 #[inline]
 fn is_separator(c: char) -> bool {
@@ -84,27 +88,27 @@ impl fmt::Display for PatternError {
 impl core::error::Error for PatternError {}
 
 #[derive(Clone, Debug)]
-enum Token<A: Allocator> {
+enum Token {
     Char(char),
     AnyChar,
     AnySequence,
     /// `**`, with the separator after it when one followed.
     AnyRecursiveSequence,
-    AnyWithin(OwnVec<Class, A>),
-    AnyExcept(OwnVec<Class, A>),
+    AnyWithin(Range<usize>),
+    AnyExcept(Range<usize>),
 }
 
-impl<A: Allocator> Token<A> {
+impl Token {
     fn variable(&self) -> bool {
         matches!(self, Self::AnySequence | Self::AnyRecursiveSequence)
     }
 
-    fn takes(&self, c: char) -> bool {
+    fn takes(&self, c: char, classes: &[Class]) -> bool {
         match self {
             Self::Char(it) => *it == c,
             Self::AnyChar => true,
-            Self::AnyWithin(classes) => Class::holds(classes, c),
-            Self::AnyExcept(classes) => !Class::holds(classes, c),
+            Self::AnyWithin(range) => classes.get(range.clone()).is_some_and(|set| Class::holds(set, c)),
+            Self::AnyExcept(range) => classes.get(range.clone()).is_some_and(|set| !Class::holds(set, c)),
             Self::AnySequence | Self::AnyRecursiveSequence => false,
         }
     }
@@ -125,8 +129,8 @@ impl Class {
     }
 
     /// `[ab-z]`'s inside: a `-` between two characters makes a range, anywhere else it is one.
-    fn parse<A: Allocator>(inside: &[char], alloc: A) -> OwnVec<Class, A> {
-        let mut out = OwnVec::new_in(alloc);
+    fn parse(inside: &[char], out: &mut cap::Vec<Class>) -> Range<usize> using alloc: Alloc<'_> {
+        let start = out.len();
         let mut remaining = inside;
         while let Some((&first, tail)) = remaining.split_first() {
             if let Some((&last, rest)) = tail.strip_prefix(&['-']).and_then(|more| more.split_first()) {
@@ -137,17 +141,42 @@ impl Class {
                 remaining = tail;
             }
         }
-        out
+        start..out.len()
     }
 }
 
 /// A parsed pattern: the text it was parsed from, borrowed, and its tokens in `A`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Pattern<'a, A: Allocator> {
-    tokens: OwnVec<Token<A>, A>,
+    storage: A,
+    tokens: cap::Vec<Token>,
+    // All class tokens index one contiguous table, including after cloning.
+    classes: cap::Vec<Class>,
     original: &'a str,
     /// A `*`, `?` or `[` (glob's `has_metachars`): matching it needs a directory listed.
     meta: bool,
+}
+
+impl<A: Allocator> Drop for Pattern<'_, A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.tokens, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.classes, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
+}
+
+impl<A: Allocator + Clone> Clone for Pattern<'_, A> {
+    fn clone(&self) -> Self {
+        let mut copy = Self::empty(self.original, self.storage.clone());
+        let erased = Erased::new(&copy.storage);
+        with alloc = erased.handle() {
+            for token in self.tokens.as_slice() {
+                copy.tokens.push(token.clone());
+            }
+            copy.classes.extend_from_slice(self.classes.as_slice());
+        };
+        copy.meta = self.meta;
+        copy
+    }
 }
 
 /// Equal when parsed from equal text, wherever either is allocated.
@@ -160,15 +189,31 @@ impl<A: Allocator, B: Allocator> PartialEq<Pattern<'_, B>> for Pattern<'_, A> {
 impl<A: Allocator> Eq for Pattern<'_, A> {}
 
 impl<'a, A: Allocator + Clone> Pattern<'a, A> {
+    fn empty(original: &'a str, storage: A) -> Self {
+        Self { storage, tokens: cap::Vec::new(), classes: cap::Vec::new(), original, meta: false }
+    }
+
     /// `pattern` parsed, its tokens in `alloc` (with the characters it is read through, freed
     /// on return), or glob's error for it.
     pub fn new_in(pattern: &'a str, alloc: A) -> Result<Pattern<'a, A>, PatternError> {
-        let chars: OwnVec<char, A> = {
-            let mut it = OwnVec::new_in(alloc.clone());
-            it.extend(pattern.chars());
-            it
+        let mut parsed = Self::empty(pattern, alloc);
+        let erased = Erased::new(&parsed.storage);
+        parsed.meta = with alloc = erased.handle() {
+            Self::parse(pattern, &mut parsed.tokens, &mut parsed.classes)?
         };
-        let mut tokens = OwnVec::new_in(alloc.clone());
+        Ok(parsed)
+    }
+
+    fn parse(
+        pattern: &str,
+        tokens: &mut cap::Vec<Token>,
+        classes: &mut cap::Vec<Class>,
+    ) -> Result<bool, PatternError> using alloc: Alloc<'_> {
+        let mut chars = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
+        for ch in pattern.chars() {
+            chars.push(ch);
+        }
+        let chars = chars.as_slice();
         let mut meta = false;
         let mut at = 0;
         while let Some(&ch) = chars.get(at) {
@@ -214,8 +259,8 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                     let invalid = PatternError { pos: at, refusal: Refusal::InvalidRange };
                     let tail = chars.get(from + 1..).ok_or(invalid)?;
                     let close = from + 1 + tail.iter().position(|it| *it == ']').ok_or(invalid)?;
-                    let classes = Class::parse(chars.get(from..close).ok_or(invalid)?, alloc.clone());
-                    tokens.push(if negated { Token::AnyExcept(classes) } else { Token::AnyWithin(classes) });
+                    let range = Class::parse(chars.get(from..close).ok_or(invalid)?, classes);
+                    tokens.push(if negated { Token::AnyExcept(range) } else { Token::AnyWithin(range) });
                     at = close + 1;
                 }
                 c => {
@@ -224,7 +269,7 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                 }
             }
         }
-        Ok(Pattern { tokens, original: pattern, meta })
+        Ok(meta)
     }
 
     /// The text it was parsed from.
@@ -251,7 +296,7 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
             if first.variable() {
                 break;
             }
-            if !chars.next().is_some_and(|c| first.takes(c)) {
+            if !chars.next().is_some_and(|c| first.takes(c, &self.classes)) {
                 return false;
             }
             tokens = rest;
@@ -261,7 +306,7 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
             if last.variable() {
                 break;
             }
-            if !chars.next_back().is_some_and(|c| last.takes(c)) {
+            if !chars.next_back().is_some_and(|c| last.takes(c, &self.classes)) {
                 return false;
             }
             anchored = true;
@@ -279,8 +324,9 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         }
         // One cell per character boundary, including the empty suffix.
         // Scan backwards, keeping the previous value of the next cell.
-        let mut row = OwnVec::new_in(self.tokens.allocator().clone());
-        row.resize(middle.chars().count() + 1, free_end);
+        let erased = Erased::new(&self.storage);
+        let mut row = LinearGuard::new(cap::Vec::new(), |v| v.drop_with_fn(&self.storage, drop));
+        with alloc = erased.handle() { row.resize(middle.chars().count() + 1, free_end) };
         let Some(end) = row.last_mut() else { return false };
         *end = true;
         for token in rest.iter().rev() {
@@ -301,7 +347,7 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                     let Some((last, head)) = row.as_mut_slice().split_last_mut() else { return false };
                     let mut next = core::mem::replace(last, false);
                     for (cell, c) in head.iter_mut().rev().zip(middle.chars().rev()) {
-                        next = core::mem::replace(cell, next && token.takes(c));
+                        next = core::mem::replace(cell, next && token.takes(c, &self.classes));
                     }
                 }
             }
@@ -434,7 +480,9 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
     Pattern::new_in(pattern, alloc.clone())?;
     let (scope_str, rest, has_root) = split_root(pattern);
 
-    let mut parts = OwnVec::new_in(alloc.clone());
+    let erased = Erased::new(&alloc);
+    let scratch = erased.handle();
+    let mut parts = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(scratch, drop));
     let mut first_recursive = usize::MAX;
     let mut overlapping = false;
     for component in rest.split_terminator(is_separator) {
@@ -448,10 +496,12 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
             overlapping = first_recursive != usize::MAX;
             first_recursive = first_recursive.min(parts.len());
         }
-        parts.push(Pattern::new_in(component, alloc.clone())?);
+        let part = Pattern::new_in(component, alloc.clone())?;
+        with alloc = scratch { parts.push(part) };
     }
     if has_root && rest.is_empty() {
-        parts.push(Pattern::new_in("", alloc.clone())?);
+        let root = Pattern::new_in("", alloc.clone())?;
+        with alloc = scratch { parts.push(root) };
     }
     let require_dir = pattern.chars().next_back().is_some_and(is_separator);
 
@@ -461,7 +511,7 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
         edges: overlapping.then(|| BTreeMap::new_in(alloc.clone())),
     };
     let mut out = OwnVec::new_in(alloc.clone());
-    let mut todo = OwnVec::new_in(alloc.clone());
+    let mut todo = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(scratch, drop));
     let mut expanded = BTreeSet::new_in(alloc.clone());
     let mut step = (!parts.is_empty()).then(|| (0, tree.is_dir(scope_str)));
     loop {
@@ -488,17 +538,18 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
                         match tree.list(path.text.as_str(), alloc.clone()) {
                             Ok(names) => {
                                 for (name, dir) in names.into_iter().rev() {
-                                    todo.push(Todo::Match { parent, name, dir, at });
+                                    with alloc = scratch { todo.push(Todo::Match { parent, name, dir, at }) };
                                 }
                                 if part.leading_dot() {
                                     for special in [".", ".."] {
                                         if part.matches(special) {
-                                            todo.push(Todo::Expand {
+                                            let next = Todo::Expand {
                                                 parent: path.prefix(),
                                                 dir: false,
                                                 name: OwnString::from_str_in(special, alloc.clone()),
                                                 at: at + 1,
-                                            });
+                                            };
+                                            with alloc = scratch { todo.push(next) };
                                         }
                                     }
                                 }
@@ -523,7 +574,7 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
                     // runs before it. A final ** emits only directories.
                     let matches_next = parts.get(at + 1).is_some_and(|part| part.matches(name.as_str()));
                     if listed_dir {
-                        todo.push(Todo::Expand { parent, name, dir, at });
+                        with alloc = scratch { todo.push(Todo::Expand { parent, name, dir, at }) };
                     }
                     if at + 1 == parts.len() {
                         if dir {

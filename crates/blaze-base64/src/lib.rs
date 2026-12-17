@@ -69,8 +69,11 @@ impl Alphabet {
         while let [symbol, rest @ ..] = remaining {
             assert!(symbol.is_ascii(), "base64 symbols must be ASCII");
             assert!(*symbol != b'=', "`=` is the padding, never a symbol");
-            // A byte always widens to an index below 256, including in const evaluation.
-            let (_, tail) = values.split_at_mut(*symbol as usize);
+            // Zero-extend in const evaluation, where usize::from is unavailable.
+            let mut index = 0usize.to_le_bytes();
+            let [low, ..] = &mut index;
+            *low = *symbol;
+            let (_, tail) = values.split_at_mut(usize::from_le_bytes(index));
             if let [slot, ..] = tail {
                 assert!(*slot == NOT_A_SYMBOL, "a base64 symbol repeats");
                 *slot = i;

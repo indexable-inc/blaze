@@ -51,6 +51,17 @@
         "crates/blaze-bzip2/src/huffman.rs",
         "crates/blaze-bzip2/src/testing.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Share one decoder allocator and guard encoder and streaming test scratch.",
+      "mechanism": "Release three cap vectors in decoder Drop and guard eight local buffers on every exit. Keep stored vectors at the public encode_in and decompress boundaries. Handle integer conversion failures explicitly. Static review only.",
+      "files": [
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/testing.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
     }
   ],
   "open": [],

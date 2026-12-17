@@ -49,6 +49,18 @@
         "crates/blaze-regex/src/lib.rs",
         "crates/blaze-regex/src/nfa.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Migrate 18 private vectors to cap::Vec, remove a test buffer and handle search failures explicitly.",
+      "mechanism": "Guard parser and compiler stacks and release owned buffers in Drop. Copy ranges and named descriptors from the public AST at compilation. Preserve public vector types and report conversion errors explicitly. Static review only.",
+      "files": [
+        "crates/blaze-regex/src/lib.rs",
+        "crates/blaze-regex/src/nfa.rs",
+        "crates/blaze-regex/src/parse.rs",
+        "crates/blaze-regex/src/tests.rs"
+      ]
     }
   ],
   "open": [],
