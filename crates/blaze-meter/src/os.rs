@@ -113,11 +113,13 @@ mod perf {
                 }
             },
         };
-        let counts = group.and_then(|counters| loop {
-            match perf_counters_read(counters.instructions.fd()) {
-                Err(Errno::Intr) => {}
-                Err(errno) => break Err(errno),
-                Ok(pair) => break Ok((counters, pair)),
+        let counts = group.and_then(|counters| -> Result<(PerfCounters, (u64, u64)), Errno> {
+            loop {
+                match perf_counters_read(counters.instructions.fd()) {
+                    Err(Errno::Intr) => {}
+                    Err(errno) => break Err(errno),
+                    Ok(pair) => break Ok((counters, pair)),
+                }
             }
         });
         match counts {
