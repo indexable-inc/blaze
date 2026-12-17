@@ -28,6 +28,29 @@
         "crates/blaze-html/src/tests.rs",
         "crates/blaze-html/src/tokenizer.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H202",
+      "severity": "P2",
+      "summary": "Bound initial string allocations in HTML parsing and rendering",
+      "mechanism": "Cap initial reservations for names, decoded entities and rendered text at 4096 bytes. Grow incrementally as needed.",
+      "files": [
+        "crates/blaze-html/src/dom.rs",
+        "crates/blaze-html/src/entities.rs",
+        "crates/blaze-html/src/render.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H202",
+      "severity": "P2",
+      "summary": "Share HTML link handling with Markdown preview",
+      "mechanism": "Export the existing safe_href policy for blaze-preview to reuse.",
+      "files": [
+        "crates/blaze-html/src/href.rs",
+        "crates/blaze-html/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -48,6 +71,7 @@
   "conclusions": [
     "H111 source review. Decoded links, image sources and picture candidates use the identical crate-local src/href.rs policy. The renderer retains its 8 KiB link cap. Hidden HTML elements remain hidden after a trailing slash and script/style text preserves literal references.",
     "Tokenizer advancement, UTF-8 char-boundary safety, and numeric entity scalar validation verified clean (#3894).",
-    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894)."
+    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894).",
+    "H202 static review only. Tokenization and rendering are iterative. The default DOM depth limit remains 128. Markdown preview now reuses the HTML URL policy."
   ]
 }

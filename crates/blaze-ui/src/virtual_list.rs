@@ -9,7 +9,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::Entity;
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, Vec as OwnVec};
 
 use crate::components::{ActionTag, Hidden, TreeRowState};
 use crate::error::UiError;
@@ -200,14 +200,15 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     }
 
     /// Mount the fixed pool of `pool_size` reusable ECS row entities under `parent` ONCE.
-    pub fn mount_pool(
+    pub fn mount_pool<'a>(
         &mut self,
-        ui: &mut UiContext<A>,
+        ui: &mut UiContext<'a, A>,
         parent: Entity,
         prefix: &str,
         pool_size: usize,
         action_base: u32,
-    ) -> Result<(), UiError> {
+    ) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         if let Some(last) = pool_size.checked_sub(1) {
             let index = u32::try_from(last).map_err(|_| UiError::CapacityExceeded)?;
             action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
@@ -215,8 +216,8 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         self.action_base = action_base;
         self.pool.clear();
         self.bound_item.clear();
-        let alloc = ui.alloc();
-        let mut name_buf = blaze_own::String::new_in(alloc);
+        let storage = ui.alloc();
+        let mut name_buf = blaze_own::String::new_in(storage);
         for i in 0..pool_size {
             name_buf.clear();
             core::fmt::write(&mut name_buf, format_args!("{prefix}_{i}"))?;
@@ -238,21 +239,22 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     /// Synchronize the fixed ECS row pool to the currently visible slice using `bind_row(row_idx,
     /// label_out, sub_out)`. Returns how many pooled row entities actually changed text!
-    pub fn sync_visible<F>(
+    pub fn sync_visible<'a, F>(
         &mut self,
-        ui: &mut UiContext<A>,
+        ui: &mut UiContext<'a, A>,
         viewport_h: f32,
         mut bind_row: F,
     ) -> Result<usize, UiError>
+    using alloc: Alloc<'a>
     where
         F: FnMut(usize, &mut blaze_own::String<A>, &mut blaze_own::String<A>),
     {
         let range = self.visible_range(viewport_h, 0);
         let pool_n = self.pool.len();
         let visible_n = range.count.min(pool_n);
-        let alloc = ui.alloc();
-        let mut lbl_buf = blaze_own::String::new_in(alloc);
-        let mut sub_buf = blaze_own::String::new_in(alloc);
+        let storage = ui.alloc();
+        let mut lbl_buf = blaze_own::String::new_in(storage);
+        let mut sub_buf = blaze_own::String::new_in(storage);
         let mut updated: usize = 0;
 
         for slot_i in 0..pool_n {

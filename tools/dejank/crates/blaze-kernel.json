@@ -66,6 +66,7 @@
     "notes": "Confirmed orphan crate with zero external Cargo.toml or Rust source consumers in workspace. Separate trusted verification from solver implementations when wired into production."
   },
   "conclusions": [
+    "H202 static audit: replaced split_at_mut_checked in resource.rs with a bounded prefix and split_last_mut, preserving join validation before mutation. Reservations follow materialized inputs or bounded arities. Rule joins, equality explanations and QTT nesting have explicit limits. Only P2 remains open.",
     "All 8 source files audited and cleared of in-crate P0/P1 soundness, overflow, and complexity defects while preserving #![no_std] (#3914).",
     "Unsorted external assumption slices can still incur quadratic verification; BorrowProgram does not distinguish direct access from access through a mutable loan."
   ]

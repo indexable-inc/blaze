@@ -391,10 +391,10 @@ impl ResourceSolver {
             }
         }
         let invalid = ResourceError::InvalidFrameJoin { left, right };
-        let (before, after) = self.resources.as_mut_slice()
-            .split_at_mut_checked(l_idx.max(r_idx)).ok_or(invalid)?;
+        let (second, before) = self.resources.as_mut_slice()
+            .get_mut(..=l_idx.max(r_idx)).ok_or(invalid)?
+            .split_last_mut().ok_or(invalid)?;
         let first = before.get_mut(l_idx.min(r_idx)).ok_or(invalid)?;
-        let second = after.first_mut().ok_or(invalid)?;
         self.trace
             .try_push(ResourceOp::JoinFrame { left, right, whole, whole_group })
             .map_err(|_| ResourceError::AllocFailed)?;

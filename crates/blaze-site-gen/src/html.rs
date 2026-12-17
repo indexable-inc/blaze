@@ -9,7 +9,7 @@ use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 
 use crate::schema::{RefEntry, Served};
 
-/// Escape HTML special characters (`&`, `<`, `>`, `"`) into `out`.
+/// Escape HTML text and both attribute quote delimiters into `out`.
 #[inline]
 pub fn push_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
     write_escaped(out, text);
@@ -25,6 +25,7 @@ pub fn write_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
             b'<' => "&lt;",
             b'>' => "&gt;",
             b'"' => "&quot;",
+            b'\'' => "&#39;",
             _ => continue,
         };
         let Some(run) = text.get(start..i) else { return };
@@ -330,4 +331,13 @@ fn render_inline_at<'a>(
         write_escaped(out, ch.encode_utf8(&mut buf));
         i += ch.len_utf8();
     }
+}
+
+#[test]
+fn html_escapes_both_quotes_between_utf8_runs() {
+    let inline = blaze_own::Inline::<512>::new();
+    let heap = blaze_own::Erased::new(&inline);
+    let mut out = OwnString::new_in(heap.handle());
+    write_escaped(&mut out, "α'\"β");
+    assert_eq!(out.as_str(), "α&#39;&quot;β");
 }

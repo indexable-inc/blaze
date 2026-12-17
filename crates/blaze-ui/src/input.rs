@@ -1,12 +1,12 @@
 //! Pure sans-IO Input, Hit-Testing, Pointer Capture, Scroll, and Keyboard State Machine.
 //!
-//! Mutates real ECS interaction tags (`Hovered`, `Active`, `Focused`) directly on `World<A>`
+//! Mutates real ECS interaction tags (`Hovered`, `Active`, `Focused`) directly on `World<'a>`
 //! and emits typed [`UiEvent`]s for application logic.
 
 use core::alloc::Allocator;
 
 use blaze_ecs::{Entity, World};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, Vec as OwnVec};
 
 use crate::components::{
     ActionTag, Active, ComputedRect, Disabled, Focusable, Focused, Hovered, Interactive,
@@ -127,14 +127,15 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
 
     /// Process a single [`InputEvent`] against the current laid-out UI `world`, `paint_order`,
     /// GPU `draw` clip table, and `dock` workspace.
-    pub fn handle_event(
+    pub fn handle_event<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         paint_order: &[Entity],
         draw: &DrawList<A>,
         dock: &mut DockWorkspace<A>,
         ev: InputEvent,
-    ) -> Result<(), UiError> {
+    ) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         match ev {
             InputEvent::PointerMove { x, y } => {
                 self.pointer_x = x;
@@ -403,7 +404,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn focused_key(&mut self, world: &mut World<A>, key: Key) -> Result<(), UiError> {
+    fn focused_key<'a>(&mut self, world: &mut World<'a>, key: Key) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         let Some(entity) = self.focused else { return Ok(()) };
         if !world.is_alive(entity) || world.has_tag_typed::<Disabled>(entity)? {
             return Ok(());
@@ -443,7 +445,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn activate_entity(&mut self, world: &mut World<A>, entity: Entity) -> Result<(), UiError> {
+    fn activate_entity<'a>(&mut self, world: &mut World<'a>, entity: Entity) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         let action = world.get::<ActionTag>(entity)?.map_or(0, |a| a.0);
         let kind = world.get::<WidgetKind>(entity)?.copied().unwrap_or(WidgetKind::Container);
         if kind == WidgetKind::Toggle {
@@ -461,12 +464,13 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn scrub_slider(
+    fn scrub_slider<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         entity: Entity,
         pointer_x: f32,
-    ) -> Result<(), UiError> {
+    ) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         let Some(cr) = world.get::<ComputedRect>(entity)?.copied() else {
             return Ok(());
         };
@@ -488,7 +492,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn set_hovered(&mut self, world: &mut World<A>, next: Option<Entity>) -> Result<(), UiError> {
+    fn set_hovered<'a>(&mut self, world: &mut World<'a>, next: Option<Entity>) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         if self.hovered == next {
             return Ok(());
         }
@@ -508,7 +513,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn set_active(&mut self, world: &mut World<A>, next: Option<Entity>) -> Result<(), UiError> {
+    fn set_active<'a>(&mut self, world: &mut World<'a>, next: Option<Entity>) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         if self.active == next {
             return Ok(());
         }
@@ -528,7 +534,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         Ok(())
     }
 
-    fn set_focused(&mut self, world: &mut World<A>, next: Option<Entity>) -> Result<(), UiError> {
+    fn set_focused<'a>(&mut self, world: &mut World<'a>, next: Option<Entity>) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         if self.focused == next {
             return Ok(());
         }
@@ -554,12 +561,13 @@ enum DockHeaderHit {
     Maximize { tab: Entity },
 }
 
-fn hit_dock_tab<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+fn hit_dock_tab<'a, A: Allocator + Copy + 'static>(
+    world: &World<'a>,
     dock: &DockWorkspace<A>,
     px: f32,
     py: f32,
-) -> Result<Option<DockHeaderHit>, UiError> {
+) -> Result<Option<DockHeaderHit>, UiError>
+using alloc: Alloc<'a> {
     for &leaf_r in dock.leaves.as_slice() {
         if leaf_r.header.is_empty() || !leaf_r.header.contains(px, py) {
             continue;
@@ -594,7 +602,7 @@ fn hit_dock_tab<A: Allocator + Copy + 'static>(
 }
 
 fn hit_test_world<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     paint_order: &[Entity],
     draw: &DrawList<A>,
     px: f32,
@@ -640,8 +648,8 @@ fn hit_test_world<A: Allocator + Copy + 'static>(
     Ok(None)
 }
 
-fn cursor_for_entity<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+fn cursor_for_entity(
+    world: &World<'_>,
     entity: Entity,
 ) -> Result<CursorHint, UiError> {
     let kind = world.get::<WidgetKind>(entity)?.copied().unwrap_or(WidgetKind::Container);

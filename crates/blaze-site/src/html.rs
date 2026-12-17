@@ -25,7 +25,7 @@ use crate::palette::{ImageName, RoleName};
 ///
 /// Returns the number of ECS entities projected into the HTML tree.
 pub fn project_ecs_html<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     dark: bool,
@@ -248,7 +248,7 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
 
 /// Iteratively walk ECS `ChildOf` `SiteNodeKind::ListItem` children into nested `<li>` / `<ul>` HTML.
 fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     parent_block: Entity,
@@ -325,7 +325,7 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
 }
 
 fn emit_words_html<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     words: &[Word<A>],
@@ -453,7 +453,7 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
 }
 
 fn emit_link_open<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     handles: &SiteEcsHandles<A>,
     model: &PageModel<A>,
     lid: u32,

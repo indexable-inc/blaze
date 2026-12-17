@@ -7,7 +7,7 @@ use blaze_own::Alloc;
 
 /// Decode all HTML character references in `src` into a new `String` in `alloc`.
 pub fn decode_entities(src: &str) -> String using alloc: Alloc<'_> {
-    let mut out = String::with_capacity(src.len());
+    let mut out = String::with_capacity(src.len().min(4096));
     decode_entities_into(src, &mut out);
     out
 }

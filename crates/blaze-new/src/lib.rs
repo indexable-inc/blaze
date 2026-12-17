@@ -1296,7 +1296,11 @@ fn plan_member(
             return Err(NewError::NotAString { exclude: false, written: written(workspace_document, members) });
         }
         Some(members) => {
-            let mut pats = Vec::with_capacity(members.len());
+            // Track the stable insertion point while validating, without buffering the list.
+            let mut previous = "";
+            let mut sorted = true;
+            let mut count = 0;
+            let mut index = 0;
             for member in members.children() {
                 let Some(pat) = member.as_str() else {
                     return Err(NewError::NotAString { exclude: false, written: written(workspace_document, member) });
@@ -1318,14 +1322,17 @@ fn plan_member(
                 if covered && names.next().is_none() {
                     return Ok(None);
                 }
-                pats.push(pat);
+                sorted &= previous <= pat;
+                previous = pat;
+                count += 1;
+                if pat <= literal.as_str() {
+                    index = count;
+                }
             }
-            // cargo pushes and then sorts a sorted list, stably: the new member goes after every
-            // member not above it.
-            let index = match pats.is_sorted() {
-                true => pats.iter().position(|it| *it > literal.as_str()).unwrap_or(pats.len()),
-                false => pats.len(),
-            };
+            // Cargo appends to unsorted lists and preserves the order of equal members.
+            if !sorted {
+                index = count;
+            }
             edit.insert(members, index, &text_value(&literal)).map_err(edit_error)?;
         }
         None => {

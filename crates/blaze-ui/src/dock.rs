@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, Vec as OwnVec};
 
 use crate::components::{ChildOrder, DockedIn, WidgetKind};
 use crate::error::UiError;
@@ -121,20 +121,22 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         }
     }
 
-    fn spawn_unique(&mut self, world: &mut World<A>, name: &str) -> Result<Entity, UiError> {
+    fn spawn_unique<'a>(&mut self, world: &mut World<'a>, name: &str) -> Result<Entity, UiError>
+    using alloc: Alloc<'a> {
         let ord = self.next_order;
         self.next_order = self.next_order.saturating_add(1);
         if world.entity_by_name(name).is_none() {
             Ok(world.spawn_named(name)?)
         } else {
-            let mut uniq = blaze_own::String::new_in(world.alloc());
+            let mut uniq = blaze_own::String::new_in(*self.leaves.allocator());
             core::fmt::write(&mut uniq, format_args!("{name}#{ord}"))?;
             Ok(world.spawn_named(uniq.as_str())?)
         }
     }
 
     /// Spawn a new `DockLeaf` entity.
-    pub fn spawn_leaf(&mut self, world: &mut World<A>, name: &str) -> Result<Entity, UiError> {
+    pub fn spawn_leaf<'a>(&mut self, world: &mut World<'a>, name: &str) -> Result<Entity, UiError>
+    using alloc: Alloc<'a> {
         let leaf = self.spawn_unique(world, name)?;
         world.set_copy(leaf, WidgetKind::DockLeaf)?;
         world.set_copy(leaf, DockLeaf { active_tab: 0 })?;
@@ -142,14 +144,15 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Spawn a `DockTab` entity docked inside `leaf` via `(DockedIn, leaf)` and `(ChildOf, leaf)`.
-    pub fn add_tab(
+    pub fn add_tab<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         leaf: Entity,
         name: &str,
         pane_id: u32,
         content: Entity,
-    ) -> Result<Entity, UiError> {
+    ) -> Result<Entity, UiError>
+    using alloc: Alloc<'a> {
         let tab = self.spawn_unique(world, name)?;
         world.set_copy(tab, WidgetKind::DockTab)?;
         world.set_copy(tab, DockTab { pane_id, content })?;
@@ -163,15 +166,16 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
 
     /// Spawn a `DockSplit` combining `first` and `second` with orientation `dir` and split `ratio`.
     /// Ratios are clamped to 12–88%. A NaN ratio divides the available space equally.
-    pub fn spawn_split(
+    pub fn spawn_split<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         name: &str,
         dir: SplitDir,
         ratio: f32,
         first: Entity,
         second: Entity,
-    ) -> Result<Entity, UiError> {
+    ) -> Result<Entity, UiError>
+    using alloc: Alloc<'a> {
         if first == second {
             return Err(UiError::InvalidEntity(first));
         }
@@ -184,9 +188,11 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Return deterministically ordered tabs currently docked in `leaf`.
-    pub fn tabs_of(&self, world: &World<A>, leaf: Entity) -> Result<OwnVec<Entity, A>, UiError> {
-        let children = world.children_of(leaf)?;
-        let mut pairs: OwnVec<(u32, Entity), A> = OwnVec::new_in(world.alloc());
+    pub fn tabs_of<'a>(&self, world: &World<'a>, leaf: Entity) -> Result<OwnVec<Entity, A>, UiError>
+    using alloc: Alloc<'a> {
+        let children = blaze_ecs::guarded::guard(world.children_of(leaf)?, alloc);
+        let children = &children.0;
+        let mut pairs: OwnVec<(u32, Entity), A> = OwnVec::new_in(*self.leaves.allocator());
         for &e in children.as_slice() {
             if world.get::<DockTab>(e)?.is_some() {
                 let ord = world.get::<ChildOrder>(e)?.map_or(u32::MAX, |o| o.0);
@@ -195,7 +201,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         }
         // children_of returns entity order, so this preserves ties on ChildOrder.
         pairs.as_mut_slice().sort_unstable();
-        let mut out = OwnVec::new_in(world.alloc());
+        let mut out = OwnVec::new_in(*self.leaves.allocator());
         for &(_, e) in pairs.as_slice() {
             out.try_push(e).map_err(|r| UiError::Alloc(r.why))?;
         }
@@ -203,7 +209,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Return the currently active tab entity in `leaf`.
-    pub fn active_tab_of(&self, world: &World<A>, leaf: Entity) -> Result<Option<Entity>, UiError> {
+    pub fn active_tab_of<'a>(&self, world: &World<'a>, leaf: Entity) -> Result<Option<Entity>, UiError>
+    using alloc: Alloc<'a> {
         let tabs = self.tabs_of(world, leaf)?;
         if tabs.is_empty() {
             return Ok(None);
@@ -216,12 +223,13 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Select tab index `tab_idx` in `leaf`.
-    pub fn select_tab(
+    pub fn select_tab<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         leaf: Entity,
         tab_idx: usize,
-    ) -> Result<(), UiError> {
+    ) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         let tabs = self.tabs_of(world, leaf)?;
         if tabs.is_empty() {
             return Ok(());
@@ -241,7 +249,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Recompute all leaf & splitter rects iteratively inside `bounds` (ZERO recursion).
-    pub fn compute_layout(&mut self, world: &World<A>, bounds: Rect) -> Result<(), UiError> {
+    pub fn compute_layout<'a>(&mut self, world: &World<'a>, bounds: Rect) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         self.leaves.clear();
         self.splitters.clear();
 
@@ -273,7 +282,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
             return Ok(());
         }
 
-        let mut stack: OwnVec<(Entity, Rect), A> = OwnVec::new_in(world.alloc());
+        let mut stack: OwnVec<(Entity, Rect), A> = OwnVec::new_in(*self.leaves.allocator());
         stack.try_push((root, bounds)).map_err(|r| UiError::Alloc(r.why))?;
 
         while let Some((node, r)) = stack.pop() {
@@ -335,7 +344,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     }
 
     /// Update a dragged splitter's ratio from pointer coordinates `(px, py)`.
-    pub fn drag_splitter(&self, world: &mut World<A>, px: f32, py: f32) -> Result<bool, UiError> {
+    pub fn drag_splitter<'a>(&self, world: &mut World<'a>, px: f32, py: f32) -> Result<bool, UiError>
+    using alloc: Alloc<'a> {
         let Some(split_ent) = self.dragging_splitter else {
             return Ok(false);
         };
@@ -416,14 +426,15 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
 
     /// Move `tab` from `source_leaf` onto `target_leaf` at `zone`, creating a split if needed
     /// and pruning empty leaves automatically.
-    pub fn drop_tab(
+    pub fn drop_tab<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         tab: Entity,
         source_leaf: Entity,
         target_leaf: Entity,
         zone: DropZone,
-    ) -> Result<bool, UiError> {
+    ) -> Result<bool, UiError>
+    using alloc: Alloc<'a> {
         if !world.is_alive(tab) || !world.is_alive(source_leaf) || !world.is_alive(target_leaf)
             || world.get::<DockLeaf>(source_leaf)?.is_none()
             || world.get::<DockLeaf>(target_leaf)?.is_none()
@@ -485,7 +496,8 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         Ok(true)
     }
 
-    fn prune_empty_leaf(&mut self, world: &mut World<A>, leaf: Entity) -> Result<(), UiError> {
+    fn prune_empty_leaf<'a>(&mut self, world: &mut World<'a>, leaf: Entity) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         if !world.is_alive(leaf) {
             return Ok(());
         }

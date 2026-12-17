@@ -202,7 +202,10 @@ fn highlight_toml_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
             continue;
         }
         if trimmed.starts_with('[') {
-            if let Some((section, comment)) = trimmed.find('#').and_then(|pos| trimmed.split_at_checked(pos)) {
+            if let Some((section, comment)) = trimmed
+                .find('#')
+                .and_then(|pos| Some((trimmed.get(..pos)?, trimmed.get(pos..)?)))
+            {
                 push_span(out, "hljs-section", section);
                 push_span(out, "hljs-comment", comment);
             } else {

@@ -9,7 +9,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 use gpu::prelude::{UVec4, Vec4, uvec4, vec4};
 
 use crate::components::{
@@ -26,23 +26,23 @@ const ZERO_V4: Vec4 = Vec4::splat(0.0);
 const ZERO_U4: UVec4 = UVec4::splat(0);
 
 /// Scoped SwiftUI-style ECS builder bound to an optional `ChildOf` parent entity.
-pub struct ViewScope<'w, A: Allocator + Copy + 'static> {
-    world: &'w mut World<A>,
+pub struct ViewScope<'w, 'a, A: Allocator + Copy + 'static> {
+    world: &'w mut World<'a>,
     parent: Option<Entity>,
     next_order: u32,
     alloc: A,
 }
 
-impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
+impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     /// Start a root-level SwiftUI ECS scope (entities spawned here have no parent).
     #[inline]
-    pub fn root(world: &'w mut World<A>, alloc: A) -> Self {
+    pub fn root(world: &'w mut World<'a>, alloc: A) -> Self {
         Self { world, parent: None, next_order: 0, alloc }
     }
 
     /// Start a SwiftUI ECS scope attaching all spawned children to `parent`.
     #[inline]
-    pub fn under(world: &'w mut World<A>, parent: Entity, alloc: A) -> Self {
+    pub fn under(world: &'w mut World<'a>, parent: Entity, alloc: A) -> Self {
         Self { world, parent: Some(parent), next_order: 0, alloc }
     }
 
@@ -52,7 +52,8 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
         self.alloc
     }
 
-    fn spawn_entity(&mut self, layout: LayoutStyle, kind: WidgetKind) -> Result<Entity, UiError> {
+    fn spawn_entity(&mut self, layout: LayoutStyle, kind: WidgetKind) -> Result<Entity, UiError>
+    using alloc: Alloc<'a> {
         let ent = self.world.spawn()?;
         let ord = self.next_order;
         self.next_order = self.next_order.saturating_add(1);
@@ -67,9 +68,10 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
     }
 
     /// Vertical stack (`SwiftUI.VStack`): lays out `ChildOf` children top-to-bottom with `gap`.
-    pub fn v_stack<F>(&mut self, gap: f32, build: F) -> Result<ViewNode<'_, A>, UiError>
+    pub fn v_stack<F>(&mut self, gap: f32, build: F) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a>
     where
-        F: FnOnce(&mut ViewScope<'_, A>) -> Result<(), UiError>,
+        F: FnOnce(&mut ViewScope<'_, 'a, A>) -> Result<(), UiError>,
     {
         let layout = LayoutStyle::column().gap(gap).align(Align::Start);
         let ent = self.spawn_entity(layout, WidgetKind::Container)?;
@@ -79,9 +81,10 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
     }
 
     /// Horizontal stack (`SwiftUI.HStack`): lays out `ChildOf` children left-to-right with `gap`.
-    pub fn h_stack<F>(&mut self, gap: f32, build: F) -> Result<ViewNode<'_, A>, UiError>
+    pub fn h_stack<F>(&mut self, gap: f32, build: F) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a>
     where
-        F: FnOnce(&mut ViewScope<'_, A>) -> Result<(), UiError>,
+        F: FnOnce(&mut ViewScope<'_, 'a, A>) -> Result<(), UiError>,
     {
         let layout = LayoutStyle::row().gap(gap).align(Align::Center);
         let ent = self.spawn_entity(layout, WidgetKind::Container)?;
@@ -91,9 +94,10 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
     }
 
     /// Overlay stack (`SwiftUI.ZStack`): overlays `ChildOf` children inside the same content box.
-    pub fn z_stack<F>(&mut self, build: F) -> Result<ViewNode<'_, A>, UiError>
+    pub fn z_stack<F>(&mut self, build: F) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a>
     where
-        F: FnOnce(&mut ViewScope<'_, A>) -> Result<(), UiError>,
+        F: FnOnce(&mut ViewScope<'_, 'a, A>) -> Result<(), UiError>,
     {
         let mut layout = LayoutStyle::default();
         layout.dir = Direction::Stack;
@@ -106,14 +110,16 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
     }
 
     /// Flexible spacer (`SwiftUI.Spacer`): expands to absorb remaining main-axis space.
-    pub fn spacer(&mut self) -> Result<ViewNode<'_, A>, UiError> {
+    pub fn spacer(&mut self) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a> {
         let layout = LayoutStyle::default().width(Sizing::FILL).height(Sizing::FILL);
         let ent = self.spawn_entity(layout, WidgetKind::Container)?;
         Ok(ViewNode { world: self.world, entity: ent })
     }
 
     /// Thin visual divider (`SwiftUI.Divider`) painted as a crisp SDF rect.
-    pub fn divider(&mut self, width: f32, height: f32, color: Rgba) -> Result<ViewNode<'_, A>, UiError> {
+    pub fn divider(&mut self, width: f32, height: f32, color: Rgba) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a> {
         let layout = LayoutStyle::default().width(Sizing::Fixed(width)).height(Sizing::Fixed(height));
         let ent = self.spawn_entity(layout, WidgetKind::Container)?;
         if let Some(p) = self.world.get_mut::<PaintStyle>(ent)? {
@@ -123,7 +129,8 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
     }
 
     /// Pure SDF rounded rectangle (`SwiftUI.RoundedRectangle`).
-    pub fn rounded_rect(&mut self, radius: f32) -> Result<ViewNode<'_, A>, UiError> {
+    pub fn rounded_rect(&mut self, radius: f32) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a> {
         let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Container)?;
         if let Some(p) = self.world.get_mut::<PaintStyle>(ent)? {
             p.radius = radius;
@@ -132,7 +139,8 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
     }
 
     /// Pure SDF circle (`SwiftUI.Circle`) of given diameter and fill color.
-    pub fn circle(&mut self, diameter: f32, color: Rgba) -> Result<ViewNode<'_, A>, UiError> {
+    pub fn circle(&mut self, diameter: f32, color: Rgba) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a> {
         let layout = LayoutStyle::default()
             .width(Sizing::Fixed(diameter))
             .height(Sizing::Fixed(diameter));
@@ -154,7 +162,8 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
         opsz: f32,
         color: Rgba,
         table: &SlugFontTable<A>,
-    ) -> Result<ViewNode<'_, A>, UiError> {
+    ) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a> {
         let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Label)?;
         let owned = OwnString::try_from_str_in(content, self.alloc)?;
         let measured_w = measure_ui_slug_text(table, content, size, family, weight, opsz);
@@ -170,7 +179,8 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
         glyphs: OwnVec<ShapedGlyph, A>,
         size: f32,
         adv_em: f32,
-    ) -> Result<ViewNode<'_, A>, UiError> {
+    ) -> Result<ViewNode<'_, 'a>, UiError>
+    using alloc: Alloc<'a> {
         let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Label)?;
         let w = (adv_em * size).max(0.0);
         let h = size * 1.24;
@@ -181,12 +191,12 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
 }
 
 /// Fluent SwiftUI-style modifier handle for an ECS view entity.
-pub struct ViewNode<'w, A: Allocator + Copy + 'static> {
-    world: &'w mut World<A>,
+pub struct ViewNode<'w, 'a> {
+    world: &'w mut World<'a>,
     entity: Entity,
 }
 
-impl<'w, A: Allocator + Copy + 'static> ViewNode<'w, A> {
+impl<'w, 'a> ViewNode<'w, 'a> {
     /// Underlying ECS [`Entity`] handle.
     #[inline]
     pub fn id(&self) -> Entity {
@@ -303,7 +313,8 @@ impl<'w, A: Allocator + Copy + 'static> ViewNode<'w, A> {
     }
 
     /// Attach an ECS marker tag `T` to this view entity.
-    pub fn tag<T: 'static>(self) -> Result<Self, UiError> {
+    pub fn tag<T: 'static>(self) -> Result<Self, UiError>
+    using alloc: Alloc<'a> {
         self.world.add_tag_typed::<T>(self.entity)?;
         Ok(self)
     }
@@ -370,7 +381,7 @@ fn slug_quad(meta: SlugGlyphMeta, x: f32, baseline: f32, size: f32, color: Rgba)
 ///
 /// Returns the total number of Slug vector glyphs emitted.
 pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+    world: &World<'_>,
     paint_order: &[Entity],
     table: &SlugFontTable<A>,
     insts: &mut OwnVec<SiteInst, A>,

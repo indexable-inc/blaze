@@ -4,9 +4,8 @@
 //! Updating a single prefab entity immediately cascades to every widget inheriting from it,
 //! while individual widgets may override `PaintStyle` or `LayoutStyle` locally.
 
-use core::alloc::Allocator;
-
 use blaze_ecs::{Entity, World};
+use blaze_own::Alloc;
 
 use crate::error::UiError;
 use crate::types::{Edges, Rgba, Theme, Vec2};
@@ -467,10 +466,11 @@ pub struct StylePrefabs {
 
 impl StylePrefabs {
     /// Spawn all canonical `Style::*` `Prefab` entities into `world` using `theme`.
-    pub fn spawn_in<A: Allocator + Copy + 'static>(
-        world: &mut World<A>,
+    pub fn spawn_in<'a>(
+        world: &mut World<'a>,
         theme: &Theme,
-    ) -> Result<Self, UiError> {
+    ) -> Result<Self, UiError>
+    using alloc: Alloc<'a> {
         let root = world.spawn_prefab("Style::Root")?;
         let panel = world.spawn_prefab("Style::Panel")?;
         let card = world.spawn_prefab("Style::Card")?;
@@ -497,11 +497,12 @@ impl StylePrefabs {
     }
 
     /// Update every prefab entity's [`PaintStyle`] from `theme` (cascades live via `IsA`).
-    pub fn apply_theme<A: Allocator + Copy + 'static>(
+    pub fn apply_theme<'a>(
         &self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         theme: &Theme,
-    ) -> Result<(), UiError> {
+    ) -> Result<(), UiError>
+    using alloc: Alloc<'a> {
         let mut root_style = PaintStyle::transparent(theme);
         root_style.bg = theme.bg;
         world.set_copy(self.root, root_style)?;

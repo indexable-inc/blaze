@@ -51,6 +51,7 @@
     "notes": "Clean cfg/BDD condition algebra crate consumed by blaze-manifest and blaze-unit-graph."
   },
   "conclusions": [
+    "H202 static audit: replaced checked splits and first_chunk in cfg.rs, space.rs and portable.rs with bounded slices. Portable import checks the row count against complete records before allocation. The cfg reader enforces MOST_DEPTH and BDD traversal uses explicit stacks.",
     "All 10 source files audited with zero remaining P0/P1 defects; finite VarKind matching is explicit and portable encoding is preserved (#3914).",
     "Escaped cfg string literal P1 from #3890 closed in blaze-cond (#3955); blaze-unit-graph/src/cfg_matrix.rs can migrate from cfg::parse to cfg::parse_cfg in a follow-up lane."
   ]

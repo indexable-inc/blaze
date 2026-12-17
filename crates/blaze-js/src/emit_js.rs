@@ -3022,7 +3022,7 @@ fn decode_string(raw: &str, byte_offset: u32) -> Result<String, JsEmitError> usi
     if raw.starts_with('r') {
         return Ok(String::from_str(inner));
     }
-    let mut decoded = scoped(String::with_capacity(inner.len()));
+    let mut decoded = scoped(String::with_capacity(inner.len().min(4096)));
     let mut invalid = false;
     parser::unescape::unescape_str(inner, |_, value| match value {
         Ok(ch) => decoded.push(ch),

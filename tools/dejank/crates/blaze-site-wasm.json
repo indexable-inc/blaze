@@ -25,6 +25,16 @@
         "crates/blaze-site-wasm/src/lib.rs",
         "crates/blaze-site-wasm/src/state.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H202",
+      "severity": "P2",
+      "summary": "Escape apostrophes in search result HTML",
+      "mechanism": "Encode apostrophes as &#39; alongside double quotes in push_html_esc, preserving UTF-8 and allocation error propagation.",
+      "files": [
+        "crates/blaze-site-wasm/src/state.rs"
+      ]
     }
   ],
   "open": [
@@ -46,6 +56,7 @@
   "conclusions": [
     "H111 source review. Search links use the identical crate-local src/href.rs policy. Invalid index loads retain the live index and return -4. Search and event output allocation failures return -5. Host buffers remain caller-owned until deallocation.",
     "UTF-8 preview boundaries, exhaustive event matching, deterministic search tie-breaking, and provenance-safe WASM ABI verified statically (#3894).",
-    "Raw handle ownership and liveness across the C ABI remain caller obligations documented in safety comments (#3894)."
+    "Raw handle ownership and liveness across the C ABI remain caller obligations documented in safety comments (#3894).",
+    "H202 static review only. SiteClient already constructs World<'a> with World::new() under the allocator grant. The WASM ABI uses unsafe code while the state and link modules forbid it. Added a search HTML escaping assertion."
   ]
 }

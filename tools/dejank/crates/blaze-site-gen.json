@@ -29,6 +29,18 @@
         "crates/blaze-site-gen/src/pages/home.rs",
         "crates/blaze-site-gen/src/pages/mod.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H202",
+      "severity": "P1",
+      "summary": "Use Stage-0 string slicing and escape HTML quotes and CSS angle brackets",
+      "mechanism": "Split highlighted TOML sections and comments with checked get ranges. Encode apostrophes as HTML entities and delimit CSS hex escapes with a space to preserve following digits.",
+      "files": [
+        "crates/blaze-site-gen/src/css/mod.rs",
+        "crates/blaze-site-gen/src/highlight.rs",
+        "crates/blaze-site-gen/src/html.rs"
+      ]
     }
   ],
   "open": [
@@ -50,6 +62,7 @@
   "conclusions": [
     "H111 source review. Links, URL attributes and font sources use the identical crate-local src/href.rs policy. Generation validates mount, origin and routes before joining metadata and sitemap URLs. Quoted font strings and inline JSON use context-specific escapes.",
     "Deterministic page declaration order and UTF-8-safe syntax highlighter advancement verified (#3894).",
-    "Preserves #![no_std] library core, #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894)."
+    "Preserves #![no_std] library core, #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894).",
+    "H202 static review only. The generator retains the 32-level inline markup limit and the URL policy for links and font sources. Added HTML and CSS escaping assertions."
   ]
 }

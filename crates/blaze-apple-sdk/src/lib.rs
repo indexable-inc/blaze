@@ -375,8 +375,8 @@ fn json_string<'a>(input: &mut &'a str) -> Option<&'a str> {
     while let Some((i, byte)) = bytes.next() {
         match byte {
             b'"' => {
-                let (value, tail) = text.split_at_checked(i)?;
-                *input = tail.strip_prefix('"')?;
+                let value = text.get(..i)?;
+                *input = text.get(i..)?.strip_prefix('"')?;
                 return Some(value);
             }
             b'\\' => match bytes.next()?.1 {

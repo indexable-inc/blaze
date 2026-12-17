@@ -23,6 +23,7 @@
     "notes": "Live pure-parsing Apple SDK resolver consumed by blaze-cli and blaze-proc-macro."
   },
   "conclusions": [
-    "No unsafe operations or direct filesystem I/O occur inside blaze-apple-sdk; symlink resolution and directory pinning remain caller responsibilities (#3914)."
+    "No unsafe operations or direct filesystem I/O occur inside blaze-apple-sdk; symlink resolution and directory pinning remain caller responsibilities (#3914).",
+    "H202 static audit replaced split_at_checked in crates/blaze-apple-sdk/src/lib.rs with checked UTF-8 slices for Stage-0. JSON and plist nesting remain capped at 64 containers. Neither parser reserves memory from input lengths."
   ]
 }
