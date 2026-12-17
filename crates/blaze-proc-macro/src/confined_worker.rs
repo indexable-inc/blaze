@@ -155,56 +155,98 @@ impl fmt::Display for SandboxError {
 
 impl core::error::Error for SandboxError {}
 
-#[cfg(any(unix, test))]
-macro_rules! frame_tags {
-    ($name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
-        #[repr(u8)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum $name { $($variant = $value),+ }
-
-        impl $name {
-            pub(crate) fn byte(self) -> u8 {
-                match self { $(Self::$variant => $value),+ }
-            }
-
-            pub(crate) fn from_byte(b: u8) -> Option<Self> {
-                match b {
-                    $($value => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
 // Wire frame tags sent from host to confined worker over FD 4.
 #[cfg(any(unix, test))]
-frame_tags! {
-    HostTag {
-        Expand = 0x01,
-        DispatchReply = 0x02,
-        OutputAck = 0x03,
-        EnvVarReply = 0x04,
-        CurrentDirReply = 0x05,
-        ComptimeFrameReply = 0x06,
-        Abort = 0x07,
-        Shutdown = 0x08,
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostTag {
+    Expand = 0x01,
+    DispatchReply,
+    OutputAck,
+    EnvVarReply,
+    CurrentDirReply,
+    ComptimeFrameReply,
+    Abort,
+    Shutdown,
+}
+
+#[cfg(any(unix, test))]
+impl HostTag {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Self::Expand => 0x01,
+            Self::DispatchReply => 0x02,
+            Self::OutputAck => 0x03,
+            Self::EnvVarReply => 0x04,
+            Self::CurrentDirReply => 0x05,
+            Self::ComptimeFrameReply => 0x06,
+            Self::Abort => 0x07,
+            Self::Shutdown => 0x08,
+        }
+    }
+
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
+        let tags = [
+            Self::Expand,
+            Self::DispatchReply,
+            Self::OutputAck,
+            Self::EnvVarReply,
+            Self::CurrentDirReply,
+            Self::ComptimeFrameReply,
+            Self::Abort,
+            Self::Shutdown,
+        ];
+        let offset = b.checked_sub(Self::Expand.byte())?;
+        tags.get(usize::from(offset)).copied()
     }
 }
 
 // Wire frame tags sent from confined worker to host over FD 4.
 #[cfg(unix)]
-frame_tags! {
-    WorkerTag {
-        ReadyOk = 0x81,
-        ReadyErr = 0x82,
-        Dispatch = 0x83,
-        Output = 0x84,
-        EnvVar = 0x85,
-        CurrentDir = 0x86,
-        ComptimeFrame = 0x87,
-        ExpandDoneOk = 0x88,
-        ExpandDonePanic = 0x89,
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerTag {
+    ReadyOk = 0x81,
+    ReadyErr,
+    Dispatch,
+    Output,
+    EnvVar,
+    CurrentDir,
+    ComptimeFrame,
+    ExpandDoneOk,
+    ExpandDonePanic,
+}
+
+#[cfg(unix)]
+impl WorkerTag {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Self::ReadyOk => 0x81,
+            Self::ReadyErr => 0x82,
+            Self::Dispatch => 0x83,
+            Self::Output => 0x84,
+            Self::EnvVar => 0x85,
+            Self::CurrentDir => 0x86,
+            Self::ComptimeFrame => 0x87,
+            Self::ExpandDoneOk => 0x88,
+            Self::ExpandDonePanic => 0x89,
+        }
+    }
+
+    pub(crate) fn from_byte(b: u8) -> Option<Self> {
+        let tags = [
+            Self::ReadyOk,
+            Self::ReadyErr,
+            Self::Dispatch,
+            Self::Output,
+            Self::EnvVar,
+            Self::CurrentDir,
+            Self::ComptimeFrame,
+            Self::ExpandDoneOk,
+            Self::ExpandDonePanic,
+        ];
+        let offset = b.checked_sub(Self::ReadyOk.byte())?;
+        tags.get(usize::from(offset)).copied()
     }
 }
 
@@ -1658,7 +1700,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut ctx = WorkerCallCtx {
             alloc,
-            fd: blaze_sys::Fd::new(PM_WORKER_FD as i32),
+            fd: blaze_sys::Fd::new(i32::try_from(PM_WORKER_FD).expect("worker FD fits i32")),
             reply_buf: GuardedVec::from_slice_in(&[1, 2], alloc),
             comptime_reply: GuardedVec::new_in(alloc),
             cached_env: None,
@@ -1728,6 +1770,15 @@ mod tests {
     }
 
     #[test]
+    fn frame_tags_cover_only_the_assigned_ranges() {
+        for byte in u8::MIN..=u8::MAX {
+            assert_eq!(HostTag::from_byte(byte).map(HostTag::byte), (0x01..=0x08).contains(&byte).then_some(byte));
+            #[cfg(unix)]
+            assert_eq!(WorkerTag::from_byte(byte).map(WorkerTag::byte), (0x81..=0x89).contains(&byte).then_some(byte));
+        }
+    }
+
+    #[test]
     fn frame_codec_round_trips_and_rejects_oversized_or_zero_frames() {
         let encoded = encode_frame(HostTag::Expand.byte(), b"hello", blaze_own::testing::heap().alloc()).expect("encodes");
         assert_eq!(try_split_frame(&encoded[..3]).expect("partial hdr"), None);
@@ -1742,7 +1793,7 @@ mod tests {
         assert!(try_split_frame(&zero).is_err());
 
         // Oversized body (> MAX_FRAME_BYTES) must be rejected.
-        let huge = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
+        let huge = u32::try_from(MAX_FRAME_BYTES + 1).expect("frame length fits u32").to_le_bytes();
         assert!(try_split_frame(&huge).is_err());
     }
 

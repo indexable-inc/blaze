@@ -1642,6 +1642,8 @@ impl HermeticClangProbe {
             }
         })?;
 
+        let held = guard(ran, alloc);
+        let ran = &held.0;
         let (post_cx, _) = self.make_cx(bound, clock, probe_began, "before post-exec runtime closure revalidation", alloc)?;
         let post_id = self.live_strategy_id(&post_cx, alloc)?;
         if post_id != probe.answerer_id {
@@ -2693,6 +2695,7 @@ mod tests {
                 (other_flags, 0, b"libz.so.1", b"/usr/lib/wrong-arch/libz.so.1"),
             ];
             let str_base = 48 + entries.len() * 24;
+            let field = |n: usize| u32::try_from(n).expect("cache field fits u32");
             let mut strings = std::vec::Vec::new();
             let mut offsets = std::vec::Vec::new();
             for &(flags, hwcap, key, val) in entries {
@@ -2702,16 +2705,16 @@ mod tests {
                 let v_off = str_base + strings.len();
                 strings.extend_from_slice(val);
                 strings.push(0);
-                offsets.push((flags, hwcap, k_off as u32, v_off as u32));
+                offsets.push((flags, hwcap, field(k_off), field(v_off)));
             }
             let mut subdir_offs = [0u32; 3];
             for (slot, name) in subdir_offs.iter_mut().zip([b"x86-64-v2\0".as_slice(), b"x86-64-v3\0", b"x86-64-v4\0"]) {
-                *slot = (str_base + strings.len()) as u32;
+                *slot = field(str_base + strings.len());
                 strings.extend_from_slice(name);
             }
             buf.extend_from_slice(b"glibc-ld.so.cache1.1");
-            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&field(entries.len()).to_le_bytes());
+            buf.extend_from_slice(&field(strings.len()).to_le_bytes());
             buf.resize(base_off + 48, 0);
             for (flags, hwcap, k_off, v_off) in offsets {
                 buf.extend_from_slice(&flags.to_le_bytes());
@@ -2726,7 +2729,7 @@ mod tests {
             }
             // Per glibc `elf/dl-cache.h`, `extension_offset` and section `offset` are file-relative
             // (starting from byte 0 even in compat caches).
-            let ext_off = buf.len() as u32;
+            let ext_off = field(buf.len());
             buf[base_off + 32..base_off + 36].copy_from_slice(&ext_off.to_le_bytes());
             let data_off = ext_off + 8 + 16;
             buf.extend_from_slice(&0xeaa4_2174u32.to_le_bytes());
@@ -2814,7 +2817,7 @@ mod tests {
             bstd::procs::hermetic::x86_64_fhs_hwcap_subdirs(3),
             &[b"glibc-hwcaps/x86-64-v3/".as_slice(), b"glibc-hwcaps/x86-64-v2/".as_slice()]
         );
-        assert_eq!(bstd::procs::hermetic::x86_64_fhs_hwcap_subdirs(1), &[] as &[&[u8]]);
+        assert!(bstd::procs::hermetic::x86_64_fhs_hwcap_subdirs(1).is_empty());
 
         // glibc standard ELF RUNPATH tokens (`$ORIGIN`, `$LIB`, `$PLATFORM`, and braced variants)
         // must expand accurately while unknown `$...` tokens fail loudly with ENOSYS.
@@ -3770,7 +3773,7 @@ mod tests {
         for f in &written_files {
             let meta = std::fs::metadata(f).expect("record metadata");
             assert!(
-                meta.len() <= bstd::procs::hermetic::MAX_INODE_RECORD_BYTES as u64,
+                meta.len() <= u64::try_from(bstd::procs::hermetic::MAX_INODE_RECORD_BYTES).expect("record limit"),
                 "record {} exceeds MAX_INODE_RECORD_BYTES",
                 f.display()
             );
@@ -3932,7 +3935,7 @@ mod tests {
             buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
             buf[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
             buf[80..88].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
-            buf[96..104].copy_from_slice(&(128u64 + payload.len() as u64).to_le_bytes()); // p_filesz
+            buf[96..104].copy_from_slice(&(128u64 + u64::try_from(payload.len()).expect("payload size")).to_le_bytes()); // p_filesz
             buf.extend_from_slice(payload);
             buf
         };
@@ -3953,13 +3956,14 @@ mod tests {
             let soname = b"libblaze_mut_test.so\0";
             let mut strtab = std::vec::Vec::new();
             strtab.push(0); // off 0: ""
-            let needed_str_off = strtab.len() as u64;
+            let needed_str_off = u64::try_from(strtab.len()).expect("string offset");
             strtab.extend_from_slice(soname);
-            let runpath_str_off = strtab.len() as u64;
+            let runpath_str_off = u64::try_from(strtab.len()).expect("string offset");
             strtab.extend_from_slice(tmp_dir_bytes);
             strtab.push(0);
 
-            let total_size = (strtab_off as usize) + strtab.len() + 16;
+            let soff = usize::try_from(strtab_off).expect("string table offset");
+            let total_size = soff + strtab.len() + 16;
             let mut buf = std::vec![0u8; total_size];
             buf[0..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1]);
             buf[6] = 1;
@@ -3972,19 +3976,19 @@ mod tests {
             buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
             buf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
             buf[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes());
-            buf[p0 + 32..p0 + 40].copy_from_slice(&(total_size as u64).to_le_bytes());
+            buf[p0 + 32..p0 + 40].copy_from_slice(&u64::try_from(total_size).expect("ELF size").to_le_bytes());
             let p1 = 64 + 56;
             buf[p1..p1 + 4].copy_from_slice(&3u32.to_le_bytes());
             buf[p1 + 8..p1 + 16].copy_from_slice(&interp_off.to_le_bytes());
-            buf[p1 + 32..p1 + 40].copy_from_slice(&((host_interp.len() + 1) as u64).to_le_bytes());
+            buf[p1 + 32..p1 + 40].copy_from_slice(&u64::try_from(host_interp.len() + 1).expect("interpreter size").to_le_bytes());
             let p2 = 64 + 112;
             buf[p2..p2 + 4].copy_from_slice(&2u32.to_le_bytes());
             buf[p2 + 8..p2 + 16].copy_from_slice(&dyn_off.to_le_bytes());
             buf[p2 + 32..p2 + 40].copy_from_slice(&64u64.to_le_bytes());
-            let ioff = interp_off as usize;
+            let ioff = usize::try_from(interp_off).expect("interpreter offset");
             buf[ioff..ioff + host_interp.len()].copy_from_slice(host_interp);
             buf[ioff + host_interp.len()] = 0;
-            let doff = dyn_off as usize;
+            let doff = usize::try_from(dyn_off).expect("dynamic table offset");
             let entries: [(u64, u64); 4] = [
                 (5, strtab_off),
                 (1, needed_str_off),
@@ -3995,7 +3999,6 @@ mod tests {
                 buf[doff + i * 16..doff + i * 16 + 8].copy_from_slice(&tag.to_le_bytes());
                 buf[doff + i * 16 + 8..doff + i * 16 + 16].copy_from_slice(&val.to_le_bytes());
             }
-            let soff = strtab_off as usize;
             buf[soff..soff + strtab.len()].copy_from_slice(&strtab);
             buf
         };

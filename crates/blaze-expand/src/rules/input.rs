@@ -876,8 +876,11 @@ mod tests {
             (ident, "union"),
             (punct('\''), ""),
         ];
-        let n = toks.len() as u32;
-        let token = |at: u32| (toks[at as usize].0, toks[at as usize].1, Edition::E2021);
+        let n = u32::try_from(toks.len()).expect("token count");
+        let token = |at: u32| {
+            let (kind, text) = toks[wide(at)];
+            (kind, text, Edition::E2021)
+        };
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut words = guard(CapVec::<u32>::new(), alloc);
@@ -893,8 +896,8 @@ mod tests {
                     words_range(from, to, n, token, |word| window.push(word), |_| {});
                     let mut expected = guard(CapVec::<u32>::new(), alloc);
                     let expected = &mut expected.0;
-                    expected.extend_from_slice(&whole[word_at[from as usize] as usize..word_at[to as usize] as usize]);
-                    if toks[from as usize].0 != open {
+                    expected.extend_from_slice(&whole[wide(word_at[wide(from)])..wide(word_at[wide(to)])]);
+                    if toks[wide(from)].0 != open {
                         if let Some(first) = window.first_mut() {
                             *first &= !parser::FRAGMENT;
                         }

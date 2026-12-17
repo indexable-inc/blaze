@@ -2911,7 +2911,7 @@ mod tests {
             for (p, b) in &entries {
                 wire.extend_from_slice(p.as_bytes());
                 wire.push(0);
-                wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(b.len()).expect("file length").to_le_bytes());
                 wire.extend_from_slice(b);
             }
             wire

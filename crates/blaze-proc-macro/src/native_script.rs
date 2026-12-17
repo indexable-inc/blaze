@@ -976,8 +976,9 @@ mod stored_tests {
             let mut file = std::fs::File::create(format!("{out}/librocksdb.a")).expect("the big file");
             let mut chunk = vec![0u8; MIB];
             for i in 0..64u32 {
+                let salt = i.wrapping_mul(2_654_435_761).to_le_bytes()[0];
                 for (at, byte) in chunk.iter_mut().enumerate() {
-                    *byte = (at as u32 ^ i.wrapping_mul(2_654_435_761)) as u8;
+                    *byte = at.to_le_bytes()[0] ^ salt;
                 }
                 expected.update(&chunk);
                 file.write_all(&chunk).expect("a chunk");
@@ -992,14 +993,15 @@ mod stored_tests {
         _ = std::fs::remove_dir_all(&root);
         let stored = stored.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stored.files, 1);
-        assert_eq!(stored.bytes, 64 * MIB as u64);
+        let expected_len = 64 * u64::try_from(MIB).expect("MiB fits a file length");
+        assert_eq!(stored.bytes, expected_len);
         assert!(stored.peak > 0, "the digest went through the arena (the check ran)");
         assert!(stored.peak < MIB, "the digest arena's high-water mark is {} bytes", stored.peak);
         assert!(stored.peak <= DIGEST_ARENA);
         let file = outputs.stored_file("librocksdb.a").expect("the archive is a stored file");
-        assert_eq!((file.len, file.mode, file.sha256), (64 * MIB as u64, FileMode::Plain, expected));
+        assert_eq!((file.len, file.mode, file.sha256), (expected_len, FileMode::Plain, expected));
         assert!(outputs.files.is_empty(), "nothing of it is held inline");
-        assert_eq!(in_area.ok(), Some(64 * MIB as u64), "its bytes are in the area under its digest");
+        assert_eq!(in_area.ok(), Some(expected_len), "its bytes are in the area under its digest");
         assert!(left, "the run retains its own inode until cleanup");
         assert!(started.elapsed() < Duration::from_secs(240), "took {:?}", started.elapsed());
     }
@@ -2064,10 +2066,6 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     let mut tmp_dir = guard(CapString::from_str(c.out_dir), alloc);
     tmp_dir.0.push('/');
     tmp_dir.0.push_str(BLAZE_TMP_DIR);
-    std::fs::create_dir_all(tmp_dir.0.as_str()).map_err(|e| NativeScriptError::Files {
-        folder: tmp_dir.0.as_str().to_owned(),
-        why: format!("creating per-script temp dir: {e}"),
-    })?;
     let mut zsh_tmp_prefix = guard(CapString::from_str(tmp_dir.0.as_str()), alloc);
     zsh_tmp_prefix.0.push_str("/zsh");
 
@@ -2342,6 +2340,11 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
         Some(server) => Some(server.lend().map_err(|error| NativeScriptError::Jobs { program: program(), error })?),
         None => None,
     };
+    // Create scratch only once setup has succeeded. A failed mkdir drops the jobserver lease.
+    std::fs::create_dir_all(tmp_dir.0.as_str()).map_err(|e| NativeScriptError::Files {
+        folder: tmp_dir.0.as_str().to_owned(),
+        why: format!("creating per-script temp dir: {e}"),
+    })?;
     let started = Instant::now();
     let ran = hermetic.run(&cx, &spec, &files, alloc).map(|run| guard(run, alloc));
     // Attempt both teardown operations before returning any failure.

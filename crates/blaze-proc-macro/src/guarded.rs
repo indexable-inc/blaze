@@ -11,48 +11,76 @@ use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
 // Accept any allocator borrow in the teardown callback so the guard stays covariant in `'a`,
 // and hide the higher-ranked function pointer behind a nominal struct so generic callers never
 // instantiate `for<'b> fn(...)` directly.
-macro_rules! guarded_collection {
-    ($name:ident, $allocator:ident, |$a:ident| $local:expr, $make:ident) => {
-        pub(crate) struct $name<'a, T> {
-            inner: LinearGuard<(T, $allocator<'a>), for<'b> fn((T, $allocator<'b>))>,
-        }
-
-        impl<'a, T> Deref for $name<'a, T> {
-            type Target = (T, $allocator<'a>);
-
-            fn deref(&self) -> &Self::Target {
-                &self.inner
-            }
-        }
-
-        impl<T> DerefMut for $name<'_, T> {
-            fn deref_mut(&mut self) -> &mut Self::Target {
-                &mut self.inner
-            }
-        }
-
-        impl<T: fmt::Debug> fmt::Debug for $name<'_, T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&self.inner.0, f)
-            }
-        }
-
-        pub(crate) fn $make<'a, T: for<'b> DropWith<Alloc<'b>>>(
-            #[blaze::consumes] value: T,
-            alloc: $allocator<'a>,
-        ) -> $name<'a, T> {
-            fn release<T: for<'b> DropWith<Alloc<'b>>>(
-                #[blaze::consumes] (value, $a): (T, $allocator<'_>),
-            ) {
-                value.drop_with($local);
-            }
-            $name { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, $allocator<'b>))) }
-        }
-    };
+pub(crate) struct Guarded<'a, T> {
+    inner: LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>,
 }
 
-guarded_collection!(Guarded, Alloc, |a| a, guard);
-guarded_collection!(SharedGuarded, SharedAlloc, |a| a.local(), shared_guard);
+pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, T> {
+    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
+        value.drop_with(alloc);
+    }
+    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    Guarded { inner: LinearGuard::new((value, alloc), cleanup) }
+}
+
+impl<'a, T> Deref for Guarded<'a, T> {
+    type Target = (T, Alloc<'a>);
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for Guarded<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Guarded<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.inner.0, f)
+    }
+}
+
+// Keep the transferable grant until teardown on the receiving thread.
+pub(crate) struct SharedGuarded<'a, T> {
+    inner: LinearGuard<(T, SharedAlloc<'a>), for<'b> fn((T, SharedAlloc<'b>))>,
+}
+
+pub(crate) fn shared_guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+    #[blaze::consumes] value: T,
+    alloc: SharedAlloc<'a>,
+) -> SharedGuarded<'a, T> {
+    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, SharedAlloc<'_>)) {
+        value.drop_with(alloc.local());
+    }
+    let cleanup: for<'b> fn((T, SharedAlloc<'b>)) = release::<T>;
+    SharedGuarded { inner: LinearGuard::new((value, alloc), cleanup) }
+}
+
+impl<'a, T> Deref for SharedGuarded<'a, T> {
+    type Target = (T, SharedAlloc<'a>);
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for SharedGuarded<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for SharedGuarded<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.inner.0, f)
+    }
+}
 
 impl<'a, T> Guarded<'a, T> {
     pub(crate) fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {

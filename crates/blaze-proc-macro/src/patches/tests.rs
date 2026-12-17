@@ -491,6 +491,12 @@ fn build_script_oracle_catches_emitting_for_unsupported_version() {
 
 #[test]
 fn registry_names_items_and_compatibility_windows() {
+    let names = crate::comptime_patch::SUPPORTED_CRATES;
+    for (at, &name) in names.iter().enumerate() {
+        assert!(!names.iter().take(at).any(|&prior| prior == name), "duplicate catalog name {name}");
+        let entry = registry_entry(PatchKind::ProcMacro, name).expect("registered catalog name");
+        assert_eq!(patched_exports(name), patched_exports(entry.crate_name), "{name}");
+    }
     for (name, version) in [
         ("serde_derive", "1.0.229"),
         ("serde_derive", "1.0.219"),
@@ -527,6 +533,7 @@ fn registry_names_items_and_compatibility_windows() {
         assert!(!entry.items_or_cfgs.is_empty(), "{}", entry.crate_name);
         assert!(entry.items_or_cfgs.iter().all(|item| !item.is_empty()), "{}", entry.crate_name);
         if entry.kind == PatchKind::ProcMacro {
+            assert!(names.contains(&entry.crate_name), "{}", entry.crate_name);
             let label = format!("{} {floor}", entry.crate_name);
             let exports = patched_exports(&label).expect("registered release has exports");
             assert!(exports.iter().map(|export| export.name).eq(entry.items_or_cfgs.iter().copied()), "{label}");

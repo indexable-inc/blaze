@@ -209,7 +209,7 @@ mod tests {
         let mut seen = [None; 8];
         let (a, b) = (0..body.len()).find_map(|idx| {
             let key = Key::Ident(Ident(body.text_at(idx)));
-            let slot = (key.hash(style) & 7) as usize;
+            let slot = usize::try_from(key.hash(style) & 7).expect("three-bit slot");
             seen[slot].replace(idx).map(|prev| (prev, idx))
         }).expect("more keys than slots");
         let arm = |first| Arm {

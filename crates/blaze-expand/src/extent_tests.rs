@@ -364,7 +364,7 @@ fn an_assert_message_fragment_is_the_template() {
     match call(&format_def, &template) {
         Ok(crate::Expanded::NeedsExpanded(nested)) => {
             assert_eq!(nested.len(), 1, "the template's `concat!`, first");
-            assert_eq!(template.text_at(nested[0].path.start as usize), "concat");
+            assert_eq!(template.text_at(crate::atoms::wide(nested[0].path.start)), "concat");
         }
         Ok(crate::Expanded::Expansion(expansion)) => panic!("the template must be expanded first: {:?}", expansion.diagnostics),
         Err(error) => panic!("`const_format_args!` does not expand: {error:?}"),

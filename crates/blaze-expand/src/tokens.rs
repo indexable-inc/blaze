@@ -46,13 +46,18 @@ pub enum Delim {
 }
 
 impl Delim {
-    pub(crate) fn byte(self) -> u8 {
+    /// The delimiter tag shared by expansion records and the proc-macro bridge.
+    pub fn byte(self) -> u8 {
         match self {
             Delim::Paren => 0,
             Delim::Brace => 1,
             Delim::Bracket => 2,
             Delim::Invisible => 3,
         }
+    }
+
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        [Self::Paren, Self::Brace, Self::Bracket, Self::Invisible].get(usize::from(byte)).copied()
     }
 }
 
@@ -68,12 +73,17 @@ pub enum Spacing {
 }
 
 impl Spacing {
-    fn byte(self) -> u8 {
+    /// The spacing tag shared by expansion records and the proc-macro bridge.
+    pub fn byte(self) -> u8 {
         match self {
             Spacing::Alone => 0,
             Spacing::Joint => 1,
             Spacing::JointHidden => 2,
         }
+    }
+
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        [Self::Alone, Self::Joint, Self::JointHidden].get(usize::from(byte)).copied()
     }
 }
 

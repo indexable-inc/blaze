@@ -20,58 +20,124 @@ pub(crate) const SOURCES: &[(&str, &str)] = &[
     ("symbol.rs", include_str!("../../../library/proc_macro/src/bridge/symbol.rs")),
 ];
 
-macro_rules! bridge_methods {
-    ($($method:ident => $name:literal),+ $(,)?) => {
-        /// The server's methods in `with_api!` order. Each discriminant starts a request.
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub enum Method { $($method),+ }
-
-        impl Method {
-            pub fn name(self) -> &'static str {
-                match self { $(Self::$method => $name),+ }
-            }
-        }
-
-        /// The methods by their tag, with their names in `with_api!`.
-        pub const METHODS: [(Method, &str); 31] = [$( (Method::$method, $name) ),+];
-    };
+/// The server's methods in the pinned bridge's `with_api!` order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Method {
+    TrackEnvVar,
+    TrackPath,
+    LiteralFromStr,
+    EmitDiagnostic,
+    TsDrop,
+    TsClone,
+    TsIsEmpty,
+    TsExpandExpr,
+    TsFromStr,
+    TsToString,
+    TsFromTokenTree,
+    TsConcatTrees,
+    TsConcatStreams,
+    TsIntoTrees,
+    SpanDebug,
+    SpanParent,
+    SpanSource,
+    SpanByteRange,
+    SpanStart,
+    SpanEnd,
+    SpanLine,
+    SpanColumn,
+    SpanFile,
+    SpanLocalFile,
+    SpanJoin,
+    SpanSubspan,
+    SpanResolvedAt,
+    SpanSourceText,
+    SpanSaveSpan,
+    SpanRecoverProcMacroSpan,
+    SymbolNormalizeAndValidateIdent,
 }
 
-bridge_methods! {
-    TrackEnvVar => "track_env_var",
-    TrackPath => "track_path",
-    LiteralFromStr => "literal_from_str",
-    EmitDiagnostic => "emit_diagnostic",
-    TsDrop => "ts_drop",
-    TsClone => "ts_clone",
-    TsIsEmpty => "ts_is_empty",
-    TsExpandExpr => "ts_expand_expr",
-    TsFromStr => "ts_from_str",
-    TsToString => "ts_to_string",
-    TsFromTokenTree => "ts_from_token_tree",
-    TsConcatTrees => "ts_concat_trees",
-    TsConcatStreams => "ts_concat_streams",
-    TsIntoTrees => "ts_into_trees",
-    SpanDebug => "span_debug",
-    SpanParent => "span_parent",
-    SpanSource => "span_source",
-    SpanByteRange => "span_byte_range",
-    SpanStart => "span_start",
-    SpanEnd => "span_end",
-    SpanLine => "span_line",
-    SpanColumn => "span_column",
-    SpanFile => "span_file",
-    SpanLocalFile => "span_local_file",
-    SpanJoin => "span_join",
-    SpanSubspan => "span_subspan",
-    SpanResolvedAt => "span_resolved_at",
-    SpanSourceText => "span_source_text",
-    SpanSaveSpan => "span_save_span",
-    SpanRecoverProcMacroSpan => "span_recover_proc_macro_span",
-    SymbolNormalizeAndValidateIdent => "symbol_normalize_and_validate_ident",
-}
+/// The request tag indexes this table directly.
+pub const METHODS: [(Method, &str); 31] = [
+    Method::TrackEnvVar.entry(),
+    Method::TrackPath.entry(),
+    Method::LiteralFromStr.entry(),
+    Method::EmitDiagnostic.entry(),
+    Method::TsDrop.entry(),
+    Method::TsClone.entry(),
+    Method::TsIsEmpty.entry(),
+    Method::TsExpandExpr.entry(),
+    Method::TsFromStr.entry(),
+    Method::TsToString.entry(),
+    Method::TsFromTokenTree.entry(),
+    Method::TsConcatTrees.entry(),
+    Method::TsConcatStreams.entry(),
+    Method::TsIntoTrees.entry(),
+    Method::SpanDebug.entry(),
+    Method::SpanParent.entry(),
+    Method::SpanSource.entry(),
+    Method::SpanByteRange.entry(),
+    Method::SpanStart.entry(),
+    Method::SpanEnd.entry(),
+    Method::SpanLine.entry(),
+    Method::SpanColumn.entry(),
+    Method::SpanFile.entry(),
+    Method::SpanLocalFile.entry(),
+    Method::SpanJoin.entry(),
+    Method::SpanSubspan.entry(),
+    Method::SpanResolvedAt.entry(),
+    Method::SpanSourceText.entry(),
+    Method::SpanSaveSpan.entry(),
+    Method::SpanRecoverProcMacroSpan.entry(),
+    Method::SymbolNormalizeAndValidateIdent.entry(),
+];
 
 impl Method {
+    const fn entry(self) -> (Self, &'static str) {
+        (self, self.name())
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TrackEnvVar => "track_env_var",
+            Self::TrackPath => "track_path",
+            Self::LiteralFromStr => "literal_from_str",
+            Self::EmitDiagnostic => "emit_diagnostic",
+            Self::TsDrop => "ts_drop",
+            Self::TsClone => "ts_clone",
+            Self::TsIsEmpty => "ts_is_empty",
+            Self::TsExpandExpr => "ts_expand_expr",
+            Self::TsFromStr => "ts_from_str",
+            Self::TsToString => "ts_to_string",
+            Self::TsFromTokenTree => "ts_from_token_tree",
+            Self::TsConcatTrees => "ts_concat_trees",
+            Self::TsConcatStreams => "ts_concat_streams",
+            Self::TsIntoTrees => "ts_into_trees",
+            Self::SpanDebug => "span_debug",
+            Self::SpanParent => "span_parent",
+            Self::SpanSource => "span_source",
+            Self::SpanByteRange => "span_byte_range",
+            Self::SpanStart => "span_start",
+            Self::SpanEnd => "span_end",
+            Self::SpanLine => "span_line",
+            Self::SpanColumn => "span_column",
+            Self::SpanFile => "span_file",
+            Self::SpanLocalFile => "span_local_file",
+            Self::SpanJoin => "span_join",
+            Self::SpanSubspan => "span_subspan",
+            Self::SpanResolvedAt => "span_resolved_at",
+            Self::SpanSourceText => "span_source_text",
+            Self::SpanSaveSpan => "span_save_span",
+            Self::SpanRecoverProcMacroSpan => "span_recover_proc_macro_span",
+            Self::SymbolNormalizeAndValidateIdent => "symbol_normalize_and_validate_ident",
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tag(self) -> u8 {
+        let index = METHODS.iter().position(|entry| entry.0 == self).expect("bridge method has a tag");
+        u8::try_from(index).expect("bridge tag fits one byte")
+    }
+
     pub fn of(tag: u8) -> Option<Method> {
         METHODS.get(usize::from(tag)).map(|it| it.0)
     }
@@ -82,7 +148,7 @@ mod tests {
     use super::*;
 
     /// The names in `with_api!`, in order, from the bridge's `mod.rs`.
-    fn api_names() -> Vec<&'static str> {
+    fn api_names() -> impl Iterator<Item = &'static str> {
         let module = SOURCES.iter().find(|it| it.0 == "mod.rs").unwrap().1;
         let start = module.find("macro_rules! with_api").unwrap();
         let body = &module[start..];
@@ -91,18 +157,17 @@ mod tests {
             .lines()
             .filter_map(|line| line.trim().strip_prefix("fn "))
             .map(|rest| &rest[..rest.find('(').unwrap()])
-            .collect() // alloc: test
     }
 
     #[test]
     fn the_methods_are_the_bridges_in_its_order() {
-        let names: Vec<&str> = METHODS.iter().map(|it| it.1).collect(); // alloc: test
-        assert_eq!(names, api_names());
+        assert!(METHODS.iter().map(|it| it.1).eq(api_names()));
+        assert!(METHODS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for (tag, (method, _)) in METHODS.iter().enumerate() {
-            assert_eq!(*method as usize, tag);
-            assert_eq!(Method::of(tag as u8), Some(*method));
+            assert_eq!(usize::from(method.tag()), tag);
+            assert_eq!(Method::of(method.tag()), Some(*method));
         }
-        assert_eq!(Method::of(METHODS.len() as u8), None);
+        assert_eq!(Method::of(u8::try_from(METHODS.len()).unwrap()), None);
     }
 
     #[test]

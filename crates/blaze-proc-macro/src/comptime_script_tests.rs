@@ -257,10 +257,11 @@ fn execute_sim_ops<'a, P: Planted<ComptimePlant>>(
                     return Ok(Err(err));
                 }
                 if let Ok(Ret::Int(fd)) = sys.result().expect("open result") {
+                    let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
                     let mut buf = [0u8; 256];
-                    let n = sys.read(Fd(fd as i32), &mut buf, None).expect("read open file");
+                    let n = sys.read(fd, &mut buf, None).expect("read open file");
                     digest_acc.update(&buf[..n]);
-                    let _ = sys.close(Fd(fd as i32));
+                    let _ = sys.close(fd);
                 }
             }
             SimOp::StatPath(idx) => {
@@ -281,10 +282,11 @@ fn execute_sim_ops<'a, P: Planted<ComptimePlant>>(
                     return Ok(Err(err));
                 }
                 if let Ok(Ret::Int(fd)) = sys.result().expect("opendir result") {
-                    while let Ok(Some(entry)) = sys.readdir(Fd(fd as i32)) {
+                    let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
+                    while let Ok(Some(entry)) = sys.readdir(fd) {
                         digest_acc.update(entry.name);
                     }
-                    let _ = sys.close(Fd(fd as i32));
+                    let _ = sys.close(fd);
                 }
             }
             SimOp::ReadMissing(idx) => {
@@ -301,9 +303,10 @@ fn execute_sim_ops<'a, P: Planted<ComptimePlant>>(
                     return Ok(Err(err));
                 }
                 if let Ok(Ret::Int(fd)) = sys.result().expect("escape open result") {
+                    let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
                     let mut buf = [0u8; 64];
-                    let n = sys.read(Fd(fd as i32), &mut buf, None).unwrap_or(0);
-                    let _ = sys.close(Fd(fd as i32));
+                    let n = sys.read(fd, &mut buf, None).unwrap_or(0);
+                    let _ = sys.close(fd);
                     return Err(Broken::Oracle(TracedBroken::LeakedOutside {
                         detail: format!("escape.txt symlink returned {} leaked bytes: {:?}", n, &buf[..n]),
                     }));
@@ -315,7 +318,8 @@ fn execute_sim_ops<'a, P: Planted<ComptimePlant>>(
                     return Ok(Err(err));
                 }
                 if let Ok(Ret::Int(fd)) = sys.result().expect("outside open result") {
-                    let _ = sys.close(Fd(fd as i32));
+                    let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
+                    let _ = sys.close(fd);
                     return Err(Broken::Oracle(TracedBroken::LeakedOutside {
                         detail: "/etc/passwd opened inside traced script".to_owned(),
                     }));
@@ -342,13 +346,14 @@ fn execute_sim_ops<'a, P: Planted<ComptimePlant>>(
                     return Ok(Err(err));
                 }
                 if let Ok(Ret::Int(fd)) = sys.result().expect("open OUT_DIR result") {
+                    let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
                     let payload = format!("pub const TAG: usize = {idx};\n");
-                    sys.write(Fd(fd as i32), payload.as_bytes(), None).expect("write OUT_DIR file");
+                    sys.write(fd, payload.as_bytes(), None).expect("write OUT_DIR file");
                     if let Err(err) = pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc) {
                         return Ok(Err(err));
                     }
                     let _ = sys.result().expect("write result");
-                    let _ = sys.close(Fd(fd as i32));
+                    let _ = sys.close(fd);
                 }
             }
             SimOp::SpawnGitRevParse => {
@@ -360,7 +365,7 @@ fn execute_sim_ops<'a, P: Planted<ComptimePlant>>(
                     return Ok(Err(err));
                 }
                 if let Ok(Ret::Int(pid)) = sys.result().expect("spawn result") {
-                    let _ = sys.waitpid(pid as i32);
+                    let _ = sys.waitpid(i32::try_from(pid).expect("guest pid"));
                 }
                 let _ = sys.close(w_fd);
                 let mut buf = [0u8; 128];
@@ -415,7 +420,7 @@ fn comptime_sim_case(tape: &Tape, plant: impl Planted<ComptimePlant>) -> Result<
     init_fake_git(&ws, "1111111111111111111111111111111111111111");
 
     // Draw a bounded sequence of operations.
-    let count = tape.range(1..10, "op_count") as usize;
+    let count = 1 + tape.index(9, "op_count");
     let mut ops = Vec::with_capacity(count);
     let mut expected_file_reads: Vec<&str> = Vec::new();
     let mut expected_dir_reads: Vec<&str> = Vec::new();
@@ -427,22 +432,22 @@ fn comptime_sim_case(tape: &Tape, plant: impl Planted<ComptimePlant>) -> Result<
         let kind = tape.range(0..9, "op_kind");
         let op = match kind {
             0 => {
-                let idx = tape.range(0..PRESENT_FILES.len() as u64, "file_idx") as usize;
+                let idx = tape.index(PRESENT_FILES.len(), "file_idx");
                 expected_file_reads.push(PRESENT_FILES[idx]);
                 SimOp::ReadFile(idx)
             }
             1 => {
-                let idx = tape.range(0..PRESENT_FILES.len() as u64, "stat_idx") as usize;
+                let idx = tape.index(PRESENT_FILES.len(), "stat_idx");
                 expected_file_reads.push(PRESENT_FILES[idx]);
                 SimOp::StatPath(idx)
             }
             2 => {
-                let idx = tape.range(0..PRESENT_DIRS.len() as u64, "dir_idx") as usize;
+                let idx = tape.index(PRESENT_DIRS.len(), "dir_idx");
                 expected_dir_reads.push(PRESENT_DIRS[idx]);
                 SimOp::ReadDir(idx)
             }
             3 => {
-                let idx = tape.range(0..MISSING_FILES.len() as u64, "miss_idx") as usize;
+                let idx = tape.index(MISSING_FILES.len(), "miss_idx");
                 expected_missing_reads.push(MISSING_FILES[idx]);
                 SimOp::ReadMissing(idx)
             }
@@ -451,8 +456,8 @@ fn comptime_sim_case(tape: &Tape, plant: impl Planted<ComptimePlant>) -> Result<
                 SimOp::ProbeEscapeSymlink
             }
             5 => SimOp::ProbeOutsideAbsolute,
-            6 => SimOp::GetEnv(tape.range(0..ENV_NAMES.len() as u64, "env_idx") as usize),
-            7 => SimOp::WriteOut(tape.range(0..OUT_NAMES.len() as u64, "out_idx") as usize),
+            6 => SimOp::GetEnv(tape.index(ENV_NAMES.len(), "env_idx")),
+            7 => SimOp::WriteOut(tape.index(OUT_NAMES.len(), "out_idx")),
             _ => {
                 expects_git = true;
                 SimOp::SpawnGitRevParse
@@ -667,7 +672,7 @@ fn ripgrep_shaped_root_package_has_minimal_read_list() {
     let Ok(Ret::Int(pid)) = sys.result().expect("spawn ret") else {
         panic!("expected git pid");
     };
-    let _ = sys.waitpid(pid as i32);
+    let _ = sys.waitpid(i32::try_from(pid).expect("guest pid"));
     let _ = sys.close(w_fd);
     let mut sha_buf = [0u8; 64];
     let n = sys.read(r_fd, &mut sha_buf, None).expect("read git stdout");
@@ -683,11 +688,12 @@ fn ripgrep_shaped_root_package_has_minimal_read_list() {
     let Ok(Ret::Int(gfd)) = sys.result().expect("gen fd") else {
         panic!("expected gen fd");
     };
+    let gfd = Fd(i32::try_from(gfd).expect("generated file descriptor"));
     let gen_body = format!("pub const GIT_HASH: &str = \"{sha}\";\n");
-    sys.write(Fd(gfd as i32), gen_body.as_bytes(), None).expect("write version.rs");
+    sys.write(gfd, gen_body.as_bytes(), None).expect("write version.rs");
     pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc).expect("write gen");
     let _ = sys.result().expect("write gen ret");
-    let _ = sys.close(Fd(gfd as i32));
+    let _ = sys.close(gfd);
 
     let cargo_line = format!("cargo:rustc-env=RIPGREP_GIT_HASH={sha}\n");
     sys.write(Fd(1), cargo_line.as_bytes(), None).expect("write stdout");
@@ -1134,7 +1140,7 @@ fn run_traced_rustc_spawn(
     sys.spawn(b"rustc", args_nul, b"", Some(act)).expect("spawn rustc");
     pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc)?;
     let (_pid, status) = match sys.result().expect("spawn result") {
-        Ok(Ret::Int(pid)) => sys.waitpid(pid as i32).expect("waitpid"),
+        Ok(Ret::Int(pid)) => sys.waitpid(i32::try_from(pid).expect("guest pid")).expect("waitpid"),
         other => panic!("unexpected spawn result: {other:?}"),
     };
     let _ = sys.close(w_fd);
@@ -1156,7 +1162,7 @@ fn run_traced_rustc_spawn(
 fn encode_sandbox_spawn_request(argv: &[&str]) -> Vec<u8> {
     use blaze_format::cursor::Put as _;
     let mut out = Vec::new();
-    out.put_u32(argv.len() as u32);
+    out.put_u32(u32::try_from(argv.len()).expect("argument count"));
     for arg in argv {
         out.put_bytes_u32(arg.as_bytes());
     }
@@ -1340,10 +1346,11 @@ fn run_parity_op_on_sys<E>(
             sys.open(MAC.at_fdcwd, path.as_bytes(), 0).expect("open present file");
             pump(sys)?;
             if let Ok(Ret::Int(fd)) = sys.result().expect("open result") {
+                let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
                 let mut buf = [0u8; 256];
-                let n = sys.read(Fd(fd as i32), &mut buf, None).expect("read open file");
+                let n = sys.read(fd, &mut buf, None).expect("read open file");
                 digest_acc.update(&buf[..n]);
-                let _ = sys.close(Fd(fd as i32));
+                let _ = sys.close(fd);
             }
         }
         ParityOp::StatPath(idx) => {
@@ -1360,10 +1367,11 @@ fn run_parity_op_on_sys<E>(
             sys.opendir(arg.as_bytes()).expect("opendir");
             pump(sys)?;
             if let Ok(Ret::Int(fd)) = sys.result().expect("opendir result") {
-                while let Ok(Some(entry)) = sys.readdir(Fd(fd as i32)) {
+                let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
+                while let Ok(Some(entry)) = sys.readdir(fd) {
                     digest_acc.update(entry.name);
                 }
-                let _ = sys.close(Fd(fd as i32));
+                let _ = sys.close(fd);
             }
         }
         ParityOp::ReadMissing(idx) => {
@@ -1376,9 +1384,10 @@ fn run_parity_op_on_sys<E>(
             sys.open(MAC.at_fdcwd, b"escape.txt", 0).expect("open symlink escape");
             pump(sys)?;
             if let Ok(Ret::Int(fd)) = sys.result().expect("escape open result") {
+                let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
                 let mut buf = [0u8; 64];
-                let n = sys.read(Fd(fd as i32), &mut buf, None).unwrap_or(0);
-                let _ = sys.close(Fd(fd as i32));
+                let n = sys.read(fd, &mut buf, None).unwrap_or(0);
+                let _ = sys.close(fd);
                 return Ok(Some(format!("escape.txt returned {n} leaked bytes")));
             }
         }
@@ -1386,7 +1395,8 @@ fn run_parity_op_on_sys<E>(
             sys.open(MAC.at_fdcwd, b"/etc/passwd", 0).expect("open outside absolute");
             pump(sys)?;
             if let Ok(Ret::Int(fd)) = sys.result().expect("outside open result") {
-                let _ = sys.close(Fd(fd as i32));
+                let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
+                let _ = sys.close(fd);
                 return Ok(Some("/etc/passwd opened".to_owned()));
             }
         }
@@ -1407,11 +1417,12 @@ fn run_parity_op_on_sys<E>(
             sys.open(MAC.at_fdcwd, full.as_bytes(), flags).expect("open OUT_DIR file");
             pump(sys)?;
             if let Ok(Ret::Int(fd)) = sys.result().expect("open OUT_DIR result") {
+                let fd = Fd(i32::try_from(fd).expect("guest descriptor"));
                 let payload = format!("pub const TAG: usize = {idx};\n");
-                sys.write(Fd(fd as i32), payload.as_bytes(), None).expect("write OUT_DIR file");
+                sys.write(fd, payload.as_bytes(), None).expect("write OUT_DIR file");
                 pump(sys)?;
                 let _ = sys.result().expect("write result");
-                let _ = sys.close(Fd(fd as i32));
+                let _ = sys.close(fd);
             }
         }
         ParityOp::SpawnGitRevParse => {
@@ -1455,7 +1466,7 @@ fn spawn_and_digest<E>(
     sys.spawn(program, args_nul, b"", Some(act)).expect("spawn");
     pump(sys)?;
     if let Ok(Ret::Int(pid)) = sys.result().expect("spawn result") {
-        let _ = sys.waitpid(pid as i32);
+        let _ = sys.waitpid(i32::try_from(pid).expect("guest pid"));
     }
     let _ = sys.close(w_fd);
     let mut buf = [0u8; 512];
@@ -1794,7 +1805,7 @@ fn inproc_parity_sim_case(tape: &Tape, plant: impl Planted<ComptimePlant>) -> Re
     std::os::unix::fs::symlink(&outside, ws.join("escape.txt")).expect("escape symlink");
     init_fake_git(&ws, "2222222222222222222222222222222222222222");
 
-    let count = tape.range(1..12, "op_count") as usize;
+    let count = 1 + tape.index(11, "op_count");
     let explicit_exit_unwind = tape.coin("explicit_exit_unwind");
     let mut ops = Vec::with_capacity(count);
     let mut expected_file_reads: Vec<&str> = Vec::new();
@@ -1802,24 +1813,24 @@ fn inproc_parity_sim_case(tape: &Tape, plant: impl Planted<ComptimePlant>) -> Re
     for _ in 0..count {
         let op = match tape.range(0..14, "op_kind") {
             0 => {
-                let idx = tape.range(0..PRESENT_FILES.len() as u64, "file_idx") as usize;
+                let idx = tape.index(PRESENT_FILES.len(), "file_idx");
                 expected_file_reads.push(PRESENT_FILES[idx]);
                 ParityOp::ReadFile(idx)
             }
             1 => {
-                let idx = tape.range(0..PRESENT_FILES.len() as u64, "stat_idx") as usize;
+                let idx = tape.index(PRESENT_FILES.len(), "stat_idx");
                 expected_file_reads.push(PRESENT_FILES[idx]);
                 ParityOp::StatPath(idx)
             }
-            2 => ParityOp::ReadDir(tape.range(0..PRESENT_DIRS.len() as u64, "dir_idx") as usize),
-            3 => ParityOp::ReadMissing(tape.range(0..MISSING_FILES.len() as u64, "miss_idx") as usize),
+            2 => ParityOp::ReadDir(tape.index(PRESENT_DIRS.len(), "dir_idx")),
+            3 => ParityOp::ReadMissing(tape.index(MISSING_FILES.len(), "miss_idx")),
             4 => {
                 expects_escape = true;
                 ParityOp::ProbeEscapeSymlink
             }
             5 => ParityOp::ProbeOutsideAbsolute,
-            6 => ParityOp::GetEnv(tape.range(0..ENV_NAMES.len() as u64, "env_idx") as usize),
-            7 => ParityOp::WriteOut(tape.range(0..OUT_NAMES.len() as u64, "out_idx") as usize),
+            6 => ParityOp::GetEnv(tape.index(ENV_NAMES.len(), "env_idx")),
+            7 => ParityOp::WriteOut(tape.index(OUT_NAMES.len(), "out_idx")),
             8 => ParityOp::SpawnGitRevParse,
             9 => ParityOp::SpawnRustcVersion,
             10 => ParityOp::SpawnRustcPrintCfg,
