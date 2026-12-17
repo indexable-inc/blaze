@@ -38,7 +38,6 @@ pub struct SiteWorld<'a> {
     pub status_open: Entity,
     pub page_index: Entity,
     pub page_install: Entity,
-    pub page_charter: Entity,
     pub page_rfcs: Entity,
     pub page_404: Entity,
     pub rfc_capabilities: Entity,
@@ -61,11 +60,10 @@ impl<'a> SiteWorld<'a> {
     }
 
     /// All site pages in deterministic declaration order.
-    pub fn all_pages(&self) -> [Entity; 9] {
+    pub fn all_pages(&self) -> [Entity; 8] {
         [
             self.page_index,
             self.page_install,
-            self.page_charter,
             self.page_rfcs,
             self.rfc_capabilities,
             self.rfc_linear_types,
@@ -201,9 +199,6 @@ using alloc: Alloc<'a> {
     // Page: `/install` (`site.install`)
     let page_install = build_install_page(w, page_prefab, site_root, nav_reference)?;
 
-    // Page: `/charter` (`site.charter`)
-    let page_charter = build_charter_page(w, page_prefab, site_root, nav_reference)?;
-
     // Page: `/rfcs` (`site.rfcs`)
     let page_rfcs = w.instantiate(page_prefab)?;
     w.set_name(page_rfcs, "site.rfcs")?;
@@ -217,7 +212,7 @@ using alloc: Alloc<'a> {
     add_block(
         w,
         page_rfcs,
-        Block::Lede("Designs for what blaze adds to Rust. Read the [charter](/charter) first: it says what every RFC has to keep."),
+        Block::Lede("Designs for what blaze adds to Rust."),
     )?;
     add_block(w, page_rfcs, Block::RfcIndex)?;
     add_block(
@@ -231,7 +226,6 @@ using alloc: Alloc<'a> {
         w,
         rfc_prefab,
         page_rfcs,
-        page_charter,
         refs_root,
         status_draft,
         status_open,
@@ -259,7 +253,6 @@ using alloc: Alloc<'a> {
         status_open,
         page_index,
         page_install,
-        page_charter,
         page_rfcs,
         page_404,
         rfc_capabilities,
@@ -358,69 +351,6 @@ using alloc: Alloc<'a> {
         from_src,
         Block::Paragraph("Every way to build blaze itself: [contributing](https://github.com/indexable-inc/blaze/blob/main/docs/contributing.md)."),
     )?;
-
-    Ok(page)
-}
-
-fn build_charter_page<'a>(
-    w: &mut World<'a>,
-    page_prefab: Entity,
-    site_root: Entity,
-    nav_reference: Entity,
-) -> Result<Entity, SiteGenError>
-using alloc: Alloc<'a> {
-    let page = w.instantiate(page_prefab)?;
-    w.set_name(page, "site.charter")?;
-    w.set_parent(page, site_root)?;
-    w.set(page, PageRoute { url: "/charter", file: "charter.html" })?;
-    w.set(page, Title { text: "Charter" })?;
-    w.set(page, NavItem { label: "Charter", order: 3 })?;
-    w.set(page, Icon { name: "scroll" })?;
-    w.relate::<InGroup>(page, nav_reference)?;
-    w.set(
-        page,
-        Description {
-            text: "The blaze engineering charter: open source, drop-in Standard Rust compatibility, incremental speed, sandboxed deterministic builds, explicit effects, and stewardship.",
-        },
-    )?;
-
-    let sections: [(&str, &str, &str); 6] = [
-        (
-            "open-source",
-            "1. Open Source & License",
-            "Blaze is open-source software licensed under Apache-2.0 ([LICENSE-APACHE](https://github.com/indexable-inc/blaze/blob/main/LICENSE-APACHE)) and developed openly at [github.com/indexable-inc/blaze](https://github.com/indexable-inc/blaze). Anyone can build, inspect, modify, distribute, or fork the toolchain without proprietary gates.",
-        ),
-        (
-            "standard-rust",
-            "2. Drop-In Standard Rust",
-            "Valid Stable Rust crates and Cargo workspaces should build and run with the same well-defined behavior as upstream `rustc`, without source changes. Blaze\u{2019}s own language extensions, stricter checks, and standard library (`bstd`) are strictly opt-in, interoperate with standard Rust crates in the same build, and may evolve rapidly without breaking standard Rust.",
-        ),
-        (
-            "performance",
-            "3. Incremental Speed & Honest Performance",
-            "Build work scales with the scope of an edit rather than repository size, keeping routine incremental rebuilds and affected test runs fast. Release builds optimize for the target hardware, and compile-time checks do not add hidden runtime overhead.",
-        ),
-        (
-            "isolation",
-            "4. Sandboxed, Deterministic Builds by Default",
-            "Compile-time execution (`build.rs` and procedural macros) runs sandboxed and deterministically by default, failing closed rather than falling back to unsandboxed host execution unless host access is explicitly granted. Builds depend on declared inputs rather than host paths, wall-clock time, or ambient machine state.",
-        ),
-        (
-            "verification",
-            "5. Explicit Effects & Mechanical Verification",
-            "In Blaze\u{2019}s own libraries and opt-in features, allocation, I/O, clocks, and randomness are explicit rather than ambient. Where an invariant can be checked mechanically\u{2014}through types, static checks, deterministic simulation, or narrow formal verifiers\u{2014}Blaze prefers that over convention.",
-        ),
-        (
-            "stewardship",
-            "6. Stewardship",
-            "Blaze is maintained openly by Indexable, Inc. and contributors via public issues, pull requests, and RFCs, prioritizing architectural coherence and working code over committee process. This charter states current engineering commitments; amendments happen openly by pull request.",
-        ),
-    ];
-
-    for (id, title, body) in sections {
-        let sec = add_block(w, page, Block::Section { id, title })?;
-        add_block(w, sec, Block::Paragraph(body))?;
-    }
 
     Ok(page)
 }
