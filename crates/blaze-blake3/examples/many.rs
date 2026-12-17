@@ -79,7 +79,8 @@ fn main() {
         }
         black_box(&out);
     });
-    let want = out.clone();
+    let want = out;
+    let mut out = vec![[0u8; 32]; INPUTS];
     let many = best(|| {
         for (inputs, out) in inputs.chunks(BATCH).zip(out.chunks_mut(BATCH)) {
             blaze_blake3::derive_key_many(&key, black_box(inputs), out);

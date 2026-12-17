@@ -243,19 +243,33 @@ fn strs_column(name: &str, strs: &[&[u8]], heap: &'static blaze_own::Heap) {
                 continue;
             }
         };
-        let mut sum = 0usize;
-        let start = Instant::now();
-        for &i in &at {
-            sum = sum.wrapping_add(view.get(i, &mut buf).map_or(0, <[u8]>::len));
-        }
-        let get = ns(start, at.len());
-        let start = Instant::now();
-        for i in 0..n {
-            sum = sum.wrapping_add(view.get(i, &mut buf).map_or(0, <[u8]>::len));
-        }
-        let scan = ns(start, n);
-        core::hint::black_box(sum);
-        let wrong = (0..n).filter(|&i| view.get(i, &mut buf).ok() != Some(strs[i])).count();
+        let mut measure = || {
+            let mut sum = 0usize;
+            let start = Instant::now();
+            for &i in &at {
+                sum = sum.wrapping_add(view.get(i, &mut buf).map_err(|e| (i, e))?.len());
+            }
+            let get = ns(start, at.len());
+            let start = Instant::now();
+            for i in 0..n {
+                sum = sum.wrapping_add(view.get(i, &mut buf).map_err(|e| (i, e))?.len());
+            }
+            let scan = ns(start, n);
+            core::hint::black_box(sum);
+            let mut wrong = 0usize;
+            for (i, &expected) in strs.iter().enumerate() {
+                let value = view.get(i, &mut buf).map_err(|e| (i, e))?;
+                wrong += usize::from(value != expected);
+            }
+            Ok::<_, (usize, blaze_columns::enc::EncError)>((get, scan, wrong))
+        };
+        let (get, scan, wrong) = match measure() {
+            Ok(stats) => stats,
+            Err((i, e)) => {
+                println!("  {label:<14} decode failed at row {i}: {e}");
+                continue;
+            }
+        };
         println!(
             "  {label:<14} {:>10} {:>7.2} {get:>9.2} {scan:>12.2} {encode_ms:>9.1} {:>8}  {}{}",
             choice.bytes,

@@ -109,9 +109,11 @@ fn main() -> Result<(), String> {
         for entry in entries {
             let entry = entry.map_err(|err| format!("{}: {err}", dir.display()))?;
             let path = entry.path();
-            if path.is_dir() {
+            // Follow only real directories so a link back to an ancestor cannot loop.
+            let kind = entry.file_type().map_err(|err| format!("{}: {err}", path.display()))?;
+            if kind.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|it| it == "rs") {
+            } else if kind.is_file() && path.extension().is_some_and(|it| it == "rs") {
                 paths.push(path);
             }
         }

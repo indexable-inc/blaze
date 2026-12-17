@@ -1612,27 +1612,26 @@ fn subset(graph: &UnitGraph<'static>, roots: &[String]) -> &'static UnitGraph<'s
             continue;
         }
         keep[u] = true;
-        if units[u].kind != UnitKind::ProcMacro {
-            todo.extend(units[u].deps.iter().map(|d| d.unit.index()));
-        }
+        todo.extend(units[u].deps.iter().map(|d| d.unit.index()));
+        todo.extend(units[u].build_script.map(UnitId::index));
     }
-    let mut at = vec![u32::MAX; units.len()];
+    let mut at = vec![None; units.len()];
     let mut kept = with alloc = g() { Scratch::from_iter([]) };
     for (i, u) in units.iter().enumerate().filter(|(i, _)| keep[*i]) {
-        at[i] = u32::try_from(kept.len()).expect("too many retained units");
+        at[i] = Some(UnitId(u32::try_from(kept.len()).expect("too many retained units")));
         kept.push(u.clone());
     }
+    let remap = |id: UnitId| at[id.index()].expect("dependency closure includes every referenced unit");
     for u in kept.iter_mut() {
-        if u.kind == UnitKind::ProcMacro {
-            u.deps.clear();
-        }
         for d in u.deps.iter_mut() {
-            d.unit = UnitId(at[d.unit.index()]);
+            d.unit = remap(d.unit);
         }
-        u.build_script = u.build_script.map(|_| UnitId(u32::MAX));
+        u.build_script = u.build_script.map(remap);
     }
+    let packages: std::collections::HashSet<LockId> = kept.iter().map(|unit| unit.package).collect();
     with alloc = g() {
-        Box::leak(Box::new(UnitGraph { units: kept, resolver: graph.resolver, meta: Scratch::from_iter([]), left_out: Scratch::from_iter([]) }))
+        let meta = Scratch::from_iter(graph.meta.iter().filter(|(id, _)| packages.contains(id)).cloned());
+        Box::leak(Box::new(UnitGraph { units: kept, resolver: graph.resolver, meta, left_out: Scratch::from_iter([]) }))
     }
 }
 

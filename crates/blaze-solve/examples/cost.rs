@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use blaze_own::{Alloc, Vec as OVec};
 use blaze_solve::assembly::{Clause, Goal};
-use blaze_solve::eval::{Answer, Solver};
+use blaze_solve::eval::{Answer, Solver, Stats};
 use blaze_solve::fulfill::{Fulfill, Rescan, Strategy, Wake};
 use blaze_solve::prefilter::{self, Columns, Fingerprint, WIDTH};
 use blaze_solve::term::{Polarity, Pred, TyKind, TypingMode, UintTy};
@@ -54,6 +54,7 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
     let mut solver = Solver::new_in(alloc);
     let env = solver.env(tys, w, env_clauses, &mut reads).expect("env");
     let rounds = if cold { 1 } else { 20 };
+    let mut stats = Stats::default();
     let t0 = Instant::now();
     let mut n = 0u64;
     for _ in 0..rounds {
@@ -65,10 +66,17 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
             reads.clear();
             let a = solver.evaluate(tys, w, TypingMode::Analysis, Goal { env, pred: p, bound: 0 }, &mut reads).expect("solves");
             assert_eq!(a, Answer::Yes, "{label}: every goal holds");
+            if cold {
+                // The next goal replaces this solver and its counters.
+                stats.add(&solver.stats());
+            }
             n += 1;
         }
     }
     let dt = t0.elapsed().as_secs_f64();
+    if !cold {
+        stats = solver.stats();
+    }
     if dt == 0.0 {
         println!("{label}: elapsed time below clock resolution");
         return;
@@ -77,9 +85,9 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
         "{label:<40} {:>12.0} goals/s  ({n} goals, {:.1} ms; frames {}, cache hits {}, fast path {})",
         n as f64 / dt,
         dt * 1e3,
-        solver.stats().frames,
-        solver.stats().cache_hits,
-        solver.stats().fast_path
+        stats.frames,
+        stats.cache_hits,
+        stats.fast_path
     );
 }
 
@@ -144,8 +152,9 @@ fn prefilter_cost(len: u32, alloc: Alloc<'_>) {
     };
     let s = time(&|o| prefilter::filter_scalar(black_box(&g), c, o), &mut out);
     let survivors = out.len();
+    let scalar = out.clone_in(alloc);
     let v = time(&|o| prefilter::filter(black_box(&g), c, o), &mut out);
-    assert_eq!(out.len(), survivors, "the vector form keeps what the scalar one keeps");
+    assert_eq!(out.as_slice(), scalar.as_slice(), "the vector form keeps the same candidates in order");
     if v == 0.0 {
         println!("prefilter bucket {len}: SIMD time below clock resolution");
         return;

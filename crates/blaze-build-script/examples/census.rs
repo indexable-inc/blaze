@@ -555,13 +555,15 @@ fn scan(files: &[(String, String)], seen: &mut Seen) {
 fn crate_includes(src: Src<'_>, lib_root: Option<&str>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let dir = lib_root.map(parent).filter(|d| !d.is_empty()).unwrap_or("src");
-    for path in src.rust_files(dir) {
+    // Include a root-level lib.rs without walking the entire checkout and target/.
+    let root = lib_root.filter(|path| parent(path).is_empty()).map(str::to_owned);
+    for path in root.into_iter().chain(src.rust_files(dir)) {
         let Some(text) = src.read(&path) else { continue };
         if !text.contains("OUT_DIR") {
             continue;
         }
         let (code, strings) = lex(&text);
-        if !code.contains("include") && !strings.iter().any(|s| s == "OUT_DIR") {
+        if !code.contains("include") {
             continue;
         }
         for (i, s) in strings.iter().enumerate() {

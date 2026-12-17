@@ -1,4 +1,4 @@
-//! `LexedStr::new` and `LexedStr::new_hashed` on every `.rs` file of `library/`, against the
+//! `LexedStr::new` and `LexedStr::new_hashed` on every UTF-8 `.rs` file of `library/`, against the
 //! speed-of-light bounds of the kernel this build has
 //! (`docs/plan/design/bottom.md` section 13).
 //!
@@ -34,8 +34,8 @@ const ADDS: u64 = 1000;
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn chain(mut x: u64) -> u64 {
-    // SAFETY: the asm adds to the one register it is given and touches no memory, stack or
-    // other register; `add` writes the flags, which `asm!` takes as clobbered by default.
+    // SAFETY: every add wraps in the initialized u64 inout register. The sequence falls
+    // through, uses no memory or stack, and only clobbers arithmetic flags as asm! permits.
     unsafe {
         std::arch::asm!(".rept 1000", "add {x}, 1", ".endr", x = inout(reg) x, options(nomem, nostack));
     }
@@ -46,8 +46,8 @@ fn chain(mut x: u64) -> u64 {
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn chain(mut x: u64) -> u64 {
-    // SAFETY: the asm adds to the one register it is given and touches no memory, stack, flags
-    // or other register.
+    // SAFETY: every add wraps in the initialized u64 inout register. The sequence falls
+    // through, uses no memory or stack, and ADD (unlike ADDS) leaves flags unchanged.
     unsafe {
         std::arch::asm!(
             ".rept 1000",
@@ -87,40 +87,49 @@ fn clock() -> f64 {
     std::process::exit(1);
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
-        .map(|entry| entry.expect("a directory entry").path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.') || name == "target" {
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let reading = |e| format!("reading {}: {e}", dir.display());
+    let mut entries = std::fs::read_dir(dir)
+        .map_err(reading)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(reading)?;
+    entries.sort_by_cached_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") || name == "target" {
             continue;
         }
-        if path.is_dir() {
-            rust_files(&path, out);
-        } else if name.ends_with(".rs") {
+        let path = entry.path();
+        // Do not descend through directory symlinks, which can point back to an ancestor.
+        let kind = entry.file_type().map_err(|e| format!("inspecting {}: {e}", path.display()))?;
+        if kind.is_dir() {
+            rust_files(&path, out)?;
+        } else if kind.is_file() && name.as_encoded_bytes().ends_with(b".rs") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
     let mut paths = Vec::new();
-    rust_files(&library, &mut paths);
-    let texts: Vec<String> =
-        paths.iter().filter_map(|path| String::from_utf8(std::fs::read(path).ok()?).ok()).collect();
-    assert!(
-        texts.len() > 1000,
-        "{} files under {}: the corpus is missing",
-        texts.len(),
-        library.display()
-    );
+    rust_files(&library, &mut paths)?;
+    let mut texts = Vec::with_capacity(paths.len());
+    for path in paths {
+        let data = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        // The corpus includes deliberately invalid UTF-8 fixtures.
+        match String::from_utf8(data) {
+            Ok(text) => texts.push(text),
+            Err(e) => eprintln!("skipping {}: {e}", path.display()),
+        }
+    }
+    if texts.len() <= 1000 {
+        return Err(format!("only {} Rust files under {}", texts.len(), library.display()));
+    }
     let bytes: usize = texts.iter().map(String::len).sum();
 
-    // The median of 11 warm passes of `lex` (its token count) over the corpus, in nanoseconds.
+    // The median of 11 warm passes over the corpus, in nanoseconds.
     let median = |lex: fn(Edition, &str) -> usize| {
         let pass = || {
             texts
@@ -140,6 +149,9 @@ fn main() {
         samples[samples.len() / 2]
     };
     let tokens: usize = texts.iter().map(|text| LexedStr::new(Edition::CURRENT, text).len()).sum();
+    if bytes == 0 || tokens == 0 {
+        return Err(format!("empty lexer corpus under {}", library.display()));
+    }
     let plain = median(|edition, text| LexedStr::new(edition, text).len());
     let hashed = median(|edition, text| LexedStr::new_hashed(edition, text).name_hashes().len());
 
@@ -147,9 +159,12 @@ fn main() {
     let bound = BOUNDS
         .iter()
         .find(|(name, _)| *name == kernel)
-        .unwrap_or_else(|| panic!("no bound for kernel {kernel}"))
+        .ok_or_else(|| format!("no bound for kernel {kernel}"))?
         .1;
     let ghz = clock();
+    if !ghz.is_finite() || ghz <= 0.0 || plain == 0.0 || hashed == 0.0 {
+        return Err("clock resolution too low to measure lexer throughput".into());
+    }
     println!("kernel: {kernel}, clock {ghz:.2} GHz");
     println!(
         "{} files, {:.1} MiB, {tokens} tokens ({:.2} B/token)",
@@ -174,6 +189,7 @@ fn main() {
     }
     if bugs == 0 {
         println!("verdict: ok (within x{SLACK} of the {kernel} bounds)");
+        Ok(())
     } else {
         println!("verdict: bug ({bugs} past x{SLACK} of the {kernel} bounds)");
         std::process::exit(1);

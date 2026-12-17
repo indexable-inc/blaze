@@ -102,12 +102,12 @@ fn main() {
             }
             black_box(&out);
         });
+        let one_at_a_time = out;
+        let mut out = vec![[0u8; 32]; inputs.len()];
         let many = seconds_a_call(|| {
             blaze_blake3::hash_many(black_box(&inputs), &mut out);
             black_box(&out);
         });
-        let one_at_a_time: Vec<[u8; 32]> = inputs.iter().map(|input| blaze_blake3::hash(input)).collect();
-        blaze_blake3::hash_many(&inputs, &mut out);
         assert!(out == one_at_a_time, "hash_many differs from hash one at a time on {name}");
         println!("{name:>14} | {} | {}", rate(single), rate(many));
     }

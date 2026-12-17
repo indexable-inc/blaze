@@ -160,8 +160,7 @@ fn run_native(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry::Status
         // the run's files are renamed there by digest, so it is on their volume.
         let area = format!("{}/files", out_dir.trim_end_matches('/').rsplit_once('/').ok_or("expected an absolute output folder")?.0);
         std::fs::create_dir_all(&area).map_err(|e| format!("{area}: {e}"))?;
-        // An example's run: no record is kept, so any key names its trees.
-        let script = NativeScript { key: blaze_ids::ContentId([7; 32]), program: script, c, env: &env, reads: &[], shown: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area, fs_root: &fs_root };
+        let script = NativeScript { key, program: script, c, env: &env, reads: &[], shown: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area, fs_root: &fs_root };
         let ran = match run_script(&script, alloc) {
             Ok(ran) => ran,
             Err(error) => {

@@ -1350,10 +1350,14 @@ pub fn cinema_grade(c: Vec3) -> Vec3 {
 // =============================================================================
 
 fn grad_storm_ocean_p(p: Vec3) -> Vec3 {
-    eval_symbolic_grad_fn(&storm_ocean::IR, "p", &[("p", EvalVal::Vec3(p))])
-        .ok()
-        .and_then(EvalVal::as_vec3)
-        .unwrap_or(Vec3::splat(0.0))
+    match eval_symbolic_grad_fn(&storm_ocean::IR, "p", &[("p", EvalVal::Vec3(p))]) {
+        Ok(value) => match value.as_vec3() {
+            Some(grad) => return grad,
+            None => eprintln!("storm_ocean gradient expected Vec3, got {value:?}"),
+        },
+        Err(e) => eprintln!("storm_ocean gradient failed at {p:?}: {e}"),
+    }
+    Vec3::splat(0.0)
 }
 
 // =============================================================================
@@ -4136,7 +4140,11 @@ impl ShipWalker {
             WalkSurface::Companionway if crosses_aft(2.24) => WalkSurface::LowerDeck,
             WalkSurface::QuarterdeckStairs if crosses_forward(1.16) => WalkSurface::WeatherDeck,
             WalkSurface::QuarterdeckStairs if crosses_aft(3.64) => WalkSurface::Quarterdeck,
-            surface => surface,
+            WalkSurface::LowerDeck
+            | WalkSurface::WeatherDeck
+            | WalkSurface::Quarterdeck
+            | WalkSurface::Companionway
+            | WalkSurface::QuarterdeckStairs => self.surface,
         };
 
         if self.surface == WalkSurface::Companionway {
@@ -4289,46 +4297,72 @@ const MAX_INSTANCES: usize = 24;
 fn run() -> Result<(), String> {
     let mut smoke_frames: u64 = 0;
     let mut capture_path: Option<String> = None;
-    let mut capture_frame: u64 = 120;
-    let mut capture_w: u32 = 1920;
-    let mut capture_h: u32 = 1080;
-    let mut cam_preset: Option<String> = None;
+    let mut capture_frame = None;
+    let mut capture_w = None;
+    let mut capture_h = None;
+    let mut cam_preset = None;
     let mut lightning_override: Option<f32> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--smoke-frames" {
-            if let Some(v) = args.next() {
-                smoke_frames =
-                    v.parse::<u64>().map_err(|_| format!("invalid --smoke-frames: {v}"))?;
+        let mut value = || {
+            args.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--smoke-frames" => {
+                let v = value()?;
+                smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid {arg} {v}: {e}"))?;
+                if smoke_frames == 0 {
+                    return Err("--smoke-frames must be positive".into());
+                }
             }
-        } else if arg == "--capture" {
-            if let Some(v) = args.next() {
-                capture_path = Some(v);
+            "--capture" => capture_path = Some(value()?),
+            "--capture-frame" => {
+                let v = value()?;
+                capture_frame = Some(v.parse::<u64>().map_err(|e| format!("invalid {arg} {v}: {e}"))?);
             }
-        } else if arg == "--capture-frame" {
-            if let Some(v) = args.next() {
-                capture_frame =
-                    v.parse::<u64>().map_err(|_| format!("invalid --capture-frame: {v}"))?;
+            "--width" | "--height" => {
+                let v = value()?;
+                let size = v.parse::<u32>().map_err(|e| format!("invalid {arg} {v}: {e}"))?;
+                if size == 0 {
+                    return Err(format!("{arg} must be positive"));
+                }
+                if arg == "--width" {
+                    capture_w = Some(size);
+                } else {
+                    capture_h = Some(size);
+                }
             }
-        } else if arg == "--width" {
-            if let Some(v) = args.next() {
-                capture_w = v.parse::<u32>().map_err(|_| format!("invalid --width: {v}"))?;
+            "--cam" => {
+                cam_preset = Some(match value()?.as_str() {
+                    "hero" => (vec3(13.8, 3.05, -13.2), vec3(-0.4, 2.75, 0.9), 0u32),
+                    "deck" => (vec3(2.45, 2.38, -4.75), vec3(-0.35, 2.05, 4.4), 0u32),
+                    "bridge" => (vec3(0.42, 3.45, 5.85), vec3(-0.25, 2.90, -5.5), 1u32),
+                    "quarters" => (vec3(-0.35, 0.02, 1.45), vec3(3.10, -0.10, -1.55), 1u32),
+                    preset => return Err(format!("unknown --cam preset '{preset}' (expected hero, deck, bridge or quarters)")),
+                });
             }
-        } else if arg == "--height" {
-            if let Some(v) = args.next() {
-                capture_h = v.parse::<u32>().map_err(|_| format!("invalid --height: {v}"))?;
+            "--lightning" => {
+                let v = value()?;
+                let intensity = v.parse::<f32>().map_err(|e| format!("invalid {arg} {v}: {e}"))?;
+                if !intensity.is_finite() {
+                    return Err(format!("{arg} must be finite"));
+                }
+                lightning_override = Some(intensity);
             }
-        } else if arg == "--cam" {
-            if let Some(v) = args.next() {
-                cam_preset = Some(v);
-            }
-        } else if arg == "--lightning" {
-            if let Some(v) = args.next() {
-                lightning_override =
-                    Some(v.parse::<f32>().map_err(|_| format!("invalid --lightning: {v}"))?);
-            }
+            _ => return Err(format!("unknown argument: {arg}")),
         }
     }
+    if smoke_frames > 0 && capture_path.is_some() {
+        return Err("--smoke-frames requires a live window and cannot be used with --capture".into());
+    }
+    if capture_path.is_none() && (capture_frame.is_some() || capture_w.is_some() || capture_h.is_some()) {
+        return Err("--capture-frame, --width and --height require --capture".into());
+    }
+    let capture_frame = capture_frame.unwrap_or(120);
+    let capture_w = capture_w.unwrap_or(1920);
+    let capture_h = capture_h.unwrap_or(1080);
 
     let metal = MetalDevice::system_default().map_err(|e| format!("Metal init failed: {e}"))?;
     if !metal.supports_raytracing() {
@@ -4611,6 +4645,9 @@ fn run() -> Result<(), String> {
             }
         };
         if input.should_close {
+            if total_frames < smoke_frames {
+                return Err(format!("window closed after {total_frames}/{smoke_frames} smoke frames"));
+            }
             break;
         }
 
@@ -4706,14 +4743,7 @@ fn run() -> Result<(), String> {
         let roll_lean = (ship_roll * 0.14 + ship_roll_vel * 0.04).clamp(-0.075, 0.075);
         let (sl, cl) = roll_lean.sin_cos();
         let mut cam_fwd = raw_cam_fwd;
-        if let Some(preset) = cam_preset.as_deref() {
-            let (p_loc, tgt_loc, indoors) = match preset {
-                "hero" => (vec3(13.8, 3.05, -13.2), vec3(-0.4, 2.75, 0.9), 0u32),
-                "deck" => (vec3(2.45, 2.38, -4.75), vec3(-0.35, 2.05, 4.4), 0u32),
-                "bridge" => (vec3(0.42, 3.45, 5.85), vec3(-0.25, 2.90, -5.5), 1u32),
-                "quarters" => (vec3(-0.35, 0.02, 1.45), vec3(3.10, -0.10, -1.55), 1u32),
-                _ => (eye_local, eye_local + vec3(0.0, 0.0, -4.0), is_indoors_u32),
-            };
+        if let Some((p_loc, tgt_loc, indoors)) = cam_preset {
             cam_pos = ship_pos + quat_rotate(ship_q, p_loc);
             let tgt_w = ship_pos + quat_rotate(ship_q, tgt_loc);
             cam_fwd = normalize(tgt_w - cam_pos);

@@ -142,9 +142,20 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
         return vec![root.to_path_buf()];
     }
     let src = root.join("src");
-    let mut todo = vec![if src.is_dir() { src } else { root.to_path_buf() }];
+    let mut todo = vec![(if src.is_dir() { src } else { root.to_path_buf() }, 0usize)];
+    let mut ancestors = Vec::new();
     let mut out = Vec::new();
-    while let Some(at) = todo.pop() {
+    while let Some((at, depth)) = todo.pop() {
+        // Preserve sibling aliases, but never descend through a link back to an ancestor.
+        ancestors.truncate(depth);
+        let canonical = std::fs::canonicalize(&at).unwrap_or_else(|error| {
+            eprintln!("census: {}: {error}", at.display());
+            std::process::exit(2);
+        });
+        if ancestors.contains(&canonical) {
+            continue;
+        }
+        ancestors.push(canonical);
         let entries = std::fs::read_dir(&at).unwrap_or_else(|error| {
             eprintln!("census: {}: {error}", at.display());
             std::process::exit(2);
@@ -155,9 +166,13 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
                 std::process::exit(2);
             });
             let path = entry.path();
-            if path.is_dir() {
-                todo.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
+            let kind = std::fs::metadata(&path).unwrap_or_else(|error| {
+                eprintln!("census: {}: {error}", path.display());
+                std::process::exit(2);
+            });
+            if kind.is_dir() {
+                todo.push((path, ancestors.len()));
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
             }
         }

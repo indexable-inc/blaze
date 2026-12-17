@@ -26,6 +26,7 @@ const ROUNDS: usize = 5;
 
 trait Bench: RadixKey + PartialEq + Debug {
     const NAME: &'static str;
+    const ABSENT: Option<Self> = None;
     fn make(rng: &mut Rng) -> Self;
     /// The standard library's order: `Ord`, or `total_cmp` for floats.
     fn order(a: &Self, b: &Self) -> Ordering;
@@ -80,6 +81,8 @@ blaze_sort::radix_key!(unsafe Short => u64, |short| short.0);
 
 impl Bench for Short {
     const NAME: &'static str = "u64/16b";
+    // Large inputs can contain every 16-bit key.
+    const ABSENT: Option<Self> = Some(Short(1 << 16));
     fn make(rng: &mut Rng) -> Short {
         Short(rng.next_u64() & 0xffff)
     }
@@ -145,8 +148,6 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
         let src: Vec<T, _> = (0..n).map(|_| T::make(&mut rng)).collect_in(alloc);
         let name = T::NAME;
 
-        let copy = sort_cost(alloc, &src, |_| {});
-        let _ = copy;
         let core_stable = sort_cost(alloc, &src, |v| v.sort_by(T::order));
         let core_unstable = sort_cost(alloc, &src, |v| v.sort_unstable_by(T::order));
         let ours = sort_cost(alloc, &src, |v| blaze_sort::sort(v));
@@ -178,15 +179,19 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
         row("binary_search", name, n, "probe", core_search, ours_search);
 
         // A needle that is not there: the whole slice is read.
-        let absent = probes.iter().copied().find(|p| !src.as_slice().contains(p)).unwrap_or(probes[0]);
         let reps = (4_000_000 / n).max(1);
-        let core_contains = call_cost(reps, |_| {
-            black_box(black_box(src.as_slice()).contains(black_box(&absent)));
-        }) / n as f64;
-        let ours_contains = call_cost(reps, |_| {
-            black_box(blaze_sort::contains(black_box(&src), black_box(&absent)));
-        }) / n as f64;
-        row("contains", name, n, "key", core_contains, ours_contains);
+        let absent = T::ABSENT.or_else(|| probes.iter().copied().find(|p| !src.as_slice().contains(p)));
+        if let Some(needle) = absent {
+            let core_contains = call_cost(reps, |_| {
+                black_box(black_box(src.as_slice()).contains(black_box(&needle)));
+            }) / n as f64;
+            let ours_contains = call_cost(reps, |_| {
+                black_box(blaze_sort::contains(black_box(&src), black_box(&needle)));
+            }) / n as f64;
+            row("contains", name, n, "key", core_contains, ours_contains);
+        } else {
+            eprintln!("contains {name} {n} skipped because all probes are present");
+        }
 
         let twin = src.clone();
         let core_eq = call_cost(reps, |_| {

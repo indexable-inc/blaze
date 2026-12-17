@@ -329,9 +329,12 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry:
     let world: &'static blaze_world::World<'static> = {
         let mut packages = blaze_world::Fetched { store: &mut sources, paths: &paths, lock, alloc: bump };
         let mut shelf = DirShelf(format!("{home}/{}", blaze_paths::home::TOOLCHAIN));
-        let listed = blaze_world::open_list(&mut shelf, blaze_toolchain::PINNED, TARGET, graph, lock, &mut packages, bump).unwrap_or_else(|e| panic!("the crate list: {e}"));
+        let listed = blaze_world::open_list(&mut shelf, blaze_toolchain::PINNED, TARGET, graph, lock, &mut packages, bump)
+            .map_err(|e| format!("the crate list: {e}"))?;
         let listed: &'static blaze_world::Listed<'static, &'static [u8]> = Box::leak(Box::new(listed));
-        Box::leak(Box::new(blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).unwrap_or_else(|e| panic!("the world: {e}"))))
+        let world = blaze_world::world(graph, lock, listed, &mut packages, checkout, bump)
+            .map_err(|e| format!("the world: {e}"))?;
+        Box::leak(Box::new(world))
     };
 
     let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/").map_err(|e| e.to_string())?;
