@@ -11,7 +11,6 @@
 
 // `fmt` is named by the `words!` macro of kind.rs, expanded in this module.
 use core::fmt;
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
@@ -360,8 +359,8 @@ impl<'a, 'b> MacroDef<'a, 'b> {
             dollar_crate: head.dollar_crate.map_or(none, |k| k.0),
             name,
             index,
-            helpers: helpers.try_slice(at, offset_of!(MacroDefRoot, helpers))?,
-            strings: text.try_slice(at, offset_of!(MacroDefRoot, strings))?,
+            helpers: helpers.try_slice(at, record_offset!(MacroDefRoot, helpers))?,
+            strings: text.try_slice(at, record_offset!(MacroDefRoot, strings))?,
             kind,
             which,
             place,
@@ -400,19 +399,19 @@ impl<'a> MacroDefView<'a> {
         let at = at_of_record(blaze_format::Verified::get(root), buffer);
         if root.pad != [0; 3] {
             return Err(FormatError::Invalid {
-                at: field_at(at, offset_of!(MacroDefRoot, pad)),
+                at: field_at(at, record_offset!(MacroDefRoot, pad)),
                 what: "a macro definition's padding is not zero",
             });
         }
         if !root.has_dollar_crate && root.dollar_crate != ContentId([0; 32]) {
             return Err(FormatError::Invalid {
-                at: field_at(at, offset_of!(MacroDefRoot, dollar_crate)),
+                at: field_at(at, record_offset!(MacroDefRoot, dollar_crate)),
                 what: "an absent dollar_crate override is not zero",
             });
         }
         let kind = MacroKind::from_record(root.kind, root.which, root.krate).ok_or(
             FormatError::Invalid {
-                at: field_at(at, offset_of!(MacroDefRoot, which)),
+                at: field_at(at, record_offset!(MacroDefRoot, which)),
                 what: "a macro kind's byte or crate that its kind does not write",
             },
         )?;

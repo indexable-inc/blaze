@@ -1,7 +1,6 @@
 //! [`KeyIndex`]: a page of a crate's index of its items' keys, one per module, so finding an
 //! item from its key ([`crate::Items::place`], blaze-id's `resolve`) is one probe.
 
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, ItemKey};
@@ -82,7 +81,7 @@ impl<'a> KeyIndex<'a> {
         let rows = Column::push(&mut out, &self.rows);
         finish_with(out, "KeyIndex", |at| Ok(KeyIndexRoot {
             module: self.module.0,
-            rows: rows.try_slice(at, offset_of!(KeyIndexRoot, rows))?,
+            rows: rows.try_slice(at, record_offset!(KeyIndexRoot, rows))?,
         }))
     }
 }

@@ -55,6 +55,25 @@ pub use crate::{
     syntax_kind::SyntaxKind,
 };
 
+/// Expand a token offset or bit count, including in const tables.
+#[inline]
+const fn wide(n: u32) -> usize {
+    let [a, b, c, d] = n.to_le_bytes();
+    #[cfg(target_pointer_width = "64")]
+    { usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0]) }
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes([a, b, c, d]) }
+    #[cfg(target_pointer_width = "16")]
+    { usize::from_le_bytes([a, b]) }
+}
+
+/// Extract a kind from a masked word.
+#[inline]
+fn low_u16(word: u32) -> u16 {
+    let [lo, hi, ..] = word.to_le_bytes();
+    u16::from_le_bytes([lo, hi])
+}
+
 /// Borrow a complete fixed-width prefix, leaving short input to the scalar path.
 #[inline(always)]
 fn byte_prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
@@ -221,7 +240,7 @@ impl TopEntryPoint {
                     OutlineStep::Step(Step::Enter { .. }) => depth += 1,
                     OutlineStep::Step(Step::Exit) => depth -= 1,
                     OutlineStep::Step(Step::FloatSplit { ends_in_dot: has_pseudo_dot }) => {
-                        depth -= 1 + !has_pseudo_dot as usize
+                        depth -= 1 + usize::from(!has_pseudo_dot)
                     }
                     OutlineStep::Step(Step::Token { .. } | Step::Error { .. })
                     | OutlineStep::Lazy { .. } => (),

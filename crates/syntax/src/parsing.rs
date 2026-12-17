@@ -313,6 +313,15 @@ pub(crate) fn lexer_errors<'a>(
     })
 }
 
+fn edition_code(edition: Edition) -> u32 {
+    match edition {
+        Edition::Edition2015 => 0,
+        Edition::Edition2018 => 1,
+        Edition::Edition2021 => 2,
+        Edition::Edition2024 => 3,
+    }
+}
+
 /// The `data` of an outline's lazy nodes ([`expand_lazy`]): the file's edition in the low
 /// byte, its syntax extensions in the next and verification in bit 16.
 pub(crate) fn lazy_data(
@@ -320,7 +329,8 @@ pub(crate) fn lazy_data(
     extensions: Extensions,
     verification: VerificationEnabled,
 ) -> u32 {
-    edition as u32 | u32::from(extensions.bits()) << 8 | u32::from(verification.is_enabled()) << 16
+    edition_code(edition) | u32::from(extensions.bits()) << 8
+        | u32::from(verification.is_enabled()) << 16
 }
 
 /// What parses an outline's lazy node: the body block of a `fn`, its text parsed alone as a
@@ -349,7 +359,7 @@ pub(crate) fn expand_lazy(
         return rejected("expected a lazy block");
     }
     let kind = SyntaxKind::BLOCK_EXPR;
-    if data & 0xff > Edition::LATEST as u32 {
+    if data & 0xff > edition_code(Edition::LATEST) {
         return rejected("invalid lazy block edition");
     }
     let edition = Edition::from_u32(data & 0xFF);

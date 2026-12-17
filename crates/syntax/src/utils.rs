@@ -9,7 +9,7 @@ use rustc_lexer;
 /// But it may be a weak keyword.
 pub fn is_identifier(name: &str, edition: parser::Edition) -> bool {
     rustc_lexer::is_ident(name)
-        && !SyntaxKind::from_keyword(name, edition).is_some_and(|kind| kind.is_strict_keyword(edition))
+        && !SyntaxKind::from_keyword(name, edition).map_or(false, |kind| kind.is_strict_keyword(edition))
 }
 
 #[inline]

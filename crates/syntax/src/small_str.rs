@@ -12,7 +12,7 @@ use blaze_own::Arc;
 
 /// The most bytes stored inline.
 pub(crate) const INLINE: usize = 23;
-const _: () = assert!(INLINE <= u8::MAX as usize);
+const _: () = assert!(INLINE < (1usize << u8::BITS));
 
 /// Where a text longer than [`INLINE`] is held: a parse's kept value (blaze-mem `Kept`).
 const HELD: Kept = Kept(Tag::Parse);

@@ -3,11 +3,11 @@
 //! preserves paths through a dying intermediate origin.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::ops::Range;
 
 use super::solver::{Exhausted, Meter};
+use crate::ScratchVec;
 use crate::flow::Origin;
 
 const NONE: usize = usize::MAX;
@@ -54,37 +54,37 @@ struct Word {
 /// One reusable scratch per body. Only the lookup by original origin id spans the
 /// body. Graph records and nonzero reach words span the largest single point so far.
 pub(super) struct Components<A: Allocator> {
-    by_origin: Vec<usize, A>,
-    vertices: Vec<Vertex, A>,
-    edges: Vec<Edge, A>,
-    dfs: Vec<Visit, A>,
-    pending: Vec<usize, A>,
-    groups: Vec<Group, A>,
-    members: Vec<Origin, A>,
-    outgoing: Vec<usize, A>,
-    reach: Vec<Word, A>,
-    target_offsets: Vec<usize, A>,
-    target_origins: Vec<Origin, A>,
-    scratch: Vec<u64, A>,
-    touched: Vec<usize, A>,
+    by_origin: ScratchVec<usize, A>,
+    vertices: ScratchVec<Vertex, A>,
+    edges: ScratchVec<Edge, A>,
+    dfs: ScratchVec<Visit, A>,
+    pending: ScratchVec<usize, A>,
+    groups: ScratchVec<Group, A>,
+    members: ScratchVec<Origin, A>,
+    outgoing: ScratchVec<usize, A>,
+    reach: ScratchVec<Word, A>,
+    target_offsets: ScratchVec<usize, A>,
+    target_origins: ScratchVec<Origin, A>,
+    scratch: ScratchVec<u64, A>,
+    touched: ScratchVec<usize, A>,
 }
 
 impl<A: Allocator + Copy> Components<A> {
     pub(super) fn new(alloc: A) -> Self {
         Self {
-            by_origin: Vec::new_in(alloc),
-            vertices: Vec::new_in(alloc),
-            edges: Vec::new_in(alloc),
-            dfs: Vec::new_in(alloc),
-            pending: Vec::new_in(alloc),
-            groups: Vec::new_in(alloc),
-            members: Vec::new_in(alloc),
-            outgoing: Vec::new_in(alloc),
-            reach: Vec::new_in(alloc),
-            target_offsets: Vec::new_in(alloc),
-            target_origins: Vec::new_in(alloc),
-            scratch: Vec::new_in(alloc),
-            touched: Vec::new_in(alloc),
+            by_origin: ScratchVec::new_in(alloc),
+            vertices: ScratchVec::new_in(alloc),
+            edges: ScratchVec::new_in(alloc),
+            dfs: ScratchVec::new_in(alloc),
+            pending: ScratchVec::new_in(alloc),
+            groups: ScratchVec::new_in(alloc),
+            members: ScratchVec::new_in(alloc),
+            outgoing: ScratchVec::new_in(alloc),
+            reach: ScratchVec::new_in(alloc),
+            target_offsets: ScratchVec::new_in(alloc),
+            target_origins: ScratchVec::new_in(alloc),
+            scratch: ScratchVec::new_in(alloc),
+            touched: ScratchVec::new_in(alloc),
         }
     }
 
@@ -322,7 +322,7 @@ impl<A: Allocator + Copy> Components<A> {
             // The diagnostics also ask individual reachability questions. Sorting just the
             // occupied words makes a query logarithmic without scanning empty origin words.
             if self.touched.len() > 1 {
-                let width = self.touched.len().ilog2() as usize + 1;
+                let width = crate::wide(self.touched.len().ilog2()) + 1;
                 meter.charge(self.touched.len().saturating_mul(width))?;
                 self.touched.sort_unstable();
             }
@@ -363,7 +363,7 @@ impl<A: Allocator + Copy> Components<A> {
         }
         let row = &self.reach[self.groups[source].reach.clone()];
         row.binary_search_by_key(&(bit / 64), |word| word.index)
-            .is_ok_and(|i| row[i].bits & (1 << (bit % 64)) != 0)
+            .map_or(false, |i| row[i].bits & (1 << (bit % 64)) != 0)
     }
 
     pub(super) fn successors(&self, component: usize) -> &[usize] {
@@ -378,7 +378,7 @@ impl<A: Allocator + Copy> Components<A> {
     pub(super) fn project(
         &mut self,
         mut is_live: impl FnMut(Origin) -> bool,
-        out: &mut Vec<(Origin, Origin), A>,
+        out: &mut impl Extend<(Origin, Origin)>,
         meter: &mut Meter,
     ) -> Result<(), Exhausted> {
         self.pending.clear();
@@ -393,7 +393,7 @@ impl<A: Allocator + Copy> Components<A> {
             for &member in members {
                 if is_live(member) {
                     if let Some(prev) = previous {
-                        out.push((prev, member));
+                        out.extend([(prev, member)]);
                     } else {
                         group.representative = Some(member);
                     }
@@ -402,7 +402,7 @@ impl<A: Allocator + Copy> Components<A> {
             }
             if let (Some(first), Some(last)) = (group.representative, previous) {
                 if last != first {
-                    out.push((last, first));
+                    out.extend([(last, first)]);
                 }
             }
             group.reaches_live = group.representative.is_some();
@@ -438,7 +438,7 @@ impl<A: Allocator + Copy> Components<A> {
                     }
                     group.marked_by = source;
                     if let Some(into) = group.representative {
-                        out.push((from, into));
+                        out.extend([(from, into)]);
                     } else {
                         self.pending.push(target);
                     }
@@ -459,7 +459,7 @@ impl<A: Allocator + Copy> Components<A> {
         for word in row {
             let mut bits = word.bits;
             while bits != 0 {
-                let bit = 64 * word.index + bits.trailing_zeros() as usize;
+                let bit = 64 * word.index + crate::wide(bits.trailing_zeros());
                 bits &= bits - 1;
                 let targets = &self.target_origins[self.target_offsets[bit]..self.target_offsets[bit + 1]];
                 meter.charge(targets.len())?;

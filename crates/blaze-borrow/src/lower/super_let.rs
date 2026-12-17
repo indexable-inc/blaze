@@ -110,8 +110,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     // CloseTemps follows LetInit. Move only the initializer's
                     // mark past the bindings, keeping its temporaries above it.
                     let Some(mark) = self.temp_marks.last_mut() else { return self.refuse(Form::Malformed, block) };
-                    let m = *mark as usize;
-                    if m > self.temps.len() || self.temps.insertions.last().is_some_and(|x| x.logical >= m) {
+                    let m = crate::index32(*mark);
+                    if m > self.temps.len() || self.temps.insertions.last().map_or(false, |x| x.logical >= m) {
                         return self.refuse(Form::Malformed, block);
                     }
                     let Ok(count) = u32::try_from(n) else { return self.refuse(Form::Bound, block) };

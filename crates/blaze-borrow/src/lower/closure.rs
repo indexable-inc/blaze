@@ -75,6 +75,7 @@
 //! No recursion: the walk is the lowering's task stack.
 
 use blaze_flow::flow::{FlowBuilder, Local, Origin, Place};
+use blaze_flow::ScratchVec;
 use blaze_own::{BTreeMap, BTreeSet, Vec};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PatId, SigFrom};
 use core::alloc::Allocator;
@@ -175,7 +176,7 @@ pub fn escapes_closure<A: Allocator>(
     for &(o, w) in externals {
         states.entry(o).or_insert((owner_names(Some(w)), o == from));
     }
-    let mut edges = Vec::with_capacity_in(known.len(), &alloc);
+    let mut edges = ScratchVec::with_capacity_in(known.len(), &alloc);
     edges.extend_from_slice(known);
     edges.sort_unstable_by_key(|&(a, _)| a);
     let mut todo = crate::lower::SmallStack::<Origin, 16, _>::new_in(&alloc);
@@ -377,8 +378,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// can normalize to a reference with the same slot count but unrelated lifetimes.
     fn capture_input_matches(&self, declared: PTy, value: PTy, e: ExprId) -> Result<bool, Refusal> {
         let heads = self.facts.region_tys().unwrap_or(self.tys);
-        let mut left = Vec::new_in(self.alloc);
-        let mut right = Vec::new_in(self.alloc);
+        let mut left = ScratchVec::new_in(self.alloc);
+        let mut right = ScratchVec::new_in(self.alloc);
         left.push(declared);
         right.push(value);
         // Every descent spends a step, bounding depth and total work without recursion.
@@ -523,7 +524,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // before creating parameter and return locals so inner higher-ranked binder slots
         // (`SigSlot::InnerBound`, e.g. `dyn for<'d> FnMut(&'d dyn Display)`) receive existential
         // origins instead of rigid placeholders.
-        let mut slots: Vec<SigSlot, A> = Vec::new_in(self.alloc);
+        let mut slots: ScratchVec<SigSlot, A> = ScratchVec::new_in(self.alloc);
         self.sig_slots(row, closure, &mut slots)?;
         // Rust takes the closure's signature from the expecting object's (rustc
         // `deduce_closure_signature` on `ty::Dynamic`): only the regions its `for<..>` binds
@@ -607,7 +608,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         let is_inner_bound = |orig_idx: usize| -> bool {
             orig_idx >= upvar_origins && matches!(slots.get(orig_idx - upvar_origins), Some(SigSlot::InnerBound(..)))
         };
-        let mut ranges: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
+        let mut ranges: ScratchVec<(u32, u32), A> = ScratchVec::new_in(self.alloc);
         for l in 0..=self.nargs {
             let (Some(&(start, len)), Some(&t)) = (self.local_origs.get(to_usize(l)), self.local_ty.get(to_usize(l))) else {
                 return self.refuse(Form::Malformed, closure);
@@ -639,7 +640,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         e: ExprId,
     ) -> Result<(), Refusal> {
         let n = self.npos_d(t, e)?;
-        let mut live_mask = core::mem::replace(&mut self.live_mask_scratch, Vec::new_in(self.alloc));
+        let mut live_mask = core::mem::replace(&mut self.live_mask_scratch, ScratchVec::new_in(self.alloc));
         let mask_res = if n > 0 {
             self.origin_live_mask(t, &mut live_mask, e)
         } else {
@@ -695,10 +696,10 @@ enum DynPathStep {
 /// Only shared expressions need extra edges. Local-use indexing is lazy because most
 /// closure signatures never need to follow a deferred value through aliases.
 pub(super) struct ExprParents<A: Allocator> {
-    direct: Vec<(u32, u32), A>,
-    extra: Vec<(ExprId, ExprId), A>,
-    uses: core::cell::OnceCell<Vec<(PatId, ExprId), A>>,
-    statements: core::cell::OnceCell<Vec<(ExprId, u32, blaze_typeck::StmtId), A>>,
+    direct: ScratchVec<(u32, u32), A>,
+    extra: ScratchVec<(ExprId, ExprId), A>,
+    uses: core::cell::OnceCell<ScratchVec<(PatId, ExprId), A>>,
+    statements: core::cell::OnceCell<ScratchVec<(ExprId, u32, blaze_typeck::StmtId), A>>,
 }
 
 /// Whether a slot of a clause's column is one its `for<..>` binds.
@@ -768,7 +769,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// - Expected by a fn pointer or a trait object a `let` writes (the ZIR conversion's record under
     ///   `(closure, u32::MAX)`, [`Self::let_sig_recorded`]): each position as the record says
     ///   ([`Self::lay_let_sig_part`]), the object's read before `object_expectation`'s.
-    pub(crate) fn sig_slots(&self, row: usize, e: ExprId, out: &mut Vec<SigSlot, A>) -> Result<(), Refusal> {
+    pub(crate) fn sig_slots(&self, row: usize, e: ExprId, out: &mut ScratchVec<SigSlot, A>) -> Result<(), Refusal> {
         out.clear();
         let ck: &'c Checked<'c> = self.ck;
         let (Some(&sig), Some(&from)) = (ck.closures.column::<2>().get(row), ck.closures.column::<4>().get(row)) else {
@@ -897,7 +898,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             }
             SigFrom::Object => {
                 let ce = ck.closures.column::<0>().get(row).copied();
-                if ce.is_some_and(|ce| self.let_sig_recorded(ce, from, e)) {
+                if ce.map_or(false, |ce| self.let_sig_recorded(ce, from, e)) {
                     // A `let`'s written object, read below (`lay_let_sig_part`): first, since
                     // it is the closure's expected type exactly, where the owner's-signature
                     // search of `object_expectation` may match another object of the same
@@ -955,7 +956,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 return Ok(());
             }
         }
-        let mut pairs: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
+        let mut pairs: ScratchVec<(PTy, PTy), A> = ScratchVec::new_in(self.alloc);
         match ins {
             Some((s, declared_tuple, declared_list)) => {
                 // The declared `Args` tuple's elements (or expecting `fn` pointer's input types)
@@ -981,7 +982,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     Self::indexed_slice(self.body.opt_types, *param_tys)
                 });
                 for (pi, &t) in inputs.iter().enumerate() {
-                    let param_written = written_tys.and_then(|l| l.get(pi)).is_some_and(Option::is_some);
+                    let param_written = written_tys.and_then(|l| l.get(pi)).map_or(false, Option::is_some);
                     self.lay_written_param(ce, to_u32(pi), t, param_written, from, &mut owner, out, e)?;
                 }
             }
@@ -1064,10 +1065,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     parent = Some(pe);
                     break;
                 } else if let Expr::Call { args, .. } = expr {
-                    if !Self::indexed_slice(self.body.expr_lists, args).is_some_and(|es| matches!(es, &[a] if a == cur)) {
+                    if !Self::indexed_slice(self.body.expr_lists, args).map_or(false, |es| matches!(es, &[a] if a == cur)) {
                         continue;
                     }
-                    let boxed = self.expr_ty(pe).is_ok_and(|t| matches!(self.node(t, e), Ok(PNode::Adt(k, _)) if facts.adt(k).is_some_and(|a| a.is_box)));
+                    let boxed = self.expr_ty(pe).map_or(false, |t| matches!(self.node(t, e), Ok(PNode::Adt(k, _)) if facts.adt(k).map_or(false, |a| a.is_box)));
                     if !boxed {
                         return false;
                     }
@@ -1135,7 +1136,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// aligned", which would lay the slots by count past a node that may shift them.
     fn declared_has_subst_node(&self, root: PTy, heads: &crate::Columns<'_>, e: ExprId) -> Result<bool, Refusal> {
         use crate::RegionTypes;
-        let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut stack: ScratchVec<PTy, A> = ScratchVec::new_in(self.alloc);
         stack.push(root);
         let mut steps = 0u32;
         while let Some(cur) = stack.pop() {
@@ -1342,7 +1343,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         //    type and its exact outer-to-inner path from `target_expr`.
         let mut cur = ce;
         let mut want_dyn: Option<PTy> = None;
-        let mut path: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
+        let mut path: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
         let max_wrap = self.body.exprs.len().saturating_add(1);
         let mut visited_wrap: BTreeSet<ExprId, A> = BTreeSet::new_in(self.alloc);
         for _ in 0..max_wrap {
@@ -1379,7 +1380,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 let Ok(PNode::Param(p)) = self.head_node(in_ty, e) else { continue };
                 let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e) else { continue };
                 let Ok(PNode::Adt(k, _)) = self.head_node(out_ty, e) else { continue };
-                if facts.adt(k).is_some_and(|a| a.is_box || a.lifetimes == 0)
+                if facts.adt(k).map_or(false, |a| a.is_box || a.lifetimes == 0)
                     && self.find_unique_param_path(out_ty, p, heads, &mut path, e)
                 {
                     next = Some(pe);
@@ -1470,7 +1471,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // Follow the same parameter through sibling inputs (receiver first), then
                     // the output. Multiple successful siblings must agree on slots and binder.
                     let (param, rem) = self.match_head_path_to_param(in_ty, &path, heads, e)?;
-                    let mut prefix = Vec::new_in(self.alloc);
+                    let mut prefix = ScratchVec::new_in(self.alloc);
                     for (j, other) in receiver.into_iter().chain(es.iter().copied()).enumerate() {
                         if j == param_i {
                             continue;
@@ -1480,7 +1481,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             continue;
                         }
                         let keep = path.len().saturating_sub(rem);
-                        let mut sibling = Vec::with_capacity_in(keep.checked_add(prefix.len())?, self.alloc);
+                        let mut sibling = ScratchVec::with_capacity_in(keep.checked_add(prefix.len())?, self.alloc);
                         sibling.extend_from_slice(&path[..keep]);
                         Self::replace_path_prefix(&mut sibling, &prefix, 0);
                         if let Ok(Some(m)) = self.trace_dyn_path(other, sibling, None, heads, want_dyn, e) {
@@ -1579,7 +1580,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     }
 
     /// Replace the first `consumed` outer steps with a declared prefix.
-    fn replace_path_prefix(path: &mut Vec<DynPathStep, A>, prefix: &[DynPathStep], consumed: usize) {
+    fn replace_path_prefix(path: &mut ScratchVec<DynPathStep, A>, prefix: &[DynPathStep], consumed: usize) {
         path.truncate(path.len().saturating_sub(consumed));
         for &step in prefix.iter().rev() {
             path.push(step);
@@ -1590,7 +1591,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// find `PNode::Dynamic`, recording the outer-to-inner [`DynPathStep`]s into `out`. Bounded
     /// by visited `PTy` cycle detection and [`MOST_POSITIONS`] (refusing with [`Form::Bound`] if
     /// exceeded, never silently truncating at a small fixed cap).
-    fn peel_body_dyn_path(&self, mut t: PTy, out: &mut Vec<DynPathStep, A>, e: ExprId) -> Result<Option<PTy>, Refusal> {
+    fn peel_body_dyn_path(&self, mut t: PTy, out: &mut ScratchVec<DynPathStep, A>, e: ExprId) -> Result<Option<PTy>, Refusal> {
         let facts: &'b F = self.facts;
         out.clear();
         let mut visited: BTreeSet<PTy, A> = BTreeSet::new_in(self.alloc);
@@ -1608,7 +1609,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     out.push(DynPathStep::RefInner);
                     t = inner;
                 }
-                PNode::Adt(k, l) if facts.adt(k).is_some_and(|a| a.lifetimes == 0) => {
+                PNode::Adt(k, l) if facts.adt(k).map_or(false, |a| a.lifetimes == 0) => {
                     let list = self.list(l, e)?;
                     let Some(&inner) = list.first() else { return Ok(None) };
                     if list.len() > 2 {
@@ -1632,7 +1633,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// Follow expression adjustments toward the parent or back toward the operand.
     /// A borrow adds an outer layer, a builtin dereference removes one. Walking
     /// backwards inverts these operations and the array-to-slice step.
-    fn adjust_dyn_path(&self, expr: ExprId, path: &mut Vec<DynPathStep, A>, reverse: bool, heads: &crate::Columns<'_>, e: ExprId) -> bool {
+    fn adjust_dyn_path(&self, expr: ExprId, path: &mut ScratchVec<DynPathStep, A>, reverse: bool, heads: &crate::Columns<'_>, e: ExprId) -> bool {
         use blaze_typeck::AdjustKind;
         let (lo, hi) = self.adjust_rows(expr);
         if lo == hi {
@@ -1669,7 +1670,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         DynPathStep::RefInner
                     } else if let PNode::Ptr(..) = node {
                         DynPathStep::PtrInner
-                    } else if matches!(node, PNode::Adt(k, _) if self.facts.adt(k).is_some_and(|a| a.is_box)) {
+                    } else if matches!(node, PNode::Adt(k, _) if self.facts.adt(k).map_or(false, |a| a.is_box)) {
                         DynPathStep::AdtArg(0)
                     } else {
                         return false;
@@ -1719,7 +1720,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     fn reverse_overloaded_deref(
         &self,
         adt_ty: PTy,
-        path: &mut Vec<DynPathStep, A>,
+        path: &mut ScratchVec<DynPathStep, A>,
         heads: &crate::Columns<'_>,
         e: ExprId,
     ) -> bool {
@@ -1730,7 +1731,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let Some((param_p, rem_start)) = self.match_head_path_to_param(target_col.ty(), path, heads, e) else {
             return false;
         };
-        let mut prefix: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
+        let mut prefix: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
         if !self.find_unique_param_path(self_col.ty(), param_p, heads, &mut prefix, e) {
             return false;
         }
@@ -1749,7 +1750,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         &self,
         root_pat: PatId,
         target: PatId,
-        path: &mut Vec<DynPathStep, A>,
+        path: &mut ScratchVec<DynPathStep, A>,
         heads: &crate::Columns<'_>,
         want_dyn: PTy,
         e: ExprId,
@@ -1767,9 +1768,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             Enter(PatId, Option<PatStep>),
             Leave,
         }
-        let mut cur_steps: Vec<PatStep, A> = Vec::new_in(self.alloc);
-        let mut found_steps: Option<Vec<PatStep, A>> = None;
-        let mut stack: Vec<Work, A> = Vec::new_in(self.alloc);
+        let mut cur_steps: ScratchVec<PatStep, A> = ScratchVec::new_in(self.alloc);
+        let mut found_steps: Option<ScratchVec<PatStep, A>> = None;
+        let mut stack: ScratchVec<Work, A> = ScratchVec::new_in(self.alloc);
         stack.push(Work::Enter(root_pat, None));
         let mut visits = 0usize;
         let max_visits = self.body.pats.len().saturating_mul(2).saturating_add(4);
@@ -1791,7 +1792,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         if found_steps.is_some() {
                             return Ok(None);
                         }
-                        let mut snap: Vec<PatStep, A> = Vec::with_capacity_in(cur_steps.len().saturating_add(1), self.alloc);
+                        let mut snap: ScratchVec<PatStep, A> = ScratchVec::with_capacity_in(cur_steps.len().saturating_add(1), self.alloc);
                         snap.extend_from_slice(&cur_steps);
                         snap.push(PatStep::Bind(pid));
                         found_steps = Some(snap);
@@ -1857,7 +1858,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 PatStep::Bind(bp) => {
                     if let Some(Pat::Bind { ann, .. }) = self.body.pats.get(bp.ix()) {
                         let by_ref = ann.by_ref.is_some()
-                            || self.ck.local_ty.get(bp.ix()).is_some_and(|lt| self.ck.pat_ty.get(bp.ix()).is_some_and(|pt| lt != pt));
+                            || self.ck.local_ty.get(bp.ix()).map_or(false, |lt| self.ck.pat_ty.get(bp.ix()).map_or(false, |pt| lt != pt));
                         if by_ref {
                             if path.last() != Some(&DynPathStep::RefInner) {
                                 return Ok(None);
@@ -1871,7 +1872,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 PatStep::Slice(sp) => {
                     let Some(&mut_ty) = self.ck.pat_ty.get(sp.ix()) else { return Ok(None) };
                     let mut bt = mut_ty;
-                    let mut derefs: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
+                    let mut derefs: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
                     let mut elem_step = None;
                     for _ in 0..MOST_POSITIONS {
                         match self.node(bt, e)? {
@@ -1913,7 +1914,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     Self::replace_path_prefix(path, &[DynPathStep::AdtArg(param_p)], rem_start);
                     if let Some(&pat_ty) = self.ck.pat_ty.get(sp.ix()) {
                         let mut bt = pat_ty;
-                        let mut derefs: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
+                        let mut derefs: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
                         let mut reached = false;
                         for _ in 0..MOST_POSITIONS {
                             let node = self.node(bt, e)?;
@@ -2017,7 +2018,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             }
             if skip_use != Some(cur) {
                 let (lo, hi) = self.adjust_rows(cur);
-                if self.ck.adjusts.column::<1>().get(lo..hi).is_some_and(|ks| {
+                if self.ck.adjusts.column::<1>().get(lo..hi).map_or(false, |ks| {
                     ks.iter()
                         .any(|k| matches!(k, AdjustKind::Borrow { mutbl: Mutbl::Mut, .. } | AdjustKind::Deref { overloaded: Some(Mutbl::Mut) }))
                 }) && self.assign_lhs_writes_local(cur, target)
@@ -2069,7 +2070,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         use blaze_typeck::Stmt;
         let parents = self.expr_parents_table();
         let rows = parents.statements.get_or_init(|| {
-            let mut rows = Vec::new_in(self.alloc);
+            let mut rows = ScratchVec::new_in(self.alloc);
             for (ix, &expr) in self.body.exprs.iter().enumerate() {
                 let Expr::Block { stmts, .. } = expr else { continue };
                 let Some(ss) = Self::indexed_slice(self.body.stmt_lists, stmts) else { continue };
@@ -2079,7 +2080,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         Stmt::Expr { expr, .. } | Stmt::Let { init: Some(expr), else_: None, .. } => expr,
                         Stmt::Let { .. } | Stmt::Item => continue,
                     };
-                    if parents.direct.get(child.ix()).is_some_and(|&(p, _)| p == to_u32(ix)) {
+                    if parents.direct.get(child.ix()).map_or(false, |&(p, _)| p == to_u32(ix)) {
                         rows.push((child, to_u32(i), s));
                     }
                 }
@@ -2124,7 +2125,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         match pex {
             Expr::MethodCall { receiver, .. } if receiver == top => {
                 let (lo, hi) = self.adjust_rows(top);
-                self.ck.adjusts.column::<1>().get(lo..hi).is_some_and(|ks| {
+                self.ck.adjusts.column::<1>().get(lo..hi).map_or(false, |ks| {
                     ks.iter().any(|k| matches!(k, AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }))
                         && !ks.iter().any(|k| {
                             matches!(
@@ -2162,7 +2163,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// `{ let p = &mut r; let _ = p.len(); }`).
     fn mut_ref_expr_is_read_only(&self, ref_expr: ExprId) -> bool {
         let (lo, hi) = self.adjust_rows(ref_expr);
-        if self.ck.adjusts.column::<1>().get(lo..hi).is_some_and(|ks| {
+        if self.ck.adjusts.column::<1>().get(lo..hi).map_or(false, |ks| {
             ks.iter().any(|k| {
                 matches!(
                     k,
@@ -2233,10 +2234,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         if !matches!(heads.node(inp), Ok(PNode::Param(0))) {
             return false;
         }
-        if !matches!(heads.node(out), Ok(PNode::Tuple(el)) if heads.list(el).is_ok_and(|es| es.is_empty())) {
+        if !matches!(heads.node(out), Ok(PNode::Tuple(el)) if heads.list(el).map_or(false, |es| es.is_empty())) {
             return false;
         }
-        if !self.facts.regions().clauses(item).is_ok_and(|cls| {
+        if !self.facts.regions().clauses(item).map_or(false, |cls| {
             cls.iter().all(|cv| {
                 cv.outlives.is_none()
                     && matches!(heads.node(cv.col.ty()), Ok(PNode::ExTrait(tr, _)) if self.facts.trait_relates_nothing(tr))
@@ -2244,7 +2245,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }) {
             return false;
         }
-        self.facts.regions().outlives(item).is_ok_and(|o| o.is_empty())
+        self.facts.regions().outlives(item).map_or(false, |o| o.is_empty())
     }
 
     /// Whether a use `use_e` of a deferred closure or async-block value is strictly discarded or
@@ -2303,7 +2304,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let Some(first_pat) = self.deferred_expr_bound_local(deferred_expr) else {
             return true;
         };
-        let mut worklist: Vec<PatId, A> = Vec::new_in(self.alloc);
+        let mut worklist: ScratchVec<PatId, A> = ScratchVec::new_in(self.alloc);
         let mut visited: BTreeSet<PatId, A> = BTreeSet::new_in(self.alloc);
         worklist.push(first_pat);
         visited.insert(first_pat);
@@ -2344,8 +2345,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         };
         match *st {
             Stmt::Let { init, else_, .. } => {
-                init.is_some_and(|i| self.expr_subtree_writes_local(i, target, skip_assign, skip_use))
-                    || else_.is_some_and(|el| self.expr_subtree_writes_local(el, target, skip_assign, skip_use))
+                init.map_or(false, |i| self.expr_subtree_writes_local(i, target, skip_assign, skip_use))
+                    || else_.map_or(false, |el| self.expr_subtree_writes_local(el, target, skip_assign, skip_use))
             }
             Stmt::Expr { expr, .. } => self.expr_subtree_writes_local(expr, target, skip_assign, skip_use),
             Stmt::Item => false,
@@ -2356,9 +2357,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     fn expr_parents_table(&self) -> &ExprParents<A> {
         self.expr_parents.get_or_init(|| {
             let body = self.body;
-            let mut direct = Vec::with_capacity_in(body.exprs.len(), self.alloc);
+            let mut direct = ScratchVec::with_capacity_in(body.exprs.len(), self.alloc);
             direct.resize(body.exprs.len(), (u32::MAX, u32::MAX));
-            let mut extra = Vec::new_in(self.alloc);
+            let mut extra = ScratchVec::new_in(self.alloc);
             for (ix, &ex) in body.exprs.iter().enumerate() {
                 let pe = to_u32(ix);
                 let mut set = |child: ExprId, position: u32| {
@@ -2440,7 +2441,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
 
     fn local_uses(&self, pat: PatId) -> &[(PatId, ExprId)] {
         let uses = self.expr_parents_table().uses.get_or_init(|| {
-            let mut rows = Vec::new_in(self.alloc);
+            let mut rows = ScratchVec::new_in(self.alloc);
             for (i, &expr) in self.body.exprs.iter().enumerate() {
                 if let Expr::Local(p) = expr {
                     rows.push((p, ExprId(to_u32(i))));
@@ -2499,7 +2500,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                 match *st {
                                     Stmt::Let { init, .. } if init == Some(child) => break,
                                     Stmt::Let { init, else_, .. } if else_ == Some(child) => {
-                                        if init.is_some_and(|i| self.expr_subtree_writes_local(i, target, skip_assign, skip_use)) {
+                                        if init.map_or(false, |i| self.expr_subtree_writes_local(i, target, skip_assign, skip_use)) {
                                             return true;
                                         }
                                         break;
@@ -2533,7 +2534,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // Primitive compound assignments evaluate `rhs` first, then `lhs`, then store
                     // into `lhs` (matching `Expr::Assign`). Overloaded compound assignments
                     // (`AddAssign::add_assign(&mut lhs, rhs)`) evaluate `lhs` before `rhs`.
-                    let primitive = |id| self.expr_ty(id).ok().and_then(|t| self.tys.node(t).ok()).is_some_and(|n| {
+                    let primitive = |id| self.expr_ty(id).ok().and_then(|t| self.tys.node(t).ok()).map_or(false, |n| {
                         matches!(n, PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Bool)
                     });
                     let (first, second) = if self.callee_of(parent).is_none() && primitive(lhs) && primitive(rhs) {
@@ -2596,7 +2597,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if let Some(as_) = Self::indexed_slice(self.body.arms, arms) {
                         for arm in as_ {
                             if arm.body == child
-                                && arm.guard.is_some_and(|g| self.expr_subtree_writes_local(g, target, skip_assign, skip_use))
+                                && arm.guard.map_or(false, |g| self.expr_subtree_writes_local(g, target, skip_assign, skip_use))
                             {
                                 return true;
                             }
@@ -2625,7 +2626,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     fn trace_dyn_path(
         &self,
         start: ExprId,
-        mut path: Vec<DynPathStep, A>,
+        mut path: ScratchVec<DynPathStep, A>,
         skip_assign: Option<ExprId>,
         heads: &crate::Columns<'_>,
         want_dyn: PTy,
@@ -2659,7 +2660,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     match self.node(op_ty, e)? {
                         PNode::Ref(..) => path.push(DynPathStep::RefInner),
                         PNode::Ptr(..) => path.push(DynPathStep::PtrInner),
-                        PNode::Adt(k, _) if facts.adt(k).is_some_and(|a| a.is_box) => {
+                        PNode::Adt(k, _) if facts.adt(k).map_or(false, |a| a.is_box) => {
                             path.push(DynPathStep::AdtArg(0));
                         }
                         PNode::Adt(..) => {
@@ -2717,7 +2718,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     Self::replace_path_prefix(&mut path, &[DynPathStep::AdtArg(param_p)], rem_start);
                     // Account for any auto-deref on `base` to reach `adt`.
                     let Ok(mut bt) = self.adjusted_ty(base) else { return Ok(None) };
-                    let mut derefs: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
+                    let mut derefs: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
                     let mut reached = false;
                     for _ in 0..MOST_POSITIONS {
                         match self.node(bt, e)? {
@@ -2729,7 +2730,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                 derefs.push(DynPathStep::RefInner);
                                 bt = inner;
                             }
-                            PNode::Adt(k, l) if facts.adt(k).is_some_and(|a| a.is_box) => {
+                            PNode::Adt(k, l) if facts.adt(k).map_or(false, |a| a.is_box) => {
                                 let Some(&inner) = self.list(l, e)?.first() else { return Ok(None) };
                                 derefs.push(DynPathStep::AdtArg(0));
                                 bt = inner;
@@ -2756,8 +2757,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let Some(&DynPathStep::AdtArg(param_p)) = path.last() else { return Ok(None) };
                     let Some((adt, variant)) = self.struct_variant(cur) else { return Ok(None) };
                     let Some(fs) = Self::indexed_slice(self.body.field_inits, fields) else { return Ok(None) };
-                    let mut chosen: Option<(ExprId, Vec<DynPathStep, A>)> = None;
-                    let mut prefix: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
+                    let mut chosen: Option<(ExprId, ScratchVec<DynPathStep, A>)> = None;
+                    let mut prefix: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
                     for f in fs {
                         let Some(fi) = facts.field(adt, variant, f.name) else { continue };
                         let Ok(col) = facts.regions().field(adt, variant, fi) else { continue };
@@ -2765,7 +2766,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             if chosen.is_some() {
                                 return Ok(None);
                             }
-                            chosen = Some((f.expr, core::mem::replace(&mut prefix, Vec::new_in(self.alloc))));
+                            chosen = Some((f.expr, core::mem::replace(&mut prefix, ScratchVec::new_in(self.alloc))));
                         }
                     }
                     let Some((field_expr, field_prefix)) = chosen else { return Ok(None) };
@@ -2777,15 +2778,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         if let Some(Def::Ctor { adt, variant, .. }) = self.expr_def(callee) {
                             let Some(&DynPathStep::AdtArg(param_p)) = path.last() else { return Ok(None) };
                             let Some(es) = Self::indexed_slice(self.body.expr_lists, args) else { return Ok(None) };
-                            let mut chosen: Option<(ExprId, Vec<DynPathStep, A>)> = None;
-                            let mut prefix: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
+                            let mut chosen: Option<(ExprId, ScratchVec<DynPathStep, A>)> = None;
+                            let mut prefix: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
                             for (j, &arg_e) in es.iter().enumerate() {
                                 let Ok(col) = facts.regions().field(adt, variant, to_u32(j)) else { continue };
                                 if self.find_unique_param_path(col.ty(), param_p, heads, &mut prefix, e) {
                                     if chosen.is_some() {
                                         return Ok(None);
                                     }
-                                    chosen = Some((arg_e, core::mem::replace(&mut prefix, Vec::new_in(self.alloc))));
+                                    chosen = Some((arg_e, core::mem::replace(&mut prefix, ScratchVec::new_in(self.alloc))));
                                 }
                             }
                             let Some((arg_e, field_prefix)) = chosen else { return Ok(None) };
@@ -2811,7 +2812,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let Some(input) = source else { return Ok(None) };
                     let Some((param, rem)) = self.match_head_path_to_param(out_ty, &path, heads, e) else { return Ok(None) };
                     let Ok(in_ty) = self.sig_declared(sig, 0, e) else { return Ok(None) };
-                    let mut prefix = Vec::new_in(self.alloc);
+                    let mut prefix = ScratchVec::new_in(self.alloc);
                     if !self.find_unique_param_path(in_ty, param, heads, &mut prefix, e) {
                         return Ok(None);
                     }
@@ -2822,7 +2823,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let Some(arm_list) = Self::indexed_slice(self.body.arms, arms) else { return Ok(None) };
                     let mut live_arm: Option<&blaze_typeck::Arm> = None;
                     for arm in arm_list.iter() {
-                        if self.expr_ty(arm.body).is_ok_and(|bt| matches!(self.node(bt, e), Ok(PNode::Never))) {
+                        if self.expr_ty(arm.body).map_or(false, |bt| matches!(self.node(bt, e), Ok(PNode::Never))) {
                             continue;
                         }
                         if live_arm.is_some() {
@@ -3062,7 +3063,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         head_ty: PTy,
         want_param: u32,
         heads: &crate::Columns<'_>,
-        out: &mut Vec<DynPathStep, A>,
+        out: &mut ScratchVec<DynPathStep, A>,
         e: ExprId,
     ) -> bool {
         use crate::RegionTypes;
@@ -3072,8 +3073,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
         out.clear();
         let mut found = false;
-        let mut cur_path: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
-        let mut stack: Vec<Work, A> = Vec::new_in(self.alloc);
+        let mut cur_path: ScratchVec<DynPathStep, A> = ScratchVec::new_in(self.alloc);
+        let mut stack: ScratchVec<Work, A> = ScratchVec::new_in(self.alloc);
         stack.push(Work::Enter(head_ty, None));
         let mut steps = 0u32;
         while let Some(item) = stack.pop() {
@@ -3160,10 +3161,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         root: PTy,
         is_output: bool,
         owner: &mut u32,
-        out: &mut Vec<SigSlot, A>,
+        out: &mut ScratchVec<SigSlot, A>,
         e: ExprId,
     ) -> Result<(), Refusal> {
-        let push_default = |n: u32, owner: &mut u32, out: &mut Vec<SigSlot, A>| {
+        let push_default = |n: u32, owner: &mut u32, out: &mut ScratchVec<SigSlot, A>| {
             for _ in 0..n {
                 if is_output {
                     out.push(SigSlot::Owner(*owner));
@@ -3173,7 +3174,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
             }
         };
-        let push_written = |path: u64, own: u32, owner: &mut u32, out: &mut Vec<SigSlot, A>| {
+        let push_written = |path: u64, own: u32, owner: &mut u32, out: &mut ScratchVec<SigSlot, A>| {
             match self.body.closure_param_region(ce, u32::MAX, path, own) {
                 Some(blaze_typeck::WrittenRegion::Static) => out.push(SigSlot::Static),
                 Some(blaze_typeck::WrittenRegion::Named | blaze_typeck::WrittenRegion::Inferred) => {
@@ -3193,7 +3194,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 None => out.push(SigSlot::Late(None)),
             }
         };
-        let mut stack: Vec<(PTy, Option<u64>), A> = Vec::new_in(self.alloc);
+        let mut stack: ScratchVec<(PTy, Option<u64>), A> = ScratchVec::new_in(self.alloc);
         stack.push((root, Some(root_path)));
         let mut steps = 0u32;
         while let Some((t, path)) = stack.pop() {
@@ -3274,12 +3275,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         param_written: bool,
         from: SigFrom,
         owner: &mut u32,
-        out: &mut Vec<SigSlot, A>,
+        out: &mut ScratchVec<SigSlot, A>,
         e: ExprId,
     ) -> Result<(), Refusal> {
         let inferred_unannotated = from == SigFrom::Inferred && !param_written;
         let mut fn_ptr_slot = 0u32;
-        let push_default = |n: u32, in_fn_ptr: bool, fn_ptr_slot: &mut u32, owner: &mut u32, out: &mut Vec<SigSlot, A>| {
+        let push_default = |n: u32, in_fn_ptr: bool, fn_ptr_slot: &mut u32, owner: &mut u32, out: &mut ScratchVec<SigSlot, A>| {
             for _ in 0..n {
                 if inferred_unannotated {
                     out.push(SigSlot::Owner(*owner));
@@ -3292,7 +3293,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
             }
         };
-        let push_written = |path: u64, own: u32, in_fn_ptr: bool, fn_ptr_slot: &mut u32, owner: &mut u32, out: &mut Vec<SigSlot, A>| {
+        let push_written = |path: u64, own: u32, in_fn_ptr: bool, fn_ptr_slot: &mut u32, owner: &mut u32, out: &mut ScratchVec<SigSlot, A>| {
             let written = ce.and_then(|c| self.body.closure_param_region(c, param, path, own));
             match written {
                 Some(blaze_typeck::WrittenRegion::Static) => out.push(SigSlot::Static),
@@ -3325,7 +3326,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 None => out.push(SigSlot::Late(None)),
             }
         };
-        let mut stack: Vec<(PTy, Option<u64>, bool), A> = Vec::new_in(self.alloc);
+        let mut stack: ScratchVec<(PTy, Option<u64>, bool), A> = ScratchVec::new_in(self.alloc);
         stack.push((root, Some(blaze_typeck::ClosureParamRegion::ROOT), false));
         let mut steps = 0u32;
         while let Some((t, path, in_fn_ptr)) = stack.pop() {
@@ -3482,7 +3483,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         pairs: &[(PTy, PTy)],
         heads: &crate::Columns<'_>,
         owner: &mut u32,
-        out: &mut Vec<SigSlot, A>,
+        out: &mut ScratchVec<SigSlot, A>,
         e: ExprId,
     ) -> Result<(), Refusal> {
         if !s.iter().any(is_late) && !(static_as_static && s.iter().any(|r| matches!(r, Region::Static))) {
@@ -3536,7 +3537,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         call_expr: Option<ExprId>,
         env_args: SigEnv,
         outer_binder: u32,
-        slot_buf: &mut Vec<Region, A>,
+        slot_buf: &mut ScratchVec<Region, A>,
         heads: &crate::Columns<'_>,
         e: ExprId,
     ) -> Result<Option<(PTy, usize, usize, SigEnv)>, Refusal> {
@@ -3629,8 +3630,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                 }
             }
-            let non_gat_has_late = under.get(..to_usize(trait_lts)).is_some_and(|sl| sl.iter().any(is_late))
-                || under.get(to_usize(own)..).is_some_and(|sl| sl.iter().any(is_late));
+            let non_gat_has_late = under.get(..to_usize(trait_lts)).map_or(false, |sl| sl.iter().any(is_late))
+                || under.get(to_usize(own)..).map_or(false, |sl| sl.iter().any(is_late));
             if non_gat_has_late && param_conflict {
                 return Ok(None);
             }
@@ -3665,7 +3666,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let Ok(owner_clauses) = facts.regions().clauses(self.body.owner) else {
             return Ok(None);
         };
-        let mut matched: Option<(PTy, Vec<Region, A>)> = None;
+        let mut matched: Option<(PTy, ScratchVec<Region, A>)> = None;
         for cv in owner_clauses {
             let Ok(PNode::ExProj { trait_: ct, name: cn, .. }) = heads.node(cv.col.ty()) else {
                 continue;
@@ -3727,7 +3728,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             if !binder_ok {
                 continue;
             }
-            let mut term_out: Vec<Region, A> = Vec::with_capacity_in(c_term_slots.len(), self.alloc);
+            let mut term_out: ScratchVec<Region, A> = ScratchVec::with_capacity_in(c_term_slots.len(), self.alloc);
             let mut term_ok = true;
             for &r in c_term_slots {
                 match r {
@@ -3777,7 +3778,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         e: ExprId,
     ) -> Result<bool, Refusal> {
         use crate::{Kids, RegionTypes};
-        let mut stack: Vec<(PTy, PTy, bool), A> = Vec::new_in(self.alloc);
+        let mut stack: ScratchVec<(PTy, PTy, bool), A> = ScratchVec::new_in(self.alloc);
         stack.push((h, b, true));
         let mut steps = 0u32;
         while let Some((x, y, x_in_heads)) = stack.pop() {
@@ -3895,7 +3896,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         pairs: &[(PTy, PTy)],
         heads: &crate::Columns<'_>,
         owner: &mut u32,
-        out: &mut Vec<SigSlot, A>,
+        out: &mut ScratchVec<SigSlot, A>,
         e: ExprId,
     ) -> Result<(), Refusal> {
         use crate::{Kids, RegionTypes};
@@ -3904,14 +3905,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             return self.refuse(unaligned(ClosureSigWhy::NoDeclared), e);
         }
         let first = out.len();
-        let mut slot_buf: Vec<Region, A> = Vec::new_in(self.alloc);
+        let mut slot_buf: ScratchVec<Region, A> = ScratchVec::new_in(self.alloc);
         slot_buf.extend_from_slice(s);
         let root_sig_env = match root_env {
             Some(list) => SigEnv::List(list),
             None => SigEnv::None,
         };
         // Split `s` across top-level `pairs` by `heads.count(d)`.
-        let mut init_frames: Vec<(PTy, PTy, usize, usize, SigEnv), A> = Vec::new_in(self.alloc);
+        let mut init_frames: ScratchVec<(PTy, PTy, usize, usize, SigEnv), A> = ScratchVec::new_in(self.alloc);
         let mut cursor = 0usize;
         for &(d, a) in pairs {
             let Ok(c) = heads.count(d) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
@@ -3925,7 +3926,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         if cursor != s.len() {
             return self.refuse(unaligned(ClosureSigWhy::CountsDiffer), e);
         }
-        let mut stack: Vec<(PTy, PTy, usize, usize, SigEnv), A> = Vec::new_in(self.alloc);
+        let mut stack: ScratchVec<(PTy, PTy, usize, usize, SigEnv), A> = ScratchVec::new_in(self.alloc);
         for &frame in init_frames.iter().rev() {
             stack.push(frame);
         }
@@ -3958,7 +3959,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     for &r in own_slice {
                         out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
                     }
-                    let mut child_frames: Vec<(PTy, PTy, usize, usize), A> = Vec::new_in(self.alloc);
+                    let mut child_frames: ScratchVec<(PTy, PTy, usize, usize), A> = ScratchVec::new_in(self.alloc);
                     let mut pos = own_end;
                     for (&dk, &ak) in ds.iter().zip(as_.iter()) {
                         let Ok(kc) = heads.count(dk) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
@@ -3982,7 +3983,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     };
                     let has_late = under_slice.iter().any(is_late);
                     if has_late {
-                        let mut under_copy: Vec<Region, A> = Vec::new_in(self.alloc);
+                        let mut under_copy: ScratchVec<Region, A> = ScratchVec::new_in(self.alloc);
                         under_copy.extend_from_slice(under_slice);
                         if let Some((norm_d, new_lo, new_hi, next_env)) =
                             self.normalize_sig_alias(d, dt, dn_name, &under_copy, call_expr, env_args, outer_binder, &mut slot_buf, heads, e)?
@@ -4093,7 +4094,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     for &r in own_slice {
                         out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
                     }
-                    let mut child_frames: Vec<(PTy, PTy, usize, usize), A> = Vec::new_in(self.alloc);
+                    let mut child_frames: ScratchVec<(PTy, PTy, usize, usize), A> = ScratchVec::new_in(self.alloc);
                     let mut pos = own_end;
                     for (&dk, &ak) in ds.iter().zip(as_.iter()) {
                         let Ok(kc) = heads.count(dk) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
@@ -4173,7 +4174,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
         self.closure_counts.borrow_mut().insert(row, None);
         self.closure_depth.set(depth + 1);
-        let mut slots: Vec<SigSlot, A> = Vec::new_in(self.alloc);
+        let mut slots: ScratchVec<SigSlot, A> = ScratchVec::new_in(self.alloc);
         let result = self.sig_slots(row, e, &mut slots);
         self.closure_depth.set(depth);
         if let Err(err) = result {
@@ -4269,7 +4270,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         if inputs.len() != args.len() {
             return self.refuse(Form::ClosureCallUnaligned { arg: to_u32(args.len()) }, e);
         }
-        let mut slots: Vec<SigSlot, A> = Vec::new_in(self.alloc);
+        let mut slots: ScratchVec<SigSlot, A> = ScratchVec::new_in(self.alloc);
         self.sig_slots(row, e, &mut slots)?;
         let nsig = to_u32(slots.iter().filter(|s| matches!(s, SigSlot::Owner(_))).count());
         let ci = self.info(cp);
@@ -4359,8 +4360,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         mut origin: impl FnMut(&mut Self, u32, u32) -> Option<Origin>,
         e: ExprId,
     ) -> Result<(), Refusal> {
-        let mut written = Vec::new_in(self.alloc);
-        let mut by_param: BTreeMap<u32, Vec<blaze_typeck::region_facts::ClauseView<'_>, A>, A> = BTreeMap::new_in(self.alloc);
+        let mut written = ScratchVec::new_in(self.alloc);
+        let mut by_param: BTreeMap<u32, ScratchVec<blaze_typeck::region_facts::ClauseView<'_>, A>, A> = BTreeMap::new_in(self.alloc);
         let mut binds = false;
         let mut indexed = false;
         let mut fallback = None;
@@ -4395,7 +4396,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let Ok(kids) = crate::RegionTypes::kids(&heads, c.col.ty()) else { continue };
                     let Some(subj) = kids.get(0) else { continue };
                     if let Ok(PNode::Param(q)) = crate::RegionTypes::node(&heads, subj) {
-                        by_param.entry(q).or_insert_with(|| Vec::new_in(self.alloc)).push(*c);
+                        by_param.entry(q).or_insert_with(|| ScratchVec::new_in(self.alloc)).push(*c);
                     }
                 }
                 indexed = true;
@@ -4415,7 +4416,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         // One conservative tie connects all other arguments to the closure's
         // signature. A second also connects the first closure's captures,
         // leaving a single component. With no targets, do not join siblings.
-        let mut targets = Vec::new_in(self.alloc);
+        let mut targets = ScratchVec::new_in(self.alloc);
         for (q, &ty) in args.iter().enumerate() {
             if q == p {
                 continue;
@@ -4425,7 +4426,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 targets.push(a);
             }
         }
-        for r in written {
+        for &r in &written {
             targets.push(self.instance(inst, r));
         }
         let Some((&anchor, rest)) = targets.split_first() else { return Ok(()) };
@@ -4476,7 +4477,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let Some((&act_out, act_ins)) = all.split_last() else {
             return Ok(false);
         };
-        let mut cslots: Vec<SigSlot, A> = Vec::new_in(self.alloc);
+        let mut cslots: ScratchVec<SigSlot, A> = ScratchVec::new_in(self.alloc);
         self.sig_slots(row, e, &mut cslots)?;
         let (nin, nout, total) = self.sig_counts(act_ins, act_out, e)?;
         if cslots.len() != to_usize(total) {
@@ -4520,7 +4521,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let Some((decl_tup, decl_tup_slots)) = args_clause else {
             return Ok(false);
         };
-        let mut work: Vec<(PTy, &[Region], PTy, usize, usize), A> = Vec::new_in(self.alloc);
+        let mut work: ScratchVec<(PTy, &[Region], PTy, usize, usize), A> = ScratchVec::new_in(self.alloc);
         // Push output first (so inputs pop first; order does not affect constraints).
         if nout > 0 {
             let Some((decl_out, decl_out_slots)) = out_clause else {
@@ -4550,12 +4551,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             return Ok(false);
         }
         // Collect `(owner_k, target_origin)` ties.
-        let mut pairs: Vec<(u32, Origin), A> = Vec::new_in(self.alloc);
-        let mut seen: Vec<u32, A> = Vec::new_in(self.alloc);
+        let mut pairs: ScratchVec<(u32, Origin), A> = ScratchVec::new_in(self.alloc);
+        let mut seen: ScratchVec<u32, A> = ScratchVec::new_in(self.alloc);
         seen.resize(to_usize(nsig), 0u32);
         // Nested type nodes cover overlapping suffixes. Prefix counts make
         // the "contains an owner" query constant-time for every subtree.
-        let mut owners_before = Vec::with_capacity_in(cslots.len() + 1, self.alloc);
+        let mut owners_before = ScratchVec::with_capacity_in(cslots.len() + 1, self.alloc);
         let mut owners = 0usize;
         owners_before.push(owners);
         for slot in &cslots {
@@ -4685,7 +4686,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // Collect the callee type parameters inside the projection/opaque's args
                     // (e.g. `Self` in `Self::Item`), plus any non-late regions in `dslots`.
                     let mut qparams = super::one_call::Params::new_in(self.alloc);
-                    let mut pstack: Vec<PTy, A> = Vec::new_in(self.alloc);
+                    let mut pstack: ScratchVec<PTy, A> = ScratchVec::new_in(self.alloc);
                     pstack.push(decl);
                     let mut psteps = 0u32;
                     while let Some(x) = pstack.pop() {
@@ -4772,7 +4773,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// A wrapper can hide a closure whose owner regions are needed by its body.
     /// Such a wrapper needs the selected impl's clauses at an object coercion.
     pub(crate) fn needs_closure_sig_tie(&self, t: PTy, e: ExprId) -> Result<bool, Refusal> {
-        let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut stack: ScratchVec<PTy, A> = ScratchVec::new_in(self.alloc);
         stack.push(t);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {

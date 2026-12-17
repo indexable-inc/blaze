@@ -146,7 +146,7 @@ macro_rules! ids {
         pub struct $name(pub u32);
         impl $name {
             pub fn index(self) -> usize {
-                self.0 as usize
+                crate::wide(self.0)
             }
         }
         impl fmt::Display for $name {
@@ -190,7 +190,7 @@ impl Point {
         self.0 % 2 == 1
     }
     pub fn index(self) -> usize {
-        self.0 as usize
+        crate::wide(self.0)
     }
 }
 
@@ -441,7 +441,7 @@ pub struct Flow<A: Allocator> {
     pub operands: Vec<Operand, A>,
     /// Sparse, in statement order. Raw pointer creation does not transfer
     /// the source value or issue a loan. See [`Flow::raw_address`].
-    raw_addresses: Vec<(Stmt, Place, bool), A>,
+    raw_addresses: crate::ScratchVec<(Stmt, Place, bool), A>,
     pub succ: Vec<Block, A>,
     pub loans: Vec<LoanRow, A>,
     /// `subset_base(from, into, Mid(stmt))`: the facts a statement makes (an assignment's,
@@ -471,17 +471,17 @@ impl<A: Allocator> Flow<A> {
     // including before the fast verifier can issue a proof. No graph traversal is needed:
     // parents precede children and each statement names its unique containing block.
     pub(crate) fn validate(&self) -> Result<(), Bound> {
-        let max = u32::MAX as usize;
-        if self.locals <= self.args || self.local_places.len() != self.locals as usize
-            || self.placeholder.len() != self.origins as usize
+        let max = crate::wide(u32::MAX);
+        if self.locals <= self.args || self.local_places.len() != crate::wide(self.locals)
+            || self.placeholder.len() != crate::wide(self.origins)
             || self.stmts.len() > max / 2 || self.stmt_block.len() != self.stmts.len()
             || self.blocks.is_empty() || self.blocks.len() > self.stmts.len()
             || [self.places.len(), self.operands.len(), self.succ.len(), self.loans.len(),
                 self.subsets.len(), self.local_origins.len(), self.local_no_drop_origins.len(),
                 self.known.len(), self.out_params.len(), self.field_masks.len()]
                 .iter().any(|&len| len > max)
-            || (self.origins as usize).checked_mul(crate::bits::words_for(self.loans.len()))
-                .map_or(true, |words| words > isize::MAX as usize / 8)
+            || crate::wide(self.origins).checked_mul(crate::bits::words_for(self.loans.len()))
+                .map_or(true, |words| words > usize::MAX / 2 / 8)
         {
             return Err(Bound::InvalidFlow { table: "dimensions" });
         }
@@ -491,23 +491,23 @@ impl<A: Allocator> Flow<A> {
             Operand::Const => true,
             Operand::Copy(p) | Operand::Move(p) => place(p),
         };
-        let range = |ops: Ops, len: usize| ops.start <= ops.end && ops.end as usize <= len;
+        let range = |ops: Ops, len: usize| ops.start <= ops.end && crate::wide(ops.end) <= len;
         for (i, &p) in self.local_places.iter().enumerate() {
-            if !self.places.get(p.index()).is_some_and(|r| r.local.index() == i && r.parent.is_none()) {
+            if !self.places.get(p.index()).map_or(false, |r| r.local.index() == i && r.parent.is_none()) {
                 return Err(Bound::InvalidFlow { table: "local roots" });
             }
         }
         for (i, row) in self.places.iter().enumerate() {
             let valid = match row.parent {
                 None => row.depth == 0 && row.proj.is_none()
-                    && self.local_places.get(row.local.index()).is_some_and(|p| p.index() == i),
+                    && self.local_places.get(row.local.index()).map_or(false, |p| p.index() == i),
                 Some(p) => p.index() < i && row.proj.is_some()
-                    && self.places.get(p.index()).is_some_and(|up| {
+                    && self.places.get(p.index()).map_or(false, |up| {
                         up.local == row.local && up.depth.checked_add(1) == Some(row.depth)
                     }),
             };
             if !valid || (row.of_shared_ref && row.proj != Some(Proj::Deref))
-                || matches!(row.proj, Some(Proj::Fields(m)) if m as usize >= self.field_masks.len())
+                || matches!(row.proj, Some(Proj::Fields(m)) if crate::wide(m) >= self.field_masks.len())
             {
                 return Err(Bound::InvalidFlow { table: "places" });
             }
@@ -528,8 +528,8 @@ impl<A: Allocator> Flow<A> {
         }
         for (i, &ops) in self.blocks.iter().enumerate() {
             if !range(ops, self.stmts.len()) || ops.start == ops.end
-                || !self.stmt_block.get(ops.start as usize).is_some_and(|b| b.index() == i)
-                || !self.stmt_block.get(ops.end as usize - 1).is_some_and(|b| b.index() == i)
+                || !self.stmt_block.get(crate::wide(ops.start)).map_or(false, |b| b.index() == i)
+                || !self.stmt_block.get(crate::wide(ops.end) - 1).map_or(false, |b| b.index() == i)
             {
                 return Err(Bound::InvalidFlow { table: "blocks" });
             }
@@ -547,9 +547,9 @@ impl<A: Allocator> Flow<A> {
             let Some(ops) = self.blocks.get(b.index()) else {
                 return Err(Bound::InvalidFlow { table: "statement owners" });
             };
-            if !(ops.start as usize..ops.end as usize).contains(&i)
-                || (i > ops.start as usize && self.stmt_block.get(i - 1) != Some(b))
-                || stmt.kind.is_terminator() != (i + 1 == ops.end as usize)
+            if !(crate::wide(ops.start)..crate::wide(ops.end)).contains(&i)
+                || (i > crate::wide(ops.start) && self.stmt_block.get(i - 1) != Some(b))
+                || stmt.kind.is_terminator() != (i + 1 == crate::wide(ops.end))
             {
                 return Err(Bound::InvalidFlow { table: "statement ranges" });
             }
@@ -559,7 +559,7 @@ impl<A: Allocator> Flow<A> {
                     Value::Aggregate(args) => range(args, self.operands.len())
                         && count(&mut operands, args.end - args.start),
                     Value::Borrow { kind, place, loan } => self.loans.get(loan.index())
-                        .is_some_and(|l| l.at.index() == i && l.kind == kind && l.place == place),
+                        .map_or(false, |l| l.at.index() == i && l.kind == kind && l.place == place),
                 },
                 StmtKind::Call { args, dest } => place(dest) && range(args, self.operands.len())
                     && count(&mut operands, args.end - args.start),
@@ -622,7 +622,7 @@ impl<A: Allocator> Flow<A> {
     /// Returns the 256-bit [`FieldMask`] for `Proj::Fields(idx)` (or [`FieldMask::ALL`] if out of range).
     #[inline]
     pub fn field_mask(&self, idx: u32) -> FieldMask {
-        self.field_masks.get(idx as usize).copied().unwrap_or(FieldMask::ALL)
+        self.field_masks.get(crate::wide(idx)).copied().unwrap_or(FieldMask::ALL)
     }
     /// Direct table access requires a place ID from this validated body.
     pub fn place(&self, p: Place) -> PlaceRow {
@@ -666,7 +666,7 @@ impl<A: Allocator> Flow<A> {
     }
 
     pub fn ops(&self, o: Ops) -> &[Operand] {
-        self.operands.get(o.start as usize..o.end as usize).unwrap_or_default()
+        self.operands.get(crate::wide(o.start)..crate::wide(o.end)).unwrap_or_default()
     }
 
     /// The prefix of `p` at `depth` (0 is the local's place).
@@ -740,13 +740,13 @@ impl<A: Allocator> Flow<A> {
             let Some(&b) = self.stmt_block.get(s.index()) else { return };
             self.for_each_block_succ(b, |next| {
                 if let Some(range) = self.blocks.get(next.index()) {
-                    if (range.start as usize) < self.stmts.len() {
+                    if crate::wide(range.start) < self.stmts.len() {
                         f(Stmt(range.start));
                     }
                 }
             });
         } else if let Some(next) = s.0.checked_add(1) {
-            if (next as usize) < self.stmts.len() {
+            if crate::wide(next) < self.stmts.len() {
                 f(Stmt(next));
             }
         }
@@ -756,13 +756,13 @@ impl<A: Allocator> Flow<A> {
     #[inline]
     pub fn for_each_block_succ(&self, b: Block, mut f: impl FnMut(Block)) {
         let Some(range) = self.blocks.get(b.index()) else { return };
-        if range.end <= range.start || range.end as usize > self.stmts.len() {
+        if range.end <= range.start || crate::wide(range.end) > self.stmts.len() {
             return;
         }
         match self.stmt(Stmt(range.end - 1)).kind {
             StmtKind::Goto(t) => f(t),
             StmtKind::Switch { targets, .. } => {
-                let Some(targets) = self.succ.get(targets.start as usize..targets.end as usize) else { return };
+                let Some(targets) = self.succ.get(crate::wide(targets.start)..crate::wide(targets.end)) else { return };
                 for &t in targets {
                     f(t);
                 }
@@ -779,7 +779,7 @@ impl<A: Allocator> Flow<A> {
             | StmtKind::Drop(_)
             | StmtKind::Activate(_)
             | StmtKind::Mention(_) => {
-                if let Some(&t) = self.stmt_block.get(range.end as usize) {
+                if let Some(&t) = self.stmt_block.get(crate::wide(range.end)) {
                     f(t);
                 }
             }
@@ -790,13 +790,13 @@ impl<A: Allocator> Flow<A> {
     #[inline]
     pub fn nth_block_succ(&self, b: Block, idx: u32) -> Option<Block> {
         let range = self.blocks.get(b.index())?;
-        if range.end <= range.start || range.end as usize > self.stmts.len() {
+        if range.end <= range.start || crate::wide(range.end) > self.stmts.len() {
             return None;
         }
         match self.stmt(Stmt(range.end - 1)).kind {
             StmtKind::Goto(t) => (idx == 0).then_some(t),
             StmtKind::Switch { targets, .. } => {
-                self.succ.get(targets.start as usize..targets.end as usize)?.get(idx as usize).copied()
+                self.succ.get(crate::wide(targets.start)..crate::wide(targets.end))?.get(crate::wide(idx)).copied()
             }
             StmtKind::Suspend { resume, cancel } => match idx {
                 0 => Some(resume),
@@ -811,7 +811,7 @@ impl<A: Allocator> Flow<A> {
             | StmtKind::Drop(_)
             | StmtKind::Activate(_)
             | StmtKind::Mention(_) => {
-                (idx == 0).then(|| self.stmt_block.get(range.end as usize).copied()).flatten()
+                (idx == 0).then(|| self.stmt_block.get(crate::wide(range.end)).copied()).flatten()
             }
         }
     }
@@ -823,7 +823,7 @@ impl<A: Allocator> Flow<A> {
     /// Writes `p` in the stable text form: `_1.0.*[_].box as 2`.
     pub fn write_place(&self, p: Place, f: &mut impl fmt::Write) -> fmt::Result {
         let row = self.places.get(p.index()).ok_or(fmt::Error)?;
-        if row.depth as usize > p.index() {
+        if crate::wide(row.depth) > p.index() {
             return Err(fmt::Error);
         }
         write!(f, "{}", row.local)?;
@@ -892,7 +892,7 @@ impl<A: Allocator> Flow<A> {
             writeln!(f, "bb{b}:")?;
             for s in range.start..range.end {
                 write!(f, "  s{s} ")?;
-                match self.stmts[s as usize].kind {
+                match self.stmts[crate::wide(s)].kind {
                     StmtKind::Assign { dest, value } => {
                         self.write_place(dest, f)?;
                         f.write_str(" = ")?;
@@ -945,7 +945,7 @@ impl<A: Allocator> Flow<A> {
                         f.write_str("switch ")?;
                         self.write_place(on, f)?;
                         f.write_str(" ->")?;
-                        for t in &self.succ[targets.start as usize..targets.end as usize] {
+                        for t in &self.succ[crate::wide(targets.start)..crate::wide(targets.end)] {
                             write!(f, " {t}")?;
                         }
                     }
@@ -970,7 +970,7 @@ impl<A: Allocator> Flow<A> {
 /// Builds a flow by hand: reserve blocks, then fill each in turn, ending it with a terminator.
 pub struct FlowBuilder<A: Allocator + Copy> {
     flow: Flow<A>,
-    filled: Vec<bool, A>,
+    filled: crate::ScratchVec<bool, A>,
     /// Look up a projection without scanning its siblings. IDs follow first use in `flow.places`.
     projections: BTreeMap<(Place, Proj), Place, A>,
     /// True when `flow.local_origins` has received an out-of-order entry and needs sort+dedup at `finish`.
@@ -1011,7 +1011,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
 
         // Refuse unencodable move slots and impossible initial layouts before
         // allocating any column. Keep the error sticky through later emissions.
-        let cap = locals as usize;
+        let cap = crate::wide(locals);
         let stmt_cap = cap.saturating_mul(2).max(16);
         let block_cap = (cap / 2).max(8);
         let invalid = locals > crate::moves::SLOT_SINGLE_BASE
@@ -1050,7 +1050,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 blocks: Vec::with_capacity_in(block_cap, alloc),
                 stmt_block: Vec::with_capacity_in(stmt_cap, alloc),
                 operands: Vec::with_capacity_in(stmt_cap, alloc),
-                raw_addresses: Vec::new_in(alloc),
+                raw_addresses: crate::ScratchVec::new_in(alloc),
                 succ: Vec::with_capacity_in(block_cap.saturating_mul(2), alloc),
                 loans: Vec::new_in(alloc),
                 subsets: Vec::new_in(alloc),
@@ -1063,7 +1063,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 local_places,
                 field_masks: Vec::new_in(alloc),
             },
-            filled: Vec::with_capacity_in(block_cap, alloc),
+            filled: crate::ScratchVec::with_capacity_in(block_cap, alloc),
             projections: BTreeMap::new_in(alloc),
             local_origins_dirty: false,
             subsets_dirty: false,
@@ -1074,7 +1074,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
 
     pub fn local(&self, l: u32) -> Place {
         // An invalid root cannot name a row, so any use is rejected at finish.
-        self.flow.local_places.get(l as usize).copied().unwrap_or(Place(u32::MAX))
+        self.flow.local_places.get(crate::wide(l)).copied().unwrap_or(Place(u32::MAX))
     }
 
     /// Marks parameter `l` as an `&out T` reference whose pointee `(*l)` starts uninitialized.
@@ -1341,7 +1341,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         }
         let edge = (stmt, from, into);
         let edges = &mut self.flow.subsets;
-        if edges.last().is_some_and(|&(last, _, _)| last > stmt) {
+        if edges.last().map_or(false, |&(last, _, _)| last > stmt) {
             self.subsets_dirty = true;
         }
         edges.push(edge);
@@ -1393,7 +1393,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         }
         if self.subsets_dirty {
             let alloc = *self.flow.subsets.allocator();
-            let mut indexed = Vec::with_capacity_in(self.flow.subsets.len(), alloc);
+            let mut indexed = crate::ScratchVec::with_capacity_in(self.flow.subsets.len(), alloc);
             for (seq, &(stmt, from, into)) in self.flow.subsets.iter().enumerate() {
                 indexed.push((stmt, seq, from, into));
             }

@@ -2,7 +2,7 @@
   "crate": "syntax",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3963,
+  "last_pr": 4185,
   "fixed": [
     {
       "pr": 3866,
@@ -79,6 +79,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P1",
       "summary": "Reject malformed stored trees and guard source, reparse and literal offsets",
@@ -98,6 +99,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P1",
       "summary": "Avoid repeated import ancestor walks and remove Stage-0 API gaps",
@@ -110,6 +112,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Preserve optional tree predicates and argument state",
@@ -126,6 +129,7 @@
       ]
     },
     {
+      "pr": 4185,
       "lane": "H337",
       "severity": "P2",
       "summary": "Expose postfix and piped match syntax in both tree views",
@@ -158,6 +162,8 @@
     "H337 exhaustive SyntaxKind coverage in crates/blaze-tool-prove/src/prove_command.rs uses proof_syntax! at 2092, including PIPE_GT at 2205. The proof_syntax!(remaining) arms are at 2268, 2395, 2477, 2580, 2633, 2768, 2845, 3081, 3102, 3301, 3702, 4016, 4168, 4546, 4592, 4620, 4690, 4698, 7600.",
     "H337 exhaustive BinaryOp matches are in crates/blaze-fmt/src/parse/lower/expr.rs:282,971, with view::Expr at line 71. Exhaustive ast::Expr matches are in crates/blaze-bstd-convert/src/sm_compiler/effects.rs:139 and crates/blaze-bstd-convert/src/sm_compiler/lower.rs:250. Reusing existing variants avoids changes to those matches.",
     "H337 downstream limits remain. MATCH_EXPR keeps the first expression child as the scrutinee for ZIR. The formatter normalizes matches to prefix form (crates/blaze-fmt/src/parse/lower/expr.rs:222) and rejects PIPE_GT (crates/blaze-fmt/src/parse/lower/mod.rs:42). ZIR pipe_op prepends the input without replacing _ (crates/blaze-zir/src/body/desugar.rs:282,317).",
-    "H337 static safety review covered casts, indexing, error paths, overflow, dead code and unsafe blocks. Production unsafe blocks have SAFETY comments. No compilation or tests ran."
+    "H337 static safety review covered casts, indexing, error paths, overflow, dead code and unsafe blocks. Production unsafe blocks have SAFETY comments. No compilation or tests ran.",
+    "H351 Encode operators and editions explicitly, use integer conversions for offsets and assemble valid UTF-8 in a String before converting it to Text. Use map_or for optional predicates. Static review found no remaining production numeric, char or pointer casts with `as`. The syntax APIs use standard vectors. No stored blaze_own::Vec needed migration. No compilation or tests.",
+    "H351 P2 files under crates/syntax/src include ast/expr_ext.rs, ast/node_ext.rs, ast/operators.rs, ast/prec.rs, ast/token_ext.rs, ast/traits.rs, fuzz.rs, image.rs, lib.rs, parsing.rs, parsing/reparsing.rs, raw.rs, small_str.rs, utils.rs, validation.rs, view/node_ext.rs, view/token_ext.rs, view/traits.rs."
   ]
 }

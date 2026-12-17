@@ -1242,7 +1242,7 @@ impl ::core::clone::Clone for SyntaxKind {
 }
 impl ::core::cmp::PartialEq for SyntaxKind {
     #[inline]
-    fn eq(&self, other: &Self) -> bool { (*self as u16) == (*other as u16) }
+    fn eq(&self, other: &Self) -> bool { self.raw() == other.raw() }
 }
 impl ::core::cmp::Eq for SyntaxKind {}
 impl ::core::cmp::PartialOrd for SyntaxKind {
@@ -1253,7 +1253,7 @@ impl ::core::cmp::PartialOrd for SyntaxKind {
 }
 impl ::core::cmp::Ord for SyntaxKind {
     #[inline]
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering { (*self as u16).cmp(&(*other as u16)) }
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering { self.raw().cmp(&other.raw()) }
 }
 impl ::core::hash::Hash for SyntaxKind {
     fn hash<H: ::core::hash::Hasher>(&self, state: &mut H) {

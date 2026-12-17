@@ -2,7 +2,7 @@
   "crate": "blaze-tokens",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3963,
+  "last_pr": 4185,
   "fixed": [
     {
       "pr": 3926,
@@ -31,6 +31,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P2",
       "summary": "Reject oversized token records and bound lookahead to its view",
@@ -42,6 +43,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P2",
       "summary": "Bound token view Debug output",
@@ -52,6 +54,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Preserve joined column length at word boundaries",
@@ -61,6 +64,7 @@
       ]
     },
     {
+      "pr": 4170,
       "lane": "H286",
       "severity": "P2",
       "summary": "Compute test column offsets on Stage-0",
@@ -70,6 +74,7 @@
       ]
     },
     {
+      "pr": 4185,
       "lane": "H337",
       "severity": "P2",
       "summary": "Cover pipe spacing in stored parser input",
@@ -91,6 +96,8 @@
     "H183 static review found no remaining P0 or P1 issues. Hygiene and origin indexing and infallible range operations still require valid positions. No compilation or tests ran.",
     "H215 static review confirmed flat storage, bounded iterative nesting checks and no listed Stage-0 patterns. Added a slice Debug assertion without compiling or running tests.",
     "H286 static review only. CompactVec columns use bump teardown. No nested vector or box teardown found.",
-    "H337 static audit only. Existing parser words preserve |> spacing and the dot and keyword for postfix .match without a record change. Reviewed conversions, delimiter bounds, error paths, indexing and dead code. No lossy integer as casts or unsafe blocks found. Infallible context, origin and range accessors still require valid positions. No compilation or test execution."
+    "H337 static audit only. Existing parser words preserve |> spacing and the dot and keyword for postfix .match without a record change. Reviewed conversions, delimiter bounds, error paths, indexing and dead code. No lossy integer as casts or unsafe blocks found. Infallible context, origin and range accessors still require valid positions. No compilation or test execution.",
+    "H351 Use matches! guards for optional group predicates and derive field positions in declaration order from the common slice descriptor size in TokensRoot. Static review found no production casts targeted by blaze_edition_as_cast. Compact token columns retain their bump teardown. Direct offset_of! calls were removed, but external blaze-format-core record! and field! expansions still depend on offset_of!. No compilation or tests.",
+    "H351 P2 files under crates/blaze-tokens/src include build.rs, form.rs, view.rs."
   ]
 }

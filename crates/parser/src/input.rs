@@ -40,6 +40,20 @@ crate::event::per_thread_buffer! {
     InputWords, INPUT_WORDS: u32
 }
 
+/// Edition discriminants used by both packed words and token keys.
+pub(crate) const fn edition_byte(edition: Edition) -> u8 {
+    match edition {
+        Edition::Edition2015 => 0,
+        Edition::Edition2018 => 1,
+        Edition::Edition2021 => 2,
+        Edition::Edition2024 => 3,
+    }
+}
+
+const fn edition_bits(edition: Edition) -> u32 {
+    u32::from_le_bytes([edition_byte(edition), 0, 0, 0])
+}
+
 /// The `EOF` words at the end of every [`Tokens`]: the parser looks at most 3 tokens past a
 /// position no further than the end.
 const PAD: usize = 4;
@@ -57,8 +71,8 @@ pub const FRAGMENT: u32 = JOINT << 1;
 const EXTENSIONS_SHIFT: u32 = EDITION_SHIFT + 5;
 const EXTENSIONS_MASK: u32 = 0b111_1111;
 
-const _: () = assert!((SyntaxKind::__LAST as u32) <= KIND_MASK, "a kind fits in KIND_BITS");
-const _: () = assert!((Edition::LATEST as u32) <= EDITION_MASK, "an edition fits in 3 bits");
+const _: () = assert!(SyntaxKind::__LAST.bits() <= KIND_MASK, "a kind fits in KIND_BITS");
+const _: () = assert!(edition_bits(Edition::LATEST) <= EDITION_MASK, "an edition fits in 3 bits");
 const _: () = assert!(FRAGMENT << 1 == 1 << EXTENSIONS_SHIFT, "the extensions are above FRAGMENT");
 const _: () = assert!(
     EXTENSIONS_SHIFT + EXTENSIONS_MASK.count_ones() <= 32,
@@ -73,7 +87,7 @@ const _: () = assert!(
 /// made here, from an [`Extensions`].
 #[inline]
 fn extensions_of(word: u32) -> Extensions {
-    let bits = ((word >> EXTENSIONS_SHIFT) & EXTENSIONS_MASK) as u8;
+    let bits = ((word >> EXTENSIONS_SHIFT) & EXTENSIONS_MASK).to_le_bytes()[0];
     match Extensions::from_bits(bits) {
         Some(extensions) => extensions,
         None => panic!("a parser word is marked with syntax extensions {bits:#b} that are none"),
@@ -99,9 +113,9 @@ fn validate_and_or(words: &[u32]) -> u32 {
 /// fragment's start.
 #[inline]
 pub const fn word(kind: SyntaxKind, contextual_kind: SyntaxKind, edition: Edition) -> u32 {
-    kind as u16 as u32
-        | (contextual_kind as u16 as u32) << CONTEXTUAL_SHIFT
-        | (edition as u32) << EDITION_SHIFT
+    kind.bits()
+        | contextual_kind.bits() << CONTEXTUAL_SHIFT
+        | edition_bits(edition) << EDITION_SHIFT
 }
 
 /// The kind of the token `word` is the word of ([`word`]). Panics on a word whose kind field is
@@ -147,13 +161,13 @@ const EOF_WORD: u32 = word(SyntaxKind::EOF, SyntaxKind::EOF, Edition::LATEST);
 
 #[inline]
 const fn has_valid_edition(word: u32) -> bool {
-    ((word >> EDITION_SHIFT) & EDITION_MASK) <= Edition::LATEST as u32
+    ((word >> EDITION_SHIFT) & EDITION_MASK) <= edition_bits(Edition::LATEST)
 }
 
 /// Whether both kind fields of `word` are a `SyntaxKind`.
 #[inline]
 const fn has_valid_kinds(word: u32) -> bool {
-    let last = SyntaxKind::__LAST as u32;
+    let last = SyntaxKind::__LAST.bits();
     (word & KIND_MASK) <= last && ((word >> CONTEXTUAL_SHIFT) & KIND_MASK) <= last
 }
 
@@ -164,7 +178,7 @@ const fn has_valid_kinds(word: u32) -> bool {
 /// an unchecked transmute here would save that compare and rest on all of those.
 #[inline]
 fn kind_of(bits: u32) -> SyntaxKind {
-    SyntaxKind::from((bits & KIND_MASK) as u16)
+    SyntaxKind::from(crate::low_u16(bits & KIND_MASK))
 }
 
 /// `pub` impl used by callers to create `Tokens`.
@@ -467,7 +481,7 @@ impl<'t> Tokens<'t> {
     pub(crate) fn is_fragment_start(self, n: usize) -> bool {
         self.fragments
             && (n != 0 || self.first_fragment)
-            && self.words.get(n).is_some_and(|&word| word & FRAGMENT != 0)
+            && self.words.get(n).map_or(false, |&word| word & FRAGMENT != 0)
     }
 }
 

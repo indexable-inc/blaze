@@ -7,7 +7,6 @@
 //! the toolchain's built-in attributes. Every list but the `#[macro_use]` prelude, whose order
 //! is the source's, is sorted when it is written, so the order it was given in moves no byte.
 
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
@@ -348,15 +347,15 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
             root_module: head.root_module.0,
             root_file: head.root_file,
             prelude: key_word(head.prelude),
-            externs: externs.try_slice(at, offset_of!(CrateRootRoot, externs))?,
-            deps: deps.try_slice(at, offset_of!(CrateRootRoot, deps))?,
-            macro_use: macro_use.try_slice(at, offset_of!(CrateRootRoot, macro_use))?,
-            macro_use_names: macro_use_names.try_slice(at, offset_of!(CrateRootRoot, macro_use_names))?,
-            macro_exports: macro_exports.try_slice(at, offset_of!(CrateRootRoot, macro_exports))?,
-            tools: tools.try_slice(at, offset_of!(CrateRootRoot, tools))?,
-            builtin_attrs: builtin_attrs.try_slice(at, offset_of!(CrateRootRoot, builtin_attrs))?,
-            features: features.try_slice(at, offset_of!(CrateRootRoot, features))?,
-            strings: text.try_slice(at, offset_of!(CrateRootRoot, strings))?,
+            externs: externs.try_slice(at, record_offset!(CrateRootRoot, externs))?,
+            deps: deps.try_slice(at, record_offset!(CrateRootRoot, deps))?,
+            macro_use: macro_use.try_slice(at, record_offset!(CrateRootRoot, macro_use))?,
+            macro_use_names: macro_use_names.try_slice(at, record_offset!(CrateRootRoot, macro_use_names))?,
+            macro_exports: macro_exports.try_slice(at, record_offset!(CrateRootRoot, macro_exports))?,
+            tools: tools.try_slice(at, record_offset!(CrateRootRoot, tools))?,
+            builtin_attrs: builtin_attrs.try_slice(at, record_offset!(CrateRootRoot, builtin_attrs))?,
+            features: features.try_slice(at, record_offset!(CrateRootRoot, features))?,
+            strings: text.try_slice(at, record_offset!(CrateRootRoot, strings))?,
             edition: head.edition,
             no_std: head.no_std,
             no_core: head.no_core,

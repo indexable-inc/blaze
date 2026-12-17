@@ -17,7 +17,7 @@
 //! builders of one module write equal bytes whatever their order.
 
 use core::fmt;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 
 use blaze_format::zero_copy::align_up;
 use blaze_format::{ALIGN, FormatError, HEADER_LEN, Record, Slice, Writer};
@@ -624,7 +624,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
             if tag == VisibilityTag::Public && key == ZERO {
                 return;
             }
-            if seen_vis.get(..vis_len).is_some_and(|prefix| prefix.contains(&key)) {
+            if seen_vis.get(..vis_len).map_or(false, |prefix| prefix.contains(&key)) {
                 return;
             }
             if let Some(slot) = seen_vis.get_mut(vis_len) {
@@ -822,17 +822,17 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
         let vis_keys = Column::push(&mut out, &vis_keys);
         *buf = finish_with(out, "ModuleScopeRoot", |at| Ok(ModuleScopeRoot {
             module: self.module.0,
-            bindings: bindings.try_slice(at, offset_of!(ModuleScopeRoot, bindings))?,
-            globs: globs.try_slice(at, offset_of!(ModuleScopeRoot, globs))?,
-            errors: errors.try_slice(at, offset_of!(ModuleScopeRoot, errors))?,
-            textual: textual.try_slice(at, offset_of!(ModuleScopeRoot, textual))?,
-            marks: marks.try_slice(at, offset_of!(ModuleScopeRoot, marks))?,
-            traits: traits.try_slice(at, offset_of!(ModuleScopeRoot, traits))?,
-            macro_exports: macro_exports.try_slice(at, offset_of!(ModuleScopeRoot, macro_exports))?,
-            paths: path_rows.try_slice(at, offset_of!(ModuleScopeRoot, paths))?,
-            segments: segments.try_slice(at, offset_of!(ModuleScopeRoot, segments))?,
-            strings: text.try_slice(at, offset_of!(ModuleScopeRoot, strings))?,
-            vis_keys: vis_keys.try_slice(at, offset_of!(ModuleScopeRoot, vis_keys))?,
+            bindings: bindings.try_slice(at, record_offset!(ModuleScopeRoot, bindings))?,
+            globs: globs.try_slice(at, record_offset!(ModuleScopeRoot, globs))?,
+            errors: errors.try_slice(at, record_offset!(ModuleScopeRoot, errors))?,
+            textual: textual.try_slice(at, record_offset!(ModuleScopeRoot, textual))?,
+            marks: marks.try_slice(at, record_offset!(ModuleScopeRoot, marks))?,
+            traits: traits.try_slice(at, record_offset!(ModuleScopeRoot, traits))?,
+            macro_exports: macro_exports.try_slice(at, record_offset!(ModuleScopeRoot, macro_exports))?,
+            paths: path_rows.try_slice(at, record_offset!(ModuleScopeRoot, paths))?,
+            segments: segments.try_slice(at, record_offset!(ModuleScopeRoot, segments))?,
+            strings: text.try_slice(at, record_offset!(ModuleScopeRoot, strings))?,
+            vis_keys: vis_keys.try_slice(at, record_offset!(ModuleScopeRoot, vis_keys))?,
         }))?;
         Ok(())
     }

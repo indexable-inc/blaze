@@ -39,7 +39,7 @@ impl Slot {
 
     /// The index, for reading a column.
     pub const fn index(self) -> usize {
-        self.0 as usize
+        crate::index32(self.0)
     }
 }
 
@@ -79,7 +79,7 @@ impl SlotCount {
 
     /// The count as a length, for splitting a column.
     pub const fn len(self) -> usize {
-        self.0 as usize
+        crate::index32(self.0)
     }
 }
 
@@ -322,8 +322,8 @@ pub fn rule_variance<T: RegionTypes + ?Sized>(types: &T, ty: PTy, at: Pos) -> Re
             Pos::Own(_) | Pos::Kid(_)) => Variance::Co,
         (PNode::Adt(adt, _), at) => {
             let i = match at {
-                Pos::Own(k) => k as usize,
-                Pos::Kid(k) => types.own(ty)?.len().checked_add(k as usize).ok_or(Unknown { node: ty, why: Why::Overflow })?,
+                Pos::Own(k) => crate::index32(k),
+                Pos::Kid(k) => types.own(ty)?.len().checked_add(crate::index32(k)).ok_or(Unknown { node: ty, why: Why::Overflow })?,
             };
             types.adt_variances(adt).and_then(|v| v.get(i).copied()).unwrap_or(Variance::In)
         }

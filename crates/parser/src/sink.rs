@@ -162,7 +162,7 @@ impl EventSink {
 
     #[inline]
     fn push(&mut self, mut event: Event) -> u32 {
-        if self.overflowed || self.events.len() >= u32::MAX as usize {
+        if self.overflowed || self.events.len() >= crate::wide(u32::MAX) {
             if !self.overflowed {
                 self.begin_overflow();
             }
@@ -237,13 +237,13 @@ impl Sink for EventSink {
     #[inline]
     fn complete(&mut self, mark: u32, kind: SyntaxKind, _at: u32) -> Done {
         if !self.overflowed {
-            *self.start_event(mark as usize).0 = kind;
+            *self.start_event(crate::wide(mark)).0 = kind;
         }
         Done { start: mark, end: self.push(Event::Finish) }
     }
 
     fn abandon(&mut self, mark: u32, _at: u32) {
-        if !self.overflowed && self.events.len().checked_sub(1) == Some(mark as usize) {
+        if !self.overflowed && self.events.len().checked_sub(1) == Some(crate::wide(mark)) {
             assert!(matches!(
                 self.events.pop(),
                 Some(Event::Start { kind: TOMBSTONE, forward_parent: None })
@@ -255,14 +255,14 @@ impl Sink for EventSink {
     fn precede(&mut self, done: u32, at: u32) -> u32 {
         let new = self.start(at);
         if !self.overflowed {
-            *self.start_event(done as usize).1 = Some(fwd_parent(done, new));
+            *self.start_event(crate::wide(done)).1 = Some(fwd_parent(done, new));
         }
         new
     }
 
     fn extend_to(&mut self, done: u32, mark: u32) -> u32 {
         if !self.overflowed {
-            *self.start_event(mark as usize).1 = Some(fwd_parent(mark, done));
+            *self.start_event(crate::wide(mark)).1 = Some(fwd_parent(mark, done));
         }
         done
     }
@@ -279,7 +279,7 @@ impl Sink for EventSink {
         if !ends_in_dot {
             let new = self.start(at);
             if !self.overflowed {
-                let (kind, forward_parent) = self.start_event(mark as usize);
+                let (kind, forward_parent) = self.start_event(crate::wide(mark));
                 *kind = SyntaxKind::FIELD_EXPR;
                 *forward_parent = Some(fwd_parent(mark, new));
             }
@@ -309,7 +309,7 @@ impl Sink for EventSink {
         if self.overflowed {
             return None;
         }
-        let end = end as usize;
+        let end = crate::wide(end);
         debug_assert_eq!(self.events[end - 1], Event::Finish);
         self.last_token_before(end)
     }
@@ -346,7 +346,7 @@ impl<S: Sink> EventMirror<S> {
 
     #[inline]
     fn remember(&mut self, event: u32, start: u32) -> u32 {
-        let at = event as usize;
+        let at = crate::wide(event);
         if at >= self.starts.len() {
             self.starts.resize(at + 1, 0);
         }
@@ -398,7 +398,7 @@ impl<S: Sink> Sink for EventMirror<S> {
         if mark == u32::MAX {
             return event;
         }
-        let done = self.sink.complete(self.starts[mark as usize], kind, at);
+        let done = self.sink.complete(self.starts[crate::wide(mark)], kind, at);
         // Only `last_token` reads `end`, so it can retain the sink's native handle.
         Done { start: self.remember(mark, done.start), end: done.end }
     }
@@ -406,7 +406,7 @@ impl<S: Sink> Sink for EventMirror<S> {
     fn abandon(&mut self, mark: u32, at: u32) {
         self.events.abandon(mark, at);
         if mark != u32::MAX {
-            self.sink.abandon(self.starts[mark as usize], at);
+            self.sink.abandon(self.starts[crate::wide(mark)], at);
         }
     }
 
@@ -415,19 +415,19 @@ impl<S: Sink> Sink for EventMirror<S> {
         if event == u32::MAX {
             return event;
         }
-        let start = self.sink.precede(self.starts[done as usize], at);
+        let start = self.sink.precede(self.starts[crate::wide(done)], at);
         self.remember(event, start)
     }
 
     fn extend_to(&mut self, done: u32, mark: u32) -> u32 {
         if done == u32::MAX || mark == u32::MAX {
             if mark != u32::MAX {
-                self.sink.abandon(self.starts[mark as usize], self.flattened_end);
+                self.sink.abandon(self.starts[crate::wide(mark)], self.flattened_end);
             }
             return done;
         }
         let event = self.events.extend_to(done, mark);
-        let start = self.sink.extend_to(self.starts[done as usize], self.starts[mark as usize]);
+        let start = self.sink.extend_to(self.starts[crate::wide(done)], self.starts[crate::wide(mark)]);
         self.remember(event, start)
     }
 
@@ -437,7 +437,7 @@ impl<S: Sink> Sink for EventMirror<S> {
             self.sink.token(SyntaxKind::FLOAT_NUMBER, 1);
             return mark;
         }
-        let start = self.sink.split_float(self.starts[mark as usize], ends_in_dot, at);
+        let start = self.sink.split_float(self.starts[crate::wide(mark)], ends_in_dot, at);
         self.remember(if self.events.overflowed { mark } else { event }, start)
     }
 

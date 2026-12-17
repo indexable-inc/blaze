@@ -277,7 +277,7 @@ fn drive_with<D: EventDrive>(
                 let mut idx = i;
                 let mut fp = forward_parent;
                 while let Some(fwd) = fp {
-                    idx += fwd.get() as usize;
+                    idx += crate::wide(fwd.get());
                     // append `A`'s forward_parent `B`
                     fp = match mem::replace(&mut events[idx], Event::tombstone()) {
                         Event::Start { kind, forward_parent } => {
@@ -312,7 +312,7 @@ fn drive_with<D: EventDrive>(
                 // Move the message out of the side table; each index is visited
                 // exactly once, so swapping with an empty one is cheap and
                 // avoids any clone.
-                let msg = mem::take(&mut errors[err as usize]);
+                let msg = mem::take(&mut errors[crate::wide(err)]);
                 res.error(msg);
             }
             Event::Lazy { kind, n_input_tokens } => res.lazy(kind, n_input_tokens),

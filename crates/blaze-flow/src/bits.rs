@@ -2,9 +2,11 @@
 //! structure of every dataflow here.
 #![blaze::sans_io]
 
+#[cfg(test)]
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
+use crate::ScratchVec;
 use crate::flow::{Block, Flow};
 
 /// Maximum dense table size in `u64` words before [`BlockBits`] switches to sparse row storage
@@ -15,7 +17,7 @@ pub(crate) const DENSE_WORD_LIMIT: usize = 524_288;
 #[inline]
 #[blaze::pure]
 pub(crate) const fn words_for(bits: usize) -> usize {
-    bits / 64 + (bits % 64 != 0) as usize
+    bits / 64 + if bits % 64 != 0 { 1 } else { 0 }
 }
 
 /// Slice descriptor into a sparse [`BlockBits`] slab. The slab spans all rows,
@@ -61,10 +63,10 @@ pub struct BlockBits<A: Allocator> {
     words: usize,
     sparse: bool,
     inverted: bool,
-    data: Vec<u64, A>,
-    spans: Vec<RowSpan, A>,
-    sparse_idx: Vec<usize, A>,
-    sparse_val: Vec<u64, A>,
+    data: ScratchVec<u64, A>,
+    spans: ScratchVec<RowSpan, A>,
+    sparse_idx: ScratchVec<usize, A>,
+    sparse_val: ScratchVec<u64, A>,
 }
 
 impl<A: Allocator + Copy> BlockBits<A> {
@@ -99,7 +101,7 @@ impl<A: Allocator + Copy> BlockBits<A> {
             rows.checked_mul(words).map_or(true, |tw| tw > DENSE_WORD_LIMIT)
         };
         if sparse {
-            let mut spans = Vec::with_capacity_in(rows, alloc);
+            let mut spans = ScratchVec::with_capacity_in(rows, alloc);
             spans.resize(rows, RowSpan::default());
             BlockBits {
                 rows,
@@ -107,14 +109,14 @@ impl<A: Allocator + Copy> BlockBits<A> {
                 words,
                 sparse: true,
                 inverted: ones,
-                data: Vec::new_in(alloc),
+                data: ScratchVec::new_in(alloc),
                 spans,
-                sparse_idx: Vec::new_in(alloc),
-                sparse_val: Vec::new_in(alloc),
+                sparse_idx: ScratchVec::new_in(alloc),
+                sparse_val: ScratchVec::new_in(alloc),
             }
         } else {
             let total = rows * words;
-            let mut data = Vec::with_capacity_in(total, alloc);
+            let mut data = ScratchVec::with_capacity_in(total, alloc);
             if ones && words > 0 {
                 data.resize(total, u64::MAX);
                 let tail = word_mask(cols, words, words - 1);
@@ -133,9 +135,9 @@ impl<A: Allocator + Copy> BlockBits<A> {
                 sparse: false,
                 inverted: false,
                 data,
-                spans: Vec::new_in(alloc),
-                sparse_idx: Vec::new_in(alloc),
-                sparse_val: Vec::new_in(alloc),
+                spans: ScratchVec::new_in(alloc),
+                sparse_idx: ScratchVec::new_in(alloc),
+                sparse_val: ScratchVec::new_in(alloc),
             }
         }
     }
@@ -148,10 +150,10 @@ impl<A: Allocator + Copy> BlockBits<A> {
             words: 0,
             sparse: false,
             inverted: false,
-            data: Vec::new_in(alloc),
-            spans: Vec::new_in(alloc),
-            sparse_idx: Vec::new_in(alloc),
-            sparse_val: Vec::new_in(alloc),
+            data: ScratchVec::new_in(alloc),
+            spans: ScratchVec::new_in(alloc),
+            sparse_idx: ScratchVec::new_in(alloc),
+            sparse_val: ScratchVec::new_in(alloc),
         }
     }
 }
@@ -466,7 +468,7 @@ impl<A: Allocator> BlockBits<A> {
             return false;
         }
         if !self.sparse {
-            self.data.get(b.index() * self.words + c / 64).is_some_and(|w| (w >> (c % 64)) & 1 == 1)
+            self.data.get(b.index() * self.words + c / 64).map_or(false, |w| (w >> (c % 64)) & 1 == 1)
         } else {
             let w = self.sparse_word(b.index(), c / 64);
             let stored = ((w >> (c % 64)) & 1) == 1;
@@ -872,7 +874,7 @@ impl<A: Allocator> BlockBits<A> {
                 let mut diff = next ^ dv;
                 let base = w * 64;
                 while diff != 0 {
-                    let bit = diff.trailing_zeros() as usize;
+                    let bit = crate::wide(diff.trailing_zeros());
                     diff &= diff - 1;
                     self.set(dst, base + bit);
                 }
@@ -903,7 +905,7 @@ impl<A: Allocator> BlockBits<A> {
                 let mut bits = diff;
                 let base = w * 64;
                 while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
+                    let bit = crate::wide(bits.trailing_zeros());
                     bits &= bits - 1;
                     self.set(dst, base + bit);
                 }
@@ -1105,7 +1107,7 @@ impl<A: Allocator> BlockBits<A> {
                 let mut bits = diff;
                 let base = w * 64;
                 while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
+                    let bit = crate::wide(bits.trailing_zeros());
                     bits &= bits - 1;
                     self.set(dst, base + bit);
                 }
@@ -1289,7 +1291,7 @@ pub fn intersect_into(dst: &mut [u64], src: &[u64]) -> bool {
 }
 
 pub fn test(row: &[u64], c: usize) -> bool {
-    row.get(c / 64).is_some_and(|w| (w >> (c % 64)) & 1 == 1)
+    row.get(c / 64).map_or(false, |w| (w >> (c % 64)) & 1 == 1)
 }
 
 pub fn put(row: &mut [u64], c: usize, on: bool) {
@@ -1306,14 +1308,14 @@ pub fn put(row: &mut [u64], c: usize, on: bool) {
 /// queued rank in `O(log_64 len)` word operations.
 pub(crate) struct BitWorklist<A: Allocator> {
     len: usize,
-    levels: Vec<usize, A>,
-    bits: Vec<u64, A>,
+    levels: ScratchVec<usize, A>,
+    bits: ScratchVec<u64, A>,
 }
 
 impl<A: Allocator + Copy> BitWorklist<A> {
     pub(crate) fn new_in(len: usize, alloc: A) -> Self {
-        let mut levels = Vec::new_in(alloc);
-        let mut bits = Vec::new_in(alloc);
+        let mut levels = ScratchVec::new_in(alloc);
+        let mut bits = ScratchVec::new_in(alloc);
         if len == 0 {
             return Self { len, levels, bits };
         }
@@ -1362,7 +1364,7 @@ impl<A: Allocator + Copy> BitWorklist<A> {
                 return None;
             }
             // Nonzero u64 words have at most 63 trailing zeros.
-            let tz = word.trailing_zeros() as usize;
+            let tz = crate::wide(word.trailing_zeros());
             index = index * 64 + tz;
         }
         let rank = index;

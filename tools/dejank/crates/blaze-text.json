@@ -2,7 +2,7 @@
   "crate": "blaze-text",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3926,
+  "last_pr": 4170,
   "fixed": [
     {
       "pr": 3926,
@@ -35,6 +35,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P2",
       "summary": "Check parser and scanner bounds and saturate output counts",
@@ -47,6 +48,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Preserve numeric bit patterns and align quoted test imports with exports",
@@ -65,6 +67,7 @@
       ]
     },
     {
+      "pr": 4170,
       "lane": "H286",
       "severity": "P2",
       "summary": "Keep pointer formatting, alignment and decimal fixtures compatible with Stage-0",
@@ -88,6 +91,8 @@
     "Float/separator parsing, bounded edit distance, radix/padding formatting, and big-int arithmetic are overflow-safe and free of quadratic rescans (#3926).",
     "H183 static review found no remaining P0 or P1 issues. Infallible writers retain their ASCII and allocation preconditions. No compilation or tests ran.",
     "H215 preserved reflection depth and pretty layout during column measurement and reused measured UTF-8 counts in transparent counting sinks. Static review only.",
-    "H286 static review only. Quoted and formatted strings retain contextual string cleanup. No nested vector or box teardown found."
+    "H286 static review only. Quoted and formatted strings retain contextual string cleanup. No nested vector or box teardown found.",
+    "H351 Allocate character buffers and distance rows through BrandedAlloc::scope. LinearGuard frees them through the same brand on success and on early returns. Use matches! and explicit pointer coercions. Static review found no production casts targeted by blaze_edition_as_cast. The public sep_by output and DebugForm and Show implementations retain blaze_own::Vec. No compilation or tests.",
+    "H351 P2 files under crates/blaze-text/src include debug.rs, edit.rs, parse.rs, put.rs."
   ]
 }

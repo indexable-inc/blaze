@@ -81,7 +81,23 @@ const KIND_BITS: u32 = 10;
 const KIND_MASK: u32 = (1 << KIND_BITS) - 1;
 const LONG: u32 = (1 << (32 - KIND_BITS)) - 1;
 const CHECKPOINT: usize = 16;
-const _: () = assert!((SyntaxKind::__LAST as u32) <= KIND_MASK, "a kind fits in KIND_BITS");
+const _: () = assert!(SyntaxKind::__LAST.bits() <= KIND_MASK, "a kind fits in KIND_BITS");
+
+/// Source lengths are checked before lexing. The low word encodes either
+/// a checkpoint or an inline token length.
+#[inline]
+fn offset(value: usize) -> u32 {
+    #[cfg(target_pointer_width = "16")]
+    {
+        let [a, b] = value.to_le_bytes();
+        u32::from_le_bytes([a, b, 0, 0])
+    }
+    #[cfg(not(target_pointer_width = "16"))]
+    {
+        let [a, b, c, d, ..] = value.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
+    }
+}
 
 /// The messages are mostly fixed text: only an unterminated literal's, an unknown prefix's and
 /// a bad raw name's are formatted, so a valid token allocates nothing.
@@ -208,7 +224,7 @@ impl<'a> LexedStr<'a> {
         let mut conv = Converter::new(edition, text);
         if !conv.try_lex_opaque() {
             let token = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No).next()?;
-            if token.len as usize != text.len() {
+            if crate::wide(token.len) != text.len() {
                 return None;
             }
             conv.extend_token(&token.kind, text);
@@ -260,7 +276,7 @@ impl<'a> LexedStr<'a> {
         }
         let checkpoint = i / CHECKPOINT;
         let from = checkpoint * CHECKPOINT;
-        self.checkpoints[checkpoint] as usize + (from..i).map(|i| self.raw_len(i)).sum::<usize>()
+        crate::wide(self.checkpoints[checkpoint]) + (from..i).map(|i| self.raw_len(i)).sum::<usize>()
     }
     pub fn text_len(&self, i: usize) -> usize {
         if i < self.len() { self.raw_len(i) } else { 0 }
@@ -278,21 +294,21 @@ impl<'a> LexedStr<'a> {
     pub(crate) fn kinds_and_lens(&self) -> impl Iterator<Item = (SyntaxKind, usize)> + '_ {
         self.tokens[..self.len()].iter().enumerate().map(|(i, &word)| {
             let len = word >> KIND_BITS;
-            let len = if len < LONG { len as usize } else { self.raw_len(i) };
-            (SyntaxKind::from((word & KIND_MASK) as u16), len)
+            let len = if len < LONG { crate::wide(len) } else { self.raw_len(i) };
+            (SyntaxKind::from(crate::low_u16(word & KIND_MASK)), len)
         })
     }
 
     #[inline]
     fn raw_kind(&self, i: usize) -> SyntaxKind {
-        SyntaxKind::from((self.tokens[i] & KIND_MASK) as u16)
+        SyntaxKind::from(crate::low_u16(self.tokens[i] & KIND_MASK))
     }
 
     #[inline]
     fn raw_len(&self, i: usize) -> usize {
         let len = self.tokens[i] >> KIND_BITS;
         if len < LONG {
-            return len as usize;
+            return crate::wide(len);
         }
         // Both packers append the side entry whenever they emit LONG. A missing
         // entry is an internal representation error, independent of token spelling.
@@ -324,11 +340,11 @@ impl<'a> LexedStr<'a> {
         let at = self.tokens.len();
         if at % CHECKPOINT == 0 {
             // lex_with bounds the source. An oversized error has only checkpoint zero.
-            self.checkpoints.push(start as u32);
+            self.checkpoints.push(offset(start));
         }
-        let kind = kind as u16 as u32;
-        if len < LONG as usize {
-            self.tokens.push(kind | ((len as u32) << KIND_BITS));
+        let kind = kind.bits();
+        if len < crate::wide(LONG) {
+            self.tokens.push(kind | (offset(len) << KIND_BITS));
         } else {
             self.tokens.push(kind | (LONG << KIND_BITS));
             self.long.push((at, len));
@@ -337,7 +353,7 @@ impl<'a> LexedStr<'a> {
 }
 
 fn source_len_fits(len: usize) -> bool {
-    len <= u32::MAX as usize
+    len <= crate::wide(u32::MAX)
 }
 
 /// The full lexer and the structural scan start Rust tokens at the same offset.
@@ -471,8 +487,8 @@ impl<'a> Converter<'a> {
             }
             let token = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No).next();
             match token {
-                Some(token) if token.len > 0 && rest.is_char_boundary(token.len as usize) => {
-                    self.extend_token(&token.kind, &rest[..token.len as usize]);
+                Some(token) if token.len > 0 && rest.is_char_boundary(crate::wide(token.len)) => {
+                    self.extend_token(&token.kind, &rest[..crate::wide(token.len)]);
                 }
                 Some(_) | None => {
                     self.error("Lexer did not advance to a valid character boundary");
@@ -615,7 +631,7 @@ impl<'a> Converter<'a> {
                 }
 
                 rustc_lexer::TokenKind::Literal { kind, suffix_start } => {
-                    let Some(literal) = token_text.get(..*suffix_start as usize) else {
+                    let Some(literal) = token_text.get(..crate::wide(*suffix_start)) else {
                         self.error("Invalid literal suffix boundary");
                         self.push(ERROR, token_text.len());
                         return;

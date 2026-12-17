@@ -229,7 +229,7 @@ macro_rules! impl_view {
         impl<L: Language> Hash for $name<'_, L> {
             #[inline]
             fn hash<H: Hasher>(&self, state: &mut H) {
-                (Arc::as_ptr(self.file) as usize, self.part, self.at).hash(state);
+                (Arc::as_ptr(self.file), self.part, self.at).hash(state);
             }
         }
 

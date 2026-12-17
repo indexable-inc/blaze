@@ -37,9 +37,9 @@ mod pmull_outline;
 /// decides), `WHITESPACE`, or the punctuation's kind; `EOF` for every special first byte.
 const FIRST: [SyntaxKind; 256] = {
     let mut table = [SyntaxKind::EOF; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
-        let c = b as u8;
+        let c = b.to_le_bytes()[0];
         if c.is_ascii_alphabetic() || c == b'_' {
             table[b] = SyntaxKind::IDENT;
         } else if matches!(c, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ') {
@@ -76,7 +76,7 @@ const FIRST: [SyntaxKind; 256] = {
     ];
     let mut i = 0;
     while i < punct.len() {
-        table[SIMPLE_PUNCT[i] as usize] = punct[i];
+        table[crate::wide(u32::from_le_bytes([SIMPLE_PUNCT[i], 0, 0, 0]))] = punct[i];
         i += 1;
     }
     table
@@ -88,7 +88,7 @@ const SPACE_RUN: u8 = 2;
 
 const FLAGS: [u8; 256] = {
     let mut table = [0u8; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
         if matches!(FIRST[b], SyntaxKind::IDENT) {
             table[b] = IDENT_RUN;
@@ -106,11 +106,11 @@ const FLAGS: [u8; 256] = {
 /// bytes is a special start, so only the run before a block's first special start is tested.
 const STOPS: [u8; 256] = {
     let mut table = [0u8; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
         if b >= 0x80 {
             table[b] = IDENT_RUN | SPACE_RUN;
-        } else if matches!(b as u8, b'#' | b'"' | b'\'') {
+        } else if matches!(b.to_le_bytes()[0], b'#' | b'"' | b'\'') {
             table[b] = IDENT_RUN;
         }
         b += 1;
@@ -133,7 +133,7 @@ fn kind_of<const HASH: bool>(
     names: &mut Names,
 ) -> SyntaxKind {
     let bytes = text.as_bytes();
-    match FIRST[bytes[p] as usize] {
+    match FIRST[usize::from(bytes[p])] {
         SyntaxKind::IDENT if len <= 8 => {
             let window = keywords::ident_window(bytes, p, len);
             if HASH {
@@ -142,7 +142,7 @@ fn kind_of<const HASH: bool>(
                 }
             }
             match len {
-                1 if window == b'_' as u64 => SyntaxKind::UNDERSCORE,
+                1 if window == u64::from(b'_') => SyntaxKind::UNDERSCORE,
                 _ => keywords::strict_by_window(window, len, edition).unwrap_or(SyntaxKind::IDENT),
             }
         }
@@ -170,9 +170,9 @@ fn pack<const HASH: bool>(
     (long, names): (&mut Vec<(usize, usize)>, &mut Names),
 ) -> u32 {
     let len = e - p;
-    let kind = kind_of::<HASH>(text, p, len, edition, names) as u16 as u32;
-    if len < LONG as usize {
-        kind | (len as u32) << KIND_BITS
+    let kind = kind_of::<HASH>(text, p, len, edition, names).bits();
+    if len < crate::wide(LONG) {
+        kind | super::offset(len) << KIND_BITS
     } else {
         long.push((index, len));
         kind | LONG << KIND_BITS
@@ -190,8 +190,8 @@ fn pack_short<const HASH: bool>(
 ) -> u32 {
     let len = e - p;
     debug_assert!(len < 64);
-    let kind = kind_of::<HASH>(text, p, len, edition, names) as u16 as u32;
-    kind | (len as u32) << KIND_BITS
+    let kind = kind_of::<HASH>(text, p, len, edition, names).bits();
+    kind | super::offset(len) << KIND_BITS
 }
 
 /// How a block's window of tokens closed in [`simple`].
@@ -256,10 +256,10 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                     break 'window Closed::Stop;
                 }
                 // The token carried in from a block before, the one that may be long.
-                let e = at + run.trailing_zeros() as usize;
+                let e = at + crate::wide(run.trailing_zeros());
                 run &= run - 1;
                 window[0] = pack::<HASH>(text, (p, e), edition, base, (&mut *long, &mut *names));
-                starts[0] = p as u32;
+                starts[0] = super::offset(p);
                 n = 1;
                 p = e;
             }
@@ -267,26 +267,26 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                 if OUTLINE && bytes[p] == b'{' {
                     break 'window Closed::Stop;
                 }
-                let e = at + run.trailing_zeros() as usize;
+                let e = at + crate::wide(run.trailing_zeros());
                 run &= run - 1;
                 window[n & 63] = pack_short::<HASH>(text, p, e, edition, names);
-                starts[n & 63] = p as u32;
+                starts[n & 63] = super::offset(p);
                 n += 1;
                 p = e;
             }
             if first_hard == 0 {
                 break Closed::Block;
             }
-            let e = at + first_hard.trailing_zeros() as usize;
+            let e = at + crate::wide(first_hard.trailing_zeros());
             let after = bytes.get(e).copied().unwrap_or(0);
-            if STOPS[after as usize] & FLAGS[bytes[p] as usize] != 0
+            if STOPS[usize::from(after)] & FLAGS[usize::from(bytes[p])] != 0
                 || OUTLINE && bytes[p] == b'{'
             {
                 break Closed::Stop;
             }
             window[n & 63] =
                 pack::<HASH>(text, (p, e), edition, base + n, (&mut *long, &mut *names));
-            starts[n & 63] = p as u32;
+            starts[n & 63] = super::offset(p);
             n += 1;
             p = e;
             // The special tokens from `p` that end in the block, up to a simple first byte.
@@ -310,8 +310,8 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                         name.strip_prefix("r#").unwrap_or(name).as_bytes(),
                     ));
                 }
-                window[n & 63] = kind as u16 as u32 | (len as u32) << KIND_BITS;
-                starts[n & 63] = p as u32;
+                window[n & 63] = kind.bits() | super::offset(len) << KIND_BITS;
+                starts[n & 63] = super::offset(p);
                 n += 1;
                 p += len;
             }
@@ -436,7 +436,7 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
             bits &= !pmull_outline::plain_strings(bytes, base, special_bits);
         }
         while bits != 0 {
-            let s = base + bits.trailing_zeros() as usize;
+            let s = base + crate::wide(bits.trailing_zeros());
             if bits & bits.wrapping_neg() & special_bits != 0 {
                 // A quote or `#` right after an identifier: the token is the prefixed one from the
                 // identifier's start, whose bytes were read above as the simple ones they are.
@@ -704,7 +704,7 @@ fn close_char(bytes: &[u8], mut i: usize) -> Option<usize> {
 fn close_single(bytes: &[u8], i: usize) -> Option<usize> {
     let first = *bytes.get(i)?;
     // `i` is a character boundary, so `first` is ASCII or a UTF-8 lead.
-    let len = if first < 0x80 { 1 } else { first.leading_ones() as usize };
+    let len = if first < 0x80 { 1 } else { crate::wide(first.leading_ones()) };
     if first != b'\\' && bytes.get(i + len) == Some(&b'\'') {
         return Some(i + len);
     }
@@ -728,7 +728,7 @@ fn lifetime_or_char(
     let bytes = text.as_bytes();
     // A lone `'` at the end is an unterminated char.
     let first = *bytes.get(at + 1)?;
-    let first_len = if first < 0x80 { 1 } else { first.leading_ones() as usize };
+    let first_len = if first < 0x80 { 1 } else { crate::wide(first.leading_ones()) };
     if bytes.get(at + 1 + first_len) != Some(&b'\'') {
         if first >= 0x80 {
             // Whether it is a lifetime is Unicode's `XID_Start`.

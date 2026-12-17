@@ -158,14 +158,14 @@ impl AnyComment {
     pub fn text(&self) -> &str {
         let prefix_len = if self.doc_kind().is_some() { 3 } else { 2 };
         marked_comment_contents(self.text_with_markers(), prefix_len, || {
-            self.syntax.next_token().is_some_and(|it| it.text().starts_with('\n'))
+            self.syntax.next_token().map_or(false, |it| it.text().starts_with('\n'))
         })
     }
 }
 
 impl ast::Whitespace {
     pub fn spans_multiple_lines(&self) -> bool {
-        self.text().split_once('\n').is_some_and(|(_, rest)| rest.contains('\n'))
+        self.text().split_once('\n').map_or(false, |(_, rest)| rest.contains('\n'))
     }
 }
 
@@ -455,7 +455,7 @@ impl ast::IntNumber {
 
     pub fn value(&self) -> Result<u128, ParseIntError> {
         let (_, text, _) = self.split_into_parts();
-        u128::from_str_radix(&text.replace('_', ""), self.radix() as u32)
+        u128::from_str_radix(&text.replace('_', ""), self.radix().base())
     }
 
     pub fn suffix(&self) -> Option<&str> {
@@ -496,6 +496,15 @@ pub enum Radix {
 impl Radix {
     pub const ALL: &'static [Radix] =
         &[Radix::Binary, Radix::Octal, Radix::Decimal, Radix::Hexadecimal];
+
+    pub(crate) const fn base(self) -> u32 {
+        match self {
+            Self::Binary => 2,
+            Self::Octal => 8,
+            Self::Decimal => 10,
+            Self::Hexadecimal => 16,
+        }
+    }
 
     pub(crate) fn from_text(text: &str) -> Radix {
         match text.get(..2).unwrap_or_default() {

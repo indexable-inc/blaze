@@ -272,7 +272,7 @@ fn arena_text<'a>(
     write: impl for<'o, 's, 'b> FnOnce(&'o mut TextSink<'s, 'b>) -> &'o mut TextSink<'s, 'b>,
 ) -> &'a str {
     let text = with alloc = arena.alloc() { write_cap(capacity, write) };
-    let result = core::ptr::from_ref(text.as_str());
+    let result: *const str = text.as_str();
     text.drop_in_bump();
     // SAFETY: TextSink can only append valid UTF-8 in this arena. Its scoped borrow
     // cannot escape. drop_in_bump consumes the handle without touching the u8 buffer,

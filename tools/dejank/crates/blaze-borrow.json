@@ -2,7 +2,7 @@
   "crate": "blaze-borrow",
   "status": "dirty",
   "wave": 4,
-  "last_pr": 3899,
+  "last_pr": 4170,
   "fixed": [
     {
       "pr": 3872,
@@ -65,6 +65,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P1",
       "summary": "Bound pending type visits, detect trait objects inside OutRef and remove Stage-0 slice API dependencies",
@@ -86,6 +87,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Preserve lowering bounds and capture ordering on Stage-0",
@@ -127,6 +129,8 @@
     "Wave-2 soundness and quadratic-cliff fixes outside lower/linear.rs landed in H20 (#3884).",
     "All 4 Wave-3 quadratic cliffs in inst.rs, lower/coroutine.rs, lower/super_let.rs, and lower/{grain,param_outlives,one_call}.rs are eliminated by construction in H51 (#3899); crate awaits HC12 linear.rs landing for clean sign-off.",
     "H183 (Wave 4, PR pending) removed Stage-0 syntax traps, checked Borrow IR arithmetic and indexing, stored placeholders sparsely, and bounded walks over malformed inputs. Static review only. HC12 still owns the open P1 in lower/linear.rs.",
-    "H286 static review only. Excluded lower/linear.rs. Test world vectors use ambient free. No requested Stage-0 calls or nested vector or box teardown calls found elsewhere."
+    "H286 static review only. Excluded lower/linear.rs. Test world vectors use ambient free. No requested Stage-0 calls or nested vector or box teardown calls found elsewhere.",
+    "H351 Share blaze_flow::ScratchVec across lowering and relation work. Keep const index conversions available on 16-bit targets and encode heads exhaustively. Use slice membership for static regions and retain blaze_own::Vec for stable pattern alias sorting. Use map_or for option and result predicates. Static review excluded lower/linear.rs and tests. Instantiation inputs and clauses, lowering outputs and self-reference drop order keep blaze_own::Vec for public callers. No compilation or tests.",
+    "H351 P2 files under crates/blaze-borrow/src include call.rs, inst.rs, lib.rs, lower/await_call.rs, lower/closure.rs, lower/coroutine.rs, lower/generic_call.rs, lower/grain.rs, lower/mod.rs, lower/one_call.rs, lower/param_outlives.rs, lower/pattern_forms.rs, lower/state_recipe.rs, lower/super_let.rs, lower/variance.rs, relate.rs, types.rs."
   ]
 }

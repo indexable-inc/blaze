@@ -215,16 +215,44 @@ impl SelfShape {
             }
             Shape::Bool => SelfShape::plain(BOOL, 0, 0),
             Shape::Char => SelfShape::plain(CHAR, 0, 0),
-            Shape::Int(width) => SelfShape::plain(INT, width as u8, 0),
-            Shape::Uint(width) => SelfShape::plain(UINT, width as u8, 0),
+            Shape::Int(width) => {
+                let code = match width {
+                    IntWidth::Isize => 0,
+                    IntWidth::I8 => 1,
+                    IntWidth::I16 => 2,
+                    IntWidth::I32 => 3,
+                    IntWidth::I64 => 4,
+                    IntWidth::I128 => 5,
+                };
+                SelfShape::plain(INT, code, 0)
+            }
+            Shape::Uint(width) => {
+                let code = match width {
+                    UintWidth::Usize => 0,
+                    UintWidth::U8 => 1,
+                    UintWidth::U16 => 2,
+                    UintWidth::U32 => 3,
+                    UintWidth::U64 => 4,
+                    UintWidth::U128 => 5,
+                };
+                SelfShape::plain(UINT, code, 0)
+            }
             Shape::IntBits(w) => SelfShape::plain(INT, EXACT + bit_width(w.get())?.get(), 0),
             Shape::UintBits(w) => SelfShape::plain(UINT, EXACT + bit_width(w.get())?.get(), 0),
-            Shape::Float(width) => SelfShape::plain(FLOAT, width as u8, 0),
+            Shape::Float(width) => {
+                let code = match width {
+                    FloatWidth::F16 => 0,
+                    FloatWidth::F32 => 1,
+                    FloatWidth::F64 => 2,
+                    FloatWidth::F128 => 3,
+                };
+                SelfShape::plain(FLOAT, code, 0)
+            }
             Shape::Str => SelfShape::plain(STR, 0, 0),
             Shape::Array => SelfShape::plain(ARRAY, 0, 0),
             Shape::Slice => SelfShape::plain(SLICE, 0, 0),
-            Shape::Ref(mutability) => SelfShape::plain(REF, mutability as u8, 0),
-            Shape::Ptr(mutability) => SelfShape::plain(PTR, mutability as u8, 0),
+            Shape::Ref(mutability) => SelfShape::plain(REF, u8::from(mutability == Mutability::Mut), 0),
+            Shape::Ptr(mutability) => SelfShape::plain(PTR, u8::from(mutability == Mutability::Mut), 0),
             Shape::Never => SelfShape::plain(NEVER, 0, 0),
             Shape::Tuple(arity) => SelfShape::plain(TUPLE, 0, arity),
             Shape::FnPtr(arity) => SelfShape::plain(FN_PTR, 0, arity),

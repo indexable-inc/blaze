@@ -19,6 +19,7 @@
 //! refusal naming both.
 
 use core::fmt;
+#[cfg(test)]
 use core::mem::offset_of;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
@@ -205,9 +206,9 @@ fn build_lang_items_record<'a, 't>(
     let at = out.next::<LangRoot>();
     let root = LangRoot {
         krate: krate.0,
-        entries: Slice::between_as(field_at(at, offset_of!(LangRoot, entries)), entries_at, rows.len())
+        entries: Slice::between_as(field_at(at, record_offset!(LangRoot, entries)), entries_at, rows.len())
             .map_err(|_| LangItemsError::TooLarge { bytes: total })?,
-        names: Slice::between_as(field_at(at, offset_of!(LangRoot, names)), names_at, names.len())
+        names: Slice::between_as(field_at(at, record_offset!(LangRoot, names)), names_at, names.len())
             .map_err(|_| LangItemsError::TooLarge { bytes: total })?,
     };
     let written = out.push(&root);
@@ -248,7 +249,7 @@ impl<'a> LangItemsView<'a> {
             }
             let text = text_in(names, entry.text()).ok_or_else(|| bad("invalid lang item name span"))?;
             let name = LangName::new(text).map_err(|_| bad("invalid lang item name"))?;
-            if last.is_some_and(|last| last >= name) {
+            if last.map_or(false, |last| last >= name) {
                 return Err(bad("lang items not sorted strictly by name"));
             }
             next = next.checked_add(text.len()).ok_or_else(|| bad("lang item name offset overflow"))?;

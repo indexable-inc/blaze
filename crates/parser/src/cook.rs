@@ -116,7 +116,7 @@ pub fn cook_lexer_literal<'s>(
                 report(CookError::new(0..end, "no valid digits found for number"));
                 kind = LitKind::Err;
             } else if matches!(base, Base::Binary | Base::Octal) {
-                let radix = base as u32;
+                let radix = if base == Base::Binary { 2 } else { 8 };
                 let digits = literal.get(2..).ok_or_else(invalid)?;
                 for (idx, c) in digits.char_indices() {
                     if c != '_' && c.to_digit(radix).is_none() {

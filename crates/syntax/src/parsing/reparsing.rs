@@ -53,7 +53,7 @@ pub(crate) fn incremental_reparse(
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
     // An outline's lazy nodes are parsed in its edition: another one is a new parse.
-    if outline.is_some_and(|it| it != edition) {
+    if outline.map_or(false, |it| it != edition) {
         return None;
     }
     let source = tree.source();
@@ -81,7 +81,7 @@ pub(crate) fn incremental_reparse_onto(
     verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
-    if outline.is_some_and(|it| it != edition) || TextSize::try_from(new_source.len()).is_err() {
+    if outline.map_or(false, |it| it != edition) || TextSize::try_from(new_source.len()).is_err() {
         return None;
     }
     let start = usize::from(delete.start());
@@ -118,6 +118,12 @@ fn local_lexing(old: &str, new: &str) -> bool {
     true
 }
 
+// Charge in u64 so the budget can cover several passes over two u32-sized files.
+fn reparse_bytes(text: &str) -> Option<u64> {
+    let Ok(bytes) = u64::try_from(text.len()) else { return None };
+    Some(bytes)
+}
+
 fn reparse_onto(
     tree: &FlatTree,
     delete: TextRange,
@@ -137,7 +143,7 @@ fn reparse_onto(
     let edit = Edit::new(
         tree, delete, insert, new_source, 0, edition, extensions, verification, outline.is_some(),
     );
-    let mut remaining = 4 * (tree.source().len() as u64 + new_source.len() as u64);
+    let mut remaining = 4 * (reparse_bytes(tree.source())? + reparse_bytes(new_source)?);
     let mut unit = edit.unit(&mut remaining)?;
     let merged = merge_errors(errors, core::slice::from_mut(&mut unit))?;
     let tree = tree.try_splice_all(&[unit.splice(new_source)?], new_source.clone())?;
@@ -161,7 +167,7 @@ pub(crate) fn reparse_all(
     verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>)> {
-    if edits.is_empty() || outline.is_some_and(|it| it != edition) {
+    if edits.is_empty() || outline.map_or(false, |it| it != edition) {
         return None;
     }
     // raw::spliced has already established ordered, disjoint edits on character
@@ -179,7 +185,7 @@ pub(crate) fn reparse_all(
     let (mut next, mut shift) = (0, 0);
     // Overlapping lexical windows can grow by just one edit per attempt.
     // Switch to one full parse before repeated scans become quadratic.
-    let mut remaining = 4 * (tree.source().len() as u64 + new_source.len() as u64);
+    let mut remaining = 4 * (reparse_bytes(tree.source())? + reparse_bytes(new_source)?);
     while let Some(first) = edits.get(next) {
         let mut group = Group { delete: first.0, shift, grown: grown(first) };
         next += 1;
@@ -199,9 +205,9 @@ pub(crate) fn reparse_all(
             let unit = attempt.unit(&mut remaining);
             let reach = attempt.reach.get();
             remaining = remaining.checked_sub(
-                u64::from(u32::from(reach.len())) + attempt.insert.len() as u64,
+                u64::from(u32::from(reach.len())) + reparse_bytes(attempt.insert)?,
             )?;
-            if units.last().is_some_and(|it: &Unit| it.reach.end() >= reach.start()) {
+            if units.last().map_or(false, |it: &Unit| it.reach.end() >= reach.start()) {
                 units.pop();
                 group = groups.pop()?.joined(group);
                 continue;
@@ -532,7 +538,7 @@ impl Edit<'_> {
             }
             // A broken delimiter may reject every enclosing block. Charge
             // each candidate, including repeated scans of inserted bytes.
-            let cost = u64::from(u32::from(tree.range(at).len())) + self.insert.len() as u64;
+            let cost = u64::from(u32::from(tree.range(at).len())) + reparse_bytes(self.insert)?;
             *remaining = (*remaining).checked_sub(cost)?;
             if body {
                 // An eager body may be inside Parser::in_full (e.g. a contract).
@@ -547,7 +553,7 @@ impl Edit<'_> {
     }
 
     fn is_fn_body(&self, at: u32) -> bool {
-        self.kind(at) == BLOCK_EXPR && self.tree.parent(at).is_some_and(|it| self.kind(it) == FN)
+        self.kind(at) == BLOCK_EXPR && self.tree.parent(at).map_or(false, |it| self.kind(it) == FN)
     }
 
     /// An existing lazy body can remain lazy when its new tokens still permit it.
@@ -584,7 +590,7 @@ impl Edit<'_> {
             }
             if preceding.filter(|&it| self.kind(it) == T![match])
                 .and_then(previous)
-                .is_some_and(|it| self.kind(it) == T![|>])
+                .map_or(false, |it| self.kind(it) == T![|>])
             {
                 return None;
             }
@@ -717,7 +723,7 @@ impl Edit<'_> {
         let range = self.tree.range(at);
         let edit = usize::from(self.delete.start() - range.start());
         let last = (0..new.len()).filter(|&it| !new.kind(it).is_trivia()).nth(LOOKAHEAD - 1);
-        if last.is_some_and(|i| i + 2 < new.len() && new.text_range(i + 2).end <= edit) {
+        if last.map_or(false, |i| i + 2 < new.len() && new.text_range(i + 2).end <= edit) {
             return true;
         }
         let old = LexedStr::new(self.edition, &self.tree.source()[range]);
@@ -891,7 +897,7 @@ fn merge_errors(
         let range = old_err.range();
         let before = units.partition_point(|it| it.range.end() <= range.start());
         let at_edge = |unit: Option<&Unit>| {
-            unit.is_some_and(|it| {
+            unit.map_or(false, |it| {
                 it.with.is_some()
                     && (it.range.start() == range.start() || it.range.end() == range.start())
             })

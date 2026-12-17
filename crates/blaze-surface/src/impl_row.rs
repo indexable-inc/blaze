@@ -90,12 +90,12 @@ impl ImplFlags {
     /// [`ImplFlags::BLIND`]).
     #[must_use]
     pub const fn with_why(self, why: u8) -> ImplFlags {
-        ImplFlags((self.0 & !ImplFlags::WHY_MASK) | ((why as u32) << ImplFlags::WHY_SHIFT))
+        ImplFlags((self.0 & !ImplFlags::WHY_MASK) | (u32::from_le_bytes([why, 0, 0, 0]) << ImplFlags::WHY_SHIFT))
     }
 
     /// The why of an unread row; 0 on any other.
     pub const fn why(self) -> u8 {
-        ((self.0 & ImplFlags::WHY_MASK) >> ImplFlags::WHY_SHIFT) as u8
+        ((self.0 & ImplFlags::WHY_MASK) >> ImplFlags::WHY_SHIFT).to_le_bytes()[0]
     }
 
     /// Only the flags of `mask`.
@@ -197,7 +197,7 @@ pub struct CompactImplRow {
 }
 
 const _: () = assert!(core::mem::size_of::<CompactImplRow>() == 16);
-const _: () = assert!(crate::MAX_ROWS <= (CompactImplRow::MAX_HEADER_OFF as usize) + 1);
+const _: () = assert!(crate::MAX_ROWS <= wide(CompactImplRow::MAX_HEADER_OFF) + 1);
 
 impl CompactImplRow {
     pub const FLAG_BITS: u32 = 6;

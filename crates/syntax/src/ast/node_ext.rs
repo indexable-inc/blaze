@@ -74,7 +74,7 @@ impl ast::Fn {
     /// whose part is parsed the first time a cursor walks into it (or was already). Never parses.
     pub fn body_is_lazy(&self) -> bool {
         let Some(body) = self.body() else { return false };
-        body.syntax().flat().is_some_and(|(tree, at)| tree.is_lazy(at))
+        body.syntax().flat().map_or(false, |(tree, at)| tree.is_lazy(at))
     }
 }
 
@@ -338,7 +338,7 @@ impl ast::DocComment {
             self.syntax
                 .first_token()
                 .and_then(|it| it.next_token())
-                .is_some_and(|it| it.text().starts_with('\n'))
+                .map_or(false, |it| it.text().starts_with('\n'))
         })
     }
 }
@@ -472,7 +472,7 @@ impl ast::Path {
 
 impl ast::Use {
     pub fn is_simple_glob(&self) -> bool {
-        self.use_tree().is_some_and(|use_tree| {
+        self.use_tree().map_or(false, |use_tree| {
             use_tree.use_tree_list().is_none() && use_tree.star_token().is_some()
         })
     }
@@ -535,7 +535,7 @@ impl ast::Impl {
         let mut types = support::children(self.syntax()).peekable();
         let for_kw = self.for_token();
         let trait_ = types.next_if(|trait_: &ast::Type| {
-            for_kw.is_some_and(|for_kw| {
+            for_kw.map_or(false, |for_kw| {
                 trait_.syntax().text_range().start() < for_kw.text_range().start()
             })
         });

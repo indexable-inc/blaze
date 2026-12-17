@@ -68,6 +68,26 @@ use self::block::{Block, Col};
 pub use self::image::{ImageError, IMAGE_LAYOUT};
 use crate::{SyntaxKind, Text, TextRange, TextSize};
 
+/// Packed tree offsets fit every host index.
+#[inline]
+fn wide(at: u32) -> usize {
+    usize::try_from(at).unwrap_or(usize::MAX)
+}
+
+/// Keep the low word of a native count, as in the packed tree format.
+#[inline]
+fn low_word(n: usize) -> u32 {
+    #[cfg(target_pointer_width = "16")]
+    {
+        u32::from(u16::from_le_bytes(n.to_le_bytes()))
+    }
+    #[cfg(not(target_pointer_width = "16"))]
+    {
+        let [a, b, c, d, ..] = n.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
+    }
+}
+
 /// Every how many elements a start is kept.
 const MARK: u32 = 8;
 const NO_PARENT: u32 = u32::MAX;
@@ -114,9 +134,15 @@ static SUBTREE: Domain = Domain::new("blaze v2 hir-def body tree 1");
 struct Slot([AtomicU64; 2]);
 
 impl Slot {
+    fn halves(hash: u128) -> (u64, u64) {
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = hash.to_le_bytes();
+        (u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p]))
+    }
+
     /// A slot holding `hash`, 0 for none.
     fn new(hash: u128) -> Slot {
-        Slot([AtomicU64::new(hash as u64), AtomicU64::new((hash >> 64) as u64)])
+        let (low, high) = Self::halves(hash);
+        Slot([AtomicU64::new(low), AtomicU64::new(high)])
     }
 
     #[inline]
@@ -124,12 +150,13 @@ impl Slot {
         // The acquire load of the high half sees a write of it, after which that writer's
         // low half (or another's, the same) is seen.
         let high = self.0[1].load(Ordering::Acquire);
-        (high != 0).then(|| ((high as u128) << 64) | self.0[0].load(Ordering::Relaxed) as u128)
+        (high != 0).then(|| (u128::from(high) << 64) | u128::from(self.0[0].load(Ordering::Relaxed)))
     }
 
     fn set(&self, hash: u128) {
-        self.0[0].store(hash as u64, Ordering::Relaxed);
-        self.0[1].store((hash >> 64) as u64, Ordering::Release);
+        let (low, high) = Self::halves(hash);
+        self.0[0].store(low, Ordering::Relaxed);
+        self.0[1].store(high, Ordering::Release);
     }
 
     /// The hash, or 0 while not made.
@@ -557,8 +584,8 @@ impl Packer {
     fn start(&mut self, kind: SyntaxKind) -> (u32, u32) {
         // Reserve NO_PARENT even for the end of the tree. This bounds every element
         // count and preorder index narrowed while constructing the packed columns.
-        assert!(self.words.len() < (NO_PARENT - 1) as usize, "a tree of 2^32 - 1 elements or more");
-        let at = self.words.len() as u32;
+        assert!(self.words.len() < wide(NO_PARENT - 1), "a tree of 2^32 - 1 elements or more");
+        let at = low_word(self.words.len());
         let kind = match u32::from(kind.0) < FAR_KIND {
             true => u32::from(kind.0),
             false => {
@@ -587,7 +614,7 @@ impl Packer {
         if size == HUGE {
             self.big_unsorted = true;
         }
-        let word = &mut self.words[at as usize];
+        let word = &mut self.words[wide(at)];
         *word = (*word & (FAR_KIND | TAG)) | size << VALUE;
     }
 
@@ -666,21 +693,21 @@ impl Packer {
 /// The starts [`FlatTree::marks`] keeps of `words`, the first element starting at `base`,
 /// pushed to `marks`.
 fn marks_of(words: &[u32], big: &[(u32, u32)], base: u32, marks: &mut Vec<u32>) {
-    marks.reserve(words.len() / MARK as usize + 1);
+    marks.reserve(words.len() / wide(MARK) + 1);
     let mut big = big.iter();
     let mut offset = base;
     for (at, &word) in words.iter().enumerate() {
-        if at % MARK as usize == 0 {
+        if at % wide(MARK) == 0 {
             marks.push(offset);
         }
         if word & TAG != NODE {
             offset += match (word >> VALUE) & LONG {
-                LONG => big.find(|it| it.0 as usize == at).expect("a length in the side table").1,
+                LONG => big.find(|it| wide(it.0) == at).expect("a length in the side table").1,
                 len => len,
             };
         }
     }
-    if words.len() % MARK as usize == 0 {
+    if words.len() % wide(MARK) == 0 {
         marks.push(offset);
     }
 }
@@ -837,7 +864,7 @@ impl FlatTree {
             before += nodes[word].count_ones();
             rank
         });
-        debug_assert_eq!(before as usize, parents, "a node bit for each node");
+        debug_assert_eq!(wide(before), parents, "a node bit for each node");
         let node_parents = node_parents.place(&mut block);
         let far = block.put(far);
         let kinds = kinds.place(&mut block);
@@ -846,9 +873,9 @@ impl FlatTree {
         let mut kept_bits = BitSliceMut::<usize>::from_words(bits.as_mut_in(&block));
         for n in 0..kept {
             let at = kept_at(n).0;
-            let node = BitSlice::<usize>::from_words(&nodes[..]).contains(at as usize);
+            let node = BitSlice::<usize>::from_words(&nodes[..]).contains(wide(at));
             debug_assert!(node, "element {at} is a node");
-            let rank = rank_in(&nodes, &ranks, at as usize);
+            let rank = rank_in(&nodes, &ranks, wide(at));
             kept_bits.insert(rank);
         }
         let mut before = 0;
@@ -891,7 +918,7 @@ impl FlatTree {
     /// How many nodes and tokens the tree has; the root is number 0.
     #[inline]
     pub fn len(&self) -> u32 {
-        self.words.len() as u32
+        low_word(self.words.len())
     }
 
     #[inline]
@@ -926,27 +953,30 @@ impl FlatTree {
 
     #[inline]
     pub fn kind(&self, at: u32) -> SyntaxKind {
-        match self.words[at as usize] & FAR_KIND {
+        match self.words[wide(at)] & FAR_KIND {
             FAR_KIND => SyntaxKind(side_value(&self.kinds, at, "kind")),
-            kind => SyntaxKind(kind as u16),
+            kind => {
+                let [lo, hi, ..] = kind.to_le_bytes();
+                SyntaxKind(u16::from_le_bytes([lo, hi]))
+            }
         }
     }
 
     #[inline]
     pub fn is_token(&self, at: u32) -> bool {
-        self.words.get(at as usize).is_some_and(|&word| word & TAG == TOKEN)
+        self.words.get(wide(at)).map_or(false, |&word| word & TAG == TOKEN)
     }
 
     /// Whether `at` is a lazy node: a node whose children are in its part, not the arrays.
     #[inline]
     pub fn is_lazy(&self, at: u32) -> bool {
-        self.words.get(at as usize).is_some_and(|&word| word & TAG == LAZY)
+        self.words.get(wide(at)).map_or(false, |&word| word & TAG == LAZY)
     }
 
     /// How many nodes come before element `at`, which is an element.
     #[inline]
     fn rank(&self, at: u32) -> usize {
-        rank_in(&self.nodes, &self.ranks, at as usize)
+        rank_in(&self.nodes, &self.ranks, wide(at))
     }
 
     /// How many nodes come before element `at`, or are in the tree for `len()`.
@@ -959,7 +989,7 @@ impl FlatTree {
 
     #[inline]
     pub fn parent(&self, at: u32) -> Option<u32> {
-        let &word = self.words.get(at as usize)?;
+        let &word = self.words.get(wide(at))?;
         let parent = match word & TAG {
             NODE => *self.node_parents.get(self.rank(at))?,
             _ => match word >> UP {
@@ -976,7 +1006,7 @@ impl FlatTree {
     /// range in O(1), where [`FlatTree::range`] counts from the last mark.
     #[inline]
     pub fn text_len(&self, at: u32) -> u32 {
-        let word = self.words[at as usize];
+        let word = self.words[wide(at)];
         if word & TAG == NODE {
             return 0;
         }
@@ -989,7 +1019,7 @@ impl FlatTree {
     /// The number after the element's subtree.
     #[inline]
     pub fn end(&self, at: u32) -> u32 {
-        let word = self.words[at as usize];
+        let word = self.words[wide(at)];
         if word & TAG != NODE {
             return at + 1;
         }
@@ -1034,12 +1064,12 @@ impl FlatTree {
     pub fn hash_subtree<H: Hasher>(&self, at: u32, state: &mut H) {
         let end = self.end(at);
         self.source[self.range(at)].hash(state);
-        let root = self.words[at as usize];
+        let root = self.words[wide(at)];
         match root & TAG {
             NODE => root.hash(state),
             _ => (root & !(FAR << UP)).hash(state),
         }
-        self.words[at as usize + 1..end as usize].hash(state);
+        self.words[wide(at) + 1..wide(end)].hash(state);
         for &(it, value) in in_range(&self.big, at, end) {
             (it - at, value).hash(state);
         }
@@ -1054,7 +1084,7 @@ impl FlatTree {
     /// subtrees the edit does not change. Any other node is hashed when asked, at most four
     /// BLAKE3 chunks, and so is a token or a lazy node, its kind and text.
     pub fn subtree_hash(&self, at: u32) -> u128 {
-        let slot = match self.words[at as usize] & TAG {
+        let slot = match self.words[wide(at)] & TAG {
             NODE if !self.kept.bits.is_empty() => self.kept.slot(self.rank(at)),
             _ => None,
         };
@@ -1074,7 +1104,7 @@ impl FlatTree {
     #[inline]
     pub(crate) fn offset(&self, at: u32) -> u32 {
         let mark = at / MARK;
-        let mut offset = self.marks[mark as usize];
+        let mut offset = self.marks[wide(mark)];
         for it in mark * MARK..at {
             offset += self.text_len(it);
         }
@@ -1084,7 +1114,7 @@ impl FlatTree {
     #[inline]
     pub fn range(&self, at: u32) -> TextRange {
         let start = self.offset(at);
-        let end = match self.words[at as usize] & TAG == NODE {
+        let end = match self.words[wide(at)] & TAG == NODE {
             false => start + self.text_len(at),
             true => {
                 let end = self.end(at);
@@ -1119,10 +1149,10 @@ impl FlatTree {
     fn partition_point(&self, lo: u32, hi: u32, pred: impl Fn(u32) -> bool) -> u32 {
         let first = lo / MARK + u32::from(lo % MARK != 0);
         let last = (hi / MARK + u32::from(hi % MARK != 0)).max(first);
-        let n = self.marks[first as usize..last as usize].partition_point(|&it| pred(it)) as u32;
+        let n = low_word(self.marks[wide(first)..wide(last)].partition_point(|&it| pred(it)));
         let (mut it, mut offset) = match n {
             0 => (lo, self.offset(lo)),
-            n => ((first + n - 1) * MARK, self.marks[(first + n - 1) as usize]),
+            n => ((first + n - 1) * MARK, self.marks[wide(first + n - 1)]),
         };
         while it < hi && pred(offset) {
             offset += self.text_len(it);
@@ -1288,7 +1318,7 @@ impl FlatTree {
         let source = Text::copy_kept(budget::now(), &self.source[range]);
         let mut buffers = Buffers::take();
         let Buffers { packer, marks, kept, spare, .. } = &mut buffers;
-        packer.words.extend_from_slice(&self.words[lo as usize..hi as usize]);
+        packer.words.extend_from_slice(&self.words[wide(lo)..wide(hi)]);
         if packer.words[0] & TAG != NODE {
             packer.words[0] &= !(FAR << UP);
         }
@@ -1354,7 +1384,7 @@ impl FlatTree {
         let cut: u32 = elided.iter().map(|&it| u32::from(self.range(it).len())).sum();
         let mut buffers = Buffers::take();
         let Buffers { packer, marks, kept, text, opened: open, spare, .. } = &mut buffers;
-        text.reserve((u32::from(range.len()) - cut) as usize);
+        text.reserve(wide(u32::from(range.len()) - cut));
         let mut start = range.start();
         for &it in elided {
             let it = self.range(it);
@@ -1372,7 +1402,7 @@ impl FlatTree {
             kept: &mut Vec<(u32, u128)>,
             offset: u32,
         ) {
-            let size = packer.words.len() as u32 - top.new;
+            let size = low_word(packer.words.len()) - top.new;
             packer.set_size(top.new, size);
             if let Some(parent) = open.last_mut() {
                 parent.cut |= top.cut;
@@ -1387,7 +1417,7 @@ impl FlatTree {
         }
 
         let removed: u32 = elided.iter().map(|&it| self.end(it) - it - 1).sum();
-        packer.reserve((hi - lo - removed) as usize);
+        packer.reserve(wide(hi - lo - removed));
         // alloc: an outline's lazy nodes in the copy, once per copy
         let (mut lazy_nodes, mut lazy_parts) = (Vec::new(), Vec::new());
         let mut olds = self.kept.between(lo, hi).peekable();
@@ -1396,7 +1426,7 @@ impl FlatTree {
         let (mut next, mut offset, mut cut) = (0, 0u32, 0u32);
         let mut it = lo;
         while it < hi {
-            while open.last().is_some_and(|top: &Open| top.end <= it) {
+            while open.last().map_or(false, |top: &Open| top.end <= it) {
                 let top = open.pop().expect("a node open");
                 close(&top, open, packer, kept, offset);
             }
@@ -1410,7 +1440,7 @@ impl FlatTree {
                 it = self.end(it);
                 continue;
             }
-            match self.words[it as usize] & TAG {
+            match self.words[wide(it)] & TAG {
                 NODE => {
                     while olds.next_if(|&(old, _)| old < it).is_some() {}
                     let hash = olds.next_if(|&(old, _)| old == it).map(|(_, hash)| hash);
@@ -1546,8 +1576,8 @@ impl FlatTree {
         let new_end = new_byte.checked_add(old_end.checked_sub(old_byte)?)?;
         let len = new_at.checked_add(self.len().checked_sub(old_at)?)?;
         if len == NO_PARENT
-            || (usize::from(root.end()) == self.source.len() && new_end as usize != source.len())
-            || source.get(usize::from(root.start())..new_end as usize).is_none()
+            || (usize::from(root.end()) == self.source.len() && wide(new_end) != source.len())
+            || source.get(usize::from(root.start())..wide(new_end)).is_none()
             || !self.spliced_text(placed, splices, source)
         {
             return None;
@@ -1559,7 +1589,7 @@ impl FlatTree {
     /// them as it was, and each one's its own.
     fn spliced_text(&self, placed: &[Placed], splices: &[(u32, Splice<'_>)], source: &str) -> bool {
         fn bytes(text: &str, from: u32, to: u32) -> Option<&[u8]> {
-            text.as_bytes().get(from as usize..to as usize)
+            text.as_bytes().get(wide(from)..wide(to))
         }
         let same = |new: u32, old: u32, to: u32| {
             let Some(end) = to.checked_sub(old).and_then(|gap| new.checked_add(gap)) else {
@@ -1603,7 +1633,7 @@ impl FlatTree {
         for it in placed {
             let (mut child, mut up) = (it.lo, self.parent(it.lo));
             while let Some(ancestor) = up {
-                if before.is_some_and(|lo| ancestor <= lo && lo < self.end(ancestor)) {
+                if before.map_or(false, |lo| ancestor <= lo && lo < self.end(ancestor)) {
                     break;
                 }
                 ancestors.push((ancestor, child));
@@ -1669,7 +1699,7 @@ impl FlatTree {
     /// to `big`.
     fn token_word(&self, it: &Placed, big: &mut Vec<(u32, u32)>) -> u32 {
         let len = packed_value(big, it.new_lo, it.new_end - it.new_start, LONG);
-        (self.words[it.lo as usize] & !(LONG << VALUE)) | len << VALUE
+        (self.words[wide(it.lo)] & !(LONG << VALUE)) | len << VALUE
     }
 
     /// The kinds of splice `it`, `with` for a subtree, and the number of the first element
@@ -1725,11 +1755,11 @@ impl FlatTree {
         let words = tree.words.as_mut_in(&tree.block);
         for it in placed {
             let len = it.new_end - it.new_start;
-            let word = &mut words[it.lo as usize];
+            let word = &mut words[wide(it.lo)];
             *word = (*word & !(LONG << VALUE)) | len.min(LONG) << VALUE;
         }
         for (mark, start) in tree.marks.as_mut_in(&tree.block).iter_mut().enumerate() {
-            let (from, to) = text_shift(placed, gap(placed, mark as u32 * MARK));
+            let (from, to) = text_shift(placed, gap(placed, low_word(mark) * MARK));
             *start = *start - from + to;
         }
         tree
@@ -1776,7 +1806,7 @@ impl FlatTree {
         for &(at, child) in ancestors.iter() {
             let (new, size, _) = self.grown(placed, at);
             let stored = packed_value(big, new, size, HUGE);
-            patches.push((new, (self.words[at as usize] & (FAR_KIND | TAG)) | stored << VALUE));
+            patches.push((new, (self.words[wide(at)] & (FAR_KIND | TAG)) | stored << VALUE));
             let end = self.end(at);
             let mut next = child;
             while next < end {
@@ -1785,7 +1815,7 @@ impl FlatTree {
                 let word = match (spliced, subtree(g)) {
                     (Some(_), Some(with)) => with.words[0],
                     (Some(it), None) => self.token_word(it, big),
-                    (None, Some(_) | None) => self.words[next as usize],
+                    (None, Some(_) | None) => self.words[wide(next)],
                 };
                 if word & TAG != NODE {
                     let it = spliced.map_or_else(|| moved(placed, g, next), |it| it.new_lo);
@@ -1801,15 +1831,15 @@ impl FlatTree {
         radix::sort_copy_by_key_in(far, |it| it.0, &mut spare.pairs);
         radix::sort_copy_by_key_in(big, |it| it.0, &mut spare.pairs);
 
-        spare.nodes.resize(words_for(len as usize), 0);
+        spare.nodes.resize(words_for(wide(len)), 0);
         let mut nodes = BitSliceMut::<usize>::from_words(&mut spare.nodes[..]);
         let ours = BitSlice::from_words(&self.nodes[..]);
         for g in splices_and_gaps() {
             let (from, to) = gaps(g);
-            nodes.or_range_at(moved(placed, g, from) as usize, &ours, from as usize..to as usize);
+            nodes.or_range_at(wide(moved(placed, g, from)), &ours, wide(from)..wide(to));
             if let (Some(it), Some(with)) = (placed.get(g), subtree(g)) {
                 let theirs = BitSlice::from_words(&with.nodes[..]);
-                nodes.or_range_at(it.new_lo as usize, &theirs, 0..it.added as usize);
+                nodes.or_range_at(wide(it.new_lo), &theirs, 0..wide(it.added));
             }
         }
 
@@ -1822,7 +1852,7 @@ impl FlatTree {
                 subtree(g).and_then(|with| with.lazy.as_ref()).filter(|it| !it.nodes.is_empty());
             match (expander, theirs) {
                 (Some((expand, data)), Some(theirs)) => {
-                    if data != theirs.data || expand as *const () != theirs.expand as *const () {
+                    if data != theirs.data || !PartialEq::eq(&expand, &theirs.expand) {
                         return None;
                     }
                 }
@@ -1867,9 +1897,9 @@ impl FlatTree {
             let (from, to) = gaps(g);
             let spliced = placed.get(g).map(|it| match subtree(g) {
                 Some(with) => &with.words[..],
-                None => &self.words[it.lo as usize..it.hi as usize],
+                None => &self.words[wide(it.lo)..wide(it.hi)],
             });
-            core::iter::once(&self.words[from as usize..to as usize]).chain(spliced)
+            core::iter::once(&self.words[wide(from)..wide(to)]).chain(spliced)
         });
         let parents = splices_and_gaps().map(|g| {
             let (from, to) = gaps(g);
@@ -1932,18 +1962,18 @@ impl FlatTree {
             }
         });
         let columns = Columns {
-            words: Joined(len as usize, words),
+            words: Joined(wide(len), words),
             nodes: &spare.nodes,
             node_parents: Made(parents.sum(), node_parents),
             far: far.as_slice(),
             kinds: Made(kinds_count.sum(), kinds),
             big: big.as_slice(),
-            marks: Made((len / MARK + 1) as usize, marks),
+            marks: Made(wide(len / MARK + 1), marks),
         };
         let mut tree = FlatTree::pack(source, columns, lazy, kept.len(), |n| kept[n]);
         let words = tree.words.as_mut_in(&tree.block);
         for &(at, word) in patches.iter() {
-            words[at as usize] = word;
+            words[wide(at)] = word;
         }
         Some(tree)
     }
@@ -2098,7 +2128,7 @@ impl FlatTreeBuilder {
         // About one element for every two bytes of Rust.
         let elements = len / 2;
         self.packer.reserve(elements);
-        self.marks.reserve(elements / MARK as usize + 1);
+        self.marks.reserve(elements / wide(MARK) + 1);
         self.spare.nodes.reserve(words_for(elements));
     }
 
@@ -2149,8 +2179,8 @@ impl FlatTreeBuilder {
     #[inline(always)]
     fn push(&mut self, kind: SyntaxKind, tag: u32, len: u32) -> u32 {
         let at = self.packer.words.len();
-        if at & (MARK as usize - 1) == 0 {
-            self.marks.push(self.offset() as u32);
+        if at & (wide(MARK) - 1) == 0 {
+            self.marks.push(low_word(self.offset()));
         }
         let parent = self.open.last().copied().unwrap_or(NO_PARENT);
         let idx = match tag {
@@ -2172,13 +2202,13 @@ impl FlatTreeBuilder {
         assert!(!self.open.is_empty() || self.packer.words.is_empty(), "a tree has one root");
         let at = self.push(kind, NODE, 0);
         self.open.push(at);
-        self.starts.push(self.offset() as u32);
+        self.starts.push(low_word(self.offset()));
     }
 
     pub fn token(&mut self, kind: SyntaxKind, text: &str) {
         assert!(!self.open.is_empty(), "a token outside every node");
         let end = self.offset().checked_add(text.len()).expect("token end overflow");
-        assert!(end <= u32::MAX as usize, "a text of 4 GiB or more");
+        assert!(end <= wide(u32::MAX), "a text of 4 GiB or more");
         if let Some(source) = &self.source {
             // A token that is a slice of the source at the next byte is those bytes: only a
             // token copied from another text has its bytes compared.
@@ -2190,7 +2220,7 @@ impl FlatTreeBuilder {
                 self.next,
             );
         }
-        self.push(kind, TOKEN, text.len() as u32);
+        self.push(kind, TOKEN, low_word(text.len()));
         match self.source {
             Some(_) => self.next = end,
             None => self.text.push_str(text),
@@ -2203,7 +2233,7 @@ impl FlatTreeBuilder {
     pub fn token_sourced(&mut self, kind: SyntaxKind, len: u32) {
         assert!(!self.open.is_empty(), "a token outside every node");
         let source = self.source.as_ref().expect("token_sourced requires a sourced builder");
-        let end = self.next.checked_add(len as usize).expect("token end overflow");
+        let end = self.next.checked_add(wide(len)).expect("token end overflow");
         assert!(end <= self.end, "token of {len} bytes at {} runs past {}", self.next, self.end);
         assert!(source.is_char_boundary(end), "token ends inside a UTF-8 character at {end}");
         self.push(kind, TOKEN, len);
@@ -2216,7 +2246,7 @@ impl FlatTreeBuilder {
     #[inline]
     pub fn lazy(&mut self, kind: SyntaxKind, len: u32) {
         assert!(!self.open.is_empty() || self.packer.words.is_empty(), "a tree has one root");
-        let end = self.next.checked_add(len as usize).expect("lazy node end overflow");
+        let end = self.next.checked_add(wide(len)).expect("lazy node end overflow");
         match &self.source {
             None => panic!("a lazy {kind:?} in a tree built without a source"),
             Some(source) => assert!(
@@ -2239,9 +2269,9 @@ impl FlatTreeBuilder {
     pub fn finish_node(&mut self) {
         let at = self.open.pop().expect("a node finished that was not started");
         let start = self.starts.pop().expect("a start for every node started");
-        let size = self.packer.words.len() as u32 - at;
+        let size = low_word(self.packer.words.len()) - at;
         self.packer.set_size(at, size);
-        if keeps(self.offset() as u32 - start, size) {
+        if keeps(low_word(self.offset()) - start, size) {
             self.kept.push((at, 0));
         }
     }
@@ -2271,8 +2301,8 @@ impl FlatTreeBuilder {
     pub fn finish(mut self) -> FlatTree {
         let len = self.packer.words.len();
         assert!(self.open.is_empty() && len > 0, "the tree is not finished");
-        if len % MARK as usize == 0 {
-            self.marks.push(self.offset() as u32);
+        if len % wide(MARK) == 0 {
+            self.marks.push(low_word(self.offset()));
         }
         if len & 63 != 0 {
             self.spare.nodes.push(self.cur_node_bits);

@@ -32,7 +32,7 @@ impl CheckReparse {
 
         // Both the original and the edited payload are subsets of the input.
         let bound = data.len().checked_add(PREFIX.len() + SUFFIX.len())?;
-        if bound > isize::MAX as usize || TextSize::try_from(bound).is_err() {
+        if isize::try_from(bound).is_err() || TextSize::try_from(bound).is_err() {
             return None;
         }
         let data = str::from_utf8(data).ok()?;

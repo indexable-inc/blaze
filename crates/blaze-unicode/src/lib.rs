@@ -46,7 +46,7 @@ fn in_set(set: &[(u32, u32)], c: char) -> bool {
     let cp = u32::from(c);
     // The first range whose last code point is at or past `cp`.
     let at = set.partition_point(|&(_, last)| last < cp);
-    set.get(at).is_some_and(|&(first, _)| first <= cp)
+    matches!(set.get(at), Some(&(first, _)) if first <= cp)
 }
 
 /// The value of `c` in `table`, a sorted list of disjoint inclusive ranges with a value each,

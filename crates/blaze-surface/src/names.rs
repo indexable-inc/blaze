@@ -2,7 +2,6 @@
 //! names need"): [`TextualEntry`] and [`ModuleFile`]; the crate root
 //! ([`crate::CrateRootBuilder`]) and [`crate::MacroDef`] are in their own modules.
 
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, ItemKey};
@@ -69,8 +68,8 @@ impl<'a> TextualEntry<'a> {
         let macros = Column::push(&mut out, &self.rows);
         finish_with(out, "TextualEntry", |at| Ok(TextualEntryRoot {
             module: self.module.0,
-            macros: macros.try_slice(at, offset_of!(TextualEntryRoot, macros))?,
-            strings: text.try_slice(at, offset_of!(TextualEntryRoot, strings))?,
+            macros: macros.try_slice(at, record_offset!(TextualEntryRoot, macros))?,
+            strings: text.try_slice(at, record_offset!(TextualEntryRoot, strings))?,
         }))
     }
 }
@@ -183,8 +182,8 @@ impl<'a> ModuleFile<'a> {
             file: self.file,
             path,
             inline: index_word(self.inline),
-            absent: absent.try_slice(at, offset_of!(ModuleFileRoot, absent))?,
-            strings: text.try_slice(at, offset_of!(ModuleFileRoot, strings))?,
+            absent: absent.try_slice(at, record_offset!(ModuleFileRoot, absent))?,
+            strings: text.try_slice(at, record_offset!(ModuleFileRoot, strings))?,
         }))
     }
 }

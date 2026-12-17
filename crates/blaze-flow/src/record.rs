@@ -39,7 +39,7 @@ fn within_tcb_witness_budget<A: Allocator>(flow: &Flow<A>) -> bool {
     let Some(ol) = n.checked_mul(num_origins).and_then(|x| x.checked_mul(lw_loan)) else {
         return false;
     };
-    base.checked_add(ol).is_some_and(|total| total <= TCB_MAX_WITNESS_WORDS)
+    base.checked_add(ol).map_or(false, |total| total <= TCB_MAX_WITNESS_WORDS)
 }
 
 /// A planted bug for the simulations' controls; `None` everywhere but in a control.

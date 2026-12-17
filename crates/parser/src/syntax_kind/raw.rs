@@ -1,14 +1,34 @@
-//! A `u16` as a [`SyntaxKind`], checked: the crate's one transmute outside the lexer's vector
-//! loads (docs/plan/design/unsafe.md). The safe version is a `match` of every kind or a
+//! Conversions between a [`SyntaxKind`] and its `u16` representation. Decoding checks the
+//! discriminant before transmuting. The safe version is a `match` of every kind or a
 //! table of them, which `generated.rs` has neither of; a table costs a load per conversion
 //! where this costs the compare it makes anyway.
 
 use super::SyntaxKind;
 
+impl SyntaxKind {
+    #[inline]
+    pub(crate) const fn raw(self) -> u16 {
+        // SAFETY: this fieldless repr(u16) enum has exactly its discriminant's
+        // layout, and every bit pattern is valid in the destination integer.
+        unsafe { core::mem::transmute::<SyntaxKind, u16>(self) }
+    }
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u32 {
+        let [lo, hi] = self.raw().to_le_bytes();
+        u32::from_le_bytes([lo, hi, 0, 0])
+    }
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        crate::wide(self.bits())
+    }
+}
+
 impl From<u16> for SyntaxKind {
     #[inline]
     fn from(d: u16) -> SyntaxKind {
-        assert!(d <= (SyntaxKind::__LAST as u16));
+        assert!(d <= SyntaxKind::__LAST.raw());
         // SAFETY: `SyntaxKind` is `#[repr(u16)]` with no explicit discriminants
         // (`generated.rs`), so its values are exactly `0..=__LAST`, which the assert above
         // checks `d` is in. A value past `__LAST` would be an invalid enum, undefined behavior.

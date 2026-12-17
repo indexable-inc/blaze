@@ -12,6 +12,7 @@ use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap::Soa};
 use core::alloc::Allocator;
 
 use crate::bits::{self, BitWorklist, BlockBits};
+use crate::ScratchVec;
 use crate::flow::{Block, BorrowKind, Bound, Flow, Local, Operand, Place, Point, Proj, Span, Stmt, StmtKind, Value};
 use crate::record::Plant;
 
@@ -59,24 +60,24 @@ pub enum DropKind {
 /// Compact DFS Euler-tour index of the place forest, built once in `O(P)`:
 /// `order[enter[p]..exit[p]]` is `p` followed by all strict descendants of `p`.
 pub(crate) struct PlaceSubtrees<A: Allocator> {
-    enter: Vec<u32, A>,
-    exit: Vec<u32, A>,
-    order: Vec<u32, A>,
+    enter: ScratchVec<u32, A>,
+    exit: ScratchVec<u32, A>,
+    order: ScratchVec<u32, A>,
 }
 
 impl<A: Allocator + Copy> PlaceSubtrees<A> {
     pub(crate) fn new_in<B: Allocator>(flow: &Flow<B>, alloc: A) -> Self {
         let m = flow.places.len();
-        let mut enter = Vec::with_capacity_in(m, alloc);
+        let mut enter = ScratchVec::with_capacity_in(m, alloc);
         enter.resize(m, 0u32);
-        let mut exit = Vec::with_capacity_in(m, alloc);
+        let mut exit = ScratchVec::with_capacity_in(m, alloc);
         exit.resize(m, 0u32);
-        let mut order = Vec::with_capacity_in(m, alloc);
+        let mut order = ScratchVec::with_capacity_in(m, alloc);
         if m == 0 {
             return Self { enter, exit, order };
         }
         // Build CSR of direct children for each place.
-        let mut child_off = Vec::with_capacity_in(m + 1, alloc);
+        let mut child_off = ScratchVec::with_capacity_in(m + 1, alloc);
         child_off.resize(m + 1, 0u32);
         for row in flow.places.iter() {
             if let Some(par) = row.parent {
@@ -89,34 +90,34 @@ impl<A: Allocator + Copy> PlaceSubtrees<A> {
             *c = end;
         }
         child_off[m] = end;
-        let mut children = Vec::with_capacity_in(end as usize, alloc);
-        children.resize(end as usize, 0u32);
+        let mut children = ScratchVec::with_capacity_in(crate::wide(end), alloc);
+        children.resize(crate::wide(end), 0u32);
         for q in (0..m).rev() {
             if let Some(par) = flow.places[q].parent {
                 let p = par.index();
                 child_off[p] -= 1;
-                children[child_off[p] as usize] = q as u32;
+                children[crate::wide(child_off[p])] = crate::low32(q);
             }
         }
         // Iterative DFS over all roots (`parent == None`).
-        let mut stack = Vec::with_capacity_in(m, alloc);
+        let mut stack = ScratchVec::with_capacity_in(m, alloc);
         for root in 0..m {
             if flow.places[root].parent.is_some() {
                 continue;
             }
-            enter[root] = order.len() as u32;
-            order.push(root as u32);
-            stack.push((root as u32, child_off[root]));
+            enter[root] = crate::low32(order.len());
+            order.push(crate::low32(root));
+            stack.push((crate::low32(root), child_off[root]));
             while let Some((node, next)) = stack.last_mut() {
-                let u = *node as usize;
+                let u = crate::wide(*node);
                 if *next < child_off[u + 1] {
-                    let c = children[*next as usize] as usize;
+                    let c = crate::wide(children[crate::wide(*next)]);
                     *next += 1;
-                    enter[c] = order.len() as u32;
-                    order.push(c as u32);
-                    stack.push((c as u32, child_off[c]));
+                    enter[c] = crate::low32(order.len());
+                    order.push(crate::low32(c));
+                    stack.push((crate::low32(c), child_off[c]));
                 } else {
-                    exit[u] = order.len() as u32;
+                    exit[u] = crate::low32(order.len());
                     stack.pop();
                 }
             }
@@ -129,13 +130,13 @@ impl<A: Allocator> PlaceSubtrees<A> {
     #[inline]
     pub(crate) fn subtree(&self, p: Place) -> &[u32] {
         let i = p.index();
-        &self.order[self.enter[i] as usize..self.exit[i] as usize]
+        &self.order[crate::wide(self.enter[i])..crate::wide(self.exit[i])]
     }
 
     #[inline]
     pub(crate) fn descendants(&self, p: Place) -> &[u32] {
         let i = p.index();
-        &self.order[self.enter[i] as usize + 1..self.exit[i] as usize]
+        &self.order[crate::wide(self.enter[i]) + 1..crate::wide(self.exit[i])]
     }
 
     /// An out pointer is a value distinct from the caller's memory. Moving it or
@@ -198,7 +199,7 @@ impl OutDef {
     }
 }
 
-type OutRow<A> = Vec<(Local, OutDef), A>;
+type OutRow<A> = ScratchVec<(Local, OutDef), A>;
 
 fn out_def(row: &[(Local, OutDef)], local: Local) -> OutDef {
     match row.binary_search_by_key(&local, |e| e.0) {
@@ -228,49 +229,55 @@ fn set_out<A: Allocator>(row: &mut OutRow<A>, local: Local, def: OutDef) {
 
 /// Only retain facts queried by a call or projection, keyed by statement and local.
 pub(crate) struct OutTargets<A: Allocator> {
-    uses: Vec<OutRow<A>, A>,
+    uses: ScratchVec<OutRow<A>, A>,
     /// Interned projections ordered by (parent, projection), for rebasing alias suffixes.
-    projections: Vec<Place, A>,
+    projections: ScratchVec<Place, A>,
 }
 
 impl<A: Allocator + Copy> OutTargets<A> {
     pub(crate) fn new_in<B: Allocator>(flow: &Flow<B>, alloc: A) -> Self {
-        let mut uses: Vec<OutRow<A>, A> = Vec::new_in(alloc);
-        let mut projections = Vec::new_in(alloc);
+        let mut uses: ScratchVec<OutRow<A>, A> = ScratchVec::new_in(alloc);
+        let mut projections = ScratchVec::new_in(alloc);
         if flow.blocks.is_empty() || (!flow.out_params.iter().any(|l| l.0 > 0 && l.0 <= flow.args)
             && !flow.loans.iter().any(|l| l.kind == BorrowKind::Out))
         {
             return Self { uses, projections };
         }
-        uses.resize_with(flow.stmts.len(), || Vec::new_in(alloc));
-        let mut entries: Vec<OutRow<A>, A> = Vec::new_in(alloc);
-        entries.resize_with(flow.blocks.len(), || Vec::new_in(alloc));
+        uses.reserve(flow.stmts.len());
+        for _ in 0..flow.stmts.len() {
+            uses.push(ScratchVec::new_in(alloc));
+        }
+        let mut entries: ScratchVec<OutRow<A>, A> = ScratchVec::new_in(alloc);
+        entries.reserve(flow.blocks.len());
+        for _ in 0..flow.blocks.len() {
+            entries.push(ScratchVec::new_in(alloc));
+        }
         let index_suffixes = flow.places.iter().any(|p| p.depth > 1);
         for (i, p) in flow.places.iter().enumerate() {
             if index_suffixes && p.parent.is_some() {
-                projections.push(Place(i as u32));
+                projections.push(Place(crate::low32(i)));
             }
             if p.depth == 1 && p.proj == Some(Proj::Deref) && flow.is_out_root(flow.local_place(p.local)) {
-                set_out(&mut entries[0], p.local, OutDef::Target(Place(i as u32)));
+                set_out(&mut entries[0], p.local, OutDef::Target(Place(crate::low32(i))));
             }
         }
         projections.sort_unstable_by_key(|&p| {
             let row = flow.place(p);
             (row.parent, row.proj)
         });
-        let mut reached = Vec::new_in(alloc);
+        let mut reached = ScratchVec::new_in(alloc);
         reached.resize(flow.blocks.len(), false);
         reached[0] = true;
         let mut work = BitWorklist::new_in(flow.blocks.len(), alloc);
         work.push(0);
-        let mut row: OutRow<A> = Vec::new_in(alloc);
+        let mut row: OutRow<A> = ScratchVec::new_in(alloc);
         // After first reach each entry fact can only lose uniqueness or gain escape.
         while let Some(b) = work.pop_min() {
             row.clear();
             row.extend_from_slice(&entries[b]);
             let block = flow.blocks[b];
             for si in block.start..block.end {
-                let facts = &mut uses[si as usize];
+                let facts = &mut uses[crate::wide(si)];
                 facts.clear();
                 let mut observe = |p: Place| {
                     let local = flow.place(p).local;
@@ -422,7 +429,7 @@ impl<A: Allocator + Copy> OutTargets<A> {
                     | StmtKind::Unreachable | StmtKind::Suspend { .. } => {}
                 }
             }
-            flow.for_each_block_succ(Block(b as u32), |succ| {
+            flow.for_each_block_succ(Block(crate::low32(b)), |succ| {
                 let i = succ.index();
                 let entry = &mut entries[i];
                 if !reached[i] {
@@ -665,40 +672,40 @@ fn for_each_observed_local<B: Allocator, C: Allocator>(
 /// Compact CSR mapping each `Local` to the sorted (non-decreasing) `Stmt` indices in the body
 /// that initialize or deinitialize any place of that local. Built once in `O(S + ops)`.
 pub(crate) struct LocalMods<A: Allocator> {
-    offsets: Vec<usize, A>,
-    stmts: Vec<Stmt, A>,
+    offsets: ScratchVec<usize, A>,
+    stmts: ScratchVec<Stmt, A>,
 }
 
 impl<A: Allocator + Copy> LocalMods<A> {
     fn new_in<B: Allocator, C: Allocator>(flow: &Flow<B>, out_targets: &OutTargets<C>, alloc: A) -> Result<Self, Bound> {
         let locals = usize::try_from(flow.locals).unwrap_or(0);
         let n = flow.stmts.len();
-        let mut offsets = Vec::with_capacity_in(locals + 1, alloc);
+        let mut offsets = ScratchVec::with_capacity_in(locals + 1, alloc);
         offsets.resize(locals + 1, 0usize);
         if locals == 0 || n == 0 {
-            return Ok(Self { offsets, stmts: Vec::new_in(alloc) });
+            return Ok(Self { offsets, stmts: ScratchVec::new_in(alloc) });
         }
         for s in 0..n {
-            for_each_init_effect(flow, out_targets, Stmt(s as u32), |p, _| {
+            for_each_init_effect(flow, out_targets, Stmt(crate::low32(s)), |p, _| {
                 let count = &mut offsets[flow.place(p).local.index()];
                 *count = count.saturating_add(1);
             });
         }
         let mut total = 0usize;
         for c in offsets[..locals].iter_mut() {
-            let max_entries = (isize::MAX as usize) / core::mem::size_of::<Stmt>();
+            let max_entries = (usize::MAX / 2) / core::mem::size_of::<Stmt>();
             total = total.checked_add(*c).filter(|&n| n <= max_entries).ok_or(Bound::Passes {
                 what: "move statement entries",
-                limit: max_entries as u64,
+                limit: crate::count64(max_entries),
             })?;
             *c = total;
         }
         offsets[locals] = total;
-        let mut stmts = Vec::with_capacity_in(total, alloc);
+        let mut stmts = ScratchVec::with_capacity_in(total, alloc);
         stmts.resize(total, Stmt(0));
         // Iterate statements in reverse so decrementing CSR cursors leaves each row sorted ascending.
         for s in (0..n).rev() {
-            let stmt = Stmt(s as u32);
+            let stmt = Stmt(crate::low32(s));
             for_each_init_effect(flow, out_targets, stmt, |p, _| {
                 let li = flow.place(p).local.index();
                 offsets[li] -= 1;
@@ -738,9 +745,9 @@ pub(crate) const SLOT_SINGLE_BASE: u32 = 1u32 << 31;
 pub struct Inits<A: Allocator> {
     alt: BlockBits<A>,
     killed: BlockBits<A>,
-    place_slot: Vec<u32, A>,
+    place_slot: ScratchVec<u32, A>,
     pub reached: Vec<bool, A>,
-    in_cycle: Vec<bool, A>,
+    in_cycle: ScratchVec<bool, A>,
     eb_blk: Block,
     pub(crate) subtrees: PlaceSubtrees<A>,
     pub(crate) local_mods: LocalMods<A>,
@@ -773,7 +780,7 @@ impl<A: Allocator> Inits<A> {
             return (is_arg, !is_arg);
         }
         if slot < SLOT_SINGLE_BASE {
-            let col = slot as usize;
+            let col = crate::wide(slot);
             let alt = self.alt.get(b, col);
             let killed = self.killed.get(b, col);
             return if is_arg { (!killed, alt) } else { (alt, !killed) };
@@ -802,9 +809,9 @@ impl<A: Allocator> Inits<A> {
             return (true, true);
         }
         let alloc = self.reached.allocator();
-        let mut seen = Vec::with_capacity_in(nb, alloc);
+        let mut seen = ScratchVec::with_capacity_in(nb, alloc);
         seen.resize(nb, false);
-        let mut stack = Vec::new_in(alloc);
+        let mut stack = ScratchVec::new_in(alloc);
 
         // `alt`: exists a path of length >= 1 from `b0` to `b`.
         let mut alt = false;
@@ -874,7 +881,7 @@ impl<A: Allocator> Inits<A> {
             return;
         }
         for q in 0..flow.places.len() {
-            let (i, u) = self.block_entry_state(flow, b, Place(q as u32));
+            let (i, u) = self.block_entry_state(flow, b, Place(crate::low32(q)));
             if i {
                 bits::put(init_out, q, true);
             }
@@ -974,7 +981,7 @@ pub fn transfer<A: Allocator>(flow: &Flow<A>, s: Stmt, init: &mut [u64], uninit:
             bits::put(uninit, p.index(), !on);
         } else {
             for q in 0..flow.places.len() {
-                if flow.is_prefix(p, Place(q as u32)) {
+                if flow.is_prefix(p, Place(crate::low32(q))) {
                     bits::put(init, q, on);
                     bits::put(uninit, q, !on);
                 }
@@ -991,12 +998,12 @@ fn summarize_block_mods<A: Allocator, B: Allocator>(
     out_targets: &OutTargets<B>,
     blk: Block,
     last_eff: &mut [u8],
-    touched: &mut Vec<u32, B>,
+    touched: &mut ScratchVec<u32, B>,
 ) {
     let range = flow.blocks[blk.index()];
     let mut mark = |p: Place, on: bool| {
         for &q in subtrees.value_places(flow, p) {
-            let qi = q as usize;
+            let qi = crate::wide(q);
             if last_eff[qi] == 0 {
                 touched.push(q);
             }
@@ -1014,29 +1021,29 @@ fn compute_in_cycle<A: Allocator + Copy>(
     flow: &Flow<A>,
     rpo: &[u32],
     alloc: A,
-) -> Vec<bool, A> {
+) -> ScratchVec<bool, A> {
     let nb = flow.blocks.len();
-    let mut in_cycle = Vec::with_capacity_in(nb, alloc);
+    let mut in_cycle = ScratchVec::with_capacity_in(nb, alloc);
     in_cycle.resize(nb, false);
-    let mut index_of = Vec::with_capacity_in(nb, alloc);
+    let mut index_of = ScratchVec::with_capacity_in(nb, alloc);
     index_of.resize(nb, u32::MAX);
-    let mut lowlink = Vec::with_capacity_in(nb, alloc);
+    let mut lowlink = ScratchVec::with_capacity_in(nb, alloc);
     lowlink.resize(nb, 0u32);
-    let mut on_stack = Vec::with_capacity_in(nb, alloc);
+    let mut on_stack = ScratchVec::with_capacity_in(nb, alloc);
     on_stack.resize(nb, false);
-    let mut tarjan_stack: Vec<u32, A> = Vec::with_capacity_in(rpo.len(), alloc);
-    let mut dfs: Vec<(u32, u32), A> = Vec::with_capacity_in(rpo.len(), alloc);
+    let mut tarjan_stack: ScratchVec<u32, A> = ScratchVec::with_capacity_in(rpo.len(), alloc);
+    let mut dfs: ScratchVec<(u32, u32), A> = ScratchVec::with_capacity_in(rpo.len(), alloc);
     let mut next_index = 0u32;
 
     for &start in rpo {
-        if index_of[start as usize] != u32::MAX {
+        if index_of[crate::wide(start)] != u32::MAX {
             continue;
         }
-        index_of[start as usize] = next_index;
-        lowlink[start as usize] = next_index;
+        index_of[crate::wide(start)] = next_index;
+        lowlink[crate::wide(start)] = next_index;
         next_index += 1;
         tarjan_stack.push(start);
-        on_stack[start as usize] = true;
+        on_stack[crate::wide(start)] = true;
         dfs.push((start, 0));
 
         while let Some(&(u, succ_idx)) = dfs.last() {
@@ -1045,8 +1052,8 @@ fn compute_in_cycle<A: Allocator + Copy>(
                     top.1 += 1;
                 }
                 let v = v_blk.0;
-                let vi = v as usize;
-                let ui = u as usize;
+                let vi = crate::wide(v);
+                let ui = crate::wide(u);
                 if v == u {
                     in_cycle[ui] = true;
                 }
@@ -1062,9 +1069,9 @@ fn compute_in_cycle<A: Allocator + Copy>(
                 }
             } else {
                 dfs.pop();
-                let ui = u as usize;
+                let ui = crate::wide(u);
                 if let Some(&(parent, _)) = dfs.last() {
-                    let pi = parent as usize;
+                    let pi = crate::wide(parent);
                     if lowlink[ui] < lowlink[pi] {
                         lowlink[pi] = lowlink[ui];
                     }
@@ -1075,8 +1082,8 @@ fn compute_in_cycle<A: Allocator + Copy>(
                         on_stack[ui] = false;
                     } else {
                         while let Some(w) = tarjan_stack.pop() {
-                            on_stack[w as usize] = false;
-                            in_cycle[w as usize] = true;
+                            on_stack[crate::wide(w)] = false;
+                            in_cycle[crate::wide(w)] = true;
                             if w == u {
                                 break;
                             }
@@ -1096,19 +1103,19 @@ fn apply_sorted_effects_sparse<A: Allocator>(
     cur_idx: &[usize],
     cur_val: &[u64],
     effects: &[u32],
-    next_idx: &mut Vec<usize, A>,
-    next_val: &mut Vec<u64, A>,
+    next_idx: &mut ScratchVec<usize, A>,
+    next_val: &mut ScratchVec<u64, A>,
 ) {
     next_idx.clear();
     next_val.clear();
     let (mut i, mut e) = (0usize, 0usize);
     while e < effects.len() {
-        let ew = ((effects[e] >> 1) / 64) as usize;
+        let ew = crate::wide((effects[e] >> 1) / 64);
         let (mut set_m, mut clr_m) = (0u64, 0u64);
         while e < effects.len() {
             let entry = effects[e];
             let col = entry >> 1;
-            if (col / 64) as usize != ew {
+            if crate::wide(col / 64) != ew {
                 break;
             }
             let bit = 1u64 << (col % 64);
@@ -1160,7 +1167,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     flow.validate()?;
     let (nb, n, m) = (flow.blocks.len(), flow.stmts.len(), flow.places.len());
     // One bit tags single-block slots and sparse effects. Reserve the all-ones sentinel.
-    if nb >= SLOT_SINGLE_BASE as usize || m > SLOT_SINGLE_BASE as usize {
+    if nb >= crate::wide(SLOT_SINGLE_BASE) || m > crate::wide(SLOT_SINGLE_BASE) {
         return Err(Bound::Passes { what: "move slot encoding", limit: u64::from(SLOT_SINGLE_BASE - 1) });
     }
     let subtrees = PlaceSubtrees::new_in(flow, alloc);
@@ -1168,7 +1175,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     let local_mods = LocalMods::new_in(flow, &out_targets, alloc)?;
     let mut reached = Vec::with_capacity_in(nb, alloc);
     reached.resize(nb, false);
-    let mut place_slot = Vec::with_capacity_in(m, alloc);
+    let mut place_slot = ScratchVec::with_capacity_in(m, alloc);
     place_slot.resize(m, SLOT_DEFAULT);
     if n == 0 || nb == 0 || flow.blocks[0].end <= flow.blocks[0].start {
         return Ok(Inits {
@@ -1176,7 +1183,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
             killed: BlockBits::empty_in(alloc),
             place_slot,
             reached,
-            in_cycle: Vec::new_in(alloc),
+            in_cycle: ScratchVec::new_in(alloc),
             eb_blk: Block(0),
             subtrees,
             local_mods,
@@ -1196,9 +1203,9 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     );
     let (rpo_buf, rank, seen) = block_rpo.columns_mut();
     let mut k = 0usize;
-    let mut dfs = Vec::with_capacity_in(nb, alloc);
+    let mut dfs = ScratchVec::with_capacity_in(nb, alloc);
     seen[eb] = 1;
-    dfs.push((eb as u32, 0u32));
+    dfs.push((crate::low32(eb), 0u32));
     while let Some((node, next)) = dfs.last_mut() {
         let b = Block(*node);
         if let Some(t) = flow.nth_block_succ(b, *next) {
@@ -1223,7 +1230,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     };
     rpo.reverse();
     for (r, &b) in rpo.iter().enumerate() {
-        rank[b as usize] = r as u32;
+        rank[crate::wide(b)] = crate::low32(r);
     }
 
     // Pass 1 (O(S + ops + P)): classify each place by its net exit effects across reachable blocks
@@ -1235,7 +1242,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     const OBS_MULTI: u32 = u32::MAX - 1;
 
     let locals = usize::try_from(flow.locals).unwrap_or(0);
-    let mut local_obs_block = Vec::with_capacity_in(locals, alloc);
+    let mut local_obs_block = ScratchVec::with_capacity_in(locals, alloc);
     local_obs_block.resize(locals, OBS_NONE);
     if locals > 0 {
         local_obs_block[0] = OBS_MULTI;
@@ -1244,7 +1251,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     // by `loans::init_tracked_block`: keep it out of Class-1 (`SLOT_SINGLE_BASE`) so
     // `block_entry_state` answers in O(1) via `BlockBits` instead of triggering O(B + E)
     // `single_block_entry_state` DFS traversals per `(block, place)` pair (`O(B^2 * |dl|)`).
-    let mut has_origin_words: Vec<u64, A> = Vec::new_in(alloc);
+    let mut has_origin_words: ScratchVec<u64, A> = ScratchVec::new_in(alloc);
     if !flow.local_origins.is_empty() && locals > 0 {
         has_origin_words.resize(crate::bits::words_for(locals), 0u64);
         for &(l, _) in &flow.local_origins {
@@ -1254,11 +1261,11 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
             }
         }
     }
-    let mut mod_state = Vec::with_capacity_in(m, alloc);
+    let mut mod_state = ScratchVec::with_capacity_in(m, alloc);
     mod_state.resize(m, MOD_NONE);
-    let mut last_eff = Vec::with_capacity_in(m, alloc);
+    let mut last_eff = ScratchVec::with_capacity_in(m, alloc);
     last_eff.resize(m, 0u8);
-    let mut touched: Vec<u32, A> = Vec::new_in(alloc);
+    let mut touched: ScratchVec<u32, A> = ScratchVec::new_in(alloc);
 
     for &b_u32 in rpo.iter() {
         let blk = Block(b_u32);
@@ -1284,7 +1291,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         }
         summarize_block_mods(flow, &subtrees, &out_targets, blk, &mut last_eff, &mut touched);
         for &q in &touched {
-            let qi = q as usize;
+            let qi = crate::wide(q);
             let eff = last_eff[qi];
             last_eff[qi] = 0;
             let is_arg = flow.is_entry_initialized(Place(q));
@@ -1320,7 +1327,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
             place_slot[q] = SLOT_SINGLE_BASE + ms;
             has_class1 = true;
         } else {
-            place_slot[q] = tracked_count as u32;
+            place_slot[q] = crate::low32(tracked_count);
             tracked_count += 1;
         }
     }
@@ -1330,12 +1337,12 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     let in_cycle = if has_class1 {
         compute_in_cycle(flow, rpo, alloc)
     } else {
-        Vec::new_in(alloc)
+        ScratchVec::new_in(alloc)
     };
 
     if tracked_count == 0 {
         for &b_u32 in rpo.iter() {
-            reached[b_u32 as usize] = true;
+            reached[crate::wide(b_u32)] = true;
         }
         return Ok(Inits {
             alt: BlockBits::empty_in(alloc),
@@ -1374,13 +1381,13 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     reached[eb] = true;
     let mut worklist = BitWorklist::new_in(k, alloc);
     if flow.nth_block_succ(eb_blk, 0).is_some() {
-        worklist.push(rank[eb] as usize);
+        worklist.push(crate::wide(rank[eb]));
     }
 
-    let limit = (nb as u64)
-        .saturating_mul(tracked_count as u64)
+    let limit = crate::count64(nb)
+        .saturating_mul(crate::count64(tracked_count))
         .saturating_mul(2)
-        .saturating_add(nb as u64)
+        .saturating_add(crate::count64(nb))
         .saturating_add(1);
     let mut pops = 0u64;
     if !alt.is_sparse() {
@@ -1403,13 +1410,13 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
             cur_killed.copy_from_slice(killed.dense_row(blk));
             let mut apply_sub = |p: Place, is_init: bool| {
                 for &q in subtrees.value_places(flow, p) {
-                    let qi = q as usize;
+                    let qi = crate::wide(q);
                     let slot = place_slot[qi];
                     if slot < SLOT_SINGLE_BASE {
                         let is_arg = flow.is_entry_initialized(Place(q));
                         let on = is_init != is_arg;
-                        bits::put(cur_alt, slot as usize, on);
-                        bits::put(cur_killed, slot as usize, on);
+                        bits::put(cur_alt, crate::wide(slot), on);
+                        bits::put(cur_killed, crate::wide(slot), on);
                     }
                 }
             };
@@ -1431,14 +1438,14 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
                         | killed.intersect_row_from(tb, &*cur_killed)
                 };
                 if changed && flow.nth_block_succ(tb, 0).is_some() {
-                    worklist.push(rank[t] as usize);
+                    worklist.push(crate::wide(rank[t]));
                 }
             });
         }
     } else {
         // Sparse mode: pre-count per-block tracked effects to allocate the CSR once (zero bump
         // growth waste), then solve directly over sorted sparse rows.
-        let mut eff_off = Vec::with_capacity_in(nb + 1, alloc);
+        let mut eff_off = ScratchVec::with_capacity_in(nb + 1, alloc);
         eff_off.resize(nb + 1, 0usize);
         let mut total_eff = 0usize;
         for b in 0..nb {
@@ -1446,19 +1453,19 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
             if rank[b] == u32::MAX {
                 continue;
             }
-            let blk = Block(b as u32);
+            let blk = Block(crate::low32(b));
             if flow.nth_block_succ(blk, 0).is_none() {
                 continue;
             }
             summarize_block_mods(flow, &subtrees, &out_targets, blk, &mut last_eff, &mut touched);
             for &q in &touched {
-                let qi = q as usize;
+                let qi = crate::wide(q);
                 last_eff[qi] = 0;
                 if place_slot[qi] < SLOT_SINGLE_BASE {
-                    let max_entries = (isize::MAX as usize) / core::mem::size_of::<u32>();
+                    let max_entries = (usize::MAX / 2) / core::mem::size_of::<u32>();
                     total_eff = total_eff.checked_add(1).filter(|&n| n <= max_entries).ok_or(Bound::Passes {
                         what: "move sparse effects",
-                        limit: max_entries as u64,
+                        limit: crate::count64(max_entries),
                     })?;
                 }
             }
@@ -1466,16 +1473,16 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         }
         eff_off[nb] = total_eff;
 
-        let mut eff_entries: Vec<u32, A> = Vec::with_capacity_in(total_eff, alloc);
+        let mut eff_entries: ScratchVec<u32, A> = ScratchVec::with_capacity_in(total_eff, alloc);
         for b in 0..nb {
             if eff_off[b] == eff_off[b + 1] {
                 continue;
             }
-            let blk = Block(b as u32);
+            let blk = Block(crate::low32(b));
             summarize_block_mods(flow, &subtrees, &out_targets, blk, &mut last_eff, &mut touched);
             let start = eff_entries.len();
             for &q in &touched {
-                let qi = q as usize;
+                let qi = crate::wide(q);
                 let eff = last_eff[qi];
                 last_eff[qi] = 0;
                 let slot = place_slot[qi];
@@ -1493,12 +1500,12 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         drop(last_eff);
         drop(touched);
 
-        let mut cur_alt_idx: Vec<usize, A> = Vec::new_in(alloc);
-        let mut cur_alt_val: Vec<u64, A> = Vec::new_in(alloc);
-        let mut cur_kill_idx: Vec<usize, A> = Vec::new_in(alloc);
-        let mut cur_kill_val: Vec<u64, A> = Vec::new_in(alloc);
-        let mut next_idx: Vec<usize, A> = Vec::new_in(alloc);
-        let mut next_val: Vec<u64, A> = Vec::new_in(alloc);
+        let mut cur_alt_idx: ScratchVec<usize, A> = ScratchVec::new_in(alloc);
+        let mut cur_alt_val: ScratchVec<u64, A> = ScratchVec::new_in(alloc);
+        let mut cur_kill_idx: ScratchVec<usize, A> = ScratchVec::new_in(alloc);
+        let mut cur_kill_val: ScratchVec<u64, A> = ScratchVec::new_in(alloc);
+        let mut next_idx: ScratchVec<usize, A> = ScratchVec::new_in(alloc);
+        let mut next_val: ScratchVec<u64, A> = ScratchVec::new_in(alloc);
 
         while let Some(r) = worklist.pop_min() {
             pops += 1;
@@ -1560,7 +1567,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
                         | killed.intersect_sparse_slice(tb, &cur_kill_idx, &cur_kill_val)
                 };
                 if changed && flow.nth_block_succ(tb, 0).is_some() {
-                    worklist.push(rank[t] as usize);
+                    worklist.push(crate::wide(rank[t]));
                 }
             });
         }
@@ -1615,7 +1622,7 @@ pub fn maybe_uninit<A: Allocator>(flow: &Flow<A>, uninit: &[u64], q: Place) -> b
         return true;
     }
     (0..flow.places.len()).any(|r| {
-        let r = Place(r as u32);
+        let r = Place(crate::low32(r));
         bits::test(uninit, r.index())
             && (flow.is_prefix(r, q)
                 || flow.is_prefix(q, r)
@@ -1726,8 +1733,8 @@ fn check_stmt<A: Allocator>(
     blk: Block,
     stmt: Stmt,
     plant: Plant,
-    moved_in_stmt: &mut Vec<Place, A>,
-    moved_epoch: &mut Vec<u32, A>,
+    moved_in_stmt: &mut ScratchVec<Place, A>,
+    moved_epoch: &mut ScratchVec<u32, A>,
     epoch: &mut u32,
     out: &mut Vec<MoveFinding, A>,
 ) {
@@ -1751,7 +1758,7 @@ fn check_stmt<A: Allocator>(
                 })
             } else {
                 let ep = *epoch;
-                let mut hit = st.subtrees.subtree(p).iter().any(|&r| moved_epoch[r as usize] == ep);
+                let mut hit = st.subtrees.subtree(p).iter().any(|&r| moved_epoch[crate::wide(r)] == ep);
                 if !hit {
                     let mut cur = p;
                     while let Some(parent) = flow.place(cur).parent {
@@ -1765,7 +1772,7 @@ fn check_stmt<A: Allocator>(
                 if !hit && has_index_or_slice_proj(flow, p) {
                     let root = flow.local_place(flow.place(p).local);
                     hit = st.subtrees.subtree(root).iter().any(|&r| {
-                        moved_epoch[r as usize] == ep
+                        moved_epoch[crate::wide(r)] == ep
                             && index_slice_sibling_overlap(flow, Place(r), p)
                     });
                 }
@@ -1800,14 +1807,14 @@ fn check_stmt<A: Allocator>(
                         let ep = *epoch;
                         for &mp in moved_in_stmt.iter() {
                             for &r in st.subtrees.subtree(mp) {
-                                moved_epoch[r as usize] = ep;
+                                moved_epoch[crate::wide(r)] = ep;
                             }
                         }
                         use_epoch = true;
                     }
                     let ep = *epoch;
                     for &r in st.subtrees.subtree(p) {
-                        moved_epoch[r as usize] = ep;
+                        moved_epoch[crate::wide(r)] = ep;
                     }
                 }
             }
@@ -1978,8 +1985,8 @@ pub(crate) fn check_moves_with_inits<A: Allocator + Copy>(
     // Reference, "Evaluation order of operands": left to right; MIR borrowck checks `(move p,
     // move p)` operand by operand, E0382). Checked all against the statement's entry state,
     // `(p, p)` and `h(p, p)` of a non-`Copy` `p` were clean (lane B11's `twice_p`).
-    let mut moved_in_stmt: Vec<Place, A> = Vec::new_in(alloc);
-    let mut moved_epoch: Vec<u32, A> = Vec::new_in(alloc);
+    let mut moved_in_stmt: ScratchVec<Place, A> = ScratchVec::new_in(alloc);
+    let mut moved_epoch: ScratchVec<u32, A> = ScratchVec::new_in(alloc);
     let mut epoch = 0u32;
     let mut out = Vec::new_in(alloc);
     // Walk blocks in statement order (`flow.stmts` is partitioned into contiguous block ranges).
@@ -2004,7 +2011,7 @@ pub(crate) fn check_moves_with_inits<A: Allocator + Copy>(
                 );
             }
         }
-        s = (range.end as usize).max(s + 1);
+        s = crate::wide(range.end).max(s + 1);
     }
     out
 }

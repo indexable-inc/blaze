@@ -59,7 +59,7 @@ pub(super) fn plain_strings(bytes: &[u8], base: usize, quotes: u64) -> u64 {
     }
     let mut rest = quotes;
     while rest != 0 {
-        let i = base + rest.trailing_zeros() as usize;
+        let i = base + crate::wide(rest.trailing_zeros());
         if bytes[i] != b'"' {
             return 0;
         }
@@ -249,7 +249,7 @@ impl LexedStr<'_> {
                 // a string is an error byte and cannot escape an opening quote.
                 let mut events = ((masks.events | slashes) & active & !strings) | (quotes & strings);
                 while events != 0 {
-                    let at = base + events.trailing_zeros() as usize;
+                    let at = base + crate::wide(events.trailing_zeros());
                     events &= events - 1;
                     cursor = match bytes[at] {
                         b'{' | b'}' => {
@@ -289,7 +289,7 @@ impl LexedStr<'_> {
                                 {
                                     start + 2
                                 } else {
-                                    start + token.len as usize
+                                    start + crate::wide(token.len)
                                 }
                             }
                         }

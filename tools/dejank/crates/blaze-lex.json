@@ -2,7 +2,7 @@
   "crate": "blaze-lex",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3952,
+  "last_pr": 4185,
   "fixed": [
     {
       "pr": 3869,
@@ -45,6 +45,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P1",
       "summary": "Preserve token boundaries and delimiter counts across large or malformed input",
@@ -58,6 +59,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P1",
       "summary": "Prevent scalar raw-string delimiter counter overflow",
@@ -69,6 +71,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Preserve scalar boundaries and vector tails",
@@ -83,6 +86,7 @@
       ]
     },
     {
+      "pr": 4170,
       "lane": "H286",
       "severity": "P2",
       "summary": "Keep UTF-8 fixture padding compatible with Stage-0",
@@ -92,6 +96,7 @@
       ]
     },
     {
+      "pr": 4185,
       "lane": "H337",
       "severity": "P2",
       "summary": "Check pipe and postfix match token boundaries and use lossless delimiter conversions",
@@ -118,7 +123,8 @@
     "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
     "H215 static review only. Comment and literal scans already use iterative or bounded traversal. Compilation and runtime checks remain pending.",
     "H286 static review only. No nested vector or box teardown found.",
-    "H337 static audit only. Both lexer paths emit Or and Gt separately for parser joint recognition as PIPE_GT. Postfix .match uses Dot and an identifier classified downstream. Reviewed cursor, stack and SIMD bounds, error paths, casts and dead code. Unsafe blocks have SAFETY comments. No compilation or test execution."
-  ],
-  "lane": "H337"
+    "H337 static audit only. Both lexer paths emit Or and Gt separately for parser joint recognition as PIPE_GT. Postfix .match uses Dot and an identifier classified downstream. Reviewed cursor, stack and SIMD bounds, error paths, casts and dead code. Unsafe blocks have SAFETY comments. No compilation or test execution.",
+    "H351 Use const-compatible table indices, explicit delimiter codes and boolean conversions in the monoid scanner. Static review covered production casts and Stage-0 calls. The lexer has no blaze-own dependency. No compilation or tests.",
+    "H351 P2 files under crates/blaze-lex/src include lexer.rs, monoid.rs."
+  ]
 }

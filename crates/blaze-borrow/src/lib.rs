@@ -63,6 +63,10 @@ pub use self_ref::{
 pub use types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 
 use blaze_flow::flow::Origin;
+#[cfg(target_pointer_width = "16")]
+use blaze_flow::wide as index32;
+#[cfg(not(target_pointer_width = "16"))]
+use blaze_own::blaze_int::idx as index32;
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, Name, PTy};
 
@@ -222,7 +226,42 @@ impl Head {
     ];
 
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Self::Bool => 0,
+            Self::Char => 1,
+            Self::Int => 2,
+            Self::Uint => 3,
+            Self::Float => 4,
+            Self::Str => 5,
+            Self::Never => 6,
+            Self::Tuple => 7,
+            Self::Record => 8,
+            Self::Union => 9,
+            Self::Ref => 10,
+            Self::Ptr => 11,
+            Self::Array => 12,
+            Self::Slice => 13,
+            Self::Pat => 14,
+            Self::Adt => 15,
+            Self::FnDef => 16,
+            Self::FnPtr => 17,
+            Self::Closure => 18,
+            Self::Future => 19,
+            Self::Coroutine => 20,
+            Self::Param => 21,
+            Self::Alias => 22,
+            Self::Opaque => 23,
+            Self::Infer => 24,
+            Self::Error => 25,
+            Self::ConstValue => 26,
+            Self::ConstParam => 27,
+            Self::Dynamic => 28,
+            Self::ExTrait => 29,
+            Self::ExProj => 30,
+            Self::ExAuto => 31,
+            Self::Foreign => 32,
+            Self::Unread => 33,
+        }
     }
 
     pub fn of(n: blaze_typeck::PNode) -> Head {

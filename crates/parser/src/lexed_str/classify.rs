@@ -57,9 +57,9 @@ pub(super) const SIMPLE_PUNCT: &[u8; 25] = b";,.(){}[]@~?:$=!<>-&|+*^%";
 /// The classes of each byte, bit `1 << k` for [`Raw`] word `k`.
 pub(super) const CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
-        let c = b as u8;
+        let c = b.to_le_bytes()[0];
         let ident = c.is_ascii_alphanumeric() || c == b'_';
         let space = matches!(c, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ');
         let mut punct = false;
@@ -141,7 +141,7 @@ const NIBBLE_CLASSES: [(u8, u8); 6] =
     [(0x0F, 0), (0x30, 0), (0x40, 0), (0x80, 0x01), (0, 0x02), (0x01, 0x7D)];
 
 const _: () = {
-    let mut b = 0;
+    let mut b = 0usize;
     while b < 256 {
         let a = NIBBLES[0][b & 15] & NIBBLES[1][b >> 4];
         let other = NIBBLES[2][b & 15] & NIBBLES[3][b >> 4];
@@ -160,7 +160,7 @@ const _: () = {
 /// one-byte punctuation), not by [`super::scan::special`].
 #[inline]
 pub(super) fn is_simple_first(b: u8) -> bool {
-    CLASS[b as usize] & SPECIAL_BIT == 0
+    CLASS[usize::from(b)] & SPECIAL_BIT == 0
 }
 
 /// The classes of 64 bytes or fewer, one byte at a time: the reference every kernel matches.
@@ -168,7 +168,7 @@ pub(super) fn raw_scalar(bytes: &[u8]) -> Raw {
     debug_assert!(bytes.len() <= 64);
     let mut out = [0u64; 6];
     for (i, &b) in bytes.iter().enumerate() {
-        let class = CLASS[b as usize] as u64;
+        let class = u64::from(CLASS[usize::from(b)]);
         for (k, word) in out.iter_mut().enumerate() {
             *word |= ((class >> k) & 1) << i;
         }
@@ -392,8 +392,8 @@ impl<'a> Classes<'a> {
         let mut carry = if block == 0 {
             (0u64, 0u64)
         } else {
-            let prev = CLASS[self.bytes[block * 64 - 1] as usize];
-            ((prev & IDENT_BIT) as u64, ((prev & SPACE_BIT) >> 1) as u64)
+            let prev = CLASS[usize::from(self.bytes[block * 64 - 1])];
+            (u64::from(prev & IDENT_BIT), u64::from((prev & SPACE_BIT) >> 1))
         };
         let full_chunks = self.bytes.len() / 64;
         let total_blocks = full_chunks + 1;
@@ -447,13 +447,13 @@ impl<'a> Classes<'a> {
         let mut block = at / 64;
         let found = self.block(block)[class] >> (at % 64);
         if found != 0 {
-            return at + found.trailing_zeros() as usize;
+            return at + crate::wide(found.trailing_zeros());
         }
         loop {
             block += 1;
             let found = self.block(block)[class];
             if found != 0 {
-                return block * 64 + found.trailing_zeros() as usize;
+                return block * 64 + crate::wide(found.trailing_zeros());
             }
         }
     }
@@ -484,14 +484,14 @@ mod x86 {
     #[target_feature(enable = "sse2")]
     #[inline]
     fn le_sse2(x: __m128i, k: u8) -> __m128i {
-        _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(k as i8)), x)
+        _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(i8::from_ne_bytes([k]))), x)
     }
 
     #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     #[inline]
     fn eq_sse2(x: __m128i, k: u8) -> __m128i {
-        _mm_cmpeq_epi8(x, _mm_set1_epi8(k as i8))
+        _mm_cmpeq_epi8(x, _mm_set1_epi8(i8::from_ne_bytes([k])))
     }
 
     /// The six classes of 16 bytes, a bit per byte.
@@ -500,13 +500,13 @@ mod x86 {
     #[inline]
     fn quarter_sse2(v: __m128i) -> [u32; 6] {
         let alpha = le_sse2(
-            _mm_sub_epi8(_mm_or_si128(v, _mm_set1_epi8(0x20)), _mm_set1_epi8(b'a' as i8)),
+            _mm_sub_epi8(_mm_or_si128(v, _mm_set1_epi8(0x20)), _mm_set1_epi8(i8::from_ne_bytes([b'a']))),
             25,
         );
-        let digit = le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(b'0' as i8)), 9);
+        let digit = le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(i8::from_ne_bytes([b'0']))), 9);
         let ident = _mm_or_si128(_mm_or_si128(alpha, digit), eq_sse2(v, b'_'));
         let blank =
-            _mm_or_si128(le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(b'\t' as i8)), 4), eq_sse2(v, b' '));
+            _mm_or_si128(le_sse2(_mm_sub_epi8(v, _mm_set1_epi8(i8::from_ne_bytes([b'\t']))), 4), eq_sse2(v, b' '));
         let (dquote, backslash, slash) = (eq_sse2(v, b'"'), eq_sse2(v, b'\\'), eq_sse2(v, b'/'));
         let quote = _mm_or_si128(dquote, backslash);
         let slash_star = _mm_or_si128(slash, eq_sse2(v, b'*'));
@@ -517,13 +517,13 @@ mod x86 {
         );
         let special = _mm_or_si128(_mm_or_si128(digit, control), marks);
         [
-            _mm_movemask_epi8(ident) as u32,
-            _mm_movemask_epi8(blank) as u32,
-            _mm_movemask_epi8(eq_sse2(v, b'\n')) as u32,
-            _mm_movemask_epi8(quote) as u32,
-            _mm_movemask_epi8(slash_star) as u32,
+            u32::from_ne_bytes(_mm_movemask_epi8(ident).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(blank).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(eq_sse2(v, b'\n')).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(quote).to_ne_bytes()),
+            u32::from_ne_bytes(_mm_movemask_epi8(slash_star).to_ne_bytes()),
             // A byte of 0x80 or more has its top bit set: `movemask` of the byte itself.
-            (_mm_movemask_epi8(special) | _mm_movemask_epi8(v)) as u32,
+            u32::from_ne_bytes((_mm_movemask_epi8(special) | _mm_movemask_epi8(v)).to_ne_bytes()),
         ]
     }
 
@@ -537,7 +537,7 @@ mod x86 {
             // alignment requirement.
             let v = unsafe { _mm_loadu_si128(quarter.as_ptr().cast()) };
             for (word, bits) in out.iter_mut().zip(quarter_sse2(v)) {
-                *word |= (bits as u64) << (16 * q);
+                *word |= u64::from(bits) << (16 * q);
             }
         }
         out
@@ -559,10 +559,11 @@ mod x86 {
     #[inline]
     fn any_avx2(a: __m256i, b: __m256i, (in_a, in_b): (u8, u8)) -> u32 {
         let hits = _mm256_or_si256(
-            _mm256_and_si256(a, _mm256_set1_epi8(in_a as i8)),
-            _mm256_and_si256(b, _mm256_set1_epi8(in_b as i8)),
+            _mm256_and_si256(a, _mm256_set1_epi8(i8::from_ne_bytes([in_a]))),
+            _mm256_and_si256(b, _mm256_set1_epi8(i8::from_ne_bytes([in_b]))),
         );
-        !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(hits, _mm256_setzero_si256())) as u32)
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(hits, _mm256_setzero_si256()));
+        !u32::from_ne_bytes(mask.to_ne_bytes())
     }
 
     /// The six classes of 32 bytes, a bit per byte: tables A and B by each byte's two nibbles.
@@ -608,7 +609,7 @@ mod x86 {
             )
         };
         let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
-        core::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32)
+        core::array::from_fn(|k| u64::from(lo[k]) | u64::from(hi[k]) << 32)
     }
 
     /// [`raw_avx2`] over 4 consecutive 64-byte blocks (256 B), loading the nibble tables once.
@@ -636,7 +637,7 @@ mod x86 {
                 )
             };
             let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
-            let raw = core::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32);
+            let raw = core::array::from_fn(|k| u64::from(lo[k]) | u64::from(hi[k]) << 32);
             *slot = finish(raw, carry);
         }
     }
@@ -662,7 +663,7 @@ mod x86 {
         let class = _mm512_mask_mov_epi8(
             class,
             _mm512_movepi8_mask(v),
-            _mm512_set1_epi8(SPECIAL_BIT as i8),
+            _mm512_set1_epi8(i8::from_ne_bytes([SPECIAL_BIT])),
         );
         [
             test_avx512(class, R_IDENT),
@@ -691,7 +692,7 @@ mod x86 {
                 _mm512_loadu_si512(table.1.as_ptr().cast()),
             )
         };
-        let special = _mm512_set1_epi8(SPECIAL_BIT as i8);
+        let special = _mm512_set1_epi8(i8::from_ne_bytes([SPECIAL_BIT]));
         for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
             // SAFETY: `chunk` is 64 readable bytes, as above.
             let v = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
@@ -714,7 +715,7 @@ mod x86 {
     #[target_feature(enable = "avx512bw")]
     #[inline]
     fn test_avx512(class: __m512i, k: usize) -> u64 {
-        _mm512_test_epi8_mask(class, _mm512_set1_epi8((1u8 << k) as i8))
+        _mm512_test_epi8_mask(class, _mm512_set1_epi8(i8::from_ne_bytes([1u8 << k])))
     }
 }
 

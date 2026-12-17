@@ -2,7 +2,7 @@
   "crate": "syntax-tree",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3963,
+  "last_pr": 4185,
   "fixed": [
     {
       "pr": 3881,
@@ -57,6 +57,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P1",
       "summary": "Check packed tree splices, stored image spans and token lookups",
@@ -72,6 +73,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P1",
       "summary": "Bound deep debug output, avoid lazy parsing on display and preserve checked image alignment",
@@ -84,6 +86,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Bound kept hash reads and round tree columns safely",
@@ -94,6 +97,7 @@
       ]
     },
     {
+      "pr": 4170,
       "lane": "H286",
       "severity": "P2",
       "summary": "Check writable column bounds and lazy expander identity on Stage-0",
@@ -104,6 +108,7 @@
       ]
     },
     {
+      "pr": 4185,
       "lane": "H337",
       "severity": "P2",
       "summary": "Check packed element indices, column lengths and record alignment",
@@ -128,6 +133,8 @@
     "Cross-crate seam audit verified flat/image zero-padding invariants alongside syntax/src/image.rs lazy-block framing and sourced-subtree relative SyntaxText slicing (#3963).",
     "H183 static review found no remaining P0 or P1 issues. Direct infallible builder, splice and indexing APIs retain their preconditions. No compilation or tests ran.",
     "H286 static review only. No nested vector or box teardown found.",
-    "H337 postfix .match and |> match reuse MATCH_EXPR and existing punctuation. The generic tree preserves source order without a new kind or image layout. Static review covered narrowing, bounds, indexing, unwraps, error handling, dead code and unsafe comments. Packed hash halves, bounded offsets and infallible builder and cursor preconditions remain. No compilation or tests ran."
+    "H337 postfix .match and |> match reuse MATCH_EXPR and existing punctuation. The generic tree preserves source order without a new kind or image layout. Static review covered narrowing, bounds, indexing, unwraps, error handling, dead code and unsafe comments. Packed hash halves, bounded offsets and infallible builder and cursor preconditions remain. No compilation or tests ran.",
+    "H351 Convert offsets and bit fields through integer and byte conversions, match image columns to their indices and use map_or for optional predicates. On 16-bit targets low_word widens the full native count to u32. Static review found no remaining production casts targeted by blaze_edition_as_cast. The tree has no blaze-own dependency. Test-only casts are outside the audit. No compilation or tests.",
+    "H351 P2 files under crates/syntax-tree/src include flat.rs, flat/block.rs, flat/image.rs, view.rs."
   ]
 }

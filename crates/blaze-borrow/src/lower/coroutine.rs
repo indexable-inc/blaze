@@ -67,6 +67,7 @@
 //! The cancel path returns no value; the move check reads the return place at every `Return`,
 //! so `_0` is set to a constant (no loan, no move) before it.
 
+use blaze_flow::ScratchVec;
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
@@ -89,7 +90,7 @@ struct CancelRun<A: Allocator> {
     outer: Block,
     /// Increasing exclusive ends. Each block drops just the suffix after
     /// the preceding checkpoint and jumps to it (or to outer).
-    checkpoints: Vec<(usize, Block), A>,
+    checkpoints: ScratchVec<(usize, Block), A>,
 }
 
 struct Delta {
@@ -101,8 +102,8 @@ struct Delta {
 
 pub(super) struct Cancellation<A: Allocator> {
     end: Option<Block>,
-    runs: Vec<CancelRun<A>, A>,
-    pending: Vec<Delta, A>,
+    runs: ScratchVec<CancelRun<A>, A>,
+    pending: ScratchVec<Delta, A>,
     vars_prefix: usize,
     tails_depth: usize,
 }
@@ -111,8 +112,8 @@ impl<A: Allocator + Copy> Cancellation<A> {
     pub(super) fn new_in(alloc: A) -> Self {
         Self {
             end: None,
-            runs: Vec::new_in(alloc),
-            pending: Vec::new_in(alloc),
+            runs: ScratchVec::new_in(alloc),
+            pending: ScratchVec::new_in(alloc),
             vars_prefix: 0,
             tails_depth: 0,
         }
@@ -226,11 +227,11 @@ fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::lower::one_call::Ca
     l.from_trait = from_trait;
     l.async_root = Some(block);
     let mut externals: Vec<(Origin, External), A> = Vec::new_in(alloc);
-    l.run_async(block, inner, closure_params, &mut externals)?;
+    l.run_async(block, inner, closure_params, |pair| externals.push(pair))?;
     l.export_universals(&mut externals);
     let flow = l.take_flow(range)?;
     l.verify_copy_unknown(&flow)?;
-    let locals = flow.locals as usize;
+    let locals = crate::index32(flow.locals);
     let suspends = flow.stmts.iter().filter(|s| matches!(s.kind, StmtKind::Suspend { .. })).count();
     if l.local_ty.len() != locals || l.identity.len() != locals || suspends != l.points.len() {
         return Err(Refusal { form: Form::Malformed, range });
@@ -263,8 +264,8 @@ pub(crate) fn lower_async_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     let mut l: blaze_own::Box<Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
     l.lin = Some(crate::lower::linear::Hooks::new_in(alloc));
     l.async_root = Some(block);
-    let mut externals: Vec<(Origin, External), A> = Vec::new_in(alloc);
-    l.run_async(block, inner, None, &mut externals)?;
+    // Linearity needs only the body and its flow, not the exported origins.
+    l.run_async(block, inner, None, |_| {})?;
     let flow = l.take_flow(range)?;
     Ok((l, flow))
 }
@@ -429,9 +430,9 @@ fn parts_with<A: Allocator + Copy>(
         if l > flow.args && !every_local && !saved.is_saved(Local(l)) {
             continue;
         }
-        let ty = lowered.local_ty[l as usize];
+        let ty = lowered.local_ty[crate::index32(l)];
         record.get(ty).ok_or(refuse(Form::Malformed))?;
-        parts.push(InteriorPart { ty, wrap: lowered.local_wrap[l as usize] });
+        parts.push(InteriorPart { ty, wrap: lowered.local_wrap[crate::index32(l)] });
     }
     // While the layout still moves whole bindings beside places, include every
     // by-value binding of this owner. An exact whole place duplicates
@@ -469,10 +470,10 @@ fn interior_with<A: Allocator + Copy>(
     // contents at the same offset). Validate only the reachable DAG, once, before
     // interning any wrappers that could occupy a missing child index.
     let target = out.view();
-    let mut todo: Vec<PTy, A> = Vec::new_in(alloc);
+    let mut todo: ScratchVec<PTy, A> = ScratchVec::new_in(alloc);
     todo.extend(parts.iter().map(|p| p.ty));
     let mut seen = blaze_own::BTreeSet::new_in(alloc);
-    let mut children: Vec<PTy, A> = Vec::new_in(alloc);
+    let mut children: ScratchVec<PTy, A> = ScratchVec::new_in(alloc);
     while let Some(ty) = todo.pop() {
         if !seen.insert(ty) {
             continue;
@@ -489,7 +490,7 @@ fn interior_with<A: Allocator + Copy>(
             return Err(refuse(Form::InteriorTable));
         }
     }
-    let mut tys: Vec<PTy, A> = Vec::with_capacity_in(parts.len(), alloc);
+    let mut tys: ScratchVec<PTy, A> = ScratchVec::with_capacity_in(parts.len(), alloc);
     for p in parts.iter() {
         let t = match p.wrap {
             Some(m) => out.intern(PNode::Ref(m, p.ty)).map_err(|_| refuse(Form::Bound))?,
@@ -519,14 +520,14 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     }
 
     /// The walk of an async block's body `inner`: as `run`, with the block's captures as the
-    /// arguments and its output as the return place. `externals` receives what each capture's
+    /// arguments and its output as the return place. `emit` receives what each capture's
     /// and the output's placeholder stands for in the block's maker ([`LoweredAsync::externals`]).
     fn run_async(
         &mut self,
         block: ExprId,
         inner: ExprId,
         closure_params: Option<(&[PatId], &[PTy], PTy)>,
-        externals: &mut Vec<(Origin, External), A>,
+        mut emit: impl FnMut((Origin, External)),
     ) -> Result<(), Refusal> {
         let ck = self.ck;
         // The block's captures, in environment-field order: argument `1 + k` is field `k`.
@@ -559,7 +560,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             // Captures are the first locals laid, so their position is the origin row.
             for o in first..self.origs.len() {
                 let Ok(slot) = u32::try_from(o) else { return self.refuse(Form::Bound, block) };
-                externals.push((self.origs[o], External::Capture(slot)));
+                emit((self.origs[o], External::Capture(slot)));
             }
             self.vars.push(l);
         }
@@ -585,7 +586,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         for (k, o) in (upvar_origins..all).enumerate() {
             let Ok(slot) = u32::try_from(k) else { return self.refuse(Form::Bound, block) };
             let external = if owner_slots { External::SigOwner(slot) } else { External::Sig };
-            externals.push((self.origs[o], external));
+            emit((self.origs[o], external));
         }
         if is_async_fn_root {
             self.async_fn_root(block)?;
@@ -650,7 +651,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             return outer;
         }
         if *slot == self.cancel.runs.len() {
-            self.cancel.runs.push(CancelRun { run, outer, checkpoints: Vec::new_in(self.alloc) });
+            self.cancel.runs.push(CancelRun { run, outer, checkpoints: ScratchVec::new_in(self.alloc) });
         }
         let saved = &mut self.cancel.runs[*slot];
         *slot += 1;
@@ -660,7 +661,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             saved.outer = outer;
         }
         let valid = unchanged.min(end);
-        while saved.checkpoints.last().is_some_and(|&(n, _)| n > valid) {
+        while saved.checkpoints.last().map_or(false, |&(n, _)| n > valid) {
             saved.checkpoints.pop();
         }
         let (from, tail) = saved.checkpoints.last().copied().unwrap_or((start, outer));
@@ -685,7 +686,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
         let (scopes, temps) = match self.defer_scopes.first().copied() {
             Some((n, _)) => {
-                let d = n as usize;
+                let d = crate::index32(n);
                 if d == 0 || d > depth {
                     return self.refuse(Form::Malformed, e);
                 }
@@ -744,7 +745,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// `.await` at `e`, its operand's value on the stack (the module doc's lowering).
     pub(crate) fn await_done(&mut self, e: ExprId) -> Result<(), Refusal> {
         let v = self.pop(e)?;
-        if self.awaiting.last().is_some_and(|&(_, a)| a == e) {
+        if self.awaiting.last().map_or(false, |&(_, a)| a == e) {
             self.awaiting.pop();
         }
         // The awaited value's own positions, when the operand is a call related through its
@@ -778,7 +779,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         let fp = self.place_of(fut);
         // The awaited value's positions live while the future does: to the poll.
         if let Ok(w) = shadow {
-            let Some(&(start, len)) = self.local_origs.get(w.0 as usize) else { return self.refuse(Form::Malformed, e) };
+            let Some(&(start, len)) = self.local_origs.get(crate::index32(w.0)) else { return self.refuse(Form::Malformed, e) };
             let Some(origins) = Self::indexed_slice(&self.origs, List { start, len }) else { return self.refuse(Form::Malformed, e) };
             for &o in origins {
                 self.b.mentions(fut.0, o);
@@ -878,7 +879,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     return if self.npos(out_ty, e)? == 0 { Ok(()) } else { self.refuse(Form::Malformed, e) };
                 }
                 return self.with_variances(TyD::of(out_ty), e, |this, vs| {
-                    if vs.len() != nout as usize {
+                    if vs.len() != crate::index32(nout) {
                         return this.refuse(Form::Malformed, e);
                     }
                     this.relate_by(out_start, ri.start, vs, e)
@@ -938,22 +939,22 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
         let BodyOut::Async(_) = sig.body() else {
             return self.refuse(Form::SigUnaligned, block);
         };
-        if !sig.well_formed() || sig.inputs() as usize != body.params.len() {
+        if !sig.well_formed() || crate::index32(sig.inputs()) != body.params.len() {
             return self.refuse(Form::SigUnaligned, block);
         }
         // Mirror `Lower::signature`: load the signature's and impl header's RFC 1214 implied
         // bounds so `&'0 Lock<T>` records `T: '0` and per-parameter outlives checks stay certain.
         self.load_implied_bounds();
-        let mut laid: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
+        let mut laid: ScratchVec<Option<Region>, A> = ScratchVec::new_in(self.alloc);
         // The written return type's column over the block's value's own type (`lay_over`); a
         // hidden position is a placeholder of its own below.
-        let mut written: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
+        let mut written: ScratchVec<Option<Region>, A> = ScratchVec::new_in(self.alloc);
         let out_ty = self.local_ty[0].ty;
         if !self.lay_over(written_col.ty(), out_ty, written_col.as_slice(), &mut written, block)? {
             return self.refuse(Form::SigUnaligned, block);
         }
-        if written.len() != out_n as usize {
-            return self.refuse(Form::SigPositionsUnaligned { positions: out_n as usize, regions: written.len(), site: crate::lower::SigSite::AsyncOutput }, block);
+        if written.len() != crate::index32(out_n) {
+            return self.refuse(Form::SigPositionsUnaligned { positions: crate::index32(out_n), regions: written.len(), site: crate::lower::SigSite::AsyncOutput }, block);
         }
         // Each capture: its parameter's regions, position by position (input `i`'s child of
         // the column, laid over the declared input type).
@@ -987,16 +988,16 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
             let capture_ty = self.local_ty[1 + k].ty;
             let input = Some(i);
             if !self.lay_over(declared, capture_ty, slots, &mut laid, block)? {
-                return self.refuse(Form::SigPositionsUnaligned { positions: n as usize, regions: slots.len(), site: crate::lower::SigSite::Unlaid { input } }, block);
+                return self.refuse(Form::SigPositionsUnaligned { positions: crate::index32(n), regions: slots.len(), site: crate::lower::SigSite::Unlaid { input } }, block);
             }
-            if laid.len() != n as usize {
-                return self.refuse(Form::SigPositionsUnaligned { positions: n as usize, regions: laid.len(), site: crate::lower::SigSite::Count { input } }, block);
+            if laid.len() != crate::index32(n) {
+                return self.refuse(Form::SigPositionsUnaligned { positions: crate::index32(n), regions: laid.len(), site: crate::lower::SigSite::Count { input } }, block);
             }
             self.bind_async_regions(start, &laid, false, block)?;
         }
         self.bind_async_regions(out_start, &written, true, block)?;
         // The implied bounds of the captures' and the value's types (`&'a T`: `T: 'a`).
-        let mut ranges: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
+        let mut ranges: ScratchVec<(u32, u32), A> = ScratchVec::new_in(self.alloc);
         for l in 0..=self.env_now.len() {
             let (start, len) = self.local_origs[l];
             let t = self.local_ty[l];

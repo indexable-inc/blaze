@@ -2,7 +2,7 @@
   "crate": "blaze-flow",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3943,
+  "last_pr": 4170,
   "fixed": [
     {
       "pr": 3879,
@@ -45,6 +45,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P1",
       "summary": "Reject malformed flow tables before analysis and guard packed indices",
@@ -67,6 +68,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P1",
       "summary": "Preserve projection restrictions and coroutine reservations",
@@ -79,6 +81,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Round bit rows without addition overflow",
@@ -110,6 +113,8 @@
     "OutTargets is O(V+E), &out entry invariant is enforced, and cert uses a forward worklist (#3879).",
     "ViewLoanSet uses a shared overflow-checked ViewLoanCounter, cert/moves enforce &out definite initialization at Return with flow-sensitive OutTargets, and indirect drop origin liveness is fixed (#3902); Wave-3 clean sign-off recorded (#3943).",
     "H183 source review covered production code only. No known open P0/P1 findings. Infallible row accessors and standalone matrix helpers require validated IDs and dimensions. No compilation or runtime checks ran.",
-    "H286 static review only. Certificate vectors, SoA storage and oracle containers use ordinary contextual cleanup. No requested Stage-0 calls or nested vector or box teardown found."
+    "H286 static review only. Certificate vectors, SoA storage and oracle containers use ordinary contextual cleanup. No requested Stage-0 calls or nested vector or box teardown found.",
+    "H351 ScratchVec pairs cap::Vec with the allocator used for growth. Its Drop implementation releases the buffer with that allocator on every return path. Index and count conversions are explicit and optional predicates use map_or. Public Flow columns, Inits::reached, saved-state fields, loan parts and finding results retain blaze_own::Vec for callers. No compilation or tests.",
+    "H351 P2 files under crates/blaze-flow/src include bits.rs, cert.rs, flow.rs, lib.rs, loans.rs, loans/components.rs, loans/filter.rs, loans/points.rs, loans/solver.rs, moves.rs, record.rs, semiring.rs, soundness_oracle.rs, suspend.rs, view_borrows.rs."
   ]
 }

@@ -6,7 +6,7 @@
 //! explicit caller-named allocator.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use crate::ScratchVec;
 use core::alloc::Allocator;
 use core::cell::Cell;
 use core::fmt;
@@ -103,9 +103,9 @@ impl ViewLoanCounter {
 ///   parent view loan without widening its mask or upgrading `Shared` to `Mut`.
 /// - CFG branch joins (`merge_branch`) that union active loans from incoming edges.
 pub struct ViewLoanSet<'c, A: Allocator> {
-    active: Vec<ActiveLoan, A>,
+    active: ScratchVec<ActiveLoan, A>,
     // Immutable (child, parent) edges sorted by child ID, including killed intermediates.
-    lineage: Vec<(u32, u32), A>,
+    lineage: ScratchVec<(u32, u32), A>,
     counter: &'c ViewLoanCounter,
 }
 
@@ -126,8 +126,8 @@ impl<'c, A: Allocator> ViewLoanSet<'c, A> {
         A: Clone,
     {
         Self {
-            active: Vec::with_capacity_in(capacity, alloc.clone()),
-            lineage: Vec::new_in(alloc),
+            active: ScratchVec::with_capacity_in(capacity, alloc.clone()),
+            lineage: ScratchVec::new_in(alloc),
             counter,
         }
     }

@@ -2,7 +2,7 @@
   "crate": "blaze-unicode",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3926,
+  "last_pr": 4170,
   "fixed": [
     {
       "pr": 3926,
@@ -19,6 +19,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P2",
       "summary": "Check grapheme splits and decomposition cursor advances",
@@ -29,6 +30,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P2",
       "summary": "Preserve checked grapheme boundaries on Stage-0",
@@ -38,6 +40,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Preserve canonical ordering when no higher class exists",
@@ -56,6 +59,8 @@
   "conclusions": [
     "All 13 generated tables, Hangul/NFD canonical ordering, grapheme segmentation, and display width were audited with zero algorithmic P0/P1 defects and exhaustive enum matching (#3926).",
     "H183 static review found no remaining P0 or P1 issues. Composition writes stay inside the already read prefix. No compilation or tests ran.",
-    "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found."
+    "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found.",
+    "H351 Use a matches! guard for the range lookup so a missing interval still returns false. Static review found no production casts targeted by blaze_edition_as_cast or stored allocator vectors. No compilation or tests.",
+    "H351 P2 files under crates/blaze-unicode/src include lib.rs."
   ]
 }

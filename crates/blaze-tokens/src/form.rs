@@ -451,7 +451,7 @@ pub(crate) fn check_delimiters(words: &[u32], groups: &[TokenRange]) -> Result<(
         // words_range marks the next emitted word after any invisible opener.
         // Even an empty group marks it, unless the group is at EOF.
         let first = next;
-        while groups.get(next).is_some_and(|group| group.start == token) {
+        while matches!(groups.get(next), Some(group) if group.start == token) {
             next += 1;
         }
         if (word & parser::FRAGMENT != 0) != (first != next) {

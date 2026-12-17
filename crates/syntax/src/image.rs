@@ -224,15 +224,15 @@ pub fn read_with_verification(
         // Check all raw kinds before converting even a forward child reference.
         for at in 0..flat.len() {
             let raw = flat.kind(at).0;
-            if raw <= SyntaxKind::EOF as u16 || raw >= SyntaxKind::__LAST as u16
-                || raw == SyntaxKind::LAZY_BODY as u16 || raw == SyntaxKind::UNIQ_KW as u16
+            if raw <= u16::from(SyntaxKind::EOF) || raw >= u16::from(SyntaxKind::__LAST)
+                || raw == u16::from(SyntaxKind::LAZY_BODY) || raw == u16::from(SyntaxKind::UNIQ_KW)
             {
                 return Err(wrong("invalid stored Rust syntax kind"));
             }
             // ERROR can be a lexer token or a recovery node. Later additions
             // to the grammar interleave tokens and nodes after WHITESPACE.
             let kind = SyntaxKind::from(raw);
-            let token = raw <= SyntaxKind::WHITESPACE as u16
+            let token = raw <= u16::from(SyntaxKind::WHITESPACE)
                 || kind.fixed_text().is_some() || matches!(kind, F_STRING | REGEX_STRING);
             if kind != SyntaxKind::ERROR && flat.is_token(at) != token {
                 return Err(wrong("stored Rust kind disagrees with its element tag"));
@@ -248,7 +248,7 @@ pub fn read_with_verification(
             let kind = kind_of(node);
             let parent_is = |expected| flat.parent(node).map(kind_of) == Some(expected);
             let in_list = |list, owner| {
-                flat.parent(node).is_some_and(|p| {
+                flat.parent(node).map_or(false, |p| {
                     kind_of(p) == list && flat.parent(p).map(kind_of) == Some(owner)
                 })
             };
@@ -273,7 +273,7 @@ pub fn read_with_verification(
             {
                 return Err(wrong("stored pattern field outside a record pattern"));
             } else if kind == SyntaxKind::DOC_COMMENT {
-                let valid = flat.children_with_tokens(node).next().is_some_and(|child| {
+                let valid = flat.children_with_tokens(node).next().map_or(false, |child| {
                     flat.is_token(child)
                         && matches!(
                             kind_of(child),
@@ -288,7 +288,7 @@ pub fn read_with_verification(
                     let kind = kind_of(child);
                     !AnyAttr::can_cast(kind) && !kind.is_trivia()
                 });
-                let valid = leading.is_some_and(|child| {
+                let valid = leading.map_or(false, |child| {
                     let kind = kind_of(child);
                     flat.is_token(child)
                         && (kind.is_literal()
@@ -304,8 +304,8 @@ pub fn read_with_verification(
     check_nodes(&tree)?;
     let mut previous_end = TextSize::new(0);
     for node in tree.lazies() {
-        if !tree.is_lazy(node) || tree.kind(node).0 != SyntaxKind::BLOCK_EXPR as u16
-            || tree.parent(node).map_or(true, |p| tree.kind(p).0 != SyntaxKind::FN as u16)
+        if !tree.is_lazy(node) || tree.kind(node).0 != u16::from(SyntaxKind::BLOCK_EXPR)
+            || tree.parent(node).map_or(true, |p| tree.kind(p).0 != u16::from(SyntaxKind::FN))
         {
             return Err(wrong("lazy node is not a function body"));
         }

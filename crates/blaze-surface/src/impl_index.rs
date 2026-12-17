@@ -33,12 +33,13 @@
 //! to the crate, `NoImplsOf`: no other bucket, and no other crate's records.
 
 use core::fmt;
+#[cfg(test)]
 use core::mem::offset_of;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, Int, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
@@ -425,7 +426,7 @@ fn check_header(row: &ImplRow) -> Result<(), ImplIndexError> {
     let self_no_type = flags.contains(ImplFlags::SELF_NO_TYPE);
     let trait_unread = flags.contains(ImplFlags::TRAIT_UNREAD);
     let blind = flags.contains(ImplFlags::BLIND);
-    let refused = row.trait_.is_some_and(|key| key.crate_prefix() == [0; 8])
+    let refused = row.trait_.map_or(false, |key| key.crate_prefix() == [0; 8])
         || (self_unread && self_no_type)
         // A self type not read to a shape is filed as for any type.
         || ((self_unread || self_no_type) && !row.shape.is_blanket())
@@ -701,7 +702,7 @@ fn write_bucket<'a>(hash: BucketHash, key: BucketKey, rows: &[StoredRow], alloc:
         trait_: ContentId(trait_),
         shape,
         kind,
-        rows: slice_field(at, offset_of!(BucketRoot, rows), rows_at, rows.len()),
+        rows: slice_field(at, record_offset!(BucketRoot, rows), rows_at, rows.len()),
     };
     let written = out.push(&root);
     debug_assert_eq!(written, at);
@@ -714,7 +715,7 @@ fn write_directory<'a>(krate: CrateItemKey, entries: &[DirEntry], alloc: Alloc<'
     let at = out.next::<DirectoryRoot>();
     let root = DirectoryRoot {
         krate: krate.0,
-        entries: slice_field(at, offset_of!(DirectoryRoot, entries), entries_at, entries.len()),
+        entries: slice_field(at, record_offset!(DirectoryRoot, entries), entries_at, entries.len()),
     };
     let written = out.push(&root);
     debug_assert_eq!(written, at);
@@ -735,8 +736,8 @@ fn write_no_impls<'a>(krate: CrateItemKey, traits: &[u64], buckets: &[u64], unre
     let at = out.next::<NoImplsRoot>();
     let root = NoImplsRoot {
         krate: krate.0,
-        traits: slice_field(at, offset_of!(NoImplsRoot, traits), traits_at, traits.len()),
-        buckets: slice_field(at, offset_of!(NoImplsRoot, buckets), buckets_at, buckets.len()),
+        traits: slice_field(at, record_offset!(NoImplsRoot, traits), traits_at, traits.len()),
+        buckets: slice_field(at, record_offset!(NoImplsRoot, buckets), buckets_at, buckets.len()),
         unread_trait: unread.trait_,
         blind: unread.blind,
     };
@@ -768,7 +769,7 @@ impl<'a> DirectoryView<'a> {
         let mut layout = Layout::new(buffer);
         let view = Self { krate: CrateItemKey(root.krate), entries: layout.pushed(&root.entries)? };
         layout.finish::<DirectoryRoot>()?;
-        let at = blaze_format::Verified::at(root) as u64;
+        let at = blaze_format::Verified::at(root).widen_to::<u64>();
         if view.krate.prefix() == [0; 8] || view.entries.len() > MAX_ROWS {
             return Err(FormatError::Invalid { at, what: "invalid impl directory crate or entry count" });
         }
@@ -879,7 +880,7 @@ impl<'a> BucketView<'a> {
     }
 
     fn view(root: &'a blaze_format::Verified<BucketRoot>) -> Result<Self, FormatError> {
-        let at = blaze_format::Verified::at(root) as u64;
+        let at = blaze_format::Verified::at(root).widen_to::<u64>();
         let Some(key) = BucketKey::from_parts(root.kind, root.trait_.0, root.shape) else {
             return Err(FormatError::Invalid { at, what: "an impl bucket's key that no bucket writes" });
         };
@@ -950,7 +951,7 @@ impl<'a> NoImplsOfView<'a> {
             blind: root.blind,
         };
         layout.finish::<NoImplsRoot>()?;
-        let at = blaze_format::Verified::at(root) as u64;
+        let at = blaze_format::Verified::at(root).widen_to::<u64>();
         let bad = |what| FormatError::Invalid { at, what };
         let unread = view.unread_trait.checked_add(view.blind)
             .filter(|&count| wide(count) <= MAX_ROWS)
