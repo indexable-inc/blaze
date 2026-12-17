@@ -4,6 +4,8 @@
 
 use std::alloc::Global;
 
+use crate::test_support::{must_ok, must_ok_msg};
+
 use blaze_lir::{
     Block, Builder, Flags, Full, IntCond, Op, Ty, Value, View,
     builder::{MemAttrs, Param, Variadic},
@@ -23,7 +25,13 @@ pub(crate) const HOST_OS: Os = if cfg!(target_os = "macos") { Os::MacOs } else {
 pub(crate) const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: HOST_OS };
 
 mod tpde_production {
-    use super::*;
+    use super::{
+        BlockKind, Builder, Conv, Flags, Full, Func, Global, IntCond, MemAttrs, Op, Param,
+        RefKind, Size, SlotKind, Ty, Variadic, View, enc, one, sum_func,
+    };
+    #[cfg(target_arch = "aarch64")]
+    use super::{FUEL, Outcome, Val, eval, run};
+    use crate::test_support::{must_ok, must_some};
     use blaze_code::{a64::read32, record::{OWN_RELRO, Space, Symbol}, unwind::Frame};
     use blaze_own::Alloc;
     use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
@@ -52,28 +60,28 @@ mod tpde_production {
     fn streamed(func: View<'_>, target: Machine, mode: CallMode) -> Sealed<'static> {
         let alloc = Alloc::global();
         assert!(crate::tpde_a64::supports_tpde_stream(func));
-        let verified = blaze_lir::verify(func).unwrap();
+        let verified = must_ok(blaze_lir::verify(func));
         let before = tpde_stream_stats();
         let tier = crate::opt::PgoTierClass::Cold.opt_tier();
-        let (mut record, stats) = emit_with_opt_tier(verified, &Symbols, target, tier, mode, alloc).unwrap();
+        let (mut record, stats) = must_ok(emit_with_opt_tier(verified, &Symbols, target, tier, mode, alloc));
         // The per-emission flag proves this invocation hit, even with concurrent emitters.
         assert!(stats.tpde_stream);
         assert_eq!(stats.midend_passes_run, 0);
         assert!(tpde_stream_stats().hits > before.hits);
         if mode == CallMode::GotSlot {
             let before_record = tpde_stream_stats();
-            let (live, _, _) = crate::emit_opt_record_with_profile(
+            let (live, _, _) = must_ok(crate::emit_opt_record_with_profile(
                 verified, &Symbols, &RoutinePlaces::NONE, target, EmitProfile::Fast, &[], alloc,
-            ).unwrap();
+            ));
             assert!(tpde_stream_stats().hits > before_record.hits);
             assert_eq!(live.code.as_slice(), record.code.as_slice());
             assert_eq!(live.relocs.as_slice(), record.relocs.as_slice());
         }
-        declare(&mut record, &BasicDeclares).unwrap();
-        let sealed = seal(record).unwrap();
+        must_ok(declare(&mut record, &BasicDeclares));
+        let sealed = must_ok(seal(record));
         let mut bytes = blaze_own::Vec::new_in(alloc);
         encode(&sealed, &mut bytes);
-        let decoded = read(bytes.as_slice()).unwrap();
+        let decoded = must_ok(read(bytes.as_slice()));
         let record = sealed.record();
         assert_eq!(decoded.code(), record.code.as_slice());
         assert_eq!(decoded.relro(), record.relro.as_slice());
@@ -153,7 +161,7 @@ mod tpde_production {
                     assert_eq!(pair[1].kind, RelocKind::GotPageOff12);
                     assert_eq!(pair[1].at, pair[0].at + 4);
                     assert_eq!(pair[1].target, pair[0].target);
-                    assert_eq!(record.targets[usize::try_from(pair[0].target).unwrap()].space, space);
+                    assert_eq!(record.targets[must_ok(usize::try_from(pair[0].target))].space, space);
                     assert_eq!(word(pair[0].at), enc::adrp(17, 0));
                     assert_eq!(word(pair[1].at) & !31, enc::ldr(Size::X, 0, 17, 0));
                 }
@@ -182,7 +190,7 @@ mod tpde_production {
             let missing = b.reference(RefKind::Func, 1);
             b.call(Flags::NONE, missing, sig, &[])
         });
-        let verified = blaze_lir::verify(func.view()).unwrap();
+        let verified = must_ok(blaze_lir::verify(func.view()));
         let abi = crate::OptRecordAbiOpts::for_machine_fast(machine(blaze_tier::Os::Linux));
         for mode in [CallMode::DirectBl, CallMode::GotSlot] {
             let attempt = crate::opt::try_tpde_stream_a64(verified, &Symbols, abi, mode, Alloc::global());
@@ -216,7 +224,7 @@ mod tpde_production {
         b.begin(exit);
         let out = b.param(Ty::I64);
         b.ret(&[out]);
-        let switch = b.finish_checked().unwrap();
+        let switch = must_ok(b.finish_checked());
         let stack = one(&[Ty::I64], Ty::I64, |b, v| {
             let a = b.slot(8, 3, SlotKind::Temp);
             let d = b.slot(8, 3, SlotKind::Temp);
@@ -249,7 +257,7 @@ mod tpde_production {
         {
             use blaze_launch_rt::exec::Executable;
             extern "C" fn triple(x: u64) -> u64 { x.wrapping_mul(3) }
-            let exec = |body: &Sealed<'_>| Executable::new(&body.record().code, 0).unwrap();
+            let exec = |body: &Sealed<'_>| must_ok(Executable::new(&body.record().code, 0));
             let dispatch = exec(&dispatch);
             let memory = exec(&memory);
             let call = exec(&call);
@@ -257,7 +265,7 @@ mod tpde_production {
             let apply: extern "C" fn(extern "C" fn(u64) -> u64, u64) -> u64 = unsafe { call.as_fn() };
             for x in [0u64, 5, 17, 0x1234_5678_9abc_def0, u64::MAX] {
                 let args = [x, 0, 0, 0];
-                let reference = eval::run_in(switch.view(), &[Val::Int(u128::from(x))], FUEL, Global).unwrap();
+                let reference = must_ok(eval::run_in(switch.view(), &[Val::Int(u128::from(x))], FUEL, Global));
                 let Outcome::Returned(values) = reference else { panic!("switch must return") };
                 let Val::Int(expected) = values[0] else { panic!("switch must return i64") };
                 assert_eq!(u128::from(run::call(&dispatch, args)), expected);
@@ -281,7 +289,7 @@ mod tpde_production {
         }));
         #[cfg(target_arch = "aarch64")]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(code, 0).unwrap();
+            let exec = must_ok(blaze_launch_rt::exec::Executable::new(code, 0));
             assert_eq!(run::call(&exec, [0xffff_ffff_8000_0001, 0, 0, 0]), 2);
         }
     }
@@ -301,10 +309,10 @@ mod tpde_production {
             assert!(sealed.record().relocs.is_empty());
             #[cfg(target_arch = "aarch64")]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0).unwrap();
+                let exec = must_ok(blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0));
                 for x in [0u64, 1, (1 << 63) - 1, 1 << 63, u64::MAX] {
                     let args = [Val::Int(u128::from(x)), Val::Int(1)];
-                    let result = eval::run_in(func.view(), &args, FUEL, Global).unwrap();
+                    let result = must_ok(eval::run_in(func.view(), &args, FUEL, Global));
                     let Outcome::Returned(values) = result else { panic!("overflow must return") };
                     let Val::Int(expected) = values[0] else { panic!("expected integer") };
                     assert_eq!(u128::from(run::call(&exec, [x, 1, 0, 0])), expected);
@@ -323,11 +331,11 @@ mod tpde_production {
             assert!(sealed.record().relocs.is_empty());
             #[cfg(target_arch = "aarch64")]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0).unwrap();
+                let exec = must_ok(blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0));
                 // SAFETY: the sealed C memmove fixture takes two pointers and returns dst.
                 let mv: unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8 = unsafe { exec.as_fn() };
                 for (dst, src) in [(2, 1), (1, 2), (1, 1)] {
-                    let mut bytes: [u8; 67] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+                    let mut bytes: [u8; 67] = core::array::from_fn(|i| must_ok(u8::try_from(i)));
                     let mut expected = bytes;
                     expected.copy_within(src..src + usize::from(len), dst);
                     let base = bytes.as_mut_ptr();
@@ -353,7 +361,7 @@ mod tpde_production {
             } else {
                 b.trap(37);
             }
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
             let sealed = streamed(func.view(), machine(blaze_tier::Os::Linux), CallMode::DirectBl);
             let record = sealed.record();
             let code = if unreachable { crate::pass::BRK_UNREACHABLE } else { 37 };
@@ -361,7 +369,7 @@ mod tpde_production {
             assert_eq!(record.traps.len(), usize::from(unreachable));
             if unreachable {
                 assert_eq!(record.traps[0].site, Some((0, 0)));
-                assert_eq!(usize::try_from(record.traps[0].at).unwrap() + 4, record.code.len());
+                assert_eq!(must_ok(usize::try_from(record.traps[0].at)) + 4, record.code.len());
             }
         }
     }
@@ -382,7 +390,7 @@ mod tpde_production {
         b.ret(&[result]);
         b.begin(invalid);
         b.unreachable();
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let sealed = streamed(func.view(), machine(blaze_tier::Os::Linux), CallMode::GotSlot);
         let record = sealed.record();
         assert_eq!(record.traps.len(), 1);
@@ -429,7 +437,7 @@ mod tpde_production {
             b.store(Flags::NONE, part, out, off, MemAttrs::aligned(3));
         }
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let target = machine(if cfg!(target_os = "macos") { blaze_tier::Os::MacOs } else { blaze_tier::Os::Linux });
         let sealed = streamed(func.view(), target, CallMode::GotSlot);
         assert!(sealed.record().relocs.is_empty());
@@ -443,7 +451,7 @@ mod tpde_production {
             extern "C" fn pack(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> Triple {
                 Triple(a, b | (c << 8) | (d << 16) | (e << 24), f | (g << 8) | (h << 16))
             }
-            let exec = blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0).unwrap();
+            let exec = must_ok(blaze_launch_rt::exec::Executable::new(&sealed.record().code, 0));
             // SAFETY: AAPCS64 passes the 24-byte C result buffer in x8 and inputs in x0/x1.
             let make: extern "C" fn(Callee, u64) -> Triple = unsafe { exec.as_fn() };
             assert_eq!(make(pack, u64::MAX), Triple(u64::MAX, 0x0504_0302, 0x0008_0706));
@@ -464,29 +472,29 @@ mod tpde_production {
         let sealed = streamed(long.view(), target, CallMode::GotSlot);
         assert!(sealed.record().code.len() >= 1536 * 4);
         let sum = sum_func();
-        let verified = blaze_lir::verify(sum.view()).unwrap();
+        let verified = must_ok(blaze_lir::verify(sum.view()));
         let abi = crate::OptRecordAbiOpts::for_machine_fast(target);
         let before = tpde_stream_stats();
-        let attempt = crate::opt::try_tpde_stream_a64(
+        let attempt = must_ok(crate::opt::try_tpde_stream_a64(
             verified, &Symbols, abi, CallMode::GotSlot, Alloc::global(),
-        ).unwrap();
+        ));
         assert!(attempt.is_none());
         assert!(tpde_stream_stats().incompatible_options > before.incompatible_options);
-        let (body, stats) = emit_with_opt_tier(
+        let (body, stats) = must_ok(emit_with_opt_tier(
             verified, &Symbols, target, OptTier::FastDev, CallMode::DirectBl, Alloc::global(),
-        ).unwrap();
+        ));
         assert!(stats.tpde_stream);
-        assert!(body.unwind_frame.unwrap().x_pairs != 0);
+        assert!(must_some(body.unwind_frame).x_pairs != 0);
     }
 
     #[test]
     fn unsupported_fp_falls_back_and_hot_tiers_skip_streaming() {
         let float = one(&[Ty::F64, Ty::F64], Ty::F64, |b, v| b.binary(Op::Fadd, Flags::NONE, v[0], v[1]));
         assert!(!crate::tpde_a64::supports_tpde_stream(float.view()));
-        let compile = |view, tier| emit_with_opt_tier(
-            blaze_lir::verify(view).unwrap(), &Symbols, machine(blaze_tier::Os::Linux),
+        let compile = |view, tier| must_ok(emit_with_opt_tier(
+            must_ok(blaze_lir::verify(view)), &Symbols, machine(blaze_tier::Os::Linux),
             tier, CallMode::GotSlot, Alloc::global(),
-        ).unwrap();
+        ));
         let before = tpde_stream_stats();
         let (body, stats) = compile(float.view(), OptTier::FastDev);
         assert!(!stats.tpde_stream);
@@ -494,7 +502,7 @@ mod tpde_production {
         assert!(!body.code.is_empty());
         #[cfg(target_arch = "aarch64")]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&body.code, 0).unwrap();
+            let exec = must_ok(blaze_launch_rt::exec::Executable::new(&body.code, 0));
             // SAFETY: verified C ABI (f64, f64) -> f64 with no external references.
             let add: extern "C" fn(f64, f64) -> f64 = unsafe { exec.as_fn() };
             assert_eq!(add(1.5, 2.75), 4.25);
@@ -540,7 +548,7 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
     let next = b.ptr_add(Flags::NONE, ptr, offset);
     b.store(Flags::NONE, tag, next, 16, MemAttrs::aligned(3));
     b.ret(&[value]);
-    let deref = b.finish_checked().unwrap();
+    let deref = must_ok(b.finish_checked());
 
     let mut b = Builder::<_, Full>::new_in(64, alloc);
     let sig = b.sig(
@@ -565,7 +573,7 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
     let result = b.convert(Op::Zext, Flags::NONE, Ty::I64, same);
     let result = b.binary(Op::Add, Flags::NONE, result, value);
     b.ret(&[result]);
-    let compare = b.finish_checked().unwrap();
+    let compare = must_ok(b.finish_checked());
 
     let machine = Machine {
         arch: crate::Arch::Arm64,
@@ -576,18 +584,18 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
     assert!(crate::tpde_a64::supports_tpde_stream(compare.view()));
     let count = |code: &[u8], encoding| {
         code.chunks_exact(4).filter(|word| {
-            u32::from_le_bytes((*word).try_into().unwrap()) & !0x3ff == encoding
+            u32::from_le_bytes(must_ok((*word).try_into())) & !0x3ff == encoding
         }).count()
     };
-    let deref = blaze_lir::verify(deref.view()).unwrap();
-    let compare = blaze_lir::verify(compare.view()).unwrap();
+    let deref = must_ok(blaze_lir::verify(deref.view()));
+    let compare = must_ok(blaze_lir::verify(compare.view()));
     let profiled = |func, profile| {
-        emit_opt_record_with_profile(func, &Nameless, &RoutinePlaces::NONE, machine, profile, &[], alloc).unwrap().0
+        must_ok(emit_opt_record_with_profile(func, &Nameless, &RoutinePlaces::NONE, machine, profile, &[], alloc)).0
     };
     let tpde = |func| {
-        crate::opt::misel::emit_tpde_stream_a64(func, &Nameless, machine, crate::CallMode::GotSlot, alloc).unwrap().0
+        must_ok(crate::opt::misel::emit_tpde_stream_a64(func, &Nameless, machine, crate::CallMode::GotSlot, alloc)).0
     };
-    let cell = |func| crate::emit_record(func, &Nameless, &RoutinePlaces::NONE, ISA, alloc).unwrap().0;
+    let cell = |func| must_ok(crate::emit_record(func, &Nameless, &RoutinePlaces::NONE, ISA, alloc)).0;
     for (tier, deref, compare) in [
         ("TPDE", tpde(deref), tpde(compare)),
         ("Fast", profiled(deref, EmitProfile::Fast), profiled(compare, EmitProfile::Fast)),
@@ -600,8 +608,8 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
         assert_eq!(count(&deref.code, enc::lsr_imm(0, 0, 56)), 1, "{tier} LSR");
         assert_eq!(count(&deref.code, enc::and_imm(0, 0, 1, 0, 55)), 0, "{tier} dereference mask");
         assert_eq!(count(&compare.code, enc::and_imm(0, 0, 1, 0, 55)), 1, "{tier} comparison mask");
-        let deref = Executable::new(&deref.code, 0).unwrap();
-        let compare = Executable::new(&compare.code, 0).unwrap();
+        let deref = must_ok(Executable::new(&deref.code, 0));
+        let compare = must_ok(Executable::new(&compare.code, 0));
         // SAFETY: these are the verified AAPCS64 bodies above, with no external relocations.
         // Both pointer and integer arguments occupy one 64-bit AAPCS64 general register.
         let deref: unsafe extern "C" fn(u64) -> u64 = unsafe { deref.as_fn() };
@@ -613,7 +621,7 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
         assert_eq!(unsafe { deref(tagged) }, 42);
         assert_eq!(words, [42, 17]);
         let mut out = core::ptr::null();
-        let tag_offset = usize::try_from(tagged).unwrap().wrapping_sub(base.addr());
+        let tag_offset = must_ok(usize::try_from(tagged)).wrapping_sub(base.addr());
         let tagged_ptr = base.cast::<u8>().wrapping_add(tag_offset).cast::<u64>().cast_const();
         // SAFETY: the untagged first word is readable and out is writable. The second
         // argument is only compared, so the null control is valid.
@@ -658,7 +666,7 @@ fn func_addr(via: Via) -> Option<EmitError> {
     b.begin(entry);
     let at = b.func_addr(callee);
     b.ret(&[at]);
-    let func = b.finish_checked().expect("a hand-built function builds");
+    let func = must_ok_msg(b.finish_checked(), "a hand-built function builds");
     emitted(func.view(), &[via]).err()
 }
 
@@ -673,7 +681,7 @@ pub(crate) fn emitted(view: View<'_>, via: &[Via]) -> Result<Code<Global>, EmitE
 
 pub(crate) fn emitted_for(view: View<'_>, via: &[Via], isa: Isa) -> Result<Code<Global>, EmitError> {
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(view).expect("the test's function is LIR"), via, isa, &mut code)?;
+    emit(must_ok_msg(blaze_lir::verify(view), "the test's function is LIR"), via, isa, &mut code)?;
     // Every function the tests emit is also built as a code record and checked: no literal
     // word left, a round trip, equal bytes twice (record_tests.rs).
     #[cfg(target_arch = "aarch64")]
@@ -712,17 +720,17 @@ pub(crate) fn one(
     let values: Vec<Value> = params.iter().map(|&ty| b.param(ty)).collect();
     let value = body(&mut b, &values);
     b.ret(&[value]);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 /// Expose a live address for a JIT argument or relocation.
 pub(crate) fn addr_u64<T>(ptr: *const T) -> u64 {
-    u64::try_from(ptr.expose_provenance()).expect("64-bit address")
+    must_ok_msg(u64::try_from(ptr.expose_provenance()), "64-bit address")
 }
 
 /// The low machine word of an evaluator integer, including negative bit patterns.
 pub(crate) fn low_u64(v: u128) -> u64 {
-    u64::try_from(v & u128::from(u64::MAX)).unwrap()
+    must_ok(u64::try_from(v & u128::from(u64::MAX)))
 }
 
 pub(crate) const fn mask(bits: u32) -> u64 {
@@ -739,6 +747,7 @@ pub(crate) mod run {
     use blaze_launch_rt::exec::Executable;
 
     use crate::{Code, Fixup, RelocTo};
+    use crate::test_support::{must_ok, must_ok_msg};
 
     /// `code` placed, each literal word filled by `fill`.
     pub(crate) fn place(code: &Code<Global>, fill: impl Fn(Fixup) -> u64) -> Executable {
@@ -752,19 +761,26 @@ pub(crate) mod run {
         fill: impl Fn(Fixup) -> u64,
         reloc: impl Fn(RelocTo) -> u64,
     ) -> Executable {
-        Executable::written(code.bytes.len(), 0, |out, _| {
+        must_ok_msg(Executable::written(code.bytes.len(), 0, |out, _| {
             let base = crate::tests::addr_u64(out.as_ptr());
             out.copy_from_slice(&code.bytes);
             for &fixup in code.fixups.iter() {
-                let at = usize::try_from(fixup.at).unwrap();
+                let at = must_ok(usize::try_from(fixup.at));
                 out[at..at + 8].copy_from_slice(&fill(fixup).to_le_bytes());
             }
             for r in code.relocs.iter() {
                 let to = match r.to {
                     RelocTo::Code(off) => base + u64::from(off),
-                    other => reloc(other),
+                    other @ (RelocTo::Static(_)
+                        | RelocTo::Vtable(_)
+                        | RelocTo::Func(_)
+                        | RelocTo::SlotStub(_)
+                        | RelocTo::Routine(_)
+                        | RelocTo::TlsDesc
+                        | RelocTo::TlsGetter
+                        | RelocTo::TlsIndex(_)) => reloc(other),
                 };
-                let at = usize::try_from(r.at).unwrap();
+                let at = must_ok(usize::try_from(r.at));
                 out[at..at + 8].copy_from_slice(&to.wrapping_add_signed(r.addend).to_le_bytes());
             }
         })
@@ -774,8 +790,7 @@ pub(crate) mod run {
             let align = 1u64 << code.align;
             assert_eq!(exec.code_address() % align, 0, "the code placed off the 2^{} it asks", code.align);
             exec
-        })
-        .expect("the code maps")
+        }), "the code maps")
     }
 
     /// Exercise AAPCS64 register bits directly. Fixtures vary in arity and width, and
@@ -808,11 +823,13 @@ pub(crate) mod run {
 pub(crate) fn both(func: &Func<Global>, args: &[u128], garbage: u64) -> Option<(u64, u64)> {
     let view = func.view();
     let vals: Vec<Val> = args.iter().map(|&it| Val::Int(it)).collect();
-    let reference = eval::run_in(view, &vals, FUEL, Global).expect("the evaluator runs it");
+    let reference = must_ok_msg(eval::run_in(view, &vals, FUEL, Global), "the evaluator runs it");
     let want = match reference {
         Outcome::Returned(values) => match values.first() {
             Some(Val::Int(it)) => low_u64(*it),
-            other => panic!("a return the tests do not compare: {other:?}"),
+            other @ (Some(Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }) | None) => {
+                panic!("a return the tests do not compare: {other:?}")
+            }
         },
         Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel => return None,
     };
@@ -821,7 +838,7 @@ pub(crate) fn both(func: &Func<Global>, args: &[u128], garbage: u64) -> Option<(
     let entry = view.params(Block(0));
     let mut machine = [0u64; 4];
     for (at, (inst, &arg)) in entry.zip(args).enumerate() {
-        let bits = view.ty(Value(u32::try_from(inst).unwrap())).bits(64);
+        let bits = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
         machine[at] = low_u64(arg) | (garbage & !mask(bits));
     }
     let ret_bits = view.sig(blaze_lir::func::SigId(view.head.sig)).rets[0].ty;
@@ -935,8 +952,8 @@ fn uninit_emits_nothing() {
         let one = b.iconst(Ty::I64, 1);
         b.binary(Op::Add, Flags::NONE, v[0], one)
     });
-    let a = emitted(with.view(), &[]).expect("uninit emits");
-    let b = emitted(without.view(), &[]).expect("emits");
+    let a = must_ok_msg(emitted(with.view(), &[]), "uninit emits");
+    let b = must_ok_msg(emitted(without.view(), &[]), "emits");
     // The frame differs by the two cells only: compare the code after the prologue's size.
     assert_eq!(a.bytes.len(), b.bytes.len(), "no instruction for either `uninit`");
     let exec = run::place(&a, |_| unreachable!("no literal words"));
@@ -951,7 +968,7 @@ fn a_loop_sums() {
     for n in [0u128, 1, 2, 10, 1000] {
         agrees(&func, &[n]);
     }
-    let code = emitted(func.view(), &[]).expect("emits");
+    let code = must_ok_msg(emitted(func.view(), &[]), "emits");
     let exec = run::place(&code, |_| unreachable!());
     assert_eq!(run::call(&exec, [100, 0, 0, 0]), 5050);
 }
@@ -963,7 +980,7 @@ fn a_loop_sums() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn the_cell_baseline_against_registers() {
-    let code = emitted(sum_func().view(), &[]).expect("emits");
+    let code = must_ok_msg(emitted(sum_func().view(), &[]), "emits");
     let exec = run::place(&code, |_| unreachable!());
     let n: u64 = 100_000_000;
     let floor = |n: u64| -> u64 {
@@ -991,7 +1008,7 @@ fn the_cell_baseline_against_registers() {
     let (cells, cells_ns) = time(&|| run::call(&exec, [core::hint::black_box(n), 0, 0, 0]));
     let (regs, regs_ns) = time(&|| floor(core::hint::black_box(n)));
     assert_eq!(cells, regs);
-    let iterations = f64::from(u32::try_from(n).unwrap());
+    let iterations = f64::from(must_ok(u32::try_from(n)));
     println!(
         "cell baseline: sum({n}) code {} bytes ({} instructions); cells {:.3} ns/iter, registers {:.3} ns/iter, ratio {:.2}",
         code.bytes.len(),
@@ -1030,7 +1047,7 @@ pub(crate) fn sum_func() -> Func<Global> {
     b.begin(exit);
     let out = b.param(Ty::I64);
     b.ret(&[out]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 /// A loop whose back edge swaps its parameters: the arguments are all read before any
@@ -1059,7 +1076,7 @@ fn a_back_edge_swaps_its_parameters() {
     b.begin(exit);
     let out = b.param(Ty::I32);
     b.ret(&[out]);
-    let func = b.finish_checked().expect("builds");
+    let func = must_ok_msg(b.finish_checked(), "builds");
     for (x, y, n) in [(1u128, 2u128, 0u128), (1, 2, 1), (1, 2, 2), (5, 1000, 7), (0xffff_ffff, 3, 255)] {
         agrees(&func, &[x, y, n]);
     }
@@ -1100,7 +1117,7 @@ fn a_switch_picks_its_case() {
         b.begin(blocks[4]);
         let value = b.iconst(Ty::I64, 40);
         b.ret(&[value]);
-        let func = b.finish_checked().expect("builds");
+        let func = must_ok_msg(b.finish_checked(), "builds");
         for x in [0u128, 5, big, 1, 6, 4096] {
             agrees(&func, &[x & u128::from(mask(ty.bits(64)))]);
         }
@@ -1167,8 +1184,8 @@ fn data_addr_reads_its_data() {
     let other = b.load(Ty::I8, Flags::NONE, other, 31, MemAttrs::default());
     let sum = b.binary(Op::Add, Flags::NONE, byte, other);
     b.ret(&[sum]);
-    let func = b.finish_checked().expect("builds");
-    let code = emitted(func.view(), &[]).expect("emits");
+    let func = must_ok_msg(b.finish_checked(), "builds");
+    let code = must_ok_msg(emitted(func.view(), &[]), "emits");
     let exec = run::place(&code, |_| unreachable!());
     for (i, want) in [(0u64, 0x12u64), (3, 0x0f), (4, 0x1a)] {
         assert_eq!(run::call(&exec, [i, 0, 0, 0]) & 0xff, want, "byte {i}");
@@ -1204,7 +1221,7 @@ fn a_slot_aligned_past_the_stack() {
         let at = b.slot_addr(slot);
         b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, at)
     });
-    let code = emitted(func.view(), &[]).expect("emits");
+    let code = must_ok_msg(emitted(func.view(), &[]), "emits");
     let exec = run::place(&code, |_| unreachable!());
     for _ in 0..3 {
         assert_eq!(run::call(&exec, [0; 4]) % 64, 0);
@@ -1227,7 +1244,7 @@ pub(crate) fn callee() -> Func<Global> {
     let c = b.convert(Op::Sext, Flags::NONE, Ty::I32, c);
     let out = b.binary(Op::Add, Flags::NONE, a3, c);
     b.ret(&[out]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 /// `caller(x: i32, y: i8) -> i32 = callee(x, y) + 1`, the callee at place 0; returns `ret`.
@@ -1245,20 +1262,20 @@ pub(crate) fn caller_of(ret: Ty) -> (Func<Global>, ()) {
     let one_ = b.iconst(Ty::I32, 1);
     let out = b.binary(Op::Add, Flags::NONE, got, one_);
     b.ret(&[out]);
-    (b.finish_checked().expect("builds"), ())
+    (must_ok_msg(b.finish_checked(), "builds"), ())
 }
 
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn calls_through_an_address_and_a_slot() {
-    let callee_code = emitted(callee().view(), &[]).expect("the callee emits");
+    let callee_code = must_ok_msg(emitted(callee().view(), &[]), "the callee emits");
     let callee_exec = run::place(&callee_code, |_| unreachable!());
     let callee_at = callee_exec.code_address();
     let (caller, ()) = caller_of(Ty::I32);
     let want = |x: u32, y: u8| (x.wrapping_mul(3).wrapping_add(i32::from(y.cast_signed()).cast_unsigned())).wrapping_add(1);
     let cases = [(5u32, 2u8), (5, 0xfe), (0xffff_ffff, 0x80), (1000, 0x7f)];
 
-    let direct = emitted(caller.view(), &[Via::Address]).expect("the caller emits");
+    let direct = must_ok_msg(emitted(caller.view(), &[Via::Address]), "the caller emits");
     assert_eq!(direct.fixups.len(), 1);
     assert_eq!(direct.fixups[0].place, 0);
     assert_eq!(direct.fixups[0].at % 8, 0);
@@ -1270,7 +1287,7 @@ fn calls_through_an_address_and_a_slot() {
 
     let slot_word = Box::new_in(callee_at, Global);
     let slot_at = addr_u64(&raw const *slot_word);
-    let through_slot = emitted(caller.view(), &[Via::Slot]).expect("the caller emits");
+    let through_slot = must_ok_msg(emitted(caller.view(), &[Via::Slot]), "the caller emits");
     let exec = run::place(&through_slot, |_| slot_at);
     for (x, y) in cases {
         let got = blaze_own::low_u32(run::call(&exec, [u64::from(x), u64::from(y), 0, 0]));
@@ -1287,8 +1304,8 @@ fn calls_through_an_address_and_a_slot() {
     b.begin(entry);
     let at = b.func_addr(reference);
     b.ret(&[at]);
-    let func = b.finish_checked().expect("builds");
-    let code = emitted(func.view(), &[Via::Address]).expect("emits");
+    let func = must_ok_msg(b.finish_checked(), "builds");
+    let code = must_ok_msg(emitted(func.view(), &[Via::Address]), "emits");
     let exec = run::place(&code, |_| callee_at);
     assert_eq!(run::call(&exec, [0; 4]), callee_at);
 }
@@ -1312,7 +1329,7 @@ fn trapping(which: &str) -> (Func<Global>, [u64; 4]) {
             let entry = b.create_block(BlockKind::Normal);
             b.begin(entry);
             b.trap(3);
-            (b.finish_checked().expect("builds"), [0; 4])
+            (must_ok_msg(b.finish_checked(), "builds"), [0; 4])
         }
         _ => panic!("no trapping case {which}"),
     }
@@ -1329,32 +1346,31 @@ fn traps_stop_with_sigtrap() {
 
     if let Ok(which) = std::env::var(TRAP_CHILD) {
         let (func, args) = trapping(&which);
-        let code = emitted(func.view(), &[]).expect("emits");
+        let code = must_ok_msg(emitted(func.view(), &[]), "emits");
         let exec = run::place(&code, |_| unreachable!());
         run::call(&exec, args);
         panic!("{which} returned instead of trapping");
     }
-    let exe = std::env::current_exe().expect("the test binary's path");
+    let exe = must_ok_msg(std::env::current_exe(), "the test binary's path");
     for which in TRAPS {
         let (func, args) = trapping(which);
         let view = func.view();
         let vals: Vec<Val> = view
             .params(Block(0))
             .zip(args)
-            .map(|(inst, it)| Val::Int(u128::from(it & mask(view.ty(Value(u32::try_from(inst).unwrap())).bits(64)))))
+            .map(|(inst, it)| Val::Int(u128::from(it & mask(view.ty(Value(must_ok(u32::try_from(inst)))).bits(64)))))
             .collect();
-        let reference = eval::run_in(func.view(), &vals, FUEL, Global).expect("the evaluator runs it");
+        let reference = must_ok_msg(eval::run_in(func.view(), &vals, FUEL, Global), "the evaluator runs it");
         assert!(matches!(reference, Outcome::Trapped(_)), "{which}: the evaluator says {reference:?}");
-        let mut child = Command::new(&exe)
+        let mut child = must_ok_msg(Command::new(&exe)
             .args(["--exact", "tests::traps_stop_with_sigtrap", "--test-threads=1"])
             .env(TRAP_CHILD, which)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .expect("the child starts");
+            .spawn(), "the child starts");
         let deadline = Instant::now() + Duration::from_secs(60);
         let status = loop {
-            if let Some(status) = child.try_wait().expect("the child is waited on") {
+            if let Some(status) = must_ok_msg(child.try_wait(), "the child is waited on") {
                 break status;
             }
             if Instant::now() > deadline {
@@ -1386,7 +1402,9 @@ fn machine_agrees(tape: &blaze_sim::Tape) -> Result<(), blaze_sim::Broke> {
     let want = match reference {
         Outcome::Returned(values) => match values.first() {
             Some(Val::Int(it)) => low_u64(*it),
-            other => return Err(Broke::Harness(format!("a return of other than an integer: {other:?}"))),
+            other @ (Some(Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }) | None) => {
+                return Err(Broke::Harness(format!("a return of other than an integer: {other:?}")));
+            }
         },
         // A trap stops this process; traps are run in a child (`traps_stop_with_sigtrap`).
         Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel => return Ok(()),
@@ -1395,7 +1413,7 @@ fn machine_agrees(tape: &blaze_sim::Tape) -> Result<(), blaze_sim::Broke> {
     let mut machine = [0u64; 4];
     for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
         let Val::Int(bits) = *arg else { return Err(Broke::Harness("a pointer argument".to_owned())) };
-        let width = view.ty(Value(u32::try_from(inst).unwrap())).bits(64);
+        let width = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
         machine[at] = low_u64(bits) | (garbage & !mask(width));
     }
     let exec = run::place(&code, |_| unreachable!("no literal words"));

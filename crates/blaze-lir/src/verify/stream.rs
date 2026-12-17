@@ -791,7 +791,12 @@ mod tests {
     use crate::flags::{AtomicRmw, Ordering};
     use crate::func::{LirTables, RefKind};
 
-    use super::*;
+    use super::{
+        AsmOperandKind, AsmOperandRec, AsmRec, BlockKind, CompoundRec, Conv, Flags, Head,
+        IntrinsicRec, Op, ParamRec, RefRec, Result, SIG_CHANGED, SigRec, SlotRec, StreamVerifier,
+        Ty, Value,
+    };
+    use crate::tests::{must_err, must_ok, must_some};
 
     #[test]
     fn stream_checks_constant_dyn_alloca_alignment() {
@@ -815,9 +820,9 @@ mod tests {
             verifier.push_op(Value(3), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &view);
             let result = verifier.finish(&view);
             if valid {
-                result.unwrap();
+                must_ok(result);
             } else {
-                assert_eq!(result.unwrap_err().rule, "a constant dyn_alloca alignment that is not a power of two");
+                assert_eq!(must_err(result).rule, "a constant dyn_alloca alignment that is not a power of two");
             }
         }
     }
@@ -825,7 +830,7 @@ mod tests {
     #[test]
     fn stream_checks_direct_atomic_slot_size_and_alignment() {
         let relaxed = Flags::NONE.with_ordering(Ordering::Relaxed);
-        let pair = Ty::compound(0).unwrap();
+        let pair = must_some(Ty::compound(0));
         let ops: &[(Op, Ty, Flags, &[u32])] = &[
             (Op::AtomicLoad, Ty::I64, relaxed, &[]),
             (Op::AtomicStore, Ty::NONE, relaxed, &[1, 0]),
@@ -849,9 +854,9 @@ mod tests {
                 verifier.push_op(Value(3), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &view);
                 let result = verifier.finish(&view);
                 if valid {
-                    result.unwrap();
+                    must_ok(result);
                 } else {
-                    assert_eq!(result.unwrap_err().rule, "an atomic access wider than its slot or its alignment");
+                    assert_eq!(must_err(result).rule, "an atomic access wider than its slot or its alignment");
                 }
             }
         }
@@ -883,7 +888,7 @@ mod tests {
                 tables.refs[0].kind = RefKind::Static.to_word();
             }
             assert_eq!(
-                verifier.finish(&tables.view()).unwrap_err().rule,
+                must_err(verifier.finish(&tables.view())).rule,
                 "reference table changed after entry",
             );
         }
@@ -911,7 +916,7 @@ mod tests {
             );
             tables.sigs[1].params = 1;
             tables.sig_params[0].ty = Ty::I32.0;
-            assert_eq!(verifier.finish(&tables.view()).unwrap_err().rule, SIG_CHANGED);
+            assert_eq!(must_err(verifier.finish(&tables.view())).rule, SIG_CHANGED);
         }
     }
 
@@ -955,7 +960,7 @@ mod tests {
                 if !temporary {
                     change(&mut tables);
                 }
-                let rule = verifier.finish(&tables.view()).unwrap_err().rule;
+                let rule = must_err(verifier.finish(&tables.view())).rule;
                 assert!(rule.starts_with(if intrinsic { "intrinsic" } else { "assembly" }));
             }
         }
@@ -980,7 +985,7 @@ mod tests {
                 tables.sig_params[0].ty = Ty::I64.0;
             }
             assert_eq!(
-                verifier.finish(&tables.view()).unwrap_err().rule,
+                must_err(verifier.finish(&tables.view())).rule,
                 "signature tables changed after entry",
             );
         }
@@ -1016,19 +1021,19 @@ mod tests {
     fn stream_verifies_types_edges_and_cross_block_uses() {
         assert!(branch(Value(1), Ty::I32, Ty::I32, 0).is_ok());
         assert_eq!(
-            branch(Value(1), Ty::I16, Ty::I32, 0).unwrap_err().rule,
+            must_err(branch(Value(1), Ty::I16, Ty::I32, 0)).rule,
             "an integer operand not of its result's type",
         );
         assert_eq!(
-            branch(Value(1), Ty::I32, Ty::I16, 0).unwrap_err().rule,
+            must_err(branch(Value(1), Ty::I32, Ty::I16, 0)).rule,
             "arguments that are not their block's parameters",
         );
         assert_eq!(
-            branch(Value(3), Ty::I32, Ty::I32, 0).unwrap_err().rule,
+            must_err(branch(Value(3), Ty::I32, Ty::I32, 0)).rule,
             "a use its value does not dominate",
         );
         assert_eq!(
-            branch(Value(1), Ty::I32, Ty::I32, 1).unwrap_err().rule,
+            must_err(branch(Value(1), Ty::I32, Ty::I32, 1)).rule,
             "a `data` word where its operation has no operand",
         );
     }

@@ -220,7 +220,10 @@ fn tables(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
     for (r, rec) in view.refs.iter().enumerate() {
         match RefKind::from_word(rec.kind) {
             Some(RefKind::Data) => writeln!(out, "ref ref{r} = data d{}", rec.place)?,
-            kind => writeln!(out, "ref ref{r} = {} {}", kind.map_or("?", RefKind::name), rec.place)?,
+            Some(kind @ (RefKind::Func | RefKind::Static | RefKind::Tls | RefKind::Vtable)) => {
+                writeln!(out, "ref ref{r} = {} {}", kind.name(), rec.place)?;
+            }
+            None => writeln!(out, "ref ref{r} = ? {}", rec.place)?,
         }
     }
     for (r, rec) in view.datas.iter().enumerate() {
@@ -477,7 +480,7 @@ impl fmt::Display for Printed<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{String, Ty, fmt, instruction, write};
     use crate::func::{CompoundRec, Func, Head};
 
     #[test]

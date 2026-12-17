@@ -849,12 +849,21 @@ pub fn decode_debug_line<'r: 'a, 'a>(
 }
 
 #[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected test failure: {error:?}"),
+    }
+}
+
+#[cfg(test)]
 #[path = "dwarf_tests.rs"]
 mod tests;
 
 #[cfg(test)]
 mod decoder_tests {
-    use super::*;
+    use super::{DwarfError, LebError, State, decode_debug_line, must_ok};
     use blaze_mem::{Frame, Tag};
 
     // Independent DWARF32 fixture with no directories and one file.
@@ -865,18 +874,18 @@ mod decoder_tests {
     ];
 
     fn decode(program: &[u8]) -> Result<(), DwarfError> {
-        let frame = Frame::new(Tag::Other).unwrap();
+        let frame = must_ok(Frame::new(Tag::Other));
         let mut bytes = [0; 80];
         let end = UNIT.len() + program.len();
         bytes[..UNIT.len()].copy_from_slice(&UNIT);
         bytes[UNIT.len()..end].copy_from_slice(program);
-        bytes[0] = u8::try_from(end - 4).unwrap();
+        bytes[0] = must_ok(u8::try_from(end - 4));
         decode_debug_line(&bytes[..end], frame.arena().bump()).map(drop)
     }
 
     #[test]
     fn rejects_bad_unit_and_prologue_boundaries() {
-        let frame = Frame::new(Tag::Other).unwrap();
+        let frame = must_ok(Frame::new(Tag::Other));
         let bump = frame.arena().bump();
         for (at, value) in [
             (0, 32), (4, 5), (6, 26), (6, 24), (10, 0), (11, 0), (12, 2),
@@ -907,7 +916,7 @@ mod decoder_tests {
 
     #[test]
     fn skips_only_complete_unknown_standard_operands() {
-        let frame = Frame::new(Tag::Other).unwrap();
+        let frame = must_ok(Frame::new(Tag::Other));
         let bump = frame.arena().bump();
         let mut bytes = [0; 39];
         bytes[..28].copy_from_slice(&UNIT[..28]);
@@ -938,7 +947,7 @@ mod decoder_tests {
             0, 9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
         ]), Err(DwarfError::Invalid("inconsistent DWARF address size")));
         let mut state = State::new(true);
-        state.advance_line(i64::MIN).unwrap();
+        must_ok(state.advance_line(i64::MIN));
         assert!(state.advance_line(-2).is_err());
         state.address = u64::MAX;
         assert!(state.advance_bytes(1).is_err());

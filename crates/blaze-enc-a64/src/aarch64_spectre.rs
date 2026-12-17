@@ -407,7 +407,10 @@ pub fn emit_tenant_store(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        SFI_SLICE_BASE_REG, encode_and_mask_pht_load, encode_and_mask_pht_store,
+        encode_ldr_uxtw_base, tenant_reg,
+    };
 
     #[test]
     fn tenant_registers_exclude_pinned_state_and_keep_zero_offsets() {

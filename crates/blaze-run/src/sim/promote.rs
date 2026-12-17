@@ -13,6 +13,7 @@ use std::format;
 
 use blaze_own::{BrandedAlloc, LinearGuard};
 
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
@@ -150,20 +151,20 @@ fn the_oracle_catches_a_slot_promoted_twice() {
 fn admission_is_once_across_pending_refused_and_placed_batches() {
     let heap = blaze_own::testing::heap().alloc();
     let config = PromoteConfig { hot_bytes: u64::MAX, ..HOT };
-    let mut promote = with alloc = heap { Promote::new(3, HeatConfig { bound: 1 }, config).expect("promotion") };
+    let mut promote = with alloc = heap { must_ok(Promote::new(3, HeatConfig { bound: 1 }, config), "promotion") };
     let mut out = GuardedVec::new_in(heap);
     let a = SlotId(0);
     let b = SlotId(1);
-    promote.ready(a, optimized(a), u64::MAX - 1).expect("first");
+    must_ok(promote.ready(a, optimized(a), u64::MAX - 1), "first");
     assert_eq!(promote.ready(a, optimized(a), 1), Err(Error::Twice { slot: a }));
-    promote.place(&mut out).expect("fits");
+    must_ok(promote.place(&mut out), "fits");
     assert_eq!(promote.ready(a, optimized(a), 1), Err(Error::Twice { slot: a }));
     out.clear();
-    promote.ready(b, optimized(b), 1).expect("second");
+    must_ok(promote.ready(b, optimized(b), 1), "second");
     // One byte remains but aligning its start would wrap to offset zero.
     assert_eq!(promote.place(&mut out), Err(Error::HotFull { want: 1, left: 1 }));
     assert_eq!(promote.ready(b, optimized(b), 1), Err(Error::Twice { slot: b }));
-    promote.ready(SlotId(2), optimized(SlotId(2)), u64::MAX).expect("third");
+    must_ok(promote.ready(SlotId(2), optimized(SlotId(2)), u64::MAX), "third");
     assert_eq!(promote.place(&mut out), Err(Error::HotFull { want: u64::MAX, left: 1 }));
     assert!(out.is_empty());
     assert_eq!(promote.used(), u64::MAX - 1);
@@ -177,7 +178,7 @@ fn admission_is_once_across_pending_refused_and_placed_batches() {
 fn a_hot_callee_follows_its_caller_in_the_hot_region() {
     for callee_first in [true, false] {
         let scratch = blaze_own::testing::heap().alloc();
-        let mut promote = with alloc = scratch { Promote::new(4, HeatConfig { bound: 1 }, HOT).expect("a promotion") };
+        let mut promote = with alloc = scratch { must_ok(Promote::new(4, HeatConfig { bound: 1 }, HOT), "a promotion") };
         let mut hot: GuardedVec<'_, SlotId> = GuardedVec::new_in(scratch);
         let rows = [
             SlotSamples { slot: SlotId(0), samples: 10 },
@@ -185,9 +186,9 @@ fn a_hot_callee_follows_its_caller_in_the_hot_region() {
             SlotSamples { slot: SlotId(2), samples: 40 },
         ];
         let edges = [SlotEdge { caller: SlotId(0), callee: SlotId(1), samples: 30 }];
-        promote.sampled(&rows, &edges, &mut hot).expect("sampled");
+        must_ok(promote.sampled(&rows, &edges, &mut hot), "sampled");
         let ready = |promote: &mut Promote<'_>, slot: u32| {
-            promote.ready(SlotId(slot), optimized(SlotId(slot)), 64).expect("ready");
+            must_ok(promote.ready(SlotId(slot), optimized(SlotId(slot)), 64), "ready");
         };
         if callee_first {
             ready(&mut promote, 1);
@@ -199,7 +200,7 @@ fn a_hot_callee_follows_its_caller_in_the_hot_region() {
             ready(&mut promote, 1);
         }
         let mut out: GuardedVec<'_, Placement> = GuardedVec::new_in(scratch);
-        promote.place(&mut out).expect("placed");
+        must_ok(promote.place(&mut out), "placed");
         let order: GuardedVec<'static, u32> = out.iter().map(|it| it.slot.0).collect();
         // Slot 1 (the densest, 50 over 64 bytes) joins its caller 0's cluster (a call of 30 is
         // more than a tenth of 50), which then holds 60 over 128 bytes; slot 2 alone holds 40 over

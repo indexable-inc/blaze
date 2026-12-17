@@ -13,3 +13,12 @@
 pub mod abi;
 pub mod plans;
 pub mod soft_fp_abi;
+
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error: {error:?}"),
+    }
+}

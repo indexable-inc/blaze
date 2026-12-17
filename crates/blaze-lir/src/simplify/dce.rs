@@ -2087,11 +2087,16 @@ pub(crate) fn copy_remapped_checked<A: Allocator>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        EdgeEdit, NONE, ValFixup, apply_source_fixups, apply_val_fixups, copy_remapped_checked,
+        copy_remapped_impl, dead, incoming,
+    };
     use crate::{
+        Flags, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Trap, Val},
         func::{BlockKind, Conv},
+        simplify::{must_ok, to_u32},
     };
 
     #[test]
@@ -2105,8 +2110,8 @@ mod tests {
         let byte = b.load(Ty::I8, Flags::VOLATILE, ptr, 0, crate::builder::MemAttrs::default());
         let _discarded = b.unary(Op::Freeze, Flags::NONE, byte);
         b.ret(&[]);
-        let input = b.finish_checked().expect("valid frozen volatile load");
-        let out = dead(input.view(), TestHeap).expect("dead code elimination");
+        let input = must_ok(b.finish_checked());
+        let out = must_ok(dead(input.view(), TestHeap));
         assert_eq!(out.view(), input.view());
     }
 
@@ -2121,7 +2126,7 @@ mod tests {
         b.jump((exit, &[]));
         b.begin(exit);
         b.ret(&[]);
-        let input = b.finish_checked().expect("valid edge");
+        let input = must_ok(b.finish_checked());
         let view = input.view();
         for index in 0..3 {
             let fail = blaze_own::testing::FailAt::at(TestHeap, index);
@@ -2145,7 +2150,7 @@ mod tests {
         let x = b.param(Ty::I64);
         let y = b.param(Ty::I64);
         b.ret(&[x]);
-        let input = b.finish_checked().expect("valid return");
+        let input = must_ok(b.finish_checked());
         let view = input.view();
         let mut out = view.to_func_in(TestHeap);
         assert!(copy_remapped_checked(&view, view.terminator(entry), &[], None, &mut out).is_err());
@@ -2163,7 +2168,7 @@ mod tests {
             assert!(apply_source_fixups(&mut out, &map, &[(first, 0), (second, 1)], "bad fixup").is_err());
             assert_eq!(out.view(), view);
         }
-        apply_val_fixups(&mut out, &map, &[first], "valid fixup").expect("valid prefix commits");
+        must_ok(apply_val_fixups(&mut out, &map, &[first], "valid fixup"));
         assert_eq!(out.view().extra, &[1, y.0]);
     }
 
@@ -2183,13 +2188,13 @@ mod tests {
         b.ret(&[arg]);
         b.begin(no);
         b.ret(&[flag]);
-        let input = b.finish_checked().expect("valid branch");
+        let input = must_ok(b.finish_checked());
         let view = input.view();
         let mut out = view.to_func_in(TestHeap);
         let start = out.extra.len();
         let scratch = blaze_own::Erased::new(TestHeap);
         let mut sites = super::super::scratch_vec(0, scratch.handle());
-        copy_remapped_impl::<_, core::convert::Infallible>(
+        must_ok(copy_remapped_impl::<_, core::convert::Infallible>(
             &view, view.terminator(entry), &mut out,
             |v, _, _| Ok(v),
             |block, extra, pos| {
@@ -2197,7 +2202,7 @@ mod tests {
                 Ok(NONE)
             },
             EdgeEdit::Keep,
-        ).expect("copy branch");
+        ));
         assert_eq!(sites.as_slice(), &[(yes.0, true, start + 1), (no.0, true, start + 4)]);
         assert_eq!(&out.extra[start..], &[flag.0, NONE, 1, flag.0, NONE, 0]);
     }
@@ -2233,9 +2238,9 @@ mod tests {
         let _d5 = b.binary(Op::Sdiv, Flags::NONE, x, c_neg2);
         let _d6 = b.binary(Op::Srem, Flags::NONE, x, c4);
         b.ret(&[x]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let cleaned = dead(func.view(), alloc).unwrap();
+        let cleaned = must_ok(dead(func.view(), alloc));
         let v = cleaned.view();
         for i in 0..v.len() {
             assert!(
@@ -2244,9 +2249,11 @@ mod tests {
                 v.op(i)
             );
         }
-        match eval::run_in(v, &[Val::Int(42), Val::Int(0)], 10_000, alloc).unwrap() {
+        match must_ok(eval::run_in(v, &[Val::Int(42), Val::Int(0)], 10_000, alloc)) {
             Outcome::Returned(vals) => assert_eq!(vals.as_slice(), &[Val::Int(42)]),
-            other => panic!("expected Returned([42]), got {other:?}"),
+            other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+                panic!("expected Returned([42]), got {other:?}")
+            }
         }
 
         // 2. Dead trapping or runtime-divisor ops MUST be preserved:
@@ -2272,15 +2279,15 @@ mod tests {
             };
             let _dead_div = b.binary(op, Flags::NONE, x, rhs);
             b.ret(&[x]);
-            let f = b.finish_checked().unwrap();
+            let f = must_ok(b.finish_checked());
 
-            let out = dead(f.view(), alloc).unwrap();
+            let out = must_ok(dead(f.view(), alloc));
             let count = (0..out.view().len()).filter(|&i| out.view().op(i) == op).count();
             assert_eq!(count, 1, "expected potentially-trapping dead {op:?} (rhs={rhs_const:?}) preserved");
 
             let args = [Val::Int(u128::from(test_x)), Val::Int(u128::from(test_y))];
-            let before = eval::run_in(f.view(), &args, 10_000, alloc).unwrap();
-            let after = eval::run_in(out.view(), &args, 10_000, alloc).unwrap();
+            let before = must_ok(eval::run_in(f.view(), &args, 10_000, alloc));
+            let after = must_ok(eval::run_in(out.view(), &args, 10_000, alloc));
             assert_eq!(before, after);
             if let Some(trap) = expect_trap {
                 assert_eq!(after, Outcome::<TestHeap>::Trapped(trap));
@@ -2309,8 +2316,8 @@ mod tests {
         let _u1 = bi1.binary(Op::Udiv, Flags::NONE, x1, one1);
         let _s1 = bi1.binary(Op::Sdiv, Flags::NONE, x1, one1);
         bi1.ret(&[x1]);
-        let fi1 = bi1.finish_checked().unwrap();
-        let out_i1 = dead(fi1.view(), alloc).unwrap();
+        let fi1 = must_ok(bi1.finish_checked());
+        let out_i1 = must_ok(dead(fi1.view(), alloc));
         let udiv_cnt = (0..out_i1.view().len()).filter(|&i| out_i1.view().op(i) == Op::Udiv).count();
         let sdiv_cnt = (0..out_i1.view().len()).filter(|&i| out_i1.view().op(i) == Op::Sdiv).count();
         assert_eq!(udiv_cnt, 0, "expected dead `udiv i1 x, 1` removed");

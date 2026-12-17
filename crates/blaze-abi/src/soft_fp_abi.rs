@@ -283,9 +283,9 @@ pub enum ScalarFpLowering {
 }
 
 fn quad_compare(cond: FloatCond) -> ScalarFpLowering {
-    use FloatCond::*;
+    use FloatCond::{False, Oeq, Oge, Ogt, Ole, Olt, One, Ord, True, Ueq, Uge, Ugt, Ule, Ult, Une, Uno};
     use IntCond::{Eq, Ne, Sge, Sgt, Sle, Slt};
-    use SoftFloat::*;
+    use SoftFloat::{EqTf2, GeTf2, GtTf2, LeTf2, LtTf2, UnordTf2};
     let compare = |routine, predicate| CompareHelper { helper: SoftFpHelper::Quad(routine), predicate };
     let (first, and_or_second) = match cond {
         False => return ScalarFpLowering::ConstantComparison(false),
@@ -309,14 +309,21 @@ fn quad_compare(cond: FloatCond) -> ScalarFpLowering {
 }
 
 pub fn legalize_scalar_fp_op(op: Op, src: Ty, dst: Ty, cond: Option<FloatCond>, has_native_fp16: bool) -> ScalarFpLowering {
-    use ScalarFpLowering::*;
-    use SoftFloat::*;
+    use ScalarFpLowering::{Bitwise128, Half, HelperCall, HelperSequence, Native, SaturatingCast, Unsupported};
+    use SoftFloat::{
+        AddTf3, DivTf3, ExtendDfTf2, ExtendHfTf2, ExtendSfTf2, FixTfDi, FixTfTi, FixUnsTfDi,
+        FixUnsTfTi, FloatDiTf, FloatTiTf, FloatUnDiTf, FloatUnTiTf, FmodF128, MulTf3, SubTf3,
+        TruncTfDf2, TruncTfHf2, TruncTfSf2,
+    };
     let quad = |routine| HelperCall(SoftFpHelper::Quad(routine));
     let is_quad = src == Ty::F128 || dst == Ty::F128;
     if !is_quad && src != Ty::F16 && dst != Ty::F16 {
         return Native;
     }
-    use NativeFp16Op::*;
+    use NativeFp16Op::{
+        FabsH, FaddH, FcmpH, FcvtDToH, FcvtHToD, FcvtHToS, FcvtSToH, FdivH, FmulH, FnegH,
+        FsqrtH, FsubH,
+    };
     use SoftFpHelper::{ExtendHfSf2, TruncSfHf2};
     let (native, input, output) = match (op, src, dst) {
         (Op::Fadd, _, _) if is_quad => return quad(AddTf3),
@@ -499,12 +506,18 @@ pub fn plan_soft_fp_function(view: &View<'_>, target: FpAbiTarget, has_native_fp
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AbiLocation, Fp16Lowering, FpAbiTarget, NativeFp16Op, QuadSign, RegWidth,
+        ScalarFpLowering, SoftFpHelper, classify_fp_sig, legalize_scalar_fp_op, plan_soft_fp_function,
+    };
+    use blaze_own::{Alloc, DropWith, LinearGuard};
     use blaze_lir::{
-        Flags,
+        Flags, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
         eval::{Outcome, Val, run_in},
-        func::BlockKind,
+        flags::FloatCond,
+        func::{BlockKind, Conv},
+        legalize::SoftFloat,
     };
 
     fn alloc() -> Alloc<'static> {
@@ -553,7 +566,8 @@ mod tests {
             (FpAbiTarget::SysVAmd64, [7, 6], 8),
         ] {
             let heap = alloc();
-            let sig = with alloc = heap { classify_fp_sig(target, &types, &[Ty::F128]).unwrap() };
+            let Some(sig) = (with alloc = heap { classify_fp_sig(target, &types, &[Ty::F128]) })
+                else { panic!("expected a mixed scalar signature") };
             let mut sig = LinearGuard::new(sig, |sig| sig.drop_with(heap));
             assert_eq!(sig.params[0], AbiLocation::Gpr(gprs[0]));
             assert_eq!(sig.params[3], AbiLocation::Gpr(gprs[1]));
@@ -581,11 +595,11 @@ mod tests {
             legalize_scalar_fp_op(Op::Fadd, Ty::F16, Ty::F16, None, true),
             ScalarFpLowering::Half(Fp16Lowering::Native(NativeFp16Op::FaddH)),
         );
-        let ScalarFpLowering::Half(Fp16Lowering::WidenViaHelpers { input, output }) =
+        let ScalarFpLowering::Half(Fp16Lowering::WidenViaHelpers { input: Some(input), output: Some(output) }) =
             legalize_scalar_fp_op(Op::Fadd, Ty::F16, Ty::F16, None, false)
         else { panic!("half add needs two conversion helpers"); };
-        assert_eq!(input.unwrap().symbol(), "__extendhfsf2");
-        assert_eq!(output.unwrap().symbol(), "__truncsfhf2");
+        assert_eq!(input.symbol(), "__extendhfsf2");
+        assert_eq!(output.symbol(), "__truncsfhf2");
         assert_eq!(
             legalize_scalar_fp_op(Op::Fptrunc, Ty::F64, Ty::F16, None, false),
             ScalarFpLowering::HelperSequence(
@@ -604,12 +618,12 @@ mod tests {
         let single = b.convert(Op::Fpext, Flags::NONE, Ty::F32, half);
         let round_trip = b.convert(Op::Fptrunc, Flags::NONE, Ty::F16, single);
         b.ret(&[round_trip]);
-        let func = b.finish_checked().unwrap();
+        let func = crate::must_ok(b.finish_checked());
         let plan = with alloc = alloc { plan_soft_fp_function(&func.view(), FpAbiTarget::SysVAmd64, false) };
         let plan = LinearGuard::new(plan, |plan| plan.drop_with(alloc));
         assert_eq!(plan.required_symbols.as_slice(), &["__extendhfsf2", "__truncsfhf2"]);
         for bits in [0x3c00, 0x0001, 0x03ff, 0, 0x8000, 0x7c00, 0xfc00, 0x7e01] {
-            let Outcome::Returned(values) = run_in(func.view(), &[Val::Int(bits)], 32, alloc).unwrap()
+            let Outcome::Returned(values) = crate::must_ok(run_in(func.view(), &[Val::Int(bits)], 32, alloc))
                 else { panic!("half conversion failed"); };
             let [Val::Int(got)] = values.as_slice() else { panic!("expected half bits"); };
             if bits == 0x7e01 {
@@ -632,7 +646,7 @@ mod tests {
         let single = b.param(Ty::F32);
         let half = b.convert(Op::Fptrunc, Flags::NONE, Ty::F16, single);
         b.ret(&[half]);
-        let func = b.finish_checked().unwrap();
+        let func = crate::must_ok(b.finish_checked());
         for (single, half) in [
             (0x3300_0000, 0x0000), // Halfway to the smallest subnormal.
             (0x3300_0001, 0x0001),
@@ -643,7 +657,7 @@ mod tests {
             (0x477f_f000, 0x7c00), // Overflow threshold.
             (0xc77f_f000, 0xfc00),
         ] {
-            let Outcome::Returned(values) = run_in(func.view(), &[Val::Int(single)], 32, alloc).unwrap()
+            let Outcome::Returned(values) = crate::must_ok(run_in(func.view(), &[Val::Int(single)], 32, alloc))
                 else { panic!("expected half conversion result"); };
             assert_eq!(values.as_slice(), &[Val::Int(half)], "single bits {single:#x}");
         }
@@ -659,7 +673,8 @@ mod tests {
                 else { panic!("quad arithmetic needs a helper"); };
             assert_eq!(helper.symbol(), symbol);
             let heap = alloc();
-            let sig = with alloc = heap { helper.classify(FpAbiTarget::SysVAmd64).unwrap() };
+            let Some(sig) = (with alloc = heap { helper.classify(FpAbiTarget::SysVAmd64) })
+                else { panic!("expected a quad helper signature") };
             let sig = LinearGuard::new(sig, |sig| sig.drop_with(heap));
             assert_eq!(sig.params.as_slice(), &[
                 AbiLocation::Fp { index: 0, width: RegWidth::Bits128 },

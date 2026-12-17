@@ -24,6 +24,7 @@ use blaze_own::{Alloc, Erased, Inline};
 use blaze_own::cap::Vec as CapVec;
 use blaze_tier::record::{BasicDeclares, Emitted, declare, encoded, place, read, seal};
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use crate::{
     EmitError, Named, Names, Outside, RoutinePlaces, emit_record,
     pass::DATA_ALIGN_PAST,
@@ -81,10 +82,10 @@ fn an_align_64_row_runs_on_64() {
     let row = get(0);
     let at = crate::tests::addr_u64(row);
     assert_eq!(at % 64, 0, "the row at {at:#x}");
-    let offset = at.checked_sub(exec.code_address()).expect("row starts inside the code");
+    let offset = must_some_msg(at.checked_sub(exec.code_address()), "row starts inside the code");
     assert_eq!(offset % 64, 0, "a multiple of 64 from the code's first byte");
-    let code_len = u64::try_from(code.bytes.len()).unwrap();
-    assert!(offset.checked_add(u64::try_from(ROW.len()).unwrap()).is_some_and(|end| end <= code_len));
+    let code_len = must_ok(u64::try_from(code.bytes.len()));
+    assert!(offset.checked_add(must_ok(u64::try_from(ROW.len()))).is_some_and(|end| end <= code_len));
     // SAFETY: the full row was checked inside the initialized, immutable RX mapping.
     // Use the returned pointer directly, without reconstructing it from its address.
     let bytes = unsafe { core::slice::from_raw_parts(row, ROW.len()) };
@@ -97,7 +98,7 @@ fn record_bytes<'a>(
     func: blaze_lir::View<'_>, force: Option<u8>, alloc: Alloc<'a>,
 ) -> blaze_tier::record::RecordBytes<'a> {
     let (mut record, _): (Emitted<'a>, _) =
-        emit_record(blaze_lir::verify(func).expect("the test's function is LIR"), &Nameless, &RoutinePlaces::NONE, ISA, alloc).unwrap_or_else(|e| panic!("the record emits: {e:?}"));
+        emit_record(must_ok_msg(blaze_lir::verify(func), "the test's function is LIR"), &Nameless, &RoutinePlaces::NONE, ISA, alloc).unwrap_or_else(|e| panic!("the record emits: {e:?}"));
     if let Some(align) = force {
         record.code_align = align;
     }
@@ -108,8 +109,8 @@ fn record_bytes<'a>(
 
 /// The offset of `ROW` in `code`, which holds it once.
 fn row_in(code: &[u8]) -> u64 {
-    let at = code.windows(64).position(|w| w == ROW).expect("the row is in the code");
-    u64::try_from(at).unwrap()
+    let at = must_some_msg(code.windows(64).position(|w| w == ROW), "the row is in the code");
+    must_ok(u64::try_from(at))
 }
 
 struct NoWords;
@@ -139,11 +140,11 @@ fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     let mut relro = with alloc = alloc { crate::scratch_vec(CapVec::from_elem(0u8, view.relro().len())) };
     // Placing at 0x10010 (16-aligned, not 64-aligned) must be refused when `code_align == 6`.
     assert!(place(&view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()).is_err());
-    place(&view, Symbol([2; 32]), At { code: 0x10040, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()).expect("64-aligned placement succeeds");
+    must_ok_msg(place(&view, Symbol([2; 32]), At { code: 0x10040, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()), "64-aligned placement succeeds");
     // The control: forced to code_align=4 accepts 16-aligned address and lands the row off 64.
     let forced_bytes = record_bytes(func.view(), Some(4), alloc);
-    let forced_view = read(forced_bytes.as_slice()).expect("reads");
-    place(&forced_view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()).expect("16-aligned accepted under control");
+    let forced_view = must_ok_msg(read(forced_bytes.as_slice()), "reads");
+    must_ok_msg(place(&forced_view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()), "16-aligned accepted under control");
     assert_ne!((0x10010 + offset) % 64, 0, "control lands off 64");
 }
 

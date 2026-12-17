@@ -1752,7 +1752,7 @@ mod tests {
             }
         }
         b.ret(&ret_vals);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     fn build_i64_fn(n_params: usize, n_rets: usize, attrs: FnAttrs) -> Func<Alloc<'static>> {
@@ -1777,9 +1777,9 @@ mod tests {
                 first_val = Some(v);
             }
         }
-        let ret_v = first_val.unwrap();
+        let Some(ret_v) = first_val else { panic!("expected an f64 parameter") };
         b.ret(&[ret_v]);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     fn build_sret_and_i64_fn(size_bytes: u32, n_i64_params: usize) -> Func<Alloc<'static>> {
@@ -1817,7 +1817,7 @@ mod tests {
             b.store(Flags::NONE, x, out_ptr, 0, MemAttrs::aligned(3));
         }
         b.ret(&[]);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     fn build_cold_trap_fn(attrs: FnAttrs) -> Func<Alloc<'static>> {
@@ -1829,7 +1829,7 @@ mod tests {
         b.begin(entry);
         let _code = b.param(Ty::I64);
         b.trap(1);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     fn build_chain_caller_fn(callee_place: u32) -> Func<Alloc<'static>> {
@@ -1848,7 +1848,7 @@ mod tests {
         let x = b.param(Ty::I64);
         let res = b.call(Flags::NONE, callee_ref, sig, &[ctx, x]);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     fn build_chain_leaf_fn() -> Func<Alloc<'static>> {
@@ -1866,7 +1866,7 @@ mod tests {
         let _x = b.param(Ty::I64);
         let loaded = b.load(Ty::I64, Flags::NONE, ctx, 0, MemAttrs::aligned(3));
         b.ret(&[loaded]);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     fn build_sret_fn(size_bytes: u32) -> Func<Alloc<'static>> {
@@ -1885,7 +1885,7 @@ mod tests {
         let x = b.param(Ty::I64);
         b.store(Flags::NONE, x, out_ptr, 0, MemAttrs::aligned(3));
         b.ret(&[]);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     #[test]
@@ -2005,7 +2005,7 @@ mod tests {
         let pair = b.param(Ty::I128);
         let _last = b.param(Ty::I64);
         b.ret(&[pair]);
-        let func = b.finish_checked().unwrap();
+        let func = crate::must_ok(b.finish_checked());
         let mut input = pin_input(&func, &[]);
         input.is_cold = true;
         let out = plan_module_abi(&[input], ZeroAbiOpts::arm64_export(), test_alloc());
@@ -2138,7 +2138,7 @@ mod tests {
             let _call = b.call(Flags::NONE, target, sig, &[args[left], args[right]]);
         }
         b.ret(&[]);
-        b.finish_checked().unwrap()
+        crate::must_ok(b.finish_checked())
     }
 
     #[test]
@@ -2246,7 +2246,7 @@ mod tests {
         );
         with alloc = alloc {
             for target in (1..N).step_by(2) {
-                callers.push((pointer_calls(&[(u32::try_from(target).unwrap(), [1, 0])]), [target]));
+                callers.push((pointer_calls(&[(crate::must_ok(u32::try_from(target)), [1, 0])]), [target]));
             }
         }
         let mut inputs = LinearGuard::new(
@@ -2311,7 +2311,7 @@ mod tests {
             let nul = b.null();
             let res = b.call(Flags::NONE, callee_ref, sig, &[nul, x]);
             b.ret(&[res]);
-            b.finish_checked().unwrap()
+            crate::must_ok(b.finish_checked())
         };
         let f_leaf = build_chain_leaf_fn();
 

@@ -812,7 +812,12 @@ fn emit_batch<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
 
-    use super::*;
+    use super::{
+        Allocator, BlockKind, ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DEFUNC_INVALID_TAG_TRAP,
+        DefuncSite, Flags, Func, Op, RefId, RefKind, Ty, View, defunctionalize,
+        defunctionalize_auto,
+    };
+    use crate::tests::must_ok;
     use crate::{
         body::{Bodies, BodyId, Datum, DatumId, Target},
         builder::{Builder, Full, MemAttrs, Param, Variadic},
@@ -844,7 +849,7 @@ mod tests {
         let prod = b.binary(Op::Mul, Flags::NONE, x, km);
         let res = b.binary(Op::Add, Flags::NONE, prod, ka);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     /// Builds a void closure body `fn(dst: ptr, x: i64) { *dst = x + delta }`.
@@ -865,7 +870,7 @@ mod tests {
         let v = b.binary(Op::Add, Flags::NONE, x, d);
         b.store(Flags::NONE, v, dst, 0, MemAttrs::aligned(3));
         b.ret(&[]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     struct ClosureProg<A: Allocator> {
@@ -927,7 +932,7 @@ mod tests {
         let fp = b.func_addr(r0);
         let call_v = b.call_indirect(Flags::NONE, fp, sig, &[x]);
         b.ret(&[call_v]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
         let prog = ClosureProg {
             refs: [(r0, C0_ID), (RefId(99), C1_ID), (RefId(98), C2_ID), (RefId(97), C3_ID)],
@@ -941,7 +946,7 @@ mod tests {
 
         let cands = [r0];
         let site = DefuncSite::from_callee_set(call_v.0, sig, &cands);
-        let (opt, stats) = defunctionalize(orig.view(), &[site], alloc).unwrap();
+        let (opt, stats) = must_ok(defunctionalize(orig.view(), &[site], alloc));
 
         assert_eq!(stats.sites_devirt_direct, 1);
         assert_eq!(stats.sites_defunctionalized, 0);
@@ -953,11 +958,9 @@ mod tests {
 
         for xv in [0u128, 1, 17, 1000] {
             let before =
-                eval::run_calls_in(orig.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc)
-                    .unwrap();
+                must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
             let after =
-                eval::run_calls_in(opt.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc)
-                    .unwrap();
+                must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
             assert_eq!(before, after);
             assert_eq!(after, Outcome::<TestHeap>::Returned([Val::Int(xv * 3 + 7)].to_vec_in(blaze_own::testing::TestHeap)));
         }
@@ -1021,7 +1024,7 @@ mod tests {
         let final_v = b.binary(Op::Add, Flags::NONE, call_v, one);
         b.ret(&[final_v]);
 
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
         let prog = ClosureProg {
             refs: [(r0, C0_ID), (r1, C1_ID), (r2, C2_ID), (r3, C3_ID)],
             bodies: [
@@ -1034,8 +1037,7 @@ mod tests {
 
         // 1. Automatic closed-set discovery (`defunctionalize_auto`) traces through `Op::Param`!
         let (opt_auto, stats_auto) =
-            defunctionalize_auto(orig.view(), DEFAULT_MAX_AUTO_TARGETS, ClosedDefault::Trap, alloc)
-                .unwrap();
+            must_ok(defunctionalize_auto(orig.view(), DEFAULT_MAX_AUTO_TARGETS, ClosedDefault::Trap, alloc));
         assert_eq!(stats_auto.sites_defunctionalized, 1);
         assert_eq!(stats_auto.indirect_calls_eliminated, 1);
         assert_eq!(stats_auto.direct_calls_emitted, 4);
@@ -1047,7 +1049,7 @@ mod tests {
         let cands4 = [r0, r1, r2, r3];
         let site_last = DefuncSite::from_callee_set(call_v.0, callee_sig, &cands4)
             .with_default_policy(ClosedDefault::LastCandidate);
-        let (opt_last, stats_last) = defunctionalize(orig.view(), &[site_last], alloc).unwrap();
+        let (opt_last, stats_last) = must_ok(defunctionalize(orig.view(), &[site_last], alloc));
         assert_eq!(stats_last.sites_defunctionalized, 1);
         assert_eq!(count_op(opt_last.view(), Op::CallIndirect), 0);
         assert_eq!(count_op(opt_last.view(), Op::Trap), 0);
@@ -1057,13 +1059,11 @@ mod tests {
             for xv in [0u128, 4, 25] {
                 let args = [Val::Int(tag_v), Val::Int(xv)];
                 let before =
-                    eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, alloc).unwrap();
+                    must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, alloc));
                 let after_auto =
-                    eval::run_calls_in(opt_auto.view(), CALLER_ID, &args, FUEL, &prog, alloc)
-                        .unwrap();
+                    must_ok(eval::run_calls_in(opt_auto.view(), CALLER_ID, &args, FUEL, &prog, alloc));
                 let after_last =
-                    eval::run_calls_in(opt_last.view(), CALLER_ID, &args, FUEL, &prog, alloc)
-                        .unwrap();
+                    must_ok(eval::run_calls_in(opt_last.view(), CALLER_ID, &args, FUEL, &prog, alloc));
                 assert_eq!(before, after_auto);
                 assert_eq!(before, after_last);
             }
@@ -1095,7 +1095,7 @@ mod tests {
         let r2 = b.reference(RefKind::Func, 2);
         let call_v = b.call_indirect(Flags::NONE, fp, callee_sig, &[x]);
         b.ret(&[call_v]);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
         let prog = ClosureProg {
             refs: [(r0, C0_ID), (r1, C1_ID), (r2, C2_ID), (RefId(99), C3_ID)],
@@ -1109,7 +1109,7 @@ mod tests {
 
         let cands = [r0, r1, r2];
         let site = DefuncSite::with_tag(call_v.0, callee_sig, &cands, tag);
-        let (opt, stats) = defunctionalize(orig.view(), &[site], alloc).unwrap();
+        let (opt, stats) = must_ok(defunctionalize(orig.view(), &[site], alloc));
 
         assert_eq!(stats.sites_defunctionalized, 1);
         assert_eq!(count_op(opt.view(), Op::CallIndirect), 0);
@@ -1119,38 +1119,36 @@ mod tests {
 
         let dummy_ptr = Val::Ptr { slot: Val::NO_SLOT, offset: 0 };
         for (t, expected) in [(0u128, 107u128), (1, 207), (2, 307)] {
-            let res = eval::run_calls_in(
+            let res = must_ok(eval::run_calls_in(
                 opt.view(),
                 CALLER_ID,
                 &[Val::Int(t), dummy_ptr, Val::Int(7)],
                 FUEL,
                 &prog,
                 alloc,
-            )
-            .unwrap();
+            ));
             assert_eq!(res, Outcome::<TestHeap>::Returned([Val::Int(expected)].to_vec_in(blaze_own::testing::TestHeap)));
         }
         // Out-of-range tag `3` MUST trap deterministically with `DEFUNC_INVALID_TAG_TRAP`.
-        let trapped = eval::run_calls_in(
+        let trapped = must_ok(eval::run_calls_in(
             opt.view(),
             CALLER_ID,
             &[Val::Int(3), dummy_ptr, Val::Int(7)],
             FUEL,
             &prog,
             alloc,
-        )
-        .unwrap();
+        ));
         assert_eq!(trapped, Outcome::<TestHeap>::Trapped(Trap::Code(DEFUNC_INVALID_TAG_TRAP)));
 
         // Two tags share one call arm without renumbering the third tag.
         let dispatch = |candidates: &[RefId], policy| {
             let site = DefuncSite::with_tag(call_v.0, callee_sig, candidates, tag)
                 .with_default_policy(policy);
-            defunctionalize(orig.view(), &[site], alloc).unwrap().0
+            must_ok(defunctionalize(orig.view(), &[site], alloc)).0
         };
         let run = |func: &Func<TestHeap>, t| {
             let args = [Val::Int(t), dummy_ptr, Val::Int(7)];
-            eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc).unwrap()
+            must_ok(eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc))
         };
         let dup = dispatch(&[r0, r0, r1], ClosedDefault::Trap);
         assert_eq!(count_op(dup.view(), Op::Call), 2);
@@ -1199,8 +1197,8 @@ mod tests {
         let middle = b.call_indirect(Flags::NONE, f0, sig, &[first]);
         let last = b.call_indirect(Flags::NONE, fp, sig, &[middle]);
         b.ret(&[last]);
-        let orig = b.finish_checked().unwrap();
-        let (opt, stats) = defunctionalize_auto(orig.view(), 2, ClosedDefault::Trap, alloc).unwrap();
+        let orig = must_ok(b.finish_checked());
+        let (opt, stats) = must_ok(defunctionalize_auto(orig.view(), 2, ClosedDefault::Trap, alloc));
         assert_eq!(stats.sites_defunctionalized, 2);
         assert_eq!(stats.sites_devirt_direct, 1);
         assert_eq!(count_op(opt.view(), Op::CallIndirect), 0);
@@ -1216,11 +1214,11 @@ mod tests {
         for cond in [0u128, 1] {
             let args = [Val::Int(cond), Val::Int(7)];
             let run = |func: &Func<TestHeap>| {
-                eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc).unwrap()
+                must_ok(eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc))
             };
             assert_eq!(run(&orig), run(&opt));
         }
-        let (limited, _) = defunctionalize_auto(orig.view(), 1, ClosedDefault::Trap, alloc).unwrap();
+        let (limited, _) = must_ok(defunctionalize_auto(orig.view(), 1, ClosedDefault::Trap, alloc));
         assert_eq!(count_op(limited.view(), Op::CallIndirect), 2);
     }
 
@@ -1248,14 +1246,14 @@ mod tests {
         let first = b.call_indirect(Flags::NONE, f0, sig, &[x]);
         let one = b.iconst(Ty::I32, 1);
         b.jump((consumer, &[]));
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
         assert!(result.0 < first.0 && first.0 < one.0);
         let cands = [r0, r1];
         let sites = [
             DefuncSite::with_tag(result.0, sig, &cands, one),
             DefuncSite::with_tag(first.0, sig, &cands, zero),
         ];
-        let (opt, stats) = defunctionalize(orig.view(), &sites, alloc).unwrap();
+        let (opt, stats) = must_ok(defunctionalize(orig.view(), &sites, alloc));
         assert_eq!(stats.sites_defunctionalized, 2);
         let prog = ClosureProg {
             refs: [(r0, C0_ID), (r1, C1_ID), (RefId(98), C2_ID), (RefId(99), C3_ID)],
@@ -1273,12 +1271,11 @@ mod tests {
                 .with_default_policy(ClosedDefault::ColdIndirectFallback),
             sites[1],
         ];
-        let (fallback, _) = defunctionalize(orig.view(), &fallback_sites, alloc).unwrap();
+        let (fallback, _) = must_ok(defunctionalize(orig.view(), &fallback_sites, alloc));
         assert_eq!(count_op(fallback.view(), Op::Switch), 2);
         assert_eq!(count_op(fallback.view(), Op::CallIndirect), 1);
         for func in [&orig, &opt, &fallback] {
-            let out = eval::run_calls_in(func.view(), CALLER_ID, &[Val::Int(7)], FUEL, &prog, alloc)
-                .unwrap();
+            let out = must_ok(eval::run_calls_in(func.view(), CALLER_ID, &[Val::Int(7)], FUEL, &prog, alloc));
             assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(207)].to_vec_in(blaze_own::testing::TestHeap)));
         }
     }
@@ -1316,7 +1313,7 @@ mod tests {
             b.call_indirect(Flags::NONE, fp, callee_sig, &[ptr, x]);
             let loaded = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
             b.ret(&[loaded]);
-            let orig = b.finish_checked().unwrap();
+            let orig = must_ok(b.finish_checked());
 
             let prog = ClosureProg {
                 refs: [(r0, C0_ID), (r1, C1_ID), (RefId(98), C2_ID), (RefId(97), C3_ID)],
@@ -1328,13 +1325,12 @@ mod tests {
                 ],
             };
 
-            let (opt, stats) = defunctionalize_auto(
+            let (opt, stats) = must_ok(defunctionalize_auto(
                 orig.view(),
                 DEFAULT_MAX_AUTO_TARGETS,
                 ClosedDefault::Trap,
                 &counting,
-            )
-            .unwrap();
+            ));
             assert_eq!(stats.sites_defunctionalized, 1);
             assert_eq!(count_op(opt.view(), Op::CallIndirect), 0);
             assert_eq!(count_op(opt.view(), Op::Call), 2);
@@ -1343,11 +1339,9 @@ mod tests {
                 for xv in [0u128, 5, 100] {
                     let args = [Val::Int(c), Val::Int(xv)];
                     let before =
-                        eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, &counting)
-                            .unwrap();
+                        must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, &counting));
                     let after =
-                        eval::run_calls_in(opt.view(), CALLER_ID, &args, FUEL, &prog, &counting)
-                            .unwrap();
+                        must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &args, FUEL, &prog, &counting));
                     assert!(before == after);
                 }
             }

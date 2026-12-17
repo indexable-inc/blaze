@@ -1856,7 +1856,13 @@ pub fn eval_with_config<C: CalleeProvider>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, AllocId, ByteState, CalleeProvider, DropWith, EvalMem, EvalOutcome, Flags, IntError,
+        InterpConfig, MemAttrsRec, NoCallees, Op, RefId, RefKind, Scalar, SimVal, Ty, UbKind, View,
+        arith, eval, eval_with_config, int_bin, supports_body, supports_op, ub, unmodelled_float_flags,
+        width_mask,
+    };
+    use crate::tests::{must_ok_msg, must_some};
     use crate::builder::{Builder, MemAttrs, Param, Variadic};
     use crate::func::{BlockKind, Conv};
     use blaze_own::LinearGuard;
@@ -1896,7 +1902,7 @@ mod tests {
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
-        let ty = Ty::vector(Scalar::I8, 4).unwrap();
+        let ty = must_some(Ty::vector(Scalar::I8, 4));
         let x = b.vconst(ty, &[0xff01_807f]);
         let pair = b.overflow(Op::UaddOverflow, x, x);
         let sum = b.project(pair, 0);
@@ -1906,7 +1912,7 @@ mod tests {
         let flags = b.insert(flags, one, 0);
         let mask = b.convert(Op::Bitmask, Flags::NONE, Ty::I8, flags);
         b.ret(&[bits, mask]);
-        let func = b.finish_verified().expect("verified vector overflow");
+        let func = must_ok_msg(b.finish_verified(), "verified vector overflow");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         let result = eval(func.view(), &[], &mut mem, &NoCallees, alloc);
         assert_eq!(result.outcome, EvalOutcome::Returned([0xfe02_00fe, 0b1011], 2));
@@ -1923,14 +1929,14 @@ mod tests {
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
-        let ty = Ty::vector(Scalar::F16, 2).unwrap();
+        let ty = must_some(Ty::vector(Scalar::F16, 2));
         let x = b.vconst(ty, &[0x3c00_4000]);
         let neg = b.unary(Op::Fneg, Flags::NONE, x);
         let square = b.ternary(Op::Fma, Flags::NONE, neg, neg, x);
         let lo = b.convert(Op::ReduceFmin, Flags::NONE, Ty::F16, square);
         let hi = b.convert(Op::ReduceFmax, Flags::NONE, Ty::F16, square);
         b.ret(&[lo, hi]);
-        let func = b.finish_verified().expect("verified half reductions");
+        let func = must_ok_msg(b.finish_verified(), "verified half reductions");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         let result = eval(func.view(), &[], &mut mem, &NoCallees, alloc);
         assert_eq!(result.outcome, EvalOutcome::Returned([0x4000, 0x4600], 2));
@@ -1953,7 +1959,7 @@ mod tests {
             let byte = b.load(Ty::I8, Flags::NONE, ptr, 0, attrs);
             let frozen = b.unary(Op::Freeze, Flags::NONE, byte);
             b.ret(&[frozen]);
-            let func = b.finish_verified().expect("verified frozen load");
+            let func = must_ok_msg(b.finish_verified(), "verified frozen load");
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let id = mem.alloc_bytes_with_state(&[1], ByteState::Uninit, false, 0, alloc);
             let arg = SimVal::Ptr { alloc: id.0, offset: 0 };
@@ -1970,13 +1976,13 @@ mod tests {
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         b.ret(&[]);
-        let func = b.finish_verified().expect("verified return");
+        let func = must_ok_msg(b.finish_verified(), "verified return");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         let id = AllocId(mem.alloc_buf(8, alloc));
-        let first = mem.register_exclusive_slice(id, 0, 4, alloc).expect("first slice");
-        let adjacent = mem.register_exclusive_slice(id, 4, 4, alloc).expect("adjacent");
-        let empty = mem.register_exclusive_slice(id, 2, 0, alloc).expect("empty");
-        let second = mem.register_exclusive_slice(id, 3, 5, alloc).expect("overlap");
+        let first = must_ok_msg(mem.register_exclusive_slice(id, 0, 4, alloc), "first slice");
+        let adjacent = must_ok_msg(mem.register_exclusive_slice(id, 4, 4, alloc), "adjacent");
+        let empty = must_ok_msg(mem.register_exclusive_slice(id, 2, 0, alloc), "empty");
+        let second = must_ok_msg(mem.register_exclusive_slice(id, 3, 5, alloc), "overlap");
         let report = eval(func.view(), &[], &mut mem, &NoCallees, alloc);
         assert_eq!(report.outcome, ub(UbKind::OverlappingSliceAlias));
         assert_eq!(report.steps_executed, 0);
@@ -2000,7 +2006,7 @@ mod tests {
         let x = b.iconst(Ty::I32, 1);
         let _ = b.call(Flags::NONE, target, target_sig, &[x, x]);
         b.ret(&[]);
-        let caller = b.finish_verified().expect("verified variadic call");
+        let caller = must_ok_msg(b.finish_verified(), "verified variadic call");
         assert!(!supports_body(caller.view()));
     }
 
@@ -2040,7 +2046,7 @@ mod tests {
                 let incremented = b.binary(Op::Add, Flags::NONE, value, one);
                 b.ret(&[incremented]);
             }
-            let body = b.finish_verified().expect("verified countdown");
+            let body = must_ok_msg(b.finish_verified(), "verified countdown");
             let provider = OneCallee(target, body.view());
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let depth = if tail { 0 } else { 64 };
@@ -2066,7 +2072,7 @@ mod tests {
         let data = b.data(&[7], 0, &[]);
         let addr = b.data_addr(data);
         b.ret(&[addr]);
-        let callee = b.finish_verified().expect("verified data owner");
+        let callee = must_ok_msg(b.finish_verified(), "verified data owner");
 
         let mut b = Builder::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I1)]);
@@ -2079,7 +2085,7 @@ mod tests {
         let right = b.call(Flags::NONE, target, target_sig, &[]);
         let same = b.icmp(crate::IntCond::Eq, left, right);
         b.ret(&[same]);
-        let caller = b.finish_verified().expect("verified address comparison");
+        let caller = must_ok_msg(b.finish_verified(), "verified address comparison");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         let provider = OneCallee(target, callee.view());
         let report = eval(caller.view(), &[], &mut mem, &provider, alloc);
@@ -2098,7 +2104,7 @@ mod tests {
         let x = b.param(Ty::I32);
         let doubled = b.binary(Op::Add, Flags::NONE, x, x);
         b.ret(&[x, doubled]);
-        let double = b.finish_verified().expect("verified double");
+        let double = must_ok_msg(b.finish_verified(), "verified double");
 
         let mut b = Builder::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[word], &[word, word]);
@@ -2111,7 +2117,7 @@ mod tests {
         let hi = b.project(result, 1);
         let lo = b.project(result, 0);
         b.ret(&[hi, lo]);
-        let caller = b.finish_verified().expect("verified caller");
+        let caller = must_ok_msg(b.finish_verified(), "verified caller");
         let callees = OneCallee(target, double.view());
         let mut b = Builder::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[word], &[word]);
@@ -2120,7 +2126,7 @@ mod tests {
         b.begin(entry);
         let x = b.param(Ty::I32);
         b.ret(&[x]);
-        let wrong = b.finish_verified().expect("verified incompatible callee");
+        let wrong = must_ok_msg(b.finish_verified(), "verified incompatible callee");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         let result = eval(caller.view(), &[SimVal::Scalar(2)], &mut mem, &OneCallee(target, wrong.view()), alloc);
         assert_eq!(result.outcome, EvalOutcome::EvalFailed("callee signature mismatch"));
@@ -2166,7 +2172,7 @@ mod tests {
             let moved = b.load(Ty::I16, Flags::NONE, dst, 0, MemAttrs::aligned(0));
             let result = b.unary(Op::Freeze, Flags::NONE, moved);
             b.ret(&[result]);
-            let func = b.finish_verified().expect("verified bulk memory case");
+            let func = must_ok_msg(b.finish_verified(), "verified bulk memory case");
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let id = mem.alloc_bytes_with_state(&[1, 2, 3], ByteState::Uninit, false, 0, alloc);
             let arg = SimVal::Ptr { alloc: id.0, offset: 0 };
@@ -2202,7 +2208,7 @@ mod tests {
         b.slot_dead(slot);
         b.slot_live(slot);
         b.ret(&[result]);
-        let func = b.finish_verified().expect("verified slot restart");
+        let func = must_ok_msg(b.finish_verified(), "verified slot restart");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         let args = [SimVal::Ptr { alloc: 0, offset: 0 }];
         assert_eq!(eval(func.view(), &args, &mut mem, &NoCallees, alloc).outcome, ub(UbKind::DanglingPointer));
@@ -2226,7 +2232,7 @@ mod tests {
         let ptr = b.load(Ty::PTR, Flags::NONE, root, 0, attrs);
         let value = b.load(Ty::I8, Flags::NONE, ptr, 0, MemAttrs::aligned(0));
         b.ret(&[value]);
-        let func = b.finish_verified().expect("verified relocation");
+        let func = must_ok_msg(b.finish_verified(), "verified relocation");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         assert_eq!(eval(func.view(), &[], &mut mem, &NoCallees, alloc).outcome, EvalOutcome::Returned([7, 0], 1));
         assert_eq!(mem.ptr_addr(1, 0) & ((1 << 18) - 1), 0);
@@ -2245,7 +2251,7 @@ mod tests {
         let data = b.data(&[0; 5], 0, &[reloc, crate::builder::DataReloc { offset: 1, ..reloc }]);
         let root = b.data_addr(data);
         b.ret(&[root]);
-        let func = b.finish_verified().expect("relocations are individually in bounds");
+        let func = must_ok_msg(b.finish_verified(), "relocations are individually in bounds");
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         assert_eq!(
             eval(func.view(), &[], &mut mem, &NoCallees, alloc).outcome,
@@ -2275,7 +2281,7 @@ mod tests {
             let ptr = b.param(Ty::PTR);
             let value = b.load(ty, Flags::NONE, ptr, 0, attrs);
             b.ret(&[value]);
-            let func = b.finish_verified().expect("verified promised load");
+            let func = must_ok_msg(b.finish_verified(), "verified promised load");
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let id = mem.alloc_bytes(&[byte, 0, 0, 0], false, 0, alloc);
             let arg = SimVal::Ptr { alloc: id.0, offset: 0 };
@@ -2294,10 +2300,10 @@ mod tests {
         assert_eq!(mem.ptr_offset(id, 0, 1 << 32, 32, Flags::INBOUNDS), Err(ub(UbKind::OutOfBoundsPtrAdd)));
         assert!(mem.store(id, &(0..8), ptr, 256).is_err());
         assert!(mem.store(id, &(0..8), SimVal::Scalar(1), 256).is_err());
-        mem.store(id, &(0..8), ptr, 64).expect("stored pointer");
+        must_ok_msg(mem.store(id, &(0..8), ptr, 64), "stored pointer");
         assert_eq!(mem.load(id, &(0..8), Ty::PTR, 64), Ok(ptr));
         assert!(mem.load(id, &(0..4), Ty::PTR, 32).is_err());
-        mem.store(id, &(1..2), SimVal::Scalar(0), 8).expect("partial overwrite");
+        must_ok_msg(mem.store(id, &(1..2), SimVal::Scalar(0), 8), "partial overwrite");
         assert!(mem.load(id, &(0..8), Ty::PTR, 64).is_err());
         assert_eq!(mem.bulk_range(u32::MAX, 0, 0, 2, true, 32), Ok(0..0));
         assert_eq!(mem.bulk_range(u32::MAX, 1, 0, 2, false, 32), Err(ub(UbKind::MisalignedAccess)));
@@ -2322,7 +2328,7 @@ mod tests {
             let x = b.param(from_ty);
             let y = b.convert(op, Flags::NONE, to_ty, x);
             b.ret(&[y]);
-            let func = b.finish_verified().expect("verified conversion");
+            let func = must_ok_msg(b.finish_verified(), "verified conversion");
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let report = eval(func.view(), &[SimVal::Scalar(input_bits)], &mut mem, &NoCallees, alloc);
             let EvalOutcome::Returned([bits, _], 1) = report.outcome else {

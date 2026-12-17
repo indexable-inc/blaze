@@ -692,7 +692,12 @@ pub fn build_fast_utoa_u64<A: Allocator + Copy>(alloc: A) -> Result<Func<A>, Sim
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        BlockKind, Builder, Conv, Flags, FnAttrs, Full, Func, IntCond, IntrinsicId, MemAttrs, Narrow,
+        Op, PREFETCH_READ_L1_INTRINSIC, Param, PrefetchStats, Ty, Variadic, View, build_fast_utoa_u64,
+        build_swisstable_probe_16b, insert_software_prefetch, to_idx, to_u32, verify,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_ok_msg, must_some};
     use crate::{
         eval::{Bodies, BodyId, Outcome, Val, run_calls_in},
         func::{RefId, RefKind, SlotKind},
@@ -757,10 +762,10 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = insert_software_prefetch(func.view(), 4, TestHeap).unwrap();
-        verify(out.func.view()).expect("prefetched gather loop must verify");
+        let out = must_ok(insert_software_prefetch(func.view(), 4, TestHeap));
+        must_ok_msg(verify(out.func.view()), "prefetched gather loop must verify");
         assert_eq!(out.stats.loops_prefetched, 1);
         assert_eq!(out.stats.prefetches_inserted, 1);
 
@@ -777,10 +782,10 @@ mod tests {
 
         // Clamp the distance before the addition, even if i + lookahead would wrap.
         for distance in [4, u64::MAX] {
-            let result = insert_software_prefetch(func.view(), distance, TestHeap).unwrap();
+            let result = must_ok(insert_software_prefetch(func.view(), distance, TestHeap));
             let v = result.func.view();
-            verify::verify_in(v, TestHeap).unwrap();
-            let clamp = v.block(body).find(|&k| v.op(k) == Op::Umin).unwrap();
+            must_ok(verify::verify_in(v, TestHeap));
+            let clamp = must_some(v.block(body).find(|&k| v.op(k) == Op::Umin));
             let mut operands = v.operands(clamp);
             assert_eq!(Narrow.const_u64(&v, to_idx(operands.value().0)), Some(distance));
             assert_eq!(v.op(to_idx(operands.value().0)), Op::Sub);
@@ -791,7 +796,7 @@ mod tests {
         }
 
         // Idempotence: a second pass must not insert duplicate prefetches.
-        let again = insert_software_prefetch(out.func.view(), 4, TestHeap).unwrap();
+        let again = must_ok(insert_software_prefetch(out.func.view(), 4, TestHeap));
         assert_eq!(again.stats.loops_prefetched, 0);
         assert_eq!(again.stats.prefetches_inserted, 0);
     }
@@ -825,19 +830,19 @@ mod tests {
         b.jump((hdr, &[inc, next]));
         b.begin(exit);
         b.ret(&[p]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
     fn prefetches_successor_field_without_speculative_load() {
         for (inverted, hot) in [(false, Flags::EXPECT_TRUE), (true, Flags::EXPECT_FALSE)] {
             let f = pointer_walk(inverted, hot, Flags::NONE);
-            let out = insert_software_prefetch(f.view(), 8, TestHeap).unwrap();
+            let out = must_ok(insert_software_prefetch(f.view(), 8, TestHeap));
             let v = out.func.view();
-            verify::verify_in(v, TestHeap).unwrap();
+            must_ok(verify::verify_in(v, TestHeap));
             assert_eq!(out.stats.prefetches_inserted, 1);
             assert_eq!((0..v.len()).filter(|&k| v.op(k) == Op::Load).count(), 1);
-            let link = (0..v.len()).find(|&k| v.op(k) == Op::Load).unwrap();
+            let link = must_some((0..v.len()).find(|&k| v.op(k) == Op::Load));
             assert_eq!(Narrow.const_u64(&v, link + 1), Some(8));
             assert_eq!(v.op(link + 2), Op::PtrAdd);
             assert_eq!(v.flags(link + 2), Flags::NONE);
@@ -854,8 +859,8 @@ mod tests {
     #[test]
     fn cold_or_volatile_walk_has_no_prefetch_overhead() {
         let unchanged = |f: &Func<TestHeap>| {
-            let out = insert_software_prefetch(f.view(), 8, TestHeap).unwrap();
-            verify::verify_in(out.func.view(), TestHeap).unwrap();
+            let out = must_ok(insert_software_prefetch(f.view(), 8, TestHeap));
+            must_ok(verify::verify_in(out.func.view(), TestHeap));
             assert_eq!(out.stats, PrefetchStats::default());
             assert!(out.func.intrinsics.is_empty());
             assert_eq!(out.func.ops.len(), f.ops.len());
@@ -892,22 +897,24 @@ mod tests {
         let base = b.slot_addr(slot);
         for (idx, &byte) in ctrl.iter().enumerate() {
             let bv = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, bv, base, i32::try_from(idx).unwrap(), MemAttrs::default());
+            b.store(Flags::NONE, bv, base, must_ok(i32::try_from(idx)), MemAttrs::default());
         }
         let mask = b.call(Flags::NONE, callee_ref, probe_sig, &[base, h2_arg]);
         b.ret(&[mask]);
-        let harness = b.finish_checked().unwrap();
+        let harness = must_ok(b.finish_checked());
 
         let bodies = SingleCallee { func: probe };
-        let outcome = run_calls_in(
-            harness.view(),
-            CALLER_ID,
-            &[Val::Int(u128::from(h2))],
-            FUEL,
-            &bodies,
-            TestHeap,
-        )
-        .expect("evaluator runs swisstable_probe_16b");
+        let outcome = must_ok_msg(
+            run_calls_in(
+                harness.view(),
+                CALLER_ID,
+                &[Val::Int(u128::from(h2))],
+                FUEL,
+                &bodies,
+                TestHeap,
+            ),
+            "evaluator runs swisstable_probe_16b",
+        );
         match outcome {
             Outcome::Returned(rets) => match rets[..] {
                 [Val::Int(v)] => super::super::trunc_u64(v),
@@ -919,8 +926,8 @@ mod tests {
 
     #[test]
     fn swisstable_probe_16b_matches_exact_bitmask() {
-        let probe = build_swisstable_probe_16b(TestHeap).unwrap();
-        verify(probe.view()).expect("swisstable_probe_16b must verify");
+        let probe = must_ok(build_swisstable_probe_16b(TestHeap));
+        must_ok_msg(verify(probe.view()), "swisstable_probe_16b must verify");
 
         let ref_mask = |ctrl: [u8; 16], h2: u8| -> u64 {
             let mut m = 0u64;
@@ -1005,31 +1012,33 @@ mod tests {
         let exp = b.slot_addr(exp_slot);
         for (idx, &byte) in expected.iter().enumerate() {
             let bv = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, bv, exp, i32::try_from(idx).unwrap(), MemAttrs::default());
+            b.store(Flags::NONE, bv, exp, must_ok(i32::try_from(idx)), MemAttrs::default());
         }
         let written = b.call(Flags::NONE, callee_ref, utoa_sig, &[v, dst]);
-        let exp_len = b.iconst(Ty::I64, u128::try_from(expected.len()).unwrap());
+        let exp_len = b.iconst(Ty::I64, must_ok(u128::try_from(expected.len())));
         let cmp = b.memcmp(dst, exp, exp_len, MemAttrs::default());
         b.ret(&[written, cmp]);
-        let harness = b.finish_checked().unwrap();
+        let harness = must_ok(b.finish_checked());
 
         let bodies = SingleCallee { func: utoa };
-        let outcome = run_calls_in(
-            harness.view(),
-            CALLER_ID,
-            &[Val::Int(u128::from(val))],
-            FUEL,
-            &bodies,
-            TestHeap,
-        )
-        .expect("evaluator runs fast_utoa_u64");
+        let outcome = must_ok_msg(
+            run_calls_in(
+                harness.view(),
+                CALLER_ID,
+                &[Val::Int(u128::from(val))],
+                FUEL,
+                &bodies,
+                TestHeap,
+            ),
+            "evaluator runs fast_utoa_u64",
+        );
         match outcome {
             Outcome::Returned(rets) => {
                 assert_eq!(
                     rets[..],
-                    [Val::Int(u128::try_from(expected.len()).unwrap()), Val::Int(0)],
+                    [Val::Int(must_ok(u128::try_from(expected.len()))), Val::Int(0)],
                     "fast_utoa_u64({val}) expected {:?} (len {})",
-                    core::str::from_utf8(expected).unwrap(),
+                    must_ok(core::str::from_utf8(expected)),
                     expected.len()
                 );
             }
@@ -1039,8 +1048,8 @@ mod tests {
 
     #[test]
     fn fast_utoa_u64_formats_zero_small_and_u64_max() {
-        let utoa = build_fast_utoa_u64(TestHeap).unwrap();
-        verify(utoa.view()).expect("fast_utoa_u64 must verify");
+        let utoa = must_ok(build_fast_utoa_u64(TestHeap));
+        must_ok_msg(verify(utoa.view()), "fast_utoa_u64 must verify");
 
         eval_fast_utoa(&utoa, 0, b"0");
         eval_fast_utoa(&utoa, 7, b"7");

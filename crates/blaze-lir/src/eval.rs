@@ -562,8 +562,8 @@ fn from_exposed_cannot_restore_an_empty_stack() {
         let forged = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, one);
         b.stack_restore(forged);
         b.ret(&[]);
-        let f = b.finish_checked().expect("stack restore builds");
-        let outcome = run_in(f.view(), &[], 16, TestHeap).expect("stack restore runs");
+        let f = crate::tests::must_ok_msg(b.finish_checked(), "stack restore builds");
+        let outcome = crate::tests::must_ok_msg(run_in(f.view(), &[], 16, TestHeap), "stack restore runs");
         assert!(matches!(outcome, Outcome::Undefined { .. }));
     }
 }
@@ -577,15 +577,15 @@ fn stack_restore_keeps_only_active_saves_of_the_current_frame() {
     let root = memory.next;
     let guessed = Val::Ptr { slot: root, offset: 0 };
     assert_eq!(memory.reserve_inputs(&[guessed]), Some(()));
-    let first = memory.stack_save(root).expect("root save");
+    let first = crate::tests::must_some_msg(memory.stack_save(root), "root save");
     assert!(memory.stack_restore(root, guessed).is_err());
     let child = memory.next;
     assert!(memory.stack_restore(child, first).is_err());
-    let nested = memory.stack_save(child).expect("child save");
+    let nested = crate::tests::must_some_msg(memory.stack_save(child), "child save");
     memory.close(child);
     assert!(memory.stack_restore(child, nested).is_err());
-    let later = memory.stack_save(root).expect("second root save");
-    memory.stack_restore(root, first).expect("restore root");
+    let later = crate::tests::must_some_msg(memory.stack_save(root), "second root save");
+    crate::tests::must_ok_msg(memory.stack_restore(root, first), "restore root");
     assert!(memory.stack_restore(root, later).is_err());
-    memory.stack_restore(root, first).expect("reuse restored save");
+    crate::tests::must_ok_msg(memory.stack_restore(root, first), "reuse restored save");
 }

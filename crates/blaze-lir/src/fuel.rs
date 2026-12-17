@@ -1367,7 +1367,12 @@ fn emit_block_body<A: Allocator>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        Block, BlockKind, Conv, FUEL_EXHAUSTED_TRAP, Flags, FuelConfig, FuelCostModel,
+        FuelExhaustedAction, FuelPolicy, FuelReport, FuelSource, Func, IntCond, Op, OpCost,
+        RefId, RefKind, Ty, Value, View, block_weighted_cost, instrument_fuel, op_cost, verify,
+    };
+    use crate::tests::must_ok_msg;
     use crate::{
         Builder, Full,
         builder::{MemAttrs, Param, Variadic},
@@ -1392,7 +1397,7 @@ mod tests {
         let seven = b.iconst(Ty::I64, 7);
         let sum = b.binary(Op::Add, Flags::NONE, x, seven);
         b.ret(&[sum]);
-        b.finish_checked().expect("valid acyclic LIR")
+        must_ok_msg(b.finish_checked(), "valid acyclic LIR")
     }
 
     /// Builds a counted loop `sum_to(fuel_ptr: ptr, n: i64) -> i64 { sum = 0..n }`.
@@ -1431,7 +1436,7 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
 
-        b.finish_checked().expect("valid counted loop LIR")
+        must_ok_msg(b.finish_checked(), "valid counted loop LIR")
     }
 
     /// Builds an infinite loop `spin(fuel_ptr: ptr) -> i64 { loop {} }`.
@@ -1449,7 +1454,7 @@ mod tests {
         b.begin(loop_blk);
         b.jump((loop_blk, &[]));
 
-        b.finish_checked().expect("valid infinite loop LIR")
+        must_ok_msg(b.finish_checked(), "valid infinite loop LIR")
     }
 
     /// Builds an irreducible two-entry loop (`entry -> br -> A | B`, `A -> B`, `B -> A`).
@@ -1477,7 +1482,7 @@ mod tests {
         b.begin(blk_b);
         b.jump((blk_a, &[]));
 
-        b.finish_checked().expect("valid irreducible loop LIR")
+        must_ok_msg(b.finish_checked(), "valid irreducible loop LIR")
     }
 
     /// Builds a tiny harness wrapper function in LIR that allocates an 8-byte stack slot for
@@ -1519,7 +1524,7 @@ mod tests {
         };
         let rem_fuel = b.load(Ty::I64, Flags::NONE, fuel_ptr, 0, MemAttrs::default());
         b.ret(&[res, rem_fuel]);
-        b.finish_checked().expect("valid eval harness LIR")
+        must_ok_msg(b.finish_checked(), "valid eval harness LIR")
     }
 
     struct OneCallee<'a> {
@@ -1539,7 +1544,7 @@ mod tests {
         let mut func = build_counted_loop(alloc);
         let before = func.clone();
 
-        let report = instrument_fuel(&mut func, FuelPolicy::Disabled).expect("disabled succeeds");
+        let report = must_ok_msg(instrument_fuel(&mut func, FuelPolicy::Disabled), "disabled succeeds");
         assert_eq!(report, FuelReport::DISABLED);
         assert_eq!(before.view(), func.view(), "FuelPolicy::Disabled must not change a single byte");
     }
@@ -1554,41 +1559,47 @@ mod tests {
             cost: FuelCostModel::Fixed { entry: 5, backedge: 3 },
         };
 
-        let report = instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)).expect("instrument acyclic");
+        let report = must_ok_msg(instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)), "instrument acyclic");
         assert!(report.instrumented);
         assert_eq!(report.entry_checks, 1);
         assert_eq!(report.backedge_checks, 0);
         assert_eq!(report.header_checks, 0);
         assert_eq!(report.min_charge, 5);
-        verify::verify_in(func.view(), alloc).expect("verified acyclic");
+        must_ok_msg(verify::verify_in(func.view(), alloc), "verified acyclic");
 
         // Execute with sufficient fuel (12 -> 7 remaining, result 42 + 7 = 49).
         let harness = build_eval_harness(true, alloc);
         let bodies = OneCallee { target_id: BodyId([1; 32]), target: func.view() };
-        let out = eval::run_calls_in(
-            harness.view(),
-            BodyId([0; 32]),
-            &[Val::Int(12), Val::Int(42)],
-            10_000,
-            &bodies,
-            alloc,
-        )
-        .expect("eval runs");
+        let out = must_ok_msg(
+            eval::run_calls_in(
+                harness.view(),
+                BodyId([0; 32]),
+                &[Val::Int(12), Val::Int(42)],
+                10_000,
+                &bodies,
+                alloc,
+            ),
+            "eval runs",
+        );
         match out {
             Outcome::Returned(vals) => assert_eq!(vals.as_slice(), &[Val::Int(49), Val::Int(7)]),
-            other => panic!("expected Returned([49, 7]), got {other:?}"),
+            other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+                panic!("expected Returned([49, 7]), got {other:?}")
+            }
         }
 
         // Execute with insufficient fuel (4 < 5): must trap with FUEL_EXHAUSTED_TRAP (never underflow!).
-        let trapped = eval::run_calls_in(
-            harness.view(),
-            BodyId([0; 32]),
-            &[Val::Int(4), Val::Int(42)],
-            10_000,
-            &bodies,
-            alloc,
-        )
-        .expect("eval runs");
+        let trapped = must_ok_msg(
+            eval::run_calls_in(
+                harness.view(),
+                BodyId([0; 32]),
+                &[Val::Int(4), Val::Int(42)],
+                10_000,
+                &bodies,
+                alloc,
+            ),
+            "eval runs",
+        );
         assert_eq!(trapped, Outcome::<TestHeap>::Trapped(Trap::Code(FUEL_EXHAUSTED_TRAP)));
     }
 
@@ -1601,39 +1612,45 @@ mod tests {
             on_exhausted: FuelExhaustedAction::Trap { code: FUEL_EXHAUSTED_TRAP },
             cost: FuelCostModel::Fixed { entry: 1, backedge: 1 },
         };
-        let report = instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)).expect("instrument loop");
+        let report = must_ok_msg(instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)), "instrument loop");
         assert_eq!(report.entry_checks, 1);
         assert_eq!(report.backedge_checks, 1);
-        verify::verify_in(func.view(), alloc).expect("verified loop");
+        must_ok_msg(verify::verify_in(func.view(), alloc), "verified loop");
 
         let harness = build_eval_harness(true, alloc);
         let bodies = OneCallee { target_id: BodyId([2; 32]), target: func.view() };
 
         // n = 10 requires 1 (entry) + 10 (backedges) = 11 fuel; sum(0..10) = 45.
-        let ok = eval::run_calls_in(
-            harness.view(),
-            BodyId([0; 32]),
-            &[Val::Int(11), Val::Int(10)],
-            100_000,
-            &bodies,
-            alloc,
-        )
-        .expect("eval runs");
+        let ok = must_ok_msg(
+            eval::run_calls_in(
+                harness.view(),
+                BodyId([0; 32]),
+                &[Val::Int(11), Val::Int(10)],
+                100_000,
+                &bodies,
+                alloc,
+            ),
+            "eval runs",
+        );
         match ok {
             Outcome::Returned(vals) => assert_eq!(vals.as_slice(), &[Val::Int(45), Val::Int(0)]),
-            other => panic!("expected Returned([45, 0]), got {other:?}"),
+            other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+                panic!("expected Returned([45, 0]), got {other:?}")
+            }
         }
 
         // With fuel = 10 (< 11), the 10th backedge must trap!
-        let trapped = eval::run_calls_in(
-            harness.view(),
-            BodyId([0; 32]),
-            &[Val::Int(10), Val::Int(10)],
-            100_000,
-            &bodies,
-            alloc,
-        )
-        .expect("eval runs");
+        let trapped = must_ok_msg(
+            eval::run_calls_in(
+                harness.view(),
+                BodyId([0; 32]),
+                &[Val::Int(10), Val::Int(10)],
+                100_000,
+                &bodies,
+                alloc,
+            ),
+            "eval runs",
+        );
         assert_eq!(trapped, Outcome::<TestHeap>::Trapped(Trap::Code(FUEL_EXHAUSTED_TRAP)));
     }
 
@@ -1646,24 +1663,29 @@ mod tests {
             on_exhausted: FuelExhaustedAction::Trap { code: FUEL_EXHAUSTED_TRAP },
             cost: FuelCostModel::Fixed { entry: 1, backedge: 1 },
         };
-        let report = instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)).expect("instrument infinite loop");
+        let report = must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)),
+            "instrument infinite loop",
+        );
         assert_eq!(report.entry_checks, 1);
         assert_eq!(report.backedge_checks, 1);
-        verify::verify_in(func.view(), alloc).expect("verified infinite loop");
+        must_ok_msg(verify::verify_in(func.view(), alloc), "verified infinite loop");
 
         let harness = build_eval_harness(false, alloc);
         let bodies = OneCallee { target_id: BodyId([3; 32]), target: func.view() };
 
         // Even with 100_000 evaluator steps, tenant fuel = 5 halts the infinite loop with FuelTrap.
-        let trapped = eval::run_calls_in(
-            harness.view(),
-            BodyId([0; 32]),
-            &[Val::Int(5)],
-            100_000,
-            &bodies,
-            alloc,
-        )
-        .expect("eval runs");
+        let trapped = must_ok_msg(
+            eval::run_calls_in(
+                harness.view(),
+                BodyId([0; 32]),
+                &[Val::Int(5)],
+                100_000,
+                &bodies,
+                alloc,
+            ),
+            "eval runs",
+        );
         assert_eq!(trapped, Outcome::<TestHeap>::Trapped(Trap::Code(FUEL_EXHAUSTED_TRAP)));
     }
 
@@ -1676,10 +1698,13 @@ mod tests {
             on_exhausted: FuelExhaustedAction::Trap { code: FUEL_EXHAUSTED_TRAP },
             cost: FuelCostModel::Fixed { entry: 1, backedge: 2 },
         };
-        let report = instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)).expect("instrument irreducible");
+        let report = must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)),
+            "instrument irreducible",
+        );
         assert_eq!(report.entry_checks, 1);
         assert!(report.backedge_checks >= 1);
-        verify::verify_in(func.view(), alloc).expect("verified irreducible");
+        must_ok_msg(verify::verify_in(func.view(), alloc), "verified irreducible");
 
         // Build harness for `(ptr, i1) -> i64`.
         let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
@@ -1696,19 +1721,21 @@ mod tests {
         b.store(Flags::NONE, f_init, fptr, 0, MemAttrs::default());
         let r = b.call(Flags::NONE, callee_ref, c_sig, &[fptr, go_a]);
         b.ret(&[r]);
-        let harness = b.finish_checked().expect("harness");
+        let harness = must_ok_msg(b.finish_checked(), "harness");
         let bodies = OneCallee { target_id: BodyId([4; 32]), target: func.view() };
 
         for enter_a in [0u128, 1u128] {
-            let out = eval::run_calls_in(
-                harness.view(),
-                BodyId([0; 32]),
-                &[Val::Int(7), Val::Int(enter_a)],
-                100_000,
-                &bodies,
-                alloc,
-            )
-            .expect("eval runs");
+            let out = must_ok_msg(
+                eval::run_calls_in(
+                    harness.view(),
+                    BodyId([0; 32]),
+                    &[Val::Int(7), Val::Int(enter_a)],
+                    100_000,
+                    &bodies,
+                    alloc,
+                ),
+                "eval runs",
+            );
             assert_eq!(out, Outcome::<TestHeap>::Trapped(Trap::Code(FUEL_EXHAUSTED_TRAP)));
         }
     }
@@ -1736,7 +1763,7 @@ mod tests {
 
         b.begin(done);
         b.ret(&[k]);
-        let mut func = b.finish_checked().expect("valid fn");
+        let mut func = must_ok_msg(b.finish_checked(), "valid fn");
 
         let cfg = FuelConfig {
             source: FuelSource::AppendHiddenParam,
@@ -1747,14 +1774,17 @@ mod tests {
             },
             cost: FuelCostModel::BlockWeighted { base: 1, per_inst: 1 },
         };
-        let report = instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)).expect("instrument hidden param");
+        let report = must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)),
+            "instrument hidden param",
+        );
         assert_eq!(report.fuel_param, Some(1));
         assert_eq!(report.entry_checks, 1);
         assert_eq!(report.backedge_checks, 1);
         let v = func.view();
         assert_eq!(v.params(Block(0)).len(), 2);
         assert_eq!(v.ty(Value(1)), Ty::PTR);
-        verify::verify_in(v, alloc).expect("verified hidden param + hook");
+        must_ok_msg(verify::verify_in(v, alloc), "verified hidden param + hook");
     }
 
     #[test]
@@ -1780,7 +1810,7 @@ mod tests {
             let byte = b.param(Ty::I32);
             let result = b.target_intrinsic(intrinsic, &[crc, byte]);
             b.ret(&[result]);
-            let func = b.finish_checked().expect("valid intrinsic LIR");
+            let func = must_ok_msg(b.finish_checked(), "valid intrinsic LIR");
             assert_eq!(block_weighted_cost(&func.view(), 0), expected + OpCost::ALU, "{name}");
         }
     }
@@ -1838,7 +1868,7 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let mut func = b.finish_checked().expect("valid diamond superblock");
+        let mut func = must_ok_msg(b.finish_checked(), "valid diamond superblock");
         let expected_cost = block_weighted_cost(&func.view(), 0)
             + block_weighted_cost(&func.view(), 1).max(block_weighted_cost(&func.view(), 2))
             + block_weighted_cost(&func.view(), 3);
@@ -1846,39 +1876,48 @@ mod tests {
 
         let cfg = FuelConfig::trap_on_param(0);
         assert_eq!(cfg.cost, FuelCostModel::WeightedSuperblock);
-        let report = instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)).expect("instrument superblock");
+        let report = must_ok_msg(
+            instrument_fuel(&mut func, FuelPolicy::Enabled(cfg)),
+            "instrument superblock",
+        );
         assert_eq!(report.entry_checks, 1);
         assert_eq!(report.backedge_checks, 0);
         assert_eq!(report.min_charge, 16);
-        verify::verify_in(func.view(), alloc).expect("verified weighted superblock");
+        must_ok_msg(verify::verify_in(func.view(), alloc), "verified weighted superblock");
 
         // Evaluate via harness: initial fuel 20 -> 4 remaining (exact 16 debited), result 6*6 = 36.
         let harness = build_eval_harness(true, alloc);
         let bodies = OneCallee { target_id: BodyId([5; 32]), target: func.view() };
-        let ok = eval::run_calls_in(
-            harness.view(),
-            BodyId([0; 32]),
-            &[Val::Int(20), Val::Int(6)],
-            10_000,
-            &bodies,
-            alloc,
-        )
-        .expect("eval runs");
+        let ok = must_ok_msg(
+            eval::run_calls_in(
+                harness.view(),
+                BodyId([0; 32]),
+                &[Val::Int(20), Val::Int(6)],
+                10_000,
+                &bodies,
+                alloc,
+            ),
+            "eval runs",
+        );
         match ok {
             Outcome::Returned(vals) => assert_eq!(vals.as_slice(), &[Val::Int(36), Val::Int(4)]),
-            other => panic!("expected Returned([36, 4]), got {other:?}"),
+            other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+                panic!("expected Returned([36, 4]), got {other:?}")
+            }
         }
 
         // Initial fuel 15 (< 16) traps immediately before running the superblock.
-        let trapped = eval::run_calls_in(
-            harness.view(),
-            BodyId([0; 32]),
-            &[Val::Int(15), Val::Int(6)],
-            10_000,
-            &bodies,
-            alloc,
-        )
-        .expect("eval runs");
+        let trapped = must_ok_msg(
+            eval::run_calls_in(
+                harness.view(),
+                BodyId([0; 32]),
+                &[Val::Int(15), Val::Int(6)],
+                10_000,
+                &bodies,
+                alloc,
+            ),
+            "eval runs",
+        );
         assert_eq!(trapped, Outcome::<TestHeap>::Trapped(Trap::Code(FUEL_EXHAUSTED_TRAP)));
     }
 }

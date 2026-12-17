@@ -12,6 +12,7 @@ use blaze_own::{Alloc, BrandedAlloc, LinearGuard, blaze_int::idx};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use crate::heat::{Config as HeatConfig, Heat};
 use crate::parent::{Config as ParentConfig, Effect as ParentEffect, Found, FoundOptimized, Function, Parent};
@@ -275,12 +276,12 @@ fn wrong_instance_cannot_publish_and_empty_need_releases_the_worker() {
     let heap = blaze_own::testing::heap().alloc();
     BrandedAlloc::scope(heap, |alloc| {
         let mut tier = LinearGuard::new(
-            tier::Tier::new(2, 1, Snapshot(0), alloc).expect("tier"),
+            must_ok(tier::Tier::new(2, 1, Snapshot(0), alloc), "tier"),
             |t| t.free(alloc),
         );
         let mut out = GuardedVec::new_in(heap);
         for slot in [SlotId(0), SlotId(1)] {
-            tier.hot(slot, instance(slot), &mut out).expect("hot");
+            must_ok(tier.hot(slot, instance(slot), &mut out), "hot");
         }
         let Some(tier::Effect::Optimize(job)) = out.pop() else { panic!("missing first job") };
         let wrong = Job { instance: instance(SlotId(1)), ..job };
@@ -304,7 +305,7 @@ fn shared_needs_and_inlined_bodies_count_each_job_once() {
     let heap = blaze_own::testing::heap().alloc();
     BrandedAlloc::scope(heap, |alloc| {
         let mut tier = LinearGuard::new(
-            tier::Tier::new(128, 128, Snapshot(0), alloc).expect("tier"),
+            must_ok(tier::Tier::new(128, 128, Snapshot(0), alloc), "tier"),
             |t| t.free(alloc),
         );
         let mut out = GuardedVec::new_in(heap);
@@ -312,15 +313,15 @@ fn shared_needs_and_inlined_bodies_count_each_job_once() {
         let b = RecordKey(key(2));
         for n in 0..128 {
             let slot = SlotId(n);
-            tier.hot(slot, instance(slot), &mut out).expect("hot");
+            must_ok(tier.hot(slot, instance(slot), &mut out), "hot");
             let Some(tier::Effect::Optimize(job)) = out.pop() else { panic!("missing job") };
-            tier.done(job, tier::Ended::Need(&[a, b, a]), &mut out).expect("block");
+            must_ok(tier.done(job, tier::Ended::Need(&[a, b, a]), &mut out), "block");
         }
         assert_eq!(out.as_slice(), &[tier::Effect::Make { key: a }, tier::Effect::Make { key: b }]);
         out.clear();
-        tier.made(a, Ok(()), &mut out).expect("first");
+        must_ok(tier.made(a, Ok(()), &mut out), "first");
         assert!(out.is_empty());
-        tier.made(b, Ok(()), &mut out).expect("second");
+        must_ok(tier.made(b, Ok(()), &mut out), "second");
         assert_eq!(out.len(), 128);
         let common = Inlined { instance: InstanceKey(key(201)), code: CodeId(key(202)) };
         let other = Inlined { instance: InstanceKey(key(203)), code: CodeId(key(204)) };
@@ -331,7 +332,7 @@ fn shared_needs_and_inlined_bodies_count_each_job_once() {
             expected.push(job.slot);
             let inlined = GuardedVec::from_slice_in(&[common, other, common], heap);
             let record = Optimized { code: CodeRef(job.instance.0), inlined };
-            tier.done(job, tier::Ended::Record(record), &mut published).expect("done");
+            must_ok(tier.done(job, tier::Ended::Record(record), &mut published), "done");
         }
         assert_eq!(tier.callers_of(common.code), expected.as_slice());
         assert_eq!(tier.callers_of(other.code), expected.as_slice());

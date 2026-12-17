@@ -2529,10 +2529,12 @@ const fn mask(width: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_ok_msg};
+
     fn assert_zeroed_before_load(view: super::View<'_>, inst: usize, reg: super::Reg, bytes: &[u8]) {
         use super::{SP, Size, ZR, enc, frame};
 
-        let cells = frame::layout_cells(view, blaze_own::testing::heap().alloc()).unwrap();
+        let cells = must_ok(frame::layout_cells(view, blaze_own::testing::heap().alloc()));
         let slot = cells.cell_at.as_slice()[inst] / 8;
         let mut words = bytes.chunks_exact(4);
         assert!(words.any(|word| word == enc::str(Size::X, ZR, SP, slot).to_le_bytes()));
@@ -2547,7 +2549,7 @@ mod tests {
             let raw = b.uninit(Ty::I8);
             b.convert(Op::Zext, Flags::NONE, Ty::I64, raw)
         });
-        let code = crate::tests::emitted(func.view(), &[]).unwrap();
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
         assert_zeroed_before_load(func.view(), 0, X9, &code.bytes);
     }
 
@@ -2561,7 +2563,7 @@ mod tests {
             let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I16, frozen);
             b.convert(Op::Zext, Flags::NONE, Ty::I64, bits)
         });
-        let code = crate::tests::emitted(func.view(), &[]).unwrap();
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
         assert_zeroed_before_load(func.view(), 0, X9, &code.bytes);
         assert!(code.bytes.chunks_exact(4).any(|word| word == enc::zext(X9, X9, 16).to_le_bytes()));
     }
@@ -2577,7 +2579,7 @@ mod tests {
             b.bulk(Op::Memset, Flags::NONE, args[0], byte, len, MemAttrs::default());
             args[0]
         });
-        let code = crate::tests::emitted(func.view(), &[]).unwrap();
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
         assert_zeroed_before_load(func.view(), 1, X10, &code.bytes);
         assert!(code.bytes.chunks_exact(4).any(|word| word == enc::mul(enc::X13, X10, X11).to_le_bytes()));
     }
@@ -2591,7 +2593,7 @@ mod tests {
             let frozen = b.unary(Op::Freeze, Flags::NONE, raw);
             b.convert(Op::Zext, Flags::NONE, Ty::I64, frozen)
         });
-        let code = crate::tests::emitted(func.view(), &[]).unwrap();
+        let code = must_ok(crate::tests::emitted(func.view(), &[]));
         assert!(code.bytes.chunks_exact(4).any(|word| word == enc::zext(X9, X9, 8).to_le_bytes()));
     }
 
@@ -2610,7 +2612,7 @@ mod tests {
         use blaze_lir::builder::{Facts, Param, Variadic};
 
         let func = crate::tests::one(&[Ty::PTR], Ty::I64, |b, args| {
-            let size = u32::try_from(super::FRAME_LIMIT).unwrap() - 16;
+            let size = must_ok(u32::try_from(super::FRAME_LIMIT)) - 16;
             let copy = Param {
                 kind: ParamKind::Byval,
                 facts: Facts { deref: 0, size, range: None, align: 4, bits: 0 },
@@ -2650,7 +2652,7 @@ mod tests {
                 row.place = 1;
             }
         }
-        let code = crate::tests::emitted(func.view(), &[Via::Address; 2]).unwrap();
+        let code = must_ok(crate::tests::emitted(func.view(), &[Via::Address; 2]));
         assert!(code.fixups.iter().map(|f| f.place).eq([1, 0]));
         assert!(code.relocs.iter().map(|r| r.to).eq([
             RelocTo::Static(1), RelocTo::Vtable(1), RelocTo::Static(0), RelocTo::Vtable(0),
@@ -2675,18 +2677,18 @@ mod tests {
             x
         });
         let view = func.view();
-        let cells = frame::layout_cells(view, blaze_own::testing::heap().alloc()).unwrap();
+        let cells = must_ok(frame::layout_cells(view, blaze_own::testing::heap().alloc()));
         let first = view.params(Block(1)).start;
         let x = cells.cell_at.as_slice()[first] / 8;
         let y = cells.cell_at.as_slice()[first + 1] / 8;
-        let tmp = u32::try_from(cells.end / 8).unwrap();
+        let tmp = must_ok(u32::try_from(cells.end / 8));
         let load = |i| enc::ldr(Size::X, X9, SP, i);
         let store = |i| enc::str(Size::X, X9, SP, i);
         let moves = [
             load(y), store(tmp), load(x), store(tmp + 1),
             load(tmp), store(x), load(tmp + 1), store(y),
         ];
-        let code = crate::tests::emitted(view, &[]).unwrap();
+        let code = must_ok(crate::tests::emitted(view, &[]));
         assert!(code.bytes.windows(4 * moves.len()).step_by(4).any(|window| {
             window.chunks_exact(4).zip(moves).all(|(bytes, word)| bytes == word.to_le_bytes())
         }));
@@ -2710,16 +2712,16 @@ mod tests {
             let mut regs = Regs::new(os);
             let mut nsaa = stack::Nsaa::new(os);
             for x in 0..7 {
-                assert_eq!(regs.next(params[x]), Some(Loc::X(u32::try_from(x).unwrap())));
+                assert_eq!(regs.next(params[x]), Some(Loc::X(must_ok(u32::try_from(x)))));
             }
             assert_eq!(regs.next(params[7]), Some(Loc::X(7)));
 
             let via = &[Via::Address];
-            let code = if os == tests::HOST_OS {
+            let code = must_ok_msg(if os == tests::HOST_OS {
                 tests::emitted(func.view(), via)
             } else {
                 tests::emitted_for(func.view(), via, Isa { os, ..tests::ISA })
-            }.expect("emit the padded pair forwarder");
+            }, "emit the padded pair forwarder");
             let words = code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
             let mut incoming = words.clone();
             let mut outgoing = words;
@@ -2759,7 +2761,7 @@ mod tests {
         let a = b.param(first);
         let other = b.param(second);
         b.ret(&[a, other]);
-        let func = b.finish_checked().expect("mixed LIR returns");
+        let func = must_ok_msg(b.finish_checked(), "mixed LIR returns");
         assert!(matches!(
             crate::tests::emitted(func.view(), &[]),
             Err(super::EmitError::Unsupported { inst: 2, op: super::Op::Return, .. })

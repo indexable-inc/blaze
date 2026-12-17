@@ -6,6 +6,7 @@
 
 use blaze_lir::{Flags, Op, Ty};
 
+use crate::test_support::must_ok_msg;
 use crate::tests::{WIDTHS, agrees, edges, one};
 
 /// Every pair of `ty`'s edge values.
@@ -98,7 +99,7 @@ fn overflow_flags_match_rusts_overflowing_ops() {
                 let pair = bb.overflow(op, v[0], v[1]);
                 bb.project(pair, k)
             });
-            let code = emitted(func.view(), &[]).expect("emits");
+            let code = must_ok_msg(emitted(func.view(), &[]), "emits");
             let exec = run::place(&code, |_| unreachable!());
             let got = run::call(&exec, [a, b, 0, 0]) & crate::tests::mask(ret.bits(64));
             assert_eq!(got, expect, "{op:?} {ty:?} member {k} of ({a:#x}, {b:#x})");
@@ -162,7 +163,7 @@ fn far_cells_keep_overflow_flags() {
                     let pair = bb.overflow(op, v[0], v[1]);
                     bb.project(pair, k)
                 });
-                let code = emitted(func.view(), &[]).expect("emits");
+                let code = must_ok_msg(emitted(func.view(), &[]), "emits");
                 let exec = run::place(&code, |_| unreachable!());
                 let got = run::call(&exec, [a, b, 0, 0]) & crate::tests::mask(ret.bits(64));
                 assert_eq!(got, want, "{op:?} {ty:?} member {k} of ({a:#x}, {b:#x}) after {pad} values");

@@ -16,6 +16,7 @@ use blaze_own::{DropWith, LinearGuard};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use crate::head::{Head, HeadRow, ReadDigest, encode};
 use crate::judge::{
@@ -347,8 +348,8 @@ fn each_kind_says_its_words_and_round_trips() {
         })
         .collect();
     let reads = [(read(0), ReadDigest(key(80))), (read(1), ReadDigest(key(81)))];
-    let head_bytes = encode(&rows, &reads, blaze_own::testing::heap().alloc()).expect("the head encodes");
-    let head = Head::open(head_bytes.as_slice()).expect("the head opens");
+    let head_bytes = must_ok(encode(&rows, &reads, blaze_own::testing::heap().alloc()), "the head encodes");
+    let head = must_ok(Head::open(head_bytes.as_slice()), "the head opens");
     let mut moved = GuardedVec::from_iter([code(0), own(0), own(5)]);
     moved.sort();
     let expectations = [read(0), read(1)];
@@ -363,10 +364,10 @@ fn each_kind_says_its_words_and_round_trips() {
     };
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<JudgeFinding>| values.drop_with(alloc));
-    with alloc = alloc { judge(&change, &mut out).expect("the change is judged"); }
+    with alloc = alloc { must_ok(judge(&change, &mut out), "the change is judged"); }
     let mut text = String::new();
     for finding in out.as_slice() {
-        finding.message(&mut text).expect("a String takes every write");
+        must_ok(finding.message(&mut text), "a String takes every write");
         text.push('\n');
         assert_eq!(open(&finding.encode()), Ok(*finding), "{finding:?} round-trips");
     }

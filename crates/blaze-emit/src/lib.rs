@@ -348,6 +348,50 @@ pub use verified_isel::{
 };
 
 #[cfg(test)]
+mod test_support {
+    use core::fmt::Debug;
+
+    #[track_caller]
+    pub(crate) fn must_ok<T, E: Debug>(value: Result<T, E>) -> T {
+        must_ok_msg(value, "expected Ok")
+    }
+
+    #[track_caller]
+    pub(crate) fn must_ok_msg<T, E: Debug>(value: Result<T, E>, message: &str) -> T {
+        match value {
+            Ok(inner) => inner,
+            Err(error) => panic!("{message}: {error:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_some<T>(value: Option<T>) -> T {
+        must_some_msg(value, "expected Some")
+    }
+
+    #[track_caller]
+    pub(crate) fn must_some_msg<T>(value: Option<T>, message: &str) -> T {
+        match value {
+            Some(inner) => inner,
+            None => panic!("{message}"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn must_err<T, E>(value: Result<T, E>) -> E {
+        must_err_msg(value, "expected Err")
+    }
+
+    #[track_caller]
+    pub(crate) fn must_err_msg<T, E>(value: Result<T, E>, message: &str) -> E {
+        match value {
+            Err(error) => error,
+            Ok(_) => panic!("{message}"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "sfi"))]
 mod instruction_meter_tests;

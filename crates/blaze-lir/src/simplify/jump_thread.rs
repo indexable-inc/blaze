@@ -3741,7 +3741,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Block, Flags, IntCond, Op, ParamFactsRec, Ty, View, thread_jumps, verify};
     use crate::{
         BlockKind, Builder, Full,
         builder::{Facts, MemAttrs, Param, Variadic},
@@ -3749,6 +3749,7 @@ mod tests {
         func::{Conv, SlotKind},
         print,
         simplify::{dead, propagate, scalar_replace},
+        tests::must_ok_msg,
     };
 
     const FUEL: u64 = 200_000;
@@ -3779,16 +3780,20 @@ mod tests {
         let result = b.binary(Op::Add, Flags::NONE, pair, d);
         b.ret(&[result]);
 
-        let input = b.finish_checked().expect("valid forwarding chain");
-        let out = thread_jumps(input.view(), alloc).expect("thread forwarding chain");
+        let input = must_ok_msg(b.finish_checked(), "valid forwarding chain");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread forwarding chain");
         let v = out.view();
         assert_eq!(count_op(v, Op::Freeze), 2);
-        let xor = (0..v.len()).find(|&i| v.op(i) == Op::Xor).expect("forwarded pair");
+        let Some(xor) = (0..v.len()).find(|&i| v.op(i) == Op::Xor) else {
+            panic!("forwarded pair");
+        };
         let mut operands = v.operands(xor);
         let first = operands.value();
         assert_eq!(first, operands.value());
         assert_eq!(v.op(first.index()), Op::Freeze);
-        let add = (0..v.len()).find(|&i| v.op(i) == Op::Add).expect("independent argument");
+        let Some(add) = (0..v.len()).find(|&i| v.op(i) == Op::Add) else {
+            panic!("independent argument");
+        };
         let mut operands = v.operands(add);
         let _pair = operands.value();
         let second = operands.value();
@@ -3869,14 +3874,14 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
 
-        let input = b.finish_checked().expect("valid input LIR");
+        let input = must_ok_msg(b.finish_checked(), "valid input LIR");
 
-        let s1 = scalar_replace(input.view(), alloc).expect("sroa");
-        let s2 = propagate(s1.view(), alloc).expect("propagate 1");
-        let s3 = thread_jumps(s2.view(), alloc).expect("thread_jumps");
-        let s4 = propagate(s3.view(), alloc).expect("propagate 2");
-        let out = dead(s4.view(), alloc).expect("dead");
-        verify(out.view()).expect("final output verifies");
+        let s1 = must_ok_msg(scalar_replace(input.view(), alloc), "sroa");
+        let s2 = must_ok_msg(propagate(s1.view(), alloc), "propagate 1");
+        let s3 = must_ok_msg(thread_jumps(s2.view(), alloc), "thread_jumps");
+        let s4 = must_ok_msg(propagate(s3.view(), alloc), "propagate 2");
+        let out = must_ok_msg(dead(s4.view(), alloc), "dead");
+        must_ok_msg(verify(out.view()), "final output verifies");
 
         let v = out.view();
         assert_eq!(out.slots.len(), 0, "expected 0 stack slots:\n{}", print(v));
@@ -3890,8 +3895,8 @@ mod tests {
 
         for n_val in [0u128, 1, 2, 5, 10, 50] {
             let expected = n_val * n_val.saturating_sub(1) / 2;
-            let before = run_in(input.view(), &[Val::Int(n_val)], FUEL, alloc).expect("eval input");
-            let after = run_in(v, &[Val::Int(n_val)], FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &[Val::Int(n_val)], FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &[Val::Int(n_val)], FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for n={n_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected)]),
@@ -3925,7 +3930,7 @@ mod tests {
         let base = b.slot_addr(data_slot);
         for (idx, val) in [10u128, 20, 30, 40].into_iter().enumerate() {
             let c = b.iconst(Ty::I64, val);
-            b.store(Flags::NONE, c, base, i32::try_from(idx * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, c, base, must_ok_msg(i32::try_from(idx * 8), "store offset fits i32"), MemAttrs::aligned(3));
         }
         let eight_e = b.iconst(Ty::I64, 8);
         let byte_len = b.binary(Op::Mul, Flags::NONE, len, eight_e);
@@ -3976,14 +3981,14 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
 
-        let input = b.finish_checked().expect("valid slice iter input");
+        let input = must_ok_msg(b.finish_checked(), "valid slice iter input");
 
-        let s1 = scalar_replace(input.view(), alloc).expect("sroa");
-        let s2 = propagate(s1.view(), alloc).expect("propagate 1");
-        let s3 = thread_jumps(s2.view(), alloc).expect("thread_jumps");
-        let s4 = propagate(s3.view(), alloc).expect("propagate 2");
-        let out = dead(s4.view(), alloc).expect("dead");
-        verify(out.view()).expect("final output verifies");
+        let s1 = must_ok_msg(scalar_replace(input.view(), alloc), "sroa");
+        let s2 = must_ok_msg(propagate(s1.view(), alloc), "propagate 1");
+        let s3 = must_ok_msg(thread_jumps(s2.view(), alloc), "thread_jumps");
+        let s4 = must_ok_msg(propagate(s3.view(), alloc), "propagate 2");
+        let out = must_ok_msg(dead(s4.view(), alloc), "dead");
+        must_ok_msg(verify(out.view()), "final output verifies");
 
         let v = out.view();
         assert_eq!(out.slots.len(), 1, "only data_slot should remain:\n{}", print(v));
@@ -3992,8 +3997,8 @@ mod tests {
         assert_eq!(v.blocks(), 4, "expected 4 blocks (entry, header, body, exit):\n{}", print(v));
 
         for (len_val, expected) in [(0u128, 0u128), (1, 10), (2, 30), (3, 60), (4, 100)] {
-            let before = run_in(input.view(), &[Val::Int(len_val)], FUEL, alloc).expect("eval input");
-            let after = run_in(v, &[Val::Int(len_val)], FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &[Val::Int(len_val)], FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &[Val::Int(len_val)], FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for len={len_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected)]),
@@ -4067,13 +4072,13 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
 
-        let input = b.finish_checked().expect("valid nonnull slice iter input");
-        let s1 = scalar_replace(input.view(), alloc).expect("sroa");
-        let s2 = propagate(s1.view(), alloc).expect("propagate 1");
-        let s3 = thread_jumps(s2.view(), alloc).expect("thread_jumps");
-        let s4 = propagate(s3.view(), alloc).expect("propagate 2");
-        let out = dead(s4.view(), alloc).expect("dead");
-        verify(out.view()).expect("final output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid nonnull slice iter input");
+        let s1 = must_ok_msg(scalar_replace(input.view(), alloc), "sroa");
+        let s2 = must_ok_msg(propagate(s1.view(), alloc), "propagate 1");
+        let s3 = must_ok_msg(thread_jumps(s2.view(), alloc), "thread_jumps");
+        let s4 = must_ok_msg(propagate(s3.view(), alloc), "propagate 2");
+        let out = must_ok_msg(dead(s4.view(), alloc), "dead");
+        must_ok_msg(verify(out.view()), "final output verifies");
 
         let v = out.view();
         assert_eq!(out.slots.len(), 0, "expected 0 slots:\n{}", print(v));
@@ -4137,17 +4142,17 @@ mod tests {
         let out_val = b.param(Ty::I64);
         b.ret(&[out_val]);
 
-        let input = b.finish_checked().expect("valid input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         assert_eq!(count_op(out.view(), Op::Br), 1, "join branch must be threaded away:\n{}", print(out.view()));
         assert_eq!(out.view().blocks(), 4, "expected entry, left+take_a, right+take_b, tail:\n{}", print(out.view()));
 
         for args in [[5u128, 7], [0, 7]] {
             let vals = args.map(Val::Int);
-            let before = run_in(input.view(), &vals, FUEL, alloc).expect("eval input");
-            let after = run_in(out.view(), &vals, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &vals, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(out.view(), &vals, FUEL, alloc), "eval output");
             assert_eq!(before, after, "mismatch for {args:?}");
         }
     }
@@ -4213,9 +4218,9 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc, last_ptr]);
 
-        let input = b.finish_checked().expect("valid niche ptr_addr/select input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid niche ptr_addr/select input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         assert_eq!(count_op(v, Op::Br), 1, "expected 1 loop branch:\n{}", print(v));
@@ -4229,8 +4234,8 @@ mod tests {
             let expected_sum = n_val * n_val.saturating_sub(1) / 2;
             let expected_ptr = if n_val == 0 { p_null } else { p0 };
             let args = [p0, Val::Int(n_val)];
-            let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input");
-            let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for n={n_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected_sum), expected_ptr]),
@@ -4307,9 +4312,9 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
 
-        let input = b.finish_checked().expect("valid nested double switch input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid nested double switch input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         assert_eq!(count_op(v, Op::Switch), 0, "expected BOTH switches collapsed:\n{}", print(v));
@@ -4319,8 +4324,8 @@ mod tests {
 
         for n_val in [0u128, 1, 2, 5, 10] {
             let expected = n_val * (n_val + 9);
-            let before = run_in(input.view(), &[Val::Int(n_val)], FUEL, alloc).expect("eval input");
-            let after = run_in(v, &[Val::Int(n_val)], FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &[Val::Int(n_val)], FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &[Val::Int(n_val)], FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for n={n_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected)]),
@@ -4380,10 +4385,10 @@ mod tests {
             let zero = b.iconst(Ty::I64, 0);
             b.ret(&[zero]);
 
-            let input = b.finish_checked().expect("valid stride-three loop");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
+            let input = must_ok_msg(b.finish_checked(), "valid stride-three loop");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
             let v = out.view();
-            verify(v).expect("output verifies");
+            must_ok_msg(verify(v), "output verifies");
             assert_eq!(count_op(v, Op::Br), expected_branches, "{flags:?} {len_ty:?}:\n{}", print(v));
             assert_eq!(count_op(v, Op::Return), expected_branches);
         }
@@ -4451,9 +4456,9 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let input = b.finish_checked().expect("valid slice iter niche branch input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid slice iter niche branch input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Trap), 0, "expected 0 traps ({step_flags:?}):\n{}", print(v));
@@ -4512,9 +4517,9 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let input = b.finish_checked().expect("valid eval double-niche input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid eval double-niche input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         assert_eq!(count_op(v, Op::Trap), 0, "expected 0 traps:\n{}", print(v));
@@ -4527,8 +4532,8 @@ mod tests {
         for n_val in [0u128, 1, 2, 5, 10] {
             let expected = n_val * n_val.saturating_sub(1) / 2;
             let args = [p0, Val::Int(n_val)];
-            let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input");
-            let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for n={n_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected)]),
@@ -4592,9 +4597,9 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let input = b.finish_checked().expect("valid slice iter switch input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid slice iter switch input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Switch), 0, "expected 0 switches:\n{}", print(v));
@@ -4649,9 +4654,9 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let input = b.finish_checked().expect("valid eval switch niche input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid eval switch niche input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         assert_eq!(count_op(v, Op::Switch), 0, "expected 0 switches:\n{}", print(v));
@@ -4665,8 +4670,8 @@ mod tests {
         for n_val in [0u128, 1, 2, 5, 10] {
             let expected = n_val * n_val.saturating_sub(1) / 2;
             let args = [p0, Val::Int(n_val)];
-            let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input");
-            let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for n={n_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected)]),
@@ -4737,9 +4742,9 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let input = b.finish_checked().expect("valid nullable raw ptr input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid nullable raw ptr input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(
@@ -4762,8 +4767,8 @@ mod tests {
                 (-8, 4, 1),                 // wraps through 0 on iteration 2 -> exits with 1
             ] {
                 let args = [Val::Ptr { slot: Val::NO_SLOT, offset }, Val::Int(n_val)];
-                let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input");
-                let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+                let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input");
+                let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
                 assert_eq!(before, after, "semantics diverged for offset={offset}, n={n_val}");
                 assert!(
                     matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(expected)]),
@@ -4822,9 +4827,9 @@ mod tests {
             let res = b.param(Ty::I64);
             b.ret(&[res]);
 
-            let input = b.finish_checked().expect("valid negative-end control input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid negative-end control input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(
@@ -4924,9 +4929,9 @@ mod tests {
         // and `body -> loop_exit`.
         b.ret(&[out_acc, m_cur, out_bits]);
 
-        let input = b.finish_checked().expect("valid option merge diamond input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid option merge diamond input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         assert_eq!(
@@ -4949,8 +4954,8 @@ mod tests {
             ([11, 10, 16, 5], [9, 9, 10]),
         ] {
             let vals = args.map(Val::Int);
-            let before = run_in(input.view(), &vals, FUEL, alloc).expect("eval input");
-            let after = run_in(v, &vals, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &vals, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &vals, FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for {args:?}");
             assert!(
                 matches!(after, Outcome::Returned(ref got) if got[..] == expected.map(Val::Int)),
@@ -5026,9 +5031,9 @@ mod tests {
         b.begin(sub_b);
         b.ret(&[state]);
 
-        let input = b.finish_checked().expect("valid shared post-merge input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid shared post-merge input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         assert_eq!(
@@ -5040,8 +5045,8 @@ mod tests {
 
         for (args, expected) in [([1u128, 5, 7], 21u128), ([0, 5, 7], 34)] {
             let vals = args.map(Val::Int);
-            let before = run_in(input.view(), &vals, FUEL, alloc).expect("eval input");
-            let after = run_in(v, &vals, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &vals, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &vals, FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for {args:?}");
             assert!(
                 matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(expected)]),
@@ -5109,9 +5114,9 @@ mod tests {
         let res = b.binary(Op::Add, Flags::NONE, base, state);
         b.ret(&[res]);
 
-        let input = b.finish_checked().expect("valid partial threading input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid partial threading input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         for (args, expected) in [
@@ -5121,8 +5126,8 @@ mod tests {
             ([2, 1, 100], 113),
         ] {
             let vals = args.map(Val::Int);
-            let before = run_in(input.view(), &vals, FUEL, alloc).expect("eval input");
-            let after = run_in(v, &vals, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &vals, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &vals, FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for {args:?}");
             assert!(
                 matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(expected)]),
@@ -5180,15 +5185,15 @@ mod tests {
         let out_acc = b.param(Ty::I64);
         b.ret(&[out_acc]);
 
-        let input = b.finish_checked().expect("valid loop header bypass input");
-        let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-        verify(out.view()).expect("output verifies");
+        let input = must_ok_msg(b.finish_checked(), "valid loop header bypass input");
+        let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+        must_ok_msg(verify(out.view()), "output verifies");
 
         let v = out.view();
         for (args, expected) in [([0u128, 5], 0u128), ([1, 1], 1), ([1, 5], 15)] {
             let vals = args.map(Val::Int);
-            let before = run_in(input.view(), &vals, FUEL, alloc).expect("eval input");
-            let after = run_in(v, &vals, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(input.view(), &vals, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(v, &vals, FUEL, alloc), "eval output");
             assert_eq!(before, after, "semantics diverged for {args:?}");
             assert!(
                 matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(expected)]),
@@ -5258,9 +5263,9 @@ mod tests {
             b.begin(exit);
             b.ret(&[]);
 
-            let input = b.finish_checked().expect("valid rotated slice fill input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid rotated slice fill input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Switch), 0, "expected 0 switches ({step_flags:?}):\n{}", print(v));
@@ -5336,9 +5341,9 @@ mod tests {
             }
             b.ret(&[sum]);
 
-            let input = b.finish_checked().expect("valid rotated sub-slice fill input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid rotated sub-slice fill input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Switch), 0, "expected 0 switches:\n{}", print(v));
@@ -5352,7 +5357,7 @@ mod tests {
                 // Input uses `PtrAddr` on a stack slot (refused by the abstract evaluator);
                 // after folding away the niche `PtrAddr`/`Switch`, the optimized loop runs
                 // directly on the slot and must produce the exact filled sum.
-                let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+                let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
                 assert!(
                     matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(expected)]),
                     "unexpected result for [{start_v}..{end_v}] = {val}: {after:?}"
@@ -5401,9 +5406,9 @@ mod tests {
             b.begin(exit);
             b.ret(&[]);
 
-            let input = b.finish_checked().expect("valid unguarded rotated control input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid unguarded rotated control input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Switch), 0, "2-valued switch should still lower to br:\n{}", print(v));
@@ -5475,9 +5480,9 @@ mod tests {
             let res = b.binary(Op::Add, Flags::NONE, sv, ten);
             b.ret(&[res]);
 
-            let input = b.finish_checked().expect("valid nullable niche switch input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid nullable niche switch input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Switch), 0, "expected 0 switches:\n{}", print(v));
@@ -5487,8 +5492,8 @@ mod tests {
 
             for (offset, expected) in [(0i128, 7u128), (0x1000, 52u128)] {
                 let args = [Val::Ptr { slot: Val::NO_SLOT, offset }, Val::Int(7), Val::Int(42)];
-                let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input");
-                let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+                let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input");
+                let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
                 assert_eq!(before, after, "semantics diverged for offset={offset}");
                 assert!(
                     matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(expected)]),
@@ -5523,9 +5528,9 @@ mod tests {
             let r1 = b.iconst(Ty::I64, 200);
             b.ret(&[r1]);
 
-            let input = b.finish_checked().expect("valid reversed niche switch input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid reversed niche switch input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Switch), 0, "expected 0 switches:\n{}", print(v));
@@ -5534,8 +5539,8 @@ mod tests {
 
             for (offset, expected) in [(0i128, 100u128), (0x2000, 200u128)] {
                 let args = [Val::Ptr { slot: Val::NO_SLOT, offset }];
-                let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input");
-                let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+                let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input");
+                let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
                 assert_eq!(before, after, "semantics diverged for offset={offset}");
                 assert!(
                     matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(expected)]),
@@ -5575,9 +5580,9 @@ mod tests {
             let out_x = b.param(Ty::I64);
             b.ret(&[out_x]);
 
-            let input = b.finish_checked().expect("valid same-target niche switch input");
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps");
-            verify(out.view()).expect("output verifies");
+            let input = must_ok_msg(b.finish_checked(), "valid same-target niche switch input");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps");
+            must_ok_msg(verify(out.view()), "output verifies");
 
             let v = out.view();
             assert_eq!(count_op(v, Op::Switch), 0, "expected 0 switches:\n{}", print(v));
@@ -5589,8 +5594,8 @@ mod tests {
 
             for offset in [0i128, 0x1000] {
                 let args = [Val::Ptr { slot: Val::NO_SLOT, offset }, Val::Int(99)];
-                let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input");
-                let after = run_in(v, &args, FUEL, alloc).expect("eval output");
+                let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input");
+                let after = must_ok_msg(run_in(v, &args, FUEL, alloc), "eval output");
                 assert_eq!(before, after, "semantics diverged for offset={offset}");
                 assert!(
                     matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(99)]),
@@ -5629,15 +5634,15 @@ mod tests {
                 }
             }
 
-            let input = b.finish_checked().expect("valid 5,000-block chain");
+            let input = must_ok_msg(b.finish_checked(), "valid 5,000-block chain");
             assert_eq!(input.view().blocks(), CHAIN_BLOCKS);
 
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps on 5,000-block chain");
-            verify(out.view()).expect("coalesced chain verifies");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps on 5,000-block chain");
+            must_ok_msg(verify(out.view()), "coalesced chain verifies");
             assert_eq!(out.view().blocks(), 1, "5,000-block chain must coalesce to 1 block");
 
             let args = [Val::Int(12345)];
-            let after = run_in(out.view(), &args, FUEL, alloc).expect("eval coalesced chain");
+            let after = must_ok_msg(run_in(out.view(), &args, FUEL, alloc), "eval coalesced chain");
             assert!(
                 matches!(after, Outcome::Returned(ref got) if got[..] == [Val::Int(12345)]),
                 "unexpected chain return: {after:?}"
@@ -5669,12 +5674,15 @@ mod tests {
                     x_root = Some(p);
                     p
                 } else {
-                    x_root.expect("entry param created first")
+                    let Some(root) = x_root else {
+                        panic!("entry param created first");
+                    };
+                    root
                 };
                 if i < INTERNAL_NODES {
                     let left = blks[2 * i + 1];
                     let right = blks[2 * i + 2];
-                    let shift = u32::try_from(i % 63).expect("mod 63 fits u32");
+                    let shift = must_ok_msg(u32::try_from(i % 63), "mod 63 fits u32");
                     let bit = u128::from(1u64 << shift);
                     let mask_c = b.iconst(Ty::I64, bit);
                     let masked = b.binary(Op::And, Flags::NONE, x, mask_c);
@@ -5682,22 +5690,22 @@ mod tests {
                     let cond = b.icmp(IntCond::Ne, masked, zero);
                     b.br(Flags::NONE, cond, (left, &[]), (right, &[]));
                 } else {
-                    let val = b.iconst(Ty::I64, u128::try_from(i).expect("i fits u128"));
+                    let val = b.iconst(Ty::I64, must_ok_msg(u128::try_from(i), "i fits u128"));
                     b.ret(&[val]);
                 }
             }
 
-            let input = b.finish_checked().expect("valid 5,001-block decision tree");
+            let input = must_ok_msg(b.finish_checked(), "valid 5,001-block decision tree");
             assert_eq!(input.view().blocks(), TOTAL_NODES);
 
-            let out = thread_jumps(input.view(), alloc).expect("thread_jumps on 5,001-block tree");
-            verify(out.view()).expect("mega-tree output verifies");
+            let out = must_ok_msg(thread_jumps(input.view(), alloc), "thread_jumps on 5,001-block tree");
+            must_ok_msg(verify(out.view()), "mega-tree output verifies");
             assert_eq!(out.view().blocks(), TOTAL_NODES);
 
             for sample in [0u128, 1, 0x5555_5555, 0x1234_5678_9abc_def0] {
                 let args = [Val::Int(sample)];
-                let before = run_in(input.view(), &args, FUEL, alloc).expect("eval input tree");
-                let after = run_in(out.view(), &args, FUEL, alloc).expect("eval output tree");
+                let before = must_ok_msg(run_in(input.view(), &args, FUEL, alloc), "eval input tree");
+                let after = must_ok_msg(run_in(out.view(), &args, FUEL, alloc), "eval output tree");
                 assert_eq!(before, after, "tree semantics diverged for sample={sample:#x}");
             }
         }

@@ -11,6 +11,7 @@ use blaze_own::Alloc;
 
 use super::form::{FormError, MAGIC, RecordBytes, encoded, read, seal};
 use super::{Declare, DeclaredKind, Declares, Emitted, declare};
+use crate::tests::must_ok;
 
 const RET: u32 = 0xD65F_03C0;
 
@@ -43,7 +44,7 @@ impl Declares for Names {
             t if t == vtable => d(DeclaredKind::Vtable, 0x33, b"concrete tree, trait args"),
             t if t == local => d(DeclaredKind::ThreadLocal, 0x44, b""),
             t if t == getter => d(DeclaredKind::TlsGetter, 0, b""),
-            _ => None,
+            Target { .. } => None,
         }
     }
 }
@@ -63,7 +64,7 @@ fn record(order: &[usize], alloc: Alloc<'static>) -> Emitted<'static> {
             e.targets.push(all[i]);
             if !seen[i] {
                 seen[i] = true;
-                e.words.push(Word { at: u32::try_from(8 * i).unwrap(), target: u32::try_from(k).unwrap(), addend: 0 });
+                e.words.push(Word { at: must_ok(u32::try_from(8 * i)), target: must_ok(u32::try_from(k)), addend: 0 });
             }
         }
         e.text.extend_from_slice(b"puts");
@@ -86,9 +87,9 @@ fn bytes_of(e: Emitted<'static>, alloc: Alloc<'static>) -> RecordBytes<'static> 
 #[test]
 fn text_append_fits_both_the_wire_count_and_host_slice() {
     use super::declared::text_range;
-    let limit = usize::try_from(isize::MAX).unwrap().min(usize::try_from(u32::MAX).unwrap());
+    let limit = must_ok(usize::try_from(isize::MAX)).min(must_ok(usize::try_from(u32::MAX)));
     let too_large = Err(FormError::TooLarge { what: "names' text" });
-    assert_eq!(text_range(limit - 1, 1), Ok((u32::try_from(limit - 1).unwrap(), 1)));
+    assert_eq!(text_range(limit - 1, 1), Ok((must_ok(u32::try_from(limit - 1)), 1)));
     assert_eq!(text_range(limit, 1), too_large);
     assert_eq!(text_range(usize::MAX, 1), too_large);
 }
@@ -102,7 +103,7 @@ fn duplicate_declarations_require_valid_and_equal_name_bytes() {
     assert_eq!(seal(e).err(), Some(FormError::DeclaredText { symbol }));
 
     let mut e = record(&[0, 0, 5], alloc);
-    let at = usize::try_from(e.declared[1].at).unwrap();
+    let at = must_ok(usize::try_from(e.declared[1].at));
     e.text[at] ^= 1;
     assert_eq!(seal(e).err(), Some(FormError::DeclaredTwice { symbol }));
 }
@@ -152,7 +153,7 @@ fn truncations_and_bit_flips_are_refused() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let bit = usize::try_from(state % (u64::try_from(flipped.len()).unwrap() * 8)).unwrap();
+        let bit = must_ok(usize::try_from(state % (must_ok(u64::try_from(flipped.len())) * 8)));
         flipped[bit / 8] ^= 1 << (bit % 8);
         assert!(read(flipped).is_err(), "the record with bit {bit} flipped is refused");
         flipped[bit / 8] ^= 1 << (bit % 8);

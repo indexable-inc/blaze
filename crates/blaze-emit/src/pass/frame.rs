@@ -1406,6 +1406,8 @@ mod tests {
 
 #[cfg(test)]
 mod slot_escape_tests {
+    use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
+
     use super::pack_slots;
     use blaze_lir::{
         Flags, Op, Ty,
@@ -1432,7 +1434,7 @@ mod slot_escape_tests {
         // Resizes release the old block only after a successful allocation and copy.
         unsafe impl Allocator for BudgetAlloc {
             fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-                let left = self.0.get().checked_sub(layout.size()).expect("slot layout exceeded budget");
+                let left = must_some_msg(self.0.get().checked_sub(layout.size()), "slot layout exceeded budget");
                 self.0.set(left);
                 blaze_own::testing::heap().alloc().allocate(layout)
             }
@@ -1460,10 +1462,10 @@ mod slot_escape_tests {
         }
         b.slot_dead(live);
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let budget = BudgetAlloc(Cell::new(48 << 20));
         let erased = blaze_own::Erased::new(&budget);
-        let layout = pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, erased.handle()).unwrap();
+        let layout = must_ok(pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, erased.handle()));
         let tracked = super::max_tracked_slots(1, COUNT);
         assert_eq!(layout.slot_at.len(), COUNT);
         assert_eq!(layout.slot_at.as_slice()[0], 0);
@@ -1520,8 +1522,8 @@ mod slot_escape_tests {
             b.slot_live(later);
             b.slot_dead(later);
             b.ret(&[]);
-            let func = b.finish_checked().unwrap();
-            let packed = pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).unwrap();
+            let func = must_ok(b.finish_checked());
+            let packed = must_ok(pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc));
             assert_eq!(packed.slot_at.as_slice()[..count].contains(&packed.slot_at.as_slice()[count]), reuse);
             for i in 0..count {
                 assert!(!packed.slot_at.as_slice()[..i].contains(&packed.slot_at.as_slice()[i]));
@@ -1563,8 +1565,8 @@ mod slot_escape_tests {
         b.slot_dead(later);
         b.slot_dead(holder);
         b.ret(&[]);
-        let func = b.finish_checked().unwrap();
-        let packed = pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let packed = must_ok(pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc));
         assert!(!packed.slot_at.as_slice()[..2].contains(&packed.slot_at.as_slice()[2]));
     }
 
@@ -1606,9 +1608,9 @@ mod slot_escape_tests {
             b.slot_dead(s1);
             b.slot_dead(holder);
             b.ret(&[out]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
-        let packed_store = pack_slots(store_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        let packed_store = must_ok_msg(pack_slots(store_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc), "packs");
         assert!(
             packed_store.slot_at.as_slice()[1] + 1024 <= packed_store.slot_at.as_slice()[2]
                 || packed_store.slot_at.as_slice()[2] + 1024 <= packed_store.slot_at.as_slice()[1],
@@ -1640,9 +1642,9 @@ mod slot_escape_tests {
             let out = b.load(Ty::I64, Flags::NONE, derived, 0, MemAttrs::aligned(3));
             b.slot_dead(s1);
             b.ret(&[out]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
-        let packed_call = pack_slots(call_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        let packed_call = must_ok_msg(pack_slots(call_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc), "packs");
         assert!(
             packed_call.slot_at.as_slice()[0] + 1024 <= packed_call.slot_at.as_slice()[1]
                 || packed_call.slot_at.as_slice()[1] + 1024 <= packed_call.slot_at.as_slice()[0],
@@ -1672,9 +1674,9 @@ mod slot_escape_tests {
             let out = b.load(Ty::I64, Flags::NONE, p0_back, 0, MemAttrs::aligned(3));
             b.slot_dead(s1);
             b.ret(&[out]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
-        let packed_expose = pack_slots(expose_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        let packed_expose = must_ok_msg(pack_slots(expose_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc), "packs");
         assert!(
             packed_expose.slot_at.as_slice()[0] + 1024 <= packed_expose.slot_at.as_slice()[1]
                 || packed_expose.slot_at.as_slice()[1] + 1024 <= packed_expose.slot_at.as_slice()[0],
@@ -1707,9 +1709,9 @@ mod slot_escape_tests {
             b.slot_dead(s1);
             let sum = b.binary(Op::Add, Flags::NONE, v0, v1);
             b.ret(&[sum]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
-        let packed_ctrl = pack_slots(non_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        let packed_ctrl = must_ok_msg(pack_slots(non_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc), "packs");
         assert_eq!(
             packed_ctrl.slot_at.as_slice()[0], packed_ctrl.slot_at.as_slice()[1],
             "non-escaping dead s0 must still share stack storage with subsequent s1",

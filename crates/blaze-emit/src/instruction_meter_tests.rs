@@ -3,6 +3,7 @@ use blaze_own::Vec;
 use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_metered_blob};
 use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 
+use crate::test_support::{must_ok, must_ok_msg, must_some};
 use crate::{SfiEmitConfig, emit_sota_sfi_a64};
 
 struct NoNames;
@@ -30,20 +31,19 @@ fn instruction_meter_charges_emitted_loop_before_executing_it() {
     builder.begin(loop_body);
     builder.jump((loop_body, &[]));
 
-    let function = builder.finish_checked().expect("LIR loop builds");
-    let verified = verify(function.view()).expect("LIR loop verifies");
-    let (emitted, _, _) = emit_sota_sfi_a64(
+    let function = must_ok_msg(builder.finish_checked(), "LIR loop builds");
+    let verified = must_ok_msg(verify(function.view()), "LIR loop verifies");
+    let (emitted, _, _) = must_ok_msg(emit_sota_sfi_a64(
         verified,
         &NoNames,
         Machine { arch: Arch::Arm64, os: Os::MacOs, features: Machine::LSE },
         SfiEmitConfig::uxtw_4gib().with_instruction_metering(),
         alloc,
-    )
-    .expect("metered emission succeeds");
+    ), "metered emission succeeds");
     assert_eq!(emitted.code.len() % 4, 0);
     let mut words = Vec::with_capacity_in(emitted.code.len() / 4, alloc);
     for bytes in emitted.code.chunks_exact(4) {
-        words.push(u32::from_le_bytes(bytes.try_into().expect("instruction word")));
+        words.push(u32::from_le_bytes(must_ok_msg(bytes.try_into(), "instruction word")));
     }
     verify_aarch64_metered_blob(&words, SfiVerifyPolicy::Uxtw4GiB)
         .unwrap_or_else(|error| panic!("word {}: {}", error.word_index(), error.reason()));
@@ -93,11 +93,12 @@ fn execute_loop(words: &[u32], budget: u64) -> (u32, u64, u64) {
 }
 
 fn branch_target(pc: usize, delta: i32) -> usize {
-    pc.checked_add_signed(isize::try_from(delta).unwrap()).unwrap()
+    must_some(pc.checked_add_signed(must_ok(isize::try_from(delta))))
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod native_meter {
+    use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use blaze_launch_rt::exec::Executable;
@@ -129,11 +130,11 @@ mod native_meter {
         // from the exact trap PC confirmed by the signal handler.
         let entry = [0xaa1b_03e9u32, 0xaa00_03fb];
         let exit = [0xaa09_03fbu32, 0xd65f_03c0];
-        let trap = words.iter().position(|&w| {
+        let trap = must_some_msg(words.iter().position(|&w| {
             blaze_code::trap::brk(w) == Some(blaze_code::trap::OUT_OF_FUEL)
-        }).expect("emitted OUT_OF_FUEL trap");
+        }), "emitted OUT_OF_FUEL trap");
         assert_eq!(trap + 1, words.len());
-        let executable = Executable::written(code.len() + 16, 0, |out, _| {
+        let executable = must_ok_msg(Executable::written(code.len() + 16, 0, |out, _| {
             for (dst, word) in out[..8].chunks_exact_mut(4).zip(entry) {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
@@ -141,9 +142,9 @@ mod native_meter {
             for (dst, word) in out[8 + code.len()..].chunks_exact_mut(4).zip(exit) {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
-        }).expect("meter test code maps");
+        }), "meter test code maps");
         let address = executable.code_address();
-        TRAP_PC.store(address + 8 + u64::try_from(trap * 4).unwrap(), Relaxed);
+        TRAP_PC.store(address + 8 + must_ok(u64::try_from(trap * 4)), Relaxed);
         let handler = sigaction {
             sa_sigaction: (on_trap as *const ()).expose_provenance(),
             sa_flags: SA_SIGINFO,
@@ -151,7 +152,7 @@ mod native_meter {
         };
         // SAFETY: the handler uses the documented signal context and restores the
         // previous action after these synchronous calls.
-        let previous = unsafe { signal::set_action(SIGTRAP, &handler) }.expect("install SIGTRAP handler");
+        let previous = must_ok_msg(unsafe { signal::set_action(SIGTRAP, &handler) }, "install SIGTRAP handler");
         // SAFETY: the mapping stays live, and the prefix/suffix implement AAPCS64
         // around the verified branch-only fixture.
         let function = unsafe { executable.as_fn::<extern "C" fn(u64)>() };
@@ -162,7 +163,7 @@ mod native_meter {
             *result = TRAPPED_FUEL.load(Relaxed);
         }
         // SAFETY: this restores the previously installed action.
-        unsafe { signal::set_action(SIGTRAP, &previous) }.expect("restore SIGTRAP handler");
+        must_ok_msg(unsafe { signal::set_action(SIGTRAP, &previous) }, "restore SIGTRAP handler");
         assert_eq!(observed, [u64::MAX; 5]);
     }
 }

@@ -76,6 +76,7 @@ impl Called {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok_msg, must_some_msg};
     use std::alloc::Global;
 
     use blaze_lir::builder::{Param, Variadic};
@@ -99,7 +100,7 @@ mod tests {
         let (x, y) = (b.param(Ty::F128), b.param(Ty::F128));
         let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
         b.ret(&[sum]);
-        b.finish_checked().expect("the f128 add is valid LIR")
+        must_ok_msg(b.finish_checked(), "the f128 add is valid LIR")
     }
 
     /// INTRINSICS.md 3.5: "every f128 op becomes a call to the pinned compiler_builtins'
@@ -123,7 +124,7 @@ mod tests {
         let (legal, called) = legalized(func.view(), &places, alloc).unwrap_or_else(|why| panic!("an f128 add with every routine bound legalizes: {why}"));
         assert_eq!(called.iter().collect::<std::vec::Vec<_>>(), [SoftFloat::AddTf3], "{called:?}");
         assert_eq!(called, Called::of_bits(SoftFloat::AddTf3.bit()));
-        let legal = legal.expect("an f128 add is rewritten");
+        let legal = must_some_msg(legal, "an f128 add is rewritten");
         let view = legal.view();
         assert_eq!(view.refs.len(), 1, "unused routines must not add references");
         let add_place = 100 + SoftFloat::AddTf3.bit().trailing_zeros();

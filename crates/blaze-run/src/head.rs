@@ -559,6 +559,7 @@ pub(crate) fn le64(bytes: &[u8], at: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_some};
     use super::{Head, HeadError, HeadRow, ReadDigest, encode};
     use crate::guarded::GuardedVec;
     use crate::plan::{Address, Asked, Basis, Config, Effect, Filter, Ignored, Kept, Last, NotKept, Outcome, Plan, ShouldPanic};
@@ -589,19 +590,19 @@ mod tests {
         let b = HeadRow { test: t1, last: Last::Unsettled { address: Address(key(301)) }, micros: 7, asks: &[f1] };
         let c = HeadRow { test: t2, last: Last::Failed, micros: 9, asks: &[Ask::Read(r0), f1, f1] };
         let d = HeadRow { test: t3, last: Last::NotKept(NotKept::Clock), micros: 0, asks: &[] };
-        let bytes = encode(&[a, b, c, d], &reads, blaze_own::testing::heap().alloc()).expect("four rows encode");
+        let bytes = must_ok(encode(&[a, b, c, d], &reads, blaze_own::testing::heap().alloc()), "four rows encode");
         // Another insertion order, asks reordered and repeated, reads reordered and repeated.
         let c2 = HeadRow { asks: &[f1, Ask::Read(r0)], ..c };
         let a2 = HeadRow { asks: &[Ask::Read(r1), f0, f2, f0], ..a };
         let reads2 = [(r0, ReadDigest(key(50))), (r1, ReadDigest(key(51))), (r0, ReadDigest(key(50)))];
-        let again = encode(&[d, c2, a2, b], &reads2, blaze_own::testing::heap().alloc()).expect("the same rows encode");
+        let again = must_ok(encode(&[d, c2, a2, b], &reads2, blaze_own::testing::heap().alloc()), "the same rows encode");
         assert_eq!(bytes.as_slice(), again.as_slice(), "equal rows in another order give equal bytes");
 
         // Open, then read back equals the input.
-        let head = Head::open(bytes.as_slice()).expect("written bytes open");
+        let head = must_ok(Head::open(bytes.as_slice()), "written bytes open");
         assert_eq!(head.len(), 4);
         for (row, asks) in [(a, &[f0, f2, Ask::Read(r1)][..]), (b, &[f1][..]), (c, &[f1, Ask::Read(r0)][..]), (d, &[][..])] {
-            let found = head.row(row.test).expect("every written test has a row");
+            let found = must_some(head.row(row.test), "every written test has a row");
             assert_eq!(Head::EMPTY.asks(found).len(), 0);
             assert_eq!(found.kept, Kept { test: row.test, last: row.last, micros: row.micros });
             let mut back = GuardedVec::new_in(blaze_own::testing::heap().alloc());
@@ -620,7 +621,7 @@ mod tests {
         let now = |name: ReadName| -> Result<ReadDigest, HeadError> {
             Ok(if name == r1 { ReadDigest(key(52)) } else { ReadDigest(key(50)) })
         };
-        head.moved_reads(now, &mut moved).expect("every read answers");
+        must_ok(head.moved_reads(now, &mut moved), "every read answers");
         assert_eq!(moved.as_slice(), &[Ask::Read(r1)], "only the read whose digest moved");
 
         // Every truncation is refused by name, never a panic.
@@ -659,9 +660,9 @@ mod tests {
         let mut kept = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         head.kept_into(&mut kept);
         let asked = [t0, t1, t2, t3].map(|test| Asked { test, path: "m::t", ignore: None, should_panic: ShouldPanic::No, bench: false });
-        let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("width 4");
+        let mut plan = must_ok(Plan::new(config, blaze_own::testing::heap().alloc()), "width 4");
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        plan.decide(&asked, kept.as_slice(), &[], &Postings::EMPTY, Nanos(0), &mut out).expect("the head's rows are sorted");
+        must_ok(plan.decide(&asked, kept.as_slice(), &[], &Postings::EMPTY, Nanos(0), &mut out), "the head's rows are sorted");
         let effects = out.as_slice();
         assert!(effects.contains(&Effect::Report { test: t0, outcome: Outcome::Cached(Basis::Unchanged) }), "{effects:?}");
         assert!(effects.contains(&Effect::Look { test: t1 }), "an unsettled pass is looked up: {effects:?}");

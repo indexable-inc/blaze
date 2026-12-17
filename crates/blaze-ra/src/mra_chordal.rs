@@ -1006,6 +1006,8 @@ pub(super) fn allocate<const PLANT_SKIP_CONFLICT_EDGE: bool>(
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
+    #[cfg(test)]
+    use crate::{must_ok, must_some};
     use blaze_own::Alloc;
     use blaze_tier::{CallClobbers, Os};
 
@@ -1045,7 +1047,7 @@ pub mod testing {
                 vertices.0.push(v);
             }
             let mut order = scratch_vec(Vec::with_capacity(n));
-            lex_bfs(&graph, vertices.as_slice(), &mut order.0, pos.as_mut_slice()).expect("small graph");
+            must_ok(lex_bfs(&graph, vertices.as_slice(), &mut order.0, pos.as_mut_slice()));
             assert_eq!(order.len(), n);
             let mut preorder = scratch_vec(Vec::with_capacity(n));
             assert_eq!(verify_peo_chordal(&graph, order.as_slice(), pos.as_slice(), &mut preorder.0), want);
@@ -1058,7 +1060,7 @@ pub mod testing {
                         mask | colors.as_slice().get(u).copied().unwrap_or(0)
                     });
                     let bit = 1u32 << (!conflict).trailing_zeros();
-                    *colors.as_mut_slice().get_mut(v).expect("LexBFS vertex") = bit;
+                    *must_some(colors.as_mut_slice().get_mut(v)) = bit;
                     used |= bit;
                 }
                 assert_eq!(to_idx(used.count_ones()), width);
@@ -1078,7 +1080,7 @@ pub mod testing {
             super::Event { vertex: 3, next_start: nil, next_end: nil },
         ];
         let mut seen = 0;
-        super::sweep(&heads, &events, |active, v, _point| {
+        must_ok(super::sweep(&heads, &events, |active, v, _point| {
             assert_eq!(v, seen);
             if v == 2 {
                 assert_eq!(active.vertices(), &[1]);
@@ -1087,7 +1089,7 @@ pub mod testing {
             }
             seen += 1;
             active.insert(v)
-        }).expect("four short ranges");
+        }));
         assert_eq!(seen, 4);
         assert_eq!(super::list_index(to_idx(nil - 1)), Ok(nil - 1));
         assert_eq!(super::list_index(to_idx(nil)), Err(super::MRaError::FunctionTooLarge));
@@ -1120,7 +1122,7 @@ pub mod testing {
         f.push_parallel_copy(&[(b, a)], MInstFlags::NONE);
         f.push_parallel_copy(&[(c, b)], MInstFlags::NONE);
         finish(&mut f, block, c, false);
-        let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("copy chain");
+        let out = must_ok(allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()));
         assert_eq!(mverify(&f), Ok(()));
         assert_eq!(out.stats.chordal.max_clique_width, 1);
         assert_eq!(out.stats.chordal.colors_used, 1);
@@ -1133,7 +1135,7 @@ pub mod testing {
             gprs: 24, fps: 20, rounds: 2, call: Some(CallClobbers::C_ABI_ARM64),
             fixed: true, ..Shape::default()
         };
-        let out = check_fixture(&mut fixture(shape), shape).expect("live values across a call");
+        let out = must_ok(check_fixture(&mut fixture(shape), shape));
         assert!(out.stats.chordal.spills_inserted > 0);
         assert!(out.stats.spill_slots_used > 0 && out.spill_bytes > 0);
     }
@@ -1491,9 +1493,9 @@ pub mod testing {
             finish(&mut f, b, result, false);
             assert_eq!(mverify(&f), Ok(()));
             let mut collision = Ok(());
-            allocate_mfunc_with::<PLANT>(&mut f, MRaOpts::default(), test_alloc(), |input, m, r, a, linear| {
+            must_ok(allocate_mfunc_with::<PLANT>(&mut f, MRaOpts::default(), test_alloc(), |input, m, r, a, linear| {
                 collision = oracle(input, MRaOpts::default(), m, r, a, linear).map(|_| ());
-            }).expect("allocation");
+            }));
             assert_eq!(mverify(&f), Ok(()));
             collision
         }
@@ -1783,7 +1785,7 @@ pub mod testing {
             let shape = Shape { gprs: 9, fps, rounds: 5, arms, nested, ..Shape::default() };
             let mut input = fixture(shape);
             // Exercise the public production entry point as well as the observation seam.
-            let out = allocate_mfunc(&mut input.func, MRaOpts::default(), test_alloc()).expect("allocation");
+            let out = must_ok(allocate_mfunc(&mut input.func, MRaOpts::default(), test_alloc()));
             assert_eq!(mverify(&input.func), Ok(()));
             let stats = out.stats.chordal;
             assert_eq!(stats.chordal_fns, 1);
@@ -1798,7 +1800,7 @@ pub mod testing {
         empty.begin_block(block);
         empty.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         empty.end_block(block);
-        let out = allocate_mfunc(&mut empty, MRaOpts::default(), test_alloc()).expect("empty allocation");
+        let out = must_ok(allocate_mfunc(&mut empty, MRaOpts::default(), test_alloc()));
         assert_eq!(out.stats.chordal.chordal_fns, 1);
         assert_eq!(out.stats.chordal.max_clique_width, 0);
         assert_eq!(out.stats.chordal.colors_used, 0);
@@ -1821,7 +1823,7 @@ pub mod testing {
         ], MInstFlags::NONE);
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(b);
-        let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("allocation");
+        let out = must_ok(allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()));
         assert_eq!(out.stats.chordal.chordal_fns, 1);
         assert_eq!(out.stats.chordal.max_clique_width, 5);
         assert_eq!(out.stats.chordal.colors_used, 5);
@@ -1840,7 +1842,7 @@ pub mod testing {
         f.end_block(block);
 
         let opts = MRaOpts { reserved_gprs: 1, ..MRaOpts::default() };
-        let out = allocate_mfunc(&mut f, opts, test_alloc()).expect("allocation");
+        let out = must_ok(allocate_mfunc(&mut f, opts, test_alloc()));
         assert_eq!(mverify(&f), Ok(()));
         assert_eq!(out.stats.vregs_coalesced, 1);
         assert_eq!(f.ops.len(), 2);
@@ -1870,12 +1872,12 @@ pub mod testing {
         add_imm(&mut f, MReg::gpr(1), b, 1);
         finish(&mut f, entry, a, false);
         let opts = MRaOpts { reserved_gprs: 0x1ff8_ffff & !(3 << 8), ..MRaOpts::default() };
-        let out = allocate_mfunc_with::<false>(&mut f, opts, test_alloc(), |input, m, r, loc, linear| {
+        let out = must_ok(allocate_mfunc_with::<false>(&mut f, opts, test_alloc(), |input, m, r, loc, linear| {
             assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(16));
             assert!(matches!(loc, [AllocLoc::Reg(_), AllocLoc::Spill { .. }, AllocLoc::Reg(_)]));
-        }).expect("two-register bank");
+        }));
         assert_eq!(out.stats.spill_slots_used, 1);
-        check_rewrite(&f, &out, 16, None).expect("spill rewrite");
+        must_ok(check_rewrite(&f, &out, 16, None));
     }
 
     #[test]
@@ -1885,7 +1887,7 @@ pub mod testing {
             call: Some(CallClobbers::C_ABI_ARM64), reserved: 1 << 22,
         };
         let mut input = fixture(shape);
-        let out = check_fixture(&mut input, shape).expect("verified high-pressure allocation");
+        let out = must_ok(check_fixture(&mut input, shape));
         // Thirty-two nonconstant GPR inputs and 36 doubles survive the call.
         // Four nonvolatile GPRs remain after reserving X22, plus eight D regs.
         assert!(out.stats.spill_slots_used >= (32 - 4) + (36 - 8));
@@ -1910,11 +1912,11 @@ pub mod testing {
         f.rebuild_cfg(test_alloc());
         let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
         let opts = MRaOpts { call_clobbers: &calls, ..MRaOpts::default() };
-        let out = allocate_mfunc_with::<false>(&mut f, opts, test_alloc(), |input, m, r, loc, linear| {
+        let out = must_ok(allocate_mfunc_with::<false>(&mut f, opts, test_alloc(), |input, m, r, loc, linear| {
             assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(16));
             assert_eq!(loc, &[AllocLoc::Spill { off: 0, size: MemSize::Q128 }]);
-        }).expect("vector across call");
-        check_rewrite(&f, &out, 16, Some(CallClobbers::C_ABI_ARM64)).expect("call rewrite");
+        }));
+        must_ok(check_rewrite(&f, &out, 16, Some(CallClobbers::C_ABI_ARM64)));
         assert!(f.ops.iter().any(|op| matches!(op, MOp::Ldr { size: MemSize::Q128, .. })));
         assert_eq!(mverify(&f), Ok(()));
     }
@@ -1928,10 +1930,10 @@ pub mod testing {
             f.begin_block(entry);
             let mut pairs = [(MReg::XZR, MReg::XZR); 20];
             for i in 0..len {
-                let dst = u8::try_from(i).expect("argument");
+                let dst = must_ok(u8::try_from(i));
                 // A chain leaves its first register untouched with a self-copy.
                 let src = if i == 0 && !rotate { 0 } else {
-                    u8::try_from((i + len - 1) % len).expect("previous argument")
+                    must_ok(u8::try_from((i + len - 1) % len))
                 };
                 pairs[i] = (MReg::gpr(dst), MReg::gpr(src));
                 pairs[len + i] = (MReg::vec(dst), MReg::vec(src));
@@ -1940,8 +1942,8 @@ pub mod testing {
             f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
             f.end_block(entry);
             f.rebuild_cfg(test_alloc());
-            let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("cyclic arguments");
-            check_rewrite(&f, &out, 0, None).expect("cycle rewrite");
+            let out = must_ok(allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()));
+            must_ok(check_rewrite(&f, &out, 0, None));
             assert_eq!(mverify(&f), Ok(()));
             let mut values: [usize; 64] = core::array::from_fn(|i| i);
             for &op in f.ops.iter() {
@@ -1981,7 +1983,7 @@ pub mod testing {
         let mut values = [MReg::XZR; 512];
         for (i, v) in values.iter_mut().enumerate() {
             *v = gpr(&mut f);
-            add_imm(&mut f, *v, MReg::gpr(0), u16::try_from(i + 1).unwrap());
+            add_imm(&mut f, *v, MReg::gpr(0), must_ok(u16::try_from(i + 1)));
         }
         for _ in 0..1024 {
             let next = f.new_block(false);
@@ -1995,7 +1997,7 @@ pub mod testing {
             result = sum(&mut f, result, v);
         }
         finish(&mut f, block, result, false);
-        let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("long live-through chain");
+        let out = must_ok(allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()));
         assert_eq!(mverify(&f), Ok(()));
         assert_eq!(out.stats.fast_ra_hits, 0);
         assert!(out.stats.spill_slots_used >= 512 - 21);
@@ -2012,13 +2014,13 @@ pub mod testing {
         regs[0] = Some(17u64);
         for &op in f.ops.iter() {
             if let MOp::AddImm { dst, rn, imm12, shift12: false, wide: true, .. } = op {
-                regs[reg(dst)] = Some(regs[reg(rn)].expect("input") + u64::from(imm12));
+                regs[reg(dst)] = Some(must_some(regs[reg(rn)]) + u64::from(imm12));
             } else if let MOp::AddReg { dst, rn, rm, shift: None, wide: true, .. } = op {
-                regs[reg(dst)] = Some(regs[reg(rn)].expect("lhs") + regs[reg(rm)].expect("rhs"));
+                regs[reg(dst)] = Some(must_some(regs[reg(rn)]) + must_some(regs[reg(rm)]));
             } else if let MOp::Str { src, addr: AddrMode::BaseOff { base: MReg::SP, off }, size: MemSize::X64 } = op {
-                slots[usize::try_from(off).unwrap() / 8] = Some(regs[reg(src)].expect("store source"));
+                slots[must_ok(usize::try_from(off)) / 8] = Some(must_some(regs[reg(src)]));
             } else if let MOp::Ldr { dst, addr: AddrMode::BaseOff { base: MReg::SP, off }, size: MemSize::X64, signed: false } = op {
-                regs[reg(dst)] = Some(slots[usize::try_from(off).unwrap() / 8].expect("stored slot"));
+                regs[reg(dst)] = Some(must_some(slots[must_ok(usize::try_from(off)) / 8]));
             } else {
                 assert!(matches!(op, MOp::B { .. } | MOp::Ret), "unexpected instruction {op:?}");
             }
@@ -2067,7 +2069,7 @@ pub mod testing {
     #[test]
     fn simulator_checks_assignments_across_random_pressure_and_cfgs() {
         let peak = Shape { gprs: 42, fps: 36, rounds: 2, arms: 2, ..Shape::default() };
-        let out = check_fixture(&mut fixture(peak), peak).expect("high pressure in both banks");
+        let out = must_ok(check_fixture(&mut fixture(peak), peak));
         assert!(out.stats.vregs_rematerialized > 0);
         assert!(out.stats.spill_slots_used > 0);
         blaze_sim::check(Config::cases(160), |tape: &Tape| -> Result<(), Broke> {

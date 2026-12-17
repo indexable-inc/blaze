@@ -4,6 +4,7 @@
 use blaze_own::testing::TestHeap;
 
 use super::{Bodies, BodyId, EvalError, Outcome, Val, run_calls_in, run_in};
+use crate::tests::must_ok_msg;
 use crate::{
     View,
     builder::{Builder, Full, Param, Variadic},
@@ -45,7 +46,7 @@ fn direct_call_checks_types_even_when_arity_matches() {
     let _y = b.param(Ty::I32);
     let wide = b.iconst(Ty::I64, 1u128 << 32);
     b.ret(&[wide]);
-    let bodies = FG { g: b.finish_checked().expect("wide return builds") };
+    let bodies = FG { g: must_ok_msg(b.finish_checked(), "wide return builds") };
     let result = run_calls_in(f.view(), F, &[Val::Int(0), Val::Int(1)], FUEL, &bodies, TestHeap);
     assert!(matches!(result, Err(EvalError::Unsupported { inst, op: Op::Call, .. }) if inst == call.index()));
 }
@@ -64,7 +65,7 @@ fn f_and_g() -> (Func<TestHeap>, Value, Func<TestHeap>) {
     let one = b.iconst(Ty::I32, 1);
     let sum = b.binary(Op::Add, Flags::NONE, call, one);
     b.ret(&[sum]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
 
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
@@ -74,7 +75,7 @@ fn f_and_g() -> (Func<TestHeap>, Value, Func<TestHeap>) {
     let (x, y) = (b.param(Ty::I32), b.param(Ty::I32));
     let difference = b.binary(Op::Sub, Flags::NONE, x, y);
     b.ret(&[difference]);
-    let g = b.finish_checked().expect("g builds");
+    let g = must_ok_msg(b.finish_checked(), "g builds");
     (f, call, g)
 }
 
@@ -98,7 +99,7 @@ fn h() -> (Func<TestHeap>, Value) {
     let less = b.binary(Op::Sub, Flags::NONE, n, one);
     let call = b.call(Flags::NONE, itself, sig, &[less]);
     b.ret(&[call]);
-    (b.finish_checked().expect("h builds"), call)
+    (must_ok_msg(b.finish_checked(), "h builds"), call)
 }
 
 /// `f` calls `g` by its reference 0; nothing else is answered.
@@ -136,12 +137,16 @@ impl Bodies for SelfCall {
 fn a_call_runs_its_callee_and_returns_its_value() {
     let (f, _, g) = f_and_g();
     let bodies = FG { g };
-    let outcome = run_calls_in(f.view(), F, &[Val::Int(7), Val::Int(3)], FUEL, &bodies, TestHeap)
-        .expect("the evaluator runs the call");
+    let outcome = must_ok_msg(
+        run_calls_in(f.view(), F, &[Val::Int(7), Val::Int(3)], FUEL, &bodies, TestHeap),
+        "the evaluator runs the call",
+    );
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(5)].to_vec_in(TestHeap)), "f(7, 3) = (7 - 3) + 1");
     // The wrapped difference crosses the call too: f(3, 7) = (3 - 7) + 1 = -3 as i32.
-    let outcome = run_calls_in(f.view(), F, &[Val::Int(3), Val::Int(7)], FUEL, &bodies, TestHeap)
-        .expect("the evaluator runs the call");
+    let outcome = must_ok_msg(
+        run_calls_in(f.view(), F, &[Val::Int(3), Val::Int(7)], FUEL, &bodies, TestHeap),
+        "the evaluator runs the call",
+    );
     assert_eq!(outcome, Outcome::<TestHeap>::Returned([Val::Int(u128::from(u32::from_ne_bytes((-3i32).to_ne_bytes())))].to_vec_in(TestHeap)));
 }
 
@@ -152,8 +157,10 @@ fn a_call_runs_its_callee_and_returns_its_value() {
 fn a_call_past_depth_64_is_refused() {
     let (h, call) = h();
     let bodies = SelfCall { h };
-    let deepest = run_calls_in(bodies.h.view(), H, &[Val::Int(63)], FUEL, &bodies, TestHeap)
-        .expect("64 frames are within the bound");
+    let deepest = must_ok_msg(
+        run_calls_in(bodies.h.view(), H, &[Val::Int(63)], FUEL, &bodies, TestHeap),
+        "64 frames are within the bound",
+    );
     assert_eq!(deepest, Outcome::<TestHeap>::Returned([Val::Int(0)].to_vec_in(TestHeap)));
     let past = run_calls_in(bodies.h.view(), H, &[Val::Int(64)], FUEL, &bodies, TestHeap);
     assert_eq!(past.err(), Some(EvalError::Depth { inst: call.index() }), "the 65th frame is refused");

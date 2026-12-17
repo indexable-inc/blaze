@@ -3997,6 +3997,7 @@ pub mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use crate::{must_err, must_ok, must_some};
     use blaze_own::{Alloc, cap::Vec};
     use crate::{guard_scratch, scratch_vec};
     use blaze_tier::{CallClobbers, Os, Reg, RegSet};
@@ -4023,7 +4024,7 @@ mod tests {
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(entry);
         assert_eq!(
-            allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).unwrap_err(),
+            must_err(allocate_mfunc(&mut f, MRaOpts::default(), test_alloc())),
             super::MRaError::UndefinedVReg { vreg },
         );
         assert!(f.is_ssa);
@@ -4074,12 +4075,12 @@ mod tests {
         let opts = MRaOpts { verify_ir: false, ..MRaOpts::default() };
         for spill_base_reg in [PReg::X16, PReg::X17, PReg::X23, PReg::X26, PReg::X27, PReg::Gpr(32), PReg::V(0)] {
             assert_eq!(
-                allocate_mfunc(&mut f, MRaOpts { spill_base_reg, ..opts }, test_alloc()).unwrap_err(),
+                must_err(allocate_mfunc(&mut f, MRaOpts { spill_base_reg, ..opts }, test_alloc())),
                 super::MRaError::InvalidSpillOffset { off: 0 },
             );
         }
         assert_eq!(
-            allocate_mfunc(&mut f, opts, test_alloc()).unwrap_err(),
+            must_err(allocate_mfunc(&mut f, opts, test_alloc())),
             super::MRaError::InputMalformed(super::MVerifyError::VRegOutOfBounds { inst, vreg }),
         );
         assert!(f.is_ssa);
@@ -4109,8 +4110,7 @@ mod tests {
         ] {
             let mut sent = [3, 0, 0];
             let mut received = [0; 3];
-            propagate_phys(&f, phase, &mut sent, &[0, 1, 0], &mut received, &mut flags, &mut work)
-                .expect("one surviving bit goes around the cycle");
+            must_ok(propagate_phys(&f, phase, &mut sent, &[0, 1, 0], &mut received, &mut flags, &mut work));
             assert_eq!(received, expected);
             assert!(work.is_empty());
         }
@@ -4139,9 +4139,9 @@ mod tests {
         let calls = [(call.0, CallClobbers::EMPTY)];
         let opts = MRaOpts { call_clobbers: &calls, verify_ir: true, ..MRaOpts::default() };
         let mut protected = false;
-        super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |_, meta, _, _, _| {
+        must_ok(super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |_, meta, _, _, _| {
             protected = meta[0].forbidden_phys.contains(Reg(9));
-        }).unwrap();
+        }));
         assert!(protected);
     }
 
@@ -4179,9 +4179,9 @@ mod tests {
             let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
             let opts = MRaOpts { call_clobbers: &calls, verify_ir: true, ..MRaOpts::default() };
             let mut forbidden = None;
-            super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |_, meta, _, _, _| {
+            must_ok(super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |_, meta, _, _, _| {
                 forbidden = Some(meta[0].forbidden_phys.0 & 1);
-            }).unwrap();
+            }));
             assert_eq!(forbidden, Some(u64::from(result)), "defs_gpr={defs_gpr}");
         }
     }
@@ -4200,14 +4200,14 @@ mod tests {
         rows[1] = (1, CallClobbers::EMPTY);
         rows[7] = (0, CallClobbers::EMPTY);
         for n in [8, 9] {
-            let bound = BoundCallClobbers::bind(&f, &rows[..n], alloc).unwrap();
+            let bound = must_ok(BoundCallClobbers::bind(&f, &rows[..n], alloc));
             assert_eq!(bound.lookup(0), None);
         }
         f.begin_block(block);
         f.push_inst(MOp::Bl, MInstFlags::CALL);
         f.end_block(block);
         for n in [8, 9] {
-            let bound = BoundCallClobbers::bind(&f, &rows[..n], alloc).unwrap();
+            let bound = must_ok(BoundCallClobbers::bind(&f, &rows[..n], alloc));
             assert_eq!(bound.checked(0, block), Ok(CallClobbers::EMPTY));
             for i in [1, u32::MAX] {
                 assert_eq!(bound.checked(i, block), Err(MRaError::MissingCallClobbers {
@@ -4238,7 +4238,7 @@ mod tests {
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(block);
         rows.as_mut_slice().reverse();
-        let bound = BoundCallClobbers::bind(&f, rows.as_slice(), alloc).unwrap();
+        let bound = must_ok(BoundCallClobbers::bind(&f, rows.as_slice(), alloc));
         for &(i, mask) in rows.as_slice().iter() {
             assert_eq!(bound.checked(i, block), Ok(mask));
         }
@@ -4250,7 +4250,7 @@ mod tests {
         for start in 0..=34 {
             for end in start..=34 {
                 let mut m = VRegMeta::new(VRegClass::Gpr64);
-                m.range_start_idx = u32::try_from(ranges.len()).unwrap();
+                m.range_start_idx = must_ok(u32::try_from(ranges.len()));
                 m.range_len = 1;
                 with alloc = alloc { meta.0.push(m); }
                 with alloc = alloc { ranges.0.push((start, end)); }
@@ -4261,7 +4261,7 @@ mod tests {
             for m in meta.as_mut_slice().iter_mut() {
                 m.forbidden_phys = RegSet::EMPTY;
             }
-            exclude_physical(meta.as_mut_slice(), ranges.as_slice(), &[0; 35], calls, alloc).unwrap();
+            must_ok(exclude_physical(meta.as_mut_slice(), ranges.as_slice(), &[0; 35], calls, alloc));
             for (m, &(start, end)) in meta.as_slice().iter().zip(ranges.as_slice().iter()) {
                 let mut expected = 0;
                 for c in calls {
@@ -4278,7 +4278,7 @@ mod tests {
         scalar.range_len = 1;
         let mut values = [wide, scalar];
         let call = CallSite { def_pt: 3, clobbers: CallClobbers::EMPTY, cold: false };
-        exclude_physical(&mut values, &[(1, 3)], &[0; 4], &[call], alloc).unwrap();
+        must_ok(exclude_physical(&mut values, &[(1, 3)], &[0; 4], &[call], alloc));
         assert_eq!(values[0].forbidden_phys.0, 0xffu64 << 40);
         assert_eq!(values[1].forbidden_phys.0, 0);
     }
@@ -4317,7 +4317,7 @@ mod tests {
                 f.end_block(block);
                 let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
                 let opts = MRaOpts { fast_mode, call_clobbers: &calls, verify_ir: true, ..MRaOpts::default() };
-                let out = allocate_mfunc(&mut f, opts, alloc).unwrap();
+                let out = must_ok(allocate_mfunc(&mut f, opts, alloc));
                 assert_eq!(out.spill_bytes % 16, 0);
                 if count == 2 {
                     assert_eq!(out.spill_bytes, 0);
@@ -4342,7 +4342,7 @@ mod tests {
                     if let MOp::Ldr { addr: AddrMode::BaseOff { off, .. }, size: MemSize::X64, .. }
                         | MOp::Str { addr: AddrMode::BaseOff { off, .. }, size: MemSize::X64, .. } = *op
                     {
-                        let byte = u32::try_from(off).unwrap();
+                        let byte = must_ok(u32::try_from(off));
                         assert!(byte < out.spill_bytes && byte % 8 == 0 && byte / 8 < 64);
                         let bit = 1u64 << (byte / 8);
                         if matches!(op, MOp::Ldr { .. }) {
@@ -4388,8 +4388,7 @@ mod tests {
 
         let (mut f_given, _, bl) = build();
         let table = [(bl.0, CallClobbers::C_ABI_ARM64)];
-        allocate_mfunc(&mut f_given, MRaOpts { call_clobbers: &table, ..MRaOpts::default() }, alloc)
-            .expect("a call with a clobber row allocates");
+        must_ok(allocate_mfunc(&mut f_given, MRaOpts { call_clobbers: &table, ..MRaOpts::default() }, alloc));
     }
 
     #[test]
@@ -4422,12 +4421,11 @@ mod tests {
 
         let custom_clob = CallClobbers { clobbered: RegSet::EMPTY.with(Reg(0)) };
         let clob_table = [(bl_inst.0, custom_clob)];
-        let out_ipra = allocate_mfunc(
+        let out_ipra = must_ok(allocate_mfunc(
             &mut f_ipra,
             MRaOpts { call_clobbers: &clob_table, ..MRaOpts::default() },
             alloc,
-        )
-        .expect("IPRA allocation must succeed");
+        ));
         assert_eq!(out_ipra.used_callee_saved_gprs, 0, "IPRA-preserved scratch X9 must avoid callee-saved regs");
         assert!(out_ipra.clobbers.clobbers_gpr(0));
         assert!(out_ipra.clobbers.clobbers_gpr(9));
@@ -4478,12 +4476,11 @@ mod tests {
         f_leaf.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f_leaf.end_block(lb0);
 
-        let out_leaf = allocate_mfunc(
+        let out_leaf = must_ok(allocate_mfunc(
             &mut f_leaf,
             MRaOpts { allow_x29_leaf: true, ..MRaOpts::default() },
             alloc,
-        )
-        .expect("23-GPR leaf with allow_x29_leaf must succeed");
+        ));
         assert_eq!(out_leaf.stats.spill_slots_used, 0, "X29 and LR must keep 23 live GPRs spill-free");
         assert!(!out_leaf.clobbers.clobbers_gpr(26));
         assert_ne!(out_leaf.used_callee_saved_gprs & (1u32 << 29), 0, "X29 must be reported in used_callee_saved_gprs");
@@ -4505,8 +4502,7 @@ mod tests {
         f_fp.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f_fp.end_block(fb0);
 
-        let out_fp = allocate_mfunc(&mut f_fp, MRaOpts::default(), alloc)
-            .expect("FP 3-reg ParallelCopy cycle must lower cleanly");
+        let out_fp = must_ok(allocate_mfunc(&mut f_fp, MRaOpts::default(), alloc));
         assert_eq!(out_fp.stats.parallel_copies_lowered, 1);
         assert!(out_fp.clobbers.clobbers_fp(30), "FP cycle breaker V30 must appear in clobbers");
         assert_eq!(mverify(&f_fp), Ok(()));
@@ -4583,8 +4579,7 @@ mod tests {
         func.end_block(b0);
 
         func.rebuild_cfg(alloc);
-        let out = allocate_mfunc(&mut func, MRaOpts::default(), alloc)
-            .expect("8-param leaf with ParallelCopy + Prfm must allocate");
+        let out = must_ok(allocate_mfunc(&mut func, MRaOpts::default(), alloc));
 
         assert!(!func.is_ssa);
         assert_eq!(out.stats.spill_slots_used, 0);
@@ -4769,12 +4764,11 @@ mod tests {
         // Weights: entry=2, loop=64, exit=1, latch=64.
         let weights = [2u32, 64, 1, 64];
         func.rebuild_cfg(alloc);
-        let out = allocate_mfunc(
+        let out = must_ok(allocate_mfunc(
             &mut func,
             MRaOpts { block_weights: &weights, ..MRaOpts::default() },
             alloc,
-        )
-        .expect("deferred-latch loop must allocate");
+        ));
 
         assert!(!func.is_ssa);
         assert_eq!(out.stats.spill_slots_used, 0);
@@ -4829,7 +4823,7 @@ mod tests {
             MInstFlags::NONE,
         );
         for (i, &rv) in remats.as_slice().iter().enumerate() {
-            let imm = u64::try_from(100 + i).expect("imm fits u64");
+            let imm = must_ok(u64::try_from(100 + i));
             func.push_inst(
                 MOp::MovImm { dst: MReg::V(rv), imm, wide: true },
                 MInstFlags::REMATERIALIZABLE,
@@ -4837,7 +4831,7 @@ mod tests {
         }
         for k in 8..23 {
             let src = live.as_slice()[k - 8];
-            let imm12 = u16::try_from(k).expect("k fits imm12");
+            let imm12 = must_ok(u16::try_from(k));
             func.push_inst(
                 MOp::AddImm {
                     dst: MReg::V(live.as_slice()[k]),
@@ -4886,12 +4880,11 @@ mod tests {
         func.end_block(b0);
 
         func.rebuild_cfg(alloc);
-        let out = allocate_mfunc(
+        let out = must_ok(allocate_mfunc(
             &mut func,
             MRaOpts { allow_x29_leaf: true, ..MRaOpts::default() },
             alloc,
-        )
-        .expect("23 non-remat + 4 remat GPR leaf must allocate with zero spills");
+        ));
 
         assert!(!func.is_ssa);
         assert_eq!(out.stats.spill_slots_used, 0, "all 23 GPRs + remat must need ZERO stack spills");
@@ -4943,7 +4936,7 @@ mod tests {
             MInstFlags::NONE,
         );
         for k in 0..19 {
-            let imm12 = u16::try_from((k + 1) * 8).expect("imm12");
+            let imm12 = must_ok(u16::try_from((k + 1) * 8));
             func.push_inst(
                 MOp::AddImm {
                     dst: MReg::V(hot_invs.as_slice()[k]),
@@ -4957,7 +4950,7 @@ mod tests {
             );
         }
         for k in 0..3 {
-            let imm12 = u16::try_from(512 + k * 64).expect("imm12");
+            let imm12 = must_ok(u16::try_from(512 + k * 64));
             func.push_inst(
                 MOp::AddImm {
                     dst: MReg::V(sparse_invs.as_slice()[k]),
@@ -5064,12 +5057,11 @@ mod tests {
 
         let weights = [2u32, 64, 1];
         func.rebuild_cfg(alloc);
-        let out = allocate_mfunc(
+        let out = must_ok(allocate_mfunc(
             &mut func,
             MRaOpts { allow_x29_leaf: true, block_weights: &weights, ..MRaOpts::default() },
             alloc,
-        )
-        .expect("25-live-value hot loop with Prfm must allocate cleanly");
+        ));
 
         assert!(!func.is_ssa);
         assert_eq!(mverify(&func), Ok(()));
@@ -5177,7 +5169,7 @@ mod tests {
             MInstFlags::REMATERIALIZABLE,
         );
         for (k, &cv) in cold_vals.as_slice().iter().enumerate() {
-            let imm12 = u16::try_from((k + 1) * 16).expect("imm12");
+            let imm12 = must_ok(u16::try_from((k + 1) * 16));
             func.push_inst(
                 MOp::AddImm {
                     dst: MReg::V(cv),
@@ -5191,7 +5183,7 @@ mod tests {
             );
         }
         for (k, &hv) in hot_vals.as_slice().iter().enumerate() {
-            let imm12 = u16::try_from((k + 1) * 8).expect("imm12");
+            let imm12 = must_ok(u16::try_from((k + 1) * 8));
             func.push_inst(
                 MOp::AddImm {
                     dst: MReg::V(hv),
@@ -5305,12 +5297,11 @@ mod tests {
 
         let weights = [2u32, 64, 2];
         func.rebuild_cfg(alloc);
-        let out = allocate_mfunc(
+        let out = must_ok(allocate_mfunc(
             &mut func,
             MRaOpts { allow_x29_leaf: true, block_weights: &weights, ..MRaOpts::default() },
             alloc,
-        )
-        .expect("hot loop with 4-inst MovImm must allocate cleanly");
+        ));
 
         assert!(!func.is_ssa);
         assert_eq!(mverify(&func), Ok(()));
@@ -5386,7 +5377,7 @@ mod tests {
             f.end_block(entry);
             f.rebuild_cfg(test_alloc());
             let opts = MRaOpts { fast_mode, ..MRaOpts::default() };
-            allocate_mfunc(&mut f, opts, test_alloc()).expect("fixed early clobber");
+            must_ok(allocate_mfunc(&mut f, opts, test_alloc()));
             assert_eq!(mverify(&f), Ok(()));
             assert!(f.ops.iter().any(|op| matches!(op,
                 MOp::Stxr { status, src, .. } if *status == MReg::gpr(9) && status != src
@@ -5418,8 +5409,8 @@ mod tests {
         ];
         for ranges in probes {
             let mut meta = [VRegMeta::new(VRegClass::Gpr64)];
-            meta[0].range_len = u32::try_from(ranges.len()).unwrap();
-            exclude_physical(&mut meta, ranges, &busy, &[call], test_alloc()).unwrap();
+            meta[0].range_len = must_ok(u32::try_from(ranges.len()));
+            must_ok(exclude_physical(&mut meta, ranges, &busy, &[call], test_alloc()));
             let mut expected = 0;
             for &(start, end) in ranges {
                 for point in start..=end {
@@ -5472,12 +5463,12 @@ mod tests {
             for (ord_pos, &blk) in func.block_order.iter().enumerate() {
                 let b = to_idx(blk.0);
                 slice_set(block_ord_pos.as_mut_slice(), b, u32_of(ord_pos).unwrap_or(NONE_U32));
-                let lin_s = u32_of(lin_to_orig.len()).expect("lin_s");
+                let lin_s = must_some(u32_of(lin_to_orig.len()));
                 let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
                 for orig in to_idx(orig_s)..to_idx(orig_e) {
-                    with alloc = alloc { lin_to_orig.0.push(u32_of(orig).expect("orig")); }
+                    with alloc = alloc { lin_to_orig.0.push(must_some(u32_of(orig))); }
                 }
-                let lin_e = u32_of(lin_to_orig.len()).expect("lin_e");
+                let lin_e = must_some(u32_of(lin_to_orig.len()));
                 slice_set(block_lin_range.as_mut_slice(), b, (lin_s, lin_e));
             }
 
@@ -5494,7 +5485,7 @@ mod tests {
             let mut upward_uses = guard_scratch(Vec::<(u32, u32)>::new(), alloc);
             for (ord_idx, &blk) in func.block_order.iter().enumerate() {
                 let b = to_idx(blk.0);
-                let stamp = u32_of(ord_idx + 1).expect("stamp");
+                let stamp = must_some(u32_of(ord_idx + 1));
                 let (ls, le) = slice_at(block_lin_range.as_slice(), b, (0, 0));
                 for p in to_idx(ls)..to_idx(le) {
                     let orig = to_idx(slice_at(lin_to_orig.as_slice(), p, 0));
@@ -5506,7 +5497,7 @@ mod tests {
                                 use_stamp.as_mut_slice()[vi] = stamp;
                                 let g = match vreg_to_global.as_slice()[vi] {
                                     NONE_U32 => {
-                                        let ng = u32_of(global_to_vreg.len()).expect("ng");
+                                        let ng = must_some(u32_of(global_to_vreg.len()));
                                         vreg_to_global.as_mut_slice()[vi] = ng;
                                         with alloc = alloc { global_to_vreg.0.push(v.0); }
                                         ng
@@ -5528,7 +5519,7 @@ mod tests {
             def_stamp.as_mut_slice().fill(0);
             for (ord_idx, &blk) in func.block_order.iter().enumerate() {
                 let b = to_idx(blk.0);
-                let stamp = u32_of(ord_idx + 1).expect("stamp");
+                let stamp = must_some(u32_of(ord_idx + 1));
                 let (ls, le) = slice_at(block_lin_range.as_slice(), b, (0, 0));
                 for p in to_idx(ls)..to_idx(le) {
                     let orig = to_idx(slice_at(lin_to_orig.as_slice(), p, 0));
@@ -5607,7 +5598,7 @@ mod tests {
             // 2. Run production sparse per-global-VReg backward CFG BFS and record every bit.
             let mut sparse_live_in = empty_bits();
             let mut sparse_live_out = empty_bits();
-            let sparse = compute_sparse_vreg_liveness_with(
+            let sparse = must_ok(compute_sparse_vreg_liveness_with(
                 func,
                 block_lin_range.as_slice(),
                 block_ord_pos.as_slice(),
@@ -5626,8 +5617,7 @@ mod tests {
                         dense_bitset_set(sparse_live_in.as_mut_slice(), base, g);
                     }
                 },
-            )
-            .expect("sparse BFS must succeed");
+            ));
 
             // Assert exact bit-for-bit equality of `live_in` and `live_out`.
             assert_eq!(sparse_live_in.as_slice(), dense_live_in.as_slice(), "{name}: live_in mismatch");
@@ -5636,7 +5626,7 @@ mod tests {
             // Assert exact equality of `vreg_crosses_hot`.
             if !block_is_hot.is_empty() {
                 for g in 0..n_global {
-                    let g_u32 = u32_of(g).expect("g");
+                    let g_u32 = must_some(u32_of(g));
                     let mut dense_hot = false;
                     for &blk in func.block_order.iter() {
                         if block_raw_weight(block_weights, blk) >= HOT_BLOCK_WEIGHT_MIN {
@@ -5707,7 +5697,7 @@ mod tests {
                     p -= 1;
                     let orig = to_idx(lin_to_orig.as_slice()[p]);
                     let op = &func.ops[orig];
-                    let use_pt = u32_of(p).expect("p") * 2;
+                    let use_pt = must_some(u32_of(p)) * 2;
                     let def_pt = use_pt + 1;
                     visit_op_defs(op, &func.copy_pairs, |r| {
                         if let MReg::V(v) = r {
@@ -5904,7 +5894,7 @@ mod tests {
 
             func.rebuild_cfg(alloc);
             assert_sparse_matches_dense_oracle("diamond_redef", &func, &[], alloc);
-            allocate_mfunc(&mut func, MRaOpts::default(), alloc).expect("diamond allocate");
+            must_ok(allocate_mfunc(&mut func, MRaOpts::default(), alloc));
             assert_eq!(mverify(&func), Ok(()));
         }
 
@@ -6008,12 +5998,11 @@ mod tests {
             let weights = [2u32, 16, 32, 64, 16, 1];
             func.rebuild_cfg(alloc);
             assert_sparse_matches_dense_oracle("nested_loops_hot_cold", &func, &weights, alloc);
-            let out = allocate_mfunc(
+            let out = must_ok(allocate_mfunc(
                 &mut func,
                 MRaOpts { block_weights: &weights, ..MRaOpts::default() },
                 alloc,
-            )
-            .expect("nested loops allocate");
+            ));
             assert_eq!(out.stats.vregs_cold_split, 1, "v_cold must cold-split across hot nested loop");
             assert_eq!(mverify(&func), Ok(()));
         }
@@ -6149,12 +6138,11 @@ mod tests {
             with alloc = func.allocator() { func.block_order.push(b_detached); }
             func.rebuild_cfg(alloc);
             assert_sparse_matches_dense_oracle("irreducible_all_in_order", &func, &weights, alloc);
-            allocate_mfunc(
+            must_ok(allocate_mfunc(
                 &mut func,
                 MRaOpts { block_weights: &weights, ..MRaOpts::default() },
                 alloc,
-            )
-            .expect("irreducible allocate");
+            ));
             assert_eq!(mverify(&func), Ok(()));
         }
 
@@ -6245,12 +6233,11 @@ mod tests {
             let weights = [1u32, 64, 1];
             func.rebuild_cfg(alloc);
             assert_sparse_matches_dense_oracle("single_block_self_loop", &func, &weights, alloc);
-            allocate_mfunc(
+            must_ok(allocate_mfunc(
                 &mut func,
                 MRaOpts { block_weights: &weights, ..MRaOpts::default() },
                 alloc,
-            )
-            .expect("self-loop allocate");
+            ));
             assert_eq!(mverify(&func), Ok(()));
         }
     }
@@ -6277,7 +6264,7 @@ mod tests {
         };
         let orig_ops = [op];
         let orig_notes = [super::NO_NOTE];
-        rewrite_single_inst(
+        must_ok(rewrite_single_inst(
             0,
             op,
             MInstFlags::MEM_WRITE,
@@ -6291,18 +6278,15 @@ mod tests {
             &mut out,
             0,
             0,
-        )
-        .expect("FP+GPR large-offset pre-reload must succeed");
-        let fp_ldr_pos = out
+        ));
+        let fp_ldr_pos = must_some(out
             .ops
             .iter()
-            .position(|o| matches!(*o, MOp::Ldr { dst: MReg::P(PReg::V(30)), .. }))
-            .expect("FP spill reload into V30");
-        let gpr_ldr_pos = out
+            .position(|o| matches!(*o, MOp::Ldr { dst: MReg::P(PReg::V(30)), .. })));
+        let gpr_ldr_pos = must_some(out
             .ops
             .iter()
-            .position(|o| matches!(*o, MOp::Ldr { dst: MReg::P(PReg::X16), .. }))
-            .expect("GPR spill reload into X16");
+            .position(|o| matches!(*o, MOp::Ldr { dst: MReg::P(PReg::X16), .. })));
         assert!(
             fp_ldr_pos < gpr_ldr_pos,
             "FP spill reload must run before GPR reload into X16: ops={:?}",
@@ -6321,7 +6305,7 @@ mod tests {
             signed: false,
         };
         let wb_ops = [wb_op];
-        rewrite_single_inst(
+        must_ok(rewrite_single_inst(
             0,
             wb_op,
             MInstFlags::MEM_READ,
@@ -6335,18 +6319,15 @@ mod tests {
             &mut out2,
             0,
             0,
-        )
-        .expect("writeback FP Ldr large-offset post-store must succeed");
-        let gpr_str_pos = out2
+        ));
+        let gpr_str_pos = must_some(out2
             .ops
             .iter()
-            .position(|o| matches!(*o, MOp::Str { src: MReg::P(PReg::X16), .. }))
-            .expect("GPR spill store from X16");
-        let fp_str_pos = out2
+            .position(|o| matches!(*o, MOp::Str { src: MReg::P(PReg::X16), .. })));
+        let fp_str_pos = must_some(out2
             .ops
             .iter()
-            .position(|o| matches!(*o, MOp::Str { src: MReg::P(PReg::V(30)), .. }))
-            .expect("FP spill store from V30");
+            .position(|o| matches!(*o, MOp::Str { src: MReg::P(PReg::V(30)), .. })));
         assert!(
             gpr_str_pos < fp_str_pos,
             "GPR post-store must run before FP post-store using X16 as addr scratch: ops={:?}",
@@ -6358,12 +6339,11 @@ mod tests {
     fn call_clobber_of_live_spill_base_names_the_register() {
         let f = new_ssa(Os::MacOs);
         let mut slots = super::SpillSlots::new(0);
-        slots.alloc_slot(crate::mfunc::MemSize::X64).unwrap();
+        must_ok(slots.alloc_slot(crate::mfunc::MemSize::X64));
         for (reg, bit) in [(PReg::Sp, 31), (PReg::X28, 28)] {
             let opts = MRaOpts { spill_base_reg: reg, ..MRaOpts::default() };
-            let err = super::RegWrites::default()
-                .finish(&f, opts, true, RegSet(1u64 << bit), &slots, super::MRaStats::default())
-                .unwrap_err();
+            let err = must_err(super::RegWrites::default()
+                .finish(&f, opts, true, RegSet(1u64 << bit), &slots, super::MRaStats::default()));
             assert_eq!(err, super::MRaError::ClobberedSpillBase { reg });
         }
     }
@@ -6409,20 +6389,18 @@ mod tests {
                 f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
                 f.end_block(block);
                 let out = match mode {
-                    0 => allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).unwrap(),
-                    1 => allocate_mfunc(
+                    0 => must_ok(allocate_mfunc(&mut f, MRaOpts::default(), test_alloc())),
+                    1 => must_ok(allocate_mfunc(
                         &mut f,
                         MRaOpts { fast_mode: true, ..MRaOpts::default() },
                         test_alloc(),
-                    )
-                    .unwrap(),
-                    _ => super::mra_fast::allocate_mfunc_tpde_forward(
+                    )),
+                    _ => must_ok(super::mra_fast::allocate_mfunc_tpde_forward(
                         &mut f,
                         MRaOpts::default(),
                         true,
                         test_alloc(),
-                    )
-                    .unwrap()
+                    ))
                     .0,
                 };
                 assert_eq!(mverify(&f), Ok(()));
@@ -6457,7 +6435,7 @@ mod tests {
                     let mut values: [usize; 32] = core::array::from_fn(|i| i);
                     let mut expected = [0; 4];
                     for dst in 0u8..4 {
-                        let src = u8::try_from(code % 5).unwrap();
+                        let src = must_ok(u8::try_from(code % 5));
                         code /= 5;
                         with alloc = pending.allocator() { pending.0.push((reg(dst), reg(src))); }
                         expected[usize::from(dst)] = usize::from(src);
@@ -6467,10 +6445,10 @@ mod tests {
                             with alloc = pending.allocator() { pending.0.push((reg(r), reg(r))); }
                         }
                     }
-                    lower_parallel_copy_locs(MInst(0), &mut pending, &mut workspace, 0, |d, s, _| {
+                    must_ok(lower_parallel_copy_locs(MInst(0), &mut pending, &mut workspace, 0, |d, s, _| {
                         values[index(d)] = values[index(s)];
                         Ok(())
-                    }).unwrap();
+                    }));
                     assert_eq!(&values[..4], &expected);
                     assert_eq!(values[4], 4);
                     assert!(pending.is_empty());
@@ -6511,10 +6489,10 @@ mod tests {
                 with alloc = pending.allocator() { pending.0.push((slot(i), slot(i ^ 1))); }
             }
             with alloc = pending.allocator() { pending.0.push((slot(swaps), slot(0))); }
-            lower_parallel_copy_locs(MInst(7), &mut pending, &mut workspace, 1 << 16, |d, s, _| {
+            must_ok(lower_parallel_copy_locs(MInst(7), &mut pending, &mut workspace, 1 << 16, |d, s, _| {
                 values[index(d)] = values[index(s)];
                 Ok(())
-            }).expect("cyclic copies");
+            }));
             assert!(pending.is_empty());
             for i in 0..swaps {
                 assert_eq!(values[to_idx(i)], (i ^ 1) + 1);
@@ -6554,13 +6532,13 @@ mod tests {
                 with alloc = pending.allocator() { pending.0.push((reg, reg)); }
             }
             let mut trace = guard_scratch(Vec::new(), alloc);
-            lower_parallel_copy_locs(MInst(0), &mut pending, &mut workspace, 0, |dst, src, live| {
+            must_ok(lower_parallel_copy_locs(MInst(0), &mut pending, &mut workspace, 0, |dst, src, live| {
                 if src == slot {
                     assert_ne!(live & (1 << 16), 0, "saved X0 must survive the reload");
                 }
                 with alloc = alloc { trace.0.push((dst, src)); }
                 Ok(())
-            }).unwrap();
+            }));
             assert_eq!(trace.as_slice(), &[(tmp, x0), (x0, slot), (sp, tmp)]);
         }
     }
@@ -6577,7 +6555,7 @@ mod tests {
             f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
             f.end_block(block);
             let opts = MRaOpts { fast_mode, verify_ir: true, ..MRaOpts::default() };
-            allocate_mfunc(&mut f, opts, alloc).unwrap();
+            must_ok(allocate_mfunc(&mut f, opts, alloc));
             assert_eq!(f.ops.as_slice(), &[
                 MOp::Mov { dst: MReg::gpr(16), src: MReg::XZR, wide: true },
                 MOp::MovSp { dst: MReg::SP, src: MReg::gpr(16) },
@@ -6620,7 +6598,7 @@ mod tests {
                 f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
                 f.end_block(block);
                 let opts = MRaOpts { fast_mode, verify_ir: true, ..MRaOpts::default() };
-                allocate_mfunc(&mut f, opts, alloc).unwrap();
+                must_ok(allocate_mfunc(&mut f, opts, alloc));
                 assert_eq!(f.ops.as_slice(), &[
                     MOp::Mov { dst: x17, src: x1, wide: true },
                     MOp::Mov { dst: x1, src: x0, wide: true },
@@ -6658,10 +6636,9 @@ mod tests {
         ];
         let mut pending = guard_scratch(Vec::new(), alloc);
         let mut workspace = super::mra_fast::CopyWorkspace::new(0xa000, alloc);
-        lower_parallel_copy(
+        must_ok(lower_parallel_copy(
             MInst(0), 0, &gpr_swap, &alloc_loc, &metas, &[], &[], &mut out, &mut pending, &mut workspace,
-        )
-        .expect("large-offset GPR spill swap must succeed");
+        ));
         // First load saves slot 1 into `X16`; the second load MUST target `X17` (not `X16`)!
         let load_dsts = out.ops.iter().filter_map(|o| if let MOp::Ldr { dst, .. } = *o { Some(dst) } else { None });
         assert!(
@@ -6687,16 +6664,15 @@ mod tests {
         ];
         // With both address scratches live, the middle transfer needs V29
         // to preserve X16 while V30 and V31 hold the swapped values.
-        lower_parallel_copy(
+        must_ok(lower_parallel_copy(
             MInst(0), 3 << 16, &fp_swap, &alloc_loc, &metas, &[], &[], &mut out_fp, &mut pending, &mut workspace,
-        )
-        .expect("large-offset FP spill swap must succeed");
-        let parked = out_fp.ops.iter().position(|op| matches!(*op, MOp::FpAlu {
+        ));
+        let parked = must_some(out_fp.ops.iter().position(|op| matches!(*op, MOp::FpAlu {
             op: FpAluOp::MovFromGpr, dst: MReg::P(PReg::V(29)), rn: MReg::P(PReg::X16), double: true, ..
-        })).expect("park X16 in V29");
-        let restored = out_fp.ops.iter().position(|op| matches!(*op, MOp::FpAlu {
+        })));
+        let restored = must_some(out_fp.ops.iter().position(|op| matches!(*op, MOp::FpAlu {
             op: FpAluOp::MovToGpr, dst: MReg::P(PReg::X16), rn: MReg::P(PReg::V(29)), double: true, ..
-        })).expect("restore X16 from V29");
+        })));
         assert!(out_fp.ops[parked..restored].iter().any(|op| matches!(*op, MOp::Str {
             src: MReg::P(PReg::V(31)), ..
         })));
@@ -6724,10 +6700,10 @@ mod tests {
         let metas = [VRegMeta::new(VRegClass::Gpr32), VRegMeta::new(VRegClass::Gpr64)];
         let mut out = RewriteOut::new(5, 0, PReg::Sp, 16, test_alloc());
         let protected = preg_mask(PReg::X16) | preg_mask(PReg::V(30));
-        rewrite_single_inst(
+        must_ok(rewrite_single_inst(
             0, op, MInstFlags::MEM_WRITE, super::NO_VFLAG, super::NO_VFLAG,
             super::NO_NOTE, &slots, &metas, &[op], &[super::NO_NOTE], &mut out, protected, 1 << 9,
-        ).expect("preserve X16 and V30, exclude X9");
+        ));
         assert!(matches!(&out.ops[..], [
             MOp::FpAlu {
                 op: FpAluOp::MovFromGpr, dst: MReg::P(PReg::V(31)), rn: MReg::P(PReg::Gpr(10)),

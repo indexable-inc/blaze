@@ -682,7 +682,12 @@ impl<const N: usize> SectionTableWriter<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        PackWireError, ReadError, SectionTableError, SectionTableView, SectionTableWriter,
+        SectionWriteError, decode_packed, encode_packed, read_to_func_in, section_header_len,
+        to_bytes_in,
+    };
+    use crate::tests::{must_err, must_ok, must_some};
     use crate::{BlockKind, Builder, Full, builder::Variadic, func::Conv};
     use blaze_own::testing::TestHeap;
 
@@ -693,18 +698,18 @@ mod tests {
             with alloc = arena { v.free() }
         });
         let magic = b"sections";
-        let mut writer = SectionTableWriter::<2>::try_begin(&mut bytes, magic, arena).unwrap();
+        let mut writer = must_ok(SectionTableWriter::<2>::try_begin(&mut bytes, magic, arena));
         assert!(writer.try_end_section(&bytes, 0).is_err());
         assert!(writer.try_start_section(&mut bytes, 1, arena).is_err());
-        writer.try_start_section(&mut bytes, 0, arena).unwrap();
+        must_ok(writer.try_start_section(&mut bytes, 0, arena));
         assert!(writer.try_start_section(&mut bytes, 0, arena).is_err());
         with alloc = arena { bytes.push(42) };
         assert!(writer.try_end_section(&bytes, 1).is_err());
-        writer.try_end_section(&bytes, 0).unwrap();
-        writer.try_start_section(&mut bytes, 1, arena).unwrap();
-        writer.try_end_section(&bytes, 1).unwrap();
-        writer.try_finish(&mut bytes).unwrap();
-        let view = SectionTableView::<2>::open(&bytes, magic).unwrap();
+        must_ok(writer.try_end_section(&bytes, 0));
+        must_ok(writer.try_start_section(&mut bytes, 1, arena));
+        must_ok(writer.try_end_section(&bytes, 1));
+        must_ok(writer.try_finish(&mut bytes));
+        let view = must_ok(SectionTableView::<2>::open(&bytes, magic));
         assert_eq!(view.try_section(0), Some(&[42u8][..]));
         assert_eq!(view.try_section(1), Some(&[][..]));
         assert_eq!(view.try_section(2), None);
@@ -714,13 +719,13 @@ mod tests {
     fn failed_section_finish_leaves_descriptors_unmodified() {
         let arena = blaze_own::testing::heap().alloc();
         let mut bytes = crate::scratch_vec(0, arena);
-        let mut writer = SectionTableWriter::<2>::try_begin(&mut bytes, b"sections", arena).unwrap();
-        writer.try_start_section(&mut bytes, 0, arena).unwrap();
+        let mut writer = must_ok(SectionTableWriter::<2>::try_begin(&mut bytes, b"sections", arena));
+        must_ok(writer.try_start_section(&mut bytes, 0, arena));
         bytes.push(42);
-        writer.try_end_section(&bytes, 0).unwrap();
-        writer.try_start_section(&mut bytes, 1, arena).unwrap();
-        writer.try_end_section(&bytes, 1).unwrap();
-        *bytes.as_mut_slice().last_mut().unwrap() = 1;
+        must_ok(writer.try_end_section(&bytes, 0));
+        must_ok(writer.try_start_section(&mut bytes, 1, arena));
+        must_ok(writer.try_end_section(&bytes, 1));
+        *must_some(bytes.as_mut_slice().last_mut()) = 1;
         assert!(matches!(
             writer.try_finish(&mut bytes),
             Err(SectionWriteError::InvalidFrame(SectionTableError::Misaligned { index: 1, .. }))
@@ -734,10 +739,10 @@ mod tests {
         let mut bytes = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), |v: blaze_own::cap::Vec<u8>| {
             with alloc = arena { v.free() }
         });
-        let writer = SectionTableWriter::<1>::try_begin(&mut bytes, b"sections", arena).unwrap();
+        let writer = must_ok(SectionTableWriter::<1>::try_begin(&mut bytes, b"sections", arena));
         assert_eq!(writer.try_finish(&mut bytes), Err(SectionWriteError::Incomplete { completed: 0, required: 1 }));
         bytes.clear();
-        let writer = SectionTableWriter::<0>::try_begin(&mut bytes, b"sections", arena).unwrap();
+        let writer = must_ok(SectionTableWriter::<0>::try_begin(&mut bytes, b"sections", arena));
         bytes.truncate(8);
         assert_eq!(writer.try_finish(&mut bytes), Err(SectionWriteError::BufferLength { expected: 16, actual: 8 }));
     }
@@ -750,17 +755,17 @@ mod tests {
         let entry = builder.create_block(BlockKind::Normal);
         builder.begin(entry);
         builder.ret(&[]);
-        let func = builder.finish_checked().unwrap();
+        let func = must_ok(builder.finish_checked());
         let view = func.view();
         let raw = to_bytes_in(&view, TestHeap);
         let arena = blaze_own::testing::heap().alloc();
-        let packed = blaze_own::LinearGuard::new(encode_packed(&view, arena).unwrap(), |bytes: blaze_own::cap::Vec<u8>| {
+        let packed = blaze_own::LinearGuard::new(must_ok(encode_packed(&view, arena)), |bytes: blaze_own::cap::Vec<u8>| {
             with alloc = arena { bytes.free() }
         });
         assert!(packed.starts_with(b"BZLP01"));
-        assert_eq!(decode_packed(&packed, TestHeap).unwrap().view(), view);
+        assert_eq!(must_ok(decode_packed(&packed, TestHeap)).view(), view);
         for bytes in [&raw[..], &packed[..]] {
-            assert_eq!(read_to_func_in(bytes, TestHeap).unwrap().view(), view);
+            assert_eq!(must_ok(read_to_func_in(bytes, TestHeap)).view(), view);
             let mut shifted = blaze_own::LinearGuard::new(
                 with alloc = arena { blaze_own::cap::Vec::<u8>::with_capacity(bytes.len() + 1) },
                 |v: blaze_own::cap::Vec<u8>| with alloc = arena { v.free() },
@@ -771,14 +776,14 @@ mod tests {
                 shifted.resize(offset, 0);
                 shifted.extend_from_slice(bytes);
             };
-            assert_eq!(read_to_func_in(&shifted[offset..], TestHeap).unwrap().view(), view);
+            assert_eq!(must_ok(read_to_func_in(&shifted[offset..], TestHeap)).view(), view);
         }
     }
 
     #[test]
     fn malformed_packed_record_keeps_the_codec_error() {
         assert_eq!(
-            read_to_func_in(b"BZLP01", TestHeap).unwrap_err(),
+            must_err(read_to_func_in(b"BZLP01", TestHeap)),
             ReadError::Packed(PackWireError::Truncated),
         );
     }

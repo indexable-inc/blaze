@@ -296,17 +296,18 @@ pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest using alloc: Alloc<
     let narrow = |remap: &mut [u16]| {
         let mut next = 0u32;
         digest_with_remap(view, STENCIL_DIGEST_DOMAIN, |raw| {
-            normalize_stream_target(remap, &mut next, raw, LOCAL_OWN_CODE, LOCAL_OWN_RELRO).map(u16::to_le_bytes)
+            normalize_stream_target(remap, &mut next, raw, LOCAL_OWN_CODE, LOCAL_OWN_RELRO)
+                .map(u16::to_le_bytes).ok_or(())
         })
     };
     if targets <= 1024 {
         let mut remap = [LOCAL_OWN_CODE; 1024];
-        if let Some(digest) = narrow(&mut remap) {
+        if let Ok(digest) = narrow(&mut remap) {
             return digest;
         }
     } else {
         let mut remap = LinearGuard::new(cap::Vec::from_elem(LOCAL_OWN_CODE, targets), move |v| v.drop_with(alloc));
-        if let Some(digest) = narrow(remap.as_mut_slice()) {
+        if let Ok(digest) = narrow(remap.as_mut_slice()) {
             return digest;
         }
     }
@@ -314,16 +315,27 @@ pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest using alloc: Alloc<
     // distinguish sharing patterns, so use the full wire ID space in a separate domain.
     let mut remap = LinearGuard::new(cap::Vec::from_elem(OWN_CODE, targets), move |v| v.drop_with(alloc));
     let mut next = 0u32;
-    digest_with_remap(view, "blaze-tier function stencil digest wide 1", |raw| {
-        normalize_stream_target(remap.as_mut_slice(), &mut next, raw, OWN_CODE, OWN_RELRO).map(u32::to_le_bytes)
-    }).expect("every new ID consumes a distinct non-sentinel u32 wire index")
+    if let Ok(digest) = digest_with_remap(view, "blaze-tier function stencil digest wide 1", |raw| {
+        normalize_stream_target(remap.as_mut_slice(), &mut next, raw, OWN_CODE, OWN_RELRO)
+            .map(u32::to_le_bytes).ok_or(())
+    }) {
+        return digest;
+    }
+    // A validated record has at most one ID per non-sentinel wire index.
+    // If that invariant breaks, preserve sharing via raw IDs in a distinct domain.
+    match digest_with_remap(view, "blaze-tier function stencil digest raw 1", |raw| {
+        Ok::<_, core::convert::Infallible>(raw.to_le_bytes())
+    }) {
+        Ok(digest) => digest,
+        Err(never) => match never {},
+    }
 }
 
-fn digest_with_remap<const N: usize>(
+fn digest_with_remap<const N: usize, E>(
     view: RecordView<'_>,
     domain: &'static str,
-    mut local: impl FnMut(u32) -> Option<[u8; N]>,
-) -> Option<StencilDigest> {
+    mut local: impl FnMut(u32) -> Result<[u8; N], E>,
+) -> Result<StencilDigest, E> {
     let mut h = Hasher::new(domain);
     hash_stencil_header(&mut h, view.is_x86_64(), view.code(), view.relro());
 
@@ -341,7 +353,7 @@ fn digest_with_remap<const N: usize>(
         hash_word_slot(&mut h, w.at, &local(w.target)?, w.addend);
     }
 
-    Some(StencilDigest(h.finish().0))
+    Ok(StencilDigest(h.finish().0))
 }
 
 /// Returns `true` iff `reloc` obeys Leyden zero-COW `.text` hygiene: code-section relocations must
@@ -387,7 +399,13 @@ mod tests {
         PositionField, PositionPart, PositionRow, Space, Symbol, Target,
     };
 
-    use super::*;
+    use blaze_own::Alloc;
+
+    use super::{
+        FormError, LOCAL_OWN_RELRO, Reloc, RelocKind, extract_stencil, is_clean_zero_cow_reloc,
+        is_clean_zero_cow_text, stencil_digest,
+    };
+    use crate::tests::must_ok;
     use crate::record::{BasicDeclares, Emitted, Position, OUTERMOST, declare, encoded, read, seal};
 
     const ADRP_X16: u32 = 0x9000_0010;
@@ -417,8 +435,8 @@ mod tests {
             e.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: t_fn, addend: 0 });
             // Different source positions must be stripped from StencilDigest.
             e.positions.push(Position { at: 0, frame: OUTERMOST, span_lo: 0, span_hi });
-            declare(&mut e, &BasicDeclares).unwrap();
-            let sealed = seal(e).unwrap();
+            must_ok(declare(&mut e, &BasicDeclares));
+            let sealed = must_ok(seal(e));
             encoded(&sealed, alloc)
         }
     }
@@ -430,8 +448,8 @@ mod tests {
         let alloc = erased.handle();
         let code = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_1, RET];
         let record = build_record_calling(&code, "outside", "helper", 10, alloc);
-        let view = read(record.as_slice()).unwrap();
-        let (stencil, params) = with alloc = alloc { extract_stencil(view).unwrap() };
+        let view = must_ok(read(record.as_slice()));
+        let (stencil, params) = with alloc = alloc { must_ok(extract_stencil(view)) };
         drop(record);
         assert_eq!(params.get().targets[0].name.as_deref(), Some("outside"));
         drop(params);
@@ -444,8 +462,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let code = [ADRP_X16, LDR_X16, BLR_X16, BL, RET];
         let bytes = build_record_calling(&code, "same", "same", 1, alloc);
-        let view = read(bytes.as_slice()).unwrap();
-        let (_stencil, params) = with alloc = alloc { extract_stencil(view).unwrap() };
+        let view = must_ok(read(bytes.as_slice()));
+        let (_stencil, params) = with alloc = alloc { must_ok(extract_stencil(view)) };
         assert_eq!(params.get().targets[0].name.as_deref(), Some("same"));
         assert!(params.get().targets[1].name.is_none());
     }
@@ -470,12 +488,12 @@ mod tests {
                     e.relocs.push(Reloc { at: i * 4, in_relro: false, kind: RelocKind::Branch26, target, addend: 0 });
                 }
             }
-            declare(&mut e, &BasicDeclares).unwrap();
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            must_ok(declare(&mut e, &BasicDeclares));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             let digest = stencil_digest(view);
             if reuse_last {
-                let (stencil, _params) = extract_stencil(view).unwrap();
+                let (stencil, _params) = must_ok(extract_stencil(view));
                 assert_eq!(digest, stencil.get().digest());
             } else {
                 assert!(matches!(extract_stencil(view), Err(FormError::TooLarge { .. })));
@@ -499,11 +517,11 @@ mod tests {
                 e.code.extend_from_slice(&BL.to_le_bytes());
                 e.relocs.push(Reloc { at: i * 4, in_relro: false, kind: RelocKind::Branch26, target, addend: 0 });
             }
-            declare(&mut e, &BasicDeclares).unwrap();
-            let bytes = encoded(&seal(e).unwrap(), alloc);
-            let view = read(bytes.as_slice()).unwrap();
+            must_ok(declare(&mut e, &BasicDeclares));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
             assert_eq!(view.targets(), 1025);
-            let (stencil, params) = extract_stencil(view).unwrap();
+            let (stencil, params) = must_ok(extract_stencil(view));
             assert_eq!(params.get().targets.len(), 1025);
             assert_eq!(stencil.get().relocs[1025].local_target_idx, 1024);
             assert_eq!(stencil_digest(view), stencil.get().digest());
@@ -521,9 +539,9 @@ mod tests {
         let rec_b = build_record_calling(&code_a, "foo_b", "helper_b", 99, alloc);
         let rec_diff = build_record_calling(&code_b, "foo_a", "helper_a", 10, alloc);
 
-        let view_a = read(rec_a.as_slice()).unwrap();
-        let view_b = read(rec_b.as_slice()).unwrap();
-        let view_diff = read(rec_diff.as_slice()).unwrap();
+        let view_a = must_ok(read(rec_a.as_slice()));
+        let view_b = must_ok(read(rec_b.as_slice()));
+        let view_diff = must_ok(read(rec_diff.as_slice()));
 
         let digest_a = with alloc = alloc { stencil_digest(view_a) };
         let digest_b = with alloc = alloc { stencil_digest(view_b) };
@@ -532,8 +550,8 @@ mod tests {
         assert_eq!(digest_a, digest_b, "identical code with distinct callees must share StencilDigest");
         assert_ne!(digest_a, digest_diff, "different machine code must produce distinct StencilDigest");
 
-        let (stencil_a, params_a) = with alloc = alloc { extract_stencil(view_a).unwrap() };
-        let (stencil_b, params_b) = with alloc = alloc { extract_stencil(view_b).unwrap() };
+        let (stencil_a, params_a) = with alloc = alloc { must_ok(extract_stencil(view_a)) };
+        let (stencil_b, params_b) = with alloc = alloc { must_ok(extract_stencil(view_b)) };
 
         assert_eq!(stencil_a.get(), stencil_b.get(), "extracted FunctionStencils must be byte-for-byte identical");
         assert_eq!(stencil_a.get().digest(), digest_a, "FunctionStencil::digest must match stencil_digest");
@@ -558,7 +576,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let code = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_1, RET];
         let clean_bytes = build_record_calling(&code, "foo_a", "helper_a", 10, alloc);
-        let clean_view = read(clean_bytes.as_slice()).unwrap();
+        let clean_view = must_ok(read(clean_bytes.as_slice()));
         assert!(is_clean_zero_cow_text(clean_view));
 
         // Direct Abs64 relocation in `.text` violates zero-COW hygiene.
@@ -591,9 +609,9 @@ mod tests {
                 field: PositionField::Line,
             });
         }
-        let sealed = seal(e).unwrap();
+        let sealed = must_ok(seal(e));
         let pos_bytes = encoded(&sealed, alloc);
-        let pos_view = read(pos_bytes.as_slice()).unwrap();
+        let pos_view = must_ok(read(pos_bytes.as_slice()));
         assert!(!is_clean_zero_cow_text(pos_view));
     }
 }

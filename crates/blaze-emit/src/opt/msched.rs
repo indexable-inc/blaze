@@ -2897,6 +2897,7 @@ pub fn schedule_mfunc<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_some_msg;
     use blaze_own::Alloc;
     use blaze_tier::{Arch, Machine, Os, RelocKind};
 
@@ -3132,7 +3133,9 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let enc_out = mencode(&func, alloc).expect("mencode must succeed after scheduling");
+            use crate::test_support::must_ok_msg;
+
+            let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed after scheduling");
             let mut bytes: blaze_own::Vec<u8, Alloc<'static>> =
                 blaze_own::Vec::with_capacity_in(enc_out.words.len() * 4, alloc);
             for &w in enc_out.words.iter() {
@@ -3140,7 +3143,7 @@ mod tests {
                     bytes.push(b);
                 }
             }
-            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 frameless leaf touching only caller-saved `X0..=X13`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -3289,8 +3292,10 @@ mod tests {
         func.end_block(b);
         func.rebuild_cfg(alloc);
 
-        let mut live = super::SsaLiveness::new(&func, TargetModel::APPLE_M5, alloc)
-            .expect("SSA function with allocated registers");
+        let mut live = must_some_msg(
+            super::SsaLiveness::new(&func, TargetModel::APPLE_M5, alloc),
+            "SSA function with allocated registers",
+        );
         let check = |state: &super::SsaLiveness<'_>| {
             let count = |mask: &[u64]| {
                 let mut total = 0u32;
@@ -4805,8 +4810,8 @@ mod tests {
 
         let range = func.block_inst_range(b0);
         let ops = &func.ops[range.start..range.end];
-        let pos_str = ops.iter().position(|&op| op == str_op).expect("str present");
-        let pos_add = ops.iter().position(|&op| op == add_step_op).expect("add present");
+        let pos_str = must_some_msg(ops.iter().position(|&op| op == str_op), "str present");
+        let pos_add = must_some_msg(ops.iter().position(|&op| op == add_step_op), "add present");
         assert!(
             pos_str < pos_add,
             "pre-RA msched must defer AddReg ptr step behind unscheduled Str [v_ptr]: str={pos_str}, add={pos_add}"

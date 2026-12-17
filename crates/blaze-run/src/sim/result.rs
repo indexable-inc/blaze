@@ -8,6 +8,7 @@
 //! `test sim::result::every_cut_of_a_record_is_refused ... ok`,
 //! `test sim::result::a_failure_beside_a_pass_is_one_flaky_finding ... ok`.
 use super::key;
+use crate::test_support::{must_ok, must_some};
 use crate::guarded::GuardedVec;
 use crate::plan::{Address, Failure, NotKept};
 use crate::postings::FnName;
@@ -86,8 +87,8 @@ fn every_result_round_trips() {
     let long = GuardedVec::from_iter(core::iter::repeat_n(b'y', OUTPUT_CAP + 1_000));
     let refused = "/Users/someone/.ssh/known_hosts";
     for value in table(b"hello\n\xff", &long, refused) {
-        let bytes = value.encode(blaze_own::testing::heap().alloc()).expect("a table value encodes");
-        let opened = open(bytes.as_slice()).expect("written bytes open");
+        let bytes = must_ok(value.encode(blaze_own::testing::heap().alloc()), "a table value encodes");
+        let opened = must_ok(open(bytes.as_slice()), "written bytes open");
         match value {
             Verdict::Pass(p) => {
                 if p.output.is_none() {
@@ -99,7 +100,7 @@ fn every_result_round_trips() {
                 assert_eq!(opened, value);
             }
         }
-        let again = opened.encode(blaze_own::testing::heap().alloc()).expect("an opened value encodes");
+        let again = must_ok(opened.encode(blaze_own::testing::heap().alloc()), "an opened value encodes");
         assert_eq!(again.as_slice(), bytes.as_slice());
     }
     // An output over the cap keeps its last bytes and says how many it cut.
@@ -121,7 +122,7 @@ fn every_result_round_trips() {
 fn every_cut_of_a_record_is_refused() {
     let long = GuardedVec::from_iter(core::iter::repeat_n(b'y', OUTPUT_CAP + 10));
     for value in table(b"out", &long, "/etc/passwd") {
-        let bytes = value.encode(blaze_own::testing::heap().alloc()).expect("a table value encodes");
+        let bytes = must_ok(value.encode(blaze_own::testing::heap().alloc()), "a table value encodes");
         let bytes = bytes.as_slice();
         for len in 0..bytes.len() {
             let refused = open(&bytes[..len]);
@@ -136,7 +137,7 @@ fn every_cut_of_a_record_is_refused() {
         assert!(matches!(open(&more), Err(ResultError::Length { .. })));
     }
     // Unknown kind, kept reason, or output tag, and nonzero padding are named by byte.
-    let pass = Verdict::Pass(pass(1, Ok(()))).encode(blaze_own::testing::heap().alloc()).expect("a pass encodes");
+    let pass = must_ok(Verdict::Pass(pass(1, Ok(()))).encode(blaze_own::testing::heap().alloc()), "a pass encodes");
     assert_eq!(pass.len(), PASS_LEN);
     let mut bad = pass.clone();
     bad[10] = 2;
@@ -152,7 +153,10 @@ fn every_cut_of_a_record_is_refused() {
     bad[9] = 9;
     assert_eq!(open(&bad), Err(ResultError::Tag { at: 9, byte: 9 }));
     // A signal number on a panic is a field its ending does not use.
-    let panic = failed(3, Ended::DidNotPanic, Captured::NONE).encode(blaze_own::testing::heap().alloc()).expect("a failure encodes");
+    let panic = must_ok(
+        failed(3, Ended::DidNotPanic, Captured::NONE).encode(blaze_own::testing::heap().alloc()),
+        "a failure encodes",
+    );
     let mut bad = panic.clone();
     bad[60] = 9;
     assert_eq!(open(&bad), Err(ResultError::NotZero { at: 60 }));
@@ -180,8 +184,8 @@ impl Store {
 
     /// Files `new` as the driver does; the finding, when there is one.
     fn file(&mut self, new: &Verdict<'_>) -> Option<Finding> {
-        let filed = file(TEST, ADDRESS, &self.at(), new).expect("a kept pass or a failure files");
-        let bytes = new.encode(blaze_own::testing::heap().alloc()).expect("encodes");
+        let filed = must_ok(file(TEST, ADDRESS, &self.at(), new), "a kept pass or a failure files");
+        let bytes = must_ok(new.encode(blaze_own::testing::heap().alloc()), "encodes");
         match filed.filing {
             Filing::Write(Slot::Pass) => {
                 assert!(self.pass.is_none(), "a pass written over a pass");
@@ -225,8 +229,8 @@ fn a_failure_beside_a_pass_is_one_flaky_finding() {
         found.extend(store.file(&value));
     }
     assert_eq!(found.as_slice(), &[expected]);
-    assert_eq!(open(store.pass.as_deref().expect("the pass slot")), Ok(Verdict::Pass(passed)));
-    assert_eq!(open(store.failure.as_deref().expect("the failure slot")), Ok(first));
+    assert_eq!(open(must_some(store.pass.as_deref(), "the pass slot")), Ok(Verdict::Pass(passed)));
+    assert_eq!(open(must_some(store.failure.as_deref(), "the failure slot")), Ok(first));
     assert_eq!(found[0], flaky(TEST, ADDRESS, &passed, &match first {
         Verdict::Fail(f) => f,
         Verdict::Pass(_) => unreachable!("`first` is a failure"),
@@ -249,7 +253,7 @@ fn a_failure_beside_a_pass_is_one_flaky_finding() {
 
     // Its words, exactly.
     let mut words = String::new();
-    expected.message(&mut words).expect("a String takes the words");
+    must_ok(expected.message(&mut words), "a String takes the words");
     assert_eq!(
         words,
         "test 0b00000000000000 passed and failed at address 2a00000000000000: it passed on checkout \

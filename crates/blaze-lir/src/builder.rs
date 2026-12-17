@@ -2511,7 +2511,8 @@ mod ptr_width_tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let (blocks, begun, slots, ops, meta_sum) = b.finish_sink().expect("custom sink finish");
+        let (blocks, begun, slots, ops, meta_sum) =
+            crate::tests::must_ok_msg(b.finish_sink(), "custom sink finish");
         assert_eq!(blocks, 2);
         assert_eq!(begun, 2);
         assert_eq!(slots, 1);

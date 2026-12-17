@@ -3274,7 +3274,50 @@ pub fn emit_sme2_epilogue_f32_kernel(apply_relu: bool) -> blaze_own::cap::Vec<u8
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_own::{DropWith, LinearGuard};
+
+    use crate::enc::{self, SP, X0, X13};
+    use super::{
+        Luti4GuardError, M5Luti4Quirk, Sme2EpilogueConfig, Sme2EpilogueWidth, X14, addvl,
+        bfcvt_h_s, bfcvtn2_8h_4s, bfcvtn_4h_4s, bfmopa_s, cntb, cntd, cnth, cntw, dup_s_gpr,
+        dup_zero_b, emit_sme2_epilogue_f32_kernel_words,
+        emit_sme2_epilogue_tile_relu_store_s_words, emit_sme2_epilogue_za_bias_add_s_words,
+        emit_sme2_epilogue_za_scale_bias_relu_s_words, emit_sme2_gemm_bf16_f32_words,
+        emit_sme2_gemm_f16_f32_words, emit_sme2_gemm_f32, emit_sme2_gemm_f32_words,
+        emit_sme2_gemm_f64_words, emit_sme2_gemm_i8_i32_words, emit_sme2_gemm_u8_u32_words,
+        fadd_za_d_vgx2, fadd_za_d_vgx4, fadd_za_s_vgx2, fadd_za_s_vgx4, fclamp_s_x2, fclamp_s_x4,
+        fcvtl2_4s_8h, fcvtl_4s_4h, fcvtn2_8h_4s, fcvtn_4h_4s, fmax_s_x2_multi, fmax_s_x2_single,
+        fmax_s_x4_multi, fmax_s_x4_single, fmla_za_d_vgx2_multi, fmla_za_d_vgx2_single,
+        fmla_za_d_vgx4_multi, fmla_za_d_vgx4_single, fmla_za_s_vgx2_idx, fmla_za_s_vgx2_multi,
+        fmla_za_s_vgx2_single, fmla_za_s_vgx4_idx, fmla_za_s_vgx4_multi, fmla_za_s_vgx4_single,
+        fmopa_d, fmopa_h_to_s, fmopa_s, fmul_s_x2_multi, fmul_s_x2_single, fmul_s_x4_multi,
+        fmul_s_x4_single, fsub_za_s_vgx2, fsub_za_s_vgx4, incb, incb_mul, incd, incd_mul, inch,
+        inch_mul, incw, incw_mul, ld1b_imm, ld1d_imm, ld1d_reg, ld1h_imm, ld1h_x2_imm, ld1h_x4_imm,
+        ld1w_imm, ld1w_reg, ld1w_x2_imm, ld1w_x4_imm, ldr_zt0, mova_array_to_z_x2,
+        mova_array_to_z_x4, mova_tile_to_z_h_d, mova_tile_to_z_h_s, mova_tile_to_z_h_s_x2,
+        mova_tile_to_z_h_s_x4, mova_tile_to_z_v_d, mova_tile_to_z_v_s, mova_tile_to_z_v_s_x2,
+        mova_tile_to_z_v_s_x4, mova_z_to_array_x2, mova_z_to_array_x4, mova_z_to_tile_h_d,
+        mova_z_to_tile_h_s, mova_z_to_tile_h_s_x2, mova_z_to_tile_h_s_x4, mova_z_to_tile_v_d,
+        mova_z_to_tile_v_s, mova_z_to_tile_v_s_x2, mova_z_to_tile_v_s_x4, movi_16b_imm, ptrue_b,
+        ptrue_d, ptrue_h, ptrue_pn_b, ptrue_pn_h, ptrue_pn_s, ptrue_s, rdsvl, sdot_4s,
+        shll2_4s_8h_16, shll_4s_4h_16, smmla_4s, smopa_s, smstart, smstart_sm, smstart_za, smstop,
+        smstop_sm, smstop_za, st1b_imm, st1d_imm, st1d_reg, st1w_imm, st1w_reg, st1w_x2_imm,
+        st1w_x4_imm, sub_sp_uxtx, tbl1_16b, tbl2_16b, tbl3_16b, tbl4_16b, udot_4s, ummla_4s,
+        umopa_s, whilelo_b, whilelo_d, whilelo_s, whilelt_b, whilelt_d, whilelt_h,
+        whilelt_pn_b_vlx2, whilelt_pn_h_vlx2, whilelt_pn_s_vlx2, whilelt_pn_s_vlx4, whilelt_s,
+        zero_za_all, zero_za_d_tiles, zero_za_s_tiles, zip1_16b, zip1_b, zip1_h, zip2_16b, zip2_h,
+    };
+
+    #[track_caller]
+    fn assert_streaming_order(name: &str, words: &[u32]) {
+        let Some(start) = words.iter().position(|&w| w == smstart()) else {
+            panic!("{name} kernel must contain smstart");
+        };
+        let Some(stop) = words.iter().position(|&w| w == smstop()) else {
+            panic!("{name} kernel must contain smstop");
+        };
+        assert!(start < stop, "{name} kernel must execute smstart before smstop");
+    }
 
     #[test]
     fn sme2_word_and_byte_outputs_agree() {
@@ -3720,9 +3763,7 @@ mod tests {
         // Standalone 4-vector epilogue kernel must contain balanced smstart/smstop, 4V FMLA, 4V FMAX,
         // and ZERO 1-vector SSVE FP arithmetic (`0x65xx_xxxx` predicated SVE FP arithmetic space).
         let kern = LinearGuard::new(with alloc = alloc { emit_sme2_epilogue_f32_kernel_words(true) }, cleanup);
-        let start_pos = kern.iter().position(|&w| w == smstart()).expect("smstart");
-        let stop_pos = kern.iter().position(|&w| w == smstop()).expect("smstop");
-        assert!(start_pos < stop_pos);
+        assert_streaming_order("epilogue", kern.as_slice());
         assert!(kern.contains(&fmla_za_s_vgx4_single(0, 0, 0, 12)));
         assert!(kern.contains(&fmax_s_x4_single(0, 13)));
         assert!(
@@ -3751,14 +3792,7 @@ mod tests {
             ("i8_i32", i8_words.as_slice()),
             ("u8_u32", u8_words.as_slice()),
         ] {
-            let start_pos = words.iter().position(|&w| w == smstart());
-            let stop_pos = words.iter().position(|&w| w == smstop());
-            assert!(start_pos.is_some(), "{name} kernel must contain smstart");
-            assert!(stop_pos.is_some(), "{name} kernel must contain smstop");
-            assert!(
-                start_pos.unwrap() < stop_pos.unwrap(),
-                "{name} kernel must execute smstart before smstop"
-            );
+            assert_streaming_order(name, words);
             assert_eq!(words.last().copied(), Some(enc::ret()));
         }
 

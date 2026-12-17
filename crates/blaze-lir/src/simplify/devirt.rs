@@ -688,11 +688,21 @@ fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{
+        BlockKind, DirectTarget, Flags, IndirectTarget, Op, Ty, VtableMethodOffset, VtableSlotOffset,
+        direct_devirt, find_vtable_load_site, find_vtable_load_slot, sig_fingerprint,
+        speculative_devirt,
+    };
     use crate::{
+        tests::{must_ok, must_some},
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{Conv, RefKind},
     };
+
+    fn indirect_call_index(view: super::View<'_>) -> u32 {
+        let index = must_some((0..view.len()).find(|&i| view.op(i) == Op::CallIndirect));
+        must_ok(u32::try_from(index))
+    }
 
     #[test]
     fn vtable_slot_layout_and_method_indices() {
@@ -700,8 +710,8 @@ mod tests {
 
         assert_eq!(Method::new_64(12), None);
         assert_eq!(Method::new_64(24), Method::from_slot_index(64, 0));
-        assert_eq!(Method::from_slot_index(32, 0).unwrap().method_index(64), None);
-        assert_eq!(Method::from_ptr_bits(32, 28).unwrap().method_index(64), None);
+        assert_eq!(must_some(Method::from_slot_index(32, 0)).method_index(64), None);
+        assert_eq!(must_some(Method::from_ptr_bits(32, 28)).method_index(64), None);
         for (bits, word, first) in [(32, 4, 12), (64, 8, 24)] {
             assert_eq!(Method::word_bytes(bits), Some(word));
             assert_eq!(Method::min_bytes(bits), Some(first));
@@ -715,11 +725,11 @@ mod tests {
                 assert_eq!(Slot::from_ptr_bits(bits, offset), None);
                 assert_eq!(Slot::from_u64_ptr_bits(bits, u64::from(u32::from_ne_bytes(offset.to_ne_bytes()))), None);
             }
-            let last = u32::try_from(i32::MAX / word - 3).unwrap();
+            let last = must_ok(u32::try_from(i32::MAX / word - 3));
             for index in [0, 1, 17, last] {
-                let offset = first + word * i32::try_from(index).unwrap();
+                let offset = first + word * must_ok(i32::try_from(index));
                 let wide = u64::from(u32::from_ne_bytes(offset.to_ne_bytes()));
-                let method = Method::from_slot_index(bits, index).unwrap();
+                let method = must_some(Method::from_slot_index(bits, index));
                 assert_eq!(method.byte_offset(), offset);
                 assert_eq!(method.method_index(bits), Some(index));
                 assert_eq!(Method::from_ptr_bits(bits, offset), Some(method));
@@ -741,7 +751,7 @@ mod tests {
             assert_eq!(Method::word_bytes(bits), None);
             assert_eq!(Method::min_bytes(bits), None);
             assert_eq!(Method::from_slot_index(bits, 0), None);
-            assert_eq!(Method::new_64(24).unwrap().method_index(bits), None);
+            assert_eq!(must_some(Method::new_64(24)).method_index(bits), None);
             assert_eq!(Slot::from_ptr_bits(bits, 0), None);
             assert_eq!(Slot::from_u64_ptr_bits(bits, 24), None);
         }
@@ -750,8 +760,8 @@ mod tests {
     #[test]
     fn only_known_vtables_can_dispatch_drop() {
         for bits in [32u8, 64] {
-            let word = VtableMethodOffset::word_bytes(bits).unwrap();
-            let first = VtableMethodOffset::from_slot_index(bits, 0).unwrap();
+            let word = must_some(VtableMethodOffset::word_bytes(bits));
+            let first = must_some(VtableMethodOffset::from_slot_index(bits, 0));
             for (offset, expected) in [
                 (0, Some(VtableSlotOffset::DropInPlace)),
                 (word, None),
@@ -775,7 +785,7 @@ mod tests {
                 let fp = b.load(Ty::PTR, Flags::NONE, metadata, offset, MemAttrs::aligned(0));
                 let dynamic = b.call_indirect(Flags::NONE, fp, sig, &[data]);
                 b.ret(&[dynamic]);
-                let f = b.finish_checked().unwrap();
+                let f = must_ok(b.finish_checked());
                 assert_eq!(
                     find_vtable_load_slot(f.view(), exact.index()),
                     expected.map(|s| (Some(vt), s, sig)),
@@ -806,7 +816,7 @@ mod tests {
             }
             let pair = b.compound(&[Ty::I64, last]);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(pair)], &[]);
-            sig_fingerprint(b.func(), sig).unwrap()
+            must_some(sig_fingerprint(b.func(), sig))
         };
         assert_eq!(fingerprint(false, Ty::PTR), fingerprint(true, Ty::PTR));
         assert_ne!(fingerprint(false, Ty::PTR), fingerprint(false, Ty::I64));
@@ -826,11 +836,11 @@ mod tests {
         let first = b.call_indirect(Flags::PURE, callback, sig, &[obj]);
         let second = b.call_indirect(Flags::PURE, callback, sig, &[first]);
         b.ret(&[second]);
-        let f = b.finish_checked().unwrap();
+        let f = must_ok(b.finish_checked());
         assert_eq!(find_vtable_load_site(f.view(), first.index()), None);
         let mono = IndirectTarget::monomorphic(first.0, a, sig, 95);
         let bi = IndirectTarget::bimorphic(second.0, a, 50, c, 45, sig);
-        let out = speculative_devirt(f.view(), &[bi, mono, bi], 80, TestHeap).unwrap();
+        let out = must_ok(speculative_devirt(f.view(), &[bi, mono, bi], 80, TestHeap));
         assert_eq!(out.stats.sites_devirtualized, 2);
         let v = out.func.view();
         assert_eq!(v.blocks(), 9);
@@ -858,11 +868,11 @@ mod tests {
         let k1 = b.iconst(Ty::I64, 1);
         let out = b.binary(Op::Add, Flags::NONE, res, k1);
         b.ret(&[out]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let call_inst = u32::try_from((0..func.view().len()).find(|&i| func.view().op(i) == Op::CallIndirect).unwrap()).unwrap();
+        let call_inst = indirect_call_index(func.view());
         let targets = [IndirectTarget::monomorphic(call_inst, hot_ref, cb_sig, 98)];
-        let dev = speculative_devirt(func.view(), &targets, 80, TestHeap).unwrap();
+        let dev = must_ok(speculative_devirt(func.view(), &targets, 80, TestHeap));
         assert_eq!(dev.stats.sites_devirtualized, 1);
         let v = dev.func.view();
         let has_direct = (0..v.len()).any(|i| v.op(i) == Op::Call);
@@ -882,9 +892,9 @@ mod tests {
         let x2 = b2.param(Ty::I64);
         let res2 = b2.call_indirect(Flags::NONE, fp2, cb2, &[x2]);
         b2.ret(&[res2]);
-        let f2 = b2.finish_checked().unwrap();
-        let ci2 = u32::try_from((0..f2.view().len()).find(|&i| f2.view().op(i) == Op::CallIndirect).unwrap()).unwrap();
-        let bi = speculative_devirt(f2.view(), &[IndirectTarget::bimorphic(ci2, r1, 55, r2, 43, cb2)], 80, TestHeap).unwrap();
+        let f2 = must_ok(b2.finish_checked());
+        let ci2 = indirect_call_index(f2.view());
+        let bi = must_ok(speculative_devirt(f2.view(), &[IndirectTarget::bimorphic(ci2, r1, 55, r2, 43, cb2)], 80, TestHeap));
         assert_eq!(bi.stats.sites_devirtualized, 1);
         let direct_calls = (0..bi.func.view().len()).filter(|&i| bi.func.view().op(i) == Op::Call).count();
         assert_eq!(direct_calls, 2, "bimorphic dyn devirt must emit 2 direct Call arms");
@@ -906,20 +916,17 @@ mod tests {
         let res = b.call_indirect(Flags::NONE, fp, cb_sig, &[before]);
         let after = b.binary(Op::Add, Flags::NONE, res, k1);
         b.ret(&[after]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let call_inst = u32::try_from((0..func.view().len())
-            .find(|&i| func.view().op(i) == Op::CallIndirect)
-            .unwrap()).unwrap();
-        let dev = direct_devirt(
+        let call_inst = indirect_call_index(func.view());
+        let dev = must_ok(direct_devirt(
             func.view(),
             &[DirectTarget::new(call_inst, callee_ref, cb_sig)],
             TestHeap,
-        )
-        .unwrap();
+        ));
         assert_eq!(dev.stats.sites_devirtualized, 1);
         let v = dev.func.view();
-        assert_eq!(v.op(usize::try_from(call_inst).unwrap()), Op::Call);
+        assert_eq!(v.op(must_ok(usize::try_from(call_inst))), Op::Call);
         assert_eq!(v.extra.len(), func.view().extra.len(), "in-place rewrite must not grow extra");
     }
 }

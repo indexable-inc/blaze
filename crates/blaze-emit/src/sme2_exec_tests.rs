@@ -8,6 +8,7 @@
 //! mode changes. Typed vectors supply natural alignment and initialized storage.
 //! Empty outputs return before any access, and k == 0 skips A and B loads.
 
+use crate::test_support::must_ok;
 use blaze_launch_rt::exec::Executable;
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 
@@ -114,18 +115,18 @@ fn sme2_gemm_f32_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<f32, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push((f32::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 97).unwrap()) - 48.0) * 0.03125);
+            a.push((f32::from(must_ok(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 97))) - 48.0) * 0.03125);
         }
         let mut b = Vec::<f32, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push((f32::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 89).unwrap()) - 44.0) * 0.03125);
+            b.push((f32::from(must_ok(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 89))) - 44.0) * 0.03125);
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<f32, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (f32::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
+                let v = (f32::from(must_ok(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61))) - 30.0) * 0.125;
                 got.push(v);
                 expected.push(f64::from(v));
             }
@@ -137,9 +138,9 @@ fn sme2_gemm_f32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    i64::try_from(m).unwrap(),
-                    i64::try_from(n).unwrap(),
-                    i64::try_from(k).unwrap(),
+                    must_ok(i64::try_from(m)),
+                    must_ok(i64::try_from(n)),
+                    must_ok(i64::try_from(k)),
                     flags,
                 );
             }
@@ -192,18 +193,18 @@ fn sme2_gemm_f64_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<f64, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push((f64::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 97).unwrap()) - 48.0) * 0.03125);
+            a.push((f64::from(must_ok(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 97))) - 48.0) * 0.03125);
         }
         let mut b = Vec::<f64, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push((f64::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 89).unwrap()) - 44.0) * 0.03125);
+            b.push((f64::from(must_ok(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 89))) - 44.0) * 0.03125);
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (f64::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
+                let v = (f64::from(must_ok(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61))) - 30.0) * 0.125;
                 got.push(v);
                 expected.push(v);
             }
@@ -215,9 +216,9 @@ fn sme2_gemm_f64_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    i64::try_from(m).unwrap(),
-                    i64::try_from(n).unwrap(),
-                    i64::try_from(k).unwrap(),
+                    must_ok(i64::try_from(m)),
+                    must_ok(i64::try_from(n)),
+                    must_ok(i64::try_from(k)),
                     flags,
                 );
             }
@@ -270,18 +271,18 @@ fn sme2_gemm_i8_i32_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<i8, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push(i8::try_from(i32::try_from(idx.wrapping_mul(37).wrapping_add(11) % 251).unwrap() - 125).unwrap());
+            a.push(must_ok(i8::try_from(must_ok(i32::try_from(idx.wrapping_mul(37).wrapping_add(11) % 251)) - 125)));
         }
         let mut b = Vec::<i8, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push(i8::try_from(i32::try_from(idx.wrapping_mul(53).wrapping_add(7) % 241).unwrap() - 120).unwrap());
+            b.push(must_ok(i8::try_from(must_ok(i32::try_from(idx.wrapping_mul(53).wrapping_add(7) % 241)) - 120)));
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<i32, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<i32, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = i32::try_from(idx.wrapping_mul(19).wrapping_add(3) % 1009).unwrap() - 500;
+                let v = must_ok(i32::try_from(idx.wrapping_mul(19).wrapping_add(3) % 1009)) - 500;
                 got.push(v);
                 expected.push(v);
             }
@@ -293,9 +294,9 @@ fn sme2_gemm_i8_i32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    i64::try_from(m).unwrap(),
-                    i64::try_from(n).unwrap(),
-                    i64::try_from(k).unwrap(),
+                    must_ok(i64::try_from(m)),
+                    must_ok(i64::try_from(n)),
+                    must_ok(i64::try_from(k)),
                     flags,
                 );
             }
@@ -343,18 +344,18 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<u8, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 251).unwrap());
+            a.push(must_ok(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 251)));
         }
         let mut b = Vec::<u8, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 241).unwrap());
+            b.push(must_ok(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 241)));
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<u32, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<u32, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = u32::try_from(idx.wrapping_mul(19).wrapping_add(3) % 1009).unwrap();
+                let v = must_ok(u32::try_from(idx.wrapping_mul(19).wrapping_add(3) % 1009));
                 got.push(v);
                 expected.push(v);
             }
@@ -366,9 +367,9 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    i64::try_from(m).unwrap(),
-                    i64::try_from(n).unwrap(),
-                    i64::try_from(k).unwrap(),
+                    must_ok(i64::try_from(m)),
+                    must_ok(i64::try_from(n)),
+                    must_ok(i64::try_from(k)),
                     flags,
                 );
             }
@@ -387,7 +388,7 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
 fn f32_to_bf16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
-    u16::try_from(round >> 16).unwrap()
+    must_ok(u16::try_from(round >> 16))
 }
 
 fn bf16_bits_to_f32(bits: u16) -> f32 {
@@ -396,14 +397,14 @@ fn bf16_bits_to_f32(bits: u16) -> f32 {
 
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
-    let sign = u16::try_from((bits >> 16) & 0x8000).unwrap();
-    let exp = i32::try_from((bits >> 23) & 0xff).unwrap() - 127;
+    let sign = must_ok(u16::try_from((bits >> 16) & 0x8000));
+    let exp = must_ok(i32::try_from((bits >> 23) & 0xff)) - 127;
     let mant = bits & 0x007f_ffff;
     if v == 0.0 || exp < -14 {
         return sign;
     }
-    let h_exp = u16::try_from(exp + 15).unwrap() << 10;
-    let h_mant = u16::try_from(mant >> 13).unwrap();
+    let h_exp = must_ok(u16::try_from(exp + 15)) << 10;
+    let h_mant = must_ok(u16::try_from(mant >> 13));
     sign | h_exp | h_mant
 }
 
@@ -451,14 +452,14 @@ fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
         let mut a = Vec::<u16, _>::with_capacity_in(m * k, alloc);
         let mut a_f32 = Vec::<f32, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            let raw = f32_to_bf16_bits((f32::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 31).unwrap()) - 15.0) * 0.125);
+            let raw = f32_to_bf16_bits((f32::from(must_ok(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 31))) - 15.0) * 0.125);
             a.push(raw);
             a_f32.push(bf16_bits_to_f32(raw));
         }
         let mut b = Vec::<u16, _>::with_capacity_in(k * n, alloc);
         let mut b_f32 = Vec::<f32, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            let raw = f32_to_bf16_bits((f32::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 29).unwrap()) - 14.0) * 0.125);
+            let raw = f32_to_bf16_bits((f32::from(must_ok(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 29))) - 14.0) * 0.125);
             b.push(raw);
             b_f32.push(bf16_bits_to_f32(raw));
         }
@@ -467,7 +468,7 @@ fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
             let mut got = Vec::<f32, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (f32::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
+                let v = (f32::from(must_ok(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61))) - 30.0) * 0.125;
                 got.push(v);
                 expected.push(f64::from(v));
             }
@@ -479,9 +480,9 @@ fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    i64::try_from(m).unwrap(),
-                    i64::try_from(n).unwrap(),
-                    i64::try_from(k).unwrap(),
+                    must_ok(i64::try_from(m)),
+                    must_ok(i64::try_from(n)),
+                    must_ok(i64::try_from(k)),
                     flags,
                 );
             }
@@ -533,14 +534,14 @@ fn sme2_gemm_f16_f32_executes_correctly_on_hardware() {
         let mut a = Vec::<u16, _>::with_capacity_in(m * k, alloc);
         let mut a_f32 = Vec::<f32, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            let raw = f32_to_f16_bits((f32::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 31).unwrap()) - 15.0) * 0.125);
+            let raw = f32_to_f16_bits((f32::from(must_ok(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 31))) - 15.0) * 0.125);
             a.push(raw);
             a_f32.push(f16_bits_to_f32(raw));
         }
         let mut b = Vec::<u16, _>::with_capacity_in(k * n, alloc);
         let mut b_f32 = Vec::<f32, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            let raw = f32_to_f16_bits((f32::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 29).unwrap()) - 14.0) * 0.125);
+            let raw = f32_to_f16_bits((f32::from(must_ok(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 29))) - 14.0) * 0.125);
             b.push(raw);
             b_f32.push(f16_bits_to_f32(raw));
         }
@@ -549,7 +550,7 @@ fn sme2_gemm_f16_f32_executes_correctly_on_hardware() {
             let mut got = Vec::<f32, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (f32::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
+                let v = (f32::from(must_ok(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61))) - 30.0) * 0.125;
                 got.push(v);
                 expected.push(f64::from(v));
             }
@@ -561,9 +562,9 @@ fn sme2_gemm_f16_f32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    i64::try_from(m).unwrap(),
-                    i64::try_from(n).unwrap(),
-                    i64::try_from(k).unwrap(),
+                    must_ok(i64::try_from(m)),
+                    must_ok(i64::try_from(n)),
+                    must_ok(i64::try_from(k)),
                     flags,
                 );
             }
@@ -605,13 +606,13 @@ fn sme2_multivec_4v_epilogue_executes_correctly_on_hardware() {
             let mut bias = Vec::<f32, _>::with_capacity_in(len, alloc);
             let mut got = Vec::<f32, _>::with_capacity_in(len, alloc);
             for i in 0..len {
-                src.push((f32::from(u8::try_from(i % 19).unwrap()) - 9.0) * 0.25);
-                bias.push((f32::from(u8::try_from(i % 11).unwrap()) - 5.0) * 0.125);
+                src.push((f32::from(must_ok(u8::try_from(i % 19))) - 9.0) * 0.25);
+                bias.push((f32::from(must_ok(u8::try_from(i % 11))) - 5.0) * 0.125);
                 got.push(-999.0);
             }
             let scale = 1.5f32;
             // SAFETY: All three buffers have len elements and the output is disjoint.
-            unsafe { kernel(got.as_mut_ptr(), src.as_ptr(), bias.as_ptr(), i64::try_from(len).unwrap(), scale.to_bits()); }
+            unsafe { kernel(got.as_mut_ptr(), src.as_ptr(), bias.as_ptr(), must_ok(i64::try_from(len)), scale.to_bits()); }
             for i in 0..len {
                 let mut expected = src[i].mul_add(scale, bias[i]);
                 if apply_relu && expected < 0.0 {

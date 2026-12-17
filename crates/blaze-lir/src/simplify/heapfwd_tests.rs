@@ -3,6 +3,7 @@
 use blaze_own::testing::TestHeap;
 
 use super::{HeapFwdCallRole, dce::constant_of, forward_readonly_heap_clones};
+use crate::tests::{must_ok, must_some};
 use crate::{
     BlockKind, Builder, Flags, Func, IntCond, Op, Ty, Value, View,
     builder::{MemAttrs, Param, Variadic},
@@ -120,7 +121,7 @@ fn program(case: Case) -> Func<TestHeap> {
         // No load or other use that requires a positive allocation size.
         let cmp = b.call(Flags::NONE, compare, cmp_sig, &[dst, other, len]);
         b.ret(&[cmp]);
-        return b.finish_checked().unwrap();
+        return must_ok(b.finish_checked());
     }
 
     if let Some(join) = join {
@@ -141,7 +142,7 @@ fn program(case: Case) -> Func<TestHeap> {
         b.jump((exit, &[]));
         b.begin(exit);
         b.ret(&[answer]);
-        return b.finish_checked().unwrap();
+        return must_ok(b.finish_checked());
     }
 
     match case {
@@ -190,7 +191,7 @@ fn program(case: Case) -> Func<TestHeap> {
         b.call(Flags::NONE, free, free_sig, &[dst, len, align]);
         b.ret(&[answer]);
     }
-    b.finish_checked().unwrap()
+    must_ok(b.finish_checked())
 }
 
 fn rewrite(case: Case, expected: u32) -> Func<TestHeap> {
@@ -204,8 +205,8 @@ fn rewrite(case: Case, expected: u32) -> Func<TestHeap> {
         (4, 1) => HeapFwdCallRole::ClobberingCall,
         unexpected => panic!("unexpected test call {unexpected:?}"),
     };
-    let out = forward_readonly_heap_clones(view, classify, TestHeap).unwrap();
-    verify_in(out.func.view(), TestHeap).unwrap();
+    let out = must_ok(forward_readonly_heap_clones(view, classify, TestHeap));
+    must_ok(verify_in(out.func.view(), TestHeap));
     assert_eq!(out.stats.clones_forwarded, expected, "{case:?}");
     if expected == 0 {
         assert_eq!(out.func.view(), view, "{case:?}");
@@ -216,7 +217,7 @@ fn rewrite(case: Case, expected: u32) -> Func<TestHeap> {
 fn check_compare(view: View<'_>, args: &[u32]) {
     assert!(!view.ops.contains(&Op::Memcpy.to_byte()));
     let mut calls = (0..view.len()).filter(|&i| view.op(i) == Op::Call);
-    let mut operands = view.operands(calls.next().unwrap());
+    let mut operands = view.operands(must_some(calls.next()));
     assert_eq!(view.reference(operands.reference()).place, 2);
     operands.sig();
     assert_eq!(operands.values().0, args);
@@ -229,7 +230,7 @@ fn forwards_load_and_compare_and_drops_destination_alignment() {
         let out = rewrite(case, 1);
         let view = out.view();
         check_compare(view, &[0, 1, 2]);
-        let load = (0..view.len()).find(|&i| view.op(i) == Op::Load).unwrap();
+        let load = must_some((0..view.len()).find(|&i| view.op(i) == Op::Load));
         assert_eq!(view.operands(load).value(), Value(0));
         assert!(!view.flags(load).contains(Flags::INBOUNDS));
         assert_eq!(view.mem_attrs(load).map_or(0, |m| m.align), 0);
@@ -255,7 +256,7 @@ fn forwards_empty_copy_with_nonnull_source() {
     let out = rewrite(Case::EmptyJoin, 1);
     let view = out.view();
     check_compare(view, &[1, 0, 2]);
-    let select = (0..view.len()).find(|&i| view.op(i) == Op::Select).unwrap();
+    let select = must_some((0..view.len()).find(|&i| view.op(i) == Op::Select));
     let nonnull = view.operands(select).value();
     assert_eq!(constant_of(&view, nonnull.0), Some(1));
 }

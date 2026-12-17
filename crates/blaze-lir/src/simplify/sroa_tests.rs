@@ -12,6 +12,7 @@ use blaze_own::testing::TestHeap;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
+use super::sound_tests::{must_ok, must_ok_msg};
 use super::sroa::{Plant, scalar_replace, scalar_replace_planted};
 use crate::{
     Block, BlockKind, BuildError, Builder, Flags, Full, Func, IntCond, Op, Ty, Value,
@@ -326,8 +327,8 @@ fn a_saved_poll_argument_survives_suspend() {
     b.ret(&[old]);
     b.begin(cancel);
     b.cancelled();
-    let func = b.finish_checked().expect("valid coroutine");
-    let out = scalar_replace(func.view(), TestHeap).expect("preserve the saved context");
+    let func = must_ok_msg(b.finish_checked(), "valid coroutine");
+    let out = must_ok_msg(scalar_replace(func.view(), TestHeap), "preserve the saved context");
     assert_eq!(out.view(), func.view());
 }
 
@@ -351,8 +352,8 @@ fn split_accesses_preserve_unspecified_bytes_until_freeze_or_overwrite() {
         let wide = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
         let result = if freeze { b.unary(Op::Freeze, Flags::NONE, wide) } else { wide };
         b.ret(&[result]);
-        let func = b.finish_checked().expect("valid mixed-width slot");
-        let out = scalar_replace(func.view(), TestHeap).expect("preserve unspecified bytes");
+        let func = must_ok_msg(b.finish_checked(), "valid mixed-width slot");
+        let out = must_ok_msg(scalar_replace(func.view(), TestHeap), "preserve unspecified bytes");
         assert_eq!(out.view(), func.view());
     }
 }
@@ -382,8 +383,8 @@ fn split_stores_reject_unspecified_arguments_selects_and_block_parameters() {
         }
     }
     b.ret(&[]);
-    let func = b.finish_checked().expect("valid forwarded stores");
-    let out = scalar_replace(func.view(), TestHeap).expect("avoid observing unspecified bytes");
+    let func = must_ok_msg(b.finish_checked(), "valid forwarded stores");
+    let out = must_ok_msg(scalar_replace(func.view(), TestHeap), "avoid observing unspecified bytes");
     assert_eq!(out.view(), func.view());
 }
 
@@ -396,7 +397,7 @@ fn scalar_replace_rejects_bad_value_even_without_slots() {
     let x = b.param(Ty::I64);
     let _y = b.param(Ty::I64);
     b.ret(&[x]);
-    let func = b.finish_checked().expect("valid return");
+    let func = must_ok_msg(b.finish_checked(), "valid return");
     let mut bad = func.view();
     bad.extra = &[1, u32::MAX];
     assert!(matches!(scalar_replace(bad, TestHeap), Err(super::SimplifyError::Verify(_))));
@@ -422,14 +423,14 @@ fn a_slot_only_loaded_and_stored_becomes_values() {
     );
     let difference = b.binary(Op::Sub, Flags::NONE, p, q);
     b.ret(&[difference]);
-    let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
-    verify(out.view()).expect("the output verifies");
+    let func = must_ok_msg(b.finish_checked(), "the function builds");
+    let out = must_ok_msg(scalar_replace(func.view(), TestHeap), "the pass takes a verified function");
+    must_ok_msg(verify(out.view()), "the output verifies");
     assert_eq!(out.slots.len(), 0, "the slot is gone:\n{}", print(out.view()));
     for op in [Op::SlotAddr, Op::Load, Op::Store] {
         assert_eq!(count(&out, op), 0, "no `{}` is left:\n{}", op.name(), print(out.view()));
     }
-    let outcome = run_in(out.view(), &[Val::Int(7), Val::Int(3)], FUEL, TestHeap).expect("the output runs");
+    let outcome = must_ok_msg(run_in(out.view(), &[Val::Int(7), Val::Int(3)], FUEL, TestHeap), "the output runs");
     assert!(matches!(outcome, Outcome::Returned(ref values) if values[..] == [Val::Int(4)]), "{outcome:?}");
 }
 
@@ -458,31 +459,31 @@ fn a_cell_written_on_two_arms_meets_in_a_parameter() {
     let ptr = b.slot_addr(slot);
     let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
     b.ret(&[value]);
-    let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
-    verify(out.view()).expect("the output verifies");
+    let func = must_ok_msg(b.finish_checked(), "the function builds");
+    let out = must_ok_msg(scalar_replace(func.view(), TestHeap), "the pass takes a verified function");
+    must_ok_msg(verify(out.view()), "the output verifies");
     assert_eq!(out.view().params(join).len(), 1, "the meeting block's parameter:\n{}", print(out.view()));
     for (args, want) in [([2, 5], 2), ([9, 4], 4)] {
         let args = args.map(Val::Int);
-        let outcome = run_in(out.view(), &args, FUEL, TestHeap).expect("the output runs");
+        let outcome = must_ok_msg(run_in(out.view(), &args, FUEL, TestHeap), "the output runs");
         assert!(matches!(outcome, Outcome::Returned(ref values) if values[..] == [Val::Int(want)]), "{outcome:?}");
     }
 }
 
 /// Check the actual byte layout against the evaluator before and after promotion.
 fn check_split(b: Builder<TestHeap, Full>, cases: &[[u128; 2]]) -> Func<TestHeap> {
-    let input = b.finish_checked().expect("slot accesses verify");
-    let out = scalar_replace(input.view(), TestHeap).expect("split and promote");
-    verify(out.view()).expect("split fields verify");
+    let input = must_ok_msg(b.finish_checked(), "slot accesses verify");
+    let out = must_ok_msg(scalar_replace(input.view(), TestHeap), "split and promote");
+    must_ok_msg(verify(out.view()), "split fields verify");
     assert!(out.slots.is_empty(), "{}", print(out.view()));
     for op in [Op::Load, Op::Store] {
         assert_eq!(count(&out, op), 0, "{}", print(out.view()));
     }
     for &case in cases {
         let args = case.map(Val::Int);
-        let before = run_in(input.view(), &args, FUEL, TestHeap).expect("input runs");
+        let before = must_ok_msg(run_in(input.view(), &args, FUEL, TestHeap), "input runs");
         assert!(matches!(&before, Outcome::Returned(..)), "{before:?}");
-        let after = run_in(out.view(), &args, FUEL, TestHeap).expect("output runs");
+        let after = must_ok_msg(run_in(out.view(), &args, FUEL, TestHeap), "output runs");
         assert_eq!(before, after, "{}", print(out.view()));
     }
     out
@@ -596,10 +597,10 @@ fn external_point_copy_splits_only_for_a_plain_single_use_outside_loops() {
         let [x, y] = [0, 4].map(|off| b.load(Ty::F32, Flags::NONE, dst, off, MemAttrs::default()));
         let extra = if reused { packed } else { b.iconst(Ty::I64, 0) };
         b.ret(&[x, y, extra]);
-        let input = b.finish_checked().expect("point import builds");
-        let out = scalar_replace(input.view(), TestHeap).expect("point import promotes");
+        let input = must_ok_msg(b.finish_checked(), "point import builds");
+        let out = must_ok_msg(scalar_replace(input.view(), TestHeap), "point import promotes");
         let v = out.view();
-        verify(v).expect("point import verifies");
+        must_ok_msg(verify(v), "point import verifies");
         let loads = |ty| (0..v.len()).filter(|&i| v.op(i) == Op::Load && v.ty(Value(crate::low32(i))) == ty).count();
         if in_loop || reused || flags.contains(Flags::VOLATILE) {
             assert_eq!(loads(Ty::I64), 1, "{}", print(v));
@@ -667,14 +668,14 @@ fn a_slot_offset_by_a_value_or_read_across_types_stays() {
     let wide = b.convert(Op::Zext, Flags::NONE, Ty::I64, low);
     let sum = b.binary(Op::Add, Flags::NONE, first, wide);
     b.ret(&[sum]);
-    let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
-    verify(out.view()).expect("the output verifies");
+    let func = must_ok_msg(b.finish_checked(), "the function builds");
+    let out = must_ok_msg(scalar_replace(func.view(), TestHeap), "the pass takes a verified function");
+    must_ok_msg(verify(out.view()), "the output verifies");
     assert_eq!(out.slots.len(), 2, "both slots stay:\n{}", print(out.view()));
     assert_eq!(count(&out, Op::Load), 2, "both loads stay:\n{}", print(out.view()));
     let args = [Val::Int(5), Val::Int(1)];
-    let before = run_in(func.view(), &args, FUEL, TestHeap).expect("the input runs");
-    let after = run_in(out.view(), &args, FUEL, TestHeap).expect("the output runs");
+    let before = must_ok_msg(run_in(func.view(), &args, FUEL, TestHeap), "the input runs");
+    let after = must_ok_msg(run_in(out.view(), &args, FUEL, TestHeap), "the output runs");
     assert_eq!(before, after, "the same run");
 }
 
@@ -688,13 +689,13 @@ fn a_function_with_no_slots_takes_the_fast_path() {
     let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
     let sum = b.binary(Op::Add, Flags::NONE, x, y);
     b.ret(&[sum]);
-    let func = b.finish_checked().expect("the function builds");
-    let out = scalar_replace(func.view(), TestHeap).expect("the pass takes a verified function");
-    verify(out.view()).expect("the output verifies");
+    let func = must_ok_msg(b.finish_checked(), "the function builds");
+    let out = must_ok_msg(scalar_replace(func.view(), TestHeap), "the pass takes a verified function");
+    must_ok_msg(verify(out.view()), "the output verifies");
     assert_eq!(out.slots.len(), 0);
     let args = [Val::Int(19), Val::Int(23)];
     assert_eq!(
-        run_in(out.view(), &args, FUEL, TestHeap).expect("the output runs"),
+        must_ok_msg(run_in(out.view(), &args, FUEL, TestHeap), "the output runs"),
         Outcome::<TestHeap>::Returned([Val::Int(42)].to_vec_in(blaze_own::testing::TestHeap))
     );
 }
@@ -730,8 +731,8 @@ fn observe_sum(func: &Func<TestHeap>) -> Func<TestHeap> {
     let ptr = b.param(Ty::PTR);
     let sum = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
     b.ret(&[sum]);
-    let reader = Reader(b.finish_checked().expect("reader builds"));
-    let out = inline_trivial(func.view(), BodyId([0; 32]), &reader, TRIVIAL, TestHeap).expect("reader inlines");
+    let reader = Reader(must_ok_msg(b.finish_checked(), "reader builds"));
+    let out = must_ok_msg(inline_trivial(func.view(), BodyId([0; 32]), &reader, TRIVIAL, TestHeap), "reader inlines");
     assert_eq!(count(out.func(), Op::Call), 0);
     out.into_func()
 }
@@ -783,10 +784,10 @@ fn accumulator(escape: Escape) -> (Func<TestHeap>, Block) {
     let result = b.binary(Op::Add, Flags::NONE, observed, tag);
     b.ret(&[result]);
 
-    let input = b.finish_checked().expect("accumulator builds");
-    let out = scalar_replace(input.view(), TestHeap).expect("accumulator promotes");
+    let input = must_ok_msg(b.finish_checked(), "accumulator builds");
+    let out = must_ok_msg(scalar_replace(input.view(), TestHeap), "accumulator promotes");
     let v = out.view();
-    verify(v).expect("partial promotion verifies");
+    must_ok_msg(verify(v), "partial promotion verifies");
     let before = observe_sum(&input);
     let after = observe_sum(&out);
     let report =
@@ -862,10 +863,10 @@ fn dynamic_offset_observes_both_fields_after_escape() {
     let ptr = b.ptr_add(Flags::NONE, base, offset);
     let observed = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
     b.ret(&[observed]);
-    let input = b.finish_checked().unwrap();
-    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let input = must_ok(b.finish_checked());
+    let out = must_ok(scalar_replace(input.view(), TestHeap));
     let v = out.view();
-    verify(v).unwrap();
+    must_ok(verify(v));
     assert_eq!(v.blocks(), 3);
     assert_eq!(count(&out, Op::Load), 1);
     assert_eq!(v.block(Block(2)).filter(|&i| v.op(i) == Op::Store).count(), 2);
@@ -905,10 +906,10 @@ fn write_only_loop_before_escape_stays_live_out_without_loads() {
     let observed = b.call(Flags::NONE, read, read_sig, &[ptr]);
     b.ret(&[observed]);
 
-    let input = b.finish_checked().unwrap();
-    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let input = must_ok(b.finish_checked());
+    let out = must_ok(scalar_replace(input.view(), TestHeap));
     let v = out.view();
-    verify(v).unwrap();
+    must_ok(verify(v));
     assert_eq!(v.params(header).len(), 2, "counter and write-only slot param\n{}", print(v));
     for block in [entry, header, body] {
         assert!(!v.block(block).any(|at| matches!(v.op(at), Op::Load | Op::Store)), "{}", print(v));
@@ -946,10 +947,10 @@ fn overlapping_subfields_before_escape_refuse_partial_promotion() {
     let byte3 = b.load(Ty::I8, Flags::NONE, ptr, 0, MemAttrs::default());
     b.ret(&[byte3]);
 
-    let input = b.finish_checked().unwrap();
-    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let input = must_ok(b.finish_checked());
+    let out = must_ok(scalar_replace(input.view(), TestHeap));
     let v = out.view();
-    verify(v).unwrap();
+    must_ok(verify(v));
     assert_eq!(v.blocks(), 2, "must not promote overlapping 3-byte span:\n{}", print(v));
     assert_eq!(count(&out, Op::Store), 3);
     let report = super::validate::test_report(super::validate_equivalence(input.view(), v, super::ValidationOpts::default_fast(), TestHeap));
@@ -998,9 +999,9 @@ fn store_back_budget_caps_high_fanout_slots() {
     }
     b.ret(&[acc]);
 
-    let input = b.finish_checked().unwrap();
-    let out = scalar_replace(input.view(), TestHeap).unwrap();
+    let input = must_ok(b.finish_checked());
+    let out = must_ok(scalar_replace(input.view(), TestHeap));
     let v = out.view();
-    verify(v).unwrap();
+    must_ok(verify(v));
     assert_eq!(v.blocks(), 2, "over-budget high-fanout slots must stay in memory:\n{}", print(v));
 }

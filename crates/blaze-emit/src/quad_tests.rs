@@ -11,6 +11,7 @@
 //! Run with: `lanecheck.sh blaze-emit test quad_tests` (filter) — prints
 //! `test blaze-emit: exit 0; 4 passed, 0 failed` on an arm64 Mac.
 
+use crate::test_support::{must_ok_msg, must_some_msg};
 use std::alloc::Global;
 
 use blaze_lir::builder::{Param, Variadic};
@@ -32,7 +33,7 @@ fn add_f128() -> Func<Global> {
     let (x, y) = (b.param(Ty::F128), b.param(Ty::F128));
     let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
     b.ret(&[sum]);
-    b.finish_checked().expect("the f128 add is valid LIR")
+    must_ok_msg(b.finish_checked(), "the f128 add is valid LIR")
 }
 
 /// `fn(x: from) -> to { op x }` for a float conversion `op`.
@@ -46,7 +47,7 @@ fn convert(op: Op, from: Ty, to: Ty) -> Func<Global> {
     let x = b.param(from);
     let out = b.convert(op, Flags::NONE, to, x);
     b.ret(&[out]);
-    b.finish_checked().expect("the float conversion is valid LIR")
+    must_ok_msg(b.finish_checked(), "the float conversion is valid LIR")
 }
 
 /// The code's words, in order (the literal words after the code read as two each).
@@ -91,7 +92,7 @@ fn quad_and_half_encodings() {
 fn unlegalized_f128_arithmetic_is_refused_by_name() {
     let mut code = Code::new_in(Global);
     let func = add_f128();
-    let refused = emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], ISA, &mut code);
+    let refused = emit(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &[], ISA, &mut code);
     assert!(
         matches!(refused, Err(EmitError::Legalize(blaze_lir::legalize::LegalizeError::NoRoutine(r))) if r.symbol() == "__addtf3"),
         "an unlegalized f128 add: {refused:?}"
@@ -124,9 +125,9 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
     let (legal, called) =
         legalized(func.view(), &places, alloc).unwrap_or_else(|why| panic!("an f128 add with `__addtf3` bound legalizes: {why}"));
     assert!(called.contains(SoftFloat::AddTf3), "{called:?}");
-    let legal = legal.expect("an f128 add is rewritten");
+    let legal = must_some_msg(legal, "an f128 add is rewritten");
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(legal.view()).expect("the legalized function is LIR"), &[Via::Address], ISA, &mut code)
+    emit(must_ok_msg(blaze_lir::verify(legal.view()), "the legalized function is LIR"), &[Via::Address], ISA, &mut code)
         .unwrap_or_else(|why| panic!("the legalized f128 add emits on the Reference tier: {why:?}"));
     assert_eq!(code.fixups.len(), 1, "one literal word: __addtf3's");
     assert_eq!(code.fixups[0].place, 0);
@@ -137,8 +138,8 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
     let is = |word: u32, form: u32| word & !imm_mask == form;
     let str_q = |v: u32| enc::str_q(v, 31, 0);
     let ldr_q = |v: u32| enc::ldr_q(v, 31, 0);
-    let blr = w.iter().position(|&it| it == enc::blr(16)).expect("a `blr x16`: the call");
-    let ret = w.iter().position(|&it| it == enc::ret()).expect("a `ret`");
+    let blr = must_some_msg(w.iter().position(|&it| it == enc::blr(16)), "a `blr x16`: the call");
+    let ret = must_some_msg(w.iter().position(|&it| it == enc::ret()), "a `ret`");
     // Parameters 0 and 1 (cells at 0 and 16) stored from q0 and q1.
     assert!(w[..blr].contains(&enc::str_q(0, 31, 0)), "str q0, [sp] in the prologue");
     assert!(w[..blr].contains(&enc::str_q(1, 31, 1)), "str q1, [sp, #16] in the prologue");

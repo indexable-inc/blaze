@@ -458,6 +458,7 @@ mod tests {
 
     use super::{StackAllocRole, stack_promo};
     use crate::{
+        simplify::sound_tests::{must_ok, must_some},
         BlockKind, Builder, Flags, Func, IntCond, Op, Ty, View,
         builder::{MemAttrs, Param, Variadic},
         func::{Conv, ParamFactsRec, RefId, RefKind},
@@ -499,17 +500,17 @@ mod tests {
                 b.bulk(Op::Memset, Flags::NONE, cell, zero, size, MemAttrs::default());
             }
             b.ret(&[cell]);
-            let allocate = b.finish_checked().unwrap();
+            let allocate = must_ok(b.finish_checked());
             let mut b = builder(&FREE_ARGS, &[]);
             for param in FREE_ARGS {
                 let _ = b.param(param.ty);
             }
             b.ret(&[]);
-            Self { allocate, release: b.finish_checked().unwrap() }
+            Self { allocate, release: must_ok(b.finish_checked()) }
         }
 
         fn run(&self, view: View<'_>, input: u128) -> EvalOutcome {
-            verify::verify_in(view, TestHeap).unwrap();
+            must_ok(verify::verify_in(view, TestHeap));
             let alloc = heap().alloc();
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let id = mem.alloc_bytes(&[0xa5; 32], false, 4, alloc);
@@ -640,7 +641,7 @@ mod tests {
                 b.ret(&[result]);
             }
             Case::Carried | Case::LoopExit | Case::PerIteration => {
-                let (header, i, sum, previous) = loop_state.unwrap();
+                let (header, i, sum, previous) = must_some(loop_state);
                 let one = b.iconst(Ty::I64, 1);
                 let next = b.binary(Op::Add, Flags::NONE, i, one);
                 b.store(Flags::NONE, next, last, 0, MemAttrs::default());
@@ -666,7 +667,7 @@ mod tests {
                 }
             }
         }
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     fn role(view: View<'_>, id: u32) -> AllocRole {
@@ -687,7 +688,7 @@ mod tests {
     fn differential(case: Case, examples: &[(u128, u128)]) {
         let input = program(case);
         let view = input.view();
-        let out = stack_promo(view, |id, _| classify(view, case, id), TestHeap).unwrap();
+        let out = must_ok(stack_promo(view, |id, _| classify(view, case, id), TestHeap));
         assert_eq!(out.stats.candidates, 1);
         assert_eq!(out.stats.promoted, 1);
         assert_eq!(out.stats.deallocs_elided, 1);
@@ -699,7 +700,7 @@ mod tests {
         if case == Case::Zeroed {
             assert!((0..promoted.len()).any(|i| promoted.op(i) == Op::Memset));
         }
-        let scalar = sroa::scalar_replace(promoted, TestHeap).unwrap();
+        let scalar = must_ok(sroa::scalar_replace(promoted, TestHeap));
         let pool = Pool::new(case == Case::Zeroed);
         for &(arg, expected) in examples {
             let before = pool.run(view, arg);
@@ -712,7 +713,7 @@ mod tests {
     fn refused(case: Case) {
         let input = program(case);
         let view = input.view();
-        let out = stack_promo(view, |id, _| classify(view, case, id), TestHeap).unwrap();
+        let out = must_ok(stack_promo(view, |id, _| classify(view, case, id), TestHeap));
         assert_eq!(out.stats.candidates, 1, "{case:?}");
         assert_eq!(out.stats.promoted, 0, "{case:?}");
         assert_eq!(out.stats.deallocs_elided, 0);
@@ -724,7 +725,7 @@ mod tests {
             assert_eq!(out.stats.refused_escape, 1);
         }
         let after = out.func.view();
-        verify::verify_in(after, TestHeap).unwrap();
+        must_ok(verify::verify_in(after, TestHeap));
         assert!(after.slots.is_empty());
         assert!((0..after.len()).any(|i| {
             after.op(i) == Op::Call && after.reference(after.operands(i).reference()).place == 0
@@ -762,16 +763,16 @@ mod tests {
         let _ = b.call(Flags::NONE, free, put, &[ptr, size, align]);
         let _ = b.call(Flags::NONE, free, put, &[unrelated, size, align]);
         b.ret(&[word]);
-        let input = b.finish_checked().unwrap();
+        let input = must_ok(b.finish_checked());
         let view = input.view();
-        let out = stack_promo(view, |id, _| classify(view, Case::Zeroed, id), TestHeap).unwrap();
+        let out = must_ok(stack_promo(view, |id, _| classify(view, Case::Zeroed, id), TestHeap));
         assert_eq!(out.stats.promoted, 1);
         assert_eq!(out.stats.deallocs_elided, 1);
         let after = out.func.view();
-        verify::verify_in(after, TestHeap).unwrap();
+        must_ok(verify::verify_in(after, TestHeap));
         let block = after.block(crate::Block(1));
         let mut calls = block.clone().filter(|&i| after.op(i) == Op::Call);
-        let mut call = after.operands(calls.next().unwrap());
+        let mut call = after.operands(must_some(calls.next()));
         assert!(calls.next().is_none());
         assert_eq!(call.reference(), free);
         let _ = call.sig();
@@ -839,7 +840,7 @@ mod tests {
         let word = b.load(Ty::I64, Flags::NONE, alias, 0, MemAttrs::default());
         let _ = b.call(Flags::NONE, free, put, &[ptr]);
         b.ret(&[word]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let view = func.view();
         let classify = |id| {
             if view.reference(RefId(id)).place == 0 {
@@ -848,7 +849,7 @@ mod tests {
                 AllocRole::Dealloc { ptr_arg: 0 }
             }
         };
-        let out = crate::escape::promote_heap_to_stack(view, classify, TestHeap).unwrap();
+        let out = must_ok(crate::escape::promote_heap_to_stack(view, classify, TestHeap));
         if !nonnull {
             assert_eq!(out.stats.promoted_to_stack, 0);
             assert_eq!(out.stats.deallocs_elided, 0);
@@ -857,7 +858,7 @@ mod tests {
         }
         assert_eq!(out.stats.promoted_to_stack, 1);
         assert_eq!(out.stats.deallocs_elided, 1);
-        verify::verify_in(out.func.view(), TestHeap).unwrap();
+        must_ok(verify::verify_in(out.func.view(), TestHeap));
         let alloc = heap().alloc();
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
         let result = interp::eval(
@@ -877,11 +878,11 @@ mod tests {
         for (size, expected) in [(256, 1), (257, 0)] {
             let input = program(Case::Layout(Some(size), 16));
             let view = input.view();
-            let out = crate::simplify::escape::promote_heap_to_stack(
+            let out = must_ok(crate::simplify::escape::promote_heap_to_stack(
                 view,
                 |id| role(view, id),
                 TestHeap,
-            ).unwrap();
+            ));
             assert_eq!(out.stats.promoted_to_stack, expected);
             assert_eq!(out.stats.deallocs_elided, expected);
         }

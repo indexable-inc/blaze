@@ -596,7 +596,7 @@ fn conversion_requires_a_strict_width_change_in_the_requested_direction() {
 #[test]
 fn fused_rounds_once_in_every_format() {
     for ty in [Ty::F16, Ty::F32, Ty::F64, Ty::F128] {
-        let f = Format::of(ty).expect("float");
+        let f = crate::tests::must_some_msg(Format::of(ty), "float");
         let one = u128::from(f.bias().unsigned_abs()) << f.frac;
         let half = one - (1 << f.frac);
         let two = one + (1 << f.frac);

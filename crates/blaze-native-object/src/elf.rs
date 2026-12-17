@@ -819,7 +819,8 @@ mod tests {
         let mut compressed = [0; LEN + 32];
         compressed[..LEN].copy_from_slice(&fixture());
         compressed[DATA + 8..DATA + 16].copy_from_slice(&super::SHF_COMPRESSED.to_le_bytes());
-        compressed[DATA + 24..DATA + 32].copy_from_slice(&u64::try_from(LEN).expect("fixture size").to_le_bytes());
+        let Ok(data_at) = u64::try_from(LEN) else { panic!("fixture data offset exceeds u64") };
+        compressed[DATA + 24..DATA + 32].copy_from_slice(&data_at.to_le_bytes());
         compressed[DATA + 32] = 32;
         compressed[LEN] = 1;
         compressed[LEN + 8] = 64;
@@ -834,7 +835,7 @@ mod tests {
         assert!(accepts(ARM, &compressed));
         compressed[DATA + 8..DATA + 16].fill(0);
         compressed[STRINGS + 32] = 16;
-        let names_at = u64::try_from(compressed.len()).expect("fixture size");
+        let Ok(names_at) = u64::try_from(compressed.len()) else { panic!("fixture names offset exceeds u64") };
         compressed[STRINGS + 24..STRINGS + 32].copy_from_slice(&names_at.to_le_bytes());
         compressed[DATA] = 3;
         compressed[LEN..LEN + 4].copy_from_slice(b"ZLIB");

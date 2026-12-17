@@ -1,5 +1,6 @@
 //! Register allocation integration tests and the shared AAPCS64 execution harness.
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{CallClobbers, Os};
 
@@ -40,12 +41,12 @@ pub(in crate::opt) fn compile_executable(
             save_fps.push(v);
         }
     }
-    let saved_bytes = u32::try_from(save_gprs.len() + save_fps.len())
-        .expect("saved regs fit u32")
-        .checked_mul(8).expect("saved bytes fit u32");
-    let frame_bytes = out.spill_bytes.checked_add(saved_bytes)
-        .and_then(|size| crate::scalar::align_u32(size, 16))
-        .expect("test frame fits u32");
+    let saved_regs = must_ok_msg(u32::try_from(save_gprs.len() + save_fps.len()), "saved regs fit u32");
+    let saved_bytes = must_some_msg(saved_regs.checked_mul(8), "saved bytes fit u32");
+    let frame_bytes = must_some_msg(
+        out.spill_bytes.checked_add(saved_bytes).and_then(|size| crate::scalar::align_u32(size, 16)),
+        "test frame fits u32",
+    );
 
     let mut wrapped = MFunc::with_rebuild_capacity(func, false, 0, 0, alloc);
     for &align in func.block_align16.iter() {
@@ -64,7 +65,7 @@ pub(in crate::opt) fn compile_executable(
             for &op in ops.iter().take(len) {
                 wrapped.push_inst(op, MInstFlags::NONE);
             }
-            let mut cur_off = i32::try_from(out.spill_bytes).expect("spill_bytes fits i32");
+            let mut cur_off = must_ok_msg(i32::try_from(out.spill_bytes), "spill_bytes fits i32");
             for &r in save_gprs.iter() {
                 wrapped.push_inst(
                     MOp::Str {
@@ -90,7 +91,7 @@ pub(in crate::opt) fn compile_executable(
         }
         for i in func.block_inst_range(blk) {
             if matches!(func.ops[i], MOp::Ret) && frame_bytes > 0 {
-                let mut cur_off = i32::try_from(out.spill_bytes).expect("spill_bytes fits i32");
+                let mut cur_off = must_ok_msg(i32::try_from(out.spill_bytes), "spill_bytes fits i32");
                 for &r in save_gprs.iter() {
                     wrapped.push_inst(
                         MOp::Ldr {
@@ -138,14 +139,14 @@ pub(in crate::opt) fn compile_executable(
     }
     wrapped.rebuild_cfg(alloc);
     assert_eq!(mverify(&wrapped), Ok(()), "framed post-RA MFunc must verify");
-    let enc = mencode(&wrapped, alloc).expect("mencode must succeed");
+    let enc = must_ok_msg(mencode(&wrapped, alloc), "mencode must succeed");
     let mut bytes: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(enc.words.len() * 4, alloc);
     for &w in enc.words.iter() {
         for b in w.to_le_bytes() {
             bytes.push(b);
         }
     }
-    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed")
+    must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X exec mapping must succeed")
 }
 
 /// X0 has no explicit operand anywhere. Its only use is the ABI return.
@@ -237,7 +238,7 @@ pub(in crate::opt) fn check_return_passthrough(
 
 #[test]
 fn incoming_x0_survives_a_local_store_until_return() {
-    check_return_passthrough(|f, opts| allocate_mfunc(f, opts, test_alloc()).unwrap());
+    check_return_passthrough(|f, opts| must_ok(allocate_mfunc(f, opts, test_alloc())));
 }
 
 pub(in crate::opt) fn check_fp_return_passthrough(
@@ -272,7 +273,7 @@ pub(in crate::opt) fn check_fp_return_passthrough(
 
 #[test]
 fn incoming_v0_survives_fourteen_live_fp_values() {
-    check_fp_return_passthrough(|f, opts| allocate_mfunc(f, opts, test_alloc()).unwrap());
+    check_fp_return_passthrough(|f, opts| must_ok(allocate_mfunc(f, opts, test_alloc())));
 }
 
 pub(in crate::opt) fn check_call_passthrough(
@@ -311,7 +312,7 @@ pub(in crate::opt) fn check_call_passthrough(
             ..MRaOpts::default()
         };
         allocate(&mut f, opts);
-        let bl = f.ops.iter().position(|op| matches!(op, MOp::Bl)).expect("missing call");
+        let bl = must_some_msg(f.ops.iter().position(|op| matches!(op, MOp::Bl)), "missing call");
         let mut x0 = 42;
         for op in f.ops.iter().take(bl) {
             if let MOp::MovImm { dst: MReg::P(PReg::Gpr(0)), imm, .. } = *op {
@@ -327,7 +328,7 @@ pub(in crate::opt) fn check_call_passthrough(
 
 #[test]
 fn incoming_x0_survives_a_local_store_until_call() {
-    check_call_passthrough(|f, opts| allocate_mfunc(f, opts, test_alloc()).unwrap());
+    check_call_passthrough(|f, opts| must_ok(allocate_mfunc(f, opts, test_alloc())));
 }
 
 #[test]
@@ -427,12 +428,14 @@ fn mra_allocates_loop_with_coalescing_and_executes_on_apple_silicon() {
     func.end_block(b_exit);
 
     func.rebuild_cfg(alloc);
-    let out = allocate_mfunc(
-        &mut func,
-        MRaOpts { block_weights: &[1, 64, 1], ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("mra must succeed on SSA loop");
+    let out = must_ok_msg(
+        allocate_mfunc(
+            &mut func,
+            MRaOpts { block_weights: &[1, 64, 1], ..MRaOpts::default() },
+            alloc,
+        ),
+        "mra must succeed on SSA loop",
+    );
 
     assert!(!func.is_ssa);
     assert_eq!(out.spill_bytes, 0);
@@ -474,7 +477,7 @@ fn mra_rematerializes_movimm_under_pressure_with_zero_spills() {
 
     func.begin_block(b0);
     for (k, &v) in imm_vregs.iter().enumerate() {
-        let val = u64::try_from(k + 1).expect("k+1 fits u64");
+        let val = must_ok_msg(u64::try_from(k + 1), "k+1 fits u64");
         func.push_inst(
             MOp::MovImm { dst: MReg::V(v), imm: val, wide: true },
             MInstFlags::REMATERIALIZABLE,
@@ -505,8 +508,10 @@ fn mra_rematerializes_movimm_under_pressure_with_zero_spills() {
     func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
     func.end_block(b0);
 
-    let out = allocate_mfunc(&mut func, MRaOpts::default(), alloc)
-        .expect("mra must rematerialize 32 live MovImms");
+    let out = must_ok_msg(
+        allocate_mfunc(&mut func, MRaOpts::default(), alloc),
+        "mra must rematerialize 32 live MovImms",
+    );
 
     assert!(!func.is_ssa);
     assert!(
@@ -583,8 +588,10 @@ fn mra_spills_35_live_gprs_and_computes_exact_sum_on_hardware() {
     func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
     func.end_block(b0);
 
-    let out = allocate_mfunc(&mut func, MRaOpts::default(), alloc)
-        .expect("mra must spill 35 live GPRs cleanly");
+    let out = must_ok_msg(
+        allocate_mfunc(&mut func, MRaOpts::default(), alloc),
+        "mra must spill 35 live GPRs cleanly",
+    );
 
     assert!(!func.is_ssa);
     assert!(out.stats.spill_slots_used >= 14, "35 live GPRs must spill >= 14 slots");
@@ -652,7 +659,7 @@ fn hot_loop_copy_only_state_survives_cold_call_pressure() {
         reserved_gprs: super::mfunc::a64_abi::CALLEE_SAVED_GPR_MASK,
         ..MRaOpts::default()
     };
-    let out = allocate_mfunc(&mut f, opts, alloc).unwrap();
+    let out = must_ok(allocate_mfunc(&mut f, opts, alloc));
     assert_eq!(out.stats.spill_slots_used, 3);
     for block in [entry, header, latch, exit] {
         for i in f.block_inst_range(block) {
@@ -704,11 +711,11 @@ fn hot_diamond_saves_the_selected_argument_only_at_the_cold_call() {
     f.end_block(exit);
     f.rebuild_cfg(alloc);
     let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
-    let out = allocate_mfunc(&mut f, MRaOpts {
+    let out = must_ok(allocate_mfunc(&mut f, MRaOpts {
         block_weights: &[64, 32, 32, 64, 1, 64], call_clobbers: &calls,
         reserved_gprs: super::mfunc::a64_abi::CALLEE_SAVED_GPR_MASK,
         ..MRaOpts::default()
-    }, alloc).unwrap();
+    }, alloc));
     assert_eq!(out.stats.spill_slots_used, 1);
     assert_eq!(f.ops.iter().filter(|op| matches!(op, MOp::Ldr { .. } | MOp::Str { .. })).count(), 2);
     assert!(matches!(&f.ops[f.block_inst_range(cold)],
@@ -764,7 +771,7 @@ fn mra_cold_exit_splitting_keeps_hot_loop_spill_free() {
         MInstFlags::NONE,
     );
     for (k, &cv) in cold_vals.iter().enumerate() {
-        let add_imm = u16::try_from((k + 1) * 10).expect("cold offset fits imm12");
+        let add_imm = must_ok_msg(u16::try_from((k + 1) * 10), "cold offset fits imm12");
         func.push_inst(
             MOp::AddImm {
                 dst: MReg::V(cv),
@@ -897,12 +904,14 @@ fn mra_cold_exit_splitting_keeps_hot_loop_spill_free() {
     // Weights indexed by MBlock id: 0=entry(2), 1=loop(64), 2=hot_exit(2), 3=cold_exit(1), 4=ret_hot(2).
     let weights = [2u32, 64, 2, 1, 2];
     func.rebuild_cfg(alloc);
-    let out = allocate_mfunc(
-        &mut func,
-        MRaOpts { block_weights: &weights, ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("mra with cold-exit splitting must succeed");
+    let out = must_ok_msg(
+        allocate_mfunc(
+            &mut func,
+            MRaOpts { block_weights: &weights, ..MRaOpts::default() },
+            alloc,
+        ),
+        "mra with cold-exit splitting must succeed",
+    );
 
     assert!(!func.is_ssa);
     assert!(
@@ -1019,8 +1028,10 @@ fn mra_parallel_copy_breaks_4_reg_cycle_and_executes_on_hardware() {
     func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
     func.end_block(b0);
 
-    let out = allocate_mfunc(&mut func, MRaOpts::default(), alloc)
-        .expect("mra must break 4-reg ParallelCopy cycle");
+    let out = must_ok_msg(
+        allocate_mfunc(&mut func, MRaOpts::default(), alloc),
+        "mra must break 4-reg ParallelCopy cycle",
+    );
 
     assert!(!func.is_ssa);
     assert_eq!(out.stats.parallel_copies_lowered, 1);
@@ -1103,12 +1114,14 @@ fn mra_leaf_23_live_gprs_allocates_x30_and_reserves_sfi_registers_without_spills
     // 1. Leaf mode (`allow_x29_leaf: true`): 23 simultaneously live GPRs allocate `X30` (`LR`)
     //    with ZERO spills and pass `mverify` + Apple Silicon hardware execution.
     let mut func = build_23_live();
-    let out = allocate_mfunc(
-        &mut func,
-        MRaOpts { allow_x29_leaf: true, ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("23-GPR leaf with allow_x29_leaf must allocate cleanly");
+    let out = must_ok_msg(
+        allocate_mfunc(
+            &mut func,
+            MRaOpts { allow_x29_leaf: true, ..MRaOpts::default() },
+            alloc,
+        ),
+        "23-GPR leaf with allow_x29_leaf must allocate cleanly",
+    );
 
     assert!(!func.is_ssa);
     assert_eq!(out.stats.spill_slots_used, 0, "23 live GPRs must fit in X0..=X15, X19..=X22 and X28..=X30");
@@ -1133,8 +1146,10 @@ fn mra_leaf_23_live_gprs_allocates_x30_and_reserves_sfi_registers_without_spills
 
     // 2. Non-leaf mode (`allow_x29_leaf: false`): `X29` and `X30` stay strictly excluded.
     let mut func_no_leaf = build_23_live();
-    let out_no_leaf = allocate_mfunc(&mut func_no_leaf, MRaOpts::default(), alloc)
-        .expect("23-GPR non-leaf allocation must succeed with spills");
+    let out_no_leaf = must_ok_msg(
+        allocate_mfunc(&mut func_no_leaf, MRaOpts::default(), alloc),
+        "23-GPR non-leaf allocation must succeed with spills",
+    );
     assert!((23..=27).all(|r| !out_no_leaf.clobbers.clobbers_gpr(r)), "spilling must preserve SFI registers");
     assert_eq!(
         out_no_leaf.used_callee_saved_gprs & ((1u32 << 29) | (1u32 << 30)),
@@ -1182,7 +1197,7 @@ fn mra_hot_loop_evicts_non_hot_before_long_lived_loop_counter() {
         MInstFlags::NONE,
     );
     for (k, &cv) in non_hot_vals.iter().enumerate() {
-        let imm12 = u16::try_from((k + 1) * 10).expect("imm12");
+        let imm12 = must_ok_msg(u16::try_from((k + 1) * 10), "imm12");
         func.push_inst(
             MOp::AddImm {
                 dst: MReg::V(cv),
@@ -1196,7 +1211,7 @@ fn mra_hot_loop_evicts_non_hot_before_long_lived_loop_counter() {
         );
     }
     for (k, &hv) in hot_vals.iter().enumerate() {
-        let imm12 = u16::try_from(k + 1).expect("imm12");
+        let imm12 = must_ok_msg(u16::try_from(k + 1), "imm12");
         func.push_inst(
             MOp::AddImm {
                 dst: MReg::V(hv),
@@ -1312,12 +1327,14 @@ fn mra_hot_loop_evicts_non_hot_before_long_lived_loop_counter() {
 
     let weights = [2u32, 64, 2];
     func.rebuild_cfg(alloc);
-    let out = allocate_mfunc(
-        &mut func,
-        MRaOpts { allow_x29_leaf: true, block_weights: &weights, ..MRaOpts::default() },
-        alloc,
-    )
-    .expect("hot loop with overflowing non-hot values must allocate cleanly");
+    let out = must_ok_msg(
+        allocate_mfunc(
+            &mut func,
+            MRaOpts { allow_x29_leaf: true, block_weights: &weights, ..MRaOpts::default() },
+            alloc,
+        ),
+        "hot loop with overflowing non-hot values must allocate cleanly",
+    );
 
     assert!(!func.is_ssa);
     assert_eq!(
@@ -1594,8 +1611,10 @@ fn mra_mega_function_sparse_liveness_stays_within_tight_memory_budget() {
         .inner()
         .reset_peak_and_set_limit(baseline_live + TIGHT_MRA_BUDGET_BYTES);
 
-    let out = allocate_mfunc(&mut func, MRaOpts::default(), alloc)
-        .expect("16384x16384 mega-function must allocate cleanly under tight 12 MiB budget");
+    let out = must_ok_msg(
+        allocate_mfunc(&mut func, MRaOpts::default(), alloc),
+        "16384x16384 mega-function must allocate cleanly under tight 12 MiB budget",
+    );
     let peak_delta = budget.inner().peak_bytes().saturating_sub(baseline_live);
 
     assert!(!func.is_ssa);
@@ -1638,7 +1657,7 @@ fn large_offset_ldp_dual_spilled_defs_preserves_both_values() {
             MOp::AddImm {
                 dst: MReg::V(vc),
                 rn: MReg::V(v_ptr),
-                imm12: u16::try_from(idx + 1).expect("fits u16"),
+                imm12: must_ok_msg(u16::try_from(idx + 1), "fits u16"),
                 shift12: false,
                 wide: true,
                 sets_flags: false,
@@ -1718,8 +1737,10 @@ fn large_offset_ldp_dual_spilled_defs_preserves_both_values() {
     func.rebuild_cfg(alloc);
 
     let opts = MRaOpts { spill_base_off: 0xa000, allow_x29_leaf: false, ..MRaOpts::default() };
-    let out = allocate_mfunc(&mut func, opts, alloc)
-        .expect("large-offset dual-spilled Ldp must allocate cleanly");
+    let out = must_ok_msg(
+        allocate_mfunc(&mut func, opts, alloc),
+        "large-offset dual-spilled Ldp must allocate cleanly",
+    );
     assert_eq!(mverify(&func), Ok(()));
     assert!(out.stats.spill_slots_used >= 2);
 
@@ -1820,14 +1841,14 @@ fn large_offset_ldp_dual_spilled_defs_preserves_both_values() {
         framed.end_block(fb);
         framed.rebuild_cfg(alloc);
         assert_eq!(mverify(&framed), Ok(()));
-        let enc = mencode(&framed, alloc).expect("mencode must succeed");
+        let enc = must_ok_msg(mencode(&framed, alloc), "mencode must succeed");
         let mut bytes: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(enc.words.len() * 4, alloc);
         for &w in enc.words.iter() {
             for b in w.to_le_bytes() {
                 bytes.push(b);
             }
         }
-        let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X mapping");
+        let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X mapping");
         // SAFETY: The framed leaf loads two u64s at X0, then returns one in X0.
         // Both the aligned pair and executable remain live for the call.
         let f: extern "C" fn(*const u64) -> u64 = unsafe { exec.as_fn() };
@@ -1886,7 +1907,7 @@ fn chain_fn(n_blocks: usize, backwards: bool, keep: usize, call_every: usize, al
             func.push_inst(MOp::Mov { dst: MReg::V(v_fn), src: MReg::gpr(1), wide: true }, MInstFlags::NONE);
             func.push_inst(MOp::MovImm { dst: MReg::gpr(2), imm: 0, wide: true }, MInstFlags::NONE);
             for (k, &v) in kept.iter().enumerate() {
-                let imm12 = u16::try_from(k + 1).expect("a kept value's step fits imm12");
+                let imm12 = must_ok_msg(u16::try_from(k + 1), "a kept value's step fits imm12");
                 func.push_inst(
                     MOp::AddImm { dst: MReg::V(v), rn: MReg::V(v_base), imm12, shift12: false, wide: true, sets_flags: false },
                     MInstFlags::NONE,
@@ -1934,8 +1955,8 @@ fn chain_fn(n_blocks: usize, backwards: bool, keep: usize, call_every: usize, al
 /// `base + 1 ..= base + keep`, wrapping.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn chain_expected(n_blocks: usize, keep: usize, base: u64) -> u64 {
-    let n = u64::try_from(n_blocks).expect("block count fits u64");
-    let k = u64::try_from(keep).expect("keep fits u64");
+    let n = must_ok_msg(u64::try_from(n_blocks), "block count fits u64");
+    let k = must_ok_msg(u64::try_from(keep), "keep fits u64");
     base.wrapping_add(n - 1).wrapping_add(k.wrapping_mul(base)).wrapping_add(k * (k + 1) / 2)
 }
 

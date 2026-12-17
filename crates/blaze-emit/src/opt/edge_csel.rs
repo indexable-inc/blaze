@@ -541,17 +541,17 @@ pub(super) fn test_executable<'a>(
     use blaze_launch_rt::exec::Executable;
 
     assert_eq!(mverify(func), Ok(()));
-    let encoded = mencode_preverified(func, alloc).expect("encode verified fixture");
-    Executable::written(encoded.words.len() * 4, 0, |code, _| {
+    let encoded = crate::test_support::must_ok_msg(mencode_preverified(func, alloc), "encode verified fixture");
+    crate::test_support::must_ok_msg(Executable::written(encoded.words.len() * 4, 0, |code, _| {
         for (out, word) in code.chunks_exact_mut(4).zip(encoded.words.as_slice()) {
             out.copy_from_slice(&word.to_le_bytes());
         }
-    })
-    .expect("map fixture executable")
+    }), "map fixture executable")
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok_msg, must_some_msg};
     use blaze_own::Alloc;
     use blaze_sim::{Broke, Config, Tape};
     use blaze_tier::Os;
@@ -733,7 +733,7 @@ mod tests {
             assert_eq!(mverify(&func), Ok(()));
             let stats = optimize_edge_csel_post_ra(&mut func, alloc);
             assert_eq!(
-                usize::try_from(stats.csels_emitted).expect("fixture select count"),
+                must_ok_msg(usize::try_from(stats.csels_emitted), "fixture select count"),
                 taken.len()
             );
             assert!(stats.trampolines_eliminated > 0);
@@ -884,14 +884,92 @@ mod tests {
                     MOp::BCond { cond: MCond::Eq, .. } | MOp::Cbz { wide: true, .. } => {}
                     MOp::B { target: next } => target = Some(next),
                     MOp::Ret => return reg[0],
-                    op => panic!("unexpected fixture instruction {op:?}"),
+                    op @ (MOp::Mov { .. }
+                        | MOp::MovImm { .. }
+                        | MOp::MovSp { .. }
+                        | MOp::AddImm { .. }
+                        | MOp::SubImm { .. }
+                        | MOp::AddReg { .. }
+                        | MOp::SubReg { .. }
+                        | MOp::AddExt { .. }
+                        | MOp::SubExt { .. }
+                        | MOp::LogicalImm { .. }
+                        | MOp::LogicalReg { .. }
+                        | MOp::Mvn { .. }
+                        | MOp::ShiftVar { .. }
+                        | MOp::Ubfm { .. }
+                        | MOp::Sbfm { .. }
+                        | MOp::Bfxil { .. }
+                        | MOp::Extr { .. }
+                        | MOp::Rbit { .. }
+                        | MOp::Clz { .. }
+                        | MOp::Rev { .. }
+                        | MOp::Mul { .. }
+                        | MOp::Madd { .. }
+                        | MOp::Msub { .. }
+                        | MOp::Umulh { .. }
+                        | MOp::Smulh { .. }
+                        | MOp::CarryAddSub { .. }
+                        | MOp::Udiv { .. }
+                        | MOp::Sdiv { .. }
+                        | MOp::Umin { .. }
+                        | MOp::Umax { .. }
+                        | MOp::Smin { .. }
+                        | MOp::Smax { .. }
+                        | MOp::CmpImm { .. }
+                        | MOp::CmpReg { .. }
+                        | MOp::TstImm { .. }
+                        | MOp::TstReg { .. }
+                        | MOp::CcmpImm { .. }
+                        | MOp::CcmpReg { .. }
+                        | MOp::Csel { .. }
+                        | MOp::Csinc { .. }
+                        | MOp::Csinv { .. }
+                        | MOp::Csneg { .. }
+                        | MOp::Ldr { .. }
+                        | MOp::Str { .. }
+                        | MOp::Ldp { .. }
+                        | MOp::Stp { .. }
+                        | MOp::FpAlu { .. }
+                        | MOp::FpCmp { .. }
+                        | MOp::Fcsel { .. }
+                        | MOp::VecAlu { .. }
+                        | MOp::Adrp { .. }
+                        | MOp::AddLo12 { .. }
+                        | MOp::AdrTable { .. }
+                        | MOp::Bl
+                        | MOp::BExt
+                        | MOp::Blr { .. }
+                        | MOp::Br { .. }
+                        | MOp::BCond { .. }
+                        | MOp::Cbz { .. }
+                        | MOp::Cbnz { .. }
+                        | MOp::Tbz { .. }
+                        | MOp::Tbnz { .. }
+                        | MOp::Brk { .. }
+                        | MOp::Prfm { .. }
+                        | MOp::Crc32 { .. }
+                        | MOp::Sha256H { .. }
+                        | MOp::Sha256H2 { .. }
+                        | MOp::Sha256Su0 { .. }
+                        | MOp::Sha256Su1 { .. }
+                        | MOp::Ldar { .. }
+                        | MOp::Stlr { .. }
+                        | MOp::LseRmw { .. }
+                        | MOp::LseCas { .. }
+                        | MOp::Ldxr { .. }
+                        | MOp::Stxr { .. }
+                        | MOp::Udf
+                        | MOp::Nop
+                        | MOp::ParallelCopy { .. }
+                        | MOp::RawWord { .. }) => panic!("unexpected fixture instruction {op:?}"),
                 }
                 if target.is_some() {
                     break;
                 }
             }
             block = target.unwrap_or_else(|| {
-                *func.block_order.iter().skip_while(|&&id| id != block).nth(1).expect("fallthrough")
+                *must_some_msg(func.block_order.iter().skip_while(|&&id| id != block).nth(1), "fallthrough")
             });
         }
         panic!("fixture did not return");

@@ -1946,7 +1946,15 @@ mod tests {
 
     use blaze_sim::{Broken, Config, Tape, check, controls, plants};
 
-    use super::*;
+    use super::{
+        DemandFailWhy, JitConfig, JitEffect, JitEvent, JitPlant, JitSchedError, JitScheduler,
+        JitWorkerId, JobClass, JobKey, OSR_URGENCY_MAX, RunId, TierUpSkipWhy, TierUpWorkerId, Waiter,
+    };
+    use blaze_own::blaze_int;
+    use crate::first_call::Symbol;
+    use crate::guarded::GuardedVec;
+    use crate::test_support::{must_ok, must_some};
+    use crate::{Nanos, SlotId, ThreadId};
 
     #[derive(Debug)]
     enum JitBroken {
@@ -2021,9 +2029,9 @@ mod tests {
     }
 
     fn jit_case(tape: &Tape, plant: JitPlant) -> Result<(), Broken<JitBroken>> {
-        let compile_workers = u32::try_from(tape.range(2..7, "compile_workers")).expect("small");
-        let tier_up_workers = u32::try_from(tape.range(1..4, "tier_up_workers")).expect("small");
-        let max_tier_up = usize::try_from(tape.range(2..8, "max_tier_up_inflight")).expect("small");
+        let compile_workers = must_ok(u32::try_from(tape.range(2..7, "compile_workers")), "small");
+        let tier_up_workers = must_ok(u32::try_from(tape.range(1..4, "tier_up_workers")), "small");
+        let max_tier_up = must_ok(usize::try_from(tape.range(2..8, "max_tier_up_inflight")), "small");
         let bound_ns = tape.range(50..200, "demand_bound") * 10;
         let cfg = JitConfig {
             compile_workers,
@@ -2056,14 +2064,14 @@ mod tests {
 
         let mut now = 0u64;
         let mut next_thread = 1u64;
-        let steps = usize::try_from(tape.range(30..90, "steps")).expect("small");
+        let steps = must_ok(usize::try_from(tape.range(30..90, "steps")), "small");
 
         for _ in 0..steps {
             now += tape.below(15, "dt");
             let choice = tape.below(7, "event_kind");
             effects.clear();
-            let run = RunId(u32::try_from(tape.below(2, "run")).expect("small"));
-            let s_id = u8::try_from(tape.range(1..14, "sym")).expect("small");
+            let run = RunId(must_ok(u32::try_from(tape.below(2, "run")), "small"));
+            let s_id = must_ok(u8::try_from(tape.range(1..14, "sym")), "small");
 
             match choice {
                 // Speculative enqueue (weighted).
@@ -2143,7 +2151,7 @@ mod tests {
                         .filter_map(|(i, slot)| slot.map(|_| i))
                         .collect();
                     if let Some(&w) = tape.pick(&busy_workers, "finish_compile_worker") {
-                        let (r, s) = compile_busy[w].take().expect("busy");
+                        let (r, s) = must_some(compile_busy[w].take(), "busy");
                         let key = (r.0, s.0[0]);
                         if let Some(c) = active_compiles.get_mut(&key) {
                             *c = c.saturating_sub(1);
@@ -2205,7 +2213,7 @@ mod tests {
                         .filter_map(|(i, slot)| slot.map(|_| i))
                         .collect();
                     if let Some(&w) = tape.pick(&busy_tu, "finish_tierup_worker") {
-                        let (r, s) = tier_up_busy[w].take().expect("busy tu");
+                        let (r, s) = must_some(tier_up_busy[w].take(), "busy tu");
                         let ok = !tape.one_in(3, "tierup_fail");
                         tier_up_tracked_inflight = tier_up_tracked_inflight.saturating_sub(1);
                         sched
@@ -2270,7 +2278,7 @@ mod tests {
             now += 1;
             effects.clear();
             if let Some(w) = compile_busy.iter().position(Option::is_some) {
-                let (r, s) = compile_busy[w].take().expect("busy");
+                let (r, s) = must_some(compile_busy[w].take(), "busy");
                 let key = (r.0, s.0[0]);
                 if let Some(c) = active_compiles.get_mut(&key) {
                     *c = c.saturating_sub(1);
@@ -2293,7 +2301,7 @@ mod tests {
                     )
                     .map_err(harness)?;
             } else if let Some(w) = tier_up_busy.iter().position(Option::is_some) {
-                let (r, s) = tier_up_busy[w].take().expect("busy tu");
+                let (r, s) = must_some(tier_up_busy[w].take(), "busy tu");
                 tier_up_tracked_inflight = tier_up_tracked_inflight.saturating_sub(1);
                 sched
                     .feed(
@@ -2456,42 +2464,47 @@ mod tests {
             max_tier_up_inflight: 2,
             demand_bound: Nanos(100),
         };
-        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(cfg, alloc), "scheduler");
         let mut out: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
         let run = RunId(0);
 
         // With 2 compile workers and 1 reserved for Demand, 1st speculative dispatches immediately
         // to worker 0; 2nd & 3rd stay queued, and a 4th higher-weight job evicts the lowest-weight.
-        sched
-            .feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(1), weight: 100, now: Nanos(0) }, &mut out)
-            .expect("spec 1");
+        must_ok(
+            sched.feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(1), weight: 100, now: Nanos(0) }, &mut out),
+            "spec 1",
+        );
         assert_eq!(out.as_slice(), &[JitEffect::DispatchCompile { worker: JitWorkerId(0), run, symbol: sym(1), class: JobClass::Speculative }]);
         assert_eq!(sched.compile_idle_count(), 1, "worker 1 stays reserved for Demand");
         out.clear();
 
-        sched
-            .feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(2), weight: 200, now: Nanos(1) }, &mut out)
-            .expect("spec 2");
-        sched
-            .feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(3), weight: 900, now: Nanos(2) }, &mut out)
-            .expect("spec 3");
+        must_ok(
+            sched.feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(2), weight: 200, now: Nanos(1) }, &mut out),
+            "spec 2",
+        );
+        must_ok(
+            sched.feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(3), weight: 900, now: Nanos(2) }, &mut out),
+            "spec 3",
+        );
         assert!(out.is_empty(), "worker 1 must stay free for Demand");
 
         // 4th speculative with weight 500 evicts sym(2) (weight 200), keeping sym(3) (900) and sym(4) (500).
-        sched
-            .feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(4), weight: 500, now: Nanos(3) }, &mut out)
-            .expect("spec 4");
+        must_ok(
+            sched.feed(None, JitEvent::EnqueueSpeculative { run, symbol: sym(4), weight: 500, now: Nanos(3) }, &mut out),
+            "spec 4",
+        );
         assert_eq!(out.as_slice(), &[JitEffect::EvictSpeculative { run, symbol: sym(2) }]);
         out.clear();
 
         // Finishing worker 0 dispatches sym(3) (highest PGO weight 900) before sym(4) (500).
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::CompileFinished { worker: JitWorkerId(0), run, symbol: sym(1), ok: true, now: Nanos(10) },
                 &mut out,
-            )
-            .expect("finish 1");
+            ),
+            "finish 1",
+        );
         assert!(out.contains(&JitEffect::DispatchCompile {
             worker: JitWorkerId(0),
             run,
@@ -2502,9 +2515,10 @@ mod tests {
 
         // Demand trap for sym(9) claims reserved worker 1 IMMEDIATELY, then times out on Tick(110).
         let waiter = Waiter { run, thread: ThreadId(7), slot: Some(SlotId(9)), asked_at: Nanos(10) };
-        sched
-            .feed(None, JitEvent::DemandTrap { run, symbol: sym(9), waiter }, &mut out)
-            .expect("demand 9");
+        must_ok(
+            sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(9), waiter }, &mut out),
+            "demand 9",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchCompile { worker: JitWorkerId(1), run, symbol: sym(9), class: JobClass::Demand }]
@@ -2512,10 +2526,10 @@ mod tests {
         assert_eq!(sched.next_deadline(), Some(Nanos(110)));
         out.clear();
 
-        sched.feed(None, JitEvent::Tick { now: Nanos(109) }, &mut out).expect("tick before bound");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(109) }, &mut out), "tick before bound");
         assert!(out.is_empty());
 
-        sched.feed(None, JitEvent::Tick { now: Nanos(110) }, &mut out).expect("tick at bound");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(110) }, &mut out), "tick at bound");
         assert_eq!(
             out.as_slice(),
             &[JitEffect::FailDemand {
@@ -2534,26 +2548,28 @@ mod tests {
         let run = RunId(0);
         let worker = JitWorkerId(0);
         for promote in [false, true] {
-            let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(100)), alloc).expect("scheduler");
+            let mut sched = must_ok(JitScheduler::new(JitConfig::new(1, 0, Nanos(100)), alloc), "scheduler");
             let mut out = GuardedVec::new_in(alloc);
             for (symbol, weight) in [(sym(1), 1), (sym(2), u64::MAX), (sym(3), 0)] {
                 if !promote && symbol == sym(3) {
                     continue;
                 }
-                sched
-                    .step(JitEvent::EnqueueSpeculative { run, symbol, weight, now: Nanos(1) }, &mut out)
-                    .expect("prefetch");
+                must_ok(
+                    sched.step(JitEvent::EnqueueSpeculative { run, symbol, weight, now: Nanos(1) }, &mut out),
+                    "prefetch",
+                );
             }
             let waiter = Waiter { run, thread: ThreadId(7), slot: None, asked_at: Nanos(2) };
-            sched.step(JitEvent::DemandTrap { run, symbol: sym(3), waiter }, &mut out).expect("demand");
+            must_ok(sched.step(JitEvent::DemandTrap { run, symbol: sym(3), waiter }, &mut out), "demand");
             assert_eq!(
                 out.as_slice(),
                 &[JitEffect::DispatchCompile { worker, run, symbol: sym(1), class: JobClass::Speculative }]
             );
             out.clear();
-            sched
-                .step(JitEvent::CompileFinished { worker, run, symbol: sym(1), ok: true, now: Nanos(3) }, &mut out)
-                .expect("free worker");
+            must_ok(
+                sched.step(JitEvent::CompileFinished { worker, run, symbol: sym(1), ok: true, now: Nanos(3) }, &mut out),
+                "free worker",
+            );
             assert_eq!(
                 out.as_slice(),
                 &[
@@ -2575,7 +2591,7 @@ mod tests {
             max_tier_up_inflight: 0,
             demand_bound: Nanos(100),
         };
-        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(cfg, alloc), "scheduler");
         let mut out: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
         let run = RunId(0);
 
@@ -2584,21 +2600,22 @@ mod tests {
         let w1 = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(1)), asked_at: Nanos(0) };
         let w2 = Waiter { run, thread: ThreadId(2), slot: Some(SlotId(2)), asked_at: Nanos(0) };
         let w3 = Waiter { run, thread: ThreadId(3), slot: Some(SlotId(3)), asked_at: Nanos(0) };
-        sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(1), waiter: w1 }, &mut out).expect("w1");
+        must_ok(sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(1), waiter: w1 }, &mut out), "w1");
         out.clear();
-        sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(2), waiter: w2 }, &mut out).expect("w2");
+        must_ok(sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(2), waiter: w2 }, &mut out), "w2");
         assert!(out.is_empty(), "sym(2) must queue while worker 0 is busy");
-        sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(3), waiter: w3 }, &mut out).expect("w3");
+        must_ok(sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(3), waiter: w3 }, &mut out), "w3");
         assert!(out.is_empty(), "sym(3) must queue while worker 0 is busy");
 
         // 2. At t=40, sym(1) completes -> worker 0 picks up sym(2) with started_at=40.
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::CompileFinished { worker: JitWorkerId(0), run, symbol: sym(1), ok: true, now: Nanos(40) },
                 &mut out,
-            )
-            .expect("finish sym(1)");
+            ),
+            "finish sym(1)",
+        );
         assert!(out.contains(&JitEffect::DispatchCompile {
             worker: JitWorkerId(0),
             run,
@@ -2612,13 +2629,13 @@ mod tests {
         assert_eq!(sched.next_deadline(), Some(Nanos(140)));
 
         // At t=100 (asked_at + demand_bound), NEITHER sym(2) nor queued sym(3) expires!
-        sched.feed(None, JitEvent::Tick { now: Nanos(100) }, &mut out).expect("tick 100");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(100) }, &mut out), "tick 100");
         assert!(out.is_empty(), "queue time must not falsely trip demand_bound at t=100");
 
         // At t=139 still alive; at t=140 sym(2) expires with execution bound 100, while sym(3) stays queued.
-        sched.feed(None, JitEvent::Tick { now: Nanos(139) }, &mut out).expect("tick 139");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(139) }, &mut out), "tick 139");
         assert!(out.is_empty());
-        sched.feed(None, JitEvent::Tick { now: Nanos(140) }, &mut out).expect("tick 140");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(140) }, &mut out), "tick 140");
         assert_eq!(
             out.as_slice(),
             &[JitEffect::FailDemand {
@@ -2632,9 +2649,9 @@ mod tests {
 
         // 3. Queued sym(3) still obeys the hard total Rule-18 bound at t=150 (1.5 * demand_bound).
         assert_eq!(sched.next_deadline(), Some(Nanos(150)));
-        sched.feed(None, JitEvent::Tick { now: Nanos(149) }, &mut out).expect("tick 149");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(149) }, &mut out), "tick 149");
         assert!(out.is_empty());
-        sched.feed(None, JitEvent::Tick { now: Nanos(150) }, &mut out).expect("tick 150");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(150) }, &mut out), "tick 150");
         assert_eq!(
             out.as_slice(),
             &[
@@ -2651,33 +2668,35 @@ mod tests {
 
         // 4. Late pickup: if a queued job starts at t=260 after asking at t=160 (100ns queued),
         //    its deadline is capped at asked_at + 150 = 310 (not 260 + 100 = 360).
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::CompileFinished { worker: JitWorkerId(0), run, symbol: sym(2), ok: false, now: Nanos(160) },
                 &mut out,
-            )
-            .expect("finish sym(2)");
+            ),
+            "finish sym(2)",
+        );
         out.clear();
         let w4 = Waiter { run, thread: ThreadId(4), slot: Some(SlotId(4)), asked_at: Nanos(160) };
         let w5 = Waiter { run, thread: ThreadId(5), slot: Some(SlotId(5)), asked_at: Nanos(160) };
-        sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(4), waiter: w4 }, &mut out).expect("w4");
+        must_ok(sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(4), waiter: w4 }, &mut out), "w4");
         out.clear();
-        sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(5), waiter: w5 }, &mut out).expect("w5");
+        must_ok(sched.feed(None, JitEvent::DemandTrap { run, symbol: sym(5), waiter: w5 }, &mut out), "w5");
         out.clear();
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::CompileFinished { worker: JitWorkerId(0), run, symbol: sym(4), ok: true, now: Nanos(250) },
                 &mut out,
-            )
-            .expect("finish sym(4) at 250");
+            ),
+            "finish sym(4) at 250",
+        );
         out.clear();
         // sym(5) started at 250; exec_dl = 350 > hard_dl = 160 + 150 = 310 -> capped at 310!
         assert_eq!(sched.next_deadline(), Some(Nanos(310)));
-        sched.feed(None, JitEvent::Tick { now: Nanos(309) }, &mut out).expect("tick 309");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(309) }, &mut out), "tick 309");
         assert!(out.is_empty());
-        sched.feed(None, JitEvent::Tick { now: Nanos(310) }, &mut out).expect("tick 310");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(310) }, &mut out), "tick 310");
         assert_eq!(
             out.as_slice(),
             &[JitEffect::FailDemand {
@@ -2764,7 +2783,7 @@ mod tests {
         let mut next_thread = 1u64;
 
         // 1. Saturate the 18-core pool with a PGO speculative burst (> 16 workers, up to > 136 queue).
-        let burst = u16::try_from(tape.range(24..170, "spec_burst")).expect("small");
+        let burst = must_ok(u16::try_from(tape.range(24..170, "spec_burst")), "small");
         for i in 0..burst {
             now += tape.below(3, "dt_spec");
             let weight = tape.range(1..2000, "pgo_weight");
@@ -2812,7 +2831,7 @@ mod tests {
 
         // 2. Interleave fresh DemandTraps with random worker completions while saturated.
         let mut next_demand_sym = 1000u16;
-        let interleave_steps = usize::try_from(tape.range(12..40, "interleave_steps")).expect("small");
+        let interleave_steps = must_ok(usize::try_from(tape.range(12..40, "interleave_steps")), "small");
         for step_idx in 0..interleave_steps {
             now += tape.below(5, "dt_step");
             effects.clear();
@@ -2863,7 +2882,7 @@ mod tests {
                     .filter_map(|(i, slot)| slot.map(|_| i))
                     .collect();
                 if let Some(&w) = tape.pick(&busy_workers, "finish_worker") {
-                    let (s, class) = compile_busy[w].take().expect("busy");
+                    let (s, class) = must_some(compile_busy[w].take(), "busy");
                     if class == JobClass::Speculative {
                         spec_completed_ok += 1;
                     }
@@ -2871,7 +2890,7 @@ mod tests {
                         .feed(
                             None,
                             JitEvent::CompileFinished {
-                                worker: JitWorkerId(u32::try_from(w).expect("small")),
+                                worker: JitWorkerId(must_ok(u32::try_from(w), "small")),
                                 run,
                                 symbol: s,
                                 ok: true,
@@ -2940,8 +2959,8 @@ mod tests {
             }
             now += 1;
             effects.clear();
-            let w = compile_busy.iter().position(Option::is_some).expect("busy");
-            let (s, class) = compile_busy[w].take().expect("busy");
+            let w = must_some(compile_busy.iter().position(Option::is_some), "busy");
+            let (s, class) = must_some(compile_busy[w].take(), "busy");
             if class == JobClass::Speculative {
                 spec_completed_ok += 1;
             }
@@ -2949,7 +2968,7 @@ mod tests {
                 .feed(
                     None,
                     JitEvent::CompileFinished {
-                        worker: JitWorkerId(u32::try_from(w).expect("small")),
+                        worker: JitWorkerId(must_ok(u32::try_from(w), "small")),
                         run,
                         symbol: s,
                         ok: true,
@@ -3034,7 +3053,7 @@ mod tests {
             max_tier_up_inflight: 0,
             demand_bound: Nanos(1000),
         };
-        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(cfg, alloc), "scheduler");
         let mut out: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
         let run = RunId(0);
 
@@ -3043,9 +3062,10 @@ mod tests {
 
         // 1. Demand with affinity 6 -> home worker 2 (idle) must be selected.
         let w1 = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(1)), asked_at: Nanos(0) };
-        sched
-            .feed(Some(6), JitEvent::DemandTrap { run, symbol: sym(1), waiter: w1 }, &mut out)
-            .expect("demand 1");
+        must_ok(
+            sched.feed(Some(6), JitEvent::DemandTrap { run, symbol: sym(1), waiter: w1 }, &mut out),
+            "demand 1",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchCompile {
@@ -3061,9 +3081,10 @@ mod tests {
         // 2. While home worker 2 is busy, second Demand with affinity 10 (home 2) must NOT starve;
         //    it deterministically falls back to nearest clockwise idle worker 3.
         let w2 = Waiter { run, thread: ThreadId(2), slot: Some(SlotId(2)), asked_at: Nanos(1) };
-        sched
-            .feed(Some(10), JitEvent::DemandTrap { run, symbol: sym(2), waiter: w2 }, &mut out)
-            .expect("demand 2");
+        must_ok(
+            sched.feed(Some(10), JitEvent::DemandTrap { run, symbol: sym(2), waiter: w2 }, &mut out),
+            "demand 2",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchCompile {
@@ -3078,13 +3099,14 @@ mod tests {
 
         // 3. While workers 2 and 3 are busy, Speculative with affinity 2 (home 2) wraps clockwise
         //    to idle worker 0 (leaving worker 1 idle for Demand reserve).
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 Some(2),
                 JitEvent::EnqueueSpeculative { run, symbol: sym(3), weight: 500, now: Nanos(2) },
                 &mut out,
-            )
-            .expect("spec 3");
+            ),
+            "spec 3",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchCompile {
@@ -3099,19 +3121,21 @@ mod tests {
         out.clear();
 
         // 4. Once worker 2 finishes, a new job with affinity 14 (home 2) re-acquires home worker 2.
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::CompileFinished { worker: JitWorkerId(2), run, symbol: sym(1), ok: true, now: Nanos(10) },
                 &mut out,
-            )
-            .expect("finish 1");
+            ),
+            "finish 1",
+        );
         out.clear();
 
         let w4 = Waiter { run, thread: ThreadId(4), slot: Some(SlotId(4)), asked_at: Nanos(11) };
-        sched
-            .feed(Some(14), JitEvent::DemandTrap { run, symbol: sym(4), waiter: w4 }, &mut out)
-            .expect("demand 4");
+        must_ok(
+            sched.feed(Some(14), JitEvent::DemandTrap { run, symbol: sym(4), waiter: w4 }, &mut out),
+            "demand 4",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchCompile {
@@ -3127,7 +3151,7 @@ mod tests {
     #[test]
     fn jit_scheduler_affinity_64_seed_dst() {
         check(Config::cases(64), |tape| -> Result<(), Broken<JitBroken>> {
-            let cw = u32::try_from(tape.range(2..8, "compile_workers")).expect("small");
+            let cw = must_ok(u32::try_from(tape.range(2..8, "compile_workers")), "small");
             let cfg = JitConfig {
                 compile_workers: cw,
                 tier_up_workers: 0,
@@ -3151,7 +3175,7 @@ mod tests {
                 (0..n).map(|d| (home + d) % n).find(|&w| busy[w].is_none())
             };
 
-            let steps = usize::try_from(tape.range(25..70, "steps")).expect("small");
+            let steps = must_ok(usize::try_from(tape.range(25..70, "steps")), "small");
             for _ in 0..steps {
                 now += 1;
                 effects.clear();
@@ -3232,12 +3256,12 @@ mod tests {
                             .filter_map(|(i, s)| s.map(|_| i))
                             .collect();
                         if let Some(&w) = tape.pick(&busy_workers, "finish_w") {
-                            let s = busy[w].take().expect("busy");
+                            let s = must_some(busy[w].take(), "busy");
                             sched
                                 .feed(
                                     None,
                                     JitEvent::CompileFinished {
-                                        worker: JitWorkerId(u32::try_from(w).expect("small")),
+                                        worker: JitWorkerId(must_ok(u32::try_from(w), "small")),
                                         run,
                                         symbol: s,
                                         ok: true,
@@ -3286,12 +3310,12 @@ mod tests {
                 }
                 now += 1;
                 effects.clear();
-                let s = busy[w].take().expect("busy");
+                let s = must_some(busy[w].take(), "busy");
                 sched
                     .feed(
                         None,
                         JitEvent::CompileFinished {
-                            worker: JitWorkerId(u32::try_from(w).expect("small")),
+                            worker: JitWorkerId(must_ok(u32::try_from(w), "small")),
                             run,
                             symbol: s,
                             ok: true,
@@ -3337,7 +3361,7 @@ mod tests {
     #[test]
     fn shared_static_resumes_each_symbol_once_in_attachment_order() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc), "scheduler");
         let mut out = GuardedVec::new_in(alloc);
         let run = RunId(1);
         let dep = sym(255);
@@ -3345,18 +3369,24 @@ mod tests {
             let symbol = sym_u16(i);
             for thread in [2 * u64::from(i), 2 * u64::from(i) + 1] {
                 let waiter = Waiter { run, thread: ThreadId(thread), slot: None, asked_at: Nanos(0) };
-                sched.step(JitEvent::BlockDemandOn {
-                    run, symbol, dep, waiter: Some(waiter), now: Nanos(0),
-                }, &mut out).expect("attach waiter");
+                must_ok(
+                    sched.step(JitEvent::BlockDemandOn {
+                        run, symbol, dep, waiter: Some(waiter), now: Nanos(0),
+                    }, &mut out),
+                    "attach waiter",
+                );
             }
         }
         assert_eq!(out.len(), 1);
-        let job = sched.jobs.get(&JobKey { run, symbol: dep }).expect("shared job");
+        let job = must_some(sched.jobs.get(&JobKey { run, symbol: dep }), "shared job");
         assert_eq!(job.dependents.len(), 256);
         out.clear();
-        sched.step(JitEvent::CompileFinished {
-            worker: JitWorkerId(0), run, symbol: dep, ok: true, now: Nanos(1),
-        }, &mut out).expect("finish dependency");
+        must_ok(
+            sched.step(JitEvent::CompileFinished {
+                worker: JitWorkerId(0), run, symbol: dep, ok: true, now: Nanos(1),
+            }, &mut out),
+            "finish dependency",
+        );
         assert_eq!(out.len(), 256);
         for (i, &effect) in (0..256u16).rev().zip(out.iter()) {
             assert_eq!(effect, JitEffect::ResumeBlockedDemand { run, symbol: sym_u16(i) });
@@ -3366,37 +3396,49 @@ mod tests {
     #[test]
     fn queued_static_is_abandoned_only_after_its_last_dependent_expires() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc), "scheduler");
         let mut out = GuardedVec::new_in(alloc);
         let run = RunId(1);
         let dep = sym(3);
-        sched.step(JitEvent::EnqueueSpeculative {
-            run, symbol: sym(4), weight: 1, now: Nanos(0),
-        }, &mut out).expect("occupy worker");
+        must_ok(
+            sched.step(JitEvent::EnqueueSpeculative {
+                run, symbol: sym(4), weight: 1, now: Nanos(0),
+            }, &mut out),
+            "occupy worker",
+        );
         out.clear();
         for id in [1u8, 2] {
             let now = Nanos(u64::from(id));
             let waiter = Waiter { run, thread: ThreadId(now.0), slot: None, asked_at: now };
-            sched.step(JitEvent::BlockDemandOn {
-                run, symbol: sym(id), dep, waiter: Some(waiter), now,
-            }, &mut out).expect("queue dependency");
+            must_ok(
+                sched.step(JitEvent::BlockDemandOn {
+                    run, symbol: sym(id), dep, waiter: Some(waiter), now,
+                }, &mut out),
+                "queue dependency",
+            );
         }
         let redirected = sym(5);
-        sched.step(JitEvent::BlockDemandOn {
-            run, symbol: sym(1), dep: redirected, waiter: None, now: Nanos(3),
-        }, &mut out).expect("leave second caller on original dependency");
+        must_ok(
+            sched.step(JitEvent::BlockDemandOn {
+                run, symbol: sym(1), dep: redirected, waiter: None, now: Nanos(3),
+            }, &mut out),
+            "leave second caller on original dependency",
+        );
         assert!(out.is_empty());
-        sched.step(JitEvent::BlockDemandOn {
-            run, symbol: sym(1), dep, waiter: None, now: Nanos(4),
-        }, &mut out).expect("return to original dependency");
+        must_ok(
+            sched.step(JitEvent::BlockDemandOn {
+                run, symbol: sym(1), dep, waiter: None, now: Nanos(4),
+            }, &mut out),
+            "return to original dependency",
+        );
         assert_eq!(out.as_slice(), &[JitEffect::AbandonQueued { run, symbol: redirected }]);
         assert!(!sched.is_compile_active(run, redirected));
         out.clear();
-        sched.step(JitEvent::Tick { now: Nanos(16) }, &mut out).expect("expire first");
+        must_ok(sched.step(JitEvent::Tick { now: Nanos(16) }, &mut out), "expire first");
         assert_eq!(out.len(), 1);
         assert!(sched.is_compile_active(run, dep));
         out.clear();
-        sched.step(JitEvent::Tick { now: Nanos(17) }, &mut out).expect("expire last");
+        must_ok(sched.step(JitEvent::Tick { now: Nanos(17) }, &mut out), "expire last");
         assert_eq!(out.len(), 2);
         assert_eq!(out[1], JitEffect::AbandonQueued { run, symbol: dep });
         assert!(!sched.is_compile_active(run, dep));
@@ -3406,7 +3448,7 @@ mod tests {
     #[test]
     fn stale_dependency_failure_preserves_reblocked_demand() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc), "scheduler");
         let mut out = GuardedVec::new_in(alloc);
         let run = RunId(1);
         let symbol = sym(1);
@@ -3419,24 +3461,24 @@ mod tests {
             waiter: Some(w),
             now: w.asked_at,
         };
-        sched.step(block(sym(2), old), &mut out).expect("block first waiter");
+        must_ok(sched.step(block(sym(2), old), &mut out), "block first waiter");
         out.clear();
-        sched.step(JitEvent::Tick { now: Nanos(11) }, &mut out).expect("expire first waiter");
+        must_ok(sched.step(JitEvent::Tick { now: Nanos(11) }, &mut out), "expire first waiter");
         assert_eq!(
             out.as_slice(),
             &[JitEffect::FailDemand { run, symbol, waiter: old, why: DemandFailWhy::Overran { bound: Nanos(10) } }]
         );
         out.clear();
-        sched.step(block(sym(3), waiter), &mut out).expect("block new waiter");
+        must_ok(sched.step(block(sym(3), waiter), &mut out), "block new waiter");
         let worker = JitWorkerId(0);
         let finish = |symbol, ok, now| JitEvent::CompileFinished { worker, run, symbol, ok, now };
-        sched.step(finish(sym(2), false, Nanos(13)), &mut out).expect("stale failure");
+        must_ok(sched.step(finish(sym(2), false, Nanos(13)), &mut out), "stale failure");
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchCompile { worker, run, symbol: sym(3), class: JobClass::Demand }]
         );
         out.clear();
-        sched.step(finish(sym(3), true, Nanos(14)), &mut out).expect("current dependency ready");
+        must_ok(sched.step(finish(sym(3), true, Nanos(14)), &mut out), "current dependency ready");
         assert_eq!(out.as_slice(), &[JitEffect::ResumeBlockedDemand { run, symbol }]);
         out.clear();
         sched.settle_resumed_demand(run, symbol, &mut out);
@@ -3446,7 +3488,7 @@ mod tests {
     #[test]
     fn run_ended_retires_all_tier_up_states_before_late_completion() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut sched = JitScheduler::new(JitConfig::new(1, 1, Nanos(100)), alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(JitConfig::new(1, 1, Nanos(100)), alloc), "scheduler");
         let mut out = GuardedVec::new_in(alloc);
         let run = RunId(1);
         let other = RunId(2);
@@ -3461,19 +3503,19 @@ mod tests {
         };
         let finish = |run, id, ok| JitEvent::TierUpFinished { worker, run, symbol: sym(id), ok, now: Nanos(1) };
         for (id, ok) in [(1, true), (2, false)] {
-            sched.step(request(run, id, false), &mut out).expect("dispatch");
-            sched.step(finish(run, id, ok), &mut out).expect("terminal job");
+            must_ok(sched.step(request(run, id, false), &mut out), "dispatch");
+            must_ok(sched.step(finish(run, id, ok), &mut out), "terminal job");
         }
-        sched.step(request(run, 3, false), &mut out).expect("running");
-        sched.step(request(run, 4, false), &mut out).expect("queued");
-        sched.step(request(run, 5, true), &mut out).expect("queued proactive");
-        sched.step(request(other, 3, false), &mut out).expect("other run queued");
+        must_ok(sched.step(request(run, 3, false), &mut out), "running");
+        must_ok(sched.step(request(run, 4, false), &mut out), "queued");
+        must_ok(sched.step(request(run, 5, true), &mut out), "queued proactive");
+        must_ok(sched.step(request(other, 3, false), &mut out), "other run queued");
         assert_eq!(sched.tier_up_inflight(), 4);
         for id in 1..=5 {
             assert!(sched.is_tier_up_known(run, sym(id)));
         }
         out.clear();
-        sched.step(JitEvent::RunEnded { run }, &mut out).expect("close run");
+        must_ok(sched.step(JitEvent::RunEnded { run }, &mut out), "close run");
         assert_eq!(out.len(), 2);
         for id in [3, 4] {
             assert!(out.contains(&JitEffect::EmitTierUpSkip {
@@ -3493,7 +3535,7 @@ mod tests {
         assert_eq!(sched.tier_up_jobs.len(), 2);
         assert_eq!(sched.tier_up_queue.as_slice(), &[JobKey { run: other, symbol: sym(3) }]);
         out.clear();
-        sched.step(finish(run, 3, true), &mut out).expect("late worker");
+        must_ok(sched.step(finish(run, 3, true), &mut out), "late worker");
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchTierUp { worker, run: other, slot: SlotId(3), symbol: sym(3) }]
@@ -3501,7 +3543,7 @@ mod tests {
         assert!(!sched.is_tier_up_known(run, sym(3)));
         assert_eq!(sched.tier_up_jobs.len(), 1);
         assert_eq!(sched.tier_up_inflight(), 1);
-        sched.step(finish(other, 3, true), &mut out).expect("finish surviving run");
+        must_ok(sched.step(finish(other, 3, true), &mut out), "finish surviving run");
         assert_eq!(sched.tier_up_inflight(), 0);
     }
 
@@ -3509,20 +3551,21 @@ mod tests {
     fn compile_and_tier_up_finished_reject_mismatched_job_key_without_corrupting_worker_slot() {
         let alloc = blaze_own::testing::heap().alloc();
         let cfg = JitConfig::new(14, 3, Nanos(180_000_000_000));
-        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(cfg, alloc), "scheduler");
         // Exercise the driver's public effect-buffer boundary, including both error paths.
         let mut out = GuardedVec::new_in(alloc);
         let run = RunId(0);
         let w = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(7)), asked_at: Nanos(1) };
 
         // Dispatch a Demand job with affinity landing on the highest worker id (13).
-        sched
-            .step_with_affinity(
+        must_ok(
+            sched.step_with_affinity(
                 JitEvent::DemandTrap { run, symbol: sym(10), waiter: w },
                 Some(13),
                 &mut out,
-            )
-            .expect("demand trap");
+            ),
+            "demand trap",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchCompile {
@@ -3574,8 +3617,8 @@ mod tests {
         assert_eq!(sched.compile_idle_count(), 13);
 
         // Now completing worker 13 with the exact assigned key settles and wakes cleanly.
-        sched
-            .step(
+        must_ok(
+            sched.step(
                 JitEvent::CompileFinished {
                     worker: JitWorkerId(13),
                     run,
@@ -3584,8 +3627,9 @@ mod tests {
                     now: Nanos(7),
                 },
                 &mut out,
-            )
-            .expect("exact compile finish");
+            ),
+            "exact compile finish",
+        );
         assert_eq!(
             out.as_slice(),
             &[
@@ -3599,8 +3643,8 @@ mod tests {
 
         // Same invariant for Tier-1 opt workers: mismatched key returns `TierUpWorkerMismatch`
         // without freeing the worker slot; exact key succeeds.
-        sched
-            .step(
+        must_ok(
+            sched.step(
                 JitEvent::RequestTierUp {
                     run,
                     slot: SlotId(7),
@@ -3610,8 +3654,9 @@ mod tests {
                     now: Nanos(8),
                 },
                 &mut out,
-            )
-            .expect("request tier-up");
+            ),
+            "request tier-up",
+        );
         let tier_worker = match out.as_slice() {
             [JitEffect::DispatchTierUp { worker, .. }] => *worker,
             other => panic!("expected DispatchTierUp, got {other:?}"),
@@ -3639,8 +3684,8 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(sched.tier_up_inflight(), 1);
 
-        sched
-            .step(
+        must_ok(
+            sched.step(
                 JitEvent::TierUpFinished {
                     worker: tier_worker,
                     run,
@@ -3649,8 +3694,9 @@ mod tests {
                     now: Nanos(10),
                 },
                 &mut out,
-            )
-            .expect("exact tier-up finish");
+            ),
+            "exact tier-up finish",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::EmitTierUpReady { run, slot: SlotId(7), symbol: sym(10) }]
@@ -3662,7 +3708,7 @@ mod tests {
     fn osr_urgency_prefers_outermost_loop_and_escalates_inner_on_tick() {
         let alloc = blaze_own::testing::heap().alloc();
         let cfg = JitConfig::new(2, 1, Nanos(10_000));
-        let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
+        let mut sched = must_ok(JitScheduler::new(cfg, alloc), "scheduler");
         let mut out: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
         let run = RunId(1);
         let s = sym(42);
@@ -3672,8 +3718,8 @@ mod tests {
 
         // 1. Inner loop (`loop_depth = 1`, header 2) arrives first: urgency arms at `1`.
         //    Because `1 > 1` is false, inner loop MUST defer rather than OSR immediately.
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::RequestOsr {
                     run,
@@ -3684,16 +3730,17 @@ mod tests {
                     now: Nanos(10),
                 },
                 &mut out,
-            )
-            .expect("inner request");
+            ),
+            "inner request",
+        );
         assert!(out.is_empty(), "inner loop (depth 1) must defer at urgency=1, got {out:?}");
         assert_eq!(sched.osr_urgency(run, s), 1);
         assert_eq!(sched.osr_inflight(), 0);
         assert!(sched.has_inflight(), "deferred OSR keeps scheduler active for tick escalation");
 
         // 2. Outer loop (`loop_depth = 0`, header 0) arrives: `urgency (1) > 0` dispatches outer FIRST!
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::RequestOsr {
                     run,
@@ -3704,8 +3751,9 @@ mod tests {
                     now: Nanos(20),
                 },
                 &mut out,
-            )
-            .expect("outer request");
+            ),
+            "outer request",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::DispatchOsr { run, slot, symbol: s, header: 0 }]
@@ -3714,8 +3762,8 @@ mod tests {
         out.clear();
 
         // 3. Duplicate request for outer loop (header 0) is singleflight-deduplicated.
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::RequestOsr {
                     run,
@@ -3726,13 +3774,14 @@ mod tests {
                     now: Nanos(25),
                 },
                 &mut out,
-            )
-            .expect("dup outer request");
+            ),
+            "dup outer request",
+        );
         assert!(out.is_empty());
 
         // 4. Deepest loop (`loop_depth = 2`, header 3) also defers at urgency=1.
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::RequestOsr {
                     run,
@@ -3743,18 +3792,20 @@ mod tests {
                     now: Nanos(30),
                 },
                 &mut out,
-            )
-            .expect("deep request");
+            ),
+            "deep request",
+        );
         assert!(out.is_empty());
 
         // 5. Outer loop finishes -> `EmitOsrReady`.
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::OsrFinished { run, symbol: s, header: 0, ok: true, now: Nanos(35) },
                 &mut out,
-            )
-            .expect("outer finish");
+            ),
+            "outer finish",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::EmitOsrReady { run, slot, symbol: s, header: 0 }]
@@ -3763,7 +3814,7 @@ mod tests {
         out.clear();
 
         // 6. First heat tick escalates urgency `1 -> 2`: depth 1 (`2 > 1`) dispatches while depth 2 (`2 > 2` false) stays deferred!
-        sched.feed(None, JitEvent::Tick { now: Nanos(40) }, &mut out).expect("tick 1");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(40) }, &mut out), "tick 1");
         assert_eq!(sched.osr_urgency(run, s), 2);
         assert_eq!(
             out.as_slice(),
@@ -3773,7 +3824,7 @@ mod tests {
         out.clear();
 
         // 7. Second heat tick escalates urgency `2 -> 3`: depth 2 (`3 > 2`) now dispatches!
-        sched.feed(None, JitEvent::Tick { now: Nanos(50) }, &mut out).expect("tick 2");
+        must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(50) }, &mut out), "tick 2");
         assert_eq!(sched.osr_urgency(run, s), 3);
         assert_eq!(
             out.as_slice(),
@@ -3783,32 +3834,34 @@ mod tests {
         out.clear();
 
         // 8. Inner loop succeeds, deepest loop fails (no `EmitOsrReady` on failure).
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::OsrFinished { run, symbol: s, header: 2, ok: true, now: Nanos(60) },
                 &mut out,
-            )
-            .expect("inner finish");
+            ),
+            "inner finish",
+        );
         assert_eq!(
             out.as_slice(),
             &[JitEffect::EmitOsrReady { run, slot, symbol: s, header: 2 }]
         );
         out.clear();
 
-        sched
-            .feed(
+        must_ok(
+            sched.feed(
                 None,
                 JitEvent::OsrFinished { run, symbol: s, header: 3, ok: false, now: Nanos(65) },
                 &mut out,
-            )
-            .expect("deep fail");
+            ),
+            "deep fail",
+        );
         assert!(out.is_empty());
         assert_eq!(sched.osr_inflight(), 0);
         assert!(!sched.has_inflight());
 
         // 9. `RunEnded` clears all OSR state for `run`.
-        sched.feed(None, JitEvent::RunEnded { run }, &mut out).expect("run ended");
+        must_ok(sched.feed(None, JitEvent::RunEnded { run }, &mut out), "run ended");
         assert_eq!(sched.osr_urgency(run, s), 0);
         assert!(!sched.has_inflight());
     }
@@ -3821,20 +3874,20 @@ mod tests {
         let slot = SlotId(9);
         let request = |header, loop_depth, now| JitEvent::RequestOsr { run, slot, symbol, header, loop_depth, now };
         for last in [JitEvent::Tick { now: Nanos(7) }, request(1, 200, Nanos(7))] {
-            let mut sched = JitScheduler::new(JitConfig::new(2, 1, Nanos(10_000)), alloc).expect("scheduler");
+            let mut sched = must_ok(JitScheduler::new(JitConfig::new(2, 1, Nanos(10_000)), alloc), "scheduler");
             let mut out: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
-            sched.feed(None, request(1, 200, Nanos(0)), &mut out).expect("deep loop");
-            sched.feed(None, request(2, OSR_URGENCY_MAX, Nanos(1)), &mut out).expect("boundary loop");
+            must_ok(sched.feed(None, request(1, 200, Nanos(0)), &mut out), "deep loop");
+            must_ok(sched.feed(None, request(2, OSR_URGENCY_MAX, Nanos(1)), &mut out), "boundary loop");
             for urgency in 2..OSR_URGENCY_MAX {
-                sched.feed(None, JitEvent::Tick { now: Nanos(u64::from(urgency)) }, &mut out).expect("tick");
+                must_ok(sched.feed(None, JitEvent::Tick { now: Nanos(u64::from(urgency)) }, &mut out), "tick");
                 assert_eq!(sched.osr_urgency(run, symbol), urgency);
             }
             assert!(out.is_empty());
             assert_eq!(sched.osr_deferred.len(), 2);
-            sched.feed(None, last, &mut out).expect("saturate");
+            must_ok(sched.feed(None, last, &mut out), "saturate");
             assert_eq!(sched.osr_urgency(run, symbol), OSR_URGENCY_MAX);
             assert!(sched.osr_deferred.is_empty());
-            sched.feed(None, request(3, u8::MAX, Nanos(10)), &mut out).expect("already saturated");
+            must_ok(sched.feed(None, request(3, u8::MAX, Nanos(10)), &mut out), "already saturated");
             assert_eq!(
                 out.as_slice(),
                 &[
@@ -3845,9 +3898,10 @@ mod tests {
             );
             assert_eq!(sched.osr_inflight(), 3);
             for header in 1..=3 {
-                sched
-                    .feed(None, JitEvent::OsrFinished { run, symbol, header, ok: true, now: Nanos(11) }, &mut out)
-                    .expect("finish");
+                must_ok(
+                    sched.feed(None, JitEvent::OsrFinished { run, symbol, header, ok: true, now: Nanos(11) }, &mut out),
+                    "finish",
+                );
             }
             assert!(!sched.has_inflight());
         }

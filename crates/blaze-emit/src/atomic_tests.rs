@@ -14,6 +14,7 @@ use blaze_lir::{
     func::{BlockKind, Conv, Func},
 };
 
+use crate::test_support::{must_ok, must_ok_msg};
 use crate::{
     Isa,
     tests::{WIDTHS, emitted_for, mask, run},
@@ -60,13 +61,13 @@ fn function(
         body(&mut b, values.as_slice())
     };
     b.ret(&out);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 fn attrs(ty: Ty) -> MemAttrs {
     let bits = ty.bits(64);
     let bytes = bits / 8 + u32::from(bits % 8 != 0);
-    MemAttrs::aligned(u8::try_from(bytes.trailing_zeros()).unwrap())
+    MemAttrs::aligned(must_ok(u8::try_from(bytes.trailing_zeros())))
 }
 
 /// What `rmw` stores, of `old` and `v` at `width` bits (both zero-extended).
@@ -102,14 +103,14 @@ fn every_rmw_kind_stores_what_rust_computes() {
                         let old = b.atomic_rmw(rmw, Flags::NONE.with_ordering(ordering), v[0], v[1], attrs(ty));
                         vec![if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, old) } else { old }]
                     });
-                    let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+                    let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
                     if lse && !host_lse() {
                         continue;
                     }
                     let exec = run::place(&code, |_| unreachable!());
                     for &old in &values {
                         for &v in &values {
-                            let (old, v) = (u64::try_from(old).unwrap(), u64::try_from(v).unwrap());
+                            let (old, v) = (must_ok(u64::try_from(old)), must_ok(u64::try_from(v)));
                             let sentinel = 0xa5a5_a5a5_a5a5_a5a5 & !mask(width);
                             let mut cell = Box::new(old | sentinel);
                             let at = crate::tests::addr_u64(&raw mut *cell);
@@ -154,7 +155,7 @@ fn cmpxchg_succeeds_and_fails() {
                         let old = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, old) } else { old };
                         vec![old, b.convert(Op::Zext, Flags::NONE, Ty::I64, ok)]
                     });
-                    let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+                    let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
                     if lse && !host_lse() {
                         continue;
                     }
@@ -197,7 +198,7 @@ fn far_cells_keep_cmpxchg_old_values() {
                 let pair = b.cmpxchg(flags, v[0], v[1], v[2], attrs(Ty::I64));
                 vec![b.project(pair, 0), b.project(pair, 1)]
             });
-            let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+            let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
             if lse && !host_lse() {
                 continue;
             }
@@ -252,7 +253,7 @@ fn ordered_loads_stores_and_fences_run() {
                 let value = b.atomic_load(ty, Flags::NONE.with_ordering(ordering), v[0], attrs(ty));
                 vec![if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, value) } else { value }]
             });
-            let exec = run::place(&emitted_for(load.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
+            let exec = run::place(&must_ok_msg(emitted_for(load.view(), &[], isa(lse)), "emits"), |_| unreachable!());
             let cell = Box::new(0x0102_0304_0506_0708u64);
             let got = run::call(&exec, [crate::tests::addr_u64(&raw const *cell), 0, 0, 0]);
             assert_eq!(got, *cell & mask(width), "a {ordering:?} load of i{width}");
@@ -262,7 +263,7 @@ fn ordered_loads_stores_and_fences_run() {
                 b.atomic_store(Flags::NONE.with_ordering(ordering), v[1], v[0], attrs(ty));
                 vec![b.iconst(Ty::I64, 0)]
             });
-            let exec = run::place(&emitted_for(store.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
+            let exec = run::place(&must_ok_msg(emitted_for(store.view(), &[], isa(lse)), "emits"), |_| unreachable!());
             let mut cell = Box::new(u64::MAX);
             run::call(&exec, [crate::tests::addr_u64(&raw mut *cell), 0x1122_3344_5566_7788, 0, 0]);
             assert_eq!(*cell, (0x1122_3344_5566_7788 & mask(width)) | !mask(width.max(8)), "a {ordering:?} store of i{width}");
@@ -279,7 +280,7 @@ fn ordered_loads_stores_and_fences_run() {
                 b.fence(flags);
                 vec![v[0]]
             });
-            let exec = run::place(&emitted_for(fence.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
+            let exec = run::place(&must_ok_msg(emitted_for(fence.view(), &[], isa(lse)), "emits"), |_| unreachable!());
             assert_eq!(run::call(&exec, [7, 0, 0, 0]), 7, "a {ordering:?} fence (single thread {single})");
         }
     }
@@ -313,7 +314,7 @@ fn adder(ty: Ty, ordering: Ordering) -> Func<Global> {
     b.begin(exit);
     let zero = b.iconst(Ty::I64, 0);
     b.ret(&[zero]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 /// Two threads each add 1 N times to one counter: it ends at exactly 2N, with LSE and with the
@@ -324,7 +325,7 @@ fn two_threads_racing_fetch_adds_reach_two_n() {
     for lse in [true, false] {
         for (ty, ordering) in [(Ty::I64, Ordering::Relaxed), (Ty::I64, Ordering::SeqCst), (Ty::I16, Ordering::AcqRel)] {
             let func = adder(ty, ordering);
-            let code = emitted_for(func.view(), &[], isa(lse)).expect("emits");
+            let code = must_ok_msg(emitted_for(func.view(), &[], isa(lse)), "emits");
             if lse && !host_lse() {
                 continue;
             }

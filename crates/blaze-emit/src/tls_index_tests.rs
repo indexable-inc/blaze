@@ -5,6 +5,7 @@
 //!
 //! Prints nothing; passes as `test tls_index_tests::... ok`.
 
+use crate::test_support::must_ok_msg;
 use std::alloc::Global;
 
 use blaze_lir::{
@@ -30,7 +31,7 @@ pub(crate) fn bump() -> Func<Global> {
     let v = b.binary(Op::Add, Flags::NONE, v, one);
     b.store(Flags::NONE, v, p, 0, MemAttrs::aligned(3));
     b.ret(&[v]);
-    b.finish_checked().expect("bump builds")
+    must_ok_msg(b.finish_checked(), "bump builds")
 }
 
 /// Both forms name the descriptor, the getter and the index word of place 0, and nothing else
@@ -39,7 +40,7 @@ pub(crate) fn bump() -> Func<Global> {
 fn the_indexed_access_names_the_descriptor_the_getter_and_the_index() {
     let func = bump();
     for os in [Os::MacOs, Os::Linux] {
-        let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }).expect("emits");
+        let code = must_ok_msg(emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }), "emits");
         let mut named: Vec<RelocTo> = code.relocs.iter().map(|r| r.to).collect();
         named.sort_by_key(|it| format!("{it:?}"));
         assert_eq!(named, [RelocTo::TlsDesc, RelocTo::TlsGetter, RelocTo::TlsIndex(0)], "{os:?}");
@@ -50,6 +51,7 @@ fn the_indexed_access_names_the_descriptor_the_getter_and_the_index() {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub(crate) mod run {
     use std::cell::Cell;
+    use crate::test_support::{must_ok, must_ok_msg};
 
     use super::{Isa, Os, RelocTo, bump, emitted_for};
     use crate::tests::run::place_all;
@@ -68,7 +70,7 @@ pub(crate) mod run {
     impl Desc {
         pub(crate) fn new() -> Self {
             let key = Key::new();
-            Self { root: u64::try_from(key.offset()).unwrap(), key, count: 1, cap: 1, vars: 0 }
+            Self { root: must_ok(u64::try_from(key.offset())), key, count: 1, cap: 1, vars: 0 }
         }
     }
 
@@ -117,7 +119,7 @@ pub(crate) mod run {
     fn the_indexed_access_gives_each_thread_its_own_copy() {
         let func = bump();
         let desc = Desc::new();
-        let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs }).expect("emits");
+        let code = must_ok_msg(emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs }), "emits");
         let exec = place_all(&code, |_| unreachable!(), |to| match to {
             RelocTo::TlsDesc => crate::tests::addr_u64(&desc),
             RelocTo::TlsGetter => crate::tests::addr_u64(getter as *const ()),
@@ -140,7 +142,7 @@ pub(crate) mod run {
         let (a, b) = std::thread::scope(|s| {
             let one = s.spawn(run);
             let two = s.spawn(run);
-            (one.join().unwrap(), two.join().unwrap())
+            (must_ok(one.join()), must_ok(two.join()))
         });
         assert_eq!(a.0, [1, 2, 3], "thread one");
         assert_eq!(b.0, [1, 2, 3], "thread two, from its own copy");

@@ -282,6 +282,7 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::{RegBudget, SsaRegPlan, op_latency_cycles, plan_ssa_regalloc, u32_ix, usize_u32};
+    use crate::simplify::sound_tests::{must_ok, must_ok_msg};
     use crate::{
         Block, BlockKind, Flags, IntCond, Op, Ty, View,
         builder::{Builder, Full, Param, Variadic},
@@ -304,8 +305,8 @@ block2 normal:
   v4 = iconst i64 4
   jump block1()
 ";
-        let func = crate::parse::parse_in(src, TestHeap).expect("parses non-RPO LIR");
-        crate::verify(func.view()).expect("block2 dominates block1");
+        let func = must_ok_msg(crate::parse::parse_in(src, TestHeap), "parses non-RPO LIR");
+        must_ok_msg(crate::verify(func.view()), "block2 dominates block1");
         let plan = plan_ssa_regalloc(func.view(), RegBudget::AARCH64, TestHeap);
         assert_eq!(plan.peak_gprs, 2);
     }
@@ -448,7 +449,7 @@ block2 normal:
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let fast = plan_ssa_regalloc(func.view(), RegBudget::AARCH64, alloc);
         let oracle = ref_plan_ssa_regalloc(func.view(), RegBudget::AARCH64);
         assert_eq!(fast, oracle);

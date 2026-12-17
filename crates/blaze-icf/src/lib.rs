@@ -153,7 +153,7 @@ pub fn dedup_readonly_data<D: Datum>(
 
 #[cfg(test)]
 mod datum_tests {
-    use super::*;
+    use super::{Datum, Digest, Symbol, dedup_readonly_data};
 
     #[derive(Clone, Copy)]
     struct Item {
@@ -204,9 +204,12 @@ mod datum_tests {
                 Item { id: 2, byte: 1, ..first },
                 first,
             ];
-            let plan = dedup_readonly_data(
+            let plan = match dedup_readonly_data(
                 &items, &[3, 2, 1, 0], &[false; 4], &[false; 4], &[Symbol([3; 32])],
-            ).unwrap();
+            ) {
+                Ok(plan) => plan,
+                Err(error) => panic!("deduplication failed: {error:?}"),
+            };
             assert_eq!(plan.rep.as_slice(), &[3, 1, 2, 3]);
             assert_eq!(plan.effective_align.as_slice(), &[1 << 31, 4, 4, 1 << 31]);
             assert_eq!((plan.deduped_items, plan.deduped_bytes), (1, 1));
@@ -402,10 +405,16 @@ fn equal_code_requires_matching_frame_pads_traps_and_position_slots() {
             record.position_slots.push(PositionRow {
                 part: PositionPart::Relro, at: 0, item: 1, site, field: PositionField::Line,
             });
-            encoded(&seal(record).unwrap(), alloc)
+            match seal(record) {
+                Ok(sealed) => encoded(&sealed, alloc),
+                Err(error) => panic!("seal test record: {error:?}"),
+            }
         };
         let bytes = make(0, TrapKind::Intrinsic, 1, Action::Cleanup);
-        let original = read(bytes.as_slice()).unwrap();
+        let original = match read(bytes.as_slice()) {
+            Ok(record) => record,
+            Err(error) => panic!("read original: {error:?}"),
+        };
         assert!(same_structure(&original, &original));
         for other in [
             make(16, TrapKind::Intrinsic, 1, Action::Cleanup),
@@ -413,7 +422,10 @@ fn equal_code_requires_matching_frame_pads_traps_and_position_slots() {
             make(0, TrapKind::Intrinsic, 2, Action::Cleanup),
             make(0, TrapKind::Intrinsic, 1, Action::Catch),
         ] {
-            let candidate = read(other.as_slice()).unwrap();
+            let candidate = match read(other.as_slice()) {
+                Ok(record) => record,
+                Err(error) => panic!("read candidate: {error:?}"),
+            };
             assert!(!same_structure(&original, &candidate));
         }
     }
@@ -1533,8 +1545,8 @@ fn colliding_site_hashes_still_group_by_exact_positions() {
         assert!(group_signatures(touches, &mut signatures, &mut scratch).is_ok());
         assert_eq!(signatures[0].hash, signatures[32].hash);
         let mut groups = runs(signatures.as_slice(), |a, b| a.same(*b, touches));
-        assert_eq!(groups.next().unwrap().len(), 32);
-        assert_eq!(groups.next().unwrap().len(), 32);
+        assert_eq!(groups.next().map(|group| group.len()), Some(32));
+        assert_eq!(groups.next().map(|group| group.len()), Some(32));
         assert!(groups.next().is_none());
     }
 }

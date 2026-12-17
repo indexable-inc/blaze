@@ -815,11 +815,15 @@ fn trim_nul(field: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CPU_TYPE_ARM64, LC_BUILD_VERSION, LC_DYSYMTAB, LC_SEGMENT_64, LC_SYMTAB,
+        LC_VERSION_MIN_MACOSX, MH_MAGIC_64, MH_OBJECT, Platform, S_ATTR_DEBUG,
+    };
     use crate::object::tests::accepts;
 
     fn put(bytes: &mut [u8], at: usize, value: u32) {
-        bytes.get_mut(at..at + 4).expect("fixture field").copy_from_slice(&value.to_le_bytes());
+        let Some(field) = bytes.get_mut(at..at + 4) else { panic!("missing fixture field at {at}") };
+        field.copy_from_slice(&value.to_le_bytes());
     }
 
     // One eight-byte section, an external UNSIGNED relocation, one N_SECT symbol
@@ -849,7 +853,8 @@ mod tests {
         let bytes = fixture();
         assert!(accepts(Platform::MacosArm64, &bytes));
         for len in 0..bytes.len() {
-            assert!(!accepts(Platform::MacosArm64, bytes.get(..len).expect("fixture prefix")));
+            let Some(prefix) = bytes.get(..len) else { panic!("missing fixture prefix of length {len}") };
+            assert!(!accepts(Platform::MacosArm64, prefix));
         }
         for (at, value) in [
             (0, 0), (4, 0), (12, 0), (16, 1), (16, 3), (16, u32::MAX),

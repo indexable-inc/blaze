@@ -17,6 +17,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, blaze_int::idx};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use crate::slots::{Body, Names, Slots, Word, Write};
 use crate::{CodeRef, Hooks, Plant, SlotId, ThreadId, Tier, Watch};
@@ -245,12 +246,12 @@ fn a_collect_waits_for_the_publish_before_it() {
 fn a_thread_behind_a_freed_body_is_refused() {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let mut core = LinearGuard::new(
-            Slots::new(1, 8, alloc).expect("a table"),
+            must_ok(Slots::new(1, 8, alloc), "a table"),
             |c| c.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        core.publish(SlotId(0), Tier::Fast, CodeRef(key(1)), alloc, &mut out).expect("first");
-        core.publish(SlotId(0), Tier::Fast, CodeRef(key(2)), alloc, &mut out).expect("second");
+        must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(1)), alloc, &mut out), "first");
+        must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(2)), alloc, &mut out), "second");
         assert_eq!(core.collect(alloc, &mut out), 1);
         assert_eq!(
             core.thread_began(ThreadId(9), 0, alloc),
@@ -263,31 +264,31 @@ fn a_thread_behind_a_freed_body_is_refused() {
 fn late_threads_hold_only_bodies_retired_after_their_epoch() {
     let raw = blaze_own::testing::heap().alloc();
     BrandedAlloc::scope(raw, |alloc| {
-        let mut core = LinearGuard::new(Slots::new(1, 8, alloc).expect("table"), |c| c.free(alloc));
+        let mut core = LinearGuard::new(must_ok(Slots::new(1, 8, alloc), "table"), |c| c.free(alloc));
         let mut out = GuardedVec::new_in(raw);
         for n in 0..128 {
-            core.thread_began(ThreadId(n), 0, alloc).expect("begin");
+            must_ok(core.thread_began(ThreadId(n), 0, alloc), "begin");
         }
         for n in 0..4 {
-            core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), alloc, &mut out).expect("publish");
+            must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), alloc, &mut out), "publish");
         }
         let late = ThreadId(128);
-        core.thread_began(late, 1, alloc).expect("late registration");
+        must_ok(core.thread_began(late, 1, alloc), "late registration");
         for n in 0..128 {
             if n % 2 == 0 {
-                core.thread_ended(ThreadId(n)).expect("end");
+                must_ok(core.thread_ended(ThreadId(n)), "end");
             } else {
-                core.report(ThreadId(n), 3, &[], true).expect("clear");
+                must_ok(core.report(ThreadId(n), 3, &[], true), "clear");
             }
         }
         out.clear();
         assert_eq!(core.collect(alloc, &mut out), 1);
         assert_eq!(out.as_slice(), &[Write::Free { body: Body(0) }]);
-        core.report(late, 3, &[], false).expect("incomplete");
+        must_ok(core.report(late, 3, &[], false), "incomplete");
         assert_eq!(core.collect(alloc, &mut out), 0);
-        core.report(late, 2, &[], true).expect("through epoch two");
+        must_ok(core.report(late, 2, &[], true), "through epoch two");
         assert_eq!(core.collect(alloc, &mut out), 1);
-        core.thread_ended(late).expect("end late thread");
+        must_ok(core.thread_ended(late), "end late thread");
         assert_eq!(core.collect(alloc, &mut out), 1);
         assert_eq!(out.as_slice(), &[
             Write::Free { body: Body(0) }, Write::Free { body: Body(1) }, Write::Free { body: Body(2) },
@@ -299,19 +300,19 @@ fn late_threads_hold_only_bodies_retired_after_their_epoch() {
 fn collecting_interleaved_batches_preserves_the_survivors_stamp_order() {
     let raw = blaze_own::testing::heap().alloc();
     BrandedAlloc::scope(raw, |alloc| {
-        let mut core = LinearGuard::new(Slots::new(1, 8, alloc).expect("a table"), |c| c.free(alloc));
+        let mut core = LinearGuard::new(must_ok(Slots::new(1, 8, alloc), "a table"), |c| c.free(alloc));
         let mut out = GuardedVec::new_in(raw);
         let thread = ThreadId(1);
-        core.thread_began(thread, 0, alloc).expect("thread began");
+        must_ok(core.thread_began(thread, 0, alloc), "thread began");
         for n in 0..5 {
-            core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), alloc, &mut out).expect("publish");
+            must_ok(core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), alloc, &mut out), "publish");
         }
         let epoch = core.epoch();
-        core.report(thread, epoch, &[Body(1), Body(3)], true).expect("stack");
+        must_ok(core.report(thread, epoch, &[Body(1), Body(3)], true), "stack");
         out.clear();
         assert_eq!(core.collect(alloc, &mut out), 2);
         assert_eq!(out.as_slice(), &[Write::Free { body: Body(0) }, Write::Free { body: Body(2) }]);
-        core.thread_ended(thread).expect("thread ended");
+        must_ok(core.thread_ended(thread), "thread ended");
         out.clear();
         assert_eq!(core.collect(alloc, &mut out), 2);
         assert_eq!(out.as_slice(), &[Write::Free { body: Body(1) }, Write::Free { body: Body(3) }]);
@@ -325,21 +326,21 @@ fn collecting_interleaved_batches_preserves_the_survivors_stamp_order() {
 fn a_publish_under_a_stub_keeps_it_and_plain_names_the_newest_body() {
     BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let mut core = LinearGuard::new(
-            Slots::new(1, 8, alloc).expect("a table"),
+            must_ok(Slots::new(1, 8, alloc), "a table"),
             |c| c.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let slot = SlotId(0);
-        let first = core.publish(slot, Tier::Fast, CodeRef(key(1)), alloc, &mut out).expect("first");
-        core.observe(slot, Watch::HEAT, &mut out).expect("counted");
+        let first = must_ok(core.publish(slot, Tier::Fast, CodeRef(key(1)), alloc, &mut out), "first");
+        must_ok(core.observe(slot, Watch::HEAT, &mut out), "counted");
         let second =
-            core.publish(slot, Tier::Optimized, CodeRef(key(2)), alloc, &mut out).expect("tiered");
+            must_ok(core.publish(slot, Tier::Optimized, CodeRef(key(2)), alloc, &mut out), "tiered");
         assert_eq!(
-            core.words(slot).expect("a slot"),
+            must_ok(core.words(slot), "a slot"),
             (Word::stub(Watch::HEAT), Word::of(second, Tier::Optimized), Watch::HEAT)
         );
-        core.plain(slot, Watch::HEAT, &mut out).expect("hot");
-        let (slot_word, _, _) = core.words(slot).expect("a slot");
+        must_ok(core.plain(slot, Watch::HEAT, &mut out), "hot");
+        let (slot_word, _, _) = must_ok(core.words(slot), "a slot");
         assert_ne!(slot_word, Word::of(first, Tier::Fast), "plain restored the retired body");
         assert_eq!(slot_word, Word::of(second, Tier::Optimized));
     });

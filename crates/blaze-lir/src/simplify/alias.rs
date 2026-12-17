@@ -957,8 +957,13 @@ pub fn provably_noalias_loop_accesses_with_escape(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        BaseObj, Block, Flags, IntCond, LoopExtent, LoopMemAccess, NONE, Op, ParamFactsRec, RefId, RefKind,
+        Ty, View, decompose_slab_ptr, may_alias_base_objs, provably_noalias_bases,
+        provably_noalias_bases_with_escape, provably_noalias_loop_accesses, ptr_root, to_idx,
+    };
     use crate::{
+        tests::must_ok_msg,
         BlockKind, Func,
         body::{Bodies, BodyId},
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
@@ -1005,8 +1010,8 @@ mod tests {
                 f.flags[inst] = Flags::NONE.0;
             }
         }
-        legalize(&mut f, &NoRoutines, heap).expect("legalize succeeds");
-        verify(f.view()).expect("legalized fn verifies");
+        must_ok_msg(legalize(&mut f, &NoRoutines, heap), "legalize succeeds");
+        must_ok_msg(verify(f.view()), "legalized fn verifies");
         f.view().to_func_in(TestHeap)
     }
 
@@ -1081,7 +1086,7 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[]);
-        b.finish_checked().expect("valid SoA symbolic loop")
+        must_ok_msg(b.finish_checked(), "valid SoA symbolic loop")
     }
 
     /// Evaluates a `fn(slab: ptr, len: i64, cap: i64)` on a fresh slab initialized with known
@@ -1094,7 +1099,7 @@ mod tests {
         total_elems: usize,
         col_b_elem_start: usize,
     ) -> i64 {
-        let slab_bytes = u32::try_from(total_elems * 4).expect("slab bytes fit u32");
+        let slab_bytes = must_ok_msg(u32::try_from(total_elems * 4), "slab bytes fit u32");
         let mut d = Builder::<_, Full>::new_in(64, TestHeap);
         let d_sig = d.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
         d.set_signature(d_sig);
@@ -1112,12 +1117,12 @@ mod tests {
         let base = d.slot_addr(slot);
         for idx in 0..total_elems {
             let init_v: i32 = if idx < col_b_elem_start {
-                i32::try_from(idx * 5 + 11).expect("fixture value fits")
+                must_ok_msg(i32::try_from(idx * 5 + 11), "fixture value fits")
             } else {
                 -999
             };
             let v = d.iconst(Ty::I32, u128::from(u32::from_ne_bytes(init_v.to_ne_bytes())));
-            let off = i32::try_from(idx * 4).expect("fixture value fits");
+            let off = must_ok_msg(i32::try_from(idx * 4), "fixture value fits");
             d.store(Flags::NONE, v, base, off, MemAttrs::aligned(2));
         }
         let v_len = d.iconst(Ty::I64, u128::from(len));
@@ -1126,29 +1131,28 @@ mod tests {
 
         let mut acc = d.iconst(Ty::I64, 0);
         for idx in 0..total_elems {
-            let off = i32::try_from(idx * 4).expect("fixture value fits");
+            let off = must_ok_msg(i32::try_from(idx * 4), "fixture value fits");
             let w = d.load(Ty::I32, Flags::NONE, base, off, MemAttrs::aligned(2));
             let w64 = d.convert(Op::Sext, Flags::NONE, Ty::I64, w);
-            let weight = d.iconst(Ty::I64, u128::try_from(idx + 1).expect("weight fits"));
+            let weight = d.iconst(Ty::I64, must_ok_msg(u128::try_from(idx + 1), "weight fits"));
             let term = d.binary(Op::Mul, Flags::NONE, w64, weight);
             acc = d.binary(Op::Add, Flags::NONE, acc, term);
         }
         d.ret(&[acc]);
-        let driver = d.finish_checked().expect("valid driver");
+        let driver = must_ok_msg(d.finish_checked(), "valid driver");
 
         let eval_callee = prepare_for_eval(callee);
-        let outcome = run_calls_in(
+        let outcome = must_ok_msg(run_calls_in(
             driver.view(),
             BodyId([1; 32]),
             &[],
             100_000,
             &OneCallee { view: eval_callee.view() },
             TestHeap,
-        )
-        .expect("eval driver runs");
+        ), "eval driver runs");
         match outcome {
             Outcome::Returned(vals) => match vals.first().copied() {
-                Some(Val::Int(bits)) => i64::from_ne_bytes(u64::try_from(bits).expect("i64 return bits").to_ne_bytes()),
+                Some(Val::Int(bits)) => i64::from_ne_bytes(must_ok_msg(u64::try_from(bits), "i64 return bits").to_ne_bytes()),
                 other => panic!("expected Int return, got {other:?}"),
             },
             other => panic!("expected Returned, got {other:?}"),
@@ -1159,9 +1163,9 @@ mod tests {
     fn soa_slab_symbolic_columns_vectorize_neon_zero_alias_guards_and_match_eval() {
         // 1. Shift-scaled column B (`slab + (cap << 2)` with `INBOUNDS` + `NUW` + `assume(len <= cap)`):
         let scalar = build_soa_symbolic_loop(true, Some(1024), true, false, 4);
-        let out = auto_vectorize_loops(scalar.view(), TestHeap).expect("vectorize succeeds");
+        let out = must_ok_msg(auto_vectorize_loops(scalar.view(), TestHeap), "vectorize succeeds");
         let v = out.func.view();
-        verify(v).expect("vectorized SoA loop verifies");
+        must_ok_msg(verify(v), "vectorized SoA loop verifies");
         assert_eq!(out.stats.loops_vectorized, 1, "SoA loop must NEON-vectorize");
 
         let umin_count = (0..v.len()).filter(|&i| v.op(i) == Op::Umin).count();
@@ -1179,8 +1183,8 @@ mod tests {
 
         // Differential bit-for-bit proof across scalar tail, exact vector multiples, and cap > len:
         for &(len, cap) in &[(0u64, 0u64), (3, 4), (4, 8), (8, 8), (17, 24), (32, 32)] {
-            let total = usize::try_from(cap * 2).expect("fixture value fits").max(8);
-            let col_b_start = usize::try_from(cap).expect("fixture value fits");
+            let total = must_ok_msg(usize::try_from(cap * 2), "fixture value fits").max(8);
+            let col_b_start = must_ok_msg(usize::try_from(cap), "fixture value fits");
             let s_res = run_soa_driver(&scalar, len, cap, total, col_b_start);
             let v_res = run_soa_driver(&out.func, len, cap, total, col_b_start);
             assert_eq!(
@@ -1191,9 +1195,9 @@ mod tests {
 
         // 2. Non-power-of-two `Mul(NUW, cap, 12)` column prefix (e.g. `{i64, i32, i32}` SoA layout):
         let scalar_mul = build_soa_symbolic_loop(true, Some(1024), true, true, 12);
-        let out_mul = auto_vectorize_loops(scalar_mul.view(), TestHeap).expect("vectorize mul SoA");
+        let out_mul = must_ok_msg(auto_vectorize_loops(scalar_mul.view(), TestHeap), "vectorize mul SoA");
         let vm = out_mul.func.view();
-        verify(vm).expect("mul SoA output verifies");
+        must_ok_msg(verify(vm), "mul SoA output verifies");
         assert_eq!(out_mul.stats.loops_vectorized, 1);
         assert_eq!(
             (0..vm.len()).filter(|&i| vm.op(i) == Op::Umin).count(),
@@ -1207,9 +1211,9 @@ mod tests {
         // 3. Explicit `Op::Assume(cap <= 1_000_000)` proves wrap-freedom even without INBOUNDS/NUW
         // flags (runs directly in `eval` with ZERO flag modifications!):
         let scalar_bounded = build_soa_symbolic_loop(true, Some(1_000_000), false, false, 4);
-        let out_bounded = auto_vectorize_loops(scalar_bounded.view(), TestHeap).expect("vectorize bounded SoA");
+        let out_bounded = must_ok_msg(auto_vectorize_loops(scalar_bounded.view(), TestHeap), "vectorize bounded SoA");
         let vb = out_bounded.func.view();
-        verify(vb).expect("bounded SoA output verifies");
+        must_ok_msg(verify(vb), "bounded SoA output verifies");
         assert_eq!(out_bounded.stats.loops_vectorized, 1);
         assert_eq!(
             (0..vb.len()).filter(|&i| vb.op(i) == Op::Umin).count(),
@@ -1224,25 +1228,25 @@ mod tests {
 
         // 4. Negative control A: WITHOUT `Op::Assume(len <= cap)`, alias guard MUST still be emitted!
         let scalar_no_assume = build_soa_symbolic_loop(false, Some(1024), true, false, 4);
-        let out_no_assume = auto_vectorize_loops(scalar_no_assume.view(), TestHeap).expect("vectorize no-assume SoA");
+        let out_no_assume = must_ok_msg(auto_vectorize_loops(scalar_no_assume.view(), TestHeap), "vectorize no-assume SoA");
         let vn = out_no_assume.func.view();
-        verify(vn).expect("no-assume SoA verifies");
+        must_ok_msg(verify(vn), "no-assume SoA verifies");
         assert!(
             (0..vn.len()).filter(|&i| vn.op(i) == Op::Umin).count() >= 1,
             "WITHOUT assume(len <= cap), Umin alias guard MUST still be emitted"
         );
 
         let negative_delta = build_soa_symbolic_loop(true, None, true, false, 4);
-        let guarded = auto_vectorize_loops(negative_delta.view(), TestHeap).expect("vectorize signed delta");
+        let guarded = must_ok_msg(auto_vectorize_loops(negative_delta.view(), TestHeap), "vectorize signed delta");
         let vg = guarded.func.view();
         assert!((0..vg.len()).any(|i| vg.op(i) == Op::Umin), "NUW permits a negative byte delta");
 
         // 5. Negative control B: WITHOUT `INBOUNDS`/`NUW` AND WITHOUT upper bound on `cap`,
         // `cap = 1 << 62` wraps `cap << 2` to `0`, so alias guard MUST still be emitted!
         let scalar_wrap = build_soa_symbolic_loop(true, None, false, false, 4);
-        let out_wrap = auto_vectorize_loops(scalar_wrap.view(), TestHeap).expect("vectorize wrapping SoA");
+        let out_wrap = must_ok_msg(auto_vectorize_loops(scalar_wrap.view(), TestHeap), "vectorize wrapping SoA");
         let vw = out_wrap.func.view();
-        verify(vw).expect("wrapping SoA verifies");
+        must_ok_msg(verify(vw), "wrapping SoA verifies");
         assert!(
             (0..vw.len()).filter(|&i| vw.op(i) == Op::Umin).count() >= 1,
             "unbounded wrapping PtrAdd/Shl without INBOUNDS+NUW MUST conservatively keep Umin guard"
@@ -1294,14 +1298,14 @@ mod tests {
 
             b.begin(exit);
             b.ret(&[]);
-            b.finish_checked().expect("valid const-offset SoA loop")
+            must_ok_msg(b.finish_checked(), "valid const-offset SoA loop")
         };
 
         // Disjoint: `|64 - 0| >= 16 * 4 = 64` -> 0 Umin guards!
         let f_ok = build(64, 16);
-        let out_ok = auto_vectorize_loops(f_ok.view(), TestHeap).expect("vectorize const SoA");
+        let out_ok = must_ok_msg(auto_vectorize_loops(f_ok.view(), TestHeap), "vectorize const SoA");
         let v_ok = out_ok.func.view();
-        verify(v_ok).expect("const SoA verifies");
+        must_ok_msg(verify(v_ok), "const SoA verifies");
         assert_eq!(out_ok.stats.loops_vectorized, 1);
         assert_eq!(
             (0..v_ok.len()).filter(|&i| v_ok.op(i) == Op::Umin).count(),
@@ -1315,9 +1319,9 @@ mod tests {
 
         // Overlapping: `|64 - 0| < 17 * 4 = 68` -> MUST emit Umin alias guard!
         let f_ov = build(64, 17);
-        let out_ov = auto_vectorize_loops(f_ov.view(), TestHeap).expect("vectorize overlapping const SoA");
+        let out_ov = must_ok_msg(auto_vectorize_loops(f_ov.view(), TestHeap), "vectorize overlapping const SoA");
         let v_ov = out_ov.func.view();
-        verify(v_ov).expect("overlapping const SoA verifies");
+        must_ok_msg(verify(v_ov), "overlapping const SoA verifies");
         assert!(
             (0..v_ov.len()).filter(|&i| v_ov.op(i) == Op::Umin).count() >= 1,
             "overlapping constant-offset columns (64 < 17*4) MUST keep Umin alias guard"
@@ -1368,7 +1372,7 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[]);
-        let scalar = b.finish_checked().expect("valid overlapping loop");
+        let scalar = must_ok_msg(b.finish_checked(), "valid overlapping loop");
 
         // Direct API check: `provably_noalias_loop_accesses` MUST return `false`!
         let sv = scalar.view();
@@ -1400,9 +1404,9 @@ mod tests {
         );
 
         // Vectorizer check 1 (same `base`, inline offset `+4`): statically refused (`loops_vectorized == 0`)!
-        let out = auto_vectorize_loops(sv, TestHeap).expect("vectorize overlapping loop");
+        let out = must_ok_msg(auto_vectorize_loops(sv, TestHeap), "vectorize overlapping loop");
         let ov = out.func.view();
-        verify(ov).expect("overlapping loop output verifies");
+        must_ok_msg(verify(ov), "overlapping loop output verifies");
         assert_eq!(
             out.stats.loops_vectorized, 0,
             "same-base overlapping loop-carried RAW dep (`base[i+1] = base[i] + 1`) must NOT vectorize"
@@ -1448,12 +1452,11 @@ mod tests {
         b2.jump((h2, &[iv2_next]));
         b2.begin(x2);
         b2.ret(&[]);
-        let scalar_ptr_shift = b2.finish_checked().expect("valid shifted same-col loop");
+        let scalar_ptr_shift = must_ok_msg(b2.finish_checked(), "valid shifted same-col loop");
 
-        let out_ptr_shift = auto_vectorize_loops(scalar_ptr_shift.view(), TestHeap)
-            .expect("vectorize shifted same-col loop");
+        let out_ptr_shift = must_ok_msg(auto_vectorize_loops(scalar_ptr_shift.view(), TestHeap), "vectorize shifted same-col loop");
         let ov2 = out_ptr_shift.func.view();
-        verify(ov2).expect("shifted same-col output verifies");
+        must_ok_msg(verify(ov2), "shifted same-col output verifies");
         assert!(
             (0..ov2.len()).filter(|&i| ov2.op(i) == Op::Umin).count() >= 1,
             "overlapping same-column `PtrAdd(base, 4)` MUST emit runtime Umin alias guard"
@@ -1551,12 +1554,12 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            b.finish_checked().expect("valid adjacent SoA loops")
+            must_ok_msg(b.finish_checked(), "valid adjacent SoA loops")
         };
 
         let f_assume = build(true);
-        let out_assume = fuse_adjacent_loops(f_assume.view(), TestHeap).expect("fuse SoA loops");
-        verify(out_assume.func.view()).expect("fused SoA loop verifies");
+        let out_assume = must_ok_msg(fuse_adjacent_loops(f_assume.view(), TestHeap), "fuse SoA loops");
+        must_ok_msg(verify(out_assume.func.view()), "fused SoA loop verifies");
         assert_eq!(
             out_assume.stats.loops_fused, 1,
             "dominating assume(len <= cap) must unlock SoA adjacent loop fusion"
@@ -1564,7 +1567,7 @@ mod tests {
 
         // Negative control: without `assume(len <= cap)`, fusion MUST NOT occur!
         let f_no_assume = build(false);
-        let out_no_assume = fuse_adjacent_loops(f_no_assume.view(), TestHeap).expect("no-assume fuse");
+        let out_no_assume = must_ok_msg(fuse_adjacent_loops(f_no_assume.view(), TestHeap), "no-assume fuse");
         assert_eq!(
             out_no_assume.stats.loops_fused, 0,
             "without assume(len <= cap), loopnest must conservatively refuse fusion"
@@ -1588,26 +1591,25 @@ mod tests {
             let base = d.slot_addr(slot);
             for k in 0..10u64 {
                 let v = d.iconst(Ty::I64, u128::from(k * 3 + 2));
-                d.store(Flags::NONE, v, base, i32::try_from(k * 8).expect("fixture value fits"), MemAttrs::aligned(3));
+                d.store(Flags::NONE, v, base, must_ok_msg(i32::try_from(k * 8), "fixture value fits"), MemAttrs::aligned(3));
             }
             let vl = d.iconst(Ty::I64, u128::from(len));
             let vc = d.iconst(Ty::I64, u128::from(cap));
             let r = d.call(Flags::NONE, c_ref, c_sig, &[base, vl, vc]);
             d.ret(&[r]);
-            let drv = d.finish_checked().expect("valid fusion driver");
+            let drv = must_ok_msg(d.finish_checked(), "valid fusion driver");
             let eval_callee = prepare_for_eval(callee);
-            match run_calls_in(
+            match must_ok_msg(run_calls_in(
                 drv.view(),
                 BodyId([1; 32]),
                 &[],
                 50_000,
                 &OneCallee { view: eval_callee.view() },
                 TestHeap,
-            )
-            .expect("eval runs")
+            ), "eval runs")
             {
                 Outcome::Returned(vals) => match vals.first().copied() {
-                    Some(Val::Int(bits)) => i64::from_ne_bytes(u64::try_from(bits).expect("i64 return bits").to_ne_bytes()),
+                    Some(Val::Int(bits)) => i64::from_ne_bytes(must_ok_msg(u64::try_from(bits), "i64 return bits").to_ne_bytes()),
                     other => panic!("unexpected return: {other:?}"),
                 },
                 other => panic!("unexpected outcome: {other:?}"),
@@ -1636,7 +1638,7 @@ mod tests {
         let selected = b.select(Flags::NONE, cond, sa0, ptr);
         let retagged = b.ptr_with_addr(sa0, one);
         b.ret(&[]);
-        let f = b.finish_checked().expect("valid slot derivations");
+        let f = must_ok_msg(b.finish_checked(), "valid slot derivations");
         let v = f.view();
         assert_eq!(ptr_root(&v, retagged.0), sa0.0);
         assert_eq!(ptr_root(&v, ptr.0), sa0.0);
@@ -1662,7 +1664,7 @@ mod tests {
         let same = b.data_addr(r);
         let second = b.data_addr(other);
         b.ret(&[]);
-        let mut f = b.finish_checked().expect("valid data addresses");
+        let mut f = must_ok_msg(b.finish_checked(), "valid data addresses");
         assert!(may_alias_base_objs(BaseObj::DataAddr(r), BaseObj::DataAddr(r), |_| true));
         assert!(provably_noalias_bases(&f.view(), a.0, second.0));
         // The builder interns references, but a borrowed view can have duplicate rows.
@@ -1707,7 +1709,7 @@ mod tests {
         let c1 = b.ptr_add(Flags::INBOUNDS, p1, off4);
         let c2 = b.ptr_add(Flags::INBOUNDS, c1, off8);
         b.ret(&[]);
-        let f = b.finish_checked().expect("valid test fn");
+        let f = must_ok_msg(b.finish_checked(), "valid test fn");
         let v = f.view();
 
         assert!(provably_noalias_bases(&v, sa0.0, sa1.0), "distinct slots are noalias");

@@ -285,12 +285,13 @@ pub fn color_stack<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{NONE, color_stack};
     use crate::{
-        BlockKind, Builder, Flags, Full, Ty,
+        simplify::sound_tests::{must_ok_msg, must_some_msg},
+        BlockKind, Builder, Flags, Full, Op, Ty,
         builder::{MemAttrs, Param, Variadic},
         eval::{Outcome, Val, run_in},
-        func::{Conv, VarRec},
+        func::{Conv, SlotKind, VarRec},
     };
 
     #[test]
@@ -317,10 +318,11 @@ mod tests {
                 b.slot_dead(slot);
             }
             b.ret(&[]);
-            let input = b.finish_checked().expect("valid multiword scopes");
-            let output = color_stack(input.view(), alloc)
-                .expect("verified coloring")
-                .expect("reuse disjoint slots");
+            let input = must_ok_msg(b.finish_checked(), "valid multiword scopes");
+            let output = must_some_msg(
+                must_ok_msg(color_stack(input.view(), alloc), "verified coloring"),
+                "reuse disjoint slots",
+            );
             assert_eq!(output.slots.len(), super::to_idx(held) + 1);
             let before = input.view();
             let after = output.view();
@@ -352,10 +354,11 @@ mod tests {
         // first (candidate 64) before second (candidate 0).
         b.slot_live(first);
         b.ret(&[]);
-        let input = b.finish_checked().expect("valid reversed marker order");
-        let output = color_stack(input.view(), alloc)
-            .expect("verified coloring")
-            .expect("reuse temporary storage");
+        let input = must_ok_msg(b.finish_checked(), "valid reversed marker order");
+        let output = must_some_msg(
+            must_ok_msg(color_stack(input.view(), alloc), "verified coloring"),
+            "reuse temporary storage",
+        );
         assert_eq!(output.slots.len(), 2);
         let after = output.view();
         let mut lives = (0..after.len())
@@ -409,21 +412,21 @@ mod tests {
             }
             let sum = b.binary(Op::Add, Flags::NONE, a, c);
             b.ret(&[sum]);
-            let input = b.finish_checked().expect("valid stack slots");
-            let result = color_stack(input.view(), alloc).expect("verified output");
+            let input = must_ok_msg(b.finish_checked(), "valid stack slots");
+            let result = must_ok_msg(color_stack(input.view(), alloc), "verified output");
             if overlap || implicit {
                 assert!(result.is_none());
                 continue;
             }
-            let output = result.expect("disjoint scopes share storage");
+            let output = must_some_msg(result, "disjoint scopes share storage");
             assert_eq!(output.slots.len(), 3);
             assert_eq!(output.slots[1].align, 6);
             assert_eq!(output.slots[2].size, 16);
             assert_eq!(SlotKind::from_byte(output.slots[2].kind), Some(SlotKind::Named));
             assert_eq!(output.variables[0].slot, 2);
             let args = [Val::Int(3), Val::Int(11)];
-            let before = run_in(input.view(), &args, 1000, alloc).expect("input");
-            let after = run_in(output.view(), &args, 1000, alloc).expect("output");
+            let before = must_ok_msg(run_in(input.view(), &args, 1000, alloc), "input");
+            let after = must_ok_msg(run_in(output.view(), &args, 1000, alloc), "output");
             assert_eq!(before, after);
             assert!(matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(14)]));
         }

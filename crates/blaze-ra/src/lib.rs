@@ -67,3 +67,30 @@ pub fn scratch_vec<'a, T>(
 using alloc: blaze_own::Alloc<'a> {
     guard_scratch(vec, alloc)
 }
+
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected success, got {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("expected failure, got {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(value: Option<T>) -> T {
+    match value {
+        Some(inner) => inner,
+        None => panic!("expected Some, got None"),
+    }
+}

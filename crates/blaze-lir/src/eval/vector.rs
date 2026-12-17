@@ -394,7 +394,8 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{Flags, FloatCond, IntCond, Op, Outcome, Scalar, Ty, Val, Value};
+    use crate::tests::{must_ok_msg, must_some};
     use crate::{
         builder::{Builder, Full, Param, Variadic},
         eval::{Trap, run_in},
@@ -409,13 +410,13 @@ mod tests {
         b.begin(entry);
         let value = body(&mut b);
         b.ret(&[value]);
-        let f = b.finish_checked().expect("verified vector function");
-        run_in(f.view(), &[], 100, TestHeap).expect("supported vector operation")
+        let f = must_ok_msg(b.finish_checked(), "verified vector function");
+        must_ok_msg(run_in(f.view(), &[], 100, TestHeap), "supported vector operation")
     }
 
     #[test]
     fn division_traps_in_later_lanes_and_signed_remainder_wraps() {
-        let ty = Ty::vector(Scalar::I8, 2).unwrap();
+        let ty = must_some(Ty::vector(Scalar::I8, 2));
         let divide = |op, divisor| run(ty, |b| {
             let a = b.vconst(ty, &[0x8007]);
             let d = b.vconst(ty, &[divisor]);
@@ -430,7 +431,7 @@ mod tests {
 
     #[test]
     fn integer_promises_apply_to_every_lane() {
-        let ty = Ty::vector(Scalar::I8, 2).unwrap();
+        let ty = must_some(Ty::vector(Scalar::I8, 2));
         let shift = |flags| run(ty, |b| {
             let x = b.vconst(ty, &[0x0401]);
             let count = b.vconst(ty, &[0x0801]);
@@ -447,7 +448,7 @@ mod tests {
 
     #[test]
     fn packed_masks_and_overflow_projections_keep_lane_order() {
-        let ty = Ty::vector(Scalar::I8, 2).unwrap();
+        let ty = must_some(Ty::vector(Scalar::I8, 2));
         let result = run(Ty::I32, |b| {
             let bits = b.iconst(Ty::I16, 0x7f01);
             let x = b.convert(Op::Bitcast, Flags::NONE, ty, bits);
@@ -459,7 +460,7 @@ mod tests {
             let counts = b.unary(Op::Popcnt, Flags::NONE, sum);
             let choice = b.select(Flags::NONE, smaller, counts, x);
             let chosen = b.select(Flags::NONE, flags, sum, choice);
-            let wide = b.convert(Op::Sext, Flags::NONE, Ty::vector(Scalar::I16, 2).unwrap(), chosen);
+            let wide = b.convert(Op::Sext, Flags::NONE, must_some(Ty::vector(Scalar::I16, 2)), chosen);
             b.convert(Op::Bitcast, Flags::NONE, Ty::I32, wide)
         });
         assert_eq!(result, Outcome::Returned([Val::Int(0xff80_0002)].to_vec_in(TestHeap)));
@@ -467,10 +468,10 @@ mod tests {
 
     #[test]
     fn float_casts_observe_each_lane_and_its_range_promise() {
-        let ty = Ty::vector(Scalar::I8, 2).unwrap();
+        let ty = must_some(Ty::vector(Scalar::I8, 2));
         let convert = |flags| run(ty, |b| {
-            let x = b.vconst(Ty::vector(Scalar::F16, 2).unwrap(), &[0x5800_be00]); // -1.5, 128
-            let wide = b.convert(Op::Fpext, Flags::NONE, Ty::vector(Scalar::F32, 2).unwrap(), x);
+            let x = b.vconst(must_some(Ty::vector(Scalar::F16, 2)), &[0x5800_be00]); // -1.5, 128
+            let wide = b.convert(Op::Fpext, Flags::NONE, must_some(Ty::vector(Scalar::F32, 2)), x);
             b.convert(Op::FptoSi, flags, ty, wide)
         });
         assert_eq!(convert(Flags::NONE), Outcome::Returned([Val::Int(0x7fff)].to_vec_in(TestHeap)));
@@ -480,8 +481,8 @@ mod tests {
     #[test]
     fn float_comparison_fma_and_extremum_fold_use_scalar_semantics() {
         let result = run(Ty::F32, |b| {
-            let x = b.vconst(Ty::vector(Scalar::I8, 2).unwrap(), &[0xfd02]);
-            let y = b.convert(Op::SitoFp, Flags::NONE, Ty::vector(Scalar::F32, 2).unwrap(), x);
+            let x = b.vconst(must_some(Ty::vector(Scalar::I8, 2)), &[0xfd02]);
+            let y = b.convert(Op::SitoFp, Flags::NONE, must_some(Ty::vector(Scalar::F32, 2)), x);
             let neg = b.unary(Op::Fneg, Flags::NONE, y);
             let pos = b.fcmp(FloatCond::Ogt, y, neg);
             let addend = b.select(Flags::NONE, pos, neg, y);

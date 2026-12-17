@@ -3,6 +3,7 @@
 use blaze_own::testing::TestHeap;
 
 use super::reduce_mod_ivs;
+use crate::tests::{must_ok, must_some};
 use crate::{
     Block, BlockKind, Builder, Flags, Full, Func, IntCond, Op, Ty, View,
     builder::{Param, Variadic},
@@ -81,7 +82,7 @@ fn round_robin(case: Case, ty: Ty) -> Func<TestHeap> {
     b.begin(exit);
     let result = b.param(ty);
     b.ret(&[result]);
-    b.finish_checked().unwrap()
+    must_ok(b.finish_checked())
 }
 
 fn count(v: View<'_>, op: Op) -> usize {
@@ -90,9 +91,9 @@ fn count(v: View<'_>, op: Op) -> usize {
 
 fn reduced(case: Case, ty: Ty) -> Func<TestHeap> {
     let before = round_robin(case, ty);
-    let out = reduce_mod_ivs(before.view(), TestHeap).unwrap();
+    let out = must_ok(reduce_mod_ivs(before.view(), TestHeap));
     let after = out.func.view();
-    verify_in(after, TestHeap).unwrap();
+    must_ok(verify_in(after, TestHeap));
     assert_eq!(out.stats.rem_reduced, if case == Case::SharedStep { 2 } else { 1 });
     assert_eq!(after.params(Block(1)).len(), 3);
     let max = if ty == Ty::I32 { u64::from(u32::MAX) } else { u64::MAX };
@@ -102,7 +103,7 @@ fn reduced(case: Case, ty: Ty) -> Func<TestHeap> {
                 continue;
             }
             let args = [len, n, start].map(|x| Val::Int(u128::from(x)));
-            let run = |v| run_in(v, &args, 4096, TestHeap).unwrap();
+            let run = |v| must_ok(run_in(v, &args, 4096, TestHeap));
             let expected = run(before.view());
             assert!(matches!(expected, Outcome::Returned(_)));
             assert_eq!(run(after), expected, "{case:?} {ty:?} len={len} start={start} n={n}");
@@ -118,7 +119,7 @@ fn zero_start_needs_no_division() {
         let v = f.view();
         assert_eq!(count(v, Op::Urem), 0);
         assert_eq!(count(v, Op::Select), 1);
-        let mut select = v.operands((0..v.len()).find(|&j| v.op(j) == Op::Select).unwrap());
+        let mut select = v.operands(must_some((0..v.len()).find(|&j| v.op(j) == Op::Select)));
         let test = select.value().index();
         assert_eq!(v.op(test), Op::Icmp);
         assert_eq!(v.operands(test).int_cond(), IntCond::Eq);
@@ -134,7 +135,7 @@ fn runtime_seed_is_safe_even_when_len_is_zero_and_loop_is_skipped() {
     let f = reduced(Case::Runtime, Ty::I64);
     let v = f.view();
     assert_eq!(count(v, Op::Urem), 1);
-    let rem = v.block(Block(0)).find(|&j| v.op(j) == Op::Urem).unwrap();
+    let rem = must_some(v.block(Block(0)).find(|&j| v.op(j) == Op::Urem));
     let mut args = v.operands(rem);
     let _start = args.value();
     assert_eq!(v.op(args.value().index()), Op::Select);
@@ -170,8 +171,8 @@ fn unchanged_back_edge_keeps_the_current_remainder() {
 fn refuses_missing_nonzero_proof_nonunit_step_possible_wrap_and_variant_divisor() {
     for case in [Case::NoGuard, Case::DoubleStep, Case::SignedBound, Case::VaryingLen] {
         let before = round_robin(case, Ty::I64);
-        let out = reduce_mod_ivs(before.view(), TestHeap).unwrap();
-        verify_in(out.func.view(), TestHeap).unwrap();
+        let out = must_ok(reduce_mod_ivs(before.view(), TestHeap));
+        must_ok(verify_in(out.func.view(), TestHeap));
         assert_eq!(out.stats.rem_reduced, 0, "{case:?}");
         assert_eq!(count(out.func.view(), Op::Urem), 1, "{case:?}");
     }

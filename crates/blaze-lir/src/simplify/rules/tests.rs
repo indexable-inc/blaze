@@ -11,6 +11,7 @@ use super::{
     LeakColorAcrossBranches, LutShape, RuleFuel, UnsoundBcePlant, apply_rules_owned as apply_rules,
     apply_rules_with_policy,
 };
+use crate::simplify::sound_tests::{must_ok_msg, must_some_msg};
 use crate::builder::{Builder, MemAttrs, Param, Variadic};
 use crate::func::{BlockKind, Conv};
 use crate::interp::{AllocId, EvalMem, EvalOutcome, NoCallees, SimVal, eval};
@@ -21,7 +22,7 @@ fn i64_payload(value: i64) -> u128 {
 }
 
 fn index_payload(index: usize) -> u128 {
-    u128::try_from(index).expect("fixture index fits u128")
+    must_ok_msg(u128::try_from(index), "fixture index fits u128")
 }
 
 /// The inclusive loop must trap on its last iteration.
@@ -74,7 +75,7 @@ fn build_bce_slice_loop<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let final_acc = b.param(Ty::I64);
     b.ret(&[final_acc]);
 
-    b.finish_verified().expect("valid BCE loop fixture").into_func()
+    must_ok_msg(b.finish_verified(), "valid BCE loop fixture").into_func()
 }
 
 #[derive(Debug)]
@@ -150,19 +151,23 @@ fn the_oracle_catches_unsound_bce() {
         }
 
         let optimized = if plant.has(BceControlPlant::MisproveOobSafe) {
-            apply_rules_with_policy::<UnsoundBcePlant>(
-                oob_loop.view(),
-                RuleFuel::default(),
-                alloc,
+            must_ok_msg(
+                apply_rules_with_policy::<UnsoundBcePlant>(
+                    oob_loop.view(),
+                    RuleFuel::default(),
+                    alloc,
+                ),
+                "planted BCE",
             )
-            .expect("planted BCE")
         } else {
-            apply_rules(
-                oob_loop.view(),
-                RuleFuel::default(),
-                alloc,
+            must_ok_msg(
+                apply_rules(
+                    oob_loop.view(),
+                    RuleFuel::default(),
+                    alloc,
+                ),
+                "sound BCE",
             )
-            .expect("sound BCE")
         };
 
         let mut ma = EvalMem::new();
@@ -310,7 +315,7 @@ fn build_colored_diamond_kernel<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let merged = b.param(Ty::I64);
     b.ret(&[merged]);
 
-    b.finish_verified().expect("valid colored diamond kernel").into_func()
+    must_ok_msg(b.finish_verified(), "valid colored diamond kernel").into_func()
 }
 
 fn count_trap_code(view: View<'_>, code: u32) -> usize {
@@ -338,12 +343,14 @@ fn colored_branch_facts_diamond_and_leak_control() {
     let alloc = heap().alloc();
     let kernel = build_colored_diamond_kernel(alloc);
 
-    let clean_opt = apply_rules(
-        kernel.view(),
-        RuleFuel::default(),
-        alloc,
-    )
-    .expect("sound colored egraph");
+    let clean_opt = must_ok_msg(
+        apply_rules(
+            kernel.view(),
+            RuleFuel::default(),
+            alloc,
+        ),
+        "sound colored egraph",
+    );
     assert!(
         clean_opt.stats.colored_branch_facts_used >= 2,
         "colored branch facts must eliminate nested check AND fold branch-local tag+10"
@@ -364,19 +371,23 @@ fn colored_branch_facts_diamond_and_leak_control() {
 
         let planted = plant.has(ColorLeakControlPlant::LeakColorAcrossBranches);
         let optimized = if planted {
-            apply_rules_with_policy::<LeakColorAcrossBranches>(
-                kernel.view(),
-                RuleFuel::default(),
-                alloc,
+            must_ok_msg(
+                apply_rules_with_policy::<LeakColorAcrossBranches>(
+                    kernel.view(),
+                    RuleFuel::default(),
+                    alloc,
+                ),
+                "planted colored egraph",
             )
-            .expect("planted colored egraph")
         } else {
-            apply_rules(
-                kernel.view(),
-                RuleFuel::default(),
-                alloc,
+            must_ok_msg(
+                apply_rules(
+                    kernel.view(),
+                    RuleFuel::default(),
+                    alloc,
+                ),
+                "sound colored egraph",
             )
-            .expect("sound colored egraph")
         };
 
         let mut ma = EvalMem::new();
@@ -481,7 +492,7 @@ fn build_shared_dag_shift_add_kernel<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let res = b.binary(Op::Xor, Flags::NONE, wzr, mid);
     b.ret(&[res]);
 
-    b.finish_verified().expect("valid shared-DAG shift-add kernel").into_func()
+    must_ok_msg(b.finish_verified(), "valid shared-DAG shift-add kernel").into_func()
 }
 
 /// Distributivity reverse-sharing LIR kernel with observable memory effect order:
@@ -517,7 +528,7 @@ fn build_shared_dag_distributivity_kernel<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a
     let res = b.binary(Op::Xor, Flags::NONE, s, obs);
     b.ret(&[res]);
 
-    b.finish_verified().expect("valid shared-DAG distributivity kernel").into_func()
+    must_ok_msg(b.finish_verified(), "valid shared-DAG distributivity kernel").into_func()
 }
 
 fn count_op(view: View<'_>, target: Op) -> usize {
@@ -560,9 +571,11 @@ fn integer_folds_preserve_division_traps_and_masked_shifts() {
             b.binary(op, Flags::NONE, a, c)
         };
         b.ret(&[value]);
-        let original = b.finish_verified().expect("integer boundary fixture").into_func();
-        let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
-            .expect("fold integer boundary");
+        let original = must_ok_msg(b.finish_verified(), "integer boundary fixture").into_func();
+        let optimized = must_ok_msg(
+            apply_rules(original.view(), RuleFuel::aggressive(), alloc),
+            "fold integer boundary",
+        );
         for view in [original.view(), optimized.func.view()] {
             assert_eq!(eval(view, &[], &mut mem, &NoCallees, alloc).outcome, expected);
         }
@@ -585,19 +598,24 @@ fn ordered_self_comparison_and_positive_zero_obey_ieee_rules() {
     let sum = b.binary(Op::Fadd, Flags::NONE, x, zero);
     let value = b.select(Flags::NONE, ordered, sum, one);
     b.ret(&[value]);
-    let original = b.finish_verified().expect("IEEE boundary fixture").into_func();
-    let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
-        .expect("simplify float selection");
+    let original = must_ok_msg(b.finish_verified(), "IEEE boundary fixture").into_func();
+    let optimized = must_ok_msg(
+        apply_rules(original.view(), RuleFuel::aggressive(), alloc),
+        "simplify float selection",
+    );
     let mut mem = EvalMem::new();
     for (input, expected) in [
         (f64::NAN, 1.0), (-0.0, 0.0), (0.0, 0.0),
         (f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY),
     ] {
-        check_idiom_scalar(
-            "IEEE selection", original.view(), optimized.func.view(),
-            &[SimVal::Scalar(u128::from(input.to_bits()))],
-            u128::from(expected.to_bits()), &mut mem, alloc,
-        ).expect("unordered values and signed zeros");
+        must_ok_msg(
+            check_idiom_scalar(
+                "IEEE selection", original.view(), optimized.func.view(),
+                &[SimVal::Scalar(u128::from(input.to_bits()))],
+                u128::from(expected.to_bits()), &mut mem, alloc,
+            ),
+            "unordered values and signed zeros",
+        );
     }
     mem.drop_with(alloc);
 }
@@ -631,9 +649,11 @@ fn powi_uses_bounded_products_and_a_final_reciprocal() {
             let exp = b.iconst(Ty::I32, u128::from(u32::from_ne_bytes(k.to_ne_bytes())));
             let pow = b.target_intrinsic(intrinsic, &[base, exp]);
             b.ret(&[pow]);
-            let original = b.finish_verified().expect("powi fixture").into_func();
-            let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
-                .expect("expand powi");
+            let original = must_ok_msg(b.finish_verified(), "powi fixture").into_func();
+            let optimized = must_ok_msg(
+                apply_rules(original.view(), RuleFuel::aggressive(), alloc),
+                "expand powi",
+            );
             let view = optimized.func.view();
             let keep = matches!(k, 15 | 17 | i32::MIN);
             assert_eq!(count_op(view, Op::TargetIntrinsic), usize::from(keep));
@@ -685,9 +705,11 @@ fn demanded_shift_skips_nested_low_bytes_but_preserves_needed_masks() {
         let limited = b.binary(Op::And, Flags::NONE, dirty, limit);
         let extracted = b.binary(Op::Lshr, Flags::NONE, limited, shift);
         b.ret(&[extracted]);
-        let original = b.finish_verified().expect("packed bytes").into_func();
-        let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
-            .expect("simplify byte extraction");
+        let original = must_ok_msg(b.finish_verified(), "packed bytes").into_func();
+        let optimized = must_ok_msg(
+            apply_rules(original.view(), RuleFuel::aggressive(), alloc),
+            "simplify byte extraction",
+        );
         let view = optimized.func.view();
         let result = view.operands(view.terminator(Block(0))).values().get(0);
         if mask == 255 {
@@ -700,10 +722,13 @@ fn demanded_shift_skips_nested_low_bytes_but_preserves_needed_masks() {
             assert_eq!(view.op(input.index()), Op::Shl);
         }
         for y in [0u128, 0x12345678, 0xffffffff] {
-            check_idiom_scalar(
-                "packed bytes", original.view(), view, &[SimVal::Scalar(0xaa), SimVal::Scalar(y)],
-                y & (mask >> 8), &mut mem, alloc,
-            ).expect("masked high bytes");
+            must_ok_msg(
+                check_idiom_scalar(
+                    "packed bytes", original.view(), view, &[SimVal::Scalar(0xaa), SimVal::Scalar(y)],
+                    y & (mask >> 8), &mut mem, alloc,
+                ),
+                "masked high bytes",
+            );
         }
     }
     mem.drop_with(alloc);
@@ -755,7 +780,7 @@ fn build_dst_enum_tag_phi<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
         let value = b.iconst(Ty::I32, value);
         b.ret(&[value]);
     }
-    b.finish_verified().expect("valid enum tag phi fixture").into_func()
+    must_ok_msg(b.finish_verified(), "valid enum tag phi fixture").into_func()
 }
 
 fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>, stride: u128, flags: Flags) -> Func<Alloc<'a>> {
@@ -792,15 +817,17 @@ fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>, stride: u128, flags: Flags) -> F
     b.begin(exit);
     let result = b.param(Ty::I64);
     b.ret(&[result]);
-    b.finish_verified().expect("valid pointer bump fixture").into_func()
+    must_ok_msg(b.finish_verified(), "valid pointer bump fixture").into_func()
 }
 
 #[test]
 fn rebased_volatile_load_can_return_from_outside_the_allocation() {
     let alloc = heap().alloc();
     let original = build_dst_pointer_bump(alloc, 16, Flags::INBOUNDS | Flags::VOLATILE);
-    let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
-        .expect("rebase the loop load");
+    let optimized = must_ok_msg(
+        apply_rules(original.view(), RuleFuel::aggressive(), alloc),
+        "rebase the loop load",
+    );
     assert_eq!(optimized.stats.bump_rewrites, 1);
     let mut mem = EvalMem::new();
     let buf = mem.alloc_bytes(&37u64.to_le_bytes(), true, 0, alloc).0;
@@ -835,7 +862,7 @@ fn build_dst_slicecmp<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let gt = b.convert(Op::Zext, Flags::NONE, Ty::I32, gt);
     let sign = b.binary(Op::Sub, Flags::NONE, gt, lt);
     b.ret(&[sign]);
-    b.finish_verified().expect("valid slice comparison fixture").into_func()
+    must_ok_msg(b.finish_verified(), "valid slice comparison fixture").into_func()
 }
 
 const DST_SWITCH_STRINGS: [&[u8]; 5] = [b"a", b"berry", b"cat", b"drizzle", b"fallback"];
@@ -883,7 +910,7 @@ fn build_dst_switch_lut<'a>(
             b.ret(&[ptr, len]);
         }
     }
-    b.finish_verified().expect("valid dense switch fixture").into_func()
+    must_ok_msg(b.finish_verified(), "valid dense switch fixture").into_func()
 }
 
 fn check_idiom_scalar(
@@ -912,7 +939,7 @@ fn check_idiom_scalar(
 fn dense_affine_switch_uses_wrapping_arithmetic_without_data() {
     let alloc = heap().alloc();
     for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
-        let mask = u64::try_from(super::width_mask(ty.bits(64))).expect("at most 64 bits");
+        let mask = must_ok_msg(u64::try_from(super::width_mask(ty.bits(64))), "at most 64 bits");
         for step in [1i64, -1, 2, -2, 4, 8] {
             let base = if step < 0 { 1 } else { mask - 1 };
             let mut values = [93u64; 5];
@@ -920,8 +947,10 @@ fn dense_affine_switch_uses_wrapping_arithmetic_without_data() {
                 *value = base.wrapping_add(u64::from_ne_bytes((step * i).to_ne_bytes())) & mask;
             }
             let original = build_dst_switch_lut(&values, LutShape::Int(ty), 19, alloc);
-            let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
-                .expect("lower affine switch");
+            let optimized = must_ok_msg(
+                apply_rules(original.view(), RuleFuel::aggressive(), alloc),
+                "lower affine switch",
+            );
             let view = optimized.func.view();
             assert_eq!(count_op(view, Op::Switch), 0);
             assert_eq!(count_op(view, Op::Load), 0);
@@ -929,11 +958,14 @@ fn dense_affine_switch_uses_wrapping_arithmetic_without_data() {
             assert!(view.datas.is_empty() && view.data_bytes.is_empty());
             let mut mem = EvalMem::new();
             for key in 18u128..=23 {
-                let index = usize::try_from(key.wrapping_sub(19).min(4)).expect("bounded by four");
-                check_idiom_scalar(
-                    "affine switch", original.view(), view, &[SimVal::Scalar(key)],
-                    u128::from(values[index]), &mut mem, alloc,
-                ).expect("affine switch must preserve each case and both default edges");
+                let index = must_ok_msg(usize::try_from(key.wrapping_sub(19).min(4)), "bounded by four");
+                must_ok_msg(
+                    check_idiom_scalar(
+                        "affine switch", original.view(), view, &[SimVal::Scalar(key)],
+                        u128::from(values[index]), &mut mem, alloc,
+                    ),
+                    "affine switch must preserve each case and both default edges",
+                );
             }
             mem.drop_with(alloc);
         }
@@ -963,16 +995,18 @@ fn dense_non_affine_switch_uses_narrowest_lossless_table() {
     ] {
         let values = [first, first + 1, first + 2, last, 19];
         let original = build_dst_switch_lut(&values, LutShape::Int(ty), 0, alloc);
-        let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
-            .expect("lower non-affine switch");
+        let optimized = must_ok_msg(
+            apply_rules(original.view(), RuleFuel::aggressive(), alloc),
+            "lower non-affine switch",
+        );
         let view = optimized.func.view();
         let stride = storage.bits(64) / 8;
         assert_eq!(view.datas.len(), 1);
         assert_eq!(view.datas[0].bytes_len, 4 * stride);
         assert_eq!(view.datas[0].align, stride.trailing_zeros());
         assert_eq!(count_op(view, Op::Load), 1);
-        let load = (0..view.len()).find(|&i| view.op(i) == Op::Load).expect("table load");
-        let load_id = u32::try_from(load).expect("fixture load ID");
+        let load = must_some_msg((0..view.len()).find(|&i| view.op(i) == Op::Load), "table load");
+        let load_id = must_ok_msg(u32::try_from(load), "fixture load ID");
         assert_eq!(view.ty(Value(load_id)), storage);
         if let Some(op) = extension {
             assert_eq!(view.op(load + 1), op);
@@ -981,10 +1015,13 @@ fn dense_non_affine_switch_uses_narrowest_lossless_table() {
         }
         let mut mem = EvalMem::new();
         for (key, value) in values.into_iter().enumerate() {
-            check_idiom_scalar(
-                "narrow switch", original.view(), view, &[SimVal::Scalar(index_payload(key))],
-                u128::from(value), &mut mem, alloc,
-            ).expect("the load and extension must reconstruct each result");
+            must_ok_msg(
+                check_idiom_scalar(
+                    "narrow switch", original.view(), view, &[SimVal::Scalar(index_payload(key))],
+                    u128::from(value), &mut mem, alloc,
+                ),
+                "the load and extension must reconstruct each result",
+            );
         }
         mem.drop_with(alloc);
     }
@@ -1014,7 +1051,7 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
         let lhs = core::array::from_fn::<_, 8, _>(|_| tape.int_in(1u8..=254, "slice byte"));
         let strided_len = tape.int_in(2usize..=8, "slice length");
         let arm_count = tape.int_in(4usize..=8, "switch arm count");
-        let max_key = usize::try_from(u32::MAX).expect("32-bit index");
+        let max_key = must_ok_msg(usize::try_from(u32::MAX), "32-bit index");
         let ints = core::array::from_fn::<_, 9, _>(|_| {
             u64::from(tape.int_in(0u32..=1_000_000, "switch result"))
         });
@@ -1033,8 +1070,7 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
             ("integer switch LUT", switch_int),
             ("string switch LUT", switch_str),
         ] {
-            let optimized = apply_rules(baseline.view(), cfg, alloc)
-                .expect("optimize Rust idiom");
+            let optimized = must_ok_msg(apply_rules(baseline.view(), cfg, alloc), "optimize Rust idiom");
             let reached = if kernel == "tagphi" {
                 optimized.stats.tagphi_promoted
             } else if kernel == "bump" {
@@ -1149,7 +1185,7 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
 
     let shift_dag = build_shared_dag_shift_add_kernel(alloc);
     let shift_opt =
-        apply_rules(shift_dag.view(), cfg, alloc).expect("opt shift shared DAG");
+        must_ok_msg(apply_rules(shift_dag.view(), cfg, alloc), "opt shift shared DAG");
     assert!(
         shift_opt.stats.treewidth_dp_extractions > 0,
         "Treewidth DP must extract shift-add shared DAG"
@@ -1165,8 +1201,7 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
     );
 
     let dist_dag = build_shared_dag_distributivity_kernel(alloc);
-    let dist_opt = apply_rules(dist_dag.view(), cfg, alloc)
-        .expect("opt distributivity shared DAG");
+    let dist_opt = must_ok_msg(apply_rules(dist_dag.view(), cfg, alloc), "opt distributivity shared DAG");
     assert!(
         dist_opt.stats.treewidth_dp_extractions > 0,
         "Treewidth DP must extract distributivity shared DAG"

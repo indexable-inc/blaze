@@ -3511,11 +3511,16 @@ mod tests {
     use blaze_cert::lean_kernel::DEFAULT_ALLOWED_AXIOMS;
     use blaze_own::{Erased, testing::TestHeap};
 
-    use super::*;
+    use super::{
+        Alloc, BvOpts, BvTranslationVerdict, CertLowerError, CertValidateOpts, EffectManifest,
+        IntCond, LirCertOutcome, Op, Ty, certify_lir_equivalence, lower_lir_to_cic,
+        validate_pass_bv_lrat,
+    };
     use crate::{
         BlockKind, Flags, Func, Value,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::Conv,
+        tests::must_ok_msg,
     };
 
     fn build_fn(
@@ -3539,7 +3544,7 @@ mod tests {
             with alloc = alloc { pvals.push(b.param(ty)) };
         }
         body(&mut b, &pvals);
-        b.finish_checked().expect("valid LIR test function")
+        must_ok_msg(b.finish_checked(), "valid LIR test function")
     }
 
     fn assert_certified_clean(outcome: &LirCertOutcome<'_>, label: &str) {
@@ -3745,7 +3750,7 @@ mod tests {
         bb.begin(join);
         let merged = bb.param(Ty::I64);
         bb.ret(&[merged]);
-        let before = bb.finish_checked().unwrap();
+        let before = must_ok_msg(bb.finish_checked(), "valid LIR test function");
 
         let after = build_fn(&[Ty::I1, Ty::I64, Ty::I64], Ty::I64, |b, p| {
             let s = b.select(Flags::NONE, p[0], p[1], p[2]);
@@ -3820,7 +3825,7 @@ mod tests {
         let ptr = mb.param(Ty::PTR);
         let v = mb.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
         mb.ret(&[v]);
-        let mem_fn = mb.finish_checked().unwrap();
+        let mem_fn = must_ok_msg(mb.finish_checked(), "valid LIR test function");
 
         let erased = Erased::new(TestHeap);
         let mem_res = lower_lir_to_cic("mem", mem_fn.view(), erased.handle());
@@ -3846,7 +3851,7 @@ mod tests {
         lb.br(Flags::NONE, done, (l_exit, &[]), (l_hdr, &[next]));
         lb.begin(l_exit);
         lb.ret(&[i]);
-        let loop_fn = lb.finish_checked().unwrap();
+        let loop_fn = must_ok_msg(lb.finish_checked(), "valid LIR test function");
 
         let loop_res = lower_lir_to_cic("loop", loop_fn.view(), erased.handle());
         assert!(
@@ -3912,9 +3917,10 @@ mod tests {
                 );
                 let wire = with alloc = alloc { blaze_cert::pcc::serialize_envelope(&cert.envelope) };
                 let effects = EffectManifest::pure_total();
-                let round_tripped =
-                    blaze_cert::pcc::verify_pcc_wire(wire.as_str(), &effects, alloc)
-                        .expect("serialized BLAZE-PCC-V1 envelope must verify from wire");
+                let round_tripped = must_ok_msg(
+                    blaze_cert::pcc::verify_pcc_wire(wire.as_str(), &effects, alloc),
+                    "serialized BLAZE-PCC-V1 envelope must verify from wire",
+                );
                 assert!(
                     round_tripped.checked_steps() > 0,
                     "{label}: wire-verified artifact must report > 0 checked steps"
@@ -3972,12 +3978,14 @@ mod tests {
             let sum = b.binary(Op::Add, Flags::NONE, p[0], z);
             b.ret(&[sum]);
         });
-        let add_zero_opt = crate::simplify::aegraph_optimize(
-            add_zero_before.view(),
-            crate::simplify::AegraphOpts::new(true),
-            alloc,
-        )
-        .expect("aegraph_optimize must succeed on x + 0");
+        let add_zero_opt = must_ok_msg(
+            crate::simplify::aegraph_optimize(
+                add_zero_before.view(),
+                crate::simplify::AegraphOpts::new(true),
+                alloc,
+            ),
+            "aegraph_optimize must succeed on x + 0",
+        );
         let v3 = validate_pass_bv_lrat(
             "aegraph_add_zero_i64",
             add_zero_before.view(),
@@ -3992,12 +4000,14 @@ mod tests {
             let r = b.binary(Op::Xor, Flags::NONE, p[0], p[0]);
             b.ret(&[r]);
         });
-        let xor_self_opt = crate::simplify::aegraph_optimize(
-            xor_self_before.view(),
-            crate::simplify::AegraphOpts::new(true),
-            alloc,
-        )
-        .expect("aegraph_optimize must succeed on x ^ x");
+        let xor_self_opt = must_ok_msg(
+            crate::simplify::aegraph_optimize(
+                xor_self_before.view(),
+                crate::simplify::AegraphOpts::new(true),
+                alloc,
+            ),
+            "aegraph_optimize must succeed on x ^ x",
+        );
         let v4 = validate_pass_bv_lrat(
             "aegraph_xor_self_i64",
             xor_self_before.view(),
@@ -4143,7 +4153,7 @@ mod tests {
         lb.begin(l_exit);
         let ret_v = lb.param(Ty::I64);
         lb.ret(&[ret_v]);
-        let irred_loop_fn = lb.finish_checked().unwrap();
+        let irred_loop_fn = must_ok_msg(lb.finish_checked(), "valid LIR test function");
 
         let loop_verdict = validate_pass_bv_lrat(
             "irreducible_loop_bv_refuse",
@@ -4198,7 +4208,7 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::I64);
             b.ret(&[out]);
-            b.finish_checked().expect("valid canonical loop before")
+            must_ok_msg(b.finish_checked(), "valid canonical loop before")
         };
 
         let after_sr_licm = {
@@ -4234,7 +4244,7 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::I64);
             b.ret(&[out]);
-            b.finish_checked().expect("valid canonical loop after SR+LICM")
+            must_ok_msg(b.finish_checked(), "valid canonical loop after SR+LICM")
         };
 
         let v1 = validate_pass_bv_lrat(
@@ -4247,20 +4257,21 @@ mod tests {
         match &v1 {
             BvTranslationVerdict::Certified(cert) => {
                 assert_eq!(cert.verified.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);
-                let init_cert = cert
-                    .init_lrat_cert
-                    .as_ref()
-                    .expect("loop TV must carry base-case LRAT cert");
+                let Some(init_cert) = cert.init_lrat_cert.as_ref() else {
+                    panic!("loop TV must carry base-case LRAT cert");
+                };
                 assert!(init_cert.fresh_verified);
                 assert!(cert.lrat_cert.fresh_verified);
                 assert!(cert.verified.checked_steps() >= 2);
                 let wire = with alloc = alloc { blaze_cert::pcc::serialize_envelope(&cert.envelope) };
-                let rt = blaze_cert::pcc::verify_pcc_wire(
-                    wire.as_str(),
-                    &EffectManifest::pure_total(),
-                    alloc,
-                )
-                .expect("CoinductiveLrat loop PCC wire must verify cleanly");
+                let rt = must_ok_msg(
+                    blaze_cert::pcc::verify_pcc_wire(
+                        wire.as_str(),
+                        &EffectManifest::pure_total(),
+                        alloc,
+                    ),
+                    "CoinductiveLrat loop PCC wire must verify cleanly",
+                );
                 assert_eq!(rt.kind(), blaze_cert::pcc::CertKind::CoinductiveLrat);
             }
             other => panic!("valid loop SR+LICM must certify, got {other:?}"),
@@ -4301,7 +4312,7 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::I64);
             b.ret(&[out]);
-            b.finish_checked().expect("valid canonical loop after OSR")
+            must_ok_msg(b.finish_checked(), "valid canonical loop after OSR")
         };
 
         let v2 = validate_pass_bv_lrat(
@@ -4352,7 +4363,7 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::I32);
             b.ret(&[out]);
-            b.finish_checked().expect("valid canonical loop before")
+            must_ok_msg(b.finish_checked(), "valid canonical loop before")
         };
 
         // Planted Bug 1: wrong shift amount (`i * 4` miscompiled to `i << 1`).
@@ -4380,7 +4391,7 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::I32);
             b.ret(&[out]);
-            b.finish_checked().expect("valid canonical loop buggy SR")
+            must_ok_msg(b.finish_checked(), "valid canonical loop buggy SR")
         };
 
         match validate_pass_bv_lrat("planted_buggy_loop_sr", before.view(), buggy_sr.view(), opts, alloc) {
@@ -4419,7 +4430,7 @@ mod tests {
             b.begin(exit);
             let out = b.param(Ty::I32);
             b.ret(&[out]);
-            b.finish_checked().expect("valid canonical loop buggy OSR")
+            must_ok_msg(b.finish_checked(), "valid canonical loop buggy OSR")
         };
 
         match validate_pass_bv_lrat("planted_buggy_loop_osr", before.view(), buggy_osr.view(), opts, alloc) {

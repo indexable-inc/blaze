@@ -6,6 +6,7 @@
 use blaze_own::testing::TestHeap;
 
 use super::{Outcome, Val, agree, run_in};
+use crate::tests::{must_ok_msg, must_some_msg};
 use crate::{
     builder::{Builder, Full, Param, Variadic},
     flags::{FloatCond, Flags},
@@ -30,7 +31,7 @@ fn start(rets: &[Ty]) -> Builder<TestHeap, Full> {
 }
 
 fn ran(f: &Func<TestHeap>) -> Outcome<TestHeap> {
-    run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it")
+    must_ok_msg(run_in(f.view(), &[], FUEL, TestHeap), "the evaluator runs it")
 }
 
 /// `0.1 + 0.2` in binary64 is the double just above 0.3, bits 0x3FD3333333333334, rounded to
@@ -44,7 +45,7 @@ fn f64_addition_rounds_as_ieee_754() {
     let c = b.fconst(Ty::F64, 0x3FC9_9999_9999_999A);
     let sum = b.binary(Op::Fadd, Flags::NONE, a, c);
     b.ret(&[sum]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     assert_eq!(ran(&f), Outcome::<TestHeap>::Returned([Val::Int(0x3FD3_3333_3333_3334)].to_vec_in(TestHeap)));
 }
 
@@ -59,7 +60,7 @@ fn comparisons_with_nan_are_unordered() {
     let oeq = b.fcmp(FloatCond::Oeq, nan, nan);
     let une = b.fcmp(FloatCond::Une, nan, nan);
     b.ret(&[uno, oeq, une]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     assert_eq!(ran(&f), Outcome::<TestHeap>::Returned([Val::Int(1), Val::Int(0), Val::Int(1)].to_vec_in(TestHeap)));
 }
 
@@ -79,7 +80,7 @@ fn float_to_integer_saturates_and_nan_is_zero() {
     let d = b.convert(Op::FptoUi, Flags::NONE, Ty::I8, negative);
     let e = b.convert(Op::FptoUi, Flags::NONE, Ty::I8, wide);
     b.ret(&[a, c, d, e]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     let want = [Val::Int(0x7FFF_FFFF), Val::Int(0), Val::Int(0), Val::Int(255)].to_vec_in(TestHeap);
     assert_eq!(ran(&f), Outcome::<TestHeap>::Returned(want));
 }
@@ -93,7 +94,7 @@ fn fmin_num_takes_the_number_and_orders_signed_zeros() {
     let min = b.binary(Op::FminNum, Flags::NONE, pos, neg);
     let max = b.binary(Op::FmaxNum, Flags::NONE, neg, pos);
     b.ret(&[number, min, max]);
-    let f = b.finish_checked().expect("f builds");
+    let f = must_ok_msg(b.finish_checked(), "f builds");
     let want = [Val::Int(ONE), Val::Int(1 << 63), Val::Int(0)].to_vec_in(TestHeap);
     assert_eq!(ran(&f), Outcome::<TestHeap>::Returned(want));
 }
@@ -112,7 +113,7 @@ fn in_range_checks_the_truncated_integer() {
         let value = b.fconst(Ty::F64, u128::from(input.to_bits()));
         let cast = b.convert(op, Flags::IN_RANGE, Ty::I8, value);
         b.ret(&[cast]);
-        let f = b.finish_checked().expect("f builds");
+        let f = must_ok_msg(b.finish_checked(), "f builds");
         let want = match expected {
             Some(bits) => Outcome::Returned([Val::Int(bits)].to_vec_in(TestHeap)),
             None => Outcome::Undefined { inst: cast.index(), why: super::promises::FLOAT_RANGE },
@@ -135,7 +136,7 @@ fn nans_agree_whatever_their_payloads() {
 
 #[test]
 fn nan_agreement_is_lane_local() {
-    let ty = Ty::vector(crate::Scalar::F32, 2).expect("two floats");
+    let ty = must_some_msg(Ty::vector(crate::Scalar::F32, 2), "two floats");
     let a = Val::Int(0x7fc0_0000_8000_0000);
     assert!(agree(ty, 64, a, Val::Int(0xff80_0001_8000_0000)));
     assert!(!agree(ty, 64, a, Val::Int(0xff80_0001_0000_0000)));

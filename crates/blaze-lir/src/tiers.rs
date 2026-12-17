@@ -18,6 +18,7 @@ use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
+    tests::must_ok_msg,
     View,
     builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic},
     eval::{self, EvalError, Outcome, Trap, Val},
@@ -183,7 +184,7 @@ fn one(params: &[Ty], ret: Ty, body: impl FnOnce(&mut Builder<TestHeap, Full>, &
     values.extend_from_iter(params.iter().map(|&ty| b.param(ty)));
     let value = body(&mut b, &values);
     b.ret(&[value]);
-    b.finish_checked().expect("a hand-built function builds")
+    must_ok_msg(b.finish_checked(), "a hand-built function builds")
 }
 
 fn ran(func: &Func<TestHeap>, args: &[u128]) -> Outcome<TestHeap> {
@@ -191,7 +192,7 @@ fn ran(func: &Func<TestHeap>, args: &[u128]) -> Outcome<TestHeap> {
     let scratch = arena.handle();
     let mut inputs = crate::guard_vec(blaze_own::cap::Vec::new(), scratch);
     inputs.extend_from_iter(args.iter().map(|&it| Val::Int(it)));
-    eval::run_in(func.view(), &inputs, FUEL, TestHeap).expect("the evaluator runs it")
+    must_ok_msg(eval::run_in(func.view(), &inputs, FUEL, TestHeap), "the evaluator runs it")
 }
 
 fn returned(value: u128) -> Outcome<TestHeap> {
@@ -275,10 +276,10 @@ fn the_evaluator_follows_switches_and_counted_loops() {
     b.ret(&[result]);
     b.begin(other);
     b.trap(7);
-    let func = b.finish_checked().expect("a hand-built function builds");
+    let func = must_ok_msg(b.finish_checked(), "a hand-built function builds");
     assert_eq!(ran(&func, &[3]), returned(6), "3 + 2 + 1");
     assert_eq!(ran(&func, &[5]), returned(2));
     assert_eq!(ran(&func, &[4]), Outcome::<TestHeap>::Trapped(Trap::Code(7)));
-    let few = eval::run_in(func.view(), &[Val::Int(3)], 4, TestHeap).expect("the evaluator runs it");
+    let few = must_ok_msg(eval::run_in(func.view(), &[Val::Int(3)], 4, TestHeap), "the evaluator runs it");
     assert_eq!(few, Outcome::<TestHeap>::OutOfFuel);
 }

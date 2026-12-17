@@ -1891,12 +1891,16 @@ pub fn if_convert<A: Allocator + Copy>(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
-    use super::*;
+    use super::{
+        Block, BlockKind, BranchProfile, Flags, Func, IfConvOpts, IfConvTarget, IntCond, Op, Ty,
+        at_u32, at_u8, extract_const_cmp, if_convert, if_convert_with_opts, is_zero_cost_const, to_idx, verify,
+    };
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{Conv, RefKind, SlotKind},
         simplify::defined_param,
+        tests::must_ok,
     };
 
     #[test]
@@ -1916,11 +1920,11 @@ mod tests {
         b.begin(join);
         let result = b.param(Ty::I64);
         b.ret(&[result]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
         assert_eq!(out.stats.branches_converted, 0);
-        let after = eval::run_in(out.func.view(), &[Val::Int(0)], 10_000, TestHeap).unwrap();
+        let after = must_ok(eval::run_in(out.func.view(), &[Val::Int(0)], 10_000, TestHeap));
         assert!(matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]));
     }
 
@@ -1955,19 +1959,19 @@ mod tests {
         b.jump((hdr, &[i2, acc_next]));
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
         assert_eq!(out.stats.branches_converted, 1);
         assert_eq!(out.stats.reductions_canonicalized, 1);
         // Should collapse `body + then_b + join` into ONE block (`entry`, `hdr`, `body`, `exit` = 4 blocks)!
         assert_eq!(out.func.view().blocks(), 4);
 
         for &(nv, tv) in &[(0u128, 0u128), (10, 5), (20, 0), (20, 100), (17, 7)] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap)) else {
                 panic!("orig eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &[Val::Int(nv), Val::Int(tv)], 10_000, TestHeap)) else {
                 panic!("ifconv eval");
             };
             assert_eq!(a, c, "if_convert mismatch at n={nv}, thresh={tv}");
@@ -2024,9 +2028,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
         assert!(out.stats.branches_converted >= 1, "expected bsearch diamond to if-convert: {:?}", out.stats);
         assert!(verify(out.func.view()).is_ok());
         // `lt_blk` and `ge_blk` should both be eliminated (6 -> 4 blocks) and 2 `Op::Select`s emitted!
@@ -2035,10 +2039,10 @@ mod tests {
         assert_eq!(selects, 2);
 
         for &kv in &[0u128, 4, 5, 6, 8, 20, 21, 50, 51, 999] {
-            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(kv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(a) = must_ok(eval::run_in(func.view(), &[Val::Int(kv)], 10_000, TestHeap)) else {
                 panic!("orig bsearch eval");
             };
-            let Outcome::Returned(c) = eval::run_in(out.func.view(), &[Val::Int(kv)], 10_000, TestHeap).unwrap() else {
+            let Outcome::Returned(c) = must_ok(eval::run_in(out.func.view(), &[Val::Int(kv)], 10_000, TestHeap)) else {
                 panic!("ifconv bsearch eval");
             };
             assert_eq!(a, c, "bsearch if_convert mismatch at key={kv}");
@@ -2079,9 +2083,9 @@ mod tests {
         let r1 = b.param(Ty::I64);
         let sum = b.binary(Op::Add, Flags::NONE, r0, r1);
         b.ret(&[sum]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
         assert_eq!(out.stats.branches_converted, 1);
         assert_eq!(out.func.view().blocks(), 1);
         // `r1` has identical `z` on both arms -> only 1 `Op::Select` emitted!
@@ -2091,8 +2095,8 @@ mod tests {
         for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9)] {
             let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
             );
         }
     }
@@ -2197,9 +2201,9 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
         assert!(out.stats.branches_converted >= 1, "expected bytecode_vm switch to if-convert: {:?}", out.stats);
         assert!(verify(out.func.view()).is_ok());
         let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
@@ -2213,10 +2217,10 @@ mod tests {
         for opv in 0u128..=12 {
             for &(len_v, acc_v) in &[(1u128, 0x1234_5678u128), (14u128, 42u128)] {
                 let args = [Val::Int(opv), Val::Int(len_v), Val::Int(acc_v)];
-                let Outcome::Returned(orig) = eval::run_in(func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(orig) = must_ok(eval::run_in(func.view(), &args, 50_000, TestHeap)) else {
                     panic!("orig bytecode_vm eval failed");
                 };
-                let Outcome::Returned(conv) = eval::run_in(out.func.view(), &args, 50_000, TestHeap).unwrap() else {
+                let Outcome::Returned(conv) = must_ok(eval::run_in(out.func.view(), &args, 50_000, TestHeap)) else {
                     panic!("ifconv bytecode_vm eval failed");
                 };
                 assert_eq!(orig, conv, "bytecode_vm mismatch at op={opv}, len={len_v}");
@@ -2251,9 +2255,9 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 0);
             let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
             assert_eq!(switches, 1);
@@ -2283,9 +2287,9 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 0);
             let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
             assert_eq!(switches, 1);
@@ -2315,9 +2319,9 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 0);
             let switches = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Switch).count();
             assert_eq!(switches, 1);
@@ -2353,24 +2357,24 @@ mod tests {
             );
             for (idx, &arm) in arms.iter().enumerate() {
                 b.begin(arm);
-                let k = b.iconst(Ty::I64, (u128::try_from(idx).expect("arm index fits u128") + 1) * 10);
+                let k = b.iconst(Ty::I64, (must_ok(u128::try_from(idx)) + 1) * 10);
                 let v = b.binary(Op::Add, Flags::NONE, x, k);
                 b.jump((join, &[v]));
             }
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 1);
             assert!(verify(out.func.view()).is_ok());
             assert_eq!(out.func.view().blocks(), 1);
             for &ov in &[0u128, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, u128::from(u32::MAX)] {
                 let args = [Val::Int(ov), Val::Int(1000)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                     "dense m=8 mismatch at op={ov}",
                 );
             }
@@ -2410,17 +2414,17 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             assert_eq!(out.stats.branches_converted, 1);
             assert!(verify(out.func.view()).is_ok());
             assert_eq!(out.func.view().blocks(), 1);
             for &ov in &[0u128, 10, 41, 42, 43, wide_k, wide_k + 1, u128::from(u64::MAX)] {
                 let args = [Val::Int(ov), Val::Int(500)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                     "sparse I64 mismatch at op={ov}",
                 );
             }
@@ -2514,8 +2518,8 @@ mod tests {
             let out_val = b.binary(Op::Add, Flags::NONE, t4, next_r3);
             b.ret(&[out_val]);
 
-            let func = b.finish_checked().unwrap();
-            let out = if_convert(func.view(), 32, TestHeap).unwrap();
+            let func = must_ok(b.finish_checked());
+            let out = must_ok(if_convert(func.view(), 32, TestHeap));
             assert!(
                 out.stats.branches_converted >= 6,
                 "expected all 6 chained same-target branches converted: {:?}",
@@ -2532,8 +2536,8 @@ mod tests {
                 for &ll_v in &[0u128, 1, 7] {
                     let args = [Val::Int(raw_v), Val::Int(ll_v), Val::Int(11), Val::Int(29), Val::Int(71)];
                     assert_eq!(
-                        eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                        eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                        must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                        must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                         "DirectSelect chain mismatch at raw_off={raw_v}, ll={ll_v}",
                     );
                 }
@@ -2575,9 +2579,9 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 32, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 32, TestHeap));
             assert_eq!(out.stats.branches_converted, 1);
             assert_eq!(out.stats.reductions_canonicalized, 1);
             assert!(verify(out.func.view()).is_ok());
@@ -2587,8 +2591,8 @@ mod tests {
             for &(nv, tv) in &[(0u128, 0u128), (10, 5), (20, 0), (20, 100), (17, 7)] {
                 let args = [Val::Int(nv), Val::Int(tv)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap)),
                     "loop-latch DirectSelect mismatch at n={nv}, thresh={tv}",
                 );
             }
@@ -2631,9 +2635,9 @@ mod tests {
             let c1 = b.icmp(IntCond::Eq, x, k0);
             let s1 = b.select(Flags::NONE, c1, r0, s2);
             b.ret(&[s1]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             let v = out.func.view();
             assert!(verify(v).is_ok());
             let selects = (0..v.len()).filter(|&i| v.op(i) == Op::Select).count();
@@ -2649,14 +2653,18 @@ mod tests {
             let root_t = to_idx(at_u32(v.extra, root_at + 1));
             let root_f = to_idx(at_u32(v.extra, root_at + 2));
 
-            let root_cmp = extract_const_cmp(&v, root_cond).expect("root select cond should be x <u 2");
+            let Some(root_cmp) = extract_const_cmp(&v, root_cond) else {
+                panic!("root select cond should be x <u 2");
+            };
             assert_eq!(root_cmp.lhs, x.0);
             assert_eq!(root_cmp.pred, IntCond::Ult);
             assert_eq!(root_cmp.rhs, 2);
 
             assert_eq!(v.op(root_t), Op::Select);
             let lo_at = to_idx(at_u32(v.data, root_t));
-            let lo_cmp = extract_const_cmp(&v, at_u32(v.extra, lo_at)).expect("lo select cond should be x == 0");
+            let Some(lo_cmp) = extract_const_cmp(&v, at_u32(v.extra, lo_at)) else {
+                panic!("lo select cond should be x == 0");
+            };
             assert_eq!(lo_cmp.lhs, x.0);
             assert_eq!(lo_cmp.pred, IntCond::Eq);
             assert_eq!(lo_cmp.rhs, 0);
@@ -2665,7 +2673,9 @@ mod tests {
 
             assert_eq!(v.op(root_f), Op::Select);
             let hi_at = to_idx(at_u32(v.data, root_f));
-            let hi_cmp = extract_const_cmp(&v, at_u32(v.extra, hi_at)).expect("hi select cond should be x == 2");
+            let Some(hi_cmp) = extract_const_cmp(&v, at_u32(v.extra, hi_at)) else {
+                panic!("hi select cond should be x == 2");
+            };
             assert_eq!(hi_cmp.lhs, x.0);
             assert_eq!(hi_cmp.pred, IntCond::Eq);
             assert_eq!(hi_cmp.rhs, 2);
@@ -2675,8 +2685,8 @@ mod tests {
             for &xv in &[0u128, 1, 2, 3, 4, 100, u128::from(u64::MAX)] {
                 let args = [Val::Int(xv), Val::Int(11), Val::Int(22), Val::Int(33), Val::Int(44)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                     "balanced select mismatch at x={xv}",
                 );
             }
@@ -2716,9 +2726,9 @@ mod tests {
             let c1 = b.icmp(IntCond::Ne, x, k2);
             let s1 = b.select(Flags::NONE, c1, s2, a);
             b.ret(&[s1]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let out = if_convert(func.view(), 4, TestHeap).unwrap();
+            let out = must_ok(if_convert(func.view(), 4, TestHeap));
             let v = out.func.view();
             assert!(verify(v).is_ok());
             let selects = (0..v.len()).filter(|&i| v.op(i) == Op::Select).count();
@@ -2729,7 +2739,9 @@ mod tests {
             let root = to_idx(at_u32(v.extra, ret_at + 1));
             assert_eq!(v.op(root), Op::Select);
             let root_at = to_idx(at_u32(v.data, root));
-            let root_cmp = extract_const_cmp(&v, at_u32(v.extra, root_at)).expect("root cond should be x <u 2");
+            let Some(root_cmp) = extract_const_cmp(&v, at_u32(v.extra, root_at)) else {
+                panic!("root cond should be x <u 2");
+            };
             assert_eq!(root_cmp.lhs, x.0);
             assert_eq!(root_cmp.pred, IntCond::Ult);
             assert_eq!(root_cmp.rhs, 2);
@@ -2737,8 +2749,8 @@ mod tests {
             for &xv in &[0u128, 1, 2, 3, 4, 100, u128::from(u64::MAX)] {
                 let args = [Val::Int(xv), Val::Int(11), Val::Int(22), Val::Int(33), Val::Int(44)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                     "inverted dual balanced select mismatch at x={xv}",
                 );
             }
@@ -2779,9 +2791,9 @@ mod tests {
         let c1 = b.icmp(IntCond::Eq, x, k3);
         let s1 = b.select(Flags::NONE, c1, a, s2);
         b.ret(&[s1]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 4, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 4, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         let selects = (0..v.len()).filter(|&i| v.op(i) == Op::Select).count();
@@ -2792,7 +2804,9 @@ mod tests {
         let root = to_idx(at_u32(v.extra, ret_at + 1));
         assert_eq!(v.op(root), Op::Select);
         let root_at = to_idx(at_u32(v.data, root));
-        let root_cmp = extract_const_cmp(&v, at_u32(v.extra, root_at)).expect("root cond should stay x == 3");
+        let Some(root_cmp) = extract_const_cmp(&v, at_u32(v.extra, root_at)) else {
+            panic!("root cond should stay x == 3");
+        };
         assert_eq!(root_cmp.lhs, x.0);
         assert_eq!(root_cmp.pred, IntCond::Eq);
         assert_eq!(root_cmp.rhs, 3);
@@ -2801,7 +2815,9 @@ mod tests {
         let mid = to_idx(at_u32(v.extra, root_at + 2));
         assert_eq!(v.op(mid), Op::Select);
         let mid_at = to_idx(at_u32(v.data, mid));
-        let mid_cmp = extract_const_cmp(&v, at_u32(v.extra, mid_at)).expect("mid cond should stay x == 2");
+        let Some(mid_cmp) = extract_const_cmp(&v, at_u32(v.extra, mid_at)) else {
+            panic!("mid cond should stay x == 2");
+        };
         assert_eq!(mid_cmp.lhs, x.0);
         assert_eq!(mid_cmp.pred, IntCond::Eq);
         assert_eq!(mid_cmp.rhs, 2);
@@ -2810,7 +2826,9 @@ mod tests {
         let inner = to_idx(at_u32(v.extra, mid_at + 2));
         assert_eq!(v.op(inner), Op::Select);
         let inner_at = to_idx(at_u32(v.data, inner));
-        let inner_cmp = extract_const_cmp(&v, at_u32(v.extra, inner_at)).expect("inner cond should stay x <u 2");
+        let Some(inner_cmp) = extract_const_cmp(&v, at_u32(v.extra, inner_at)) else {
+            panic!("inner cond should stay x <u 2");
+        };
         assert_eq!(inner_cmp.lhs, x.0);
         assert_eq!(inner_cmp.pred, IntCond::Ult);
         assert_eq!(inner_cmp.rhs, 2);
@@ -2820,8 +2838,8 @@ mod tests {
         for &xv in &[0u128, 1, 2, 3, 4, 100] {
             let args = [Val::Int(xv), Val::Int(11), Val::Int(22), Val::Int(33), Val::Int(44)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "unchanged select chain mismatch at x={xv}",
             );
         }
@@ -2899,8 +2917,8 @@ mod tests {
         let res = b.binary(Op::Add, Flags::NONE, x1, nr3);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
-        let out = if_convert(func.view(), 16, TestHeap).unwrap();
+        let func = must_ok(b.finish_checked());
+        let out = must_ok(if_convert(func.view(), 16, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 3, "expected all 3 ladder branches converted");
@@ -2913,8 +2931,8 @@ mod tests {
         for &off_v in &[10u128, 20, 30, 99, 0] {
             let args = [Val::Int(off_v), Val::Int(10), Val::Int(20), Val::Int(30)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "repcode ladder mismatch at off={off_v}",
             );
         }
@@ -2997,11 +3015,11 @@ mod tests {
         let res = b.binary(Op::Add, Flags::NONE, x2, nr3);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         // After collapsing the inner 2 tiers, verify `t_arm` has 0 non-const ops + 2 consts
         // and the outer `else` arm has 10 non-const ops + 6 consts (16 raw ops).
-        let mid = if_convert(func.view(), 2, TestHeap).unwrap();
+        let mid = must_ok(if_convert(func.view(), 2, TestHeap));
         let mv = mid.func.view();
         assert!(verify(mv).is_ok());
         assert_eq!(mid.stats.branches_converted, 2);
@@ -3025,7 +3043,7 @@ mod tests {
         assert_eq!(count_arm(2), (10, 6), "outer else arm should have 10 non-const ops + 6 consts");
 
         // Full if-conversion collapses all 3 tiers into 1 block with 0 `Op::Br`.
-        let out = if_convert(func.view(), 16, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 16, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 3, "expected all 3 repcode branches converted");
@@ -3046,8 +3064,8 @@ mod tests {
         ] {
             let args = [Val::Int(off_v), Val::Int(r1_v), Val::Int(r2_v), Val::Int(r3_v)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "3-tier repcode mismatch at off={off_v}, reps=({r1_v}, {r2_v}, {r3_v})",
             );
         }
@@ -3092,7 +3110,7 @@ mod tests {
         b.begin(join);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -3101,7 +3119,7 @@ mod tests {
 
         // 98/2 predictable guard on Apple M5 stays a branch so TAGE predicts it at 0 speculative cycles.
         let taken_hi = [980u16, u16::MAX, u16::MAX, u16::MAX];
-        let out_hi = if_convert_with_opts(
+        let out_hi = must_ok(if_convert_with_opts(
             func.view(),
             IfConvOpts {
                 max_rounds: 8,
@@ -3109,8 +3127,7 @@ mod tests {
                 profile: BranchProfile { taken_permille_by_block: &taken_hi },
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         let v_hi = out_hi.func.view();
         assert!(verify(v_hi).is_ok());
         assert_eq!(out_hi.stats.branches_converted, 0);
@@ -3120,7 +3137,7 @@ mod tests {
 
         // Symmetric 2/98 predictable guard on Graviton 5 also stays a branch.
         let taken_lo = [20u16, u16::MAX, u16::MAX, u16::MAX];
-        let out_lo = if_convert_with_opts(
+        let out_lo = must_ok(if_convert_with_opts(
             func.view(),
             IfConvOpts {
                 max_rounds: 8,
@@ -3128,8 +3145,7 @@ mod tests {
                 profile: BranchProfile { taken_permille_by_block: &taken_lo },
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         let v_lo = out_lo.func.view();
         assert!(verify(v_lo).is_ok());
         assert_eq!(out_lo.stats.branches_converted, 0);
@@ -3139,9 +3155,9 @@ mod tests {
 
         for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9)] {
             let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
-            let orig = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap();
-            assert_eq!(orig, eval::run_in(v_hi, &args, 10_000, TestHeap).unwrap());
-            assert_eq!(orig, eval::run_in(v_lo, &args, 10_000, TestHeap).unwrap());
+            let orig = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap));
+            assert_eq!(orig, must_ok(eval::run_in(v_hi, &args, 10_000, TestHeap)));
+            assert_eq!(orig, must_ok(eval::run_in(v_lo, &args, 10_000, TestHeap)));
         }
     }
 
@@ -3149,7 +3165,7 @@ mod tests {
     fn pgo_unpredictable_diamond_converts_branchless() {
         let func = build_six_op_diamond();
         let taken = [500u16, u16::MAX, u16::MAX, u16::MAX];
-        let out = if_convert_with_opts(
+        let out = must_ok(if_convert_with_opts(
             func.view(),
             IfConvOpts {
                 max_rounds: 8,
@@ -3157,8 +3173,7 @@ mod tests {
                 profile: BranchProfile { taken_permille_by_block: &taken },
             },
             TestHeap,
-        )
-        .unwrap();
+        ));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 1);
@@ -3172,8 +3187,8 @@ mod tests {
         for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9), (0, 1, 99), (100, 50, 17)] {
             let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
             assert_eq!(
-                eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 "pgo unpredictable diamond mismatch at ({xv}, {yv}, {zv})",
             );
         }
@@ -3230,13 +3245,13 @@ mod tests {
             b.begin(join);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
-            let static_out = if_convert(func.view(), 8, TestHeap).unwrap();
+            let static_out = must_ok(if_convert(func.view(), 8, TestHeap));
             assert_eq!(static_out.stats.branches_converted, 0);
 
             let taken = [500u16, u16::MAX, u16::MAX, u16::MAX];
-            let pgo_out = if_convert_with_opts(
+            let pgo_out = must_ok(if_convert_with_opts(
                 func.view(),
                 IfConvOpts {
                     max_rounds: 8,
@@ -3244,8 +3259,7 @@ mod tests {
                     profile: BranchProfile { taken_permille_by_block: &taken },
                 },
                 TestHeap,
-            )
-            .unwrap();
+            ));
             let v = pgo_out.func.view();
             assert!(verify(v).is_ok());
             assert_eq!(pgo_out.stats.branches_converted, 1);
@@ -3255,8 +3269,8 @@ mod tests {
             for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 9)] {
                 let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 );
             }
         }
@@ -3317,10 +3331,10 @@ mod tests {
             b.begin(exit);
             let res = b.param(Ty::I64);
             b.ret(&[res]);
-            let func = b.finish_checked().unwrap();
+            let func = must_ok(b.finish_checked());
 
             let taken = [500u16, u16::MAX, u16::MAX, 980, u16::MAX, u16::MAX, u16::MAX];
-            let out = if_convert_with_opts(
+            let out = must_ok(if_convert_with_opts(
                 func.view(),
                 IfConvOpts {
                     max_rounds: 8,
@@ -3328,8 +3342,7 @@ mod tests {
                     profile: BranchProfile { taken_permille_by_block: &taken },
                 },
                 TestHeap,
-            )
-            .unwrap();
+            ));
             let v = out.func.view();
             assert!(verify(v).is_ok());
             assert_eq!(out.stats.branches_converted, 1);
@@ -3340,8 +3353,8 @@ mod tests {
             for &(xv, yv, zv) in &[(1u128, 5u128, 3u128), (10, 2, 4), (7, 7, 1000)] {
                 let args = [Val::Int(xv), Val::Int(yv), Val::Int(zv)];
                 assert_eq!(
-                    eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap(),
-                    eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap)),
+                    must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                 );
             }
         }
@@ -3374,9 +3387,9 @@ mod tests {
         let r = b.param(Ty::PTR);
         let out_b = b.load(Ty::I8, Flags::NONE, r, 0, MemAttrs::aligned(0));
         b.ret(&[out_b]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 1);
@@ -3391,8 +3404,8 @@ mod tests {
         }
 
         for &nv in &[0u128, 3, 9, 100] {
-            let orig = eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap();
-            let after = eval::run_in(v, &[Val::Int(nv)], 10_000, TestHeap).unwrap();
+            let orig = must_ok(eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap));
+            let after = must_ok(eval::run_in(v, &[Val::Int(nv)], 10_000, TestHeap));
             assert_eq!(orig, after, "mismatch at n={nv}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]),
@@ -3432,9 +3445,9 @@ mod tests {
         b.begin(join);
         let res = b.param(Ty::I32);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let out = must_ok(if_convert(func.view(), 8, TestHeap));
         let v = out.func.view();
         assert!(verify(v).is_ok());
         assert_eq!(out.stats.branches_converted, 1);
@@ -3456,8 +3469,8 @@ mod tests {
         ];
         for &(cv, xv) in cases {
             let args = [Val::Int(cv), Val::Int(xv)];
-            let orig = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap();
-            let after = eval::run_in(v, &args, 10_000, TestHeap).unwrap();
+            let orig = must_ok(eval::run_in(func.view(), &args, 10_000, TestHeap));
+            let after = must_ok(eval::run_in(v, &args, 10_000, TestHeap));
             assert_eq!(orig, after, "mismatch at cond={cv} x={xv}");
             assert!(
                 matches!(after, Outcome::Returned(_)),

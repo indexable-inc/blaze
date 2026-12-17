@@ -1394,12 +1394,15 @@ mod tests {
     use blaze_own::testing::TestHeap;
     use core::cell::Cell;
 
-    use super::*;
+    use super::{
+        CertifiedParamProof, ParamProof, ProveOpts, ProveVerdict, apply_semantic_proofs, to_idx,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_ok_msg, must_some_msg};
     use crate::{
-        Flags,
+        Block, Flags, Func, IntCond, Op, Ty, View,
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Bodies, BodyId, Outcome, Val},
-        func::{BlockKind, Conv, RefId, RefKind},
+        func::{BlockKind, Conv, ParamKind, RefId, RefKind},
     };
 
     #[test]
@@ -1487,13 +1490,13 @@ mod tests {
         b.begin(arm_def);
         b.trap(3);
 
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let proofs = [
             ParamProof { param_idx: 0, non_zero: true, range: None, no_alias: false },
             ParamProof { param_idx: 1, non_zero: false, range: Some((0, 3)), no_alias: false },
         ];
-        let out = apply_semantic_proofs(func.view(), &proofs, |_| false, TestHeap).unwrap();
+        let out = must_ok(apply_semantic_proofs(func.view(), &proofs, |_| false, TestHeap));
 
         assert_eq!(out.stats.nonzero_guards_elided, 1, "NonZero guard must be elided");
         assert_eq!(out.stats.range_checks_elided, 1, "enum range check must be elided");
@@ -1506,7 +1509,7 @@ mod tests {
         );
 
         // Verify the surviving `Op::Switch`'s default points to a `BlockKind::Cold` `Unreachable`-only block.
-        let sw_inst = (0..ov.len()).find(|&i| ov.op(i) == Op::Switch).expect("switch remains");
+        let sw_inst = must_some_msg((0..ov.len()).find(|&i| ov.op(i) == Op::Switch), "switch remains");
         let def_blk = ov.extra[to_idx(ov.data[sw_inst]) + 1];
         assert_eq!(ov.block_kind(Block(def_blk)), BlockKind::Cold);
         let def_range = ov.block(Block(def_blk));
@@ -1517,12 +1520,14 @@ mod tests {
         for &nz_v in &[1u128, 2, 4, 5, 10, 25] {
             for tag_v in 0u128..=3 {
                 let Outcome::Returned(orig) =
-                    eval::run_in(func.view(), &[Val::Int(nz_v), Val::Int(tag_v)], 10_000, TestHeap).unwrap()
+                    must_ok(
+                        eval::run_in(func.view(), &[Val::Int(nz_v), Val::Int(tag_v)], 10_000, TestHeap),
+                    )
                 else {
                     panic!("orig did not return");
                 };
                 let Outcome::Returned(opt) =
-                    eval::run_in(ov, &[Val::Int(nz_v), Val::Int(tag_v)], 10_000, TestHeap).unwrap()
+                    must_ok(eval::run_in(ov, &[Val::Int(nz_v), Val::Int(tag_v)], 10_000, TestHeap))
                 else {
                     panic!("opt did not return");
                 };
@@ -1549,8 +1554,8 @@ mod tests {
         let after = b.call(Flags::NONE, reader, read_sig, &[p]);
         let delta = b.binary(Op::Sub, Flags::NONE, after, before);
         b.ret(&[delta]);
-        let caller = b.finish_checked().unwrap();
-        let out = apply_semantic_proofs(caller.view(), &[], |_| true, TestHeap).unwrap();
+        let caller = must_ok(b.finish_checked());
+        let out = must_ok(apply_semantic_proofs(caller.view(), &[], |_| true, TestHeap));
         assert_eq!(out.stats.pure_calls_deduped, 0);
     }
 
@@ -1571,7 +1576,7 @@ mod tests {
         let mul = fb.binary(Op::Mul, Flags::NONE, fx, k3);
         let res = fb.binary(Op::Add, Flags::NONE, mul, k7);
         fb.ret(&[res]);
-        let pure_f = fb.finish_checked().unwrap();
+        let pure_f = must_ok(fb.finish_checked());
 
         // Caller `caller(x: i64, n: i64) -> i64` (rotated loop with preheader guard `0 < n`):
         //   let mut acc = 0;
@@ -1623,15 +1628,15 @@ mod tests {
         let out_acc = cb.param(Ty::I64);
         cb.ret(&[out_acc]);
 
-        let caller = cb.finish_checked().unwrap();
+        let caller = must_ok(cb.finish_checked());
 
-        let out = apply_semantic_proofs(caller.view(), &[], |r| r == f_ref.0, TestHeap).unwrap();
+        let out = must_ok(apply_semantic_proofs(caller.view(), &[], |r| r == f_ref.0, TestHeap));
         assert_eq!(out.stats.pure_calls_deduped, 1, "duplicate pure call must be deduped by GVN");
         assert_eq!(out.stats.pure_calls_hoisted, 1, "loop-invariant pure call must be hoisted to preheader");
 
         let ov = out.func.view();
         let mut calls = (0..ov.len()).filter(|&k| ov.op(k) == Op::Call);
-        let call = calls.next().expect("one pure call must remain");
+        let call = must_some_msg(calls.next(), "one pure call must remain");
         assert_eq!(calls.next(), None, "exactly one pure call must remain");
         assert!(ov.block(Block(1)).contains(&call), "surviving pure call must be hoisted into preheader");
 
@@ -1654,8 +1659,9 @@ mod tests {
         for &(xv, nv) in &[(10u128, 0u128), (10, 5), (4, 8), (0, 3), (7, 1)] {
             let orig_bodies = CountingBodies { pure_f: &pure_f, calls: Cell::new(0) };
             let Outcome::Returned(orig_ret) =
-                eval::run_calls_in(caller.view(), ROOT, &[Val::Int(xv), Val::Int(nv)], 100_000, &orig_bodies, TestHeap)
-                    .unwrap()
+                must_ok(
+                    eval::run_calls_in(caller.view(), ROOT, &[Val::Int(xv), Val::Int(nv)], 100_000, &orig_bodies, TestHeap),
+                )
             else {
                 panic!("orig did not return");
             };
@@ -1663,8 +1669,9 @@ mod tests {
 
             let opt_bodies = CountingBodies { pure_f: &pure_f, calls: Cell::new(0) };
             let Outcome::Returned(opt_ret) =
-                eval::run_calls_in(ov, ROOT, &[Val::Int(xv), Val::Int(nv)], 100_000, &opt_bodies, TestHeap)
-                    .unwrap()
+                must_ok(
+                    eval::run_calls_in(ov, ROOT, &[Val::Int(xv), Val::Int(nv)], 100_000, &opt_bodies, TestHeap),
+                )
             else {
                 panic!("opt did not return");
             };
@@ -1708,13 +1715,15 @@ mod tests {
         constrained.add_requires(ge_one);
         constrained.set_body(x);
 
-        let certified = CertifiedParamProof::certify_non_zero(
-            &constrained,
-            0,
-            ProveOpts::default_fast(),
-            cert_alloc,
-        )
-        .expect("KernelEnv must prove requires x >= 1 => NonZero(x)");
+        let certified = must_ok_msg(
+            CertifiedParamProof::certify_non_zero(
+                &constrained,
+                0,
+                ProveOpts::default_fast(),
+                cert_alloc,
+            ),
+            "KernelEnv must prove requires x >= 1 => NonZero(x)",
+        );
         assert!(certified.param_proof().non_zero);
         assert!(certified.certificate().round_trip_verified);
         for ax in certified.certificate().axioms().iter() {
@@ -1740,10 +1749,10 @@ mod tests {
         let k100 = b.iconst(Ty::I64, 100);
         let q = b.binary(Op::Udiv, Flags::NONE, k100, nz);
         b.ret(&[q]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let raw_proofs = [certified.param_proof()];
-        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let out = must_ok(apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap));
         let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
             "semproof",
             func.view(),
@@ -1800,15 +1809,17 @@ mod tests {
         );
 
         // Positive proof: `InRange { lo: 0, hi: 3 }`.
-        let certified = CertifiedParamProof::certify_range(
-            &cic,
-            0,
-            0,
-            3,
-            ProveOpts::default_fast(),
-            cert_alloc,
-        )
-        .expect("KernelEnv must prove requires tag <= 3 => InRange(0..=3)");
+        let certified = must_ok_msg(
+            CertifiedParamProof::certify_range(
+                &cic,
+                0,
+                0,
+                3,
+                ProveOpts::default_fast(),
+                cert_alloc,
+            ),
+            "KernelEnv must prove requires tag <= 3 => InRange(0..=3)",
+        );
         assert_eq!(certified.param_proof().range, Some((0, 3)));
 
         // Build LIR: `if tag > 3 { unreachable; } return tag + 1;`
@@ -1827,10 +1838,10 @@ mod tests {
         let k1 = b.iconst(Ty::I64, 1);
         let res = b.binary(Op::Add, Flags::NONE, t, k1);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let raw_proofs = [certified.param_proof()];
-        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let out = must_ok(apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap));
         let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
             "semproof",
             func.view(),
@@ -1870,16 +1881,18 @@ mod tests {
         let is_odd = bv.cmp(BvCmp::Eq, lsb, one);
         bv.add_assume(is_odd);
 
-        let (certified, verified) = with alloc = cert_alloc {
-            CertifiedParamProof::certify_non_zero_from_bv(
-                "odd_u32_nonzero",
-                0,
-                x,
-                &mut bv,
-                BvOpts::default_fast(),
-            )
-        }
-        .expect("BV-LRAT + BLAZE-PCC-V1 must certify `(x & 1) == 1 => x != 0`");
+        let (certified, verified) = must_ok_msg(
+            with alloc = cert_alloc {
+                CertifiedParamProof::certify_non_zero_from_bv(
+                    "odd_u32_nonzero",
+                    0,
+                    x,
+                    &mut bv,
+                    BvOpts::default_fast(),
+                )
+            },
+            "BV-LRAT + BLAZE-PCC-V1 must certify `(x & 1) == 1 => x != 0`",
+        );
 
         assert_eq!(verified.item(), "odd_u32_nonzero");
         assert_eq!(verified.kind(), CertKind::BitVecLrat);
@@ -1907,10 +1920,10 @@ mod tests {
         let k100 = b.iconst(Ty::I32, 100);
         let q = b.binary(Op::Udiv, Flags::NONE, k100, px);
         b.ret(&[q]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let raw_proofs = [certified.param_proof()];
-        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let out = must_ok(apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap));
         let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
             "semproof",
             func.view(),
@@ -1934,12 +1947,12 @@ mod tests {
 
         for &odd_v in &[1u128, 3, 5, 7, 99, 101] {
             let Outcome::Returned(orig) =
-                eval::run_in(func.view(), &[Val::Int(odd_v)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &[Val::Int(odd_v)], 10_000, TestHeap))
             else {
                 panic!("orig did not return for x={odd_v}");
             };
             let Outcome::Returned(opt) =
-                eval::run_in(ov, &[Val::Int(odd_v)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(ov, &[Val::Int(odd_v)], 10_000, TestHeap))
             else {
                 panic!("opt did not return for x={odd_v}");
             };
@@ -1974,7 +1987,9 @@ mod tests {
                 BvOpts::default_fast(),
             )
         };
-        let err = false_nz.expect_err("even precondition `(x & 1) == 0` must reject NonZero");
+        let Err(err) = false_nz else {
+            panic!("even precondition `(x & 1) == 0` must reject NonZero");
+        };
         assert!(
             err.as_str().contains("refuted") && err.as_str().contains("x:bv32=0"),
             "expected counterexample x:bv32=0 in error, got `{}`",
@@ -2028,19 +2043,21 @@ mod tests {
         let in_bounds = bv_range.pred_and(ge10, le200);
         bv_range.add_assume(in_bounds);
 
-        let (certified, verified) = with alloc = cert_alloc {
-            CertifiedParamProof::certify_range_from_bv(
-                "u32_range_10_200",
-                0,
-                xr,
-                10,
-                200,
-                false,
-                &mut bv_range,
-                BvOpts::default_fast(),
-            )
-        }
-        .expect("BV-LRAT + BLAZE-PCC-V1 must certify `10 <= x <= 200`");
+        let (certified, verified) = must_ok_msg(
+            with alloc = cert_alloc {
+                CertifiedParamProof::certify_range_from_bv(
+                    "u32_range_10_200",
+                    0,
+                    xr,
+                    10,
+                    200,
+                    false,
+                    &mut bv_range,
+                    BvOpts::default_fast(),
+                )
+            },
+            "BV-LRAT + BLAZE-PCC-V1 must certify `10 <= x <= 200`",
+        );
 
         assert_eq!(verified.item(), "u32_range_10_200");
         assert_eq!(verified.kind(), CertKind::BitVecLrat);
@@ -2075,10 +2092,10 @@ mod tests {
         let c1 = b.iconst(Ty::I32, 1);
         let res = b.binary(Op::Add, Flags::NONE, px, c1);
         b.ret(&[res]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
         let raw_proofs = [certified.param_proof()];
-        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let out = must_ok(apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap));
         let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
             "semproof",
             func.view(),
@@ -2102,12 +2119,12 @@ mod tests {
 
         for &v in &[10u128, 42, 100, 200] {
             let Outcome::Returned(orig) =
-                eval::run_in(func.view(), &[Val::Int(v)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(func.view(), &[Val::Int(v)], 10_000, TestHeap))
             else {
                 panic!("orig did not return for x={v}");
             };
             let Outcome::Returned(opt) =
-                eval::run_in(ov, &[Val::Int(v)], 10_000, TestHeap).unwrap()
+                must_ok(eval::run_in(ov, &[Val::Int(v)], 10_000, TestHeap))
             else {
                 panic!("opt did not return for x={v}");
             };
@@ -2124,19 +2141,21 @@ mod tests {
         let s_in = bv_signed.pred_and(sge, sle);
         bv_signed.add_assume(s_in);
 
-        let (cert_s, ver_s) = with alloc = cert_alloc {
-            CertifiedParamProof::certify_range_from_bv(
-                "i32_signed_range_1_100",
-                0,
-                xs,
-                1,
-                100,
-                true,
-                &mut bv_signed,
-                BvOpts::default_fast(),
-            )
-        }
-        .expect("BV-LRAT + BLAZE-PCC-V1 must certify signed `1 <= x <= 100`");
+        let (cert_s, ver_s) = must_ok_msg(
+            with alloc = cert_alloc {
+                CertifiedParamProof::certify_range_from_bv(
+                    "i32_signed_range_1_100",
+                    0,
+                    xs,
+                    1,
+                    100,
+                    true,
+                    &mut bv_signed,
+                    BvOpts::default_fast(),
+                )
+            },
+            "BV-LRAT + BLAZE-PCC-V1 must certify signed `1 <= x <= 100`",
+        );
         assert!(ver_s.checked_steps() > 0);
         assert_eq!(cert_s.param_proof().range, Some((1, 100)));
     }

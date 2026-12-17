@@ -3,6 +3,14 @@
 
 use crate::{ARM64, Emitted, Live, LoopHeader, Place, Reg, RegSet, TierError, TierName};
 
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected success, got {error:?}"),
+    }
+}
+
 #[test]
 fn feature_union_requires_the_same_architecture() {
     let arm = crate::Features::empty(crate::Arch::Arm64);
@@ -49,8 +57,8 @@ fn target_indices_stop_before_both_local_references() {
     use blaze_code::record::{OWN_CODE, OWN_RELRO};
     use crate::record::{FormError, checked_target_count};
 
-    assert_eq!(checked_target_count(usize::try_from(OWN_RELRO).unwrap()), Ok(OWN_RELRO));
-    assert_eq!(checked_target_count(usize::try_from(OWN_CODE).unwrap()), Err(FormError::TooLarge { what: "targets" }));
+    assert_eq!(checked_target_count(must_ok(usize::try_from(OWN_RELRO))), Ok(OWN_RELRO));
+    assert_eq!(checked_target_count(must_ok(usize::try_from(OWN_CODE))), Err(FormError::TooLarge { what: "targets" }));
 }
 
 #[test]
@@ -67,10 +75,10 @@ fn outside_names_share_text_across_bindings_and_revalidate_public_rows() {
     }
     assert_eq!(out.names.len(), names.len());
     assert_eq!(out.text.len(), names.len());
-    out.names.pop().unwrap();
+    assert!(out.names.pop().is_some());
     out.outside("i");
     assert_eq!(out.names.len(), names.len());
-    let sealed = crate::record::seal(out).unwrap();
+    let sealed = must_ok(crate::record::seal(out));
     assert_eq!(sealed.record().text.len(), names.len());
     assert_eq!(sealed.record().targets.len(), 2 * names.len());
 }

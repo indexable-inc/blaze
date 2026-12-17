@@ -752,7 +752,10 @@ impl Facts<'_, '_> {
 
 #[inline]
 fn at<T: Copy>(slice: &[T], i: usize, default: T) -> T {
-    slice.get(i).copied().unwrap_or(default)
+    match slice.get(i) {
+        Some(&value) => value,
+        None => default,
+    }
 }
 
 struct ParamMeet {
@@ -1217,6 +1220,7 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::propagate_counted;
+    use crate::simplify::must_ok;
     use crate::{
         Block, BlockKind, Flags, Func, IntCond, Op, Ty, Value,
         builder::{Builder, Full, Param, Variadic},
@@ -1247,8 +1251,8 @@ mod tests {
         b.ret(&[sum, selected]);
         b.begin(cancel);
         b.cancelled();
-        let input = b.finish_checked().unwrap();
-        let (out, _) = propagate_counted(input.view(), TestHeap).unwrap();
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
         let view = out.view();
         let results = view.operands(view.terminator(resume)).values();
         assert_eq!(results.get(0), sum);
@@ -1271,7 +1275,7 @@ mod tests {
         }
         let mut cases: [(u128, (Block, &[Value])); 255] = [(0, (merge, &[])); 255];
         for (i, case) in cases.iter_mut().enumerate() {
-            *case = (u128::try_from(i).unwrap(), (merge, &args[i + 1]));
+            *case = (must_ok(u128::try_from(i)), (merge, &args[i + 1]));
         }
         // All edges participate in the meet before terminator folding.
         b.switch(zero, (merge, &args[0]), &cases);
@@ -1279,8 +1283,8 @@ mod tests {
         let p = b.param(Ty::I32);
         let doubled = b.binary(Op::Add, Flags::NONE, p, p);
         b.ret(&[doubled]);
-        let input = b.finish_checked().unwrap();
-        let (out, work) = propagate_counted(input.view(), TestHeap).unwrap();
+        let input = must_ok(b.finish_checked());
+        let (out, work) = must_ok(propagate_counted(input.view(), TestHeap));
         let view = out.view();
         let result = view.operands(view.terminator(merge)).values().get(0);
         assert_eq!(view.op(result.index()), Op::Iconst);
@@ -1315,8 +1319,8 @@ mod tests {
         b.begin(producer);
         let n = b.iconst(Ty::I32, 41);
         b.jump((next, &[n]));
-        let input = b.finish_checked().unwrap();
-        let (out, work) = propagate_counted(input.view(), TestHeap).unwrap();
+        let input = must_ok(b.finish_checked());
+        let (out, work) = must_ok(propagate_counted(input.view(), TestHeap));
         let view = out.view();
         let result = view.operands(view.terminator(Block(1))).values().get(0);
         assert_eq!(view.op(result.index()), Op::Iconst);
@@ -1355,8 +1359,8 @@ mod tests {
         let equal = b.icmp(IntCond::Eq, joined, same);
         let result = b.select(Flags::NONE, equal, joined, y);
         b.ret(&[result]);
-        let input = b.finish_checked().unwrap();
-        let (out, _) = propagate_counted(input.view(), TestHeap).unwrap();
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
         let view = out.view();
         assert_eq!(view.operands(view.terminator(merge)).values().get(0), x);
         assert_eq!(view.op(equal.index()), Op::Iconst);
@@ -1394,8 +1398,8 @@ mod tests {
         b.jump((header, &[v]));
         b.begin(exit);
         b.ret(&[p]);
-        let input = b.finish_checked().unwrap();
-        let (out, _) = propagate_counted(input.view(), TestHeap).unwrap();
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
         let view = out.view();
         assert_eq!(view.operands(view.terminator(exit)).values().get(0), x);
     }
@@ -1415,15 +1419,15 @@ mod tests {
         }
         let mut cases: [(u128, (Block, &[Value])); 255] = [(0, (merge, &[])); 255];
         for (i, case) in cases.iter_mut().enumerate() {
-            *case = (u128::try_from(i).unwrap(), (merge, &args[i]));
+            *case = (must_ok(u128::try_from(i)), (merge, &args[i]));
         }
         b.switch(key, (merge, &args[255]), &cases);
         b.begin(merge);
         let p = b.param(Ty::I32);
         let doubled = b.binary(Op::Add, Flags::NONE, p, p);
         b.ret(&[doubled]);
-        let input = b.finish_checked().unwrap();
-        let (out, _) = propagate_counted(input.view(), TestHeap).unwrap();
+        let input = must_ok(b.finish_checked());
+        let (out, _) = must_ok(propagate_counted(input.view(), TestHeap));
         let view = out.view();
         let result = view.operands(view.terminator(merge)).values().get(0);
         assert_eq!(view.op(result.index()), Op::Iconst);
@@ -1456,13 +1460,13 @@ mod tests {
             move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
         );
         for (i, &cb) in case_blks.iter().enumerate() {
-            with alloc = wave_alloc { cases.push((u128::try_from(i).unwrap_or(0), (cb, &[][..]))) };
+            with alloc = wave_alloc { cases.push((must_ok(u128::try_from(i)), (cb, &[][..]))) };
         }
         b.switch(scrut, (default_blk, &[]), &cases);
 
         for (i, &cb) in case_blks.iter().enumerate() {
             b.begin(cb);
-            let ci = b.iconst(Ty::I32, u128::try_from(i).unwrap_or(0));
+            let ci = b.iconst(Ty::I32, must_ok(u128::try_from(i)));
             let eq = b.icmp(IntCond::Eq, scrut, ci);
             let picked = b.select(Flags::NONE, eq, c1, c2);
             b.jump((merge, &[picked]));
@@ -1586,7 +1590,7 @@ mod tests {
             work_sw256 <= work_sw64.saturating_mul(6),
             "prop 256-way switch grew superlinearly: work_sw64={work_sw64}, work_sw256={work_sw256}"
         );
-        let sw256_insts = u64::try_from(sw256.view().len()).unwrap_or(1);
+        let sw256_insts = must_ok(u64::try_from(sw256.view().len()));
         assert!(
             work_sw256 <= sw256_insts.saturating_mul(64),
             "prop 256-way switch exceeded linear budget: work_sw256={work_sw256}, insts={sw256_insts}"
@@ -1615,7 +1619,7 @@ mod tests {
             work_d256 <= work_d64.saturating_mul(6),
             "prop deep diamond grew superlinearly: work_d64={work_d64}, work_d256={work_d256}"
         );
-        let d256_insts = u64::try_from(d256.view().len()).unwrap_or(1);
+        let d256_insts = must_ok(u64::try_from(d256.view().len()));
         assert!(
             work_d256 <= d256_insts.saturating_mul(64),
             "prop deep diamond exceeded linear budget: work_d256={work_d256}, insts={d256_insts}"

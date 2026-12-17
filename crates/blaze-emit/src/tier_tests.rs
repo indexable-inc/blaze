@@ -14,6 +14,7 @@
 //! The ladder's rungs are not here: blaze-ladder exposes no rung's LIR, and it depends on this
 //! crate (a dev-dependency on it would be a cycle).
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use core::cell::RefCell;
 
 use blaze_code::image::ImageError;
@@ -72,7 +73,7 @@ fn host_arm64() -> Machine {
 }
 
 fn emit_fast<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, RecordEmitError> {
-    let verified = blaze_lir::verify(func).expect("the harness's function is LIR");
+    let verified = must_ok_msg(blaze_lir::verify(func), "the harness's function is LIR");
     emit_opt_record_with_profile(verified, names, &names.routines(), machine, EmitProfile::Fast, &[], alloc)
         .map(|(record, _, _)| record)
 }
@@ -124,8 +125,8 @@ fn carve_poll_page(data: &mut [u8]) -> (u64, &mut [u8]) {
 }
 
 fn import_word_offset(skip: usize, relro_len: usize) -> usize {
-    let padded = crate::scalar::ceil_usize(relro_len, 8).checked_mul(8).expect("aligned relro fits");
-    skip.checked_add(padded).expect("import word offset fits")
+    let padded = must_some_msg(crate::scalar::ceil_usize(relro_len, 8).checked_mul(8), "aligned relro fits");
+    must_some_msg(skip.checked_add(padded), "import word offset fits")
 }
 
 /// `e` sealed, encoded, read back and placed by the one new placer into executable memory: its
@@ -140,15 +141,14 @@ fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
     let align = 1usize << view.relro_align();
     let symbol = Symbol::of_name("blaze-emit tier_tests: the function under test");
     let mut done: Result<(), PlaceError> = Ok(());
-    let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align, |code, data| {
+    let exec = must_ok_msg(Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align, |code, data| {
         let (page, rest) = carve_poll_page(data);
         let skip = (align - rest.as_ptr().addr() % align) % align;
         let relro = &mut rest[skip..skip + relro_len];
         let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = PollOnly { page };
         done = place(&view, symbol, at, &mut words, code, relro);
-    })
-    .expect("the code maps");
+    }), "the code maps");
     done.map_err(|error| Broke::Oracle(format!("the {name} tier's record does not place: {error}")))?;
     Ok(exec)
 }
@@ -275,7 +275,7 @@ fn reason_text(args: core::fmt::Arguments<'_>) -> String {
     let mut text = blaze_own::LinearGuard::new(String::new(), |text| {
         with alloc = Alloc::global() { text.free(); }
     });
-    core::fmt::write(&mut ReasonWriter { text: &mut text, alloc: Alloc::global() }, args).expect("format reason");
+    must_ok_msg(core::fmt::write(&mut ReasonWriter { text: &mut text, alloc: Alloc::global() }, args), "format reason");
     blaze_own::LinearGuard::dismiss(text)
 }
 
@@ -323,7 +323,7 @@ fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<GuardedTally>) -> 
     let mut regs = [0u64; 4];
     for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
         let Val::Int(bits) = *arg else { return Err(Broke::Harness("a pointer argument".to_owned())) };
-        let width = view.ty(Value(u32::try_from(inst).unwrap())).bits(64);
+        let width = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
         regs[at] = low_u64(bits) | (garbage & !mask(width));
     }
     for row in TIERS.iter() {
@@ -424,7 +424,7 @@ fn sum_agrees_in_every_tier() {
 fn fast_emits_x86_64_record() {
     let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
     let func = sum_func();
-    let emitted = emit_fast(func.view(), &Nameless, machine, Alloc::global()).unwrap();
+    let emitted = must_ok(emit_fast(func.view(), &Nameless, machine, Alloc::global()));
     assert!(!emitted.code.is_empty());
-    assert!(seal(emitted).unwrap().is_x86_64());
+    assert!(must_ok(seal(emitted)).is_x86_64());
 }

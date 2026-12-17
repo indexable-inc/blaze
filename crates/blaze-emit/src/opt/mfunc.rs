@@ -9,7 +9,13 @@
 use core::fmt;
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
-pub use blaze_ra::mfunc::*;
+pub use blaze_ra::mfunc::{
+    AddrMode, DEFAULT_RET_LIVE_GPRS, EncodingSize, FpAluOp, FrameOffForm, LocalStubKind,
+    LogicalKind, MBlock, MCond, MExt, MFunc, MFuncOpts, MInst, MInstFlags, MLseOp, MNote,
+    MNoteKind, MOp, MReg, MShift, MVerifyError, MemSize, MovImmPlan, NO_NOTE, NO_VFLAG,
+    OperandRole, PReg, ShiftKind, VReg, VRegClass, VecAluOp, a64_abi, chunk16, frame_off_ops,
+    mov_imm_inst_cost, mov_imm_plan, mverify,
+};
 use blaze_tier::RelocKind;
 
 use crate::enc::{self, Ftype};
@@ -1802,6 +1808,7 @@ fn encode_inst(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok_msg;
     use blaze_own::Alloc;
     use blaze_tier::{Os, RelocKind};
 
@@ -2130,7 +2137,7 @@ mod tests {
         func.attach_note(i_brk, MNoteKind::Trap { trap_idx: 5 });
         func.end_block(b1);
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         assert_eq!(enc_out.relaxed_branches, 0);
         assert_eq!(enc_out.block_word_off.as_slice(), &[0, 12]);
         assert_eq!(enc_out.words.len(), 13);
@@ -2198,7 +2205,7 @@ mod tests {
         func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         func.end_block(b_far);
 
-        let enc_out = mencode(&func, alloc).expect("mencode must relax out-of-range tbz");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must relax out-of-range tbz");
         assert_eq!(enc_out.relaxed_branches, 1);
         // Word 0: inverted `tbnz x0, #0, +2` (skips the `b` at word 1 to land on `b_sled` at word 2).
         assert_eq!(enc_out.words[0], enc::tbnz(X0, 0, 2));
@@ -2217,7 +2224,7 @@ mod tests {
                     bytes.push(b);
                 }
             }
-            let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
             let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
             assert_eq!(f(0), 99, "even input (bit 0 == 0) must take relaxed >32KB branch to b_far");
@@ -2341,7 +2348,7 @@ mod tests {
         assert_eq!(func.block_succs(b_entry), &[b_exit, b_loop]);
         assert_eq!(func.block_succs(b_loop), &[b_loop, b_exit]);
 
-        let enc_out = mencode(&func, alloc).expect("mencode must succeed");
+        let enc_out = must_ok_msg(mencode(&func, alloc), "mencode must succeed");
         assert_eq!(enc_out.block_word_off[1] % 4, 0, "loop block must be 16-byte aligned");
         assert_eq!(enc_out.words[0], enc::movz(X1, 0, 0));
 
@@ -2351,7 +2358,7 @@ mod tests {
                 bytes.push(b);
             }
         }
-        let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed");
+        let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&bytes, 0), "W^X exec mapping must succeed");
         // SAFETY: Valid AAPCS64 frameless leaf touching only caller-saved `X0..=X4`.
         let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
 
@@ -2388,7 +2395,7 @@ mod tests {
         uncond.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         uncond.end_block(u_b2);
 
-        let u_enc = mencode(&uncond, alloc).expect("mencode uncond align16 must succeed");
+        let u_enc = must_ok_msg(mencode(&uncond, alloc), "mencode uncond align16 must succeed");
         assert_eq!(u_enc.block_word_off.as_slice(), &[0, 2, 4]);
         assert_eq!(u_enc.words.len(), 5);
         assert_eq!(u_enc.words[1], enc::b(3));
@@ -2458,7 +2465,7 @@ mod tests {
         fall.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         fall.end_block(f_exit);
 
-        let f_enc = mencode(&fall, alloc).expect("mencode backedge align16 must succeed");
+        let f_enc = must_ok_msg(mencode(&fall, alloc), "mencode backedge align16 must succeed");
         assert_eq!(f_enc.block_word_off.as_slice(), &[0, 2, 3, 4, 6]);
         assert_eq!(f_enc.words.len(), 7);
         assert_eq!(f_enc.words[3], enc::nop());
@@ -2469,7 +2476,7 @@ mod tests {
         // Case 4b (`block_align16 = true`, no backward branch, on a fallthrough path): branch
         // targets `f_entry` instead of `f_loop` -> emits ZERO fallthrough `NOP`s!
         fall.ops[super::to_idx(f_blo.0)] = MOp::BCond { cond: MCond::Lo, target: f_entry };
-        let f_no_back = mencode(&fall, alloc).expect("mencode non-backedge fallthrough must succeed");
+        let f_no_back = must_ok_msg(mencode(&fall, alloc), "mencode non-backedge fallthrough must succeed");
         assert_eq!(f_no_back.block_word_off.as_slice(), &[0, 2, 3, 3, 5]);
         assert_eq!(f_no_back.words.len(), 6);
         assert!(
@@ -2517,7 +2524,7 @@ mod tests {
         diamond.push_inst(MOp::B { target: d_merge }, MInstFlags::TERMINATOR);
         diamond.end_block(d_cold);
 
-        let d_enc = mencode(&diamond, alloc).expect("mencode diamond merge must succeed");
+        let d_enc = must_ok_msg(mencode(&diamond, alloc), "mencode diamond merge must succeed");
         assert_eq!(d_enc.block_word_off.as_slice(), &[0, 1, 2, 4]);
         assert_eq!(d_enc.words.len(), 6);
         assert_eq!(d_enc.words[0], enc::sf(true, enc::cbz(X0, 4)));
@@ -2571,7 +2578,7 @@ mod tests {
         back_uncond.push_inst(MOp::B { target: bu_merge }, MInstFlags::TERMINATOR);
         back_uncond.end_block(bu_cold);
 
-        let bu_enc = mencode(&back_uncond, alloc).expect("mencode uncond backedge target must succeed");
+        let bu_enc = must_ok_msg(mencode(&back_uncond, alloc), "mencode uncond backedge target must succeed");
         assert_eq!(bu_enc.block_word_off.as_slice(), &[0, 2, 4, 6]);
         assert_eq!(bu_enc.words.len(), 8);
         assert_eq!(bu_enc.words[0], enc::sf(true, enc::cbz(X0, 6)));
@@ -2709,7 +2716,7 @@ mod tests {
         func.end_block(b0);
 
         assert_eq!(mverify(&func), Ok(()));
-        let encoded = mencode(&func, alloc).expect("ARM64 HW crypto mencode must succeed");
+        let encoded = must_ok_msg(mencode(&func, alloc), "ARM64 HW crypto mencode must succeed");
         assert_eq!(encoded.words.len(), 10);
         // Exact ARM Architecture Reference Manual 32-bit encodings:
         assert_eq!(encoded.words[0], 0x1ac2_5020, "crc32cb w0, w1, w2");

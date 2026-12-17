@@ -13,7 +13,13 @@
 //! addresses held in values and memory, loops, ifs: every kept slot there conflicts with every
 //! other it meets) run with it in `a_split_body_runs_as_its_body_on_every_schedule`.
 
-use super::*;
+use crate::tests::must_ok_msg;
+use super::{
+    Block, BlockKind, Broke, BuildError, Builder, Config, Conv, DIVERGED, Flags, Full, Func,
+    MemAttrs, PENDING, PREFIX, Param, Plant, READY, RefKind, STATE, Saved, Shape, SlotId,
+    SlotKind, Split, Tape, TestHeap, Ty, Variadic, agree, check, control, own_sig, split,
+    split_error, split_planted,
+};
 
 /// The most `i64` cells a random future here has.
 const FUTURE_CELLS_MOST: u64 = 4;
@@ -36,14 +42,14 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     let (entry, unresumed) = (b.create_block(BlockKind::Normal), b.create_block(BlockKind::Normal));
     b.begin(entry);
     let (_state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
-    let count = 2 + usize::try_from(t.below(3, "futures")).expect("future count");
+    let count = 2 + must_ok_msg(usize::try_from(t.below(3, "futures")), "future count");
     let test_alloc = blaze_own::testing::heap().alloc();
     let mut futures = blaze_own::LinearGuard::new(
         blaze_own::cap::Vec::new(),
         move |v: blaze_own::cap::Vec<(SlotId, u32)>| with alloc = test_alloc { v.free() },
     );
     for _ in 0..count {
-        let cells = 1 + u32::try_from(t.below(FUTURE_CELLS_MOST, "a future's cells")).expect("test cell count");
+        let cells = 1 + must_ok_msg(u32::try_from(t.below(FUTURE_CELLS_MOST, "a future's cells")), "test cell count");
         with alloc = test_alloc { futures.push((b.slot(8 * cells, 3, SlotKind::Temp), cells)) };
     }
     let mut live = blaze_own::LinearGuard::new(
@@ -57,13 +63,13 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     let finish = |b: &mut Builder<TestHeap, Full>, (slot, cells): (SlotId, u32)| {
         for cell in 0..cells {
             let at = b.slot_addr(slot);
-            let seen = b.load(Ty::I64, Flags::NONE, at, 8 * i32::try_from(cell).expect("test cell"), MemAttrs::default());
+            let seen = b.load(Ty::I64, Flags::NONE, at, 8 * must_ok_msg(i32::try_from(cell), "test cell"), MemAttrs::default());
             b.call(Flags::NONE, observe, observe_sig, &[seen]);
         }
         b.slot_dead(slot);
     };
     for _ in 0..t.below(30, "events") {
-        let i = usize::try_from(t.below(crate::size64(count), "a future")).expect("future index");
+        let i = must_ok_msg(usize::try_from(t.below(crate::size64(count), "a future")), "future index");
         match t.below(4, "an event") {
             0 if !live[i] => {
                 let (slot, cells) = futures[i];
@@ -72,7 +78,7 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
                 for cell in 0..cells {
                     let at = b.slot_addr(slot);
                     let value = b.iconst(Ty::I64, cell_value(made, i, cell));
-                    b.store(Flags::NONE, value, at, 8 * i32::try_from(cell).expect("test cell"), MemAttrs::default());
+                    b.store(Flags::NONE, value, at, 8 * must_ok_msg(i32::try_from(cell), "test cell"), MemAttrs::default());
                 }
                 live[i] = true;
             }
@@ -82,7 +88,7 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
             }
             2 if live[i] => {
                 let (slot, cells) = futures[i];
-                let cell = i32::try_from(t.below(u64::from(cells), "a cell")).expect("test cell");
+                let cell = must_ok_msg(i32::try_from(t.below(u64::from(cells), "a cell")), "test cell");
                 let at = b.slot_addr(slot);
                 let seen = b.load(Ty::I64, Flags::NONE, at, 8 * cell, MemAttrs::default());
                 b.call(Flags::NONE, observe, observe_sig, &[seen]);
@@ -116,7 +122,7 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     b.cancelled();
     let func = b.finish_checked()?;
     // Blocks are numbered in the order they were begun: the unresumed block is the last.
-    let unresumed = Block(u32::try_from(func.block_starts.len()).expect("LIR block count") - 1);
+    let unresumed = Block(must_ok_msg(u32::try_from(func.block_starts.len()), "LIR block count") - 1);
     Ok((func, Shape { state_param: STATE, prefix_size: PREFIX, prefix_align: 3, unresumed }))
 }
 
@@ -173,10 +179,10 @@ fn sequential_awaits(hold: bool) -> (Func<TestHeap>, Shape, [SlotId; 2], SlotId)
         for cell in 0..8u32 {
             let at = b.slot_addr(future);
             let value = b.iconst(Ty::I64, cell_value(1, k, cell));
-            b.store(Flags::NONE, value, at, 8 * i32::try_from(cell).expect("test cell"), MemAttrs::default());
+            b.store(Flags::NONE, value, at, 8 * must_ok_msg(i32::try_from(cell), "test cell"), MemAttrs::default());
         }
         let (resume, cancel) = blocks[k];
-        b.suspend(u32::try_from(k).expect("suspend ordinal"), resume, cancel, &[pending, pending]);
+        b.suspend(must_ok_msg(u32::try_from(k), "suspend ordinal"), resume, cancel, &[pending, pending]);
         // The cancel path drops the future (here: shows its first and last cells), and the
         // held slot when there is one.
         b.begin(cancel);
@@ -210,7 +216,7 @@ fn sequential_awaits(hold: bool) -> (Func<TestHeap>, Shape, [SlotId; 2], SlotId)
     b.ret(&[ready, cx]);
     b.begin(unresumed);
     b.cancelled();
-    let func = b.finish_checked().expect("the body is LIR");
+    let func = must_ok_msg(b.finish_checked(), "the body is LIR");
     let shape = Shape { state_param: STATE, prefix_size: 0, prefix_align: 0, unresumed: Block(5) };
     (func, shape, futures, held)
 }
@@ -234,7 +240,7 @@ fn range_of(split: &Split<TestHeap>, slot: SlotId) -> (u32, u32) {
 #[test]
 fn two_awaits_in_sequence_share_bytes() {
     let (func, shape, futures, _) = sequential_awaits(false);
-    let split = split(func.view(), shape, TestHeap).expect("the body splits");
+    let split = must_ok_msg(split(func.view(), shape, TestHeap), "the body splits");
     let size = split.layout.size;
     assert!(size <= 72, "state of two sequential 64-byte awaits must be at most 72 bytes, was {size}");
     assert_eq!(range_of(&split, futures[0]), range_of(&split, futures[1]), "the two futures' bytes are one range");
@@ -242,7 +248,7 @@ fn two_awaits_in_sequence_share_bytes() {
         panic!("{broke}");
     }
     // The control: overlap off, the same body's state is the sum.
-    let planted = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("the body splits");
+    let planted = must_ok_msg(split_planted(func.view(), shape, Plant::NoOverlap, TestHeap), "the body splits");
     assert_eq!(planted.layout.size, 136, "with overlap off the state is 64 + 64 + the tag, aligned to 8");
 }
 
@@ -253,7 +259,7 @@ fn two_awaits_in_sequence_share_bytes() {
 #[test]
 fn a_slot_borrowed_across_both_awaits_does_not_share() {
     let (func, shape, futures, held) = sequential_awaits(true);
-    let split = split(func.view(), shape, TestHeap).expect("the body splits");
+    let split = must_ok_msg(split(func.view(), shape, TestHeap), "the body splits");
     let kept = range_of(&split, held);
     for future in futures {
         let other = range_of(&split, future);

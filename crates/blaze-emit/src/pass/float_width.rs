@@ -302,6 +302,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::must_ok_msg;
+
     #[test]
     fn q_cell_stores_quad_returns_in_distinct_aligned_slots() {
         let func = crate::tests::one(&[], super::Ty::F128, |b, _| {
@@ -313,10 +315,10 @@ mod tests {
         });
         let view = func.view();
         assert_eq!(view.op(0), super::Op::Call);
-        let layout = crate::pass::frame::layout_cells(view, blaze_own::testing::heap().alloc()).expect("cells");
+        let layout = must_ok_msg(crate::pass::frame::layout_cells(view, blaze_own::testing::heap().alloc()), "cells");
         let off = layout.cell_at.as_slice()[0];
         assert_eq!(off % 16, 0);
-        let code = crate::tests::emitted(view, &[crate::Via::Address]).expect("quad HFA");
+        let code = must_ok_msg(crate::tests::emitted(view, &[crate::Via::Address]), "quad HFA");
         for v in 0..2u32 {
             let store = super::enc::str_q(v, super::SP, off / 16 + v).to_le_bytes();
             assert!(code.bytes.chunks_exact(4).any(|word| word == &store[..]));

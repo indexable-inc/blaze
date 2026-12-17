@@ -1297,8 +1297,10 @@ pub fn superopt_a64<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{EGraph, ENode, SuperoptOpts, superopt_a64};
+    use crate::simplify::sound_tests::{must_ok, must_some};
     use crate::{
+        Flags, Op, Ty,
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{BlockKind, Conv},
@@ -1308,13 +1310,13 @@ mod tests {
     fn rebuild_propagates_congruence_and_keeps_types_distinct() {
         let heap = blaze_own::Erased::new(TestHeap);
         let mut graph = EGraph::new(8, TestHeap, heap.handle());
-        let x = graph.add(ENode::Var(0), Ty::I64, 64).unwrap();
-        let y = graph.add(ENode::Var(1), Ty::I64, 64).unwrap();
-        let narrow = graph.add(ENode::Var(0), Ty::I32, 32).unwrap();
-        let a = graph.add(ENode::Unary(Op::Neg, x), Ty::I64, 64).unwrap();
-        let b = graph.add(ENode::Unary(Op::Neg, y), Ty::I64, 64).unwrap();
-        let left = graph.add(ENode::Unary(Op::Not, a), Ty::I64, 64).unwrap();
-        let right = graph.add(ENode::Unary(Op::Not, b), Ty::I64, 64).unwrap();
+        let x = must_some(graph.add(ENode::Var(0), Ty::I64, 64));
+        let y = must_some(graph.add(ENode::Var(1), Ty::I64, 64));
+        let narrow = must_some(graph.add(ENode::Var(0), Ty::I32, 32));
+        let a = must_some(graph.add(ENode::Unary(Op::Neg, x), Ty::I64, 64));
+        let b = must_some(graph.add(ENode::Unary(Op::Neg, y), Ty::I64, 64));
+        let left = must_some(graph.add(ENode::Unary(Op::Not, a), Ty::I64, 64));
+        let right = must_some(graph.add(ENode::Unary(Op::Not, b), Ty::I64, 64));
 
         assert_ne!(left, right);
         assert!(graph.union(x, y));
@@ -1348,8 +1350,8 @@ mod tests {
         let sum = b.binary(Op::Add, Flags::NONE, p1, p2);
         b.ret(&[sum]);
 
-        let func = b.finish_checked().unwrap();
-        let out = superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let out = must_ok(superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
 
         assert!(out.stats.cost_after < out.stats.cost_before, "expected cost drop: {:?}", out.stats);
         let wave_allocator_ops = blaze_own::Erased::new(alloc);
@@ -1366,8 +1368,8 @@ mod tests {
 
         for &(av, bval) in &[(0u64, 0u64), (1, 2), (7, 13), (u64::MAX, 42), (123_456, 789_012)] {
             let args = [Val::Int(av.into()), Val::Int(bval.into())];
-            let r_before = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-            let r_after = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+            let r_before = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+            let r_after = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
             assert_eq!(r_before, r_after, "superopt diverged on ({av}, {bval})");
             match r_after {
                 Outcome::Returned(vals) => {
@@ -1408,15 +1410,15 @@ mod tests {
         let res = b.binary(Op::Xor, Flags::NONE, dm, scancel);
         b.ret(&[res]);
 
-        let func = b.finish_checked().unwrap();
-        let out = superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
+        let func = must_ok(b.finish_checked());
+        let out = must_ok(superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc));
         assert!(out.stats.cost_after < out.stats.cost_before, "expected cost drop: {:?}", out.stats);
         assert!(out.func.ops.len() < func.ops.len(), "expected fewer ops after superopt");
 
         for &(av, bval, xv, yv) in &[(0u64, 0u64, 1u64, 2u64), (0xff00, 0x0f0f, 17, 99), (u64::MAX, 123, 456, 789)] {
             let args = [Val::Int(av.into()), Val::Int(bval.into()), Val::Int(xv.into()), Val::Int(yv.into())];
-            let r_before = eval::run_in(func.view(), &args, 10_000, alloc).unwrap();
-            let r_after = eval::run_in(out.func.view(), &args, 10_000, alloc).unwrap();
+            let r_before = must_ok(eval::run_in(func.view(), &args, 10_000, alloc));
+            let r_after = must_ok(eval::run_in(out.func.view(), &args, 10_000, alloc));
             assert_eq!(r_before, r_after, "superopt diverged");
         }
     }

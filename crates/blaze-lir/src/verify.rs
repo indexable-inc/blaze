@@ -1894,7 +1894,11 @@ fn returns(view: &View<'_>, sig: SigId, ty: Ty) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AddrSpace, AsmOperandKind, At, BlockKind, Conv, Flags, GpuBuiltinKind, Op, Ordering,
+        RefKind, Scalar, SubgroupKind, Ty, VerifyError, gpu_barrier, verify_in,
+    };
+    use crate::tests::{must_err, must_ok, must_some};
     use crate::{
         builder::{AsmOperand, Builder, Full, Param, RegKind, Variadic},
         flags::IntCond,
@@ -1912,8 +1916,8 @@ mod tests {
     }
 
     fn rejected_at(b: Builder<TestHeap, Full>, op: Op) -> VerifyError {
-        let f = b.finish_unverified().unwrap();
-        let err = verify_in(f.view(), TestHeap).unwrap_err();
+        let f = must_ok(b.finish_unverified());
+        let err = must_err(verify_in(f.view(), TestHeap));
         assert!(matches!(err.at, At::Inst { op: name, .. } if name == op.name()), "{err}");
         err
     }
@@ -1943,7 +1947,7 @@ mod tests {
             b.begin(exit);
             b.ret(&[]);
             if flags.contains(Flags::PURE) {
-                b.finish_checked().unwrap();
+                must_ok(b.finish_checked());
             } else {
                 rejected_at(b, Op::Call);
             }
@@ -2000,7 +2004,7 @@ mod tests {
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32), Param::of(Ty::I32)]);
         let call = b.call(Flags::NONE, callee, sig, &[]);
         b.ret(&[]);
-        let mut f = b.finish_checked().unwrap();
+        let mut f = must_ok(b.finish_checked());
         // Replace the interned tuple with a full table of unrelated, well-formed rows.
         f.compounds.clear();
         f.compound_tys.clear();
@@ -2008,17 +2012,17 @@ mod tests {
             f.compounds.push(CompoundRec { first, len: 1 });
             f.compound_tys.push(Ty::I64.0);
         }
-        f.tys[call.index()] = Ty::compound(32767).unwrap().0;
-        let err = verify_in(f.view(), TestHeap).unwrap_err();
+        f.tys[call.index()] = must_some(Ty::compound(32767)).0;
+        let err = must_err(verify_in(f.view(), TestHeap));
         assert_eq!(err.rule, "a call's result that is not its signature's returns");
     }
 
     #[test]
     fn shuffle_preserves_pointer_address_space() {
         let mut b = begin_void(Conv::C);
-        let ptrs = Ty::vector(Scalar::Ptr, 4).unwrap();
-        let shared = b.uninit(ptrs.with_addr_space(AddrSpace::Shared).unwrap());
-        let global = ptrs.with_addr_space(AddrSpace::Global).unwrap();
+        let ptrs = must_some(Ty::vector(Scalar::Ptr, 4));
+        let shared = b.uninit(must_some(ptrs.with_addr_space(AddrSpace::Shared)));
+        let global = must_some(ptrs.with_addr_space(AddrSpace::Global));
         b.shuffle(global, shared, shared, &[0, 1, 2, 3]);
         b.ret(&[]);
         rejected_at(b, Op::Shuffle);
@@ -2038,7 +2042,7 @@ mod tests {
     #[test]
     fn bitmask_rejects_scalable_vectors() {
         let mut b = begin_void(Conv::C);
-        let mask = b.uninit(Ty::scalable(Scalar::I1, 4).unwrap());
+        let mask = b.uninit(must_some(Ty::scalable(Scalar::I1, 4)));
         b.convert(Op::Bitmask, Flags::NONE, Ty::I32, mask);
         b.ret(&[]);
         rejected_at(b, Op::Bitmask);
@@ -2058,8 +2062,8 @@ mod tests {
         b.asm_br(asm, Ty::NONE, target, &[target], &[]);
         b.begin(target);
         b.ret(&[]);
-        let f = b.finish_unverified().unwrap();
-        let error = verify_in(f.view(), TestHeap).unwrap_err();
+        let f = must_ok(b.finish_unverified());
+        let error = must_err(verify_in(f.view(), TestHeap));
         assert_eq!(error.at, At::Block(target.0));
         assert_eq!(error.rule, "a return edge to a block with another predecessor");
     }

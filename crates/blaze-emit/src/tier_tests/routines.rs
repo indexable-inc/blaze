@@ -2,6 +2,7 @@
 //! names `__addtf3` and runs with that routine bound. An empty table must produce a
 //! legalization error naming the missing routine.
 
+use crate::test_support::{must_ok, must_ok_msg};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
@@ -122,7 +123,7 @@ fn placed(record: &[u8], name: &str) -> Executable {
     let align = 1usize << view.relro_align();
     let symbol = Symbol::of_name("blaze-emit tier_tests::routines: the f128 add");
     let mut done: Result<(), PlaceError> = Ok(());
-    let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 16, |code, data| {
+    let exec = must_ok_msg(Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 16, |code, data| {
         let (page, rest) = carve_poll_page(data);
         let skip = (align - rest.as_ptr().addr() % align) % align;
         let word_at = super::import_word_offset(skip, relro_len);
@@ -132,8 +133,7 @@ fn placed(record: &[u8], name: &str) -> Executable {
         let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = Bound { page, word };
         done = place(&view, symbol, at, &mut words, code, relro);
-    })
-    .expect("the code maps");
+    }), "the code maps");
     done.unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
     exec
 }
@@ -150,7 +150,7 @@ fn sum_of_one_and_two(exec: &Executable) -> u128 {
 fn both_emitters_use_the_supplied_routine_table() {
     let machine = host_arm64();
     let func = add();
-    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
+    let verified = must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR");
     let names = Quad::all();
     let alloc = Alloc::global();
     let emit_fast = |names: &Quad| {
@@ -162,7 +162,7 @@ fn both_emitters_use_the_supplied_routine_table() {
         let (record, called) = made.unwrap_or_else(|error| panic!("{name} refused the bound f128 add: {error}"));
         assert!(called.iter().eq([SoftFloat::AddTf3]), "{name} calls __addtf3 only: {called:?}");
         let encoded = bytes(record, name);
-        let read_back = read(encoded.as_slice()).unwrap();
+        let read_back = must_ok(read(encoded.as_slice()));
         assert!((0..read_back.targets()).any(|i| is_c(read_back.target(i), SoftFloat::AddTf3.symbol())),
             "{name} named no __addtf3 target");
         let got = sum_of_one_and_two(&placed(encoded.as_slice(), name));

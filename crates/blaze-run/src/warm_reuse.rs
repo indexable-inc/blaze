@@ -186,6 +186,7 @@ pub struct PlannedSlot {
 
 /// Error returned by [`plan_warm_launch`] when input slot manifests are malformed or allocation fails.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Debug))]
 pub enum WarmReuseError {
     DuplicatePrevSymbol { symbol_digest: [u8; 32] },
     DuplicateCurrentSymbol { symbol_digest: [u8; 32] },
@@ -523,6 +524,7 @@ fn ensure_unique_current(sorted: &[CurrentSlotSpec]) -> Result<(), WarmReuseErro
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_some};
     use core::fmt;
     use std::collections::BTreeMap;
 
@@ -530,13 +532,6 @@ mod tests {
     use crate::guarded::GuardedVec;
     use blaze_own::{BrandedAlloc, LinearGuard};
     use blaze_sim::{Broken, Config, Tape, controls, plants};
-
-    fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
-        match res {
-            Ok(v) => v,
-            Err(_) => panic!("{msg}"),
-        }
-    }
 
     use super::{
         CertMatch, CurrentSlotSpec, PlacedSlotRecord, PlacedTier, PlannedSlot, PrevWarmImage,
@@ -665,7 +660,7 @@ mod tests {
         tape: &Tape,
         plant: WarmReusePlant,
     ) -> Result<(), Broken<WarmReuseBroken>> {
-        let n_slots = usize::try_from(tape.range(1..20, "n_slots")).expect("small");
+        let n_slots = must_ok(usize::try_from(tape.range(1..20, "n_slots")), "small");
         let abi_same = tape.below(4, "abi_same") != 0;
         let pgo_same = tape.below(3, "pgo_same") != 0;
         let epoch_same = tape.below(3, "epoch_same") != 0;
@@ -702,7 +697,7 @@ mod tests {
         let mut prev_slots = GuardedVec::with_capacity_in(n_slots, blaze_own::testing::heap().alloc());
         let mut cur_slots = GuardedVec::with_capacity_in(n_slots, blaze_own::testing::heap().alloc());
         for i in 0..n_slots {
-            let idx = u32::try_from(i).expect("small");
+            let idx = must_ok(u32::try_from(i), "small");
             let sym = digest_u32(0xAA, idx);
             let old_key = digest_u32(0xBB, idx);
             let prev_tier = if all_fast_prev || tape.coin("prev_fast") {
@@ -930,10 +925,10 @@ mod tests {
         rows.sort_unstable();
         let bytes = rows.as_slice().as_flattened();
         assert!(WarmSlotIndex::read(&bytes[1..]).is_none());
-        let index = WarmSlotIndex::read(bytes).expect("complete rows");
+        let index = must_some(WarmSlotIndex::read(bytes), "complete rows");
         let edited = digest_u32(1, 2049);
         assert_eq!(index.lookup(&edited), Some((2049, digest_u32(2, 2049))));
-        let row = index.baseline(edited).expect("indexed");
+        let row = must_some(index.baseline(edited), "indexed");
         assert_eq!(row.code_key, digest_u32(2, 2049));
         assert!(row.tier == PlacedTier::Fast && !row.sota_scanned);
         assert!(index.baseline(digest_u32(1, 4096)).is_none());

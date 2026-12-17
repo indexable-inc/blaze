@@ -102,36 +102,41 @@ impl<A: Allocator> Drop for FastpathModuleResult<A> {
 }
 
 fn needs_frame(view: View<'_>, inst: usize) -> bool {
-    use Op::*;
     match view.op(inst) {
-        Call | CallIndirect | Invoke | InvokeIndirect | TailCall | TailCallIndirect
-        | Memcpy | Memmove | Memset | Memcmp | TlsAddr | Resume | Asm | AsmBr
-        | Suspend | Cancelled | DynAlloca | StackSave | StackRestore | StackPointer
-        | FrameAddress | ReturnAddress | Frem => true,
-        Add | Sub | Mul | Neg | Udiv | Sdiv | Urem | Srem | And | Or | Xor | Not
-        | Shl | Lshr | Ashr | Rotl | Rotr | Umulhi | Smulhi | UaddSat | SaddSat
-        | UsubSat | SsubSat | Umin | Umax | Smin | Smax | UaddOverflow | SaddOverflow
-        | UsubOverflow | SsubOverflow | UmulOverflow | SmulOverflow | Clz | Ctz
-        | Popcnt | Bswap | Bitrev | Icmp | Fcmp | Select | Zext | Sext | Trunc
-        | Fpext | Fptrunc | FptoUi | FptoSi | UitoFp | SitoFp | Bitcast | Fadd
-        | Fsub | Fmul | Fdiv | FminNum | FmaxNum | Fminimum | Fmaximum | Fcopysign
-        | Fneg | Fabs | Sqrt | Floor | Ceil | Ftrunc | Nearest | Fround | Fma
-        | Fmuladd | AtomicLoad | AtomicStore | AtomicRmw | Cmpxchg => {
+        Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+        | Op::TailCallIndirect | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::TlsAddr
+        | Op::Resume | Op::Asm | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::DynAlloca
+        | Op::StackSave | Op::StackRestore | Op::StackPointer | Op::FrameAddress
+        | Op::ReturnAddress | Op::Frem => true,
+        Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+        | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl
+        | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
+        | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp
+        | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+        | Op::Fmul | Op::Fdiv | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::AtomicLoad | Op::AtomicStore
+        | Op::AtomicRmw | Op::Cmpxchg => {
             let wide = |ty: Ty| ty == Ty::I128 || ty == Ty::F128;
             let Some(&ty) = view.tys.get(inst) else { return true };
             let mut helper = wide(Ty(ty));
             view.each_value(inst, |v| helper |= wide(view.ty(Value(v))));
             helper
         }
-        Param | Iconst | IconstWide | Fconst | FconstWide | Vconst | Null | Uninit
-        | Freeze | Assume | PtrAdd | PtrAddr | Expose | FromExposed | PtrWithAddr
-        | FuncAddr | DataAddr | SlotAddr | SlotLive | SlotDead | Load | Store | Fence
-        | Splat | Extract | Insert | Shuffle | Swizzle | ReduceAdd | ReduceMul
-        | ReduceAnd | ReduceOr | ReduceXor | ReduceUmin | ReduceUmax | ReduceSmin
-        | ReduceSmax | ReduceFadd | ReduceFmul | ReduceFmin | ReduceFmax | Bitmask
-        | MaskedLoad | MaskedStore | Gather | Scatter | TargetIntrinsic | Project
-        | Jump | Br | Switch | Return | Unreachable | Trap | AddrSpaceCast | GpuBarrier
-        | SubgroupOp | GpuBuiltin | GpuDiscard | GpuDeriv | TexSample | RayQuery => false,
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+        | Op::Null | Op::Uninit | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+        | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+        | Op::TargetIntrinsic | Op::Project | Op::Jump | Op::Br | Op::Switch | Op::Return
+        | Op::Unreachable | Op::Trap | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery => false,
     }
 }
 
@@ -1106,6 +1111,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
 mod tests {
     use core::alloc::Allocator;
 
+    use crate::tests::{must_ok, must_ok_msg, must_some};
     use super::{FastpathOpts, split_leaf_fastpath};
     use crate::{
         Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -1162,7 +1168,7 @@ mod tests {
             let result = b.binary(Op::Add, Flags::NONE, z, offset);
             b.ret(&[result]);
         }
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     fn doubling<A: Allocator + Copy>(alloc: A) -> Func<A> {
@@ -1175,16 +1181,16 @@ mod tests {
         let x = b.param(Ty::I64);
         let twice = b.binary(Op::Add, Flags::NONE, x, x);
         b.ret(&[twice]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     fn check_tags<const N: usize>(dispatch: Op, cost_budget: usize) {
         let alloc = blaze_own::testing::heap().alloc();
         let input = tagged::<N, _>(alloc);
         let opts = FastpathOpts { cost_budget, ..FastpathOpts::default() };
-        let split = split_leaf_fastpath(input.view(), 1, opts, alloc).unwrap().unwrap();
-        let fast = verify(split.fast.view()).unwrap().view();
-        let slow = verify(split.slow.view()).unwrap().view();
+        let split = must_some(must_ok(split_leaf_fastpath(input.view(), 1, opts, alloc)));
+        let fast = must_ok(verify(split.fast.view())).view();
+        let slow = must_ok(verify(split.slow.view())).view();
         assert_eq!(FnAttrs(slow.head.attrs).inline(), Inline::Never);
         assert_eq!(slow.op(slow.block(Block(0)).end - 1), dispatch);
         assert_eq!(fast.reference(split.slow_ref).place, 1);
@@ -1203,9 +1209,9 @@ mod tests {
         let expanded = for_eval(fast, alloc);
         for tag in 0..=u128::from(crate::size64(N)) {
             let args = [Val::Int(tag)];
-            let before = eval::run_calls_in(input.view(), ROOT, &args, 1000, &bank, alloc).unwrap();
+            let before = must_ok(eval::run_calls_in(input.view(), ROOT, &args, 1000, &bank, alloc));
             let hit = tag == u128::from(crate::size64(N));
-            let after = eval::run_calls_in(if hit { fast } else { expanded.view() }, ROOT, &args, 1000, &bank, alloc).unwrap();
+            let after = must_ok(eval::run_calls_in(if hit { fast } else { expanded.view() }, ROOT, &args, 1000, &bank, alloc));
             let expected = if hit { tag + 10 } else { 3 * tag + 30 };
             assert!(matches!(&before, Outcome::Returned(v) if v[..] == [Val::Int(expected)]));
             assert_eq!(before, after, "tag {tag}");
@@ -1239,7 +1245,7 @@ mod tests {
             Err(super::SimplifyError::Verify(_))
         ));
         assert_eq!(module.bodies.len(), 2);
-        let first = module.bodies.first().unwrap();
+        let first = must_some(module.bodies.first());
         assert_eq!(first.func.view(), original.view());
         assert!(first.imported_refs.is_empty());
     }
@@ -1275,11 +1281,11 @@ mod tests {
             Err(super::SimplifyError::Refused { .. })
         ));
         assert_eq!(module.bodies.len(), 1);
-        let first = module.bodies.first().unwrap();
+        let first = must_some(module.bodies.first());
         assert_eq!(first.func.view(), original.view());
         assert!(first.imported_refs.is_empty());
         assert_eq!(first.summary.summary_hash, summary.summary_hash);
-        let result = super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc).unwrap();
+        let result = must_ok(super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc));
         assert_eq!(result.splits().len(), 1);
         assert_eq!(module.bodies.len(), 2);
     }
@@ -1304,9 +1310,9 @@ mod tests {
         let _call = b.call(Flags::NONE, hook, hook_sig, &[]);
         let slow = b.data_addr(data);
         b.ret(&[slow]);
-        let body = b.finish_checked().expect("local data return builds");
+        let body = must_ok_msg(b.finish_checked(), "local data return builds");
         let opts = FastpathOpts { target_shrink_wrap: false, ..FastpathOpts::default() };
-        assert!(split_leaf_fastpath(body.view(), 1, opts, alloc).unwrap().is_none());
+        assert!(must_ok(split_leaf_fastpath(body.view(), 1, opts, alloc)).is_none());
     }
 
     #[test]
@@ -1321,13 +1327,13 @@ mod tests {
         let mut f = tagged::<1, _>(alloc);
         let ret = f.view().terminator(Block(1));
         f.extra[crate::index(f.data[ret]) + 1] = 0; // Return the unchanged tag.
-        verify(f.view()).unwrap();
+        must_ok(verify(f.view()));
         let opts = FastpathOpts::default();
-        assert!(split_leaf_fastpath(f.view(), 1, opts, alloc).unwrap().is_none());
+        assert!(must_ok(split_leaf_fastpath(f.view(), 1, opts, alloc)).is_none());
         let off = FastpathOpts { target_shrink_wrap: false, ..opts };
-        assert!(split_leaf_fastpath(f.view(), 1, off, alloc).unwrap().is_some());
+        assert!(must_ok(split_leaf_fastpath(f.view(), 1, off, alloc)).is_some());
         f.block_kinds[2] = BlockKind::Cold.to_byte();
-        assert!(split_leaf_fastpath(f.view(), 1, opts, alloc).unwrap().is_some());
+        assert!(must_ok(split_leaf_fastpath(f.view(), 1, opts, alloc)).is_some());
     }
 
     #[test]
@@ -1335,7 +1341,7 @@ mod tests {
         check_tags::<2>(Op::Br, 8);
         let alloc = blaze_own::testing::heap().alloc();
         let three = tagged::<3, _>(alloc);
-        assert!(split_leaf_fastpath(three.view(), 1, FastpathOpts::default(), alloc).unwrap().is_none());
+        assert!(must_ok(split_leaf_fastpath(three.view(), 1, FastpathOpts::default(), alloc)).is_none());
         check_tags::<3>(Op::Switch, 9);
     }
 
@@ -1362,19 +1368,19 @@ mod tests {
         b.begin(miss);
         let next = b.call(Flags::NONE, double_ref, sig, &[current]);
         b.jump((header, &[next]));
-        let original = b.finish_checked().unwrap();
+        let original = must_ok(b.finish_checked());
         let opts = FastpathOpts::default();
-        assert!(split_leaf_fastpath(original.view(), 1, opts, alloc).unwrap().is_none());
+        assert!(must_ok(split_leaf_fastpath(original.view(), 1, opts, alloc)).is_none());
         let opts = FastpathOpts { shared_budget: 5, ..opts };
-        let split = split_leaf_fastpath(original.view(), 1, opts, alloc).unwrap().unwrap();
+        let split = must_some(must_ok(split_leaf_fastpath(original.view(), 1, opts, alloc)));
         assert_eq!(split.stats.shared_insts, 5);
         let double = doubling(alloc);
         let bank = Bank { slow_ref: split.slow_ref, slow: split.slow.view(), double: double.view() };
         let fast = for_eval(split.fast.view(), alloc);
         for x in [1, 3, 8] {
             let args = [Val::Int(x)];
-            let before = eval::run_calls_in(original.view(), ROOT, &args, 1000, &bank, alloc).unwrap();
-            let after = eval::run_calls_in(fast.view(), ROOT, &args, 1000, &bank, alloc).unwrap();
+            let before = must_ok(eval::run_calls_in(original.view(), ROOT, &args, 1000, &bank, alloc));
+            let after = must_ok(eval::run_calls_in(fast.view(), ROOT, &args, 1000, &bank, alloc));
             assert_eq!(before, after);
         }
     }
@@ -1400,13 +1406,13 @@ mod tests {
             b.begin(miss);
             let result = b.call(Flags::NONE, r, callee, &args[..live]);
             b.ret(&[result]);
-            let f = b.finish_checked().unwrap();
+            let f = must_ok(b.finish_checked());
             for (opts, cap) in [
                 (FastpathOpts::aarch64(), 8),
                 (FastpathOpts::x86_64_sysv(), 6),
                 (FastpathOpts::win64(), 4),
             ] {
-                let split = split_leaf_fastpath(f.view(), 1, opts, alloc).unwrap();
+                let split = must_ok(split_leaf_fastpath(f.view(), 1, opts, alloc));
                 assert_eq!(split.is_some(), live <= cap, "{live} live, cap {cap}");
                 if let Some(parts) = split {
                     assert_eq!(parts.slow.view().params(Block(0)).len(), live);
@@ -1442,8 +1448,8 @@ mod tests {
         b.begin(miss);
         b.call(Flags::NONE, r, callee, &[dst, src]);
         b.ret(&[]);
-        let f = b.finish_checked().unwrap();
-        let split = split_leaf_fastpath(f.view(), 1, FastpathOpts::default(), alloc).unwrap().unwrap();
+        let f = must_ok(b.finish_checked());
+        let split = must_some(must_ok(split_leaf_fastpath(f.view(), 1, FastpathOpts::default(), alloc)));
         let slow = split.slow.view();
         let params = slow.sig(SigId(slow.head.sig)).params;
         assert_eq!(params.len(), 2);
@@ -1486,8 +1492,8 @@ mod tests {
             b.begin(miss);
             let z = b.call(Flags::NONE, r, callee, &[x]);
             b.ret(&[z]);
-            let f = b.finish_checked().unwrap();
-            assert!(split_leaf_fastpath(f.view(), 1, FastpathOpts::default(), alloc).unwrap().is_none());
+            let f = must_ok(b.finish_checked());
+            assert!(must_ok(split_leaf_fastpath(f.view(), 1, FastpathOpts::default(), alloc)).is_none());
         }
     }
 }

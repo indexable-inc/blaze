@@ -3710,14 +3710,16 @@ fn emit<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod copy_tests {
-    use super::*;
+    use super::scalar_replace;
     use crate::{
-        BlockKind, Builder, Full, IntCond,
+        simplify::sound_tests::{must_ok_msg, must_some_msg},
+        Block, BlockKind, Builder, Flags, Full, IntCond, Op, Ty,
         builder::{MemAttrs, Param, Variadic},
         eval::{Outcome, Val, run_in},
         func::{Conv, SlotKind},
         print,
         ty::AddrSpace,
+        verify,
     };
 
     const FUEL: u64 = 100_000;
@@ -3740,11 +3742,11 @@ mod copy_tests {
         b.store(Flags::NONE, value, q, 0, MemAttrs::aligned(2));
         let result = b.load(Ty::I32, Flags::NONE, q, 0, MemAttrs::aligned(2));
         b.ret(&[result]);
-        let func = b.finish_checked().expect("valid input");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
 
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
         let view = out.view();
-        verify(view).expect("output verifies");
+        must_ok_msg(verify(view), "output verifies");
         assert_eq!(view.slots.len(), 1);
         assert_eq!(view.slots[0].kind, SlotKind::WorkgroupShared.to_byte());
         assert!((0..view.len()).any(|at| view.op(at) == Op::Store));
@@ -3768,11 +3770,11 @@ mod copy_tests {
         b.bulk(Op::Memset, Flags::NONE, p, byte, len, MemAttrs::aligned(3));
         let result = b.load(ty, Flags::NONE, p, 0, MemAttrs::aligned(3));
         b.ret(&[result]);
-        let func = b.finish_checked().expect("valid input");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
 
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
         let view = out.view();
-        verify(view).expect("output verifies");
+        must_ok_msg(verify(view), "output verifies");
         assert!(view.slots.is_empty());
         let returned = view.operands(view.len() - 1).values().get(0);
         assert_eq!(view.ty(returned), ty);
@@ -3803,10 +3805,10 @@ mod copy_tests {
         let z = b.load(Ty::I64, Flags::NONE, p_iter, 8, MemAttrs::aligned(3));
         let diff = b.binary(Op::Sub, Flags::NONE, z, a);
         b.ret(&[diff]);
-        let func = b.finish_checked().expect("valid input");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
 
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(out.slots.len(), 0, "both slots must be promoted:\n{}", print(out.view()));
         for inst in 0..out.view().len() {
             assert!(
@@ -3816,8 +3818,8 @@ mod copy_tests {
                 print(out.view())
             );
         }
-        let before = run_in(func.view(), &[Val::Int(3), Val::Int(11)], FUEL, alloc).expect("eval input");
-        let after = run_in(out.view(), &[Val::Int(3), Val::Int(11)], FUEL, alloc).expect("eval output");
+        let before = must_ok_msg(run_in(func.view(), &[Val::Int(3), Val::Int(11)], FUEL, alloc), "eval input");
+        let after = must_ok_msg(run_in(out.view(), &[Val::Int(3), Val::Int(11)], FUEL, alloc), "eval output");
         assert_eq!(before, after);
         assert!(matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(8)]));
     }
@@ -3840,12 +3842,12 @@ mod copy_tests {
         let z = b.load(Ty::I64, Flags::INBOUNDS, p, 8, MemAttrs::aligned(3));
         let diff = b.binary(Op::Sub, Flags::NONE, z, a);
         b.ret(&[diff]);
-        let func = b.finish_checked().expect("valid input");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
 
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(out.slots.len(), 0, "inbounds slot must be promoted:\n{}", print(out.view()));
-        let after = run_in(out.view(), &[Val::Int(3), Val::Int(11)], FUEL, alloc).expect("eval output");
+        let after = must_ok_msg(run_in(out.view(), &[Val::Int(3), Val::Int(11)], FUEL, alloc), "eval output");
         assert!(matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(8)]));
     }
 
@@ -3901,14 +3903,14 @@ mod copy_tests {
         let ret0 = b.iconst(Ty::I64, 99);
         b.ret(&[ret0]);
 
-        let func = b.finish_checked().expect("valid input");
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(out.slots.len(), 0, "all option slots promoted:\n{}", print(out.view()));
         for args in [[1, 32], [0, 32]] {
             let vals = args.map(Val::Int);
-            let before = run_in(func.view(), &vals, FUEL, alloc).expect("eval input");
-            let after = run_in(out.view(), &vals, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(func.view(), &vals, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(out.view(), &vals, FUEL, alloc), "eval output");
             assert_eq!(before, after, "mismatch for args {args:?}");
         }
     }
@@ -3932,12 +3934,12 @@ mod copy_tests {
         let f1 = b.load(Ty::I64, Flags::NONE, p, 8, MemAttrs::aligned(3));
         let sum = b.binary(Op::Add, Flags::NONE, f0, f1);
         b.ret(&[sum]);
-        let func = b.finish_checked().expect("valid input");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
 
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(out.slots.len(), 0, "memset slot promoted:\n{}", print(out.view()));
-        let after = run_in(out.view(), &[Val::Int(42)], FUEL, alloc).expect("eval output");
+        let after = must_ok_msg(run_in(out.view(), &[Val::Int(42)], FUEL, alloc), "eval output");
         assert!(matches!(after, Outcome::Returned(ref vals) if vals[..] == [Val::Int(42)]));
     }
 
@@ -3990,9 +3992,9 @@ mod copy_tests {
         let ret_zero = b.iconst(Ty::I64, 0);
         b.ret(&[ret_zero]);
 
-        let func = b.finish_checked().expect("valid input");
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(out.slots.len(), 0, "niche Option<&T> slot must promote:\n{}", print(out.view()));
         let mut saw_ptr_addr = false;
         for inst in 0..out.view().len() {
@@ -4011,8 +4013,8 @@ mod copy_tests {
 
         let non_null_ptr = Val::Ptr { slot: Val::NO_SLOT, offset: 0x1000 };
         for args in [[Val::Int(1), non_null_ptr], [Val::Int(0), non_null_ptr]] {
-            let before = run_in(func.view(), &args, FUEL, alloc).expect("eval input");
-            let after = run_in(out.view(), &args, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(func.view(), &args, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(out.view(), &args, FUEL, alloc), "eval output");
             assert_eq!(before, after, "mismatch for args {args:?}");
         }
     }
@@ -4070,9 +4072,9 @@ mod copy_tests {
         let ret99 = b.iconst(Ty::I64, 99);
         b.ret(&[ret99]);
 
-        let func = b.finish_checked().expect("valid input");
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(out.slots.len(), 0, "both range_next slots must promote:\n{}", print(out.view()));
         for inst in 0..out.view().len() {
             let op = out.view().op(inst);
@@ -4085,8 +4087,8 @@ mod copy_tests {
         }
         for args in [[5, 10], [10, 10]] {
             let vals = args.map(Val::Int);
-            let before = run_in(func.view(), &vals, FUEL, alloc).expect("eval input");
-            let after = run_in(out.view(), &vals, FUEL, alloc).expect("eval output");
+            let before = must_ok_msg(run_in(func.view(), &vals, FUEL, alloc), "eval input");
+            let after = must_ok_msg(run_in(out.view(), &vals, FUEL, alloc), "eval output");
             assert_eq!(before, after, "mismatch for args {args:?}");
         }
     }
@@ -4097,7 +4099,7 @@ mod copy_tests {
         use crate::simplify::memssa::scalarize_small_memops;
 
         let alloc = blaze_own::testing::heap().alloc();
-        let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+        let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -4144,12 +4146,13 @@ mod copy_tests {
         }
         b.ret(&[]);
 
-        let func = b.finish_checked().expect("valid input");
-        let after_mem = scalarize_small_memops(func.view(), alloc)
-            .expect("scalarize_small_memops succeeds")
-            .expect("64B vec128 slot copy must scalarize");
-        let out = scalar_replace(after_mem.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
+        let after_mem = must_some_msg(
+            must_ok_msg(scalarize_small_memops(func.view(), alloc), "scalarize_small_memops succeeds"),
+            "64B vec128 slot copy must scalarize",
+        );
+        let out = must_ok_msg(scalar_replace(after_mem.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(
             out.slots.len(),
             0,
@@ -4172,8 +4175,8 @@ mod copy_tests {
         use crate::Scalar;
 
         let alloc = blaze_own::testing::heap().alloc();
-        let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
-        let v16i8 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+        let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
+        let v16i8 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -4211,11 +4214,11 @@ mod copy_tests {
         }
         b.ret(&[]);
 
-        let func = b.finish_checked().expect("valid input");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
         // Slot-to-slot `Op::Memcpy(64)` between `<4 x i32>` and `<16 x i8>` slots is handled
         // directly by `scalar_replace` via cross-slot field propagation + `Op::Bitcast` pun coalescing.
-        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let out = must_ok_msg(scalar_replace(func.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(
             out.slots.len(),
             0,
@@ -4244,7 +4247,7 @@ mod copy_tests {
         use crate::simplify::memssa::scalarize_small_memops;
 
         let alloc = blaze_own::testing::heap().alloc();
-        let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+        let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -4287,12 +4290,13 @@ mod copy_tests {
         b.store(Flags::NONE, xored, dst, 0, MemAttrs::aligned(0));
         b.ret(&[]);
 
-        let func = b.finish_checked().expect("valid input");
-        let after_mem = scalarize_small_memops(func.view(), alloc)
-            .expect("scalarize_small_memops succeeds")
-            .expect("interleaved temp copies and dead rodata copy must simplify");
-        let out = scalar_replace(after_mem.view(), alloc).expect("sroa succeeds");
-        verify(out.view()).expect("output verifies");
+        let func = must_ok_msg(b.finish_checked(), "valid input");
+        let after_mem = must_some_msg(
+            must_ok_msg(scalarize_small_memops(func.view(), alloc), "scalarize_small_memops succeeds"),
+            "interleaved temp copies and dead rodata copy must simplify",
+        );
+        let out = must_ok_msg(scalar_replace(after_mem.view(), alloc), "sroa succeeds");
+        must_ok_msg(verify(out.view()), "output verifies");
         assert_eq!(
             out.slots.len(),
             0,

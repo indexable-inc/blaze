@@ -15041,6 +15041,7 @@ pub(super) fn build_emitted<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::opt::tests::{must_ok, must_ok_msg, must_some, must_some_msg};
     use blaze_code::record::{OWN_RELRO, Symbol};
     use blaze_lir::{
         Flags, FloatCond, IntCond, Op, Ordering, Ty,
@@ -15098,8 +15099,8 @@ mod tests {
         use super::{FpAluOp, MOp, VecAluOp};
         let alloc = test_alloc();
         for (scalar, vector, snan) in [
-            (Ty::F32, Ty::vector(Scalar::F32, 4).unwrap(), 0x7f80_0001u128),
-            (Ty::F64, Ty::vector(Scalar::F64, 2).unwrap(), 0x7ff0_0000_0000_0001u128),
+            (Ty::F32, must_some(Ty::vector(Scalar::F32, 4)), 0x7f80_0001u128),
+            (Ty::F64, must_some(Ty::vector(Scalar::F64, 2)), 0x7ff0_0000_0000_0001u128),
         ] {
             for (op, fp, neon) in [
                 (Op::FminNum, FpAluOp::FminNm, VecAluOp::FminNm),
@@ -15121,11 +15122,11 @@ mod tests {
                     let z = b.binary(op, Flags::NONE, x, y);
                     let result = if ty.is_vector() { b.extract(z, 0) } else { z };
                     b.ret(&[result]);
-                    let func = b.finish_checked().unwrap();
-                    let verified = verify(func.view()).unwrap();
+                    let func = must_ok(b.finish_checked());
+                    let verified = must_ok(verify(func.view()));
                     let view = verified.view();
                     let layout = super::compute_block_layout(&view, alloc);
-                    let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc).unwrap();
+                    let sel = must_ok(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc));
                     let mut steps = sel.mfunc.ops.iter().filter_map(|inst| {
                         if let MOp::FpAlu { op, dst, rn, rm: Some(rm), double, .. } = *inst {
                             if !ty.is_vector() && (op == fp || op == FpAluOp::Fmin) {
@@ -15141,13 +15142,13 @@ mod tests {
                         }
                         None
                     });
-                    let (first, a, x0, x1) = steps.next().unwrap();
-                    let (second, b, y0, y1) = steps.next().unwrap();
+                    let (first, a, x0, x1) = must_some(steps.next());
+                    let (second, b, y0, y1) = must_some(steps.next());
                     assert!(!first && !second);
                     assert_eq!(x0, x1);
                     assert_eq!(y0, y1);
                     assert_ne!(x0, y0);
-                    let (combine, _, lhs, rhs) = steps.next().unwrap();
+                    let (combine, _, lhs, rhs) = must_some(steps.next());
                     assert!(combine);
                     assert_eq!((lhs, rhs), (a, b));
                     assert!(steps.next().is_none());
@@ -15176,15 +15177,19 @@ mod tests {
         for &a in args {
             vals.push(Val::Int(u128::from(a)));
         }
-        match eval::run_in(view, &vals, 200_000, alloc).expect("LIR evaluator must succeed") {
+        match must_ok_msg(eval::run_in(view, &vals, 200_000, alloc), "LIR evaluator must succeed") {
             Outcome::Returned(out) => match out[0] {
                 Val::Int(n) => {
                     let lo = n.to_le_bytes();
                     u64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]])
                 }
-                other => panic!("expected Val::Int return, got {other:?}"),
+                other @ (Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }) => {
+                    panic!("expected Val::Int return, got {other:?}")
+                }
             },
-            other => panic!("unexpected evaluator outcome: {other:?}"),
+            other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+                panic!("unexpected evaluator outcome: {other:?}")
+            }
         }
     }
 
@@ -15273,11 +15278,10 @@ mod tests {
         let out = b.binary(Op::Add, Flags::NONE, total, s1);
         b.ret(&[out]);
 
-        let func = b.finish_checked().expect("loop+branch+select+slot LIR builds");
-        let verified = verify(func.view()).expect("LIR must verify");
+        let func = must_ok_msg(b.finish_checked(), "loop+branch+select+slot LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "LIR must verify");
         let (emitted, _clobbers, stats) =
-            emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel V3 pipeline must emit cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel V3 pipeline must emit cleanly");
 
         assert!(!emitted.code.is_empty(), "emitted code must be non-empty");
         assert!(
@@ -15288,8 +15292,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function with signature `extern "C" fn(u64, u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
             for &(av, bval, nv) in &[
@@ -15354,11 +15357,10 @@ mod tests {
         }
         b.ret(&[acc]);
 
-        let func = b.finish_checked().expect("high-pressure LIR builds");
-        let verified = verify(func.view()).expect("high-pressure LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "high-pressure LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "high-pressure LIR verifies");
         let (emitted, _clobbers, stats) =
-            emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must handle 36-live spill+remat cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must handle 36-live spill+remat cleanly");
 
         assert!(stats.mra.spill_slots_used > 0, "36 live GPRs must exercise stack spills");
         assert!(
@@ -15368,8 +15370,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function with signature `extern "C" fn(u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             for &(xv, yv) in &[
@@ -15626,7 +15627,7 @@ mod tests {
                         }
                         15 | 16 if sp_opt.is_some() => {
                             // Stack `Slot` store + load (both `BaseOff` and `ScaledIdx`!)
-                            let sp = sp_opt.expect("checked Some");
+                            let sp = must_some_msg(sp_opt, "checked Some");
                             let idx = u64::try_from(rng.next_usize(4)).unwrap_or(0);
                             let off_i32 = i32::try_from(idx * 8).unwrap_or(0);
                             b.store(Flags::NONE, x, sp, off_i32, MemAttrs::aligned(3));
@@ -15742,8 +15743,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `(u64, u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
                 let test_inputs: [(u64, u64, u64, u64); 4] = [
@@ -15784,11 +15784,10 @@ mod tests {
             let y = b.param(Ty::F64);
             let c = b.binary(Op::Fcopysign, Flags::NONE, x, y);
             b.ret(&[c]);
-            let func = b.finish_checked().expect("fcopysign LIR builds");
-            let verified = verify(func.view()).expect("fcopysign LIR verifies");
-            let err = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .err()
-                .expect("misel must refuse Op::Fcopysign");
+            let func = must_ok_msg(b.finish_checked(), "fcopysign LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "fcopysign LIR verifies");
+            let err = must_some_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .err(), "misel must refuse Op::Fcopysign");
             assert!(matches!(err, TierError::Refused { .. }), "expected Refused, got {err:?}");
         }
         {
@@ -15799,10 +15798,9 @@ mod tests {
             b.begin(entry);
             b.fence(Flags::NONE.with_ordering(Ordering::SeqCst));
             b.ret(&[]);
-            let func = b.finish_checked().expect("fence LIR builds");
-            let verified = verify(func.view()).expect("fence LIR verifies");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit Op::Fence");
+            let func = must_ok_msg(b.finish_checked(), "fence LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "fence LIR verifies");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit Op::Fence");
             assert!(!emitted.code.is_empty());
         }
 
@@ -15829,17 +15827,15 @@ mod tests {
             let out = b.convert(Op::FptoSi, Flags::NONE, Ty::I64, chosen);
             b.ret(&[out]);
 
-            let func = b.finish_checked().expect("FP LIR builds");
-            let verified = verify(func.view()).expect("FP LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "FP LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "FP LIR verifies");
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel FP pipeline must emit cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel FP pipeline must emit cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `(f64, f64, i64) -> i64`.
                 let f: extern "C" fn(f64, f64, i64) -> i64 = unsafe { exec.as_fn() };
                 for &(a, bv, n_i) in &[(2.5f64, 4.0f64, 3i64), (-1.5, 2.0, -5), (0.0, 1.0, 10)] {
@@ -15872,11 +15868,11 @@ mod tests {
                 let x = b.param(ty);
                 let result = b.call_indirect(Flags::NONE, target, callee, &[x; 9]);
                 b.ret(&[result]);
-                let func = b.finish_checked().unwrap();
-                let verified = verify(func.view()).unwrap();
+                let func = must_ok(b.finish_checked());
+                let verified = must_ok(verify(func.view()));
                 let view = verified.view();
                 let layout = super::compute_block_layout(&view, alloc);
-                let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc).unwrap();
+                let sel = must_ok(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc));
                 // Before optimization each of x0..x7, the stacked argument, and the
                 // returned result has its own conversion from zero-extended SSA.
                 let mut signed = 0;
@@ -15920,11 +15916,10 @@ mod tests {
             b.store(Flags::NONE, usub, out_ptr, 16, MemAttrs::aligned(3));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("sret callee LIR builds");
-            let verified = verify(func.view()).expect("sret callee LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "sret callee LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "sret callee LIR verifies");
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit sret callee cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit sret callee cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -15936,8 +15931,7 @@ mod tests {
                     f1: u64,
                     f2: u64,
                 }
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function returning a 24-byte composite via `X8` (`sret`).
                 let f: extern "C" fn(u64, u64) -> Out24 = unsafe { exec.as_fn() };
                 for &(av, bval) in &[(10u64, 3u64), (3, 10), (0, 0), (u64::MAX, 42)] {
@@ -15998,16 +15992,15 @@ mod tests {
             let v0 = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
             b.ret(&[v0]);
 
-            let func = b.finish_checked().expect("sret caller LIR builds");
-            let verified = verify(func.view()).expect("sret caller LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "sret caller LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "sret caller LIR verifies");
             let mut opts = default_opts();
             opts.call_mode = CallMode::GotSlot;
             let (mut emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &OneFuncNames, opts, alloc)
-                    .expect("misel must emit outgoing sret call cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &OneFuncNames, opts, alloc), "misel must emit outgoing sret call cleanly");
             assert!(!emitted.code.is_empty());
-            blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares).expect("declare");
-            blaze_tier::record::seal(emitted).expect("sret caller bzcode10 must seal");
+            must_ok_msg(blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares), "declare");
+            must_ok_msg(blaze_tier::record::seal(emitted), "sret caller bzcode10 must seal");
         }
     }
 
@@ -16047,17 +16040,15 @@ mod tests {
                 };
                 b.ret(&[out]);
 
-                let func = b.finish_checked().expect("sat arith LIR builds");
-                let verified = verify(func.view()).expect("sat arith LIR verifies");
+                let func = must_ok_msg(b.finish_checked(), "sat arith LIR builds");
+                let verified = must_ok_msg(verify(func.view()), "sat arith LIR verifies");
                 let (emitted, _clobbers, _stats) =
-                    emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                        .expect("misel must emit saturating op");
+                    must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit saturating op");
                 assert!(!emitted.code.is_empty());
 
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                 {
-                    let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                        .expect("W^X exec mapping must succeed");
+                    let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                     // SAFETY: Valid AAPCS64 function `(u64, u64) -> u64`.
                     let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
                     let edges: [u64; 14] = [
@@ -16159,17 +16150,15 @@ mod tests {
                 let out = b.binary(Op::Xor, Flags::NONE, rot, ovf_mix);
                 b.ret(&[out]);
 
-                let func = b.finish_checked().expect("overflow LIR builds");
-                let verified = verify(func.view()).expect("overflow LIR verifies");
+                let func = must_ok_msg(b.finish_checked(), "overflow LIR builds");
+                let verified = must_ok_msg(verify(func.view()), "overflow LIR verifies");
                 let (emitted, _clobbers, _stats) =
-                    emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                        .expect("misel must emit overflow + project");
+                    must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit overflow + project");
                 assert!(!emitted.code.is_empty());
 
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                 {
-                    let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                        .expect("W^X exec mapping must succeed");
+                    let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                     // SAFETY: Valid AAPCS64 function `(u64, u64) -> u64`.
                     let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
                     let vals: [u64; 12] = [
@@ -16263,17 +16252,15 @@ mod tests {
         let out = b.param(Ty::I64);
         b.ret(&[out]);
 
-        let func = b.finish_checked().expect("switch LIR builds");
-        let verified = verify(func.view()).expect("switch LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "switch LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "switch LIR verifies");
         let (emitted, _clobbers, _stats) =
-            emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit 10-case switch");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit 10-case switch");
         assert!(!emitted.code.is_empty());
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             let probes: [u64; 17] = [
@@ -16340,13 +16327,12 @@ mod tests {
         let s1 = b.binary(Op::Xor, Flags::NONE, s0, a2);
         b.ret(&[s1]);
 
-        let func = b.finish_checked().expect("data_addr/func_addr LIR builds");
-        let verified = verify(func.view()).expect("data_addr/func_addr LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "data_addr/func_addr LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "data_addr/func_addr LIR verifies");
         let mut opts = default_opts();
         opts.call_mode = CallMode::GotSlot;
         let (emitted, _clobbers, _stats) =
-            emit_mfunc_ssa_a64(verified, &TestNames, opts, alloc)
-                .expect("misel must emit data_addr + func_addr cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &TestNames, opts, alloc), "misel must emit data_addr + func_addr cleanly");
 
         assert_eq!(&emitted.relro[..8], &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
         assert_eq!(emitted.relocs.len(), 6, "expected 3 adjacent reloc pairs");
@@ -16362,7 +16348,7 @@ mod tests {
         assert_eq!(emitted.relocs[5].at, emitted.relocs[4].at + 4);
 
         let mut emitted = emitted;
-        blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares).expect("declare");
+        must_ok_msg(blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares), "declare");
         assert!(blaze_tier::record::seal(emitted).is_ok(), "bzcode10 with Relro + GotPage relocs must seal");
     }
 
@@ -16384,11 +16370,10 @@ mod tests {
             let val = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
             b.ret(&[val]);
 
-            let func = b.finish_checked().expect("prefetch LIR builds");
-            let verified = verify(func.view()).expect("prefetch LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "prefetch LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "prefetch LIR verifies");
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit blaze.prefetch.r1 cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit blaze.prefetch.r1 cleanly");
 
             // Verify a `prfm pldl1keep, [xn, #0]` instruction (`0xf980_0000` with `Rt = 0`) is present!
             let mut saw_prfm = false;
@@ -16410,8 +16395,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*const u64) -> u64`.
                 let f: extern "C" fn(*const u64) -> u64 = unsafe { exec.as_fn() };
                 let sample: u64 = 0xcafe_babe_dead_beef;
@@ -16432,11 +16416,10 @@ mod tests {
             let tr = b.convert(Op::Trunc, Flags::NONE, Ty::I32, hi);
             b.ret(&[tr]);
 
-            let func = b.finish_checked().expect("lshr+trunc LIR builds");
-            let verified = verify(func.view()).expect("lshr+trunc LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "lshr+trunc LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "lshr+trunc LIR verifies");
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit lshr+trunc cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit lshr+trunc cleanly");
 
             // Exact 2 instructions: `lsr x0, x0, #32; ret` (8 bytes, ZERO redundant `mov w0, w0`!).
             assert_eq!(
@@ -16448,8 +16431,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64) -> u32`.
                 let f: extern "C" fn(u64) -> u32 = unsafe { exec.as_fn() };
                 for &xv in &[0u64, 0x1234_5678_9abc_def0, u64::MAX, 0x8000_0001_0000_0000] {
@@ -16528,29 +16510,27 @@ mod tests {
         let out_alt = b.binary(Op::Xor, Flags::NONE, sum, ovf1_val);
         b.ret(&[out_alt]);
 
-        let func = b.finish_checked().expect("out-of-order dominator LIR builds");
-        let verified = verify(func.view()).expect("out-of-order dominator LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "out-of-order dominator LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "out-of-order dominator LIR verifies");
 
         // 1. Default full pipeline must succeed.
-        let _ = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-            .expect("default emit_mfunc_ssa_a64 must succeed");
+        let _ = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "default emit_mfunc_ssa_a64 must succeed");
 
         // 2. Hostile Ext-TSP layout: place `b_use` (block 2) BEFORE its dominator `b_def` (block 1)!
         let view = verified.view();
         let mut layout = super::compute_block_layout(&view, alloc);
         layout.order_mut().copy_from_slice(&[0, 2, 1, 3]);
 
-        let mut sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-            .expect("select_mfunc_ssa with dominated-before-dominator order must succeed");
-        super::mverify(&sel.mfunc).expect("pre-mopt mverify must succeed");
+        let mut sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa with dominated-before-dominator order must succeed");
+        must_ok_msg(super::mverify(&sel.mfunc), "pre-mopt mverify must succeed");
 
         let target_model = super::TargetModel::from_machine(MAC_ARM64);
         let _ = super::optimize_mfunc(&mut sel.mfunc, alloc);
-        super::mverify(&sel.mfunc).expect("post-mopt_pre mverify must succeed");
+        must_ok_msg(super::mverify(&sel.mfunc), "post-mopt_pre mverify must succeed");
         let _ = super::schedule_mfunc(&mut sel.mfunc, target_model, alloc);
-        super::mverify(&sel.mfunc).expect("post-msched_pre mverify must succeed");
+        must_ok_msg(super::mverify(&sel.mfunc), "post-msched_pre mverify must succeed");
 
-        let mra_out = super::allocate_mfunc(
+        let mra_out = must_ok_msg(super::allocate_mfunc(
             &mut sel.mfunc,
             super::MRaOpts {
                 allow_x29_leaf: !sel.has_calls && !sel.uses_fp,
@@ -16564,10 +16544,9 @@ mod tests {
                 verify_ir: true,
             },
             alloc,
-        )
-        .expect("mra must not fail with UndefinedVReg on dominated-before-dominator layout");
+        ), "mra must not fail with UndefinedVReg on dominated-before-dominator layout");
 
-        let frame_info = super::insert_prologue_epilogue(
+        let frame_info = must_ok_msg(super::insert_prologue_epilogue(
             &mut sel.mfunc,
             &mra_out,
             sel.spill_base_off,
@@ -16580,14 +16559,13 @@ mod tests {
             sel.ret_fp_mask,
             sel.incoming_stack_params.as_slice(),
             alloc,
-        )
-        .expect("prologue/epilogue insertion must succeed");
+        ), "prologue/epilogue insertion must succeed");
 
         let _ = super::optimize_mfunc(&mut sel.mfunc, alloc);
         let _ = super::schedule_mfunc(&mut sel.mfunc, target_model, alloc);
-        super::mverify(&sel.mfunc).expect("post-RA mverify must succeed");
-        let encoded = crate::opt::mfunc::mencode(&sel.mfunc, alloc).expect("mencode must succeed");
-        let emitted = super::build_emitted(
+        must_ok_msg(super::mverify(&sel.mfunc), "post-RA mverify must succeed");
+        let encoded = must_ok_msg(crate::opt::mfunc::mencode(&sel.mfunc, alloc), "mencode must succeed");
+        let emitted = must_ok_msg(super::build_emitted(
             &sel.mfunc,
             &encoded,
             frame_info.layout,
@@ -16602,14 +16580,12 @@ mod tests {
             None,
             view.len(),
             alloc,
-        )
-        .expect("build_emitted must succeed");
+        ), "build_emitted must succeed");
         assert!(!emitted.code.is_empty());
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
             let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
             let cases: &[(u64, u64, u64)] = &[
@@ -16630,7 +16606,7 @@ mod tests {
     #[test]
     fn misel_i128_block_param_and_q128_mixed_select() {
         let alloc = test_alloc();
-        let vec_ty = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let vec_ty = must_some_msg(Ty::vector(Scalar::I64, 2), "<2 x i64>");
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -16659,14 +16635,13 @@ mod tests {
         b.store(Flags::NONE, result, dst, 0, MemAttrs::aligned(0));
         b.ret(&[]);
 
-        let func = b.finish_checked().expect("build mixed i128 select");
-        let verified = verify(func.view()).expect("verify mixed i128 select");
-        let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-            .expect("emit mixed i128 select and pack");
+        let func = must_ok_msg(b.finish_checked(), "build mixed i128 select");
+        let verified = must_ok_msg(verify(func.view()), "verify mixed i128 select");
+        let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "emit mixed i128 select and pack");
         assert!(!emitted.code.is_empty());
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("map mixed select");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "map mixed select");
             // SAFETY: The C signature matches the LIR. Both loads and the store fit the arrays.
             let f: extern "C" fn(u64, *const u64, *mut u64) = unsafe { exec.as_fn() };
             let input: [u64; 4] = [
@@ -16693,11 +16668,10 @@ mod tests {
         b.store(Flags::VOLATILE, pair, ptr, 512, MemAttrs::aligned(0));
         let _unused = b.load(Ty::I128, Flags::VOLATILE, ptr, 512, MemAttrs::aligned(0));
         b.ret(&[]);
-        let func = b.finish_checked().expect("volatile i128 LIR");
+        let func = must_ok_msg(b.finish_checked(), "volatile i128 LIR");
         let view = func.view();
-        let baseline = crate::tests::emitted(view, &[]).expect("baseline quad accesses");
-        let (opt, _, _) = emit_mfunc_ssa_a64(verify(view).unwrap(), &NoNames, default_opts(), alloc)
-            .expect("optimized quad accesses");
+        let baseline = must_ok_msg(crate::tests::emitted(view, &[]), "baseline quad accesses");
+        let (opt, _, _) = must_ok_msg(emit_mfunc_ssa_a64(must_ok(verify(view)), &NoNames, default_opts(), alloc), "optimized quad accesses");
         for bytes in [baseline.bytes.as_slice(), opt.code.as_slice()] {
             // Match the target displacement, excluding unrelated stack traffic.
             let mut accesses = bytes.chunks_exact(4).filter_map(|chunk| {
@@ -16708,8 +16682,7 @@ mod tests {
             assert_eq!(accesses.next(), Some(crate::enc::ldr_q(0, 0, 32)));
             assert_eq!(accesses.next(), None);
         }
-        let x64 = crate::opt::x86_64::emit_opt_x64(view, &NoNames, CallMode::DirectBl, 0, false, alloc)
-            .expect("x86-64 volatile i128");
+        let x64 = must_ok_msg(crate::opt::x86_64::emit_opt_x64(view, &NoNames, CallMode::DirectBl, 0, false, alloc), "x86-64 volatile i128");
         // MOVDQU through a high scratch XMM always includes REX.
         let mut transfers = x64.code.windows(4).filter_map(|w| {
             (w[0] == 0xf3 && w[2] == 0x0f && matches!(w[3], 0x7f | 0x6f)).then_some(w[3])
@@ -16722,10 +16695,10 @@ mod tests {
     #[test]
     fn misel_i128_q128_load_store_select_and_vec128_splat_on_apple_silicon() {
         let alloc = test_alloc();
-        let v16x8 = Ty::vector(Scalar::I8, 16).expect("<16 x i8> valid");
-        let v4x32 = Ty::vector(Scalar::I32, 4).expect("<4 x i32> valid");
-        let v2x64 = Ty::vector(Scalar::I64, 2).expect("<2 x i64> valid");
-        let v4xf32 = Ty::vector(Scalar::F32, 4).expect("<4 x f32> valid");
+        let v16x8 = must_some_msg(Ty::vector(Scalar::I8, 16), "<16 x i8> valid");
+        let v4x32 = must_some_msg(Ty::vector(Scalar::I32, 4), "<4 x i32> valid");
+        let v2x64 = must_some_msg(Ty::vector(Scalar::I64, 2), "<2 x i64> valid");
+        let v4xf32 = must_some_msg(Ty::vector(Scalar::F32, 4), "<4 x f32> valid");
 
         // 1. Pair adjacent unaligned I128 loads into `ldp q, q`. Keep separate `str q`
         //    stores to avoid partial forwarding and cache-line splits on Apple Silicon.
@@ -16743,11 +16716,10 @@ mod tests {
             b.store(Flags::NONE, q1, dst, 16, MemAttrs::aligned(0));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("i128 32B copy LIR builds");
-            let verified = verify(func.view()).expect("i128 32B copy LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "i128 32B copy LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "i128 32B copy LIR verifies");
             let (emitted, _clobbers, stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit 16B/32B I128 load/store as Q128");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit 16B/32B I128 load/store as Q128");
             assert!(!emitted.code.is_empty());
             assert!(
                 stats.mopt_pre.pairs_formed + stats.mopt_post.pairs_formed >= 1,
@@ -16770,8 +16742,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*const u8, *mut u8)`.
                 let f: extern "C" fn(*const u8, *mut u8) = unsafe { exec.as_fn() };
                 let mut src_buf = [0u8; 40];
@@ -16813,17 +16784,15 @@ mod tests {
             b.store(Flags::NONE, as_vec, pout, 0, MemAttrs::aligned(0));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("i128 select+bitcast LIR builds");
-            let verified = verify(func.view()).expect("i128 select+bitcast LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "i128 select+bitcast LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "i128 select+bitcast LIR verifies");
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit I128 select + bitcast cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit I128 select + bitcast cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, *const u8, *const u8, *mut u8)`.
                 let f: extern "C" fn(u64, *const u8, *const u8, *mut u8) = unsafe { exec.as_fn() };
                 let a_bytes: [u8; 16] =
@@ -16874,17 +16843,15 @@ mod tests {
             b.store(Flags::NONE, sz, out, 64, MemAttrs::aligned(0));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("splat LIR builds");
-            let verified = verify(func.view()).expect("splat LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "splat LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "splat LIR verifies");
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit Vec128 Op::Splat cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit Vec128 Op::Splat cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u8, u32, u64, f32, *mut u8)`.
                 let f: extern "C" fn(u8, u32, u64, f32, *mut u8) = unsafe { exec.as_fn() };
                 let mut out_buf = [0x55u8; 80];
@@ -16926,10 +16893,9 @@ mod tests {
             let s = b.binary(Op::Add, Flags::NONE, x, x);
             b.store(Flags::NONE, s, p, 0, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("i128 add LIR builds");
-            let verified = verify(func.view()).expect("i128 add LIR verifies");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("emit i128 add after a Q-register load");
+            let func = must_ok_msg(b.finish_checked(), "i128 add LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "i128 add LIR verifies");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "emit i128 add after a Q-register load");
             assert!(!emitted.code.is_empty());
         }
         {
@@ -16940,10 +16906,9 @@ mod tests {
             b.begin(entry);
             let x = b.param(Ty::I128);
             b.ret(&[x]);
-            let func = b.finish_checked().expect("i128 sig LIR builds");
-            let verified = verify(func.view()).expect("i128 sig LIR verifies");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("emit i128 argument and return");
+            let func = must_ok_msg(b.finish_checked(), "i128 sig LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "i128 sig LIR verifies");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "emit i128 argument and return");
             assert!(!emitted.code.is_empty());
         }
     }
@@ -16953,9 +16918,9 @@ mod tests {
         const K: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
         let alloc = test_alloc();
         let cases: [(Op, Ty); 3] = [
-            (Op::Bitcast, Ty::vector(Scalar::I64, 2).expect("<2 x i64>")),
-            (Op::Bitcast, Ty::vector(Scalar::I8, 16).expect("<16 x i8>")),
-            (Op::Splat, Ty::vector(Scalar::I128, 1).expect("<1 x i128>")),
+            (Op::Bitcast, must_some_msg(Ty::vector(Scalar::I64, 2), "<2 x i64>")),
+            (Op::Bitcast, must_some_msg(Ty::vector(Scalar::I8, 16), "<16 x i8>")),
+            (Op::Splat, must_some_msg(Ty::vector(Scalar::I128, 1), "<1 x i128>")),
         ];
         for (op, ty) in cases {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -16972,14 +16937,14 @@ mod tests {
                 b.store(Flags::NONE, vector, dst, offset, MemAttrs::aligned(4));
             }
             b.ret(&[]);
-            let func = b.finish_checked().expect("build i128 to vector");
-            let verified = verify(func.view()).expect("verify i128 to vector");
+            let func = must_ok_msg(b.finish_checked(), "build i128 to vector");
+            let verified = must_ok_msg(verify(func.view()), "verify i128 to vector");
             let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
                 .unwrap_or_else(|e| panic!("emit i128 {op:?} to {ty:?}: {e:?}"));
             assert!(!emitted.code.is_empty());
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: The C signature takes x0:x1 and a pointer in x2 to three aligned stores.
                 let f: extern "C" fn(u128, *mut u128) = unsafe { exec.as_fn() };
                 let input: u128 = 0xaabb_ccdd_1122_3344_ffff_ffff_ffff_ffff;
@@ -16993,7 +16958,7 @@ mod tests {
     #[test]
     fn misel_return_masks_preserve_x19_through_sp_and_only_live_results() {
         let alloc = test_alloc();
-        let vector = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let vector = must_some_msg(Ty::vector(Scalar::I64, 2), "<2 x i64>");
         let cases: [(Option<Ty>, u32, u32); 4] = [
             (None, 0, 0),
             (Some(Ty::I64), 1, 0),
@@ -17015,17 +16980,15 @@ mod tests {
             } else {
                 b.ret(&[]);
             }
-            let func = b.finish_checked().expect("build return");
-            let verified = verify(func.view()).expect("verify return");
+            let func = must_ok_msg(b.finish_checked(), "build return");
+            let verified = must_ok_msg(verify(func.view()), "verify return");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select return");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select return");
             assert_eq!((sel.ret_gpr_mask, sel.ret_fp_mask), (gprs, fps), "{ty:?}");
             assert_eq!(sel.mfunc.ret_live_gprs, 0xfff8_0000u32 | gprs, "{ty:?}");
             assert_eq!(sel.mfunc.ret_live_fps, fps, "{ty:?}");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("emit return");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "emit return");
             assert!(!emitted.code.is_empty());
         }
     }
@@ -17044,7 +17007,7 @@ mod tests {
         }
         b.begin(entry);
         let src = b.param(Ty::PTR);
-        let ty = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let ty = must_some_msg(Ty::vector(Scalar::I64, 2), "<2 x i64>");
         let vector = b.load(ty, Flags::NONE, src, 0, MemAttrs::aligned(4));
         let scalar = b.convert(Op::Bitcast, Flags::NONE, Ty::I128, vector);
         b.jump((blocks[9], &[]));
@@ -17063,23 +17026,21 @@ mod tests {
         let one = b.iconst(Ty::I128, 1);
         let sum = b.binary(Op::Add, Flags::NONE, freezes[0], one);
         b.ret(&[sum]);
-        let mut func = b.finish_checked().expect("build reverse freeze chain");
+        let mut func = must_ok_msg(b.finish_checked(), "build reverse freeze chain");
         for pair in freezes.windows(2) {
             func.data[pair[0].index()] = pair[1].0;
         }
-        let verified = verify(func.view()).expect("verify reverse freeze chain");
+        let verified = must_ok_msg(verify(func.view()), "verify reverse freeze chain");
         let view = verified.view();
         let mut layout = super::compute_block_layout(&view, alloc);
         layout.order_mut().sort_unstable();
-        let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-            .expect("select freeze uses before their definitions");
-        super::mverify(&sel.mfunc).expect("verify reverse freeze chain machine operands");
-        let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-            .expect("emit ten reverse-ordered freezes feeding a scalar add");
+        let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select freeze uses before their definitions");
+        must_ok_msg(super::mverify(&sel.mfunc), "verify reverse freeze chain machine operands");
+        let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "emit ten reverse-ordered freezes feeding a scalar add");
         assert!(!emitted.code.is_empty());
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
             // SAFETY: The C signature reads one aligned u128 and returns x0:x1.
             let f: extern "C" fn(*const u128) -> u128 = unsafe { exec.as_fn() };
             let input: u128 = 0x1357_9bdf_2468_ace0_ffff_ffff_ffff_ffff;
@@ -17096,20 +17057,19 @@ mod tests {
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         let src = b.param(Ty::PTR);
-        let ty = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let ty = must_some_msg(Ty::vector(Scalar::I64, 2), "<2 x i64>");
         let vector = b.load(ty, Flags::NONE, src, 0, MemAttrs::aligned(4));
         let scalar = b.convert(Op::Bitcast, Flags::NONE, Ty::I128, vector);
         let one = b.iconst(Ty::I128, 1);
         let sum = b.binary(Op::Add, Flags::NONE, scalar, one);
         b.ret(&[sum]);
-        let func = b.finish_checked().expect("build vector to i128 add");
-        let verified = verify(func.view()).expect("verify vector to i128 add");
-        let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-            .expect("emit vector bitcast to i128 followed by scalar add");
+        let func = must_ok_msg(b.finish_checked(), "build vector to i128 add");
+        let verified = must_ok_msg(verify(func.view()), "verify vector to i128 add");
+        let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "emit vector bitcast to i128 followed by scalar add");
         assert!(!emitted.code.is_empty());
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
             // SAFETY: The C signature reads one aligned u128 and returns the pair in x0:x1.
             let f: extern "C" fn(*const u128) -> u128 = unsafe { exec.as_fn() };
             let inputs: [u128; 3] = [
@@ -17146,12 +17106,11 @@ mod tests {
             let sh = b.binary(Op::Shl, Flags::NONE, x, masked);
             b.ret(&[sh]);
 
-            let func = b.finish_checked().expect("shl+and63 LIR builds");
-            let verified = verify(func.view()).expect("shl+and63 LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "shl+and63 LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "shl+and63 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
                 .ops
@@ -17161,8 +17120,7 @@ mod tests {
             assert_eq!(and_count, 0, "expected zero `and #0x3f` ops for Shl(x, And(y, 63))");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit shl+and63 cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit shl+and63 cleanly");
             assert_eq!(
                 emitted.code.len(),
                 8,
@@ -17172,8 +17130,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
                 for &(xv, yv) in &[
@@ -17212,12 +17169,11 @@ mod tests {
             let sh = b.binary(Op::Lshr, Flags::NONE, x, ext);
             b.ret(&[sh]);
 
-            let func = b.finish_checked().expect("lshr+zext+and63 LIR builds");
-            let verified = verify(func.view()).expect("lshr+zext+and63 LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "lshr+zext+and63 LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "lshr+zext+and63 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
                 .ops
@@ -17227,14 +17183,12 @@ mod tests {
             assert_eq!(and_count, 0, "expected zero `and #0x3f` ops for Lshr(x, Zext(And(w, 63)))");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit lshr+zext+and63 cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit lshr+zext+and63 cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u32) -> u64`.
                 let f: extern "C" fn(u64, u32) -> u64 = unsafe { exec.as_fn() };
                 for &(xv, wv) in &[
@@ -17276,12 +17230,11 @@ mod tests {
             let sh = b.binary(Op::Shl, Flags::NONE, x, masked);
             b.ret(&[sh]);
 
-            let func = b.finish_checked().expect("shl+and31 LIR builds");
-            let verified = verify(func.view()).expect("shl+and31 LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "shl+and31 LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "shl+and31 LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
             let and_count = sel
                 .mfunc
                 .ops
@@ -17296,12 +17249,10 @@ mod tests {
             assert_eq!(and_count, 1, "narrow mask `and #31` on 64-bit shift must NOT be elided");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit shl+and31 cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit shl+and31 cleanly");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
                 for &(xv, yv) in &[(1u64, 32u64), (7, 33), (0x1234, 63), (0xabcd, 31)] {
@@ -17344,12 +17295,11 @@ mod tests {
             let out = b.binary(Op::Add, Flags::NONE, s1, s2);
             b.ret(&[out]);
 
-            let func = b.finish_checked().expect("shared-icmp select LIR builds");
-            let verified = verify(func.view()).expect("shared-icmp select LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "shared-icmp select LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "shared-icmp select LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
             let cmp_count = sel
                 .mfunc
                 .ops
@@ -17359,12 +17309,10 @@ mod tests {
             assert_eq!(cmp_count, 1, "two Selects sharing one Icmp must emit only ONE Cmp");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit shared-icmp selects cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit shared-icmp selects cleanly");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
                 for &(t, av, bval) in &[(0u64, 0x1234u64, 99u64), (2, 0x1234, 99), (3, 7, 13), (2, u64::MAX, 5)] {
@@ -17403,12 +17351,11 @@ mod tests {
             let out = b.binary(Op::Xor, Flags::NONE, s2, s3);
             b.ret(&[out]);
 
-            let func = b.finish_checked().expect("sibling-icmp LIR builds");
-            let verified = verify(func.view()).expect("sibling-icmp LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "sibling-icmp LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "sibling-icmp LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
             let cmp_count = sel
                 .mfunc
                 .ops
@@ -17421,12 +17368,10 @@ mod tests {
             );
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit sibling-icmp selects cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit sibling-icmp selects cleanly");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u32, u64, u64) -> u64`.
                 let f: extern "C" fn(u32, u64, u64) -> u64 = unsafe { exec.as_fn() };
                 for &(t, av, bval) in &[(0u32, 0x123456u64, 42u64), (1, 99, 77), (2, 0x123456, 42), (3, 0xdead, 0xbeef)] {
@@ -17482,12 +17427,11 @@ mod tests {
             let f_res = b.binary(Op::Xor, Flags::NONE, loaded, bv);
             b.ret(&[f_res]);
 
-            let func = b.finish_checked().expect("br+load+icmp LIR builds");
-            let verified = verify(func.view()).expect("br+load+icmp LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "br+load+icmp LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "br+load+icmp LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
 
             let csinc_count = sel
                 .mfunc
@@ -17512,13 +17456,11 @@ mod tests {
             assert_eq!(bcond_count, 1, "wrap_invert={wrap_invert}: must fuse into Cmp + BCond");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit br+load+icmp cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit br+load+icmp cleanly");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
                 for &(av, bval, pv) in &[
@@ -17562,8 +17504,8 @@ mod tests {
         }
         cb.ret(&[acc]);
 
-        let callee_func = cb.finish_checked().expect("12-arg callee LIR builds");
-        let callee_verified = verify(callee_func.view()).expect("12-arg callee LIR verifies");
+        let callee_func = must_ok_msg(cb.finish_checked(), "12-arg callee LIR builds");
+        let callee_verified = must_ok_msg(verify(callee_func.view()), "12-arg callee LIR verifies");
         let callee_opts = MIseOpts {
             internal_fast: true,
             ..default_opts()
@@ -17572,8 +17514,7 @@ mod tests {
         // Verify ZERO incoming stack params and ZERO `Ldr` instructions in the `InternalFast` callee!
         let callee_view = callee_verified.view();
         let callee_layout = super::compute_block_layout(&callee_view, alloc);
-        let callee_sel = super::select_mfunc_ssa(&callee_view, &NoNames, &callee_layout, callee_opts, false, alloc)
-            .expect("InternalFast callee select_mfunc_ssa must succeed");
+        let callee_sel = must_ok_msg(super::select_mfunc_ssa(&callee_view, &NoNames, &callee_layout, callee_opts, false, alloc), "InternalFast callee select_mfunc_ssa must succeed");
         assert!(
             callee_sel.incoming_stack_params.is_empty(),
             "12-GPR-arg InternalFast callee must have ZERO incoming stack params"
@@ -17587,8 +17528,7 @@ mod tests {
         assert_eq!(callee_ldr_count, 0, "12-GPR-arg InternalFast callee must emit ZERO stack loads");
 
         let (callee_emitted, _callee_clobbers, _callee_stats) =
-            emit_mfunc_ssa_a64(callee_verified, &NoNames, callee_opts, alloc)
-                .expect("InternalFast 12-GPR-arg callee must emit cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(callee_verified, &NoNames, callee_opts, alloc), "InternalFast 12-GPR-arg callee must emit cleanly");
         assert!(!callee_emitted.code.is_empty());
 
         // 2. Build AAPCS64 caller `extern "C" fn(a0, a1, a2, a3) -> u64` invoking the 12-arg
@@ -17661,8 +17601,8 @@ mod tests {
         );
         caller_b.ret(&[call_val]);
 
-        let caller_func = caller_b.finish_checked().expect("12-arg caller LIR builds");
-        let caller_verified = verify(caller_func.view()).expect("12-arg caller LIR verifies");
+        let caller_func = must_ok_msg(caller_b.finish_checked(), "12-arg caller LIR builds");
+        let caller_verified = must_ok_msg(verify(caller_func.view()), "12-arg caller LIR verifies");
         let fast_call_list = [call_val.0];
         let caller_opts = MIseOpts {
             internal_fast_calls: &fast_call_list,
@@ -17680,15 +17620,14 @@ mod tests {
 
         let caller_view = caller_verified.view();
         let caller_layout = super::compute_block_layout(&caller_view, alloc);
-        let caller_sel = super::select_mfunc_ssa(
+        let caller_sel = must_ok_msg(super::select_mfunc_ssa(
             &caller_view,
             &InternalCalleeNames,
             &caller_layout,
             caller_opts,
             false,
             alloc,
-        )
-        .expect("InternalFast caller select_mfunc_ssa must succeed");
+        ), "InternalFast caller select_mfunc_ssa must succeed");
         assert_eq!(
             caller_sel.spill_base_off, 0,
             "12-GPR-arg InternalFast call must allocate ZERO outgoing stack-arg bytes"
@@ -17702,8 +17641,7 @@ mod tests {
         assert_eq!(caller_str_count, 0, "12-GPR-arg InternalFast call must emit ZERO stack arg stores");
 
         let (caller_emitted, _caller_clobbers, _caller_stats) =
-            emit_mfunc_ssa_a64(caller_verified, &InternalCalleeNames, caller_opts, alloc)
-                .expect("InternalFast caller must emit cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(caller_verified, &InternalCalleeNames, caller_opts, alloc), "InternalFast caller must emit cleanly");
         assert_eq!(caller_emitted.relocs.len(), 1);
         assert_eq!(caller_emitted.relocs[0].kind, RelocKind::Branch26);
 
@@ -17723,14 +17661,13 @@ mod tests {
                 combined.push(byte);
             }
 
-            let reloc_at = usize::try_from(caller_emitted.relocs[0].at).expect("reloc offset fits");
-            let delta_bytes = callee_off.checked_sub(reloc_at).expect("callee follows caller");
-            let delta_words = i32::try_from(delta_bytes / 4).expect("Branch26 delta fits i32");
+            let reloc_at = must_ok_msg(usize::try_from(caller_emitted.relocs[0].at), "reloc offset fits");
+            let delta_bytes = must_some_msg(callee_off.checked_sub(reloc_at), "callee follows caller");
+            let delta_words = must_ok_msg(i32::try_from(delta_bytes / 4), "Branch26 delta fits i32");
             let bl_word = crate::enc::bl(delta_words).to_le_bytes();
             combined[reloc_at..reloc_at + 4].copy_from_slice(&bl_word);
 
-            let exec = blaze_launch_rt::exec::Executable::new(&combined, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&combined, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 caller invoking our linked `InternalFast` callee.
             let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
             for &(v0, v1, v2, v3) in &[
@@ -17795,12 +17732,11 @@ mod tests {
             b.store(Flags::NONE, new_val, p, 0, MemAttrs::aligned(2));
             b.ret(&[old]);
 
-            let func = b.finish_checked().expect("multi-use scaled-idx LIR builds");
-            let verified = verify(func.view()).expect("multi-use scaled-idx LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "multi-use scaled-idx LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "multi-use scaled-idx LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
 
             let add_count = sel
                 .mfunc
@@ -17850,14 +17786,12 @@ mod tests {
             assert!(str_scaled >= 1, "expected >= 1 Str(ScaledIdx shift=2), got {str_scaled}");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit multi-use ScaledIdx cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit multi-use ScaledIdx cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*mut u32, u64, u32) -> u32`.
                 let f: extern "C" fn(*mut u32, u64, u32) -> u32 = unsafe { exec.as_fn() };
                 let mut table: [u32; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
@@ -17896,12 +17830,11 @@ mod tests {
             b.store(Flags::NONE, new_val, p, 0, MemAttrs::aligned(2));
             b.ret(&[old]);
 
-            let func = b.finish_checked().expect("multi-use base-off LIR builds");
-            let verified = verify(func.view()).expect("multi-use base-off LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "multi-use base-off LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "multi-use base-off LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
 
             let add_count = sel
                 .mfunc
@@ -17951,14 +17884,12 @@ mod tests {
             assert!(str_base_off >= 1, "expected >= 1 Str(BaseOff off=12)");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit multi-use BaseOff cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit multi-use BaseOff cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*mut u32, u32) -> u32`.
                 let f: extern "C" fn(*mut u32, u32) -> u32 = unsafe { exec.as_fn() };
                 let mut table: [u32; 4] = [1, 2, 3, 4];
@@ -17994,17 +17925,15 @@ mod tests {
             b.store(Flags::NONE, p, out_ptr, 0, MemAttrs::aligned(3));
             b.ret(&[old]);
 
-            let func = b.finish_checked().expect("guarded ptr value-store LIR builds");
-            let verified = verify(func.view()).expect("guarded ptr value-store LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "guarded ptr value-store LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "guarded ptr value-store LIR verifies");
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit guarded ptr value-store cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit guarded ptr value-store cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(*mut u32, u64, u32, *mut *mut u32) -> u32`.
                 let f: extern "C" fn(*mut u32, u64, u32, *mut *mut u32) -> u32 =
                     unsafe { exec.as_fn() };
@@ -18053,12 +17982,11 @@ mod tests {
             let f_res = b.binary(Op::Xor, Flags::NONE, a, bv);
             b.ret(&[f_res]);
 
-            let func = b.finish_checked().expect("and-mask-zero branch LIR builds");
-            let verified = verify(func.view()).expect("and-mask-zero branch LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "and-mask-zero branch LIR builds");
+            let verified = must_ok_msg(verify(func.view()), "and-mask-zero branch LIR verifies");
             let view = verified.view();
             let layout = super::compute_block_layout(&view, alloc);
-            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
-                .expect("select_mfunc_ssa must succeed");
+            let sel = must_ok_msg(super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc), "select_mfunc_ssa must succeed");
 
             let logical_imm_count = sel
                 .mfunc
@@ -18090,14 +18018,12 @@ mod tests {
             assert_eq!(bcond_count, 1, "cond={cond:?}: must emit BCond fused with TstImm");
 
             let (emitted, _clobbers, _stats) =
-                emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                    .expect("misel must emit TstImm+BCond cleanly");
+                must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit TstImm+BCond cleanly");
             assert!(!emitted.code.is_empty());
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                    .expect("W^X exec mapping must succeed");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
                 // SAFETY: Valid AAPCS64 function `extern "C" fn(u64, u64, u64) -> u64`.
                 let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
                 for &(xv, av, bval) in &[
@@ -18154,11 +18080,10 @@ mod tests {
         let out = b.binary(Op::Add, Flags::NONE, call_res, a);
         b.ret(&[out]);
 
-        let func = b.finish_checked().expect("call_indirect LIR builds");
-        let verified = verify(func.view()).expect("call_indirect LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "call_indirect LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "call_indirect LIR verifies");
         let (emitted, _clobbers, _stats) =
-            emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit Op::CallIndirect cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit Op::CallIndirect cleanly");
         assert!(!emitted.code.is_empty());
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -18173,8 +18098,7 @@ mod tests {
             }
 
             type HostCb = extern "C" fn(u64, u64, u64) -> u64;
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function taking `(HostCb, u64, u64, u64) -> u64`.
             let f: extern "C" fn(HostCb, u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
             for &(av, bval, cv) in &[
@@ -18226,11 +18150,10 @@ mod tests {
         let r3 = cb.binary(Op::Mul, Flags::NONE, ca, cbv);
         cb.ret(&[r0, r1, r2, r3]);
 
-        let callee_func = cb.finish_checked().expect("4-return callee LIR builds");
-        let callee_verified = verify(callee_func.view()).expect("4-return callee LIR verifies");
+        let callee_func = must_ok_msg(cb.finish_checked(), "4-return callee LIR builds");
+        let callee_verified = must_ok_msg(verify(callee_func.view()), "4-return callee LIR verifies");
         let (callee_emitted, _callee_clobbers, _callee_stats) =
-            emit_mfunc_ssa_a64(callee_verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit 4-GPR-return callee cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(callee_verified, &NoNames, default_opts(), alloc), "misel must emit 4-GPR-return callee cleanly");
         assert!(!callee_emitted.code.is_empty());
 
         // 2. Caller invoking the 4-return callee and capturing all 4 results via `Op::Project`.
@@ -18283,11 +18206,10 @@ mod tests {
         let out = caller_b.binary(Op::Add, Flags::NONE, s0, s1);
         caller_b.ret(&[out]);
 
-        let caller_func = caller_b.finish_checked().expect("4-return caller LIR builds");
-        let caller_verified = verify(caller_func.view()).expect("4-return caller LIR verifies");
+        let caller_func = must_ok_msg(caller_b.finish_checked(), "4-return caller LIR builds");
+        let caller_verified = must_ok_msg(verify(caller_func.view()), "4-return caller LIR verifies");
         let (caller_emitted, _caller_clobbers, _caller_stats) =
-            emit_mfunc_ssa_a64(caller_verified, &MultiRetNames, default_opts(), alloc)
-                .expect("misel must emit 4-GPR-return caller+Project cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(caller_verified, &MultiRetNames, default_opts(), alloc), "misel must emit 4-GPR-return caller+Project cleanly");
         assert_eq!(caller_emitted.relocs.len(), 1);
         assert_eq!(caller_emitted.relocs[0].kind, RelocKind::Branch26);
 
@@ -18307,14 +18229,13 @@ mod tests {
                 combined.push(byte);
             }
 
-            let reloc_at = usize::try_from(caller_emitted.relocs[0].at).expect("reloc offset fits");
-            let delta_bytes = callee_off.checked_sub(reloc_at).expect("callee follows caller");
-            let delta_words = i32::try_from(delta_bytes / 4).expect("Branch26 delta fits i32");
+            let reloc_at = must_ok_msg(usize::try_from(caller_emitted.relocs[0].at), "reloc offset fits");
+            let delta_bytes = must_some_msg(callee_off.checked_sub(reloc_at), "callee follows caller");
+            let delta_words = must_ok_msg(i32::try_from(delta_bytes / 4), "Branch26 delta fits i32");
             let bl_word = crate::enc::bl(delta_words).to_le_bytes();
             combined[reloc_at..reloc_at + 4].copy_from_slice(&bl_word);
 
-            let exec = blaze_launch_rt::exec::Executable::new(&combined, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&combined, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 caller invoking linked 4-GPR-return callee.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             for &(av, bval) in &[
@@ -18328,8 +18249,7 @@ mod tests {
                 eval_args.push(Val::Int(u128::from(av)));
                 eval_args.push(Val::Int(u128::from(bval)));
                 let Outcome::Returned(rets) =
-                    eval::run_in(callee_func.view(), &eval_args, 200_000, alloc)
-                        .expect("4-return callee eval must succeed")
+                    must_ok_msg(eval::run_in(callee_func.view(), &eval_args, 200_000, alloc), "4-return callee eval must succeed")
                 else {
                     panic!("expected Outcome::Returned from 4-return callee");
                 };
@@ -18377,11 +18297,10 @@ mod tests {
         let r2 = cb.binary(Op::Fmul, Flags::NONE, p2, c3);
         let r3 = cb.binary(Op::Fmul, Flags::NONE, p3, c4);
         cb.ret(&[r0, r1, r2, r3]);
-        let callee_func = cb.finish_checked().expect("misel 4-f64 HFA callee LIR builds");
-        let callee_verified = verify(callee_func.view()).expect("misel 4-f64 HFA callee verifies");
+        let callee_func = must_ok_msg(cb.finish_checked(), "misel 4-f64 HFA callee LIR builds");
+        let callee_verified = must_ok_msg(verify(callee_func.view()), "misel 4-f64 HFA callee verifies");
         let (callee_emitted, _, _) =
-            emit_mfunc_ssa_a64(callee_verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit 4-f64 HFA callee cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(callee_verified, &NoNames, default_opts(), alloc), "misel must emit 4-f64 HFA callee cleanly");
 
         // 2. Caller calling callee via `Op::CallIndirect`, projecting all 4 `f64`s, storing to `out`.
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -18400,14 +18319,13 @@ mod tests {
         let rect = b.call_indirect(Flags::NONE, fp, call_sig, &[a0, a1, a2, a3]);
         for k in 0..4u32 {
             let lane = b.project(rect, k);
-            b.store(Flags::NONE, lane, dst_ptr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, lane, dst_ptr, must_ok(i32::try_from(k * 8)), MemAttrs::aligned(3));
         }
         b.ret(&[]);
-        let caller_func = b.finish_checked().expect("misel 4-f64 HFA caller LIR builds");
-        let caller_verified = verify(caller_func.view()).expect("misel 4-f64 HFA caller verifies");
+        let caller_func = must_ok_msg(b.finish_checked(), "misel 4-f64 HFA caller LIR builds");
+        let caller_verified = must_ok_msg(verify(caller_func.view()), "misel 4-f64 HFA caller verifies");
         let (caller_emitted, _, _) =
-            emit_mfunc_ssa_a64(caller_verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit 4-f64 HFA call_indirect caller cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(caller_verified, &NoNames, default_opts(), alloc), "misel must emit 4-f64 HFA call_indirect caller cleanly");
 
         // 3. 4-`f32` HFA callee + indirect caller.
         let mut cb32 = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -18425,11 +18343,10 @@ mod tests {
         let o2 = cb32.binary(Op::Fmul, Flags::NONE, q2, scale);
         let o3 = cb32.binary(Op::Fmul, Flags::NONE, q3, scale);
         cb32.ret(&[o0, o1, o2, o3]);
-        let c32_func = cb32.finish_checked().expect("misel 4-f32 HFA callee LIR builds");
-        let c32_verified = verify(c32_func.view()).expect("misel 4-f32 HFA callee verifies");
+        let c32_func = must_ok_msg(cb32.finish_checked(), "misel 4-f32 HFA callee LIR builds");
+        let c32_verified = must_ok_msg(verify(c32_func.view()), "misel 4-f32 HFA callee verifies");
         let (c32_emitted, _, _) =
-            emit_mfunc_ssa_a64(c32_verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit 4-f32 HFA callee cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(c32_verified, &NoNames, default_opts(), alloc), "misel must emit 4-f32 HFA callee cleanly");
 
         let mut b32 = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let caller32_sig = b32.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
@@ -18447,37 +18364,32 @@ mod tests {
         let tup32 = b32.call_indirect(Flags::NONE, fp32, call32_sig, &[x0, x1, x2, x3]);
         for k in 0..4u32 {
             let lane = b32.project(tup32, k);
-            b32.store(Flags::NONE, lane, dst32, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            b32.store(Flags::NONE, lane, dst32, must_ok(i32::try_from(k * 4)), MemAttrs::aligned(2));
         }
         b32.ret(&[]);
-        let caller32_func = b32.finish_checked().expect("misel 4-f32 HFA caller LIR builds");
-        let caller32_verified = verify(caller32_func.view()).expect("misel 4-f32 HFA caller verifies");
+        let caller32_func = must_ok_msg(b32.finish_checked(), "misel 4-f32 HFA caller LIR builds");
+        let caller32_verified = must_ok_msg(verify(caller32_func.view()), "misel 4-f32 HFA caller verifies");
         let (caller32_emitted, _, _) =
-            emit_mfunc_ssa_a64(caller32_verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit 4-f32 HFA call_indirect caller cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(caller32_verified, &NoNames, default_opts(), alloc), "misel must emit 4-f32 HFA call_indirect caller cleanly");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let callee_exec = blaze_launch_rt::exec::Executable::new(&callee_emitted.code, 0)
-                .expect("4-f64 callee exec maps");
-            let caller_exec = blaze_launch_rt::exec::Executable::new(&caller_emitted.code, 0)
-                .expect("4-f64 caller exec maps");
+            let callee_exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&callee_emitted.code, 0), "4-f64 callee exec maps");
+            let caller_exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&caller_emitted.code, 0), "4-f64 caller exec maps");
             // SAFETY: Valid AAPCS64 indirect caller invoking valid AAPCS64 4-f64 HFA callee.
             let run_f64: extern "C" fn(usize, *const f64, *mut f64) = unsafe { caller_exec.as_fn() };
             let src = [1.0f64, 2.0, 3.0, 4.0];
             let mut dst = [0.0f64; 4];
-            run_f64(usize::try_from(callee_exec.code_address()).expect("code address fits pointer"), src.as_ptr(), dst.as_mut_ptr());
+            run_f64(must_ok_msg(usize::try_from(callee_exec.code_address()), "code address fits pointer"), src.as_ptr(), dst.as_mut_ptr());
             assert_eq!(dst, [11.0, 22.0, 6.0, 12.0], "misel 4-f64 HFA call_indirect mismatch");
 
-            let c32_exec = blaze_launch_rt::exec::Executable::new(&c32_emitted.code, 0)
-                .expect("4-f32 callee exec maps");
-            let caller32_exec = blaze_launch_rt::exec::Executable::new(&caller32_emitted.code, 0)
-                .expect("4-f32 caller exec maps");
+            let c32_exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&c32_emitted.code, 0), "4-f32 callee exec maps");
+            let caller32_exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&caller32_emitted.code, 0), "4-f32 caller exec maps");
             // SAFETY: Valid AAPCS64 indirect caller invoking valid AAPCS64 4-f32 HFA callee.
             let run_f32: extern "C" fn(usize, *const f32, *mut f32) = unsafe { caller32_exec.as_fn() };
             let src32 = [1.0f32, 2.0, 3.0, 4.0];
             let mut dst32 = [0.0f32; 4];
-            run_f32(usize::try_from(c32_exec.code_address()).expect("code address fits pointer"), src32.as_ptr(), dst32.as_mut_ptr());
+            run_f32(must_ok_msg(usize::try_from(c32_exec.code_address()), "code address fits pointer"), src32.as_ptr(), dst32.as_mut_ptr());
             assert_eq!(dst32, [2.5, 5.0, 7.5, 10.0], "misel 4-f32 HFA call_indirect mismatch");
         }
     }
@@ -18536,8 +18448,8 @@ mod tests {
         let _ = b.call(Flags::NONE, drop_ref, drop_sig, &[live_val]);
         b.resume(exc);
 
-        let func = b.finish_checked().expect("invoke+cleanup+resume LIR builds");
-        let verified = verify(func.view()).expect("invoke+cleanup+resume LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "invoke+cleanup+resume LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "invoke+cleanup+resume LIR verifies");
 
         // Callee-side `InternalFast` on a function with unwind landing blocks must be refused.
         let fast_opts = MIseOpts {
@@ -18557,12 +18469,11 @@ mod tests {
             ..default_opts()
         };
         let (emitted, _clobbers, _stats) =
-            emit_mfunc_ssa_a64(verified, &UnwindNames, got_opts, alloc)
-                .expect("misel must emit invoke+cleanup+resume cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &UnwindNames, got_opts, alloc), "misel must emit invoke+cleanup+resume cleanly");
 
         assert!(!emitted.code.is_empty());
-        let frame = emitted.unwind_frame.expect("unwinding function must populate unwind_frame");
-        assert_ne!(frame.word().expect("valid canonical unwind frame"), 0);
+        let frame = must_some_msg(emitted.unwind_frame, "unwinding function must populate unwind_frame");
+        assert_ne!(must_ok_msg(frame.word(), "valid canonical unwind frame"), 0);
         // 3 rows: `invoke` (`Cleanup`), `post_ref` (`Continue`), `_Unwind_Resume` (`Continue`);
         // `drop_ref` inside `BlockKind::Cleanup` intentionally gets NO unwind row.
         assert_eq!(emitted.unwind.len(), 3, "expected 3 unwind rows, got {:?}", emitted.unwind);
@@ -18570,7 +18481,7 @@ mod tests {
 
         let mut cleanup_rows = 0usize;
         let mut continue_rows = 0usize;
-        let code_len_u32 = u32::try_from(emitted.code.len()).expect("code len fits u32");
+        let code_len_u32 = must_ok_msg(u32::try_from(emitted.code.len()), "code len fits u32");
         for (idx, &row) in emitted.unwind.iter().enumerate() {
             assert_eq!(row.len, 4, "each ARM64 call unwind row must cover 4 bytes");
             assert_eq!(emitted.pads[idx], row.pad(), "pads[{idx}] must equal unwind[{idx}].pad()");
@@ -18591,18 +18502,19 @@ mod tests {
                     continue_rows += 1;
                     assert_eq!(row.landing, 0, "Continue row must have landing == 0");
                 }
-                other => panic!("unexpected unwind action {other:?}"),
+                other @ (blaze_code::unwind::Action::Catch | blaze_code::unwind::Action::Terminate) => {
+                    panic!("unexpected unwind action {other:?}")
+                }
             }
         }
         assert_eq!(cleanup_rows, 1, "expected exactly 1 Action::Cleanup row");
         assert_eq!(continue_rows, 2, "expected exactly 2 Action::Continue rows");
 
-        blaze_code::unwind::of_rows(emitted.unwind_frame, &emitted.unwind, code_len_u32)
-            .expect("blaze_code::unwind::of_rows must validate emitted unwind table");
+        must_ok_msg(blaze_code::unwind::of_rows(emitted.unwind_frame, &emitted.unwind, code_len_u32), "blaze_code::unwind::of_rows must validate emitted unwind table");
 
         let mut emitted = emitted;
-        blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares).expect("declare");
-        let sealed = blaze_tier::record::seal(emitted).expect("bzcode10 with unwind rows must seal cleanly");
+        must_ok_msg(blaze_tier::record::declare(&mut emitted, &blaze_tier::record::BasicDeclares), "declare");
+        let sealed = must_ok_msg(blaze_tier::record::seal(emitted), "bzcode10 with unwind rows must seal cleanly");
         assert_eq!(sealed.record().unwind.len(), 3, "sealed bzcode10 must preserve all 3 unwind rows");
     }
 
@@ -18610,7 +18522,7 @@ mod tests {
     fn misel_v128_neon_alu_add_sub_mul_xor_executes_on_apple_silicon() {
         let alloc = test_alloc();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
-        let v4i32 = Ty::vector(Scalar::I32, 4).expect("<4 x i32> valid");
+        let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "<4 x i32> valid");
         let sig = b.sig(
             Conv::C,
             Variadic::No,
@@ -18631,16 +18543,15 @@ mod tests {
         b.store(Flags::NONE, v_mul, dst, 0, MemAttrs::aligned(2));
         b.ret(&[]);
 
-        let func = b.finish_checked().expect("finish");
-        let verified = verify(func.view()).expect("verify");
+        let func = must_ok_msg(b.finish_checked(), "finish");
+        let verified = must_ok_msg(verify(func.view()), "verify");
         let (emitted, _clob, _stats) =
-            emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must compile V4xI32 NEON ALU natively");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must compile V4xI32 NEON ALU natively");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let exec =
-                blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
             // SAFETY: Valid AAPCS64 leaf function matching `(ptr, ptr, u32) -> ()`.
             let f: extern "C" fn(*const u32, *mut u32, u32) = unsafe { exec.as_fn() };
             let inp = [1u32, 10, 100, 0xffff_fffe];
@@ -18682,11 +18593,10 @@ mod tests {
         let poison = cb.iconst(Ty::I64, 0xdead_beef_cafe_babe);
         cb.store(Flags::NONE, poison, bp, 0, MemAttrs::aligned(3));
         cb.ret(&[sum]);
-        let callee_fn = cb.finish_checked().expect("callee finish");
-        let callee_ver = verify(callee_fn.view()).expect("callee verify");
+        let callee_fn = must_ok_msg(cb.finish_checked(), "callee finish");
+        let callee_ver = must_ok_msg(verify(callee_fn.view()), "callee verify");
         let (callee_emitted, _, _) =
-            emit_mfunc_ssa_a64(callee_ver, &NoNames, default_opts(), alloc)
-                .expect("misel must compile incoming byval callee");
+            must_ok_msg(emit_mfunc_ssa_a64(callee_ver, &NoNames, default_opts(), alloc), "misel must compile incoming byval callee");
 
         // 2. Caller: takes `(callee_fn_ptr, src_ptr)` and calls `callee_fn_ptr(byval(40) src_ptr)`
         //    via `Op::CallIndirect`, returning the callee's sum.
@@ -18705,18 +18615,17 @@ mod tests {
         let src = b.param(Ty::PTR);
         let res = b.call_indirect(Flags::NONE, fn_ptr, call_sig, &[src]);
         b.ret(&[res]);
-        let caller_fn = b.finish_checked().expect("caller finish");
-        let caller_ver = verify(caller_fn.view()).expect("caller verify");
+        let caller_fn = must_ok_msg(b.finish_checked(), "caller finish");
+        let caller_ver = must_ok_msg(verify(caller_fn.view()), "caller verify");
         let (caller_emitted, _, _) =
-            emit_mfunc_ssa_a64(caller_ver, &NoNames, default_opts(), alloc)
-                .expect("misel must compile outgoing byval caller");
+            must_ok_msg(emit_mfunc_ssa_a64(caller_ver, &NoNames, default_opts(), alloc), "misel must compile outgoing byval caller");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let callee_exec =
-                blaze_launch_rt::exec::Executable::new(&callee_emitted.code, 0).expect("callee map");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&callee_emitted.code, 0), "callee map");
             let caller_exec =
-                blaze_launch_rt::exec::Executable::new(&caller_emitted.code, 0).expect("caller map");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&caller_emitted.code, 0), "caller map");
             // SAFETY: Valid AAPCS64 functions matching our LIR signatures.
             let callee_f: extern "C" fn(*mut u64) -> u64 = unsafe { callee_exec.as_fn() };
             let caller: extern "C" fn(extern "C" fn(*mut u64) -> u64, *const u64) -> u64 =
@@ -18794,14 +18703,13 @@ mod tests {
         }
         b.ret(&[mask]);
 
-        let func = b.finish_checked().expect("i128 LIR finish");
-        let verified = verify(func.view()).expect("i128 LIR verify");
-        let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-            .expect("misel must compile Ty::I128 arithmetic/cmp/shift/store natively");
+        let func = must_ok_msg(b.finish_checked(), "i128 LIR finish");
+        let verified = must_ok_msg(verify(func.view()), "i128 LIR verify");
+        let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must compile Ty::I128 arithmetic/cmp/shift/store natively");
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
             // SAFETY: Valid AAPCS64 leaf function matching `(ptr, ptr, ptr, u32) -> u64`.
             let f: extern "C" fn(*const u128, *const u128, *mut u128, u32) -> u64 =
                 unsafe { exec.as_fn() };
@@ -18894,10 +18802,9 @@ mod tests {
             let res = b.binary(Op::Or, Flags::NONE, acc, mis_hi);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("overaligned LIR finish");
-            let verified = verify(func.view()).expect("overaligned LIR verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must compile over-aligned stack slots up to 4 KiB");
+            let func = must_ok_msg(b.finish_checked(), "overaligned LIR finish");
+            let verified = must_ok_msg(verify(func.view()), "overaligned LIR verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must compile over-aligned stack slots up to 4 KiB");
             assert!(
                 emitted.unwind_frame.is_some(),
                 "over-aligned frame (align=2^{align_exp}) must emit canonical FP unwind frame"
@@ -18905,7 +18812,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(10 x i64) -> i64`.
                 let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
                     unsafe { exec.as_fn() };
@@ -18965,14 +18872,13 @@ mod tests {
             let res = b.binary(Op::Or, Flags::NONE, sum, mis_hi);
             b.ret(&[res]);
 
-            let func = b.finish_checked().expect("probed overaligned finish");
-            let verified = verify(func.view()).expect("probed overaligned verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must compile probed over-aligned large frames");
+            let func = must_ok_msg(b.finish_checked(), "probed overaligned finish");
+            let verified = must_ok_msg(verify(func.view()), "probed overaligned verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must compile probed over-aligned large frames");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(i64) -> i64`.
                 let f: extern "C" fn(i64) -> i64 = unsafe { exec.as_fn() };
                 assert_eq!(f(20), 47, "slot_bytes={slot_bytes} mismatch");
@@ -18992,18 +18898,17 @@ mod tests {
         let p = b.slot_addr(s);
         let a = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, p);
         b.ret(&[a]);
-        let func = b.finish_checked().expect("finish");
-        let verified = verify(func.view()).expect("verify");
-        let err = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-            .err()
-            .expect("slot align > 4 KiB must refuse cleanly");
+        let func = must_ok_msg(b.finish_checked(), "finish");
+        let verified = must_ok_msg(verify(func.view()), "verify");
+        let err = must_some_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+            .err(), "slot align > 4 KiB must refuse cleanly");
         assert!(matches!(err, TierError::Refused { what: "stack slot alignment > 4 KiB", .. }));
     }
 
     #[test]
     fn pre_opt_legalize_compiles_wide_512bit_vector_with_overaligned_slot_through_opt_misel() {
         let alloc = blaze_own::testing::heap().alloc();
-        let v64 = Ty::vector(blaze_lir::Scalar::I8, 64).expect("64x i8 vector ty");
+        let v64 = must_some_msg(Ty::vector(blaze_lir::Scalar::I8, 64), "64x i8 vector ty");
         let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
@@ -19021,22 +18926,21 @@ mod tests {
         let sum = b.binary(Op::Add, Flags::NONE, e0, e63);
         b.ret(&[sum]);
 
-        let func = b.finish_checked().expect("512-bit vec LIR finish");
-        let verified = verify(func.view()).expect("512-bit vec LIR verify");
+        let func = must_ok_msg(b.finish_checked(), "512-bit vec LIR finish");
+        let verified = must_ok_msg(verify(func.view()), "512-bit vec LIR verify");
         let machine = Machine {
             arch: Arch::Arm64,
             os: Os::MacOs,
             features: Machine::LSE | Machine::DOTPROD | Machine::CRC32,
         };
-        let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
+        let (rec, _insts, called, _clob) = must_ok_msg(crate::emit_opt_record_for_machine_with_abi(
             verified,
             &NoNames,
             &crate::RoutinePlaces::NONE,
             crate::OptRecordAbiOpts::for_machine(machine),
             &[],
             alloc,
-        )
-        .expect("opt must legalize 512-bit vector + overaligned slot cleanly");
+        ), "opt must legalize 512-bit vector + overaligned slot cleanly");
         assert_eq!(called, crate::Called::NONE);
         // opt + SROA + misel collapses the 64-byte copy + 2-byte sum into compact register code
         // (whereas Reference emits >1.5 KB of stack-spilling loads/stores).
@@ -19048,7 +18952,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&rec.code, 0).expect("exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&rec.code, 0), "exec map");
             // SAFETY: Valid AAPCS64 function matching `(*const u8) -> i64`.
             let f: extern "C" fn(*const u8) -> i64 = unsafe { exec.as_fn() };
             let mut buf = [0u8; 64];
@@ -19065,7 +18969,7 @@ mod tests {
         // 1. Exact `simd_contains` kernel: load two `<16 x i8>` chunks, `icmp eq` against two
         //    splats, `sext` to `<16 x i8>`, `and`, `icmp ne 0`, `bitmask -> u16`.
         {
-            let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+            let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -19095,10 +18999,9 @@ mod tests {
             let mask = b.convert(Op::Bitmask, Flags::NONE, Ty::I16, nz);
             b.ret(&[mask]);
 
-            let func = b.finish_checked().expect("simd_contains kernel finish");
-            let verified = verify(func.view()).expect("simd_contains kernel verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit native NEON icmp/sext/and/bitmask");
+            let func = must_ok_msg(b.finish_checked(), "simd_contains kernel finish");
+            let verified = must_ok_msg(verify(func.view()), "simd_contains kernel verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit native NEON icmp/sext/and/bitmask");
             // Compact pure-NEON code: ~20 instructions (<= 160 bytes), zero scalar loops!
             assert!(
                 emitted.code.len() <= 160,
@@ -19108,7 +19011,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, u8, u8) -> u16`.
                 let f: extern "C" fn(*const u8, *const u8, u8, u8) -> u16 = unsafe { exec.as_fn() };
                 for bit in 0..16usize {
@@ -19134,7 +19037,7 @@ mod tests {
             (Scalar::I32, 4u32, 0b1010u64),
             (Scalar::I64, 2u32, 0b10u64),
         ] {
-            let vt = Ty::vector(scalar, lanes).expect("vec ty");
+            let vt = must_some_msg(Ty::vector(scalar, lanes), "vec ty");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -19158,14 +19061,13 @@ mod tests {
             let bm = b.convert(Op::Bitmask, Flags::NONE, Ty::I64, m_gt);
             b.ret(&[bm]);
 
-            let func = b.finish_checked().expect("vec mask width finish");
-            let verified = verify(func.view()).expect("vec mask width verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit vec icmp/select/zext/bitmask for all 128-bit widths");
+            let func = must_ok_msg(b.finish_checked(), "vec mask width finish");
+            let verified = must_ok_msg(verify(func.view()), "vec mask width verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit vec icmp/select/zext/bitmask for all 128-bit widths");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, *mut u8) -> u64`.
                 let f: extern "C" fn(*const u8, *const u8, *mut u8) -> u64 = unsafe { exec.as_fn() };
                 let mut a_bytes = [0u8; 16];
@@ -19199,7 +19101,7 @@ mod tests {
                         }
                         let got = f(a_bytes.as_ptr(), b_bytes.as_ptr(), out_bytes.as_mut_ptr());
                         assert_eq!(got, expected_mask, "lanes=4 bitmask mismatch");
-                        let lane1 = i32::from_le_bytes(out_bytes[4..8].try_into().unwrap());
+                        let lane1 = i32::from_le_bytes(must_ok(out_bytes[4..8].try_into()));
                         assert_eq!(lane1, 51);
                     }
                     2 => {
@@ -19213,7 +19115,7 @@ mod tests {
                         }
                         let got = f(a_bytes.as_ptr(), b_bytes.as_ptr(), out_bytes.as_mut_ptr());
                         assert_eq!(got, expected_mask, "lanes=2 bitmask mismatch");
-                        let lane1 = i64::from_le_bytes(out_bytes[8..16].try_into().unwrap());
+                        let lane1 = i64::from_le_bytes(must_ok(out_bytes[8..16].try_into()));
                         assert_eq!(lane1, 201);
                     }
                     _ => unreachable!(),
@@ -19224,7 +19126,7 @@ mod tests {
         // 3. Test NEON reductions (`ReduceAnd`, `ReduceOr`, `ReduceXor`, `ReduceAdd`,
         //    `ReduceUmin`, `ReduceUmax`, `ReduceSmin`, `ReduceSmax`) + `Extract` on `<16 x i8>`.
         {
-            let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+            let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
@@ -19249,14 +19151,13 @@ mod tests {
                 acc = b.binary(Op::Or, Flags::NONE, acc, s);
             }
             b.ret(&[acc]);
-            let func = b.finish_checked().expect("neon reduce finish");
-            let verified = verify(func.view()).expect("neon reduce verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit NEON reductions and extract");
+            let func = must_ok_msg(b.finish_checked(), "neon reduce finish");
+            let verified = must_ok_msg(verify(func.view()), "neon reduce verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit NEON reductions and extract");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8) -> u64`.
                 let f: extern "C" fn(*const u8) -> u64 = unsafe { exec.as_fn() };
                 let data: [u8; 16] = [
@@ -19268,9 +19169,9 @@ mod tests {
                 let want_or = data.iter().copied().fold(0x00u8, |a, b| a | b);
                 let want_xor = data.iter().copied().fold(0x00u8, |a, b| a ^ b);
                 let want_add = data.iter().copied().fold(0u8, u8::wrapping_add);
-                let want_umin = data.iter().copied().min().unwrap();
-                let want_umax = data.iter().copied().max().unwrap();
-                let want_smin = data.iter().map(|&x| x.cast_signed()).min().unwrap().cast_unsigned();
+                let want_umin = must_some(data.iter().copied().min());
+                let want_umax = must_some(data.iter().copied().max());
+                let want_smin = must_some(data.iter().map(|&x| x.cast_signed()).min()).cast_unsigned();
                 let want_ext = data[11];
                 let want = u64::from_le_bytes([
                     want_and, want_or, want_xor, want_add, want_umin, want_umax, want_smin, want_ext,
@@ -19282,7 +19183,7 @@ mod tests {
         // 4. Test NEON `Op::Shuffle` across identity, `ext`, 1-vector splat/permute, and 2-vector
         //    mixed interleave on `<16 x i8>` and `<4 x i32>`.
         {
-            let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+            let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -19308,18 +19209,17 @@ mod tests {
             b.store(Flags::NONE, s_bcast, pout, 16, MemAttrs::aligned(0));
             b.store(Flags::NONE, s_mix, pout, 32, MemAttrs::aligned(0));
             b.ret(&[]);
-            let func = b.finish_checked().expect("neon shuffle finish");
-            let verified = verify(func.view()).expect("neon shuffle verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit NEON shuffle for ext/broadcast/mixed");
+            let func = must_ok_msg(b.finish_checked(), "neon shuffle finish");
+            let verified = must_ok_msg(verify(func.view()), "neon shuffle verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit NEON shuffle for ext/broadcast/mixed");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, *mut u8)`.
                 let f: extern "C" fn(*const u8, *const u8, *mut u8) = unsafe { exec.as_fn() };
-                let a: [u8; 16] = core::array::from_fn(|i| 10 + u8::try_from(i).expect("lane index"));
-                let bb: [u8; 16] = core::array::from_fn(|i| 100 + u8::try_from(i).expect("lane index"));
+                let a: [u8; 16] = core::array::from_fn(|i| 10 + must_ok_msg(u8::try_from(i), "lane index"));
+                let bb: [u8; 16] = core::array::from_fn(|i| 100 + must_ok_msg(u8::try_from(i), "lane index"));
                 let mut out = [0u8; 48];
                 f(a.as_ptr(), bb.as_ptr(), out.as_mut_ptr());
                 let want_ext: [u8; 16] = [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 100, 101, 102, 103, 104];
@@ -19336,7 +19236,7 @@ mod tests {
         //    `and`/`shuffle`/`reduce_and`/`bitmask`: verifies SROA + mid-end + `misel` emit
         //    compact pure-NEON code with `Called::NONE` (zero scalar legalization fallback).
         {
-            let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+            let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -19374,8 +19274,8 @@ mod tests {
             let mask = b.convert(Op::Bitmask, Flags::NONE, Ty::I16, nz);
             b.ret(&[mask]);
 
-            let func = b.finish_checked().expect("full opt simd_contains finish");
-            let verified = verify(func.view()).expect("full opt simd_contains verify");
+            let func = must_ok_msg(b.finish_checked(), "full opt simd_contains finish");
+            let verified = must_ok_msg(verify(func.view()), "full opt simd_contains verify");
             let machine = Machine {
                 arch: Arch::Arm64,
                 os: Os::MacOs,
@@ -19383,15 +19283,14 @@ mod tests {
             };
             let mut opts = crate::OptRecordAbiOpts::for_machine(machine);
             opts.is_hot = true;
-            let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
+            let (rec, _insts, called, _clob) = must_ok_msg(crate::emit_opt_record_for_machine_with_abi(
                 verified,
                 &NoNames,
                 &crate::RoutinePlaces::NONE,
                 opts,
                 &[],
                 alloc,
-            )
-            .expect("full opt must compile overaligned NEON kernel cleanly");
+            ), "full opt must compile overaligned NEON kernel cleanly");
             assert_eq!(called, crate::Called::NONE);
             assert!(
                 rec.code.len() <= 200,
@@ -19401,7 +19300,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&rec.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&rec.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u8, *const u8, u8, u8) -> u16`.
                 let f: extern "C" fn(*const u8, *const u8, u8, u8) -> u16 = unsafe { exec.as_fn() };
                 let mut a = [b'.'; 16];
@@ -19428,7 +19327,7 @@ mod tests {
         // 1. Native 128-bit NEON vector `Neg`, immediate splat `Shl`/`Lshr`/`Ashr`, and dynamic
         //    vector `Shl`/`Lshr`/`Ashr` on `<4 x i32>` (including BLAKE3's `rotr(x, 12)` pattern).
         {
-            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let v4 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -19467,9 +19366,9 @@ mod tests {
             b.store(Flags::NONE, dyn_ashr, out_p, 80, MemAttrs::aligned(4));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("vec shift finish");
-            let verified = verify(func.view()).expect("vec shift verify");
-            let (emitted, _clob, _stats) = emit_mfunc_ssa_a64(
+            let func = must_ok_msg(b.finish_checked(), "vec shift finish");
+            let verified = must_ok_msg(verify(func.view()), "vec shift verify");
+            let (emitted, _clob, _stats) = must_ok_msg(emit_mfunc_ssa_a64(
                 verified,
                 &NoNames,
                 MIseOpts {
@@ -19484,13 +19383,12 @@ mod tests {
                     sfi: None,
                 },
                 alloc,
-            )
-            .expect("misel must emit native NEON vec128 shifts and neg");
+            ), "misel must emit native NEON vec128 shifts and neg");
             assert!(emitted.relocs.is_empty(), "native NEON shifts must have zero relocs");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u32, *const u32, *mut u32)`.
                 let f: extern "C" fn(*const u32, *const u32, *mut u32) = unsafe { exec.as_fn() };
                 let input = &Aligned16([0x8000_1234u32, 0x7fff_abcd, 0x0000_0001, 0xffff_fffe]).0;
@@ -19522,9 +19420,9 @@ mod tests {
             b.bulk(Op::Memmove, Flags::NONE, dst, src, n, MemAttrs::aligned(0));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("inline memmove finish");
-            let verified = verify(func.view()).expect("inline memmove verify");
-            let (emitted, _clob, _stats) = emit_mfunc_ssa_a64(
+            let func = must_ok_msg(b.finish_checked(), "inline memmove finish");
+            let verified = must_ok_msg(verify(func.view()), "inline memmove verify");
+            let (emitted, _clob, _stats) = must_ok_msg(emit_mfunc_ssa_a64(
                 verified,
                 &NoNames,
                 MIseOpts {
@@ -19539,20 +19437,19 @@ mod tests {
                     sfi: None,
                 },
                 alloc,
-            )
-            .expect("misel must inline 64B/128B memmove");
+            ), "misel must inline 64B/128B memmove");
             assert!(emitted.relocs.is_empty(), "len={len} memmove must be inline with zero relocs");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*mut u8, *const u8)`.
                 let f: extern "C" fn(*mut u8, *const u8) = unsafe { exec.as_fn() };
-                let n = usize::try_from(len).expect("memmove size");
+                let n = must_ok_msg(usize::try_from(len), "memmove size");
                 // Forward overlap: dst = buf + 16, src = buf + 8
                 let mut buf = [0u8; 160];
                 for (i, slot) in buf.iter_mut().enumerate() {
-                    *slot = u8::try_from(i).expect("buffer index").wrapping_mul(7).wrapping_add(3);
+                    *slot = must_ok_msg(u8::try_from(i), "buffer index").wrapping_mul(7).wrapping_add(3);
                 }
                 let mut expect = buf;
                 expect.copy_within(8..8 + n, 16);
@@ -19573,8 +19470,8 @@ mod tests {
         // 3. Dead const-generic non-native vector arm (`match 4 { 2 => <2 x i32>, 4 => <4 x i32> }`)
         //    is pruned before `needs_pre_opt_legalize` so the live 128-bit NEON arm stays native.
         {
-            let v2 = Ty::vector(Scalar::I32, 2).expect("v2i32");
-            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let v2 = must_some_msg(Ty::vector(Scalar::I32, 2), "v2i32");
+            let v4 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -19599,19 +19496,18 @@ mod tests {
             b.store(Flags::NONE, lv2, p_out, 0, MemAttrs::aligned(4));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("dead arm finish");
-            let verified = verify(func.view()).expect("dead arm verify");
+            let func = must_ok_msg(b.finish_checked(), "dead arm finish");
+            let verified = must_ok_msg(verify(func.view()), "dead arm verify");
             let mut opts = crate::OptRecordAbiOpts::for_machine(machine);
             opts.is_hot = true;
-            let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
+            let (rec, _insts, called, _clob) = must_ok_msg(crate::emit_opt_record_for_machine_with_abi(
                 verified,
                 &NoNames,
                 &crate::RoutinePlaces::NONE,
                 opts,
                 &[],
                 alloc,
-            )
-            .expect("dead non-native arm must prune cleanly");
+            ), "dead non-native arm must prune cleanly");
             assert_eq!(called, crate::Called::NONE);
             assert!(
                 rec.code.len() <= 64,
@@ -19631,7 +19527,7 @@ mod tests {
         // 1. `Op::Memcmp` + `<16 x i8>` in one function (`core::str::pattern::simd_contains` shape):
         //    `misel` must accept it directly (no fallback to `isel` / scalarization!).
         {
-            let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+            let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -19648,7 +19544,7 @@ mod tests {
             let va = b.load(v16, Flags::NONE, a, 0, MemAttrs::aligned(0));
             let vb = b.load(v16, Flags::NONE, bp, 0, MemAttrs::aligned(0));
             let diff = b.binary(Op::Xor, Flags::NONE, va, vb);
-            let diff_i64 = b.convert(Op::Bitcast, Flags::NONE, Ty::vector(Scalar::I64, 2).expect("v2i64"), diff);
+            let diff_i64 = b.convert(Op::Bitcast, Flags::NONE, must_some_msg(Ty::vector(Scalar::I64, 2), "v2i64"), diff);
             let lane0 = b.extract(diff_i64, 0);
             let z0 = b.iconst(Ty::I64, 0);
             let hit = b.icmp(IntCond::Eq, lane0, z0);
@@ -19662,9 +19558,9 @@ mod tests {
             let neg1 = b.iconst(Ty::I32, u128::from(u32::MAX));
             b.ret(&[neg1]);
 
-            let func = b.finish_checked().expect("memcmp+vec128 finish");
-            let verified = verify(func.view()).expect("memcmp+vec128 verify");
-            let (emitted, _clob, _stats) = emit_mfunc_ssa_a64(
+            let func = must_ok_msg(b.finish_checked(), "memcmp+vec128 finish");
+            let verified = must_ok_msg(verify(func.view()), "memcmp+vec128 verify");
+            let (emitted, _clob, _stats) = must_ok_msg(emit_mfunc_ssa_a64(
                 verified,
                 &NoNames,
                 MIseOpts {
@@ -19679,8 +19575,7 @@ mod tests {
                     sfi: None,
                 },
                 alloc,
-            )
-            .expect("misel must accept Op::Memcmp alongside 128-bit NEON");
+            ), "misel must accept Op::Memcmp alongside 128-bit NEON");
             assert_eq!(
                 emitted.relocs.len(),
                 1,
@@ -19721,7 +19616,7 @@ mod tests {
                 )
             }
 
-            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let v4 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -19742,13 +19637,13 @@ mod tests {
             }
             let _ = b.call_indirect(Flags::NONE, fn_ptr, callee_sig, &[]);
             for (i, &v) in vecs.iter().enumerate() {
-                b.store(Flags::NONE, v, dst, i32::try_from(i).expect("store index") * 16, MemAttrs::aligned(4));
+                b.store(Flags::NONE, v, dst, must_ok_msg(i32::try_from(i), "store index") * 16, MemAttrs::aligned(4));
             }
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("vec128 across call finish");
-            let verified = verify(func.view()).expect("vec128 across call verify");
-            let (emitted, _clob, _stats) = emit_mfunc_ssa_a64(
+            let func = must_ok_msg(b.finish_checked(), "vec128 across call finish");
+            let verified = must_ok_msg(verify(func.view()), "vec128 across call verify");
+            let (emitted, _clob, _stats) = must_ok_msg(emit_mfunc_ssa_a64(
                 verified,
                 &NoNames,
                 MIseOpts {
@@ -19763,14 +19658,13 @@ mod tests {
                     sfi: None,
                 },
                 alloc,
-            )
-            .expect("misel must spill vec128 across calls rather than using v8..=v15");
-            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            ), "misel must spill vec128 across calls rather than using v8..=v15");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
             // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32, extern "C" fn())`.
             let f: extern "C" fn(*const u32, *mut u32, extern "C" fn()) = unsafe { exec.as_fn() };
             let input = &mut Aligned16([0u32; 16]).0;
             for (i, slot) in input.iter_mut().enumerate() {
-                *slot = 0x1111_0001u32.wrapping_add(u32::try_from(i).expect("lane index").wrapping_mul(0x0102_0304));
+                *slot = 0x1111_0001u32.wrapping_add(must_ok_msg(u32::try_from(i), "lane index").wrapping_mul(0x0102_0304));
             }
             let output = &mut Aligned16([0u32; 16]).0;
             f(input.as_ptr(), output.as_mut_ptr(), clobber_upper_v8_to_v15);
@@ -19788,8 +19682,8 @@ mod tests {
         // 1. Dead `Op::Assume` proof tree (exact `core::simd::Mask::from_simd` pattern) must be
         //    stripped before machine lowering so zero dead NEON/cset instructions are emitted.
         {
-            let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
-            let v2i64 = Ty::vector(Scalar::I64, 2).expect("v2i64");
+            let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
+            let v2i64 = must_some_msg(Ty::vector(Scalar::I64, 2), "v2i64");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -19812,19 +19706,18 @@ mod tests {
             b.store(Flags::NONE, v, dst, 0, MemAttrs::aligned(4));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("assume strip finish");
-            let verified = verify(func.view()).expect("assume strip verify");
+            let func = must_ok_msg(b.finish_checked(), "assume strip finish");
+            let verified = must_ok_msg(verify(func.view()), "assume strip verify");
             let mut opts = crate::OptRecordAbiOpts::for_machine(machine);
             opts.is_hot = true;
-            let (rec, _insts, called, _clob) = crate::emit_opt_record_for_machine_with_abi(
+            let (rec, _insts, called, _clob) = must_ok_msg(crate::emit_opt_record_for_machine_with_abi(
                 verified,
                 &NoNames,
                 &crate::RoutinePlaces::NONE,
                 opts,
                 &[],
                 alloc,
-            )
-            .expect("opt emit with assume");
+            ), "opt emit with assume");
             assert_eq!(called, crate::Called::NONE);
             assert!(
                 rec.code.len() <= 24,
@@ -19836,8 +19729,8 @@ mod tests {
         // 2. NEON `rev32.8h`, `rev32.16b`, `rev16.16b`, `rev64.4s` + masked constant splat shift
         //    (`Op::And(Op::Splat(12), Op::Splat(31))` -> `ushr.4s #12`) execute bit-exact on Mac.
         {
-            let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");
-            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let v16 = must_some_msg(Ty::vector(Scalar::I8, 16), "v16i8");
+            let v4 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -19867,9 +19760,9 @@ mod tests {
             b.store(Flags::NONE, variable, dst, 80, MemAttrs::aligned(4));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("rev+shift finish");
-            let verified = verify(func.view()).expect("rev+shift verify");
-            let (emitted, _clob, _stats) = emit_mfunc_ssa_a64(
+            let func = must_ok_msg(b.finish_checked(), "rev+shift finish");
+            let verified = must_ok_msg(verify(func.view()), "rev+shift verify");
+            let (emitted, _clob, _stats) = must_ok_msg(emit_mfunc_ssa_a64(
                 verified,
                 &NoNames,
                 MIseOpts {
@@ -19884,12 +19777,11 @@ mod tests {
                     sfi: None,
                 },
                 alloc,
-            )
-            .expect("misel must lower rev32/rev16/rev64 and masked const shifts");
+            ), "misel must lower rev32/rev16/rev64 and masked const shifts");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32)` with 16-byte aligned buffers.
                 let f: extern "C" fn(*const u32, *mut u32) = unsafe { exec.as_fn() };
                 let input = Aligned16([0x0102_0304u32, 0x1122_3344, 0xaabb_ccdd, 0xfeed_face]);
@@ -19999,8 +19891,8 @@ mod tests {
         let call_clean = b.call(Flags::NONE, ref_clean, callee_sig, &[x]);
         b.jump((b_join, &[call_clean]));
 
-        let func = b.finish_checked().expect("ipra reloc caller finish");
-        let verified = verify(func.view()).expect("ipra reloc caller verify");
+        let func = must_ok_msg(b.finish_checked(), "ipra reloc caller finish");
+        let verified = must_ok_msg(verify(func.view()), "ipra reloc caller verify");
 
         // Locate the two LIR call indices and supply distinct IPRA CallClobbers:
         // - `call_clob` (`Outside::Func(0)`): full C ABI clobbers (`x0..x18`, `v0..v31`).
@@ -20012,14 +19904,14 @@ mod tests {
                 let r = verified.view().operands(i).reference();
                 let rec = verified.view().refs[r.index()];
                 if rec.place == 0 {
-                    call_clob_idx = Some(u32::try_from(i).unwrap());
+                    call_clob_idx = Some(must_ok(u32::try_from(i)));
                 } else if rec.place == 1 {
-                    call_clean_idx = Some(u32::try_from(i).unwrap());
+                    call_clean_idx = Some(must_ok(u32::try_from(i)));
                 }
             }
         }
-        let call_clob_idx = call_clob_idx.expect("found call_clob");
-        let call_clean_idx = call_clean_idx.expect("found call_clean");
+        let call_clob_idx = must_some_msg(call_clob_idx, "found call_clob");
+        let call_clean_idx = must_some_msg(call_clean_idx, "found call_clean");
         let mut clob_table = [
             (call_clob_idx, CallClobbers::C_ABI_ARM64),
             (call_clean_idx, CallClobbers { clobbered: RegSet(1u64 << 0) }),
@@ -20034,8 +19926,7 @@ mod tests {
         {
             let layout = super::compute_block_layout(&verified.view(), alloc);
             let mut sel_out =
-                super::select_mfunc_ssa(&verified.view(), &TwoCalleeNames, &layout, opts, false, alloc)
-                    .expect("select_mfunc_ssa must succeed");
+                must_ok_msg(super::select_mfunc_ssa(&verified.view(), &TwoCalleeNames, &layout, opts, false, alloc), "select_mfunc_ssa must succeed");
             let collect_call_reloc_targets = |mf: &crate::opt::mfunc::MFunc<'_>| -> [u32; 2] {
                 let mut out = [u32::MAX; 2];
                 let mut n = 0usize;
@@ -20044,7 +19935,7 @@ mod tests {
                         if matches!(mf.ops[i], crate::opt::mfunc::MOp::Bl) {
                             let mut cur = mf.note_idx[i];
                             while cur != crate::opt::mfunc::NO_NOTE {
-                                let note = mf.notes()[usize::try_from(cur).unwrap()];
+                                let note = mf.notes()[must_ok(usize::try_from(cur))];
                                 if let crate::opt::mfunc::MNoteKind::Reloc { target, .. } = note.kind {
                                     out[n] = target;
                                     n += 1;
@@ -20068,8 +19959,7 @@ mod tests {
         }
 
         let (caller_emitted, _, _) =
-            emit_mfunc_ssa_a64(verified, &TwoCalleeNames, opts, alloc)
-                .expect("misel must emit IPRA caller cleanly");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &TwoCalleeNames, opts, alloc), "misel must emit IPRA caller cleanly");
         assert_eq!(caller_emitted.relocs.len(), 2);
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -20116,20 +20006,19 @@ mod tests {
 
             for rel in caller_emitted.relocs.iter() {
                 assert_eq!(rel.kind, RelocKind::Branch26);
-                let target_off = match caller_emitted.targets.get(usize::try_from(rel.target).unwrap()) {
+                let target_off = match caller_emitted.targets.get(must_ok(usize::try_from(rel.target))) {
                     Some(&Target { symbol: SYM_CLOB, .. }) => clob_off,
                     Some(&Target { symbol: SYM_CLEAN, .. }) => clean_off,
-                    other => panic!("unexpected reloc target: {other:?}"),
+                    other @ (Some(_) | None) => panic!("unexpected reloc target: {other:?}"),
                 };
-                let reloc_at = usize::try_from(rel.at).expect("reloc offset fits");
-                let delta_bytes = target_off.checked_sub(reloc_at).expect("callee follows caller");
-                let delta_words = i32::try_from(delta_bytes / 4).expect("Branch26 delta fits");
+                let reloc_at = must_ok_msg(usize::try_from(rel.at), "reloc offset fits");
+                let delta_bytes = must_some_msg(target_off.checked_sub(reloc_at), "callee follows caller");
+                let delta_words = must_ok_msg(i32::try_from(delta_bytes / 4), "Branch26 delta fits");
                 let bl_word = crate::enc::bl(delta_words).to_le_bytes();
                 combined[reloc_at..reloc_at + 4].copy_from_slice(&bl_word);
             }
 
-            let exec = blaze_launch_rt::exec::Executable::new(&combined, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&combined, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 caller linked with both callees.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
             // `sel = 0` takes `b_a -> b_join(x)` directly: calls `callee_clobbers_all(x)` (= x + 100),
@@ -20162,7 +20051,7 @@ mod tests {
             let entry = b.create_block(BlockKind::Normal);
             b.begin(entry);
             let p = b.param(Ty::PTR);
-            let v4f32 = Ty::vector(Scalar::F32, 4).expect("v4f32");
+            let v4f32 = must_some_msg(Ty::vector(Scalar::F32, 4), "v4f32");
             let va = b.load(v4f32, Flags::NONE, p, 0, MemAttrs::aligned(2));
             let vb = b.load(v4f32, Flags::NONE, p, 16, MemAttrs::aligned(2));
             let vf = b.ternary(Op::Fma, Flags::NONE, va, vb, va);
@@ -20177,16 +20066,14 @@ mod tests {
             let sum_red = b.reduce_ordered(Op::ReduceFadd, Flags::REASSOC, z, vf);
             let total = b.binary(Op::Fadd, Flags::NONE, sum_ext, sum_red);
             b.ret(&[total]);
-            b.finish_checked().expect("valid fp vector function")
+            must_ok_msg(b.finish_checked(), "valid fp vector function")
         };
-        let fp_ver = verify(fp_func.view()).expect("verify fp vector function");
+        let fp_ver = must_ok_msg(verify(fp_func.view()), "verify fp vector function");
         let (fp_em, _, _) =
-            emit_mfunc_ssa_a64(fp_ver, &NoNames, default_opts(), alloc)
-                .expect("misel must emit FP Extract + ReduceFadd + vector FMA");
+            must_ok_msg(emit_mfunc_ssa_a64(fp_ver, &NoNames, default_opts(), alloc), "misel must emit FP Extract + ReduceFadd + vector FMA");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&fp_em.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&fp_em.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(ptr) -> f32`.
             let f: extern "C" fn(*const f32) -> f32 = unsafe { exec.as_fn() };
             let buf: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0];
@@ -20209,8 +20096,8 @@ mod tests {
             b.begin(entry);
             let src = b.param(Ty::PTR);
             let dst = b.param(Ty::PTR);
-            let v4i8 = Ty::vector(Scalar::I8, 4).expect("v4i8");
-            let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let v4i8 = must_some_msg(Ty::vector(Scalar::I8, 4), "v4i8");
+            let v4i32 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
             let raw = b.load(v4i8, Flags::NONE, src, 0, MemAttrs::aligned(0));
             let vz = b.convert(Op::Zext, Flags::NONE, v4i32, raw);
             let vs = b.convert(Op::Sext, Flags::NONE, v4i32, raw);
@@ -20229,16 +20116,14 @@ mod tests {
             b.store(Flags::NONE, packed, dst, 0, MemAttrs::aligned(0));
             let total = b.convert(Op::ReduceAdd, Flags::NONE, Ty::I32, chosen);
             b.ret(&[total]);
-            b.finish_checked().expect("valid vector cast/mask function")
+            must_ok_msg(b.finish_checked(), "valid vector cast/mask function")
         };
-        let cast_ver = verify(cast_func.view()).expect("verify vector cast/mask function");
+        let cast_ver = must_ok_msg(verify(cast_func.view()), "verify vector cast/mask function");
         let (cast_em, _, _) =
-            emit_mfunc_ssa_a64(cast_ver, &NoNames, default_opts(), alloc)
-                .expect("misel must emit vector Zext/Sext/Trunc + mask combinators");
+            must_ok_msg(emit_mfunc_ssa_a64(cast_ver, &NoNames, default_opts(), alloc), "misel must emit vector Zext/Sext/Trunc + mask combinators");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec = blaze_launch_rt::exec::Executable::new(&cast_em.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&cast_em.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(ptr, ptr) -> i32`.
             let f: extern "C" fn(*const u8, *mut u8) -> i32 = unsafe { exec.as_fn() };
             // 5 -> outside [10,200] -> sext(5)=5; 50 -> in -> zext(50)=50;
@@ -20274,19 +20159,17 @@ mod tests {
             let c1 = b.iconst(Ty::I64, 1);
             let x1 = b.binary(Op::Add, Flags::NONE, x, c1);
             b.tail_call_indirect(Flags::NONE, fp, callee_sig, &[x1, y]);
-            b.finish_checked().expect("valid tail_call_indirect function")
+            must_ok_msg(b.finish_checked(), "valid tail_call_indirect function")
         };
-        let tc_ver = verify(tc_func.view()).expect("verify tail_call_indirect function");
+        let tc_ver = must_ok_msg(verify(tc_func.view()), "verify tail_call_indirect function");
         let (tc_em, _, _) =
-            emit_mfunc_ssa_a64(tc_ver, &NoNames, default_opts(), alloc)
-                .expect("misel must emit Op::TailCallIndirect");
+            must_ok_msg(emit_mfunc_ssa_a64(tc_ver, &NoNames, default_opts(), alloc), "misel must emit Op::TailCallIndirect");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             extern "C" fn add_mul(a: u64, b: u64) -> u64 {
                 a.wrapping_mul(3).wrapping_add(b)
             }
-            let exec = blaze_launch_rt::exec::Executable::new(&tc_em.code, 0)
-                .expect("W^X exec mapping must succeed");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&tc_em.code, 0), "W^X exec mapping must succeed");
             // SAFETY: Valid AAPCS64 function `(fn_ptr, u64, u64) -> u64`.
             let f: extern "C" fn(extern "C" fn(u64, u64) -> u64, u64, u64) -> u64 =
                 unsafe { exec.as_fn() };
@@ -20376,17 +20259,15 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     fn call2_on_big_stack(code: &[u8], a: u64, b: u64) -> u64 {
         std::thread::scope(|s| {
-            std::thread::Builder::new()
+            must_ok_msg(must_ok_msg(std::thread::Builder::new()
                 .stack_size(64 << 20)
                 .spawn_scoped(s, || {
-                    let exec = blaze_launch_rt::exec::Executable::new(code, 0).expect("exec map");
+                    let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(code, 0), "exec map");
                     // SAFETY: an AAPCS64 leaf `(u64, u64) -> u64` with no relocation or data.
                     let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
                     f(a, b)
-                })
-                .expect("a thread for the run")
-                .join()
-                .expect("the run returns")
+                }), "a thread for the run")
+                .join(), "the run returns")
         })
     }
 
@@ -20428,8 +20309,8 @@ mod tests {
             let d = b.binary(Op::Sub, Flags::NONE, got_lo, hi3);
             let r = b.binary(Op::Add, Flags::NONE, d, got_pad);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("far i128 store LIR finishes");
-            let verified = verify(func.view()).expect("far i128 store LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "far i128 store LIR finishes");
+            let verified = must_ok_msg(verify(func.view()), "far i128 store LIR verifies");
             for fast_mode in [false, true] {
                 let opts = MIseOpts { fast_mode, ..default_opts() };
                 let made = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc);
@@ -20532,14 +20413,14 @@ mod tests {
                     f.push_inst(MOp::Ret, super::MInstFlags::TERMINATOR);
                     f.end_block(b0);
                     assert_eq!(super::mverify(&f), Ok(()), "{off:#x} from_sp {from_sp} is_sub {is_sub}: verifies");
-                    let encoded = crate::opt::mfunc::mencode(&f, alloc).expect("the forms encode");
+                    let encoded = must_ok_msg(crate::opt::mfunc::mencode(&f, alloc), "the forms encode");
                     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                     {
                         let mut code: Vec<u8, Alloc<'static>> = Vec::with_capacity_in(encoded.words.len() * 4, alloc);
                         for w in encoded.words.iter() {
                             code.extend_from_slice(&w.to_le_bytes());
                         }
-                        let exec = blaze_launch_rt::exec::Executable::new(&code[..], 0).expect("exec map");
+                        let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&code[..], 0), "exec map");
                         // SAFETY: an AAPCS64 leaf `() -> u64` touching no memory.
                         let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
                         assert_eq!(run(), u64::from(off), "{off:#x} from_sp {from_sp} is_sub {is_sub}: computes off");
@@ -20582,8 +20463,8 @@ mod tests {
             r = b.binary(Op::Add, Flags::NONE, r3, v);
         }
         b.ret(&[r]);
-        let func = b.finish_checked().expect("spill LIR finishes");
-        let verified = verify(func.view()).expect("spill LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "spill LIR finishes");
+        let verified = must_ok_msg(verify(func.view()), "spill LIR verifies");
         for fast_mode in [true, false] {
             let opts = MIseOpts { fast_mode, ..default_opts() };
             let made = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc);
@@ -20639,8 +20520,8 @@ mod tests {
             let e5 = b.binary(Op::Mul, Flags::NONE, e, k5);
             let r = b.binary(Op::Sub, Flags::NONE, ac, e5);
             b.ret(&[r]);
-            let func = b.finish_checked().expect("big-frame LIR finishes");
-            let verified = verify(func.view()).expect("big-frame LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "big-frame LIR finishes");
+            let verified = must_ok_msg(verify(func.view()), "big-frame LIR verifies");
             for fast_mode in [false, true] {
                 let opts = MIseOpts { fast_mode, ..default_opts() };
                 let made = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc);
@@ -20685,8 +20566,8 @@ mod tests {
         let dead_r = b.binary(Op::Add, Flags::NONE, dead_p, dead_k);
         b.ret(&[dead_r]);
 
-        let func = b.finish_checked().expect("LIR with dead param block finishes");
-        let verified = verify(func.view()).expect("LIR with dead param block verifies");
+        let func = must_ok_msg(b.finish_checked(), "LIR with dead param block finishes");
+        let verified = must_ok_msg(verify(func.view()), "LIR with dead param block verifies");
         for fast_mode in [false, true] {
             let opts = MIseOpts { fast_mode, ..default_opts() };
             let _ = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc).unwrap_or_else(|e| {
@@ -20721,8 +20602,8 @@ mod tests {
                 b.iconst(Ty::I64, 0)
             };
             b.ret(&[result]);
-            let func = b.finish_checked().expect("SFI refusal fixture builds");
-            let verified = verify(func.view()).expect("SFI refusal fixture verifies");
+            let func = must_ok_msg(b.finish_checked(), "SFI refusal fixture builds");
+            let verified = must_ok_msg(verify(func.view()), "SFI refusal fixture verifies");
             let emitted = crate::emit_sota_sfi_a64(
                 verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::slh(), alloc,
             );
@@ -20790,7 +20671,7 @@ mod tests {
             b.begin(exit);
             b.ret(&[acc]);
 
-            b.finish_checked().expect("tenant loop LIR finishes")
+            must_ok_msg(b.finish_checked(), "tenant loop LIR finishes")
         };
 
         for (spectre_policy, verify_policy) in [
@@ -20799,11 +20680,10 @@ mod tests {
             (SpectrePolicy::Strict, SfiVerifyPolicy::Strict),
         ] {
             let mut func = build_tenant_loop();
-            let fuel_report = instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0)))
-                .expect("instrument_fuel must succeed");
+            let fuel_report = must_ok_msg(instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))), "instrument_fuel must succeed");
             assert!(fuel_report.backedge_checks >= 1, "loop must receive backedge fuel guard");
 
-            let spectre_report = harden_spectre(&mut func, spectre_policy).expect("harden_spectre must succeed");
+            let spectre_report = must_ok_msg(harden_spectre(&mut func, spectre_policy), "harden_spectre must succeed");
             if spectre_policy.requires_slh() {
                 assert!(
                     spectre_report.index_clamps_inserted + spectre_report.ptr_clamps_inserted >= 1,
@@ -20811,11 +20691,10 @@ mod tests {
                 );
             }
 
-            let verified = verify(func.view()).expect("hardened LIR must verify");
+            let verified = must_ok_msg(verify(func.view()), "hardened LIR must verify");
             let sfi_cfg = crate::SfiEmitConfig::new(spectre_policy);
             let (emitted, clobbers, _stats) =
-                crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, sfi_cfg, alloc)
-                    .expect("emit_sota_sfi_a64 must succeed");
+                must_ok_msg(crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, sfi_cfg, alloc), "emit_sota_sfi_a64 must succeed");
 
             // Pinned SFI ABI regs x23..x26 must NEVER be clobbered by register allocation!
             let pinned_mask = (1u64 << 23) | (1u64 << 24) | (1u64 << 25) | (1u64 << 26);
@@ -20918,13 +20797,12 @@ mod tests {
         let final_acc = b.param(Ty::I64);
         b.ret(&[final_acc]);
 
-        let func = b.finish_checked().expect("hostcall loop LIR finishes");
-        let verified = verify(func.view()).expect("hostcall loop LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "hostcall loop LIR finishes");
+        let verified = must_ok_msg(verify(func.view()), "hostcall loop LIR verifies");
 
         // 1. SFI Strict mode passes Lean-4 binary verifier with 1 verified x23 hostcall trampoline.
         let (em_sfi, _clob, _stats) =
-            crate::emit_sota_sfi_a64(verified, &HostcallNames, MAC_ARM64, crate::SfiEmitConfig::strict(), alloc)
-                .expect("SFI hostcall emit must succeed");
+            must_ok_msg(crate::emit_sota_sfi_a64(verified, &HostcallNames, MAC_ARM64, crate::SfiEmitConfig::strict(), alloc), "SFI hostcall emit must succeed");
         let mut sfi_words = Vec::with_capacity_in(em_sfi.code.len() / 4, alloc);
         for chunk in em_sfi.code.chunks_exact(4) {
             sfi_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -20942,8 +20820,7 @@ mod tests {
         assert!(proof.tenant_mem_count() >= 2, "slice load+store must emit >= 2 verified slice ops");
 
         // 2. Non-SFI default (`sfi: None`) leaves emission completely untouched (no BTI c / SSBS).
-        let (em_plain, _clob_p, _stats_p) = emit_mfunc_ssa_a64(verified, &HostcallNames, default_opts(), alloc)
-            .expect("plain non-SFI emit must succeed");
+        let (em_plain, _clob_p, _stats_p) = must_ok_msg(emit_mfunc_ssa_a64(verified, &HostcallNames, default_opts(), alloc), "plain non-SFI emit must succeed");
         let mut plain_words = Vec::with_capacity_in(em_plain.code.len() / 4, alloc);
         for chunk in em_plain.code.chunks_exact(4) {
             plain_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -20989,10 +20866,9 @@ mod tests {
             let c4 = b.target_intrinsic(cb, &[c3, d8]);
             b.ret(&[c4]);
 
-            let func = b.finish_checked().expect("crc32c LIR finish");
-            let verified = verify(func.view()).expect("crc32c LIR verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit ARM64 HW crc32cx/cw/ch/cb");
+            let func = must_ok_msg(b.finish_checked(), "crc32c LIR finish");
+            let verified = must_ok_msg(verify(func.view()), "crc32c LIR verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit ARM64 HW crc32cx/cw/ch/cb");
             let mut words = Vec::with_capacity_in(emitted.code.len() / 4, alloc);
             for chunk in emitted.code.chunks_exact(4) {
                 words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -21004,7 +20880,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(u32, u64, u32, u32, u32) -> u32`.
                 let f: extern "C" fn(u32, u64, u32, u32, u32) -> u32 = unsafe { exec.as_fn() };
                 // Check 15 bytes: b"12345678" (8B) + b"9abc" (4B) + b"de" (2B) + b"f" (1B).
@@ -21030,7 +20906,7 @@ mod tests {
 
         // 2. SHA-256: full 64-round FIPS 180-4 compression via `llvm.aarch64.crypto.sha256{h,h2,su0,su1}`.
         {
-            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let v4 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(
                 Conv::C,
@@ -21073,7 +20949,7 @@ mod tests {
                     let early = b.target_intrinsic(i_su0, &[w[at], w[(at + 1) % 4]]);
                     w[at] = b.target_intrinsic(i_su1, &[early, w[(at + 2) % 4], w[(at + 3) % 4]]);
                 }
-                let k_off = i32::try_from(group * 16).expect("k_off fits i32");
+                let k_off = must_ok_msg(i32::try_from(group * 16), "k_off fits i32");
                 let kv = b.load(v4, Flags::NONE, k_ptr, k_off, MemAttrs::aligned(2));
                 let wk = b.binary(Op::Add, Flags::NONE, w[at], kv);
                 let abcd_prev = abcd;
@@ -21086,10 +20962,9 @@ mod tests {
             b.store(Flags::NONE, efgh_out, state_ptr, 16, MemAttrs::aligned(2));
             b.ret(&[]);
 
-            let func = b.finish_checked().expect("sha256 LIR finish");
-            let verified = verify(func.view()).expect("sha256 LIR verify");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must emit ARM64 HW sha256h/h2/su0/su1");
+            let func = must_ok_msg(b.finish_checked(), "sha256 LIR finish");
+            let verified = must_ok_msg(verify(func.view()), "sha256 LIR verify");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must emit ARM64 HW sha256h/h2/su0/su1");
 
             let mut n_h = 0u32;
             let mut n_h2 = 0u32;
@@ -21114,7 +20989,7 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
-                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&emitted.code, 0), "exec map");
                 // SAFETY: Valid AAPCS64 function matching `(*mut u32, *const u32, *const u32) -> ()`.
                 let f: extern "C" fn(*mut u32, *const u32, *const u32) = unsafe { exec.as_fn() };
                 let mut state: [u32; 8] = [
@@ -21149,7 +21024,7 @@ mod tests {
 
         // 3. `blaze.a64.sha256h` requires `Machine::SHA2` (refused without, accepted with).
         {
-            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let v4 = must_some_msg(Ty::vector(Scalar::I32, 4), "v4i32");
             let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
             b.set_signature(sig);
@@ -21169,8 +21044,8 @@ mod tests {
             let out = b.target_intrinsic(i_h, &[a, c, w]);
             b.store(Flags::NONE, out, p, 0, MemAttrs::aligned(2));
             b.ret(&[]);
-            let func = b.finish_checked().expect("blaze.a64.sha256h LIR finish");
-            let verified = verify(func.view()).expect("blaze.a64.sha256h LIR verify");
+            let func = must_ok_msg(b.finish_checked(), "blaze.a64.sha256h LIR finish");
+            let verified = must_ok_msg(verify(func.view()), "blaze.a64.sha256h LIR verify");
 
             assert!(
                 emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc).is_err(),
@@ -21178,8 +21053,7 @@ mod tests {
             );
             let mut sha2_opts = default_opts();
             sha2_opts.machine.features |= Machine::SHA2;
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, sha2_opts, alloc)
-                .expect("blaze.a64.sha256h must emit when Machine::SHA2 is set");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, sha2_opts, alloc), "blaze.a64.sha256h must emit when Machine::SHA2 is set");
             let has_sha256h = emitted.code.chunks_exact(4).any(|ch| {
                 (u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) & 0xffe0_fc00) == 0x5e00_4000
             });
@@ -21261,8 +21135,8 @@ mod tests {
         let s3 = b.binary(Op::Add, Flags::NONE, s2, old4);
         b.ret(&[s3]);
 
-        let func = b.finish_checked().expect("portable LL/SC LIR builds");
-        let verified = verify(func.view()).expect("portable LL/SC LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "portable LL/SC LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "portable LL/SC LIR verifies");
 
         for (machine, fast_mode) in [
             (portable_linux_a64, false),
@@ -21332,10 +21206,10 @@ mod tests {
         let out = b.param(Ty::I64);
         b.ret(&[out]);
 
-        let func = b.finish_checked().expect("bpg2 a64 diamond LIR builds");
-        let verified = verify(func.view()).expect("bpg2 a64 diamond LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "bpg2 a64 diamond LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "bpg2 a64 diamond LIR verifies");
         let view = verified.view();
-        let entry_br = u32::try_from(view.terminator(entry)).expect("entry br fits u32");
+        let entry_br = must_ok_msg(u32::try_from(view.terminator(entry)), "entry br fits u32");
         let sym = Symbol::of_name("misel::bpg2_diamond");
 
         let prof_favor_a: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
@@ -21367,22 +21241,20 @@ mod tests {
             move |profile: Bpg2Profile| profile.drop_with(alloc),
         );
 
-        let (em_a, _, _) = emit_mfunc_ssa_a64_with_bpg2(
+        let (em_a, _, _) = must_ok_msg(emit_mfunc_ssa_a64_with_bpg2(
             verified,
             &NoNames,
             default_opts(),
             Some((prof_favor_a.as_view(), Bpg2BodyKey::from(sym))),
             alloc,
-        )
-        .expect("misel emit favoring arm_a succeeds");
-        let (em_b, _, _) = emit_mfunc_ssa_a64_with_bpg2(
+        ), "misel emit favoring arm_a succeeds");
+        let (em_b, _, _) = must_ok_msg(emit_mfunc_ssa_a64_with_bpg2(
             verified,
             &NoNames,
             default_opts(),
             Some((prof_favor_b.as_view(), Bpg2BodyKey::from(sym))),
             alloc,
-        )
-        .expect("misel emit favoring arm_b succeeds");
+        ), "misel emit favoring arm_b succeeds");
 
         let find_movz_imm = |code: &[u8], imm16: u32| -> usize {
             code.chunks_exact(4)
@@ -21412,20 +21284,19 @@ mod tests {
         let cb_favor_b = |src: usize, then_tgt: usize| -> Option<(u64, u64)> {
             if src == 0 && then_tgt == 1 { Some((50, 9_950)) } else { None }
         };
-        let (em_cb, _, _) = emit_mfunc_ssa_a64_with_pgo(
+        let (em_cb, _, _) = must_ok_msg(emit_mfunc_ssa_a64_with_pgo(
             verified,
             &NoNames,
             default_opts(),
             Some(&cb_favor_b),
             alloc,
-        )
-        .expect("misel emit_with_pgo succeeds");
+        ), "misel emit_with_pgo succeeds");
         assert_eq!(em_cb.code.as_slice(), em_b.code.as_slice());
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let exec_a = blaze_launch_rt::exec::Executable::new(&em_a.code, 0).expect("exec_a map");
-            let exec_b = blaze_launch_rt::exec::Executable::new(&em_b.code, 0).expect("exec_b map");
+            let exec_a = must_ok_msg(blaze_launch_rt::exec::Executable::new(&em_a.code, 0), "exec_a map");
+            let exec_b = must_ok_msg(blaze_launch_rt::exec::Executable::new(&em_b.code, 0), "exec_b map");
             // SAFETY: Valid AAPCS64 function matching `(u64, u64, *mut u64) -> u64`.
             let fa: extern "C" fn(u64, u64, *mut u64) -> u64 = unsafe { exec_a.as_fn() };
             // SAFETY: Valid AAPCS64 function matching `(u64, u64, *mut u64) -> u64`.
@@ -21465,11 +21336,11 @@ mod tests {
             let sum = b.binary(Op::Add, Flags::NONE, v64, addend);
             b.store(Flags::NONE, sum, dst_ptr, 0, MemAttrs::aligned(3));
             b.ret(&[sum]);
-            b.finish_checked().expect("sfi mem fn builds")
+            must_ok_msg(b.finish_checked(), "sfi mem fn builds")
         };
 
         let func = build_mem_fn();
-        let verified = verify(func.view()).expect("sfi mem fn verifies");
+        let verified = must_ok_msg(verify(func.view()), "sfi mem fn verifies");
 
         let collect_words = |code: &[u8]| -> Vec<u32, Alloc<'static>> {
             assert_eq!(code.len() % 4, 0, "AArch64 code must be 4-byte aligned");
@@ -21481,19 +21352,16 @@ mod tests {
         };
 
         let (em_uxtw, clob_uxtw, _) =
-            crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::uxtw_4gib(), alloc)
-                .expect("Uxtw4GiB SFI emit must succeed");
-        let (em_mask, clob_mask, _) = crate::emit_sota_sfi_a64(
+            must_ok_msg(crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::uxtw_4gib(), alloc), "Uxtw4GiB SFI emit must succeed");
+        let (em_mask, clob_mask, _) = must_ok_msg(crate::emit_sota_sfi_a64(
             verified,
             &NoNames,
             MAC_ARM64,
             crate::SfiEmitConfig::and_mask_pht(),
             alloc,
-        )
-        .expect("AndMaskPht SFI emit must succeed");
+        ), "AndMaskPht SFI emit must succeed");
         let (em_slh, _, _) =
-            crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::slh(), alloc)
-                .expect("SLH SFI emit must succeed");
+            must_ok_msg(crate::emit_sota_sfi_a64(verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::slh(), alloc), "SLH SFI emit must succeed");
 
         let pinned_mask = (1u64 << 23) | (1u64 << 24) | (1u64 << 25) | (1u64 << 26);
         assert_eq!(clob_uxtw.clobbered.0 & pinned_mask, 0);
@@ -21581,15 +21449,14 @@ mod tests {
         let w32 = bn.load(Ty::I32, Flags::NONE, p0, 0, MemAttrs::aligned(2));
         bn.store(Flags::NONE, w32, p1, 0, MemAttrs::aligned(2));
         bn.ret(&[w32]);
-        let nfunc = bn.finish_checked().expect("narrow sfi fn builds");
-        let nver = verify(nfunc.view()).expect("narrow sfi fn verifies");
+        let nfunc = must_ok_msg(bn.finish_checked(), "narrow sfi fn builds");
+        let nver = must_ok_msg(verify(nfunc.view()), "narrow sfi fn verifies");
 
         for (label, cfg, pol) in [
             ("uxtw_4gib", crate::SfiEmitConfig::uxtw_4gib(), SfiVerifyPolicy::Uxtw4GiB),
             ("and_mask_pht", crate::SfiEmitConfig::and_mask_pht(), SfiVerifyPolicy::AndMaskPht),
         ] {
-            let (em, _, _) = crate::emit_sota_sfi_a64(nver, &NoNames, MAC_ARM64, cfg, alloc)
-                .expect("narrow SFI emit succeeds");
+            let (em, _, _) = must_ok_msg(crate::emit_sota_sfi_a64(nver, &NoNames, MAC_ARM64, cfg, alloc), "narrow SFI emit succeeds");
             let ws = collect_words(&em.code);
             let proof = verify_aarch64_blob(ws.as_slice(), pol).unwrap_or_else(|e| {
                 panic!(
@@ -21650,8 +21517,8 @@ mod tests {
             let intr = b.intrinsic(intr_name, sig);
             let _ = b.target_intrinsic(intr, &args);
             b.ret(&[]);
-            let func = b.finish_checked().expect("sme2 widening gemm LIR finishes");
-            let verified = verify(func.view()).expect("sme2 widening gemm LIR verifies");
+            let func = must_ok_msg(b.finish_checked(), "sme2 widening gemm LIR finishes");
+            let verified = must_ok_msg(verify(func.view()), "sme2 widening gemm LIR verifies");
             let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
                 .unwrap_or_else(|e| panic!("misel must lower {intr_name}: {e:?}"));
             assert!(emitted.relocs.is_empty(), "{intr_name} must lower as local PC-relative stub");
@@ -21716,10 +21583,9 @@ mod tests {
                 let _ = b.target_intrinsic(intr, &[out_p, src_p, bias_p, len, scale]);
             }
             b.ret(&[]);
-            let func = b.finish_checked().expect("sme2 epilogue LIR finishes");
-            let verified = verify(func.view()).expect("sme2 epilogue LIR verifies");
-            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
-                .expect("misel must lower blaze.sme2.epilogue_f32");
+            let func = must_ok_msg(b.finish_checked(), "sme2 epilogue LIR finishes");
+            let verified = must_ok_msg(verify(func.view()), "sme2 epilogue LIR verifies");
+            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must lower blaze.sme2.epilogue_f32");
             assert!(emitted.relocs.is_empty(), "sme2 epilogue must emit as local PC-relative stub");
             let words = collect_words(&emitted.code);
             assert!(words.contains(&super::super::sme2::smstart()));
@@ -21760,9 +21626,9 @@ mod tests {
         b.begin(done);
         let saved = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
         b.ret(&[saved]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
         let opts = MIseOpts { fast_mode: true, call_mode: CallMode::GotSlot, ..default_opts() };
-        let (out, _, _) = emit_mfunc_ssa_a64(verify(func.view()).unwrap(), &NoNames, opts, alloc).unwrap();
+        let (out, _, _) = must_ok(emit_mfunc_ssa_a64(must_ok(verify(func.view())), &NoNames, opts, alloc));
         assert!(out.polls.is_empty() && out.loops.is_empty() && out.live.is_empty());
     }
 
@@ -21810,12 +21676,12 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
 
-        let func = b.finish_checked().expect("osr loop LIR builds");
-        let verified = verify(func.view()).expect("osr loop LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "osr loop LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "osr loop LIR verifies");
 
         // 1. Default non-OSR (`fast_mode: false, DirectBl`) emits 0 polls and 0 loop headers.
         let (non_osr, _, _) =
-            emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc).expect("non-osr emit");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "non-osr emit");
         assert!(non_osr.polls.is_empty(), "non-OSR opt mode must emit 0 polls");
         assert!(non_osr.loops.is_empty(), "non-OSR opt mode must emit 0 loop headers");
 
@@ -21825,7 +21691,7 @@ mod tests {
         jit_fast.fast_mode = true;
         jit_fast.call_mode = CallMode::GotSlot;
         let (emitted, _, stats) =
-            emit_mfunc_ssa_a64(verified, &NoNames, jit_fast, alloc).expect("jit fast osr emit");
+            must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, jit_fast, alloc), "jit fast osr emit");
         assert!(stats.fast_path_hit);
         assert!(emitted.unwind_frame.is_some(), "OSR fast record must carry canonical FP unwind frame");
         assert_eq!(emitted.loops.len(), 1, "single loop must emit 1 LoopHeader");
@@ -21852,10 +21718,10 @@ mod tests {
         assert!(has_po12, "poll must have PageOff12(scale=3) reloc at poll.at + 4");
 
         // Must pass `blaze_tier::record::seal` + `encode` + `read` with zero FormErrors!
-        let sealed = blaze_tier::record::seal(emitted).expect("OSR emitted record must seal cleanly");
+        let sealed = must_ok_msg(blaze_tier::record::seal(emitted), "OSR emitted record must seal cleanly");
         let mut bytes = Vec::new_in(alloc);
         blaze_tier::record::encode(&sealed, &mut bytes);
-        let view = blaze_tier::record::read(&bytes).expect("encoded OSR record must read cleanly");
+        let view = must_ok_msg(blaze_tier::record::read(&bytes), "encoded OSR record must read cleanly");
         assert_eq!(view.polls(), 1);
         assert_eq!(view.loops(), 1);
     }
@@ -21962,22 +21828,21 @@ mod tests {
         let exc = b.param(Ty::PTR);
         b.resume(exc);
 
-        let func = b.finish_checked().expect("osr regression LIR builds");
-        let verified = verify(func.view()).expect("osr regression LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "osr regression LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "osr regression LIR verifies");
 
         let mut jit_fast = default_opts();
         jit_fast.fast_mode = true;
         jit_fast.call_mode = CallMode::GotSlot;
         let (emitted, _, stats) =
-            super::emit_mfunc_ssa_a64_with_verify(verified, &CalleeNames, jit_fast, true, alloc)
-                .expect("fast-mode OSR with fused cmp + folded ALU + invoke must pass mverify and mra");
+            must_ok_msg(super::emit_mfunc_ssa_a64_with_verify(verified, &CalleeNames, jit_fast, true, alloc), "fast-mode OSR with fused cmp + folded ALU + invoke must pass mverify and mra");
         assert!(stats.fast_path_hit);
         assert!(!emitted.loops.is_empty(), "must emit OSR loop headers");
         assert!(!emitted.polls.is_empty(), "must emit OSR back-edge polls");
-        let sealed = blaze_tier::record::seal(emitted).expect("OSR regression record must seal");
+        let sealed = must_ok_msg(blaze_tier::record::seal(emitted), "OSR regression record must seal");
         let mut bytes = Vec::new_in(alloc);
         blaze_tier::record::encode(&sealed, &mut bytes);
-        let view = blaze_tier::record::read(&bytes).expect("encoded OSR regression record must read");
+        let view = must_ok_msg(blaze_tier::record::read(&bytes), "encoded OSR regression record must read");
         assert!(view.polls() >= 2);
     }
 
@@ -22042,15 +21907,14 @@ mod tests {
         let res = b.param(Ty::I64);
         b.ret(&[res]);
 
-        let func = b.finish_checked().expect("nested OSR LIR builds");
-        let verified = verify(func.view()).expect("nested OSR LIR verifies");
+        let func = must_ok_msg(b.finish_checked(), "nested OSR LIR builds");
+        let verified = must_ok_msg(verify(func.view()), "nested OSR LIR verifies");
 
         let mut jit_fast = default_opts();
         jit_fast.fast_mode = true;
         jit_fast.call_mode = CallMode::GotSlot;
         let (emitted, _, stats) =
-            super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, jit_fast, false, alloc)
-                .expect("fast-mode OSR nested loop with fused Icmp must not fail UndefinedVReg");
+            must_ok_msg(super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, jit_fast, false, alloc), "fast-mode OSR nested loop with fused Icmp must not fail UndefinedVReg");
         assert!(stats.fast_path_hit);
         assert_eq!(emitted.loops.len(), 2);
         assert_eq!(emitted.polls.len(), 2);
@@ -22072,11 +21936,11 @@ mod tests {
         start: u32,
         stride: u32,
     ) -> blaze_lir::Value {
-        let narrow = Ty::vector(b.ty(input).elem(), wide.lanes()).expect("half vector");
+        let narrow = must_some_msg(Ty::vector(b.ty(input).elem(), wide.lanes()), "half vector");
         let mut mask = [0u32; 8];
-        let lanes = usize::try_from(wide.lanes()).unwrap();
+        let lanes = must_ok(usize::try_from(wide.lanes()));
         for i in 0..wide.lanes() {
-            mask[usize::try_from(i).unwrap()] = start + i * stride;
+            mask[must_ok(usize::try_from(i))] = start + i * stride;
         }
         let half = b.shuffle(narrow, input, input, &mask[..lanes]);
         b.convert(ext, Flags::NONE, wide, half)
@@ -22092,14 +21956,14 @@ mod tests {
         let src = b.param(Ty::PTR);
         let dst = b.param(Ty::PTR);
         let vector = |sz: u32| {
-            let elem = [Scalar::I8, Scalar::I16, Scalar::I32, Scalar::I64][usize::try_from(sz).unwrap()];
-            Ty::vector(elem, 16 >> sz).unwrap()
+            let elem = [Scalar::I8, Scalar::I16, Scalar::I32, Scalar::I64][must_ok(usize::try_from(sz))];
+            must_some(Ty::vector(elem, 16 >> sz))
         };
         let ext = if signed { Op::Sext } else { Op::Zext };
         let wide = vector(size + 1);
         let narrow_load = matches!(op, LongOp::MulNarrow);
         let input_ty = if narrow_load {
-            Ty::vector(vector(size).elem(), wide.lanes()).unwrap()
+            must_some(Ty::vector(vector(size).elem(), wide.lanes()))
         } else {
             vector(size)
         };
@@ -22140,20 +22004,18 @@ mod tests {
         };
         b.store(Flags::NONE, sum, dst, 0, MemAttrs::aligned(4));
         b.ret(&[]);
-        let func = b.finish_checked().expect("build widening LIR");
-        let verified = verify(func.view()).expect("verify widening LIR");
+        let func = must_ok_msg(b.finish_checked(), "build widening LIR");
+        let verified = must_ok_msg(verify(func.view()), "verify widening LIR");
         let mut opts = default_opts();
         if matches!(op, LongOp::Dot) {
-            let (plain, _, _) = super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, opts, true, alloc)
-                .expect("pairwise reduction on baseline NEON");
+            let (plain, _, _) = must_ok_msg(super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, opts, true, alloc), "pairwise reduction on baseline NEON");
             for ch in plain.code.chunks_exact(4) {
                 let word = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                 assert_ne!(word & 0xdfe0_fc00, 0x4e80_9400, "dot without DOTPROD");
             }
             opts.machine.features |= Machine::DOTPROD;
         }
-        let (em, _, _) = super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, opts, true, alloc)
-            .expect("select, allocate and encode widening LIR");
+        let (em, _, _) = must_ok_msg(super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, opts, true, alloc), "select, allocate and encode widening LIR");
         // Recover the allocated registers independently from the input loads and output
         // store. Compare the complete instruction including all operand fields.
         let words = || em.code.chunks_exact(4).map(|ch| u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
@@ -22182,7 +22044,7 @@ mod tests {
             let input = [0xf381_027a_a941_f604_89ab_cdef_0123_4567u128, 0,
                          0x1234_5678_fedc_ba98_9753_12fd_6498_00fa, 0, u128::MAX - 3];
             let mut output = 0u128;
-            let exec = blaze_launch_rt::exec::Executable::new(&em.code, 0).expect("NEON exec map");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&em.code, 0), "NEON exec map");
             // SAFETY: The verified C leaf reads Q registers at offsets 0, 32, 64
             // within input and stores one Q register into the aligned output.
             let run: extern "C" fn(*const u128, *mut u128) = unsafe { exec.as_fn() };

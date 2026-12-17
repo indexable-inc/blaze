@@ -1992,7 +1992,11 @@ fn emit<'s, A: Allocator + Clone>(
 
 #[cfg(test)]
 mod frame_tests {
-    use super::*;
+    use super::{
+        Block, BlockKind, CoroutineError, Func, Op, Panics, Region, Shape, Ty,
+        canonical_view_digest, split, split_in,
+    };
+    use crate::tests::must_ok_msg;
     use blaze_own::testing::TestHeap;
     use crate::{Builder, Flags, Full, builder::{MemAttrs, Param, Variadic}, func::Conv};
 
@@ -2026,7 +2030,7 @@ mod frame_tests {
         b.cancelled();
         b.begin(unresumed);
         b.cancelled();
-        b.finish_checked().expect("valid coroutine input")
+        must_ok_msg(b.finish_checked(), "valid coroutine input")
     }
 
     #[test]
@@ -2070,7 +2074,7 @@ mod frame_tests {
             b.cancelled();
             b.begin(unresumed);
             b.cancelled();
-            let func = b.finish_checked().expect("valid coroutine input");
+            let func = must_ok_msg(b.finish_checked(), "valid coroutine input");
             let shape = Shape { unresumed, prefix_size: 8, ..SHAPE };
             assert!(matches!(
                 split(func.view(), shape, TestHeap),
@@ -2082,7 +2086,7 @@ mod frame_tests {
     #[test]
     fn oversized_stamp_table_reports_refusal_and_clears_stale_ids() {
         let func = body(None);
-        let mut layout = split(func.view(), SHAPE, TestHeap).expect("local stack use").layout;
+        let mut layout = must_ok_msg(split(func.view(), SHAPE, TestHeap), "local stack use").layout;
         layout.points = u32::MAX;
         assert_eq!(
             layout.stamp_suspend_point_ids(canonical_view_digest(&func.view())),
@@ -2094,7 +2098,7 @@ mod frame_tests {
     #[test]
     fn sparse_point_uses_one_tag_and_local_stack_dies_before_suspend() {
         let func = body(None);
-        let layout = split(func.view(), SHAPE, TestHeap).expect("local stack use").layout;
+        let layout = must_ok_msg(split(func.view(), SHAPE, TestHeap), "local stack use").layout;
         assert_eq!((layout.points, layout.tag_ty, layout.suspend_point_ids.len()), (1, Ty::I8, 1));
         let region = Region { start: 0, end: 8, tag_offset: 8, tag_ty: Ty::I8, size: 9, align: 0 };
         for tag_offset in [7, 9, u32::MAX] {

@@ -5123,12 +5123,17 @@ mod regression_tests;
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        AliasAnalysis, BaseObj, BorrowState, NONE, ReadReorderVerdict, SlotEscape, WriteMotionVerdict,
+        optimize_memssa, to_idx,
+    };
     use crate::{
-        IntCond,
+        Block, Flags, IntCond, Op, Ty, View, verify,
+        cfg::CfgAnalysis,
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
         eval::{Bodies, BodyId, Outcome, Val, run_calls_in, run_in},
-        func::{BlockKind, Conv, RefId, RefKind, SlotKind},
+        func::{BlockKind, Conv, ParamFactsRec, RefId, RefKind, SlotKind},
+        tests::{must_ok_msg, must_some_msg},
     };
 
     struct OneCallee<'a> {
@@ -5174,9 +5179,9 @@ mod tests {
             }
             let value = b.load(Ty::I32, Flags::NONE, p, 0, MemAttrs::default());
             b.ret(&[value]);
-            let func = b.finish_checked().expect("valid heap store and load");
-            let out = optimize_memssa(func.view(), TestHeap).expect("optimize heap load");
-            verify::verify_in(out.func.view(), TestHeap).expect("valid forwarded function");
+            let func = must_ok_msg(b.finish_checked(), "valid heap store and load");
+            let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize heap load");
+            must_ok_msg(verify::verify_in(out.func.view(), TestHeap), "valid forwarded function");
             assert_eq!(out.stats.loads_forwarded, expected, "{name:?}");
             assert_eq!(out.func.ops.contains(&Op::Load.to_byte()), expected == 0, "{name:?}");
         }
@@ -5196,12 +5201,12 @@ mod tests {
         }
         let v = b.load(load_ty, Flags::NONE, p, off, MemAttrs::default());
         b.ret(&[v]);
-        let func = b.finish_checked().expect("valid scalar slot accesses");
-        let out = optimize_memssa(func.view(), TestHeap).expect("forward scalar pieces");
-        verify::verify_in(out.func.view(), TestHeap).expect("valid scalar piece rewrite");
+        let func = must_ok_msg(b.finish_checked(), "valid scalar slot accesses");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "forward scalar pieces");
+        must_ok_msg(verify::verify_in(out.func.view(), TestHeap), "valid scalar piece rewrite");
         assert_eq!(out.stats.loads_forwarded, 1, "{stores:?} -> {load_ty:?} at {off}");
         assert!(!out.func.ops.contains(&Op::Load.to_byte()));
-        let result = run_in(out.func.view(), &[], 1000, TestHeap).expect("evaluate forwarded bits");
+        let result = must_ok_msg(run_in(out.func.view(), &[], 1000, TestHeap), "evaluate forwarded bits");
         assert!(
             matches!(result, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(expected)]),
             "{stores:?} -> {load_ty:?} at {off} returned {result:?}"
@@ -5246,7 +5251,7 @@ mod tests {
         cb.store(Flags::NONE, v999, cp, 0, MemAttrs::aligned(3));
         let v7 = cb.iconst(Ty::I64, 7);
         cb.ret(&[v7]);
-        let callee_fn = cb.finish_checked().expect("valid callee");
+        let callee_fn = must_ok_msg(cb.finish_checked(), "valid callee");
 
         // Caller stores `x` to a non-escaping slot `local_s` and `100` to an escaped slot `ext_s`,
         // invokes `callee(ext_s)`, then loads both slots and returns `local + ext + call_ret`.
@@ -5273,14 +5278,14 @@ mod tests {
         let sum1 = b.binary(Op::Add, Flags::NONE, local_val, ext_val);
         let sum2 = b.binary(Op::Add, Flags::NONE, sum1, call_ret);
         b.ret(&[sum2]);
-        let func = b.finish_checked().expect("valid caller");
+        let func = must_ok_msg(b.finish_checked(), "valid caller");
 
         let alias = AliasAnalysis::analyze(&func.view(), TestHeap);
         assert_eq!(alias.slot_escape(0), SlotEscape::NonEscaping);
         assert_eq!(alias.slot_escape(1), SlotEscape::Escaped);
 
-        let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("optimized caller verifies");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "optimized caller verifies");
         assert_eq!(
             out.stats.loads_forwarded, 1,
             "non-escaping slot load must forward across Op::Call while escaped slot load stays"
@@ -5297,9 +5302,12 @@ mod tests {
         for x_val in [0u64, 42, 0x1234_5678] {
             let args = [Val::Int(u128::from(x_val))];
             let before =
-                run_calls_in(func.view(), root, &args, fuel, &bodies, TestHeap).expect("eval before");
-            let after = run_calls_in(out.func.view(), root, &args, fuel, &bodies, TestHeap)
-                .expect("eval after");
+                must_ok_msg(run_calls_in(func.view(), root, &args, fuel, &bodies, TestHeap), "eval before");
+            let after =
+                must_ok_msg(
+                    run_calls_in(out.func.view(), root, &args, fuel, &bodies, TestHeap),
+                    "eval after",
+                );
             assert_eq!(before, after, "eval mismatch for x={x_val}");
             let want = u128::from(x_val.wrapping_add(999).wrapping_add(7));
             assert!(
@@ -5321,7 +5329,7 @@ mod tests {
         let magic = cb.iconst(Ty::I64, 0x1234_5678);
         cb.store(Flags::NONE, magic, cp, 0, MemAttrs::aligned(3));
         cb.ret(&[]);
-        let clobber_fn = cb.finish_checked().expect("valid clobber callee");
+        let clobber_fn = must_ok_msg(cb.finish_checked(), "valid clobber callee");
 
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
@@ -5337,13 +5345,13 @@ mod tests {
         b.call(Flags::NONE, c_ref, c_sig2, &[sp]);
         let after_call = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
         b.ret(&[after_call]);
-        let func = b.finish_checked().expect("valid escaped-slot caller");
+        let func = must_ok_msg(b.finish_checked(), "valid escaped-slot caller");
 
         let alias = AliasAnalysis::analyze(&func.view(), TestHeap);
         assert_eq!(alias.slot_escape(0), SlotEscape::Escaped);
 
-        let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("optimized function verifies");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "optimized function verifies");
         assert_eq!(
             out.stats.loads_forwarded, 0,
             "escaped slot load after Op::Call must NEVER be forwarded"
@@ -5356,9 +5364,8 @@ mod tests {
         let fuel = 10_000;
         let args = [Val::Int(42)];
         let before =
-            run_calls_in(func.view(), root, &args, fuel, &bodies, TestHeap).expect("eval before");
-        let after = run_calls_in(out.func.view(), root, &args, fuel, &bodies, TestHeap)
-            .expect("eval after");
+            must_ok_msg(run_calls_in(func.view(), root, &args, fuel, &bodies, TestHeap), "eval before");
+        let after = must_ok_msg(run_calls_in(out.func.view(), root, &args, fuel, &bodies, TestHeap), "eval after");
         assert_eq!(before, after);
         assert!(
             matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0x1234_5678)]),
@@ -5406,10 +5413,10 @@ mod tests {
         let s1_i32 = b.load(Ty::I32, Flags::NONE, p1, 8, MemAttrs::aligned(2));
 
         b.ret(&[full_i32, full_i64, partial_i32, s1_i32]);
-        let func = b.finish_checked().expect("valid memset test");
+        let func = must_ok_msg(b.finish_checked(), "valid memset test");
 
-        let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("optimized memset function verifies");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "optimized memset function verifies");
         assert_eq!(
             out.stats.loads_forwarded, 3,
             "three contained loads must fold while partial-overlap [62..66) stays a Load"
@@ -5422,8 +5429,8 @@ mod tests {
         assert_eq!(remaining_loads, 1, "exactly the partial-overlap Load must remain");
 
         let fuel = 50_000;
-        let before = run_in(func.view(), &[], fuel, TestHeap).expect("eval before");
-        let after = run_in(ov, &[], fuel, TestHeap).expect("eval after");
+        let before = must_ok_msg(run_in(func.view(), &[], fuel, TestHeap), "eval before");
+        let after = must_ok_msg(run_in(ov, &[], fuel, TestHeap), "eval after");
         assert_eq!(before, after, "eval mismatch after uniform-memset folding");
         let want_partial = u128::from(u32::from_le_bytes([0x5a, 0x5a, 0x00, 0x00]));
         assert!(
@@ -5489,10 +5496,10 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let func = b.finish_checked().expect("valid loop memphi test");
+        let func = must_ok_msg(b.finish_checked(), "valid loop memphi test");
 
-        let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("optimized loop verifies");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "optimized loop verifies");
         assert!(
             out.stats.mem_phis_inserted >= 1,
             "loop header must insert a MemPhi barrier for loop-modified acc_slot"
@@ -5515,8 +5522,8 @@ mod tests {
                 Val::Int(u128::from(init_val)),
                 Val::Int(u128::from(scale_val)),
             ];
-            let before = run_in(func.view(), &args, fuel, TestHeap).expect("eval loop before");
-            let after = run_in(ov, &args, fuel, TestHeap).expect("eval loop after");
+            let before = must_ok_msg(run_in(func.view(), &args, fuel, TestHeap), "eval loop before");
+            let after = must_ok_msg(run_in(ov, &args, fuel, TestHeap), "eval loop after");
             assert_eq!(before, after, "loop eval mismatch for n={n_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(u128::from(want))]),
@@ -5568,10 +5575,10 @@ mod tests {
         let dyn_p = b.ptr_add(Flags::NONE, bp, idx);
         let loaded = b.load(Ty::I64, Flags::NONE, dyn_p, 0, MemAttrs::aligned(3));
         b.ret(&[loaded]);
-        let func = b.finish_checked().expect("valid DSE test");
+        let func = must_ok_msg(b.finish_checked(), "valid DSE test");
 
-        let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("DSE output verifies");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "DSE output verifies");
         // Phase 1 (`eliminate_temp_bulk_copies_view`) elides the write-only temp slot `dead_s` and
         // its `Memset`, and Phase 4 (`eliminate_dead_stores_memssa`) eliminates the overwritten
         // `k1` and covered `v1` stores on `buf`.
@@ -5597,8 +5604,8 @@ mod tests {
                 Val::Int(0x2222_3333_4444_5555),
                 Val::Int(u128::from(idx_val)),
             ];
-            let before = run_in(func.view(), &args, fuel, TestHeap).expect("eval DSE before");
-            let after = run_in(out.func.view(), &args, fuel, TestHeap).expect("eval DSE after");
+            let before = must_ok_msg(run_in(func.view(), &args, fuel, TestHeap), "eval DSE before");
+            let after = must_ok_msg(run_in(out.func.view(), &args, fuel, TestHeap), "eval DSE after");
             assert_eq!(before, after, "DSE eval mismatch for idx={idx_val}");
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(u128::from(want))]),
@@ -5643,10 +5650,10 @@ mod tests {
 
         let res = b.load(Ty::I32, Flags::NONE, p_out, 16, MemAttrs::aligned(2));
         b.ret(&[res]);
-        let func = b.finish_checked().expect("valid temp memset/memcpy chain");
+        let func = must_ok_msg(b.finish_checked(), "valid temp memset/memcpy chain");
 
-        let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("optimized chain verifies");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "optimized chain verifies");
         assert_eq!(out.stats.temp_copies_elided, 2, "must elide both temp slots t1 and t2");
         assert_eq!(out.stats.loads_forwarded, 1, "must fold Load(I32) from collapsed Memset");
         assert_eq!(out.stats.dead_stores_eliminated, 1, "must eliminate dead collapsed Memset");
@@ -5663,8 +5670,8 @@ mod tests {
         }
 
         let fuel = 50_000;
-        let before = run_in(func.view(), &[], fuel, TestHeap).expect("eval chain before");
-        let after = run_in(ov, &[], fuel, TestHeap).expect("eval chain after");
+        let before = must_ok_msg(run_in(func.view(), &[], fuel, TestHeap), "eval chain before");
+        let after = must_ok_msg(run_in(ov, &[], fuel, TestHeap), "eval chain after");
         assert_eq!(before, after);
         assert!(
             matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0x4242_4242)]),
@@ -5705,18 +5712,18 @@ mod tests {
         b.begin(merge_b);
         let loaded = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
         b.ret(&[loaded]);
-        let func = b.finish_checked().expect("valid diamond join");
+        let func = must_ok_msg(b.finish_checked(), "valid diamond join");
 
-        let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("diamond join verifies");
+        let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "diamond join verifies");
         assert!(out.stats.mem_phis_inserted >= 1, "diamond join must insert MemPhi barrier");
         assert_eq!(out.stats.loads_forwarded, 0, "must not forward across unmerged diamond join");
 
         let fuel = 10_000;
         for (cond_v, want) in [(1u128, 0xaaaa_bbbbu128), (0u128, 0xcccc_ddddu128)] {
             let args = [Val::Int(cond_v), Val::Int(0xaaaa_bbbb), Val::Int(0xcccc_dddd)];
-            let before = run_in(func.view(), &args, fuel, TestHeap).expect("eval diamond before");
-            let after = run_in(out.func.view(), &args, fuel, TestHeap).expect("eval diamond after");
+            let before = must_ok_msg(run_in(func.view(), &args, fuel, TestHeap), "eval diamond before");
+            let after = must_ok_msg(run_in(out.func.view(), &args, fuel, TestHeap), "eval diamond after");
             assert_eq!(before, after);
             assert!(
                 matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(want)]),
@@ -5758,8 +5765,8 @@ mod tests {
             let result = b.param(Ty::I64);
             b.ret(&[result]);
 
-            let func = b.finish_checked().expect("valid zero-trip loop");
-            let out = optimize_memssa(func.view(), TestHeap).expect("optimize zero-trip loop");
+            let func = must_ok_msg(b.finish_checked(), "valid zero-trip loop");
+            let out = must_ok_msg(optimize_memssa(func.view(), TestHeap), "optimize zero-trip loop");
             assert_eq!(out.stats.loads_hoisted, 0, "Uninit store at offset {offset}");
         }
     }
@@ -5843,7 +5850,7 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I64);
         b.ret(&[res]);
-        let worker = b.finish_checked().expect("valid worker");
+        let worker = must_ok_msg(b.finish_checked(), "valid worker");
 
         // Verify explicit `BaseObj` disjointness lattice directly.
         let alias = AliasAnalysis::analyze(&worker.view(), alloc);
@@ -5857,8 +5864,8 @@ mod tests {
         assert!(!alias.may_alias_bases(BaseObj::Slot(local_s), alias.base_of(out_p.0)));
         assert!(!alias.may_alias_bases(alias.base_of(out_p.0), alias.base_of(ro_p.0)));
 
-        let out = optimize_memssa(worker.view(), alloc).expect("optimize_memssa succeeds");
-        verify(out.func.view()).expect("optimized worker verifies");
+        let out = must_ok_msg(optimize_memssa(worker.view(), alloc), "optimize_memssa succeeds");
+        must_ok_msg(verify(out.func.view()), "optimized worker verifies");
         assert_eq!(
             out.stats.loads_hoisted, 0,
             "all three loads are conditional on entering the loop body"
@@ -5902,7 +5909,7 @@ mod tests {
         let w_ret = db.call(Flags::NONE, w_ref, w_sig, &[out_sp, ro_sp, dn, dinit]);
         let out_final = db.load(Ty::I64, Flags::NONE, out_sp, 0, MemAttrs::aligned(3));
         db.ret(&[w_ret, out_final]);
-        let driver = db.finish_checked().expect("valid driver");
+        let driver = must_ok_msg(db.finish_checked(), "valid driver");
 
         let root = BodyId([1; 32]);
         let before_bodies = OneCallee { view: worker.view() };
@@ -5921,10 +5928,16 @@ mod tests {
                 Val::Int(u128::from(init_val)),
                 Val::Int(u128::from(ro_val)),
             ];
-            let before = run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc)
-                .expect("eval worker before");
-            let after = run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc)
-                .expect("eval worker after");
+            let before =
+                must_ok_msg(
+                    run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc),
+                    "eval worker before",
+                );
+            let after =
+                must_ok_msg(
+                    run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc),
+                    "eval worker after",
+                );
             assert_eq!(before, after, "eval mismatch for n={n_val}");
             let want_u128 = u128::from(want);
             assert!(
@@ -5983,7 +5996,7 @@ mod tests {
         eb.begin(e_exit);
         let eres = eb.param(Ty::I64);
         eb.ret(&[eres]);
-        let esc_fn = eb.finish_checked().expect("valid escaping-slot fn");
+        let esc_fn = must_ok_msg(eb.finish_checked(), "valid escaping-slot fn");
 
         let e_alias = AliasAnalysis::analyze(&esc_fn.view(), alloc);
         assert_eq!(e_alias.slot_escape(0), SlotEscape::Escaped);
@@ -5997,8 +6010,8 @@ mod tests {
             "escaping slot MUST may-alias entry Param"
         );
 
-        let e_out = optimize_memssa(esc_fn.view(), alloc).expect("optimize escaping-slot fn");
-        verify(e_out.func.view()).expect("escaping-slot output verifies");
+        let e_out = must_ok_msg(optimize_memssa(esc_fn.view(), alloc), "optimize escaping-slot fn");
+        must_ok_msg(verify(e_out.func.view()), "escaping-slot output verifies");
         assert_eq!(e_out.stats.loads_hoisted, 0, "escaping slot load must NOT hoist");
         assert_eq!(e_out.stats.loads_forwarded, 0, "escaping slot load must NOT forward");
         assert_eq!(e_out.func.slots.len(), 1, "escaping slot must remain");
@@ -6017,28 +6030,32 @@ mod tests {
         let c10 = edb.iconst(Ty::I64, 10);
         let eret = edb.call(Flags::NONE, ec_ref, ec_sig, &[holder_sp, c4, c10]);
         edb.ret(&[eret]);
-        let e_driver = edb.finish_checked().expect("valid escaping-slot driver");
+        let e_driver = must_ok_msg(edb.finish_checked(), "valid escaping-slot driver");
 
         let root = BodyId([1; 32]);
         let fuel = 50_000;
-        let e_before = run_calls_in(
-            e_driver.view(),
-            root,
-            &[],
-            fuel,
-            &OneCallee { view: esc_fn.view() },
-            alloc,
-        )
-        .expect("eval esc before");
-        let e_after = run_calls_in(
-            e_driver.view(),
-            root,
-            &[],
-            fuel,
-            &OneCallee { view: e_out.func.view() },
-            alloc,
-        )
-        .expect("eval esc after");
+        let e_before = must_ok_msg(
+            run_calls_in(
+                e_driver.view(),
+                root,
+                &[],
+                fuel,
+                &OneCallee { view: esc_fn.view() },
+                alloc,
+            ),
+            "eval esc before",
+        );
+        let e_after = must_ok_msg(
+            run_calls_in(
+                e_driver.view(),
+                root,
+                &[],
+                fuel,
+                &OneCallee { view: e_out.func.view() },
+                alloc,
+            ),
+            "eval esc after",
+        );
         assert_eq!(e_before, e_after);
         assert!(
             matches!(e_after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(46)]),
@@ -6084,7 +6101,7 @@ mod tests {
         pb.begin(p_exit);
         let pres = pb.param(Ty::I64);
         pb.ret(&[pres]);
-        let alias_fn = pb.finish_checked().expect("valid aliasing-params fn");
+        let alias_fn = must_ok_msg(pb.finish_checked(), "valid aliasing-params fn");
 
         let p_alias = AliasAnalysis::analyze(&alias_fn.view(), alloc);
         assert_eq!(p_alias.base_of(p1.0), BaseObj::Param { index: 0, is_noalias: false });
@@ -6094,8 +6111,8 @@ mod tests {
             "two non-NOALIAS entry pointer params MUST may-alias"
         );
 
-        let p_out = optimize_memssa(alias_fn.view(), alloc).expect("optimize aliasing-params fn");
-        verify(p_out.func.view()).expect("aliasing-params output verifies");
+        let p_out = must_ok_msg(optimize_memssa(alias_fn.view(), alloc), "optimize aliasing-params fn");
+        must_ok_msg(verify(p_out.func.view()), "aliasing-params output verifies");
         assert_eq!(p_out.stats.loads_hoisted, 0, "aliasing param load must NOT hoist");
         assert_eq!(p_out.stats.loads_forwarded, 0, "aliasing param load must NOT forward");
 
@@ -6114,26 +6131,30 @@ mod tests {
         let c3 = pdb.iconst(Ty::I64, 3);
         let pret = pdb.call(Flags::NONE, pc_ref, pc_sig, &[shared_p, shared_p, c3]);
         pdb.ret(&[pret]);
-        let p_driver = pdb.finish_checked().expect("valid aliasing-params driver");
+        let p_driver = must_ok_msg(pdb.finish_checked(), "valid aliasing-params driver");
 
-        let p_before = run_calls_in(
-            p_driver.view(),
-            root,
-            &[],
-            fuel,
-            &OneCallee { view: alias_fn.view() },
-            alloc,
-        )
-        .expect("eval aliasing params before");
-        let p_after = run_calls_in(
-            p_driver.view(),
-            root,
-            &[],
-            fuel,
-            &OneCallee { view: p_out.func.view() },
-            alloc,
-        )
-        .expect("eval aliasing params after");
+        let p_before = must_ok_msg(
+            run_calls_in(
+                p_driver.view(),
+                root,
+                &[],
+                fuel,
+                &OneCallee { view: alias_fn.view() },
+                alloc,
+            ),
+            "eval aliasing params before",
+        );
+        let p_after = must_ok_msg(
+            run_calls_in(
+                p_driver.view(),
+                root,
+                &[],
+                fuel,
+                &OneCallee { view: p_out.func.view() },
+                alloc,
+            ),
+            "eval aliasing params after",
+        );
         assert_eq!(p_before, p_after);
         assert!(
             matches!(p_after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(803)]),
@@ -6160,7 +6181,7 @@ mod tests {
         let pwa_val = tb.load(Ty::I64, Flags::NONE, pwa, 0, MemAttrs::aligned(3));
         let combined = tb.binary(Op::Add, Flags::NONE, exposed_int, pwa_val);
         tb.ret(&[combined]);
-        let trace_fn = tb.finish_checked().expect("valid provenance-trace fn");
+        let trace_fn = must_ok_msg(tb.finish_checked(), "valid provenance-trace fn");
 
         let t_alias = AliasAnalysis::analyze(&trace_fn.view(), alloc);
         assert_eq!(
@@ -6190,7 +6211,7 @@ mod tests {
         cb.store(Flags::NONE, v999, cp, 0, MemAttrs::aligned(3));
         let v5 = cb.iconst(Ty::I64, 5);
         cb.ret(&[v5]);
-        let opaque_callee = cb.finish_checked().expect("valid opaque callee");
+        let opaque_callee = must_ok_msg(cb.finish_checked(), "valid opaque callee");
 
         // Worker with Tree Borrows protected non-escaping params:
         // - param 0 (`ro_p`): `NOALIAS | READONLY, deref(8), align(3)` -> `BorrowState::Frozen`
@@ -6271,7 +6292,7 @@ mod tests {
         b.begin(exit);
         let out_v = b.param(Ty::I64);
         b.ret(&[out_v]);
-        let worker = b.finish_checked().expect("valid Tree Borrows worker");
+        let worker = must_ok_msg(b.finish_checked(), "valid Tree Borrows worker");
 
         let wv = worker.view();
         let alias = AliasAnalysis::analyze(&wv, alloc);
@@ -6294,8 +6315,8 @@ mod tests {
             "Tree Borrows must explicitly allow read-read reordering on Frozen/Reserved pointers"
         );
 
-        let opt = optimize_memssa(wv, alloc).expect("optimize_memssa succeeds");
-        verify(opt.func.view()).expect("optimized Tree Borrows worker verifies");
+        let opt = must_ok_msg(optimize_memssa(wv, alloc), "optimize_memssa succeeds");
+        must_ok_msg(verify(opt.func.view()), "optimized Tree Borrows worker verifies");
         assert_eq!(
             opt.stats.loads_hoisted, 0,
             "protected reads must not move before the loop guard or opaque call"
@@ -6344,7 +6365,7 @@ mod tests {
         let mut_final = db.load(Ty::I64, Flags::NONE, mut_sp, 0, MemAttrs::aligned(3));
         let ext_final = db.load(Ty::I64, Flags::NONE, ext_sp, 0, MemAttrs::aligned(3));
         db.ret(&[ret_sum, mut_final, ext_final]);
-        let driver = db.finish_checked().expect("valid driver");
+        let driver = must_ok_msg(db.finish_checked(), "valid driver");
 
         struct TwoCallees<'a> {
             opaque: View<'a>,
@@ -6366,10 +6387,16 @@ mod tests {
         let after_bodies = TwoCallees { opaque: opaque_callee.view(), worker: ov };
         for (n_val, want_sum) in [(0u64, 87u64), (1u64, 122u64), (3u64, 192u64)] {
             let args = [Val::Int(u128::from(n_val))];
-            let before = run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc)
-                .expect("eval before");
-            let after = run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc)
-                .expect("eval after");
+            let before =
+                must_ok_msg(
+                    run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc),
+                    "eval before",
+                );
+            let after =
+                must_ok_msg(
+                    run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc),
+                    "eval after",
+                );
             assert_eq!(before, after, "eval mismatch for n={n_val}");
             assert!(
                 matches!(
@@ -6397,13 +6424,13 @@ mod tests {
         eb.call(Flags::NONE, ec_ref, ec_sig, &[esc_p]);
         let after_esc = eb.load(Ty::I64, Flags::NONE, esc_p, 0, MemAttrs::aligned(3));
         eb.ret(&[after_esc]);
-        let esc_fn = eb.finish_checked().expect("valid escaping noalias param fn");
+        let esc_fn = must_ok_msg(eb.finish_checked(), "valid escaping noalias param fn");
 
         let e_alias = AliasAnalysis::analyze(&esc_fn.view(), alloc);
         assert!(e_alias.param_protected(0));
         assert!(!e_alias.param_non_escaping(0), "param passed to Call must be marked escaping");
         assert!(!e_alias.is_protected_non_escaping_param(0));
-        let e_opt = optimize_memssa(esc_fn.view(), alloc).expect("optimize escaping param fn");
+        let e_opt = must_ok_msg(optimize_memssa(esc_fn.view(), alloc), "optimize escaping param fn");
         assert_eq!(
             e_opt.stats.loads_forwarded, 0,
             "escaping NOALIAS param passed to callee must NEVER forward across that call"
@@ -6433,17 +6460,17 @@ mod tests {
         b.store(Flags::NONE, narrow, p, 12, MemAttrs::aligned(2)); // [12, 16)
         b.ret(&[]);
 
-        let func = b.finish_checked().expect("valid parameter stores");
+        let func = must_ok_msg(b.finish_checked(), "valid parameter stores");
         let v = func.view();
         let alias = AliasAnalysis::analyze(&v, alloc);
         let cfg = CfgAnalysis::build(&v, alloc);
         let mut stores = v.block(entry).filter(|&i| v.op(i) == Op::Store);
-        let target = stores.next().expect("activating store") + 1;
+        let target = must_some_msg(stores.next(), "activating store") + 1;
         let motion = |i| alias.can_hoist_or_speculate_write(&v, &cfg, i, 0, target);
         let refused = WriteMotionVerdict::RefusedPreActivation { param_index: 0 };
-        assert_eq!(motion(stores.next().expect("disjoint store")), refused);
-        assert_eq!(motion(stores.next().expect("partial overlap")), refused);
-        assert_eq!(motion(stores.next().expect("contained store")), WriteMotionVerdict::Allowed);
+        assert_eq!(motion(must_some_msg(stores.next(), "disjoint store")), refused);
+        assert_eq!(motion(must_some_msg(stores.next(), "partial overlap")), refused);
+        assert_eq!(motion(must_some_msg(stores.next(), "contained store")), WriteMotionVerdict::Allowed);
         assert_eq!(alias.can_insert_speculative_write(&v, &cfg, p8.0, 0, target), refused);
         assert_eq!(
             alias.param_borrow_state_at(&v, &cfg, 0, 0, target, None),
@@ -6463,7 +6490,7 @@ mod tests {
         cb.begin(c_entry);
         let c7 = cb.iconst(Ty::I64, 7);
         cb.ret(&[c7]);
-        let reader_callee = cb.finish_checked().expect("valid reader callee");
+        let reader_callee = must_ok_msg(cb.finish_checked(), "valid reader callee");
 
         let mut_spec = Param {
             facts: Facts {
@@ -6518,16 +6545,16 @@ mod tests {
         let s1 = b.binary(Op::Add, Flags::NONE, pre_read, ro_read);
         let s2 = b.binary(Op::Add, Flags::NONE, s1, c_ret);
         b.ret(&[s2]);
-        let func = b.finish_checked().expect("valid pre-activation write guard fn");
+        let func = must_ok_msg(b.finish_checked(), "valid pre-activation write guard fn");
 
         let v = func.view();
         let alias = AliasAnalysis::analyze(&v, alloc);
         let cfg = CfgAnalysis::build(&v, alloc);
 
-        let call_idx = v
-            .block(Block(0))
-            .find(|&i| v.op(i) == Op::Call)
-            .expect("entry block contains Op::Call");
+        let call_idx = must_some_msg(
+            v.block(Block(0)).find(|&i| v.op(i) == Op::Call),
+            "entry block contains Op::Call",
+        );
         let mut then_stores = [0usize; 2];
         let mut st_count = 0usize;
         for i in v.block(Block(1)) {
@@ -6599,7 +6626,7 @@ mod tests {
             let vvol = vb.load(Ty::I64, Flags::VOLATILE, vr, 0, MemAttrs::aligned(3));
             let vsum = vb.binary(Op::Add, Flags::NONE, vpre, vvol);
             vb.ret(&[vsum]);
-            let vfunc = vb.finish_checked().expect("valid volatile read-reorder fn");
+            let vfunc = must_ok_msg(vb.finish_checked(), "valid volatile read-reorder fn");
             let vv = vfunc.view();
             let valias = AliasAnalysis::analyze(&vv, alloc);
             assert_eq!(
@@ -6611,8 +6638,8 @@ mod tests {
 
         // 5. End-to-end `optimize_memssa` verification: zero stores hoisted into `entry`, and
         //    concrete evaluation matches for both `cond = 0` (no write!) and `cond = 1` (writes 200).
-        let opt = optimize_memssa(v, alloc).expect("optimize_memssa succeeds");
-        verify(opt.func.view()).expect("optimized pre-activation fn verifies");
+        let opt = must_ok_msg(optimize_memssa(v, alloc), "optimize_memssa succeeds");
+        must_ok_msg(verify(opt.func.view()), "optimized pre-activation fn verifies");
         let ov = opt.func.view();
         let entry_stores = ov.block(Block(0)).filter(|&i| ov.op(i) == Op::Store).count();
         assert_eq!(entry_stores, 0, "no store may ever be hoisted into entry before activation");
@@ -6641,7 +6668,7 @@ mod tests {
         let fret = db.call(Flags::NONE, df_ref, df_sig, &[msp, rsp, dcond]);
         let mfinal = db.load(Ty::I64, Flags::NONE, msp, 0, MemAttrs::aligned(3));
         db.ret(&[fret, mfinal]);
-        let driver = db.finish_checked().expect("valid pre-activation driver");
+        let driver = must_ok_msg(db.finish_checked(), "valid pre-activation driver");
 
         struct TwoCallees<'a> {
             reader: View<'a>,
@@ -6663,10 +6690,16 @@ mod tests {
         let after_bodies = TwoCallees { reader: reader_callee.view(), target: ov };
         for (cond_v, want_mem) in [(0u128, 55u128), (1u128, 200u128)] {
             let args = [Val::Int(cond_v)];
-            let before = run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc)
-                .expect("eval pre-act before");
-            let after = run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc)
-                .expect("eval pre-act after");
+            let before =
+                must_ok_msg(
+                    run_calls_in(driver.view(), root, &args, fuel, &before_bodies, alloc),
+                    "eval pre-act before",
+                );
+            let after =
+                must_ok_msg(
+                    run_calls_in(driver.view(), root, &args, fuel, &after_bodies, alloc),
+                    "eval pre-act after",
+                );
             assert_eq!(before, after, "eval mismatch for cond={cond_v}");
             assert!(
                 matches!(

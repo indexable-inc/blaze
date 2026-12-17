@@ -12,6 +12,7 @@ use blaze_lir::{
     func::{AsmOperandKind, Func},
 };
 
+use crate::test_support::{must_ok, must_ok_msg, must_some_msg};
 use crate::tests::{ISA, emitted_for, one, run};
 
 const fn class(kind: AsmOperandKind, class: &'static str) -> AsmOperand<'static> {
@@ -78,7 +79,7 @@ fn exclusive_increment_runs() {
         let result = b.asm(id, pair, params);
         b.project(result, 0)
     });
-    let code = emitted_for(f.view(), &[], ISA).expect("the exclusive increment emits");
+    let code = must_ok_msg(emitted_for(f.view(), &[], ISA), "the exclusive increment emits");
     let exec = run::place(&code, |fixup| panic!("unexpected relocation {fixup:?}"));
     for initial in [0, 41, u64::MAX] {
         let mut counter = initial;
@@ -95,7 +96,7 @@ fn exclusive_increment_runs() {
 /// CRC32C), no inversion on either side.
 fn crc_model(acc: u32, data: u64, bytes: u32, poly: u32) -> u32 {
     let mut crc = acc;
-    for byte in data.to_le_bytes().into_iter().take(usize::try_from(bytes).unwrap()) {
+    for byte in data.to_le_bytes().into_iter().take(must_ok(usize::try_from(bytes))) {
         crc ^= u32::from(byte);
         for _ in 0..8 {
             crc = (crc >> 1) ^ (poly & (crc & 1).wrapping_neg());
@@ -119,7 +120,7 @@ fn crc32_runs() {
     let cases = [[0xffff_ffff, 0x61, 0, 0], [0, 0, 0, 0], [0x1234_5678, 0xff, 0, 0], [0xdead_beef, 0x80, 0, 0]];
     let got = calls(&b, &cases);
     for (args, got) in cases.iter().zip(got.iter()) {
-        let want = crc_model(u32::try_from(args[0]).unwrap(), args[1], 1, 0xedb8_8320);
+        let want = crc_model(must_ok(u32::try_from(args[0])), args[1], 1, 0xedb8_8320);
         assert_eq!(*got, u64::from(want), "crc32b {:#x}, {:#x}", args[0], args[1]);
     }
     let cx = block(
@@ -131,7 +132,7 @@ fn crc32_runs() {
     let cases = [[0xffff_ffff, 0x0123_4567_89ab_cdef, 0, 0], [0, 0, 0, 0], [1, u64::MAX, 0, 0], [0xcafe, 0x8000_0000_0000_0001, 0, 0]];
     let got_cx = calls(&cx, &cases);
     for (args, &got) in cases.iter().zip(got_cx.iter()) {
-        let want = crc_model(u32::try_from(args[0]).unwrap(), args[1], 8, 0x82f6_3b78);
+        let want = crc_model(must_ok(u32::try_from(args[0])), args[1], 8, 0x82f6_3b78);
         assert_eq!(got, u64::from(want), "crc32cx {:#x}, {:#x}", args[0], args[1]);
     }
     println!("asm::crc32: crc32b(0xffffffff, 0x61) = {:#x}; crc32cx matches on {} cases", got[0], cases.len());
@@ -240,7 +241,7 @@ fn explicit_register_kept_apart() {
 /// Prints: `asm::cmeq: 0x....; vector operands through legalize`.
 #[test]
 fn cmeq_on_vectors_runs() {
-    let u8x16 = Ty::vector(blaze_lir::Scalar::I8, 16).expect("u8x16 is a LIR vector");
+    let u8x16 = must_some_msg(Ty::vector(blaze_lir::Scalar::I8, 16), "u8x16 is a LIR vector");
     let f = one(&[Ty::I64, Ty::I64], Ty::I64, |b, p: &[Value]| {
         let flags = blaze_lir::Flags::NONE;
         let mut vectors = [Value(0); 2];
@@ -266,7 +267,7 @@ fn cmeq_on_vectors_runs() {
     let heap = blaze_own::testing::heap();
     let (legal, _) = crate::routines::legalized(f.view(), &crate::routines::RoutinePlaces::NONE, heap.alloc())
         .unwrap_or_else(|why| panic!("an `asm!` block on `u8x16` legalizes: {why}"));
-    let legal = legal.expect("a function holding vectors is rewritten");
+    let legal = must_some_msg(legal, "a function holding vectors is rewritten");
     let got = calls_view(legal.view(), &cases);
     for (args, got) in cases.iter().zip(got.iter()) {
         assert_eq!(*got, model(args[0], args[1]), "cmeq of {:#x} and {:#x}", args[0], args[1]);

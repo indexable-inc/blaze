@@ -883,7 +883,10 @@ mod tests {
     use blaze_cert::pcc::{EffectManifest, verify_pcc_wire};
     use blaze_own::{Erased, testing::TestHeap};
 
-    use super::*;
+    use super::{
+        SCALAR_INT_TYS, scalar_int_width_tag, verify_optimizer_rewrite_suite,
+        verify_optimizer_rewrite_suite_for_width,
+    };
 
     #[test]
     fn optimizer_rewrite_suite_certifies_all_widths_and_catches_planted_miscompiles() {
@@ -923,15 +926,21 @@ mod tests {
                 );
             } else {
                 certified_count += 1;
-                let artifact = report.verified.as_ref().expect("positive rule must be verified");
+                let Some(artifact) = report.verified.as_ref() else {
+                    panic!("positive rule must be verified");
+                };
                 assert!(
                     artifact.checked_steps() > 0,
                     "rule `{}` must report > 0 checked LRAT steps",
                     report.name.as_str(),
                 );
-                let wire = report.pcc_wire.as_ref().expect("positive rule must carry PCC wire");
-                let wire_verified = verify_pcc_wire(wire.as_str(), &effects, alloc)
-                    .expect("PCC wire must verify cleanly");
+                let Some(wire) = report.pcc_wire.as_ref() else {
+                    panic!("positive rule must carry PCC wire");
+                };
+                let wire_verified = match verify_pcc_wire(wire.as_str(), &effects, alloc) {
+                    Ok(artifact) => artifact,
+                    Err(error) => panic!("PCC wire must verify cleanly: {error:?}"),
+                };
                 assert!(
                     wire_verified.checked_steps() > 0,
                     "rule `{}` wire-verified artifact must report > 0 checked steps",

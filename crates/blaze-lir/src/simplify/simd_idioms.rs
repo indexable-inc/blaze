@@ -4252,11 +4252,18 @@ pub fn lower_simd_idioms<A: Allocator + Copy>(
 mod tests {
     use blaze_own::testing::TestHeap;
 
-    use super::*;
+    use super::{
+        A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC, A64_CRC32CX_INTRINSIC, A64_CRC32X_INTRINSIC,
+        CRC32_CASTAGNOLI_POLY, CRC32_IEEE_POLY, NEON_SDOT_INTRINSIC, NEON_TBL16_INTRINSIC,
+        NEON_TBL64_INTRINSIC, NEON_UDOT_INTRINSIC, Narrow, SimdIdiomOpts, emit_sort4_network,
+        emit_sort8_network, lower_crc_unrolled, lower_simd_idioms, to_idx, to_u32,
+    };
+    use crate::simplify::sound_tests::{must_ok, must_some, must_some_msg};
     use crate::{
-        builder::{Facts, MemAttrs},
+        Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, Value, View, verify,
+        builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
-        func::ParamFactsRec,
+        func::{Conv, ParamFactsRec},
     };
 
     fn has_intrinsic(view: &View<'_>, name: &str) -> bool {
@@ -4331,14 +4338,14 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
     fn lut16_map_loop_lowers_to_4x_neon_tbl16() {
         let func = build_byte_lut_map_loop(15, Some(&[0; 16]));
-        let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.tbl_loops, 1);
         assert!(has_intrinsic(&out.func.view(), NEON_TBL16_INTRINSIC));
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_TBL16_INTRINSIC), 4);
@@ -4347,8 +4354,8 @@ mod tests {
     #[test]
     fn lut64_map_loop_lowers_to_4x_neon_tbl64() {
         let func = build_byte_lut_map_loop(63, Some(&[0; 64]));
-        let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.tbl_loops, 1);
         assert!(has_intrinsic(&out.func.view(), NEON_TBL64_INTRINSIC));
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_TBL64_INTRINSIC), 4);
@@ -4395,10 +4402,10 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        let func = b.finish_checked().unwrap();
+        let func = must_ok(b.finish_checked());
 
-        let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.tbl_loops, 1);
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_TBL16_INTRINSIC), 4);
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_UDOT_INTRINSIC), 4);
@@ -4408,7 +4415,7 @@ mod tests {
     fn lut_requires_full_readable_table() {
         for (mask, data) in [(15, None), (15, Some(&[0; 15][..])), (63, Some(&[0; 63][..]))] {
             let func = build_byte_lut_map_loop(mask, data);
-            let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+            let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
             assert_eq!(out.stats.tbl_loops, 0);
         }
     }
@@ -4453,14 +4460,14 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[acc]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
     fn signed_i8_dotprod_lowers_to_4x_neon_sdot() {
         let func = build_dotprod_loop(Ty::I32, true);
-        let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.dotprod_loops, 1);
         assert!(has_intrinsic(&out.func.view(), NEON_SDOT_INTRINSIC));
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_SDOT_INTRINSIC), 4);
@@ -4470,8 +4477,8 @@ mod tests {
     #[test]
     fn unsigned_u8_dotprod_lowers_to_4x_neon_udot() {
         let func = build_dotprod_loop(Ty::I32, false);
-        let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.dotprod_loops, 1);
         assert!(has_intrinsic(&out.func.view(), NEON_UDOT_INTRINSIC));
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_UDOT_INTRINSIC), 4);
@@ -4481,8 +4488,8 @@ mod tests {
     #[test]
     fn signed_i8_to_i64_dotprod_lowers_to_chunked_neon_sdot() {
         let func = build_dotprod_loop(Ty::I64, true);
-        let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.dotprod_loops, 1);
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_SDOT_INTRINSIC), 4);
         assert!((0..out.func.view().len()).any(|k| out.func.view().op(k) == Op::ReduceAdd));
@@ -4526,10 +4533,10 @@ mod tests {
             v[j] = hi;
         }
         b.ret(&v);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
-        let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.sort_swaps_canonicalized, 5);
         assert_eq!(
             (0..out.func.view().len()).filter(|&k| out.func.view().op(k) == Op::Select).count(),
@@ -4548,8 +4555,8 @@ mod tests {
         let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(u32::from_ne_bytes(x.to_ne_bytes()))));
         for perm in all_24_perms_4() {
             let args = perm.map(|idx| Val::Int(u128::from(u32::from_ne_bytes(vals[idx].to_ne_bytes()))));
-            let r_orig = eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap();
-            let r_opt = eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap();
+            let r_orig = must_ok(eval::run_in(orig.view(), &args, 10_000, TestHeap));
+            let r_opt = must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap));
             assert_eq!(r_orig, r_opt);
             match r_opt {
                 Outcome::Returned(res) => assert_eq!(res.as_slice(), &want),
@@ -4588,10 +4595,10 @@ mod tests {
         b.begin(blks[5]);
         let res = [b.param(Ty::I32), b.param(Ty::I32), b.param(Ty::I32), b.param(Ty::I32)];
         b.ret(&res);
-        let orig = b.finish_checked().unwrap();
+        let orig = must_ok(b.finish_checked());
 
-        let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.sort_swaps_canonicalized, 5);
         assert_eq!(out.func.view().blocks(), 1, "all 5 diamonds should coalesce into 1 branchless block");
         assert_eq!(
@@ -4611,8 +4618,8 @@ mod tests {
         let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(u32::from_ne_bytes(x.to_ne_bytes()))));
         for perm in all_24_perms_4() {
             let args = perm.map(|idx| Val::Int(u128::from(u32::from_ne_bytes(vals[idx].to_ne_bytes()))));
-            let r_orig = eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap();
-            let r_opt = eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap();
+            let r_orig = must_ok(eval::run_in(orig.view(), &args, 10_000, TestHeap));
+            let r_opt = must_ok(eval::run_in(out.func.view(), &args, 10_000, TestHeap));
             assert_eq!(r_orig, r_opt);
             match r_opt {
                 Outcome::Returned(r) => assert_eq!(r.as_slice(), &want),
@@ -4623,13 +4630,13 @@ mod tests {
 
     #[test]
     fn emit_sort4_and_sort8_networks_verify_and_sort_exhaustively() {
-        let f4 = emit_sort4_network(Ty::I32, true, TestHeap).unwrap();
-        verify(f4.view()).unwrap();
+        let f4 = must_ok(emit_sort4_network(Ty::I32, true, TestHeap));
+        must_ok(verify(f4.view()));
         let vals4 = [-20i32, -1i32, 7i32, 100i32];
         let want4: [Val; 4] = vals4.map(|x| Val::Int(u128::from(u32::from_ne_bytes(x.to_ne_bytes()))));
         for perm in all_24_perms_4() {
             let args = perm.map(|idx| Val::Int(u128::from(u32::from_ne_bytes(vals4[idx].to_ne_bytes()))));
-            match eval::run_in(f4.view(), &args, 10_000, TestHeap).unwrap() {
+            match must_ok(eval::run_in(f4.view(), &args, 10_000, TestHeap)) {
                 Outcome::Returned(r) => assert_eq!(r.as_slice(), &want4),
                 other => panic!("unexpected outcome: {other:?}"),
             }
@@ -4637,8 +4644,8 @@ mod tests {
 
         // Zero-one principle: testing all 2^8 = 256 binary inputs proves `emit_sort8_network`
         // sorts all 8! = 40,320 permutations of arbitrary integers.
-        let f8 = emit_sort8_network(Ty::I32, false, TestHeap).unwrap();
-        verify(f8.view()).unwrap();
+        let f8 = must_ok(emit_sort8_network(Ty::I32, false, TestHeap));
+        must_ok(verify(f8.view()));
         for bits in 0u32..256 {
             let mut args = [Val::Int(0); 8];
             let mut ones = 0usize;
@@ -4651,7 +4658,7 @@ mod tests {
             for k in (8 - ones)..8 {
                 want[k] = Val::Int(1);
             }
-            match eval::run_in(f8.view(), &args, 10_000, TestHeap).unwrap() {
+            match must_ok(eval::run_in(f8.view(), &args, 10_000, TestHeap)) {
                 Outcome::Returned(r) => assert_eq!(r.as_slice(), &want),
                 other => panic!("unexpected outcome: {other:?}"),
             }
@@ -4702,10 +4709,10 @@ mod tests {
 
         b.begin(exit);
         b.ret(&[]);
-        let func_and_zext = b.finish_checked().unwrap();
+        let func_and_zext = must_ok(b.finish_checked());
 
-        let out1 = lower_simd_idioms(func_and_zext.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out1.func.view()).unwrap();
+        let out1 = must_ok(lower_simd_idioms(func_and_zext.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out1.func.view()));
         assert_eq!(out1.stats.tbl_loops, 1);
         assert_eq!(count_intrinsic_calls(&out1.func.view(), NEON_TBL16_INTRINSIC), 4);
 
@@ -4748,10 +4755,10 @@ mod tests {
 
         p.begin(pexit);
         p.ret(&[]);
-        let func_ptr = p.finish_checked().unwrap();
+        let func_ptr = must_ok(p.finish_checked());
 
-        let out2 = lower_simd_idioms(func_ptr.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out2.func.view()).unwrap();
+        let out2 = must_ok(lower_simd_idioms(func_ptr.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out2.func.view()));
         assert_eq!(out2.stats.tbl_loops, 1);
         assert_eq!(count_intrinsic_calls(&out2.func.view(), NEON_TBL16_INTRINSIC), 4);
     }
@@ -4797,10 +4804,10 @@ mod tests {
         b.begin(exit);
         let res = b.param(Ty::I32);
         b.ret(&[res]);
-        let func_ptr = b.finish_checked().unwrap();
+        let func_ptr = must_ok(b.finish_checked());
 
-        let out = lower_simd_idioms(func_ptr.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
-        verify(out.func.view()).unwrap();
+        let out = must_ok(lower_simd_idioms(func_ptr.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
+        must_ok(verify(out.func.view()));
         assert_eq!(out.stats.dotprod_loops, 1);
         assert_eq!(count_intrinsic_calls(&out.func.view(), NEON_SDOT_INTRINSIC), 4);
         assert!((0..out.func.view().len()).any(|k| out.func.view().op(k) == Op::ReduceAdd));
@@ -4810,9 +4817,9 @@ mod tests {
     fn lut16_and_lut64_group_loads_masks_tbls_stores_for_ldp_stp_and_ilp() {
         for &(mask, intr_name) in &[(15u128, NEON_TBL16_INTRINSIC), (63u128, NEON_TBL64_INTRINSIC)] {
             let func = build_byte_lut_map_loop(mask, Some(&[0; 64]));
-            let out = lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+            let out = must_ok(lower_simd_idioms(func.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
             let v = out.func.view();
-            verify(v).unwrap();
+            must_ok(verify(v));
             assert_eq!(out.stats.tbl_loops, 1);
             assert_eq!(count_intrinsic_calls(&v, intr_name), 4);
 
@@ -4821,20 +4828,18 @@ mod tests {
             // 4 contiguous `<16 x i8>` `And` masks,
             // 4 contiguous `TargetIntrinsic` `tbl` calls,
             // 4 contiguous `<16 x i8>` stores (offsets 0, 16, 32, 48 on same `pdst`).
-            let v16i8 = Ty::vector(Scalar::I8, 16).unwrap();
-            let vloop_blk = (0..v.blocks())
+            let v16i8 = must_some(Ty::vector(Scalar::I8, 16));
+            let vloop_blk = must_some_msg((0..v.blocks())
                 .find(|&b| {
                     v.block(Block(to_u32(b)))
                         .filter(|&i| v.op(i) == Op::TargetIntrinsic)
                         .count()
                         == 4
-                })
-                .expect("expected 4x-unrolled vloop block");
+                }), "expected 4x-unrolled vloop block");
             let range = v.block(Block(to_u32(vloop_blk)));
-            let first_load = range
+            let first_load = must_some_msg(range
                 .clone()
-                .find(|&i| v.op(i) == Op::Load && Ty(v.tys[i]) == v16i8)
-                .expect("expected vector load in vloop");
+                .find(|&i| v.op(i) == Op::Load && Ty(v.tys[i]) == v16i8), "expected vector load in vloop");
 
             let load_base = v.extra[to_idx(v.data[first_load])];
             for u in 0..4usize {
@@ -4913,15 +4918,15 @@ mod tests {
 
             b.begin(exit);
             b.ret(&[]);
-            b.finish_checked().unwrap()
+            must_ok(b.finish_checked())
         };
 
         // With `NOALIAS` on `out`: runtime alias guards (`PtrAddr`/`Umin`) are completely elided!
         let f_noalias = build(true);
         let out_noalias =
-            lower_simd_idioms(f_noalias.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+            must_ok(lower_simd_idioms(f_noalias.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
         let v_noalias = out_noalias.func.view();
-        verify(v_noalias).unwrap();
+        must_ok(verify(v_noalias));
         assert_eq!(out_noalias.stats.tbl_loops, 1);
         assert_eq!(count_intrinsic_calls(&v_noalias, NEON_TBL16_INTRINSIC), 4);
         assert_eq!(
@@ -4938,9 +4943,9 @@ mod tests {
         // Control: without `NOALIAS`, the runtime overlap guard MUST still be emitted!
         let f_aliased = build(false);
         let out_aliased =
-            lower_simd_idioms(f_aliased.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+            must_ok(lower_simd_idioms(f_aliased.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
         let v_aliased = out_aliased.func.view();
-        verify(v_aliased).unwrap();
+        must_ok(verify(v_aliased));
         assert!(
             v_aliased.block(Block(0)).filter(|&i| v_aliased.op(i) == Op::PtrAddr).count() == 2,
             "only the source and destination need runtime overlap checks"
@@ -5039,7 +5044,7 @@ mod tests {
         }
         let result = if escape { b.binary(Op::Add, Flags::NONE, state, saved) } else { state };
         b.ret(&[result]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -5047,13 +5052,13 @@ mod tests {
         for (poly, name) in [(CRC32_IEEE_POLY, A64_CRC32B_INTRINSIC), (CRC32_CASTAGNOLI_POLY, A64_CRC32CB_INTRINSIC)] {
             for input in [CrcInput::Byte, CrcInput::Combined, CrcInput::WideByte, CrcInput::Masked] {
                 let orig = build_crc_byte(input, poly, 8, 1, false);
-                let mut out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+                let mut out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
                 assert_eq!(out.stats.crc32_loops, 1);
                 let v = out.func.view();
-                verify(v).unwrap();
+                must_ok(verify(v));
                 assert_eq!(count_intrinsic_calls(&v, name), 1);
                 assert!(!(0..v.len()).any(|i| v.op(i) == Op::Lshr));
-                let call = (0..v.len()).find(|&i| v.op(i) == Op::TargetIntrinsic).unwrap();
+                let call = must_some((0..v.len()).find(|&i| v.op(i) == Op::TargetIntrinsic));
                 let mut args = v.operands(call);
                 assert_eq!(v.intrinsic_name(args.intrinsic()), name.as_bytes());
                 let vals = args.values();
@@ -5071,8 +5076,8 @@ mod tests {
                 for (acc, byte) in [(0, 0), (1, 0xff), (0x8000_0000, 0x80), (high | 0xffff_ffff, 0x23)] {
                     let args = [Val::Int(acc), Val::Int(byte)];
                     assert_eq!(
-                        eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap(),
-                        eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                        must_ok(eval::run_in(orig.view(), &args, 10_000, TestHeap)),
+                        must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
                     );
                 }
                 assert!(!lower_crc_unrolled(&mut out.func));
@@ -5083,15 +5088,15 @@ mod tests {
     #[test]
     fn unrolled_crc_preserves_escaping_steps_and_nonoverlapping_bytes() {
         let orig = build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY, 16, 1, true);
-        let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+        let out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
         let v = out.func.view();
-        verify(v).unwrap();
+        must_ok(verify(v));
         assert_eq!(count_intrinsic_calls(&v, A64_CRC32B_INTRINSIC), 2);
         assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Lshr).count(), 3);
         let args = [Val::Int(0x8765_4321), Val::Int(0xff)];
         assert_eq!(
-            eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap(),
-            eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+            must_ok(eval::run_in(orig.view(), &args, 10_000, TestHeap)),
+            must_ok(eval::run_in(v, &args, 10_000, TestHeap)),
         );
     }
 
@@ -5099,7 +5104,7 @@ mod tests {
     fn unrolled_crc_requires_exact_steps_polynomial_and_bounded_input() {
         let orig = build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY, 8, 1, false);
         let opts = SimdIdiomOpts { enable_crc32: false, ..SimdIdiomOpts::apple_silicon() };
-        let disabled = lower_simd_idioms(orig.view(), opts, TestHeap).unwrap();
+        let disabled = must_ok(lower_simd_idioms(orig.view(), opts, TestHeap));
         assert_eq!(disabled.func.view(), orig.view());
         for mut f in [
             build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY ^ 2, 8, 1, false),
@@ -5183,9 +5188,9 @@ mod tests {
         b.begin(entry);
         let data_ref = b.data(&padded, 3, &[]);
         let base_ptr = b.data_addr(data_ref);
-        let off_v = b.iconst(Ty::I64, u128::try_from(align_off).unwrap());
+        let off_v = b.iconst(Ty::I64, must_ok(u128::try_from(align_off)));
         let slice_ptr = b.ptr_add(Flags::NONE, base_ptr, off_v);
-        let len_v = b.iconst(Ty::I64, u128::try_from(bytes.len()).unwrap());
+        let len_v = b.iconst(Ty::I64, must_ok(u128::try_from(bytes.len())));
         let callee_sig = b.sig(
             Conv::C,
             Variadic::No,
@@ -5195,21 +5200,20 @@ mod tests {
         let callee_ref = b.reference(crate::func::RefKind::Func, 0);
         let res = b.call(Flags::NONE, callee_ref, callee_sig, &[slice_ptr, len_v]);
         b.ret(&[res]);
-        let driver = b.finish_checked().unwrap();
+        let driver = must_ok(b.finish_checked());
 
         let bodies = CrcCallee { callee, callee_ref };
-        let outcome = eval::run_calls_in(
+        let outcome = must_ok(eval::run_calls_in(
             driver.view(),
             eval::BodyId([1; 32]),
             &[],
             100_000,
             &bodies,
             TestHeap,
-        )
-        .unwrap();
+        ));
         match outcome {
             Outcome::Returned(vals) => match vals.as_slice() {
-                [Val::Int(v)] => u32::try_from(*v & 0xffff_ffff).unwrap(),
+                [Val::Int(v)] => must_ok(u32::try_from(*v & 0xffff_ffff)),
                 other => panic!("unexpected return values: {other:?}"),
             },
             other => panic!("unexpected eval outcome: {other:?}"),
@@ -5276,7 +5280,7 @@ mod tests {
         let final_crc = b.param(Ty::I32);
         let inv = b.unary(Op::Not, Flags::NONE, final_crc);
         b.ret(&[inv]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     /// Builds `HeaderBody` (`PreTerm::Jump`, counted `i in 0..n`) CRC-32 table loop using
@@ -5329,7 +5333,7 @@ mod tests {
         b.begin(exit);
         let inv = b.unary(Op::Not, Flags::NONE, crc);
         b.ret(&[inv]);
-        b.finish_checked().unwrap()
+        must_ok(b.finish_checked())
     }
 
     #[test]
@@ -5339,7 +5343,7 @@ mod tests {
             build_crc32_single_block_br(false, &data[..1020], false),
             build_crc32_single_block_br(false, &data, true),
         ] {
-            let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+            let out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
             assert_eq!(out.stats.crc32_loops, 0);
         }
     }
@@ -5360,9 +5364,9 @@ mod tests {
             build_crc32_single_block_br(true, &data, false),
             build_crc32_header_body_counted(&data),
         ] {
-            let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+            let out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
             let v = out.func.view();
-            verify(v).unwrap();
+            must_ok(verify(v));
             assert_eq!(out.stats.crc32_loops, 1);
             assert!(has_intrinsic(&v, A64_CRC32B_INTRINSIC));
             assert!(has_intrinsic(&v, A64_CRC32X_INTRINSIC));
@@ -5370,7 +5374,7 @@ mod tests {
             assert_eq!(count_intrinsic_calls(&v, A64_CRC32X_INTRINSIC), 5);
 
             // Idempotence: a second pass must not re-transform the lowered function.
-            let out2 = lower_simd_idioms(v, SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+            let out2 = must_ok(lower_simd_idioms(v, SimdIdiomOpts::apple_silicon(), TestHeap));
             assert_eq!(out2.stats.crc32_loops, 0);
 
             for &len in &lengths {
@@ -5394,9 +5398,9 @@ mod tests {
             *slot = ((i * 131 + 7) & 0xff).to_le_bytes()[0];
         }
         let orig = build_crc32_single_block_br(false, &crc_table_bytes(&cast_table), false);
-        let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+        let out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
         let v = out.func.view();
-        verify(v).unwrap();
+        must_ok(verify(v));
         assert_eq!(out.stats.crc32_loops, 1);
         assert!(has_intrinsic(&v, A64_CRC32CB_INTRINSIC));
         assert!(has_intrinsic(&v, A64_CRC32CX_INTRINSIC));
@@ -5427,9 +5431,9 @@ mod tests {
             *slot = (i * 17).to_le_bytes()[0];
         }
         let orig = build_crc32_single_block_br(false, &crc_table_bytes(&tampered), false);
-        let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+        let out = must_ok(lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap));
         let v = out.func.view();
-        verify(v).unwrap();
+        must_ok(verify(v));
         assert_eq!(out.stats.crc32_loops, 1);
 
         let expected_tampered = ref_crc32_with_table(&payload, &tampered);

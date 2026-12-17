@@ -17,6 +17,18 @@
         "crates/blaze-ra/src/mra_fast.rs",
         "crates/blaze-ra/src/mra_chordal.rs"
       ]
+    },
+    {
+      "lane": "H521",
+      "severity": "P1",
+      "summary": "Keep glob imports at 0 and reduce panicking extraction calls from 98 to 0 in production and tests.",
+      "mechanism": "Removed panicking extraction calls across 3 source files.",
+      "files": [
+        "crates/blaze-ra/src/lib.rs",
+        "crates/blaze-ra/src/mra.rs",
+        "crates/blaze-ra/src/mra_chordal.rs",
+        "crates/blaze-ra/src/mra_fast.rs"
+      ]
     }
   ],
   "open": [],
@@ -30,6 +42,7 @@
     "Production dependencies include only blaze-cfg-layout, blaze-enc-a64, blaze-own and blaze-tier. Static review only.",
     "H387 moved metadata, allocator scratch and test vectors to capability storage. Builders record exhausted IDs and propagate BuilderLimit to verification and allocation. Casts fell from 13 to 0 and production expect calls from 7 to 0. Of 105 production legacy Vec constructor sites, 25 remain for mutable MFunc columns and output transferred into them. ScratchVecGuard implements Deref and DerefMut, so the workspace edition remains. Source inspection only, without builds or tests.",
     "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11. Separately, 2 expect(clippy::too_many_arguments) attributes in mra.rs match the repository lint blaze::no_expect_too_many_args.",
-    "H486 static review of PR #4318. Reviewed MFunc ownership and scratch slice access. Reserved x23–x27 across graph, fast and chordal allocation and constrained spill bases. Added pressure and reservation coverage."
+    "H486 static review of PR #4318. Reviewed MFunc ownership and scratch slice access. Reserved x23–x27 across graph, fast and chordal allocation and constrained spill bases. Added pressure and reservation coverage.",
+    "H521 production and tests. Glob imports (use ...::*) remained at 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 98 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
   ]
 }

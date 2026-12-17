@@ -5,6 +5,7 @@
 
 #![cfg(target_arch = "aarch64")]
 
+use crate::test_support::must_ok_msg;
 use blaze_lir::{FloatCond, Flags, IntCond, Op, Ty};
 
 use crate::tests::{emitted, one, run};
@@ -340,7 +341,7 @@ fn i128_overflow_pairs_cross_block_edges() {
             _ => b.convert(Op::Zext, Flags::NONE, Ty::I8, member),
         };
         b.ret(&[member]);
-        let func = b.finish_checked().expect("a hand-built function builds");
+        let func = must_ok_msg(b.finish_checked(), "a hand-built function builds");
         let exec = place(&func);
         let call = |a: u128, c: u128, n: u8| -> u128 {
             // SAFETY: the live C fixture has the three parameters above. Select
@@ -470,7 +471,7 @@ fn i128_switch_compares_both_words() {
     let rd = b.iconst(Ty::I64, 99);
     b.ret(&[rd]);
 
-    let func = b.finish_checked().expect("valid i128 switch LIR");
+    let func = must_ok_msg(b.finish_checked(), "valid i128 switch LIR");
     let code = emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     let exec = run::place(&code, |_| unreachable!("no literal words"));
     // SAFETY: an emitted C function `fn(u128) -> u64`, mapped while `exec` lives.

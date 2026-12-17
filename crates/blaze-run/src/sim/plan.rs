@@ -26,6 +26,7 @@ use blaze_own::blaze_int::{Cast, idx};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::test_support::must_ok;
 use crate::guarded::GuardedVec;
 use crate::plan::{
     Address, Asked, Basis, Config, Effect, Exit, Failure, Filter, Ignored, Kept, Last, NotKept, Outcome, Plan, Plant, Ran,
@@ -96,10 +97,10 @@ struct Spec {
 
 fn spec(tape: &Tape) -> Spec {
     Spec {
-        base: u8::try_from(tape.below(64, "the functions it enters")).expect("bounded draw"),
+        base: must_ok(u8::try_from(tape.below(64, "the functions it enters")), "bounded draw"),
         branch: tape.index(FNS, "its branch function"),
-        alt: u8::try_from(tape.below(64, "what it enters when its branch is odd")).expect("bounded draw"),
-        reads: u8::try_from(tape.below(8, "what it reads")).expect("bounded draw"),
+        alt: must_ok(u8::try_from(tape.below(64, "what it enters when its branch is odd")), "bounded draw"),
+        reads: must_ok(u8::try_from(tape.below(8, "what it reads")), "bounded draw"),
         hangs: tape.one_in(4, "it hangs when its branch is at version 3"),
         clock: tape.one_in(5, "it reads the clock"),
         should_panic: tape.below(4, "should_panic"),
@@ -203,7 +204,7 @@ fn request_config(tape: &Tape) -> Config<'static> {
         _ => Filter::Exact(PATHS[tape.index(TESTS, "its path")]),
     };
     Config {
-        width: u32::try_from(tape.range(1..4, "width")).expect("width at most 3"),
+        width: must_ok(u32::try_from(tape.range(1..4, "width")), "width at most 3"),
         deadline: DEADLINE,
         run_all: tape.one_in(8, "run all"),
         ignored,
@@ -487,8 +488,8 @@ fn judge_follows_the_reference() {
 #[test]
 fn postings_refuse_rows_out_of_order() {
     let pairs = [(Ask::Fn(fn_name(1)), test_id(0)), (Ask::Read(read_name(0)), test_id(1))];
-    let bytes = encode(&pairs, blaze_own::testing::heap().alloc()).expect("two rows encode");
-    let open = Postings::open(bytes.as_slice()).expect("written bytes open");
+    let bytes = must_ok(encode(&pairs, blaze_own::testing::heap().alloc()), "two rows encode");
+    let open = must_ok(Postings::open(bytes.as_slice()), "written bytes open");
     let mut found = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     open.tests_of(Ask::Read(read_name(0)), &mut found);
     assert_eq!(found.as_slice(), &[test_id(1)]);
@@ -530,9 +531,9 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         skip: &NO_SKIP,
         fail_fast: crate::plan::FailFast::Off,
     };
-    let mut plan = Plan::new(config, alloc).expect("plan");
+    let mut plan = must_ok(Plan::new(config, alloc), "plan");
     let mut out = GuardedVec::new_in(alloc);
-    plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
+    must_ok(plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out), "cold decide");
     let mut started: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
     for step in 0..3u64 {
         let mut batch: GuardedVec<'_, TestId> = GuardedVec::new_in(alloc);
@@ -544,13 +545,12 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         }
         out.clear();
         for &test in batch.as_slice() {
-            plan.ended(
+            must_ok(plan.ended(
                 test,
                 Ran { exit: Exit::Returned, keep: Ok(()), micros: 10 },
                 Nanos(10 * (step + 1)),
                 &mut out,
-            )
-            .expect("ended");
+            ), "ended");
         }
     }
     assert_eq!(started.as_slice(), ids.as_slice(), "cold tests must start in asked order so multi-suite runs stay grouped by suite");
@@ -562,22 +562,27 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         Kept { test: ids[4], last: Last::Failed, micros: 100 },
     ];
     kept.sort_by_key(|row| row.test);
-    let mut warm = Plan::new(
+    let mut warm = must_ok(Plan::new(
         Config { width: 1, ..config },
         alloc,
-    )
-    .expect("warm plan");
+    ), "warm plan");
     out.clear();
-    warm.decide(&[asked[0], asked[3], asked[4]], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out).expect("warm decide");
+    must_ok(
+        warm.decide(&[asked[0], asked[3], asked[4]], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out),
+        "warm decide",
+    );
     let first = out.as_slice().iter().find_map(|effect| match *effect {
         Effect::Start { test, .. } => Some(test),
         Effect::Report { .. } | Effect::Look { .. } | Effect::Kill { .. } | Effect::File { .. } | Effect::Unsettle { .. } => None,
     });
     assert_eq!(first, Some(ids[3]), "longer recorded test must still start first");
 
-    let mut parallel = Plan::new(config, alloc).expect("parallel plan");
-    parallel.decide(&[asked[0], asked[3], asked[4]], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out).expect("decide");
-    parallel.not_run(ids[4], Nanos(1), &mut out).expect("start row zero a tick later");
+    let mut parallel = must_ok(Plan::new(config, alloc), "parallel plan");
+    must_ok(
+        parallel.decide(&[asked[0], asked[3], asked[4]], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out),
+        "decide",
+    );
+    must_ok(parallel.not_run(ids[4], Nanos(1), &mut out), "start row zero a tick later");
     out.clear();
     parallel.tick(DEADLINE.after(Nanos(1)), &mut out);
     assert_eq!(out.as_slice(), &[Effect::Kill { test: ids[0] }, Effect::Kill { test: ids[3] }]);
@@ -596,32 +601,35 @@ fn completion_polls_follow_live_work_across_a_long_finished_prefix() {
         test: test_id(i), path: "t", ignore: None, should_panic: ShouldPanic::No, bench: false,
     }).collect();
     let mut out = GuardedVec::new_in(alloc);
-    let mut plan = Plan::new(config, alloc).expect("plan");
+    let mut plan = must_ok(Plan::new(config, alloc), "plan");
     assert!(!plan.done());
-    plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("decide");
+    must_ok(plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out), "decide");
     for (i, row) in asked.iter().enumerate() {
         assert!(!plan.done());
         assert_eq!(plan.next_deadline(), Some(Nanos(Cast::<usize, u64>::widen(i.saturating_sub(1))).after(DEADLINE)));
         out.clear();
-        plan.not_run(row.test, Nanos(Cast::<usize, u64>::widen(i) + 1), &mut out).expect("release in start order");
+        must_ok(plan.not_run(row.test, Nanos(Cast::<usize, u64>::widen(i) + 1), &mut out), "release in start order");
     }
     assert!(plan.done());
     assert_eq!(plan.next_deadline(), None);
 
     // The last lookup can outlive every started and queued run.
-    let mut plan = Plan::new(config, alloc).expect("plan");
+    let mut plan = must_ok(Plan::new(config, alloc), "plan");
     let kept = [Kept { test: asked[0].test, last: Last::Unsettled { address: Address(key(0)) }, micros: 0 }];
-    plan.decide(&asked[..4], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out).expect("decide");
+    must_ok(plan.decide(&asked[..4], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out), "decide");
     out.clear();
     plan.tick(DEADLINE, &mut out);
     assert_eq!(out.as_slice(), &[Effect::Kill { test: asked[1].test }, Effect::Kill { test: asked[2].test }]);
     assert_eq!(plan.next_deadline(), None);
-    plan.ended(asked[1].test, Ran { exit: Exit::Killed, keep: Ok(()), micros: 1 }, DEADLINE, &mut out).expect("fail fast");
-    plan.not_run(asked[2].test, DEADLINE, &mut out).expect("release killed");
+    must_ok(
+        plan.ended(asked[1].test, Ran { exit: Exit::Killed, keep: Ok(()), micros: 1 }, DEADLINE, &mut out),
+        "fail fast",
+    );
+    must_ok(plan.not_run(asked[2].test, DEADLINE, &mut out), "release killed");
     assert!(!plan.done());
     assert!(plan.looked(asked[2].test, true, DEADLINE, &mut out).is_err());
     assert!(!plan.done());
-    plan.looked(asked[0].test, false, DEADLINE, &mut out).expect("late miss");
+    must_ok(plan.looked(asked[0].test, false, DEADLINE, &mut out), "late miss");
     assert_eq!(plan.fail_fast_skipped(), 2);
     assert!(plan.done());
 }

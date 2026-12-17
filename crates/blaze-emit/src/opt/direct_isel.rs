@@ -4997,6 +4997,7 @@ impl<'a> DirectFastIselSink<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{must_ok, must_ok_msg, must_some, must_some_msg};
     use core::alloc::{AllocError, Allocator, Layout};
     use core::cell::Cell;
     use core::ptr::NonNull;
@@ -5042,7 +5043,7 @@ mod tests {
             with alloc = alloc { types.push(scalar); }
             for lanes in [1, 2, 4, 8, 16] {
                 if scalar.bits(64) * lanes <= 128 {
-                    with alloc = alloc { types.push(Ty::vector(scalar.elem(), lanes).unwrap()); }
+                    with alloc = alloc { types.push(must_some(Ty::vector(scalar.elem(), lanes))); }
                 }
             }
         }
@@ -5074,8 +5075,8 @@ mod tests {
                 }
             }
         }
-        let i32x4 = Ty::vector(Ty::I32.elem(), 4).unwrap();
-        let f32x2 = Ty::vector(Ty::F32.elem(), 2).unwrap();
+        let i32x4 = must_some(Ty::vector(Ty::I32.elem(), 4));
+        let f32x2 = must_some(Ty::vector(Ty::F32.elem(), 2));
         for (op, src, dst) in [
             (Op::SitoFp, i32x4, f32x2),
             (Op::FptoUi, f32x2, Ty::I64),
@@ -5197,8 +5198,8 @@ mod tests {
         ] {
             assert!(direct_op_admission(op, Ty::I128, 0, &[0, 1], |_| Ty::I128, false).is_ok());
         }
-        let narrow = Ty::vector(Scalar::I32, 2).unwrap();
-        let wide = Ty::vector(Scalar::I32, 4).unwrap();
+        let narrow = must_some(Ty::vector(Scalar::I32, 2));
+        let wide = must_some(Ty::vector(Scalar::I32, 4));
         assert!(direct_op_admission(Op::Add, narrow, 0, &[0, 1], |_| narrow, false).is_ok());
         assert!(direct_op_admission(Op::Add, wide, 0, &[0, 1], |_| wide, false).is_ok());
         for condition in [Ty::I1, narrow.with_elem(Scalar::I1)] {
@@ -5229,7 +5230,7 @@ mod tests {
         let data = b.data(&[0], u32::from(blaze_code::record::MOST_PART_ALIGN) + 1, &[]);
         let addr = b.data_addr(data);
         b.ret(&[addr]);
-        let selected = b.finish_sink().expect("LIR permits this data alignment");
+        let selected = must_ok_msg(b.finish_sink(), "LIR permits this data alignment");
         assert!(matches!(
             selected,
             Err(DirectIselError::UnsupportedOp { op: Op::DataAddr, what: "data align > 4 KiB", .. })
@@ -5514,9 +5515,9 @@ mod tests {
     ) -> (blaze_tier::Emitted<'a>, usize) {
         let mut b: Builder<Alloc<'a>, Full> = Builder::new_in(64, alloc);
         build_fn(&mut b);
-        let func = b.finish_checked().expect("valid LIR");
+        let func = must_ok_msg(b.finish_checked(), "valid LIR");
         let lir_ops = func.ops.len();
-        let vf = VerifiedFunc::new(func).expect("verified LIR");
+        let vf = must_ok_msg(VerifiedFunc::new(func), "verified LIR");
         let mut opts = MIseOpts {
             machine: MAC_A64,
             call_mode: CallMode::DirectBl,
@@ -5530,8 +5531,7 @@ mod tests {
         };
         opts.fast_mode = true;
         let (emitted, _clob, stats) =
-            emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, opts, false, alloc)
-                .expect("misel fast emit");
+            must_ok_msg(emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, opts, false, alloc), "misel fast emit");
         assert!(stats.fast_path_hit);
         assert!(stats.mverify_runs >= 1);
         (emitted, lir_ops)
@@ -5548,8 +5548,8 @@ mod tests {
         let sink = DirectFastIselSink::new(&TestNames, opts, alloc);
         let mut b = Builder::<Alloc<'a>, DirectFastIselSink<'a>>::with_sink(64, alloc, sink);
         build_fn(&mut b);
-        let res: Result<DirectIselOut<'a>, DirectIselError> = b.finish_sink().expect("builder valid");
-        res.expect("direct isel succeeded")
+        let res: Result<DirectIselOut<'a>, DirectIselError> = must_ok_msg(b.finish_sink(), "builder valid");
+        must_ok_msg(res, "direct isel succeeded")
     }
 
     fn compile_via_direct_sink<'a>(
@@ -5570,37 +5570,44 @@ mod tests {
         use blaze_launch_rt::exec::Executable;
 
         assert_eq!(caller.targets.len(), 1);
-        let callee_off = caller.code.len().checked_add(15).expect("callee alignment overflow") & !15;
-        let code_len = callee_off.checked_add(callee.len()).expect("combined code length overflow");
-        Executable::written(code_len, 8, |code, data| {
-            let base = crate::tests::addr_u64(code.as_ptr());
-            let callee_addr = base + callee_off.widen_to::<u64>();
-            let slot = crate::tests::addr_u64(data.as_ptr());
-            code[..caller.code.len()].copy_from_slice(&caller.code);
-            code[callee_off..].copy_from_slice(callee);
-            data.copy_from_slice(&callee_addr.to_le_bytes());
-            for reloc in caller.relocs.iter() {
-                assert_eq!((reloc.target, reloc.addend, reloc.in_relro), (0, 0, false));
-                let off = u64::from(reloc.at);
-                let pc = base + off;
-                let inst = read32(code, off);
-                let word = match reloc.kind {
-                    RelocKind::Branch26 if inst >> 31 == 0 => b(pc, callee_addr).expect("local b"),
-                    RelocKind::Branch26 => bl(pc, callee_addr, Symbol([0; 32])).expect("local bl"),
-                    RelocKind::GotPage21 => adrp(inst, pc, slot, Symbol([0; 32])).expect("local GOT"),
-                    RelocKind::GotPageOff12 => ldr_lo12(inst, slot),
-                    kind => panic!("unexpected relocation {kind:?}"),
-                };
-                write32(code, off, word);
-            }
-        }).expect("map caller and callee")
+        let callee_off = must_some_msg(caller.code.len().checked_add(15), "callee alignment overflow") & !15;
+        let code_len = must_some_msg(callee_off.checked_add(callee.len()), "combined code length overflow");
+        must_ok_msg(
+            Executable::written(code_len, 8, |code, data| {
+                let base = crate::tests::addr_u64(code.as_ptr());
+                let callee_addr = base + callee_off.widen_to::<u64>();
+                let slot = crate::tests::addr_u64(data.as_ptr());
+                code[..caller.code.len()].copy_from_slice(&caller.code);
+                code[callee_off..].copy_from_slice(callee);
+                data.copy_from_slice(&callee_addr.to_le_bytes());
+                for reloc in caller.relocs.iter() {
+                    assert_eq!((reloc.target, reloc.addend, reloc.in_relro), (0, 0, false));
+                    let off = u64::from(reloc.at);
+                    let pc = base + off;
+                    let inst = read32(code, off);
+                    let word = match reloc.kind {
+                        RelocKind::Branch26 if inst >> 31 == 0 => must_ok_msg(b(pc, callee_addr), "local b"),
+                        RelocKind::Branch26 => must_ok_msg(bl(pc, callee_addr, Symbol([0; 32])), "local bl"),
+                        RelocKind::GotPage21 => must_ok_msg(adrp(inst, pc, slot, Symbol([0; 32])), "local GOT"),
+                        RelocKind::GotPageOff12 => ldr_lo12(inst, slot),
+                        kind @ (RelocKind::Page21
+                            | RelocKind::PageOff12 { .. }
+                            | RelocKind::Abs64
+                            | RelocKind::Pc32
+                            | RelocKind::GotPc32) => panic!("unexpected relocation {kind:?}"),
+                    };
+                    write32(code, off, word);
+                }
+            }),
+            "map caller and callee",
+        )
     }
 
     #[test]
     fn direct_vector_conversion_across_register_and_stack_args() {
         let alloc = heap().alloc();
-        let short = Ty::vector(Ty::I32.elem(), 2).unwrap();
-        let wide = Ty::vector(Ty::I64.elem(), 2).unwrap();
+        let short = must_some(Ty::vector(Ty::I32.elem(), 2));
+        let wide = must_some(Ty::vector(Ty::I64.elem(), 2));
         let mut params = [Param::of(short); 10];
         params[9] = Param::of(wide);
         let rets = [Param::of(wide)];
@@ -5692,9 +5699,9 @@ mod tests {
             #[expect(unsafe_code, reason = "execute verified AArch64 code with its matching C ABI")]
             unsafe {
                 use blaze_launch_rt::exec::Executable;
-                let callee_exec = Executable::new(&callee.emitted.code, 0).expect("map callee");
+                let callee_exec = must_ok_msg(Executable::new(&callee.emitted.code, 0), "map callee");
                 let caller_exec = if indirect {
-                    Executable::new(&caller.emitted.code, 0).expect("map caller")
+                    must_ok_msg(Executable::new(&caller.emitted.code, 0), "map caller")
                 } else {
                     link_one_a64_target(&caller.emitted, &callee.emitted.code)
                 };
@@ -5754,9 +5761,9 @@ mod tests {
             #[expect(unsafe_code, reason = "execute verified AArch64 code with its matching C ABI")]
             unsafe {
                 use blaze_launch_rt::exec::Executable;
-                let callee_exec = Executable::new(&callee.emitted.code, 0).expect("map callee");
+                let callee_exec = must_ok_msg(Executable::new(&callee.emitted.code, 0), "map callee");
                 let caller_exec = if indirect {
-                    Executable::new(&caller.emitted.code, 0).expect("map tail caller")
+                    must_ok_msg(Executable::new(&caller.emitted.code, 0), "map tail caller")
                 } else {
                     link_one_a64_target(&caller.emitted, &callee.emitted.code)
                 };
@@ -5818,9 +5825,9 @@ mod tests {
             #[expect(unsafe_code, reason = "execute verified AArch64 code with its matching C ABI")]
             unsafe {
                 use blaze_launch_rt::exec::Executable;
-                let callee_exec = Executable::new(&callee.emitted.code, 0).expect("map callee");
+                let callee_exec = must_ok_msg(Executable::new(&callee.emitted.code, 0), "map callee");
                 let caller_exec = if indirect {
-                    Executable::new(&caller.emitted.code, 0).expect("map caller")
+                    must_ok_msg(Executable::new(&caller.emitted.code, 0), "map caller")
                 } else {
                     link_one_a64_target(&caller.emitted, &callee.emitted.code)
                 };
@@ -5860,7 +5867,7 @@ mod tests {
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                 #[expect(unsafe_code, reason = "execute verified AArch64 code with its matching C ABI")]
                 unsafe {
-                    let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map high multiply");
+                    let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map high multiply");
                     let run: extern "C" fn(u64, u64) -> u64 = exec.as_fn();
                     let mask = (1u128 << bits) - 1;
                     let sign_extend = |x: u128| (x << (128 - bits)).cast_signed() >> (128 - bits);
@@ -5919,7 +5926,7 @@ mod tests {
                     let exec = if op == Op::Frem {
                         load_exec_with_syms(out.emitted, &[]).0
                     } else {
-                        blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map FP op")
+                        must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map FP op")
                     };
                     if ty == Ty::F64 {
                         let run: extern "C" fn(f64, f64) -> f64 = exec.as_fn();
@@ -5962,13 +5969,13 @@ mod tests {
             b.ret(&[y]);
         }, alloc);
         assert!(out.stats.mverify_runs >= 1);
-        let words = out.emitted.code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+        let words = out.emitted.code.chunks_exact(4).map(|w| u32::from_le_bytes(must_ok(w.try_into())));
         assert!(words.clone().any(|w| w & 0xffff_ffe0 == 0x9100_03e0), "move from SP");
         assert!(words.clone().any(|w| w & 0xffff_fc1f == 0x9100_001f), "move to SP");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute verified AArch64 code with its matching C ABI")]
         unsafe {
-            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map stack save/restore");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map stack save/restore");
             let run: extern "C" fn(u64) -> u64 = exec.as_fn();
             assert_eq!(run(0xfedc_ba98_7654_3210), 0xfedc_ba98_7654_3210);
         }
@@ -5987,7 +5994,7 @@ mod tests {
             let ca = CountingAlloc { inner: alloc, allocs: &func_builder_allocs, bytes: &func_builder_bytes };
             let mut b: Builder<_, Full> = Builder::new_in(64, ca);
             emit_loop_branch_fn(&mut b);
-            let func = b.finish().expect("func build");
+            let func = must_ok_msg(b.finish(), "func build");
             assert!(func.ops.len() > 10);
         }
 
@@ -5998,7 +6005,7 @@ mod tests {
             let sink = DirectFastIselSink::new(&TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc);
             let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, ca, sink);
             emit_loop_branch_fn(&mut b);
-            b.finish_sink().expect("builder ok").expect("direct isel ok")
+            must_ok_msg(must_ok_msg(b.finish_sink(), "builder ok"), "direct isel ok")
         };
 
         assert_eq!(direct_loop_out.stats.lir_op_allocs, 0, "DirectFastIselSink must have 0 LIR op-column allocs");
@@ -6044,8 +6051,8 @@ mod tests {
             #[expect(unsafe_code, reason = "native ARM64 JIT verification of emitted machine code")]
             unsafe {
                 // Workload 1: Arithmetic
-                let e_ref = blaze_launch_rt::exec::Executable::new(&ref_arith.code, 0).expect("map ref arith");
-                let e_dir = blaze_launch_rt::exec::Executable::new(&dir_arith.emitted.code, 0).expect("map dir arith");
+                let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_arith.code, 0), "map ref arith");
+                let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_arith.emitted.code, 0), "map dir arith");
                 let f_ref: extern "C" fn(u64, u64, u64) -> u64 = e_ref.as_fn();
                 let f_dir: extern "C" fn(u64, u64, u64) -> u64 = e_dir.as_fn();
                 for &(a, b, c) in &[(0, 0, 0), (13, 99, 5), (0xdead_beef, 42, 7), (u64::MAX, 1234567, 17)] {
@@ -6053,8 +6060,8 @@ mod tests {
                 }
 
                 // Workload 2: Loop + branches + block params
-                let e_ref = blaze_launch_rt::exec::Executable::new(&ref_loop.code, 0).expect("map ref loop");
-                let e_dir = blaze_launch_rt::exec::Executable::new(&dir_loop.emitted.code, 0).expect("map dir loop");
+                let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_loop.code, 0), "map ref loop");
+                let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_loop.emitted.code, 0), "map dir loop");
                 let f_ref: extern "C" fn(i64) -> i64 = e_ref.as_fn();
                 let f_dir: extern "C" fn(i64) -> i64 = e_dir.as_fn();
                 for &n in &[0, 1, 4, 15, 100, 1000] {
@@ -6062,8 +6069,8 @@ mod tests {
                 }
 
                 // Workload 3: Stack slots + structs + inline memcpy
-                let e_ref = blaze_launch_rt::exec::Executable::new(&ref_slots.code, 0).expect("map ref slots");
-                let e_dir = blaze_launch_rt::exec::Executable::new(&dir_slots.emitted.code, 0).expect("map dir slots");
+                let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_slots.code, 0), "map ref slots");
+                let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_slots.emitted.code, 0), "map dir slots");
                 let f_ref: extern "C" fn(u64, u32, u64) -> u64 = e_ref.as_fn();
                 let f_dir: extern "C" fn(u64, u32, u64) -> u64 = e_dir.as_fn();
                 for &(a, b, c) in &[(10, 20, 30), (1000, 0xffff, 99999), (0, 0, 0)] {
@@ -6071,8 +6078,8 @@ mod tests {
                 }
 
                 // Workload 4: 10-arg stacked call + slot live across call (verifies `SlotAddr` fixup!)
-                let e_ref = blaze_launch_rt::exec::Executable::new(&ref_call.code, 0).expect("map ref call");
-                let e_dir = blaze_launch_rt::exec::Executable::new(&dir_call.emitted.code, 0).expect("map dir call");
+                let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_call.code, 0), "map ref call");
+                let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_call.emitted.code, 0), "map dir call");
                 let f_ref: extern "C" fn(*const u8, i64) -> i64 = e_ref.as_fn();
                 let f_dir: extern "C" fn(*const u8, i64) -> i64 = e_dir.as_fn();
                 let callee_ptr = sum10 as *const u8;
@@ -6143,7 +6150,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute a verified C-ABI load with a live input array")]
             unsafe {
-                let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+                let executable = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map code");
                 let got = if case == 3 {
                     let run: extern "C" fn(*const u64, u32) -> u64 = executable.as_fn();
                     run(source.as_ptr(), 2)
@@ -6198,7 +6205,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute a verified C-ABI function with a local stack slot")]
         unsafe {
-            let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+            let executable = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map code");
             let run: extern "C" fn(u64) -> u64 = executable.as_fn();
             for input in [0u64, 13, u64::MAX] {
                 assert_eq!(run(input), input.wrapping_mul(8).wrapping_neg());
@@ -6249,7 +6256,7 @@ mod tests {
                 }
             }
             b.ret(&[acc]);
-            let out = b.finish_sink().expect("valid builder").expect("direct codegen");
+            let out = must_ok_msg(must_ok_msg(b.finish_sink(), "valid builder"), "direct codegen");
             assert!(out.stats.mverify_runs >= 1);
             out
         };
@@ -6275,7 +6282,7 @@ mod tests {
         ] {
             #[expect(unsafe_code, reason = "execute verified C-ABI AArch64 code in the native test process")]
             unsafe {
-                let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+                let executable = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map code");
                 let run: extern "C" fn(u64) -> u64 = executable.as_fn();
                 for input in [0u64, 13, u64::MAX] {
                     assert_eq!(run(input), input.wrapping_mul(coefficient).wrapping_add(constant));
@@ -6324,9 +6331,9 @@ mod tests {
         unsafe {
             let values = [73u64, 82, 91];
             let signed_code =
-                blaze_launch_rt::exec::Executable::new(&signed.emitted.code, 0).expect("map code");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&signed.emitted.code, 0), "map code");
             let wrapped_code =
-                blaze_launch_rt::exec::Executable::new(&wrapped.emitted.code, 0).expect("map code");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&wrapped.emitted.code, 0), "map code");
             let signed_run: extern "C" fn(*const u64, i32) -> u64 = signed_code.as_fn();
             let wrapped_run: extern "C" fn(*const u64, i32) -> u64 = wrapped_code.as_fn();
             assert_eq!(signed_run(values.as_ptr().wrapping_add(1), -8), 73);
@@ -6372,7 +6379,7 @@ mod tests {
             values[4096] = 123;
             values[4097] = 456;
             let executable =
-                blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+                must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map code");
             let run: extern "C" fn(*const u64, u64) -> u64 = executable.as_fn();
             assert_eq!(run(values.as_ptr(), 0), 123);
             assert_eq!(run(values.as_ptr(), 1), 456);
@@ -6401,11 +6408,11 @@ mod tests {
             #[expect(unsafe_code, reason = "execute verified C-ABI AArch64 code against a local buffer")]
             unsafe {
                 let mut bytes = [0u8; 33_040];
-                let at = usize::try_from(257 + offset).unwrap();
+                let at = must_ok(usize::try_from(257 + offset));
                 let expected = 0x1234_5678_9abc_def0u64;
                 bytes[at..at + 8].copy_from_slice(&expected.to_le_bytes());
                 let executable =
-                    blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+                    must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map code");
                 let run: extern "C" fn(*const u8) -> u64 = executable.as_fn();
                 assert_eq!(run(bytes.as_ptr().wrapping_add(257)), expected);
             }
@@ -6452,7 +6459,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute a verified C-ABI loop with parallel copies on its back edge")]
         unsafe {
-            let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+            let executable = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map code");
             let run: extern "C" fn(u64) -> u64 = executable.as_fn();
             for count in [0u64, 1, 2, 99, 100] {
                 assert_eq!(run(count), if count & 1 == 0 { 55 } else { 68 });
@@ -6499,7 +6506,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute a verified C-ABI loop with paired back-edge copies")]
         unsafe {
-            let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
+            let executable = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map code");
             let run: extern "C" fn(u64, *mut u128) -> u8 = executable.as_fn();
             let extended = [0x81, (-127i128).cast_unsigned()];
             for count in [0u64, 1, 2, 99, 100] {
@@ -6588,7 +6595,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute verified I128 overflow arithmetic against Rust value and flag oracles")]
             unsafe {
-                let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map I128 overflow");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map I128 overflow");
                 let run: extern "C" fn(*const u128, *const u128, *mut u128) -> u32 = exec.as_fn();
                 let inputs = [
                     0u128, 1, 2, u128::from(u64::MAX), 1 << 64, (1 << 64) + 1,
@@ -6641,7 +6648,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute a verified AArch64 u128 switch with a pointer ABI")]
         unsafe {
-            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map switch");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map switch");
             let run: extern "C" fn(*const u128) -> u64 = exec.as_fn();
             for (input, expected) in [(FIRST, 1), (SECOND, 2), (FIRST ^ 1, 3), (7, 3)] {
                 assert_eq!(run(&input), expected);
@@ -6667,8 +6674,8 @@ mod tests {
             let offset = b.iconst(Ty::I64, 16);
             let input = b.ptr_add(Flags::NONE, input, offset);
             let output = b.ptr_add(Flags::NONE, output, offset);
-            let lanes = Ty::vector(Scalar::I32, 4).unwrap();
-            let bytes = Ty::vector(Scalar::I8, 16).unwrap();
+            let lanes = must_some(Ty::vector(Scalar::I32, 4));
+            let bytes = must_some(Ty::vector(Scalar::I8, 16));
             let loaded = b.load(lanes, Flags::VOLATILE, input, 0, MemAttrs::aligned(0));
             let constant = b.vconst(lanes, &[10, 20, 30, 40]);
             let splat_value = b.extract(loaded, 3);
@@ -6695,7 +6702,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute verified SIMD memory accesses within the supplied arrays")]
         unsafe {
-            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map SIMD lanes");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map SIMD lanes");
             let run: extern "C" fn(*const u32, *mut u32, bool) -> u32 = exec.as_fn();
             let input = [0, 0, 0, 0, 1, 2, 3, 4];
             for (condition, expected) in [(true, [2, 10, 4, 30]), (false, [4, 20, 4, 4])] {
@@ -6718,7 +6725,7 @@ mod tests {
             b.begin(entry);
             let dst = b.param(Ty::PTR);
             let mem = MemAttrs::aligned(2);
-            let bytes = Ty::vector(Scalar::I8, 16).unwrap();
+            let bytes = must_some(Ty::vector(Scalar::I8, 16));
             let values = b.vconst(bytes, &[0x0403_0201, 0, 0, 0]);
             let indices = b.vconst(bytes, &[0xff01_0203, u32::MAX, u32::MAX, u32::MAX]);
             let swapped = b.binary(Op::Swizzle, Flags::NONE, values, indices);
@@ -6726,13 +6733,13 @@ mod tests {
             let sum = b.convert(Op::Zext, Flags::NONE, Ty::I32, sum);
             b.store(Flags::NONE, sum, dst, 0, mem);
 
-            let floats = Ty::vector(Scalar::F32, 2).unwrap();
+            let floats = must_some(Ty::vector(Scalar::F32, 2));
             let pair = b.vconst(floats, &[3f32.to_bits(), 5f32.to_bits()]);
             let init = b.fconst(Ty::F32, u128::from(2f32.to_bits()));
             let product = b.reduce_ordered(Op::ReduceFmul, Flags::NONE, init, pair);
             b.store(Flags::NONE, product, dst, 4, mem);
 
-            let mask = Ty::vector(Scalar::I1, 4).unwrap();
+            let mask = must_some(Ty::vector(Scalar::I1, 4));
             let bits = b.vconst(mask, &[0b0100]);
             let set = b.extract(bits, 2);
             let all = b.convert(Op::Splat, Flags::NONE, mask, set);
@@ -6746,7 +6753,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute verified SIMD reductions into three aligned output words")]
         unsafe {
-            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map reductions");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map reductions");
             let run: extern "C" fn(*mut u32) = exec.as_fn();
             let mut result = [0u32; 3];
             run(result.as_mut_ptr());
@@ -6765,7 +6772,7 @@ mod tests {
                 b.begin(entry);
                 let ap = b.param(Ty::PTR);
                 let bp = b.param(Ty::PTR);
-                let ty = Ty::vector(lane, count).unwrap();
+                let ty = must_some(Ty::vector(lane, count));
                 let a = b.load(ty, Flags::NONE, ap, 0, MemAttrs::aligned(0));
                 let rhs = b.load(ty, Flags::NONE, bp, 0, MemAttrs::aligned(0));
                 let equal = b.icmp(IntCond::Eq, a, rhs);
@@ -6777,7 +6784,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute a verified NEON compare and mask pack on 16-byte buffers")]
             unsafe {
-                let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map SIMD bitmask");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map SIMD bitmask");
                 let run: extern "C" fn(*const u8, *const u8) -> u64 = exec.as_fn();
                 let a = [0u8; 16];
                 for i in 0..count {
@@ -6806,7 +6813,7 @@ mod tests {
             let ap = b.param(Ty::PTR);
             let bp = b.param(Ty::PTR);
             let output = b.param(Ty::PTR);
-            let ty = Ty::vector(Scalar::I32, 4).unwrap();
+            let ty = must_some(Ty::vector(Scalar::I32, 4));
             let a = b.load(ty, Flags::NONE, ap, 0, MemAttrs::aligned(0));
             let rhs = b.load(ty, Flags::NONE, bp, 0, MemAttrs::aligned(0));
             for (i, op) in OPS.into_iter().enumerate() {
@@ -6815,7 +6822,7 @@ mod tests {
                 } else {
                     b.binary(op, Flags::NONE, a, rhs)
                 };
-                b.store(Flags::NONE, result, output, i32::try_from(i).unwrap() * 16, MemAttrs::aligned(0));
+                b.store(Flags::NONE, result, output, must_ok(i32::try_from(i)) * 16, MemAttrs::aligned(0));
             }
             b.ret(&[]);
         }, heap().alloc());
@@ -6824,7 +6831,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute verified SIMD operations through a pointer ABI")]
         unsafe {
-            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map SIMD integer ALU");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map SIMD integer ALU");
             let run: extern "C" fn(*const u32, *const u32, *mut [u32; 4]) = exec.as_fn();
             let a = [0xffff_ffe3u32, 11, 0x8000_0000, 0x7fff_ffff];
             let rhs = [1u32, 2, 31, 0];
@@ -6856,7 +6863,7 @@ mod tests {
                 let ap = b.param(Ty::PTR);
                 let bp = b.param(Ty::PTR);
                 let output = b.param(Ty::PTR);
-                let ty = Ty::vector(Scalar::F32, lanes).unwrap();
+                let ty = must_some(Ty::vector(Scalar::F32, lanes));
                 let mem = MemAttrs::aligned(0);
                 let a = b.load(ty, Flags::NONE, ap, 0, mem);
                 let rhs = b.load(ty, Flags::NONE, bp, 0, mem);
@@ -6880,7 +6887,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute verified SIMD comparisons through the generated pointer ABI")]
             unsafe {
-                let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map vector compare");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map vector compare");
                 let run: extern "C" fn(*const f32, *const f32, *mut f32) = exec.as_fn();
                 let a = [f32::NAN, -1.25, 2.0, 1.5];
                 let rhs = [1.0, 2.0, 2.0, 3.0];
@@ -6911,7 +6918,7 @@ mod tests {
             let ap = b.param(Ty::PTR);
             let bp = b.param(Ty::PTR);
             let output = b.param(Ty::PTR);
-            let ty = Ty::vector(Scalar::F32, 4).unwrap();
+            let ty = must_some(Ty::vector(Scalar::F32, 4));
             let a = b.load(ty, Flags::NONE, ap, 0, MemAttrs::aligned(0));
             let rhs = b.load(ty, Flags::NONE, bp, 0, MemAttrs::aligned(0));
             for (i, op) in OPS.into_iter().enumerate() {
@@ -6920,7 +6927,7 @@ mod tests {
                 } else {
                     b.binary(op, Flags::NONE, a, rhs)
                 };
-                b.store(Flags::NONE, result, output, i32::try_from(i).unwrap() * 16, MemAttrs::aligned(0));
+                b.store(Flags::NONE, result, output, must_ok(i32::try_from(i)) * 16, MemAttrs::aligned(0));
             }
             b.ret(&[]);
         }, heap().alloc());
@@ -6929,7 +6936,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "execute verified floating-point SIMD through a pointer ABI")]
         unsafe {
-            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map SIMD float ALU");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map SIMD float ALU");
             let run: extern "C" fn(*const f32, *const f32, *mut [f32; 4]) = exec.as_fn();
             let a = [4.0, 1.0, 9.0, -0.0];
             let rhs = [2.0, 4.0, -3.0, 2.0];
@@ -6969,7 +6976,7 @@ mod tests {
                 let k = b.iconst(Ty::I128, (0xfedc_ba98_7654_3210u128 << 64) | 9);
                 let sum = b.binary(Op::Add, Flags::NONE, frozen, k);
                 b.store(Flags::NONE, sum, dst, off + 16, attrs);
-                let vec_ty = Ty::vector(blaze_lir::ty::Scalar::I8, 16).expect("16 byte vector");
+                let vec_ty = must_some_msg(Ty::vector(blaze_lir::ty::Scalar::I8, 16), "16 byte vector");
                 let vector = b.convert(Op::Bitcast, Flags::NONE, vec_ty, sum);
                 let roundtrip = b.convert(Op::Bitcast, Flags::NONE, Ty::I128, vector);
                 let frozen = b.unary(Op::Freeze, Flags::NONE, roundtrip);
@@ -6984,11 +6991,11 @@ mod tests {
             #[expect(unsafe_code, reason = "execute verified AArch64 code on aligned guarded buffers")]
             unsafe {
                 use crate::opt::tests::Aligned16;
-                let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map I128 memory");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map I128 memory");
                 let run: extern "C" fn(*const u8, *mut u8) -> u64 = exec.as_fn();
                 let mut src = Aligned16([0; 65_600]);
                 let mut dst = Aligned16([0xa5; 65_600]);
-                let at = usize::try_from(off).expect("positive offset");
+                let at = must_ok_msg(usize::try_from(off), "positive offset");
                 let value = (0x1234_5678_9abc_def0u128 << 64) | u128::from(u64::MAX);
                 let sum = value.wrapping_add((0xfedc_ba98_7654_3210u128 << 64) | 9);
                 src.0[at..at + 16].copy_from_slice(&value.to_le_bytes());
@@ -7035,7 +7042,7 @@ mod tests {
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                 #[expect(unsafe_code, reason = "execute verified I128 operations against Rust wrapping arithmetic")]
                 unsafe {
-                    let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map I128 ALU");
+                    let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map I128 ALU");
                     let run: extern "C" fn(*const u128, *const u128, *mut u128) = exec.as_fn();
                     for a in [0u128, 1, u128::from(u64::MAX), 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX] {
                         for rhs in [0u128, 1, 63, 64, 65, 127, 128, 255, 1 << 127, u128::MAX] {
@@ -7102,7 +7109,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute verified I128 comparison and selection against Rust")]
             unsafe {
-                let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map I128 compare");
+                let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map I128 compare");
                 let run: extern "C" fn(*const u128, *const u128, *mut u128) -> u32 = exec.as_fn();
                 for a in [0u128, 1, u128::from(u64::MAX), 1 << 64, 1 << 127, u128::MAX] {
                     for rhs in [0u128, 1, u128::from(u64::MAX), 1 << 64, 1 << 127, u128::MAX] {
@@ -7134,7 +7141,7 @@ mod tests {
         b.begin(entry);
         let frame = b.machine(Op::FrameAddress);
         b.ret(&[frame]);
-        let res = b.finish_sink().expect("builder structure ok");
+        let res = must_ok_msg(b.finish_sink(), "builder structure ok");
         assert!(
             matches!(res, Err(DirectIselError::UnsupportedOp { op: Op::FrameAddress, .. })),
             "expected typed UnsupportedOp for valid pointer-typed FrameAddress"
@@ -7176,7 +7183,7 @@ mod tests {
                 }
                 assert!(!b.sink().has_calls, "{op:?} {size:?} emitted a call");
                 b.ret(&[]);
-                let result = b.finish_sink().expect("builder structure ok");
+                let result = must_ok_msg(b.finish_sink(), "builder structure ok");
                 assert!(matches!(
                     result,
                     Err(DirectIselError::UnsupportedOp {
@@ -7271,8 +7278,8 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT verification of inline memmove & memset")]
         unsafe {
-            let e_ref_mm = blaze_launch_rt::exec::Executable::new(&ref_mm.code, 0).expect("map ref mm");
-            let e_dir_mm = blaze_launch_rt::exec::Executable::new(&dir_mm.emitted.code, 0).expect("map dir mm");
+            let e_ref_mm = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_mm.code, 0), "map ref mm");
+            let e_dir_mm = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_mm.emitted.code, 0), "map dir mm");
             let f_ref: extern "C" fn(*mut u8, *const u8) = e_ref_mm.as_fn();
             let f_dir: extern "C" fn(*mut u8, *const u8) = e_dir_mm.as_fn();
 
@@ -7281,7 +7288,7 @@ mod tests {
                 let mut ref_buf = [0u8; 64];
                 let mut dir_buf = [0u8; 64];
                 for i in 0..64 {
-                    ref_buf[i] = u8::try_from(i).unwrap().wrapping_mul(7).wrapping_add(3);
+                    ref_buf[i] = must_ok(u8::try_from(i)).wrapping_mul(7).wrapping_add(3);
                     dir_buf[i] = ref_buf[i];
                 }
                 // SAFETY: each pair shares one mutable base, with both 37-byte ranges
@@ -7293,8 +7300,8 @@ mod tests {
                 assert_eq!(dir_buf, ref_buf, "inline memmove overlap ({dst_off}, {src_off}) mismatch");
             }
 
-            let e_ref_ms = blaze_launch_rt::exec::Executable::new(&ref_ms.code, 0).expect("map ref ms");
-            let e_dir_ms = blaze_launch_rt::exec::Executable::new(&dir_ms.emitted.code, 0).expect("map dir ms");
+            let e_ref_ms = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_ms.code, 0), "map ref ms");
+            let e_dir_ms = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_ms.emitted.code, 0), "map dir ms");
             let g_ref: extern "C" fn(*mut u8, u8) = e_ref_ms.as_fn();
             let g_dir: extern "C" fn(*mut u8, u8) = e_dir_ms.as_fn();
             for &bval in &[0u8, 1, 0xab, 0xff] {
@@ -7429,8 +7436,8 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT verification of overflow, sat, rotate, float minmax")]
         unsafe {
-            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_ovf.code, 0).expect("map ref ovf");
-            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_ovf.emitted.code, 0).expect("map dir ovf");
+            let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_ovf.code, 0), "map ref ovf");
+            let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_ovf.emitted.code, 0), "map dir ovf");
             let f_ref: extern "C" fn(u64, u64) -> u64 = e_ref.as_fn();
             let f_dir: extern "C" fn(u64, u64) -> u64 = e_dir.as_fn();
             let vals = [
@@ -7443,8 +7450,8 @@ mod tests {
                 }
             }
 
-            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_sr.code, 0).expect("map ref sr");
-            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_sr.emitted.code, 0).expect("map dir sr");
+            let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_sr.code, 0), "map ref sr");
+            let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_sr.emitted.code, 0), "map dir sr");
             let g_ref: extern "C" fn(u64, u64, u64) -> u64 = e_ref.as_fn();
             let g_dir: extern "C" fn(u64, u64, u64) -> u64 = e_dir.as_fn();
             for &(x, y, r) in &[
@@ -7457,8 +7464,8 @@ mod tests {
                 assert_eq!(g_dir(x, y, r), g_ref(x, y, r), "sat/rot mismatch for ({x:#x}, {y:#x}, {r})");
             }
 
-            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_fm.code, 0).expect("map ref fm");
-            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_fm.emitted.code, 0).expect("map dir fm");
+            let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_fm.code, 0), "map ref fm");
+            let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_fm.emitted.code, 0), "map dir fm");
             let h_ref: extern "C" fn(f64, f64) -> f64 = e_ref.as_fn();
             let h_dir: extern "C" fn(f64, f64) -> f64 = e_dir.as_fn();
             for &(x, y) in &[(1.5, -2.5), (0.0, -0.0), (f64::NAN, 3.0), (f64::INFINITY, -1.0)] {
@@ -7548,9 +7555,9 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT verification of LL/SC and FEAT_LSE atomics")]
         unsafe {
-            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_llsc.code, 0).expect("map ref atomic");
-            let e_llsc = blaze_launch_rt::exec::Executable::new(&dir_llsc.emitted.code, 0).expect("map dir llsc");
-            let e_lse = blaze_launch_rt::exec::Executable::new(&dir_lse.emitted.code, 0).expect("map dir lse");
+            let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_llsc.code, 0), "map ref atomic");
+            let e_llsc = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_llsc.emitted.code, 0), "map dir llsc");
+            let e_lse = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_lse.emitted.code, 0), "map dir lse");
             let f_ref: extern "C" fn(*mut u64, u64) -> u64 = e_ref.as_fn();
             let f_llsc: extern "C" fn(*mut u64, u64) -> u64 = e_llsc.as_fn();
             let f_lse: extern "C" fn(*mut u64, u64) -> u64 = e_lse.as_fn();
@@ -7654,16 +7661,16 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT verification of emitted machine code")]
         unsafe {
-            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_fp.code, 0).expect("map ref fp");
-            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_fp.emitted.code, 0).expect("map dir fp");
+            let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_fp.code, 0), "map ref fp");
+            let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_fp.emitted.code, 0), "map dir fp");
             let f_ref: extern "C" fn(f64, f64, f64) -> f64 = e_ref.as_fn();
             let f_dir: extern "C" fn(f64, f64, f64) -> f64 = e_dir.as_fn();
             for &(x, y, z) in &[(2.5, 4.0, 1.0), (-3.0, 2.0, 10.0), (0.0, 5.5, -1.25)] {
                 assert_eq!(f_dir(x, y, z).to_bits(), f_ref(x, y, z).to_bits());
             }
 
-            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_sw.code, 0).expect("map ref sw");
-            let e_dir = blaze_launch_rt::exec::Executable::new(&dir_sw.emitted.code, 0).expect("map dir sw");
+            let e_ref = must_ok_msg(blaze_launch_rt::exec::Executable::new(&ref_sw.code, 0), "map ref sw");
+            let e_dir = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_sw.emitted.code, 0), "map dir sw");
             let f_ref: extern "C" fn(i32, i64) -> i64 = e_ref.as_fn();
             let f_dir: extern "C" fn(i32, i64) -> i64 = e_dir.as_fn();
             for &(tag, val) in &[(0, 42), (1, 17), (2, 99), (-1, -5)] {
@@ -7705,23 +7712,23 @@ mod tests {
         for _ in 0..ITERS {
             let mut b: Builder<_, Full> = Builder::new_in(64, fa);
             emit_arith_fn(&mut b);
-            let vf = VerifiedFunc::new(b.finish().expect("ok")).expect("vf");
-            let _ = emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa).expect("emit");
+            let vf = must_ok_msg(VerifiedFunc::new(must_ok_msg(b.finish(), "ok")), "vf");
+            let _ = must_ok_msg(emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa), "emit");
 
             let mut b: Builder<_, Full> = Builder::new_in(64, fa);
             emit_loop_branch_fn(&mut b);
-            let vf = VerifiedFunc::new(b.finish().expect("ok")).expect("vf");
-            let _ = emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa).expect("emit");
+            let vf = must_ok_msg(VerifiedFunc::new(must_ok_msg(b.finish(), "ok")), "vf");
+            let _ = must_ok_msg(emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa), "emit");
 
             let mut b: Builder<_, Full> = Builder::new_in(64, fa);
             emit_slots_structs_fn(&mut b);
-            let vf = VerifiedFunc::new(b.finish().expect("ok")).expect("vf");
-            let _ = emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa).expect("emit");
+            let vf = must_ok_msg(VerifiedFunc::new(must_ok_msg(b.finish(), "ok")), "vf");
+            let _ = must_ok_msg(emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa), "emit");
 
             let mut b: Builder<_, Full> = Builder::new_in(64, fa);
             emit_call_and_slot_fn(&mut b);
-            let vf = VerifiedFunc::new(b.finish().expect("ok")).expect("vf");
-            let _ = emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa).expect("emit");
+            let vf = must_ok_msg(VerifiedFunc::new(must_ok_msg(b.finish(), "ok")), "vf");
+            let _ = must_ok_msg(emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa), "emit");
         }
         #[cfg(unix)]
         let func_us = now_ns().checked_sub(t0).map(|ns| ns / 1_000);
@@ -7741,22 +7748,22 @@ mod tests {
         for _ in 0..ITERS {
             let mut b = Builder::with_sink(64, da, DirectFastIselSink::new(&TestNames, dir_opts, da));
             emit_arith_fn(&mut b);
-            let out = b.finish_sink().expect("ok").expect("emit");
+            let out = must_ok_msg(must_ok_msg(b.finish_sink(), "ok"), "emit");
             assert_eq!(out.stats.lir_op_allocs, 0);
 
             let mut b = Builder::with_sink(64, da, DirectFastIselSink::new(&TestNames, dir_opts, da));
             emit_loop_branch_fn(&mut b);
-            let out = b.finish_sink().expect("ok").expect("emit");
+            let out = must_ok_msg(must_ok_msg(b.finish_sink(), "ok"), "emit");
             assert_eq!(out.stats.lir_op_allocs, 0);
 
             let mut b = Builder::with_sink(64, da, DirectFastIselSink::new(&TestNames, dir_opts, da));
             emit_slots_structs_fn(&mut b);
-            let out = b.finish_sink().expect("ok").expect("emit");
+            let out = must_ok_msg(must_ok_msg(b.finish_sink(), "ok"), "emit");
             assert_eq!(out.stats.lir_op_allocs, 0);
 
             let mut b = Builder::with_sink(64, da, DirectFastIselSink::new(&TestNames, dir_opts, da));
             emit_call_and_slot_fn(&mut b);
-            let out = b.finish_sink().expect("ok").expect("emit");
+            let out = must_ok_msg(must_ok_msg(b.finish_sink(), "ok"), "emit");
             assert_eq!(out.stats.lir_op_allocs, 0);
         }
         #[cfg(unix)]
@@ -7857,11 +7864,11 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT verification of colored stack slots")]
         unsafe {
-            let e_dis = blaze_launch_rt::exec::Executable::new(&dir_disjoint.emitted.code, 0).expect("map disjoint");
+            let e_dis = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_disjoint.emitted.code, 0), "map disjoint");
             let f_dis: extern "C" fn(i64) -> i64 = e_dis.as_fn();
             assert_eq!(f_dis(100), 100 + 78, "12 disjoint 1 MiB slots must execute without overflowing 8 MiB stack");
 
-            let e_ov = blaze_launch_rt::exec::Executable::new(&dir_overlap.emitted.code, 0).expect("map overlap");
+            let e_ov = must_ok_msg(blaze_launch_rt::exec::Executable::new(&dir_overlap.emitted.code, 0), "map overlap");
             let f_ov: extern "C" fn(i64, i64) -> i64 = e_ov.as_fn();
             assert_eq!(f_ov(0x1111_2222, 0x3333_4444), 0x4444_6666);
         }
@@ -8219,6 +8226,7 @@ mod tests {
         use super::{
             BlockKind, Conv, Flags, MemAttrs, Op, Param, Ty, Variadic, compile_via_direct_sink, heap,
         };
+        use crate::test_support::{must_ok, must_ok_msg, must_some};
 
         // A uniform pointer ABI keeps the register assignment of short vectors out of the oracle.
         fn conversion(op: Op, src: Ty, dst: Ty) -> impl Fn(u128) -> u128 {
@@ -8242,7 +8250,7 @@ mod tests {
                 b.ret(&[]);
             }, heap().alloc());
             assert!(out.stats.mverify_runs >= 1);
-            let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map conversion");
+            let exec = must_ok_msg(blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0), "map conversion");
             move |input| {
                 let mut output = u128::MAX;
                 // SAFETY: The emitted C function reads and writes at most 16 bytes through its
@@ -8263,7 +8271,7 @@ mod tests {
                     let signed = conversion(Op::SitoFp, src, dst);
                     let unsigned = conversion(Op::UitoFp, src, dst);
                     let sign = 1u128 << (src.bits(64) - 1);
-                    let exponent = i32::try_from(src.bits(64) - 1).unwrap();
+                    let exponent = must_ok(i32::try_from(src.bits(64) - 1));
                     let half = 2.0f32.powi(exponent);
                     let wide = 2.0f64.powi(exponent);
                     let fp = |small: f32, large: f64| {
@@ -8328,13 +8336,13 @@ mod tests {
 
         #[test]
         fn direct_vector_numeric_conversions() {
-            let i32x2 = Ty::vector(Scalar::I32, 2).unwrap();
-            let i64x2 = Ty::vector(Scalar::I64, 2).unwrap();
-            let f32x2 = Ty::vector(Scalar::F32, 2).unwrap();
-            let f64x2 = Ty::vector(Scalar::F64, 2).unwrap();
+            let i32x2 = must_some(Ty::vector(Scalar::I32, 2));
+            let i64x2 = must_some(Ty::vector(Scalar::I64, 2));
+            let f32x2 = must_some(Ty::vector(Scalar::F32, 2));
+            let f64x2 = must_some(Ty::vector(Scalar::F64, 2));
             for (lanes, width, src, dst) in [
                 (2, 32, i32x2, f32x2),
-                (4, 32, Ty::vector(Scalar::I32, 4).unwrap(), Ty::vector(Scalar::F32, 4).unwrap()),
+                (4, 32, must_some(Ty::vector(Scalar::I32, 4)), must_some(Ty::vector(Scalar::F32, 4))),
                 (2, 64, i64x2, f64x2),
             ] {
                 let raw = [u64::MAX, 42, 0x8000_0000, 0x0100_0003];
@@ -8382,16 +8390,16 @@ mod tests {
                 }
             }
             for (elem, width) in [(Scalar::I8, 8), (Scalar::I16, 16)] {
-                let narrow = Ty::vector(elem, 4).unwrap();
-                let float = Ty::vector(Scalar::F32, 4).unwrap();
+                let narrow = must_some(Ty::vector(elem, 4));
+                let float = must_some(Ty::vector(Scalar::F32, 4));
                 let limit = 1u64 << (width - 1);
                 let raw = [0, limit - 1, limit, 2 * limit - 1];
-                let boundary = f32::from(u16::try_from(limit).unwrap());
+                let boundary = f32::from(must_ok(u16::try_from(limit)));
                 let signed = [0.0, boundary - 1.0, -boundary, -1.0];
                 let fp = |x: f32| u64::from(x.to_bits());
                 let input = pack(&raw, width);
                 assert_eq!(conversion(Op::SitoFp, narrow, float)(input), pack(&signed.map(fp), 32));
-                assert_eq!(conversion(Op::UitoFp, narrow, float)(input), pack(&raw.map(|x| fp(f32::from(u16::try_from(x).unwrap()))), 32));
+                assert_eq!(conversion(Op::UitoFp, narrow, float)(input), pack(&raw.map(|x| fp(f32::from(must_ok(u16::try_from(x))))), 32));
                 let extremes = pack(&[f32::NEG_INFINITY, f32::NAN, f32::INFINITY, 4.9].map(fp), 32);
                 assert_eq!(conversion(Op::FptoSi, float, narrow)(extremes), pack(&[limit, 0, limit - 1, 4], width));
                 assert_eq!(conversion(Op::FptoUi, float, narrow)(extremes), pack(&[0, 0, 2 * limit - 1, 4], width));

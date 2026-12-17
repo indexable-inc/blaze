@@ -16,6 +16,9 @@ use core::fmt;
 use crate::{BuildError, VerifyError};
 use crate::{guard_filled as scratch_filled, scratch_vec};
 
+#[cfg(test)]
+use crate::tests::must_ok;
+
 impl<T> AsMut<[T]> for crate::GuardedVec<'_, T> {
     fn as_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()

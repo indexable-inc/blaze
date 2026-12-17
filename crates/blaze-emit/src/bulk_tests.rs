@@ -11,6 +11,7 @@ use blaze_lir::{
     func::{BlockKind, Conv, Func},
 };
 
+use crate::test_support::{must_ok, must_ok_msg};
 use crate::{
     BULK_INLINE_MOST, Code, RelocTo, Routine, emit_inline_up_to,
     tests::{ISA, run},
@@ -29,13 +30,21 @@ fn routine(to: RelocTo) -> u64 {
         RelocTo::Routine(Routine::Memcpy) => crate::tests::addr_u64(memcpy as *const ()),
         RelocTo::Routine(Routine::Memmove) => crate::tests::addr_u64(memmove as *const ()),
         RelocTo::Routine(Routine::Memset) => crate::tests::addr_u64(memset as *const ()),
-        other => panic!("an unexpected relocation {other:?}"),
+        other @ (RelocTo::Static(_)
+            | RelocTo::Vtable(_)
+            | RelocTo::Code(_)
+            | RelocTo::Func(_)
+            | RelocTo::SlotStub(_)
+            | RelocTo::Routine(_)
+            | RelocTo::TlsDesc
+            | RelocTo::TlsGetter
+            | RelocTo::TlsIndex(_)) => panic!("an unexpected relocation {other:?}"),
     }
 }
 
 fn emitted_up_to(func: &Func<Global>, most: u64) -> Code<Global> {
     let mut code = Code::new_in(Global);
-    emit_inline_up_to(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], &crate::RoutinePlaces::NONE, ISA, most, &mut code, blaze_own::testing::heap().alloc()).expect("emits");
+    must_ok_msg(emit_inline_up_to(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &[], &crate::RoutinePlaces::NONE, ISA, most, &mut code, blaze_own::testing::heap().alloc()), "emits");
     code
 }
 
@@ -64,7 +73,7 @@ pub(crate) fn bulk(op: Op, len: Option<u64>) -> Func<Global> {
     b.bulk(op, Flags::NONE, dst, src, n, MemAttrs::default());
     let zero = b.iconst(Ty::I64, 0);
     b.ret(&[zero]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 const LENS: [u64; 22] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129];
@@ -93,15 +102,15 @@ fn bulk_operations_write_exactly_their_bytes() {
                     let mut buf = fresh();
                     let mut want = fresh();
                     let base = crate::tests::addr_u64(buf.as_mut_ptr());
-                    let n_ = usize::try_from(n).unwrap();
+                    let n_ = must_ok(usize::try_from(n));
                     let src_arg = if op == Op::Memset {
                         want[d..d + n_].fill(0xc3);
                         0xc3
                     } else {
                         want.copy_within(s..s + n_, d);
-                        base + u64::try_from(s).unwrap()
+                        base + must_ok(u64::try_from(s))
                     };
-                    run::call(&exec, [base + u64::try_from(d).unwrap(), src_arg, n, 0]);
+                    run::call(&exec, [base + must_ok(u64::try_from(d)), src_arg, n, 0]);
                     assert_eq!(buf, want, "{op:?} of {n} bytes to +{d} from +{s}, {len:?} up to {most}");
                 }
             }
@@ -122,9 +131,9 @@ fn volatile_bulk_is_refused() {
     b.bulk(Op::Memcpy, Flags::VOLATILE, dst, src, n, MemAttrs::default());
     let zero = b.iconst(Ty::I64, 0);
     b.ret(&[zero]);
-    let func = b.finish_checked().expect("builds");
+    let func = must_ok_msg(b.finish_checked(), "builds");
     let mut code = Code::new_in(Global);
-    let refused = crate::emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], ISA, &mut code).err();
+    let refused = crate::emit(must_ok_msg(blaze_lir::verify(func.view()), "the test's function is LIR"), &[], ISA, &mut code).err();
     assert!(matches!(refused, Some(crate::EmitError::Unsupported { op: Op::Memcpy, .. })), "{refused:?}");
 }
 
@@ -161,7 +170,7 @@ fn copy_loop(n: u64) -> Func<Global> {
     b.begin(exit);
     let zero = b.iconst(Ty::I64, 0);
     b.ret(&[zero]);
-    b.finish_checked().expect("builds")
+    must_ok_msg(b.finish_checked(), "builds")
 }
 
 /// The measurement behind [`BULK_INLINE_MOST`]: 10^7 copies of each size from 8 to 256 bytes,

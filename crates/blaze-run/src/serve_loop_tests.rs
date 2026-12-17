@@ -32,6 +32,7 @@ use std::fmt;
 use blaze_own::blaze_int::{Cast, idx};
 use blaze_sim::{Broken, Config, Tape, controls, plants};
 
+use crate::test_support::must_ok;
 use crate::Nanos;
 use crate::guarded::GuardedVec;
 use crate::serve_loop::{ChildId, Effect, Event, Handles, KillWhy, STEPS_PER_EVENT, ServeError, ServeLoop, ServePlant, State, WorkerId};
@@ -146,9 +147,9 @@ fn broke(broken: ServeBroken) -> Broken<ServeBroken> {
 }
 
 fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>> {
-    let n = usize::try_from(tape.range(1..17, "children")).expect("small");
-    let workers = u32::try_from(tape.range(1..6, "workers")).expect("small");
-    let width = usize::try_from(tape.range(1..9, "width")).expect("small");
+    let n = must_ok(usize::try_from(tape.range(1..17, "children")), "small");
+    let workers = must_ok(u32::try_from(tape.range(1..6, "workers")), "small");
+    let width = must_ok(usize::try_from(tape.range(1..9, "width")), "small");
     let scripts: GuardedVec<'static, Script> = (0..n)
         .map(|_| {
             let asks = tape.below(6, "asks");
@@ -337,12 +338,12 @@ fn serving_answers_each_ask_once_in_order_and_ends() {
 #[test]
 fn simultaneous_exit_and_deadline_only_kill_the_still_live_child() {
     let scratch = blaze_own::testing::heap().alloc();
-    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { ServeLoop::new(1).expect("one worker") };
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { must_ok(ServeLoop::new(1), "one worker") };
     let mut effects = GuardedVec::new_in(scratch);
     for child in [ChildId(0), ChildId(1)] {
-        serve.step(Nanos(0), Event::Started { child, deadline: Nanos(10) }, &mut effects).expect("start");
+        must_ok(serve.step(Nanos(0), Event::Started { child, deadline: Nanos(10) }, &mut effects), "start");
     }
-    serve.step(Nanos(10), Event::Exited { child: ChildId(0) }, &mut effects).expect("exit");
+    must_ok(serve.step(Nanos(10), Event::Exited { child: ChildId(0) }, &mut effects), "exit");
     assert!(matches!(effects.as_slice(), [
         Effect::Kill { child: ChildId(1), .. }, Effect::Reap { child: ChildId(0), .. },
     ]));
@@ -352,7 +353,7 @@ fn simultaneous_exit_and_deadline_only_kill_the_still_live_child() {
 #[test]
 fn answers_dropped_before_reap_still_count_as_unanswered() {
     let scratch = blaze_own::testing::heap().alloc();
-    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { ServeLoop::new(1).expect("one worker") };
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { must_ok(ServeLoop::new(1), "one worker") };
     let mut effects = GuardedVec::new_in(scratch);
     let child = ChildId(0);
     let token = Token { child: 0, n: 0 };
@@ -364,7 +365,7 @@ fn answers_dropped_before_reap_still_count_as_unanswered() {
         Event::Asked { child, ask: Token { child: 0, n: 1 } },
         Event::Exited { child },
     ] {
-        serve.step(Nanos(0), event, &mut effects).expect("legal event");
+        must_ok(serve.step(Nanos(0), event, &mut effects), "legal event");
     }
     assert!(matches!(effects.as_slice(), [
         Effect::Give { .. }, Effect::Kill { .. }, Effect::Dropped { .. },
@@ -376,13 +377,13 @@ fn answers_dropped_before_reap_still_count_as_unanswered() {
 #[test]
 fn the_next_wake_is_the_earliest_live_deadline() {
     let scratch = blaze_own::testing::heap().alloc();
-    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { ServeLoop::new(1).expect("one worker") };
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { must_ok(ServeLoop::new(1), "one worker") };
     let mut effects: GuardedVec<'_, Effect<Sim>> = GuardedVec::new_in(scratch);
     assert_eq!(serve.next_wake(), None, "no child: nothing due");
-    serve.step(Nanos(0), Event::Started { child: ChildId(0), deadline: Nanos(500) }, &mut effects).expect("starts");
-    serve.step(Nanos(0), Event::Started { child: ChildId(1), deadline: Nanos(200) }, &mut effects).expect("starts");
+    must_ok(serve.step(Nanos(0), Event::Started { child: ChildId(0), deadline: Nanos(500) }, &mut effects), "starts");
+    must_ok(serve.step(Nanos(0), Event::Started { child: ChildId(1), deadline: Nanos(200) }, &mut effects), "starts");
     assert_eq!(serve.next_wake(), Some(Nanos(200)));
-    serve.step(Nanos(200), Event::Woke, &mut effects).expect("wakes");
+    must_ok(serve.step(Nanos(200), Event::Woke, &mut effects), "wakes");
     assert!(matches!(effects.as_slice(), [Effect::Kill { child: ChildId(1), why: KillWhy::Deadline { .. } }]), "the wake kills child 1");
     assert_eq!(serve.next_wake(), Some(Nanos(500)), "child 1's deadline gone with it");
     assert_eq!(
