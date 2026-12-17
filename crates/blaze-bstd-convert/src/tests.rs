@@ -1445,7 +1445,7 @@ fn save(root: &std::path::Path) {
         ("derive", 3, "#[blaze::reflect]"),
         ("derive", 4, "#[blaze::reflect]"),
         ("legacy-vector", 5, "bstd::cap::Vec"),
-        ("safe-join", 7, "bstd::path::SafeRelPath"),
+        ("safe-join", 7, "bstd::path::RelPath"),
         ("atomic-write", 8, "bstd::fs::write_atomic"),
     ];
     assert_eq!(krate.advisories.len(), expected.len(), "{:?}", krate.advisories);
@@ -1532,7 +1532,7 @@ fn other(handle: Handle) {
     foreign::fs::write("file", b"");
     let writer = std::fs::write;
     bstd::fs::write_atomic(cx, dir, path, data);
-    bstd::path::SafeRelPath::parse("part")?.join_under(root);
+    bstd::path::RelPath::parse("part")?.join_under(root);
 }
 "##;
     let analysis = analyze_idioms(src);

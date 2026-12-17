@@ -66,7 +66,7 @@ pub fn checked_path(raw: &str) -> Result<Path, PathError> {
         return Err(PathError { path: raw.into(), why: PathWhy::Rooted });
     }
     // Windows also aliases device names, trailing spaces/dots and alternate data streams.
-    if cfg!(windows) && bstd::path::SafeRelPath::parse(raw).is_err() {
+    if cfg!(windows) && bstd::path::RelPath::parse(raw).is_err() {
         return Err(PathError { path: raw.into(), why: PathWhy::Forbidden });
     }
     Ok(path)
