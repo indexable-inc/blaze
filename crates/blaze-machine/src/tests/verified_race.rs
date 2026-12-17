@@ -73,9 +73,9 @@ fn run_verified_race_dst<P: crate::Planted<crate::RacePlant>>(plant: P) {
             } else {
                 crate::RaceSlot::Second
             };
-            let delta = u64::try_from(tape.below(50, "delta_us") + 1).unwrap_or(1);
+            let delta = tape.below(50, "delta_us") + 1;
             clock_us = clock_us.saturating_add(delta);
-            let _ = schedule.push((slot, clock_us));
+            assert!(schedule.push((slot, clock_us)).is_ok());
         }
 
         let verdict = Race::new(branch_a, branch_b)

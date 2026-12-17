@@ -45,7 +45,7 @@ use blaze_fetch::unpack::{self, Limits as UnpackLimits};
 use blaze_fetch::{Blake3, Mode, PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec as AVec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_script::input::{self, Fields, Input, InputError};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
@@ -140,10 +140,8 @@ fn fail(message: &str) -> ! {
     blaze_script::fail(SCRIPT, message)
 }
 
-macro_rules! report {
-    ($($arg:tt)*) => {
-        writeln!(io::stdout().lock(), $($arg)*).unwrap_or_else(|e| fail(&format!("writing stdout: {e}")))
-    };
+fn report(args: std::fmt::Arguments<'_>) {
+    writeln!(io::stdout().lock(), "{args}").unwrap_or_else(|e| fail(&format!("writing stdout: {e}")));
 }
 
 /// Only a missing file or directory is an absent input.
@@ -338,13 +336,10 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
         .collect();
     atoms.sort();
     atoms.dedup();
-    let mut cfg = AVec::new_in(alloc);
-    for (name, value) in &atoms {
-        cfg.push(match value {
-            Some(value) => CfgAtom::pair(name, value, alloc),
-            None => CfgAtom::flag(name, alloc),
-        });
-    }
+    let cfg = atoms.iter().map(|(name, value)| match value {
+        Some(value) => CfgAtom::pair(name, value, alloc),
+        None => CfgAtom::flag(name, alloc),
+    });
     (TargetDesc::new(triple, cfg, alloc), atoms)
 }
 
@@ -1309,8 +1304,13 @@ fn main() {
     let view = ToolchainView::open(manifest, id).unwrap_or_else(|e| fail(&format!("the manifest just written: {e}")));
     let pack_bytes = packs.values().map(|p| p.len()).try_fold(0usize, usize::checked_add)
         .unwrap_or_else(|| fail("sum of pack lengths exceeds usize"));
-    report!("toolchain     {id}");
-    report!("crates        {} ({} from library/, {} from the workspace)", crates.len(), keys.iter().filter(|k| k.0 == Origin::Library).count(), keys.iter().filter(|k| k.0 == Origin::Workspace).count());
+    report(format_args!("toolchain     {id}"));
+    report(format_args!(
+        "crates        {} ({} from library/, {} from the workspace)",
+        crates.len(),
+        keys.iter().filter(|k| k.0 == Origin::Library).count(),
+        keys.iter().filter(|k| k.0 == Origin::Workspace).count(),
+    ));
     // Read back from the record as written: what a reader of it sees.
     for triple in view.triples() {
         let units = view.units(triple).map_or(0, Iterator::count);
@@ -1321,7 +1321,11 @@ fn main() {
             .filter(|(name, _)| matches!(*name, "target_os" | "target_arch" | "panic"))
             .map(|(name, value)| format!("{name}={}", value.unwrap_or("")))
             .collect();
-        report!("target        {triple}: {units} units, {} cfg atoms ({})", view.cfg(triple).map_or(0, Iterator::count), cfg.join(" "));
+        report(format_args!(
+            "target        {triple}: {units} units, {} cfg atoms ({})",
+            view.cfg(triple).map_or(0, Iterator::count),
+            cfg.join(" "),
+        ));
     }
     // Round to tenths of a MiB, ties to even as in Rust's decimal formatting.
     let scaled = u128::try_from(pack_bytes).unwrap_or_else(|e| fail(&format!("pack size: {e}")))
@@ -1330,8 +1334,18 @@ fn main() {
     let remainder = scaled % 1_048_576;
     let round_up = remainder > 524_288 || (remainder == 524_288 && tenths % 2 == 1);
     let rounded = tenths.checked_add(u128::from(round_up)).unwrap_or_else(|| fail("rounded pack size exceeds u128"));
-    report!("packs         {} ({}.{} MiB), manifest {} bytes", packs.len(), rounded / 10, rounded % 10, manifest.len());
-    report!("time          {:.0} ms resolving, {:.0} ms in all", resolved.as_secs_f64() * 1e3, started.elapsed().as_secs_f64() * 1e3);
+    report(format_args!(
+        "packs         {} ({}.{} MiB), manifest {} bytes",
+        packs.len(),
+        rounded / 10,
+        rounded % 10,
+        manifest.len(),
+    ));
+    report(format_args!(
+        "time          {:.0} ms resolving, {:.0} ms in all",
+        resolved.as_secs_f64() * 1e3,
+        started.elapsed().as_secs_f64() * 1e3,
+    ));
 
     let pinned_path = under(&tree, "crates/blaze-toolchain/PINNED");
     if args.check {
@@ -1340,7 +1354,7 @@ fn main() {
         if blaze_hex::decode_lower_array::<32>(strip_pin_newline(&pinned)) != Ok(id.0) {
             fail(&format!("{} is not {id}: rerun toolchain_cut with \"check\": false and \"write_pin\": true", pinned_path.display()));
         }
-        report!("check         {} is the tree's toolchain", pinned_path.display());
+        report(format_args!("check         {} is the tree's toolchain", pinned_path.display()));
         return;
     }
     let shelf = directory_root(&args.shelf);
@@ -1356,13 +1370,13 @@ fn main() {
     let added = place(&shelf, &id.0, manifest);
     written = written.checked_add(usize::from(added)).unwrap_or_else(|| fail("shelf file count exceeds usize"));
     let existing = existing.checked_add(usize::from(!added)).unwrap_or_else(|| fail("shelf file count exceeds usize"));
-    report!("shelf         {}: {written} files written, {existing} already there", shelf.display());
+    report(format_args!("shelf         {}: {written} files written, {existing} already there", shelf.display()));
     if let Some(status) = cfront {
-        report!("cfront        {status}");
+        report(format_args!("cfront        {status}"));
     }
     if args.write_pin {
         publish_file(&pinned_path, format!("{id}\n").as_bytes(), false);
-        report!("pinned        {}", pinned_path.display());
+        report(format_args!("pinned        {}", pinned_path.display()));
     }
 }
 

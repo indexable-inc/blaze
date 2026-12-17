@@ -162,6 +162,7 @@ impl StateEquivalenceMap {
         let mut out = FixedVec::new();
         for entry in self.entries.as_slice() {
             if entry.minimized == Some(class) {
+                // At most one output per entry, both vectors bounded by MAX_GRAPH_STATES.
                 let _ = out.push(entry.original);
             }
         }

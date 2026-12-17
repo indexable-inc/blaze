@@ -649,7 +649,7 @@ fn header_line(config: &mut String, name: &str, value: &str) -> Result<(), Strin
 
 // Only curl's numeric write-out fields are safe to report. A server can echo signed headers.
 fn upload_result(bytes: &[u8], expected: u64) -> Result<(), String> {
-    let fields = std::str::from_utf8(bytes).map_err(|_| "invalid curl status".to_owned())?;
+    let fields = std::str::from_utf8(bytes).map_err(|e| format!("invalid curl status: {e}"))?;
     let (status, size) = fields.split_once(' ')
         .filter(|(code, size)| code.len() == 3 && digits(code) && digits(size))
         .ok_or_else(|| "invalid curl status".to_owned())?;

@@ -119,7 +119,9 @@ fn require_directory(path: &Path) -> Result<(), String> {
 }
 
 fn entry_name(entry: &fs::DirEntry) -> Result<String, String> {
-    let name = entry.file_name().into_string().map_err(|_| format!("non-UTF-8 path: {:?}", entry.path()))?;
+    let name = entry.file_name().into_string().map_err(|name| {
+        format!("non-UTF-8 path: {:?}, filename bytes: {:02x?}", entry.path(), name.as_encoded_bytes())
+    })?;
     if name.contains(['\\', ':']) || name.chars().any(char::is_control) {
         return Err(format!("unsupported archive or checksum name: {name:?}"));
     }
@@ -197,7 +199,7 @@ fn write_tar_header(
         let pax_bytes = pax.as_bytes();
         let base = name.rsplit('/').next().unwrap_or("entry");
         let short_name = format!("PaxHeaders.0/{}", truncate_utf8_bytes(base, 80));
-        let length = u64::try_from(pax_bytes.len()).map_err(|_| "PAX header too large")?;
+        let length = u64::try_from(pax_bytes.len()).map_err(|e| format!("PAX header too large: {e}"))?;
         write_raw_ustar_header(out, &short_name, 0o644, length, b'x', "")?;
         write_padded_payload(out, pax_bytes)?;
     }
@@ -244,11 +246,12 @@ fn write_raw_ustar_header(
 
 fn write_padded_payload(out: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     out.write_all(bytes).map_err(|e| format!("writing tar payload: {e}"))?;
-    write_padding(out, u64::try_from(bytes.len()).map_err(|_| "tar payload too large")?)
+    let size = u64::try_from(bytes.len()).map_err(|e| format!("tar payload too large: {e}"))?;
+    write_padding(out, size)
 }
 
 fn write_padding(out: &mut impl Write, size: u64) -> Result<(), String> {
-    let padding = usize::try_from((512 - size % 512) % 512).map_err(|_| "tar padding overflow")?;
+    let padding = usize::try_from((512 - size % 512) % 512).map_err(|e| format!("tar padding overflow: {e}"))?;
     let pad = [0u8; 512];
     out.write_all(pad.get(..padding).ok_or("invalid tar padding")?).map_err(|e| format!("writing tar padding: {e}"))
 }
@@ -318,7 +321,7 @@ fn walk_directory(
                 if let Some(writer) = out.as_deref_mut() {
                     // Never reopen the digest after using it for the output name.
                     let contents = format!("{digest}\n");
-                    let size = u64::try_from(contents.len()).map_err(|_| "DIGEST too large")?;
+                    let size = u64::try_from(contents.len()).map_err(|e| format!("DIGEST too large: {e}"))?;
                     write_tar_header(writer, &arc_path, 0o644, size, b'0', "")?;
                     write_padded_payload(writer, contents.as_bytes())?;
                 }

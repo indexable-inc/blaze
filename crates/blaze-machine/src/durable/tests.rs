@@ -36,10 +36,10 @@ impl DurableCodec for KvAnswer {
     }
 
     fn decode_durable(bytes: &[u8]) -> Result<Self, DurableError> {
-        if bytes.len() != 8 {
+        let Ok(value) = <[u8; 8]>::try_from(bytes) else {
             return Err(DurableError::CodecDecode { why: "KvAnswer must be 8 bytes" });
-        }
-        Ok(Self { value: u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]) })
+        };
+        Ok(Self { value: u64::from_le_bytes(value) })
     }
 }
 
@@ -72,23 +72,21 @@ impl DurableRequest for KvRequest {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct WorkflowMachine {
-    step: usize,
-    total_steps: usize,
+    step: u32,
+    total_steps: u32,
     acc: u64,
     seed: u64,
 }
 
 impl WorkflowMachine {
     fn new(total_steps: usize, seed: u64) -> Self {
+        let total_steps = u32::try_from(total_steps).expect("workflow steps fit the key domain");
         Self { step: 0, total_steps, acc: seed, seed }
     }
 
     fn next_req(&self) -> KvRequest {
-        let op = ((self.acc ^ (self.step as u64)) % 3) as u8;
-        let key = u32::try_from(self.step)
-            .expect("workflow step fits the key domain")
-            .wrapping_mul(17)
-            .wrapping_add(3);
+        let op = u8::try_from((self.acc ^ u64::from(self.step)) % 3).expect("op is in 0..3");
+        let key = self.step.wrapping_mul(17).wrapping_add(3);
         let arg = self.acc.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
         KvRequest { op, key, arg }
     }
@@ -101,8 +99,8 @@ impl DurableCodec for WorkflowMachine {
         if out.len() < 32 {
             return Err(DurableError::BufferTooSmall { needed: 32, available: out.len() });
         }
-        out[0..8].copy_from_slice(&(self.step as u64).to_le_bytes());
-        out[8..16].copy_from_slice(&(self.total_steps as u64).to_le_bytes());
+        out[0..8].copy_from_slice(&u64::from(self.step).to_le_bytes());
+        out[8..16].copy_from_slice(&u64::from(self.total_steps).to_le_bytes());
         out[16..24].copy_from_slice(&self.acc.to_le_bytes());
         out[24..32].copy_from_slice(&self.seed.to_le_bytes());
         Ok(32)
@@ -112,31 +110,18 @@ impl DurableCodec for WorkflowMachine {
         if bytes.len() != 32 {
             return Err(DurableError::CodecDecode { why: "WorkflowMachine snapshot must be 32 bytes" });
         }
-        let r = |off: usize| {
-            u64::from_le_bytes([
-                bytes[off],
-                bytes[off + 1],
-                bytes[off + 2],
-                bytes[off + 3],
-                bytes[off + 4],
-                bytes[off + 5],
-                bytes[off + 6],
-                bytes[off + 7],
-            ])
+        let mut fields = [[0u8; 8]; 4];
+        for (field, chunk) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
+            field.copy_from_slice(chunk);
+        }
+        let [step, total_steps, acc, seed] = fields.map(u64::from_le_bytes);
+        let (Ok(step), Ok(total_steps)) = (u32::try_from(step), u32::try_from(total_steps)) else {
+            return Err(DurableError::CodecDecode { why: "workflow steps exceed u32" });
         };
-        let step = usize::try_from(r(0))
-            .map_err(|_| DurableError::CodecDecode { why: "step exceeds usize" })?;
-        let total_steps = usize::try_from(r(8))
-            .map_err(|_| DurableError::CodecDecode { why: "total_steps exceeds usize" })?;
-        if step > total_steps || u32::try_from(total_steps).is_err() {
+        if step > total_steps {
             return Err(DurableError::CodecDecode { why: "invalid workflow step range" });
         }
-        Ok(Self {
-            step,
-            total_steps,
-            acc: r(16),
-            seed: r(24),
-        })
+        Ok(Self { step, total_steps, acc, seed })
     }
 }
 
@@ -199,10 +184,10 @@ impl Handler<KvRequest> for LiveKvHandler {
 #[test]
 fn durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run() {
     blaze_sim::check(Config::cases(128), |tape: &Tape| {
-        let total_steps = tape.int_in(1..=16, "total_steps") as usize;
+        let total_steps = tape.int_in(1usize..=16, "total_steps");
         let seed = tape.next_u64("seed");
         let salt = tape.next_u64("salt");
-        let hibernate_at = tape.int_in(0..=total_steps as i64, "hibernate_at") as usize;
+        let hibernate_at = tape.int_in(0..=total_steps, "hibernate_at");
 
         // 1. Oracle run: uninterrupted execution from start to finish.
         let mut oracle_live = LiveKvHandler { salt, calls: 0 };

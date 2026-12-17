@@ -93,7 +93,7 @@ fn buffer_ring_lease_acquire_return_and_planted_controls() {
             Err(LeaseError::RingEmpty) => {}
             Err(other) => panic!("expected RingEmpty, got {other:?}"),
             Ok(unexpected) => {
-                let _ = ring.release(unexpected.into_return());
+                assert_eq!(ring.release(unexpected.into_return()), Ok(()));
                 panic!("expected RingEmpty, acquired unexpected lease");
             }
         }

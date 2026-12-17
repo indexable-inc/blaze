@@ -126,6 +126,21 @@
         "crates/blaze-machine/src/myhill_nerode/verify.rs",
         "crates/blaze-machine/src/task_frame.rs"
       ]
+    },
+    {
+      "lane": "H367",
+      "severity": "P2",
+      "summary": "Handle fixed-capacity writes and remove nine numeric casts from machine tests",
+      "mechanism": "Handled five ignored production results by returning rejected script steps and propagating journal capacity errors. Asserted two previously ignored test results, checked snapshot decoding and used typed simulation draws. Documented why class_members always fits its output buffer.",
+      "files": [
+        "crates/blaze-machine/src/durable/journal.rs",
+        "crates/blaze-machine/src/durable/tests.rs",
+        "crates/blaze-machine/src/myhill_nerode/mod.rs",
+        "crates/blaze-machine/src/script.rs",
+        "crates/blaze-machine/src/tests/lease.rs",
+        "crates/blaze-machine/src/tests/task_frame.rs",
+        "crates/blaze-machine/src/tests/verified_race.rs"
+      ]
     }
   ],
   "open": [
@@ -147,6 +162,7 @@
     "Preserved #![no_std] and #![forbid(unsafe_code)] (zero unsafe blocks outside race.rs); removed let-chains, lint allowances, and finite-enum wildcards across all audited files (#3914, #3971, H209).",
     "TaskFrame cross-frame DMA completion (P0), BufferRing cross-ring lease identity (P1), ID exhaustion/slot-accounting panics, and DMA-busy Debug access are closed by construction while keeping TaskFrame::new const and LeasedBuf <= 12 bytes (#3914, H209).",
     "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs decomposed cleanly in H122 (#3971), with H209 tightening durable replay/checkpoint/hibernation, Buchi witness validation, Lean keyword escaping, and Script/drive edge cases; crates/blaze-machine/src/race.rs remains strictly untouched for HC12.",
-    "H338 reviewed all 14 in-scope production modules without compilation. Public declarations and tests are unchanged. Infallible TaskFrame methods retain DMA preconditions and one live-pair invariant panic. The HC12 race.rs exclusion remains open."
+    "H338 reviewed all 14 in-scope production modules without compilation. Public declarations and tests are unchanged. Infallible TaskFrame methods retain DMA preconditions and one live-pair invariant panic. The HC12 race.rs exclusion remains open.",
+    "H367 found no legacy allocator-storing vectors in scope and preserved all public signatures. The remaining class_members push emits at most one item per input with the same capacity bound. Static review only. No builds or tests ran, and race.rs remained excluded."
   ]
 }
