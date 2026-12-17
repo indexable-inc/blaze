@@ -7,7 +7,11 @@
 use core::fmt;
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed: Sized {
+        type Bytes: AsRef<[u8]> + for<'a> TryFrom<&'a [u8]>;
+        const DECODE: fn(Self::Bytes) -> Self;
+        const ENCODE: fn(Self) -> Self::Bytes;
+    }
 }
 
 /// Lossless error returned when a raw integer does not match any declared variant of an
@@ -46,42 +50,80 @@ pub trait DiscriminantInt:
     fn write_le(self, dst: &mut [u8]) -> Option<()>;
 }
 
-macro_rules! discriminant_int {
-    ($int:ty, $width:literal) => {
-        impl sealed::Sealed for $int {}
-
-        impl DiscriminantInt for $int {
-            const BYTE_SIZE: usize = $width;
-
-            #[inline]
-            fn to_diagnostic_i128(self) -> i128 {
-                i128::from(self)
-            }
-
-            #[inline]
-            fn read_le(bytes: &[u8]) -> Option<Self> {
-                let (&raw, _) = bytes.split_first_chunk::<$width>()?;
-                Some(Self::from_le_bytes(raw))
-            }
-
-            #[inline]
-            fn write_le(self, dst: &mut [u8]) -> Option<()> {
-                let slice = dst.get_mut(..$width)?;
-                slice.copy_from_slice(&self.to_le_bytes());
-                Some(())
-            }
-        }
-    };
+impl sealed::Sealed for u8 {
+    type Bytes = [u8; 1];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
 }
 
-discriminant_int!(u8, 1);
-discriminant_int!(u16, 2);
-discriminant_int!(u32, 4);
-discriminant_int!(u64, 8);
-discriminant_int!(i8, 1);
-discriminant_int!(i16, 2);
-discriminant_int!(i32, 4);
-discriminant_int!(i64, 8);
+impl sealed::Sealed for u16 {
+    type Bytes = [u8; 2];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
+}
+
+impl sealed::Sealed for u32 {
+    type Bytes = [u8; 4];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
+}
+
+impl sealed::Sealed for u64 {
+    type Bytes = [u8; 8];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
+}
+
+impl sealed::Sealed for i8 {
+    type Bytes = [u8; 1];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
+}
+
+impl sealed::Sealed for i16 {
+    type Bytes = [u8; 2];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
+}
+
+impl sealed::Sealed for i32 {
+    type Bytes = [u8; 4];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
+}
+
+impl sealed::Sealed for i64 {
+    type Bytes = [u8; 8];
+    const DECODE: fn(Self::Bytes) -> Self = Self::from_le_bytes;
+    const ENCODE: fn(Self) -> Self::Bytes = Self::to_le_bytes;
+}
+
+impl<T> DiscriminantInt for T
+where
+    T: sealed::Sealed + Copy + Ord + fmt::Display + fmt::Debug + Into<i128> + 'static,
+{
+    const BYTE_SIZE: usize = core::mem::size_of::<Self::Bytes>();
+
+    #[inline]
+    fn to_diagnostic_i128(self) -> i128 {
+        self.into()
+    }
+
+    #[inline]
+    fn read_le(bytes: &[u8]) -> Option<Self> {
+        let raw = bytes.get(..Self::BYTE_SIZE)?;
+        match Self::Bytes::try_from(raw) {
+            Ok(array) => Some(Self::DECODE(array)),
+            Err(_) => None,
+        }
+    }
+
+    #[inline]
+    fn write_le(self, dst: &mut [u8]) -> Option<()> {
+        dst.get_mut(..Self::BYTE_SIZE)?.copy_from_slice(Self::ENCODE(self).as_ref());
+        Some(())
+    }
+}
 
 /// Zero-`as`-cast integer-backed enum contract.
 pub trait EnumInt: Copy + Eq + 'static {

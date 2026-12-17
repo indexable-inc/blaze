@@ -324,17 +324,59 @@ pub trait EvalKey {
     }
 }
 
-macro_rules! int_keys {
-    ($($int:ty),+) => {$(
-        impl EvalKey for $int {
-            fn write_key(&self, into: &mut KeyWriter) {
-                into.bytes(&self.to_le_bytes());
-            }
-        }
-    )+};
+impl EvalKey for u16 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
 }
 
-int_keys!(u16, u32, u64, u128, i8, i16, i32, i64, i128);
+impl EvalKey for u32 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for u64 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for u128 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i8 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i16 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i32 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i64 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
+
+impl EvalKey for i128 {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.bytes(&self.to_le_bytes());
+    }
+}
 
 impl EvalKey for u8 {
     fn write_key(&self, into: &mut KeyWriter) {
@@ -433,26 +475,80 @@ impl EvalKey for Key {
     }
 }
 
-macro_rules! tuple_keys {
-    ($(($($head:ident $at:tt,)* ; $last:ident $last_at:tt))+) => {$(
-        impl<$($head: EvalKey,)* $last: EvalKey> EvalKey for ($($head,)* $last,) {
-            fn write_key(&self, into: &mut KeyWriter) {
-                $(self.$at.write_key(into);)*
-                into.last(&self.$last_at);
-            }
-        }
-    )+};
+impl<A: EvalKey> EvalKey for (A,) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        into.last(&self.0);
+    }
 }
 
-tuple_keys! {
-    (; A 0)
-    (A 0, ; B 1)
-    (A 0, B 1, ; C 2)
-    (A 0, B 1, C 2, ; D 3)
-    (A 0, B 1, C 2, D 3, ; E 4)
-    (A 0, B 1, C 2, D 3, E 4, ; F 5)
-    (A 0, B 1, C 2, D 3, E 4, F 5, ; G 6)
-    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, ; H 7)
+impl<A: EvalKey, B: EvalKey> EvalKey for (A, B) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        into.last(&self.1);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey> EvalKey for (A, B, C) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        into.last(&self.2);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey> EvalKey for (A, B, C, D) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        into.last(&self.3);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey> EvalKey for (A, B, C, D, E) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        into.last(&self.4);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey, F: EvalKey> EvalKey for (A, B, C, D, E, F) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        self.4.write_key(into);
+        into.last(&self.5);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey, F: EvalKey, G: EvalKey> EvalKey for (A, B, C, D, E, F, G) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        self.4.write_key(into);
+        self.5.write_key(into);
+        into.last(&self.6);
+    }
+}
+
+impl<A: EvalKey, B: EvalKey, C: EvalKey, D: EvalKey, E: EvalKey, F: EvalKey, G: EvalKey, H: EvalKey> EvalKey for (A, B, C, D, E, F, G, H) {
+    fn write_key(&self, into: &mut KeyWriter) {
+        self.0.write_key(into);
+        self.1.write_key(into);
+        self.2.write_key(into);
+        self.3.write_key(into);
+        self.4.write_key(into);
+        self.5.write_key(into);
+        self.6.write_key(into);
+        into.last(&self.7);
+    }
 }
 
 /// One call of a memo point: the point and the key of its arguments. What a [`Graph`] holds.

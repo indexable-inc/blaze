@@ -63,14 +63,18 @@ pub enum Shared {}
 /// `&T` read from one thread while another writes through its own `&T` is no data race.
 pub unsafe trait Racy: Sync {}
 
-macro_rules! racy {
-    ($($atomic:ty),*) => {$(
-        // SAFETY: an atomic.
-        unsafe impl Racy for $atomic {}
-    )*};
-}
-
-racy!(AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize);
+// SAFETY: each type consists solely of a single atomic value.
+unsafe impl Racy for AtomicBool {}
+unsafe impl Racy for AtomicU8 {}
+unsafe impl Racy for AtomicU16 {}
+unsafe impl Racy for AtomicU32 {}
+unsafe impl Racy for AtomicU64 {}
+unsafe impl Racy for AtomicUsize {}
+unsafe impl Racy for AtomicI8 {}
+unsafe impl Racy for AtomicI16 {}
+unsafe impl Racy for AtomicI32 {}
+unsafe impl Racy for AtomicI64 {}
+unsafe impl Racy for AtomicIsize {}
 
 // SAFETY: each element is `Racy`.
 unsafe impl<T: Racy, const N: usize> Racy for [T; N] {}

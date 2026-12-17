@@ -458,101 +458,108 @@ impl Escape {
     }
 }
 
-/// The table of what a host offers, one flag a root capability, and what is made from it.
-macro_rules! offers {
-    ($($(#[$doc:meta])* $name:ident,)*) => {
-        /// Which capabilities a host offers: a table fixed when the [`Io`] is made, never
-        /// discovered by an op failing halfway through (docs/plan/design/std.md, "When a
-                /// capability is missing"). One flag a root capability; a small `Copy` value.
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        pub struct Offers {
-            $($(#[$doc])* pub $name: bool,)*
-        }
-
-        impl Offers {
-            /// Every capability.
-            pub const ALL: Offers = Offers { $($name: true,)* };
-
-            /// None: a host that hands its program nothing but its context.
-            pub const NONE: Offers = Offers { $($name: false,)* };
-
-            /// Each capability's name, as its flag is called, in the order of
-            /// [`Offers::bits`].
-            pub const NAMES: &'static [&'static str] = &[$(stringify!($name),)*];
-
-            /// The table as bits, the capability at `at` of [`Offers::NAMES`] being bit `at`.
-            pub fn bits(self) -> u64 {
-                let flags = [$(self.$name,)*];
-                flags.iter().enumerate().fold(0, |bits, (at, on)| bits | (u64::from(*on) << at))
-            }
-
-            /// The table `bits` spell, as [`Offers::bits`] gives them; bits past the last
-            /// capability say nothing.
-            pub fn from_bits(bits: u64) -> Offers {
-                let mut flags = (0..u64::BITS).map(|at| bits & (1 << at) != 0);
-                Offers { $($name: flags.next().unwrap_or(false),)* }
-            }
-
-            /// Whether the capability called `name` is offered; `None` for a name that is no
-            /// capability's.
-            pub fn offers(self, name: &str) -> Option<bool> {
-                match name {
-                    $(stringify!($name) => Some(self.$name),)*
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-offers! {
-    fs,
-    net,
-    env,
-    args,
-    clock,
-    rng,
-    mem,
-    host,
+/// Capabilities fixed when the host creates an [`Io`]. Each flag names a root capability.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Offers {
+    pub fs: bool,
+    pub net: bool,
+    pub env: bool,
+    pub args: bool,
+    pub clock: bool,
+    pub rng: bool,
+    pub mem: bool,
+    pub host: bool,
     /// The terminal as a device ([`Io::term`]).
-    term,
+    pub term: bool,
     /// The keychain ([`Io::keys`]).
-    keys,
+    pub keys: bool,
     /// The machine's trust anchors ([`Io::roots`]).
-    roots,
-    locale,
-    user,
+    pub roots: bool,
+    pub locale: bool,
+    pub user: bool,
     /// Other processes ([`crate::host::Host::procs`]).
-    procs,
+    pub procs: bool,
     /// Executable memory and native modules ([`Io::code`]).
-    code,
-    windows,
-    automation,
-    opener,
-    power,
+    pub code: bool,
+    pub windows: bool,
+    pub automation: bool,
+    pub opener: bool,
+    pub power: bool,
     /// Sound, and playing it ([`Io::audio`]).
-    audio,
+    pub audio: bool,
     /// Recording sound ([`crate::audio::Audio::input`]).
-    audio_in,
-    camera,
-    screen,
-    location,
-    bluetooth,
-    usb,
-    serial,
-    clipboard,
-    notify,
+    pub audio_in: bool,
+    pub camera: bool,
+    pub screen: bool,
+    pub location: bool,
+    pub bluetooth: bool,
+    pub usb: bool,
+    pub serial: bool,
+    pub clipboard: bool,
+    pub notify: bool,
     /// Requests the host makes for the program ([`Io::http`]).
-    http,
+    pub http: bool,
     /// Streams the host carries for the program ([`Io::streams`]).
-    streams,
+    pub streams: bool,
     /// Standard output ([`Io::out`]).
-    out,
+    pub out: bool,
     /// Standard error ([`Io::err`]).
-    err,
+    pub err: bool,
 }
 
 impl Offers {
+    /// Every capability.
+    pub const ALL: Offers = Self::from_flags([true; Self::NAMES.len()]);
+
+    /// A host that hands its program nothing but its context.
+    pub const NONE: Offers = Self::from_flags([false; Self::NAMES.len()]);
+
+    /// Capability names in wire order. The first name denotes the low bit.
+    pub const NAMES: &'static [&'static str] = &[
+        "fs", "net", "env", "args", "clock", "rng", "mem", "host", "term", "keys", "roots", "locale", "user",
+        "procs", "code", "windows", "automation", "opener", "power", "audio", "audio_in", "camera", "screen",
+        "location", "bluetooth", "usb", "serial", "clipboard", "notify", "http", "streams", "out", "err",
+    ];
+
+    fn flags(self) -> [bool; Self::NAMES.len()] {
+        [
+            self.fs, self.net, self.env, self.args, self.clock, self.rng, self.mem, self.host, self.term,
+            self.keys, self.roots, self.locale, self.user, self.procs, self.code, self.windows, self.automation,
+            self.opener, self.power, self.audio, self.audio_in, self.camera, self.screen, self.location,
+            self.bluetooth, self.usb, self.serial, self.clipboard, self.notify, self.http, self.streams, self.out,
+            self.err,
+        ]
+    }
+
+    const fn from_flags(flags: [bool; Self::NAMES.len()]) -> Self {
+        let [
+            fs, net, env, args, clock, rng, mem, host, term, keys, roots, locale, user, procs, code, windows,
+            automation, opener, power, audio, audio_in, camera, screen, location, bluetooth, usb, serial,
+            clipboard, notify, http, streams, out, err,
+        ] = flags;
+        Self {
+            fs, net, env, args, clock, rng, mem, host, term, keys, roots, locale, user, procs, code, windows,
+            automation, opener, power, audio, audio_in, camera, screen, location, bluetooth, usb, serial,
+            clipboard, notify, http, streams, out, err,
+        }
+    }
+
+    /// One bit per capability in [`Offers::NAMES`] order.
+    pub fn bits(self) -> u64 {
+        self.flags().iter().enumerate().fold(0, |bits, (at, on)| bits | (u64::from(*on) << at))
+    }
+
+    /// Decode [`Offers::bits`], ignoring bits past the last capability.
+    pub fn from_bits(bits: u64) -> Offers {
+        Self::from_flags(core::array::from_fn(|at| bits & (1 << at) != 0))
+    }
+
+    /// Whether the host offers `name`, or `None` for an unknown capability.
+    pub fn offers(self, name: &str) -> Option<bool> {
+        let at = Self::NAMES.iter().position(|&candidate| candidate == name)?;
+        self.flags().get(at).copied()
+    }
+
     /// What a native world can offer today: the capabilities blaze-core has effects for. The
     /// rest (see the module's doc) have a simulated provider only.
     pub const NATIVE: Offers = Offers {
@@ -992,29 +999,11 @@ impl World {
     }
 }
 
-macro_rules! require_capability {
-    ($get:ident, $need:ident, $ty:ident) => {
-        pub fn $need(&self) -> Result<$ty, Missing> {
-            self.$get().ok_or(Missing { capability: stringify!($get) })
-        }
-    };
-}
-
-// A simple capability wraps an Io handle only when its matching offer is present.
-macro_rules! io_capabilities {
-    ($($(#[$doc:meta])* $get:ident, $need:ident, $ty:ident;)*) => {
-        $(
-            $(#[$doc])*
-            pub fn $get(&self) -> Option<$ty> {
-                self.offered(|it| it.$get).then(|| $ty::new(self.clone()))
-            }
-
-            require_capability!($get, $need, $ty);
-        )*
-    };
-}
-
 impl Io {
+    fn capability<T>(&self, offered: fn(&Offers) -> bool, make: fn(Io) -> T) -> Option<T> {
+        self.offered(offered).then(|| make(self.clone()))
+    }
+
     /// The bounds this world was made with.
     #[blaze::nopanic]
     #[blaze::noalloc]
@@ -1075,7 +1064,7 @@ impl Io {
 
     /// The file tree, if the host offers one.
     pub fn fs(&self) -> Option<Fs> {
-        self.offered(|it| it.fs).then(|| Fs::new(self.clone()))
+        self.capability(|it| it.fs, Fs::new)
     }
 
     /// The file tree, which `main` requires: [`Missing`] names it when the host has none.
@@ -1083,9 +1072,13 @@ impl Io {
         self.fs().ok_or(Missing { capability: "fs" })
     }
 
-    io_capabilities! {
-        /// The driver's clock, if the host offers one.
-        clock, need_clock, Clock;
+    /// The driver's clock, if the host offers one.
+    pub fn clock(&self) -> Option<Clock> {
+        self.capability(|it| it.clock, Clock::new)
+    }
+
+    pub fn need_clock(&self) -> Result<Clock, Missing> {
+        self.clock().ok_or(Missing { capability: "clock" })
     }
 
     /// A generator of its own, forked from the world's: seeded in the simulation. `None` when
@@ -1122,7 +1115,9 @@ impl Io {
         }
     }
 
-    require_capability!(rng, need_rng, Rng);
+    pub fn need_rng(&self) -> Result<Rng, Missing> {
+        self.rng().ok_or(Missing { capability: "rng" })
+    }
 
     /// Every variable of the world's environment, if the host offers it; narrow it with
     /// [`Env::only`].
@@ -1138,7 +1133,9 @@ impl Io {
         })
     }
 
-    require_capability!(env, need_env, Env);
+    pub fn need_env(&self) -> Result<Env, Missing> {
+        self.env().ok_or(Missing { capability: "env" })
+    }
 
     /// The command line, if the host hands one over.
     pub fn args(&self) -> Option<Args> {
@@ -1153,13 +1150,26 @@ impl Io {
         })
     }
 
-    require_capability!(args, need_args, Args);
+    pub fn need_args(&self) -> Result<Args, Missing> {
+        self.args().ok_or(Missing { capability: "args" })
+    }
 
-    io_capabilities! {
-        /// The host's facts and its exit, if it offers them.
-        host, need_host, Host;
-        /// Named arenas against the memory budget, if the host offers them.
-        mem, need_mem, Mem;
+    /// The host's facts and its exit, if it offers them.
+    pub fn host(&self) -> Option<Host> {
+        self.capability(|it| it.host, Host::new)
+    }
+
+    pub fn need_host(&self) -> Result<Host, Missing> {
+        self.host().ok_or(Missing { capability: "host" })
+    }
+
+    /// Named arenas against the memory budget, if the host offers them.
+    pub fn mem(&self) -> Option<Mem> {
+        self.capability(|it| it.mem, Mem::new)
+    }
+
+    pub fn need_mem(&self) -> Result<Mem, Missing> {
+        self.mem().ok_or(Missing { capability: "mem" })
     }
 
     /// Standard output, if the host offers it.
@@ -1317,9 +1327,13 @@ impl Io {
         *ttys[at].get_or_insert_with(|| driver.tty(stream))
     }
 
-    io_capabilities! {
-        /// Sockets, if the host offers them (a wasm worker does not).
-        net, need_net, Net;
+    /// Sockets, if the host offers them (a wasm worker does not).
+    pub fn net(&self) -> Option<Net> {
+        self.capability(|it| it.net, Net::new)
+    }
+
+    pub fn need_net(&self) -> Result<Net, Missing> {
+        self.net().ok_or(Missing { capability: "net" })
     }
 
     /// The graphics device, if this world has one: a native macOS world does; the simulation
@@ -1335,11 +1349,22 @@ impl Io {
         self.gpu().ok_or(Missing { capability: "gpu" })
     }
 
-    io_capabilities! {
-        /// The terminal as a device, if the host offers one (the simulation does).
-        term, need_term, Term;
-        /// The keychain, if the host offers one (the simulation does).
-        keys, need_keys, Keys;
+    /// The terminal as a device, if the host offers one (the simulation does).
+    pub fn term(&self) -> Option<Term> {
+        self.capability(|it| it.term, Term::new)
+    }
+
+    pub fn need_term(&self) -> Result<Term, Missing> {
+        self.term().ok_or(Missing { capability: "term" })
+    }
+
+    /// The keychain, if the host offers one (the simulation does).
+    pub fn keys(&self) -> Option<Keys> {
+        self.capability(|it| it.keys, Keys::new)
+    }
+
+    pub fn need_keys(&self) -> Result<Keys, Missing> {
+        self.keys().ok_or(Missing { capability: "keys" })
     }
 
     /// The machine's trust anchors, if the host offers them (the simulation does); narrow
@@ -1353,7 +1378,9 @@ impl Io {
         Some(Roots::new(anchors, self.plant()))
     }
 
-    require_capability!(roots, need_roots, Roots);
+    pub fn need_roots(&self) -> Result<Roots, Missing> {
+        self.roots().ok_or(Missing { capability: "roots" })
+    }
 
     /// The machine's locale, as data, if the host offers it (the simulation does).
     pub fn locale(&self) -> Option<Locale> {
@@ -1364,7 +1391,9 @@ impl Io {
         self.script(|host| host.locale.clone())
     }
 
-    require_capability!(locale, need_locale, Locale);
+    pub fn need_locale(&self) -> Result<Locale, Missing> {
+        self.locale().ok_or(Missing { capability: "locale" })
+    }
 
     /// Who is running, if the host says (the simulation does).
     pub fn user(&self) -> Option<User> {
@@ -1376,37 +1405,134 @@ impl Io {
         Some(User::new(self.clone(), facts))
     }
 
-    require_capability!(user, need_user, User);
+    pub fn need_user(&self) -> Result<User, Missing> {
+        self.user().ok_or(Missing { capability: "user" })
+    }
 
-    io_capabilities! {
-        /// Making memory executable and loading native code, if the host offers it (the simulation does).
-        code, need_code, Code;
-        /// The program's windows, if the host offers them (the simulation does).
-        windows, need_windows, Window;
-        /// Driving other applications, if the host offers it (the simulation does).
-        automation, need_automation, Automation;
-        /// The user's default applications, if the host offers them (the simulation does).
-        opener, need_opener, Opener;
-        /// The machine's power, if the host offers it (the simulation does).
-        power, need_power, Power;
-        /// Sound, if the host offers it (the simulation does): playing, and recording where that is offered too.
-        audio, need_audio, Audio;
-        /// Cameras, if the host offers them (the simulation does).
-        camera, need_camera, Camera;
-        /// The screen's contents, if the host offers them (the simulation does).
-        screen, need_screen, Screen;
-        /// Where the machine is, if the host says (the simulation does).
-        location, need_location, Location;
-        /// Bluetooth, if the host offers it (the simulation does).
-        bluetooth, need_bluetooth, Bluetooth;
-        /// USB devices, if the host offers them (the simulation does).
-        usb, need_usb, Usb;
-        /// Serial ports, if the host offers them (the simulation does).
-        serial, need_serial, Serial;
-        /// The clipboard, if the host offers it (the simulation does).
-        clipboard, need_clipboard, Clipboard;
-        /// Notifications, if the host offers them (the simulation does).
-        notify, need_notify, Notify;
+    /// Making memory executable and loading native code, if the host offers it (the simulation does).
+    pub fn code(&self) -> Option<Code> {
+        self.capability(|it| it.code, Code::new)
+    }
+
+    pub fn need_code(&self) -> Result<Code, Missing> {
+        self.code().ok_or(Missing { capability: "code" })
+    }
+
+    /// The program's windows, if the host offers them (the simulation does).
+    pub fn windows(&self) -> Option<Window> {
+        self.capability(|it| it.windows, Window::new)
+    }
+
+    pub fn need_windows(&self) -> Result<Window, Missing> {
+        self.windows().ok_or(Missing { capability: "windows" })
+    }
+
+    /// Driving other applications, if the host offers it (the simulation does).
+    pub fn automation(&self) -> Option<Automation> {
+        self.capability(|it| it.automation, Automation::new)
+    }
+
+    pub fn need_automation(&self) -> Result<Automation, Missing> {
+        self.automation().ok_or(Missing { capability: "automation" })
+    }
+
+    /// The user's default applications, if the host offers them (the simulation does).
+    pub fn opener(&self) -> Option<Opener> {
+        self.capability(|it| it.opener, Opener::new)
+    }
+
+    pub fn need_opener(&self) -> Result<Opener, Missing> {
+        self.opener().ok_or(Missing { capability: "opener" })
+    }
+
+    /// The machine's power, if the host offers it (the simulation does).
+    pub fn power(&self) -> Option<Power> {
+        self.capability(|it| it.power, Power::new)
+    }
+
+    pub fn need_power(&self) -> Result<Power, Missing> {
+        self.power().ok_or(Missing { capability: "power" })
+    }
+
+    /// Sound, if the host offers it (the simulation does): playing, and recording where that is offered too.
+    pub fn audio(&self) -> Option<Audio> {
+        self.capability(|it| it.audio, Audio::new)
+    }
+
+    pub fn need_audio(&self) -> Result<Audio, Missing> {
+        self.audio().ok_or(Missing { capability: "audio" })
+    }
+
+    /// Cameras, if the host offers them (the simulation does).
+    pub fn camera(&self) -> Option<Camera> {
+        self.capability(|it| it.camera, Camera::new)
+    }
+
+    pub fn need_camera(&self) -> Result<Camera, Missing> {
+        self.camera().ok_or(Missing { capability: "camera" })
+    }
+
+    /// The screen's contents, if the host offers them (the simulation does).
+    pub fn screen(&self) -> Option<Screen> {
+        self.capability(|it| it.screen, Screen::new)
+    }
+
+    pub fn need_screen(&self) -> Result<Screen, Missing> {
+        self.screen().ok_or(Missing { capability: "screen" })
+    }
+
+    /// Where the machine is, if the host says (the simulation does).
+    pub fn location(&self) -> Option<Location> {
+        self.capability(|it| it.location, Location::new)
+    }
+
+    pub fn need_location(&self) -> Result<Location, Missing> {
+        self.location().ok_or(Missing { capability: "location" })
+    }
+
+    /// Bluetooth, if the host offers it (the simulation does).
+    pub fn bluetooth(&self) -> Option<Bluetooth> {
+        self.capability(|it| it.bluetooth, Bluetooth::new)
+    }
+
+    pub fn need_bluetooth(&self) -> Result<Bluetooth, Missing> {
+        self.bluetooth().ok_or(Missing { capability: "bluetooth" })
+    }
+
+    /// USB devices, if the host offers them (the simulation does).
+    pub fn usb(&self) -> Option<Usb> {
+        self.capability(|it| it.usb, Usb::new)
+    }
+
+    pub fn need_usb(&self) -> Result<Usb, Missing> {
+        self.usb().ok_or(Missing { capability: "usb" })
+    }
+
+    /// Serial ports, if the host offers them (the simulation does).
+    pub fn serial(&self) -> Option<Serial> {
+        self.capability(|it| it.serial, Serial::new)
+    }
+
+    pub fn need_serial(&self) -> Result<Serial, Missing> {
+        self.serial().ok_or(Missing { capability: "serial" })
+    }
+
+    /// The clipboard, if the host offers it (the simulation does).
+    pub fn clipboard(&self) -> Option<Clipboard> {
+        self.capability(|it| it.clipboard, Clipboard::new)
+    }
+
+    pub fn need_clipboard(&self) -> Result<Clipboard, Missing> {
+        self.clipboard().ok_or(Missing { capability: "clipboard" })
+    }
+
+    /// Notifications, if the host offers them (the simulation does).
+    pub fn notify(&self) -> Option<Notify> {
+        self.capability(|it| it.notify, Notify::new)
+    }
+
+    pub fn need_notify(&self) -> Result<Notify, Missing> {
+        self.notify().ok_or(Missing { capability: "notify" })
     }
 
     /// Requests the host makes for the program, if it offers that (a wasm worker's `fetch`;
@@ -1428,7 +1554,9 @@ impl Io {
         self.offered(|it| it.streams).then(|| Streams::host(self.clone()))
     }
 
-    require_capability!(streams, need_streams, Streams);
+    pub fn need_streams(&self) -> Result<Streams, Missing> {
+        self.streams().ok_or(Missing { capability: "streams" })
+    }
 
     /// `f` on the simulated host, for a test to script what its devices will say and read
     /// what was done to them, and for the capabilities it answers; `None` in a real world,

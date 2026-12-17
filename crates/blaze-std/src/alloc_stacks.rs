@@ -924,42 +924,26 @@ impl<'a, O: OversizePolicy> Provide<'a, Alloc<'a>> for SizeClassAlloc<'_, O> {
     }
 }
 
-// Keep each allocator's placement and growth rules in allocate and grow.
-macro_rules! zeroed_methods {
-    () => {
-        #[inline]
-        fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            let block = self.allocate(layout)?;
-            if block.len() > 0 {
-                // SAFETY: allocate grants exclusive access to the entire returned block,
-                // including any excess capacity reported by an oversize policy.
-                unsafe { block.cast::<u8>().write_bytes(0, block.len()) };
-            }
-            Ok(block)
-        }
-
-        #[inline]
-        unsafe fn grow_zeroed(
-            &self,
-            ptr: NonNull<u8>,
-            old_layout: Layout,
-            new_layout: Layout,
-        ) -> Result<NonNull<[u8]>, AllocError> {
-            if old_layout.size() == 0 {
-                return self.allocate_zeroed(new_layout);
-            }
-            // SAFETY: caller's contract for `grow_zeroed` matches `grow`.
-            let block = unsafe { self.grow(ptr, old_layout, new_layout) }?;
-            let extra = block.len() - old_layout.size();
-            if extra > 0 {
-                // SAFETY: `old_layout.size() <= new_layout.size() <= block.len()`.
-                let tail = unsafe { block.cast::<u8>().add(old_layout.size()) };
-                // SAFETY: `[old_layout.size(), block.len())` is exclusively owned inside `block`.
-                unsafe { tail.write_bytes(0, extra) };
-            }
-            Ok(block)
-        }
-    };
+// Allocator::allocate_zeroed already clears the whole returned block. For growth,
+// keep each stack's in-place optimizations and clear only the newly exposed tail.
+//
+// SAFETY: the caller must uphold Allocator::grow's contract for this allocator.
+#[inline]
+#[expect(unsafe_code, reason = "zeroing the newly granted bytes of a grown block")]
+unsafe fn grow_and_zero(
+    alloc: &impl Allocator,
+    ptr: NonNull<u8>,
+    old: Layout,
+    new: Layout,
+) -> Result<NonNull<[u8]>, AllocError> {
+    // SAFETY: the caller supplies a live allocation and compatible layouts.
+    let block = unsafe { alloc.grow(ptr, old, new) }?;
+    let extra = block.len() - old.size();
+    if extra != 0 {
+        // SAFETY: old.size() <= new.size() <= block.len(), and the block is exclusive.
+        unsafe { block.cast::<u8>().add(old.size()).write_bytes(0, extra) };
+    }
+    Ok(block)
 }
 
 // SAFETY: every returned block is disjoint from all other live blocks, aligned to at least
@@ -991,7 +975,11 @@ unsafe impl<O: OversizePolicy> Allocator for SizeClassAlloc<'_, O> {
         }
     }
 
-    zeroed_methods!();
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: grow_zeroed and grow have the same preconditions.
+        unsafe { grow_and_zero(self, ptr, old, new) }
+    }
 
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
@@ -1381,32 +1369,26 @@ unsafe impl BumpAlloc for DualStackAlloc<'_> {}
 
 // Most stacks lend handles for the receiver borrow. DualOutput lends for its
 // underlying stack's lifetime, independently of the borrow of the Copy handle.
-macro_rules! provide_stack {
-    ([$($generics:tt)*] $ty:ty, $borrow:lifetime => $handle:lifetime) => {
-        impl<$($generics)*> Provide<$borrow, Alloc<$handle>> for $ty {
-            #[inline(always)]
-            fn provide(&$borrow self) -> Alloc<$handle> {
-                self.alloc()
-            }
-        }
-
-        impl<$($generics)*> Provide<$borrow, Bump<$handle>> for $ty {
-            #[inline(always)]
-            fn provide(&$borrow self) -> Bump<$handle> {
-                self.bump()
-            }
-        }
-
-        impl<$($generics)*> Provide<$borrow, FrameArena<$handle>> for $ty {
-            #[inline(always)]
-            fn provide(&$borrow self) -> FrameArena<$handle> {
-                self.arena()
-            }
-        }
-    };
+impl<'a> Provide<'a, Alloc<'a>> for DualStackAlloc<'_> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'a> {
+        self.alloc()
+    }
 }
 
-provide_stack!(['a] DualStackAlloc<'_>, 'a => 'a);
+impl<'a> Provide<'a, Bump<'a>> for DualStackAlloc<'_> {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'a> {
+        self.bump()
+    }
+}
+
+impl<'a> Provide<'a, FrameArena<'a>> for DualStackAlloc<'_> {
+    #[inline(always)]
+    fn provide(&'a self) -> FrameArena<'a> {
+        self.arena()
+    }
+}
 
 // SAFETY: allocates disjoint aligned blocks on the bottom upward output stack guarded against
 // collision with `scratch_cursor`. `deallocate`/`grow`/`shrink` operate in place only on the
@@ -1421,7 +1403,11 @@ unsafe impl Allocator for DualStackAlloc<'_> {
         self.alloc_output_raw(layout)
     }
 
-    zeroed_methods!();
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: grow_zeroed and grow have the same preconditions.
+        unsafe { grow_and_zero(self, ptr, old, new) }
+    }
 
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
@@ -1580,7 +1566,26 @@ impl fmt::Debug for DualOutput<'_, '_> {
     }
 }
 
-provide_stack!(['p, 'a, 'buf] DualOutput<'a, 'buf>, 'p => 'a);
+impl<'p, 'a, 'buf> Provide<'p, Alloc<'a>> for DualOutput<'a, 'buf> {
+    #[inline(always)]
+    fn provide(&'p self) -> Alloc<'a> {
+        self.alloc()
+    }
+}
+
+impl<'p, 'a, 'buf> Provide<'p, Bump<'a>> for DualOutput<'a, 'buf> {
+    #[inline(always)]
+    fn provide(&'p self) -> Bump<'a> {
+        self.bump()
+    }
+}
+
+impl<'p, 'a, 'buf> Provide<'p, FrameArena<'a>> for DualOutput<'a, 'buf> {
+    #[inline(always)]
+    fn provide(&'p self) -> FrameArena<'a> {
+        self.arena()
+    }
+}
 
 // SAFETY: forwards directly to `self.alloc`'s bottom output stack, preserving all `Allocator` invariants.
 #[expect(unsafe_code, reason = "forwarding `core::alloc::Allocator` to `DualStackAlloc`'s output stack")]
@@ -1752,7 +1757,26 @@ unsafe impl Headed for DualScratch<'_, '_> {}
 #[expect(unsafe_code, reason = "`DualScratch` satisfies `BumpAlloc` scoped bulk-reclaim contract")]
 unsafe impl BumpAlloc for DualScratch<'_, '_> {}
 
-provide_stack!(['a] DualScratch<'_, '_>, 'a => 'a);
+impl<'a> Provide<'a, Alloc<'a>> for DualScratch<'_, '_> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'a> {
+        self.alloc()
+    }
+}
+
+impl<'a> Provide<'a, Bump<'a>> for DualScratch<'_, '_> {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'a> {
+        self.bump()
+    }
+}
+
+impl<'a> Provide<'a, FrameArena<'a>> for DualScratch<'_, '_> {
+    #[inline(always)]
+    fn provide(&'a self) -> FrameArena<'a> {
+        self.arena()
+    }
+}
 
 // SAFETY: allocates disjoint aligned blocks downward from `scratch_cursor` while enforcing
 // `start >= out_cursor` and active `scope_depth`; never overlaps output or outer scratch blocks.
@@ -1766,7 +1790,11 @@ unsafe impl Allocator for DualScratch<'_, '_> {
         self.alloc.alloc_scratch_raw(self.scope_depth, layout)
     }
 
-    zeroed_methods!();
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: grow_zeroed and grow have the same preconditions.
+        unsafe { grow_and_zero(self, ptr, old, new) }
+    }
 
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
@@ -2498,7 +2526,26 @@ unsafe impl<D: VirtualPageDriver> Headed for VirtualStackAlloc<D> {}
 #[expect(unsafe_code, reason = "`VirtualStackAlloc` satisfies `BumpAlloc` bulk-reclaim contract")]
 unsafe impl<D: VirtualPageDriver> BumpAlloc for VirtualStackAlloc<D> {}
 
-provide_stack!(['a, D: VirtualPageDriver] VirtualStackAlloc<D>, 'a => 'a);
+impl<'a, D: VirtualPageDriver> Provide<'a, Alloc<'a>> for VirtualStackAlloc<D> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'a> {
+        self.alloc()
+    }
+}
+
+impl<'a, D: VirtualPageDriver> Provide<'a, Bump<'a>> for VirtualStackAlloc<D> {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'a> {
+        self.bump()
+    }
+}
+
+impl<'a, D: VirtualPageDriver> Provide<'a, FrameArena<'a>> for VirtualStackAlloc<D> {
+    #[inline(always)]
+    fn provide(&'a self) -> FrameArena<'a> {
+        self.arena()
+    }
+}
 
 // SAFETY: allocates contiguous aligned blocks from `driver.base()` after committing pages via
 // `driver.commit_to(end)`. Top-block `grow`/`grow_zeroed` extends in place by committing more
@@ -2513,7 +2560,11 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
         self.alloc_raw(layout)
     }
 
-    zeroed_methods!();
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: grow_zeroed and grow have the same preconditions.
+        unsafe { grow_and_zero(self, ptr, old, new) }
+    }
 
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {

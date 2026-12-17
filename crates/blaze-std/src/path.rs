@@ -54,7 +54,7 @@ impl PathWhy {
     }
 }
 
-/// Only the first five bytes can matter. The caller counts the stem up to the
+/// Only the first seven bytes can matter. The caller counts the stem up to the
 /// first dot, omitting spaces immediately before it.
 #[blaze::pure]
 const fn device_stem(part: &[u8], len: usize) -> bool {
@@ -64,6 +64,13 @@ const fn device_stem(part: &[u8], len: usize) -> bool {
     let prefix = (a.to_ascii_uppercase(), b.to_ascii_uppercase(), c.to_ascii_uppercase());
     if len == 3 {
         return matches!(prefix, (b'C', b'O', b'N') | (b'P', b'R', b'N') | (b'A', b'U', b'X') | (b'N', b'U', b'L'));
+    }
+    if matches!(prefix, (b'C', b'O', b'N')) {
+        return matches!(
+            (len, part),
+            (6, [_, _, _, b'I' | b'i', b'N' | b'n', b'$', ..])
+            | (7, [_, _, _, b'O' | b'o', b'U' | b'u', b'T' | b't', b'$', ..])
+        );
     }
     // Windows also recognizes the superscript digits ¹, ² and ³.
     matches!(prefix, (b'C', b'O', b'M') | (b'L', b'P', b'T'))
@@ -99,7 +106,8 @@ pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -
             }
             rest = tail;
             if portable {
-                if byte < 0x20 || byte == 0x7f {
+                // C1 controls U+0080..=U+009F have a two-byte UTF-8 encoding.
+                if byte < 0x20 || byte == 0x7f || (byte == 0xc2 && matches!(tail, [0x80..=0x9f, ..])) {
                     return Err(SafeRelPathError::Control);
                 }
                 if byte == b':' {
@@ -167,6 +175,10 @@ pub const fn check_literal(raw: &str) {
 
 /// A [`Path`] from a string literal, checked as the crate compiles: `path!("data/log")`. A bad
 /// literal (`path!("../x")`) is a compile error saying why.
+///
+/// Prefer the macro-free `const fn` [`SafeRelPath::const_parse`] (with [`Path::from_safe`]).
+/// Retained temporarily for external callers in `blaze-proc-macro`, `blaze-ctx`, `blaze-cli`,
+/// and `blaze-consteval` until migrated in the cross-crate cleanup pass.
 #[macro_export]
 macro_rules! path {
     ($raw:literal) => {{
@@ -184,6 +196,15 @@ impl SafeRelPath<'_> {
 }
 
 impl Path {
+    /// Converts a compile-time- or runtime-validated [`SafeRelPath`] into an owned [`Path`]
+    /// without re-running lexical validation.
+    #[blaze::pure(trusted = "blaze_core::FileName::new only allocates an immutable name for a pre-validated relative path")]
+    #[blaze::nonblocking(trusted = "blaze_core::FileName::new never blocks")]
+    pub fn from_safe(path: SafeRelPath<'_>) -> Path {
+        let name = FileName::new(path.as_str()).expect("a SafeRelPath is a valid relative FileName");
+        Path(name)
+    }
+
     #[blaze::pure(trusted = "blaze_core::FileName::new only validates UTF-8 bytes and allocates; never blocks, suspends, or mutates ambient state")]
     #[blaze::nonblocking(trusted = "blaze_core::FileName::new never blocks")]
     pub fn new(raw: &str) -> Result<Path, PathError> {

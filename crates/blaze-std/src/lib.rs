@@ -258,6 +258,8 @@ pub mod reflect;
     reason = "`Flat` is an `unsafe` property trait: its plain blanket impl and its derived one, each with its SAFETY"
 )]
 pub mod flat;
+/// Macro-free formatting to text, byte sinks and output streams.
+pub mod fmt;
 /// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
 pub mod frame;
 pub mod fs;
@@ -1141,13 +1143,18 @@ pub mod prelude {
 #[cfg(test)]
 mod tests;
 
-use core::{fmt, time::Duration};
+use core::fmt as core_fmt;
+use core::time::Duration;
 
 pub use crate::{
     clock::Clock,
     cx::Cx,
-    env::VarName,
+    env::{EnvVar, VarName},
     eval::Eval,
+    fmt::{
+        ByteSink, DebugVal, FmtArg, FmtArgs, FmtArity, FmtError, FmtInput, FmtSpec, FmtSpecError,
+        PlaceholderKind, PrintError, dbg, format, format_to, format_to_bytes, print, println, validate_fmt,
+    },
     io::{Io, Missing, Offers},
     net::HostPort,
     path::Path,
@@ -1184,8 +1191,8 @@ pub enum Stopped {
     Stalled { span: &'static str, polls: u32 },
 }
 
-impl fmt::Display for Stopped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl core_fmt::Display for Stopped {
+    fn fmt(&self, f: &mut core_fmt::Formatter<'_>) -> core_fmt::Result {
         match self {
             Stopped::Deadline { span, at } => {
                 write!(f, "{span}: its deadline ({at:?} on the driver's clock) passed first")

@@ -86,6 +86,35 @@ fn every_entry_shape_and_outcome_runs() {
     assert_eq!(said, "inner");
 }
 
+#[test]
+fn exit_preserves_every_status_byte_without_writing() {
+    let mut said = String::from("prior");
+    for code in u8::MIN..=u8::MAX {
+        let exit = Exit(Status(code));
+        assert_eq!(exit.status(&mut said), Status(code));
+        assert_eq!(Ok::<_, Error>(exit).status(&mut said), Status(code));
+        assert_eq!(Status(code).output_failed(), if code == 0 { Status::FAILED } else { Status(code) });
+    }
+    assert_eq!(said, "prior");
+    assert_eq!(Err::<Exit, _>("failed").status(&mut said), Status::FAILED);
+    assert_eq!(said, "priorfailed");
+}
+
+#[test]
+fn grantless_main_passes_exit_through_launcher_and_hosted_finish() {
+    static MANIFEST: crate::grant::Manifest = crate::grant::Manifest::new(&[]);
+    fn rooted(_cx: &Cx) -> Exit {
+        Exit(Status(u8::MAX))
+    }
+    let io = Io::sim(10);
+    let mut said = String::new();
+    let status = crate::entry::launch_in(&MANIFEST, None, io.clone(), &mut said, crate::launch_body!(rooted;));
+    assert_eq!(status, Status(u8::MAX));
+    assert_eq!(crate::guest::finish(&io, Exit(status)), status);
+    assert_eq!(said, "");
+    assert_eq!(written_err(&io), "");
+}
+
 /// A write under a context that stopped writes nothing and says why.
 #[test]
 fn a_write_under_a_stopped_context_writes_nothing() {

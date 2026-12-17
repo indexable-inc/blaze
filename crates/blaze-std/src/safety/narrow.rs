@@ -1,7 +1,7 @@
 //! Fixed-target conveniences for the integer conversions in [`crate::int`].
 #![forbid(unsafe_code)]
 
-use crate::int::{Cast, Narrowed};
+use crate::int::{Narrow, Narrowed, Saturate, Truncate};
 
 /// Choose explicitly how to handle high bits when narrowing a `u64` or `usize`.
 pub trait IntNarrowExt: Copy {
@@ -25,39 +25,39 @@ fn exact<T>(value: Result<T, Narrowed>) -> Option<T> {
     }
 }
 
-macro_rules! int_narrow {
-    ($source:ty) => {
-        impl IntNarrowExt for $source {
-            #[blaze::pure]
-            fn try_u32(self) -> Option<u32> {
-                exact(Cast::<$source, u32>::narrow(self))
-            }
+// Limit the shared implementation to the two original sources. Other integer
+// types also support these conversions but have different signedness or width.
+trait Source: Narrow<u32> + Narrow<u16> + Narrow<u8> + Truncate<u32> + Saturate<u32> {}
 
-            #[blaze::pure]
-            fn try_u16(self) -> Option<u16> {
-                exact(Cast::<$source, u16>::narrow(self))
-            }
+impl Source for u64 {}
+impl Source for usize {}
 
-            #[blaze::pure]
-            fn try_u8(self) -> Option<u8> {
-                exact(Cast::<$source, u8>::narrow(self))
-            }
+impl<T: Source> IntNarrowExt for T {
+    #[blaze::pure]
+    fn try_u32(self) -> Option<u32> {
+        exact(Narrow::<u32>::narrowed(self))
+    }
 
-            #[blaze::pure]
-            fn trunc_u32(self) -> u32 {
-                Cast::<$source, u32>::truncate(self)
-            }
+    #[blaze::pure]
+    fn try_u16(self) -> Option<u16> {
+        exact(Narrow::<u16>::narrowed(self))
+    }
 
-            #[blaze::pure]
-            fn sat_u32(self) -> u32 {
-                Cast::<$source, u32>::saturate(self)
-            }
-        }
-    };
+    #[blaze::pure]
+    fn try_u8(self) -> Option<u8> {
+        exact(Narrow::<u8>::narrowed(self))
+    }
+
+    #[blaze::pure]
+    fn trunc_u32(self) -> u32 {
+        self.truncated()
+    }
+
+    #[blaze::pure]
+    fn sat_u32(self) -> u32 {
+        self.saturated()
+    }
 }
-
-int_narrow!(u64);
-int_narrow!(usize);
 
 #[cfg(test)]
 mod tests {

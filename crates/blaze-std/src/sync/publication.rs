@@ -13,50 +13,107 @@ use blaze_check::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-macro_rules! published {
-    ($name:ident, $atomic:ident, $value:ty) => {
-        /// A replaceable scalar. A reader that observes a release also sees
-        /// the writes that preceded it.
-        #[derive(Default)]
-        pub struct $name($atomic);
+/// Replaceable `usize` with acquire reads and release writes.
+#[derive(Default)]
+pub struct PublishedUsize(AtomicUsize);
 
-        impl $name {
-            pub const fn new(value: $value) -> Self {
-                Self($atomic::new(value))
-            }
+impl PublishedUsize {
+    pub const fn new(value: usize) -> Self {
+        Self(AtomicUsize::new(value))
+    }
 
-            /// Acquire the current value.
-            pub fn load(&self) -> $value {
-                self.0.load(Ordering::Acquire)
-            }
+    pub fn load(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
 
-            /// Publish a value with release ordering.
-            pub fn store(&self, value: $value) {
-                self.0.store(value, Ordering::Release);
-            }
+    pub fn store(&self, value: usize) {
+        self.0.store(value, Ordering::Release);
+    }
 
-            /// Publish the replacement and acquire the old value.
-            pub fn swap(&self, value: $value) -> $value {
-                self.0.swap(value, Ordering::AcqRel)
-            }
+    /// Publish the replacement and acquire the old value.
+    pub fn swap(&self, value: usize) -> usize {
+        self.0.swap(value, Ordering::AcqRel)
+    }
 
-            /// Acquire the observed value on either outcome. Publish only on success.
-            pub fn compare_exchange(&self, current: $value, new: $value) -> Result<$value, $value> {
-                self.0.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_tuple(stringify!($name)).field(&self.load()).finish()
-            }
-        }
-    };
+    /// Acquire the observed value on either outcome. Publish only on success.
+    pub fn compare_exchange(&self, current: usize, new: usize) -> Result<usize, usize> {
+        self.0.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+    }
 }
 
-published!(PublishedUsize, AtomicUsize, usize);
-published!(PublishedU64, AtomicU64, u64);
-published!(PublishedBool, AtomicBool, bool);
+impl fmt::Debug for PublishedUsize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PublishedUsize").field(&self.load()).finish()
+    }
+}
+
+/// Replaceable `u64` with acquire reads and release writes.
+#[derive(Default)]
+pub struct PublishedU64(AtomicU64);
+
+impl PublishedU64 {
+    pub const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn store(&self, value: u64) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    /// Publish the replacement and acquire the old value.
+    pub fn swap(&self, value: u64) -> u64 {
+        self.0.swap(value, Ordering::AcqRel)
+    }
+
+    /// Acquire the observed value on either outcome. Publish only on success.
+    pub fn compare_exchange(&self, current: u64, new: u64) -> Result<u64, u64> {
+        self.0.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for PublishedU64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PublishedU64").field(&self.load()).finish()
+    }
+}
+
+/// Replaceable `bool` with acquire reads and release writes.
+#[derive(Default)]
+pub struct PublishedBool(AtomicBool);
+
+impl PublishedBool {
+    pub const fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+
+    pub fn load(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn store(&self, value: bool) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    /// Publish the replacement and acquire the old value.
+    pub fn swap(&self, value: bool) -> bool {
+        self.0.swap(value, Ordering::AcqRel)
+    }
+
+    /// Acquire the observed value on either outcome. Publish only on success.
+    pub fn compare_exchange(&self, current: bool, new: bool) -> Result<bool, bool> {
+        self.0.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for PublishedBool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PublishedBool").field(&self.load()).finish()
+    }
+}
 
 /// Saturating statistics only. Relaxed operations publish no other writes.
 #[derive(Debug, Default)]
@@ -102,22 +159,33 @@ mod tests {
 
     #[test]
     fn publication_returns_the_observed_value_even_on_mismatch() {
-        macro_rules! exercise {
-            ($name:ident, $initial:expr, $other:expr) => {{
-                let value = $name::new($initial);
-                assert_eq!(value.load(), $initial);
-                value.store($other);
-                assert_eq!(value.load(), $other);
-                assert_eq!(value.swap($initial), $other);
-                assert_eq!(value.compare_exchange($other, $other), Err($initial));
-                assert_eq!(value.compare_exchange($initial, $other), Ok($initial));
-                assert_eq!(value.load(), $other);
-            }};
-        }
+        let value = PublishedUsize::new(usize::MAX);
+        assert_eq!(value.load(), usize::MAX);
+        value.store(12);
+        assert_eq!(value.load(), 12);
+        assert_eq!(value.swap(usize::MAX), 12);
+        assert_eq!(value.compare_exchange(12, 12), Err(usize::MAX));
+        assert_eq!(value.compare_exchange(usize::MAX, 12), Ok(usize::MAX));
+        assert_eq!(value.load(), 12);
 
-        exercise!(PublishedUsize, usize::MAX, 12);
-        exercise!(PublishedU64, 42, u64::MAX);
-        exercise!(PublishedBool, true, false);
+        let value = PublishedU64::new(42);
+        assert_eq!(value.load(), 42);
+        value.store(u64::MAX);
+        assert_eq!(value.load(), u64::MAX);
+        assert_eq!(value.swap(42), u64::MAX);
+        assert_eq!(value.compare_exchange(u64::MAX, u64::MAX), Err(42));
+        assert_eq!(value.compare_exchange(42, u64::MAX), Ok(42));
+        assert_eq!(value.load(), u64::MAX);
+
+        let value = PublishedBool::new(true);
+        assert!(value.load());
+        value.store(false);
+        assert!(!value.load());
+        assert!(!value.swap(true));
+        assert_eq!(value.compare_exchange(false, false), Err(true));
+        assert_eq!(value.compare_exchange(true, false), Ok(true));
+        assert!(!value.load());
+
         assert_eq!(PublishedUsize::default().load(), 0);
         assert_eq!(PublishedU64::default().load(), 0);
         assert!(!PublishedBool::default().load());

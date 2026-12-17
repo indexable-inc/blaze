@@ -362,32 +362,63 @@ impl Narrows for AudioInCase {
 }
 
 // These capabilities select a single device by name, with a different probe for each kind.
-macro_rules! device_case {
-    ($case:ident, $kind:ident, $need:ident, $probe:ident, |$cx:ident| $arg:expr) => {
-        struct $case;
+struct CameraCase;
 
-        impl Narrows for $case {
-            type Cap = $kind;
+impl Narrows for CameraCase {
+    type Cap = Camera;
 
-            fn whole(io: &Io, _: &Cx) -> Result<$kind, String> {
-                devices(io, DeviceKind::$kind)?;
-                io.$need().map_err(|e| format!("harness: {e}"))
-            }
+    fn whole(io: &Io, _: &Cx) -> Result<Camera, String> {
+        devices(io, DeviceKind::Camera)?;
+        io.need_camera().map_err(|e| format!("harness: {e}"))
+    }
 
-            fn narrow(cap: &$kind, step: usize) -> $kind {
-                cap.only(&three(device)[step])
-            }
+    fn narrow(cap: &Camera, step: usize) -> Camera {
+        cap.only(&three(device)[step])
+    }
 
-            fn reaches(cap: &$kind, _: &Io, $cx: &Cx, thing: usize) -> Result<bool, String> {
-                reached(cap.$probe($cx, &three(device)[thing], $arg), |error| &error.kind)
-            }
-        }
-    };
+    fn reaches(cap: &Camera, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+        reached(cap.frame(cx, &three(device)[thing], &mut cx.bytes()), |error| &error.kind)
+    }
 }
 
-device_case!(CameraCase, Camera, need_camera, frame, |cx| &mut cx.bytes());
-device_case!(UsbCase, Usb, need_usb, write_all, |cx| b"x");
-device_case!(SerialCase, Serial, need_serial, read, |cx| &mut cx.bytes());
+struct UsbCase;
+
+impl Narrows for UsbCase {
+    type Cap = Usb;
+
+    fn whole(io: &Io, _: &Cx) -> Result<Usb, String> {
+        devices(io, DeviceKind::Usb)?;
+        io.need_usb().map_err(|e| format!("harness: {e}"))
+    }
+
+    fn narrow(cap: &Usb, step: usize) -> Usb {
+        cap.only(&three(device)[step])
+    }
+
+    fn reaches(cap: &Usb, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+        reached(cap.write_all(cx, &three(device)[thing], b"x"), |error| &error.kind)
+    }
+}
+
+struct SerialCase;
+
+impl Narrows for SerialCase {
+    type Cap = Serial;
+
+    fn whole(io: &Io, _: &Cx) -> Result<Serial, String> {
+        devices(io, DeviceKind::Serial)?;
+        io.need_serial().map_err(|e| format!("harness: {e}"))
+    }
+
+    fn narrow(cap: &Serial, step: usize) -> Serial {
+        cap.only(&three(device)[step])
+    }
+
+    fn reaches(cap: &Serial, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+        reached(cap.read(cx, &three(device)[thing], &mut cx.bytes()), |error| &error.kind)
+    }
+}
+
 /// Two displays and a window.
 fn targets() -> [Target; 3] {
     [Target::Display(device("first")), Target::Display(device("second")), Target::Window(WindowId(7))]
@@ -645,39 +676,112 @@ impl Narrows for LocalCase {
     }
 }
 
-/// The property and its control, for one case.
-macro_rules! narrowing {
-    ($case:ident, $never_widens:ident, $caught:ident) => {
-        #[test]
-        fn $never_widens() {
-            blaze_sim::check(Config::cases(40), |tape| check(plan(tape), run::<$case>));
-        }
-
-        #[test]
-        fn $caught() {
-            control(Plant::OnlyWidens, plan, run::<$case>);
-        }
-    };
+fn never_widens<N: Narrows>() {
+    blaze_sim::check(Config::cases(40), |tape| check(plan(tape), run::<N>));
 }
 
-narrowing!(KeysCase, keys_only_never_widens, the_oracle_catches_keys_that_widen);
-narrowing!(RootsCase, roots_only_never_widens, the_oracle_catches_roots_that_widen);
-narrowing!(ProcsCase, procs_only_never_widens, the_oracle_catches_procs_that_widen);
-narrowing!(CodeCase, code_only_never_widens, the_oracle_catches_code_that_widens);
-narrowing!(WindowCase, window_only_never_widens, the_oracle_catches_a_window_that_widens);
-narrowing!(AutomationCase, automation_only_never_widens, the_oracle_catches_automation_that_widens);
-narrowing!(OpenerCase, opener_only_never_widens, the_oracle_catches_an_opener_that_widens);
-narrowing!(AudioOutCase, audio_out_only_never_widens, the_oracle_catches_audio_out_that_widens);
-narrowing!(AudioInCase, audio_in_only_never_widens, the_oracle_catches_audio_in_that_widens);
-narrowing!(CameraCase, camera_only_never_widens, the_oracle_catches_a_camera_that_widens);
-narrowing!(ScreenCase, screen_only_never_widens, the_oracle_catches_a_screen_that_widens);
-narrowing!(LocationCase, location_coarser_never_refines, the_oracle_catches_a_location_that_refines);
-narrowing!(BluetoothCase, bluetooth_only_never_widens, the_oracle_catches_bluetooth_that_widens);
-narrowing!(UsbCase, usb_only_never_widens, the_oracle_catches_usb_that_widens);
-narrowing!(SerialCase, serial_only_never_widens, the_oracle_catches_serial_that_widens);
-narrowing!(ClipboardCase, clipboard_narrowing_never_widens, the_oracle_catches_a_clipboard_that_widens);
+fn catches_widening<N: Narrows>() {
+    control(Plant::OnlyWidens, plan, run::<N>);
+}
+
+#[test]
+fn keys_only_never_widens() { never_widens::<KeysCase>(); }
+#[test]
+fn the_oracle_catches_keys_that_widen() { catches_widening::<KeysCase>(); }
+
+#[test]
+fn roots_only_never_widens() { never_widens::<RootsCase>(); }
+#[test]
+fn the_oracle_catches_roots_that_widen() { catches_widening::<RootsCase>(); }
+
+#[test]
+fn procs_only_never_widens() { never_widens::<ProcsCase>(); }
+#[test]
+fn the_oracle_catches_procs_that_widen() { catches_widening::<ProcsCase>(); }
+
+#[test]
+fn code_only_never_widens() { never_widens::<CodeCase>(); }
+#[test]
+fn the_oracle_catches_code_that_widens() { catches_widening::<CodeCase>(); }
+
+#[test]
+fn window_only_never_widens() { never_widens::<WindowCase>(); }
+#[test]
+fn the_oracle_catches_a_window_that_widens() { catches_widening::<WindowCase>(); }
+
+#[test]
+fn automation_only_never_widens() { never_widens::<AutomationCase>(); }
+#[test]
+fn the_oracle_catches_automation_that_widens() { catches_widening::<AutomationCase>(); }
+
+#[test]
+fn opener_only_never_widens() { never_widens::<OpenerCase>(); }
+#[test]
+fn the_oracle_catches_an_opener_that_widens() { catches_widening::<OpenerCase>(); }
+
+#[test]
+fn audio_out_only_never_widens() { never_widens::<AudioOutCase>(); }
+#[test]
+fn the_oracle_catches_audio_out_that_widens() { catches_widening::<AudioOutCase>(); }
+
+#[test]
+fn audio_in_only_never_widens() { never_widens::<AudioInCase>(); }
+#[test]
+fn the_oracle_catches_audio_in_that_widens() { catches_widening::<AudioInCase>(); }
+
+#[test]
+fn camera_only_never_widens() { never_widens::<CameraCase>(); }
+#[test]
+fn the_oracle_catches_a_camera_that_widens() { catches_widening::<CameraCase>(); }
+
+#[test]
+fn screen_only_never_widens() { never_widens::<ScreenCase>(); }
+#[test]
+fn the_oracle_catches_a_screen_that_widens() { catches_widening::<ScreenCase>(); }
+
+#[test]
+fn location_coarser_never_refines() { never_widens::<LocationCase>(); }
+#[test]
+fn the_oracle_catches_a_location_that_refines() { catches_widening::<LocationCase>(); }
+
+#[test]
+fn bluetooth_only_never_widens() { never_widens::<BluetoothCase>(); }
+#[test]
+fn the_oracle_catches_bluetooth_that_widens() { catches_widening::<BluetoothCase>(); }
+
+#[test]
+fn usb_only_never_widens() { never_widens::<UsbCase>(); }
+#[test]
+fn the_oracle_catches_usb_that_widens() { catches_widening::<UsbCase>(); }
+
+#[test]
+fn serial_only_never_widens() { never_widens::<SerialCase>(); }
+#[test]
+fn the_oracle_catches_serial_that_widens() { catches_widening::<SerialCase>(); }
+
+#[test]
+fn clipboard_narrowing_never_widens() { never_widens::<ClipboardCase>(); }
+#[test]
+fn the_oracle_catches_a_clipboard_that_widens() { catches_widening::<ClipboardCase>(); }
+
 #[cfg(feature = "requests")]
-narrowing!(HttpCase, http_only_never_widens, the_oracle_catches_http_that_widens);
-narrowing!(StreamsCase, streams_only_never_widens, the_oracle_catches_streams_that_widen);
-narrowing!(ResolverCase, resolver_only_never_widens, the_oracle_catches_a_resolver_that_widens);
-narrowing!(LocalCase, local_only_never_widens, the_oracle_catches_local_that_widens);
+#[test]
+fn http_only_never_widens() { never_widens::<HttpCase>(); }
+#[cfg(feature = "requests")]
+#[test]
+fn the_oracle_catches_http_that_widens() { catches_widening::<HttpCase>(); }
+
+#[test]
+fn streams_only_never_widens() { never_widens::<StreamsCase>(); }
+#[test]
+fn the_oracle_catches_streams_that_widen() { catches_widening::<StreamsCase>(); }
+
+#[test]
+fn resolver_only_never_widens() { never_widens::<ResolverCase>(); }
+#[test]
+fn the_oracle_catches_a_resolver_that_widens() { catches_widening::<ResolverCase>(); }
+
+#[test]
+fn local_only_never_widens() { never_widens::<LocalCase>(); }
+#[test]
+fn the_oracle_catches_local_that_widens() { catches_widening::<LocalCase>(); }

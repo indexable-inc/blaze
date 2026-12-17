@@ -210,7 +210,121 @@ pub struct Soa<T> {
 
 const _: () = assert!(size_of::<Soa<u64>>() == 3 * size_of::<usize>());
 
-crate::logical_table::row_storage!(Soa);
+impl<T> Soa<T> {
+    /// Deterministic 32-byte structural schema hash of row type `T` for PGO layout keying.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub const fn row_schema_hash() -> [u8; 32]
+    where
+        T: 'static,
+    {
+        type_schema_hash::<T>()
+    }
+
+    /// Creates an empty container with zero allocation.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub const fn new() -> Self { Self { rows: CapVec::new() } }
+
+    /// Number of rows currently stored in this container.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub fn len(&self) -> usize { self.rows.len() }
+
+    /// Returns `true` when this container contains zero rows.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
+
+    /// Currently reserved row capacity.
+    #[blaze::max_complexity(O(1))]
+    #[inline(always)]
+    #[must_use]
+    pub fn capacity(&self) -> usize { self.rows.capacity() }
+
+    /// Drops all rows without freeing reserved backing storage.
+    #[blaze::max_complexity(O(N))]
+    #[inline]
+    pub fn clear(&mut self) { self.rows.clear(); }
+
+    /// Iterates every valid [`RowId<T>`] in dense order `0..self.len()`.
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    pub fn ids(&self) -> RowIdIter<T> { RowIdIter::new(self.rows.len()) }
+
+    /// Project one shared column across all rows (`|r| &r.field`).
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    pub fn project<'a, F, V: 'a>(&'a self, field: F) -> FieldProj<'a, T, V, F>
+    where
+        F: Fn(&'a T) -> &'a V,
+    {
+        FieldProj::new(self.rows.as_slice(), field)
+    }
+
+    /// Projects a single mutable field column across all rows via a closure (`|r| &mut r.field`).
+    #[blaze::max_complexity(O(1))]
+    #[inline]
+    pub fn project_mut<'a, F, V: 'a>(&'a mut self, field: F) -> FieldProjMut<'a, T, V, F>
+    where
+        F: Fn(&'a mut T) -> &'a mut V,
+    {
+        FieldProjMut::new(self.rows.as_mut_slice(), field)
+    }
+
+    /// Drop every row without reclaiming bump storage.
+    #[inline]
+    pub fn drop_in_bump(self) { self.rows.drop_in_bump(); }
+}
+
+impl<T> Default for Soa<T> {
+    #[inline(always)]
+    fn default() -> Self { Self::new() }
+}
+
+impl<T: PartialEq> PartialEq for Soa<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { self.rows.as_slice() == other.rows.as_slice() }
+}
+
+impl<T: Eq> Eq for Soa<T> {}
+
+impl<T: fmt::Debug> fmt::Debug for Soa<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.rows.as_slice().iter()).finish()
+    }
+}
+
+impl<T> Index<RowId<T>> for Soa<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, id: RowId<T>) -> &T { &self.rows.as_slice()[id.index()] }
+}
+
+impl<T> IndexMut<RowId<T>> for Soa<T> {
+    #[inline]
+    fn index_mut(&mut self, id: RowId<T>) -> &mut T { &mut self.rows.as_mut_slice()[id.index()] }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for Soa<T> {
+    #[inline]
+    fn drop_with(self, alloc: Alloc<'a>) { self.rows.drop_with(alloc); }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for Soa<T> {
+    #[inline]
+    fn drop_with(self, bump: Bump<'a>) { self.rows.drop_with(bump); }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for Soa<T> {
+    #[inline]
+    fn drop_with(self, arena: Arena<'a>) { self.rows.drop_with(arena); }
+}
 
 impl<T> Soa<T> {
     /// Creates an empty `Soa<T>` pre-reserved for at least `capacity` rows.

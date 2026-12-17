@@ -486,11 +486,15 @@ impl Meta {
 /// it, renames it over the destination and syncs the parent. Other drivers
 /// own the same operation through [`Effect::Write`]. Windows requires a
 /// portable name for the directory and file to exclude device aliases and
-/// alternate data streams. The Windows IOCP driver removes its temporary file
+/// alternate data streams. Windows checks parent links before publication,
+/// so callers must prevent concurrent changes to the parent chain during
+/// the path-based IOCP operation. The IOCP driver removes its temporary file
 /// on ordinary errors but can leave it behind on panic. A failed directory
 /// sync or stopped wait can be reported after the new name has become visible.
 pub fn write_atomic(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, data: &[u8]) -> Result<(), FsError> {
     let name = dir.beneath(path);
+    // A stopped request must not debit the quota or stamp an unsubmitted write.
+    cx.stopped(&dir.io).map_err(|stop| FsError::new(FsOp::Publish, &name, FsKind::Stopped(stop)))?;
     #[cfg(target_os = "windows")]
     crate::path::SafeRelPath::parse(name.as_str()).map_err(|err| driver_error(FsOp::Publish, &name, &err))?;
 
@@ -501,9 +505,9 @@ pub fn write_atomic(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, data: &[u8]) -> 
         return publish_native(cx, dir, crate::rt::IoRoot::Pinned(&root), &name, data, true);
     }
 
-    // The simulation's whole-file effect creates missing parents directly.
-    // Check the entire path, including a narrowed directory's own prefix.
-    if dir.io.is_sim() {
+    // Both drivers create missing parents by name. Check even a narrowed
+    // directory's own prefix, which may already contain a link or junction.
+    if dir.io.is_sim() || cfg!(target_os = "windows") {
         let root = Fs::new(dir.io.share()).root();
         match root.check_confined_leaf(cx, FsOp::Publish, &name, &Path::of(name.share()))? {
             Some(EntryKind::File | EntryKind::Gone | EntryKind::Link) => {}

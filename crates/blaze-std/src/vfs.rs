@@ -651,71 +651,181 @@ pub trait FileSystem: ReadOnlyFileSystem {
 }
 
 // Forward even the methods with defaults so wrapped filesystems retain their overrides.
-macro_rules! forwarded_reads {
-    ($($method:ident($($arg:ident: $ty:ty),*) -> $out:ty;)+) => {
-        impl<T: ReadOnlyFileSystem + ?Sized> ReadOnlyFileSystem for &T {
-            $(fn $method(&self, path: VfsPath<'_> $(, $arg: $ty)*) -> Result<$out, FsError> {
-                (**self).$method(path $(, $arg)*)
-            })+
-        }
+impl<T: ReadOnlyFileSystem + ?Sized> ReadOnlyFileSystem for &T {
+    fn stat(&self, path: VfsPath<'_>) -> Result<FileMeta, FsError> {
+        (**self).stat(path)
+    }
 
-        impl<T: ReadOnlyFileSystem + ?Sized> ReadOnlyFileSystem for &mut T {
-            $(fn $method(&self, path: VfsPath<'_> $(, $arg: $ty)*) -> Result<$out, FsError> {
-                (**self).$method(path $(, $arg)*)
-            })+
-        }
+    fn read_file(&self, path: VfsPath<'_>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        (**self).read_file(path, offset, buf)
+    }
 
-        impl<F: ReadOnlyFileSystem> ReadOnlyFileSystem for ReadOnlyFs<F> {
-            $(fn $method(&self, path: VfsPath<'_> $(, $arg: $ty)*) -> Result<$out, FsError> {
-                self.inner.$method(path $(, $arg)*)
-            })+
-        }
+    fn read_all(&self, path: VfsPath<'_>) -> Result<Vec<u8>, FsError> {
+        (**self).read_all(path)
+    }
 
-        impl<F: ReadOnlyFileSystem> ReadOnlyFileSystem for SubtreeFs<F> {
-            $(fn $method(&self, path: VfsPath<'_> $(, $arg: $ty)*) -> Result<$out, FsError> {
-                let full = self.resolve(path)?;
-                self.inner.$method(full.as_path() $(, $arg)*)
-            })+
-        }
-    };
+    fn read_dir(&self, path: VfsPath<'_>) -> Result<Vec<DirEntry>, FsError> {
+        (**self).read_dir(path)
+    }
+
+    fn exists(&self, path: VfsPath<'_>) -> Result<bool, FsError> {
+        (**self).exists(path)
+    }
 }
 
-forwarded_reads! {
-    stat() -> FileMeta;
-    read_file(offset: u64, buf: &mut [u8]) -> usize;
-    read_all() -> Vec<u8>;
-    read_dir() -> Vec<DirEntry>;
-    exists() -> bool;
+impl<T: ReadOnlyFileSystem + ?Sized> ReadOnlyFileSystem for &mut T {
+    fn stat(&self, path: VfsPath<'_>) -> Result<FileMeta, FsError> {
+        (**self).stat(path)
+    }
+
+    fn read_file(&self, path: VfsPath<'_>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        (**self).read_file(path, offset, buf)
+    }
+
+    fn read_all(&self, path: VfsPath<'_>) -> Result<Vec<u8>, FsError> {
+        (**self).read_all(path)
+    }
+
+    fn read_dir(&self, path: VfsPath<'_>) -> Result<Vec<DirEntry>, FsError> {
+        (**self).read_dir(path)
+    }
+
+    fn exists(&self, path: VfsPath<'_>) -> Result<bool, FsError> {
+        (**self).exists(path)
+    }
 }
 
-// Each mutation is forwarded by a mutable reference and refused by a read-only wrapper.
-macro_rules! wrapped_writes {
-    ($($method:ident($($arg:ident / $unused:ident: $ty:ty),*) -> $out:ty;)+) => {
-        impl<T: FileSystem + ?Sized> FileSystem for &mut T {
-            $(fn $method(&mut self $(, $arg: $ty)*) -> Result<$out, FsError> {
-                (**self).$method($($arg),*)
-            })+
-        }
+impl<F: ReadOnlyFileSystem> ReadOnlyFileSystem for ReadOnlyFs<F> {
+    fn stat(&self, path: VfsPath<'_>) -> Result<FileMeta, FsError> {
+        self.inner.stat(path)
+    }
 
-        impl<F: ReadOnlyFileSystem> FileSystem for ReadOnlyFs<F> {
-            $(fn $method(&mut self $(, $unused: $ty)*) -> Result<$out, FsError> {
-                Err(FsError::ReadOnly)
-            })+
-        }
-    };
+    fn read_file(&self, path: VfsPath<'_>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_file(path, offset, buf)
+    }
+
+    fn read_all(&self, path: VfsPath<'_>) -> Result<Vec<u8>, FsError> {
+        self.inner.read_all(path)
+    }
+
+    fn read_dir(&self, path: VfsPath<'_>) -> Result<Vec<DirEntry>, FsError> {
+        self.inner.read_dir(path)
+    }
+
+    fn exists(&self, path: VfsPath<'_>) -> Result<bool, FsError> {
+        self.inner.exists(path)
+    }
 }
 
-wrapped_writes! {
-    write_file(path/_path: VfsPath<'_>, offset/_offset: u64, data/_data: &[u8]) -> usize;
-    write_all(path/_path: VfsPath<'_>, data/_data: &[u8]) -> ();
-    truncate(path/_path: VfsPath<'_>, len/_len: u64) -> ();
-    create_dir(path/_path: VfsPath<'_>) -> ();
-    create_dir_all(path/_path: VfsPath<'_>) -> ();
-    remove_file(path/_path: VfsPath<'_>) -> ();
-    remove_dir(path/_path: VfsPath<'_>) -> ();
-    remove_dir_all(path/_path: VfsPath<'_>) -> ();
-    rename(from/_from: VfsPath<'_>, to/_to: VfsPath<'_>) -> ();
-    sync() -> ();
+impl<F: ReadOnlyFileSystem> ReadOnlyFileSystem for SubtreeFs<F> {
+    fn stat(&self, path: VfsPath<'_>) -> Result<FileMeta, FsError> {
+        let full = self.resolve(path)?;
+        self.inner.stat(full.as_path())
+    }
+
+    fn read_file(&self, path: VfsPath<'_>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let full = self.resolve(path)?;
+        self.inner.read_file(full.as_path(), offset, buf)
+    }
+
+    fn read_all(&self, path: VfsPath<'_>) -> Result<Vec<u8>, FsError> {
+        let full = self.resolve(path)?;
+        self.inner.read_all(full.as_path())
+    }
+
+    fn read_dir(&self, path: VfsPath<'_>) -> Result<Vec<DirEntry>, FsError> {
+        let full = self.resolve(path)?;
+        self.inner.read_dir(full.as_path())
+    }
+
+    fn exists(&self, path: VfsPath<'_>) -> Result<bool, FsError> {
+        let full = self.resolve(path)?;
+        self.inner.exists(full.as_path())
+    }
+}
+
+impl<T: FileSystem + ?Sized> FileSystem for &mut T {
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        (**self).write_file(path, offset, data)
+    }
+
+    fn write_all(&mut self, path: VfsPath<'_>, data: &[u8]) -> Result<(), FsError> {
+        (**self).write_all(path, data)
+    }
+
+    fn truncate(&mut self, path: VfsPath<'_>, len: u64) -> Result<(), FsError> {
+        (**self).truncate(path, len)
+    }
+
+    fn create_dir(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        (**self).create_dir(path)
+    }
+
+    fn create_dir_all(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        (**self).create_dir_all(path)
+    }
+
+    fn remove_file(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        (**self).remove_file(path)
+    }
+
+    fn remove_dir(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        (**self).remove_dir(path)
+    }
+
+    fn remove_dir_all(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        (**self).remove_dir_all(path)
+    }
+
+    fn rename(&mut self, from: VfsPath<'_>, to: VfsPath<'_>) -> Result<(), FsError> {
+        (**self).rename(from, to)
+    }
+
+    fn sync(&mut self) -> Result<(), FsError> {
+        (**self).sync()
+    }
+}
+
+impl<F: ReadOnlyFileSystem> FileSystem for ReadOnlyFs<F> {
+    fn write_file(&mut self, _path: VfsPath<'_>, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn write_all(&mut self, _path: VfsPath<'_>, _data: &[u8]) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn truncate(&mut self, _path: VfsPath<'_>, _len: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn create_dir(&mut self, _path: VfsPath<'_>) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn create_dir_all(&mut self, _path: VfsPath<'_>) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn remove_file(&mut self, _path: VfsPath<'_>) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn remove_dir(&mut self, _path: VfsPath<'_>) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn remove_dir_all(&mut self, _path: VfsPath<'_>) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn rename(&mut self, _from: VfsPath<'_>, _to: VfsPath<'_>) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn sync(&mut self) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
 }
 
 // ============================================================================
@@ -1310,29 +1420,49 @@ impl<F> SubtreeFs<F> {
     fn resolve(&self, path: VfsPath<'_>) -> Result<VfsPathBuf, FsError> {
         self.prefix.join(path).map_err(FsError::InvalidPath)
     }
-}
 
-macro_rules! subtree_writes {
-    ($($method:ident($($arg:ident: $ty:ty),*) -> $out:ty, $root_error:expr;)+) => {
-        $(fn $method(&mut self, path: VfsPath<'_> $(, $arg: $ty)*) -> Result<$out, FsError> {
-            if path.is_root() {
-                return Err($root_error);
-            }
-            let full = self.resolve(path)?;
-            self.inner.$method(full.as_path() $(, $arg)*)
-        })+
-    };
+    fn resolve_leaf(&self, path: VfsPath<'_>, root_error: FsError) -> Result<VfsPathBuf, FsError> {
+        if path.is_root() {
+            return Err(root_error);
+        }
+        self.resolve(path)
+    }
 }
 
 impl<F: FileSystem> FileSystem for SubtreeFs<F> {
-    subtree_writes! {
-        write_file(offset: u64, data: &[u8]) -> usize, FsError::IsADirectory;
-        write_all(data: &[u8]) -> (), FsError::IsADirectory;
-        truncate(len: u64) -> (), FsError::IsADirectory;
-        create_dir() -> (), FsError::AlreadyExists;
-        remove_file() -> (), FsError::IsADirectory;
-        remove_dir() -> (), FsError::InvalidOperation("cannot remove subtree root");
-        remove_dir_all() -> (), FsError::InvalidOperation("cannot remove subtree root");
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let full = self.resolve_leaf(path, FsError::IsADirectory)?;
+        self.inner.write_file(full.as_path(), offset, data)
+    }
+
+    fn write_all(&mut self, path: VfsPath<'_>, data: &[u8]) -> Result<(), FsError> {
+        let full = self.resolve_leaf(path, FsError::IsADirectory)?;
+        self.inner.write_all(full.as_path(), data)
+    }
+
+    fn truncate(&mut self, path: VfsPath<'_>, len: u64) -> Result<(), FsError> {
+        let full = self.resolve_leaf(path, FsError::IsADirectory)?;
+        self.inner.truncate(full.as_path(), len)
+    }
+
+    fn create_dir(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        let full = self.resolve_leaf(path, FsError::AlreadyExists)?;
+        self.inner.create_dir(full.as_path())
+    }
+
+    fn remove_file(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        let full = self.resolve_leaf(path, FsError::IsADirectory)?;
+        self.inner.remove_file(full.as_path())
+    }
+
+    fn remove_dir(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        let full = self.resolve_leaf(path, FsError::InvalidOperation("cannot remove subtree root"))?;
+        self.inner.remove_dir(full.as_path())
+    }
+
+    fn remove_dir_all(&mut self, path: VfsPath<'_>) -> Result<(), FsError> {
+        let full = self.resolve_leaf(path, FsError::InvalidOperation("cannot remove subtree root"))?;
+        self.inner.remove_dir_all(full.as_path())
     }
 
     fn rename(&mut self, from: VfsPath<'_>, to: VfsPath<'_>) -> Result<(), FsError> {

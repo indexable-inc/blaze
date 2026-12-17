@@ -67,7 +67,7 @@ impl fmt::Display for SafeRelPathError {
             Self::Rooted => "path starts with a slash",
             Self::Backslash => "path contains a backslash",
             Self::Nul => "path contains NUL",
-            Self::Control => "path contains an ASCII control character",
+            Self::Control => "path contains a control character",
             Self::Colon => "path contains a drive prefix or colon",
             Self::EmptySegment => "path contains an empty segment",
             Self::CurrentDir => "path contains a current directory segment",
@@ -83,9 +83,22 @@ impl core::error::Error for SafeRelPathError {}
 impl<'a> SafeRelPath<'a> {
     /// Validate in one pass without allocating or normalizing the input.
     #[blaze::pure]
-    pub fn parse(input: &'a str) -> Result<Self, SafeRelPathError> {
-        crate::path::validate_relative(input, true, false)?;
-        Ok(Self(input))
+    pub const fn parse(input: &'a str) -> Result<Self, SafeRelPathError> {
+        match crate::path::validate_relative(input, true, false) {
+            Ok(()) => Ok(Self(input)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Macro-free compile-time constructor for literal relative paths, replacing `bstd::path!`.
+    /// Panics at const-evaluation time if `input` violates [`SafeRelPath::parse`].
+    #[blaze::pure]
+    #[track_caller]
+    pub const fn const_parse(input: &'a str) -> Self {
+        match Self::parse(input) {
+            Ok(path) => path,
+            Err(_) => panic!("invalid SafeRelPath literal"),
+        }
     }
 
     #[blaze::pure]
@@ -156,63 +169,109 @@ impl Align {
     }
 }
 
-macro_rules! finite_float {
-    ($name:ident, $float:ty) => {
-        /// A finite float with one representation for zero, suitable for ordered and hashed keys.
-        #[derive(Debug, Clone, Copy, Default, PartialEq)]
-        pub struct $name($float);
+// Use bits for zero normalization, equality and ordering so that even a target
+// configured to flush subnormal operands to zero agrees with the hash.
+/// A finite float with one representation for zero, suitable for ordered and hashed keys.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FiniteF32(f32);
 
-        impl $name {
-            #[blaze::pure]
-            pub fn new(v: $float) -> Option<Self> {
-                if !v.is_finite() {
-                    return None;
-                }
-                Some(Self(if v == 0.0 { 0.0 } else { v }))
-            }
-
-            #[blaze::pure]
-            pub const fn get(self) -> $float {
-                self.0
-            }
+impl FiniteF32 {
+    #[blaze::pure]
+    pub fn new(v: f32) -> Option<Self> {
+        if !v.is_finite() {
+            return None;
         }
+        Some(Self(if v.to_bits() == (-0.0f32).to_bits() { 0.0 } else { v }))
+    }
 
-        impl Eq for $name {}
-
-        impl Ord for $name {
-            fn cmp(&self, other: &Self) -> Ordering {
-                if self.0 < other.0 {
-                    Ordering::Less
-                } else if self.0 > other.0 {
-                    Ordering::Greater
-                } else {
-                    Ordering::Equal
-                }
-            }
-        }
-
-        impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        impl Hash for $name {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.0.to_bits().hash(state);
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&self.0, f)
-            }
-        }
-    };
+    #[blaze::pure]
+    pub const fn get(self) -> f32 {
+        self.0
+    }
 }
 
-finite_float!(FiniteF32, f32);
-finite_float!(FiniteF64, f64);
+impl PartialEq for FiniteF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FiniteF32 {}
+
+impl Ord for FiniteF32 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for FiniteF32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for FiniteF32 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl fmt::Display for FiniteF32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// A finite float with one representation for zero, suitable for ordered and hashed keys.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    #[blaze::pure]
+    pub fn new(v: f64) -> Option<Self> {
+        if !v.is_finite() {
+            return None;
+        }
+        Some(Self(if v.to_bits() == (-0.0f64).to_bits() { 0.0 } else { v }))
+    }
+
+    #[blaze::pure]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for FiniteF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FiniteF64 {}
+
+impl Ord for FiniteF64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for FiniteF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for FiniteF64 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl fmt::Display for FiniteF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
 
 /// Depth along one recursion path. Pass a child to each recursive call and reuse
 /// the parent for siblings.
@@ -394,13 +453,16 @@ mod tests {
     fn site_urls_preserve_local_colons_and_check_web_authorities() {
         for raw in [
             "", "#chapter:2", "?q=file:", "/docs/a:b", "../é", "notes here",
-            "HTTPS://ix.dev", "http://host?q=1&b=2", "mailto:team@example.org",
+            "HTTPS://ix.dev", "mailto:team@example.org",
             "tel:+123", "notes%20here", "\u{feff}relative",
         ] {
             let url = SafeUrl::parse(raw).expect("valid site reference");
             assert_eq!(url.as_str(), raw);
-            assert_eq!(format!("{url}"), raw);
+            assert_eq!(format!("{url}"), raw.split(['?', '#']).next().expect("public prefix"));
         }
+        let web = SafeUrl::parse("http://host?q=1&b=2").expect("web query");
+        assert_eq!(web.as_str(), "http://host?q=1&b=2");
+        assert_eq!(format!("{web}"), "http://host");
         for raw in [
             "//host", "/\\host", "\\\\host", " /path", "end\u{2003}", "a\0b", "a\x7fb",
             "a\u{9f}b", "JaVaScRiPt:x", "java\nscript:x", "VbScript:x", "data:x",
@@ -485,6 +547,7 @@ mod tests {
         for (raw, why) in [
             ("", Empty), ("/a", Rooted), ("//server/share", Rooted),
             (r"\a", Backslash), (r"\\server\share", Backslash), (r"a\b", Backslash),
+            (r"\\?\C:\file", Backslash), (r"\\.\C:\file", Backslash),
             ("a/", EmptySegment), ("a//b", EmptySegment),
             (".", CurrentDir), ("./a", CurrentDir), ("a/./b", CurrentDir), ("a/.", CurrentDir),
             ("..", ParentDir), ("../a", ParentDir), ("a/../b", ParentDir), ("a/..", ParentDir),
@@ -494,10 +557,21 @@ mod tests {
         ] {
             assert_eq!(SafeRelPath::parse(raw), Err(why), "{raw:?}");
         }
-        for byte in 1u8..=31 {
+        for byte in (1u8..=31).chain(0x80..=0x9f) {
             let raw = format!("a{}b", char::from(byte));
             assert_eq!(SafeRelPath::parse(&raw), Err(Control), "{raw:?}");
         }
+    }
+
+    #[test]
+    fn lexical_join_requires_a_root_and_a_checked_suffix() {
+        assert!(crate::path::Path::new("").is_err());
+        let root = crate::path!("tree");
+        for suffix in ["", "/abs", "../outside", "a/..", "a\\b", "a\0b", "C:/file"] {
+            assert!(SafeRelPath::parse(suffix).map(|path| path.join_under(&root)).is_err());
+        }
+        let suffix = SafeRelPath::parse("link/a\u{a0}b").expect("normal segments");
+        assert_eq!(suffix.join_under(&root).as_str(), "tree/link/a\u{a0}b");
     }
 
     #[test]
@@ -505,6 +579,7 @@ mod tests {
         for raw in [
             "CON", "PRN", "AUX", "NUL", "con", "PrN", "con.txt", "CON .txt",
             "nul.tar.gz", "dir/aux.rs", "dir/NuL  .ext/file", "Com¹", "lpt².txt", "COM³",
+            "CONIN$", "dir/cOnOuT$.txt", "ConIn$ .txt", "conout$",
         ] {
             assert_eq!(SafeRelPath::parse(raw), Err(SafeRelPathError::Device), "{raw}");
         }
@@ -547,6 +622,8 @@ mod tests {
             assert_eq!(align.checked_up(0), Some(0));
             assert_eq!(align.checked_up(1), Some(bytes));
             let last = usize::MAX - (bytes - 1);
+            assert!(align.is_aligned(last));
+            assert_eq!(align.is_aligned(usize::MAX), bytes == 1);
             assert_eq!(align.down(usize::MAX), last);
             assert_eq!(align.checked_up(last), Some(last));
             if bytes > 1 {
@@ -556,6 +633,15 @@ mod tests {
         }
         assert_eq!(Align::from_pow2_shift(usize::BITS), None);
         assert_eq!(Align::from_pow2_shift(u32::MAX), None);
+    }
+
+    #[test]
+    fn aligned_size_must_still_fit_the_layout_limit() {
+        let top = 1usize << (usize::BITS - 1);
+        let align = Align::new(top).expect("highest power of two");
+        assert_eq!(align.checked_up(1), Some(top));
+        assert!(core::alloc::Layout::from_size_align(0, align.get()).is_ok());
+        assert!(core::alloc::Layout::from_size_align(1, align.get()).is_err());
     }
 
     #[test]
@@ -589,37 +675,62 @@ mod tests {
         bits.finish()
     }
 
-    macro_rules! finite_tests {
-        ($test:ident, $name:ident, $float:ty) => {
-            #[test]
-            fn $test() {
-                for invalid in [<$float>::NAN, <$float>::INFINITY, <$float>::NEG_INFINITY] {
-                    assert_eq!($name::new(invalid), None);
-                }
-                let zero = $name::new(0.0).expect("zero");
-                let neg_zero = $name::new(-0.0).expect("negative zero");
-                assert_eq!(neg_zero.get().to_bits(), 0);
-                assert_eq!(zero, $name::default());
-                assert_eq!(neg_zero, zero);
-                assert_eq!(neg_zero.cmp(&zero), Ordering::Equal);
-                assert_eq!(hash(neg_zero), hash(zero));
+    fn finite_keys<F: Copy, K: Copy + Default + fmt::Debug + Hash + Ord, B: Eq + fmt::Debug + Hash>(
+        new: fn(F) -> Option<K>,
+        get: fn(K) -> F,
+        bits: fn(F) -> B,
+        invalid: &[F],
+        zeros: [F; 2],
+        ordered: &[F],
+    ) {
+        for &value in invalid {
+            assert_eq!(new(value), None);
+        }
+        let [positive, negative] = zeros;
+        let zero = new(positive).expect("zero");
+        let neg_zero = new(negative).expect("negative zero");
+        assert_eq!(bits(get(neg_zero)), bits(positive));
+        assert_eq!(zero, K::default());
+        assert_eq!(neg_zero, zero);
+        assert_eq!(neg_zero.cmp(&zero), Ordering::Equal);
+        assert_eq!(hash(neg_zero), hash(zero));
 
-                let tiny = <$float>::from_bits(1);
-                let mut previous = $name::new(<$float>::MIN).expect("finite minimum");
-                for v in [-1.0, -tiny, 0.0, tiny, 1.0, <$float>::MAX] {
-                    let next = $name::new(v).expect("finite");
-                    assert_eq!(next.get(), v);
-                    assert_eq!(hash(next), hash(v.to_bits()));
-                    assert!(previous < next);
-                    assert_eq!(next.cmp(&previous), Ordering::Greater);
-                    previous = next;
-                }
+        let mut previous = None;
+        for &value in ordered {
+            let key = new(value).expect("finite");
+            assert_eq!(bits(get(key)), bits(value));
+            assert_eq!(hash(key), hash(bits(value)));
+            if let Some(prev) = previous {
+                assert!(prev < key);
+                assert_eq!(key.cmp(&prev), Ordering::Greater);
             }
-        };
+            previous = Some(key);
+        }
     }
 
-    finite_tests!(finite_f32_keys, FiniteF32, f32);
-    finite_tests!(finite_f64_keys, FiniteF64, f64);
+    #[test]
+    fn finite_f32_keys() {
+        let tiny = f32::from_bits(1);
+        let signaling = f32::from_bits(f32::INFINITY.to_bits() | 1);
+        finite_keys(
+            FiniteF32::new, FiniteF32::get, f32::to_bits,
+            &[f32::NAN, signaling, f32::INFINITY, f32::NEG_INFINITY, f32::MAX * 2.0],
+            [0.0, -0.0],
+            &[f32::MIN, -1.0, -tiny, 0.0, tiny, 1.0, f32::MAX],
+        );
+    }
+
+    #[test]
+    fn finite_f64_keys() {
+        let tiny = f64::from_bits(1);
+        let signaling = f64::from_bits(f64::INFINITY.to_bits() | 1);
+        finite_keys(
+            FiniteF64::new, FiniteF64::get, f64::to_bits,
+            &[f64::NAN, signaling, f64::INFINITY, f64::NEG_INFINITY, f64::MAX * 2.0],
+            [0.0, -0.0],
+            &[f64::MIN, -1.0, -tiny, 0.0, tiny, 1.0, f64::MAX],
+        );
+    }
 
     fn depth_path<const MAX: u16>() {
         let mut depth = Depth::<MAX>::root();
@@ -634,9 +745,25 @@ mod tests {
     }
 
     #[test]
+    fn safe_rel_path_const_parse_validates_at_compile_time() {
+        const REL: SafeRelPath<'static> = SafeRelPath::const_parse("src/lib.rs");
+        const ERR_PARENT: Result<SafeRelPath<'static>, SafeRelPathError> = SafeRelPath::parse("../escape");
+        const ERR_WIN: Result<SafeRelPath<'static>, SafeRelPathError> = SafeRelPath::parse("CON.txt");
+        assert_eq!(REL.as_str(), "src/lib.rs");
+        assert_eq!(ERR_PARENT, Err(SafeRelPathError::ParentDir));
+        assert_eq!(ERR_WIN, Err(SafeRelPathError::Device));
+        assert_eq!(crate::path::Path::from_safe(REL).as_str(), "src/lib.rs");
+    }
+
+    #[test]
     fn depth_stops_at_the_limit_without_wrapping() {
         depth_path::<0>();
         depth_path::<3>();
         depth_path::<{ u16::MAX }>();
+        let parent = Depth::<1>::root();
+        let child = parent.descend().expect("first child");
+        assert_eq!(child.descend(), Err(DepthExceeded { limit: 1 }));
+        assert_eq!(parent.descend(), Ok(child));
+        assert_eq!(parent.remaining(), 1);
     }
 }

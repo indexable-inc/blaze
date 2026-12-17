@@ -1,6 +1,6 @@
 {
   "crate": "blaze-std",
-  "status": "clean",
+  "status": "dirty",
   "wave": 4,
   "last_pr": 4138,
   "fixed": [
@@ -466,9 +466,81 @@
         "crates/blaze-std/src/type_set.rs",
         "crates/blaze-std/src/video/videotoolbox.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H488",
+      "severity": "P1",
+      "summary": "Reduced internal macro_rules! definitions from 57 to 3. Preserved 16 exported definitions and 47 layout constants. Added macro-free formatting (bstd::fmt, Out::print, Out::println) and const fn constructors SafeRelPath::const_parse / EnvVar::const_new. Audited Safety Packs 1–4 and entry::Exit.",
+      "mechanism": "Replaced 54 generators with shared functions, sealed traits and concrete impls. Rejected Windows console aliases and C1 controls in portable paths. Validated HTTP authorities, ports and explicit-link whitespace. Omitted credentials, queries and fragments from URL diagnostics. Scanned unequal-length secrets fully and corrected volatile readback tests. Used bit equality and total ordering for finite keys. Checked cancellation before atomic write charges and checked Windows parent links. Preserved nonzero exit codes on output failure and separated only actual diagnostics. Added macro-free bstd::fmt (FmtSpec/validate_fmt/FmtArgs/format_to/format/print/println), Out::print/Out::println, SafeRelPath::const_parse + Path::from_safe, and EnvVar::const_new + EnvVar::to_var_name. Added tests for path joins, const constructors, URL injection, secret comparisons, crash and symlink handling, guard unwind, retry termination, shortest LEB128, float bits, layout and depth bounds, formatting/output errors, and all 256 exit statuses. Static review only.",
+      "files": [
+        "crates/blaze-std/src/actors.rs",
+        "crates/blaze-std/src/alloc_stacks.rs",
+        "crates/blaze-std/src/archive.rs",
+        "crates/blaze-std/src/cache.rs",
+        "crates/blaze-std/src/cidr.rs",
+        "crates/blaze-std/src/cpu.rs",
+        "crates/blaze-std/src/device.rs",
+        "crates/blaze-std/src/entry.rs",
+        "crates/blaze-std/src/enum_int.rs",
+        "crates/blaze-std/src/env.rs",
+        "crates/blaze-std/src/eval.rs",
+        "crates/blaze-std/src/fmt.rs",
+        "crates/blaze-std/src/frame.rs",
+        "crates/blaze-std/src/fs.rs",
+        "crates/blaze-std/src/fs/opts.rs",
+        "crates/blaze-std/src/gpu.rs",
+        "crates/blaze-std/src/grant.rs",
+        "crates/blaze-std/src/grant/compose.rs",
+        "crates/blaze-std/src/grant/one_device.rs",
+        "crates/blaze-std/src/grant/one_device/tests.rs",
+        "crates/blaze-std/src/guest.rs",
+        "crates/blaze-std/src/hw.rs",
+        "crates/blaze-std/src/io.rs",
+        "crates/blaze-std/src/iter.rs",
+        "crates/blaze-std/src/jwt.rs",
+        "crates/blaze-std/src/lib.rs",
+        "crates/blaze-std/src/logical_table.rs",
+        "crates/blaze-std/src/name.rs",
+        "crates/blaze-std/src/network.rs",
+        "crates/blaze-std/src/out.rs",
+        "crates/blaze-std/src/own.rs",
+        "crates/blaze-std/src/path.rs",
+        "crates/blaze-std/src/pattern_domain.rs",
+        "crates/blaze-std/src/safety.rs",
+        "crates/blaze-std/src/safety/control.rs",
+        "crates/blaze-std/src/safety/leb.rs",
+        "crates/blaze-std/src/safety/narrow.rs",
+        "crates/blaze-std/src/safety/url.rs",
+        "crates/blaze-std/src/secret.rs",
+        "crates/blaze-std/src/simtest/param.rs",
+        "crates/blaze-std/src/soa_reflect.rs",
+        "crates/blaze-std/src/sync/home.rs",
+        "crates/blaze-std/src/sync/publication.rs",
+        "crates/blaze-std/src/task.rs",
+        "crates/blaze-std/src/task/per_worker.rs",
+        "crates/blaze-std/src/tests.rs",
+        "crates/blaze-std/src/tests/entry.rs",
+        "crates/blaze-std/src/tests/grants.rs",
+        "crates/blaze-std/src/tests/narrows.rs",
+        "crates/blaze-std/src/vfs.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Safe guest::start dereferences a raw HostTable pointer. Alignment and null checks cannot prove validity or exclusive exchange access.",
+      "files": ["crates/blaze-std/src/guest.rs", "crates/blaze-std/src/entry.rs"],
+      "blocked_by": "Making the host boundary unsafe requires changing the exported main macro and its callers."
+    },
+    {
+      "severity": "P0",
+      "summary": "Scope and SupervisorScope accept closures whose captures can expire before a queued task finishes. Live::pool_job erases the borrow without a lifetime bound enforcing its safety precondition.",
+      "files": ["crates/blaze-std/src/task.rs"],
+      "blocked_by": "Requires changing public spawn signatures and auditing callers for a scope lifetime that covers all worker access."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -499,6 +571,12 @@
     "H372 reduced production casts by 747 net (749 removed, two centralized enum conversions added) and wildcard map_err mappings by 159 net, including shared YAML formatting conversion and typed GraphQL, allocation and UTF-8 causes. Removed 23 let _ bindings. Handled 18 cursor writes, one fit flag, one submission and one formatting result. Two bindings held a length and an already propagated flush. Guest startup, float conversions, enum indexes and some error and cleanup paths remain.",
     "H372 removed one redundant union_ty allow and narrowed record_ty lint coverage. Four allow attributes remain. cpu accommodates different NEON unsafe requirements across compilers. union_ty generates optional methods that callers can leave unused. record_ty uses caller field names as type parameters, emits optional setters and imports parent names only some expansions reference.",
     "H429 retained 16 macro exports. test::assert_eq, test::assert_ne and test::text alias __bstd_test_assert_eq, __bstd_test_assert_ne and __bstd_test_text. path and var validate literals. main expands through launch_body and __grant_spellings. test expands through __test_setup and __test_body. Both use __made. packed_flags invokes __packed_flags_auto_consts, __packed_flags_methods and __packed_flags_ops. The three distinct dependency macros are mem::format_in (also in the edition prelude), id::id and newtype::newtype. The latter two are emitted by blaze-bstd-convert/src/sm_compiler/scaffold.rs. Both comptime paths to blaze_own::enum_from were removed.",
-    "H451 retained the NEON unused_unsafe allowance because Blaze requires unsafe on target-feature calls and rustc can diagnose those blocks as redundant. The remaining numeric test casts are pointer-address and macOS proc_pidinfo conversions. The hidden packed_flags, grant and test expansion helpers have live callers."
+    "H451 retained the NEON unused_unsafe allowance because Blaze requires unsafe on target-feature calls and rustc can diagnose those blocks as redundant. The remaining numeric test casts are pointer-address and macOS proc_pidinfo conversions. The hidden packed_flags, grant and test expansion helpers have live callers.",
+    "H488 retains define_le_int for eight nominal wire integers and their const codecs, shared for the Arc/Rc linear ownership and allocator contracts, and sim_handler for 21 request-specific linear Handler implementations.",
+    "H488 static review replaced five discarded map_err bindings in CIDR parsing, cache field encoding and HTTP authority validation. The public error variants are unchanged.",
+    "CheckedLeb128 has 64-bit readers. Relocations allow padding and the new shortest readers require canonical input. SafeRelPath is lexical. SafeUrl::as_str preserves transport spelling, including credentials. Local site references allow interior spaces.",
+    "Unix atomic publication already guards exclusive temporary files through unwind and syncs the parent after rename. Windows IOCP still needs stable parents and can leave a temporary file on panic in blaze-core.",
+    "H488 added macro-free const constructors SafeRelPath::const_parse (+ Path::from_safe) and EnvVar::const_new (+ EnvVar::to_var_name). Remaining external callers preventing deletion of path! and var! in this crate-scoped pass: path! in blaze-proc-macro/src/record.rs, blaze-ctx/src/bin/blaze-ctx.rs, blaze-cli/src/pkg_selector.rs, and blaze-consteval/examples/census.rs; var! in harness-ghostty-config/src/{driver,lib}.rs and blaze-bstd-convert/src/{rewrite/rules,tests}.rs.",
+    "bstd::soa::Soa<T> physical single-slab columnar storage unification (replacing rows: CapVec<T> AoS backing, removing Index/as_slice AoS projections, making push fallible try_push, and auditing external callers) is queued as a dedicated follow-up lane."
   ]
 }
