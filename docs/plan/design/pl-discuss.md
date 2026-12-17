@@ -26,17 +26,29 @@ Silicon memory with `Unified: CpuAccess + GpuAccess`, and RDMA memory with
 - Can `&[T]` preserve the space, or should views use `Slice<T, S>`?
 - Should regions also use type parameters, retiring `T in r` to remove this overload?
 
-## 2. First-Class Incremental / Reactive Queries (`query fn`)
+## 2. Compiler-Synthesized `comptime` Function Reflection (`reflect::fn_info::<F>()` + `CodeDigest`)
 
-Make `query fn` a primitive for deterministic memoization of pure `/ {}` functions.
-Track the inputs and subqueries each call reads so compilers, UIs, CAD tools,
-and build systems can reuse results while those dependencies remain unchanged.
+Do not add a `query fn` keyword. Libraries can already build incremental
+queries, RPC, tracing and tests with `bstd::reflect::ReflectFn` and the
+sans-IO `QueryStore` and `ReadRecorder` in `bstd::memo`.
 
-**Open questions**
+Today authors supply `ReflectFn::INFO` by hand. Under Blaze, the existing
+`reflect::fn_code_hash::<F>()` wraps `blaze_fn_code_hash::<F>()` and covers
+the signature, body and transitive pure callees. The compiler would synthesize
+`FnInfo` at `comptime` with `CodeDigest::from_bytes(reflect::fn_code_hash::<F>())`,
+the function name, parameters, return type and purity. Host builds must supply
+the digest explicitly because they lack compiler body facts.
 
-- When may eviction or garbage collection reclaim results and dependency records?
-- Should cycles return `CycleError`, or may a query declare a fixed-point computation?
-- Which `region` owns cached values, and who supplies `using alloc` when a result outlives its caller?
+`eval_pure_query` uses the digest and input fingerprint to locate a candidate
+in a `QueryStore<QueryRecord<In, Out>>`. It compares the stored input with
+the requested input using `Eq` and recomputes on a collision. Include runtime
+captures in input equality and hashing. Persistent stores need stable encodings.
+
+Record **item-grain only** reads of function heads, function bodies, constants
+and impl buckets. Never look up individual expressions or AST nodes.
+`blaze-cli` could provide a memory-mapped `blaze-format` store for the compiler.
+For UI, CAD and REPL workloads, `ArenaQueryStore` reuses each entry's read
+buffer across updates, including when the list temporarily becomes empty.
 
 ## 3. Durable Regions (Orthogonal Persistence)
 

@@ -1,4 +1,6 @@
-//! Compile-time reflection for enums and structural values.
+//! Compile-time reflection for functions, enums and structural values.
+//!
+//! [`fn_info`] exposes a reflected function's signature, purity and transitive code identity.
 //!
 //! Under Blaze, `reflect_eq`, `reflect_hash` and `reflect_fmt` walk the fields of a
 //! `#[blaze::reflect]` struct in declaration order. Each operation requires only its own
@@ -23,6 +25,9 @@
 //! `inline for` / `where const` blanket impls live in `reflect/extended.rs` (`cfg(blaze)`).
 
 #![deny(blaze::std_use)]
+
+mod function;
+pub use function::{CodeDigest, FnInfo, FnParamInfo, ReflectFn, fn_info};
 
 #[cfg(blaze)]
 mod extended;
