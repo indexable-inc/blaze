@@ -149,9 +149,10 @@ fn run(main: &'static str, cases: &[Case]) -> (Vec<String>, Vec<String>) {
     for case in cases {
         match *case {
             Case::TypeHead(name) | Case::FnHead(name) => {
-                let want = match case {
-                    Case::TypeHead(_) => Want::Head(key_in(Namespace::Types, name)),
-                    _ => Want::Fn(key_in(Namespace::Values, name)),
+                let want = if matches!(case, Case::TypeHead(_)) {
+                    Want::Head(key_in(Namespace::Types, name))
+                } else {
+                    Want::Fn(key_in(Namespace::Values, name))
                 };
                 match store.ensure(&names, &mut front.keys, want) {
                     Ok(_) => notes.push(format!("head {name}: built")),

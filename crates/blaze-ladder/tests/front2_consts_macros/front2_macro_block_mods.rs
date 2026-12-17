@@ -183,10 +183,10 @@ fn run(planted: Planted, cases: &[(&'static str, &str)]) -> Vec<Verdict> {
         if let Some(locals) = store.locals.body(body.owner) {
             for (s, at) in locals.scopes.iter().enumerate() {
                 let written_by_expansion = matches!(view.scope_origin(ScopeId(s as u32)), Ok(ScopeOrigin::Expansion { .. }));
-                if let (true, ScopeAt::Own(m)) = (written_by_expansion, *at)
-                    && !modules.contains(&m)
-                {
-                    modules.push(m);
+                if let (true, ScopeAt::Own(m)) = (written_by_expansion, *at) {
+                    if !modules.contains(&m) {
+                        modules.push(m);
+                    }
                 }
             }
         }

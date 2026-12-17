@@ -98,12 +98,17 @@ impl<'a> SourceTexts<'a> for Files<'a> {
     }
 
     fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&'a [u8]> {
-        assert_eq!((krate, from), (0, "/7/pkg/src/lib.rs"));
+        assert_eq!(krate, 0);
         self.reads.set(self.reads.get() + 1);
-        match path {
-            "/7/pkg/assets/text" => Some(TEXT),
-            "/7/pkg/src/blob" => Some(BLOB),
-            "/7/pkg/src/missing" => None,
+        match (from, path) {
+            ("/7/pkg/src/lib.rs", "/7/pkg/assets/text") => Some(TEXT),
+            ("/7/pkg/src/lib.rs", "/7/pkg/src/blob") => Some(BLOB),
+            ("/7/pkg/src/lib.rs", "/7/pkg/src/missing") => None,
+            ("/7/pkg/src/lib.rs", "/7/pkg/src/sub/outer.rs") => Some(br#"(include!("inner.rs"), include_str!("text"))"#),
+            ("/7/pkg/src/sub/outer.rs", "/7/pkg/src/sub/inner.rs") => Some(br#"(
+  concat!(file!(), line!(), column!()), include_bytes!("blob"))"#),
+            ("/7/pkg/src/sub/outer.rs", "/7/pkg/src/sub/text") => Some(TEXT),
+            ("/7/pkg/src/sub/inner.rs", "/7/pkg/src/sub/blob") => Some(b"inner"),
             _ => panic!("unexpected data read from {from} of {path}"),
         }
     }
@@ -322,11 +327,27 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
 /// the macro-made body is `Missing`, asked relative to the calling file.
 #[test]
 fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
+    use blaze_build_script::guarded::GuardedVec;
+    use blaze_build_script::outputs::{FileLimits, Outputs, OutputsRef};
+
     let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("the records frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let files = package_files("1.0.0", alloc);
+    let mut files = package_files("1.0.0", alloc);
+    let mut script = Outputs::new_in("/out", alloc);
+    let generated_files: &[(&str, &[u8])] = &[
+        ("gen/outer.rs", br#"(include!("sub/inner.rs"), include_bytes!("blob"))"#),
+        ("gen/sub/inner.rs", b"(\n\n    concat!(file!(), line!(), column!()))"),
+        ("gen/blob", b"generated"),
+    ];
+    for &(path, bytes) in generated_files {
+        script.add_file(path, bytes, FileLimits::DEFAULT, alloc).expect("generated file");
+    }
+    let mut encoded = GuardedVec::new_in(alloc);
+    script.encode_into(&mut encoded);
+    let outputs = OutputsRef::open(bump.alloc_slice_copy(encoded.as_slice())).expect("script outputs");
+    files.env = files.env.joined(outputs, bump);
     let input = package();
     let original = Original { lib: LIB, app: APP, last: None };
     let solved = resolve_crates(&[input], Sysroot::default(), &original, &Serial, bump).expect("resolve the fixture");
@@ -402,4 +423,33 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
         assert_eq!(read.answer, ReadAnswer::Digest(ContentId::of("blaze v2 expand included file 1", bytes)));
     }
     assert!(records.errors().is_empty(), "{:?}", records.errors());
+
+    // The sibling reads after each include must return to the parent's file.
+    let includes = super::body_host::IncludeFiles::new(erased.bump());
+    let mut sites = crate::guarded::Covariant::new(blaze_hash::cap::Map::new(), alloc);
+    let host = BodyHost::of_body(tables, Some(&sources), 0, item, None, module, Some(&includes), alloc);
+    let mut expand = blaze_zir::body::by_name::ByName::new(&[], builtin, host, alloc);
+    let text = r#"fn f() {
+        let _ = (include!("sub/outer.rs"), include!(concat!(env!("OUT_DIR"), "/gen/outer.rs")), include_bytes!("blob"));
+    }"#;
+    let lowered = blaze_zir::body::lower_body_expanding(
+        text, input.edition, &mut super::heads::CrateCfg::atoms_only(&[]), &mut blaze_zir::body::NoModule,
+        &mut includes.track(&mut expand, &mut sites), alloc,
+    ).expect("lower nested includes");
+    assert_eq!(lowered.view().unhandled().count(), 0);
+    assert!(expand.findings().is_empty(), "{:?}", expand.findings());
+    let reads = expand.reads().list();
+    for (kind, answer) in [
+        (ReadKind::Line, ReadAnswer::Number(2)),
+        (ReadKind::Column, ReadAnswer::Number(3)),
+        (ReadKind::File, ReadAnswer::of_place(blaze_expand::Place::Text("/out/gen/sub/inner.rs"))),
+        (ReadKind::Line, ReadAnswer::Number(3)),
+        (ReadKind::Column, ReadAnswer::Number(5)),
+    ] {
+        assert!(reads.iter().any(|r| r.kind == kind && r.answer == answer), "missing {kind:?} = {answer:?}");
+    }
+    for bytes in [&b"inner"[..], &b"generated"[..], BLOB] {
+        let digest = ReadAnswer::Digest(ContentId::of("blaze v2 expand included file 1", bytes));
+        assert!(reads.iter().any(|r| r.kind == ReadKind::IncludeBytes && r.answer == digest));
+    }
 }

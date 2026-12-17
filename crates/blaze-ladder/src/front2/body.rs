@@ -2315,7 +2315,10 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     };
     let scoped = ScopedBy { names, module: macro_module, prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) }
         .with_owner(macro_owner);
-    let host = super::body_host::BodyHost::of_body(names, store.sources, krate, item, at, module, alloc);
+    let arena = blaze_own::Erased::new(store.locals.frame);
+    let includes = super::body_host::IncludeFiles::new(arena.bump());
+    let mut included_sites = Covariant::new(blaze_hash::cap::Map::new(), arena.bump().alloc());
+    let host = super::body_host::BodyHost::of_body(names, store.sources, krate, item, at, module, Some(&includes), alloc);
     let body_sources = store.sources;
     let mut expand = ByName::with_names(&scoped, host, alloc);
     let mut values = ModuleValues { names, module, store: &mut *store, keys: &mut *keys, failed: None, krate, item, owner, text, blocks: None };
@@ -2331,9 +2334,12 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         blaze_zir::body::ItemContext::TopLevel
     };
     let mut crate_cfg = CrateCfg::of(names, krate, atoms).for_parser();
-    let lowered = match marks {
-        Some(marks) => blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
-        None => blaze_zir::body::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
+    let lowered = {
+        let mut tracked = includes.track(&mut expand, &mut included_sites);
+        match marks {
+            Some(marks) => blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut tracked, alloc),
+            None => blaze_zir::body::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut tracked, alloc),
+        }
     };
     // D111: a body call's proc-macro read outside the member is a finding at the call, filed
     // through the item host's one filing (body_left.rs), whatever the body's own outcome.
@@ -2354,7 +2360,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             None
         };
         super::body_left::file_body_left_reads(sources, krate, place, expand.call_reads(), expand.reads(), alloc);
-        super::body_left::file_body_left_includes(sources, krate, place, calling, expand.call_reads(), expand.reads(), alloc);
+        super::body_left::file_body_left_includes(sources, krate, place, calling, &included_sites, expand.call_reads(), expand.reads(), alloc);
     }
     match values.failed {
         Some(ValuesFail::Resolve(error)) => return Err(BodyError::PatternName { item, error }),

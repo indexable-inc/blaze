@@ -28,7 +28,7 @@ fn maps() -> (u64, u64) {
         match kind {
             Kind::Reserve => reserved += calls.calls,
             Kind::Munmap => unmapped += calls.calls,
-            _ => {}
+            Kind::MapFixed | Kind::Mprotect | Kind::Purge | Kind::Reuse | Kind::Populate | Kind::Advise => {}
         }
     }
     (reserved, unmapped)

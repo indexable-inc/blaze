@@ -199,7 +199,7 @@ fn param_paths_through_front2() {
             let brief: String = said.chars().take(60).collect();
             match notes.last_mut() {
                 Some(last) if last.len() < 200 && last.starts_with("; ") => last.push_str(&format!("; {name}: {brief}")),
-                _ => notes.push(format!("; {name}: {brief}")),
+                Some(_) | None => notes.push(format!("; {name}: {brief}")),
             }
         }
         let _ = proves;

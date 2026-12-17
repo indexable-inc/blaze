@@ -657,9 +657,7 @@ fn records_answer_what_the_solved_names_answer() {
         let errors: Vec<String> = body_records.errors().iter().map(|e| e.to_string()).collect();
         // The check scripts cut a panic's text: `FRONT2_RECORDS_DIFF` names a file for the whole
         // of what a failing body filed and of both outcomes.
-        if let Some(path) = std::env::var_os("FRONT2_RECORDS_DIFF")
-            && (!errors.is_empty() || got != solved_bodies[i])
-        {
+        if let Some(path) = std::env::var_os("FRONT2_RECORDS_DIFF").filter(|_| !errors.is_empty() || got != solved_bodies[i]) {
             // The heads the two stores hold differently, both texts: a read's digest that
             // differs is one of these.
             let mut heads = String::new();

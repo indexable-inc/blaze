@@ -1,5 +1,5 @@
 //! D189, point 4: the surface pass over the FINISHED module names. The walk is blaze-scope's
-//! sans-IO [`blaze_scope::surface::file_surface`]; this file is its thin driver: the names it
+//! sans-IO [`blaze_scope::surface::file_surface_placed`]; this file is its thin driver: the names it
 //! reads ([`SurfaceNames`], over any [`NamesSource`]: the solved names or their records) and
 //! one call per file ([`surface_of`]).
 //!
@@ -17,7 +17,7 @@ use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_scope::macro_effect::EffectNames;
 use blaze_scope::names::{PathError, Why, Written};
-use blaze_scope::surface::{BodyAt, BodyNames, FileSurface, Plant, file_surface, surface_key};
+use blaze_scope::surface::{BodyAt, BodyNames, FileSurface, PlacedBodyAt, Plant, file_surface_placed, surface_key_placed};
 use blaze_scope::task::MacroSrc;
 use blaze_surface::{Namespace, PathKind};
 
@@ -72,6 +72,10 @@ impl<'n, S: NamesSource<'n>> EffectNames<'n> for SurfaceNames<'n, '_, S> {
 }
 
 impl<'n, S: NamesSource<'n>> BodyNames<'n> for SurfaceNames<'n, '_, S> {
+    fn owner_cut(&self, module: ItemKey, owner: ItemKey) -> Option<u32> {
+        self.names.body_cut(module, owner)
+    }
+
     fn body_cut(&self, body: BodyAt, text: &'n str, alloc: Alloc<'_>) -> Option<u32> {
         use blaze_zir::body_paths::item_name;
         use blaze_zir::nested::NestedKind;
@@ -139,15 +143,15 @@ impl core::fmt::Display for SurfaceError {
     }
 }
 
-/// One file's surface record: its key ([`surface_key`]: the crate's root, the text, each
-/// body's range and module) and the record (its surface bodies and its read list). `text` is
+/// One file's surface record: its key ([`surface_key_placed`]: the crate's root, the text, each
+/// body's range, module and placement) and the record (its surface bodies and its read list). `text` is
 /// the file's text in crate `krate`; `bodies` the bodies in it the caller lowers, each with its
 /// module. Scratch and the record are in `alloc`.
-pub fn surface_of<'n, 'o, S: NamesSource<'n>>(names: S, krate: usize, text: &'n str, bodies: &[BodyAt], plant: Plant, alloc: Alloc<'o>) -> Result<(ContentId, FileSurface<'o>), SurfaceError> {
+pub fn surface_of<'n, 'o, S: NamesSource<'n>>(names: S, krate: usize, text: &'n str, bodies: &[PlacedBodyAt], plant: Plant, alloc: Alloc<'o>) -> Result<(ContentId, FileSurface<'o>), SurfaceError> {
     let root = names.root_module(krate).ok_or(SurfaceError::NoRoot { krate })?;
     let read = SurfaceNames::new(names, alloc);
-    let record = file_surface(&read, root, text, bodies, plant, alloc);
-    Ok((surface_key(root, text, bodies), record))
+    let record = file_surface_placed(&read, root, text, bodies, plant, alloc);
+    Ok((surface_key_placed(root, text, bodies), record))
 }
 
 #[cfg(test)]
@@ -271,9 +275,12 @@ pub fn main() {}
             ));
         }
         let bodies = [
-            BodyAt { range: line_of(USER, "pub fn g"), module: root },
-            BodyAt { range: line_of(USER, "pub fn h"), module: root },
-            BodyAt { range: line_of(USER, "pub fn later"), module: root },
+            BodyAt { range: line_of(USER, "pub fn g"), module: root }.with_owner(early),
+            BodyAt { range: line_of(USER, "pub fn h"), module: root }.with_owner(
+                solved.path(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["h"] }, alloc)
+                    .expect("resolve h").whole(1).expect("h in root").key,
+            ),
+            BodyAt { range: line_of(USER, "pub fn later"), module: root }.placed(),
         ];
 
         let (key, real) = surface_of(&solved, 0, USER, &bodies, Plant::None, alloc).unwrap_or_else(|e| panic!("{e}"));

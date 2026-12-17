@@ -124,9 +124,10 @@ fn heads_in(edition_name: &str, text: &'static str, asks: &[Ask]) -> Vec<Result<
                 for &k in &impls {
                     store.ensure(&names, &mut front.keys, Want::Impl(k)).unwrap_or_else(|e| panic!("an impl: no head: {e:?}"));
                     if let Some(mk) = front.keys.filed_member(checker_of(k), MemberKind::Fn, n) {
-                        hit = Some(match ask {
-                            Ask::Method(_) => (Want::MemberFn(k, mk), mk),
-                            _ => (Want::Impl(k), checker_of(k)),
+                        hit = Some(if matches!(ask, Ask::Method(_)) {
+                            (Want::MemberFn(k, mk), mk)
+                        } else {
+                            (Want::Impl(k), checker_of(k))
                         });
                     }
                 }

@@ -1609,11 +1609,12 @@ fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut
         "i128" | "u128" => 128,
         _ => 64,
     };
+    // LayoutFacts::discriminant carries raw repr(u128) bits in i128. Every
+    // storage pattern is valid, but ordering and arithmetic remain unsigned.
+    let unsigned128 = !signed && bits == 128;
     let (least, most): (i128, i128) = match (signed, bits) {
-        (true, 128) => (i128::MIN, i128::MAX),
+        (true, 128) | (false, 128) => (i128::MIN, i128::MAX),
         (true, w) => (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1),
-        // A `u128` past `i128::MAX` is refused below by name (`i128` is layout's question).
-        (false, 128) => (0, i128::MAX),
         (false, w) => (0, (1i128 << w) - 1),
     };
     // A written discriminant that is a constant not evaluated yet (a constant item, or an
@@ -1642,20 +1643,22 @@ fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut
                     return Err(Why::ConstPath(Box::from(v.text_at(at)?.trim()), cr));
                 };
                 // The bits are the value's in the type's width: sign-extend a signed one.
-                if signed && bits == 128 {
-                    raw as i128
-                } else if signed && raw >> (bits - 1) & 1 == 1 {
-                    (raw | !((1u128 << bits) - 1)) as i128
+                if signed && bits < 128 && raw >> (bits - 1) & 1 == 1 {
+                    (raw | !((1u128 << bits) - 1)).cast_signed()
                 } else {
-                    i128::try_from(raw).map_err(|_| Why::Unsupported("a `u128` discriminant past `i128::MAX`", cr))?
+                    raw.cast_signed()
                 }
             }
             // After a need the values so far are not all known: nothing is judged this pass.
             None if need.is_some() => continue,
             None => match out.last() {
                 None => 0,
-                Some(&prev) if prev < most => prev + 1,
-                Some(_) => return Err(Why::Program(format!("enum discriminant overflowed: the variant after the value {most} has no value of `{shown}` (E0370)").into_boxed_str(), r)),
+                Some(&prev) if unsigned128 && prev.cast_unsigned() < u128::MAX => (prev.cast_unsigned() + 1).cast_signed(),
+                Some(&prev) if !unsigned128 && prev < most => prev + 1,
+                Some(_) => {
+                    let limit: &dyn core::fmt::Display = if unsigned128 { &u128::MAX } else { &most };
+                    return Err(Why::Program(format!("enum discriminant overflowed: the variant after the value {limit} has no value of `{shown}` (E0370)").into_boxed_str(), r));
+                }
             },
         };
         if value < least || value > most {
@@ -1668,6 +1671,8 @@ fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut
             with alloc = alloc { positions.0.insert(value, k) }
         };
         if let Some(j) = previous {
+            let raw = value.cast_unsigned();
+            let value: &dyn core::fmt::Display = if unsigned128 { &raw } else { &value };
             return Err(Why::Program(format!("discriminant value `{value}` assigned more than once (E0081): variants {j} and {k}").into_boxed_str(), r));
         }
         out.push(value);
@@ -9939,6 +9944,30 @@ pub fn p(q: fn(&u8) -> &u8) {}
                     assert_eq!(store.ctors.contains_key(&candidate), !adt_first || valid);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unsigned_discriminants_keep_all_bits_and_advance_in_u128() {
+        let (names, sized, frame) = world_of(
+            "#[repr(u128)] pub enum E { A = 170141183460469231731687303715884105727, B, C = 340282366920938463463374607431768211455 }",
+        );
+        let key = item(names, "E");
+        let mut store = Store::new(sized, frame, a());
+        store.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)).expect("lower E");
+        let row = store.adts.get(&checker_of(key)).expect("E");
+        assert_eq!(&row.discrs[..], &[i128::MAX, i128::MIN, -1]);
+
+        for (app, code) in [
+            ("#[repr(u128)] pub enum E { A = 340282366920938463463374607431768211455, B }", "E0370"),
+            ("#[repr(u128)] pub enum E { A = 340282366920938463463374607431768211455, B = 340282366920938463463374607431768211455 }", "E0081"),
+        ] {
+            let (names, sized, frame) = world_of(app);
+            let mut store = Store::new(sized, frame, a());
+            let err = store.ensure(names, &mut Keys::new_in(a()), Want::Adt(item(names, "E"))).expect_err(code);
+            let super::HeadError::Item(_, why) = err else { panic!("expected item error") };
+            let super::Why::Program(message, _) = *why else { panic!("expected {code}") };
+            assert!(message.contains(code) && message.contains("340282366920938463463374607431768211455"));
         }
     }
 

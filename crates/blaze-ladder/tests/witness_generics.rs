@@ -272,7 +272,8 @@ mod native_harness {
     use blaze_run::SlotId;
 
     unsafe extern "C" fn test_memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-        // SAFETY: test harness `Op::Memcpy` binding for non-overlapping dynamic copies.
+        if n == 0 { return dst; }
+        // SAFETY: Op::Memcpy passes disjoint readable and writable ranges of n bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(src, dst, n);
         }
@@ -280,7 +281,8 @@ mod native_harness {
     }
 
     unsafe extern "C" fn test_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-        // SAFETY: test harness `Op::Memmove` binding.
+        if n == 0 { return dst; }
+        // SAFETY: Op::Memmove supplies n readable and writable bytes. copy permits overlap.
         unsafe {
             core::ptr::copy(src, dst, n);
         }
@@ -288,7 +290,8 @@ mod native_harness {
     }
 
     unsafe extern "C" fn test_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
-        // SAFETY: test harness `Op::Memset` binding.
+        if n == 0 { return dst; }
+        // SAFETY: Op::Memset supplies a destination writable for n bytes.
         unsafe {
             core::ptr::write_bytes(dst, c as u8, n);
         }
@@ -453,10 +456,10 @@ mod native_harness {
         let mut out = Vec::new();
         let mut up = mode.outbox();
         while let Some((frame, took)) = split(up).expect("split outbox") {
-            if is_tier_up_frame(frame)
-                && let Ok((_, TierUpUp::Request(req))) = TierUpUp::decode(frame)
-            {
-                out.push((req.slot, req.symbol.0));
+            if is_tier_up_frame(frame) {
+                if let Ok((_, TierUpUp::Request(req))) = TierUpUp::decode(frame) {
+                    out.push((req.slot, req.symbol.0));
+                }
             }
             up = &up[took..];
         }
@@ -652,6 +655,7 @@ pub fn main() -> u64 {
         for &row in &concrete_rows {
             let slot = placed.sym_to_slot[&walk.symbol(row).0];
             let thunk = placed.mem.thunk(slot);
+            // SAFETY: the same live score thunks take one pointer to a u64-sized value.
             let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk as usize) };
             let probe = 5u64;
             results5.push(f_score(&probe as *const u64));
@@ -773,7 +777,9 @@ pub fn main() -> u64 {
     let thunk_c = placed.mem.thunk(slot_c);
     // SAFETY: each thunk has signature `extern "C" fn(*const u64) -> u64` in `NativeMemory`.
     let fn_a: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_a as usize) };
+    // SAFETY: slot B is another score(&B) -> u64 in the live mapping.
     let fn_b: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_b as usize) };
+    // SAFETY: slot C is another score(&C) -> u64 in the live mapping.
     let fn_c: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_c as usize) };
     assert!(100 >= TIER_UP_CALL_THRESHOLD);
     for i in 0..100u64 {
@@ -1545,7 +1551,12 @@ pub fn main() -> u64 {
             .build_lir_with_reach_in(&FixtureGrant, swap_key, walk.name(row), None, shared_alloc)
             .expect("inspect concrete signature");
         let sig = built.func.view().sig(blaze_lir::func::SigId(built.func.view().head.sig));
-        if sig.params.len() == 2 && sig.params[0].ty == blaze_lir::Ty::I8.0 {
+        assert_eq!(sig.params.len(), 2);
+        let param_ty = sig.params[0].ty;
+        assert!(param_ty == sig.params[1].ty);
+        assert_eq!(sig.rets.len(), 1);
+        assert!(sig.rets[0].ty == blaze_lir::Ty::I64.0);
+        if param_ty == blaze_lir::Ty::I8.0 {
             row_u8 = Some((row, built));
         } else {
             // Probe whether this `(ptr, ptr) -> u64` row is `DropTracker` (increments drop count)
@@ -1553,21 +1564,22 @@ pub fn main() -> u64 {
             let slot = placed.sym_to_slot[&walk.symbol(row).0];
             let thunk = placed.mem.thunk(slot);
             let mut drops: u64 = 0;
-            let mut a = HostDropTracker { val: 10, drops: &mut drops as *mut u64 };
-            let mut bb = HostDropTracker { val: 20, drops: &mut drops as *mut u64 };
-            // SAFETY: `[u64; 3]` and `DropTracker` both have 2-pointer Rust ABI `(*mut T, *mut T) -> u64`.
-            // Note: `[u64; 3]` reads 3 u64s (24B), so pass 3-u64-backed structs for safe probing!
+            assert_eq!(param_ty, blaze_lir::Ty::PTR.0);
             #[repr(C)]
-            struct ProbeBuf([u64; 3]);
-            let mut pa = ProbeBuf([10, &mut drops as *mut u64 as u64, 3]);
-            let mut pb = ProbeBuf([20, &mut drops as *mut u64 as u64, 6]);
-            let _ = (&mut a, &mut bb);
+            struct ProbeBuf(HostDropTracker, u64);
+            let counter = &mut drops as *mut u64;
+            let mut pa = ProbeBuf(HostDropTracker { val: 10, drops: counter }, 3);
+            let mut pb = ProbeBuf(HostDropTracker { val: 20, drops: counter }, 6);
+            // SAFETY: the live thunk takes two pointers and returns u64. Each disjoint
+            // buffer starts with a C-layout tracker and spans three initialized ARM64 words.
+            // Both trackers use copies of one pointer to the live, serially updated counter.
             let f_ptr: extern "C" fn(*mut ProbeBuf, *mut ProbeBuf) -> u64 =
                 unsafe { core::mem::transmute(thunk as usize) };
             let _ = f_ptr(&mut pa as *mut ProbeBuf, &mut pb as *mut ProbeBuf);
             if drops == 2 {
                 row_drop = Some((row, built));
             } else {
+                assert_eq!(drops, 0, "the array specialization cannot drop a tracker");
                 row_arr = Some((row, built));
             }
         }
@@ -1580,10 +1592,13 @@ pub fn main() -> u64 {
     let slot_arr = placed.sym_to_slot[&walk.symbol(row_arr).0];
     let slot_drop = placed.sym_to_slot[&walk.symbol(row_drop).0];
 
+    // SAFETY: the live scalar row has two I8 arguments and one I64 result.
     let fn_u8: extern "C" fn(u8, u8) -> u64 =
         unsafe { core::mem::transmute(placed.mem.thunk(slot_u8) as usize) };
+    // SAFETY: the non-dropping pointer row takes two live three-word arrays.
     let fn_arr: extern "C" fn(*mut [u64; 3], *mut [u64; 3]) -> u64 =
         unsafe { core::mem::transmute(placed.mem.thunk(slot_arr) as usize) };
+    // SAFETY: the dropping pointer row takes two C-layout trackers with a live counter.
     let fn_drop: extern "C" fn(*mut HostDropTracker, *mut HostDropTracker) -> u64 =
         unsafe { core::mem::transmute(placed.mem.thunk(slot_drop) as usize) };
 
@@ -1647,8 +1662,9 @@ pub fn main() -> u64 {
     assert_eq!(placed.mode.promoted_count(), promoted + 1);
     assert_eq!(placed.mode.tier_state(slot_drop), TierState::Opt);
     let mut drops_after: u64 = 0;
-    let mut d1 = HostDropTracker { val: 30, drops: &mut drops_after as *mut u64 };
-    let mut d2 = HostDropTracker { val: 40, drops: &mut drops_after as *mut u64 };
+    let counter = &mut drops_after as *mut u64;
+    let mut d1 = HostDropTracker { val: 30, drops: counter };
+    let mut d2 = HostDropTracker { val: 40, drops: counter };
     assert_eq!(fn_drop(&mut d1, &mut d2), (40 + 100) + (30 + 100) * 10);
     assert_eq!(drops_after, 2, "promoted monomorphic DropTracker must invoke Drop exactly twice");
 }
@@ -1911,10 +1927,12 @@ pub fn main() -> u64 {
     let mut wide_drops = 0u64;
     let score;
     {
-        let small_ok = Result::Ok(DropSmall { val: 7, drops: &mut small_drops as *mut u64 });
-        let wide_err = Result::Err(DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 });
-        let wide_ok = Result::Ok(DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 });
-        let small_err = Result::Err(DropSmall { val: 7, drops: &mut small_drops as *mut u64 });
+        let small_ptr = &mut small_drops as *mut u64;
+        let wide_ptr = &mut wide_drops as *mut u64;
+        let small_ok = Result::Ok(DropSmall { val: 7, drops: small_ptr });
+        let wide_err = Result::Err(DropWide { val: [4u64, 5, 6], drops: wide_ptr });
+        let wide_ok = Result::Ok(DropWide { val: [4u64, 5, 6], drops: wide_ptr });
+        let small_err = Result::Err(DropSmall { val: 7, drops: small_ptr });
         score = score_borrowed_result::<u8, [u64; 3]>(&Result::Ok(3u8))
             + score_borrowed_result::<u8, [u64; 3]>(&Result::Err([1u64, 2, 3]))
             + score_borrowed_result::<[u64; 3], u8>(&Result::Ok([1u64, 2, 3]))
@@ -2294,13 +2312,7 @@ fn real_std_witness_byval_iter_chunks_option_map_from_residual_and_builtins_run(
     use blaze_ladder::refusal::SourceFile;
     use blaze_ladder::run::NewFront;
 
-    // SAFETY: `HOME` is a valid NUL-terminated C string; `getenv` returns null or a NUL-terminated string.
-    let home_ptr = unsafe { blaze_sys::posix::proc::getenv(c"HOME".as_ptr()) };
-    if home_ptr.is_null() {
-        return;
-    }
-    // SAFETY: `home_ptr` is non-null and points to a NUL-terminated process environment value.
-    let Ok(home) = unsafe { core::ffi::CStr::from_ptr(home_ptr) }.to_str() else {
+    let Ok(home) = std::env::var(blaze_paths::env_vars::HOME) else {
         return;
     };
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);

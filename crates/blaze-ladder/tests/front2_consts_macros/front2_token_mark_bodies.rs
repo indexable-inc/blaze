@@ -1110,7 +1110,7 @@ dep::make_body_macro_fn!();
                     let tokens = lex("host", blaze_expand::Edition::E2021, alloc).map_err(|_| refused)?;
                     Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Opaque))
                 }
-                _ => Err(refused),
+                (ProcKind::Derive | ProcKind::Attr | ProcKind::FnLike, Some(_) | None) => Err(refused),
             }
         }
     }

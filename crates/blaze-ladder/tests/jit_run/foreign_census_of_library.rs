@@ -148,7 +148,7 @@ fn decls(code: &str) -> (u32, u32) {
         match words(p).find(|w| !matches!(*w, "pub" | "crate" | "super" | "in" | "self" | "safe" | "unsafe")) {
             Some("fn") => fns += 1,
             Some("static") => statics += 1,
-            _ => {}
+            Some(_) | None => {}
         }
     }
     (fns, statics)

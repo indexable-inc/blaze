@@ -266,7 +266,7 @@ dep::define_plain_crate!(PlainId);
             let refused = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
             let text = match (call.kind, def.proc_name()) {
                 (ProcKind::Derive, Some("Show" | "Tag")) => "",
-                _ => return Err(refused),
+                (ProcKind::Derive | ProcKind::Attr | ProcKind::FnLike, Some(_) | None) => return Err(refused),
             };
             let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
             Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))

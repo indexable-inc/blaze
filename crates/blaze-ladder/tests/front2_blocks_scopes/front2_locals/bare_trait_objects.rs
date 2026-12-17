@@ -281,9 +281,7 @@ fn glob_cause_key(names: &blaze_scope::resolve::Names<'_>) -> (blaze_id::ItemKey
     let mut found = None;
     names.each_item(0, &mut |lib, _module| {
         if names.kind_of_item(lib) == Some(ItemKind::Impl) {
-            if let Some(text) = names.item_text(lib)
-                && text.text.contains("impl Error for GlobError")
-            {
+            if names.item_text(lib).is_some_and(|text| text.text.contains("impl Error for GlobError")) {
                 let ck = checker_of(lib);
                 found = Some((lib, member_key_of(ck, MemberKind::Fn, "cause")));
             }

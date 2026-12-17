@@ -125,7 +125,7 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
             (1, Some(root)) if root.bytes.len() == 8 && root.relocs.len() == 1 && matches!(root.relocs[0].target, DataTarget::Fn(_)) => {
                 "closure fn pointer: one word, one fn relocation".to_string()
             }
-            _ => format!("closure fn pointer: a record of another form: {rec:?}"),
+            (_, Some(_) | None) => format!("closure fn pointer: a record of another form: {rec:?}"),
         },
         Err(e) => format!("closure fn pointer: refused: {e}"),
     };

@@ -58,12 +58,11 @@ struct WithDiskStd<'t> {
 
 impl<'t> SourceTexts<'t> for WithDiskStd<'t> {
     fn read(&self, krate: usize, path: &str) -> Option<&'t str> {
-        if krate == self.std_krate
-            && let Some(rest) = path.strip_prefix("/toolchain/")
-            && let Some((_, inner)) = rest.split_once('/')
-            && let Some(text) = self.std_files.get(inner)
-        {
-            return Some(text.as_str());
+        if krate == self.std_krate {
+            let inner = path.strip_prefix("/toolchain/").and_then(|rest| rest.split_once('/'));
+            if let Some(text) = inner.and_then(|(_, path)| self.std_files.get(path)) {
+                return Some(text.as_str());
+            }
         }
         self.base.read(krate, path)
     }
