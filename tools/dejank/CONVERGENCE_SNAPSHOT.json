@@ -1,11 +1,11 @@
 {
-   "commit" : "245079b0ae11f1cb88365b1c698822fd1c2a485f",
-   "commit_subject" : "refactor(net): unblock blaze-2026.11 edition and verify #4266 callsites across 7 network crates (H433) (#4294)",
+   "commit" : "89da76418b6b1686f9259a0738740f624b49b7b0",
+   "commit_subject" : "refactor(coff,lazy-demand,zir,lexer): unblock blaze-2026.11 edition and verify #4290 callsites (H458) (#4327)",
    "crates_inventory" : {
       "all_repo_edition_2021_count" : 10,
       "all_repo_edition_2024_count" : 261,
-      "all_repo_edition_blaze_2026_11_count" : 64,
-      "all_repo_packages_total" : 335,
+      "all_repo_edition_blaze_2026_11_count" : 63,
+      "all_repo_packages_total" : 334,
       "edition_2021_count" : 1,
       "edition_2021_crates" : [
          "syntax-tree"
@@ -274,42 +274,207 @@
       "edition_explicit_2024_count" : 12,
       "edition_workspace_true_count" : 172
    },
-   "generated_at" : "2026-12-17T02:28:23Z",
+   "generated_at" : "2026-12-17T02:39:17Z",
    "ledgers" : {
-      "clean" : 233,
-      "edition_2026_11_ready_false" : 15,
+      "clean" : 228,
+      "edition_2026_11_ready_false" : 93,
       "edition_2026_11_ready_false_crates" : [
          "blaze-alloc-count",
+         "blaze-base64",
+         "blaze-bitflags",
+         "blaze-borrow",
          "blaze-bstd-convert",
+         "blaze-build-script",
+         "blaze-bytes",
+         "blaze-cad",
+         "blaze-cad-cloth",
+         "blaze-cad-field",
+         "blaze-cad-mesh",
+         "blaze-cad-out",
+         "blaze-cad-picture",
+         "blaze-cas",
+         "blaze-check",
+         "blaze-cli-spec",
          "blaze-columns",
+         "blaze-cond",
+         "blaze-core",
+         "blaze-data",
+         "blaze-drive",
+         "blaze-ecs-wasm",
+         "blaze-engine",
+         "blaze-expand",
+         "blaze-fact-shim",
+         "blaze-fixed",
+         "blaze-flow",
+         "blaze-fmt",
+         "blaze-format-core",
+         "blaze-hash",
          "blaze-http",
+         "blaze-ids",
+         "blaze-int",
+         "blaze-kit",
+         "blaze-launch",
+         "blaze-launcher",
+         "blaze-lib-features",
+         "blaze-lint",
+         "blaze-lint-defs",
+         "blaze-lir",
          "blaze-manifest",
+         "blaze-math",
+         "blaze-mem",
+         "blaze-memchr",
+         "blaze-new",
+         "blaze-pack",
+         "blaze-parquet",
+         "blaze-paths",
+         "blaze-pbr",
+         "blaze-phf",
+         "blaze-portable-pgo",
+         "blaze-pqc",
+         "blaze-proc-macro",
+         "blaze-profile",
          "blaze-queue",
          "blaze-radix",
+         "blaze-report",
+         "blaze-scope",
+         "blaze-shell",
+         "blaze-silicon",
+         "blaze-sim",
          "blaze-sort",
          "blaze-spin",
+         "blaze-sqlite",
          "blaze-ssh",
+         "blaze-surface",
          "blaze-swiss",
+         "blaze-sys",
+         "blaze-text",
+         "blaze-tiling",
+         "blaze-tool-codemod",
+         "blaze-tool-deploy",
+         "blaze-tool-env",
+         "blaze-tool-inspect",
+         "blaze-tool-mcp",
+         "blaze-tool-prof",
+         "blaze-tool-query",
+         "blaze-tool-repl",
+         "blaze-tool-replay",
+         "blaze-tool-shell",
+         "blaze-tool-size",
+         "blaze-tool-top",
+         "blaze-trace",
+         "blaze-url",
+         "blaze-zir",
          "intern",
+         "parser",
+         "rustc_lexer",
          "scripts",
          "scripts-release",
+         "syntax",
+         "syntax-tree",
          "test-utils"
       ],
-      "edition_2026_11_ready_true" : 11,
+      "edition_2026_11_ready_true" : 98,
       "edition_2026_11_ready_true_crates" : [
+         "blaze-algebra",
+         "blaze-answer",
+         "blaze-api",
+         "blaze-apple-sdk",
+         "blaze-ar",
+         "blaze-arrow-ipc",
+         "blaze-ask",
          "blaze-audit",
+         "blaze-base-tools",
+         "blaze-blake3",
+         "blaze-bpg2",
+         "blaze-bzip2",
+         "blaze-cad-poly",
+         "blaze-cad-print",
          "blaze-cap",
+         "blaze-causal",
+         "blaze-cbor",
+         "blaze-cert",
+         "blaze-codemod",
+         "blaze-codesign",
+         "blaze-coff",
          "blaze-compute-quic",
+         "blaze-db",
+         "blaze-deflate",
+         "blaze-diag-parse",
+         "blaze-dust",
+         "blaze-dwarf",
+         "blaze-ed25519",
+         "blaze-effects",
+         "blaze-env",
+         "blaze-export",
+         "blaze-exttsp",
+         "blaze-formal",
+         "blaze-frost",
+         "blaze-glob",
          "blaze-h1",
          "blaze-h2",
          "blaze-hashcons",
+         "blaze-hex",
+         "blaze-html",
+         "blaze-hw-probe",
+         "blaze-icf",
+         "blaze-id",
+         "blaze-ifc",
+         "blaze-impls",
+         "blaze-js",
+         "blaze-json",
+         "blaze-kernel",
+         "blaze-lazy-demand",
+         "blaze-leb128",
+         "blaze-lex",
          "blaze-machine",
+         "blaze-mcp",
+         "blaze-native",
+         "blaze-native-object",
+         "blaze-pg",
+         "blaze-preview",
+         "blaze-qtt",
          "blaze-quic",
+         "blaze-reclaim",
+         "blaze-record",
+         "blaze-regex",
+         "blaze-repl",
+         "blaze-replay",
+         "blaze-rng",
          "blaze-screen",
+         "blaze-security",
+         "blaze-semver",
+         "blaze-sfi-verify",
+         "blaze-sh",
+         "blaze-sha1",
+         "blaze-sha256",
+         "blaze-site",
+         "blaze-site-gen",
+         "blaze-site-wasm",
+         "blaze-sniff",
+         "blaze-spawn",
+         "blaze-sql",
+         "blaze-state",
+         "blaze-tab",
+         "blaze-tar",
+         "blaze-tbd",
+         "blaze-term-api",
+         "blaze-text-size",
          "blaze-tls",
-         "blaze-unit-graph"
+         "blaze-tokens",
+         "blaze-toml",
+         "blaze-tool-prove",
+         "blaze-tool-rt",
+         "blaze-tts",
+         "blaze-ui",
+         "blaze-unicode",
+         "blaze-unit-graph",
+         "blaze-unwind",
+         "blaze-verify",
+         "blaze-vim",
+         "blaze-vt",
+         "blaze-zstd"
       ],
-      "edition_2026_11_ready_unset" : 224,
+      "edition_2026_11_ready_unset" : 59,
       "non_clean" : [
          {
             "crate" : "blaze-borrow",
@@ -357,6 +522,21 @@
             "status" : "dirty"
          },
          {
+            "crate" : "blaze-lint-defs",
+            "placement_optimal" : true,
+            "status" : "dirty"
+         },
+         {
+            "crate" : "blaze-lint",
+            "placement_optimal" : true,
+            "status" : "dirty"
+         },
+         {
+            "crate" : "blaze-lir",
+            "placement_optimal" : true,
+            "status" : "dirty"
+         },
+         {
             "crate" : "blaze-machine",
             "placement_optimal" : true,
             "status" : "dirty"
@@ -372,7 +552,17 @@
             "status" : "dirty"
          },
          {
+            "crate" : "blaze-portable-pgo",
+            "placement_optimal" : true,
+            "status" : "dirty"
+         },
+         {
             "crate" : "blaze-scope",
+            "placement_optimal" : true,
+            "status" : "dirty"
+         },
+         {
+            "crate" : "blaze-solve",
             "placement_optimal" : true,
             "status" : "dirty"
          },
@@ -441,7 +631,7 @@
       },
       "FrameBytes" : {
          "crates_count" : 2,
-         "note" : "Excludes 6 hits of unrelated Group::FrameBytes enum variant in blaze-meter.",
+         "note" : "Excludes unrelated Group::FrameBytes enum variant in blaze-meter.",
          "per_crate" : {
             "blaze-format" : 4,
             "blaze-own" : 8
@@ -449,11 +639,9 @@
          "total" : 12
       },
       "FrameSink" : {
-         "crates_count" : 1,
-         "per_crate" : {
-            "blaze-own" : 9
-         },
-         "total" : 9
+         "crates_count" : 0,
+         "per_crate" : {},
+         "total" : 0
       },
       "FrameSoa" : {
          "crates_count" : 1,
@@ -466,16 +654,14 @@
          "crates_count" : 2,
          "per_crate" : {
             "blaze-data" : 4,
-            "blaze-own" : 18
+            "blaze-own" : 16
          },
-         "total" : 22
+         "total" : 20
       },
       "FrameTexts" : {
-         "crates_count" : 1,
-         "per_crate" : {
-            "blaze-own" : 13
-         },
-         "total" : 13
+         "crates_count" : 0,
+         "per_crate" : {},
+         "total" : 0
       },
       "FrameVec" : {
          "crates_count" : 0,
@@ -485,38 +671,31 @@
       "FrameVecIdx" : {
          "crates_count" : 1,
          "per_crate" : {
-            "blaze-own" : 66
+            "blaze-own" : 49
          },
-         "total" : 66
+         "total" : 49
       },
       "RegionVec" : {
-         "crates_count" : 1,
-         "per_crate" : {
-            "blaze-mem" : 31
-         },
-         "total" : 31
+         "crates_count" : 0,
+         "per_crate" : {},
+         "total" : 0
       },
       "UnmanagedBitCol" : {
-         "crates_count" : 2,
+         "crates_count" : 1,
          "per_crate" : {
-            "blaze-own" : 36,
-            "blaze-profile" : 5
+            "blaze-own" : 36
          },
-         "total" : 41
+         "total" : 36
       },
       "UnmanagedLists" : {
-         "crates_count" : 1,
-         "per_crate" : {
-            "blaze-own" : 22
-         },
-         "total" : 22
+         "crates_count" : 0,
+         "per_crate" : {},
+         "total" : 0
       },
       "UnmanagedSink" : {
-         "crates_count" : 1,
-         "per_crate" : {
-            "blaze-own" : 7
-         },
-         "total" : 7
+         "crates_count" : 0,
+         "per_crate" : {},
+         "total" : 0
       },
       "UnmanagedVec" : {
          "crates_count" : 0,
@@ -524,26 +703,24 @@
          "total" : 0
       },
       "UnmanagedVecIdx" : {
-         "crates_count" : 1,
-         "per_crate" : {
-            "blaze-own" : 35
-         },
-         "total" : 35
+         "crates_count" : 0,
+         "per_crate" : {},
+         "total" : 0
       },
       "blaze_own::Vec<" : {
-         "crates_count" : 33,
+         "crates_count" : 34,
          "per_crate" : {
             "blaze-base-tools" : 3,
             "blaze-bpg2" : 1,
-            "blaze-build" : 3,
+            "blaze-build" : 1,
+            "blaze-cad-out" : 1,
             "blaze-cert" : 1,
-            "blaze-cli" : 304,
+            "blaze-cli" : 306,
             "blaze-code" : 1,
             "blaze-columns" : 1,
             "blaze-consteval" : 3,
             "blaze-core" : 8,
-            "blaze-data" : 1,
-            "blaze-emit" : 14,
+            "blaze-emit" : 2,
             "blaze-engine" : 3,
             "blaze-fetch" : 2,
             "blaze-format" : 3,
@@ -553,7 +730,7 @@
             "blaze-json" : 1,
             "blaze-ladder" : 23,
             "blaze-launch" : 2,
-            "blaze-lir" : 11,
+            "blaze-lir" : 5,
             "blaze-lock" : 1,
             "blaze-mem" : 2,
             "blaze-proc-macro" : 3,
@@ -561,65 +738,42 @@
             "blaze-script" : 1,
             "blaze-sim" : 8,
             "blaze-solve" : 25,
-            "blaze-std" : 33,
+            "blaze-std" : 29,
+            "blaze-tool-repl" : 1,
             "blaze-ty" : 2,
-            "blaze-typeck" : 31,
+            "blaze-typeck" : 12,
             "blaze-unit-graph" : 1,
             "blaze-vt" : 2
          },
-         "prod_crates_count" : 28,
-         "prod_total" : 393,
-         "total" : 503
+         "prod_crates_count" : 27,
+         "prod_total" : 363,
+         "total" : 463
       }
    },
    "macro_rules_remaining" : {
-      "crates_count" : 55,
-      "prod_crates_count" : 53,
-      "prod_total" : 366,
+      "crates_count" : 37,
+      "prod_crates_count" : 37,
+      "prod_total" : 230,
       "top_25" : [
          {
-            "count" : 76,
+            "count" : 73,
             "crate" : "blaze-std"
          },
          {
-            "count" : 37,
+            "count" : 34,
             "crate" : "blaze-own"
          },
          {
-            "count" : 25,
-            "crate" : "blaze-fmt"
-         },
-         {
-            "count" : 24,
-            "crate" : "blaze-core"
-         },
-         {
-            "count" : 24,
-            "crate" : "blaze-sys"
-         },
-         {
             "count" : 19,
-            "crate" : "syntax"
-         },
-         {
-            "count" : 17,
-            "crate" : "blaze-hash"
+            "crate" : "blaze-fmt"
          },
          {
             "count" : 15,
             "crate" : "blaze-trace"
          },
          {
-            "count" : 12,
-            "crate" : "blaze-lir"
-         },
-         {
-            "count" : 12,
-            "crate" : "blaze-pqc"
-         },
-         {
             "count" : 11,
-            "crate" : "blaze-sim"
+            "crate" : "syntax"
          },
          {
             "count" : 10,
@@ -635,11 +789,7 @@
          },
          {
             "count" : 6,
-            "crate" : "blaze-int"
-         },
-         {
-            "count" : 6,
-            "crate" : "gpu"
+            "crate" : "blaze-sim"
          },
          {
             "count" : 5,
@@ -647,7 +797,7 @@
          },
          {
             "count" : 5,
-            "crate" : "blaze-proc-macro"
+            "crate" : "gpu"
          },
          {
             "count" : 4,
@@ -655,7 +805,7 @@
          },
          {
             "count" : 4,
-            "crate" : "blaze-ids"
+            "crate" : "blaze-int"
          },
          {
             "count" : 4,
@@ -667,39 +817,56 @@
          },
          {
             "count" : 3,
+            "crate" : "intern"
+         },
+         {
+            "count" : 3,
+            "crate" : "syntax-tree"
+         },
+         {
+            "count" : 3,
+            "crate" : "test-utils"
+         },
+         {
+            "count" : 2,
+            "crate" : "blaze-build"
+         },
+         {
+            "count" : 2,
             "crate" : "blaze-check"
          },
          {
-            "count" : 3,
+            "count" : 2,
+            "crate" : "blaze-consteval"
+         },
+         {
+            "count" : 2,
             "crate" : "blaze-data"
          },
          {
-            "count" : 3,
-            "crate" : "blaze-mem"
+            "count" : 2,
+            "crate" : "blaze-format"
+         },
+         {
+            "count" : 2,
+            "crate" : "blaze-kit"
+         },
+         {
+            "count" : 2,
+            "crate" : "blaze-ladder"
          }
       ],
-      "total" : 396
+      "total" : 250
    },
    "multi_crate_breaking_ports" : [
       {
-         "api" : "RegionVec (31 in blaze-mem), UnmanagedLists (22), FrameSink (9), UnmanagedSink (7), FrameTexts (13), FrameSoa (46), UnmanagedVecIdx (35), FrameVecIdx (66) -> delete definitions",
+         "api" : "FrameSoa (46), FrameVecIdx (49), UnmanagedBitCol (36) -> delete definitions",
          "caller_crates" : [],
-         "defining_crate" : "blaze-own, blaze-mem",
-         "ev_tier" : "P0-instant-delete",
-         "hits" : 229,
-         "name" : "8 zero-external-caller legacy container deletions",
-         "note" : "ALL external callers are already 0 in real code (only definition sites in blaze-own/blaze-mem and lint/codemod rule string literals remain)."
-      },
-      {
-         "api" : "UnmanagedBitCol -> cap::BitCol",
-         "caller_crates" : [
-            "blaze-profile"
-         ],
          "defining_crate" : "blaze-own",
-         "ev_tier" : "P0-quick-win",
-         "hits" : 41,
-         "name" : "UnmanagedBitCol deletion",
-         "note" : "Only 1 external caller crate (blaze-profile: 5 code hits in dedup.rs and generation.rs)."
+         "ev_tier" : "P0-instant-delete",
+         "hits" : 131,
+         "name" : "3 zero-external-caller legacy container deletions in blaze-own",
+         "note" : "ALL external callers are now 0 (RegionVec, UnmanagedLists, FrameSink, UnmanagedSink, FrameTexts, UnmanagedVecIdx already deleted in #4307/#4316; blaze-profile UnmanagedBitCol eradicated in #4326)."
       },
       {
          "api" : "FrameBytes -> cap::Bytes / cap::Vec<u8>",
@@ -710,7 +877,7 @@
          "ev_tier" : "P0-quick-win",
          "hits" : 12,
          "name" : "FrameBytes deletion",
-         "note" : "Only 1 external caller crate (blaze-format: 4 code hits in cursor/frame.rs); blaze-std re-export already deleted in #4283."
+         "note" : "Only 1 external caller crate (blaze-format: 4 code hits in cursor/frame.rs)."
       },
       {
          "api" : "FrameSortedMap -> cap::FlatMap, FrameBox -> cap::Box",
@@ -719,35 +886,31 @@
          ],
          "defining_crate" : "blaze-own",
          "ev_tier" : "P0-quick-win",
-         "hits" : 84,
+         "hits" : 82,
          "name" : "FrameSortedMap & FrameBox deletion",
-         "note" : "Only 1 external caller crate (blaze-data: 4 hits each in frame_types.rs & frame_types_tests.rs); deletes last remaining Frame* container wrappers in blaze-own."
+         "note" : "Only 1 external caller crate (blaze-data: 4 hits each); deletes last remaining Frame* container wrappers in blaze-own."
       },
       {
          "api" : "blaze_own::Vec<T, A> -> cap::Vec<T> with using alloc",
          "caller_crates" : [
             "blaze-cli",
             "blaze-std",
-            "blaze-typeck",
             "blaze-solve",
             "blaze-ladder",
-            "blaze-emit",
-            "blaze-lir"
+            "blaze-typeck",
+            "blaze-core",
+            "blaze-sim"
          ],
-         "defining_crate" : "blaze-cli, blaze-std, blaze-typeck, blaze-solve, blaze-ladder, blaze-emit, blaze-lir",
+         "defining_crate" : "blaze-cli, blaze-std, blaze-solve, blaze-ladder, blaze-typeck, blaze-core, blaze-sim",
          "ev_tier" : "P1-high-ev",
-         "hits" : 503,
+         "hits" : 463,
          "name" : "Remaining blaze_own::Vec< whole-port",
-         "note" : "Down from 1,820 hits across 85 crates at #4250 to 503 code hits across 33 crates; top 7 crates account for 427/503 (84.9%) with blaze-cli alone at 291."
+         "note" : "Down from 503 hits at #4294 to 463 code hits across 34 crates (363 prod hits across 27 crates); top 7 crates account for 411/463 (88.8%) with blaze-cli alone at 306."
       }
    ],
-   "previous_snapshot_commit" : "c6b797c7586875b477670ffe9d03ecc17afda206",
+   "previous_snapshot_commit" : "245079b0ae11f1cb88365b1c698822fd1c2a485f",
    "prod_allow_remaining" : {
       "crates" : [
-         {
-            "count" : 33,
-            "crate" : "blaze-core"
-         },
          {
             "count" : 3,
             "crate" : "blaze-std"
@@ -759,69 +922,45 @@
          {
             "count" : 1,
             "crate" : "blaze-launch-rt"
-         },
-         {
-            "count" : 1,
-            "crate" : "blaze-own"
-         },
-         {
-            "count" : 1,
-            "crate" : "target-features"
          }
       ],
-      "crates_count" : 6,
-      "total" : 40
+      "crates_count" : 3,
+      "total" : 5
    },
    "prod_as_casts_remaining" : {
-      "crates_count" : 29,
+      "crates_count" : 16,
       "top_15" : [
          {
-            "count" : 716,
+            "count" : 722,
             "crate" : "blaze-keyed"
          },
          {
-            "count" : 322,
-            "crate" : "blaze-ladder"
+            "count" : 201,
+            "crate" : "blaze-comptime-sys"
          },
          {
             "count" : 176,
             "crate" : "blaze-typeck"
          },
          {
-            "count" : 151,
-            "crate" : "blaze-comptime-sys"
-         },
-         {
-            "count" : 139,
+            "count" : 136,
             "crate" : "blaze-format"
          },
          {
-            "count" : 99,
-            "crate" : "blaze-core"
+            "count" : 86,
+            "crate" : "blaze-git-fetch"
          },
          {
             "count" : 84,
             "crate" : "blaze-borrow"
          },
          {
-            "count" : 83,
-            "crate" : "blaze-git-fetch"
-         },
-         {
             "count" : 56,
             "crate" : "blaze-ty"
          },
          {
-            "count" : 40,
-            "crate" : "blaze-cli"
-         },
-         {
-            "count" : 33,
-            "crate" : "blaze-math"
-         },
-         {
-            "count" : 30,
-            "crate" : "blaze-emit"
+            "count" : 38,
+            "crate" : "blaze-ladder"
          },
          {
             "count" : 26,
@@ -832,69 +971,7 @@
             "crate" : "blaze-own"
          },
          {
-            "count" : 23,
-            "crate" : "blaze-std"
-         }
-      ],
-      "top_20" : [
-         {
-            "count" : 716,
-            "crate" : "blaze-keyed"
-         },
-         {
-            "count" : 322,
-            "crate" : "blaze-ladder"
-         },
-         {
-            "count" : 176,
-            "crate" : "blaze-typeck"
-         },
-         {
-            "count" : 151,
-            "crate" : "blaze-comptime-sys"
-         },
-         {
-            "count" : 139,
-            "crate" : "blaze-format"
-         },
-         {
-            "count" : 99,
-            "crate" : "blaze-core"
-         },
-         {
-            "count" : 84,
-            "crate" : "blaze-borrow"
-         },
-         {
-            "count" : 83,
-            "crate" : "blaze-git-fetch"
-         },
-         {
-            "count" : 56,
-            "crate" : "blaze-ty"
-         },
-         {
-            "count" : 40,
-            "crate" : "blaze-cli"
-         },
-         {
-            "count" : 33,
-            "crate" : "blaze-math"
-         },
-         {
-            "count" : 30,
-            "crate" : "blaze-emit"
-         },
-         {
-            "count" : 26,
-            "crate" : "blaze-comptime"
-         },
-         {
-            "count" : 26,
-            "crate" : "blaze-own"
-         },
-         {
-            "count" : 23,
+            "count" : 17,
             "crate" : "blaze-std"
          },
          {
@@ -902,23 +979,85 @@
             "crate" : "blaze-script"
          },
          {
-            "count" : 8,
+            "count" : 10,
+            "crate" : "blaze-cli"
+         },
+         {
+            "count" : 4,
             "crate" : "blaze-lint"
          },
          {
-            "count" : 7,
-            "crate" : "blaze-report"
-         },
-         {
-            "count" : 7,
-            "crate" : "blaze-zir"
-         },
-         {
-            "count" : 5,
-            "crate" : "blaze-launch-rt"
+            "count" : 1,
+            "crate" : "blaze-build"
          }
       ],
-      "total" : 2063
+      "top_20" : [
+         {
+            "count" : 722,
+            "crate" : "blaze-keyed"
+         },
+         {
+            "count" : 201,
+            "crate" : "blaze-comptime-sys"
+         },
+         {
+            "count" : 176,
+            "crate" : "blaze-typeck"
+         },
+         {
+            "count" : 136,
+            "crate" : "blaze-format"
+         },
+         {
+            "count" : 86,
+            "crate" : "blaze-git-fetch"
+         },
+         {
+            "count" : 84,
+            "crate" : "blaze-borrow"
+         },
+         {
+            "count" : 56,
+            "crate" : "blaze-ty"
+         },
+         {
+            "count" : 38,
+            "crate" : "blaze-ladder"
+         },
+         {
+            "count" : 26,
+            "crate" : "blaze-comptime"
+         },
+         {
+            "count" : 26,
+            "crate" : "blaze-own"
+         },
+         {
+            "count" : 17,
+            "crate" : "blaze-std"
+         },
+         {
+            "count" : 16,
+            "crate" : "blaze-script"
+         },
+         {
+            "count" : 10,
+            "crate" : "blaze-cli"
+         },
+         {
+            "count" : 4,
+            "crate" : "blaze-lint"
+         },
+         {
+            "count" : 1,
+            "crate" : "blaze-build"
+         },
+         {
+            "count" : 1,
+            "crate" : "intern"
+         }
+      ],
+      "total" : 1600
    },
    "prod_stubs" : {
       "crates" : [],
