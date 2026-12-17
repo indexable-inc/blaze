@@ -1,8 +1,8 @@
 {
   "crate": "blaze-std",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4004,
+  "wave": 4,
+  "last_pr": 4108,
   "fixed": [
     {
       "pr": 3877,
@@ -45,6 +45,7 @@
       ]
     },
     {
+      "pr": 3964,
       "lane": "H74",
       "severity": "P0",
       "summary": "Fix alloc_stacks nested-mark aliasing and initialized-slice uninit-leak P0s, route existing-only truncate/sync across fs/txn/io/layers, fix linked-proc false deadline on interrupt wake, harden UUID/cache/replay BLAKE3 domain framing, and add fallible Arena copy helpers",
@@ -78,6 +79,7 @@
       ]
     },
     {
+      "pr": 4045,
       "lane": "H175",
       "severity": "P1",
       "summary": "Complete the final Stage-0 and unsafe audit, exhaust finite enum matches, remove production panic paths and prevent telemetry counter overflow.",
@@ -226,6 +228,7 @@
       ]
     },
     {
+      "pr": 4075,
       "lane": "H210",
       "severity": "P1",
       "summary": "Eliminate all Stage-0 std-method/let-chain traps, fix ARM64 deque/idle-searcher ordering races and mapped_file/EINTR I/O bugs, and document remaining external blaze-silicon test callers of legacy GPU release hooks",
@@ -266,6 +269,7 @@
       ]
     },
     {
+      "pr": 4108,
       "lane": "H242",
       "severity": "P1",
       "summary": "Replace unsupported Stage-0 calls and align machine handlers with linear delivery and discard contracts.",
@@ -345,6 +349,7 @@
     "Finished telemetry reports saturate worker totals on overflow while live Cells::plus readings retain modular arithmetic (H175).",
     "Block I/O checks alignment and size conversions, and mapped reads enforce both mapping bounds and the slice size limit (H175).",
     "Zero Stage-0 split_at_checked/split_at_mut_checked/first_chunk_mut/checked_next_multiple_of/let-chain/+ use< traps remain in blaze-std; task/deque Release publication, task/idle searcher-count races, mapped_file final-attempt transfer reporting, and POSIX EINTR retries are hardened (H210).",
-    "Cancellation now forwards request discard to the handler while pending operations retain cleanup ownership through waits (H242)."
+    "Cancellation now forwards request discard to the handler while pending operations retain cleanup ownership through waits (H242).",
+    "H272 (P1) The crate root and safety module expose checked alignment, canonical finite floats, bounded recursion and wire reads. WireSlice::checked_reserve_count bounds autodiff reservations by remaining input. PublishedBool, PublishedU64 and PublishedUsize provide acquire loads and release stores. MonotonicCounter saturates with relaxed compare-exchange for statistics. Source review only."
   ]
 }
