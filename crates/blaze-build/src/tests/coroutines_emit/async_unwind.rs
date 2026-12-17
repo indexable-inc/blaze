@@ -176,9 +176,13 @@ fn build_under(panic: Panic) -> Result<Made, BuildError> {
         Err(error) => panic!("the check failed: {error:?}"),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.fx.sig_of(a).expect("the fn's signature");
+    let Some(sig) = w.fx.sig_of(a) else {
+        panic!("the fn's signature");
+    };
     let exec = crate::exec_body(&view, &checked, Alloc::global())?;
-    let ordinal = crate::coroutines_in(&exec).find(|c| c.1 == root).map(|c| c.0).expect("the body's root is its async block");
+    let Some(ordinal) = crate::coroutines_in(&exec).find(|c| c.1 == root).map(|c| c.0) else {
+        panic!("the body's root is its async block");
+    };
     let mut table = PortableTys::new_in(Alloc::global());
     let (env, output) = crate::coroutine_facts(&exec, ordinal, sig.parent_count + sig.own_count, &mut table, Alloc::global())
         .unwrap_or_else(|e| panic!("the coroutine's facts: {e}"));

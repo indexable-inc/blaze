@@ -52,7 +52,7 @@ fn let_struct_and_tuple_patterns_over_a_reference() {
     let s_path = b.path("S");
     let three = u32_lit(&mut b, 3);
     let four = u32_lit(&mut b, 4);
-    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: three });
         b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: four });
@@ -63,7 +63,7 @@ fn let_struct_and_tuple_patterns_over_a_reference() {
     // let S { a, b } = &s;
     let a = plain(&mut b, "a");
     let bb = plain(&mut b, "b");
-    let fstart = u32::try_from(b.field_pats.0.len()).expect("fixture index");
+    let Ok(fstart) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("a"), pat: a });
         b.field_pats.0.push(FieldPat { name: Name::of("b"), pat: bb });
@@ -111,7 +111,7 @@ fn struct_init_s(b: &mut BodyBuf, a_val: u128, b_val: u128) -> ExprId {
     let s_path = b.path("S");
     let a = u32_lit(b, a_val);
     let bv = u32_lit(b, b_val);
-    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: a });
         b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: bv });
@@ -120,7 +120,7 @@ fn struct_init_s(b: &mut BodyBuf, a_val: u128, b_val: u128) -> ExprId {
 }
 
 fn struct_pat_s(b: &mut BodyBuf, a_pat: PatId, b_pat: PatId) -> PatId {
-    let fstart = u32::try_from(b.field_pats.0.len()).expect("fixture index");
+    let Ok(fstart) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("a"), pat: a_pat });
         b.field_pats.0.push(FieldPat { name: Name::of("b"), pat: b_pat });

@@ -101,7 +101,9 @@ mod tests {
     fn only_in_body_callees_can_enter_the_index() {
         let ids = [ExprId(1), ExprId(1), ExprId(2)];
         let mut rows = [usize::MAX; 3];
-        index_callees(&mut rows, &ids).unwrap();
+        if let Err(err) = index_callees(&mut rows, &ids) {
+            panic!("indexing in-body callees failed: {err:?}");
+        }
         assert_eq!(rows, [usize::MAX, 0, 2]);
         assert!(matches!(index_callees(&mut [usize::MAX; 2], &ids), Err(BuildError::Malformed { .. })));
         assert!(index_callees(&mut [], &[ExprId(0)]).is_err());

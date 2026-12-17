@@ -463,7 +463,9 @@ fn symbolic_binding_preserves_target_indices_across_spaces() {
         let Some(Named::Symbol(symbol)) = DirectoryNames.name(outside) else {
             panic!("directory reference must be symbolic");
         };
-        bind_target(&mut emitted, RecordTarget { space, symbol }, &Resolved).expect("bind target");
+        if let Err(err) = bind_target(&mut emitted, RecordTarget { space, symbol }, &Resolved) {
+            panic!("bind target: {err:?}");
+        }
     }
     assert_eq!(emitted.targets.len(), 2);
     assert_eq!(emitted.targets[0], RecordTarget { space: Space::WeakOutside, symbol: Symbol::of_name("weak") });
@@ -563,11 +565,17 @@ pub(crate) fn owned_pre_split<'a>(
     air: &LoweredAir<Alloc<'a>>, subst: &mut Subst<'_, '_>, adts: &dyn Adts,
     coroutine: AirCoroutine, alloc: Alloc<'a>,
 ) -> (VerifiedFunc<Alloc<'a>>, blaze_lir::coroutine_machine::MachineShape) {
-    let mut cx = LowerCx::owned(air, subst, adts, Some(coroutine), alloc).unwrap();
+    let mut cx = match LowerCx::owned(air, subst, adts, Some(coroutine), alloc) {
+        Ok(cx) => cx,
+        Err(err) => panic!("prepare coroutine lowering: {err:?}"),
+    };
     let opts = cx.stage_opts();
     let result = lower_do_machine_to_lir_with_allocator(cx.body, cx.hints, &mut cx, opts, alloc, alloc);
     assert!(cx.failure.is_none(), "{:?}", cx.failure);
-    result.unwrap()
+    match result {
+        Ok(machine) => machine,
+        Err(err) => panic!("lower coroutine machine: {err:?}"),
+    }
 }
 
 pub(crate) fn build_from_stage_b<A: Allocator + Copy>(
@@ -3100,7 +3108,10 @@ fn wide_tuple_projections_leave_field_directories_empty() {
         let tuple = tys.push(PortableTy::Tuple(members));
         let mut body = guard(AirBodyBuilder::new(tys), alloc);
         for (ty, kind) in [(unit, LocalKind::Return), (tuple, LocalKind::Param(0))] {
-            let local = Local(u32::try_from(body.0.locals.len()).expect("fixture local index"));
+            let local = match u32::try_from(body.0.locals.len()) {
+                Ok(index) => Local(index),
+                Err(err) => panic!("fixture local index: {err:?}"),
+            };
             body.0.locals.push(LocalDecl {
                 ty, kind, mutable: true, drop_context: None, region_alloc: false,
             });
@@ -3113,28 +3124,35 @@ fn wide_tuple_projections_leave_field_directories_empty() {
         let u64_ty = g.n(PNode::Uint(UintTy::U64));
         let ground_types = [g.tuple(&[]), u64_ty, g.tuple(&[u64_ty; 64])];
         let input = StageInput {
-            body: verify_lowering_in(body.0.as_lowering(None), alloc).unwrap(),
+            body: match verify_lowering_in(body.0.as_lowering(None), alloc) {
+                Ok(verified) => verified,
+                Err(err) => panic!("verify tuple fixture: {err:?}"),
+            },
             owner: ItemKey(1), entry: None, using_caps: UsingCapList::EMPTY,
             ground_types: &ground_types, refs: &[], callees: &[],
         };
         let mut subst = Subst { args: &[], ground: &mut g.t, scratch: alloc };
         let facts = Facts(World::default());
-        let mut cx = LowerCx::new(&input, None, &mut subst, &facts, None, None, alloc).unwrap();
+        let mut cx = match LowerCx::new(&input, None, &mut subst, &facts, None, None, alloc) {
+            Ok(cx) => cx,
+            Err(err) => panic!("prepare tuple fixture: {err:?}"),
+        };
         for index in 0..64 {
             let field = FieldLayout::byte(Some(word), u64::from(index) * 8);
-            assert_eq!(
-                cx.field_at(tuple, None, index, &body.0.tys).unwrap(),
-                Some(FieldAt { field, container_size: 64 * 8 }),
-            );
+            let actual = match cx.field_at(tuple, None, index, &body.0.tys) {
+                Ok(actual) => actual,
+                Err(err) => panic!("look up tuple field {index}: {err:?}"),
+            };
+            assert_eq!(actual, Some(FieldAt { field, container_size: 64 * 8 }));
             assert!(cx.work.0.fields.is_empty() && cx.work.0.field_types.is_empty());
         }
-        assert_eq!(cx.field_at(tuple, None, 64, &body.0.tys).unwrap(), None);
+        assert!(matches!(cx.field_at(tuple, None, 64, &body.0.tys), Ok(None)));
     }
 }
 
 #[cfg(test)]
 #[test]
-fn drop_answers_retry_errors_and_reuse_both_outcomes() {
+fn drop_answers_retry_errors_and_reuse_both_outcomes() -> Result<(), BuildError> {
     let mut answers = crate::instance::PtyMap::new_in(blaze_own::testing::heap().alloc());
     let a = PTy(1 << 28);
     let b = PTy(1);
@@ -3142,10 +3160,11 @@ fn drop_answers_retry_errors_and_reuse_both_outcomes() {
     assert!(matches!(failed, Err(BuildError::Malformed { what: "missing" })));
     assert_eq!(answers.len(), 0);
     for (ty, expected) in [(a, false), (b, true)] {
-        assert_eq!(cached_drop_answer(&mut answers, ty, || Ok(expected)).unwrap(), expected);
-        assert_eq!(cached_drop_answer(&mut answers, ty, || panic!("repeated drop walk")).unwrap(), expected);
+        assert_eq!(cached_drop_answer(&mut answers, ty, || Ok(expected))?, expected);
+        assert_eq!(cached_drop_answer(&mut answers, ty, || panic!("repeated drop walk"))?, expected);
     }
     assert_eq!(answers.len(), 2);
+    Ok(())
 }
 
 fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {

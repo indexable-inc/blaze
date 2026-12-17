@@ -109,10 +109,10 @@ fn float_rem_wide_div_and_wide_casts_run() {
     let u64_ = PNode::Uint(UintTy::U64);
     w.func(1, "main", &[], u64_);
     let mut b = BodyBuf::new();
-    let u64_ty = b.types.intern(u64_).expect("a type interns");
-    let f64_ty = b.types.intern(F64).expect("a type interns");
-    let u128_ty = b.types.intern(PNode::Uint(UintTy::U128)).expect("a type interns");
-    let i128_ty = b.types.intern(PNode::Int(IntTy::I128)).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(u64_) else { panic!("a type interns") };
+    let Ok(f64_ty) = b.types.intern(F64) else { panic!("a type interns") };
+    let Ok(u128_ty) = b.types.intern(PNode::Uint(UintTy::U128)) else { panic!("a type interns") };
+    let Ok(i128_ty) = b.types.intern(PNode::Int(IntTy::I128)) else { panic!("a type interns") };
     let i128_ = Some(IntSuffix::Int(IntTy::I128));
     let u128_ = Some(IntSuffix::Uint(UintTy::U128));
     let cast = |b: &mut BodyBuf, x: ExprId, ty: PTy| b.e(Expr::Cast { operand: x, ty });

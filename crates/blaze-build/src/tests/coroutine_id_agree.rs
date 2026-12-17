@@ -9,6 +9,7 @@
 //! ordinal is its position among its owner body's `async` blocks in expression (`ExprId`)
 //! order; nested blocks count in the same sequence.
 
+use crate::tests::fixture_ok;
 use alloc::vec::Vec;
 
 use blaze_typeck::fixture::{Bb, Fx};
@@ -48,11 +49,11 @@ fn checked_ordinals<'a>(
     let alloc = blaze_own::testing::heap().alloc();
     let mut infer = InferCtx::new_in(alloc);
     let Outcome::Done(checked) =
-        blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+        fixture_ok(blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc), "check coroutine body")
     else {
         panic!("unexpected facts requested for coroutine fixture");
     };
-    let exec = crate::exec_body(&body, &checked, alloc).unwrap();
+    let exec = fixture_ok(crate::exec_body(&body, &checked, alloc), "prepare coroutine body");
     assert_agreement(&exec);
     let runtime = exec.body();
     let ordinals: Vec<(u32, ExprId)> = crate::coroutines_in(&exec)
@@ -176,12 +177,12 @@ fn malformed_rows_cannot_renumber_coroutines() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut infer = InferCtx::new_in(alloc);
     let Outcome::Done(mut checked) =
-        blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+        fixture_ok(blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc), "check coroutine body")
     else {
         panic!("unexpected facts requested for coroutine fixture");
     };
     let verify = |rows: &blaze_typeck::Checked<'_>| {
-        let exec = crate::exec_body(&body, rows, alloc).unwrap();
+        let exec = fixture_ok(crate::exec_body(&body, rows, alloc), "prepare coroutine body");
         assert_agreement(&exec);
     };
     verify(&checked);
@@ -231,14 +232,16 @@ fn facts_and_build_lookup_skip_async_closure_witnesses() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut infer = InferCtx::new_in(alloc);
     let Outcome::Done(checked) =
-        blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
+        fixture_ok(blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc), "check coroutine body")
     else {
         panic!("unexpected facts requested for coroutine fixture");
     };
-    let exec = crate::exec_body(&body, &checked, alloc).unwrap();
+    let exec = fixture_ok(crate::exec_body(&body, &checked, alloc), "prepare coroutine body");
     let mut ground = blaze_typeck::PortableTys::new_in(alloc);
     for ordinal in [0, CLOSURE_BASE + 2] {
-        crate::coroutine_facts(&exec, ordinal, 0, &mut ground, alloc).unwrap();
+        if let Err(err) = crate::coroutine_facts(&exec, ordinal, 0, &mut ground, alloc) {
+            panic!("missing facts for coroutine {ordinal}: {err:?}");
+        }
     }
     for ordinal in [1, CLOSURE_BASE, CLOSURE_BASE + 1, CLOSURE_BASE + 3] {
         assert!(matches!(

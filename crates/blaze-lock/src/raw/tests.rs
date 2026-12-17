@@ -47,7 +47,11 @@ mod threads {
         let mut held = lock.lock();
         let result = catch_unwind(AssertUnwindSafe(|| {
             held.unlocked(|| {
-                *lock.try_lock().expect("wait must release the mutex") = 2;
+                let Some(mut guard) = lock.try_lock() else {
+                    panic!("wait must release the mutex");
+                };
+                *guard = 2;
+                drop(guard);
                 panic!("failed wait");
             });
         }));
@@ -64,7 +68,9 @@ mod threads {
 
         let lock = RwLock::new(());
         let held = lock.read();
-        let writer = lock.raw.register_writer().unwrap();
+        let Some(writer) = lock.raw.register_writer() else {
+            panic!("writer registration failed");
+        };
         lock.raw.state.value.fetch_or(READERS_WAITING, Ordering::Relaxed);
         assert!(lock.try_read().is_none());
         drop(writer);
@@ -80,8 +86,12 @@ mod threads {
 
         let lock = RwLock::new(());
         let held = lock.write();
-        let first = lock.raw.register_writer().unwrap();
-        let second = lock.raw.register_writer().unwrap();
+        let Some(first) = lock.raw.register_writer() else {
+            panic!("writer registration failed");
+        };
+        let Some(second) = lock.raw.register_writer() else {
+            panic!("writer registration failed");
+        };
         drop(held);
         // The release woke one writer. It withdraws before taking the lock.
         let seq = lock.raw.writer_notify.value.load(Ordering::Relaxed);
@@ -99,9 +109,13 @@ mod threads {
 
         let lock = RwLock::new(());
         let held = lock.read();
-        let survivor = lock.raw.register_writer().unwrap();
+        let Some(survivor) = lock.raw.register_writer() else {
+            panic!("writer registration failed");
+        };
         let failed = catch_unwind(AssertUnwindSafe(|| {
-            let _writer = lock.raw.register_writer().unwrap();
+            let Some(_writer) = lock.raw.register_writer() else {
+                panic!("writer registration failed");
+            };
             panic!("writer wait failed");
         }));
         assert!(failed.is_err());
@@ -117,14 +131,19 @@ mod threads {
         let threads: Vec<_> = (0..THREADS)
             .map(|at| {
                 let work = Arc::clone(&work);
-                thread::Builder::new()
+                match thread::Builder::new()
                     .name(format!("raw lock test {at}"))
                     .spawn(move || work())
-                    .expect("a test thread")
+                {
+                    Ok(handle) => handle,
+                    Err(err) => panic!("a test thread: {err:?}"),
+                }
             })
             .collect();
         for thread in threads {
-            thread.join().expect("a test thread ends");
+            if let Err(err) = thread.join() {
+                panic!("a test thread ends: {err:?}");
+            }
         }
     }
 
@@ -169,7 +188,7 @@ mod threads {
     fn a_condition_hands_over_each_value() {
         let state = Arc::new((Mutex::new(0usize), Cond::new()));
         let theirs = Arc::clone(&state);
-        let notifier = thread::Builder::new()
+        let notifier = match thread::Builder::new()
             .name("raw cond test".to_owned())
             .spawn(move || {
                 let (lock, cond) = &*theirs;
@@ -182,7 +201,10 @@ mod threads {
                     cond.notify(true);
                 }
             })
-            .expect("a test thread");
+        {
+            Ok(handle) => handle,
+            Err(err) => panic!("a test thread: {err:?}"),
+        };
         let (lock, cond) = &*state;
         for _ in 0..EACH {
             let mut held = lock.lock();
@@ -192,7 +214,9 @@ mod threads {
             *held += 1;
             cond.notify(true);
         }
-        notifier.join().expect("the notifier ends");
+        if let Err(err) = notifier.join() {
+            panic!("the notifier ends: {err:?}");
+        }
         assert_eq!(*lock.lock(), 2 * EACH);
     }
 
@@ -267,7 +291,9 @@ mod checked {
             let threads: Vec<_> = (0..2).map(|_| thread::spawn(work.clone())).collect();
             work();
             for thread in threads {
-                thread.join().unwrap();
+                if let Err(err) = thread.join() {
+                    panic!("thread join failed: {err:?}");
+                }
             }
             assert_eq!(done.load(Ordering::Relaxed), 3);
             assert!(!lock.is_locked(), "the mutex is held after every holder let go");
@@ -313,7 +339,9 @@ mod checked {
             // write has ended. The plant changes only the wake.
             unsafe { lock.unlock_write_with(plant) };
             for reader in readers {
-                reader.join().unwrap();
+                if let Err(err) = reader.join() {
+                    panic!("thread join failed: {err:?}");
+                }
             }
             assert_eq!(done.load(Ordering::Relaxed), 2);
             assert!(!lock.is_locked(), "the lock is held after every holder let go");
@@ -364,8 +392,12 @@ mod checked {
             // SAFETY: the model's main thread acquired the exclusive hold
             // with write and completed its tracked access before release.
             unsafe { lock.unlock_write() };
-            other.join().unwrap();
-            reader.join().unwrap();
+            if let Err(err) = other.join() {
+                panic!("thread join failed: {err:?}");
+            }
+            if let Err(err) = reader.join() {
+                panic!("thread join failed: {err:?}");
+            }
             assert!(!lock.is_locked());
         });
     }
@@ -390,7 +422,9 @@ mod checked {
                 cond.wait(&mut held, None);
             }
             drop(held);
-            setter.join().unwrap();
+            if let Err(err) = setter.join() {
+                panic!("thread join failed: {err:?}");
+            }
         });
     }
 

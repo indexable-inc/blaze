@@ -744,13 +744,21 @@ mod tests {
     fn sparse_scopes_share_cycles_and_skip_empty_words() {
         let alloc = blaze_own::testing::heap().alloc();
         let graph = Sparse;
-        let closure = (with alloc = alloc { DependencyClosure::new(&graph) }).expect("memory").expect("closure");
+        let closure = with alloc = alloc { DependencyClosure::new(&graph) };
+        let closure = match closure {
+            Ok(Ok(closure)) => closure,
+            Ok(Err(at)) => panic!("closure: {at}"),
+            Err(err) => panic!("memory: {err:?}"),
+        };
         // 255 singleton components plus one cycle spanning three words.
         assert_eq!(closure.bits.as_slice().len(), 258);
-        let workspace = WorkspaceScopes::new(&graph, alloc).expect("workspace");
-        assert!(workspace.get(0, false).expect("scope").crates().eq([0, 64, 128, 256]));
-        assert!(workspace.get(64, true).expect("scope").crates().eq([64, 0, 256]));
-        assert!(workspace.get(65, true).expect("scope").crates().eq([65]));
+        let Ok(workspace) = WorkspaceScopes::new(&graph, alloc) else { panic!("workspace") };
+        let Ok(root) = workspace.get(0, false) else { panic!("scope") };
+        assert!(root.crates().eq([0, 64, 128, 256]));
+        let Ok(cycle) = workspace.get(64, true) else { panic!("scope") };
+        assert!(cycle.crates().eq([64, 0, 256]));
+        let Ok(singleton) = workspace.get(65, true) else { panic!("scope") };
+        assert!(singleton.crates().eq([65]));
         for owner in [1, 257] {
             let expected = if owner == 1 {
                 ScopeError::Refused { krate: "sparse" }
@@ -767,20 +775,25 @@ mod tests {
     fn workspace_check_scope_computes_diamond_dependencies_once() {
         let graph = Diamond { visits: [Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)] };
         let alloc = blaze_own::testing::heap().alloc();
-        let workspace = WorkspaceScopes::new(&graph, alloc).expect("workspace scopes");
+        let Ok(workspace) = WorkspaceScopes::new(&graph, alloc) else { panic!("workspace scopes") };
         // Both branches link blaze_own. Its lang rows must be visible exactly once,
         // even without the implicit core edge.
-        assert!(workspace.get(0, false).expect("scope").lang_places().eq([0, 1, 2, 3, 4]));
-        assert!(workspace.get(0, true).expect("no_core scope").lang_places().eq([0, 1, 2, 3]));
+        let Ok(scope) = workspace.get(0, false) else { panic!("scope") };
+        assert!(scope.lang_places().eq([0, 1, 2, 3, 4]));
+        let Ok(no_core_scope) = workspace.get(0, true) else { panic!("no_core scope") };
+        assert!(no_core_scope.lang_places().eq([0, 1, 2, 3]));
         assert_eq!(workspace.closure_order.as_slice().len(), graph.len());
-        let position = |at| workspace.closure_order.as_slice().iter().position(|&one| one == at).expect("DP row");
+        let position = |at| match workspace.closure_order.as_slice().iter().position(|&one| one == at) {
+            Some(row) => row,
+            None => panic!("DP row"),
+        };
         for (owner, dep) in [(0, 1), (0, 2), (1, 3), (2, 3), (4, 3)] {
             assert!(position(dep) < position(owner));
         }
         for owner in 0..graph.len() {
             for no_core in [false, true] {
-                let first = workspace.get(owner, no_core).expect("scope");
-                let again = workspace.get(owner, no_core).expect("same scope");
+                let Ok(first) = workspace.get(owner, no_core) else { panic!("scope") };
+                let Ok(again) = workspace.get(owner, no_core) else { panic!("same scope") };
                 assert_eq!(first.readers().as_ptr(), again.readers().as_ptr());
             }
         }
@@ -789,8 +802,8 @@ mod tests {
         }
         for owner in 0..graph.len() {
             for no_core in [false, true] {
-                let expected = check_scope_in(&graph, owner, no_core, alloc).expect("walked scope");
-                let actual = workspace.get(owner, no_core).expect("shared scope");
+                let Ok(expected) = check_scope_in(&graph, owner, no_core, alloc) else { panic!("walked scope") };
+                let Ok(actual) = workspace.get(owner, no_core) else { panic!("shared scope") };
                 assert_eq!(expected.readers(), actual.readers());
                 assert_eq!(expected.side(), actual.side());
                 assert!(expected.lang_places().eq(actual.lang_places()));

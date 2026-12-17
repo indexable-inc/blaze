@@ -3971,7 +3971,7 @@ mod record_multi_spread_tests {
     }
 
     #[test]
-    fn negative_wrapping_shift_counts_are_euclidean_for_u7() {
+    fn negative_wrapping_shift_counts_are_euclidean_for_u7() -> Result<(), BuildError> {
         fn evaluate<T>(op: BinOp, lhs: T, rhs: T) -> Result<T, BuildError>
         where
             T: core::ops::Rem<Output = T> + core::ops::Shr<T, Output = T>
@@ -3989,15 +3989,16 @@ mod record_multi_spread_tests {
             }
         }
         for count in [-1i64, -7, -8, i64::MIN, 0, 6, 8] {
-            assert_eq!(signed_shift_count(count, 7, 63, evaluate).unwrap(), count.rem_euclid(7));
+            assert_eq!(signed_shift_count(count, 7, 63, evaluate)?, count.rem_euclid(7));
         }
         for count in [-1i128, -7, -8, i128::MIN, 0, 6, 8] {
-            assert_eq!(signed_shift_count(count, 7, 127, evaluate).unwrap(), count.rem_euclid(7));
+            assert_eq!(signed_shift_count(count, 7, 127, evaluate)?, count.rem_euclid(7));
         }
+        Ok(())
     }
 
     #[test]
-    fn field_index_preserves_declaration_order_across_growth() {
+    fn field_index_preserves_declaration_order_across_growth() -> Result<(), BuildError> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut fields = crate::guarded::scratch(CapVec::new(), alloc);
@@ -4006,12 +4007,13 @@ mod record_multi_spread_tests {
                 fields.push(StructField::new(blaze_typeck::Name::of_index(i)));
             }
         }
-        let names = StructField::index(&fields, alloc).unwrap();
+        let names = StructField::index(&fields, alloc)?;
         for (i, field) in fields.iter().enumerate() {
             assert_eq!(names.find_by(&fields, field.name.0, |f| f.name == field.name), Some(i));
         }
         let missing = blaze_typeck::Name::of_index(65);
         assert_eq!(names.find_by(&fields, missing.0, |f| f.name == missing), None);
+        Ok(())
     }
 
     struct RecordFacts<'a> {
@@ -4112,20 +4114,27 @@ mod record_multi_spread_tests {
             view.record_expr_schemas = &schemas;
 
             let mut infer = InferCtx::new_in(alloc);
-            let Outcome::Done(checked) =
-                blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
-            else {
-                panic!("check needs facts");
+            let checked = match blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc) {
+                Ok(Outcome::Done(checked)) => checked,
+                Ok(Outcome::Need(_)) => panic!("check needs facts"),
+                Err(err) => panic!("type check: {err:?}"),
             };
             assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 
             let facts = RecordFacts { world: &world };
-            let sig = world.sig_of(owner).unwrap();
+            let Some(sig) = world.sig_of(owner) else { panic!("missing record fixture signature") };
             let mut ground = PortableTys::new_in(alloc);
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-            let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc).unwrap();
+            let air = match crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc) {
+                Ok(air) => air,
+                Err(err) => panic!("lower record fixture: {err:?}"),
+            };
             let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-            let verified = air.body.verify().unwrap().view();
+            let verified_body = match air.body.verify() {
+                Ok(body) => body,
+                Err(err) => panic!("verify record fixture: {err:?}"),
+            };
+            let verified = verified_body.view();
 
             let call_order = verified.statements.iter().filter_map(|stmt| {
                 if let StmtKind::CallPoly { callee, .. } = stmt.kind {
@@ -4172,20 +4181,27 @@ mod record_multi_spread_tests {
             view.record_expr_schemas = &schemas;
 
             let mut infer = InferCtx::new_in(alloc);
-            let Outcome::Done(checked) =
-                blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
-            else {
-                panic!("check needs facts");
+            let checked = match blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc) {
+                Ok(Outcome::Done(checked)) => checked,
+                Ok(Outcome::Need(_)) => panic!("check needs facts"),
+                Err(err) => panic!("type check: {err:?}"),
             };
             assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 
             let facts = RecordFacts { world: &world };
-            let sig = world.sig_of(owner_overridden).unwrap();
+            let Some(sig) = world.sig_of(owner_overridden) else { panic!("missing record fixture signature") };
             let mut ground = PortableTys::new_in(alloc);
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-            let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc).unwrap();
+            let air = match crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc) {
+                Ok(air) => air,
+                Err(err) => panic!("lower record fixture: {err:?}"),
+            };
             let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-            let verified = air.body.verify().unwrap().view();
+            let verified_body = match air.body.verify() {
+                Ok(body) => body,
+                Err(err) => panic!("verify record fixture: {err:?}"),
+            };
+            let verified = verified_body.view();
 
             let call_order = verified.statements.iter().filter_map(|stmt| {
                 if let StmtKind::CallPoly { callee, .. } = stmt.kind {

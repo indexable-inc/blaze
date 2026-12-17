@@ -22,13 +22,18 @@ use crate::BuildError;
 /// either be accepted or refused with another text.
 #[test]
 fn an_unknown_llvm_name_is_refused_by_name() {
-    let error = named("llvm.aarch64.neon.tbl1").expect_err("not a target intrinsic blaze knows");
+    let Err(error) = named("llvm.aarch64.neon.tbl1") else {
+        panic!("not a target intrinsic blaze knows");
+    };
     let text = error.to_string();
     assert_eq!(text, "`llvm.aarch64.neon.tbl1` is not a target intrinsic blaze knows");
     println!("refused: {text}");
     // A name longer than what the error keeps is cut, and says so.
     let long = "llvm.aarch64.".to_string() + &"x".repeat(100);
-    let cut = named(&long).expect_err("not a target intrinsic").to_string();
+    let Err(cut) = named(&long) else {
+        panic!("not a target intrinsic");
+    };
+    let cut = cut.to_string();
     assert!(cut.ends_with("...` is not a target intrinsic blaze knows"), "{cut}");
 }
 
@@ -55,12 +60,19 @@ fn a_barrier_builds_and_the_evaluator_gives_it_no_effect() {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let imm = b.iconst(Ty::I32, 15);
-    build(&mut b, Target::Aarch64Isb, imm).expect("a constant immediate builds");
+    if let Err(err) = build(&mut b, Target::Aarch64Isb, imm) {
+        panic!("{}: {err:?}", "a constant immediate builds");
+    }
     // Declared once per function: a second call names the same row.
-    build(&mut b, Target::Aarch64Isb, imm).expect("a constant immediate builds");
+    if let Err(err) = build(&mut b, Target::Aarch64Isb, imm) {
+        panic!("{}: {err:?}", "a constant immediate builds");
+    }
     let seven = b.iconst(Ty::I64, 7);
     b.ret(&[seven]);
-    let func = b.finish_checked().expect("a hand-built function builds");
+    let func = match b.finish_checked() {
+        Ok(value) => value,
+        Err(err) => panic!("{}: {err:?}", "a hand-built function builds"),
+    };
     let view = func.view();
     assert_eq!(view.intrinsics.len(), 1, "one declaration of `llvm.aarch64.isb`");
     let calls: Vec<usize> = (0..view.ops.len()).filter(|&i| view.op(i) == Op::TargetIntrinsic).collect();
@@ -70,7 +82,10 @@ fn a_barrier_builds_and_the_evaluator_gives_it_no_effect() {
     let args = o.values();
     assert_eq!(args.len(), 1);
     assert_eq!(view.op(args.get(0).index()), Op::Iconst);
-    let outcome = run_in(view, &[], 100, Global).expect("the evaluator models a target intrinsic");
+    let outcome = match run_in(view, &[], 100, Global) {
+        Ok(value) => value,
+        Err(err) => panic!("{}: {err:?}", "the evaluator models a target intrinsic"),
+    };
     assert!(matches!(&outcome, Outcome::Returned(values) if values[..] == [Val::Int(7)]), "{outcome:?}");
     println!("isb #15 built, evaluated: {outcome:?}");
 }
@@ -85,12 +100,16 @@ fn an_immediate_that_is_not_a_constant_is_refused() {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let p = b.param(Ty::I32);
-    let error = build(&mut b, Target::Aarch64Dmb, p).expect_err("a parameter is not a constant");
+    let Err(error) = build(&mut b, Target::Aarch64Dmb, p) else {
+        panic!("a parameter is not a constant");
+    };
     assert!(
         matches!(error, BuildError::Target { target: Target::Aarch64Dmb, expr: None, why: "an immediate that is not a constant" }),
         "{error}"
     );
     let wide = b.iconst(Ty::I64, 15);
-    let error = build(&mut b, Target::Aarch64Dmb, wide).expect_err("an `i64` is not the signature's `i32`");
+    let Err(error) = build(&mut b, Target::Aarch64Dmb, wide) else {
+        panic!("an `i64` is not the signature's `i32`");
+    };
     assert!(matches!(error, BuildError::Target { why: "an immediate that is not an `i32`", .. }), "{error}");
 }

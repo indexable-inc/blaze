@@ -59,7 +59,7 @@ fn let_chains_while_let_and_let_else_take_the_right_branch() {
     w.func(1, "main", &[], U32);
     w.enum_(40, &[("S", CtorKind::Tuple, &[("0", U32)]), ("N", CtorKind::Unit, &[])]);
     let mut b = BodyBuf::new();
-    let u32_ty = b.types.intern(U32).expect("a type interns");
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
 
     // let p = S(3); let q = S(40); let n = N;
@@ -213,9 +213,9 @@ fn if_let_and_let_else_destructure_a_dereferenced_slice() {
     let mut w = TestWorld::new();
     w.func(1, "main", &[], U32);
     let mut b = BodyBuf::new();
-    let u32_ty = b.types.intern(U32).expect("u32 interns");
-    let slice_u32 = b.types.intern(PNode::Slice(u32_ty)).expect("[u32] interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice_u32)).expect("&[u32] interns");
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("u32 interns") };
+    let Ok(slice_u32) = b.types.intern(PNode::Slice(u32_ty)) else { panic!("[u32] interns") };
+    let Ok(ref_slice) = b.types.intern(PNode::Ref(Mutbl::Not, slice_u32)) else { panic!("&[u32] interns") };
 
     // let arr2 = [3u32, 4u32]; let s2: &[u32] = &arr2;
     let arr2 = b.bind("arr2");

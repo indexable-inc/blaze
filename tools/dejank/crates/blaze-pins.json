@@ -54,6 +54,15 @@
       "files": [
         "crates/blaze-pins/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H505",
+      "severity": "P1",
+      "summary": "Eliminate all 8 .unwrap_err()/.expect_err() calls in crates/blaze-pins/src/lib.rs tests and confirm zero macro_rules! definitions.",
+      "mechanism": "Replaced all 8 test unwrap_err/expect_err calls in crates/blaze-pins/src/lib.rs with explicit match / let Err(...) else { panic!(...) } checks so Rule 131 stays clean under edition_2026_11_ready: true. Static and adversarial diff review only.",
+      "files": [
+        "crates/blaze-pins/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -74,6 +83,7 @@
     "H353 reviewed production source only. Found no legacy vectors or production numeric or pointer casts. No source changes. No compilation or tests ran.",
     "H393 found no external callers of the three removed wrappers. All include_str! paths and exported pin constants remain unchanged. No legacy containers, allow attributes or blaze-std dependency. Static review only.",
     "H425 source audit only. No blaze_own::Vec, macro_rules! or CompletionV1 in src. The blaze-expand mention documents a cfg consumer.",
-    "H463 static review. Already on blaze-2026.11 with no dependencies. Only const initializers call embedded, whose diagnostic rejects invalid pins during constant evaluation. No runtime panic path, edition blocker or source change found."
+    "H463 static review. Already on blaze-2026.11 with no dependencies. Only const initializers call embedded, whose diagnostic rejects invalid pins during constant evaluation. No runtime panic path, edition blocker or source change found.",
+    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and 0 .unwrap()/.expect() calls, and eliminated the remaining 8 .unwrap_err()/.expect_err() calls in src/lib.rs tests; edition_2026_11_ready remains true. Static and adversarial diff review only."
   ]
 }

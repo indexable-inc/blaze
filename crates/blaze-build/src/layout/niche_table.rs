@@ -139,7 +139,10 @@ fn lay_in<A: Allocator + Clone>(facts: &dyn LayoutFacts, g: &mut G, ls: &mut Lay
 fn pat(g: &mut G, base: PTy, start: u128, end: u128) -> PTy {
     let s = g.n(PNode::ConstValue { ty: base, bits: start });
     let e = g.n(PNode::ConstValue { ty: base, bits: end });
-    let l = g.t.intern_list(&[s, e]).expect("the pattern's bounds intern");
+    let l = match g.t.intern_list(&[s, e]) {
+        Ok(l) => l,
+        Err(err) => panic!("the pattern's bounds intern: {err:?}"),
+    };
     g.n(PNode::Pat(base, l))
 }
 
@@ -147,7 +150,10 @@ fn pat(g: &mut G, base: PTy, start: u128, end: u128) -> PTy {
 /// carried out whole.
 fn on_a_large_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| {
-        let thread = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, f).expect("the test's thread starts");
+        let thread = match std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, f) {
+            Ok(thread) => thread,
+            Err(err) => panic!("the test's thread starts: {err:?}"),
+        };
         thread.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
 }

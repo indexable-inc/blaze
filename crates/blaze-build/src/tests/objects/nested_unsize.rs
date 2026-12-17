@@ -121,15 +121,16 @@ fn ctor(b: &mut Bb, name: &str, args: &[ExprId]) -> ExprId {
 /// `adt<dyn Ob>` in the body's table.
 fn adt_dyn(w: &World, b: &mut Bb, adt: ItemKey) -> PTy {
     dyn_ty(b, w.boxes.ob, |b, d| {
-        let l = b.t.intern_list(&[d]).expect("list");
+        let Ok(l) = b.t.intern_list(&[d]) else { panic!("list") };
         b.ty(PNode::Adt(adt, l))
     })
 }
 
 /// `adt<inner>` of the ground table.
 fn g_adt(g: &mut PortableTys<'static>, adt: ItemKey, inner: PTy) -> PTy {
-    let l = g.intern_list(&[inner]).expect("the ground table is full");
-    g.intern(PNode::Adt(adt, l)).expect("the ground table is full")
+    let Ok(l) = g.intern_list(&[inner]) else { panic!("the ground table is full") };
+    let Ok(ty) = g.intern(PNode::Adt(adt, l)) else { panic!("the ground table is full") };
+    ty
 }
 
 /// Checks body `b` of `owner` and builds it: the build's refusal as its text.
@@ -142,7 +143,7 @@ fn try_build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u
         Err(error) => panic!("the check of {owner:?} failed: {error:?}"),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.fx.sig_of(owner).expect("the owner's signature");
+    let Some(sig) = w.fx.sig_of(owner) else { panic!("the owner's signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
     crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w, lits }, Global).map_err(|e| alloc::format!("{e}"))
 }
@@ -154,8 +155,8 @@ fn run_nested(w: &World, n: &Nested, body: impl FnOnce(&mut Bb) -> (ExprId, StdV
     let bx = &w.boxes;
     let full = "the ground table is full";
     let conc: StdVec<PTy> = bx.concrete.iter().map(|&(_, c)| ground_of(&w.fx, &mut ground, c)).collect();
-    let ex = ground.intern(PNode::ExTrait(bx.ob, blaze_typeck::List::EMPTY)).expect(full);
-    let dyn_ob = ground.dynamic(&[ex]).expect(full);
+    let Ok(ex) = ground.intern(PNode::ExTrait(bx.ob, blaze_typeck::List::EMPTY)) else { panic!("{full}") };
+    let Ok(dyn_ob) = ground.dynamic(&[ex]) else { panic!("{full}") };
     let mut glue_tys: StdVec<PTy> = conc.clone();
     for &t in conc.iter().chain([dyn_ob].iter()) {
         glue_tys.push(g_adt(&mut ground, bx.box_k, t));
@@ -176,10 +177,10 @@ fn run_nested(w: &World, n: &Nested, body: impl FnOnce(&mut Bb) -> (ExprId, StdV
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
     };
-    let sig = w.fx.sig_of(bx.dip).expect("`drop_in_place`'s signature");
+    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
     let mut glues = StdVec::new();
     for &t in glue_tys.iter() {
-        let args = ground.intern_list(&[t]).expect(full);
+        let Ok(args) = ground.intern_list(&[t]) else { panic!("{full}") };
         let mut subst = Subst { args: &[t], ground: &mut ground, scratch: Alloc::global() };
         let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &FxAdts { w, lits: &[] }, Global)
             .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
@@ -228,14 +229,20 @@ fn a_wrapped_box_unsizes_keeping_its_other_field() {
     {
         let mut ground = PortableTys::new_in(Alloc::global());
         let a = ground_of(&w.fx, &mut ground, w.boxes.concrete[0].1);
-        let ex = ground.intern(PNode::ExTrait(w.boxes.ob, blaze_typeck::List::EMPTY)).expect("full");
-        let dyn_ob = ground.dynamic(&[ex]).expect("full");
+        let Ok(ex) = ground.intern(PNode::ExTrait(w.boxes.ob, blaze_typeck::List::EMPTY)) else { panic!("full") };
+        let Ok(dyn_ob) = ground.dynamic(&[ex]) else { panic!("full") };
         let (wa, wd) = (g_adt(&mut ground, n.wrap, a), g_adt(&mut ground, n.wrap, dyn_ob));
         let mut ls = Layouts::new_in(Global);
         let facts = FxAdts { w: &w, lits: &[] };
         let mut cx = LayoutCx { ground: &mut ground, facts: &facts, scratch: Alloc::global() };
-        let la = ls.of(wa, &mut cx).expect("Wrap<A>'s layout");
-        let ld = ls.of(wd, &mut cx).expect("Wrap<dyn Ob>'s layout");
+        let la = match ls.of(wa, &mut cx) {
+            Ok(value) => value,
+            Err(err) => panic!("Wrap<A>'s layout: {err:?}"),
+        };
+        let ld = match ls.of(wd, &mut cx) {
+            Ok(value) => value,
+            Err(err) => panic!("Wrap<dyn Ob>'s layout: {err:?}"),
+        };
         let (oa, od) = (ls.field_offset(la, 0), ls.field_offset(ld, 0));
         assert_ne!(oa, od, "the tag moves once the box is wide: a copy at the same offset would be wrong");
     }
@@ -283,7 +290,7 @@ fn an_outer_struct_unsizes_through_two_levels() {
         let s0 = b.let_(y, None, made);
         let x = b.bind("x");
         let wd = adt_dyn(&w, b, n.wrap);
-        let l = b.t.intern_list(&[wd]).expect("list");
+        let Ok(l) = b.t.intern_list(&[wd]) else { panic!("list") };
         let xt = b.ty(PNode::Adt(n.outer, l));
         let ye = b.local(y);
         let s1 = b.let_(x, Some(xt), ye);

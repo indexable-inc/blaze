@@ -88,6 +88,16 @@
         "crates/blaze-roots/src/lib.rs",
         "crates/blaze-roots/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H505",
+      "severity": "P1",
+      "summary": "Eliminate all 50 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across crates/blaze-roots/src/** and confirm zero macro_rules! definitions.",
+      "mechanism": "Replaced all 50 test panicking extractions in seatbelt.rs and tests.rs with explicit let Some/Ok ... else { panic!(...) } and match handling. Static and adversarial diff review only.",
+      "files": [
+        "crates/blaze-roots/src/seatbelt.rs",
+        "crates/blaze-roots/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -108,6 +118,7 @@
     "H353 reviewed production source only. Removed the private vector type requirement from push_segments in path.rs and adapted mounts.rs. Both public APIs still write directly into caller-owned buffers. No private vector allocation or numeric or pointer cast required migration. No compilation or tests ran.",
     "H393 kept normalize_into and Mounts::resolve vector signatures for blaze-std and blaze-proc-macro. blaze-std also matches SbplError::OutOfMemory exhaustively. No macros, allow attributes or blaze-std dependency. Static review only.",
     "H425 source audit only. Legacy vectors serve normalize_into and Mounts::resolve and their tests. Preserved the buffers used by blaze-std hermetic reporting and blaze-proc-macro native C tasks. No macro_rules! or CompletionV1.",
-    "H463 static audit. Removed the test-only std binding and paths. No numeric or pointer casts, macro definitions or manifest blockers found. SbplProfile still implements Deref because blaze-std procs/hermetic/seatbelt.rs returns impl Deref<Target = [u8]> and blaze-proc-macro comptime_script.rs and confined_worker.rs call strip_suffix on the rendered profile. Port all three callers together before flipping the edition."
+    "H463 static audit. Removed the test-only std binding and paths. No numeric or pointer casts, macro definitions or manifest blockers found. SbplProfile still implements Deref because blaze-std procs/hermetic/seatbelt.rs returns impl Deref<Target = [u8]> and blaze-proc-macro comptime_script.rs and confined_worker.rs call strip_suffix on the rendered profile. Port all three callers together before flipping the edition.",
+    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 50 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran."
   ]
 }

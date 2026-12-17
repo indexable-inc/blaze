@@ -54,8 +54,8 @@ fn a_compound_assignment_to_a_float_is_its_ieee_operation() {
     let mut w = TestWorld::new();
     w.func(1, "main", &[], PNode::Uint(UintTy::U64));
     let mut b = BodyBuf::new();
-    let u64_ty = b.types.intern(PNode::Uint(UintTy::U64)).expect("a type interns");
-    let f64_ty = b.types.intern(F64).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(PNode::Uint(UintTy::U64)) else { panic!("a type interns") };
+    let Ok(f64_ty) = b.types.intern(F64) else { panic!("a type interns") };
     let (x, r) = (b.bind("x"), b.bind("r"));
     let x_init = f64_lit(&mut b, 7.5);
     let x_e = b.local(x);
@@ -118,11 +118,11 @@ fn a_slice_is_indexed_through_an_explicit_dereference() {
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let slice = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("a type interns");
-    let mut_slice = b.types.intern(PNode::Ref(Mutbl::Mut, slice)).expect("a type interns");
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(slice) = b.types.intern(PNode::Slice(u8_ty)) else { panic!("a type interns") };
+    let Ok(ref_slice) = b.types.intern(PNode::Ref(Mutbl::Not, slice)) else { panic!("a type interns") };
+    let Ok(mut_slice) = b.types.intern(PNode::Ref(Mutbl::Mut, slice)) else { panic!("a type interns") };
     let su8 = Some(IntSuffix::Uint(UintTy::U8));
     let (a, m, s) = (b.bind("a"), b.bind("m"), b.bind("s"));
     let (e10, e20, e30) = (b.int(10, su8), b.int(20, su8), b.int(30, su8));
@@ -214,12 +214,12 @@ fn an_overloaded_dereference_of_an_unsized_self_passes_the_wide_pointer() {
     let deref_built = build_instance(&w, &c, BYTES_DEREF, croot, &[], &mut g).unwrap_or_else(|e| panic!("{e}"));
 
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let slice = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("a type interns");
-    let bytes_b = b.types.intern(bytes).expect("a type interns");
-    let ref_bytes = b.types.intern(PNode::Ref(Mutbl::Not, bytes_b)).expect("a type interns");
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(slice) = b.types.intern(PNode::Slice(u8_ty)) else { panic!("a type interns") };
+    let Ok(ref_slice) = b.types.intern(PNode::Ref(Mutbl::Not, slice)) else { panic!("a type interns") };
+    let Ok(bytes_b) = b.types.intern(bytes) else { panic!("a type interns") };
+    let Ok(ref_bytes) = b.types.intern(PNode::Ref(Mutbl::Not, bytes_b)) else { panic!("a type interns") };
     let su8 = Some(IntSuffix::Uint(UintTy::U8));
     let (a, s, by) = (b.bind("a"), b.bind("s"), b.bind("by"));
     let elems = [b.int(1, su8), b.int(2, su8), b.int(3, su8), b.int(4, su8)];
@@ -289,11 +289,11 @@ fn a_volatile_store_and_load_of_an_aggregate_move_every_byte() {
         w.intrinsics.0.push((ItemKey(VOLATILE_LOAD), Intrinsic::Table(crate::intrinsics::Which::VolatileLoad)));
     }
     let mut b = BodyBuf::new();
-    let u32_ty = b.types.intern(PNode::Uint(UintTy::U32)).expect("a type interns");
-    let three = b.types.usize_value(3).expect("a length interns");
-    let arr_ty = b.types.intern(PNode::Array(u32_ty, three)).expect("a type interns");
-    let mut_p = b.types.intern(PNode::Ptr(Mutbl::Mut, arr_ty)).expect("a type interns");
-    let const_p = b.types.intern(PNode::Ptr(Mutbl::Not, arr_ty)).expect("a type interns");
+    let Ok(u32_ty) = b.types.intern(PNode::Uint(UintTy::U32)) else { panic!("a type interns") };
+    let Ok(three) = b.types.usize_value(3) else { panic!("a length interns") };
+    let Ok(arr_ty) = b.types.intern(PNode::Array(u32_ty, three)) else { panic!("a type interns") };
+    let Ok(mut_p) = b.types.intern(PNode::Ptr(Mutbl::Mut, arr_ty)) else { panic!("a type interns") };
+    let Ok(const_p) = b.types.intern(PNode::Ptr(Mutbl::Not, arr_ty)) else { panic!("a type interns") };
     let su32 = Some(IntSuffix::Uint(UintTy::U32));
     let (a, v, p, q, r) = (b.bind("a"), b.bind("v"), b.bind("p"), b.bind("q"), b.bind("r"));
     let a_elems = [b.int(1, su32), b.int(2, su32), b.int(3, su32)];
@@ -366,7 +366,7 @@ fn switch_guarded(b: &mut BodyBuf, y: u128) -> ExprId {
     let taken = b.bin(BinOp::Mul, a_e, ten);
     let (zero1, zero2, n) = (b.pat_int(0), b.pat_int(0), plain(b, "n"));
     let (one_, n_e) = (b.int(1, None), b.local(n));
-    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture fits u32") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: zero1, guard: Some(guard), body: taken });
         b.arms.0.push(Arm { pat: zero2, guard: None, body: one_ });
@@ -398,7 +398,7 @@ fn tested_chain(b: &mut BodyBuf, y: u128) -> ExprId {
     let (hundred, d_e) = (b.int(100, None), b.local(d));
     let taken = b.bin(BinOp::Add, hundred, d_e);
     let (wild, two_) = (b.pat(Pat::Wild), b.int(2, None));
-    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture fits u32") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat, guard: Some(chain), body: taken });
         b.arms.0.push(Arm { pat: wild, guard: None, body: two_ });

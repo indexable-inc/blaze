@@ -75,7 +75,10 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
 
         let stage = compare(&world, &body, root);
         let view = stage.lir.view();
-        let cleanup = (0..view.blocks()).any(|n| view.block_kind(Block(u32::try_from(n).expect("fixture fits u32"))) == BlockKind::Cleanup);
+        let cleanup = (0..view.blocks()).any(|n| {
+            let Ok(index) = u32::try_from(n) else { panic!("fixture fits u32") };
+            view.block_kind(Block(index)) == BlockKind::Cleanup
+        });
         assert_eq!(cleanup, panic == crate::Panic::Unwind);
         if cleanup {
             assert_cold_cleanup(&world, &body, root, view);
@@ -97,8 +100,8 @@ fn reverse_drops_and_cleanup_emitted_inside_an_open_block() {
                 assert_eq!(view.op(addr), Op::SlotAddr);
                 Some(view.operands(addr).slot().0)
             });
-            let b = slots.next().expect("drop b");
-            let a = slots.next().expect("drop a");
+            let Some(b) = slots.next() else { panic!("drop b") };
+            let Some(a) = slots.next() else { panic!("drop a") };
             assert!(b > a);
             assert_eq!(slots.next(), None);
         }

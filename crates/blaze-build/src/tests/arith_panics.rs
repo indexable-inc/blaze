@@ -35,6 +35,7 @@
 // The native panic oracle uses fork, pipe and waitpid.
 #![cfg(unix)]
 
+use super::fixture_ok;
 use alloc::alloc::Global;
 use alloc::format;
 use alloc::string::String;
@@ -197,7 +198,7 @@ impl Int {
     /// `v` wrapped into this type, then `as i64`.
     fn wrapped_as_i64(self, v: i128) -> i64 {
         let bits = self.value(v.cast_unsigned()).cast_unsigned() & u128::from(u64::MAX);
-        u64::try_from(bits).expect("low word").cast_signed()
+        fixture_ok(u64::try_from(bits), "low word").cast_signed()
     }
 }
 
@@ -274,7 +275,7 @@ fn definition(form: Form, t: Int, checks: bool, a: u128, b: u128) -> End {
             if checks && amount >= u128::from(t.bits) {
                 return End::Panic(if shl { PanicConst::ShlOverflow } else { PanicConst::ShrOverflow });
             }
-            let n = u32::try_from(amount % u128::from(t.bits)).expect("shift count");
+            let n = fixture_ok(u32::try_from(amount % u128::from(t.bits)), "shift count");
             End::Value(if shl { t.wrapped_as_i64(((a & t.mask()) << n).cast_signed()) } else { t.wrapped_as_i64(x >> n) })
         }
         Form::Neg => {
@@ -407,7 +408,7 @@ fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<En
     // Emit and map BEFORE `fork()` so the child performs zero heap allocations (calling glibc
     // `malloc` after `fork()` in a multi-threaded test process deadlocks on Linux arena locks).
     let placed = super::place_native_with(&host, &[(w.main, None, &built)], Global);
-    let (_, _, entry) = placed.last().expect("one fn to run");
+    let Some((_, _, entry)) = placed.last() else { panic!("one fn to run") };
     // SAFETY: `entry` is emitted and mapped above and remains mapped across `fork()` until dropped
     // after `waitpid`.
     let f: extern "C" fn() -> u64 = unsafe { entry.as_fn() };

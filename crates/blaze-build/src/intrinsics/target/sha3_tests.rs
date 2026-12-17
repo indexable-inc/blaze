@@ -53,7 +53,8 @@ fn word_of(call: Sha3Call, ops: &[[u8; 16]], imm: Imm, at: i32) -> Result<u64, I
         let addr = b.slot_addr(slot);
         for (i, &byte) in bytes.iter().enumerate() {
             let v = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, v, addr, i32::try_from(i).expect("byte offset"), MemAttrs::aligned(0));
+            let Ok(offset) = i32::try_from(i) else { panic!("byte offset") };
+            b.store(Flags::NONE, v, addr, offset, MemAttrs::aligned(0));
         }
         loaded[k] = b.load(call.shape().ty(), Flags::NONE, addr, 0, MemAttrs::aligned(4));
     }
@@ -74,19 +75,33 @@ fn word_of(call: Sha3Call, ops: &[[u8; 16]], imm: Imm, at: i32) -> Result<u64, I
     } else {
         0
     };
-    let r = super::sha3::build(&mut b, call, loaded, amount).expect("the operand count of the call");
+    let Some(r) = super::sha3::build(&mut b, call, loaded, amount) else {
+        panic!("the operand count of the call");
+    };
     let slot = b.slot(16, 4, SlotKind::Temp);
     let addr = b.slot_addr(slot);
     b.store(Flags::NONE, r, addr, 0, MemAttrs::aligned(4));
     let w = b.load(Ty::I64, Flags::NONE, addr, at, MemAttrs::aligned(3));
     b.ret(&[w]);
-    let f: Func<Global> = b.finish_checked().unwrap_or_else(|e| panic!("{}: the built function verifies: {e:?}", call.link_name()));
+    let f: Func<Global> = match b.finish_checked() {
+        Ok(func) => func,
+        Err(e) => panic!("{}: the built function verifies: {e:?}", call.link_name()),
+    };
     let alloc = heap.alloc();
     let mut legal = f.view().to_func_in(alloc);
-    legalize(&mut legal, &NoRoutines, alloc).unwrap_or_else(|e| panic!("{}: the vector operations legalize: {e:?}", call.link_name()));
-    Ok(match run_in(legal.view(), &[], 1_000_000, Global).expect("the evaluator models it") {
+    if let Err(e) = legalize(&mut legal, &NoRoutines, alloc) {
+        panic!("{}: the vector operations legalize: {e:?}", call.link_name());
+    }
+    let outcome = match run_in(legal.view(), &[], 1_000_000, Global) {
+        Ok(outcome) => outcome,
+        Err(err) => panic!("{}: {err:?}", "the evaluator models it"),
+    };
+    Ok(match outcome {
         Outcome::Returned(v) => match v.first() {
-            Some(Val::Int(i)) => u64::try_from(*i).expect("an i64's bits"),
+            Some(Val::Int(i)) => match u64::try_from(*i) {
+                Ok(value) => value,
+                Err(err) => panic!("{}: {err:?}", "an i64's bits"),
+            },
             other => panic!("a non-integer result {other:?}"),
         },
         other => panic!("the run did not return: {other:?}"),
@@ -162,7 +177,9 @@ fn sha3_functions_follow_the_arm_rules() {
             assert_eq!(run(call("llvm.aarch64.crypto.xar"), &ops2, Imm::Sext(imm)), Ok(xar), "xar of {a:#x} {b:#x} by {imm}");
         }
     }
-    let one = run(call("llvm.aarch64.crypto.xar"), &[(1, 2), (0, 0)], Imm::Sext(1)).expect("a constant amount");
+    let Ok(one) = run(call("llvm.aarch64.crypto.xar"), &[(1, 2), (0, 0)], Imm::Sext(1)) else {
+        panic!("a constant amount");
+    };
     assert_eq!(one, (1 << 63, 1));
     println!("eor3, bcax, rax1, xar follow the Arm rules at 4 inputs; xar(1, 0) by 1 = {:#x}", one.0);
 }

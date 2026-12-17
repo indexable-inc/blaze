@@ -141,6 +141,27 @@
         "crates/blaze-world/src/tests.rs",
         "crates/blaze-world/src/toolchain.rs"
       ]
+    },
+    {
+      "lane": "H505",
+      "severity": "P1",
+      "summary": "Eliminate all 268 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across crates/blaze-world/src/** and confirm zero macro_rules! definitions.",
+      "mechanism": "Replaced all 268 test panicking extractions across 13 files with explicit match / let Some/Ok ... else { panic!(...) } / assertions without altering helper or public signatures. Confirmed zero macro_rules! definitions (only parser fixture strings in tests.rs). Static and adversarial diff review only.",
+      "files": [
+        "crates/blaze-world/src/check_scope.rs",
+        "crates/blaze-world/src/check_scope_macro_tests.rs",
+        "crates/blaze-world/src/checkout.rs",
+        "crates/blaze-world/src/crate_list.rs",
+        "crates/blaze-world/src/lib_features_record.rs",
+        "crates/blaze-world/src/list_tests.rs",
+        "crates/blaze-world/src/machine.rs",
+        "crates/blaze-world/src/procs.rs",
+        "crates/blaze-world/src/procs/files.rs",
+        "crates/blaze-world/src/script_setting_tests.rs",
+        "crates/blaze-world/src/stored_files.rs",
+        "crates/blaze-world/src/tests.rs",
+        "crates/blaze-world/src/toolchain.rs"
+      ]
     }
   ],
   "open": [],
@@ -161,6 +182,7 @@
     "H353 reviewed production source only. Migrated the proc-macro pin cache to a guarded cap::Vec. Allocation failure returns ProcsError::Store with the allocation cause. Replaced five numeric casts in world indices, fixture lengths and toolchain keys, and let the scope guard coerce its release function. No compilation or tests ran.",
     "H393 removed core_with_langs and six lossy error mappings. The CLI matches WorldError::Pack with .. and uses the unchanged shelf functions. SourceError::Plan and UnitKind::Bin require blaze-unit-graph Text, and package_files_digest_in returns an allocator string. No blaze-std dependency, allow attributes or ignored production Results. Static review only.",
     "H425 source review only. CrateInput and joined preserve implicit.std and prelude. No ExpandCx implementation here. In this checkout blaze-scope Host, ParHost and Watched inherit the None default. No legacy blaze_own::Vec or CompletionV1. macro_rules! appears only in fixture text. Public APIs unchanged.",
-    "H463 static review. #4295 matches current graph, shelf, scope and cap::Vec interfaces. World preserves both Blaze editions in implicit.std, prelude and crate keys and checks proc macros against their original editions. Build uses #4252's resolver and AIR definitions. The #4251 evaluator has a separate record key and no direct build dependency. Its lower_lir.rs has zero crate:: dependencies. The default std feature still needs Rust std for checkout files, paths and OnceLock. Proc registration, fixtures and tests also use Rust std. Keep the conditional extern crate std. Macro definitions, unsafe traits and Future occur only in fixture text. No builds or tests ran."
+    "H463 static review. #4295 matches current graph, shelf, scope and cap::Vec interfaces. World preserves both Blaze editions in implicit.std, prelude and crate keys and checks proc macros against their original editions. Build uses #4252's resolver and AIR definitions. The #4251 evaluator has a separate record key and no direct build dependency. Its lower_lir.rs has zero crate:: dependencies. The default std feature still needs Rust std for checkout files, paths and OnceLock. Proc registration, fixtures and tests also use Rust std. Keep the conditional extern crate std. Macro definitions, unsafe traits and Future occur only in fixture text. No builds or tests ran.",
+    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 268 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran."
   ]
 }

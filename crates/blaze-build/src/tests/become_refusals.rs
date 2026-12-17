@@ -31,7 +31,7 @@ fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Gl
     // (`blaze-emit/src/pass.rs`) directly across differing input arities and `become <non-call>`
     // shapes; clear RFC 3407 front-end become findings so `crate::build` reaches `walk/tail_call`.
     checked.diags.clear();
-    let sig = w.sig(MAIN).expect("a signature for main");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature for main") };
     let mut ground = PortableTys::new_in(heap);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
     crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
@@ -69,7 +69,7 @@ fn a_rust_call_become_is_a_tail_call_of_its_spread_tuple() {
         w.rust_call.0.extend_from_iter([ItemKey(3)]);
     }
     let mut b = BodyBuf::new();
-    let n: [ExprId; 3] = core::array::from_fn(|i| b.int(u128::try_from(i).expect("fixture index") + 1, None));
+    let n: [ExprId; 3] = core::array::from_fn(|i| b.int(fixture_ok(u128::try_from(i), "fixture index") + 1, None));
     let tuple_e = b.tuple(&[n[1], n[2]]);
     let call = b.call("f", &[n[0], tuple_e]);
     let root = b.e(Expr::Become { value: call });

@@ -109,7 +109,7 @@ extern "C" fn counting_free(p: *mut u8) {
 /// `code` placed: each fixup (a called import, by place) filled by `import`, each relocation by
 /// `reloc`, plus its addend. Keep the mapping alive for process lifetime because a key's destructor may name it.
 fn place(code: &Code<Global>, import: impl Fn(u32) -> u64, reloc: impl Fn(RelocTo) -> u64) -> u64 {
-    let exec = Executable::written(code.bytes.len(), 0, |out, _| {
+    let exec = match Executable::written(code.bytes.len(), 0, |out, _| {
         let base = Cast::<usize, u64>::widen(out.as_ptr().expose_provenance());
         out.copy_from_slice(&code.bytes);
         for f in code.fixups.iter() {
@@ -125,24 +125,36 @@ fn place(code: &Code<Global>, import: impl Fn(u32) -> u64, reloc: impl Fn(RelocT
             let at = idx(r.at);
             out[at..at + 8].copy_from_slice(&to.wrapping_add_signed(r.addend).to_le_bytes());
         }
-    })
-    .expect("the code maps");
+    }) {
+        Ok(exec) => exec,
+        Err(err) => panic!("the code maps: {err:?}"),
+    };
     ManuallyDrop::new(exec).code_address()
 }
 
 /// The getter emitted and placed against libc; its address.
 fn placed_getter() -> u64 {
-    let get = getter(Global).expect("the getter builds");
+    let get = match getter(Global) {
+        Ok(get) => get,
+        Err(err) => panic!("the getter builds: {err:?}"),
+    };
     let mut code = Code::new_in(Global);
-    emit(get.verified(), &[Via::Address; 6], ISA, &mut code).expect("the getter emits");
+    if let Err(err) = emit(get.verified(), &[Via::Address; 6], ISA, &mut code) {
+        panic!("the getter emits: {err:?}");
+    }
     place(&code, |p| libc_symbol(GETTER_IMPORTS[idx(p)]), |o| panic!("the getter names {o:?}"))
 }
 
 /// The ender emitted and placed, its three imports filled by `import`; its address.
 fn placed_ender(import: impl Fn(u32) -> u64) -> u64 {
-    let end = ender(Global).expect("the ender builds");
+    let end = match ender(Global) {
+        Ok(end) => end,
+        Err(err) => panic!("the ender builds: {err:?}"),
+    };
     let mut code = Code::new_in(Global);
-    emit(end.verified(), &[Via::Address; 3], ISA, &mut code).expect("the ender emits");
+    if let Err(err) = emit(end.verified(), &[Via::Address; 3], ISA, &mut code) {
+        panic!("the ender emits: {err:?}");
+    }
     place(&code, import, |o| panic!("the ender names {o:?}"))
 }
 
@@ -169,28 +181,39 @@ fn by_index(places: u32, ret: Ty, then: impl Fn(&mut Builder<Global, Full>, Valu
         let v = then(&mut b, p);
         b.ret(&[v]);
     }
-    b.finish_checked().expect("the switch over thread-locals builds")
+    match b.finish_checked() {
+        Ok(func) => func,
+        Err(err) => panic!("the switch over thread-locals builds: {err:?}"),
+    }
 }
 
 /// `func` emitted and placed with the descriptor at `desc` and the getter at `getter_at`;
 /// thread-local place `k` has index `k`. Its address.
 fn placed_access(func: &Func<Global>, desc: u64, getter_at: u64) -> usize {
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(func.view()).expect("the access is LIR"), &[], ISA, &mut code).expect("the access emits");
+    let verified = match blaze_lir::verify(func.view()) {
+        Ok(verified) => verified,
+        Err(err) => panic!("the access is LIR: {err:?}"),
+    };
+    if let Err(err) = emit(verified, &[], ISA, &mut code) {
+        panic!("the access emits: {err:?}");
+    }
     let address = place(&code, |p| panic!("the access names fixup {p}"), |o| match o {
         RelocTo::TlsDesc => desc,
         RelocTo::TlsGetter => getter_at,
         RelocTo::TlsIndex(k) => u64::from(k),
         other => panic!("the access names {other:?}"),
     });
-    usize::try_from(address).unwrap()
+    let Ok(address) = usize::try_from(address) else { panic!("invalid address") };
+    address
 }
 
 /// A leaked descriptor of `cap` rows, its key made with `ender_at` as the destructor and its
 /// root in this host's form. Its address (the rows follow the 40-byte descriptor).
 #[expect(unsafe_code, reason = "register the mapped TLS destructor with pthreads")]
 fn descriptor(cap: u64, ender_at: u64) -> u64 {
-    let words = (DESC_BYTES + ROW_BYTES * usize::try_from(cap).unwrap()) / 8;
+    let Ok(capacity) = usize::try_from(cap) else { panic!("invalid capacity") };
+    let words = (DESC_BYTES + ROW_BYTES * capacity) / 8;
     let mem: &'static mut [u64] = Box::leak(vec![0u64; words].into_boxed_slice());
     let at = Cast::<usize, u64>::widen(mem.as_mut_ptr().expose_provenance());
     let mut key: PthreadKey = 0;
@@ -234,7 +257,9 @@ fn root(_key: u64) -> u64 {
 /// The 8-byte word at `desc + off`.
 #[expect(unsafe_code, reason = "write a word into the allocated TLS descriptor")]
 fn write(desc: u64, off: i32, value: u64) {
-    let at = usize::try_from(desc).unwrap() + usize::try_from(off).unwrap();
+    let Ok(base) = usize::try_from(desc) else { panic!("invalid base") };
+    let Ok(offset) = usize::try_from(off) else { panic!("invalid offset") };
+    let at = base + offset;
     // SAFETY: `desc` is a leaked, 8-aligned descriptor with its rows; `off` is inside it.
     // Written by the thread that is the control thread for the test, before any access that
     // reads the word (the spawn or program order orders them).
@@ -245,7 +270,9 @@ fn write(desc: u64, off: i32, value: u64) {
 /// does: the row before the count).
 #[expect(unsafe_code, reason = "copy the fixture row into the descriptor table")]
 fn place_row(desc: u64, index: u64, row: [u8; 32]) {
-    let at = usize::try_from(desc).unwrap() + DESC_BYTES + usize::try_from(index).unwrap() * ROW_BYTES;
+    let Ok(base) = usize::try_from(desc) else { panic!("invalid base") };
+    let Ok(slot) = usize::try_from(index) else { panic!("invalid slot") };
+    let at = base + DESC_BYTES + slot * ROW_BYTES;
     // SAFETY: row `index` < cap is inside the leaked descriptor.
     unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), with_exposed_provenance_mut(at), ROW_BYTES) };
     write(desc, DESC_COUNT, index + 1);
@@ -262,7 +289,8 @@ fn place_row(desc: u64, index: u64, row: [u8; 32]) {
 fn a_thread_local_first_touched_after_another_was_placed() {
     // SAFETY: `sysconf` reads a constant of the system.
     let rounds = unsafe { sysconf(SC_THREAD_DESTRUCTOR_ITERATIONS) };
-    assert!(rounds >= i64::try_from(ROUNDS).unwrap(), "PTHREAD_DESTRUCTOR_ITERATIONS is {rounds}, the ender frees in round {ROUNDS}");
+    let Ok(required) = i64::try_from(ROUNDS) else { panic!("invalid destructor round count") };
+    assert!(rounds >= required, "PTHREAD_DESTRUCTOR_ITERATIONS is {rounds}, the ender frees in round {ROUNDS}");
     static INIT_A: u64 = 40;
     static INIT_B: u64 = 7;
     let getter_at = placed_getter();
@@ -285,7 +313,7 @@ fn a_thread_local_first_touched_after_another_was_placed() {
     // hold the getter's and the descriptor's addresses, both leaked.
     let f = unsafe { core::mem::transmute::<usize, extern "C" fn(u64) -> u64>(bump_at) };
 
-    let a = std::thread::spawn(move || {
+    let Ok(a) = std::thread::spawn(move || {
         let first = f(0);
         // A later placement: row 1 and `count = 2`, while thread A's table holds index 0 only.
         place_row(desc, 1, var_row(8, 8, Cast::<usize, u64>::widen(from_ref(&INIT_B).expose_provenance()), 8));
@@ -293,10 +321,9 @@ fn a_thread_local_first_touched_after_another_was_placed() {
         println!("index 1 placed after thread A's first touch: A reads {}", b_first - 1);
         (first, b_first, f(0), f(1))
     })
-    .join()
-    .expect("thread A");
+    .join() else { panic!("thread A") };
     assert_eq!(a, (41, 8, 42, 9), "A counts each thread-local from its own copy, B from 7");
-    let b = std::thread::spawn(move || (f(0), f(1))).join().expect("thread B");
+    let Ok(b) = std::thread::spawn(move || (f(0), f(1))).join() else { panic!("thread B") };
     assert_eq!(b, (41, 8), "thread B: its own copies, from 40 and 7");
     assert_eq!((INIT_A, INIT_B), (40, 7), "the initial bytes are never written");
 
@@ -304,7 +331,7 @@ fn a_thread_local_first_touched_after_another_was_placed() {
     ENDER_SETS.store(0, Ordering::SeqCst);
     FREES.store(0, Ordering::SeqCst);
     SETS_AT_FIRST_FREE.store(u64::MAX, Ordering::SeqCst);
-    let c = std::thread::spawn(move || (f(0), f(1))).join().expect("thread C");
+    let Ok(c) = std::thread::spawn(move || (f(0), f(1))).join() else { panic!("thread C") };
     assert_eq!(c, (41, 8));
     let sets = SETS_AT_FIRST_FREE.load(Ordering::SeqCst);
     assert_eq!(sets, ROUNDS - 1, "re-armed in rounds 1 to 3, nothing freed before round 4");
@@ -348,7 +375,8 @@ fn init_byte(index: u64, j: u64) -> u8 {
     Cast::<u64, u8>::truncate(index * 31 + j * 7 + 1)
 }
 fn mark_byte(index: u64) -> u8 {
-    0xa5 ^ u8::try_from(index).unwrap()
+    let Ok(index) = u8::try_from(index) else { panic!("invalid index") };
+    0xa5 ^ index
 }
 
 /// Runs `steps` on a fresh thread through `touch` (the emitted switch giving each index's copy)
@@ -375,13 +403,15 @@ fn run_case(steps: &[Step], desc: u64, touch: extern "C" fn(u64) -> u64) -> Resu
                     seen.push(None);
                 }
                 Step::Touch(index) => {
-                    let slot = usize::try_from(index).unwrap();
+                    let Ok(slot) = usize::try_from(index) else { panic!("invalid slot") };
                     let (size, align, init_len) = rows[slot];
                     let p = touch(index);
-                    let ptr = with_exposed_provenance_mut::<u8>(usize::try_from(p).unwrap());
+                    let Ok(address) = usize::try_from(p) else { panic!("invalid address") };
+                    let ptr = with_exposed_provenance_mut::<u8>(address);
+                    let Ok(len) = usize::try_from(size) else { panic!("invalid copy length") };
                     // SAFETY: the getter's copy is at least `size` bytes, alive until the
                     // thread's ender frees it in round 4.
-                    let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, usize::try_from(size).unwrap()) };
+                    let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
                     match seen[slot] {
                         None => {
                             if p % align != 0 {
@@ -433,16 +463,23 @@ extern "C" fn planted_getter(desc: *const u8, index: u64, root_at: *mut *mut u8)
     let desc = Cast::<usize, u64>::widen(desc.expose_provenance());
     // SAFETY (each read below): `desc` is the test's leaked descriptor, its words and rows set
     // by the case before the touch.
-    let word = |at: u64| unsafe { with_exposed_provenance::<u64>(usize::try_from(at).unwrap()).read() };
-    let field = |offset: i32| word(desc + u64::try_from(offset).unwrap());
-    let key = PthreadKey::try_from(field(DESC_KEY)).unwrap();
+    let word = |at: u64| {
+        let Ok(at) = usize::try_from(at) else { panic!("invalid word address") };
+        unsafe { with_exposed_provenance::<u64>(at).read() }
+    };
+    let field = |offset: i32| {
+        let Ok(offset) = u64::try_from(offset) else { panic!("invalid offset") };
+        word(desc + offset)
+    };
+    let Ok(key) = PthreadKey::try_from(field(DESC_KEY)) else { panic!("invalid key") };
     // SAFETY: the key was created by the test.
     let mut t = unsafe { pthread_getspecific(key) };
     let len = if t.is_null() { 0 } else { word(Cast::<usize, u64>::widen(t.expose_provenance())) };
     if index >= len {
         let n = (index + 1).max(2 * len).max(16);
+        let Ok(slots) = usize::try_from(n) else { panic!("invalid slot count") };
         // SAFETY: a plain zeroed allocation of the header and `n` slots.
-        t = unsafe { calloc(1, 32 + 8 * usize::try_from(n).unwrap()) };
+        t = unsafe { calloc(1, 32 + 8 * slots) };
         assert!(!t.is_null());
         // SAFETY: the header's four words are inside the allocation.
         unsafe {
@@ -458,21 +495,25 @@ extern "C" fn planted_getter(desc: *const u8, index: u64, root_at: *mut *mut u8)
             unsafe { root_at.write(t) };
         }
     }
+    let Ok(slot_index) = usize::try_from(index) else { panic!("invalid slot index") };
     // SAFETY: slot `index` < `len` is inside the table.
-    let slot = unsafe { t.add(32).cast::<*mut u8>().add(usize::try_from(index).unwrap()) };
+    let slot = unsafe { t.add(32).cast::<*mut u8>().add(slot_index) };
     // SAFETY: as above.
     let mut p = unsafe { slot.read() };
     if p.is_null() {
         let row = field(DESC_VARS) + index * Cast::<usize, u64>::widen(ROW_BYTES);
         let (size, align, init, init_len) = (word(row), word(row + 8).max(16), word(row + 16), word(row + 24));
         let rounded = (size.max(1) + align - 1) & !(align - 1);
-        let init = with_exposed_provenance::<u8>(usize::try_from(init).unwrap());
-        let init_len = usize::try_from(init_len).unwrap();
-        let size = usize::try_from(size).unwrap();
+        let Ok(init) = usize::try_from(init) else { panic!("invalid initializer address") };
+        let init = with_exposed_provenance::<u8>(init);
+        let Ok(init_len) = usize::try_from(init_len) else { panic!("invalid initializer length") };
+        let Ok(size) = usize::try_from(size) else { panic!("invalid size") };
+        let Ok(align) = usize::try_from(align) else { panic!("invalid alignment") };
+        let Ok(rounded) = usize::try_from(rounded) else { panic!("invalid rounded size") };
         // SAFETY: `align` is a power of two at least 16, `rounded` a multiple of it; the row's
         // initial bytes are `init_len` long and `init_len <= size`.
         unsafe {
-            p = aligned_alloc(usize::try_from(align).unwrap(), usize::try_from(rounded).unwrap());
+            p = aligned_alloc(align, rounded);
             assert!(!p.is_null());
             memcpy(p, init, init_len);
             memset(p.add(init_len), 0, size - init_len);
@@ -487,7 +528,8 @@ extern "C" fn planted_getter(desc: *const u8, index: u64, root_at: *mut *mut u8)
 fn world(getter_at: u64) -> (u64, extern "C" fn(u64) -> u64) {
     let ender_at = placed_ender(|p| libc_symbol(ENDER_IMPORTS[idx(p)]));
     let desc = descriptor(PROPERTY_CAP, ender_at);
-    let touch = by_index(u32::try_from(PROPERTY_CAP).unwrap(), Ty::PTR, |_, p| p);
+    let Ok(cap) = u32::try_from(PROPERTY_CAP) else { panic!("invalid property capacity") };
+    let touch = by_index(cap, Ty::PTR, |_, p| p);
     let at = placed_access(&touch, desc, getter_at);
     // SAFETY: `touch` is an emitted C function of one integer returning a pointer (as an
     // integer); its words hold the getter's and the descriptor's addresses, both leaked.

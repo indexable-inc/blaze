@@ -93,15 +93,18 @@ fn build_main_in(w: &TestWorld, b: &BodyBuf, root: ExprId, ground: &mut Portable
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
     crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
 }
 
 /// The argument list of `drop_in_place::<t>` in `ground`.
 fn glue_args(ground: &mut PortableTys<'static>, t: PNode) -> List {
-    let ty = ground.intern(t).expect("a type interns");
-    ground.intern_list(&[ty]).expect("a list interns")
+    let Ok(ty) = ground.intern(t) else { panic!("a type interns") };
+    match ground.intern_list(&[ty]) {
+        Ok(args) => args,
+        Err(err) => panic!("a list interns: {err:?}"),
+    }
 }
 
 /// [`build_main`], which must build and verify.
@@ -165,7 +168,8 @@ fn edges(built: &Built<Global>) -> Edges {
     let mut normal_drops: Vec<u32, Global> = Vec::new_in(Global);
     let mut callees: Vec<ItemKey, Global> = Vec::new_in(Global);
     for n in 0..view.blocks() {
-        let block = Block(u32::try_from(n).expect("fixture index"));
+        let Ok(index) = u32::try_from(n) else { panic!("fixture index") };
+        let block = Block(index);
         let kind = view.block_kind(block);
         for at in view.block(block) {
             let op = view.op(at);
@@ -242,7 +246,8 @@ fn edges(built: &Built<Global>) -> Edges {
         }
     }
     for n in 0..view.blocks() {
-        let block = Block(u32::try_from(n).expect("fixture index"));
+        let Ok(index) = u32::try_from(n) else { panic!("fixture index") };
+        let block = Block(index);
         if view.block_kind(block) == BlockKind::Cleanup {
             let from = landings.iter().filter(|l| l.pad == block).count();
             assert_eq!(from, 1, "cleanup {block} is the landing block of {from} invokes, not one:\n{text}");
@@ -255,7 +260,10 @@ fn edges(built: &Built<Global>) -> Edges {
 fn lands(built: &Built<Global>) -> bool {
     let view = built.func.view();
     let invokes = (0..view.len()).any(|at| matches!(view.op(at), Op::Invoke | Op::InvokeIndirect));
-    let pads = (0..view.blocks()).any(|n| view.block_kind(Block(u32::try_from(n).expect("fixture index"))).is_landing());
+    let pads = (0..view.blocks()).any(|n| {
+        let Ok(index) = u32::try_from(n) else { panic!("fixture index") };
+        view.block_kind(Block(index)).is_landing()
+    });
     invokes || pads
 }
 
@@ -435,7 +443,7 @@ fn k_lit(b: &mut BodyBuf, v: u128) -> ExprId {
 /// `name { fields.. }`, with `..base` when given.
 fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
     let path = b.path(name);
-    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
     for &(n, expr) in fields {
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of(n), expr });
@@ -445,7 +453,8 @@ fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Opti
         Some(x) => blaze_typeck::StructBase::Expr(x),
         None => blaze_typeck::StructBase::None,
     };
-    b.e(Expr::Struct { path, fields: List { start, len: u32::try_from(fields.len()).expect("fixture index") }, base })
+    let Ok(len) = u32::try_from(fields.len()) else { panic!("fixture index") };
+    b.e(Expr::Struct { path, fields: List { start, len }, base })
 }
 
 /// `main` from `root` in `w`, built and verified, with the ground table it built over.

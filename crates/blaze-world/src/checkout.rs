@@ -121,21 +121,31 @@ mod tests {
     #[test]
     fn checkout_pins_first_answer_and_rejects_absolute_paths() {
         let root = std::env::temp_dir().join(std::format!("blaze-world-pinned-{}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("a temp folder");
+        if let Err(err) = std::fs::create_dir_all(&root) {
+            panic!("{}: {err:?}", "a temp folder");
+        }
         let file = root.join("lib.rs");
-        std::fs::write(&file, b"first").expect("initial file");
+        if let Err(err) = std::fs::write(&file, b"first") {
+            panic!("{}: {err:?}", "initial file");
+        }
         let checkout = Checkout::new(root.clone());
-        assert!(matches!(checkout.source(file.to_str().expect("temp path")), Found::Absent));
-        let first = checkout.source("lib.rs").known().unwrap().unwrap();
-        std::fs::write(&file, b"changed").expect("replace file");
+        let Some(path) = file.to_str() else { panic!("temp path") };
+        assert!(matches!(checkout.source(path), Found::Absent));
+        let Found::Known(first) = checkout.source("lib.rs") else { panic!("expected initial file") };
+        if let Err(err) = std::fs::write(&file, b"changed") {
+            panic!("{}: {err:?}", "replace file");
+        }
         // Keep the borrowed bytes alive across both map splits and slot growth.
         for i in 0..64 {
             assert!(matches!(checkout.source(&std::format!("missing-{i}")), Found::Absent));
         }
-        assert_eq!(checkout.source("lib.rs").known().unwrap(), Some(first));
+        let Found::Known(pinned) = checkout.source("lib.rs") else { panic!("expected pinned file") };
+        assert_eq!(pinned, first);
         assert_eq!(first, b"first");
         assert_eq!(checkout.read_so_far(), (1, 5));
-        std::fs::remove_dir_all(&root).expect("remove temp folder");
+        if let Err(err) = std::fs::remove_dir_all(&root) {
+            panic!("{}: {err:?}", "remove temp folder");
+        }
     }
 
     /// A file the OS refuses to read is `Unknown`, never `Absent` (the `.ok()?` this replaced
@@ -144,7 +154,9 @@ mod tests {
     #[test]
     fn a_refused_read_is_unknown_not_absent() {
         let root = std::env::temp_dir().join(std::format!("blaze-world-checkout-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("dir")).expect("a temp folder");
+        if let Err(err) = std::fs::create_dir_all(root.join("dir")) {
+            panic!("{}: {err:?}", "a temp folder");
+        }
         // The planted refusal is a name too long for the file system (ENAMETOOLONG): a
         // permission bit would not refuse a run as root. A real file system, because the
         // error's kind is the kernel's fact.
@@ -154,6 +166,8 @@ mod tests {
         assert!(matches!(checkout.source("missing.rs"), Found::Absent));
         assert!(matches!(checkout.source("dir"), Found::Absent));
         assert!(matches!(checkout.source("../escape"), Found::Absent));
-        std::fs::remove_dir_all(&root).expect("the temp folder removed");
+        if let Err(err) = std::fs::remove_dir_all(&root) {
+            panic!("{}: {err:?}", "the temp folder removed");
+        }
     }
 }

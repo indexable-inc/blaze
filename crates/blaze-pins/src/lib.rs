@@ -1221,11 +1221,14 @@ mod tests {
 
     #[test]
     fn conflicting_nonadjacent_archive_pins_fail() {
-        let error = try_archives::<3>("pins", concat!(
+        let error = match try_archives::<3>("pins", concat!(
             "h pkg t aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\n",
             "h pkg tt aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\n",
             "h pkg t bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2",
-        )).unwrap_err();
+        )) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
         assert!(error.as_str().contains("duplicate archive h pkg t"));
     }
 
@@ -1245,19 +1248,25 @@ mod tests {
 
     #[test]
     fn release_channel_must_agree_across_versions() {
-        let error = try_parse_rust("pins", concat!(
+        let error = match try_parse_rust("pins", concat!(
             "release nightly-2026-01-01 2026-01-01 nightly\n",
             "rustc 1.90.0-beta (aaaaaaaaa 2025-12-31)\n",
             "cargo 1.90.0-beta (bbbbbbbbb 2025-12-30)\n",
             "commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
             "manifest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1",
-        )).unwrap_err();
+        )) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
         assert!(error.as_str().contains("inconsistent channel"));
     }
 
     #[test]
     fn cargo_release_with_arbitrary_tail_is_rejected() {
-        let error = version_parts("pins", "1.90.0-nightly ").unwrap_err();
+        let error = match version_parts("pins", "1.90.0-nightly ") {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
         assert!(error.as_str().contains("missing commit"));
     }
 
@@ -1269,7 +1278,10 @@ mod tests {
 
     #[test]
     fn duplicate_verbose_fields_fail() {
-        let error = try_verbose_field("release: one\\nrelease: two\\n", "release: ").unwrap_err();
+        let error = match try_verbose_field("release: one\\nrelease: two\\n", "release: ") {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
         assert!(error.as_str().contains("duplicate or empty"));
     }
 
@@ -1289,7 +1301,10 @@ mod tests {
         let key = "012345678901234567890123456789012345678901234567890123456789";
         for reverse in [false, true] {
             assert_eq!(try_json_str("pins", text, 0, key, reverse)?, "");
-            let error = try_json_str("pins", text, 1, key, reverse).unwrap_err();
+            let error = match try_json_str("pins", text, 1, key, reverse) {
+                Err(error) => error,
+                Ok(value) => panic!("expected Err, got Ok({value:?})"),
+            };
             assert_eq!(error.as_str(), "pins: a fact over 64 bytes");
         }
         Ok(())
@@ -1312,19 +1327,28 @@ mod tests {
 
     #[test]
     fn forward_search_rejects_duplicates_across_near_misses() {
-        let error = try_json_str("pins", "{\n \"aa\": \"a\",\n \"aaa\": \"b\",\n \"aa\": \"c\"\n}", 1, "aa", false).unwrap_err();
+        let error = match try_json_str("pins", "{\n \"aa\": \"a\",\n \"aaa\": \"b\",\n \"aa\": \"c\"\n}", 1, "aa", false) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
         assert!(error.as_str().contains("duplicate top-level key"));
     }
 
     #[test]
     fn shadowed_json_pin_is_rejected() {
-        let error = try_json_str("pins", "{\n \"version\": null,\n \"version\": \"other\"\n}", 1, "version", true).unwrap_err();
+        let error = match try_json_str("pins", "{\n \"version\": null,\n \"version\": \"other\"\n}", 1, "version", true) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
         assert!(error.as_str().contains("duplicate top-level key"));
     }
 
     #[test]
     fn invalid_json_escape_is_rejected() {
-        let error = try_json_str("pins", "{\n \"version\": \"\\x\"\n}", 1, "version", false).unwrap_err();
+        let error = match try_json_str("pins", "{\n \"version\": \"\\x\"\n}", 1, "version", false) {
+            Err(error) => error,
+            Ok(value) => panic!("expected Err, got Ok({value:?})"),
+        };
         assert!(error.as_str().contains("invalid JSON escape"));
     }
 

@@ -539,7 +539,7 @@ mod tests {
         for folder in ["", "crates/foo"] {
             let mut folders = BTreeMap::new();
             for commit in ["a", "b"] {
-                record_git_folder(&mut folders, "pm", "1", commit, folder).unwrap();
+                assert_eq!(record_git_folder(&mut folders, "pm", "1", commit, folder), Ok(()));
             }
             assert_eq!(folders.get("pm 1").map(String::as_str), Some(folder));
             for commit in ["a", "b"] {
@@ -555,14 +555,14 @@ mod tests {
         folders.insert("pm 1".into(), "old".into());
         assert_eq!(git_folder(&folders, "pm", "1", "a").map(String::as_str), Some("old"));
         folders.clear();
-        record_git_folder(&mut folders, "pm", "1", "a", "old").unwrap();
-        record_git_folder(&mut folders, "pm", "1", "a", "old").unwrap();
+        assert_eq!(record_git_folder(&mut folders, "pm", "1", "a", "old"), Ok(()));
+        assert_eq!(record_git_folder(&mut folders, "pm", "1", "a", "old"), Ok(()));
         assert_eq!(folders.get("pm 1").map(String::as_str), Some("old"));
         assert!(record_git_folder(&mut folders, "pm", "1", "a", "other").is_err());
         assert_eq!(git_folder(&folders, "pm", "1", "b"), None);
-        record_git_folder(&mut folders, "pm", "1", "b", "new").unwrap();
+        assert_eq!(record_git_folder(&mut folders, "pm", "1", "b", "new"), Ok(()));
         assert!(!folders.contains_key("pm 1"));
-        record_git_folder(&mut folders, "pm", "1", "c", "old").unwrap();
+        assert_eq!(record_git_folder(&mut folders, "pm", "1", "c", "old"), Ok(()));
         assert!(!folders.contains_key("pm 1"));
         assert_eq!(git_folder(&folders, "pm", "1", "b").map(String::as_str), Some("new"));
         assert_eq!(git_folder(&folders, "pm", "1", "a").map(String::as_str), Some("old"));
@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn macro_identity_requires_host_and_complete_pinned_closure() {
         let alloc = blaze_own::testing::heap().alloc();
-        let lock = Lock::read(br#"version = 4
+        let lock = match Lock::read(br#"version = 4
 
 [[package]]
 name = "pm"
@@ -581,7 +581,10 @@ version = "0.1.0"
 name = "unverified"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-"#, alloc).expect("lock");
+"#, alloc) {
+            Ok(lock) => lock,
+            Err(err) => panic!("lock: {err:?}"),
+        };
         let edition = edition::PackageEdition { syntax: edition::Edition::Edition2021, blaze: None };
         let graph = fixture_graph([
             unit(&lock, "pm", UnitKind::ProcMacro, false, edition, &[], None),
@@ -592,16 +595,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         let locked = LockedPackages::of(&lock);
         let folders = BTreeMap::new();
         let lookup = |index: usize| {
-            identify(&lock, &locked, &folders, graph, &graph.units[index], "compiler", |_| Ok(Some("pin")), alloc).expect("lookup")
+            match identify(&lock, &locked, &folders, graph, &graph.units[index], "compiler", |_| Ok(Some("pin")), alloc) {
+                Ok(result) => result,
+                Err(err) => panic!("lookup: {err:?}"),
+            }
         };
         assert!(matches!(lookup(0), Err(Unidentified::Closure(ClosureError::ProcMacroRootMissing { .. }))));
         assert!(matches!(lookup(1), Err(Unidentified::Closure(ClosureError::Unpinned { .. }))));
         assert!(matches!(lookup(2), Err(Unidentified::Closure(ClosureError::Unpinned { .. }))));
-        let identity = lookup(3).expect("pinned host macro");
+        let identity = match lookup(3) {
+            Ok(identity) => identity,
+            Err(err) => panic!("pinned host macro: {err:?}"),
+        };
         let base = identity.deps.clone();
         let single = fixture_graph([unit(&lock, "pm", UnitKind::ProcMacro, true, edition, &[], None)]);
-        let folded = identity.with_unit_features(&lock, single, single.units[0].package, |_| Some("pin"), alloc)
-            .expect("unique host root");
+        let folded = match identity.with_unit_features(&lock, single, single.units[0].package, |_| Some("pin"), alloc) {
+            Ok(folded) => folded,
+            Err(err) => panic!("unique host root: {err:?}"),
+        };
         assert_ne!(base, folded.deps);
         #[cfg(feature = "procs-run")]
         {

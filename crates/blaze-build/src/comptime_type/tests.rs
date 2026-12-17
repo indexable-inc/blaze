@@ -49,10 +49,13 @@ fn layout(def: ComptimeTypeDef<'_>) -> (Layouts<TestHeap>, LayoutId) {
         |t: ComptimeTypes<'_>| t.drop_with(alloc),
     );
     let reg = with alloc = alloc {
-        types.intern(KEY, def, |id| {
+        match types.intern(KEY, def, |id| {
             [(BYTE.ty, byte), (WORD.ty, word), (FLAG, flag)].into_iter()
                 .find_map(|(key, ty)| (key == id).then_some(ty))
-        }).expect("synthesized ADT")
+        }) {
+            Ok(reg) => reg,
+            Err(err) => panic!("synthesized ADT: {err:?}"),
+        }
     };
     let world = World::default();
     let facts = ComptimeLayoutFacts::new(&world, &types);
@@ -60,7 +63,10 @@ fn layout(def: ComptimeTypeDef<'_>) -> (Layouts<TestHeap>, LayoutId) {
     let ty = ground.adt(reg.item, &[]);
     let mut layouts = Layouts::new_in(TestHeap);
     let mut cx = LayoutCx { ground: &mut ground.t, facts: &facts, scratch: alloc };
-    let id = layouts.of(ty, &mut cx).expect("layout of synthesized ADT");
+    let id = match layouts.of(ty, &mut cx) {
+        Ok(value) => value,
+        Err(err) => panic!("layout of synthesized ADT: {err:?}"),
+    };
     (layouts, id)
 }
 
@@ -92,15 +98,19 @@ fn explicit_discriminants_round_trip_through_each_tag_width() {
             panic!("expected a direct tag for {repr:?}");
         };
         assert_eq!(tag.prim.size(), width);
-        assert_eq!(row.niche.expect("unused tag values").scalar, tag);
+        let Some(niche) = row.niche else { panic!("unused tag values") };
+        assert_eq!(niche.scalar, tag);
         for (variant, value) in [(0, 0u8), (1, 3), (2, 7)] {
             assert_eq!(ls.discriminant(id, variant), Some(i128::from(value)));
-            assert_eq!(ls.tag_write(id, variant).expect("direct tag").value, u128::from(value));
+            let Some(write) = ls.tag_write(id, variant) else { panic!("direct tag") };
+            assert_eq!(write.value, u128::from(value));
             assert_eq!(ls.variant_of_tag(id, u128::from(value)), Some(variant));
         }
         assert_eq!(ls.variant_of_tag(id, 1), None);
-        assert_eq!(ls.field_offset(ls.variant(id, 1).expect("tuple"), 0), Some(width));
-        assert_eq!(ls.field_offset(ls.variant(id, 2).expect("named"), 0), Some(4));
+        let Some(tuple) = ls.variant(id, 1) else { panic!("tuple") };
+        assert_eq!(ls.field_offset(tuple, 0), Some(width));
+        let Some(named) = ls.variant(id, 2) else { panic!("named") };
+        assert_eq!(ls.field_offset(named, 0), Some(4));
     }
 }
 
@@ -115,7 +125,8 @@ fn rust_enum_uses_bool_niche_for_the_unit_variant() {
     }));
     let row = ls.get(id);
     assert_eq!((row.size, row.align_bytes()), (1, 1));
-    assert_eq!(ls.tag_write(id, 0).expect("empty niche").value, 2);
+    let Some(write) = ls.tag_write(id, 0) else { panic!("empty niche") };
+    assert_eq!(write.value, 2);
     assert!(ls.tag_write(id, 1).is_none());
     assert_eq!(ls.variant_of_tag(id, 2), Some(0));
     assert_eq!(ls.variant_of_tag(id, 1), Some(1));
@@ -142,13 +153,19 @@ fn only_complete_definitions_can_be_replayed() {
             types.intern(KEY, def, |id| (id == BYTE.ty).then_some(byte)),
             Err(Error::MissingFieldType(id)) if id == WORD.ty
         ));
-        let first = types.intern(KEY, def, resolve).expect("new");
+        let first = match types.intern(KEY, def, resolve) {
+            Ok(value) => value,
+            Err(err) => panic!("new: {err:?}"),
+        };
         assert!(!first.cache_hit);
         assert!(matches!(
             types.intern(KEY, structure(SynthRepr::Packed), resolve),
             Err(Error::Synth(SynthTypeError::ConflictingDefinition { .. }))
         ));
-        let replay = types.intern(KEY, def, resolve).expect("replay");
+        let replay = match types.intern(KEY, def, resolve) {
+            Ok(value) => value,
+            Err(err) => panic!("replay: {err:?}"),
+        };
         assert!(replay.cache_hit);
         assert_eq!(first.item, replay.item);
 
@@ -198,12 +215,14 @@ fn checked_arena_key_and_air_key_name_the_same_definition() {
     let fields = G::new();
     let mut types = guard(ComptimeTypes::new(fields.t.view(), &|_| false), alloc);
     with alloc = alloc {
-        let mut resolver = guard(ComptimeTypeResolver::with_builtins().expect("resolver"), alloc);
-        let source = resolver.0.arena.register_source_struct(
+        let Ok(resolver) = ComptimeTypeResolver::with_builtins() else { panic!("resolver") };
+        let mut resolver = guard(resolver, alloc);
+        let Ok(source) = resolver.0.arena.register_source_struct(
             "Empty", Default::default(), Default::default(), &[],
-        ).expect("reflected source");
-        let args = comptime_args_digest(resolver.0.arena.key_of(source).expect("source key"), &[]);
-        let result = resolver.0.eval_key_of("Empty", edition.default_extensions()).expect("KeyOf");
+        ) else { panic!("reflected source") };
+        let Some(source_key) = resolver.0.arena.key_of(source) else { panic!("source key") };
+        let args = comptime_args_digest(source_key, &[]);
+        let Ok(result) = resolver.0.eval_key_of("Empty", edition.default_extensions()) else { panic!("KeyOf") };
         let checked = guard(ResolvedComptimeType::KeyOfEnum(result), alloc);
         let def = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::Rust, variants: &[] });
         let mut stale = result;
@@ -214,8 +233,8 @@ fn checked_arena_key_and_air_key_name_the_same_definition() {
             Err(Error::WrongArena),
         );
         let wrong_args = args.map(|byte| !byte);
-        let function = resolver.0.arena.get_synthesized_enum_by_ty(result.ty)
-            .expect("checked enum").comptime_fn_key;
+        let Some(entry) = resolver.0.arena.get_synthesized_enum_by_ty(result.ty) else { panic!("checked enum") };
+        let function = entry.comptime_fn_key;
         let wrong_key = ComptimeTypeKey {
             def_id: ContentId(function.0), comptime_args_digest: wrong_args,
         };
@@ -225,8 +244,9 @@ fn checked_arena_key_and_air_key_name_the_same_definition() {
         );
         assert!(resolver.0.nominal_types().lookup(wrong_key).is_none());
         // A recorded call with the same shape still has a different source.
-        resolver.0.register_comptime_type(wrong_key, def, edition.rust(), edition.default_extensions())
-            .expect("independent call");
+        if let Err(err) = resolver.0.register_comptime_type(wrong_key, def, edition.rust(), edition.default_extensions()) {
+            panic!("independent call: {err:?}");
+        }
         assert_eq!(
             types.0.intern_resolved(&mut resolver.0, Some(edition), &checked.0, wrong_args, def, |_| None),
             Err(Error::WrongArena),
@@ -240,19 +260,19 @@ fn checked_arena_key_and_air_key_name_the_same_definition() {
             Err(Error::Synth(SynthTypeError::ConflictingDefinition { .. }))
         ));
         assert_eq!(types.0.nominal.lookup(key), None);
-        let reg = types.0.intern_resolved(&mut resolver.0, Some(edition), &checked.0, args, def, |_| None)
-            .expect("lower checked enum");
+        let Ok(reg) = types.0.intern_resolved(&mut resolver.0, Some(edition), &checked.0, args, def, |_| None)
+        else { panic!("lower checked enum") };
         assert_ne!(reg.item, result.item_key);
-        let canonical = types.0.get(reg.item).expect("AIR identity");
-        let imported = types.0.get(result.item_key).expect("checked identity");
+        let Some(canonical) = types.0.get(reg.item) else { panic!("AIR identity") };
+        let Some(imported) = types.0.get(result.item_key) else { panic!("checked identity") };
         assert!(core::ptr::eq(canonical, imported));
         let mut portable = G::new();
         let head = portable.adt(reg.item, &[]);
         let unrelated = portable.n(PNode::Bool);
         let view = portable.t.view();
         assert!(types.0.nominal_alias(result.item_key, edition, unrelated, view).is_none());
-        let alias = types.0.nominal_alias(result.item_key, edition, head, view)
-            .expect("checked identity names the AIR definition");
+        let Some(alias) = types.0.nominal_alias(result.item_key, edition, head, view)
+        else { panic!("checked identity names the AIR definition") };
         assert_eq!(alias.key, key);
         assert_eq!(alias.definition.ty, head);
         assert_eq!(alias.table.lookup(key), Some(reg.id));
@@ -264,7 +284,8 @@ fn checked_arena_key_and_air_key_name_the_same_definition() {
             types.0.materialize(key, def, Some(ContentId(collision)), |_| None),
             Err(Error::WrongArena),
         );
-        assert!(types.0.intern_resolved(&mut resolver.0, Some(edition), &checked.0, args, def, |_| None)
-            .expect("original checked identity").cache_hit);
+        let Ok(replay) = types.0.intern_resolved(&mut resolver.0, Some(edition), &checked.0, args, def, |_| None)
+        else { panic!("original checked identity") };
+        assert!(replay.cache_hit);
     }
 }

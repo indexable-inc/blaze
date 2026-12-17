@@ -19,13 +19,14 @@ fn bytes_pat(b: &mut BodyBuf, text: &'static str) -> PatId {
 }
 
 fn arms(b: &mut BodyBuf, list: &[(PatId, ExprId)]) -> List {
-    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture index") };
     for &(pat, body) in list {
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat, guard: None, body });
         }
     }
-    List { start, len: u32::try_from(list.len()).expect("fixture index") }
+    let Ok(len) = u32::try_from(list.len()) else { panic!("fixture index") };
+    List { start, len }
 }
 
 /// `[bytes..]` of `u8`s.
@@ -72,10 +73,10 @@ fn byte_strings_and_zero_sized_enums_through_references_match() {
     w.func(1, "main", &[], U32);
     w.enum_(60, &[("Only", CtorKind::Unit, &[])]);
     let mut b = BodyBuf::new();
-    let u32_ty = b.types.intern(U32).expect("a type interns");
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let slice = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("a type interns");
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(slice) = b.types.intern(PNode::Slice(u8_ty)) else { panic!("a type interns") };
+    let Ok(ref_slice) = b.types.intern(PNode::Ref(Mutbl::Not, slice)) else { panic!("a type interns") };
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
     let let_u32 = |b: &mut BodyBuf, stmts: &mut Vec<Stmt, Global>, name: &str, init: ExprId| -> PatId {
         let p = b.bind(name);
@@ -239,7 +240,7 @@ fn constant_patterns_compare_structurally() {
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
     // let <name>: u32 = match <scrutinee> { <consts> => 1, 2, .., _ => n + 1 };
     let matched = |b: &mut BodyBuf, stmts: &mut Vec<Stmt, Global>, name: &str, scrutinee: &str, pats: &[&str]| -> PatId {
-        let u32_ty = b.types.intern(U32).expect("a type interns");
+        let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
         let mut list: Vec<(PatId, ExprId), Global> = Vec::new_in(Global);
         for (i, &c) in pats.iter().enumerate() {
             let path = b.path(c);
@@ -352,12 +353,12 @@ fn slice_and_ref_constant_patterns_compare_pointees() {
     use crate::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
     let mut w = TestWorld::new();
     w.func(1, "main", &[], U32);
-    let usize_ty = w.types.intern(PNode::Uint(UintTy::Usize)).expect("intern");
-    let u8_ty = w.types.intern(U8).expect("intern");
-    let u32_ty = w.types.intern(U32).expect("intern");
-    let slice_usize = w.types.intern(PNode::Slice(usize_ty)).expect("intern");
+    let Ok(usize_ty) = w.types.intern(PNode::Uint(UintTy::Usize)) else { panic!("intern") };
+    let Ok(u8_ty) = w.types.intern(U8) else { panic!("intern") };
+    let Ok(u32_ty) = w.types.intern(U32) else { panic!("intern") };
+    let Ok(slice_usize) = w.types.intern(PNode::Slice(usize_ty)) else { panic!("intern") };
     let ref_slice_usize = PNode::Ref(Mutbl::Not, slice_usize);
-    let slice_u8 = w.types.intern(PNode::Slice(u8_ty)).expect("intern");
+    let Ok(slice_u8) = w.types.intern(PNode::Slice(u8_ty)) else { panic!("intern") };
     let ref_slice_u8 = PNode::Ref(Mutbl::Not, slice_u8);
     let ref_u32 = PNode::Ref(Mutbl::Not, u32_ty);
 
@@ -417,7 +418,7 @@ fn slice_and_ref_constant_patterns_compare_pointees() {
     let mut b = BodyBuf::new();
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
     let matched = |b: &mut BodyBuf, stmts: &mut Vec<Stmt, Global>, name: &str, scrutinee: &str, pats: &[&str]| -> PatId {
-        let u32_t = b.types.intern(U32).expect("intern");
+        let Ok(u32_t) = b.types.intern(U32) else { panic!("intern") };
         let mut list: Vec<(PatId, ExprId), Global> = Vec::new_in(Global);
         for (i, &c) in pats.iter().enumerate() {
             let path = b.path(c);
@@ -464,9 +465,9 @@ fn slice_and_ref_constant_patterns_compare_pointees() {
 fn match_on_ref_to_enum_with_catchall_binding() {
     let mut w = TestWorld::new();
     w.enum_(200, &[("Table", CtorKind::Tuple, &[("0", U32)]), ("Other", CtorKind::Tuple, &[("0", U64)])]);
-    let e_ty = w.types.intern(PNode::Adt(ItemKey(200), List::EMPTY)).expect("intern");
+    let Ok(e_ty) = w.types.intern(PNode::Adt(ItemKey(200), List::EMPTY)) else { panic!("intern") };
     let ref_e_node = PNode::Ref(Mutbl::Not, e_ty);
-    let ref_e_ty = w.types.intern(ref_e_node).expect("intern");
+    let Ok(ref_e_ty) = w.types.intern(ref_e_node) else { panic!("intern") };
     let ref_ref_e_node = PNode::Ref(Mutbl::Not, ref_e_ty);
     let inspect_ref = ItemKey(203);
     w.func(inspect_ref.0, "inspect_ref", &[ref_e_node], U32);
@@ -481,7 +482,7 @@ fn match_on_ref_to_enum_with_catchall_binding() {
     };
     let build_inspect = |w: &TestWorld, fn_key: ItemKey| {
         let mut b = BodyBuf::new();
-        let u32_ty = b.types.intern(U32).expect("intern");
+        let Ok(u32_ty) = b.types.intern(U32) else { panic!("intern") };
         let x = plain(&mut b, "x");
         with alloc = blaze_own::testing::heap().alloc() {
             b.params.0.push(x);

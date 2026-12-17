@@ -436,13 +436,23 @@ mod tests {
         let rf = record(vec![alloc(&[0; 8], 3, &[DataReloc { offset: 0, target: DataTarget::Fn(key) }])]);
         let vkey = crate::vtable::VtableKey(ContentId::of("test vtable", b"v"));
         let rd = record(vec![alloc(&[0; 16], 3, &[DataReloc { offset: 0, target: DataTarget::Static(a) }, DataReloc { offset: 8, target: DataTarget::Vtable(vkey) }])]);
-        let image = StaticImage::new(&[(a, &ra), (b, &rb), (f, &rf), (d, &rd)], TestHeap).expect("lays out");
+        let image = match StaticImage::new(&[(a, &ra), (b, &rb), (f, &rf), (d, &rd)], TestHeap) {
+            Ok(image) => image,
+            Err(err) => panic!("lays out: {err:?}"),
+        };
         // Sorted by key: B (1) at 0, F (2) at 8, A (3) at 16, A's text at 32 (len 3 -> pad to 40), D (4) at 40.
         assert_eq!((image.static_at(b), image.static_at(f), image.static_at(a), image.static_at(d)), (Some(0), Some(8), Some(16), Some(40)));
         let base = 0x1_0000u64;
         let mut out = vec![0u8; image.bytes.len()];
-        image.fill(base, &mut out, |k| (k == key).then_some(0xF00D), |v| (v == vkey).then_some(0xBEEF)).expect("fills");
-        let word = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
+        assert_eq!(
+            image.fill(base, &mut out, |k| (k == key).then_some(0xF00D), |v| (v == vkey).then_some(0xBEEF)),
+            Ok(()),
+            "fills",
+        );
+        let word = |at: usize| match out[at..at + 8].try_into() {
+            Ok(bytes) => u64::from_le_bytes(bytes),
+            Err(err) => panic!("reading word at {at}: {err:?}"),
+        };
         assert_eq!(word(0), base + 16 + 4, "B: A's address plus the addend 4");
         assert_eq!(word(8), 0xF00D, "F: the fn's address");
         assert_eq!(word(16), base + 32, "A's pointer: its text");
@@ -458,10 +468,13 @@ mod tests {
             alloc(&[0; 8], 0, &[DataReloc { offset: 0, target: DataTarget::Local(1) }]),
             alloc(&[], 0, &[]),
         ]);
-        let mut image = StaticImage::new(&[(ItemKey(1), &r)], TestHeap).unwrap();
+        let mut image = match StaticImage::new(&[(ItemKey(1), &r)], TestHeap) {
+            Ok(image) => image,
+            Err(err) => panic!("static image layout failed: {err:?}"),
+        };
         let mut out = [0; 8];
         let base = u64::MAX - 8;
-        image.fill(base, &mut out, |_| None, |_| None).unwrap();
+        assert_eq!(image.fill(base, &mut out, |_| None, |_| None), Ok(()));
         assert_eq!(out, u64::MAX.to_le_bytes());
         let refused = |image: &StaticImage<TestHeap>, base| {
             let mut out = [42; 8];
@@ -504,7 +517,7 @@ mod tests {
         let r = record(vec![alloc(&[7; 16], 3, &[DataReloc { offset: 8, target: DataTarget::Local(1) }]), alloc(b"ab", 0, &[])]);
         let read: &dyn DataRead = &r;
         assert_eq!(read.allocs(), 2);
-        let root = read.alloc(0).expect("the root");
+        let Some(root) = read.alloc(0) else { panic!("the root") };
         assert_eq!((root.bytes, root.align, root.mutable, root.relocs.len()), (&[7u8; 16][..], 3, false, 1));
         assert_eq!(read.alloc(1).map(|a| a.bytes), Some(&b"ab"[..]));
         assert!(read.alloc(2).is_none(), "nothing past the record's end");

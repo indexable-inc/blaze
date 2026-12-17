@@ -37,7 +37,7 @@ fn two_locals_and_a_call(panic: crate::Panic) -> String {
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
@@ -147,7 +147,7 @@ fn an_index_out_of_range_drops_the_live_values_when_it_unwinds() {
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)

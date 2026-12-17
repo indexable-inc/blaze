@@ -75,22 +75,36 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let dir = std::env::temp_dir().join(std::format!("blaze-world-stored-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("files")).expect("a test folder");
+        if let Err(err) = std::fs::create_dir_all(dir.join("files")) {
+            panic!("a test folder: {err:?}");
+        }
         let bytes = b"pub const X: u32 = 1;\n";
-        let len = u64::try_from(bytes.len()).expect("fixture length");
+        let len = match u64::try_from(bytes.len()) {
+            Ok(len) => len,
+            Err(err) => panic!("fixture length: {err:?}"),
+        };
         let digest = blaze_fetch::peer::sha256(bytes);
         let mut hex = [0u8; 64];
-        std::fs::write(dir.join("files").join(blaze_hex::encode_array_str(&digest, &mut hex)), bytes).expect("the stored file");
+        if let Err(err) = std::fs::write(dir.join("files").join(blaze_hex::encode_array_str(&digest, &mut hex)), bytes) {
+            panic!("the stored file: {err:?}");
+        }
         let mut outputs = Outputs::new_in("/target/debug/build/x-0/out", alloc);
-        outputs.add_stored("bindings.rs", len, FileMode::Plain, digest, FileLimits::DEFAULT, alloc).expect("a stored file");
-        outputs.add_stored("gone.rs", 3, FileMode::Plain, [7; 32], FileLimits::DEFAULT, alloc).expect("a stored file");
+        if let Err(err) = outputs.add_stored("bindings.rs", len, FileMode::Plain, digest, FileLimits::DEFAULT, alloc) {
+            panic!("a stored file: {err:?}");
+        }
+        if let Err(err) = outputs.add_stored("gone.rs", 3, FileMode::Plain, [7; 32], FileLimits::DEFAULT, alloc) {
+            panic!("a stored file: {err:?}");
+        }
         let mut record = GuardedVec::new_in(alloc);
         outputs.encode_into(&mut record);
 
         let read = |folder: Option<std::path::PathBuf>| {
-            let records = ScriptRecords::new([(UnitId(3), record.as_slice())], alloc).expect("a record");
+            let records = match ScriptRecords::new([(UnitId(3), record.as_slice())], alloc) {
+                Ok(records) => records,
+                Err(err) => panic!("a record: {err:?}"),
+            };
             let area = StoredFiles::new(folder, records.stored_digests());
-            let opened = records.with_area(&area).outputs(UnitId(3)).expect("unit 3's record");
+            let Some(opened) = records.with_area(&area).outputs(UnitId(3)) else { panic!("unit 3's record") };
             let file = |name: &str| match opened.file(name) {
                 Some(OutFileRef::Stored(stored)) => opened.bytes_of(OutFileRef::Stored(stored)).map(<[u8]>::to_vec).map_err(|e| e.why),
                 other => panic!("{name}: {other:?}"),
@@ -102,14 +116,19 @@ mod tests {
         {
             let area = StoredFiles::new(Some(dir.join("files")), [digest, digest]);
             let mut file = StoredRef { name: "bindings.rs", len: 1, mode: FileMode::Plain, sha256: &digest };
-            assert_eq!(area.bytes(&file).unwrap_err().why, StoredWhy::Length { found: len });
+            let Err(err) = area.bytes(&file) else { panic!("expected a length error") };
+            assert_eq!(err.why, StoredWhy::Length { found: len });
             file.len = len;
             assert_eq!(area.bytes(&file), Ok(bytes.as_slice()));
         }
         let path = dir.join("files").join(blaze_hex::encode_array_str(&digest, &mut hex));
-        std::fs::write(path, b"pub const X: u32 = 2;\n").expect("same-length corruption");
+        if let Err(err) = std::fs::write(path, b"pub const X: u32 = 2;\n") {
+            panic!("same-length corruption: {err:?}");
+        }
         assert_eq!(read(Some(dir.join("files"))).0, Err(StoredWhy::Unreadable));
-        std::fs::remove_dir_all(&dir).expect("remove stored files");
+        if let Err(err) = std::fs::remove_dir_all(&dir) {
+            panic!("remove stored files: {err:?}");
+        }
         assert_eq!(with, Ok(bytes.to_vec()));
         assert_eq!(gone, Err(StoredWhy::NotThere));
         assert_eq!(without, Err(StoredWhy::NoArea));

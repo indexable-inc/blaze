@@ -491,10 +491,18 @@ mod tests {
 
     #[test]
     fn windows_targets_have_std_script_cfg() {
-        assert_eq!(std_script_cfg("x86_64-pc-windows-msvc").expect("x86_64 windows msvc"), &["backtrace_in_libstd"]);
-        assert_eq!(std_script_cfg("x86_64-pc-windows-gnu").expect("x86_64 windows gnu"), &["backtrace_in_libstd"]);
-        assert_eq!(std_script_cfg("aarch64-pc-windows-msvc").expect("aarch64 windows msvc"), &["backtrace_in_libstd"]);
-        assert_eq!(std_script_cfg("x86_64-unknown-linux-gnu").expect("x86_64 linux"), &["backtrace_in_libstd"]);
+        for (target, description) in [
+            ("x86_64-pc-windows-msvc", "x86_64 windows msvc"),
+            ("x86_64-pc-windows-gnu", "x86_64 windows gnu"),
+            ("aarch64-pc-windows-msvc", "aarch64 windows msvc"),
+            ("x86_64-unknown-linux-gnu", "x86_64 linux"),
+        ] {
+            let cfg = match std_script_cfg(target) {
+                Ok(cfg) => cfg,
+                Err(err) => panic!("{description}: {err:?}"),
+            };
+            assert_eq!(cfg, &["backtrace_in_libstd"]);
+        }
         assert!(std_script_cfg("wasm32-unknown-unknown").is_err());
     }
 
@@ -511,15 +519,17 @@ mod tests {
         let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
         let mut shelf = MemShelf(&files);
         let bump = blaze_own::testing::bump();
-        let tc = super::Toolchain::open(
+        let tc = match super::Toolchain::open(
             &mut shelf,
             id,
             "x86_64-pc-windows-msvc",
             super::Needs { std: true, bstd: false, proc_macro: false, test: false },
             bump,
-        )
-        .expect("open x86_64-pc-windows-msvc toolchain");
-        let std_idx = tc.std().expect("std crate present");
+        ) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "open x86_64-pc-windows-msvc toolchain"),
+        };
+        let Some(std_idx) = tc.std() else { panic!("std crate present") };
         let std_crate = &tc.crates()[std_idx];
         assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
         assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
@@ -534,7 +544,11 @@ mod tests {
             blaze_toolchain::shelf::ShelfAt::Elsewhere
         }
         fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
-            Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| u64::try_from(b.as_ref().len()).expect("fixture length")))
+            let Some((_, bytes)) = self.0.iter().find(|(n, _)| n.as_ref() == name) else {
+                return Ok(None);
+            };
+            let Ok(len) = u64::try_from(bytes.as_ref().len()) else { panic!("fixture length") };
+            Ok(Some(len))
         }
         fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
             self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
@@ -549,7 +563,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let pack = crate::fixture::pack(&[("src/lib.rs", "#![no_core]\n")], alloc);
-        let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).expect("pack footer");
+        let Some(pack_digest) = blaze_toolchain::shelf::pack_digest(&pack) else { panic!("pack footer") };
         let pack_hex = std::string::String::from(blaze_toolchain::Hex::of(&pack_digest).as_str());
         let krate = |name: &'static str, edition: &'static str, role: blaze_toolchain::Role| blaze_toolchain::record::CrateIn {
             name,
@@ -560,7 +574,10 @@ mod tests {
             dir: "",
             role,
             pack_kind: 3,
-            pack_len: u64::try_from(pack.len()).expect("fixture length"),
+            pack_len: match u64::try_from(pack.len()) {
+                Ok(len) => len,
+                Err(err) => panic!("{}: {err:?}", "fixture length"),
+            },
             pack: pack_digest,
         };
         let crates = [
@@ -617,8 +634,14 @@ mod tests {
     fn manifest_only_matches_full_without_access_to_packs() {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let bump = blaze_own::testing::bump();
-        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("full");
-        let manifest = Toolchain::open_manifest_only(&mut MemShelf(&files[..1]), id, TRIPLE, ALL, bump).expect("manifest");
+        let full = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "full"),
+        };
+        let manifest = match Toolchain::open_manifest_only(&mut MemShelf(&files[..1]), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "manifest"),
+        };
         assert_eq!(full.crates().len(), 6);
         // The first row reaches std through a forward edge and shares core
         // with both std and alloc. A finished sibling is not a back edge.
@@ -636,11 +659,17 @@ mod tests {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let bump = blaze_own::testing::bump();
         let needs = Needs { proc_macro: false, ..ALL };
-        let small = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, needs, bump).expect("without proc_macro");
-        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("with proc_macro");
+        let small = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, needs, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "without proc_macro"),
+        };
+        let full = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "with proc_macro"),
+        };
         assert_eq!(small.crates().len(), 5);
         for a in small.crates() {
-            let b = full.crates().iter().find(|b| b.name == a.name).expect("shared crate");
+            let Some(b) = full.crates().iter().find(|b| b.name == a.name) else { panic!("shared crate") };
             assert_ne!(a.root, b.root, "{}", a.name);
             assert_eq!(a.key, b.key, "{}", a.name);
         }
@@ -656,8 +685,14 @@ mod tests {
             blaze_own::testing::heap().alloc(),
         );
         let bump = blaze_own::testing::bump();
-        let arm = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("arm");
-        let x86 = Toolchain::open(&mut MemShelf(&files), id, OTHER, ALL, bump).expect("x86");
+        let arm = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "arm"),
+        };
+        let x86 = match Toolchain::open(&mut MemShelf(&files), id, OTHER, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "x86"),
+        };
         for (a, b) in arm.crates().iter().zip(x86.crates()) {
             assert_eq!(a.cfg, b.cfg);
             assert_ne!(a.key, b.key, "{}", a.name);
@@ -669,8 +704,14 @@ mod tests {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let (other_id, other) = make_shelf("blaze-2026.11", true);
         let bump = blaze_own::testing::bump();
-        let first = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("first");
-        let second = Toolchain::open(&mut MemShelf(&other), other_id, TRIPLE, ALL, bump).expect("permuted");
+        let first = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "first"),
+        };
+        let second = match Toolchain::open(&mut MemShelf(&other), other_id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "permuted"),
+        };
         for (a, b) in first.crates().iter().zip(second.crates()) {
             assert_eq!(a.features, b.features);
             assert_eq!(a.cfg, b.cfg);
@@ -705,8 +746,14 @@ mod tests {
     fn only_std_and_its_dependents_move_without_backtrace() {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let bump = blaze_own::testing::bump();
-        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("full");
-        let lean = Toolchain::open_without_std_backtrace(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("lean");
+        let full = match Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "full"),
+        };
+        let lean = match Toolchain::open_without_std_backtrace(&mut MemShelf(&files), id, TRIPLE, ALL, bump) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "lean"),
+        };
         for (a, b) in full.crates().iter().zip(lean.crates()) {
             assert_eq!(a.name, b.name);
             assert_eq!(a.key != b.key, matches!(a.name, "std" | "proc_macro"), "{}", a.name);
@@ -718,28 +765,30 @@ mod tests {
         let bump = blaze_own::testing::bump();
         let (ok_id, ok_files) = make_shelf("blaze-2026.11", false);
         let mut ok_shelf = MemShelf(&ok_files);
-        let tc = super::Toolchain::open(
+        let tc = match super::Toolchain::open(
             &mut ok_shelf,
             ok_id,
             "aarch64-unknown-linux-gnu",
             super::Needs { std: false, bstd: true, proc_macro: false, test: false },
             bump,
-        )
-        .expect("blaze-2026.11 toolchain crate must open cleanly");
-        let ecs = tc.crates().iter().find(|c| c.name == "blaze_ecs").expect("blaze_ecs present");
+        ) {
+            Ok(tc) => tc,
+            Err(err) => panic!("{}: {err:?}", "blaze-2026.11 toolchain crate must open cleanly"),
+        };
+        let Some(ecs) = tc.crates().iter().find(|c| c.name == "blaze_ecs") else { panic!("blaze_ecs present") };
         assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
 
         let (bad_id, bad_files) = make_shelf("1999", false);
         let mut bad_shelf = MemShelf(&bad_files);
-        let err = super::Toolchain::open(
+        let Err(err) = super::Toolchain::open(
             &mut bad_shelf,
             bad_id,
             "aarch64-unknown-linux-gnu",
             super::Needs { std: false, bstd: true, proc_macro: false, test: false },
             bump,
-        )
-        .err()
-        .expect("unknown edition must be refused");
+        ) else {
+            panic!("unknown edition must be refused");
+        };
         assert!(matches!(err, crate::WorldError::ToolchainEdition { krate: "blaze_ecs", written: "1999" }));
     }
 }

@@ -425,10 +425,16 @@ mod tests {
         b.ret(&[rounded]);
         b.begin(bad);
         b.trap(BAD_ROW_TRAP);
-        let func = b.finish_checked().expect("valid TLS guards");
+        let func = match b.finish_checked() {
+            Ok(func) => func,
+            Err(err) => panic!("valid TLS guards: {err:?}"),
+        };
         let run = |args: [u64; 4]| {
             let args = args.map(|x| Val::Int(u128::from(x)));
-            run_in(func.view(), &args, 64, TestHeap).expect("interpret TLS guards")
+            match run_in(func.view(), &args, 64, TestHeap) {
+                Ok(outcome) => outcome,
+                Err(err) => panic!("interpret TLS guards: {err:?}"),
+            }
         };
         for args in [
             [1, 1, 1, 1], [CAP, u64::MAX, 1, 1], [u64::MAX, CAP, 1, 1],

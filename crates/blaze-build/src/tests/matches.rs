@@ -47,13 +47,14 @@ fn deref(b: &mut BodyBuf, p: PatId) -> ExprId {
 }
 
 fn arms(b: &mut BodyBuf, list: &[(PatId, Option<ExprId>, ExprId)]) -> List {
-    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture index") };
     for &(pat, guard, body) in list {
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat, guard, body });
         }
     }
-    List { start, len: u32::try_from(list.len()).expect("fixture index") }
+    let Ok(len) = u32::try_from(list.len()) else { panic!("fixture index") };
+    List { start, len }
 }
 
 /// The Reference, "Match expressions": "the first arm whose pattern matches (and whose guard,
@@ -92,10 +93,10 @@ fn tuples_refs_chars_ranges_slices_and_ors_match_in_order() {
     w.func(1, "main", &[], U32);
     w.enum_(40, &[("P", CtorKind::Tuple, &[("0", U32)]), ("Q", CtorKind::Unit, &[])]);
     let mut b = BodyBuf::new();
-    let u32_ty = b.types.intern(U32).expect("a type interns");
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let slice = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("a type interns");
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(slice) = b.types.intern(PNode::Slice(u8_ty)) else { panic!("a type interns") };
+    let Ok(ref_slice) = b.types.intern(PNode::Ref(Mutbl::Not, slice)) else { panic!("a type interns") };
     let cast = |b: &mut BodyBuf, x: ExprId| b.e(Expr::Cast { operand: x, ty: u32_ty });
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
 
@@ -289,7 +290,7 @@ fn binding_ors_consts_floats_and_strings_match_by_value() {
     w.func(30, "K", &[], U32);
     w.consts.push((ItemKey(30), Some(record(&[5, 0, 0, 0], 2))));
     let mut b = BodyBuf::new();
-    let u32_ty = b.types.intern(U32).expect("a type interns");
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
     let let_u32 =|b: &mut BodyBuf, stmts: &mut Vec<Stmt, Global>, name: &str, init: ExprId| -> PatId {
         let p = b.bind(name);
@@ -480,9 +481,9 @@ fn a_match_by_tests_moves_a_part_out_and_drops_the_rest_once() {
                 Ok(Outcome::Done(c)) => c,
                 other => panic!("the check did not finish: {:?}", other.err()),
             };
-            let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-            let ty = ground.intern(g).expect("intern");
-            let args = ground.intern_list(&[ty]).expect("intern");
+            let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+            let Ok(ty) = ground.intern(g) else { panic!("intern") };
+            let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
             let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
                 .unwrap_or_else(|e| panic!("{e}"));
@@ -564,14 +565,14 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let b_e = ub.local(pb);
     let scr = ub.tuple(&[a_e, b_e]);
     let x_pat = plain(&mut ub, "x");
-    let f0 = u32::try_from(ub.field_pats.0.len()).expect("fixture index");
+    let Ok(f0) = u32::try_from(ub.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         ub.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: x_pat });
     }
     let wp0 = ub.path("Wrapper");
     let wpat0 = ub.pat(Pat::Struct { path: wp0, fields: List { start: f0, len: 1 }, rest: false });
     let y_pat = plain(&mut ub, "y");
-    let f1 = u32::try_from(ub.field_pats.0.len()).expect("fixture index");
+    let Ok(f1) = u32::try_from(ub.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         ub.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: y_pat });
     }
@@ -591,23 +592,28 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let view = unwrap_pair.func.view();
     let text = blaze_lir::print(view);
     let ptr_loads = (0..view.ops.len())
-        .filter(|&i| view.op(i) == blaze_lir::Op::Load && view.ty(blaze_lir::Value(u32::try_from(i).expect("fixture index"))) == Ty::PTR)
+        .filter(|&i| {
+            view.op(i) == blaze_lir::Op::Load && {
+                let Ok(index) = u32::try_from(i) else { panic!("fixture index") };
+                view.ty(blaze_lir::Value(index)) == Ty::PTR
+            }
+        })
         .count();
     assert_eq!(ptr_loads, 0, "matching `&Wrapper` must keep the wide pointer without loading a thin pointer:\n{text}");
 
     // fn main() -> usize
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let slice_u8 = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice_u8)).expect("a type interns");
-    let p_u8 = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
-    let raw_pair_l = b.types.intern_list(&[p_u8, usize_ty]).expect("a list interns");
-    let raw_pair = b.types.intern(PNode::Tuple(raw_pair_l)).expect("a type interns");
-    let wrapper_ty = b.types.intern(PNode::Adt(WRAPPER, List::EMPTY)).expect("a type interns");
-    let ref_wrapper = b.types.intern(PNode::Ref(Mutbl::Not, wrapper_ty)).expect("a type interns");
-    let outer_ty = b.types.intern(PNode::Adt(OUTER, List::EMPTY)).expect("a type interns");
-    let ref_outer = b.types.intern(PNode::Ref(Mutbl::Not, outer_ty)).expect("a type interns");
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(slice_u8) = b.types.intern(PNode::Slice(u8_ty)) else { panic!("a type interns") };
+    let Ok(ref_slice) = b.types.intern(PNode::Ref(Mutbl::Not, slice_u8)) else { panic!("a type interns") };
+    let Ok(p_u8) = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)) else { panic!("a type interns") };
+    let Ok(raw_pair_l) = b.types.intern_list(&[p_u8, usize_ty]) else { panic!("a list interns") };
+    let Ok(raw_pair) = b.types.intern(PNode::Tuple(raw_pair_l)) else { panic!("a type interns") };
+    let Ok(wrapper_ty) = b.types.intern(PNode::Adt(WRAPPER, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(ref_wrapper) = b.types.intern(PNode::Ref(Mutbl::Not, wrapper_ty)) else { panic!("a type interns") };
+    let Ok(outer_ty) = b.types.intern(PNode::Adt(OUTER, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(ref_outer) = b.types.intern(PNode::Ref(Mutbl::Not, outer_ty)) else { panic!("a type interns") };
     let su8 = Some(IntSuffix::Uint(UintTy::U8));
     let sus = Some(IntSuffix::Uint(UintTy::Usize));
 
@@ -653,14 +659,14 @@ fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
     let sa_e2 = b.local(sa);
     let oa_init = b.call("transmute", &[sa_e2]);
     let inner_pat = plain(&mut b, "inner");
-    let fo = u32::try_from(b.field_pats.0.len()).expect("fixture index");
+    let Ok(fo) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: inner_pat });
     }
     let op = b.path("Outer");
     let opat = b.pat(Pat::Struct { path: op, fields: List { start: fo, len: 1 }, rest: false });
     let s_pat = plain(&mut b, "s");
-    let fw = u32::try_from(b.field_pats.0.len()).expect("fixture index");
+    let Ok(fw) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("inner"), pat: s_pat });
     }
@@ -756,18 +762,18 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     }
 
     let mut b = BodyBuf::new();
-    let u8_ty = b.types.intern(U8).expect("a type interns");
-    let u32_ty = b.types.intern(U32).expect("a type interns");
-    let usize_ty = b.types.intern(USIZE).expect("a type interns");
-    let p_u8 = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
-    let slice_u8 = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
-    let raw_pair_l = b.types.intern_list(&[p_u8, usize_ty]).expect("a list interns");
-    let raw_pair = b.types.intern(PNode::Tuple(raw_pair_l)).expect("a type interns");
-    let packet_ty = b.types.intern(PNode::Adt(PACKET, List::EMPTY)).expect("a type interns");
-    let ref_packet = b.types.intern(PNode::Ref(Mutbl::Not, packet_ty)).expect("a type interns");
-    let dst_tup_l = b.types.intern_list(&[u32_ty, slice_u8]).expect("a list interns");
-    let dst_tup = b.types.intern(PNode::Tuple(dst_tup_l)).expect("a type interns");
-    let ref_dst_tup = b.types.intern(PNode::Ref(Mutbl::Not, dst_tup)).expect("a type interns");
+    let Ok(u8_ty) = b.types.intern(U8) else { panic!("a type interns") };
+    let Ok(u32_ty) = b.types.intern(U32) else { panic!("a type interns") };
+    let Ok(usize_ty) = b.types.intern(USIZE) else { panic!("a type interns") };
+    let Ok(p_u8) = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)) else { panic!("a type interns") };
+    let Ok(slice_u8) = b.types.intern(PNode::Slice(u8_ty)) else { panic!("a type interns") };
+    let Ok(raw_pair_l) = b.types.intern_list(&[p_u8, usize_ty]) else { panic!("a list interns") };
+    let Ok(raw_pair) = b.types.intern(PNode::Tuple(raw_pair_l)) else { panic!("a type interns") };
+    let Ok(packet_ty) = b.types.intern(PNode::Adt(PACKET, List::EMPTY)) else { panic!("a type interns") };
+    let Ok(ref_packet) = b.types.intern(PNode::Ref(Mutbl::Not, packet_ty)) else { panic!("a type interns") };
+    let Ok(dst_tup_l) = b.types.intern_list(&[u32_ty, slice_u8]) else { panic!("a list interns") };
+    let Ok(dst_tup) = b.types.intern(PNode::Tuple(dst_tup_l)) else { panic!("a type interns") };
+    let Ok(ref_dst_tup) = b.types.intern(PNode::Ref(Mutbl::Not, dst_tup)) else { panic!("a type interns") };
     let su32 = Some(IntSuffix::Uint(UintTy::U32));
     let sus = Some(IntSuffix::Uint(UintTy::Usize));
 
@@ -791,7 +797,7 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     // 1. match p { Packet { tag, tail } => { let t: (*const u8, usize) = transmute(tail); *tag as usize * 1000 + t.1 * 100 + tail[0] as usize * 10 + tail[3] as usize } }
     let tag1 = plain(&mut b, "tag");
     let tail1 = plain(&mut b, "tail");
-    let f1 = u32::try_from(b.field_pats.0.len()).expect("fixture index");
+    let Ok(f1) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: tag1 });
         b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: tail1 });
@@ -836,7 +842,7 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
         sub: None,
         ty: None,
     });
-    let f2 = u32::try_from(b.field_pats.0.len()).expect("fixture index");
+    let Ok(f2) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: tag2 });
         b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: tail2 });
@@ -867,7 +873,7 @@ fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
     // 3. let Packet { tag: ltag, tail: ltail } = p;
     let ltag = plain(&mut b, "ltag");
     let ltail = plain(&mut b, "ltail");
-    let f3 = u32::try_from(b.field_pats.0.len()).expect("fixture index");
+    let Ok(f3) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of("tag"), pat: ltag });
         b.field_pats.0.push(FieldPat { name: Name::of("tail"), pat: ltail });

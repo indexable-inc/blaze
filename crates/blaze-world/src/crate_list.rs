@@ -1372,9 +1372,10 @@ mod record_tests {
         bytes[MODS + MODULE + 8] = 1;
         bytes[INDEX] = 1;
         bytes[INDEX + 4..INDEX + 8].fill(0xff);
-        let list = CrateList::open(&bytes).expect("rows 2, 0 in subject order");
+        let Ok(list) = CrateList::open(&bytes) else { panic!("rows 2, 0 in subject order") };
         assert_eq!(list.module_of(2), list.module([0; 32]));
-        assert_eq!(list.module_of(0).expect("second module").subject[0], 1);
+        let Some(second) = list.module_of(0) else { panic!("second module") };
+        assert_eq!(second.subject[0], 1);
         assert_eq!(list.module_of(1), None);
         assert_eq!(list.module_of(usize::MAX), None);
         for (at, value) in [(INDEX, 0), (INDEX + 4, 0), (MODS, 0)] {
@@ -1402,7 +1403,7 @@ mod record_tests {
             bytes[at + stride + 56] = 1;
             bytes[at + stride + 60] = 1;
         }
-        let list = CrateList::open(&bytes).expect("two rows and runs with one edge each");
+        let Ok(list) = CrateList::open(&bytes) else { panic!("two rows and runs with one edge each") };
         assert!(list.tree(usize::MAX / TREE + 1).is_none());
         for second in [HEADER_LEN + ROW, RUNS + RUN] {
             for offset in [56, 60] {

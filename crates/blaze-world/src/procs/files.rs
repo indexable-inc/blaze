@@ -146,14 +146,25 @@ mod tests {
     fn git_record(files: &[(&str, &str)]) -> Vec<u8> {
         use blaze_fetch::pack::{Builder, Kind, Limits};
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-        let total: u64 = files.iter().map(|(_, text)| u64::try_from(text.len()).expect("fixture length")).sum();
+        let total: u64 = files.iter().map(|(_, text)| match u64::try_from(text.len()) {
+            Ok(len) => len,
+            Err(err) => panic!("fixture length: {err:?}"),
+        }).sum();
         let mut digest = [0u8; 32];
         digest[..20].copy_from_slice(&[0x95; 20]);
-        let mut builder = Builder::new(Kind::Git, digest, limits, total, blaze_own::testing::heap().alloc()).expect("a builder");
+        let mut builder = match Builder::new(Kind::Git, digest, limits, total, blaze_own::testing::heap().alloc()) {
+            Ok(builder) => builder,
+            Err(err) => panic!("a builder: {err:?}"),
+        };
         for (path, text) in files {
-            builder.file(path, blaze_fetch::Mode::File, text.as_bytes()).expect("a row");
+            if let Err(err) = builder.file(path, blaze_fetch::Mode::File, text.as_bytes()) {
+                panic!("a row: {err:?}");
+            }
         }
-        builder.finish().expect("a record").as_slice().to_vec()
+        match builder.finish() {
+            Ok(record) => record.as_slice().to_vec(),
+            Err(err) => panic!("a record: {err:?}"),
+        }
     }
 
     /// tempo's root manifest's shape: a virtual workspace, jsonrpsee only in
@@ -237,10 +248,16 @@ mod tests {
             ("crates/rpc/rpc-eth-api/src/lib.rs", "mod core;"),
         ], blaze_own::testing::heap().alloc());
         let git: &'static [u8] = std::boxed::Box::leak(git.into_boxed_slice());
-        let git = PackView::open_verified(git).expect("a pack");
+        let git = match PackView::open_verified(git) {
+            Ok(view) => view,
+            Err(err) => panic!("a pack: {err:?}"),
+        };
         let registry = pack(&[("Cargo.toml", DEP_MANIFEST), ("src/lib.rs", "")], blaze_own::testing::heap().alloc());
         let registry: &'static [u8] = std::boxed::Box::leak(registry.into_boxed_slice());
-        let registry = PackView::open_verified(registry).expect("a pack");
+        let registry = match PackView::open_verified(registry) {
+            Ok(view) => view,
+            Err(err) => panic!("a pack: {err:?}"),
+        };
 
         let alloc = blaze_own::testing::heap().shared();
         let cases: Vec<(&str, PackageAt<'_>, Want<'_>)> = vec![
@@ -250,7 +267,13 @@ mod tests {
             ("registry dependency", PackageAt::Pack { view: registry, dir: "", alloc }, Want::Manifest(DEP_MANIFEST)),
         ];
         for (what, at, want) in &cases {
-            own_package(&sandbox_files(*at).expect("a listing"), want).unwrap_or_else(|why| panic!("{what}: {why}"));
+            let listing = match sandbox_files(*at) {
+                Ok(listing) => listing,
+                Err(err) => panic!("a listing: {err:?}"),
+            };
+            if let Err(why) = own_package(&listing, want) {
+                panic!("{what}: {why}");
+            }
         }
         // The tree record's package listing is its own files, by path from its folder, in order.
         let Ok(Files::Listed(listed)) = sandbox_files(cases[1].1) else { panic!("a tree record's package is not a listing") };
@@ -271,11 +294,17 @@ mod tests {
             ("crates/rpc/rpc-eth-api/Cargo.toml", DEP_MANIFEST),
             ("crates/rpc/rpc-eth-api/src/lib.rs", "mod core;"),
         ]);
-        let repo = PackView::open(std::boxed::Box::leak(repo.into_boxed_slice())).expect("a git record");
+        let repo = match PackView::open(std::boxed::Box::leak(repo.into_boxed_slice())) {
+            Ok(view) => view,
+            Err(err) => panic!("a git record: {err:?}"),
+        };
         for dir in ["/", "/crates", "crates//", "crates/../rpc"] {
             assert!(matches!(sandbox_files(PackageAt::Pack { view: repo, dir, alloc }), Err(super::SandboxFilesError::RepoDir { .. })));
         }
-        let served = sandbox_files(PackageAt::Pack { view: repo, dir: "crates/rpc/rpc-eth-api/", alloc }).expect("a git listing");
+        let served = match sandbox_files(PackageAt::Pack { view: repo, dir: "crates/rpc/rpc-eth-api/", alloc }) {
+            Ok(files) => files,
+            Err(err) => panic!("a git listing: {err:?}"),
+        };
         // `repo_root`, not `root`: the planted control below takes the workspace's `root`.
         let Files::Repo { files, root: repo_root } = &served else { panic!("a git package is not served as its repository: {served:?}") };
         assert_eq!(repo_root.seen().to_string(), "/repo/crates/rpc/rpc-eth-api");
@@ -283,7 +312,11 @@ mod tests {
         assert_eq!(paths, ["Cargo.toml", "crates/rpc/rpc-api/Cargo.toml", "crates/rpc/rpc-eth-api/Cargo.toml", "crates/rpc/rpc-eth-api/src/lib.rs"]);
         assert!(matches!(shown_manifest(&served), Shown::Listed(Some(bytes)) if bytes == DEP_MANIFEST.as_bytes()), "the package's own manifest at its dir");
         let env_of = |dir: &str| {
-            blaze_proc_macro::package_env::PackageEnv::new(vec![(String::from("CARGO_MANIFEST_DIR"), String::from(dir))], Vec::new(), Vec::new()).expect("an environment")
+            let set = vec![(String::from("CARGO_MANIFEST_DIR"), String::from(dir))];
+            match blaze_proc_macro::package_env::PackageEnv::new(set, Vec::new(), Vec::new()) {
+                Ok(env) => env,
+                Err(err) => panic!("an environment: {err:?}"),
+            }
         };
         assert!(blaze_proc_macro::sandbox::Package::new(served.clone(), env_of("/repo/crates/rpc/rpc-eth-api")).is_ok(), "the crate's root is the row's");
         assert!(blaze_proc_macro::sandbox::Package::new(served, env_of("/package")).is_err(), "CONTROL: `/package` is not where a git package is served");

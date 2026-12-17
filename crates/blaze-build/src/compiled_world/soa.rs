@@ -40,107 +40,458 @@ pub mod wire {
 }
 use wire::Wire;
 
-// A single field list determines both codecs and the stride. The compiler's
-// alignment, tail padding and field order never enter the wire representation.
-macro_rules! row {
-    ($name:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-        pub struct $name {
-            $(pub $field: $ty,)+
+// Packed widths and field order are independent of Rust layout and padding.
+struct WireReader<'a>(&'a [u8]);
+
+impl WireReader<'_> {
+    fn take_u16(&mut self) -> Option<u16> {
+        let (field, rest) = split_field::<{ size_of::<u16>() }>(self.0)?;
+        self.0 = rest;
+        Some(u16::from_le_bytes(*field))
+    }
+
+    fn take_u32(&mut self) -> Option<u32> {
+        let (field, rest) = split_field::<{ size_of::<u32>() }>(self.0)?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(*field))
+    }
+
+    fn take_u128(&mut self) -> Option<u128> {
+        let (field, rest) = split_field::<{ size_of::<u128>() }>(self.0)?;
+        self.0 = rest;
+        Some(u128::from_le_bytes(*field))
+    }
+
+    fn finish(self) -> Option<()> {
+        if !self.0.is_empty() {
+            return None;
         }
-
-        impl Wire for $name {
-            const NAME: &'static str = stringify!($name);
-            const WIDTH: usize = 0 $(+ size_of::<$ty>())+;
-
-            fn read(bytes: &[u8]) -> Option<Self> {
-                $(
-                    let (field, bytes) = split_field::<{ size_of::<$ty>() }>(bytes)?;
-                    let $field = <$ty>::from_le_bytes(*field);
-                )+
-                if !bytes.is_empty() {
-                    return None;
-                }
-                Some(Self { $($field,)+ })
-            }
-
-            fn write(self, mut emit: impl FnMut(&[u8])) {
-                $(emit(&self.$field.to_le_bytes());)+
-            }
-        }
-    };
+        Some(())
+    }
 }
 
-row!(OutlineRow {
-    item_key: u128,
-    content_hash: u128,
-    file_id: u32,
-    parent_item: u32,
-    span_start: u32,
-    span_len: u32,
-    kind: u16,
-    flags: u16,
-});
-row!(NameRow {
-    item_id: u32,
-    module_id: u32,
-    path_hash: u128,
-    def_kind: u16,
-    visibility: u16,
-    dense_target: u32,
-});
-row!(HeadRow {
-    item_id: u32,
-    head_kind: u16,
-    flags: u16,
-    payload_off: u32,
-    payload_len: u32,
-    generics_count: u32,
-    sig_hash: u128,
-});
-row!(AdtRow {
-    item_id: u32,
-    kind: u16,
-    repr_flags: u16,
-    field_start: u32,
-    field_len: u32,
-    variant_start: u32,
-    variant_len: u32,
-    layout_hash: u128,
-});
-row!(OpaqueRow { item_id: u32, owner_fn: u32, hidden_ty_off: u32, hidden_ty_len: u32, flags: u32 });
-row!(ConstRow {
-    item_id: u32,
-    value_off: u32,
-    value_len: u32,
-    reloc_start: u32,
-    reloc_len: u32,
-    value_hash: u128,
-});
-row!(CheckedBodyRow {
-    fn_item: u32,
-    adt_start: u32,
-    adt_len: u32,
-    callee_start: u32,
-    callee_len: u32,
-    opaque_start: u32,
-    opaque_len: u32,
-    const_start: u32,
-    const_len: u32,
-    body_off: u32,
-    body_len: u32,
-    body_hash: u128,
-});
-row!(AirRow {
-    fn_id: u32,
-    stage_flags: u32,
-    air_off: u32,
-    air_len: u32,
-    dep_start: u32,
-    dep_len: u32,
-    air_hash: u128,
-});
-row!(CalleeRefRow { target_fn: u32, site_expr: u32, kind: u16, flags: u16 });
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OutlineRow {
+    pub item_key: u128,
+    pub content_hash: u128,
+    pub file_id: u32,
+    pub parent_item: u32,
+    pub span_start: u32,
+    pub span_len: u32,
+    pub kind: u16,
+    pub flags: u16,
+}
+
+impl Wire for OutlineRow {
+    const NAME: &'static str = "OutlineRow";
+    const WIDTH: usize = size_of::<u128>()
+        + size_of::<u128>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u16>()
+        + size_of::<u16>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            item_key: reader.take_u128()?,
+            content_hash: reader.take_u128()?,
+            file_id: reader.take_u32()?,
+            parent_item: reader.take_u32()?,
+            span_start: reader.take_u32()?,
+            span_len: reader.take_u32()?,
+            kind: reader.take_u16()?,
+            flags: reader.take_u16()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.item_key.to_le_bytes());
+        emit(&self.content_hash.to_le_bytes());
+        emit(&self.file_id.to_le_bytes());
+        emit(&self.parent_item.to_le_bytes());
+        emit(&self.span_start.to_le_bytes());
+        emit(&self.span_len.to_le_bytes());
+        emit(&self.kind.to_le_bytes());
+        emit(&self.flags.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NameRow {
+    pub item_id: u32,
+    pub module_id: u32,
+    pub path_hash: u128,
+    pub def_kind: u16,
+    pub visibility: u16,
+    pub dense_target: u32,
+}
+
+impl Wire for NameRow {
+    const NAME: &'static str = "NameRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u128>()
+        + size_of::<u16>()
+        + size_of::<u16>()
+        + size_of::<u32>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            item_id: reader.take_u32()?,
+            module_id: reader.take_u32()?,
+            path_hash: reader.take_u128()?,
+            def_kind: reader.take_u16()?,
+            visibility: reader.take_u16()?,
+            dense_target: reader.take_u32()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.item_id.to_le_bytes());
+        emit(&self.module_id.to_le_bytes());
+        emit(&self.path_hash.to_le_bytes());
+        emit(&self.def_kind.to_le_bytes());
+        emit(&self.visibility.to_le_bytes());
+        emit(&self.dense_target.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HeadRow {
+    pub item_id: u32,
+    pub head_kind: u16,
+    pub flags: u16,
+    pub payload_off: u32,
+    pub payload_len: u32,
+    pub generics_count: u32,
+    pub sig_hash: u128,
+}
+
+impl Wire for HeadRow {
+    const NAME: &'static str = "HeadRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u16>()
+        + size_of::<u16>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u128>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            item_id: reader.take_u32()?,
+            head_kind: reader.take_u16()?,
+            flags: reader.take_u16()?,
+            payload_off: reader.take_u32()?,
+            payload_len: reader.take_u32()?,
+            generics_count: reader.take_u32()?,
+            sig_hash: reader.take_u128()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.item_id.to_le_bytes());
+        emit(&self.head_kind.to_le_bytes());
+        emit(&self.flags.to_le_bytes());
+        emit(&self.payload_off.to_le_bytes());
+        emit(&self.payload_len.to_le_bytes());
+        emit(&self.generics_count.to_le_bytes());
+        emit(&self.sig_hash.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AdtRow {
+    pub item_id: u32,
+    pub kind: u16,
+    pub repr_flags: u16,
+    pub field_start: u32,
+    pub field_len: u32,
+    pub variant_start: u32,
+    pub variant_len: u32,
+    pub layout_hash: u128,
+}
+
+impl Wire for AdtRow {
+    const NAME: &'static str = "AdtRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u16>()
+        + size_of::<u16>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u128>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            item_id: reader.take_u32()?,
+            kind: reader.take_u16()?,
+            repr_flags: reader.take_u16()?,
+            field_start: reader.take_u32()?,
+            field_len: reader.take_u32()?,
+            variant_start: reader.take_u32()?,
+            variant_len: reader.take_u32()?,
+            layout_hash: reader.take_u128()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.item_id.to_le_bytes());
+        emit(&self.kind.to_le_bytes());
+        emit(&self.repr_flags.to_le_bytes());
+        emit(&self.field_start.to_le_bytes());
+        emit(&self.field_len.to_le_bytes());
+        emit(&self.variant_start.to_le_bytes());
+        emit(&self.variant_len.to_le_bytes());
+        emit(&self.layout_hash.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpaqueRow {
+    pub item_id: u32,
+    pub owner_fn: u32,
+    pub hidden_ty_off: u32,
+    pub hidden_ty_len: u32,
+    pub flags: u32,
+}
+
+impl Wire for OpaqueRow {
+    const NAME: &'static str = "OpaqueRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            item_id: reader.take_u32()?,
+            owner_fn: reader.take_u32()?,
+            hidden_ty_off: reader.take_u32()?,
+            hidden_ty_len: reader.take_u32()?,
+            flags: reader.take_u32()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.item_id.to_le_bytes());
+        emit(&self.owner_fn.to_le_bytes());
+        emit(&self.hidden_ty_off.to_le_bytes());
+        emit(&self.hidden_ty_len.to_le_bytes());
+        emit(&self.flags.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ConstRow {
+    pub item_id: u32,
+    pub value_off: u32,
+    pub value_len: u32,
+    pub reloc_start: u32,
+    pub reloc_len: u32,
+    pub value_hash: u128,
+}
+
+impl Wire for ConstRow {
+    const NAME: &'static str = "ConstRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u128>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            item_id: reader.take_u32()?,
+            value_off: reader.take_u32()?,
+            value_len: reader.take_u32()?,
+            reloc_start: reader.take_u32()?,
+            reloc_len: reader.take_u32()?,
+            value_hash: reader.take_u128()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.item_id.to_le_bytes());
+        emit(&self.value_off.to_le_bytes());
+        emit(&self.value_len.to_le_bytes());
+        emit(&self.reloc_start.to_le_bytes());
+        emit(&self.reloc_len.to_le_bytes());
+        emit(&self.value_hash.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CheckedBodyRow {
+    pub fn_item: u32,
+    pub adt_start: u32,
+    pub adt_len: u32,
+    pub callee_start: u32,
+    pub callee_len: u32,
+    pub opaque_start: u32,
+    pub opaque_len: u32,
+    pub const_start: u32,
+    pub const_len: u32,
+    pub body_off: u32,
+    pub body_len: u32,
+    pub body_hash: u128,
+}
+
+impl Wire for CheckedBodyRow {
+    const NAME: &'static str = "CheckedBodyRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u128>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            fn_item: reader.take_u32()?,
+            adt_start: reader.take_u32()?,
+            adt_len: reader.take_u32()?,
+            callee_start: reader.take_u32()?,
+            callee_len: reader.take_u32()?,
+            opaque_start: reader.take_u32()?,
+            opaque_len: reader.take_u32()?,
+            const_start: reader.take_u32()?,
+            const_len: reader.take_u32()?,
+            body_off: reader.take_u32()?,
+            body_len: reader.take_u32()?,
+            body_hash: reader.take_u128()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.fn_item.to_le_bytes());
+        emit(&self.adt_start.to_le_bytes());
+        emit(&self.adt_len.to_le_bytes());
+        emit(&self.callee_start.to_le_bytes());
+        emit(&self.callee_len.to_le_bytes());
+        emit(&self.opaque_start.to_le_bytes());
+        emit(&self.opaque_len.to_le_bytes());
+        emit(&self.const_start.to_le_bytes());
+        emit(&self.const_len.to_le_bytes());
+        emit(&self.body_off.to_le_bytes());
+        emit(&self.body_len.to_le_bytes());
+        emit(&self.body_hash.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AirRow {
+    pub fn_id: u32,
+    pub stage_flags: u32,
+    pub air_off: u32,
+    pub air_len: u32,
+    pub dep_start: u32,
+    pub dep_len: u32,
+    pub air_hash: u128,
+}
+
+impl Wire for AirRow {
+    const NAME: &'static str = "AirRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u128>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            fn_id: reader.take_u32()?,
+            stage_flags: reader.take_u32()?,
+            air_off: reader.take_u32()?,
+            air_len: reader.take_u32()?,
+            dep_start: reader.take_u32()?,
+            dep_len: reader.take_u32()?,
+            air_hash: reader.take_u128()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.fn_id.to_le_bytes());
+        emit(&self.stage_flags.to_le_bytes());
+        emit(&self.air_off.to_le_bytes());
+        emit(&self.air_len.to_le_bytes());
+        emit(&self.dep_start.to_le_bytes());
+        emit(&self.dep_len.to_le_bytes());
+        emit(&self.air_hash.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CalleeRefRow {
+    pub target_fn: u32,
+    pub site_expr: u32,
+    pub kind: u16,
+    pub flags: u16,
+}
+
+impl Wire for CalleeRefRow {
+    const NAME: &'static str = "CalleeRefRow";
+    const WIDTH: usize = size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u16>()
+        + size_of::<u16>();
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut reader = WireReader(bytes);
+        let row = Self {
+            target_fn: reader.take_u32()?,
+            site_expr: reader.take_u32()?,
+            kind: reader.take_u16()?,
+            flags: reader.take_u16()?,
+        };
+        reader.finish()?;
+        Some(row)
+    }
+
+    fn write(self, mut emit: impl FnMut(&[u8])) {
+        emit(&self.target_fn.to_le_bytes());
+        emit(&self.site_expr.to_le_bytes());
+        emit(&self.kind.to_le_bytes());
+        emit(&self.flags.to_le_bytes());
+    }
+}
 
 // Edges have a common packed u32 representation, even for distinct ID types.
 trait Edge: Copy {
@@ -330,159 +681,340 @@ impl<'a> Directory<'a> {
 }
 
 // Keep directory order, builder storage and mapped columns in lockstep.
-macro_rules! columns {
-    ($($field:ident: $ty:ty,)+) => {
-        const DIRECTORY_LEN: usize = 4 * (2 + [$(stringify!($field)),+].len());
+const COLUMN_COUNT: usize = 13;
+const DIRECTORY_LEN: usize = 4 * (2 + COLUMN_COUNT);
 
-        /// Immutable frame and the column lengths validated at finish.
-        pub struct CompiledWorldBuf<A: Allocator + Copy> {
-            alloc: A,
-            bytes: CapVec<u8>,
-            $($field: usize,)+
-            index: usize,
-        }
-
-        impl<A: Allocator + Copy> Drop for CompiledWorldBuf<A> {
-            fn drop(&mut self) {
-                replace_linear(&mut self.bytes, CapVec::new()).drop_with(Erased::new(self.alloc).handle());
-            }
-        }
-
-        impl<A: Allocator + Copy> CompiledWorldBuf<A> {
-            pub fn as_bytes(&self) -> &[u8] {
-                &self.bytes
-            }
-
-            pub fn view(&self) -> CompiledWorldView<'_> {
-                // Only finish_in constructs this buffer. Its private lengths partition
-                // the immutable suffix exactly, without re-parsing the wire directory.
-                let (_, data) = self.bytes.split_at(FRAME_LEN + DIRECTORY_LEN);
-                $(let ($field, data) = data.split_at(self.$field);)+
-                let (index, payload) = data.split_at(self.index);
-                CompiledWorldView {
-                    bytes: &self.bytes,
-                    $($field: TableView::new($field),)+
-                    index: TableView::new(index),
-                    payload,
-                }
-            }
-        }
-
-        /// Append-only stage columns. Push methods assign byte offsets and edge spans.
-        pub struct CompiledWorldBuilder<A: Allocator + Copy> {
-            alloc: Erased<A>,
-            $($field: Column<$ty>,)+
-            index: CapVec<u8>,
-            payload: CapVec<u8>,
-        }
-
-        impl<A: Allocator + Copy> Drop for CompiledWorldBuilder<A> {
-            fn drop(&mut self) {
-                for bytes in [$(&mut self.$field.bytes,)+ &mut self.index, &mut self.payload] {
-                    replace_linear(bytes, CapVec::new()).drop_with(self.alloc.handle());
-                }
-            }
-        }
-
-        impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
-            pub fn new_in(alloc: A) -> Self {
-                Self {
-                    alloc: Erased::new(alloc),
-                    $($field: Column::new(),)+
-                    index: CapVec::new(),
-                    payload: CapVec::new(),
-                }
-            }
-
-            /// Borrow the current stage's columns directly. Only appending outlines
-            /// invalidates the lookup index. No frame is packed or hashed here.
-            pub fn view(&mut self) -> WorldResult<CompiledWorldView<'_, ()>> {
-                self.prepare_index()?;
-                let view = CompiledWorldView {
-                    bytes: (),
-                    $($field: self.$field.view(),)+
-                    index: TableView::new(&self.index),
-                    payload: &self.payload,
-                };
-                view.validate_rows()?;
-                Ok(view)
-            }
-
-            pub fn finish_in(self, alloc: A) -> WorldResult<CompiledWorldBuf<A>> {
-                let erased = Erased::new(alloc);
-                let mut bytes = scratch(CapVec::new(), erased.handle());
-                let index_bytes = self.pack(
-                    &[$((stringify!($field), self.$field.view().len(), self.$field.bytes.as_slice()),)+],
-                    &mut bytes,
-                    erased.handle(),
-                )?;
-                drop(self);
-                let contents = bytes.get(FRAME_LEN..).ok_or(Invalid("world frame"))?;
-                let image = CompiledWorldView::directory(&bytes, contents)?;
-                image.validate_rows()?;
-                $(let $field = image.$field.as_bytes().len();)+
-                seal_frame(&mut bytes, TAG)?;
-                Ok(CompiledWorldBuf {
-                    alloc,
-                    bytes: LinearGuard::dismiss(bytes),
-                    $($field,)+
-                    index: index_bytes,
-                })
-            }
-        }
-
-        /// A validated view over framed bytes or live builder columns (`Image = ()`).
-        #[derive(Clone, Copy, Debug)]
-        pub struct CompiledWorldView<'a, Image = &'a [u8]> {
-            bytes: Image,
-            $($field: TableView<'a, $ty>,)+
-            index: TableView<'a, WorldItemId>,
-            payload: &'a [u8],
-        }
-
-        impl<'a> CompiledWorldView<'a> {
-            fn directory(bytes: &'a [u8], contents: &'a [u8]) -> WorldResult<Self> {
-                if contents.len() < DIRECTORY_LEN {
-                    return Err(Invalid("world directory"));
-                }
-                let (counts, data) = contents.split_at(DIRECTORY_LEN);
-                let mut dir = Directory { counts, data };
-                let view = Self {
-                    bytes,
-                    $($field: TableView::new(dir.take(<$ty>::WIDTH, stringify!($field))?),)+
-                    index: TableView::new(dir.take(4, "item index")?),
-                    payload: dir.take(1, "payload")?,
-                };
-                if !dir.data.is_empty() {
-                    return Err(Invalid("trailing world bytes"));
-                }
-                if view.index.len() != index_len(view.outlines.len())? {
-                    return Err(Invalid("item index capacity"));
-                }
-                Ok(view)
-            }
-        }
-
-        impl<'a, Image> CompiledWorldView<'a, Image> {
-            $(pub fn $field(&self) -> TableView<'a, $ty> { self.$field })+
-        }
-    };
+/// Immutable frame and the column lengths validated at finish.
+pub struct CompiledWorldBuf<A: Allocator + Copy> {
+    alloc: A,
+    bytes: CapVec<u8>,
+    outlines: usize,
+    names: usize,
+    heads: usize,
+    adts: usize,
+    opaques: usize,
+    consts: usize,
+    checked_bodies: usize,
+    air_bodies: usize,
+    fn_adt_refs: usize,
+    fn_callee_refs: usize,
+    fn_opaque_refs: usize,
+    fn_const_refs: usize,
+    air_dep_refs: usize,
+    index: usize,
 }
 
-columns! {
-    outlines: OutlineRow,
-    names: NameRow,
-    heads: HeadRow,
-    adts: AdtRow,
-    opaques: OpaqueRow,
-    consts: ConstRow,
-    checked_bodies: CheckedBodyRow,
-    air_bodies: AirRow,
-    fn_adt_refs: WorldAdtId,
-    fn_callee_refs: CalleeRefRow,
-    fn_opaque_refs: WorldOpaqueId,
-    fn_const_refs: WorldConstId,
-    air_dep_refs: WorldFnId,
+impl<A: Allocator + Copy> Drop for CompiledWorldBuf<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, CapVec::new()).drop_with(Erased::new(self.alloc).handle());
+    }
+}
+
+impl<A: Allocator + Copy> CompiledWorldBuf<A> {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn view(&self) -> CompiledWorldView<'_> {
+        // Only finish_in constructs this buffer. Its private lengths partition
+        // the immutable suffix exactly, without re-parsing the wire directory.
+        let (_, data) = self.bytes.split_at(FRAME_LEN + DIRECTORY_LEN);
+        let (outlines, data) = data.split_at(self.outlines);
+        let (names, data) = data.split_at(self.names);
+        let (heads, data) = data.split_at(self.heads);
+        let (adts, data) = data.split_at(self.adts);
+        let (opaques, data) = data.split_at(self.opaques);
+        let (consts, data) = data.split_at(self.consts);
+        let (checked_bodies, data) = data.split_at(self.checked_bodies);
+        let (air_bodies, data) = data.split_at(self.air_bodies);
+        let (fn_adt_refs, data) = data.split_at(self.fn_adt_refs);
+        let (fn_callee_refs, data) = data.split_at(self.fn_callee_refs);
+        let (fn_opaque_refs, data) = data.split_at(self.fn_opaque_refs);
+        let (fn_const_refs, data) = data.split_at(self.fn_const_refs);
+        let (air_dep_refs, data) = data.split_at(self.air_dep_refs);
+        let (index, payload) = data.split_at(self.index);
+        CompiledWorldView {
+            bytes: &self.bytes,
+            outlines: TableView::new(outlines),
+            names: TableView::new(names),
+            heads: TableView::new(heads),
+            adts: TableView::new(adts),
+            opaques: TableView::new(opaques),
+            consts: TableView::new(consts),
+            checked_bodies: TableView::new(checked_bodies),
+            air_bodies: TableView::new(air_bodies),
+            fn_adt_refs: TableView::new(fn_adt_refs),
+            fn_callee_refs: TableView::new(fn_callee_refs),
+            fn_opaque_refs: TableView::new(fn_opaque_refs),
+            fn_const_refs: TableView::new(fn_const_refs),
+            air_dep_refs: TableView::new(air_dep_refs),
+            index: TableView::new(index),
+            payload,
+        }
+    }
+}
+
+/// Append-only stage columns. Push methods assign byte offsets and edge spans.
+pub struct CompiledWorldBuilder<A: Allocator + Copy> {
+    alloc: Erased<A>,
+    outlines: Column<OutlineRow>,
+    names: Column<NameRow>,
+    heads: Column<HeadRow>,
+    adts: Column<AdtRow>,
+    opaques: Column<OpaqueRow>,
+    consts: Column<ConstRow>,
+    checked_bodies: Column<CheckedBodyRow>,
+    air_bodies: Column<AirRow>,
+    fn_adt_refs: Column<WorldAdtId>,
+    fn_callee_refs: Column<CalleeRefRow>,
+    fn_opaque_refs: Column<WorldOpaqueId>,
+    fn_const_refs: Column<WorldConstId>,
+    air_dep_refs: Column<WorldFnId>,
+    index: CapVec<u8>,
+    payload: CapVec<u8>,
+}
+
+impl<A: Allocator + Copy> Drop for CompiledWorldBuilder<A> {
+    fn drop(&mut self) {
+        for bytes in [
+            &mut self.outlines.bytes,
+            &mut self.names.bytes,
+            &mut self.heads.bytes,
+            &mut self.adts.bytes,
+            &mut self.opaques.bytes,
+            &mut self.consts.bytes,
+            &mut self.checked_bodies.bytes,
+            &mut self.air_bodies.bytes,
+            &mut self.fn_adt_refs.bytes,
+            &mut self.fn_callee_refs.bytes,
+            &mut self.fn_opaque_refs.bytes,
+            &mut self.fn_const_refs.bytes,
+            &mut self.air_dep_refs.bytes,
+            &mut self.index,
+            &mut self.payload,
+        ] {
+            replace_linear(bytes, CapVec::new()).drop_with(self.alloc.handle());
+        }
+    }
+}
+
+impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
+    pub fn new_in(alloc: A) -> Self {
+        Self {
+            alloc: Erased::new(alloc),
+            outlines: Column::new(),
+            names: Column::new(),
+            heads: Column::new(),
+            adts: Column::new(),
+            opaques: Column::new(),
+            consts: Column::new(),
+            checked_bodies: Column::new(),
+            air_bodies: Column::new(),
+            fn_adt_refs: Column::new(),
+            fn_callee_refs: Column::new(),
+            fn_opaque_refs: Column::new(),
+            fn_const_refs: Column::new(),
+            air_dep_refs: Column::new(),
+            index: CapVec::new(),
+            payload: CapVec::new(),
+        }
+    }
+
+    /// Borrow the current stage's columns directly. Only appending outlines
+    /// invalidates the lookup index. No frame is packed or hashed here.
+    pub fn view(&mut self) -> WorldResult<CompiledWorldView<'_, ()>> {
+        self.prepare_index()?;
+        let view = CompiledWorldView {
+            bytes: (),
+            outlines: self.outlines.view(),
+            names: self.names.view(),
+            heads: self.heads.view(),
+            adts: self.adts.view(),
+            opaques: self.opaques.view(),
+            consts: self.consts.view(),
+            checked_bodies: self.checked_bodies.view(),
+            air_bodies: self.air_bodies.view(),
+            fn_adt_refs: self.fn_adt_refs.view(),
+            fn_callee_refs: self.fn_callee_refs.view(),
+            fn_opaque_refs: self.fn_opaque_refs.view(),
+            fn_const_refs: self.fn_const_refs.view(),
+            air_dep_refs: self.air_dep_refs.view(),
+            index: TableView::new(&self.index),
+            payload: &self.payload,
+        };
+        view.validate_rows()?;
+        Ok(view)
+    }
+
+    pub fn finish_in(self, alloc: A) -> WorldResult<CompiledWorldBuf<A>> {
+        let erased = Erased::new(alloc);
+        let mut bytes = scratch(CapVec::new(), erased.handle());
+        let index_bytes = self.pack(
+            &[
+                ("outlines", self.outlines.view().len(), self.outlines.bytes.as_slice()),
+                ("names", self.names.view().len(), self.names.bytes.as_slice()),
+                ("heads", self.heads.view().len(), self.heads.bytes.as_slice()),
+                ("adts", self.adts.view().len(), self.adts.bytes.as_slice()),
+                ("opaques", self.opaques.view().len(), self.opaques.bytes.as_slice()),
+                ("consts", self.consts.view().len(), self.consts.bytes.as_slice()),
+                ("checked_bodies", self.checked_bodies.view().len(), self.checked_bodies.bytes.as_slice()),
+                ("air_bodies", self.air_bodies.view().len(), self.air_bodies.bytes.as_slice()),
+                ("fn_adt_refs", self.fn_adt_refs.view().len(), self.fn_adt_refs.bytes.as_slice()),
+                ("fn_callee_refs", self.fn_callee_refs.view().len(), self.fn_callee_refs.bytes.as_slice()),
+                ("fn_opaque_refs", self.fn_opaque_refs.view().len(), self.fn_opaque_refs.bytes.as_slice()),
+                ("fn_const_refs", self.fn_const_refs.view().len(), self.fn_const_refs.bytes.as_slice()),
+                ("air_dep_refs", self.air_dep_refs.view().len(), self.air_dep_refs.bytes.as_slice()),
+            ],
+            &mut bytes,
+            erased.handle(),
+        )?;
+        drop(self);
+        let contents = bytes.get(FRAME_LEN..).ok_or(Invalid("world frame"))?;
+        let image = CompiledWorldView::directory(&bytes, contents)?;
+        image.validate_rows()?;
+        let outlines = image.outlines.as_bytes().len();
+        let names = image.names.as_bytes().len();
+        let heads = image.heads.as_bytes().len();
+        let adts = image.adts.as_bytes().len();
+        let opaques = image.opaques.as_bytes().len();
+        let consts = image.consts.as_bytes().len();
+        let checked_bodies = image.checked_bodies.as_bytes().len();
+        let air_bodies = image.air_bodies.as_bytes().len();
+        let fn_adt_refs = image.fn_adt_refs.as_bytes().len();
+        let fn_callee_refs = image.fn_callee_refs.as_bytes().len();
+        let fn_opaque_refs = image.fn_opaque_refs.as_bytes().len();
+        let fn_const_refs = image.fn_const_refs.as_bytes().len();
+        let air_dep_refs = image.air_dep_refs.as_bytes().len();
+        seal_frame(&mut bytes, TAG)?;
+        Ok(CompiledWorldBuf {
+            alloc,
+            bytes: LinearGuard::dismiss(bytes),
+            outlines,
+            names,
+            heads,
+            adts,
+            opaques,
+            consts,
+            checked_bodies,
+            air_bodies,
+            fn_adt_refs,
+            fn_callee_refs,
+            fn_opaque_refs,
+            fn_const_refs,
+            air_dep_refs,
+            index: index_bytes,
+        })
+    }
+}
+
+/// A validated view over framed bytes or live builder columns (`Image = ()`).
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledWorldView<'a, Image = &'a [u8]> {
+    bytes: Image,
+    outlines: TableView<'a, OutlineRow>,
+    names: TableView<'a, NameRow>,
+    heads: TableView<'a, HeadRow>,
+    adts: TableView<'a, AdtRow>,
+    opaques: TableView<'a, OpaqueRow>,
+    consts: TableView<'a, ConstRow>,
+    checked_bodies: TableView<'a, CheckedBodyRow>,
+    air_bodies: TableView<'a, AirRow>,
+    fn_adt_refs: TableView<'a, WorldAdtId>,
+    fn_callee_refs: TableView<'a, CalleeRefRow>,
+    fn_opaque_refs: TableView<'a, WorldOpaqueId>,
+    fn_const_refs: TableView<'a, WorldConstId>,
+    air_dep_refs: TableView<'a, WorldFnId>,
+    index: TableView<'a, WorldItemId>,
+    payload: &'a [u8],
+}
+
+impl<'a> CompiledWorldView<'a> {
+    fn directory(bytes: &'a [u8], contents: &'a [u8]) -> WorldResult<Self> {
+        if contents.len() < DIRECTORY_LEN {
+            return Err(Invalid("world directory"));
+        }
+        let (counts, data) = contents.split_at(DIRECTORY_LEN);
+        let mut dir = Directory { counts, data };
+        let view = Self {
+            bytes,
+            outlines: TableView::new(dir.take(OutlineRow::WIDTH, "outlines")?),
+            names: TableView::new(dir.take(NameRow::WIDTH, "names")?),
+            heads: TableView::new(dir.take(HeadRow::WIDTH, "heads")?),
+            adts: TableView::new(dir.take(AdtRow::WIDTH, "adts")?),
+            opaques: TableView::new(dir.take(OpaqueRow::WIDTH, "opaques")?),
+            consts: TableView::new(dir.take(ConstRow::WIDTH, "consts")?),
+            checked_bodies: TableView::new(dir.take(CheckedBodyRow::WIDTH, "checked_bodies")?),
+            air_bodies: TableView::new(dir.take(AirRow::WIDTH, "air_bodies")?),
+            fn_adt_refs: TableView::new(dir.take(WorldAdtId::WIDTH, "fn_adt_refs")?),
+            fn_callee_refs: TableView::new(dir.take(CalleeRefRow::WIDTH, "fn_callee_refs")?),
+            fn_opaque_refs: TableView::new(dir.take(WorldOpaqueId::WIDTH, "fn_opaque_refs")?),
+            fn_const_refs: TableView::new(dir.take(WorldConstId::WIDTH, "fn_const_refs")?),
+            air_dep_refs: TableView::new(dir.take(WorldFnId::WIDTH, "air_dep_refs")?),
+            index: TableView::new(dir.take(4, "item index")?),
+            payload: dir.take(1, "payload")?,
+        };
+        if !dir.data.is_empty() {
+            return Err(Invalid("trailing world bytes"));
+        }
+        if view.index.len() != index_len(view.outlines.len())? {
+            return Err(Invalid("item index capacity"));
+        }
+        Ok(view)
+    }
+}
+
+impl<'a, Image> CompiledWorldView<'a, Image> {
+    pub fn outlines(&self) -> TableView<'a, OutlineRow> {
+        self.outlines
+    }
+
+    pub fn names(&self) -> TableView<'a, NameRow> {
+        self.names
+    }
+
+    pub fn heads(&self) -> TableView<'a, HeadRow> {
+        self.heads
+    }
+
+    pub fn adts(&self) -> TableView<'a, AdtRow> {
+        self.adts
+    }
+
+    pub fn opaques(&self) -> TableView<'a, OpaqueRow> {
+        self.opaques
+    }
+
+    pub fn consts(&self) -> TableView<'a, ConstRow> {
+        self.consts
+    }
+
+    pub fn checked_bodies(&self) -> TableView<'a, CheckedBodyRow> {
+        self.checked_bodies
+    }
+
+    pub fn air_bodies(&self) -> TableView<'a, AirRow> {
+        self.air_bodies
+    }
+
+    pub fn fn_adt_refs(&self) -> TableView<'a, WorldAdtId> {
+        self.fn_adt_refs
+    }
+
+    pub fn fn_callee_refs(&self) -> TableView<'a, CalleeRefRow> {
+        self.fn_callee_refs
+    }
+
+    pub fn fn_opaque_refs(&self) -> TableView<'a, WorldOpaqueId> {
+        self.fn_opaque_refs
+    }
+
+    pub fn fn_const_refs(&self) -> TableView<'a, WorldConstId> {
+        self.fn_const_refs
+    }
+
+    pub fn air_dep_refs(&self) -> TableView<'a, WorldFnId> {
+        self.air_dep_refs
+    }
 }
 
 impl<A: Allocator + Copy> CompiledWorldBuilder<A> {

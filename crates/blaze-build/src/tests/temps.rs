@@ -45,9 +45,9 @@ fn borrowed_array_survives_the_initializer_branch() {
         b.arms.0.push(Arm { pat: wild, guard: None, body: branch });
     }
     let init = b.e(Expr::Match { scrutinee, arms: List { start: 0, len: 2 } });
-    let elem = b.types.intern(I32).expect("element");
-    let slice = b.types.intern(PNode::Slice(elem)).expect("slice");
-    let ty = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("slice reference");
+    let Ok(elem) = b.types.intern(I32) else { panic!("element") };
+    let Ok(slice) = b.types.intern(PNode::Slice(elem)) else { panic!("slice") };
+    let Ok(ty) = b.types.intern(PNode::Ref(Mutbl::Not, slice)) else { panic!("slice reference") };
     let buckets = b.bind("buckets");
     let base = b.local(buckets);
     let index = b.int(0, None);
@@ -159,9 +159,9 @@ fn borrowed_temporaries_drop_at_their_statements_end_in_reverse() {
             Ok(Outcome::Done(c)) => c,
             other => panic!("the check did not finish: {:?}", other.err()),
         };
-        let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-        let ty = ground.intern(g).expect("intern");
-        let args = ground.intern_list(&[ty]).expect("intern");
+        let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+        let Ok(ty) = ground.intern(g) else { panic!("intern") };
+        let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
         let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -258,7 +258,7 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
     let arm0 = b.int(0, None);
     let wild = b.pat(Pat::Wild);
     let p10 = peek_of(&mut b, 10);
-    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: pat8, guard: Some(g9), body: arm0 });
         b.arms.0.push(Arm { pat: wild, guard: None, body: p10 });
@@ -313,9 +313,9 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
             Ok(Outcome::Done(c)) => c,
             other => panic!("the check did not finish: {:?}", other.err()),
         };
-        let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-        let ty = ground.intern(g).expect("intern");
-        let args = ground.intern_list(&[ty]).expect("intern");
+        let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+        let Ok(ty) = ground.intern(g) else { panic!("intern") };
+        let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
         let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
             .unwrap_or_else(|e| panic!("{e}"));

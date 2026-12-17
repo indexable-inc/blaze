@@ -317,34 +317,35 @@ mod tests {
     }
 
     #[test]
-    fn copy_and_symbolic_drop_walk_deep_types_and_cycles() {
+    fn copy_and_symbolic_drop_walk_deep_types_and_cycles() -> Result<(), BuildError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut nodes = [PNode::Bool; 301];
         let mut fields = [PTy(0); 300];
-        for (i, field) in fields.iter_mut().enumerate() {
-            *field = PTy(u32::try_from(i).unwrap());
-            nodes[i + 1] = PNode::Tuple(blaze_typeck::List { start: u32::try_from(i).unwrap(), len: 1 });
+        for (start, (field, node)) in (0u32..).zip(fields.iter_mut().zip(nodes.iter_mut().skip(1))) {
+            *field = PTy(start);
+            *node = PNode::Tuple(blaze_typeck::List { start, len: 1 });
         }
         let root = PTy(300);
         let view = PTys::flat(&nodes, &fields);
-        assert!(is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(!symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(is_copy_pty(view, root, None, alloc)?);
+        assert!(!symbolic_needs_drop(view, root, alloc)?);
 
         nodes[0] = PNode::Ref(Mutbl::Mut, PTy(0));
         let view = PTys::flat(&nodes, &fields);
-        assert!(!is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(!symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(!is_copy_pty(view, root, None, alloc)?);
+        assert!(!symbolic_needs_drop(view, root, alloc)?);
 
         nodes[0] = PNode::Param(0);
         let view = PTys::flat(&nodes, &fields);
-        assert!(!is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(is_copy_pty(view, root, Some(&mut |ty| ty == PTy(0)), alloc).unwrap());
-        assert!(symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(!is_copy_pty(view, root, None, alloc)?);
+        assert!(is_copy_pty(view, root, Some(&mut |ty| ty == PTy(0)), alloc)?);
+        assert!(symbolic_needs_drop(view, root, alloc)?);
 
         fields[0] = root;
         let view = PTys::flat(&nodes, &fields);
-        assert!(is_copy_pty(view, root, None, alloc).unwrap());
-        assert!(!symbolic_needs_drop(view, root, alloc).unwrap());
+        assert!(is_copy_pty(view, root, None, alloc)?);
+        assert!(!symbolic_needs_drop(view, root, alloc)?);
+        Ok(())
     }
 
     struct CellFacts<'a> {
@@ -425,22 +426,29 @@ mod tests {
         let root = body.block(&[word_let], Some(tail));
         let body = body.view(owner, root);
         let mut infer = InferCtx::new_in(alloc);
-        let Outcome::Done(checked) =
-            blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc).unwrap()
-        else {
-            panic!("fixture needs additional facts");
+        let checked = match blaze_typeck::check(&body, &world, &mut infer, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(checked)) => checked,
+            Ok(Outcome::Need(_)) => panic!("fixture needs additional facts"),
+            Err(err) => panic!("type check: {err:?}"),
         };
         assert!(checked.diags.is_empty(), "{:?}", checked.diags);
         assert!(checked.adjusts.column::<0>().iter().zip(checked.adjusts.column::<1>())
             .any(|(&expr, &adjustment)| expr == receiver && matches!(adjustment, AdjustKind::Borrow { .. })));
 
         let facts = CellFacts { world: &world, cell, statics: [storage, word_storage] };
-        let sig = world.sig_of(owner).unwrap();
+        let Some(sig) = world.sig_of(owner) else { panic!("missing static borrow fixture signature") };
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-        let air = crate::lower_checked_to_air(&body, &checked, &sig, &mut subst, &facts, alloc).unwrap();
+        let air = match crate::lower_checked_to_air(&body, &checked, &sig, &mut subst, &facts, alloc) {
+            Ok(air) => air,
+            Err(err) => panic!("lower static borrow fixture: {err:?}"),
+        };
         let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-        let view = air.body.verify().unwrap().view();
+        let verified = match air.body.verify() {
+            Ok(body) => body,
+            Err(err) => panic!("verify static borrow fixture: {err:?}"),
+        };
+        let view = verified.view();
 
         let from_static = |place: blaze_typeck::typed_body::PlaceId, item_key| {
             let source = view.places[place.index()];
@@ -473,18 +481,26 @@ mod tests {
         }));
 
         let mut lower = Lower::new(&body, &checked, &mut subst, &facts, alloc, alloc);
-        let receiver_ty = lower.raw_ty(receiver).unwrap();
-        let cell_ty = lower.ground_type(receiver_ty).unwrap();
-        let bool_ty = lower.subst.ground.intern(PNode::Bool).unwrap();
-        let args = lower.subst.ground.intern_list(&[cell_ty]).unwrap();
-        let wrapped = lower.subst.ground.intern(PNode::Adt(wrapper, args)).unwrap();
-        let reference = lower.subst.ground.intern(PNode::Ref(Mutbl::Not, wrapped)).unwrap();
-        let captured = lower.subst.ground.intern(PNode::Future(receiver, bool_ty, wrapped)).unwrap();
-        let returned = lower.subst.ground.intern(PNode::Future(receiver, wrapped, bool_ty)).unwrap();
-        assert!(lower.contains_interior_mut(wrapped).unwrap());
-        assert!(!lower.contains_interior_mut(reference).unwrap());
-        assert!(lower.contains_interior_mut(captured).unwrap());
-        assert!(!lower.contains_interior_mut(returned).unwrap());
+        let Ok(receiver_ty) = lower.raw_ty(receiver) else { panic!("missing receiver type") };
+        let Ok(cell_ty) = lower.ground_type(receiver_ty) else { panic!("cannot ground receiver type") };
+        let Ok(bool_ty) = lower.subst.ground.intern(PNode::Bool) else { panic!("cannot intern bool") };
+        let Ok(args) = lower.subst.ground.intern_list(&[cell_ty]) else { panic!("cannot intern cell arguments") };
+        let Ok(wrapped) = lower.subst.ground.intern(PNode::Adt(wrapper, args)) else {
+            panic!("cannot intern wrapper")
+        };
+        let Ok(reference) = lower.subst.ground.intern(PNode::Ref(Mutbl::Not, wrapped)) else {
+            panic!("cannot intern reference")
+        };
+        let Ok(captured) = lower.subst.ground.intern(PNode::Future(receiver, bool_ty, wrapped)) else {
+            panic!("cannot intern future capturing wrapper")
+        };
+        let Ok(returned) = lower.subst.ground.intern(PNode::Future(receiver, wrapped, bool_ty)) else {
+            panic!("cannot intern future returning wrapper")
+        };
+        assert!(matches!(lower.contains_interior_mut(wrapped), Ok(true)));
+        assert!(matches!(lower.contains_interior_mut(reference), Ok(false)));
+        assert!(matches!(lower.contains_interior_mut(captured), Ok(true)));
+        assert!(matches!(lower.contains_interior_mut(returned), Ok(false)));
         assert!(matches!(
             lower.assert_no_forbidden_stack_copy(Some(PlaceKind::Static), bool_ty),
             Err(BuildError::Malformed { what: "a stack temporary copy of a static place for a borrow" })

@@ -484,13 +484,14 @@ fn a_tag_cannot_select_an_uninhabited_zst_payload() {
 
 #[cfg(test)]
 #[test]
-fn queued_parts_share_one_nonrefundable_budget_on_every_host() {
+fn queued_parts_share_one_nonrefundable_budget_on_every_host() -> Result<(), ReadBackError> {
     let mut remaining = MAX_READ_PARTS;
-    charge_parts(&mut remaining, 1, PTy(0)).unwrap();
-    charge_parts(&mut remaining, MAX_READ_PARTS - 2, PTy(1)).unwrap();
+    charge_parts(&mut remaining, 1, PTy(0))?;
+    charge_parts(&mut remaining, MAX_READ_PARTS - 2, PTy(1))?;
     assert!(matches!(charge_parts(&mut remaining, 2, PTy(2)),
         Err(ReadBackError::Refused { ty: PTy(2), .. })));
-    charge_parts(&mut remaining, 1, PTy(2)).unwrap();
+    charge_parts(&mut remaining, 1, PTy(2))?;
     assert!(charge_parts(&mut remaining, 1, PTy(2)).is_err());
     assert!(charge_parts(&mut remaining, u64::MAX, PTy(2)).is_err());
+    Ok(())
 }

@@ -911,9 +911,12 @@ mod tests {
     const BYTE: PNode = PNode::Uint(UintTy::U8);
 
     fn outline(g: &mut G) -> Instance {
-        crate::mono_outline_instance(MonoOutlineTarget {
+        match crate::mono_outline_instance(MonoOutlineTarget {
             owner: OWNER, region_index: 0, region_key: ItemKey(109), caps: UsingCapList::EMPTY,
-        }, &mut g.t).unwrap()
+        }, &mut g.t) {
+            Ok(instance) => instance,
+            Err(err) => panic!("failed to create outline: {err:?}"),
+        }
     }
 
     #[derive(Default)]
@@ -925,7 +928,8 @@ mod tests {
     impl Facts {
         fn define(&mut self, fields: &[&[F]], names: &[&str]) -> ItemKey {
             let key = self.world.def(AdtKind::Enum, 2, fields, ReprAttrs::RUST);
-            let mut variants = self.world.adt(key).unwrap().variants.to_vec();
+            let Some(adt) = self.world.adt(key) else { panic!("missing enum definition") };
+            let mut variants = adt.variants.to_vec();
             assert_eq!(names.len(), variants.len());
             for (variant, name) in variants.iter_mut().zip(names) {
                 variant.name = Name::of(name);
@@ -970,7 +974,10 @@ mod tests {
             SplitColdVariantAbi::Aarch64Fast => LayoutArch::Aarch64,
         };
         let mut layouts = Layouts::with_target_in(8, arch, scratch);
-        SplitColdVariantPlan::new(abi, entry, Abi::Rust, result, &mut layouts, &mut cx).unwrap()
+        match SplitColdVariantPlan::new(abi, entry, Abi::Rust, result, &mut layouts, &mut cx) {
+            Ok(plan) => plan,
+            Err(err) => panic!("split planning failed: {err:?}"),
+        }
     }
 
     #[test]
@@ -989,12 +996,15 @@ mod tests {
         assert_eq!(Abi::from_typeck(blaze_typeck::Abi::System), Some((Abi::C, true)));
         for arch in [LayoutArch::Other, LayoutArch::X86_64] {
             let mut other = Layouts::with_target_in(8, arch, scratch);
-            assert!(SplitColdVariantPlan::new(
+            assert!(matches!(SplitColdVariantPlan::new(
                 SplitColdVariantAbi::Aarch64Fast, entry, Abi::Rust, result, &mut other, &mut cx,
-            ).unwrap().is_none());
+            ), Ok(None)));
         }
         for abi in Abi::ALL {
-            let answer = SplitColdVariantPlan::new(native, entry, abi, result, &mut layouts, &mut cx).unwrap();
+            let answer = match SplitColdVariantPlan::new(native, entry, abi, result, &mut layouts, &mut cx) {
+                Ok(answer) => answer,
+                Err(err) => panic!("ABI planning failed: {err:?}"),
+            };
             assert_eq!(answer.is_some(), abi == Abi::Rust);
         }
         // no_mangle, export_name, link_name, imports, address-taken and
@@ -1007,14 +1017,18 @@ mod tests {
             Instance { item: crate::REIFY_SHIM_ITEM, args: entry.args },
             Instance { item: MONO_OUTLINE_ITEM, args: List::EMPTY },
         ] {
-            assert!(SplitColdVariantPlan::new(native, rejected, Abi::Rust, result, &mut layouts, &mut cx).unwrap().is_none());
+            assert!(matches!(SplitColdVariantPlan::new(
+                native, rejected, Abi::Rust, result, &mut layouts, &mut cx,
+            ), Ok(None)));
         }
         let small = g.array(byte, 16);
         let too_big = g.array(byte, 17);
         let word = g.n(PNode::Uint(UintTy::U64));
         let padded = g.tuple(&[byte, word]);
         let padded_result = g.adt(key, &[padded, large]);
-        let padded_plan = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, padded_result).unwrap();
+        let Some(padded_plan) = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, padded_result) else {
+            panic!("expected padded result split")
+        };
         assert_eq!(padded_plan.arms[0].initialized.count_ones(), 9);
         verify_leaf(&padded_plan, 1);
         let three = world.define(&[&[F::P(0)], &[F::P(1)], &[]], &["Small", "LargeHot", "Empty"]);
@@ -1035,7 +1049,9 @@ mod tests {
         let byte = g.n(BYTE);
         let large = g.array(byte, 400);
         let result = g.adt(key, &[byte, large]);
-        let direct = plan(SplitColdVariantAbi::NativePair, &world, &mut g, result).unwrap();
+        let Some(direct) = plan(SplitColdVariantAbi::NativePair, &world, &mut g, result) else {
+            panic!("expected direct result split")
+        };
         assert_eq!((direct.arms[0].bits, direct.arms[1].bits), (Some(7), Some(91)));
         round_trip(&direct, 1);
         assert_eq!((direct.arms[0].index, direct.arms[1].index), (0, 1));
@@ -1045,7 +1061,9 @@ mod tests {
         let error = g.tuple(&[reference, large]);
         let unit = g.tuple(&[]);
         let result = g.adt(key, &[unit, error]);
-        let niche = plan(SplitColdVariantAbi::NativePair, &world, &mut g, result).unwrap();
+        let Some(niche) = plan(SplitColdVariantAbi::NativePair, &world, &mut g, result) else {
+            panic!("expected niche result split")
+        };
         assert_eq!(niche.arms[1].index, 1);
         assert_eq!(niche.arms[1].bits, None);
         assert_eq!(niche.tag_ty, Ty::PTR);
@@ -1061,7 +1079,9 @@ mod tests {
         let slice = g.n(PNode::Slice(byte));
         for (n, hot) in [g.tuple(&[]), g.n(PNode::Uint(UintTy::U64)), g.r(slice)].into_iter().enumerate() {
             let ty = g.adt(key, &[large, hot]);
-            let p = plan(SplitColdVariantAbi::Aarch64Fast, &facts, &mut g, ty).unwrap();
+            let Some(p) = plan(SplitColdVariantAbi::Aarch64Fast, &facts, &mut g, ty) else {
+                panic!("expected AArch64 split for case {n}")
+            };
             assert_eq!(p.returns().len(), n + 1);
             assert_eq!(p.arms[0].coldness, VariantColdness::Hot);
             assert_eq!(p.arms[1].coldness, VariantColdness::Cold(ColdVariantReason::ControlFlowBreak));
@@ -1087,7 +1107,9 @@ mod tests {
         let ty = g.adt(key, &[word, large]);
         assert!(plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).is_none());
         facts.variants[1][2].is_cold = true;
-        let p = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).unwrap();
+        let Some(p) = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty) else {
+            panic!("expected three-variant split")
+        };
         assert_eq!(p.returns().len(), 2);
         assert_eq!(p.arms[1].payload.size, 0);
         assert_eq!(p.arms[2].coldness, VariantColdness::Cold(ColdVariantReason::ColdAttr));
@@ -1097,7 +1119,9 @@ mod tests {
         facts.variants[2][0].is_cold = true;
         facts.variants[2][3].is_cold = true;
         let ty = g.adt(four, &[word, large]);
-        let p = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).unwrap();
+        let Some(p) = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty) else {
+            panic!("expected four-variant split")
+        };
         round_trip(&p, 2);
 
         let niche_key = facts.define(&[&[F::P(1)], &[F::P(0)], &[]], &["Diagnostic", "Hit", "Empty"]);
@@ -1105,9 +1129,12 @@ mod tests {
         let boolean = g.n(PNode::Bool);
         let carrier = g.tuple(&[large, boolean]);
         let ty = g.adt(niche_key, &[byte, carrier]);
-        let niche = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty).unwrap();
-        assert_eq!(niche.arms.last().unwrap().bits, None);
-        assert_eq!(niche.arms.last().unwrap().index, 0);
+        let Some(niche) = plan(SplitColdVariantAbi::NativePair, &facts, &mut g, ty) else {
+            panic!("expected niche split")
+        };
+        let Some(last) = niche.arms.last() else { panic!("missing niche carrier") };
+        assert_eq!(last.bits, None);
+        assert_eq!(last.index, 0);
         round_trip(&niche, 1);
     }
 
@@ -1120,7 +1147,10 @@ mod tests {
         let out = b.param(Ty::PTR);
         let source = b.param(Ty::PTR);
         p.emit_return(&mut b, source, out);
-        let leaf = b.finish_verified().unwrap();
+        let leaf = match b.finish_verified() {
+            Ok(leaf) => leaf,
+            Err(err) => panic!("invalid leaf: {err:?}"),
+        };
         assert!(!leaf.view().ops.contains(&Op::Store.to_byte()));
         only_cold_copies(leaf.view(), copies);
     }
@@ -1128,7 +1158,8 @@ mod tests {
     fn only_cold_copies(view: View<'_>, expected: usize) {
         let mut copies = 0;
         for index in 0..view.blocks() {
-            let block = blaze_lir::Block(u32::try_from(index).unwrap());
+            let Ok(index) = u32::try_from(index) else { panic!("block index exceeds u32") };
+            let block = blaze_lir::Block(index);
             for i in view.block(block) {
                 if matches!(view.op(i), Op::Memcpy | Op::Memmove) {
                     assert_eq!(view.block_kind(block), BlockKind::Cold);
@@ -1158,7 +1189,9 @@ mod tests {
         let wide = g.r(slice);
         let result = g.adt(key, &[wide, error]);
         assert!(plan(SplitColdVariantAbi::NativePair, &world, &mut g, result).is_none());
-        let wide = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, result).unwrap();
+        let Some(wide) = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, result) else {
+            panic!("expected wide result split")
+        };
         assert_eq!(wide.returns(), &[Param::of(Ty::I8), Param::of(Ty::PTR), Param::of(Ty::I64)]);
         verify_leaf(&wide, 1);
         round_trip(&wide, 1);
@@ -1169,8 +1202,11 @@ mod tests {
                 2.. => g.array(byte, size),
             };
             let result = g.adt(key, &[hot, error]);
-            let p = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, result).unwrap();
-            assert_eq!(p.returns().len(), 1 + usize::try_from(size.div_ceil(8)).unwrap());
+            let Some(p) = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, result) else {
+                panic!("expected split for payload size {size}")
+            };
+            let Ok(words) = usize::try_from(size.div_ceil(8)) else { panic!("word count exceeds usize") };
+            assert_eq!(p.returns().len(), 1 + words);
             assert_eq!(p.cold_size, 400);
             round_trip(&p, 1);
         }
@@ -1187,7 +1223,10 @@ mod tests {
         let out = b.param(Ty::PTR);
         let source = b.param(Ty::PTR);
         p.emit_return(&mut b, source, out);
-        let leaf = b.finish_verified().unwrap();
+        let leaf = match b.finish_verified() {
+            Ok(leaf) => leaf,
+            Err(err) => panic!("invalid round-trip leaf: {err:?}"),
+        };
         only_cold_copies(leaf.view(), copies);
 
         for arm in p.arms.iter() {
@@ -1208,23 +1247,28 @@ mod tests {
             // The untagged test carrier has a bool niche, with 1 a valid payload.
             let tag = b.iconst(p.tag_ty, arm.bits.unwrap_or(1));
             let slice = !cold && p.returns[1].ty == Ty::PTR;
+            let offset = |i: u32| match i32::try_from(payload.offset + i) {
+                Ok(value) => value,
+                Err(err) => panic!("payload offset exceeds i32: {err:?}"),
+            };
             let pattern = |i: u32| {
                 if slice { u128::from(i == 8) }
-                else if arm.bits.is_none() && i32::try_from(payload.offset + i).unwrap() == p.tag_offset { 1 }
+                else if arm.bits.is_none() && offset(i) == p.tag_offset { 1 }
                 else { u128::from(i & 0xff) }
             };
             let sentinel = b.iconst(Ty::I8, 201);
-            let last = i32::try_from(p.cold_size).unwrap() - 1;
+            let Ok(cold_size) = i32::try_from(p.cold_size) else { panic!("cold size exceeds i32") };
+            let last = cold_size - 1;
             b.store(Flags::NONE, sentinel, out, last, mem);
             let first_byte = if slice {
-                b.store(Flags::NONE, src, src, i32::try_from(payload.offset).unwrap(), mem);
+                b.store(Flags::NONE, src, src, offset(0), mem);
                 8
             } else {
                 0
             };
             for i in first_byte..payload.size {
                 let byte = b.iconst(Ty::I8, pattern(i));
-                b.store(Flags::NONE, byte, src, i32::try_from(payload.offset + i).unwrap(), mem);
+                b.store(Flags::NONE, byte, src, offset(i), mem);
             }
             b.store(Flags::NONE, tag, src, p.tag_offset, mem);
             let reference = b.reference(RefKind::Func, 0);
@@ -1232,7 +1276,8 @@ mod tests {
             let mut lanes = [reply; 3];
             if p.returns().len() > 1 {
                 for i in 0..p.returns().len() {
-                    lanes[i] = b.project(reply, u32::try_from(i).unwrap());
+                    let Ok(lane) = u32::try_from(i) else { panic!("lane index exceeds u32") };
+                    lanes[i] = b.project(reply, lane);
                 }
             }
             p.reconstruct(&mut b, dst, out, &lanes[..p.returns().len()]);
@@ -1244,13 +1289,13 @@ mod tests {
             let wrong_arm = b.convert(Op::Zext, Flags::NONE, Ty::I8, wrong_arm);
             diff = b.binary(Op::Or, Flags::NONE, diff, wrong_arm);
             if slice {
-                let data = b.load(Ty::PTR, Flags::NONE, dst, i32::try_from(payload.offset).unwrap(), mem);
+                let data = b.load(Ty::PTR, Flags::NONE, dst, offset(0), mem);
                 let changed = b.icmp(IntCond::Ne, data, src);
                 let changed = b.convert(Op::Zext, Flags::NONE, Ty::I8, changed);
                 diff = b.binary(Op::Or, Flags::NONE, diff, changed);
             }
             for i in first_byte..payload.size {
-                let got = b.load(Ty::I8, Flags::NONE, dst, i32::try_from(payload.offset + i).unwrap(), mem);
+                let got = b.load(Ty::I8, Flags::NONE, dst, offset(i), mem);
                 let want = b.iconst(Ty::I8, pattern(i));
                 let delta = b.binary(Op::Xor, Flags::NONE, got, want);
                 diff = b.binary(Op::Or, Flags::NONE, diff, delta);
@@ -1261,11 +1306,17 @@ mod tests {
                 diff = b.binary(Op::Or, Flags::NONE, diff, delta);
             }
             b.ret(&[diff]);
-            let caller = b.finish_verified().unwrap();
+            let caller = match b.finish_verified() {
+                Ok(caller) => caller,
+                Err(err) => panic!("invalid round-trip caller: {err:?}"),
+            };
             only_cold_copies(caller.view(), copies);
-            let result = run_calls_in(
+            let result = match run_calls_in(
                 caller.view(), BodyId([0; 32]), &[], 10000, &Program(leaf.view()), alloc,
-            ).unwrap();
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => panic!("round-trip call failed: {err:?}"),
+            };
             assert!(matches!(result, Outcome::Returned(v) if v.as_slice() == [Val::Int(0)]));
         }
     }
@@ -1363,7 +1414,10 @@ mod tests {
                 using_caps: UsingCapList::EMPTY, refs, callees, ground_types,
             }, alloc);
             let mut subst = Subst { args: &[], ground: &mut g.t, scratch: alloc };
-            let stage = crate::build_air_stage_b(&air.0, &mut subst, facts, None, alloc, alloc).unwrap();
+            let stage = match crate::build_air_stage_b(&air.0, &mut subst, facts, None, alloc, alloc) {
+                Ok(stage) => stage,
+                Err(err) => panic!("Stage B lowering failed: {err:?}"),
+            };
             stage.lir.into_parts().0
         }
     }
@@ -1384,14 +1438,17 @@ mod tests {
             let abi = SplitColdVariantAbi::NativePair;
             assert!(plan(abi, &facts, &mut g, result).is_none());
             facts.variants[0][cold].is_cold = true;
-            let p = plan(abi, &facts, &mut g, result).unwrap();
+            let Some(p) = plan(abi, &facts, &mut g, result) else {
+                panic!("expected split for cold variant {cold}")
+            };
             assert_eq!(p.cold_size, 128);
             assert_eq!(p.arms[cold].coldness, VariantColdness::Cold(ColdVariantReason::ColdAttr));
             round_trip(&p, 1);
 
             // Exercise the real outline boundary as well as the planner.
             let entry = outline(&mut g);
-            let hot = 1 - u32::try_from(cold).unwrap();
+            let Ok(cold_index) = u32::try_from(cold) else { panic!("cold index exceeds u32") };
+            let hot = 1 - cold_index;
             let leaf = stage(&facts, &mut g, key, entry, false, false, hot);
             let owner = stage(&facts, &mut g, key, entry, true, false, hot);
             let callee = leaf.view();

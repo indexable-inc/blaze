@@ -76,8 +76,8 @@ fn dead_wide_ref_reborrow_preserves_none_instead_of_thin_scalar() {
     let zero = b.int(0, Some(IntSuffix::Int(IntTy::I32)));
     let ret0 = b.e(Expr::Return { value: Some(zero) });
     let if_expr = b.e(Expr::If { cond: c_e, then: hi, else_: Some(ret0) });
-    let str_ty = b.types.intern(PNode::Str).expect("str");
-    let ref_str = b.types.intern(PNode::Ref(Mutbl::Not, str_ty)).expect("&str");
+    let Ok(str_ty) = b.types.intern(PNode::Str) else { panic!("str") };
+    let Ok(ref_str) = b.types.intern(PNode::Ref(Mutbl::Not, str_ty)) else { panic!("&str") };
     let s_pat = b.bind("s");
     let s2 = Stmt::Let { pat: s_pat, ty: Some(ref_str), init: Some(if_expr), else_: None };
 

@@ -54,7 +54,7 @@ fn drops(form: Form) -> Result<Vec<i32, Global>, String> {
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
     match form {
         Form::IfLetLocal => {
-            let e_ty = b.types.intern(e).expect("a type interns");
+            let Ok(e_ty) = b.types.intern(e) else { panic!("a type interns") };
             let x = b.bind("x");
             let value = scrut_value(&mut b, Scrut::A);
             stmts.push(Stmt::Let { pat: x, ty: Some(e_ty), init: Some(value), else_: None });
@@ -87,7 +87,7 @@ fn drops(form: Form) -> Result<Vec<i32, Global>, String> {
             let s = b.bind("s");
             let s_path = b.path("S");
             let (g1, g2) = (g_lit(&mut b, 1), g_lit(&mut b, 2));
-            let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
+            let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture fits u32") };
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_inits.0.push(FieldInit { name: Name::of("p"), expr: g1 });
                 b.field_inits.0.push(FieldInit { name: Name::of("q"), expr: g2 });
@@ -95,7 +95,7 @@ fn drops(form: Form) -> Result<Vec<i32, Global>, String> {
             let value = b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
             stmts.push(let_stmt(s, value));
             let (p, w0) = (b.bind("p"), b.pat(Pat::Wild));
-            let fstart = u32::try_from(b.field_pats.0.len()).expect("fixture fits u32");
+            let Ok(fstart) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture fits u32") };
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_pats.0.push(FieldPat { name: Name::of("p"), pat: p });
                 b.field_pats.0.push(FieldPat { name: Name::of("q"), pat: w0 });
@@ -249,19 +249,21 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
             Ok(Outcome::Done(c)) => c,
             other => return Err(format!("the glue's check did not finish: {:?}", other.err())),
         };
-        let sig = w.sig(DROP_IN_PLACE).expect("a signature");
+        let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
         // The nodes of the ground table (the world's `pair` and `nested` name its own lists):
         // `G`'s first, then `(G, G)`, then `((G, G), G)`, each glue placed after its callees'.
         let _ = (pair, nested);
-        let gt = ground.intern(g).expect("intern");
-        let pair = PNode::Tuple(ground.intern_list(&[gt, gt]).expect("intern"));
-        let pt = ground.intern(pair).expect("intern");
-        let nested = PNode::Tuple(ground.intern_list(&[pt, gt]).expect("intern"));
+        let Ok(gt) = ground.intern(g) else { panic!("intern") };
+        let Ok(pair_fields) = ground.intern_list(&[gt, gt]) else { panic!("intern") };
+        let pair = PNode::Tuple(pair_fields);
+        let Ok(pt) = ground.intern(pair) else { panic!("intern") };
+        let Ok(nested_fields) = ground.intern_list(&[pt, gt]) else { panic!("intern") };
+        let nested = PNode::Tuple(nested_fields);
         let types = [g, pair, nested];
         let mut glues: Vec<(List, Built<Global>), Global> = Vec::new_in(Global);
         for &t in types.iter() {
-            let ty = ground.intern(t).expect("intern");
-            let args = ground.intern_list(&[ty]).expect("intern");
+            let Ok(ty) = ground.intern(t) else { panic!("intern") };
+            let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
             let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
                 .map_err(|e| format!("the glue: {e}"))?;
@@ -339,9 +341,9 @@ fn a_let_without_an_initializer_declares_each_binding_of_its_pattern() {
     let mut w = TestWorld::new();
     let (g, n, e) = match_world(&mut w);
     let mut b = BodyBuf::new();
-    let gt = b.types.intern(g).expect("a type interns");
-    let gs = b.types.intern_list(&[gt, gt]).expect("a list interns");
-    let pair = b.types.intern(PNode::Tuple(gs)).expect("a type interns");
+    let Ok(gt) = b.types.intern(g) else { panic!("a type interns") };
+    let Ok(gs) = b.types.intern_list(&[gt, gt]) else { panic!("a list interns") };
+    let Ok(pair) = b.types.intern(PNode::Tuple(gs)) else { panic!("a type interns") };
     let (a, bb) = (b.bind("a"), b.bind("b"));
     let elems = b.pats_list(&[a, bb]);
     let pat = b.pat(Pat::Tuple { elems, rest: None });
@@ -394,7 +396,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
             match order {
                 Order::MatchTuple => {
                     let body = b.block(&[], None);
-                    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
+                    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture fits u32") };
                     with alloc = blaze_own::testing::heap().alloc() {
                         b.arms.0.push(Arm { pat, guard: None, body });
                     }
@@ -413,7 +415,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
         Order::MatchStructOutOfOrder => {
             let path = b.path("Trio");
             let (g1, g2, g3) = (g_lit(&mut b, 1), g_lit(&mut b, 2), g_lit(&mut b, 3));
-            let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
+            let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture fits u32") };
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: g1 });
                 b.field_inits.0.push(FieldInit { name: Name::of("y"), expr: g2 });
@@ -421,7 +423,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
             }
             let value = b.e(Expr::Struct { path, fields: List { start, len: 3 }, base: blaze_typeck::StructBase::None });
             let (z, x, y) = (b.bind("z"), b.bind("x"), b.bind("y"));
-            let fstart = u32::try_from(b.field_pats.0.len()).expect("fixture fits u32");
+            let Ok(fstart) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture fits u32") };
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_pats.0.push(FieldPat { name: Name::of("z"), pat: z });
                 b.field_pats.0.push(FieldPat { name: Name::of("x"), pat: x });
@@ -430,7 +432,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
             let pat_path = b.path("Trio");
             let pat = b.pat(Pat::Struct { path: pat_path, fields: List { start: fstart, len: 3 }, rest: false });
             let body = b.block(&[], None);
-            let astart = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
+            let Ok(astart) = u32::try_from(b.arms.0.len()) else { panic!("fixture fits u32") };
             with alloc = blaze_own::testing::heap().alloc() {
                 b.arms.0.push(Arm { pat, guard: None, body });
             }

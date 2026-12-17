@@ -23,7 +23,9 @@ fn class(w: &World, g: &mut G, ty: PTy) -> Result<Class, CAbiError> {
 
 fn locs(args: &[Class], variadic_from: Option<usize>, platform: Platform) -> Vec<ArgLoc> {
     let mut out = Vec::new_in(Global);
-    assign(args, variadic_from, platform, &mut out).expect("assigns");
+    if let Err(err) = assign(args, variadic_from, platform, &mut out) {
+        panic!("assigns: {err:?}");
+    }
     out
 }
 
@@ -43,21 +45,22 @@ const I64: Class = Class::Int { size: 8, signed: true };
 const D: Class = Class::Float { size: 8 };
 
 #[test]
-fn repeated_subtrees_count_through_four_and_still_check_late_fields() {
+fn repeated_subtrees_count_through_four_and_still_check_late_fields() -> Result<(), CAbiError> {
     let mut w = World::default();
     let union = w.def(AdtKind::Union, 0, &[&[F::Leaf(F32)]], ReprAttrs::RUST);
     let mut g = G::new();
     let f = g.n(F32);
     let pair = g.array(f, 2);
     let mut t = g.tuple(&[pair, pair]);
-    assert_eq!(class(&w, &mut g, t).unwrap(), Class::Hfa { count: 4, size: 4 });
+    assert_eq!(class(&w, &mut g, t)?, Class::Hfa { count: 4, size: 4 });
     for _ in 0..24 {
         t = g.tuple(&[t, t]);
     }
-    assert_eq!(class(&w, &mut g, t).unwrap(), Class::Composite { size: 16 << 24, align: 2 });
+    assert_eq!(class(&w, &mut g, t)?, Class::Composite { size: 16 << 24, align: 2 });
     let bad = g.adt(union, &[]);
     let outer = g.tuple(&[t, bad]);
     assert!(matches!(class(&w, &mut g, outer), Err(CAbiError::Refused { why: "a union", .. })));
+    Ok(())
 }
 
 #[test]
@@ -88,7 +91,7 @@ fn stack_alignment_must_fit_the_address_width() {
 }
 
 #[test]
-fn classes_follow_the_fundamental_types_and_homogeneous_aggregates() {
+fn classes_follow_the_fundamental_types_and_homogeneous_aggregates() -> Result<(), CAbiError> {
     let mut w = World::default();
     let three_f32 = w.strukt(0, &[F::Leaf(F32), F::Leaf(F32), F::Leaf(F32)], ReprAttrs { c: true, ..ReprAttrs::RUST });
     let mixed = w.strukt(0, &[F::Leaf(F32), F::Leaf(F64)], ReprAttrs { c: true, ..ReprAttrs::RUST });
@@ -122,7 +125,7 @@ fn classes_follow_the_fundamental_types_and_homogeneous_aggregates() {
         (wide, Class::Composite { size: 16, align: 3 }),
     ];
     for (t, want) in cases {
-        assert_eq!(class(&w, &mut g, t).unwrap(), want, "type {t:?}");
+        assert_eq!(class(&w, &mut g, t)?, want, "type {t:?}");
     }
     for (t, why) in [(g.adt(union, &[]), "a union"), (g.adt(data_enum, &[]), "an enum with fields"), (slice, "an unsized value")] {
         match class(&w, &mut g, t) {
@@ -130,6 +133,7 @@ fn classes_follow_the_fundamental_types_and_homogeneous_aggregates() {
             other => panic!("{t:?}: {other:?}"),
         }
     }
+    Ok(())
 }
 
 /// C.1 and C.9: floats and integers take their own register files, independently.
@@ -222,7 +226,7 @@ fn apple_extends_small_integers_and_stacks_variadic_arguments() {
 /// AAPCS64 5.9.5.1: nested homogeneous structs (like `CGRect { origin: CGPoint, size: CGSize }`),
 /// ZST fields inside an HFA, and rejection of padded/over-aligned or packed float structs.
 #[test]
-fn nested_hfa_and_padding_boundaries() {
+fn nested_hfa_and_padding_boundaries() -> Result<(), CAbiError> {
     let mut w = World::default();
     let cg_point = w.strukt(0, &[F::Leaf(F64), F::Leaf(F64)], ReprAttrs { c: true, ..ReprAttrs::RUST });
     let cg_size = w.strukt(0, &[F::Leaf(F64), F::Leaf(F64)], ReprAttrs { c: true, ..ReprAttrs::RUST });
@@ -241,12 +245,13 @@ fn nested_hfa_and_padding_boundaries() {
     let over_ty = g.adt(over_aligned, &[]);
     let packed_ty = g.adt(packed, &[]);
 
-    assert_eq!(class(&w, &mut g, pt_ty).unwrap(), Class::Hfa { count: 2, size: 8 });
-    assert_eq!(class(&w, &mut g, rect_ty).unwrap(), Class::Hfa { count: 4, size: 8 });
-    assert_eq!(class(&w, &mut g, zst_ty).unwrap(), Class::Hfa { count: 2, size: 8 });
-    assert_eq!(class(&w, &mut g, arr1).unwrap(), Class::Hfa { count: 1, size: 8 });
+    assert_eq!(class(&w, &mut g, pt_ty)?, Class::Hfa { count: 2, size: 8 });
+    assert_eq!(class(&w, &mut g, rect_ty)?, Class::Hfa { count: 4, size: 8 });
+    assert_eq!(class(&w, &mut g, zst_ty)?, Class::Hfa { count: 2, size: 8 });
+    assert_eq!(class(&w, &mut g, arr1)?, Class::Hfa { count: 1, size: 8 });
     // Over-aligned (`align(16)` on two `f32`s -> size 16 != 8) has trailing padding -> NOT HFA.
-    assert_eq!(class(&w, &mut g, over_ty).unwrap(), Class::Composite { size: 16, align: 4 });
+    assert_eq!(class(&w, &mut g, over_ty)?, Class::Composite { size: 16, align: 4 });
     // Packed (`packed(1)` on two `f64`s -> align 1 < 8) is not naturally aligned -> NOT HFA.
-    assert_eq!(class(&w, &mut g, packed_ty).unwrap(), Class::Composite { size: 16, align: 0 });
+    assert_eq!(class(&w, &mut g, packed_ty)?, Class::Composite { size: 16, align: 0 });
+    Ok(())
 }

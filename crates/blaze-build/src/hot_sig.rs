@@ -865,7 +865,10 @@ mod tests {
         let c = b.param(LirTy::I32);
         let sum = b.binary(Op::Add, Flags::NONE, a, c);
         b.ret(&[sum]);
-        b.finish().expect("finish v1")
+        match b.finish() {
+            Ok(func) => func,
+            Err(err) => panic!("finish v1: {err:?}"),
+        }
     }
 
     fn build_fn_body_v2_edited(alloc: blaze_own::Alloc<'_>, conv: Conv, attrs: FnAttrs) -> Func<blaze_own::Alloc<'_>> {
@@ -882,7 +885,10 @@ mod tests {
         let prod = b.binary(Op::Mul, Flags::NONE, a, c);
         let out = b.binary(Op::Xor, Flags::NONE, prod, k);
         b.ret(&[out]);
-        b.finish().expect("finish v2")
+        match b.finish() {
+            Ok(func) => func,
+            Err(err) => panic!("finish v2: {err:?}"),
+        }
     }
 
     #[test]
@@ -897,11 +903,23 @@ mod tests {
             FnAttrs(FnAttrs::COLD | FnAttrs::OPT_SIZE).with_inline(blaze_lir::func::Inline::Always),
         );
 
-        let v1 = verify_in(f1.view(), a).expect("verify v1");
-        let v2 = verify_in(f2.view(), a).expect("verify v2");
+        let v1 = match verify_in(f1.view(), a) {
+            Ok(value) => value,
+            Err(err) => panic!("verify v1: {err:?}"),
+        };
+        let v2 = match verify_in(f2.view(), a) {
+            Ok(value) => value,
+            Err(err) => panic!("verify v2: {err:?}"),
+        };
 
-        let h1 = fn_sig_hash_from_lir(v1).expect("sig hash v1");
-        let h2 = fn_sig_hash_from_lir(v2).expect("sig hash v2");
+        let h1 = match fn_sig_hash_from_lir(v1) {
+            Ok(value) => value,
+            Err(err) => panic!("sig hash v1: {err:?}"),
+        };
+        let h2 = match fn_sig_hash_from_lir(v2) {
+            Ok(value) => value,
+            Err(err) => panic!("sig hash v2: {err:?}"),
+        };
         assert_eq!(h1, h2, "editing body instructions, slots, and inline/cold hints must keep FnSigHash identical");
         assert_eq!(check_hot_swap(h1, h2), HotSwapDecision::Compatible);
     }
@@ -911,18 +929,28 @@ mod tests {
         let h = heap();
         let a = h.alloc();
 
+        let sig_hash = |view: blaze_lir::View<'_>| {
+            let verified = match verify_in(view, a) {
+                Ok(verified) => verified,
+                Err(err) => panic!("verify LIR: {err:?}"),
+            };
+            match fn_sig_hash_from_lir(verified) {
+                Ok(hash) => hash,
+                Err(err) => panic!("hash LIR signature: {err:?}"),
+            }
+        };
         let base = build_fn_body_v1(a, Conv::C, FnAttrs::default());
-        let base_h = fn_sig_hash_from_lir(verify_in(base.view(), a).unwrap()).unwrap();
+        let base_h = sig_hash(base.view());
 
         // 1. Different calling convention
         let sysv = build_fn_body_v1(a, Conv::SysV64, FnAttrs::default());
-        let sysv_h = fn_sig_hash_from_lir(verify_in(sysv.view(), a).unwrap()).unwrap();
+        let sysv_h = sig_hash(sysv.view());
         assert_ne!(base_h, sysv_h);
         assert!(matches!(check_hot_swap(base_h, sysv_h), HotSwapDecision::AbiMismatch { .. }));
 
         // 2. Different ABI-significant attribute (`NOUNWIND`)
         let nounwind = build_fn_body_v1(a, Conv::C, FnAttrs(FnAttrs::NOUNWIND));
-        let nounwind_h = fn_sig_hash_from_lir(verify_in(nounwind.view(), a).unwrap()).unwrap();
+        let nounwind_h = sig_hash(nounwind.view());
         assert_ne!(base_h, nounwind_h);
 
         // 3. Different parameter type (i32 -> i64)
@@ -934,8 +962,11 @@ mod tests {
         let _x = b_param.param(LirTy::I64);
         let y = b_param.param(LirTy::I32);
         b_param.ret(&[y]);
-        let diff_param = b_param.finish().unwrap();
-        let diff_param_h = fn_sig_hash_from_lir(verify_in(diff_param.view(), a).unwrap()).unwrap();
+        let diff_param = match b_param.finish() {
+            Ok(func) => func,
+            Err(err) => panic!("finish diff_param fixture: {err:?}"),
+        };
+        let diff_param_h = sig_hash(diff_param.view());
         assert_ne!(base_h, diff_param_h);
 
         // 4. Different return type (i32 -> i64)
@@ -948,8 +979,11 @@ mod tests {
         let _y = b_ret.param(LirTy::I32);
         let zero = b_ret.iconst(LirTy::I64, 0);
         b_ret.ret(&[zero]);
-        let diff_ret = b_ret.finish().unwrap();
-        let diff_ret_h = fn_sig_hash_from_lir(verify_in(diff_ret.view(), a).unwrap()).unwrap();
+        let diff_ret = match b_ret.finish() {
+            Ok(func) => func,
+            Err(err) => panic!("finish diff_ret fixture: {err:?}"),
+        };
+        let diff_ret_h = sig_hash(diff_ret.view());
         assert_ne!(base_h, diff_ret_h);
 
         // 5. Different extension mode (None -> Sext)
@@ -962,8 +996,11 @@ mod tests {
         let x = b_ext.param(LirTy::I32);
         let _y = b_ext.param(LirTy::I32);
         b_ext.ret(&[x]);
-        let diff_ext = b_ext.finish().unwrap();
-        let diff_ext_h = fn_sig_hash_from_lir(verify_in(diff_ext.view(), a).unwrap()).unwrap();
+        let diff_ext = match b_ext.finish() {
+            Ok(func) => func,
+            Err(err) => panic!("finish diff_ext fixture: {err:?}"),
+        };
+        let diff_ext_h = sig_hash(diff_ext.view());
         assert_ne!(base_h, diff_ext_h);
     }
 
@@ -972,17 +1009,33 @@ mod tests {
         let h = heap();
         let a = h.alloc();
         let mut g = PortableTys::new_in(a);
-        let ty = g.intern(PNode::Bool).unwrap();
-        let wide = g.intern_list(&[ty; super::MAX_SIG_WALK - 1]).unwrap();
-        let inner = g.intern(PNode::Tuple(wide)).unwrap();
+        let Ok(ty) = g.intern(PNode::Bool) else {
+            panic!("failed to intern ty");
+        };
+        let Ok(wide) = g.intern_list(&[ty; super::MAX_SIG_WALK - 1]) else {
+            panic!("failed to intern wide");
+        };
+        let Ok(inner) = g.intern(PNode::Tuple(wide)) else {
+            panic!("failed to intern inner");
+        };
         assert!(hash_abi_type(&EmptyFacts, g.view(), inner, a).is_ok());
         // The sibling makes this branch too wide. Reject before visiting
         // even its first (deliberately unsupported) element.
-        let error = g.intern(PNode::Error).unwrap();
-        let oversized = g.intern_list(&[error; super::MAX_SIG_WALK - 2]).unwrap();
-        let branch = g.intern(PNode::Tuple(oversized)).unwrap();
-        let pair = g.intern_list(&[branch, ty]).unwrap();
-        let outer = g.intern(PNode::Tuple(pair)).unwrap();
+        let Ok(error) = g.intern(PNode::Error) else {
+            panic!("failed to intern error");
+        };
+        let Ok(oversized) = g.intern_list(&[error; super::MAX_SIG_WALK - 2]) else {
+            panic!("failed to intern oversized");
+        };
+        let Ok(branch) = g.intern(PNode::Tuple(oversized)) else {
+            panic!("failed to intern branch");
+        };
+        let Ok(pair) = g.intern_list(&[branch, ty]) else {
+            panic!("failed to intern pair");
+        };
+        let Ok(outer) = g.intern(PNode::Tuple(pair)) else {
+            panic!("failed to intern outer");
+        };
         assert_eq!(
             hash_abi_type(&EmptyFacts, g.view(), outer, a),
             Err(HotSigError::WalkLimitExceeded { limit: super::MAX_SIG_WALK }),
@@ -994,12 +1047,24 @@ mod tests {
         let h = heap();
         let a = h.alloc();
         let mut g = PortableTys::new_in(a);
-        let u32_t = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let i64_t = g.intern(PNode::Int(IntTy::I64)).unwrap();
-        let cx_adt = g.intern(PNode::Adt(ItemKey(0xA1), blaze_typeck::List::EMPTY)).unwrap();
-        let alloc_adt = g.intern(PNode::Adt(ItemKey(0xA2), blaze_typeck::List::EMPTY)).unwrap();
-        let ref_cx = g.intern(PNode::Ref(Mutbl::Not, cx_adt)).unwrap();
-        let ref_mut_cx = g.intern(PNode::Ref(Mutbl::Mut, cx_adt)).unwrap();
+        let Ok(u32_t) = g.intern(PNode::Uint(UintTy::U32)) else {
+            panic!("failed to intern u32_t");
+        };
+        let Ok(i64_t) = g.intern(PNode::Int(IntTy::I64)) else {
+            panic!("failed to intern i64_t");
+        };
+        let Ok(cx_adt) = g.intern(PNode::Adt(ItemKey(0xA1), blaze_typeck::List::EMPTY)) else {
+            panic!("failed to intern cx_adt");
+        };
+        let Ok(alloc_adt) = g.intern(PNode::Adt(ItemKey(0xA2), blaze_typeck::List::EMPTY)) else {
+            panic!("failed to intern alloc_adt");
+        };
+        let Ok(ref_cx) = g.intern(PNode::Ref(Mutbl::Not, cx_adt)) else {
+            panic!("failed to intern ref_cx");
+        };
+        let Ok(ref_mut_cx) = g.intern(PNode::Ref(Mutbl::Mut, cx_adt)) else {
+            panic!("failed to intern ref_mut_cx");
+        };
 
         let layout = |ty: PTy| -> Result<(u64, u64, ParamAbiClass), HotSigError> {
             let sz = if ty == u32_t { 4 } else { 8 };
@@ -1011,7 +1076,7 @@ mod tests {
             Ok((sz, sz, pass))
         };
 
-        let h_ab = fn_sig_hash_from_ptys(
+        let h_ab = match fn_sig_hash_from_ptys(
             &EmptyFacts,
             g.view(),
             64,
@@ -1022,11 +1087,13 @@ mod tests {
             &[(ref_cx, ContextAbiMut::Shared, true), (alloc_adt, ContextAbiMut::Shared, true)],
             &layout,
             a,
-        )
-        .unwrap();
+        ) {
+            Ok(hash) => hash,
+            Err(err) => panic!("hash signature h_ab: {err:?}"),
+        };
 
         // Reversed `using` order must hash IDENTICALLY.
-        let h_ba = fn_sig_hash_from_ptys(
+        let h_ba = match fn_sig_hash_from_ptys(
             &EmptyFacts,
             g.view(),
             64,
@@ -1037,12 +1104,14 @@ mod tests {
             &[(alloc_adt, ContextAbiMut::Shared, true), (ref_cx, ContextAbiMut::Shared, true)],
             &layout,
             a,
-        )
-        .unwrap();
+        ) {
+            Ok(hash) => hash,
+            Err(err) => panic!("hash signature h_ba: {err:?}"),
+        };
         assert_eq!(h_ab, h_ba, "`using` clause order must be canonicalized");
 
         // Changing `&Cx` to `&mut Cx` (or mutability flag) MUST change FnSigHash.
-        let h_mut = fn_sig_hash_from_ptys(
+        let h_mut = match fn_sig_hash_from_ptys(
             &EmptyFacts,
             g.view(),
             64,
@@ -1053,12 +1122,14 @@ mod tests {
             &[(ref_mut_cx, ContextAbiMut::Exclusive, true), (alloc_adt, ContextAbiMut::Shared, true)],
             &layout,
             a,
-        )
-        .unwrap();
+        ) {
+            Ok(hash) => hash,
+            Err(err) => panic!("hash signature h_mut: {err:?}"),
+        };
         assert_ne!(h_ab, h_mut, "changing a `using` param from shared to &mut must change FnSigHash");
 
         // Dropping a `using` param MUST change FnSigHash.
-        let h_none = fn_sig_hash_from_ptys(
+        let h_none = match fn_sig_hash_from_ptys(
             &EmptyFacts,
             g.view(),
             64,
@@ -1069,12 +1140,17 @@ mod tests {
             &[],
             &layout,
             a,
-        )
-        .unwrap();
+        ) {
+            Ok(hash) => hash,
+            Err(err) => panic!("hash signature h_none: {err:?}"),
+        };
         assert_ne!(h_ab, h_none, "removing a `using` param must change FnSigHash");
 
         // Duplicate `using` param type is refused loudly.
-        let dup_hash = hash_abi_type(&EmptyFacts, g.view(), alloc_adt, a).unwrap();
+        let dup_hash = match hash_abi_type(&EmptyFacts, g.view(), alloc_adt, a) {
+            Ok(hash) => hash,
+            Err(err) => panic!("hash allocator type: {err:?}"),
+        };
         let u = UsingParamAbi {
             type_hash: dup_hash,
             mutability: ContextAbiMut::Shared,
@@ -1084,12 +1160,15 @@ mod tests {
             pass: ParamAbiClass::Scalar { ty: LirTy::PTR, ext: Ext::None, agg: false },
         };
         let p = TypedParamAbi {
-            type_hash: hash_abi_type(&EmptyFacts, g.view(), u32_t, a).unwrap(),
+            type_hash: match hash_abi_type(&EmptyFacts, g.view(), u32_t, a) {
+                Ok(hash) => hash,
+                Err(err) => panic!("hash u32 type: {err:?}"),
+            },
             size: 4,
             align: 4,
             pass: ParamAbiClass::Scalar { ty: LirTy::I32, ext: Ext::None, agg: false },
         };
-        let err = fn_sig_hash_typed(
+        let result = fn_sig_hash_typed(
             &FnSigDesc {
                 ptr_bits: 64,
                 conv: CallingConv::Rust,
@@ -1099,9 +1178,8 @@ mod tests {
                 using_params: &[u, u],
             },
             a,
-        )
-        .unwrap_err();
-        assert_eq!(err, HotSigError::DuplicateUsingParam);
+        );
+        assert_eq!(result, Err(HotSigError::DuplicateUsingParam));
         let _ = Op::Add; // keep lir import exercised
     }
 }

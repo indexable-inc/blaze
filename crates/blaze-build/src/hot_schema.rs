@@ -704,7 +704,8 @@ mod tests {
                 name: Name(1),
                 ctor: CtorKind::Braces,
                 discriminant: None,
-                field_count: u32::try_from(self.fields.len()).unwrap(),
+                field_count: u32::try_from(self.fields.len())
+                    .map_err(|_| SchemaHashError::FactsFailed { what: "too many test fields" })?,
             })
         }
 
@@ -757,6 +758,18 @@ mod tests {
         }
     }
 
+    fn schema_types(g: &mut PortableTys<'_>) -> [PTy; 4] {
+        [
+            PNode::Uint(UintTy::U32),
+            PNode::Uint(UintTy::U64),
+            PNode::Float(FloatTy::F32),
+            PNode::Adt(STATE_KEY, List::EMPTY),
+        ].map(|node| match g.intern(node) {
+            Ok(ty) => ty,
+            Err(err) => panic!("intern schema fixture type: {err:?}"),
+        })
+    }
+
     fn repr_c() -> ReprAttrs {
         ReprAttrs { c: true, ..ReprAttrs::RUST }
     }
@@ -766,10 +779,7 @@ mod tests {
         let h = heap();
         let a = h.alloc();
         let mut g = PortableTys::new_in(a);
-        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
-        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
+        let [u32_ty, u64_ty, f32_ty, state_ty] = schema_types(&mut g);
 
         let fields = [
             TestField {
@@ -801,12 +811,21 @@ mod tests {
             f32_ty,
         };
 
-        let s1 = build_hot_type_schema(&facts, g.view(), state_ty, a).expect("schema 1");
-        let mut s2 = build_hot_type_schema(&facts, g.view(), state_ty, a).expect("schema 2");
+        let s1 = match build_hot_type_schema(&facts, g.view(), state_ty, a) {
+            Ok(value) => value,
+            Err(err) => panic!("schema 1: {err:?}"),
+        };
+        let mut s2 = match build_hot_type_schema(&facts, g.view(), state_ty, a) {
+            Ok(value) => value,
+            Err(err) => panic!("schema 2: {err:?}"),
+        };
         assert_eq!(s1, s2, "HotTypeSchema must be strictly deterministic");
 
         // Must agree bit-for-bit with `hash_type_schema` (what `bstd::reflect::type_schema_hash` returns).
-        let direct_digest = hash_type_schema(&facts, g.view(), state_ty, a).expect("direct digest");
+        let direct_digest = match hash_type_schema(&facts, g.view(), state_ty, a) {
+            Ok(value) => value,
+            Err(err) => panic!("direct digest: {err:?}"),
+        };
         assert_eq!(s1.schema_digest, direct_digest);
         assert_eq!(s1.schema_hash, digest_to_u128(direct_digest));
 
@@ -825,7 +844,10 @@ mod tests {
         assert_eq!(s1.fields[1].align, 4);
 
         let verdict = |other: &super::HotTypeSchema<'_>| {
-            diff_hot_schemas(&s1, other, a).unwrap().verdict
+            match diff_hot_schemas(&s1, other, a) {
+                Ok(diff) => diff.verdict,
+                Err(err) => panic!("schema diff failed: {err:?}"),
+            }
         };
         assert_eq!(verdict(&s2), HotMigrationVerdict::Identical);
         s2.fields.as_mut_slice().swap(0, 1);
@@ -840,7 +862,11 @@ mod tests {
         s2.type_path_hash ^= 1;
         assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
         s2.type_path_hash ^= 1;
-        with alloc = a { s2.type_path.try_push_str("2").unwrap(); }
+        with alloc = a {
+            if let Err(err) = s2.type_path.try_push_str("2") {
+                panic!("extend type path: {err:?}");
+            }
+        }
         assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
 
         // Neither field layout nor the high digest bytes are in the short hash.
@@ -848,15 +874,18 @@ mod tests {
             s2.fields[0].size = size;
             s2.fields[0].align = align;
             s2.fields[0].field_type_digest[31] = s1.fields[0].field_type_digest[31] ^ high_bit;
-            let diff = diff_hot_schemas(&s1, &s2, a).unwrap();
+            let diff = match diff_hot_schemas(&s1, &s2, a) {
+                Ok(diff) => diff,
+                Err(err) => panic!("schema diff failed: {err:?}"),
+            };
             assert!(matches!(diff.verdict, HotMigrationVerdict::RequiresManualMigration { .. }));
             assert!(matches!(diff.deltas[0].kind, HotFieldDeltaKind::TypeChanged { .. }));
         }
 
         let short = TestStructFacts { struct_size: 11, ..facts };
         assert_eq!(
-            build_hot_type_schema(&short, g.view(), state_ty, a).unwrap_err(),
-            HotSchemaError::InvalidOffset { field: 1 },
+            build_hot_type_schema(&short, g.view(), state_ty, a),
+            Err(HotSchemaError::InvalidOffset { field: 1 }),
         );
         // Both fields fit in 12 bytes, but the next element would be misaligned.
         let unpadded = TestStructFacts { struct_size: 12, ..facts };
@@ -865,18 +894,29 @@ mod tests {
             Err(HotSchemaError::LayoutFailed { .. })
         ));
         let empty = TestStructFacts { fields: &[], ..facts };
-        let empty_schema = build_hot_type_schema(&empty, g.view(), state_ty, a).unwrap();
-        let removed = diff_hot_schemas(&s1, &empty_schema, a).unwrap();
+        let empty_schema = match build_hot_type_schema(&empty, g.view(), state_ty, a) {
+            Ok(schema) => schema,
+            Err(err) => panic!("build empty schema: {err:?}"),
+        };
+        let removed = match diff_hot_schemas(&s1, &empty_schema, a) {
+            Ok(diff) => diff,
+            Err(err) => panic!("diff against empty schema: {err:?}"),
+        };
         assert_eq!(removed.deltas()[0].name, "tick");
         assert_eq!(removed.deltas()[1].name, "score");
 
         s2.fields[1].name.truncate(0);
-        with alloc = a { s2.fields[1].name.try_push_str("tick").unwrap(); }
+        with alloc = a {
+            if let Err(err) = s2.fields[1].name.try_push_str("tick") {
+                panic!("rename field: {err:?}");
+            }
+        }
         for (old, new) in [(&empty_schema, &s2), (&s2, &empty_schema)] {
-            assert_eq!(
-                diff_hot_schemas(old, new, a).unwrap_err(),
-                HotSchemaError::LayoutFailed { what: "duplicate field name" },
-            );
+            let err = match diff_hot_schemas(old, new, a) {
+                Err(err) => err,
+                Ok(diff) => panic!("expected duplicate field name error, got {diff:?}"),
+            };
+            assert_eq!(err, HotSchemaError::LayoutFailed { what: "duplicate field name" });
         }
         for struct_align in [0, 3] {
             let invalid = TestStructFacts { struct_align, ..facts };
@@ -892,10 +932,7 @@ mod tests {
         let h = heap();
         let a = h.alloc();
         let mut g = PortableTys::new_in(a);
-        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
-        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
+        let [u32_ty, u64_ty, f32_ty, state_ty] = schema_types(&mut g);
 
         let fields_v1 = [
             TestField {
@@ -945,8 +982,10 @@ mod tests {
         };
         let f2 = TestStructFacts { fields: &fields_v2_reordered, ..f1 };
 
-        let s1 = build_hot_type_schema(&f1, g.view(), state_ty, a).unwrap();
-        let s2 = build_hot_type_schema(&f2, g.view(), state_ty, a).unwrap();
+        let [s1, s2] = [&f1, &f2].map(|facts| match build_hot_type_schema(facts, g.view(), state_ty, a) {
+            Ok(schema) => schema,
+            Err(err) => panic!("schema construction failed: {err:?}"),
+        });
 
         assert_eq!(s1.type_path_hash, s2.type_path_hash);
         assert_ne!(s1.schema_hash, s2.schema_hash, "reordering fields must update schema_hash");
@@ -962,7 +1001,10 @@ mod tests {
         assert_eq!(s1.fields[1].offset, 8);
         assert_eq!(s2.fields[0].offset, 0);
 
-        let diff = diff_hot_schemas(&s1, &s2, a).unwrap();
+        let diff = match diff_hot_schemas(&s1, &s2, a) {
+            Ok(diff) => diff,
+            Err(err) => panic!("schema diff failed: {err:?}"),
+        };
         assert_eq!(diff.verdict, HotMigrationVerdict::AutoMigratable);
         assert_eq!(
             diff.deltas[0].kind,
@@ -979,10 +1021,7 @@ mod tests {
         let h = heap();
         let a = h.alloc();
         let mut g = PortableTys::new_in(a);
-        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
-        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
+        let [u32_ty, u64_ty, f32_ty, state_ty] = schema_types(&mut g);
 
         let fields_v1 = [TestField {
             name: "health",
@@ -1014,12 +1053,17 @@ mod tests {
         };
         let f2 = TestStructFacts { fields: &fields_v2_type_changed, ..f1 };
 
-        let s1 = build_hot_type_schema(&f1, g.view(), state_ty, a).unwrap();
-        let s2 = build_hot_type_schema(&f2, g.view(), state_ty, a).unwrap();
+        let [s1, s2] = [&f1, &f2].map(|facts| match build_hot_type_schema(facts, g.view(), state_ty, a) {
+            Ok(schema) => schema,
+            Err(err) => panic!("schema construction failed: {err:?}"),
+        });
 
         assert_ne!(s1.fields[0].field_type_hash, s2.fields[0].field_type_hash);
         assert_ne!(s1.schema_hash, s2.schema_hash);
-        let diff = diff_hot_schemas(&s1, &s2, a).unwrap();
+        let diff = match diff_hot_schemas(&s1, &s2, a) {
+            Ok(diff) => diff,
+            Err(err) => panic!("schema diff failed: {err:?}"),
+        };
         assert!(matches!(
             diff.verdict,
             HotMigrationVerdict::RequiresManualMigration { reason: "field type changed" }
@@ -1032,11 +1076,11 @@ mod tests {
         let h = heap();
         let a = h.alloc();
         let mut g = PortableTys::new_in(a);
-        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
-        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
-        let enum_ty = g.intern(PNode::Adt(ENUM_KEY, List::EMPTY)).unwrap();
+        let [u32_ty, u64_ty, f32_ty, state_ty] = schema_types(&mut g);
+        let enum_ty = match g.intern(PNode::Adt(ENUM_KEY, List::EMPTY)) {
+            Ok(ty) => ty,
+            Err(err) => panic!("intern enum type: {err:?}"),
+        };
 
         let no_attr = TestStructFacts {
             adt: STATE_KEY,
@@ -1052,8 +1096,8 @@ mod tests {
             f32_ty,
         };
         assert_eq!(
-            build_hot_type_schema(&no_attr, g.view(), state_ty, a).unwrap_err(),
-            HotSchemaError::MissingHotStateAttr { adt: STATE_KEY }
+            build_hot_type_schema(&no_attr, g.view(), state_ty, a),
+            Err(HotSchemaError::MissingHotStateAttr { adt: STATE_KEY })
         );
 
         let enum_facts = TestStructFacts {
@@ -1064,8 +1108,8 @@ mod tests {
             ..no_attr
         };
         assert_eq!(
-            build_hot_type_schema(&enum_facts, g.view(), enum_ty, a).unwrap_err(),
-            HotSchemaError::NotAStruct { what: "enum" }
+            build_hot_type_schema(&enum_facts, g.view(), enum_ty, a),
+            Err(HotSchemaError::NotAStruct { what: "enum" })
         );
     }
 }

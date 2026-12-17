@@ -55,7 +55,7 @@ fn validity_is_exact_for_every_type() {
     let opt_ref = g.adt(option, &[ref_u8]);
     let one_bit = g.n(PNode::ConstValue { ty: u8_, bits: 1 });
     let all_bits = g.n(PNode::ConstValue { ty: u8_, bits: 255 });
-    let ends = g.t.intern_list(&[one_bit, all_bits]).unwrap();
+    let Ok(ends) = g.t.intern_list(&[one_bit, all_bits]) else { panic!("failed to intern pattern bounds") };
     let nz_inner = g.n(PNode::Pat(u8_, ends));
     let nz = g.adt(nonzero, &[nz_inner]);
     let opt_nz = g.adt(option, &[nz]);
@@ -94,7 +94,11 @@ fn validity_is_exact_for_every_type() {
     let mut n = 0;
     for (check, ty, want) in cases {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
-        assert_eq!(permits(check, ty, &mut ls, &mut cx).unwrap(), want, "{check:?} of type {}", ty.0);
+        let got = match permits(check, ty, &mut ls, &mut cx) {
+            Ok(got) => got,
+            Err(err) => panic!("{check:?} of type {} failed: {err:?}", ty.0),
+        };
+        assert_eq!(got, want, "{check:?} of type {}", ty.0);
         n += 1;
     }
     println!("validity exact: {n} decided");
@@ -114,19 +118,19 @@ fn union_validity_is_exact() {
     let ref_u64 = g.r(u64_);
     let pair_never = g.tuple(&[u8_, never]);
 
-    let l_ref_unit = g.t.intern_list(&[ref_u64, unit]).unwrap();
+    let Ok(l_ref_unit) = g.t.intern_list(&[ref_u64, unit]) else { panic!("failed to intern union fields") };
     let u_ref_unit = g.n(PNode::Union(l_ref_unit));
-    let l_refs = g.t.intern_list(&[ref_u64, ref_u8]).unwrap();
+    let Ok(l_refs) = g.t.intern_list(&[ref_u64, ref_u8]) else { panic!("failed to intern union fields") };
     let u_refs = g.n(PNode::Union(l_refs));
-    let l_bool_unit = g.t.intern_list(&[bool_, unit]).unwrap();
+    let Ok(l_bool_unit) = g.t.intern_list(&[bool_, unit]) else { panic!("failed to intern union fields") };
     let u_bool_unit = g.n(PNode::Union(l_bool_unit));
-    let l_u64_never = g.t.intern_list(&[u64_, never]).unwrap();
+    let Ok(l_u64_never) = g.t.intern_list(&[u64_, never]) else { panic!("failed to intern union fields") };
     let u_u64_never = g.n(PNode::Union(l_u64_never));
-    let l_never_u64 = g.t.intern_list(&[never, u64_]).unwrap();
+    let Ok(l_never_u64) = g.t.intern_list(&[never, u64_]) else { panic!("failed to intern union fields") };
     let u_never_u64 = g.n(PNode::Union(l_never_u64));
-    let l_never_ref = g.t.intern_list(&[never, ref_u64]).unwrap();
+    let Ok(l_never_ref) = g.t.intern_list(&[never, ref_u64]) else { panic!("failed to intern union fields") };
     let u_never_ref = g.n(PNode::Union(l_never_ref));
-    let l_uninhab = g.t.intern_list(&[pair_never, never]).unwrap();
+    let Ok(l_uninhab) = g.t.intern_list(&[pair_never, never]) else { panic!("failed to intern union fields") };
     let u_uninhab = g.n(PNode::Union(l_uninhab));
     let u_empty = g.n(PNode::Union(List::EMPTY));
 
@@ -150,6 +154,10 @@ fn union_validity_is_exact() {
     let mut ls = Layouts::new_in(heap.alloc());
     for (check, ty, want) in cases {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
-        assert_eq!(permits(check, ty, &mut ls, &mut cx).unwrap(), want, "{check:?} of union {}", ty.0);
+        let got = match permits(check, ty, &mut ls, &mut cx) {
+            Ok(got) => got,
+            Err(err) => panic!("{check:?} of union {} failed: {err:?}", ty.0),
+        };
+        assert_eq!(got, want, "{check:?} of union {}", ty.0);
     }
 }

@@ -273,6 +273,14 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn require_success<T, E: core::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(err) => panic!("{context}: {err:?}"),
+        }
+    }
+
     #[test]
     fn normalization_rewrites_pattern_bounds_with_the_base() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -283,17 +291,23 @@ mod tests {
             step2_trait: ItemKey(12),
             calls: Cell::new(0),
         };
-        let base = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-        let args = g.intern_list(&[base]).unwrap();
-        let alias = g.intern(PNode::Alias { trait_: facts.step2_trait, name: Name::of("Bound"), args }).unwrap();
+        let base = require_success(g.intern(PNode::Uint(UintTy::U64)), "intern type");
+        let args = require_success(g.intern_list(&[base]), "intern list");
+        let alias = require_success(
+            g.intern(PNode::Alias { trait_: facts.step2_trait, name: Name::of("Bound"), args }),
+            "intern type",
+        );
         let mut pattern = |ty| {
-            let bound = g.intern(PNode::ConstValue { ty, bits: 9 }).unwrap();
-            let bounds = g.intern_list(&[bound, bound]).unwrap();
-            g.intern(PNode::Pat(ty, bounds)).unwrap()
+            let bound = require_success(g.intern(PNode::ConstValue { ty, bits: 9 }), "intern type");
+            let bounds = require_success(g.intern_list(&[bound, bound]), "intern list");
+            require_success(g.intern(PNode::Pat(ty, bounds)), "intern type")
         };
         let input = pattern(alias);
         let expected = pattern(base);
-        let (actual, rounds) = normalize_ground_steps(&mut g, input, &facts, alloc).unwrap();
+        let (actual, rounds) = require_success(
+            normalize_ground_steps(&mut g, input, &facts, alloc),
+            "normalize pattern",
+        );
         assert_eq!((actual, rounds), (expected, 2));
         assert_eq!(facts.calls.get(), 1);
     }
@@ -302,12 +316,13 @@ mod tests {
     fn irreducible_symbolic_alias_halts_in_one_step() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut ground = PortableTys::new_in(alloc);
-        let param0 = ground.intern(PNode::Param(0)).expect("param0");
-        let args = ground.intern_list(&[param0]).expect("args");
+        let param0 = require_success(ground.intern(PNode::Param(0)), "param0");
+        let args = require_success(ground.intern_list(&[param0]), "args");
         let symbolic_trait = ItemKey(101);
-        let alias = ground
-            .intern(PNode::Alias { trait_: symbolic_trait, name: Name::of("Item"), args })
-            .expect("alias");
+        let alias = require_success(
+            ground.intern(PNode::Alias { trait_: symbolic_trait, name: Name::of("Item"), args }),
+            "alias",
+        );
 
         let facts = SymbolicFacts {
             symbolic_trait,
@@ -315,18 +330,22 @@ mod tests {
             step2_trait: ItemKey(103),
             calls: Cell::new(0),
         };
-        let (out, steps) = normalize_ground_steps(&mut ground, alias, &facts, alloc)
-            .expect("irreducible symbolic alias succeeds without spinning");
+        let (out, steps) = require_success(
+            normalize_ground_steps(&mut ground, alias, &facts, alloc),
+            "irreducible symbolic alias succeeds without spinning",
+        );
         assert_eq!(out, alias);
         assert_eq!(steps, 1, "NormStep::Irreducible must halt in exactly 1 round");
         assert_eq!(facts.calls.get(), 1, "facts.normalize must be called once per irreducible alias");
 
         // Nested inside a composite type, an irreducible symbolic alias also halts in 1 step.
         facts.calls.set(0);
-        let elems = ground.intern_list(&[alias, param0]).expect("tuple elems");
-        let tuple = ground.intern(PNode::Tuple(elems)).expect("tuple");
-        let (tuple_out, tuple_steps) = normalize_ground_steps(&mut ground, tuple, &facts, alloc)
-            .expect("composite over irreducible alias succeeds");
+        let elems = require_success(ground.intern_list(&[alias, param0]), "tuple elems");
+        let tuple = require_success(ground.intern(PNode::Tuple(elems)), "tuple");
+        let (tuple_out, tuple_steps) = require_success(
+            normalize_ground_steps(&mut ground, tuple, &facts, alloc),
+            "composite over irreducible alias succeeds",
+        );
         assert_eq!(tuple_out, tuple);
         assert_eq!(tuple_steps, 1, "composite over NormStep::Irreducible must halt in 1 round");
         assert_eq!(facts.calls.get(), 1);
@@ -336,21 +355,23 @@ mod tests {
     fn reduced_alias_chain_continues_until_concrete_and_halts_with_symbolic_sibling() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut ground = PortableTys::new_in(alloc);
-        let param0 = ground.intern(PNode::Param(0)).expect("param0");
-        let u64_ty = ground.intern(PNode::Uint(UintTy::U64)).expect("u64");
-        let args = ground.intern_list(&[param0]).expect("args");
+        let param0 = require_success(ground.intern(PNode::Param(0)), "param0");
+        let u64_ty = require_success(ground.intern(PNode::Uint(UintTy::U64)), "u64");
+        let args = require_success(ground.intern_list(&[param0]), "args");
         let symbolic_trait = ItemKey(201);
         let step1_trait = ItemKey(202);
         let step2_trait = ItemKey(203);
 
-        let sym_alias = ground
-            .intern(PNode::Alias { trait_: symbolic_trait, name: Name::of("Sym"), args })
-            .expect("sym alias");
-        let red_alias = ground
-            .intern(PNode::Alias { trait_: step1_trait, name: Name::of("Target"), args })
-            .expect("red alias");
-        let pair_args = ground.intern_list(&[sym_alias, red_alias]).expect("pair args");
-        let pair = ground.intern(PNode::Tuple(pair_args)).expect("pair");
+        let sym_alias = require_success(
+            ground.intern(PNode::Alias { trait_: symbolic_trait, name: Name::of("Sym"), args }),
+            "sym alias",
+        );
+        let red_alias = require_success(
+            ground.intern(PNode::Alias { trait_: step1_trait, name: Name::of("Target"), args }),
+            "red alias",
+        );
+        let pair_args = require_success(ground.intern_list(&[sym_alias, red_alias]), "pair args");
+        let pair = require_success(ground.intern(PNode::Tuple(pair_args)), "pair");
 
         let facts = SymbolicFacts {
             symbolic_trait,
@@ -358,10 +379,12 @@ mod tests {
             step2_trait,
             calls: Cell::new(0),
         };
-        let (out, steps) = normalize_ground_steps(&mut ground, pair, &facts, alloc)
-            .expect("mixed reducible + symbolic tuple settles");
-        let expected_args = ground.intern_list(&[sym_alias, u64_ty]).expect("expected args");
-        let expected = ground.intern(PNode::Tuple(expected_args)).expect("expected");
+        let (out, steps) = require_success(
+            normalize_ground_steps(&mut ground, pair, &facts, alloc),
+            "mixed reducible + symbolic tuple settles",
+        );
+        let expected_args = require_success(ground.intern_list(&[sym_alias, u64_ty]), "expected args");
+        let expected = require_success(ground.intern(PNode::Tuple(expected_args)), "expected");
         assert_eq!(out, expected);
         // Round 1: sym_alias (Irreducible, memoized) + red_alias -> step2_alias;
         // Round 2: sym_alias skipped + step2_alias -> u64;
@@ -400,16 +423,19 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut ground = PortableTys::new_in(alloc);
-        let param0 = ground.intern(PNode::Param(0)).expect("param0");
-        let args = ground.intern_list(&[param0]).expect("args");
+        let param0 = require_success(ground.intern(PNode::Param(0)), "param0");
+        let args = require_success(ground.intern_list(&[param0]), "args");
         let loop_trait = ItemKey(301);
-        let alias = ground
-            .intern(PNode::Alias { trait_: loop_trait, name: Name::of("Loop"), args })
-            .expect("alias");
+        let alias = require_success(
+            ground.intern(PNode::Alias { trait_: loop_trait, name: Name::of("Loop"), args }),
+            "alias",
+        );
 
         let facts = SelfLoopFacts { calls: Cell::new(0) };
-        let err = normalize_ground_steps(&mut ground, alias, &facts, alloc)
-            .expect_err("NormStep::Reduced returning the same alias must not silently converge");
+        let err = match normalize_ground_steps(&mut ground, alias, &facts, alloc) {
+            Err(err) => err,
+            Ok(value) => panic!("{}: got Ok({value:?})", "NormStep::Reduced returning the same alias must not silently converge"),
+        };
         assert!(matches!(err, BuildError::Projection { trait_, .. } if trait_ == loop_trait));
         assert_eq!(facts.calls.get(), super::ROUNDS);
     }

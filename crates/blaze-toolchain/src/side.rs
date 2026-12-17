@@ -262,7 +262,11 @@ mod tests {
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot: crate::ImplicitSysroot::None }];
         let cfg = [("target_os", Some(os))];
         let targets = [TargetIn { triple, units: &units, cfg: &cfg }];
-        crate::tests::Bytes::own(record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record"))
+        let record = match record::write(&crates, &targets, blaze_own::testing::heap().alloc()) {
+            Ok(value) => value,
+            Err(err) => panic!("a record: {err:?}"),
+        };
+        crate::tests::Bytes::own(record)
     }
 
     /// The Rust Reference, Conditional compilation, `target_os`: "Key-value option set once with
@@ -281,10 +285,15 @@ mod tests {
         // Control: one input, one key (rule 25).
         assert_eq!(ToolchainView::id_of_bytes(manifest("aarch64-apple-darwin", "macos").as_ref()), darwin_id);
         // The triples asked are sorted, each once, so the order asked does not move the key.
-        let one = cut_triples(&[SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &RECORDED, alloc).expect("both recorded");
+        let one = match cut_triples(&[SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &RECORDED, alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("both recorded: {err:?}"),
+        };
         let one = LinearGuard::new(one, move |v| v.drop_with(alloc));
-        let two = cut_triples(&[SideTriple::target(MACRO_TRIPLE), SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &RECORDED, alloc)
-            .expect("both recorded");
+        let two = match cut_triples(&[SideTriple::target(MACRO_TRIPLE), SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &RECORDED, alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("both recorded: {err:?}"),
+        };
         let two = LinearGuard::new(two, move |v| v.drop_with(alloc));
         assert_eq!(one.as_slice(), ["aarch64-apple-darwin", MACRO_TRIPLE]);
         assert_eq!(two.as_slice(), one.as_slice());
@@ -310,7 +319,11 @@ mod tests {
         assert_eq!(refused.map(|v| v.drop_with(alloc)), Err(CutRefused::NotRecorded { side: SideName::Macro, triple: MACRO_TRIPLE }));
         assert_eq!(cut_triples(&[], None, &RECORDED, alloc).map(|v| v.drop_with(alloc)), Err(CutRefused::NothingAsked));
         // Control: a recorded target is taken.
-        cut_triples(&[SideTriple::target("aarch64-apple-darwin")], None, &RECORDED, alloc).expect("recorded target").drop_with(alloc);
+        let target = match cut_triples(&[SideTriple::target("aarch64-apple-darwin")], None, &RECORDED, alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("recorded target: {err:?}"),
+        };
+        target.drop_with(alloc);
     }
 
     /// The macro side is read only from its own triple's units: a manifest cut for the target
@@ -321,7 +334,10 @@ mod tests {
     fn a_side_is_read_from_its_own_triple_only() {
         let bytes = manifest("aarch64-apple-darwin", "macos");
         let bytes = bytes.as_ref();
-        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("its own id");
+        let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+            Ok(value) => value,
+            Err(err) => panic!("its own id: {err:?}"),
+        };
         assert_eq!(side_sysroot::<MacroSide>(&view, SideTriple::macros()), Err(SideError::NoTarget { side: SideName::Macro, triple: MACRO_TRIPLE }));
         assert_eq!(
             side_sysroot::<TargetSide>(&view, SideTriple::target("aarch64-apple-darwin")),

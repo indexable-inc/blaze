@@ -27,7 +27,7 @@ fn validity_follows_the_layout() {
     let ref_unit = g.r(unit);
     let bool_ = g.n(PNode::Bool);
     let pair = g.tuple(&[u8_, ref_u8]);
-    let l = g.t.intern_list(&[ref_u8]).unwrap();
+    let Ok(l) = g.t.intern_list(&[ref_u8]) else { panic!("failed to intern Option arguments") };
     let opt_ref = g.n(PNode::Adt(option, l));
     let empty_t = g.n(PNode::Adt(empty, blaze_typeck::List::EMPTY));
     let none_of = g.array(ref_u8, 0);
@@ -49,12 +49,16 @@ fn validity_follows_the_layout() {
     let mut n = 0;
     for (check, ty, want) in cases {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: blaze_own::testing::heap().alloc() };
-        assert_eq!(permits(check, ty, &mut ls, &mut cx).unwrap(), want, "{check:?} of type {}", ty.0);
+        let got = match permits(check, ty, &mut ls, &mut cx) {
+            Ok(got) => got,
+            Err(err) => panic!("{check:?} of type {} failed: {err:?}", ty.0),
+        };
+        assert_eq!(got, want, "{check:?} of type {}", ty.0);
         n += 1;
     }
     // The planted rule: with no fill check (the zero fill read as always valid) `&u8` would
     // pass; it must not.
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: blaze_own::testing::heap().alloc() };
-    assert!(!permits(Check::Zero, ref_u8, &mut ls, &mut cx).unwrap());
+    assert!(matches!(permits(Check::Zero, ref_u8, &mut ls, &mut cx), Ok(false)));
     println!("validity: {n} decided");
 }

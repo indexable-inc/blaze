@@ -59,7 +59,7 @@ fn cntvct() -> Built<Global> {
     with alloc = blaze_own::testing::heap().alloc() {
         b.asm_operands.0.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Class { first: 16, len: 3 }), expr: place, out_expr: None });
     }
-    let options = u16::try_from(blaze_lir::func::AsmRec::NOMEM | blaze_lir::func::AsmRec::NOSTACK).expect("asm options");
+    let options = fixture_ok(u16::try_from(blaze_lir::func::AsmRec::NOMEM | blaze_lir::func::AsmRec::NOSTACK), "asm options");
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
         operands: List { start: 0, len: 1 },
@@ -87,7 +87,8 @@ fn quanta_cntvct() {
     assert_eq!(asms.len(), 1, "one `asm` instruction:\n{text}");
     assert_eq!(view.asms.len(), 1, "one `asm!` block:\n{text}");
     // The one output is the instruction's result, an `i64`, with no inputs.
-    assert_eq!(view.ty(Value(u32::try_from(asms[0]).expect("fixture fits u32"))), Ty::I64, "{text}");
+    let output = Value(fixture_ok(u32::try_from(asms[0]), "fixture fits u32"));
+    assert_eq!(view.ty(output), Ty::I64, "{text}");
     // Operands are read field by field, as each op's layout (blaze-lir op.rs) lays them out:
     // `asm` is its block's row, then the list of its inputs.
     let mut asm_operands = view.operands(asms[0]);
@@ -99,13 +100,13 @@ fn quanta_cntvct() {
     let jump = asms[0] + 1;
     assert_eq!(view.op(jump), Op::Jump, "{text}");
     let target = view.operands(jump).target();
-    let output = Value(u32::try_from(asms[0]).expect("fixture fits u32"));
     let argument = target.args.iter().position(|arg| arg == output)
         .unwrap_or_else(|| panic!("the jump does not carry the asm result:\n{text}"));
-    let param = view.params(target.block).nth(argument).expect("one parameter per jump argument");
+    let Some(param) = view.params(target.block).nth(argument) else { panic!("one parameter per jump argument") };
     let ret = view.terminator(target.block);
     assert_eq!(view.op(ret), Op::Return, "{text}");
-    assert!(view.operands(ret).values().iter().eq([Value(u32::try_from(param).expect("fixture fits u32"))]), "{text}");
+    let param = Value(fixture_ok(u32::try_from(param), "fixture fits u32"));
+    assert!(view.operands(ret).values().iter().eq([param]), "{text}");
 }
 
 /// x86-64's `asm!` builds as AArch64's does (the walk keeps register and class names as
@@ -139,7 +140,7 @@ fn x86_64_asm_builds_with_a_discarded_general_register() {
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
         operands: List { start: 0, len: 2 },
-        options: u16::try_from(blaze_lir::func::AsmRec::NOSTACK).expect("NOSTACK fits u16"),
+        options: fixture_ok(u16::try_from(blaze_lir::func::AsmRec::NOSTACK), "NOSTACK fits u16"),
         clobber_abis: List::EMPTY,
         arch: AsmArch::X86_64,
     });
@@ -150,7 +151,7 @@ fn x86_64_asm_builds_with_a_discarded_general_register() {
     let view = built.func.view();
     let text = blaze_lir::print(view);
     let asm_at = (0..view.ops.len()).find(|&i| view.op(i) == Op::Asm).unwrap_or_else(|| panic!("no `asm`:\n{text}"));
-    let asm_val = Value(u32::try_from(asm_at).expect("inst index fits u32"));
+    let asm_val = Value(fixture_ok(u32::try_from(asm_at), "inst index fits u32"));
     let members = view.members(view.ty(asm_val));
     assert_eq!(members, &[Ty::I64.0, Ty::I64.0], "the result is not `{{i64, i64}}`:\n{text}");
     let id = view.operands(asm_at).asm();
@@ -189,11 +190,12 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     let post = "\ncbz x0, 2f\nstr x0, [sp, #8]\n2:\nldp x29, x30, [sp], #16\nret";
     let joined: &'static str = Box::leak(format!("{pre}{post}").into_boxed_str());
     b.asm_text = joined;
+    let pre_len = fixture_ok(u32::try_from(pre.len()), "fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.asm_pieces.0.extend_from_iter([
-                TcPiece::Text { first: 0, len: u32::try_from(pre.len()).expect("fixture fits u32") },
+                TcPiece::Text { first: 0, len: pre_len },
                 TcPiece::Operand { index: 0, modifier: None },
-                TcPiece::Text { first: u32::try_from(pre.len()).expect("fixture fits u32"), len: u32::try_from(post.len()).expect("fixture fits u32") },
+                TcPiece::Text { first: pre_len, len: fixture_ok(u32::try_from(post.len()), "fixture fits u32") },
             ]);
     }
     let path = b.path("target");
@@ -201,7 +203,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     with alloc = blaze_own::testing::heap().alloc() {
         b.asm_operands.0.push(TcOperand { kind: AsmKind::Sym, reg: None, expr: target_expr, out_expr: None });
     }
-    let naked_opts = u16::try_from(AsmRec::NAKED | AsmRec::NORETURN).expect("asm options");
+    let naked_opts = fixture_ok(u16::try_from(AsmRec::NAKED | AsmRec::NORETURN), "asm options");
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
         operands: List { start: 0, len: 1 },
@@ -258,7 +260,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     let safe_asm = b_ctrl.e(Expr::Asm {
         pieces: List { start: 0, len: 1 },
         operands: List::EMPTY,
-        options: u16::try_from(AsmRec::NORETURN).expect("asm options"),
+        options: fixture_ok(u16::try_from(AsmRec::NORETURN), "asm options"),
         clobber_abis: List::EMPTY,
         arch: AsmArch::Aarch64,
     });

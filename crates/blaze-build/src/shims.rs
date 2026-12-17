@@ -100,13 +100,14 @@ mod shim_plan_tests {
     }
 
     #[test]
-    fn union_remap_is_total_and_keeps_source_order() {
+    fn union_remap_is_total_and_keeps_source_order() -> Result<(), BuildError> {
         let a = blaze_own::testing::heap().alloc();
         let dst = [PTy(9), PTy(2), PTy(8), PTy(3), PTy(7), PTy(4), PTy(6), PTy(5), PTy(1)];
-        let tags = union_remap(&[PTy(1), PTy(9), PTy(3)], &dst, a).unwrap();
+        let tags = union_remap(&[PTy(1), PTy(9), PTy(3)], &dst, a)?;
         assert_eq!(tags.0.as_slice(), &[8, 0, 3]);
         assert!(union_remap(&[PTy(2), PTy(0)], &dst, a).is_err());
-        assert_eq!(union_remap(&[PTy(1)], &[PTy(1), PTy(1)], a).unwrap().0.first().copied(), Some(0));
+        assert_eq!(union_remap(&[PTy(1)], &[PTy(1), PTy(1)], a)?.0.first().copied(), Some(0));
+        Ok(())
     }
 }
 

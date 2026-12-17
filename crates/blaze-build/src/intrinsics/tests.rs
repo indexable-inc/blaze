@@ -33,6 +33,20 @@ impl Env {
         let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: self.va_list };
         build(b, c, &mut icx)
     }
+
+    fn built(&mut self, b: &mut Builder<Global, Full>, c: &Call<'_>) -> Out {
+        match self.call(b, c) {
+            Ok(out) => out,
+            Err(err) => panic!("{:?} builds: {err:?}", c.which),
+        }
+    }
+}
+
+fn rejected(result: Result<Out, IntrinsicError>) -> IntrinsicError {
+    match result {
+        Err(err) => err,
+        Ok(out) => panic!("expected intrinsic rejection, got {out:?}"),
+    }
 }
 
 /// A C function of `params` returning `rets`, its body `body` over the parameters.
@@ -49,20 +63,24 @@ fn func(params: &[Ty], rets: &[Ty], body: impl FnOnce(&mut Builder<Global, Full>
     if !b.is_ended() {
         b.ret(&out);
     }
-    b.finish_checked().expect("the built function verifies")
+    match b.finish_checked() {
+        Ok(f) => f,
+        Err(err) => panic!("the built function verifies: {err:?}"),
+    }
 }
 
 fn eval(f: &Func<Global>, args: &[u128]) -> Vec<u128> {
     let args: Vec<Val> = args.iter().map(|&a| Val::Int(a)).collect();
-    match run_in(f.view(), &args, 10_000, Global).expect("the evaluator models it") {
-        Outcome::Returned(v) => v
+    match run_in(f.view(), &args, 10_000, Global) {
+        Ok(Outcome::Returned(v)) => v
             .iter()
             .map(|v| match v {
                 Val::Int(i) => *i,
                 other => panic!("a non-integer result {other:?}"),
             })
             .collect(),
-        other => panic!("the run did not return: {other:?}"),
+        Ok(other) => panic!("the run did not return: {other:?}"),
+        Err(err) => panic!("the evaluator models it: {err:?}"),
     }
 }
 
@@ -110,7 +128,10 @@ fn the_table_is_sorted_whole_and_refuses_what_it_lacks() {
         assert!(!e.meaning.is_empty() && !e.built.is_empty());
     }
     // `simd_add` and `simd_shuffle` are intrinsics/simd.rs's rows now; `simd_funnel_shl` is in no table.
-    let refused = Which::named("simd_funnel_shl").unwrap_err();
+    let refused = match Which::named("simd_funnel_shl") {
+        Err(err) => err,
+        Ok(which) => panic!("expected unknown intrinsic, got {which:?}"),
+    };
     assert_eq!(refused.to_string(), "intrinsic `simd_funnel_shl` is not in blaze's intrinsics table (crates/blaze-build/src/intrinsics.rs)");
 }
 
@@ -148,7 +169,7 @@ fn arithmetic_and_bit_intrinsics_compute_their_quoted_meaning() {
         let rets: &[Ty] = if want.len() == 2 { &[ty, Ty::I8] } else { &[ty] };
         let f = func(&[ty, amount_ty], rets, |b, a| {
             let c = Call { which, generics: &[GenericArg::Ty(tp)], args: &[Arg::Scalar(a[0]), Arg::Scalar(a[1])], ret: tp, site: None };
-            match env.call(b, &c).expect("builds") {
+            match env.built(b, &c) {
                 Out::Scalar(v) => vec![v],
                 Out::Pair(v, o) => vec![v, o],
                 other => panic!("{other:?}"),
@@ -181,7 +202,7 @@ fn counting_and_reversing_bits() {
         let counts = matches!(which, Which::Ctpop | Which::Ctlz | Which::Cttz);
         let f = func(&[ty], &[if counts { Ty::I32 } else { ty }], |b, a| {
             let c = Call { which, generics: &[GenericArg::Ty(tp)], args: &[Arg::Scalar(a[0])], ret: tp, site: None };
-            vec![scalar(env.call(b, &c).expect("builds"))]
+            vec![scalar(env.built(b, &c))]
         });
         assert_eq!(eval(&f, &[x]), [want], "{which:?}::<{t:?}>({x:#x})");
     }
@@ -211,7 +232,7 @@ fn unchecked_intrinsics_carry_their_promise() {
         let f = func(params, &[if one { Ty::I32 } else { ty }], |b, a| {
             let args: Vec<Arg> = a.iter().map(|&v| Arg::Scalar(v)).collect();
             let c = Call { which, generics: &[GenericArg::Ty(tp), GenericArg::Ty(tp)], args: &args, ret: tp, site: None };
-            vec![scalar(env.call(b, &c).expect("builds"))]
+            vec![scalar(env.built(b, &c))]
         });
         assert!(ops(&f).contains(&(op, flags)), "{which:?}: {:?}", ops(&f));
     }
@@ -226,7 +247,7 @@ fn type_queries_are_the_layout() {
     let usize_ = env.g.n(USIZE);
     // "The size of a type in bytes." / "The minimum alignment of a type." / drop facts.
     let f = func(&[], &[Ty::I64, Ty::I64, Ty::I8, Ty::I8], |b, _| {
-        let mut q = |which, t| scalar(env.call(b, &Call { which, generics: &[GenericArg::Ty(t)], args: &[], ret: usize_, site: None }).unwrap());
+        let mut q = |which, t| scalar(env.built(b, &Call { which, generics: &[GenericArg::Ty(t)], args: &[], ret: usize_, site: None }));
         vec![q(Which::SizeOf, pair), q(Which::AlignOf, pair), q(Which::NeedsDrop, PTy(1)), q(Which::NeedsDrop, PTy(2))]
     });
     assert_eq!(eval(&f, &[]), [8, 4, 1, 0]);
@@ -235,7 +256,7 @@ fn type_queries_are_the_layout() {
         let slot = b.slot(16, 3, SlotKind::Temp);
         let at = b.slot_addr(slot);
         b.store(Flags::NONE, a[0], at, 8, MemAttrs::aligned(3));
-        let mut q = |which| scalar(env.call(b, &Call { which, generics: &[GenericArg::Ty(slice)], args: &[Arg::Place(at)], ret: usize_, site: None }).unwrap());
+        let mut q = |which| scalar(env.built(b, &Call { which, generics: &[GenericArg::Ty(slice)], args: &[Arg::Place(at)], ret: usize_, site: None }));
         vec![q(Which::SizeOfVal), q(Which::AlignOfVal)]
     });
     assert_eq!(eval(&f, &[5]), [10, 2]);
@@ -254,7 +275,10 @@ fn values_ending_in_a_trait_object_measure_by_their_vtable() {
     let mut env = Env::new();
     let s = env.w.strukt(1, &[F::Leaf(U64), F::Leaf(U8), F::P(0)], ReprAttrs::RUST);
     let principal = env.g.n(PNode::ExTrait(blaze_typeck::ItemKey(0x77), blaze_typeck::List::EMPTY));
-    let l = env.g.t.intern_list(&[principal]).unwrap();
+    let l = match env.g.t.intern_list(&[principal]) {
+        Ok(value) => value,
+        Err(err) => panic!("intern principal trait: {err:?}"),
+    };
     let dyn_tr = env.g.n(PNode::Dynamic(l));
     let s_dyn = env.g.adt(s, &[dyn_tr]);
     let usize_ = env.g.n(USIZE);
@@ -271,7 +295,7 @@ fn values_ending_in_a_trait_object_measure_by_their_vtable() {
             let wide = b.slot_addr(wide_slot);
             b.store(Flags::NONE, vt, wide, 0, MemAttrs::aligned(3));
             b.store(Flags::NONE, vt, wide, 8, MemAttrs::aligned(3));
-            let mut q = |which| scalar(env.call(b, &Call { which, generics: &[GenericArg::Ty(t)], args: &[Arg::Place(wide)], ret: usize_, site: None }).unwrap());
+            let mut q = |which| scalar(env.built(b, &Call { which, generics: &[GenericArg::Ty(t)], args: &[Arg::Place(wide)], ret: usize_, site: None }));
             vec![q(Which::SizeOfVal), q(Which::AlignOfVal)]
         });
         for (vs, va, want) in cases {
@@ -304,7 +328,7 @@ fn values_ending_in_a_slice_round_once_from_the_tails_offset() {
             let slot = b.slot(16, 3, SlotKind::Temp);
             let at = b.slot_addr(slot);
             b.store(Flags::NONE, a[0], at, 8, MemAttrs::aligned(3));
-            let mut ask = |which| scalar(env.call(b, &Call { which, generics: &[GenericArg::Ty(t)], args: &[Arg::Place(at)], ret: usize_, site: None }).unwrap());
+            let mut ask = |which| scalar(env.built(b, &Call { which, generics: &[GenericArg::Ty(t)], args: &[Arg::Place(at)], ret: usize_, site: None }));
             vec![ask(Which::SizeOfVal), ask(Which::AlignOfVal)]
         });
         for &(len, want) in lens {
@@ -329,16 +353,16 @@ fn reads_writes_offsets_and_transmutes_go_through_memory() {
         // "Calculates the offset from a pointer, potentially wrapping.": element 2, byte 8.
         // `arith_offset<T>(dst: *const T, offset: isize)`: its one generic is the element `u32`.
         let c = Call { which: Which::ArithOffset, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(base), Arg::Scalar(a[1])], ret: p, site: None };
-        let at = scalar(env.call(b, &c).unwrap());
+        let at = scalar(env.built(b, &c));
         let c = Call { which: Which::WriteViaMove, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(at), Arg::Scalar(a[0])], ret: unit, site: None };
-        assert_eq!(env.call(b, &c).unwrap(), Out::None);
+        assert_eq!(env.built(b, &c), Out::None);
         let c = Call { which: Which::ReadViaCopy, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(at)], ret: u32_, site: None };
-        let read = scalar(env.call(b, &c).unwrap());
+        let read = scalar(env.built(b, &c));
         // "Reinterprets the bits of a value of one type as another type.": [u8; 4] to u32.
         let eight = b.iconst(Ty::I64, 8);
         let byte8 = b.ptr_add(Flags::NONE, base, eight);
         let c = Call { which: Which::Transmute, generics: &[GenericArg::Ty(arr), GenericArg::Ty(u32_)], args: &[Arg::Place(byte8)], ret: u32_, site: None };
-        let bits = scalar(env.call(b, &c).unwrap());
+        let bits = scalar(env.built(b, &c));
         vec![read, bits]
     });
     assert_eq!(eval(&f, &[0xdead_beef, 2]), [0xdead_beef, 0xdead_beef]);
@@ -346,7 +370,7 @@ fn reads_writes_offsets_and_transmutes_go_through_memory() {
     let u16_ = env.g.n(U16);
     let v = b.iconst(Ty::I32, 0);
     let c = Call { which: Which::Transmute, generics: &[GenericArg::Ty(u32_), GenericArg::Ty(u16_)], args: &[Arg::Scalar(v)], ret: u16_, site: None };
-    let error = env.call(&mut b, &c).unwrap_err();
+    let error = rejected(env.call(&mut b, &c));
     assert_eq!(error.to_string(), "intrinsic `transmute`: a transmute between types of different sizes (rustc's E0512)");
 }
 
@@ -370,7 +394,7 @@ fn memory_and_pointer_intrinsics_build_their_operations() {
         let set = matches!(which, Which::WriteBytes | Which::VolatileSetMemory);
         let f = func(&[Ty::PTR, if set { Ty::I8 } else { Ty::PTR }, Ty::I64], &[], |b, a| {
             let c = Call { which, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(a[0]), Arg::Scalar(a[1]), Arg::Scalar(a[2])], ret: unit, site: None };
-            assert_eq!(env.call(b, &c).unwrap(), Out::None);
+            assert_eq!(env.built(b, &c), Out::None);
             vec![]
         });
         let ops = ops(&f);
@@ -378,12 +402,12 @@ fn memory_and_pointer_intrinsics_build_their_operations() {
     }
     let f = func(&[Ty::PTR, Ty::I64], &[Ty::PTR], |b, a| {
         let c = Call { which: Which::Offset, generics: &[GenericArg::Ty(p), GenericArg::Ty(isize_)], args: &[Arg::Scalar(a[0]), Arg::Scalar(a[1])], ret: p, site: None };
-        vec![scalar(env.call(b, &c).unwrap())]
+        vec![scalar(env.built(b, &c))]
     });
     assert!(ops(&f).contains(&(Op::PtrAdd, Flags::INBOUNDS)));
     let f = func(&[Ty::PTR, Ty::PTR], &[Ty::I64], |b, a| {
         let c = Call { which: Which::PtrOffsetFrom, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(a[0]), Arg::Scalar(a[1])], ret: isize_, site: None };
-        vec![scalar(env.call(b, &c).unwrap())]
+        vec![scalar(env.built(b, &c))]
     });
     assert!(ops(&f).contains(&(Op::Sdiv, Flags::EXACT)));
 }
@@ -418,7 +442,7 @@ fn discriminant_value_decodes_each_encoding() {
             let at = b.slot_addr(slot);
             b.store(Flags::NONE, a[0], at, 0, MemAttrs::aligned(0));
             let c = Call { which: Which::DiscriminantValue, generics: &[GenericArg::Ty(t)], args: &[Arg::Scalar(at)], ret, site: None };
-            vec![scalar(env.call(b, &c).unwrap())]
+            vec![scalar(env.built(b, &c))]
         });
         assert_eq!(eval(&f, &[byte]), [want], "{t:?} holding {byte}");
     }
@@ -435,20 +459,20 @@ fn atomics_carry_their_orderings() {
     let f = func(&[Ty::PTR, Ty::I64, Ty::I64], &[Ty::I64, Ty::I64, Ty::I8, Ty::I64], |b, a| {
         let (p, x, y) = (Arg::Scalar(a[0]), Arg::Scalar(a[1]), Arg::Scalar(a[2]));
         let c = Call { which: Which::AtomicXadd, generics: &[GenericArg::Ty(u64_), GenericArg::Ty(u64_), seq], args: &[p, x], ret: u64_, site: None };
-        let old = scalar(env.call(b, &c).unwrap());
+        let old = scalar(env.built(b, &c));
         let c = Call { which: Which::AtomicUmax, generics: &[GenericArg::Ty(u64_), GenericArg::Const(0)], args: &[p, x], ret: u64_, site: None };
-        let max = scalar(env.call(b, &c).unwrap());
+        let max = scalar(env.built(b, &c));
         // AcqRel on success, Acquire on failure.
         let c = Call { which: Which::AtomicCxchgWeak, generics: &[GenericArg::Ty(u64_), GenericArg::Const(3), GenericArg::Const(2)], args: &[p, x, y], ret: u64_, site: None };
-        let Out::Pair(seen, done) = env.call(b, &c).unwrap() else { panic!("a pair") };
+        let Out::Pair(seen, done) = env.built(b, &c) else { panic!("a pair") };
         let c = Call { which: Which::AtomicLoad, generics: &[GenericArg::Ty(u64_), GenericArg::Const(2), GenericArg::Const(1)], args: &[p], ret: u64_, site: None };
-        let loaded = scalar(env.call(b, &c).unwrap());
+        let loaded = scalar(env.built(b, &c));
         let c = Call { which: Which::AtomicStore, generics: &[GenericArg::Ty(u64_), GenericArg::Const(1), GenericArg::Const(0)], args: &[p, y], ret: unit, site: None };
-        env.call(b, &c).unwrap();
+        env.built(b, &c);
         let c = Call { which: Which::AtomicFence, generics: &[GenericArg::Const(2)], args: &[], ret: unit, site: None };
-        env.call(b, &c).unwrap();
+        env.built(b, &c);
         let c = Call { which: Which::AtomicSingleThreadFence, generics: &[seq], args: &[], ret: unit, site: None };
-        env.call(b, &c).unwrap();
+        env.built(b, &c);
         vec![old, max, done, if seen == loaded { loaded } else { seen }]
     });
     let v = f.view();
@@ -473,9 +497,9 @@ fn atomics_carry_their_orderings() {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let p = b.null();
     let c = Call { which: Which::AtomicLoad, generics: &[GenericArg::Ty(u64_), GenericArg::Const(1), GenericArg::Const(0)], args: &[Arg::Scalar(p)], ret: u64_, site: None };
-    assert_eq!(env.call(&mut b, &c).unwrap_err().to_string(), "intrinsic `atomic_load`: an atomic load with a release ordering");
+    assert_eq!(rejected(env.call(&mut b, &c)).to_string(), "intrinsic `atomic_load`: an atomic load with a release ordering");
     let c = Call { which: Which::AtomicFence, generics: &[GenericArg::Const(0)], args: &[], ret: unit, site: None };
-    assert_eq!(env.call(&mut b, &c).unwrap_err().to_string(), "intrinsic `atomic_fence`: a relaxed fence (core panics on one)");
+    assert_eq!(rejected(env.call(&mut b, &c)).to_string(), "intrinsic `atomic_fence`: a relaxed fence (core panics on one)");
 }
 
 /// "Gets a reference to a static `Location` indicating where it was called.": the site is
@@ -512,14 +536,20 @@ fn caller_location_is_a_row_of_source_positions() {
     let relocs = view.data_relocs_of(DataId(1));
     assert_eq!(relocs.len(), 1, "the filename's address: {text}");
     let row = view.data_bytes_of(DataId(1));
-    let f_at = usize::try_from(relocs[0].offset).expect("filename offset");
+    let f_at = match usize::try_from(relocs[0].offset) {
+        Ok(value) => value,
+        Err(err) => panic!("filename offset: {err:?}"),
+    };
     assert_eq!(&row[f_at + 8..f_at + 16], &11u64.to_le_bytes(), "the path's length after its address: {text}");
     let positions = view.data_positions_of(DataId(1));
     let fields: alloc::vec::Vec<_> = positions.iter().map(|p| (p.item_key(), p.site, blaze_lir::PositionField::from_word(p.field))).collect();
     assert_eq!(fields.len(), 2, "{text}");
     assert!(fields.contains(&(9, 30, Some(blaze_lir::PositionField::Line))) && fields.contains(&(9, 30, Some(blaze_lir::PositionField::Col))), "{text}");
     for p in positions {
-        let at = usize::try_from(p.offset).expect("position offset");
+        let at = match usize::try_from(p.offset) {
+            Ok(value) => value,
+            Err(err) => panic!("position offset: {err:?}"),
+        };
         assert_eq!(&row[at..at + 4], &[0; 4], "no absolute line or column in the row: {text}");
     }
     let bad = env.w.strukt(0, &[F::Leaf(U32)], ReprAttrs::RUST);
@@ -527,7 +557,7 @@ fn caller_location_is_a_row_of_source_positions() {
     let bad_r = env.g.r(bad_ty);
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let c = Call { which: Which::CallerLocation, generics: &[], args: &[], ret: bad_r, site: Some((Site::Here(site), bad_ty)) };
-    assert_eq!(env.call(&mut b, &c).unwrap_err().to_string(), "intrinsic `caller_location`: `Location` without its fields (filename, line, col)");
+    assert_eq!(rejected(env.call(&mut b, &c)).to_string(), "intrinsic `caller_location`: `Location` without its fields (filename, line, col)");
 }
 
 /// `three_way_compare`: "Does a three-way comparison between the two arguments, which must be
@@ -555,7 +585,7 @@ fn three_way_compare_orders_by_the_types_signedness() {
         let ty = if t == PNode::Char { Ty::I32 } else { lir_of(t) };
         let f = func(&[ty, ty], &[Ty::I8], |b, a| {
             let c = Call { which: Which::ThreeWayCompare, generics: &[GenericArg::Ty(tp)], args: &[Arg::Scalar(a[0]), Arg::Scalar(a[1])], ret: i8_, site: None };
-            vec![scalar(env.call(b, &c).expect("builds"))]
+            vec![scalar(env.built(b, &c))]
         });
         assert_eq!(eval(&f, &[x, y]), [want], "ThreeWayCompare::<{t:?}>({x:#x}, {y:#x})");
     }
@@ -567,7 +597,7 @@ fn three_way_compare_orders_by_the_types_signedness() {
     let x = b.iconst(Ty::I8, 1);
     let c = Call { which: Which::ThreeWayCompare, generics: &[GenericArg::Ty(bool_)], args: &[Arg::Scalar(x), Arg::Scalar(x)], ret: i8_, site: None };
     assert_eq!(
-        env.call(&mut b, &c).unwrap_err().to_string(),
+        rejected(env.call(&mut b, &c)).to_string(),
         "intrinsic `three_way_compare`: `three_way_compare` of a type that is not an integer or `char`"
     );
 }
@@ -602,17 +632,23 @@ fn slice_get_unchecked_projects_without_a_check() {
         };
         env.call(b, &c)
     };
-    let f = func(&[Ty::I64], &[Ty::PTR], |b, a| vec![scalar(get(b, ip, sp, u16_, a[0]).expect("builds"))]);
+    let f = func(&[Ty::I64], &[Ty::PTR], |b, a| match get(b, ip, sp, u16_, a[0]) {
+        Ok(out) => vec![scalar(out)],
+        Err(err) => panic!("builds: {err:?}"),
+    });
     let built = ops(&f);
     assert!(built.contains(&(Op::Mul, Flags::NUW)), "index times the stride: {built:?}");
     assert!(built.contains(&(Op::PtrAdd, Flags::INBOUNDS)), "an in-bounds projection: {built:?}");
     assert!(!built.iter().any(|&(op, _)| op == Op::Icmp), "no bounds check: {built:?}");
-    let f = func(&[Ty::I64], &[Ty::PTR], |b, a| vec![scalar(get(b, uip, usp, unit, a[0]).expect("builds"))]);
+    let f = func(&[Ty::I64], &[Ty::PTR], |b, a| match get(b, uip, usp, unit, a[0]) {
+        Ok(out) => vec![scalar(out)],
+        Err(err) => panic!("builds: {err:?}"),
+    });
     assert!(!ops(&f).iter().any(|&(op, _)| op == Op::PtrAdd), "a zero-sized element is at the data word: {:?}", ops(&f));
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let i = b.iconst(Ty::I64, 0);
     assert_eq!(
-        get(&mut b, ip, ip, u16_, i).unwrap_err().to_string(),
+        rejected(get(&mut b, ip, ip, u16_, i)).to_string(),
         "intrinsic `slice_get_unchecked`: `slice_get_unchecked` of a `SlicePtr` that is not a pointer to a slice"
     );
 }
@@ -633,7 +669,10 @@ fn type_id_is_one_value_per_type() {
     let (u32b, u8b) = (b.n(U32), b.n(U8));
     let pair_b = b.tuple(&[u8b, u32b]);
     assert_ne!(pair_a, pair_b, "the control: the type's index differs between the tables");
-    let h = |g: &G, t: PTy| type_id_hash(t, g.t.view(), Alloc::global()).expect("a ground type");
+    let h = |g: &G, t: PTy| match type_id_hash(t, g.t.view(), Alloc::global()) {
+        Ok(hash) => hash,
+        Err(err) => panic!("a ground type: {err:?}"),
+    };
     assert_eq!(h(&a, pair_a), h(&a, pair_a), "one type asked twice");
     assert_eq!(h(&a, pair_a), h(&b, pair_b), "one type in two tables (an alias of it, another build)");
     assert_eq!(h(&a, u8a), h(&b, u8b));
@@ -661,10 +700,13 @@ fn type_id_is_the_one_hash_at_run_time() {
     let pair = env.g.tuple(&[u8_, u32_]);
     let tid = env.g.array(u64_, 2);
     for t in [u8_, pair] {
-        let want = crate::instance::type_id_hash(t, env.g.t.view(), Alloc::global()).expect("a ground type");
+        let want = match crate::instance::type_id_hash(t, env.g.t.view(), Alloc::global()) {
+            Ok(value) => value,
+            Err(err) => panic!("a ground type: {err:?}"),
+        };
         let f = func(&[], &[Ty::I64, Ty::I64], |b, _| {
             let c = Call { which: Which::TypeId, generics: &[GenericArg::Ty(t)], args: &[], ret: tid, site: None };
-            let Out::At(at) = env.call(b, &c).expect("builds") else { panic!("`TypeId` is returned in memory") };
+            let Out::At(at) = env.built(b, &c) else { panic!("`TypeId` is returned in memory") };
             let lo = b.load(Ty::I64, Flags::NONE, at, 0, MemAttrs::aligned(3));
             let hi = b.load(Ty::I64, Flags::NONE, at, 8, MemAttrs::aligned(3));
             vec![lo, hi]
@@ -674,7 +716,7 @@ fn type_id_is_the_one_hash_at_run_time() {
     }
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let c = Call { which: Which::TypeId, generics: &[GenericArg::Ty(u8_)], args: &[], ret: u64_, site: None };
-    assert_eq!(env.call(&mut b, &c).unwrap_err().to_string(), "intrinsic `type_id`: a result that is not `TypeId`'s 16 bytes");
+    assert_eq!(rejected(env.call(&mut b, &c)).to_string(), "intrinsic `type_id`: a result that is not `TypeId`'s 16 bytes");
 }
 
 /// `float_to_int_unchecked::<F, I>(x)`: truncation toward zero, `fptosi` or `fptoui` by `I`'s
@@ -705,7 +747,7 @@ fn float_to_int_unchecked_truncates_toward_zero() {
         let (fp, ip) = (env.g.n(fl), env.g.n(int));
         let func_ = func(&[fty], &[ity], |b, a| {
             let c = Call { which: Which::FloatToIntUnchecked, generics: &[GenericArg::Ty(fp), GenericArg::Ty(ip)], args: &[Arg::Scalar(a[0])], ret: ip, site: None };
-            vec![scalar(env.call(b, &c).expect("builds"))]
+            vec![scalar(env.built(b, &c))]
         });
         let signed = matches!(int, PNode::Int(_));
         assert!(ops(&func_).contains(&(if signed { Op::FptoSi } else { Op::FptoUi }, Flags::NONE)), "{int:?}");
@@ -717,7 +759,7 @@ fn float_to_int_unchecked_truncates_toward_zero() {
         let (fp, ip) = (env.g.n(fl), env.g.n(U64));
         let func_ = func(&[fty], &[Ty::I64], |b, a| {
             let c = Call { which: Which::FloatToIntUnchecked, generics: &[GenericArg::Ty(fp), GenericArg::Ty(ip)], args: &[Arg::Scalar(a[0])], ret: ip, site: None };
-            vec![scalar(env.call(b, &c).expect("builds"))]
+            vec![scalar(env.built(b, &c))]
         });
         assert!(ops(&func_).contains(&(Op::FptoUi, Flags::NONE)), "{fl:?}");
     }
@@ -727,7 +769,7 @@ fn float_to_int_unchecked_truncates_toward_zero() {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let x = b.fconst(Ty::F32, 0);
     let c = Call { which: Which::FloatToIntUnchecked, generics: &[GenericArg::Ty(ip), GenericArg::Ty(fp)], args: &[Arg::Scalar(x)], ret: fp, site: None };
-    assert_eq!(env.call(&mut b, &c).unwrap_err().to_string(), "intrinsic `float_to_int_unchecked`: a first type argument that is not a float");
+    assert_eq!(rejected(env.call(&mut b, &c)).to_string(), "intrinsic `float_to_int_unchecked`: a first type argument that is not a float");
 }
 
 #[test]
@@ -736,11 +778,16 @@ fn records_disjoint_follows_resolved_row_tails() {
 
     let mut g = G::new();
     let i32_ = g.n(I32);
-    let fields = g.t.intern_list(&[i32_]).unwrap();
+    let fields = match g.t.intern_list(&[i32_]) {
+        Ok(value) => value,
+        Err(err) => panic!("intern fields: {err:?}"),
+    };
     let mut record = |name| {
         let names = [name];
         let schema = RecordSchema::of_sorted_names(&names);
-        g.t.register_record_schema(schema, &names).unwrap();
+        if let Err(err) = g.t.register_record_schema(schema, &names) {
+            panic!("register record schema: {err:?}");
+        }
         g.n(PNode::Record(schema, fields))
     };
     let x = record(Name::of("x"));
@@ -748,7 +795,10 @@ fn records_disjoint_follows_resolved_row_tails() {
     let empty = g.n(PNode::Record(RecordSchema::EMPTY, List::EMPTY));
     let param = g.n(PNode::Param(0));
     let mut open = |tail| {
-        let fields = g.t.intern_list(&[tail]).unwrap();
+        let fields = match g.t.intern_list(&[tail]) {
+            Ok(value) => value,
+            Err(err) => panic!("intern fields: {err:?}"),
+        };
         g.n(PNode::Record(RecordSchema::OPEN_EMPTY, fields))
     };
     let resolved = open(x);
@@ -789,25 +839,42 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
     let t_union = env.g.adt(a_union, &[]);
     let t_missing_adt = env.g.adt(ItemKey(0xdead_beef), &[]);
 
-    env.g.t.register_record_schema(RecordSchema::EMPTY, &[]).expect("empty schema");
+    if let Err(err) = env.g.t.register_record_schema(RecordSchema::EMPTY, &[]) {
+        panic!("empty schema: {err:?}");
+    }
     let rec_empty = env.g.n(PNode::Record(RecordSchema::EMPTY, List::EMPTY));
 
     let pos_names = [Name::of("x"), Name::of("y")];
     let pos_schema = RecordSchema::of_sorted_names(&pos_names);
-    env.g.t.register_record_schema(pos_schema, &pos_names).expect("pos schema");
-    let pos_fields = env.g.t.intern_list(&[i32_, i32_]).expect("pos fields");
+    if let Err(err) = env.g.t.register_record_schema(pos_schema, &pos_names) {
+        panic!("pos schema: {err:?}");
+    }
+    let pos_fields = match env.g.t.intern_list(&[i32_, i32_]) {
+        Ok(value) => value,
+        Err(err) => panic!("pos fields: {err:?}"),
+    };
     let rec_pos = env.g.n(PNode::Record(pos_schema, pos_fields));
 
     let vel_names = [Name::of("vx"), Name::of("vy")];
     let vel_schema = RecordSchema::of_sorted_names(&vel_names);
-    env.g.t.register_record_schema(vel_schema, &vel_names).expect("vel schema");
-    let vel_fields = env.g.t.intern_list(&[i32_, i32_]).expect("vel fields");
+    if let Err(err) = env.g.t.register_record_schema(vel_schema, &vel_names) {
+        panic!("vel schema: {err:?}");
+    }
+    let vel_fields = match env.g.t.intern_list(&[i32_, i32_]) {
+        Ok(value) => value,
+        Err(err) => panic!("vel fields: {err:?}"),
+    };
     let rec_vel = env.g.n(PNode::Record(vel_schema, vel_fields));
 
     let overlap_names = [Name::of("hp"), Name::of("x")];
     let overlap_schema = RecordSchema::of_sorted_names(&overlap_names);
-    env.g.t.register_record_schema(overlap_schema, &overlap_names).expect("overlap schema");
-    let overlap_fields = env.g.t.intern_list(&[u32_, i32_]).expect("overlap fields");
+    if let Err(err) = env.g.t.register_record_schema(overlap_schema, &overlap_names) {
+        panic!("overlap schema: {err:?}");
+    }
+    let overlap_fields = match env.g.t.intern_list(&[u32_, i32_]) {
+        Ok(value) => value,
+        Err(err) => panic!("overlap fields: {err:?}"),
+    };
     let rec_overlap = env.g.n(PNode::Record(overlap_schema, overlap_fields));
 
     let eval_one = |env: &mut Env, call: &Call<'_>, rty: Ty| -> u128 {
@@ -829,16 +896,23 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
                 overflow_checks: crate::OverflowChecks::Off,
                 va_list: VaListAbi::Ptr,
             };
-            scalar(build(&mut b, call, &mut icx).expect("intrinsic builds"))
+            match build(&mut b, call, &mut icx) {
+                Ok(out) => scalar(out),
+                Err(err) => panic!("intrinsic builds: {err:?}"),
+            }
         };
         b.ret(&[out]);
-        let f = b.finish_checked().expect("built function verifies");
-        match run_in(f.view(), &[], 10_000, alloc).expect("evaluator runs") {
-            Outcome::Returned(vs) => match vs.as_slice() {
+        let f = match b.finish_checked() {
+            Ok(value) => value,
+            Err(err) => panic!("built function verifies: {err:?}"),
+        };
+        match run_in(f.view(), &[], 10_000, alloc) {
+            Ok(Outcome::Returned(vs)) => match vs.as_slice() {
                 [Val::Int(i)] => *i,
                 other => panic!("expected one int result, got {other:?}"),
             },
-            other => panic!("did not return: {other:?}"),
+            Ok(other) => panic!("did not return: {other:?}"),
+            Err(err) => panic!("evaluator runs: {err:?}"),
         }
     };
 
@@ -881,12 +955,23 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
     // 2. `blaze_records_disjoint`
     // The last type in an open record has no corresponding field name.
     let open_schema = RecordSchema::of_open_sorted_names(&pos_names);
-    env.g.t.register_record_schema(open_schema, &pos_names).unwrap();
-    let open_fields = env.g.t.intern_list(&[i32_, i32_, rec_empty]).unwrap();
+    if let Err(err) = env.g.t.register_record_schema(open_schema, &pos_names) {
+        panic!("register record schema: {err:?}");
+    }
+    let open_fields = match env.g.t.intern_list(&[i32_, i32_, rec_empty]) {
+        Ok(value) => value,
+        Err(err) => panic!("intern open fields: {err:?}"),
+    };
     let open_pos = env.g.n(PNode::Record(open_schema, open_fields));
-    let tail_only = env.g.t.intern_list(&[rec_empty]).unwrap();
+    let tail_only = match env.g.t.intern_list(&[rec_empty]) {
+        Ok(value) => value,
+        Err(err) => panic!("intern record tail: {err:?}"),
+    };
     let open_empty = env.g.n(PNode::Record(RecordSchema::OPEN_EMPTY, tail_only));
-    let extra = env.g.t.intern_list(&[i32_, i32_, rec_empty, rec_empty]).unwrap();
+    let extra = match env.g.t.intern_list(&[i32_, i32_, rec_empty, rec_empty]) {
+        Ok(value) => value,
+        Err(err) => panic!("intern extra fields: {err:?}"),
+    };
     for malformed in [
         env.g.n(PNode::Record(open_schema, pos_fields)),
         env.g.n(PNode::Record(open_schema, extra)),
@@ -900,17 +985,31 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
     // Exercise promotion of the index with non-monotonic Name values.
     let wide = |env: &mut Env, names: &[Name; 35]| {
         let schema = RecordSchema::of_sorted_names(names);
-        env.g.t.register_record_schema(schema, names).unwrap();
-        let fields = env.g.t.intern_list(&[i32_; 35]).unwrap();
+        if let Err(err) = env.g.t.register_record_schema(schema, names) {
+            panic!("register record schema: {err:?}");
+        }
+        let fields = match env.g.t.intern_list(&[i32_; 35]) {
+            Ok(value) => value,
+            Err(err) => panic!("intern fields: {err:?}"),
+        };
         env.g.n(PNode::Record(schema, fields))
     };
-    let left_names = core::array::from_fn(|i| Name(u64::try_from((i * 19) % 35).expect("name index") + 1));
-    let mut right_names = core::array::from_fn(|i| Name(u64::try_from((i * 23) % 35).expect("name index") + 100));
+    let left_names = core::array::from_fn(|i| match u64::try_from((i * 19) % 35) {
+        Ok(index) => Name(index + 1),
+        Err(err) => panic!("name index: {err:?}"),
+    });
+    let mut right_names = core::array::from_fn(|i| match u64::try_from((i * 23) % 35) {
+        Ok(index) => Name(index + 100),
+        Err(err) => panic!("name index: {err:?}"),
+    });
     let left = wide(&mut env, &left_names);
     let right = wide(&mut env, &right_names);
     right_names[34] = left_names[29];
     let shared = wide(&mut env, &right_names);
-    let short = env.g.t.intern_list(&[i32_]).unwrap();
+    let short = match env.g.t.intern_list(&[i32_]) {
+        Ok(value) => value,
+        Err(err) => panic!("intern short field list: {err:?}"),
+    };
     let malformed = env.g.n(PNode::Record(pos_schema, short));
     for other in [rec_vel, rec_empty] {
         assert_eq!(
@@ -990,8 +1089,11 @@ fn va_arg_reads_a_sysv64_va_list_across_registers_and_overflow() {
     );
     let va_ty = env.g.adt(list, &[i64_]);
     let mut cx = LayoutCx { ground: &mut env.g.t, facts: &env.w, scratch: Alloc::global() };
-    let id = env.ls.of(va_ty, &mut cx).unwrap();
-    let abi = super::va_list_abi(*env.ls.get(id)).unwrap();
+    let id = match env.ls.of(va_ty, &mut cx) {
+        Ok(value) => value,
+        Err(err) => panic!("compute layout: {err:?}"),
+    };
+    let Some(abi) = super::va_list_abi(*env.ls.get(id)) else { panic!("expected va_list ABI") };
     assert_eq!(abi, VaListAbi::SysV64);
     env.va_list = abi;
     assert_eq!(env.ls.field_offset(id, 0), Some(0));
@@ -1004,20 +1106,20 @@ fn va_arg_reads_a_sysv64_va_list_across_registers_and_overflow() {
         // The register save area: GPR slot k holds 100 + k, XMM slot j holds (j + 0.5)'s bits.
         let area_slot = b.slot(176, 4, SlotKind::Temp);
         let area = b.slot_addr(area_slot);
-        for k in 0..6u32 {
+        for k in 0..6u16 {
             let v = b.iconst(Ty::I64, u128::from(100 + k));
-            b.store(Flags::NONE, v, area, i32::try_from(8 * k).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, area, i32::from(8 * k), MemAttrs::aligned(3));
         }
-        for j in 0..8u32 {
+        for j in 0..8u16 {
             let v = b.iconst(Ty::I64, u128::from((f64::from(j) + 0.5).to_bits()));
-            b.store(Flags::NONE, v, area, i32::try_from(48 + 16 * j).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, area, i32::from(48 + 16 * j), MemAttrs::aligned(3));
         }
         // The overflow area: word i holds 900 + i.
         let ovf_slot = b.slot(64, 4, SlotKind::Temp);
         let ovf = b.slot_addr(ovf_slot);
-        for i in 0..8u32 {
+        for i in 0..8u16 {
             let v = b.iconst(Ty::I64, u128::from(900 + i));
-            b.store(Flags::NONE, v, ovf, i32::try_from(8 * i).unwrap(), MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, ovf, i32::from(8 * i), MemAttrs::aligned(3));
         }
         // Four GPRs and seven XMMs named: two GPR slots and one XMM slot left.
         let va_slot = b.slot(24, 3, SlotKind::Temp);
@@ -1031,7 +1133,10 @@ fn va_arg_reads_a_sysv64_va_list_across_registers_and_overflow() {
         let mut out = Vec::new();
         for t in [i64_, i64_, i64_, f64_, f64_, i64_] {
             let call = Call { which: Which::VaArg, generics: &[GenericArg::Ty(t)], args: &[Arg::Scalar(va)], ret: t, site: None };
-            let v = scalar(env.call(b, &call).expect("va_arg builds for SysV64"));
+            let v = match env.call(b, &call) {
+                Ok(out) => scalar(out),
+                Err(err) => panic!("va_arg builds for SysV64: {err:?}"),
+            };
             out.push(if t == f64_ { b.convert(Op::Bitcast, Flags::NONE, Ty::I64, v) } else { v });
         }
         out.push(b.load(Ty::I32, Flags::NONE, va, 0, MemAttrs::aligned(2)));
@@ -1059,7 +1164,10 @@ fn sysv64_va_arg_i128_can_start_in_an_odd_gp_slot() {
     let mut env = Env::new();
     let ty = env.g.n(PNode::Int(IntTy::I128));
     let mut cx = LayoutCx { ground: &mut env.g.t, facts: &env.w, scratch: Alloc::global() };
-    let id = env.ls.of(ty, &mut cx).unwrap();
+    let id = match env.ls.of(ty, &mut cx) {
+        Ok(value) => value,
+        Err(err) => panic!("compute layout: {err:?}"),
+    };
     let layout = *env.ls.get(id);
     let bits = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
     let f = func(&[], &[Ty::I128, Ty::I32], |b, _| {
@@ -1076,7 +1184,10 @@ fn sysv64_va_arg_i128_can_start_in_an_odd_gp_slot() {
         b.store(Flags::NONE, gp, va, 0, MemAttrs::aligned(2));
         b.store(Flags::NONE, overflow, va, 8, MemAttrs::aligned(3));
         b.store(Flags::NONE, area, va, 16, MemAttrs::aligned(3));
-        let read = super::va_arg(b, va, layout, VaListAbi::SysV64).unwrap();
+        let read = match super::va_arg(b, va, layout, VaListAbi::SysV64) {
+            Ok(value) => value,
+            Err(err) => panic!("read va_arg: {err:?}"),
+        };
         let next = b.load(Ty::I32, Flags::NONE, va, 0, MemAttrs::aligned(2));
         vec![read, next]
     });

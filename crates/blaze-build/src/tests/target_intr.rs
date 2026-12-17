@@ -41,7 +41,10 @@ fn run_f64(t: Target, operands: usize, arg: f64) -> f64 {
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     let vals = run(&built, &[Val::Int(u128::from(arg.to_bits()))]).unwrap_or_else(|e| panic!("{e}"));
     match vals.as_slice() {
-        [Val::Int(bits)] => f64::from_bits(u64::try_from(*bits).expect("an f64's bits")),
+        [Val::Int(bits)] => {
+            let Ok(bits) = u64::try_from(*bits) else { panic!("an f64's bits") };
+            f64::from_bits(bits)
+        }
         other => panic!("returned {other:?}"),
     }
 }

@@ -167,9 +167,11 @@ mod tests {
         let mut tile = L1TileArena::new();
         let base = tile.primary.base;
         assert_eq!(base.as_ptr().addr() % L1_TILE_ALIGN, 0);
-        let full = Layout::from_size_align(L1_TILE_BYTES, L1_TILE_ALIGN).unwrap();
+        let Ok(full) = Layout::from_size_align(L1_TILE_BYTES, L1_TILE_ALIGN) else {
+            panic!("invalid primary tile layout");
+        };
         for _ in 0..1024 {
-            let block = tile.allocate(full).unwrap();
+            let Ok(block) = tile.allocate(full) else { panic!("primary tile allocation failed") };
             assert_eq!(block.cast::<u8>(), base);
             assert!(tile.overflow.borrow().is_empty());
             tile.reset();
@@ -180,8 +182,8 @@ mod tests {
     fn reset_releases_spills_and_keeps_the_primary() {
         let mut tile = L1TileArena::new();
         let words = Bump::of(&tile).alloc_slice_copy(&[7u64, 13]);
-        let big = Layout::from_size_align(L1_TILE_BYTES + 1, 4096).unwrap();
-        let first = tile.allocate_zeroed(big).unwrap();
+        let Ok(big) = Layout::from_size_align(L1_TILE_BYTES + 1, 4096) else { panic!("invalid spill layout") };
+        let Ok(first) = tile.allocate_zeroed(big) else { panic!("first spill allocation failed") };
         assert_eq!(first.cast::<u8>().as_ptr().addr() % 4096, 0);
         // SAFETY: allocate_zeroed granted this whole block, initialized and exclusive.
         // Keep it borrowed through metadata growth, ending the borrow before reset.
@@ -191,7 +193,9 @@ mod tests {
         bytes[0] = 1;
         bytes[L1_TILE_BYTES] = 2;
         for _ in 0..16 {
-            tile.allocate_zeroed(big).unwrap();
+            if let Err(err) = tile.allocate_zeroed(big) {
+                panic!("spill allocation failed: {err:?}");
+            }
         }
         assert_eq!((bytes[0], bytes[L1_TILE_BYTES]), (1, 2));
         assert_eq!(words, &[7, 13]);
@@ -204,8 +208,8 @@ mod tests {
     #[test]
     fn zero_size_preserves_alignment_without_consuming_a_slab() {
         let tile = L1TileArena::new();
-        let empty = Layout::from_size_align(0, 4096).unwrap();
-        let block = tile.allocate(empty).unwrap();
+        let Ok(empty) = Layout::from_size_align(0, 4096) else { panic!("invalid zero-size layout") };
+        let Ok(block) = tile.allocate(empty) else { panic!("zero-size allocation failed") };
         assert_eq!(block.len(), 0);
         assert_eq!(block.cast::<u8>().as_ptr().addr() % 4096, 0);
         assert_eq!(tile.primary.used.get(), 0);

@@ -512,13 +512,20 @@ mod tests {
             ContentId(id)
         };
         for i in (0..128u8).rev() {
-            records.put(key(i), &[i]).expect("insert");
+            if let Err(err) = records.put(key(i), &[i]) {
+                panic!("insert: {err:?}");
+            }
         }
-        assert_eq!(records.get(key(128)).expect("lookup"), None);
+        let Ok(missing) = records.get(key(128)) else { panic!("lookup") };
+        assert_eq!(missing, None);
         for i in 0..128u8 {
-            records.put(key(i), &[i]).expect("identical put");
-            assert_eq!(records.put(key(i), &[]).expect_err("conflict").key, key(i));
-            assert_eq!(records.get(key(i)).expect("lookup"), Some(&[i][..]));
+            if let Err(err) = records.put(key(i), &[i]) {
+                panic!("identical put: {err:?}");
+            }
+            let Err(conflict) = records.put(key(i), &[]) else { panic!("conflict") };
+            assert_eq!(conflict.key, key(i));
+            let Ok(bytes) = records.get(key(i)) else { panic!("lookup") };
+            assert_eq!(bytes, Some(&[i][..]));
         }
         assert_eq!(records.len(), 128);
     }
@@ -537,16 +544,26 @@ mod tests {
             phase(Needs::Core, &[], &["a", "a"]),
             phase(Needs::Core, &["a"], &["a"]),
         ] {
-            assert_eq!(encode(key, &[bad], alloc).expect_err("invalid names").why, FeatureRecordWhy::Order { needs: Needs::Core });
+            let Err(err) = encode(key, &[bad], alloc) else { panic!("invalid names") };
+            assert_eq!(err.why, FeatureRecordWhy::Order { needs: Needs::Core });
         }
         for first in [Needs::Core, Needs::Std] {
             let bad = [phase(first, &[], &[]), phase(Needs::Core, &[], &[])];
-            assert_eq!(encode(key, &bad, alloc).expect_err("phase order").why, FeatureRecordWhy::Needs { at: HEADER + PHASE_ROW, found: 0 });
+            let Err(err) = encode(key, &bad, alloc) else { panic!("phase order") };
+            assert_eq!(err.why, FeatureRecordWhy::Needs { at: HEADER + PHASE_ROW, found: 0 });
         }
         let too_many = [phase(Needs::Core, &[], &[]), phase(Needs::Std, &[], &[]), phase(Needs::Std, &[], &[])];
-        assert_eq!(encode(key, &too_many, alloc).expect_err("count").why, FeatureRecordWhy::Phases { count: 3 });
+        let Err(err) = encode(key, &too_many, alloc) else { panic!("count") };
+        assert_eq!(err.why, FeatureRecordWhy::Phases { count: 3 });
         let good = [phase(Needs::Core, &["a", "c"], &["b"]), phase(Needs::Std, &[], &[])];
-        let bytes = encode(key, &good, alloc).expect("ordered phases");
-        assert_eq!(decode(key, &bytes, alloc).expect("readable").len(), 2);
+        let bytes = match encode(key, &good, alloc) {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("ordered phases: {err:?}"),
+        };
+        let phases = match decode(key, &bytes, alloc) {
+            Ok(phases) => phases,
+            Err(err) => panic!("readable: {err:?}"),
+        };
+        assert_eq!(phases.len(), 2);
     }
 }

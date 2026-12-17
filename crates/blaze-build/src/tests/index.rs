@@ -20,7 +20,8 @@ extern "C" fn host_index(this: *mut u64, i: u64) -> *const u64 {
     // at 0, `calls: u64` at 32) and an index below 4; the test's body indexes 0, 2 and 3.
     unsafe {
         *this.add(4) += 1;
-        this.add(usize::try_from(i).expect("fixture offset"))
+        let Ok(offset) = usize::try_from(i) else { panic!("fixture offset") };
+        this.add(offset)
     }
 }
 
@@ -43,7 +44,7 @@ fn widget_lit(b: &mut BodyBuf) -> ExprId {
     let data = b.array(&elems);
     let zero = b.int(0, None);
     let path = b.path("Widget");
-    let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture fits u32") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("data"), expr: data });
         b.field_inits.0.push(FieldInit { name: Name::of("calls"), expr: zero });
@@ -101,7 +102,7 @@ fn an_overloaded_index_calls_index_once_per_use_and_a_raw_borrow_is_the_address(
     let q_init = b.e(Expr::RawRef { mutbl: Mutbl::Not, operand: calls });
     // `Index::Output` is a projection the check resolves late: the element reads are bound
     // at `u64` before arithmetic, so `+` and `*` meet integers, not `Add` on a variable.
-    let u64_ty = b.types.intern(U64).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(U64) else { panic!("a type interns") };
     let (b0, b3) = (b.bind("b0"), b.bind("b3"));
     let a_init = index_of(&mut b, wp, 2);
     let w0 = index_of(&mut b, wp, 0);
@@ -167,7 +168,9 @@ fn an_overloaded_index_calls_index_once_per_use_and_a_raw_borrow_is_the_address(
         &[Stmt::Let { pat: wp, ty: None, init: Some(lit), else_: None }, Stmt::Expr { expr: assign, semi: true }],
         Some(zero),
     );
-    let error = build(&w, &m, root).err().expect("a write through an overloaded index with no `IndexMut` is refused");
+    let Err(error) = build(&w, &m, root) else {
+        panic!("a write through an overloaded index with no `IndexMut` is refused");
+    };
     assert!(error.contains("IndexMut"), "{error}");
 }
 
@@ -182,7 +185,8 @@ extern "C" fn host_index_mut(this: *mut u64, i: u64) -> *mut u64 {
     // 4]` at 0, `calls` at 32, `writes` at 40) and an index below 4.
     unsafe {
         *this.add(5) += 1;
-        this.add(usize::try_from(i).expect("fixture offset"))
+        let Ok(offset) = usize::try_from(i) else { panic!("fixture offset") };
+        this.add(offset)
     }
 }
 
@@ -236,14 +240,14 @@ fn a_mutable_overloaded_index_calls_index_mut_once_per_use() {
     let data = b.array(&elems);
     let (zero_a, zero_b) = (b.int(0, None), b.int(0, None));
     let path = b.path("Widget");
-    let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture fits u32") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("data"), expr: data });
         b.field_inits.0.push(FieldInit { name: Name::of("calls"), expr: zero_a });
         b.field_inits.0.push(FieldInit { name: Name::of("writes"), expr: zero_b });
     }
     let lit = b.e(Expr::Struct { path, fields: List { start, len: 3 }, base: blaze_typeck::StructBase::None });
-    let u64_ty = b.types.intern(U64).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(U64) else { panic!("a type interns") };
 
     let w1 = index_of(&mut b, wp, 1);
     let nine = b.int(9, None);
@@ -318,7 +322,8 @@ extern "C" fn host_row(this: *mut u64, i: u64) -> *const u64 {
     // SAFETY: the built code passes the address of a live value of that layout and `i < 2`.
     unsafe {
         *this.add(4) += 1;
-        this.add(2 * usize::try_from(i).expect("fixture offset"))
+        let Ok(offset) = usize::try_from(i) else { panic!("fixture offset") };
+        this.add(2 * offset)
     }
 }
 
@@ -330,7 +335,8 @@ extern "C" fn host_row_mut(this: *mut u64, i: u64) -> *mut u64 {
     // SAFETY: as `host_row`.
     unsafe {
         *this.add(5) += 1;
-        this.add(2 * usize::try_from(i).expect("fixture offset"))
+        let Ok(offset) = usize::try_from(i) else { panic!("fixture offset") };
+        this.add(2 * offset)
     }
 }
 
@@ -345,13 +351,14 @@ extern "C" fn host_bump(cell: *mut u64) {
 /// The struct literal `<name> { <fields> }`.
 fn lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)]) -> ExprId {
     let path = b.path(name);
-    let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
+    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture fits u32") };
     for &(f, expr) in fields {
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of(f), expr });
         }
     }
-    b.e(Expr::Struct { path, fields: List { start, len: u32::try_from(fields.len()).expect("fixture fits u32") }, base: blaze_typeck::StructBase::None })
+    let Ok(len) = u32::try_from(fields.len()) else { panic!("fixture fits u32") };
+    b.e(Expr::Struct { path, fields: List { start, len }, base: blaze_typeck::StructBase::None })
 }
 
 /// A world with `#[repr(C)] struct Rows { rows: [<row>; 2], calls: u64, writes: u64 }` (`row`
@@ -448,7 +455,7 @@ fn a_nested_index_through_index_mut_writes_its_element() {
     let a = b.bind("a");
     let (x, y) = (at(&mut b, 1, 0), at(&mut b, 0, 1));
     let a_init = b.bin(BinOp::Add, x, y);
-    let u64_ty = b.types.intern(U64).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(U64) else { panic!("a type interns") };
     let tail = tally(&mut b, wp, a);
     let root = b.block(
         &[
@@ -511,7 +518,7 @@ fn a_field_and_a_mut_self_method_of_an_element_go_through_index_mut() {
     let (x, y) = (index_of(&mut b, wp, 0), index_of(&mut b, wp, 1));
     let (xv, yv) = (b.field(x, "v"), b.field(y, "v"));
     let a_init = b.bin(BinOp::Add, xv, yv);
-    let u64_ty = b.types.intern(U64).expect("a type interns");
+    let Ok(u64_ty) = b.types.intern(U64) else { panic!("a type interns") };
     let tail = tally(&mut b, wp, a);
     let root = b.block(
         &[
@@ -537,7 +544,8 @@ extern "C" fn host_index_by_ref(this: *mut u64, k: *const u64) -> *const u64 {
     // SAFETY: `this` points to a live `Widget` and `k` points to a live `u64` (< 4).
     unsafe {
         *this.add(4) += 1;
-        this.add(usize::try_from(*k).expect("fixture offset"))
+        let Ok(offset) = usize::try_from(*k) else { panic!("fixture offset") };
+        this.add(offset)
     }
 }
 
