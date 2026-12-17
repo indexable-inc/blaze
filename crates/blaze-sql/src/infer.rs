@@ -790,10 +790,19 @@ impl<'s, V: Copy, A: Allocator> NameIndex<'s, V, A> {
         Some((parent, at))
     }
 
-    pub(crate) fn get(&self, text: &str, fold: bool) -> Option<V> {
+    fn exact_node(&self, text: &str, fold: bool) -> Option<usize> {
         let (index, at) = self.locate(text, fold)?;
         let node = self.nodes.get(index)?;
-        if at == text.len() && at == node.end { node.value } else { None }
+        (at == text.len() && at == node.end).then_some(index)
+    }
+
+    pub(crate) fn get(&self, text: &str, fold: bool) -> Option<V> {
+        self.nodes.get(self.exact_node(text, fold)?)?.value
+    }
+
+    pub(crate) fn get_mut(&mut self, text: &str, fold: bool) -> Option<&mut V> {
+        let index = self.exact_node(text, fold)?;
+        self.nodes.get_mut(index)?.value.as_mut()
     }
 
     pub(crate) fn insert(&mut self, key: &'s str, fold: bool, value: V) -> Option<V> {

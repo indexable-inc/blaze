@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Map, Step, Value};
-use blaze_own::{Alloc, BTreeMap, Int as _, LinearGuard, String, btree::Entry, cap, replace_linear};
+use blaze_own::{Alloc, DropWith, Erased, Int as _, LinearGuard, String, cap, replace_linear};
 
 use crate::{Limits, append_path_step, is_bare_key, is_bare_value};
 
@@ -82,8 +82,23 @@ pub enum WriteWhat {
 
 /// Error returned while writing a [`Value`] to `blaze-tab`, naming the structural path and reason.
 pub struct WriteError<A: Allocator> {
-    pub path: String<A>,
+    path: cap::String,
+    storage: A,
     pub what: WriteWhat,
+}
+
+impl<A: Allocator> WriteError<A> {
+    /// The value's structural path, empty at the root.
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+}
+
+impl<A: Allocator> Drop for WriteError<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.storage);
+        replace_linear(&mut self.path, cap::String::new()).drop_with(storage.handle());
+    }
 }
 
 impl<A: Allocator> PartialEq for WriteError<A> {
@@ -134,18 +149,19 @@ pub fn write_with<'a, A: Allocator>(
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, WriteError<Alloc<'a>>> {
     let mut out = String::new_in(alloc);
-    write_into(value, &mut out, options)?;
+    render(value, &mut out, options, alloc)?;
     Ok(out)
 }
 
 struct Columns<'v, 'a, A: Allocator> {
     alloc: Alloc<'a>,
-    positions: BTreeMap<&'v str, usize, Alloc<'a>>,
+    positions: cap::BTreeMap<&'v str, usize>,
     cells: cap::Vec<(&'v str, Option<&'v Value<A>>)>,
 }
 
 impl<A: Allocator> Drop for Columns<'_, '_, A> {
     fn drop(&mut self) {
+        replace_linear(&mut self.positions, cap::BTreeMap::new()).drop_with(self.alloc);
         replace_linear(&mut self.cells, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }
 }
@@ -168,13 +184,77 @@ enum WriteFrame<'v, 'a, A: Allocator> {
     },
 }
 
-/// Appends `value` formatted as `blaze-tab` text to `out` without recursion.
+// Both public output families share the same traversal without copying the rendered text.
+pub(super) trait Output: fmt::Write {
+    fn is_empty(&self) -> bool;
+    fn push(&mut self, ch: char);
+    fn push_str(&mut self, text: &str);
+    fn push_hex(&mut self, bytes: &[u8]);
+}
+
+impl Output for String<Alloc<'_>> {
+    fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+
+    fn push(&mut self, ch: char) {
+        String::push(self, ch);
+    }
+
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+
+    fn push_hex(&mut self, bytes: &[u8]) {
+        blaze_hex::encode_append(bytes, self);
+    }
+}
+
+struct CapOutput<'o, 'a> {
+    text: &'o mut cap::String,
+    alloc: Alloc<'a>,
+}
+
+impl fmt::Write for CapOutput<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
+impl Output for CapOutput<'_, '_> {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn push(&mut self, ch: char) {
+        with alloc = self.alloc { self.text.push(ch) };
+    }
+
+    fn push_str(&mut self, text: &str) {
+        with alloc = self.alloc { self.text.push_str(text) };
+    }
+
+    fn push_hex(&mut self, bytes: &[u8]) {
+        blaze_own::format_into!(self, "{}", blaze_hex::Hex(bytes));
+    }
+}
+
+/// Appends `value` without recursion. Supply the allocator that owns `out`.
 pub fn write_into<'a, A: Allocator>(
     value: &Value<A>,
-    out: &mut String<Alloc<'a>>,
+    out: &mut cap::String,
     options: WriteOptions,
+) -> Result<(), WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+    render(value, &mut CapOutput { text: out, alloc }, options, alloc)
+}
+
+fn render<'a, A: Allocator>(
+    value: &Value<A>,
+    out: &mut impl Output,
+    options: WriteOptions,
+    alloc: Alloc<'a>,
 ) -> Result<(), WriteError<Alloc<'a>>> {
-    let alloc = *out.allocator();
     let mut stack = LinearGuard::new(cap::Vec::<WriteFrame<'_, 'a, A>>::new(), move |frames| {
         frames.drop_with_fn(&alloc, drop)
     });
@@ -187,6 +267,7 @@ pub fn write_into<'a, A: Allocator>(
             if depth >= options.most_depth && matches!(current, Value::List(_) | Value::Map(_)) {
                 return Err(WriteError {
                     path: format_write_path(&stack, options.keys, alloc),
+                    storage: alloc,
                     what: WriteWhat::TooDeep { most: options.most_depth },
                 });
             }
@@ -204,12 +285,13 @@ pub fn write_into<'a, A: Allocator>(
                         out.push_str("[]");
                     } else if let Some(cols) = detect_table(items, options, alloc, &mut tables) {
                         if depth.saturating_add(2) > options.most_depth {
-                            let mut path = format_write_path(&stack, options.keys, alloc);
-                            path.push_str("[0]");
-                            return Err(WriteError {
-                                path,
+                            let mut error = WriteError {
+                                path: format_write_path(&stack, options.keys, alloc),
+                                storage: alloc,
                                 what: WriteWhat::TooDeep { most: options.most_depth },
-                            });
+                            };
+                            with alloc = alloc { error.path.push_str("[0]") };
+                            return Err(error);
                         }
                         out.push_str("[[");
                         for (i, &(col, _)) in cols.cells.iter().enumerate() {
@@ -379,7 +461,7 @@ fn detect_table<'v, 'a, A: Allocator>(
         return None;
     }
 
-    let mut positions = BTreeMap::new_in(alloc);
+    let mut positions = LinearGuard::new(cap::BTreeMap::new(), move |map| map.drop_with(alloc));
     let mut total_present: usize = 0;
     let mut copied_keys = tables.copied_keys;
     let mut min_bytes = tables.min_bytes;
@@ -390,8 +472,8 @@ fn detect_table<'v, 'a, A: Allocator>(
         for (k, _) in map.iter() {
             copied_keys = copied_keys.checked_add(k.len())?;
             let next = positions.len();
-            if let Entry::Vacant(entry) = positions.entry(k) {
-                entry.insert(next);
+            if !positions.contains_key(k) {
+                let _ = with alloc = alloc { positions.insert(k, next) };
                 min_bytes = min_bytes.checked_add(k.len())?;
             }
         }
@@ -445,7 +527,11 @@ fn detect_table<'v, 'a, A: Allocator>(
         cells.get_mut(*position)?.0 = name;
     }
     *tables = TableSizes { copied_keys, min_bytes };
-    Some(Columns { alloc, positions, cells: LinearGuard::dismiss(cells) })
+    Some(Columns {
+        alloc,
+        positions: LinearGuard::dismiss(positions),
+        cells: LinearGuard::dismiss(cells),
+    })
 }
 
 pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
@@ -458,8 +544,9 @@ fn format_write_path<'v, 'a, A: Allocator>(
     stack: &[WriteFrame<'v, 'a, A>],
     keys: KeyOrder,
     alloc: Alloc<'a>,
-) -> String<Alloc<'a>> {
-    let mut out = String::new_in(alloc);
+) -> cap::String {
+    let mut path = LinearGuard::new(cap::String::new(), move |text| text.drop_with(alloc));
+    let mut out = CapOutput { text: &mut path, alloc };
     for frame in stack.iter() {
         match frame {
             WriteFrame::List { next: 0, .. } | WriteFrame::Map { next: 0, .. } => {}
@@ -487,10 +574,10 @@ fn format_write_path<'v, 'a, A: Allocator>(
             }
         }
     }
-    out
+    LinearGuard::dismiss(path)
 }
 
-fn write_indent(out: &mut String<Alloc<'_>>, indent: u8, depth: usize) {
+fn write_indent(out: &mut impl Output, indent: u8, depth: usize) {
     out.push('\n');
     const SPACES: &str = "                                ";
     let mut spaces = depth.saturating_mul(usize::from(indent));
@@ -503,7 +590,7 @@ fn write_indent(out: &mut String<Alloc<'_>>, indent: u8, depth: usize) {
     }
 }
 
-fn write_float(x: f64, out: &mut String<Alloc<'_>>) {
+fn write_float(x: f64, out: &mut impl Output) {
     if x.is_nan() {
         out.push_str("nan");
     } else if x.is_infinite() {
@@ -516,13 +603,13 @@ fn write_float(x: f64, out: &mut String<Alloc<'_>>) {
     }
 }
 
-fn write_bytes(bytes: &[u8], out: &mut String<Alloc<'_>>) {
+fn write_bytes(bytes: &[u8], out: &mut impl Output) {
     out.push_str("0x[");
-    blaze_hex::encode_append(bytes, out);
+    out.push_hex(bytes);
     out.push(']');
 }
 
-fn write_text_value(text: &str, out: &mut String<Alloc<'_>>) {
+fn write_text_value(text: &str, out: &mut impl Output) {
     if is_bare_value(text) {
         out.push_str(text);
     } else {
@@ -530,7 +617,7 @@ fn write_text_value(text: &str, out: &mut String<Alloc<'_>>) {
     }
 }
 
-fn write_key(key: &str, out: &mut String<Alloc<'_>>) {
+fn write_key(key: &str, out: &mut impl Output) {
     if is_bare_key(key) {
         out.push_str(key);
     } else {
@@ -538,7 +625,7 @@ fn write_key(key: &str, out: &mut String<Alloc<'_>>) {
     }
 }
 
-fn write_quoted(text: &str, out: &mut String<Alloc<'_>>) {
+fn write_quoted(text: &str, out: &mut impl Output) {
     out.push('"');
     let bytes = text.as_bytes();
     let mut run = 0usize;

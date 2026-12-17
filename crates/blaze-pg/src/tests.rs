@@ -454,7 +454,7 @@ fn pbkdf2_is_rfc_7914() {
 fn scram_is_rfc_7677() {
     let nonce = b"rOprNGfwEbeRWgbNEkqO";
     let mut first = Vec::new();
-    scram::client_first(b"user", nonce, &mut first);
+    assert_eq!(scram::client_first(b"user", nonce, &mut first), Ok(()));
     assert_eq!(first, b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
     let server_first =
         b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
@@ -474,6 +474,13 @@ fn scram_is_rfc_7677() {
         Err(AuthError::Signature)
     );
     assert_eq!(scram::server_final(b"e=invalid-proof", &signature), Err(AuthError::ServerRefused));
+}
+
+#[test]
+fn scram_escapes_user_bytes_after_existing_output() {
+    let mut first = b"prefix".to_vec();
+    assert_eq!(scram::client_first(b"=,a", b"xyz", &mut first), Ok(()));
+    assert_eq!(first, b"prefixn,,n==3D=2Ca,r=xyz");
 }
 
 #[test]
@@ -582,6 +589,13 @@ fn codecs_refuse_by_name() {
             got: Storage::Text
         })
     );
+    assert!(out.is_empty());
+    out.push(42);
+    assert_eq!(
+        codec::encode_array(Storage::Text, &[ValueRef::Text("a"), ValueRef::Text("b\0")], &mut out),
+        Err(EncodeError::TextHasNul { at: 1 })
+    );
+    assert_eq!(out, [42]);
     let header = |dimensions: i32, flag: i32, oid: u32, bound: i32| {
         let mut bytes = Vec::new();
         for word in [dimensions, flag, i32::from_ne_bytes(oid.to_ne_bytes()), 1, bound] {

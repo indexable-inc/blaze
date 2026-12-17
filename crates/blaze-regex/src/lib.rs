@@ -46,7 +46,7 @@ extern crate std;
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, Erased, String, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, cap, replace_linear};
 
 mod nfa;
 pub mod parse;
@@ -334,13 +334,14 @@ pub(crate) enum RegexPlant {
 pub struct Regex<A: Allocator> {
     nfa: Nfa<A>,
     named_captures: cap::Vec<NamedCapture>,
-    capture_names: String<A>,
+    capture_names: cap::String,
 }
 
 impl<A: Allocator> Drop for Regex<A> {
     fn drop(&mut self) {
-        replace_linear(&mut self.named_captures, cap::Vec::new())
-            .drop_with_fn(self.capture_names.allocator(), drop);
+        let erased = Erased::new(&self.nfa.storage);
+        replace_linear(&mut self.named_captures, cap::Vec::new()).drop_with(erased.handle());
+        replace_linear(&mut self.capture_names, cap::String::new()).drop_with(erased.handle());
     }
 }
 
@@ -398,7 +399,7 @@ impl<A: Allocator> Regex<A> {
                 nfa,
                 named_captures: cap::Vec::try_from_slice(ast.named_captures.as_slice())
                     .map_err(RegexError::alloc)?,
-                capture_names: ast.capture_names,
+                capture_names: replace_linear(&mut ast.capture_names, cap::String::new()),
             })
         }
     }
@@ -492,15 +493,14 @@ impl<A: Allocator> Regex<A> {
 
     /// Find all non-overlapping leftmost-first matches in `text`.
     /// The scan shares the smaller of `max_steps` and `32 * (text.len() + 1) * state_count`.
-    pub fn find_all<S: Allocator + Copy>(
+    pub fn find_all(
         &self,
         text: &str,
         max_steps: usize,
-        alloc: S,
-    ) -> Result<Vec<Match, S>, RegexError> {
+    ) -> Result<cap::Vec<Match>, RegexError> using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
-        let mut out = Vec::new_in(alloc);
+        let mut out = LinearGuard::new(cap::Vec::<Match>::new(), move |v| v.drop_with(alloc));
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
 
@@ -520,7 +520,7 @@ impl<A: Allocator> Regex<A> {
                 break;
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Find the leftmost-first match and all capturing group spans in `text`.
@@ -560,19 +560,20 @@ impl<A: Allocator> Regex<A> {
     ///
     /// Supports capture-group expansion in `replacement`: `$0`, `$N`, `${N}`, and `$$` (literal
     /// `$`). An unescaped `$` not followed by digits, `{digits}`, or `$` is emitted literally.
-    pub fn replace_all<S: Allocator + Copy>(
+    pub fn replace_all(
         &self,
         text: &str,
         replacement: &str,
         max_steps: usize,
-        alloc: S,
-    ) -> Result<String<S>, RegexError> {
+    ) -> Result<cap::String, RegexError> using alloc: Alloc<'_> {
         let uses_captures = replacement.as_bytes().contains(&b'$');
         let slots = if uses_captures { self.nfa.num_slots() } else { 2 };
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), slots, alloc)?;
-        let mut out = String::try_with_capacity_in(text.len().min(INITIAL_ITEMS), alloc)
-            .map_err(RegexError::alloc)?;
+        let mut out = LinearGuard::new(
+            cap::String::try_with_capacity(text.len().min(INITIAL_ITEMS)).map_err(RegexError::alloc)?,
+            move |v| v.drop_with(alloc),
+        );
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
         let mut last_copied = 0usize;
@@ -610,20 +611,19 @@ impl<A: Allocator> Regex<A> {
         if let Some(tail) = text.get(last_copied..) {
             out.try_push_str(tail).map_err(RegexError::alloc)?;
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Split `text` on every non-overlapping match, returning borrowed slices of `text`.
     /// Uses the same shared step ceiling as [`Self::find_all`].
-    pub fn split<'t, S: Allocator + Copy>(
+    pub fn split<'t>(
         &self,
         text: &'t str,
         max_steps: usize,
-        alloc: S,
-    ) -> Result<Vec<&'t str, S>, RegexError> {
+    ) -> Result<cap::Vec<&'t str>, RegexError> using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
-        let mut out = Vec::new_in(alloc);
+        let mut out = LinearGuard::new(cap::Vec::<&'t str>::new(), move |v| v.drop_with(alloc));
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
         let mut last_end = 0usize;
@@ -648,7 +648,7 @@ impl<A: Allocator> Regex<A> {
         }
         let tail = text.get(last_end..).unwrap_or("");
         out.try_push(tail).map_err(|r| RegexError::alloc(r.why))?;
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -661,13 +661,13 @@ fn next_char_boundary(text: &str, pos: usize) -> Option<usize> {
 }
 
 /// Expand `$0`, `$N`, `${N}`, and `$$` in `replacement` using captured `slots`.
-fn expand_replacement<A: Allocator>(
+fn expand_replacement(
     text: &str,
     replacement: &str,
     slots: &[Option<usize>],
     num_groups: usize,
-    out: &mut String<A>,
-) -> Result<(), RegexError> {
+    out: &mut cap::String,
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     let bytes = replacement.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -749,13 +749,13 @@ fn expand_replacement<A: Allocator>(
     Ok(())
 }
 
-fn push_group_span<A: Allocator>(
+fn push_group_span(
     text: &str,
     slots: &[Option<usize>],
     num_groups: usize,
     group: usize,
-    out: &mut String<A>,
-) -> Result<(), RegexError> {
+    out: &mut cap::String,
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     if group >= num_groups {
         return Ok(());
     }

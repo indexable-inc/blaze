@@ -13,7 +13,6 @@
 
 #![blaze::sans_io]
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
@@ -203,20 +202,19 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
 ) -> Result<Rendered<B>, RenderError> {
     let params = checked.description.params.as_slice();
     let mut by_name = infer::NameIndex::new(alloc);
-    let initial = params.len().min(128);
-    let mut list_of = Vec::with_capacity_in(initial, alloc);
-    let mut numbers = Vec::with_capacity_in(initial, alloc);
     let mut lists: usize = 0;
     for (index, param) in params.iter().enumerate() {
-        // Inference emits each parameter once, in first-use order.
-        let _ = by_name.insert(param.name, false, index);
-        numbers.push(UNNUMBERED);
-        if param.list {
-            list_of.push(Some(lists));
+        // Count even missing lengths to report the full mismatch before rendering.
+        let list_len = if param.list {
+            let len = list_lens.get(lists).copied();
             lists = lists.saturating_add(1);
+            len
         } else {
-            list_of.push(None);
-        }
+            None
+        };
+        // Inference emits each parameter once, in first-use order.
+        let entry = ParamAt { index, list_len, number: UNNUMBERED };
+        let _ = by_name.insert(param.name, false, entry);
     }
     if lists != list_lens.len() {
         return Err(RenderError::ListLens { expected: lists, found: list_lens.len() });
@@ -224,9 +222,6 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     let mut writer = Writer {
         backend,
         by_name,
-        list_lens,
-        list_of: list_of.into_boxed_slice(),
-        numbers,
         text: Vec::new_in(alloc),
         slots: Vec::new_in(alloc),
         placeholders: 0,
@@ -237,9 +232,9 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     Ok(Rendered { text: writer.text, slots: writer.slots })
 }
 
-/// In `numbers`: the parameter has no placeholder yet.
+/// The parameter has no placeholder yet.
 const UNNUMBERED: u32 = 0;
-/// In `numbers`: a SQLite list parameter, written once.
+/// A SQLite list parameter, written once even when empty.
 const LIST_WRITTEN: u32 = u32::MAX;
 
 /// The base numbers are written in.
@@ -255,11 +250,12 @@ enum Membership {
     NotIn,
 }
 
-/// A parameter of the description: its index there, and that index as a [`Slot`] names it.
+/// Keep the binding state on the name's trie node, including zero-length lists.
 #[derive(Clone, Copy, Debug)]
 struct ParamAt {
     index: usize,
-    slot: u32,
+    list_len: Option<u32>,
+    number: u32,
 }
 
 /// A statement that does not type against its own schema while it is rendered: the checker
@@ -283,14 +279,9 @@ impl<B: Allocator> fmt::Write for Bytes<'_, B> {
     }
 }
 
-struct Writer<'c, 's, B: Allocator + Copy> {
+struct Writer<'s, B: Allocator + Copy> {
     backend: Backend,
-    by_name: infer::NameIndex<'s, usize, B>,
-    list_lens: &'c [u32],
-    /// Per parameter: its index in `list_lens`, or `None` for a scalar.
-    list_of: Box<[Option<usize>], B>,
-    /// Per parameter: its placeholder number, [`UNNUMBERED`] or [`LIST_WRITTEN`].
-    numbers: Vec<u32, B>,
+    by_name: infer::NameIndex<'s, ParamAt, B>,
     text: Vec<u8, B>,
     slots: Vec<Slot, B>,
     /// How many placeholders `slots` holds, as their numbers count.
@@ -300,7 +291,7 @@ struct Writer<'c, 's, B: Allocator + Copy> {
     depth: u32,
 }
 
-impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
+impl<'s, B: Allocator + Copy> Writer<'s, B> {
     fn put(&mut self, s: &str) {
         self.text.extend_from_slice(s.as_bytes());
     }
@@ -387,27 +378,32 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         Ok(self.placeholders)
     }
 
-    fn param_index(&self, name: &Name<'_>) -> Result<ParamAt, RenderError> {
-        let index = self.by_name.get(name.text, false).ok_or_else(|| {
+    fn param_index(&self, name: &Name<'_>) -> Result<(u32, ParamAt), RenderError> {
+        let entry = self.by_name.get(name.text, false).ok_or_else(|| {
             RenderError::NotInDescription { param: ParamName::new(name.text), span: name.span }
         })?;
-        let Ok(slot) = u32::try_from(index) else {
+        let Ok(slot) = u32::try_from(entry.index) else {
             return Err(RenderError::Inconsistent { span: name.span });
         };
-        Ok(ParamAt { index, slot })
+        Ok((slot, entry))
+    }
+
+    fn record_number(&mut self, name: &Name<'_>, number: u32) -> Result<(), RenderError> {
+        let entry = self.by_name.get_mut(name.text, false)
+            .ok_or(RenderError::Inconsistent { span: name.span })?;
+        entry.number = number;
+        Ok(())
     }
 
     fn param(&mut self, name: &Name<'_>) -> Result<(), RenderError> {
-        let ParamAt { index, slot } = self.param_index(name)?;
-        if self.list_of.get(index) != Some(&None) {
+        let (slot, entry) = self.param_index(name)?;
+        if entry.list_len.is_some() {
             return Err(RenderError::Inconsistent { span: name.span });
         }
-        let mut number = self.numbers.get(index).copied().unwrap_or(UNNUMBERED);
+        let mut number = entry.number;
         if number == UNNUMBERED {
             number = self.push_slot(Slot::Scalar { param: slot }, name)?;
-            if let Some(entry) = self.numbers.get_mut(index) {
-                *entry = number;
-            }
+            self.record_number(name, number)?;
         }
         self.placeholder(number);
         Ok(())
@@ -415,11 +411,11 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
 
     /// ` in $list` after its operand.
     fn list_param(&mut self, name: &Name<'_>, membership: Membership) -> Result<(), RenderError> {
-        let ParamAt { index, slot: param } = self.param_index(name)?;
-        let Some(&Some(ord)) = self.list_of.get(index) else {
+        let (param, entry) = self.param_index(name)?;
+        let Some(len) = entry.list_len else {
             return Err(RenderError::Inconsistent { span: name.span });
         };
-        let number = self.numbers.get(index).copied().unwrap_or(UNNUMBERED);
+        let number = entry.number;
         match self.backend {
             Backend::Sqlite => {
                 if number != UNNUMBERED {
@@ -428,13 +424,8 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                         span: name.span,
                     });
                 }
-                if let Some(entry) = self.numbers.get_mut(index) {
-                    *entry = LIST_WRITTEN;
-                }
-                let Some(&len) = self.list_lens.get(ord) else {
-                    return Err(RenderError::Inconsistent { span: name.span });
-                };
                 self.require_slots(len, name)?;
+                self.record_number(name, LIST_WRITTEN)?;
                 self.put(match membership {
                     Membership::In => " in (",
                     Membership::NotIn => " not in (",
@@ -455,9 +446,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 });
                 let number = if number == UNNUMBERED {
                     let number = self.push_slot(Slot::Array { param }, name)?;
-                    if let Some(entry) = self.numbers.get_mut(index) {
-                        *entry = number;
-                    }
+                    self.record_number(name, number)?;
                     number
                 } else {
                     number

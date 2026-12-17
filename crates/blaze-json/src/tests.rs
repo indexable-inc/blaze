@@ -6,12 +6,12 @@ use core::fmt;
 use std::{format, string::String as StdString, string::ToString, vec::Vec as StdVec};
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, String};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
     BytesAs, Duplicates, Error, Event, Expected, JsonPlant, KeyOrder, Limits, Reader, StreamError, StreamWhat, Style,
-    Unwritable, What, WriteOptions, Writer, line_col, read_in, to_string_in, write_into_planted,
+    Unwritable, What, WriteOptions, Writer, line_col, read_in, to_string_in, to_string_planted,
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -30,14 +30,20 @@ struct Run<A: core::alloc::Allocator> {
 }
 blaze_data::fields!(for<A> Run<A> { suite, timeout; ids });
 
-/// The `_in` forms: `from_slice`, `to_string` and `to_string_pretty` take `A::default()`, which
-/// no allocator but `Global` has, so they are the same calls with the allocator named here.
+/// Compare the capability writers with the explicit allocator entry point.
 #[test]
 fn typed_shortcuts_read_strictly_and_write() {
     use crate::{FromJsonError, from_slice_in, to_string_of_in};
 
     let read = |bytes: &[u8]| from_slice_in::<Run<Alloc<'static>>, Alloc<'static>>(bytes, Limits::SHIPPED, heap());
     let run = read(br#"{"suite": "unit", "timeout": 30}"#).unwrap();
+    let a = heap();
+    let compact = with alloc = a { crate::to_string(&run) }.unwrap();
+    let compact = LinearGuard::new(compact, |s: cap::String| s.drop_with(a));
+    let pretty = with alloc = a { crate::to_string_pretty(&run) }.unwrap();
+    let pretty = LinearGuard::new(pretty, |s: cap::String| s.drop_with(a));
+    assert_eq!(compact.as_str(), to_string_of_in(&run, WriteOptions::COMPACT, a).unwrap().as_str());
+    assert_eq!(pretty.as_str(), to_string_of_in(&run, WriteOptions::PRETTY, a).unwrap().as_str());
     assert_eq!((run.suite.as_str(), run.timeout, run.ids.is_none()), ("unit", 30, true));
     assert_eq!(to_string_of_in(&run, WriteOptions::COMPACT, heap()).unwrap().as_str(), r#"{"suite":"unit","timeout":30}"#);
     assert_eq!(
@@ -319,7 +325,16 @@ fn what_json_cannot_say_is_refused_by_path() {
     let mut v = value!(in heap(); {"a": [0, null]});
     v.get_mut("a").unwrap().as_list_mut().unwrap()[1] = Value::Bytes(blaze_own::Vec::from_slice_in(b"hi", heap()));
     let error = to_string_in(&v, WriteOptions::COMPACT, heap()).unwrap_err();
-    assert_eq!((error.path.as_str(), error.what), ("a[1]", Unwritable::Bytes));
+    assert_eq!((error.path(), error.what), ("a[1]", Unwritable::Bytes));
+    let a = heap();
+    let result = with alloc = a { crate::to_string(&v) };
+    match result {
+        Err(error) => assert_eq!((error.path(), error.what), ("a[1]", Unwritable::Bytes)),
+        Ok(text) => {
+            text.drop_with(a);
+            panic!("typed writer accepted bytes without an encoding");
+        }
+    }
     let base64 = WriteOptions { bytes: BytesAs::Base64(blaze_base64::STANDARD), ..WriteOptions::COMPACT };
     assert_eq!(to_string_in(&v, base64, heap()).unwrap().as_str(), r#"{"a":[0,"aGk="]}"#);
     let nan = value!(in heap(); {"x y": f64::NAN});
@@ -396,8 +411,10 @@ fn draw_value(tape: &Tape, depth: u32) -> V {
 
 /// `value` as JSON in `options`, through the planted writer.
 fn written(value: &V, options: WriteOptions, plant: impl Planted<JsonPlant>) -> Result<StdString, Broken<TripBroken>> {
-    let mut out = String::new_in(heap());
-    write_into_planted(value, &mut out, options, plant).map_err(|e| Broken::Harness(e.to_string()))?;
+    let a = heap();
+    let out = with alloc = a { to_string_planted(value, options, plant) }
+        .map_err(|e| Broken::Harness(e.to_string()))?;
+    let out = LinearGuard::new(out, |s: cap::String| s.drop_with(a));
     Ok(out.as_str().to_string())
 }
 

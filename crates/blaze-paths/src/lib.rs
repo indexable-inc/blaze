@@ -32,12 +32,27 @@ impl ConstPath {
     ///
     /// Panics at compile time if `raw` is empty, exceeds [`MAX_LEN`], starts/ends with `/`,
     /// contains `//`, `\0`, `\`, a `.`/`..` segment or a drive-prefixed segment.
+    /// Use [`Self::try_new`] for runtime input.
     pub const fn new(raw: &str) -> Self {
+        match Self::try_new(raw) {
+            Ok(path) => path,
+            Err(why) => panic!("{}", why.message()),
+        }
+    }
+
+    /// Validates a relative path and reports why it cannot be represented.
+    pub const fn try_new(raw: &str) -> Result<Self, ConstPathError> {
         let bytes = raw.as_bytes();
-        assert!(!bytes.is_empty(), "ConstPath cannot be empty");
-        assert!(bytes.len() <= MAX_LEN, "ConstPath exceeds MAX_LEN");
-        validate_relative_bytes(bytes);
-        Self::from_valid(bytes)
+        if bytes.is_empty() {
+            return Err(ConstPathError::Empty);
+        }
+        if bytes.len() > MAX_LEN {
+            return Err(ConstPathError::TooLong);
+        }
+        match validate_relative_bytes(bytes) {
+            Ok(()) => Ok(Self::from_valid(bytes)),
+            Err(why) => Err(why),
+        }
     }
 
     // Constructors bound the byte length. A parent is a prefix of the same bytes.
@@ -58,19 +73,44 @@ impl ConstPath {
     /// Joins a validated relative sub-path `seg` onto `self` with `/` at compile time.
     ///
     /// Panics for an invalid segment or if the joined path exceeds [`MAX_LEN`].
+    /// Use [`Self::try_join`] for runtime input.
     pub const fn join(&self, seg: &str) -> Self {
+        match self.try_join(seg) {
+            Ok(path) => path,
+            Err(why) => {
+                let message = if matches!(why, ConstPathError::Empty) {
+                    "ConstPath::join segment cannot be empty"
+                } else if matches!(why, ConstPathError::TooLong) {
+                    "ConstPath::join exceeds MAX_LEN"
+                } else {
+                    why.message()
+                };
+                panic!("{}", message)
+            }
+        }
+    }
+
+    /// Appends a relative sub-path if it is valid and the result fits.
+    pub const fn try_join(&self, seg: &str) -> Result<Self, ConstPathError> {
         let rhs = seg.as_bytes();
-        assert!(!rhs.is_empty(), "ConstPath::join segment cannot be empty");
+        if rhs.is_empty() {
+            return Err(ConstPathError::Empty);
+        }
         // Reserve one byte for the separator before scanning or adding the suffix.
-        assert!(rhs.len() < MAX_LEN - self.len, "ConstPath::join exceeds MAX_LEN");
-        validate_relative_bytes(rhs);
+        if rhs.len() >= MAX_LEN - self.len {
+            return Err(ConstPathError::TooLong);
+        }
+        if let Err(why) = validate_relative_bytes(rhs) {
+            return Err(why);
+        }
         let new_len = self.len + 1 + rhs.len();
         let mut buf = self.buf;
-        if let Some((separator, tail)) = buf.split_at_mut(self.len).1.split_first_mut() {
-            *separator = b'/';
-            Self::copy_prefix(tail, rhs);
-        }
-        Self { buf, len: new_len }
+        let Some((separator, tail)) = buf.split_at_mut(self.len).1.split_first_mut() else {
+            return Err(ConstPathError::TooLong);
+        };
+        *separator = b'/';
+        Self::copy_prefix(tail, rhs);
+        Ok(Self { buf, len: new_len })
     }
 
     /// Returns the parent [`ConstPath`], or `None` if `self` has a single segment.
@@ -127,32 +167,73 @@ impl ConstPath {
     }
 }
 
-const fn validate_relative_bytes(bytes: &[u8]) {
-    assert!(!matches!(bytes, [b'/', ..]), "ConstPath must be relative (no leading `/`)");
-    assert!(!matches!(bytes, [.., b'/']), "ConstPath must not end with `/`");
+/// Reason a relative path cannot be stored in [`ConstPath`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstPathError {
+    Empty,
+    TooLong,
+    Absolute,
+    TrailingSlash,
+    Nul,
+    Backslash,
+    EmptySegment,
+    Current,
+    Parent,
+    Drive,
+}
+
+impl ConstPathError {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "ConstPath cannot be empty",
+            Self::TooLong => "ConstPath exceeds MAX_LEN",
+            Self::Absolute => "ConstPath must be relative (no leading `/`)",
+            Self::TrailingSlash => "ConstPath must not end with `/`",
+            Self::Nul => "ConstPath cannot contain NUL",
+            Self::Backslash => "ConstPath must use POSIX `/` separators",
+            Self::EmptySegment => "ConstPath cannot contain empty `//` segment",
+            Self::Current => "ConstPath cannot contain `.` segment",
+            Self::Parent => "ConstPath cannot contain `..` segment",
+            Self::Drive => "ConstPath cannot contain a drive prefix",
+        }
+    }
+}
+
+const fn validate_relative_bytes(bytes: &[u8]) -> Result<(), ConstPathError> {
+    if matches!(bytes, [b'/', ..]) {
+        return Err(ConstPathError::Absolute);
+    }
+    if matches!(bytes, [.., b'/']) {
+        return Err(ConstPathError::TrailingSlash);
+    }
     let mut segment = bytes;
     let mut rest = bytes;
     loop {
         if let Some((&byte, tail)) = rest.split_first() {
-            assert!(byte != 0, "ConstPath cannot contain NUL");
-            assert!(byte != b'\\', "ConstPath must use POSIX `/` separators");
+            if byte == 0 {
+                return Err(ConstPathError::Nul);
+            }
+            if byte == b'\\' {
+                return Err(ConstPathError::Backslash);
+            }
             if byte != b'/' {
                 rest = tail;
                 continue;
             }
         }
         let part = segment.split_at(segment.len() - rest.len()).0;
-        assert!(!part.is_empty(), "ConstPath cannot contain empty `//` segment");
-        assert!(!matches!(part, [b'.']), "ConstPath cannot contain `.` segment");
-        assert!(!matches!(part, [b'.', b'.']), "ConstPath cannot contain `..` segment");
-        assert!(
-            !matches!(part, [drive, b':', ..] if drive.is_ascii_alphabetic()),
-            "ConstPath cannot contain a drive prefix"
-        );
+        match part {
+            [] => return Err(ConstPathError::EmptySegment),
+            [b'.'] => return Err(ConstPathError::Current),
+            [b'.', b'.'] => return Err(ConstPathError::Parent),
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => return Err(ConstPathError::Drive),
+            _ => {}
+        }
         let Some((_, tail)) = rest.split_first() else { break };
         segment = tail;
         rest = tail;
     }
+    Ok(())
 }
 
 impl Deref for ConstPath {
@@ -477,6 +558,33 @@ mod tests {
         assert_eq!(ROOT_PATH.parent(), None);
         assert_eq!(home::BUILD_SCRIPT_MODULES, ".blaze/build-script/modules");
         assert_eq!(home::CACHE_BUNDLE_NATIVE, ".blaze/cache/bundle-native");
+    }
+
+    #[test]
+    fn relative_validation_reports_the_rejected_component() {
+        assert_eq!(ConstPath::try_new(""), Err(ConstPathError::Empty));
+        assert_eq!(ROOT_PATH.try_join(""), Err(ConstPathError::Empty));
+        assert_eq!(ConstPath::try_new("/x"), Err(ConstPathError::Absolute));
+        assert_eq!(ConstPath::try_new("x/"), Err(ConstPathError::TrailingSlash));
+        assert_eq!(ConstPath::try_new("x//y"), Err(ConstPathError::EmptySegment));
+        assert_eq!(ConstPath::try_new("x/./y"), Err(ConstPathError::Current));
+        assert_eq!(ROOT_PATH.try_join("x/.."), Err(ConstPathError::Parent));
+        assert_eq!(ROOT_PATH.try_join("x/d:y"), Err(ConstPathError::Drive));
+        assert_eq!(ROOT_PATH.try_join("x\\y"), Err(ConstPathError::Backslash));
+        assert_eq!(ROOT_PATH.try_join("x\0y"), Err(ConstPathError::Nul));
+        assert_eq!(ConstPath::new("x").try_join("..hidden"), Ok(ConstPath::new("x/..hidden")));
+    }
+
+    #[test]
+    fn relative_path_length_includes_the_join_separator() {
+        let bytes = [b'a'; MAX_LEN + 1];
+        let text = core::str::from_utf8(&bytes).expect("ASCII");
+        assert_eq!(ConstPath::try_new(text), Err(ConstPathError::TooLong));
+        let full = ConstPath::try_new(text.split_at(MAX_LEN).0).expect("exact fit");
+        assert_eq!(full.try_join("b"), Err(ConstPathError::TooLong));
+        let suffix = text.split_at(MAX_LEN - ROOT_PATH.len() - 1).0;
+        assert_eq!(ROOT_PATH.try_join(suffix).map(|p| p.len()), Ok(MAX_LEN));
+        assert_eq!(ROOT_PATH.try_join(text.split_at(suffix.len() + 1).0), Err(ConstPathError::TooLong));
     }
 
     #[test]

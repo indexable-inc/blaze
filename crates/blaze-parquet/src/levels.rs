@@ -62,7 +62,7 @@ pub(crate) fn try_encode<A: Allocator>(
     if width == 0 {
         // Every value is 0: one repeated run of no value bytes says so.
         if n > 0 {
-            varint(out, n.widen_to::<u64>() << 1);
+            varint(out, n.widen_to::<u64>() << 1)?;
         }
         return Ok(());
     }
@@ -88,8 +88,10 @@ pub(crate) fn try_encode<A: Allocator>(
 }
 
 fn repeat<A: Allocator>(out: &mut Vec<u8, A>, value: u32, count: usize, width: u8) -> Result<(), Refused> {
-    varint(out, count.widen_to::<u64>() << 1);
-    out.extend_from_slice(value.to_le_bytes().get(..groups_of_eight(usize::from(width))).ok_or(Refused)?);
+    varint(out, count.widen_to::<u64>() << 1)?;
+    if out.try_extend_from_slice(value.to_le_bytes().get(..groups_of_eight(usize::from(width))).ok_or(Refused)?).is_err() {
+        return Err(Refused);
+    }
     Ok(())
 }
 
@@ -105,7 +107,7 @@ fn pack<A: Allocator>(
     while start < to {
         let len = (to - start).min(GROUPS * 8);
         let groups = groups_of_eight(len);
-        varint(out, (groups.widen_to::<u64>() << 1) | 1);
+        varint(out, (groups.widen_to::<u64>() << 1) | 1)?;
         // `groups * 8 * width` bits are whole bytes: the fill packs as zeros.
         pack_values(groups * 8, width, out, |j| if j < len { value(start + j).map(u64::from) } else { Ok(0) })?;
         start += len;

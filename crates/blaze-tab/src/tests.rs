@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, Int as _, LinearGuard, String, Vec, cap, format_in};
+use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec, cap, format_in};
 
 use crate::{
     Duplicates, Expected, FromTabError, KeyOrder, Limits, ReadError, Style, TableMode, What, WriteError, WriteOptions,
@@ -35,6 +35,13 @@ fn refuse(bytes: &[u8]) -> ReadError<Alloc<'static>> {
 
 fn round_trip(v: &V) -> String<Alloc<'static>> {
     let text = write(v, heap()).expect("compact write failed");
+    let alloc = heap();
+    let mut appended = LinearGuard::new(cap::String::new(), move |text| text.drop_with(alloc));
+    with alloc = alloc {
+        appended.push_str("prefix:");
+        crate::write_into(v, &mut appended, WriteOptions::COMPACT).expect("cap append failed");
+    };
+    assert_eq!(appended.as_str().strip_prefix("prefix:"), Some(text.as_str()));
     let back = read(text.as_bytes(), Limits::SHIPPED, heap()).expect("compact read-back failed");
     assert_eq!(&back, v, "compact round-trip mismatch; text:\n{}", text.as_str());
 
@@ -329,9 +336,21 @@ fn typed_api_round_trip_and_strict_errors() {
     };
 
     let compact = write_typed(list.as_slice(), a).unwrap();
-    let pretty = write_typed_pretty(list.as_slice(), a).unwrap();
+    let pretty = LinearGuard::new(
+        with alloc = a { write_typed_pretty(list.as_slice()).unwrap() },
+        move |text| text.drop_with(a),
+    );
     assert!(compact.as_str().starts_with("[["));
     assert!(pretty.as_str().contains('\n'));
+    let shallow = WriteOptions { most_depth: 1, ..WriteOptions::COMPACT };
+    let depth_result = with alloc = a { crate::write_typed_with(list.as_slice(), shallow) };
+    match depth_result {
+        Err(err) => assert_eq!(err.what, WriteWhat::TooDeep { most: 1 }),
+        Ok(text) => {
+            text.drop_with(a);
+            panic!("typed writer exceeded the depth limit");
+        }
+    }
 
     let back: Vec<Diagnostic<Alloc<'static>>, Alloc<'static>> =
         read_typed(compact.as_bytes(), Limits::SHIPPED, a).unwrap();
@@ -396,6 +415,9 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     let dup_col = refuse(b"{tbl: [[a b a]; [1 2 3]]}");
     assert_eq!(dup_col.what, What::DuplicateColumn);
     assert_eq!(dup_col.path.as_str(), "tbl.a");
+    let nested = refuse(r#"{tbl:[[first next];[[["é"];[1]] {a:1 a:2}]]}"#.as_bytes());
+    assert_eq!(nested.what, What::DuplicateKey);
+    assert_eq!(nested.path.as_str(), "tbl[0].next.a");
     assert_eq!(refuse(br#"[[a "\u0061"]; [1 2]]"#).what, What::DuplicateColumn);
 
     // Empty table header
@@ -481,7 +503,7 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
     assert_eq!(err.path.as_str(), "rows[0]");
     let options = WriteOptions { most_depth: 2, ..WriteOptions::COMPACT };
     let err = write_with(&parse(table), options, a).unwrap_err();
-    assert_eq!(err.path.as_str(), "rows[0]");
+    assert_eq!(err.path(), "rows[0]");
 
     // 129 nested lists exceeds shipped MOST_DEPTH (128).
     let mut deep_129 = String::new_in(a);
@@ -510,7 +532,7 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
     let w_err: WriteError<Alloc<'static>> =
         write_with(&v, WriteOptions { most_depth: 5, ..WriteOptions::COMPACT }, a).unwrap_err();
     assert_eq!(w_err.what, WriteWhat::TooDeep { most: 5 });
-    assert_eq!(w_err.path.as_str(), "[0][0][0][0][0]");
+    assert_eq!(w_err.path(), "[0][0][0][0][0]");
 
     // Writer succeeds at 400 levels without stack overflow.
     let written = write_with(&v, WriteOptions { most_depth: depth, ..WriteOptions::COMPACT }, a).unwrap();

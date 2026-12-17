@@ -137,6 +137,8 @@ fn storage_name(storage: Storage) -> &'static str {
 /// Why a value cannot be bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeError {
+    /// The output buffer cannot grow by the length word and payload.
+    OutputCapacity { additional: usize },
     /// Its bytes are longer than a message may be.
     TooLong { len: usize },
     /// A text holds a NUL at this byte, which Postgres text cannot hold.
@@ -148,6 +150,9 @@ pub enum EncodeError {
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            EncodeError::OutputCapacity { additional } => {
+                write!(f, "cannot reserve {additional} bytes for a binary value")
+            }
             EncodeError::TooLong { len } => {
                 write!(f, "its {len} bytes are more than a message holds ({MESSAGE_MOST})")
             }
@@ -290,8 +295,9 @@ fn body<'v>(
     }))
 }
 
-/// Writes `len` as a value's `int32` length, refusing one past [`MESSAGE_MOST`].
-fn put_len<A: Allocator>(out: &mut Vec<u8, A>, len: usize) -> Result<(), EncodeError> {
+/// Reserve the whole field before writing its length (-1 for a null).
+fn put_len<A: Allocator>(out: &mut Vec<u8, A>, size: Option<usize>) -> Result<(), EncodeError> {
+    let len = size.unwrap_or(0);
     if len > MESSAGE_MOST {
         return Err(EncodeError::TooLong { len });
     }
@@ -299,21 +305,22 @@ fn put_len<A: Allocator>(out: &mut Vec<u8, A>, len: usize) -> Result<(), EncodeE
     let Ok(field) = i32::try_from(len) else {
         return Err(EncodeError::TooLong { len });
     };
-    put_i32(out, field);
+    let additional = INT32_BYTES + len;
+    out.try_reserve(additional).map_err(|_| EncodeError::OutputCapacity { additional })?;
+    put_i32(out, if size.is_some() { field } else { -1 });
     Ok(())
 }
 
 /// Writes `value` as a bind parameter or a column: its `int32` length (-1 for null), then its
 /// binary bytes.
 #[blaze::pure]
-#[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn encode<A: Allocator>(value: ValueRef<'_>, out: &mut Vec<u8, A>) -> Result<(), EncodeError> {
     let mut scratch = [0u8; WIDE];
     match body(&value, &mut scratch)? {
-        None => put_i32(out, -1),
+        None => put_len(out, None)?,
         Some(bytes) => {
-            put_len(out, bytes.len())?;
+            put_len(out, Some(bytes.len()))?;
             out.extend_from_slice(bytes);
         }
     }
@@ -343,7 +350,6 @@ pub(crate) fn array_len(items: &[ValueRef<'_>]) -> usize {
 /// Writes a one-dimensional array of `storage` holding `items` (nulls allowed), with its
 /// `int32` length first, as a bind parameter.
 #[blaze::pure]
-#[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn encode_array<A: Allocator>(
     storage: Storage,
@@ -351,12 +357,12 @@ pub fn encode_array<A: Allocator>(
     out: &mut Vec<u8, A>,
 ) -> Result<(), EncodeError> {
     let len = array_len(items);
-    put_len(out, len)?;
-    let has_null = items.iter().any(|it| matches!(it, ValueRef::Null));
-    // At most `MESSAGE_MOST / INT32_BYTES`, checked above, so this refuses nothing more.
     let Ok(count) = i32::try_from(items.len()) else {
         return Err(EncodeError::TooLong { len });
     };
+    let mark = out.len();
+    put_len(out, Some(len))?;
+    let has_null = items.iter().any(|it| matches!(it, ValueRef::Null));
     put_i32(out, i32::from(!items.is_empty()));
     put_i32(out, i32::from(has_null));
     put_u32(out, scalar_oid(storage));
@@ -367,9 +373,13 @@ pub fn encode_array<A: Allocator>(
     for (index, item) in items.iter().enumerate() {
         // A null is an element of any array.
         if let Some(got) = item.storage().filter(|got| *got != storage) {
+            out.truncate(mark);
             return Err(EncodeError::ElementStorage { index, expected: storage, got });
         }
-        encode(*item, out)?;
+        if let Err(error) = encode(*item, out) {
+            out.truncate(mark);
+            return Err(error);
+        }
     }
     Ok(())
 }

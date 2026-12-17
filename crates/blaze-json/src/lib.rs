@@ -55,7 +55,7 @@ pub use tree::read_in;
 pub use typed::{FromJsonError, from_slice, from_slice_in, to_string, to_string_of_in, to_string_pretty};
 pub use write::{
     BytesAs, KeyOrder, Style, StreamError, StreamWhat, Unwritable, WriteError, WriteOptions, Writer, to_string_in,
-    write_into, write_into_planted,
+    to_string_planted, write_into,
 };
 
 /// What to do with a key an object already has.

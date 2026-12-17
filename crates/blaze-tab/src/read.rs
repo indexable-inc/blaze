@@ -5,8 +5,10 @@
 //! no unchecked index or stop macro is used, and every error reports byte offset, `line:col`,
 //! and structural path.
 
+use core::ops::Range;
+
 use blaze_data::{Build, Int, Step, Value};
-use blaze_own::{Alloc, BTreeMap, LinearGuard, String, Vec, btree::Entry, cap, replace_linear};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap, replace_linear};
 
 use crate::{
     Duplicates, Expected, Limits, ReadError, What, append_path_step, is_bare_key_cont, is_bare_start, is_bare_value_cont,
@@ -14,17 +16,18 @@ use crate::{
 };
 
 /// Open container frame on the parser's explicit stack.
-enum Frame<'a> {
+enum Frame {
     List {
         next_index: usize,
         need_sep: bool,
     },
     Map {
-        active_key: Option<String<Alloc<'a>>>,
+        active_key: Option<Range<usize>>,
         need_sep: bool,
     },
     Table {
-        cols: core::ops::Range<usize>,
+        cols: Range<usize>,
+        names_start: usize,
         row_index: usize,
         need_sep: bool,
     },
@@ -45,9 +48,11 @@ struct Parser<'t, 'a> {
     at: usize,
     limits: Limits,
     alloc: Alloc<'a>,
-    frames: cap::Vec<Frame<'a>>,
-    // Each open table owns a range. Closing it releases the last range for reuse.
-    headers: cap::Vec<String<Alloc<'a>>>,
+    frames: cap::Vec<Frame>,
+    // Map keys and table headers nest in parse order. Each boundary is the
+    // length of a complete UTF-8 string, so popping a frame can reuse the tail.
+    names: cap::String,
+    headers: cap::Vec<Range<usize>>,
     build: Build<Alloc<'a>, Alloc<'a>>,
     done: bool,
     copied_key_bytes: usize,
@@ -56,10 +61,9 @@ struct Parser<'t, 'a> {
 impl Drop for Parser<'_, '_> {
     fn drop(&mut self) {
         let alloc = self.alloc;
-        let _headers = LinearGuard::new(replace_linear(&mut self.headers, cap::Vec::new()), move |headers| {
-            headers.drop_with_fn(&alloc, drop)
-        });
-        replace_linear(&mut self.frames, cap::Vec::new()).drop_with_fn(&alloc, drop);
+        replace_linear(&mut self.names, cap::String::new()).drop_with(alloc);
+        replace_linear(&mut self.headers, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.frames, cap::Vec::new()).drop_with(alloc);
     }
 }
 
@@ -93,6 +97,7 @@ pub fn read<'a>(bytes: &[u8], limits: Limits, alloc: Alloc<'a>) -> Result<Value<
         limits,
         alloc,
         frames: cap::Vec::new(),
+        names: cap::String::new(),
         headers: cap::Vec::new(),
         build: Build::new_in(alloc, alloc),
         done: false,
@@ -125,14 +130,16 @@ impl<'t, 'a> Parser<'t, 'a> {
                     append_path_step(&mut out, Step::Index(*next_index));
                 }
                 Some(Frame::Map { active_key: Some(key), .. }) => {
-                    append_path_step(&mut out, Step::Key(key.as_str()));
+                    if let Some(name) = self.names.as_str().get(key.clone()) {
+                        append_path_step(&mut out, Step::Key(name));
+                    }
                 }
                 Some(Frame::Map { active_key: None, .. }) => {}
                 Some(Frame::Table { cols, row_index, .. }) => {
                     append_path_step(&mut out, Step::Index(*row_index));
                     if let Some(Frame::TableRow { col_index, .. }) = self.frames.get(i + 1) {
-                        if let Some(col_name) = self.headers.get(cols.clone()).and_then(|names| names.get(*col_index)) {
-                            append_path_step(&mut out, Step::Key(col_name.as_str()));
+                        if let Some(col_name) = self.column_name(cols.clone(), *col_index) {
+                            append_path_step(&mut out, Step::Key(col_name));
                         }
                         i += 1;
                     }
@@ -223,7 +230,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                 *need_sep = true;
             }
             Some(Frame::Map { active_key, need_sep }) => {
-                *active_key = None;
+                if let Some(range) = active_key.take() {
+                    self.names.truncate(range.start);
+                }
                 *need_sep = true;
             }
             Some(Frame::TableRow { col_index, need_sep }) => {
@@ -282,32 +291,32 @@ impl<'t, 'a> Parser<'t, 'a> {
                                 return Err(self.unexpected(self.at, Expected::Colon));
                             }
                             self.at += 1;
+                            let start = self.names.len();
+                            with alloc = self.alloc { self.names.push_str(key.as_str()) };
+                            if let Some(Frame::Map { active_key, .. }) = self.frames.last_mut() {
+                                *active_key = Some(start..self.names.len());
+                            }
                             match self.limits.duplicates {
                                 Duplicates::Refuse => {
-                                    let key_copy = String::from_str_in(key.as_str(), self.alloc);
-                                    if self.build.key(key_copy).is_err() {
-                                        return Err(self.err_with_key(key_at, key.as_str(), What::DuplicateKey));
+                                    if self.build.key(key).is_err() {
+                                        return Err(self.err(key_at, What::DuplicateKey));
                                     }
                                 }
-                                Duplicates::LastWins => {
-                                    let key_copy = String::from_str_in(key.as_str(), self.alloc);
-                                    self.build.key_last_wins(key_copy);
-                                }
-                            }
-                            if let Some(Frame::Map { active_key, .. }) = self.frames.last_mut() {
-                                *active_key = Some(key);
+                                Duplicates::LastWins => self.build.key_last_wins(key),
                             }
                             self.skip_ws_and_comments();
                             self.parse_value(Expected::Value)?;
                         }
                     }
                 }
-                Some(Frame::Table { cols, need_sep, .. }) => {
+                Some(Frame::Table { cols, names_start, need_sep, .. }) => {
                     let start = cols.start;
+                    let names_start = *names_start;
                     let need_sep = *need_sep;
                     match self.container_sep(b']', need_sep, Expected::SeparatorOrEndTable)? {
                         SepResult::Close => {
                             self.headers.truncate(start);
+                            self.names.truncate(names_start);
                             self.at += 1;
                             self.build.end();
                             drop(self.frames.pop());
@@ -394,6 +403,11 @@ impl<'t, 'a> Parser<'t, 'a> {
         Ok((*row_index, cols.len()))
     }
 
+    fn column_name(&self, cols: Range<usize>, index: usize) -> Option<&str> {
+        let range = self.headers.get(cols)?.get(index)?;
+        self.names.as_str().get(range.clone())
+    }
+
     // A single long header can otherwise be duplicated once per tiny cell.
     // Charge only present cells, across all tables, before allocating the key.
     fn copy_table_col(&mut self, index: usize) -> Result<String<Alloc<'a>>, ReadError<Alloc<'a>>> {
@@ -401,7 +415,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         let Some(Frame::Table { cols, .. }) = self.frames.get(idx) else {
             return Err(self.unexpected(self.at, Expected::RowOrEndTable));
         };
-        let Some(key) = self.headers.get(cols.clone()).and_then(|names| names.get(index)) else {
+        let Some(key) = self.column_name(cols.clone(), index) else {
             return Err(self.unexpected(self.at, Expected::ColumnName));
         };
         let most = Limits::copied_key_budget(self.text.len());
@@ -409,8 +423,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         if len > most {
             return Err(self.err(self.at, What::TooLarge { len, most }));
         }
+        let owned = String::from_str_in(key, self.alloc);
         self.copied_key_bytes = len;
-        Ok(String::from_str_in(key.as_str(), self.alloc))
+        Ok(owned)
     }
 
     /// Returns `true` and advances past `_` if the cursor stands at the exact absent sentinel `_`.
@@ -593,8 +608,10 @@ impl<'t, 'a> Parser<'t, 'a> {
             return Err(self.err(outer_at, What::TooDeep { most: self.limits.most_depth }));
         }
         self.at = inner_lbracket + 1;
-        let mut positions = BTreeMap::new_in(self.alloc);
+        let alloc = self.alloc;
+        let mut seen = LinearGuard::new(cap::BTreeSet::new(), move |set| set.drop_with(alloc));
         let start = self.headers.len();
+        let names_start = self.names.len();
         let mut need_sep = false;
 
         loop {
@@ -606,22 +623,22 @@ impl<'t, 'a> Parser<'t, 'a> {
                 SepResult::Continue => {
                     let col_at = self.at;
                     let col = self.parse_key(Expected::ColumnName)?;
-                    let index = positions.len();
-                    match positions.entry(col) {
-                        Entry::Occupied(entry) => {
-                            return Err(self.err_with_key(col_at, entry.key().as_str(), What::DuplicateColumn));
-                        }
-                        Entry::Vacant(entry) => {
-                            entry.insert(index);
-                            with alloc = self.alloc { self.headers.push(String::new_in(self.alloc)) };
-                        }
+                    let offset = self.names.len();
+                    with alloc = alloc { self.names.push_str(col.as_str()) };
+                    let inserted = with alloc = alloc { seen.insert(col) };
+                    if !inserted {
+                        let name = self.names.as_str().get(offset..).ok_or_else(|| self.err(col_at, What::Utf8))?;
+                        return Err(self.err_with_key(col_at, name, What::DuplicateColumn));
                     }
+                    with alloc = alloc {
+                        self.headers.push(offset..self.names.len());
+                    };
                     need_sep = true;
                 }
             }
         }
 
-        if positions.is_empty() {
+        if seen.is_empty() {
             return Err(self.err(inner_lbracket, What::EmptyTableHeader));
         }
 
@@ -631,16 +648,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         self.at += 1;
 
-        // Move the decoded names into header order without copying their bytes.
         let cols = start..self.headers.len();
-        for (name, index) in positions {
-            let Some(slot) = self.headers.get_mut(cols.clone()).and_then(|names| names.get_mut(index)) else {
-                return Err(self.unexpected(inner_lbracket, Expected::ColumnName));
-            };
-            *slot = name;
-        }
         self.build.start_list(0);
-        with alloc = self.alloc { self.frames.push(Frame::Table { cols, row_index: 0, need_sep: false }) };
+        with alloc = alloc { self.frames.push(Frame::Table { cols, names_start, row_index: 0, need_sep: false }) };
         Ok(())
     }
 
@@ -1003,12 +1013,18 @@ impl<'t, 'a> Parser<'t, 'a> {
         if is_float {
             let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
             let parsed = if has_underscore {
-                let mut clean = String::with_capacity_in(raw.len().min(4096), self.alloc);
-                for ch in raw.chars() {
-                    if ch != '_' {
-                        clean.push(ch);
+                let alloc = self.alloc;
+                let mut clean = LinearGuard::new(
+                    with alloc = alloc { cap::String::with_capacity(raw.len().min(4096)) },
+                    move |text| text.drop_with(alloc),
+                );
+                with alloc = alloc {
+                    for ch in raw.chars() {
+                        if ch != '_' {
+                            clean.push(ch);
+                        }
                     }
-                }
+                };
                 clean.as_str().parse::<f64>()
             } else {
                 raw.parse::<f64>()

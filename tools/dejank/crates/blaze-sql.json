@@ -89,6 +89,15 @@
         "crates/blaze-sql/src/render.rs",
         "crates/blaze-sql/src/tests/syntax.rs"
       ]
+    },
+    {
+      "lane": "H410",
+      "summary": "Removed render's list_of boxed slice and numbers vector. The existing parameter name index now owns each list length and placeholder number. Missing entries return RenderError instead of silently skipping updates.",
+      "files": [
+        "crates/blaze-sql/src/infer.rs",
+        "crates/blaze-sql/src/render.rs",
+        "crates/blaze-sql/src/tests/infer.rs"
+      ]
     }
   ],
   "open": [],
@@ -105,6 +114,8 @@
     "H260 static review only. Added dialect rendering coverage for 0/0, remainder by zero and i64::MIN / -1. PostgreSQL retains NULLIF for zero divisors. Transaction control stays outside the grammar. No builds or tests ran.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static audit of all six rules. SQL span overflow reports TextTooLong and parameter numbering still follows input order. No builds or tests ran.",
-    "H376 static review only. No blaze-std dependency. Tests use blaze-own for TestHeap only. NameIndex insertions return previous values, not fallible Results."
+    "H376 static review only. No blaze-std dependency. Tests use blaze-own for TestHeap only. NameIndex insertions return previous values, not fallible Results.",
+    "H410 static audit found no production blaze_own containers, macro_rules!, panic!, unwrap(), expect() or unchecked input indexing. Production has no dependencies. The AST, query, Description and Rendered containers are alloc::vec::Vec and alloc::boxed::Box. Using blaze_own::cap here requires an out-of-scope manifest change.",
+    "H410 external consumers of check<'s, A>(...) -> Result<Checked<'s, A>, Error<'s>> and the allocator-generic Checked::statement()/description() tree include crates/blaze-db/src/lib.rs:209,257,348,447-448, exec.rs:206,265,284,606,883,1022,1167,2648-2652 and plan.rs:19. They rely on Statement<'s, A>, Expr<'s, A>, Description.params: Vec<Param<'s>, A> and Returns::Rows(Vec<ResultCol<'s>, A>). The other blaze-db imports in catalog.rs, error.rs, record.rs and tests.rs use schema or value types. No external Rendered<A> user found."
   ]
 }

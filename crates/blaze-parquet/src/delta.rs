@@ -45,10 +45,10 @@ pub(crate) fn encode<A: Allocator, V: Into<Option<i64>>>(out: &mut Vec<u8, A>, n
             cur.wrapping_sub(prev)
         })
     };
-    varint(out, BLOCK.widen_to::<u64>());
-    varint(out, MINIS.widen_to::<u64>());
-    varint(out, n.widen_to::<u64>());
-    varint(out, zigzag(if n == 0 { 0 } else { value(0)? }));
+    varint(out, BLOCK.widen_to::<u64>())?;
+    varint(out, MINIS.widen_to::<u64>())?;
+    varint(out, n.widen_to::<u64>())?;
+    varint(out, zigzag(if n == 0 { 0 } else { value(0)? }))?;
     let mut start = 1;
     while start < n {
         let end = (start + BLOCK).min(n);
@@ -61,14 +61,16 @@ pub(crate) fn encode<A: Allocator, V: Into<Option<i64>>>(out: &mut Vec<u8, A>, n
                 u64::from_ne_bytes(delta(i)?.wrapping_sub(least).to_ne_bytes())
             })
         };
-        varint(out, zigzag(least));
+        varint(out, zigzag(least))?;
         let mut widths = [0u8; MINIS];
         for (m, width) in widths.iter_mut().enumerate() {
             let from = start + m * MINI;
             let max = (from..(from + MINI).min(end)).try_fold(0u64, |max, i| packed(i).map(|p| max.max(p)))?;
             *width = bits::width_of(max);
         }
-        out.extend_from_slice(&widths);
+        if out.try_extend_from_slice(&widths).is_err() {
+            return Err(Refused);
+        }
         for (m, &width) in widths.iter().enumerate() {
             let from = start + m * MINI;
             if from >= end {
@@ -183,7 +185,9 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
 pub(crate) fn encode_lengths<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> Option<&'t [u8]>) -> Result<(), Refused> {
     encode(out, n, true, |i| text(i).map(|v| i64::from_ne_bytes(v.len().widen_to::<u64>().to_ne_bytes())))?;
     for i in 0..n {
-        out.extend_from_slice(text(i).ok_or(Refused)?);
+        if out.try_extend_from_slice(text(i).ok_or(Refused)?).is_err() {
+            return Err(Refused);
+        }
     }
     Ok(())
 }

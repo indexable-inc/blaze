@@ -92,6 +92,8 @@
     "H260 static review found no listed Stage-0 incompatibilities. Raw targets preserve dot segments and validated escapes. Opaque schemes remain subject to caller policy. Added inline regressions without running builds or tests.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. check_literal still panics on invalid input to enforce host! literal validation.",
-    "H376 static review only. No stored-allocator vectors or blaze-std dependency. Added coverage for full diagnostic length after overflow."
+    "H376 static review only. No stored-allocator vectors or blaze-std dependency. Added coverage for full diagnostic length after overflow.",
+    "H410 static audit found no stored-allocator blaze_own containers, macro_rules! definitions or unchecked input indexing. HostPort and Url parsing return typed errors. The compile-time assertion pub const fn host::check_literal(raw: &str) -> () is re-exported at crates/blaze-std/src/net.rs:96 and invoked by host! at net.rs:104 and Setup::net at simtest/granted.rs:266.",
+    "H410 left global alloc text ownership unchanged. UrlError::url is alloc::string::String and Scheme and Url share Arc-backed text. crates/blaze-std/src/url.rs:11 re-exports these types. Url::parse(raw: &str) -> Result<Url, UrlError> feeds crates/blaze-http/src/{client.rs:814,1599,h3/endpoint.rs:768,tests.rs:455}, crates/blaze-std/src/{requests.rs:707,tests/explicit.rs:472,tests/hosted.rs:195,408,tests/narrows.rs:302,519,tests/requests.rs:104,146,323,tests/requests_servers.rs:201}, crates/blaze-cli/src/store.rs:2348,2659 and crates/blaze-tool-deploy/src/deploy.rs:326,1037,2193. No builds or tests run."
   ]
 }
