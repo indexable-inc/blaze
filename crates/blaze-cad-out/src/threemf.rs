@@ -25,7 +25,7 @@ use blaze_text::Writes;
 
 use crate::Limits;
 use crate::scene::Matrix;
-use crate::sink::{Bytes, canon, xml_escape};
+use crate::sink::{ScratchBytes, canon, xml_escape};
 
 const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
@@ -172,7 +172,8 @@ pub fn threemf<'a>(
         return Err(ThreeMfError::TooManyParts { parts: parts.len(), most: opts.limits.most_parts });
     }
 
-    let model_xml = build_model_xml(parts, opts.title, opts.unit, opts.scratch)?;
+    let mut model_xml = crate::work_vec::<u8>(0, opts.scratch)?;
+    build_model_xml(parts, opts.title, opts.unit, opts.scratch, &mut model_xml)?;
 
     let entries: [(&[u8], &[u8]); 3] = [
         (b"[Content_Types].xml", CONTENT_TYPES_XML),
@@ -183,19 +184,22 @@ pub fn threemf<'a>(
     write_deterministic_zip(&entries, opts.compression, opts.max_bytes, opts.alloc, opts.scratch)
 }
 
-fn build_model_xml<'s>(
+fn build_model_xml(
     parts: &[ThreeMfPart<'_>],
     title: &str,
     unit: ThreeMfUnit,
-    scratch: Alloc<'s>,
-) -> Result<Vec<u8, Alloc<'s>>, ThreeMfError> {
+    scratch: Alloc<'_>,
+    xml: &mut blaze_own::cap::Vec<u8>,
+) -> Result<(), ThreeMfError> {
     // 1. Collect deterministic deduplicated palette for `<m:colorgroup id="1">`.
-    let mut palette: Vec<[u8; 4], Alloc<'s>> = Vec::new_in(scratch);
-    for part in parts {
-        if let Some(color) = part.color {
-            palette.try_push(color).map_err(|r| r.why)?;
+    let mut palette = crate::work_vec::<[u8; 4]>(0, scratch)?;
+    with alloc = scratch {
+        for part in parts {
+            if let Some(color) = part.color {
+                palette.try_push(color).map_err(|r| r.why)?;
+            }
+            palette.try_extend_from_slice(part.role_colors)?;
         }
-        palette.try_extend_from_slice(part.role_colors)?;
     }
     palette.sort_unstable();
     palette.dedup();
@@ -205,7 +209,7 @@ fn build_model_xml<'s>(
 
     let has_colors = !palette.is_empty();
     let scale = unit.scale_from_metres();
-    let mut out = Bytes::new(scratch);
+    let mut out = ScratchBytes::new(xml, scratch);
 
     out.str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.str("<model unit=\"");
@@ -373,7 +377,7 @@ fn write_deterministic_zip<'a>(
     scratch: Alloc<'_>,
 ) -> Result<Vec<u8, Alloc<'a>>, ThreeMfError> {
     let mut out: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    let mut metas: Vec<ZipEntryMeta<'_>, Alloc<'_>> = Vec::try_with_capacity_in(entries.len(), scratch)?;
+    let mut metas = crate::work_vec::<ZipEntryMeta<'_>>(entries.len(), scratch)?;
     let mut comp_buf: Vec<u8, Alloc<'_>> = Vec::new_in(scratch);
 
     for &(name, data) in entries {
@@ -411,9 +415,8 @@ fn write_deterministic_zip<'a>(
         out.try_extend_from_slice(payload)?;
 
         check_cap(out.len(), max_bytes)?;
-        metas
-            .try_push(ZipEntryMeta { name, name_len, method, crc, comp_len, uncomp_len, local_offset })
-            .map_err(|r| r.why)?;
+        let meta = ZipEntryMeta { name, name_len, method, crc, comp_len, uncomp_len, local_offset };
+        with alloc = scratch { metas.try_push(meta) }.map_err(|r| r.why)?;
     }
 
     let cd_offset = to_zip_u32(out.len(), max_bytes)?;
@@ -483,7 +486,7 @@ fn check_cap(len: usize, max_bytes: u32) -> Result<(), ThreeMfError> {
     Ok(())
 }
 
-fn put_hex_byte(out: &mut Bytes<'_>, b: u8) {
+fn put_hex_byte(out: &mut ScratchBytes<'_, '_>, b: u8) {
     for digit in [b >> 4, b & 0x0F] {
         out.byte(if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) });
     }

@@ -285,10 +285,10 @@ pub fn svg_planted<'a>(
     let s = opts.scratch;
 
     // 2. Marching Squares: extract directed segments with inside (< 0) on the left.
-    let mut segs: Vec<Seg, Alloc<'_>> = Vec::new_in(s);
+    let mut segs = crate::work_vec::<Seg>(0, s)?;
     let wrong_saddle = plant.has(SvgPlant::WrongSaddle);
     let mut push_seg = |start: EdgeKey, end: EdgeKey| -> Result<(), SvgError> {
-        segs.try_push(Seg { start, end }).map_err(|r| r.why)?;
+        with alloc = s { segs.try_push(Seg { start, end }) }.map_err(|r| r.why)?;
         Ok(())
     };
     for cy in 0..(grid.ny - 1) {
@@ -353,13 +353,13 @@ pub fn svg_planted<'a>(
     let n_segs = segs.len();
     // Use the one-past-end index for an open contour, even when a caller
     // raises most_svg_cells enough to exceed the u32 index range.
-    let mut next_of: Vec<usize, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    let mut has_pred: Vec<bool, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    let mut visited: Vec<bool, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    for _ in 0..n_segs {
-        next_of.try_push(n_segs).map_err(|r| r.why)?;
-        has_pred.try_push(false).map_err(|r| r.why)?;
-        visited.try_push(false).map_err(|r| r.why)?;
+    let mut next_of = crate::work_vec::<usize>(n_segs, s)?;
+    let mut has_pred = crate::work_vec::<bool>(n_segs, s)?;
+    let mut visited = crate::work_vec::<bool>(n_segs, s)?;
+    with alloc = s {
+        next_of.try_resize(n_segs, n_segs)?;
+        has_pred.try_resize(n_segs, false)?;
+        visited.try_resize(n_segs, false)?;
     }
     for (seg, next) in segs.iter().zip(next_of.iter_mut()) {
         if let Ok(j) = segs.binary_search_by_key(&seg.end, |seg| seg.start) {
@@ -369,8 +369,8 @@ pub fn svg_planted<'a>(
     }
 
     let wrong_interp = plant.has(SvgPlant::WrongInterp);
-    let mut pts: Vec<[f64; 2], Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
-    let mut contours: Vec<ContourRec, Alloc<'_>> = Vec::new_in(s);
+    let mut pts = crate::work_vec::<[f64; 2]>(n_segs, s)?;
+    let mut contours = crate::work_vec::<ContourRec>(0, s)?;
 
     // Pass A: open polylines starting on grid boundaries (no predecessor).
     for (i, seg) in segs.iter().enumerate() {
@@ -378,13 +378,13 @@ pub fn svg_planted<'a>(
             continue;
         }
         let start = pts.len();
-        pts.try_push(edge_point_mm(grid, seg.start, wrong_interp)?).map_err(|r| r.why)?;
+        with alloc = s { pts.try_push(edge_point_mm(grid, seg.start, wrong_interp)?) }.map_err(|r| r.why)?;
         let mut cur = i;
         for _ in 0..n_segs {
             *visited.get_mut(cur).ok_or(SvgError::BadGrid)? = true;
             let p = edge_point_mm(grid, segs.get(cur).ok_or(SvgError::BadGrid)?.end, wrong_interp)?;
             if pts.last() != Some(&p) {
-                pts.try_push(p).map_err(|r| r.why)?;
+                with alloc = s { pts.try_push(p) }.map_err(|r| r.why)?;
             }
             let nxt = *next_of.get(cur).ok_or(SvgError::BadGrid)?;
             if nxt == n_segs || *visited.get(nxt).ok_or(SvgError::BadGrid)? {
@@ -394,7 +394,7 @@ pub fn svg_planted<'a>(
         }
         let len = pts.len() - start;
         if len >= 2 {
-            contours.try_push(ContourRec { start, end: pts.len(), closed: false }).map_err(|r| r.why)?;
+            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: false }) }.map_err(|r| r.why)?;
         }
     }
 
@@ -409,7 +409,7 @@ pub fn svg_planted<'a>(
             *visited.get_mut(cur).ok_or(SvgError::BadGrid)? = true;
             let p = edge_point_mm(grid, segs.get(cur).ok_or(SvgError::BadGrid)?.start, wrong_interp)?;
             if pts.len() == start || pts.last() != Some(&p) {
-                pts.try_push(p).map_err(|r| r.why)?;
+                with alloc = s { pts.try_push(p) }.map_err(|r| r.why)?;
             }
             let nxt = *next_of.get(cur).ok_or(SvgError::BadGrid)?;
             if nxt == n_segs || *visited.get(nxt).ok_or(SvgError::BadGrid)? {
@@ -429,7 +429,7 @@ pub fn svg_planted<'a>(
                 .min_by(|(_, a), (_, b)| cmp_pt(**a, **b))
                 .ok_or(SvgError::BadGrid)?;
             slice.rotate_left(best);
-            contours.try_push(ContourRec { start, end: pts.len(), closed: true }).map_err(|r| r.why)?;
+            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: true }) }.map_err(|r| r.why)?;
         }
     }
 

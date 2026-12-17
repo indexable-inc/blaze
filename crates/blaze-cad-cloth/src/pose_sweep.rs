@@ -22,7 +22,7 @@ use crate::detail::{GarmentMesh, PanelKind, finite_point};
 use crate::gltf_io::LoadedGlb;
 use crate::ipc::contact_point_valid;
 use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, check_skin, clearance_length, lbs_point, pose_joints, valid_mesh};
-use crate::{ClothError, push};
+use crate::{ClothError, Scratch, push};
 use crate::ClothError::Invalid;
 
 /// Standard default motion set swept by [`PoseSweepOpts`].
@@ -282,8 +282,8 @@ fn host_collider<'a>(
     if triangles.is_empty() || triangles.len() > crate::MAX_ELEMENTS / 3 {
         return Err(Invalid("sweep host triangle count"));
     }
-    let mut corners = Vec::new_in(scratch);
-    let mut local = Vec::new_in(scratch);
+    let mut corners = Scratch::new(scratch);
+    let mut local = Scratch::new(scratch);
     for tri in triangles {
         // The triangle limit above leaves room for both remaining corner IDs.
         let base = len32(corners.len()).map_err(|_| Invalid("sweep host corner id"))?;
@@ -352,23 +352,23 @@ pub fn pose_sweep_check_planted<'a>(
         pocket_panel: u16,
         rest_dist_m: f64,
     }
-    let mut panel_tris = Vec::new_in(scratch);
-    let mut patches = Vec::new_in(scratch);
-    let mut anchors = Vec::new_in(scratch);
-    let mut names = Vec::new_in(scratch);
+    let mut panel_tris = Scratch::new(scratch);
+    let mut patches = Scratch::new(scratch);
+    let mut anchors = Scratch::new(scratch);
+    let mut names = Scratch::new(scratch);
     for (i, pm) in garment.panels.iter().enumerate() {
         if usize::from(pm.id) != i {
             return Err(Invalid("sweep panel id"));
         }
-        push(&mut panel_tris, Vec::new_in(scratch))?;
-        push(&mut patches, Vec::new_in(scratch))?;
-        push(&mut anchors, Vec::new_in(scratch))?;
+        push(&mut panel_tris, Scratch::new(scratch))?;
+        push(&mut patches, Scratch::new(scratch))?;
+        push(&mut anchors, Scratch::new(scratch))?;
         if pm.kind == PanelKind::PatternPiece {
             push(&mut names, (pm.name, pm.id))?;
         }
     }
-    names.as_mut_slice().sort_unstable();
-    let mut host_ids = Vec::new_in(scratch);
+    names.sort_unstable();
+    let mut host_ids = Scratch::new(scratch);
     for pm in garment.panels.iter() {
         if pm.kind == PanelKind::SurfacePatch {
             let name = pm.host_panel.ok_or(Invalid("missing sweep patch host"))?;
@@ -384,13 +384,13 @@ pub fn pose_sweep_check_planted<'a>(
             push(group, pm.id)?;
         }
     }
-    let mut vert_panel = Vec::new_in(scratch);
-    let mut seen_patch = Vec::new_in(scratch);
+    let mut vert_panel = Scratch::new(scratch);
+    let mut seen_patch = Scratch::new(scratch);
     for _ in 0..n_verts {
         push(&mut vert_panel, None)?;
         push(&mut seen_patch, None)?;
     }
-    let mut tri_kind = Vec::new_in(scratch);
+    let mut tri_kind = Scratch::new(scratch);
     let mut layers = [false; 256];
     for ((&tri, &pid), &layer) in garment.triangles.iter().zip(garment.tri_panel.iter()).zip(garment.tri_layer.iter()) {
         let pm = garment.panels.get(usize::from(pid)).ok_or(Invalid("sweep triangle panel"))?;
@@ -441,12 +441,12 @@ pub fn pose_sweep_check_planted<'a>(
     let mut summaries = Vec::new_in(opts.alloc);
     let mut overall_first_failure: Option<PoseSweepHit> = None;
 
-    let mut posed_garment = Vec::new_in(scratch);
+    let mut posed_garment = Scratch::new(scratch);
     for _ in 0..n_verts {
         push(&mut posed_garment, Vec3::ZERO)?;
     }
-    let mut outer_tris = Vec::new_in(scratch);
-    let mut outer_orig_idx = Vec::new_in(scratch);
+    let mut outer_tris = Scratch::new(scratch);
+    let mut outer_orig_idx = Scratch::new(scratch);
 
     for &motion in opts.motions.iter() {
         let mut motion_first_failure: Option<PoseSweepHit> = None;

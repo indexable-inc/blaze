@@ -21,7 +21,7 @@ use blaze_units::{Angle, Length};
 
 use crate::detail::GarmentMesh;
 use crate::fabric::Fabric;
-use crate::push;
+use crate::{Scratch, push};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PreviewError {
@@ -87,7 +87,7 @@ pub fn render_studio_preview_png<'a>(
     let skin_role = MaterialRole(skin);
     let boot_role = MaterialRole(skin.checked_add(1).ok_or(PreviewError::Invalid("boot role"))?);
 
-    let mut materials = Vec::new_in(scratch);
+    let mut materials = Scratch::new(scratch);
     for fab in fabrics.iter() {
         if !fab.base_colour.iter().chain([&fab.roughness, &fab.metallic]).all(|v| (0.0..=1.0).contains(v)) {
             return Err(PreviewError::Invalid("fabric material factors"));
@@ -128,25 +128,25 @@ pub fn render_studio_preview_png<'a>(
     let (bt_p, bt_n, bt_t, bt_parts, bt_roles) = to_mesh_columns(boots_pos, boots_tris, boot_role, PartId(1), scratch)?;
 
     // Convert garment mesh with per-triangle fabric roles.
-    let mut g_p = Vec::new_in(scratch);
-    let mut g_n = Vec::new_in(scratch);
+    let mut g_p = Scratch::new(scratch);
+    let mut g_n = Scratch::new(scratch);
     for (&p, &n) in garment.positions.iter().zip(garment.normals.iter()) {
         push(&mut g_p, preview_point(p)?)?;
         let unit = n.normalized().ok_or(PreviewError::Invalid("garment normal"))?;
         push(&mut g_n, preview_point(unit)?)?;
     }
-    let mut g_parts = Vec::new_in(scratch);
-    let mut g_roles = Vec::new_in(scratch);
+    let mut g_parts = Scratch::new(scratch);
+    let mut g_roles = Scratch::new(scratch);
     for &fi in garment.tri_fabric.iter() {
         push(&mut g_parts, PartId(2))?;
         push(&mut g_roles, MaterialRole(u32::from(fi)))?;
     }
 
-    let mut scene_parts = Vec::new_in(scratch);
+    let mut scene_parts = Scratch::new(scratch);
     for (positions, normals, triangles, parts, roles) in [
-        (&b_p, &b_n, &b_t, &b_parts, &b_roles),
-        (&bt_p, &bt_n, &bt_t, &bt_parts, &bt_roles),
-        (&g_p, &g_n, &garment.triangles, &g_parts, &g_roles),
+        (&b_p, &b_n, b_t.as_slice(), &b_parts, &b_roles),
+        (&bt_p, &bt_n, bt_t.as_slice(), &bt_parts, &bt_roles),
+        (&g_p, &g_n, garment.triangles.as_slice(), &g_parts, &g_roles),
     ] {
         if triangles.is_empty() {
             continue;
@@ -242,23 +242,23 @@ fn to_mesh_columns<'a>(
     alloc: Alloc<'a>,
 ) -> Result<
     (
-        Vec<P3, Alloc<'a>>,
-        Vec<P3, Alloc<'a>>,
-        Vec<[u32; 3], Alloc<'a>>,
-        Vec<PartId, Alloc<'a>>,
-        Vec<MaterialRole, Alloc<'a>>,
+        Scratch<'a, P3>,
+        Scratch<'a, P3>,
+        Scratch<'a, [u32; 3]>,
+        Scratch<'a, PartId>,
+        Scratch<'a, MaterialRole>,
     ),
     PreviewError,
 > {
-    let mut p_out = Vec::new_in(alloc);
-    let mut n_acc = Vec::new_in(alloc);
+    let mut p_out = Scratch::new(alloc);
+    let mut n_acc = Scratch::new(alloc);
     for &p in pos {
         push(&mut p_out, preview_point(p)?)?;
         push(&mut n_acc, Vec3::ZERO)?;
     }
-    let mut t_out = Vec::new_in(alloc);
-    let mut parts = Vec::new_in(alloc);
-    let mut roles = Vec::new_in(alloc);
+    let mut t_out = Scratch::new(alloc);
+    let mut parts = Scratch::new(alloc);
+    let mut roles = Scratch::new(alloc);
     for &[a, b, c] in tris {
         let [ia, ib, ic] = [a, b, c].map(blaze_int::idx);
         let bad_vertex = PreviewError::Invalid("body or boot triangle vertex");
@@ -274,7 +274,7 @@ fn to_mesh_columns<'a>(
         push(&mut parts, part)?;
         push(&mut roles, role)?;
     }
-    let mut n_out = Vec::new_in(alloc);
+    let mut n_out = Scratch::new(alloc);
     for n in n_acc.iter() {
         let l = n.length();
         if !l.is_finite() {

@@ -12,7 +12,7 @@
 
 use core::cmp::Ordering;
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure};
 
 use crate::{item, slot};
 use crate::ids::{VertexPair, VertexId};
@@ -78,7 +78,7 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
         }
         *slot(&mut new_index, at(v))? = len32(out.positions.len()) - 1;
     }
-    let mut tris: V<'_, ([u32; 3], u32, u32)> = Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
+    let mut tris: V<'_, ([u32; 3], u32, u32)> = V::try_with_capacity_in(view.triangles().len(), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
         let v = crate::vecs::rows3(&new_index, *tri)?;
         let turned = least_first(v);

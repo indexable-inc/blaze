@@ -104,7 +104,7 @@
 
 use blaze_math::Vec3;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Heap4, Vec};
+use blaze_own::{Alloc, AllocFailure, Heap4};
 
 use blaze_units::Length;
 
@@ -683,7 +683,7 @@ pub fn decimate_planted<'a>(
     let spots = spots(view.positions(), s)?;
     let n = spots.count();
     let spot = &spots.of_vertex;
-    let mut tri: V<'_, [u32; 3]> = Vec::try_with_capacity_in(at(triangles), s)?;
+    let mut tri: V<'_, [u32; 3]> = V::try_with_capacity_in(at(triangles), s)?;
     for (t, &[ia, ib, ic]) in view.triangles().iter().enumerate() {
         let v = [item(spot, at(ia))?, item(spot, at(ib))?, item(spot, at(ic))?];
         let [a, b, c] = v;
@@ -694,11 +694,11 @@ pub fn decimate_planted<'a>(
     }
     // A spot's position with its zeros made positive: which input vertex came first in a class
     // holding both `-0.0` and `0.0` is input order, so the bytes must not depend on it.
-    let mut pos: V<'_, P3> = Vec::try_with_capacity_in(at(n), s)?;
+    let mut pos: V<'_, P3> = V::try_with_capacity_in(at(n), s)?;
     for &first in spots.first.iter() {
         push(&mut pos, plus_zeros(item(view.positions(), at(first))?))?;
     }
-    let mut marked: V<'_, (u32, u32)> = Vec::try_with_capacity_in(view.creases().len(), s)?;
+    let mut marked: V<'_, (u32, u32)> = V::try_with_capacity_in(view.creases().len(), s)?;
     for edge in view.creases() {
         let (a, b) = (item(spot, edge.lo().index())?, item(spot, edge.hi().index())?);
         push(&mut marked, if a <= b { (a, b) } else { (b, a) })?;
@@ -775,9 +775,9 @@ pub fn decimate_planted<'a>(
     for (r, &t) in canon.iter().enumerate() {
         *entry(&mut rank, at(t))? = len32(r);
     }
-    let mut corr: V<'_, Corr> = Vec::try_with_capacity_in(at(triangles) * 3, s)?;
-    let mut pieces: V<'_, Piece> = Vec::try_with_capacity_in(at(triangles), s)?;
-    let mut own: V<'_, (u32, u32)> = Vec::try_with_capacity_in(at(triangles), s)?;
+    let mut corr: V<'_, Corr> = V::try_with_capacity_in(at(triangles) * 3, s)?;
+    let mut pieces: V<'_, Piece> = V::try_with_capacity_in(at(triangles), s)?;
+    let mut own: V<'_, (u32, u32)> = V::try_with_capacity_in(at(triangles), s)?;
     for t in 0..triangles {
         push(&mut own, (t, 1))?;
         push(&mut pieces, Piece { first: t * 3, len: 3, squashed: false, base: 0.0, src: item(&rank, at(t))? })?;
@@ -800,7 +800,7 @@ pub fn decimate_planted<'a>(
         let mut zp = filled(at(n), false, s)?;
         // For many zones, index the spots along each axis and visit only the
         // sparsest slab of each bounding box. Small sets reuse spot x order.
-        let mut axes = [counting(n, s)?, Vec::new_in(s), Vec::new_in(s)];
+        let mut axes = [counting(n, s)?, V::new_in(s), V::new_in(s)];
         let axis_count = if opts.zones.len() > 8 { 3 } else { 1 };
         // Every order is a permutation of the positions, each axis is in 0..3.
         let coord = |i, axis: usize| pos.get(at(i)).and_then(|p| p.get(axis)).copied().unwrap_or(0.0);
@@ -838,7 +838,7 @@ pub fn decimate_planted<'a>(
         }
         (zl, zc, zw, zp)
     } else {
-        (Vec::new_in(s), Vec::new_in(s), Vec::new_in(s), Vec::new_in(s))
+        (V::new_in(s), V::new_in(s), V::new_in(s), V::new_in(s))
     };
     let mut w = Work {
         pos,
@@ -868,30 +868,30 @@ pub fn decimate_planted<'a>(
         zone_pinned,
     };
     let mut lists = Lists {
-        star_a: Vec::new_in(s),
-        star_b: Vec::new_in(s),
-        ring_a: Vec::new_in(s),
-        ring_b: Vec::new_in(s),
-        triples: Vec::new_in(s),
-        fixes: Vec::new_in(s),
-        region: Vec::new_in(s),
-        fan: Vec::new_in(s),
-        outs: Vec::new_in(s),
-        ins: Vec::new_in(s),
-        normals: Vec::new_in(s),
-        fan2: Vec::new_in(s),
-        fan_data: Vec::new_in(s),
-        spokes: Vec::new_in(s),
-        proj: Vec::new_in(s),
-        near: Vec::new_in(s),
-        pts: Vec::new_in(s),
-        hull: Vec::new_in(s),
-        poly_a: Vec::new_in(s),
-        poly_b: Vec::new_in(s),
-        vals: Vec::new_in(s),
-        new_corr: Vec::new_in(s),
-        new_pieces: Vec::new_in(s),
-        piece_order: Vec::new_in(s),
+        star_a: V::new_in(s),
+        star_b: V::new_in(s),
+        ring_a: V::new_in(s),
+        ring_b: V::new_in(s),
+        triples: V::new_in(s),
+        fixes: V::new_in(s),
+        region: V::new_in(s),
+        fan: V::new_in(s),
+        outs: V::new_in(s),
+        ins: V::new_in(s),
+        normals: V::new_in(s),
+        fan2: V::new_in(s),
+        fan_data: V::new_in(s),
+        spokes: V::new_in(s),
+        proj: V::new_in(s),
+        near: V::new_in(s),
+        pts: V::new_in(s),
+        hull: V::new_in(s),
+        poly_a: V::new_in(s),
+        poly_b: V::new_in(s),
+        vals: V::new_in(s),
+        new_corr: V::new_in(s),
+        new_pieces: V::new_in(s),
+        piece_order: V::new_in(s),
     };
     // The largest accepted collapse's error (module documentation, ERROR BOUND), metres.
     let mut error_bound = 0.0f64;
@@ -1114,7 +1114,7 @@ fn output<'s>(w: &Work<'_, '_>, triangles: u32, s: Alloc<'s>) -> Result<Mesh<'s>
             push(&mut out.normals, [0.0; 3])?;
         }
     }
-    let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = Vec::new_in(s);
+    let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = V::new_in(s);
     for t in 0..triangles {
         if item(&w.alive, at(t))? {
             let v = item(&w.tri, at(t))?;
@@ -2033,7 +2033,7 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
                     if !(e_so_far <= limit) {
                         return Ok(Some(worst(err, e_so_far)));
                     }
-                    lists.new_corr.push(Corr { cur, orig: x.orig });
+                    push(&mut lists.new_corr, Corr { cur, orig: x.orig })?;
                 }
                 let e = piece.base + most;
                 err = worst(err, e);
@@ -2105,7 +2105,7 @@ fn place<'s>(
     lists.piece_order.try_reserve(lists.new_pieces.len())?;
     for (idx, &(owner, piece, _)) in lists.new_pieces.iter().enumerate() {
         let key = (u64::from(owner) << 32) | u64::from(piece.src);
-        lists.piece_order.push((key, piece.first, len32(idx)));
+        push(&mut lists.piece_order, (key, piece.first, len32(idx)))?;
     }
     lists.piece_order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut merged_most = 0.0f64;
@@ -2336,7 +2336,7 @@ fn merge(
     w.corr.try_reserve(hull.len())?;
     for (hi, &(x, k)) in hull.iter().enumerate() {
         let orig = if use_fitted { item(&fitted, hi)? } else { fit(x) };
-        w.corr.push(Corr { cur: item(new_corr, at(k))?.cur, orig });
+        push(&mut w.corr, Corr { cur: item(new_corr, at(k))?.cur, orig })?;
     }
     let len = len32(hull.len());
     let src = item(new_pieces, at(item(run, 0)?.2))?.1.src;
@@ -2346,8 +2346,8 @@ fn merge(
 
 /// The owned pieces copied out, slot by slot, the leftovers dropped.
 fn compact<'s>(w: &mut Work<'s, '_>, s: Alloc<'s>) -> Result<(), AllocFailure> {
-    let mut corr: V<'s, Corr> = Vec::try_with_capacity_in(at(w.live_corr), s)?;
-    let mut pieces: V<'s, Piece> = Vec::try_with_capacity_in(at(w.live_pieces), s)?;
+    let mut corr: V<'s, Corr> = V::try_with_capacity_in(at(w.live_corr), s)?;
+    let mut pieces: V<'s, Piece> = V::try_with_capacity_in(at(w.live_pieces), s)?;
     for slot in 0..w.own.len() {
         let (first, count) = item(&w.own, slot)?;
         let start = len32(pieces.len());

@@ -137,7 +137,7 @@ impl MeshDigest {
     pub fn of_unordered(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<MeshDigest, AllocFailure> {
         let corner_key = context_key(CORNER);
         let tri_key = context_key(TRIANGLE);
-        let mut vertex_hash: V<'_, [u8; 32]> = blaze_own::Vec::try_with_capacity_in(view.positions().len(), scratch)?;
+        let mut vertex_hash: V<'_, [u8; 32]> = V::try_with_capacity_in(view.positions().len(), scratch)?;
         for (v, (position, normal)) in view.positions().iter().zip(view.normals()).enumerate() {
             let mut f = Feed::keyed(&corner_key);
             f.f32s(position);
@@ -153,7 +153,7 @@ impl MeshDigest {
             }
             push(&mut vertex_hash, f.finish())?;
         }
-        let mut tris: V<'_, [u8; 32]> = blaze_own::Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
+        let mut tris: V<'_, [u8; 32]> = V::try_with_capacity_in(view.triangles().len(), scratch)?;
         for ((tri, part), role) in view.triangles().iter().zip(view.parts()).zip(view.roles()) {
             let h = rows3(&vertex_hash, *tri)?;
             let mut f = Feed::keyed(&tri_key);
@@ -165,7 +165,7 @@ impl MeshDigest {
             push(&mut tris, f.finish())?;
         }
         tris.sort_unstable();
-        let mut creases: V<'_, [[u8; 32]; 2]> = blaze_own::Vec::try_with_capacity_in(view.creases().len(), scratch)?;
+        let mut creases: V<'_, [[u8; 32]; 2]> = V::try_with_capacity_in(view.creases().len(), scratch)?;
         for edge in view.creases() {
             let a = item(&vertex_hash, edge.lo().index())?;
             let b = item(&vertex_hash, edge.hi().index())?;

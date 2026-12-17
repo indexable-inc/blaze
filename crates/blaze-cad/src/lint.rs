@@ -20,7 +20,8 @@ use blaze_cad_field::{
 };
 use blaze_math::Vec3;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, FixedVec, Vec};
+use crate::VecGuard;
+use blaze_own::{Alloc, FixedVec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
 
@@ -372,8 +373,8 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     }
 
     let mut sc = Scratch::new(scratch);
-    let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::new_in(scratch);
-    let mut bounds_list: Vec<blaze_math::Aabb3, Alloc<'_>> = Vec::new_in(scratch);
+    let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::new(scratch);
+    let mut bounds_list: VecGuard<'_, blaze_math::Aabb3> = VecGuard::new(scratch);
 
     for part in parts {
         let tape = placed_tape(g, part, Detail::Shape, scratch)?;
@@ -445,8 +446,8 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     };
     validate_contact_opts(opts)?;
     let tree = spatial_index(tapes.iter().map(|t| t.aabb()), scratch)?;
-    let mut comp = Vec::new_in(scratch);
-    let mut nearest = Vec::new_in(scratch);
+    let mut comp = VecGuard::new(scratch);
+    let mut nearest = VecGuard::new(scratch);
     for i in 0..n {
         comp.try_push(i).map_err(|_| ModelError::Alloc { what: "lint components" })?;
         nearest.try_push(f64::INFINITY).map_err(|_| ModelError::Alloc { what: "lint distances" })?;
@@ -465,7 +466,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     };
     // Round outwards by one grid unit because contact distances are reported in nm.
     let limit = o.max_float_gap.as_m() + 1e-9;
-    let mut candidates = Vec::new_in(scratch);
+    let mut candidates = VecGuard::new(scratch);
     let invalid_index = || ModelError::Argument {
         function: "lint_model", arg: "parts", accepted: "valid contact component indices",
     };

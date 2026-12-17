@@ -796,7 +796,7 @@ impl MetalDevice {
         let inner = self.new_buffer_shared(byte_len)?;
         let align = core::mem::align_of::<T>();
         let ptr = inner.contents();
-        if (ptr as usize) % align != 0 {
+        if ptr.addr() % align != 0 {
             return Err(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
                 "Metal buffer pointer {:p} is not aligned to {align}",
                 ptr
@@ -1925,7 +1925,7 @@ impl MetalBuffer {
         let ptr = self.contents().cast::<T>();
         if size == 0 || self.len_bytes == 0 || isize::try_from(self.len_bytes).is_err()
             || self.len_bytes % size != 0 || ptr.is_null()
-            || (ptr as usize) % core::mem::align_of::<T>() != 0
+            || ptr.addr() % core::mem::align_of::<T>() != 0
         {
             return Err(buffer_error("invalid Metal buffer element size, length or alignment"));
         }

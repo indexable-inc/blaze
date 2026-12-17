@@ -314,12 +314,12 @@ pub(crate) unsafe fn release(obj: Id) {
 // the hidden result pointer before self. On arm64 objc_msgSend handles both
 // indirect results in x8 and direct returns such as CGRect in d0..d3.
 #[inline]
-fn message_entry<R>() -> *const () {
+fn message_entry<R>() -> unsafe extern "C" fn() {
     #[cfg(target_arch = "x86_64")]
     if core::mem::size_of::<R>() > 16 {
-        return objc_msgSend_stret as *const ();
+        return objc_msgSend_stret;
     }
-    objc_msgSend as *const ()
+    objc_msgSend
 }
 
 /// Sends a 0-argument Objective-C message with the platform's Objective-C ABI.

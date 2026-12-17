@@ -23,12 +23,12 @@ use blaze_cad_mesh::{
 use blaze_int::{Int, idx};
 use blaze_math::{Mat3, Vec2, Vec3, asin, sqrt};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Area, Length, Mass, Volume};
 
 use crate::profiles::{MaterialProfile, PrinterProfile};
-use crate::{PrintError, PrintLimits, f64_ceil_to_u32, f64_floor_to_u32, filled, len_u32, push};
+use crate::{PrintError, PrintLimits, f64_ceil_to_u32, f64_floor_to_u32, filled, len_u32, push, work_vec};
 
 pub(crate) fn overhang_degrees(nz: f64) -> f64 {
     asin((-nz).clamp(0.0, 1.0)) * 57.295_779_513_082_32
@@ -557,14 +557,14 @@ pub fn audit_assembly_dfm(
         return Ok(empty_clearance(len_u32(meshes.len()), req));
     }
 
-    let mut order = Vec::new_in(scratch);
-    let mut groups = Vec::new_in(scratch);
+    let mut order = work_vec(0, scratch)?;
+    let mut groups = work_vec(0, scratch)?;
     for (i, mesh) in meshes.iter().enumerate() {
         let start = order.len();
         for t in 0..mesh.triangle_count() {
-            push(&mut order, t)?;
+            push(scratch, &mut order, t)?;
         }
-        push(&mut groups, (len_u32(i), start..order.len()))?;
+        push(scratch, &mut groups, (len_u32(i), start..order.len()))?;
     }
     pair_clearance(req, &groups, &mut order, |id, t| {
         let mesh = meshes.get(idx(id)).ok_or(PrintError::Argument {
@@ -617,11 +617,12 @@ fn pair_clearance(
         most: u64::from(u32::MAX),
     })?;
 
-    let mut nodes = Vec::new_in(scratch);
-    let mut roots = Vec::new_in(scratch);
+    let mut nodes = work_vec(0, scratch)?;
+    let mut roots = work_vec(0, scratch)?;
     for (id, range) in groups {
-        push(&mut roots, nodes.len())?;
-        build_nodes(&|t| corners(*id, t), order.get_mut(range.clone()).ok_or(INVALID_INDEX)?, range.start, &mut nodes)?;
+        push(scratch, &mut roots, nodes.len())?;
+        let faces = order.get_mut(range.clone()).ok_or(INVALID_INDEX)?;
+        build_nodes(&|t| corners(*id, t), faces, range.start, &mut nodes, scratch)?;
     }
 
     let req_m = req.as_m();
@@ -986,20 +987,13 @@ pub(crate) fn with_tri_geom<R>(
         BedPlacement::AsPlaced => Vec3::ZERO,
     };
 
-    let mut v0 = Vec::new_in(scratch);
-    let mut v1 = Vec::new_in(scratch);
-    let mut v2 = Vec::new_in(scratch);
-    let mut normals = Vec::new_in(scratch);
-    let mut areas = Vec::new_in(scratch);
-    let mut tri_min_z = Vec::new_in(scratch);
-    let mut tri_max_z = Vec::new_in(scratch);
-    v0.try_reserve_exact(tcount)?;
-    v1.try_reserve_exact(tcount)?;
-    v2.try_reserve_exact(tcount)?;
-    normals.try_reserve_exact(tcount)?;
-    areas.try_reserve_exact(tcount)?;
-    tri_min_z.try_reserve_exact(tcount)?;
-    tri_max_z.try_reserve_exact(tcount)?;
+    let mut v0 = work_vec(tcount, scratch)?;
+    let mut v1 = work_vec(tcount, scratch)?;
+    let mut v2 = work_vec(tcount, scratch)?;
+    let mut normals = work_vec(tcount, scratch)?;
+    let mut areas = work_vec(tcount, scratch)?;
+    let mut tri_min_z = work_vec(tcount, scratch)?;
+    let mut tri_max_z = work_vec(tcount, scratch)?;
 
     let mut min = Vec3::splat(f64::INFINITY);
     let mut max = Vec3::splat(f64::NEG_INFINITY);
@@ -1021,13 +1015,13 @@ pub(crate) fn with_tri_geom<R>(
         let lo_z = p0.z.min(p1.z).min(p2.z);
         let hi_z = p0.z.max(p1.z).max(p2.z);
 
-        push(&mut v0, p0)?;
-        push(&mut v1, p1)?;
-        push(&mut v2, p2)?;
-        push(&mut normals, normal)?;
-        push(&mut areas, area)?;
-        push(&mut tri_min_z, lo_z)?;
-        push(&mut tri_max_z, hi_z)?;
+        push(scratch, &mut v0, p0)?;
+        push(scratch, &mut v1, p1)?;
+        push(scratch, &mut v2, p2)?;
+        push(scratch, &mut normals, normal)?;
+        push(scratch, &mut areas, area)?;
+        push(scratch, &mut tri_min_z, lo_z)?;
+        push(scratch, &mut tri_max_z, hi_z)?;
     }
 
     // Coordinates, centroids, build-volume overflows and oriented heights all
@@ -1039,18 +1033,17 @@ pub(crate) fn with_tri_geom<R>(
             accepted: "finite coordinates and extents within ±9e9 m",
         });
     }
-    let mut order = Vec::new_in(scratch);
-    let mut nodes = Vec::new_in(scratch);
+    let mut order = work_vec(if build_wall_index { tcount } else { 0 }, scratch)?;
+    let mut nodes = work_vec(0, scratch)?;
     if build_wall_index {
-        order.try_reserve_exact(tcount)?;
         for t in 0..view.triangle_count() {
-            push(&mut order, t)?;
+            push(scratch, &mut order, t)?;
         }
         let corners = |t: u32| {
             let i = idx(t);
             Ok([*v0.get(i).ok_or(INVALID_INDEX)?, *v1.get(i).ok_or(INVALID_INDEX)?, *v2.get(i).ok_or(INVALID_INDEX)?])
         };
-        build_nodes(&corners, &mut order, 0, &mut nodes)?;
+        build_nodes(&corners, &mut order, 0, &mut nodes, scratch)?;
     }
     f(TriGeomView {
         wall_order: &order,
@@ -1079,10 +1072,10 @@ pub(crate) fn with_triangle_adjacency<R>(
     let vcount = view.positions().len();
     let tcount = view.triangles().len();
 
-    let mut keys: Vec<PosKey, Alloc<'_>> = Vec::new_in(scratch);
-    keys.try_reserve_exact(vcount)?;
+    let mut keys = work_vec::<PosKey>(vcount, scratch)?;
     for (i, p) in view.positions().iter().enumerate() {
         push(
+            scratch,
             &mut keys,
             PosKey {
                 bits: p.map(canon_f32_bits),
@@ -1092,7 +1085,7 @@ pub(crate) fn with_triangle_adjacency<R>(
     }
     keys.sort_unstable_by(|a, b| a.bits.cmp(&b.bits).then(a.vert.cmp(&b.vert)));
 
-    let mut spot_of: Vec<u32, Alloc<'_>> = filled(vcount, 0, scratch)?;
+    let mut spot_of = filled::<u32>(vcount, 0, scratch)?;
     let mut next_spot = 0u32;
     let mut prev_bits: Option<[u32; 3]> = None;
     for k in keys.iter() {
@@ -1103,13 +1096,12 @@ pub(crate) fn with_triangle_adjacency<R>(
         *spot_of.get_mut(idx(k.vert)).ok_or(INVALID_INDEX)? = next_spot - 1;
     }
 
-    let mut halves: Vec<HalfEdge, Alloc<'_>> = Vec::new_in(scratch);
     let half_count = tcount.checked_mul(3).ok_or(PrintError::LimitExceeded {
         what: "mesh half-edges",
         got: u64::from(view.triangle_count()) * 3,
         most: u64::from(PrintLimits::SHIPPED.most_triangles) * 3,
     })?;
-    halves.try_reserve_exact(half_count)?;
+    let mut halves = work_vec::<HalfEdge>(half_count, scratch)?;
     for (ti, tri) in view.triangles().iter().enumerate() {
         let t = len_u32(ti);
         let [x, y, z] = *tri;
@@ -1122,7 +1114,7 @@ pub(crate) fn with_triangle_adjacency<R>(
                 continue;
             }
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            push(&mut halves, HalfEdge { lo, hi, tri: t })?;
+            push(scratch, &mut halves, HalfEdge { lo, hi, tri: t })?;
         }
     }
     halves.sort_unstable_by(|a, b| a.lo.cmp(&b.lo).then(a.hi.cmp(&b.hi)).then(a.tri.cmp(&b.tri)));
@@ -1137,7 +1129,7 @@ pub(crate) fn with_triangle_adjacency<R>(
         })
     }
 
-    let mut deg: Vec<u32, Alloc<'_>> = filled(tcount, 0, scratch)?;
+    let mut deg = filled::<u32>(tcount, 0, scratch)?;
     // A manifold uses at most three neighbors per face. Bound non-manifold
     // cliques before allocating CSR storage or incrementing u32 degrees.
     let max_entries = (u64::from(view.triangle_count()) * 6).min(u64::from(u32::MAX));
@@ -1156,23 +1148,21 @@ pub(crate) fn with_triangle_adjacency<R>(
         }
     }
 
-    let mut offsets: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    offsets.try_reserve_exact(tcount + 1)?;
+    let mut offsets = work_vec::<u32>(tcount + 1, scratch)?;
     let mut sum = 0u32;
     for &d in deg.iter() {
-        push(&mut offsets, sum)?;
+        push(scratch, &mut offsets, sum)?;
         sum += d;
     }
-    push(&mut offsets, sum)?;
+    push(scratch, &mut offsets, sum)?;
 
-    let mut cursor: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    cursor.try_reserve_exact(tcount)?;
+    let mut cursor = work_vec::<u32>(tcount, scratch)?;
     for &offset in offsets.iter().take(tcount) {
-        push(&mut cursor, offset)?;
+        push(scratch, &mut cursor, offset)?;
     }
 
     let total = idx(sum);
-    let mut neighbors: Vec<u32, Alloc<'_>> = filled(total, 0, scratch)?;
+    let mut neighbors = filled::<u32>(total, 0, scratch)?;
 
     for edges in edge_runs(&halves) {
         for (a, from) in edges.iter().enumerate() {
@@ -1326,47 +1316,43 @@ pub(crate) fn detect_floating_islands_faces<'s>(
     plate_tol_m: f64,
     most_layers: u32,
     scratch: Alloc<'s>,
-) -> Result<(FloatingIslandsCheck, Vec<bool, Alloc<'s>>), PrintError> {
+) -> Result<(FloatingIslandsCheck, impl core::ops::Deref<Target = Vec<bool>> + 's), PrintError> {
     let tcount = geom.len();
-    let mut is_island_face: Vec<bool, Alloc<'s>> = filled(tcount, false, scratch)?;
+    let mut is_island_face = filled::<bool>(tcount, false, scratch)?;
 
     let num_layers = layer_count_for(geom, layer_h_m, most_layers)?;
     let dz = layer_h_m;
 
-    let mut lo_layer: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    let mut hi_layer: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    lo_layer.try_reserve_exact(tcount)?;
-    hi_layer.try_reserve_exact(tcount)?;
+    let mut lo_layer = work_vec::<u32>(tcount, scratch)?;
+    let mut hi_layer = work_vec::<u32>(tcount, scratch)?;
 
     let last_layer = num_layers - 1;
     for (&min_z, &max_z) in geom.tri_min_z.iter().zip(geom.tri_max_z) {
         let lo = f64_floor_to_u32((min_z - geom.min.z) / dz, last_layer);
         let hi = f64_floor_to_u32((max_z - geom.min.z) / dz, last_layer).max(lo);
-        push(&mut lo_layer, lo)?;
-        push(&mut hi_layer, hi)?;
+        push(scratch, &mut lo_layer, lo)?;
+        push(scratch, &mut hi_layer, hi)?;
     }
 
     // Bucket triangles by `lo_layer` into CSR lists `enters`.
     let lcount = idx(num_layers);
-    let mut counts: Vec<u32, Alloc<'s>> = filled(lcount, 0, scratch)?;
+    let mut counts = filled::<u32>(lcount, 0, scratch)?;
     for &lo in lo_layer.iter() {
         *counts.get_mut(idx(lo)).ok_or(INVALID_INDEX)? += 1;
     }
-    let mut enter_off: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    enter_off.try_reserve_exact(lcount + 1)?;
+    let mut enter_off = work_vec::<u32>(lcount + 1, scratch)?;
     let mut sum = 0u32;
     for &c in counts.iter() {
-        push(&mut enter_off, sum)?;
+        push(scratch, &mut enter_off, sum)?;
         sum += c;
     }
-    push(&mut enter_off, sum)?;
+    push(scratch, &mut enter_off, sum)?;
 
-    let mut enter_cur: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    enter_cur.try_reserve_exact(lcount)?;
+    let mut enter_cur = work_vec::<u32>(lcount, scratch)?;
     for &offset in enter_off.iter().take(lcount) {
-        push(&mut enter_cur, offset)?;
+        push(scratch, &mut enter_cur, offset)?;
     }
-    let mut enter_tris: Vec<u32, Alloc<'s>> = filled(tcount, 0, scratch)?;
+    let mut enter_tris = filled::<u32>(tcount, 0, scratch)?;
     for (t, &lo) in lo_layer.iter().enumerate() {
         let pos = enter_cur.get_mut(idx(lo)).ok_or(INVALID_INDEX)?;
         *enter_tris.get_mut(idx(*pos)).ok_or(INVALID_INDEX)? = len_u32(t);
@@ -1374,7 +1360,7 @@ pub(crate) fn detect_floating_islands_faces<'s>(
     }
 
     // 0 = Unseen, 1 = Supported, >= 2 = Island(id - 1)
-    let mut state: Vec<u32, Alloc<'s>> = filled(tcount, 0, scratch)?;
+    let mut state = filled::<u32>(tcount, 0, scratch)?;
 
     let plate_z = plate_tol_m;
     for ((s, &lo), &hi) in state.iter_mut().zip(geom.tri_min_z).zip(geom.tri_max_z) {
@@ -1384,7 +1370,7 @@ pub(crate) fn detect_floating_islands_faces<'s>(
     }
 
     // Retain the BFS discovery order in the component itself.
-    let mut comp: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
+    let mut comp = work_vec::<u32>(0, scratch)?;
     let mut island_count = 0u32;
     let mut island_faces = 0u32;
     let mut first_island_z: Option<Length> = None;
@@ -1401,7 +1387,7 @@ pub(crate) fn detect_floating_islands_faces<'s>(
             // edge-neighbor active at layer `k` or resting on layer `k - 1` is already supported.
             comp.clear();
             *seed = u32::MAX; // in-progress marker
-            push(&mut comp, face)?;
+            push(scratch, &mut comp, face)?;
 
             let mut touches_supported = false;
             let mut inherited_island = 0u32;
@@ -1429,7 +1415,7 @@ pub(crate) fn detect_floating_islands_faces<'s>(
                         }
                     } else if nb_state == 0 && hi >= k {
                         *slot = u32::MAX;
-                        push(&mut comp, len_u32(nb))?;
+                        push(scratch, &mut comp, len_u32(nb))?;
                     }
                 }
             }
@@ -1577,22 +1563,21 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
     material: &MaterialProfile,
     plate_tol_m: f64,
     scratch: Alloc<'s>,
-) -> Result<(BridgeCeilingCheck, Vec<bool, Alloc<'s>>), PrintError> {
+) -> Result<(BridgeCeilingCheck, impl core::ops::Deref<Target = Vec<bool>> + 's), PrintError> {
     let tcount = geom.len();
     let plate_z = plate_tol_m;
-    let mut is_ceiling_tri: Vec<bool, Alloc<'s>> = Vec::new_in(scratch);
-    is_ceiling_tri.try_reserve_exact(tcount)?;
+    let mut is_ceiling_tri = work_vec::<bool>(tcount, scratch)?;
     for (normal, &max_z) in geom.normals.iter().zip(geom.tri_max_z) {
         let flat_down = normal.z < FLAT_CEILING_NZ && max_z > plate_z;
-        push(&mut is_ceiling_tri, flat_down)?;
+        push(scratch, &mut is_ceiling_tri, flat_down)?;
     }
 
-    let mut visited: Vec<bool, Alloc<'s>> = filled(tcount, false, scratch)?;
-    let mut unsupported_face: Vec<bool, Alloc<'s>> = filled(tcount, false, scratch)?;
+    let mut visited = filled::<bool>(tcount, false, scratch)?;
+    let mut unsupported_face = filled::<bool>(tcount, false, scratch)?;
 
-    let mut patch: Vec<u32, Alloc<'s>> = Vec::new_in(scratch);
-    let mut anchor_pts: Vec<Vec2, Alloc<'s>> = Vec::new_in(scratch);
-    let mut tree: Vec<Anchor, Alloc<'s>> = Vec::new_in(scratch);
+    let mut patch = work_vec::<u32>(0, scratch)?;
+    let mut anchor_pts = work_vec::<Vec2>(0, scratch)?;
+    let mut tree = work_vec::<Anchor>(0, scratch)?;
 
     let mut bridge_patches = 0u32;
     let mut unsupported_ceilings = 0u32;
@@ -1607,7 +1592,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
         patch.clear();
         anchor_pts.clear();
         *seen = true;
-        push(&mut patch, len_u32(seed))?;
+        push(scratch, &mut patch, len_u32(seed))?;
 
         let mut patch_area = 0.0f64;
         let mut centroid_xy = Vec2::new(0.0, 0.0);
@@ -1628,7 +1613,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
                     let seen = visited.get_mut(nb).ok_or(INVALID_INDEX)?;
                     if !*seen {
                         *seen = true;
-                        push(&mut patch, len_u32(nb))?;
+                        push(scratch, &mut patch, len_u32(nb))?;
                     }
                 } else {
                     // Boundary edge between ceiling patch and non-ceiling neighbor `nb`.
@@ -1646,10 +1631,10 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
                             }
                         }
                         if cnt > 0.0 {
-                            push(&mut anchor_pts, sum_xy * (1.0 / cnt))?;
+                            push(scratch, &mut anchor_pts, sum_xy * (1.0 / cnt))?;
                         } else {
                             let nc = geom.centroid(nb).ok_or(INVALID_INDEX)?;
-                            push(&mut anchor_pts, Vec2::new(nc.x, nc.y))?;
+                            push(scratch, &mut anchor_pts, Vec2::new(nc.x, nc.y))?;
                         }
                     }
                 }
@@ -1667,7 +1652,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
             let d = anchor - center_xy;
             let len = d.length();
             if len.is_finite() && len > 1e-9 {
-                push(&mut tree, Anchor::new(d * (1.0 / len)))?;
+                push(scratch, &mut tree, Anchor::new(d * (1.0 / len)))?;
             }
         }
         Anchor::build(&mut tree);
@@ -1677,7 +1662,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
             bridge_patches += 1;
             tree.clear();
             for &anchor in anchor_pts.iter() {
-                push(&mut tree, Anchor::new(anchor))?;
+                push(scratch, &mut tree, Anchor::new(anchor))?;
             }
             Anchor::build(&mut tree);
             // Estimate span as `2 * max_dist(patch point, nearest anchor point)`.
@@ -1838,7 +1823,8 @@ fn build_nodes(
     corners: &impl Fn(u32) -> Result<[Vec3; 3], PrintError>,
     order: &mut [u32],
     first: usize,
-    nodes: &mut Vec<TriNode, Alloc<'_>>,
+    nodes: &mut Vec<TriNode>,
+    scratch: Alloc<'_>,
 ) -> Result<(), PrintError> {
     let mut min = Vec3::splat(f64::INFINITY);
     let mut max = Vec3::splat(f64::NEG_INFINITY);
@@ -1853,7 +1839,7 @@ fn build_nodes(
     let node = nodes.len();
     let leaf = order.len() <= 8;
     let faces = if leaf { first..first + order.len() } else { 0..0 };
-    push(nodes, TriNode { min: min - pad, max: max + pad, end: node + 1, faces })?;
+    push(scratch, nodes, TriNode { min: min - pad, max: max + pad, end: node + 1, faces })?;
     if !leaf {
         let center = |t: u32| {
             corners(t).map(|[a, b, c]| {
@@ -1883,8 +1869,8 @@ fn build_nodes(
             return Err(e);
         }
         let (left, right) = order.split_at_mut(mid);
-        build_nodes(corners, left, first, nodes)?;
-        build_nodes(corners, right, first + mid, nodes)?;
+        build_nodes(corners, left, first, nodes, scratch)?;
+        build_nodes(corners, right, first + mid, nodes, scratch)?;
         let end = nodes.len();
         nodes.get_mut(node).ok_or(INVALID_INDEX)?.end = end;
     }
@@ -2018,7 +2004,7 @@ pub(crate) fn check_stability(
     let plate_z = plate_tol_m;
     let mut bed_area = 0.0f64;
     let mut bed_faces = 0u32;
-    let mut pts: Vec<Vec2, Alloc<'_>> = Vec::new_in(scratch);
+    let mut pts = work_vec::<Vec2>(0, scratch)?;
 
     for (t, triangle) in geom.triangles().enumerate() {
         let lo = *geom.tri_min_z.get(t).ok_or(INVALID_INDEX)?;
@@ -2027,7 +2013,7 @@ pub(crate) fn check_stability(
             bed_area += *geom.areas.get(t).ok_or(INVALID_INDEX)?;
             bed_faces += 1;
             for v in triangle {
-                push(&mut pts, Vec2::new(v.x, v.y))?;
+                push(scratch, &mut pts, Vec2::new(v.x, v.y))?;
             }
         }
     }
@@ -2038,7 +2024,7 @@ pub(crate) fn check_stability(
         for triangle in geom.triangles() {
             for v in triangle {
                 if v.z.abs() <= plate_z {
-                    push(&mut pts, Vec2::new(v.x, v.y))?;
+                    push(scratch, &mut pts, Vec2::new(v.x, v.y))?;
                 }
             }
         }
@@ -2111,14 +2097,13 @@ fn check_clearance_in_mesh(
     if most_parts > 0 && parts.iter().all(|p| p.0 == first.0) {
         return Ok(empty_clearance(1, req));
     }
-    let mut order = Vec::new_in(scratch);
-    order.try_reserve_exact(parts.len())?;
+    let mut order = work_vec(parts.len(), scratch)?;
     for t in 0..view.triangle_count() {
-        push(&mut order, t)?;
+        push(scratch, &mut order, t)?;
     }
     let part_id = |t: u32| parts.get(idx(t)).map(|p| p.0);
     order.sort_unstable_by_key(|&t| part_id(t));
-    let mut groups = Vec::new_in(scratch);
+    let mut groups = work_vec(0, scratch)?;
     let mut start = 0;
     while start < order.len() {
         if groups.len() >= idx(most_parts) {
@@ -2136,7 +2121,7 @@ fn check_clearance_in_mesh(
             }
             end += 1;
         }
-        push(&mut groups, (id, start..end))?;
+        push(scratch, &mut groups, (id, start..end))?;
         start = end;
     }
     pair_clearance(req, &groups, &mut order, |_, t| {
@@ -2153,13 +2138,13 @@ pub(crate) fn check_ams_estimate(
     scratch: Alloc<'_>,
 ) -> Result<AmsEstimateCheck, PrintError> {
     let roles = view.roles();
-    let mut unique_roles: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
+    let mut unique_roles = work_vec::<u32>(0, scratch)?;
     for &r in roles {
         if !unique_roles.contains(&r.0) {
             if unique_roles.len() == 64 {
                 return Err(PrintError::LimitExceeded { what: "AMS roles", got: 65, most: 64 });
             }
-            push(&mut unique_roles, r.0)?;
+            push(scratch, &mut unique_roles, r.0)?;
         }
     }
     unique_roles.sort_unstable();
@@ -2174,12 +2159,11 @@ pub(crate) fn check_ams_estimate(
     let dz = layer_h_m;
 
     // Track up to 64 distinct material roles per layer via bitmask (covers all real AMS/toolchanger counts).
-    let mut layer_masks: Vec<u64, Alloc<'_>> = filled(idx(layer_count), 0u64, scratch)?;
+    let mut layer_masks = filled::<u64>(idx(layer_count), 0u64, scratch)?;
     let last_layer = layer_count - 1;
     // Merge overlapping spans. Each layer is written at most once per role,
     // even when every triangle spans the entire build height.
-    let mut spans = Vec::new_in(scratch);
-    spans.try_reserve_exact(geom.len())?;
+    let mut spans = work_vec(geom.len(), scratch)?;
     for (t, (&min_z, &max_z)) in geom.tri_min_z.iter().zip(geom.tri_max_z).enumerate() {
         let role = roles.get(t).ok_or(INVALID_INDEX)?;
         let r_idx = unique_roles.binary_search(&role.0).map_err(|_| PrintError::Argument {
@@ -2187,7 +2171,7 @@ pub(crate) fn check_ams_estimate(
         })?;
         let lo = f64_floor_to_u32((min_z - geom.min.z) / dz, last_layer);
         let hi = f64_floor_to_u32((max_z - geom.min.z) / dz, last_layer).max(lo);
-        push(&mut spans, (len_u32(r_idx), lo, hi))?;
+        push(scratch, &mut spans, (len_u32(r_idx), lo, hi))?;
     }
     spans.sort_unstable();
     let mut covered = [0u32; 64];
@@ -2331,20 +2315,23 @@ fn ray_tri_hit(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> 
 }
 
 /// Deterministic Andrew's monotone chain 2D convex hull (CCW order).
-fn convex_hull_2d<'s>(pts: &mut [Vec2], scratch: Alloc<'s>) -> Result<Vec<Vec2, Alloc<'s>>, AllocFailure> {
-    let mut out = Vec::new_in(scratch);
+fn convex_hull_2d<'s>(
+    pts: &mut [Vec2],
+    scratch: Alloc<'s>,
+) -> Result<impl core::ops::Deref<Target = Vec<Vec2>> + 's, AllocFailure> {
+    let mut out = work_vec(0, scratch)?;
     if pts.is_empty() {
         return Ok(out);
     }
     pts.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
 
-    let mut unique: Vec<Vec2, Alloc<'s>> = Vec::new_in(scratch);
+    let mut unique = work_vec::<Vec2>(0, scratch)?;
     for &p in pts.iter() {
         let dup = unique
             .last()
             .is_some_and(|q| (p.x - q.x).abs() <= 1e-9 && (p.y - q.y).abs() <= 1e-9);
         if !dup {
-            push(&mut unique, p)?;
+            push(scratch, &mut unique, p)?;
         }
     }
     if unique.len() <= 2 {
@@ -2353,7 +2340,8 @@ fn convex_hull_2d<'s>(pts: &mut [Vec2], scratch: Alloc<'s>) -> Result<Vec<Vec2, 
 
     // Append both monotone chains, omitting each chain's final (shared) endpoint.
     fn append_chain(
-        out: &mut Vec<Vec2, Alloc<'_>>,
+        out: &mut Vec<Vec2>,
+        scratch: Alloc<'_>,
         points: impl Iterator<Item = Vec2>,
     ) -> Result<(), AllocFailure> {
         let start = out.len();
@@ -2366,13 +2354,13 @@ fn convex_hull_2d<'s>(pts: &mut [Vec2], scratch: Alloc<'s>) -> Result<Vec<Vec2, 
                     break;
                 }
             }
-            push(out, p)?;
+            push(scratch, out, p)?;
         }
         let _ = out.pop();
         Ok(())
     }
-    append_chain(&mut out, unique.iter().copied())?;
-    append_chain(&mut out, unique.iter().rev().copied())?;
+    append_chain(&mut out, scratch, unique.iter().copied())?;
+    append_chain(&mut out, scratch, unique.iter().rev().copied())?;
     Ok(out)
 }
 

@@ -11,7 +11,9 @@
 #![blaze::sans_io]
 
 use blaze_math::{exp, pow};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
+#[cfg(test)]
+use blaze_own::Vec;
 
 use crate::bloom::frame_size;
 use crate::tonemap::radiance;
@@ -115,10 +117,13 @@ pub fn denoise_atrous(
         return Ok(());
     }
 
-    let mut tmp: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)?;
+    let mut tmp = LinearGuard::new(
+        with alloc = scratch { cap::Vec::<[f64; 3]>::try_with_capacity(n) }?,
+        move |v| v.drop_with(scratch),
+    );
     for pixel in hdr.iter_mut() {
         *pixel = pixel.map(radiance);
-        tmp.try_push(*pixel).map_err(|r| r.why)?;
+        with alloc = scratch { tmp.try_push(*pixel) }.map_err(|r| r.why)?;
     }
 
     let short = || AllocFailure::CapacityOverflow {

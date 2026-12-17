@@ -8,7 +8,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 
 use crate::tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, radiance};
 
@@ -112,7 +112,10 @@ pub fn post_process_hdr<'a>(
         let bw = w / 2;
         let bh = h / 2;
         let bn = bw * bh;
-        let mut bright: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(bn, scratch)?;
+        let mut bright = LinearGuard::new(
+            with alloc = scratch { cap::Vec::<[f64; 3]>::try_with_capacity(bn) }?,
+            move |v| v.drop_with(scratch),
+        );
         let thresh = opts.bloom_threshold.max(0.05).min(f64::from(f32::MAX));
         let knee = thresh * 0.5;
 
@@ -134,17 +137,19 @@ pub fn post_process_hdr<'a>(
                     let contrib =
                         ((luma - thresh).max(0.0) + (soft * soft) / (4.0 * knee + 1e-6)) / luma.max(1e-6);
                     let scale = contrib.clamp(0.0, 4.0);
-                    bright.try_push(avg.map(|v| v * scale)).map_err(|r| r.why)?;
+                    with alloc = scratch { bright.try_push(avg.map(|v| v * scale)) }.map_err(|r| r.why)?;
                 }
             }
         }
 
-        let mut tmp: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(bn, scratch)?;
-        let mut tight: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(bn, scratch)?;
-        for _ in 0..bn {
-            tmp.try_push([0.0; 3]).map_err(|r| r.why)?;
-            tight.try_push([0.0; 3]).map_err(|r| r.why)?;
-        }
+        let mut tmp = LinearGuard::new(
+            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
+            move |v| v.drop_with(scratch),
+        );
+        let mut tight = LinearGuard::new(
+            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
+            move |v| v.drop_with(scratch),
+        );
 
         // Pass 1: tight crisp glow (radius 3).
         blur_separable(&bright, &mut tmp, &mut tight, bw, bh, 3);

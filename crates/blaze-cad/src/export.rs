@@ -26,6 +26,7 @@ use blaze_cad_picture::{
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
+use crate::VecGuard;
 use blaze_own::{Alloc, Vec};
 use blaze_units::{Density, Length};
 
@@ -226,7 +227,7 @@ fn hull_to_mesh<'s>(hull: &Hull<'_>, alloc: Alloc<'s>) -> Result<Mesh<'s>, Model
     positions.try_reserve(n_pts).map_err(|_| ModelError::Alloc { what: "collider hull positions" })?;
     positions.try_extend_from_slice(&hull.points).map_err(|_| ModelError::Alloc { what: "collider hull positions" })?;
 
-    let mut accum: Vec<[f64; 3], Alloc<'s>> = Vec::new_in(alloc);
+    let mut accum: VecGuard<'s, [f64; 3]> = VecGuard::new(alloc);
     accum.try_reserve(n_pts).map_err(|_| ModelError::Alloc { what: "collider hull normals" })?;
     for _ in 0..n_pts {
         accum.try_push([0.0; 3]).map_err(|_| ModelError::Alloc { what: "collider hull normals" })?;
@@ -289,7 +290,7 @@ pub(super) struct ReadyLod<'s> {
 }
 
 pub(super) fn append_lods<'s>(
-    lods: &mut Vec<ReadyLod<'s>, Alloc<'s>>,
+    lods: &mut VecGuard<'s, ReadyLod<'s>>,
     base: &Verified<'_>,
     lo: ExportLodOpts,
     cos_crease: f32,
@@ -333,7 +334,7 @@ pub(super) fn verified_meshed<'m>(mesh: &'m Meshed<'_>) -> Result<Verified<'m>, 
 }
 
 pub(super) fn append_colliders<'s>(
-    hulls: &mut Vec<Mesh<'s>, Alloc<'s>>,
+    hulls: &mut VecGuard<'s, Mesh<'s>>,
     view: &MeshView<'_>,
     base: &Verified<'_>,
     mode: ColliderMode,
@@ -365,8 +366,8 @@ pub(super) fn export_views<'v, 's>(
     s: Alloc<'s>,
     lod_error: &'static str,
     hull_error: &'static str,
-) -> Result<(Vec<Lod<'v>, Alloc<'s>>, Vec<MeshView<'v>, Alloc<'s>>), ModelError> {
-    let mut lod_views: Vec<Lod<'_>, Alloc<'_>> = Vec::new_in(s);
+) -> Result<(VecGuard<'s, Lod<'v>>, VecGuard<'s, MeshView<'v>>), ModelError> {
+    let mut lod_views: VecGuard<'_, Lod<'_>> = VecGuard::new(s);
     lod_views.try_reserve(ready_lods.len()).map_err(|_| ModelError::Alloc { what: lod_error })?;
     for lv in ready_lods.iter() {
         lod_views
@@ -374,7 +375,7 @@ pub(super) fn export_views<'v, 's>(
             .map_err(|_| ModelError::Alloc { what: lod_error })?;
     }
 
-    let mut hull_views: Vec<MeshView<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut hull_views: VecGuard<'_, MeshView<'_>> = VecGuard::new(s);
     hull_views.try_reserve(ready_hulls.len()).map_err(|_| ModelError::Alloc { what: hull_error })?;
     for hm in ready_hulls.iter() {
         hull_views.try_push(hm.view()).map_err(|_| ModelError::Alloc { what: hull_error })?;
@@ -400,7 +401,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
     if (o.decimate || o.lods.is_some()) && !(-1.0..=1.0).contains(&o.cos_crease) {
         return Err(ModelError::Argument { function: "export_glb", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
     }
-    let mut meshes: Vec<Meshed<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut meshes: VecGuard<'_, Meshed<'_>> = VecGuard::new(s);
     meshes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's meshes" })?;
     for part in parts {
         part.budget.validate()?;
@@ -416,7 +417,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         )?;
         meshes.try_push(m).map_err(|_| ModelError::Alloc { what: "the export's meshes" })?;
     }
-    let mut simple: Vec<Decimated<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut simple: VecGuard<'_, Decimated<'_>> = VecGuard::new(s);
     let mut counts: Vec<PartCount, Alloc<'a>> = Vec::new_in(o.alloc);
     counts.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's counts" })?;
     if o.decimate {
@@ -443,15 +444,15 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
 
     // Build GPU-optimized render meshes (with per-part material role), optional LOD chains,
     // and optional physics collider hulls.
-    let mut ready_meshes: Vec<Mesh<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut ready_meshes: VecGuard<'_, Mesh<'_>> = VecGuard::new(s);
     ready_meshes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's optimized meshes" })?;
 
-    let mut ready_lods: Vec<ReadyLod<'_>, Alloc<'_>> = Vec::new_in(s);
-    let mut lod_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
+    let mut ready_lods: VecGuard<'_, ReadyLod<'_>> = VecGuard::new(s);
+    let mut lod_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
     lod_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's lod ranges" })?;
 
-    let mut ready_hulls: Vec<Mesh<'_>, Alloc<'_>> = Vec::new_in(s);
-    let mut hull_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
+    let mut ready_hulls: VecGuard<'_, Mesh<'_>> = VecGuard::new(s);
+    let mut hull_ranges: VecGuard<'_, (usize, usize)> = VecGuard::new(s);
     hull_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's collider ranges" })?;
 
     for (n, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
@@ -490,7 +491,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         &ready_lods, &ready_hulls, s, "the export's lod views", "the export's collider views",
     )?;
 
-    let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
+    let mut nodes: VecGuard<'_, blaze_cad_out::Part<'_>> = VecGuard::new(s);
     nodes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's nodes" })?;
     for (n, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
         let view = ready_meshes.get(n).ok_or(MeshError::OutOfRange)?.view();
@@ -700,9 +701,9 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     };
     let eval_tape = simplified.as_ref().unwrap_or(&t2);
 
-    let mut xs: Vec<f64, Alloc<'_>> = Vec::new_in(s);
-    let mut ys: Vec<f64, Alloc<'_>> = Vec::new_in(s);
-    let mut zs: Vec<f64, Alloc<'_>> = Vec::new_in(s);
+    let mut xs: VecGuard<'_, f64> = VecGuard::new(s);
+    let mut ys: VecGuard<'_, f64> = VecGuard::new(s);
+    let mut zs: VecGuard<'_, f64> = VecGuard::new(s);
     xs.try_reserve(nx_us).map_err(|_| ModelError::Alloc { what: "the section's x coordinates" })?;
     ys.try_reserve(nx_us).map_err(|_| ModelError::Alloc { what: "the section's y coordinates" })?;
     zs.try_reserve(nx_us).map_err(|_| ModelError::Alloc { what: "the section's z coordinates" })?;
@@ -712,7 +713,7 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
         zs.try_push(0.0).map_err(|_| ModelError::Alloc { what: "the section's z coordinates" })?;
     }
 
-    let mut values: Vec<f64, Alloc<'_>> = Vec::new_in(s);
+    let mut values: VecGuard<'_, f64> = VecGuard::new(s);
     values.try_reserve(total_samples).map_err(|_| ModelError::Alloc { what: "the section's sample grid" })?;
     for _ in 0..total_samples {
         values.try_push(0.0).map_err(|_| ModelError::Alloc { what: "the section's sample grid" })?;
@@ -789,11 +790,11 @@ pub fn picture_exported_scene<'a>(
     view: View,
     o: MeshPictureOpts<'a, '_, '_>,
 ) -> Result<Picture<'a>, ModelError> {
-    let mut parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut parts: VecGuard<'_, MeshScenePart<'_>> = VecGuard::new(o.scratch);
     parts.try_reserve(scene.parts.len()).map_err(|_| ModelError::Alloc { what: "scene preview parts" })?;
     // Meshless group nodes still transform descendants. Compose once per node before
     // omitting those groups from the draw list, retaining the original scene indices.
-    let mut world: Vec<Matrix, Alloc<'_>> = Vec::new_in(o.scratch);
+    let mut world: VecGuard<'_, Matrix> = VecGuard::new(o.scratch);
     world.try_reserve(scene.parts.len()).map_err(|_| ModelError::Alloc { what: "scene preview transforms" })?;
     for p in scene.parts {
         let local = p.transform.to_matrix();

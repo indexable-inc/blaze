@@ -273,7 +273,7 @@ pub fn convex_hull_planted<'a>(
     let [x, y, z] = most;
     let eps = (x + y + z) / 1_099_511_627_776.0;
     let s = opts.scratch;
-    let mut st = State { pts: points, faces: Vec::new_in(s), next: filled(at(n), NONE, s)?, eps };
+    let mut st = State { pts: points, faces: V::new_in(s), next: filled(at(n), NONE, s)?, eps };
     let simplex = simplex(&st, n)?;
     if opts.limits.most_hull_vertices < 4 {
         return Err(HullError::TooManyVertices { most: opts.limits.most_hull_vertices });
@@ -310,11 +310,11 @@ pub fn convex_hull_planted<'a>(
     let mut vertices = 4u32;
     let mut cursor = 0u32;
     let mut stamp: V<'_, u32> = filled(4, 0u32, s)?;
-    let mut visible: V<'_, u32> = Vec::new_in(s);
-    let mut stack: V<'_, u32> = Vec::new_in(s);
-    let mut horizon: V<'_, (u32, u32, u32)> = Vec::new_in(s);
+    let mut visible: V<'_, u32> = V::new_in(s);
+    let mut stack: V<'_, u32> = V::new_in(s);
+    let mut horizon: V<'_, (u32, u32, u32)> = V::new_in(s);
     let mut outgoing = filled(at(n), NONE, s)?;
-    let mut ranges = Vec::new_in(s);
+    let mut ranges = V::new_in(s);
     let mut step = 0u32;
     loop {
         while st.faces.get(at(cursor)).is_some_and(|f| !f.alive || f.first == NONE) {
@@ -515,7 +515,7 @@ fn simplex(st: &State<'_, '_>, n: u32) -> Result<[u32; 4], HullError> {
 /// The neighbours of `faces[ids]` among themselves, by matching each directed edge with its
 /// reverse.
 fn link(faces: &mut V<'_, Face>, ids: core::ops::Range<u32>, s: Alloc<'_>, invalid: HullError) -> Result<(), HullError> {
-    let mut edges: V<'_, (u32, u32, u32, u32)> = Vec::new_in(s);
+    let mut edges: V<'_, (u32, u32, u32, u32)> = V::new_in(s);
     for f in ids {
         let [a, b, c] = faces.get(at(f)).ok_or(invalid)?.v;
         for (k, (u, v)) in (0u32..3).zip([(a, b), (b, c), (c, a)]) {

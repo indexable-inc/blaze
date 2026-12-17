@@ -101,6 +101,35 @@ pub enum Op {
 }
 
 impl Op {
+    const fn byte(self) -> u8 {
+        match self {
+            Op::X => 0,
+            Op::Y => 1,
+            Op::Z => 2,
+            Op::Const => 3,
+            Op::Neg => 4,
+            Op::Abs => 5,
+            Op::Sqrt => 6,
+            Op::Square => 7,
+            Op::Sin => 8,
+            Op::Cos => 9,
+            Op::Round => 10,
+            Op::Add => 11,
+            Op::Sub => 12,
+            Op::Mul => 13,
+            Op::Div => 14,
+            Op::Min => 15,
+            Op::Max => 16,
+            Op::Atan2 => 17,
+            Op::PowConst => 18,
+            Op::Select => 19,
+            Op::Row => 20,
+            Op::BoxBound => 21,
+            Op::Path2 => 22,
+            Op::Grid3 => 23,
+        }
+    }
+
     /// The op of a byte.
     pub const fn from_byte(b: u8) -> Option<Op> {
         match b {
@@ -217,6 +246,15 @@ pub(crate) enum TableKind {
     Path2 = 0,
     /// Grid values, `i` fastest; the head is `[origin x, y, z, step, band, nx, ny, nz]`.
     Grid3 = 1,
+}
+
+impl TableKind {
+    const fn byte(self) -> u8 {
+        match self {
+            TableKind::Path2 => 0,
+            TableKind::Grid3 => 1,
+        }
+    }
 }
 
 /// A table: its kind, its head and its rows `data[start..start + len]`.
@@ -435,7 +473,7 @@ impl<'a> Tape<'a> {
             }
         }
         for i in self.buffers.instrs.iter() {
-            put(&[i.op as u8, 0, 0, 0]);
+            put(&[i.op.byte(), 0, 0, 0]);
             for a in i.args {
                 put(&a.to_le_bytes());
             }
@@ -448,7 +486,7 @@ impl<'a> Tape<'a> {
             }
         }
         for t in self.buffers.tables.iter() {
-            put(&[t.kind as u8, 0, 0, 0]);
+            put(&[t.kind.byte(), 0, 0, 0]);
             put(&t.start.to_le_bytes());
             put(&t.len.to_le_bytes());
             for v in t.head {
@@ -962,7 +1000,7 @@ impl<'a> Emit<'a> {
 
     /// The table index for the source `key` of `kind`, copied in once.
     pub fn table(&mut self, kind: TableKind, key: u64, head: [f64; 8], rows: &[f64]) -> Result<u32, CompileError> {
-        if let Some(i) = self.by_table.get(&(kind as u8, key)) {
+        if let Some(i) = self.by_table.get(&(kind.byte(), key)) {
             return Ok(*i);
         }
         let i = u32::try_from(self.buffers.tables.len()).map_err(|_| CompileError::StorageOverflow)?;
@@ -976,7 +1014,7 @@ impl<'a> Emit<'a> {
         }
         with alloc = self.buffers.alloc { self.buffers.data.extend_from_slice(rows) };
         with alloc = self.buffers.alloc { self.buffers.tables.push(Table { kind, head, start, len }) };
-        self.by_table.insert((kind as u8, key), i);
+        self.by_table.insert((kind.byte(), key), i);
         Ok(i)
     }
 

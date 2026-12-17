@@ -112,8 +112,8 @@ pub fn clusters_planted<'a>(
     let tris = view.triangles();
     let n = view.vertex_count();
     let mut adj = adjacency(tris, n, s)?;
-    let mut ends = crate::vecs::copied(tail(&adj.start, 1)?, s)?;
-    let mut centroid: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), s)?;
+    let mut ends = crate::vecs::scratch_copy(tail(&adj.start, 1)?, s)?;
+    let mut centroid: V<'_, D3> = V::try_with_capacity_in(tris.len(), s)?;
     for [a, b, c] in view.iter_corners() {
         push(&mut centroid, scale(add(add(wide(a), wide(b)), wide(c)), 1.0 / 3.0))?;
     }

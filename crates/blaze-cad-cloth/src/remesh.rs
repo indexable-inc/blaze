@@ -16,7 +16,7 @@
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, atan2};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_units::Length;
 
 use crate::mesh2d::{
@@ -24,7 +24,7 @@ use crate::mesh2d::{
     recompute_normals,
 };
 use crate::pattern::PatternSet;
-use crate::push;
+use crate::{Scratch, push};
 
 /// Parameters controlling ARCSim-style adaptive cloth refinement and fold-ridge edge flips.
 #[blaze::args]
@@ -142,8 +142,8 @@ fn recompute_rest_mechanics_preserving_pins(
     scratch: Alloc<'_>,
 ) -> Result<(), Mesh2DError> {
     let n_verts = mesh.pos.len();
-    let mut root_pinned: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
-    let mut root_mass: Vec<f64, Alloc<'_>> = Vec::new_in(scratch);
+    let mut root_pinned = Scratch::<bool>::new(scratch);
+    let mut root_mass = Scratch::<f64>::new(scratch);
     for _ in 0..n_verts {
         push(&mut root_pinned, false)?;
         push(&mut root_mass, 0.0f64)?;
@@ -205,7 +205,7 @@ pub fn flip_fold_edges(
     }
 
     let edges = collect_half_edges(&mesh.triangles, None, scratch)?;
-    let mut tri_touched: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
+    let mut tri_touched = Scratch::<bool>::new(scratch);
     for _ in 0..n_tris {
         push(&mut tri_touched, false)?;
     }
@@ -324,7 +324,7 @@ pub fn adaptive_refine_cloth(
             score: f64,
         }
 
-        let mut candidates: Vec<SplitCandidate, Alloc<'_>> = Vec::new_in(scratch);
+        let mut candidates = Scratch::<SplitCandidate>::new(scratch);
 
         for (e0, e1) in manifold_pairs(&half_edges) {
             // Only split interior manifold intra-panel edges (preserves 1-to-1 welded seam pairs
@@ -417,9 +417,9 @@ pub fn adaptive_refine_cloth(
             };
 
             // Rebuild triangle arrays conformally (1-to-1, 1-to-2 green, 1-to-3 conformal, or 1-to-4 red).
-            let mut out_tris: Vec<[u32; 3], Alloc<'_>> = Vec::new_in(scratch);
-            let mut out_panel: Vec<u16, Alloc<'_>> = Vec::new_in(scratch);
-            let mut out_fabric: Vec<u16, Alloc<'_>> = Vec::new_in(scratch);
+            let mut out_tris = Scratch::<[u32; 3]>::new(scratch);
+            let mut out_panel = Scratch::<u16>::new(scratch);
+            let mut out_fabric = Scratch::<u16>::new(scratch);
 
             let mut emit = |tri: [u32; 3], p: u16, f: u16| -> Result<(), Mesh2DError> {
                 let [a, b, c] = tri;

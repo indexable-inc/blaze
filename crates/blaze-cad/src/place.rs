@@ -18,6 +18,7 @@ use blaze_cad_field::{
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
+use crate::VecGuard;
 use blaze_own::{Alloc, Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
@@ -91,7 +92,7 @@ struct MinEntry {
     b: Aabb3,
 }
 
-fn min_heap_push(h: &mut Vec<MinEntry, Alloc<'_>>, entry: MinEntry) -> Result<(), ModelError> {
+fn min_heap_push(h: &mut VecGuard<'_, MinEntry>, entry: MinEntry) -> Result<(), ModelError> {
     if entry.key.is_nan() {
         return Err(InspectError::Argument {
             arg: "branch-and-bound key", value: entry.key, accepted: "an ordered bound",
@@ -112,7 +113,7 @@ fn min_heap_push(h: &mut Vec<MinEntry, Alloc<'_>>, entry: MinEntry) -> Result<()
     Ok(())
 }
 
-fn min_heap_pop(h: &mut Vec<MinEntry, Alloc<'_>>) -> Option<MinEntry> {
+fn min_heap_pop(h: &mut VecGuard<'_, MinEntry>) -> Option<MinEntry> {
     let n = h.len();
     if n == 0 {
         return None;
@@ -161,7 +162,7 @@ fn exact_axis_extent(
     sc: &mut Scratch<'_>,
 ) -> Result<Option<f64>, ModelError> {
     let alloc = sc.alloc();
-    let mut heap: Vec<MinEntry, Alloc<'_>> = Vec::new_in(alloc);
+    let mut heap: VecGuard<'_, MinEntry> = VecGuard::new(alloc);
     let key_of = |b: &Aabb3| -> f64 {
         if find_max { -axis_val(b.hi, axis) } else { axis_val(b.lo, axis) }
     };
@@ -460,7 +461,7 @@ fn find_interior_overlap(
         return Ok(None);
     }
     let alloc = sc.alloc();
-    let mut heap: Vec<MinEntry, Alloc<'_>> = Vec::new_in(alloc);
+    let mut heap: VecGuard<'_, MinEntry> = VecGuard::new(alloc);
     let (ia, _) = eval_box(ta, overlap, sc);
     let (ib, _) = eval_box(tb, overlap, sc);
     let lb0 = ia.lo().max(ib.lo());
@@ -507,7 +508,7 @@ fn closest_points_between(
     sc: &mut Scratch<'_>,
 ) -> Result<(f64, Vec3, Vec3), ModelError> {
     let alloc = sc.alloc();
-    let mut heap: Vec<MinEntry, Alloc<'_>> = Vec::new_in(alloc);
+    let mut heap: VecGuard<'_, MinEntry> = VecGuard::new(alloc);
     let lb0 = ba0.gap(bb0);
     min_heap_push(&mut heap, MinEntry { key: lb0, a: *ba0, b: *bb0 })?;
 
@@ -668,7 +669,7 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
         return Ok(out);
     }
 
-    let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)
+    let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::try_with_capacity(n, scratch)
         .map_err(|_| ModelError::Alloc { what: "contact_graph tapes" })?;
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, scratch)?;
@@ -914,11 +915,11 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     };
     let eval_tape = simplified.as_ref().unwrap_or(&t2);
 
-    let mut xs: Vec<f64, Alloc<'_>> = Vec::try_with_capacity_in(nx_us, scratch)
+    let mut xs: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
         .map_err(|_| ModelError::Alloc { what: "section x coords" })?;
-    let mut ys: Vec<f64, Alloc<'_>> = Vec::try_with_capacity_in(nx_us, scratch)
+    let mut ys: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
         .map_err(|_| ModelError::Alloc { what: "section y coords" })?;
-    let mut zs: Vec<f64, Alloc<'_>> = Vec::try_with_capacity_in(nx_us, scratch)
+    let mut zs: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
         .map_err(|_| ModelError::Alloc { what: "section z coords" })?;
     for ix in 0..nx {
         xs.try_push(origin_x + f64::from(ix) * step_m)
@@ -927,7 +928,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         zs.try_push(0.0).map_err(|_| ModelError::Alloc { what: "section z coords" })?;
     }
 
-    let mut values: Vec<f64, Alloc<'_>> = Vec::try_with_capacity_in(total_samples, scratch)
+    let mut values: VecGuard<'_, f64> = VecGuard::try_with_capacity(total_samples, scratch)
         .map_err(|_| ModelError::Alloc { what: "section sample grid" })?;
     for _ in 0..total_samples {
         values.try_push(0.0).map_err(|_| ModelError::Alloc { what: "section sample grid" })?;
@@ -944,9 +945,9 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         }
     }
 
-    let mut parent: Vec<usize, Alloc<'_>> = Vec::try_with_capacity_in(edge_table_len, scratch)
+    let mut parent: VecGuard<'_, usize> = VecGuard::try_with_capacity(edge_table_len, scratch)
         .map_err(|_| ModelError::Alloc { what: "section union-find" })?;
-    let mut rank: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(edge_table_len, scratch)
+    let mut rank: VecGuard<'_, u8> = VecGuard::try_with_capacity(edge_table_len, scratch)
         .map_err(|_| ModelError::Alloc { what: "section active edges" })?;
     for k in 0..edge_table_len {
         parent.try_push(k).map_err(|_| ModelError::Alloc { what: "section union-find" })?;

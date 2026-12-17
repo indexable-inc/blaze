@@ -66,7 +66,7 @@ pub unsafe trait Pod: Copy + 'static {
             return None;
         }
         let ptr = bytes.as_ptr().cast::<Self>();
-        if (ptr as usize) % align_of::<Self>() != 0 {
+        if ptr.addr() % align_of::<Self>() != 0 {
             return None;
         }
         // SAFETY: `bytes.len() == size_of::<Self>()`, `ptr` is aligned to `align_of::<Self>()`,

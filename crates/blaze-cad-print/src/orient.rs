@@ -8,7 +8,7 @@ use blaze_cad_mesh::MeshView;
 use blaze_int::idx;
 use blaze_math::{Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Area, Length};
 
@@ -17,7 +17,7 @@ use crate::dfm::{
     detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m, validate_opts, with_tri_geom,
     with_triangle_adjacency,
 };
-use crate::{PrintError, len_u32, push};
+use crate::{PrintError, len_u32, push, work_vec};
 
 /// Planted-bug controls for [`auto_orient`] testing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,7 +140,7 @@ pub fn auto_orient_planted(
     with_triangle_adjacency(&view, scratch, |adj| {
         // Build deterministic candidate up-axes: 6 axis-aligned first (index 0 = +Z identity), then
         // area-weighted principal face normals (putting each major flat face down on the build plate).
-        let mut up_axes: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
+        let mut up_axes = work_vec::<Vec3>(0, scratch)?;
 
         let identity_up = Vec3::new(0.0, 0.0, 1.0);
         let other_axes = [
@@ -151,11 +151,11 @@ pub fn auto_orient_planted(
             Vec3::new(0.0, -1.0, 0.0),
         ];
 
-        push(&mut up_axes, identity_up)?;
+        push(scratch, &mut up_axes, identity_up)?;
         if !plant.has(OrientPlant::IdentityOnly) {
             for ax in other_axes {
                 if up_axes.len() < max_cands {
-                    push(&mut up_axes, ax)?;
+                    push(scratch, &mut up_axes, ax)?;
                 }
             }
             collect_principal_face_up_axes(&view, opts.principal_normals, max_cands, &mut up_axes, scratch)?;
@@ -298,7 +298,7 @@ fn collect_principal_face_up_axes(
     view: &MeshView<'_>,
     max_principal: u32,
     max_total: usize,
-    out_up_axes: &mut Vec<Vec3, Alloc<'_>>,
+    out_up_axes: &mut Vec<Vec3>,
     scratch: Alloc<'_>,
 ) -> Result<(), PrintError> {
     if max_principal == 0 || out_up_axes.len() >= max_total {
@@ -308,8 +308,7 @@ fn collect_principal_face_up_axes(
     const CLUSTER_COS: f64 = 0.996_194_698_091_745_5;
     const MAX_CLUSTERS: usize = 64;
 
-    let mut clusters: Vec<NormalCluster, Alloc<'_>> = Vec::new_in(scratch);
-    clusters.try_reserve_exact(MAX_CLUSTERS)?;
+    let mut clusters = work_vec::<NormalCluster>(MAX_CLUSTERS, scratch)?;
 
     for t in 0..view.triangle_count() {
         let [p0, p1, p2] = crate::dfm::mesh_corners(view, t)?;
@@ -334,7 +333,7 @@ fn collect_principal_face_up_axes(
             }
         }
         if !merged && clusters.len() < MAX_CLUSTERS {
-            push(&mut clusters, NormalCluster { dir: n, area })?;
+            push(scratch, &mut clusters, NormalCluster { dir: n, area })?;
         }
     }
 
@@ -356,7 +355,7 @@ fn collect_principal_face_up_axes(
         let cand_up = -cl.dir;
         let dup = out_up_axes.iter().any(|existing| existing.dot(cand_up) >= CLUSTER_COS);
         if !dup {
-            push(out_up_axes, cand_up)?;
+            push(scratch, out_up_axes, cand_up)?;
             added += 1;
         }
     }

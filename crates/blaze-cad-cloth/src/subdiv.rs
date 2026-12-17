@@ -15,10 +15,10 @@
 
 use blaze_int::idx;
 use blaze_math::Vec3;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::detail::GarmentMesh;
-use crate::{ClothError, at, at_mut, push};
+use crate::{ClothError, Scratch, at, at_mut, push};
 
 /// Apply 1 level of crease-preserving Loop subdivision to cloth layers (`tri_layer <= max_layer`)
 /// of `mesh`, leaving rigid hardware (`tri_layer > max_layer`, e.g. snaps/buckles) untouched!
@@ -60,7 +60,7 @@ pub fn subdivide_cloth_loop<'a>(
     };
 
     // 1. Precompute face unit normals.
-    let mut face_nrm = Vec::new_in(scratch);
+    let mut face_nrm = Scratch::new(scratch);
     for &[a, b, c] in mesh.triangles.iter() {
         let pa = at(&mesh.positions, idx(a))?;
         let pb = at(&mesh.positions, idx(b))?;
@@ -84,7 +84,7 @@ pub fn subdivide_cloth_loop<'a>(
         tri: usize,
         fab: u16,
     }
-    let mut half_edges = Vec::new_in(scratch);
+    let mut half_edges = Scratch::new(scratch);
     let mut out_count = 0usize;
     for (ti, &tri) in mesh.triangles.iter().enumerate() {
         let cloth = at(&mesh.tri_layer, ti)? <= max_cloth_layer;
@@ -122,13 +122,13 @@ pub fn subdivide_cloth_loop<'a>(
         hi: u32,
         mid_vert: u32,
     }
-    let mut edge_table = Vec::new_in(scratch);
+    let mut edge_table = Scratch::new(scratch);
 
-    let mut smooth_sum = Vec::new_in(scratch);
-    let mut smooth_deg = Vec::new_in(scratch);
-    let mut crease_sum = Vec::new_in(scratch);
-    let mut crease_deg = Vec::new_in(scratch);
-    let mut is_cloth_root = Vec::new_in(scratch);
+    let mut smooth_sum = Scratch::new(scratch);
+    let mut smooth_deg = Scratch::new(scratch);
+    let mut crease_sum = Scratch::new(scratch);
+    let mut crease_deg = Scratch::new(scratch);
+    let mut is_cloth_root = Scratch::new(scratch);
     for _ in 0..n_verts {
         push(&mut smooth_sum, Vec3::ZERO)?;
         push(&mut smooth_deg, 0u32)?;

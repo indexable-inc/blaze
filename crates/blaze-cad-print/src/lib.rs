@@ -53,7 +53,7 @@ pub use profiles::{
 use blaze_cad::ModelError;
 use blaze_cad_out::PngError;
 use blaze_int::Int;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 
 /// Resource bounds enforced across every walk in this crate (rule 18).
@@ -248,18 +248,26 @@ pub(crate) fn len_u32(n: usize) -> u32 {
     n.saturate::<u32>()
 }
 
-/// Push `val` into `v`, converting `Refused<T>` to `AllocFailure`.
-#[inline]
-pub(crate) fn push<T>(v: &mut Vec<T, Alloc<'_>>, val: T) -> Result<(), AllocFailure> {
-    v.try_push(val).map_err(|r| r.why)
+/// Guard scratch storage through every early return, including failed growth.
+fn work_vec<'s, T: 's>(
+    capacity: usize,
+    scratch: Alloc<'s>,
+) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 's>, AllocFailure> {
+    let v = with alloc = scratch { Vec::try_with_capacity(capacity)? };
+    Ok(LinearGuard::new(v, move |v: Vec<T>| v.drop_with(scratch)))
 }
 
-/// Allocate a vector of `len` copies of `val` in `alloc`.
-pub(crate) fn filled<T: Copy>(len: usize, val: T, alloc: Alloc<'_>) -> Result<Vec<T, Alloc<'_>>, AllocFailure> {
-    let mut v = Vec::new_in(alloc);
-    v.try_reserve_exact(len)?;
-    for _ in 0..len {
-        v.try_push(val).map_err(|r| r.why)?;
-    }
+#[inline]
+fn push<T>(scratch: Alloc<'_>, v: &mut Vec<T>, val: T) -> Result<(), AllocFailure> {
+    with alloc = scratch { v.try_push(val).map_err(|r| r.why) }
+}
+
+fn filled<'s, T: Copy + 's>(
+    len: usize,
+    val: T,
+    scratch: Alloc<'s>,
+) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 's>, AllocFailure> {
+    let mut v = work_vec(len, scratch)?;
+    with alloc = scratch { v.try_resize(len, val)? };
     Ok(v)
 }

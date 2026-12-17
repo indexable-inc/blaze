@@ -123,7 +123,7 @@ fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, De
     }
     // Budget 16 crossings per ray on a 4096² grid, bounded by the largest allocation.
     let max_hits = (1usize << 28).min((usize::MAX >> 1) / core::mem::size_of::<(u32, f64, f64)>());
-    let mut tagged: V<'_, (u32, f64, f64)> = Vec::new_in(s);
+    let mut tagged: V<'_, (u32, f64, f64)> = V::new_in(s);
     for t in 0..view.triangle_count() {
         let c = view.get_corners(TriId(t)).ok_or(DecomposeError::InvalidHull { cell: box_ })?;
         let [a, b, cc] = c.map(wide);
@@ -159,7 +159,7 @@ fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, De
     tagged.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
     // Offsets count hits, not rays. Every partial sum is bounded by tagged.len().
     let mut start = crate::vecs::filled(at(total) + 1, 0usize, s)?;
-    let mut hits = Vec::try_with_capacity_in(tagged.len(), s)?;
+    let mut hits = V::try_with_capacity_in(tagged.len(), s)?;
     for &(r, z, sign) in tagged.iter() {
         *start.get_mut(at(r) + 1).ok_or(DecomposeError::BadRays { rays: side })? += 1;
         push(&mut hits, (z, sign))?;
@@ -225,7 +225,7 @@ impl<'s> SpatialIndex<'s> {
         bounds: impl Fn(u32) -> Option<Aabb>,
     ) -> Result<Self, DecomposeError> {
         let mut ids = counting(count, s)?;
-        let mut nodes = Vec::new_in(s);
+        let mut nodes = V::new_in(s);
         if !ids.is_empty() {
             Self::build(&mut nodes, &mut ids, 0, whole, &bounds, 0)?;
         }
@@ -332,7 +332,7 @@ fn inside(view: &MeshView<'_>, triangles: &SpatialIndex<'_>, p: D3) -> Option<bo
 /// The points whose hull is the solid's hull in `cell` (module documentation).
 fn cell_points<'s>(ctx: &Ctx<'_, '_, '_>, cell: &Aabb, s: Alloc<'s>) -> Result<V<'s, P3>, DecomposeError> {
     let view = &ctx.view;
-    let mut out: V<'s, P3> = Vec::new_in(s);
+    let mut out: V<'s, P3> = V::new_in(s);
     let most = ctx.limits.most_hull_points;
     let mut include = |p: P3| -> Result<(), DecomposeError> {
         if out.len() >= at(most) {
@@ -489,7 +489,7 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
         opts.concavity * volume
     };
     let mut done: Vec<ConvexPiece<'a>, Alloc<'a>> = Vec::new_in(opts.alloc);
-    let mut stack: V<'_, (ConvexPiece<'a>, u32)> = Vec::new_in(s);
+    let mut stack: V<'_, (ConvexPiece<'a>, u32)> = V::new_in(s);
     let root = ctx.piece(whole, opts.alloc)?.ok_or(DecomposeError::InvalidHull { cell: whole })?;
     push(&mut stack, (root, 0))?;
     // A binary split tree with L pieces visits at most 2L - 1 cells.

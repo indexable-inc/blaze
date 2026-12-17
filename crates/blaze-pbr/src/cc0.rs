@@ -7,7 +7,7 @@
 #![blaze::sans_io]
 
 use blaze_math::{Vec3, cos, sin, sqrt};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 
 use crate::brdf::unit;
 use crate::texture::{OwnedTexture, TextureView, fbm3, hash2};
@@ -200,7 +200,10 @@ pub fn synthesize_cc0_pack<'a>(
     };
     *rgb = (*rgb).map(unit);
 
-    let mut height: Vec<f64, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)?;
+    let mut height = LinearGuard::new(
+        with alloc = scratch { cap::Vec::<f64>::try_with_capacity(n) }?,
+        move |v| v.drop_with(scratch),
+    );
     let mut albedo_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
     let mut orm_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
     let mut normal_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
@@ -213,7 +216,7 @@ pub fn synthesize_cc0_pack<'a>(
         for px in 0..resolution {
             let u = (f64::from(px) + 0.5) * inv_res;
             let s = eval_procedural_sample(kind, u, v);
-            height.try_push(s.height).map_err(|r| r.why)?;
+            with alloc = scratch { height.try_push(s.height) }.map_err(|r| r.why)?;
 
             for channel in s.albedo {
                 albedo_px.try_push(quantize_u8(linear_to_srgb(channel))).map_err(|r| r.why)?;

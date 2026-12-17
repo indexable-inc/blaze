@@ -80,7 +80,8 @@ pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<
         }
     }
     let mut number: V<'_, u32> = filled(at(triangles), u32::MAX, alloc)?;
-    let mut of_triangle = filled(at(triangles), 0u32, alloc)?;
+    let mut of_triangle = Vec::try_with_capacity_in(at(triangles), alloc)?;
+    of_triangle.resize(at(triangles), 0u32);
     let mut count = 0u32;
     for (t, component) in of_triangle.iter_mut().enumerate() {
         let root = dsu.find(len32(t));

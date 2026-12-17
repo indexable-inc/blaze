@@ -49,7 +49,7 @@ pub fn summary_planted<'a>(
     plant: impl Planted<SummaryPlant>,
 ) -> Result<Vec<u8, Alloc<'a>>, SummaryError> {
     let mut out = Bytes::new(opts.alloc);
-    let mut roles: Vec<u32, Alloc<'_>> = Vec::new_in(opts.scratch);
+    let mut roles = crate::work_vec::<u32>(0, opts.scratch)?;
     for (i, part) in scene.parts.iter().enumerate() {
         let parent = match part.parent {
             Some(p) => Some(
@@ -79,7 +79,7 @@ pub fn summary_planted<'a>(
         roles.clear();
         if let Some(view) = &part.mesh {
             for role in view.roles() {
-                roles.try_push(role.0).map_err(|r| r.why)?;
+                with alloc = opts.scratch { roles.try_push(role.0).map_err(|r| r.why)? };
             }
         }
         roles.sort_unstable();

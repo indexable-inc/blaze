@@ -16,7 +16,7 @@
 use blaze_cad_field::Scratch;
 use blaze_int::idx;
 use blaze_math::{Vec3, atan2, sqrt};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_units::Length;
 
 use crate::collider::UnifiedCollider;
@@ -240,8 +240,8 @@ pub fn simulate_garment<'a>(
     {
         return Err(Mesh2DError::InvalidInput { what: "cloth solver options" });
     }
-    let mut prev_pos = Vec::new_in(scratch);
-    let mut vel = Vec::new_in(scratch);
+    let mut prev_pos = crate::Scratch::new(scratch);
+    let mut vel = crate::Scratch::new(scratch);
     for &p in mesh.pos.iter() {
         push(&mut prev_pos, p)?;
         push(&mut vel, Vec3::ZERO)?;
@@ -318,9 +318,9 @@ pub fn simulate_garment<'a>(
 
     // Build adjacency / Chebyshev history buffers for Stage 2 settle.
     let self_r = opts.self_collision_radius.as_m();
-    let mut hash_cells = Vec::new_in(scratch);
-    let mut cheb_prev = Vec::new_in(scratch);
-    let mut cheb_cur = Vec::new_in(scratch);
+    let mut hash_cells = crate::Scratch::new(scratch);
+    let mut cheb_prev = crate::Scratch::new(scratch);
+    let mut cheb_cur = crate::Scratch::new(scratch);
     for &p in mesh.pos.iter() {
         push(&mut cheb_prev, p)?;
         push(&mut cheb_cur, p)?;
@@ -897,7 +897,7 @@ fn project_collider(
 fn project_self_collision(
     mesh: &mut ClothMesh<'_>,
     radius: f64,
-    cells: &mut Vec<([i64; 3], u32), Alloc<'_>>,
+    cells: &mut crate::Scratch<'_, ([i64; 3], u32)>,
 ) -> Result<(), Mesh2DError> {
     cells.clear();
     let inv_cell = 1.0 / (radius * 1.25).max(1e-4);
@@ -986,7 +986,7 @@ fn weld_seams_topologically(
     scratch: Alloc<'_>,
 ) -> Result<u32, Mesh2DError> {
     let n = mesh.pos.len();
-    let mut parent = Vec::new_in(scratch);
+    let mut parent = crate::Scratch::new(scratch);
     for i in 0..n {
         push(&mut parent, u32::try_from(i).map_err(|_| Mesh2DError::SizeOverflow)?)?;
     }
@@ -1018,11 +1018,11 @@ fn weld_seams_topologically(
     }
 
     // Accumulate mass-weighted positions and velocities onto each root.
-    let mut mass_sum = Vec::new_in(scratch);
-    let mut pos_sum = Vec::new_in(scratch);
-    let mut vel_sum = Vec::new_in(scratch);
-    let mut count = Vec::new_in(scratch);
-    let mut pinned = Vec::new_in(scratch);
+    let mut mass_sum = crate::Scratch::new(scratch);
+    let mut pos_sum = crate::Scratch::new(scratch);
+    let mut vel_sum = crate::Scratch::new(scratch);
+    let mut count = crate::Scratch::new(scratch);
+    let mut pinned = crate::Scratch::new(scratch);
     for _ in 0..n {
         push(&mut mass_sum, 0.0f64)?;
         push(&mut pos_sum, Vec3::ZERO)?;

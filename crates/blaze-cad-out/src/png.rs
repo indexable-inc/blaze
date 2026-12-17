@@ -188,15 +188,6 @@ impl<P: Planted<PngPlant>> Chunks<'_, '_, P> {
     }
 }
 
-/// `len` zero bytes in `alloc`.
-fn zeroed(len: usize, alloc: Alloc<'_>) -> Result<Vec<u8, Alloc<'_>>, AllocFailure> {
-    let mut v = Vec::try_with_capacity_in(len, alloc)?;
-    for _ in 0..len {
-        v.try_push(0).map_err(|r| r.why)?;
-    }
-    Ok(v)
-}
-
 /// [`png`] with a planted bug, for the tests' controls.
 pub fn png_planted<'a>(
     image: Image<'_>,
@@ -226,12 +217,17 @@ pub fn png_planted<'a>(
 
     // The filtered rows: a filter byte, then the row.
     let raw_len = image.pixels.len().checked_add(idx(height)).ok_or(PngError::TooWide { width, height })?;
-    let mut raw: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(raw_len, s)?;
-    let zeros = zeroed(stride, s)?;
+    let mut raw = crate::work_vec::<u8>(raw_len, s)?;
+    let zeroed_row = || {
+        let mut row = crate::work_vec::<u8>(stride, s)?;
+        with alloc = s { row.try_resize(stride, 0) }?;
+        Ok::<_, AllocFailure>(row)
+    };
+    let zeros = zeroed_row()?;
     // Keep only the winning row and the candidate. Five strides can overflow
     // usize even when a single complete input row fits on a 32-bit host.
-    let mut trial = zeroed(stride, s)?;
-    let mut winner = zeroed(stride, s)?;
+    let mut trial = zeroed_row()?;
+    let mut winner = zeroed_row()?;
     let mut prior = zeros.as_slice();
     for row in image.pixels.chunks_exact(stride) {
         let rows = Rows { row, prior, bpp, plant };
@@ -244,8 +240,10 @@ pub fn png_planted<'a>(
                 core::mem::swap(&mut winner, &mut trial);
             }
         }
-        raw.try_extend_from_slice(&[best.1])?;
-        raw.try_extend_from_slice(&winner)?;
+        with alloc = s {
+            raw.try_extend_from_slice(&[best.1])?;
+            raw.try_extend_from_slice(&winner)?;
+        }
         prior = row;
     }
     let mut compressed: Vec<u8, Alloc<'_>> = Vec::new_in(s);
@@ -321,7 +319,7 @@ pub fn decode_png<'a>(
     let mut i = 8usize;
     let mut ihdr: Option<(u32, u32, u8)> = None;
     let mut seen_palette = false;
-    let mut idat: Vec<u8, Alloc<'_>> = Vec::new_in(scratch);
+    let mut idat = crate::work_vec::<u8>(0, scratch)?;
     let mut seen_idat = false;
     let mut after_idat = false;
     let mut ended = false;
@@ -397,7 +395,7 @@ pub fn decode_png<'a>(
                     return Err(PngError::BadChunkOrder { chunk: kind });
                 }
                 seen_idat = true;
-                idat.try_extend_from_slice(data)?;
+                with alloc = scratch { idat.try_extend_from_slice(data) }?;
             }
             b"IEND" => {
                 if ihdr.is_none() || len != 0 {

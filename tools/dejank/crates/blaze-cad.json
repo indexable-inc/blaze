@@ -113,6 +113,25 @@
         "crates/blaze-cad/src/asset.rs",
         "crates/blaze-cad/src/surface.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Migrate private CAD scratch vectors and Model part and feature storage to blaze_own::cap::Vec.",
+      "mechanism": "VecGuard pairs scratch vectors with their allocation grant and calls drop_with on scope exit, including early errors. Model releases its private vectors using the names set's allocator. Public outputs and mesh ownership contracts stay unchanged.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs"
+      ]
     }
   ],
   "open": [
@@ -164,6 +183,7 @@
     "H255 (P2) Replace 12 is_none_or calls and one div_ceil in CAD. Use map_or(true, ...) for fidelity and surface selection. Compute section cells with a u64 quotient and remainder flag before applying the one-cell minimum. Reviewed camera_fidelity.rs, fidelity.rs, place.rs, surface.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 Removed the redundant trailing .. from the mesh decimation test's PartOpts in tests.rs. In check.rs, spatial_index sorts nodes by center and index with sort_unstable_by, stores subtree bounds at the median and recurses on the slices excluding it. Static review only. No builds or tests ran.",
-    "H326 Checked part, checkpoint, mesh, grid and texture access. Bounded contact and sweep work, replaced numeric casts, and made infallible length and mass conversions saturate on overflow. Six-rule static audit only. No builds or tests ran."
+    "H326 Checked part, checkpoint, mesh, grid and texture access. Bounded contact and sweep work, replaced numeric casts, and made infallible length and mass conversions saturate on overflow. Six-rule static audit only. No builds or tests ran.",
+    "H345 Guarded scratch vectors and found no production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran."
   ]
 }

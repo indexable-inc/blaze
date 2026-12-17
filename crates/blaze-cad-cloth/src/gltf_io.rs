@@ -19,7 +19,7 @@ use blaze_math::Vec3;
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
 
-use crate::{BytePut, MAX_ELEMENTS};
+use crate::{BytePut, MAX_ELEMENTS, Scratch};
 use crate::detail::{GarmentMesh, PanelKind};
 use crate::fabric::Fabric;
 use crate::{narrow_f32, push};
@@ -162,7 +162,7 @@ fn weights(mut values: [f32; 4]) -> Result<[f32; 4], GltfIoError> {
 
 // Mark each parent chain once, even when joints are listed in reverse order.
 fn check_forest(parents: &[u32], scratch: Alloc<'_>) -> Result<(), GltfIoError> {
-    let mut marks = Vec::new_in(scratch);
+    let mut marks = Scratch::new(scratch);
     for &p in parents {
         if p != u32::MAX && blaze_int::idx(p) >= parents.len() {
             return Err(GltfIoError::OutOfBounds);
@@ -399,7 +399,7 @@ pub fn read_glb_skeleton_mesh<'a>(
 
     // The GLB chunk length is encoded as u32, so the byte budget fits u64.
     let mut remaining = bin.len().widen_to::<u64>() * 8;
-    let mut blocks: Vec<(VertexKey, Option<u32>), Alloc<'_>> = Vec::new_in(scratch);
+    let mut blocks: Scratch<'_, (VertexKey, Option<u32>)> = Scratch::new(scratch);
     for mi in mesh_range {
         let m = meshes.get(mi).ok_or(GltfIoError::MissingMesh { index: mi })?;
         let prims = m.get("primitives").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: mi })?;
@@ -539,7 +539,7 @@ pub fn read_glb_skeleton_mesh<'a>(
             return Err(GltfIoError::OutOfBounds);
         }
         // Build node_index -> joint_index map.
-        let mut node_to_joint = Vec::new_in(scratch);
+        let mut node_to_joint = Scratch::new(scratch);
         for _ in 0..nodes.len() {
             push(&mut node_to_joint, u32::MAX)?;
         }
@@ -551,7 +551,7 @@ pub fn read_glb_skeleton_mesh<'a>(
             *slot = u32::try_from(ji).map_err(|_| GltfIoError::OutOfBounds)?;
         }
         // Build child -> parent map from node.children arrays.
-        let mut node_parent = Vec::new_in(scratch);
+        let mut node_parent = Scratch::new(scratch);
         for _ in 0..nodes.len() {
             push(&mut node_parent, u32::MAX)?;
         }
@@ -717,7 +717,7 @@ pub fn read_glb_panel_metadata<'a>(
 // Deterministic Skinned Binary glTF 2.0 Writer
 // ================================================================================================
 
-impl BytePut<'_> {
+impl BytePut<Scratch<'_, u8>> {
     fn s(&mut self, text: &str) {
         self.push_str(text);
     }
@@ -759,7 +759,7 @@ impl BytePut<'_> {
 }
 
 fn push_components<const N: usize>(
-    bin: &mut Vec<u8, Alloc<'_>>,
+    bin: &mut Scratch<'_, u8>,
     values: [f64; N],
     bounds: Option<(&mut [f64; N], &mut [f64; N])>,
 ) -> Result<(), GltfIoError> {
@@ -779,14 +779,14 @@ fn push_components<const N: usize>(
     Ok(())
 }
 
-fn push_bytes(bin: &mut Vec<u8, Alloc<'_>>, src: &[u8]) -> Result<(), GltfIoError> {
+fn push_bytes(bin: &mut impl crate::Push<u8>, src: &[u8]) -> Result<(), GltfIoError> {
     for &b in src {
         push(bin, b)?;
     }
     Ok(())
 }
 
-fn pad4(bin: &mut Vec<u8, Alloc<'_>>, pad_byte: u8) -> Result<(), GltfIoError> {
+fn pad4(bin: &mut Scratch<'_, u8>, pad_byte: u8) -> Result<(), GltfIoError> {
     while (bin.len() & 3) != 0 {
         push(bin, pad_byte)?;
     }
@@ -835,9 +835,9 @@ pub fn write_skinned_glb_with_morphs<'a>(
     {
         return Err(GltfIoError::OutOfBounds);
     }
-    let mut parents = Vec::new_in(scratch);
-    let mut first_child = Vec::new_in(scratch);
-    let mut sibling = Vec::new_in(scratch);
+    let mut parents = Scratch::new(scratch);
+    let mut first_child = Scratch::new(scratch);
+    let mut sibling = Scratch::new(scratch);
     for joint in joints {
         check_joint(joint)?;
         if joint.parent == Some(u32::MAX) {
@@ -854,7 +854,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
             *sibling.get_mut(i).ok_or(GltfIoError::OutOfBounds)? = first.replace(i);
         }
     }
-    let mut bin = Vec::new_in(scratch);
+    let mut bin = Scratch::new(scratch);
     struct BvMeta {
         offset: usize,
         length: usize,
@@ -869,8 +869,8 @@ pub fn write_skinned_glb_with_morphs<'a>(
         min: Option<[f64; 3]>,
         max: Option<[f64; 3]>,
     }
-    let mut bvs = Vec::new_in(scratch);
-    let mut accs = Vec::new_in(scratch);
+    let mut bvs = Scratch::new(scratch);
+    let mut accs = Scratch::new(scratch);
 
     // 0: POSITION (f32 VEC3)
     let pos_off = bin.len();
@@ -943,7 +943,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
     }
 
     // Optional Morph Target POSITION delta accessors (f32 VEC3 with exact min/max per glTF 2.0!)
-    let mut morph_accs = Vec::new_in(scratch);
+    let mut morph_accs = Scratch::new(scratch);
     for mt in morph_targets.iter() {
         if mt.position_deltas.len() != n_verts {
             return Err(GltfIoError::OutOfBounds);
@@ -1017,12 +1017,12 @@ pub fn write_skinned_glb_with_morphs<'a>(
         indices_acc: usize,
         material_idx: usize,
     }
-    let mut prims = Vec::new_in(scratch);
-    let mut active_fabrics = Vec::new_in(scratch);
-    let mut emitted_tri_panels = Vec::new_in(scratch);
+    let mut prims = Scratch::new(scratch);
+    let mut active_fabrics = Scratch::new(scratch);
+    let mut emitted_tri_panels = Scratch::new(scratch);
     // Prepend in reverse so each material retains the original triangle order.
-    let mut first_tri = Vec::new_in(scratch);
-    let mut next_tri = Vec::new_in(scratch);
+    let mut first_tri = Scratch::new(scratch);
+    let mut next_tri = Scratch::new(scratch);
     for _ in fabrics {
         push(&mut first_tri, None)?;
     }
@@ -1121,7 +1121,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
     }
 
     // Build deterministic JSON chunk.
-    let mut j = BytePut::new(scratch);
+    let mut j = BytePut::scratch(scratch);
     j.s("{\"asset\":{\"version\":\"2.0\",\"generator\":\"blaze-cad-cloth 1\"}");
 
     // Scene & Nodes: node 0 = GarmentMesh; nodes 1..=J = skeleton joints.

@@ -116,6 +116,18 @@
         "crates/blaze-silicon/src/rt.rs",
         "crates/blaze-silicon/src/window.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Remove five pointer casts from alignment checks and Objective-C dispatch.",
+      "mechanism": "Read addresses with ptr.addr() for alignment checks and return an unsafe C function pointer from message_entry, preserving x86_64 aggregate dispatch and the existing method-specific ABI conversions.",
+      "files": [
+        "crates/blaze-silicon/src/abi.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/objc.rs"
+      ]
     }
   ],
   "open": [],
@@ -133,6 +145,7 @@
     "H255 (P2) Migrate the Metal zero-copy test to scoped GPU access and remove Stage-0 incompatibilities. Check exact length errors for shared and mutable byte callbacks and reacquire the same mapping for writing after nested reads end. Replace five array chunk calls with exact chunk iterators, four divisibility checks with remainders, two ceiling divisions with overflow-safe quotient and remainder arithmetic, and one Option check with map_or. Reviewed abi_driver.rs, ane.rs, gpu_backend.rs, metal.rs, probe_live.rs, tests.rs.",
     "H255 source audit — 0 release_unified_slice callers remain in blaze-silicon and 0 borrow_unified_bytes callers remain, including mutable variants. Verification was static only. No compilation or tests ran.",
     "H279 (P2) Kept native C string literals. Replaced is_aligned with address remainders against the alignment of Self in abi.rs and T at both metal.rs sites. In objc.rs, test_archive_dir finds the first NUL and validates UTF-8. Two pre-existing CStr::from_bytes_with_nul calls remain in the macOS ane.rs test to supply checked paths to staging_dir. In rt.rs, a four-byte suffix pattern replaces last_chunk. In gpu_backend.rs, MetalGpuBackend::perform marks Out linear and deliver consuming to match Handler. Static review only. No builds or tests ran.",
-    "H326 Check GPU descriptor alignment, readback slots and numeric conversions. Static review of all six production safety rules only. No compilation or tests ran."
+    "H326 Check GPU descriptor alignment, readback slots and numeric conversions. Static review of all six production safety rules only. No compilation or tests ran.",
+    "H345 found no remaining production casts targeted by blaze_edition_as_cast or stored-allocator vectors. Static verification only. No compilation or tests ran."
   ]
 }

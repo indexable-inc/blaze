@@ -229,7 +229,7 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
 
 /// No two triangles on one set of three positions.
 fn duplicates(view: &MeshView<'_>, spot: &[u32], scratch: Alloc<'_>) -> Result<(), Defect> {
-    let mut keyed: V<'_, ([u32; 3], u32)> = blaze_own::Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
+    let mut keyed: V<'_, ([u32; 3], u32)> = V::try_with_capacity_in(view.triangles().len(), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
         let mut s = rows3(spot, *tri)?;
         s.sort_unstable();
@@ -269,7 +269,7 @@ fn fans(view: &MeshView<'_>, spot: &[u32], first: &[u32], halves: &[crate::vecs:
             dsu.union(a_hi, b_hi);
         }
     }
-    let mut pairs: V<'_, (u32, u32)> = blaze_own::Vec::try_with_capacity_in(at(corners), scratch)?;
+    let mut pairs: V<'_, (u32, u32)> = V::try_with_capacity_in(at(corners), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             let corner = len32(t * 3 + k);

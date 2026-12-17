@@ -10,7 +10,7 @@
 use blaze_cad_mesh::geom::{P3, add, cross, narrow, plus_zero, plus_zeros, round_even, sub, unit, wide};
 use blaze_cad_mesh::{MaterialRole, Mesh, MeshVecs, PartId, ShapeError};
 use blaze_int::{Int, idx, len32};
-use blaze_own::{Alloc, AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, String, Vec, cap};
 use blaze_units::Length;
 
 use crate::Limits;
@@ -248,11 +248,14 @@ enum JVal {
     Obj(u32, u32),
 }
 
+type Document<'s> = LinearGuard<JDoc<'s>, for<'a> fn(JDoc<'a>)>;
+
 struct JDoc<'s> {
-    vals: V<'s, JVal>,
-    strings: V<'s, u8>,
-    items: V<'s, u32>,
-    entries: V<'s, (u32, u32, u32)>,
+    scratch: Alloc<'s>,
+    vals: cap::Vec<JVal>,
+    strings: cap::Vec<u8>,
+    items: cap::Vec<u32>,
+    entries: cap::Vec<(u32, u32, u32)>,
 }
 
 // In [2^52, 2^53) consecutive integers have consecutive encodings.
@@ -268,14 +271,23 @@ fn exact_uint53(f: f64) -> Option<u64> {
     })
 }
 
+fn free_doc(doc: JDoc<'_>) {
+    doc.vals.drop_with(doc.scratch);
+    doc.strings.drop_with(doc.scratch);
+    doc.items.drop_with(doc.scratch);
+    doc.entries.drop_with(doc.scratch);
+}
+
 impl<'s> JDoc<'s> {
-    fn new(alloc: Alloc<'s>) -> JDoc<'s> {
-        JDoc {
-            vals: Vec::new_in(alloc),
-            strings: Vec::new_in(alloc),
-            items: Vec::new_in(alloc),
-            entries: Vec::new_in(alloc),
-        }
+    fn new(scratch: Alloc<'s>) -> Document<'s> {
+        let doc = JDoc {
+            scratch,
+            vals: cap::Vec::new(),
+            strings: cap::Vec::new(),
+            items: cap::Vec::new(),
+            entries: cap::Vec::new(),
+        };
+        Document::new(doc, free_doc)
     }
 
     fn val(&self, id: u32) -> Option<JVal> {
@@ -378,15 +390,14 @@ struct JParser<'i, 's> {
     text: &'i str,
     bytes: &'i [u8],
     pos: usize,
-    doc: JDoc<'s>,
-    scratch: Alloc<'s>,
+    doc: Document<'s>,
 }
 
 impl<'i, 's> JParser<'i, 's> {
-    fn parse(input: &'i [u8], scratch: Alloc<'s>) -> Result<(JDoc<'s>, u32), GlbReadError> {
+    fn parse(input: &'i [u8], scratch: Alloc<'s>) -> Result<(Document<'s>, u32), GlbReadError> {
         let text = core::str::from_utf8(input)
             .map_err(|e| GlbReadError::Json { offset: e.valid_up_to(), why: "invalid UTF-8" })?;
-        let mut p = JParser { text, bytes: input, pos: 0, doc: JDoc::new(scratch), scratch };
+        let mut p = JParser { text, bytes: input, pos: 0, doc: JDoc::new(scratch) };
         p.skip_ws();
         let root = p.parse_value(0)?;
         p.skip_ws();
@@ -412,7 +423,7 @@ impl<'i, 's> JParser<'i, 's> {
 
     fn push_val(&mut self, v: JVal) -> Result<u32, GlbReadError> {
         let id = count32(self.doc.vals.len())?;
-        self.doc.vals.try_push(v).map_err(|r| r.why)?;
+        with alloc = self.doc.scratch { self.doc.vals.try_push(v) }.map_err(|r| r.why)?;
         Ok(id)
     }
 
@@ -456,17 +467,17 @@ impl<'i, 's> JParser<'i, 's> {
 
     fn sequence<T>(
         &mut self,
+        local: &mut cap::Vec<T>,
         close: u8,
         why: &'static str,
         item: impl Fn(&mut Self) -> Result<T, GlbReadError>,
-    ) -> Result<V<'s, T>, GlbReadError> {
+    ) -> Result<(), GlbReadError> {
         self.pos += 1;
         self.skip_ws();
-        let mut local = Vec::new_in(self.scratch);
         if self.peek() != Some(close) {
             // Every item consumes at least one byte, even before the separator.
             for _ in self.pos..self.bytes.len() {
-                local.try_push(item(self)?).map_err(|r| r.why)?;
+                with alloc = self.doc.scratch { local.try_push(item(self)?) }.map_err(|r| r.why)?;
                 self.skip_ws();
                 match self.peek() {
                     Some(b',') => self.pos += 1,
@@ -479,11 +490,12 @@ impl<'i, 's> JParser<'i, 's> {
             return Err(self.err(why));
         }
         self.pos += 1;
-        Ok(local)
+        Ok(())
     }
 
     fn parse_object(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        let local = self.sequence(b'}', "expected ',' or '}' in object", |p| {
+        let mut local = crate::work_vec(0, self.doc.scratch)?;
+        self.sequence(&mut local, b'}', "expected ',' or '}' in object", |p| {
             p.skip_ws();
             if p.peek() != Some(b'"') {
                 return Err(p.err("expected string key in object"));
@@ -497,15 +509,16 @@ impl<'i, 's> JParser<'i, 's> {
             Ok((ks, kl, p.parse_value(depth)?))
         })?;
         let start = count32(self.doc.entries.len())?;
-        self.doc.entries.try_extend_from_slice(&local)?;
+        with alloc = self.doc.scratch { self.doc.entries.try_extend_from_slice(&local) }?;
         let end = count32(self.doc.entries.len())?;
         self.push_val(JVal::Obj(start, end))
     }
 
     fn parse_array(&mut self, depth: u32) -> Result<u32, GlbReadError> {
-        let local = self.sequence(b']', "expected ',' or ']' in array", |p| p.parse_value(depth))?;
+        let mut local = crate::work_vec(0, self.doc.scratch)?;
+        self.sequence(&mut local, b']', "expected ',' or ']' in array", |p| p.parse_value(depth))?;
         let start = count32(self.doc.items.len())?;
-        self.doc.items.try_extend_from_slice(&local)?;
+        with alloc = self.doc.scratch { self.doc.items.try_extend_from_slice(&local) }?;
         let end = count32(self.doc.items.len())?;
         self.push_val(JVal::Arr(start, end))
     }
@@ -539,7 +552,7 @@ impl<'i, 's> JParser<'i, 's> {
             }
             if self.pos > run_start {
                 let run = self.bytes.get(run_start..self.pos).ok_or_else(|| self.err("invalid string span"))?;
-                self.doc.strings.try_extend_from_slice(run)?;
+                with alloc = self.doc.scratch { self.doc.strings.try_extend_from_slice(run) }?;
             }
             match self.peek().ok_or_else(|| self.err("unterminated string"))? {
                 b'"' => {
@@ -551,18 +564,18 @@ impl<'i, 's> JParser<'i, 's> {
                     self.pos += 1;
                     let esc = self.peek().ok_or_else(|| self.err("unterminated escape"))?;
                     self.pos += 1;
-                    match esc {
-                        b'"' => self.doc.strings.try_push(b'"').map_err(|r| r.why)?,
-                        b'\\' => self.doc.strings.try_push(b'\\').map_err(|r| r.why)?,
-                        b'/' => self.doc.strings.try_push(b'/').map_err(|r| r.why)?,
-                        b'b' => self.doc.strings.try_push(0x08).map_err(|r| r.why)?,
-                        b'f' => self.doc.strings.try_push(0x0C).map_err(|r| r.why)?,
-                        b'n' => self.doc.strings.try_push(b'\n').map_err(|r| r.why)?,
-                        b'r' => self.doc.strings.try_push(b'\r').map_err(|r| r.why)?,
-                        b't' => self.doc.strings.try_push(b'\t').map_err(|r| r.why)?,
+                    let ch = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\x08',
+                        b'f' => '\x0C',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let code = self.parse_hex4()?;
-                            let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            if (0xD800..=0xDBFF).contains(&code) {
                                 if !self.bytes.get(self.pos..).is_some_and(|tail| tail.starts_with(b"\\u")) {
                                     return Err(self.err("unpaired high surrogate"));
                                 }
@@ -579,12 +592,14 @@ impl<'i, 's> JParser<'i, 's> {
                                 return Err(self.err("unpaired low surrogate"));
                             } else {
                                 char::from_u32(u32::from(code)).ok_or_else(|| self.err("invalid unicode scalar"))?
-                            };
-                            let mut buf = [0u8; 4];
-                            self.doc.strings.try_extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())?;
+                            }
                         }
                         _ => return Err(self.err("unknown escape sequence")),
-                    }
+                    };
+                    let mut buf = [0u8; 4];
+                    with alloc = self.doc.scratch {
+                        self.doc.strings.try_extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())
+                    }?;
                 }
                 _ => return Err(self.err("unescaped control character in string")),
             }
@@ -1061,9 +1076,9 @@ fn synthesize_normals(
     scratch: Alloc<'_>,
     out: &mut V<'_, P3>,
 ) -> Result<(), GlbReadError> {
-    let mut accum: V<'_, [f64; 3]> = Vec::try_with_capacity_in(positions.len(), scratch)?;
+    let mut accum = crate::work_vec::<[f64; 3]>(positions.len(), scratch)?;
     for _ in 0..positions.len() {
-        accum.try_push([0.0; 3]).map_err(|r| r.why)?;
+        with alloc = scratch { accum.try_push([0.0; 3]) }.map_err(|r| r.why)?;
     }
     for &[i0, i1, i2] in triangles {
         let a = wide(record(positions, idx(i0), "triangle vertex")?);
@@ -1242,7 +1257,7 @@ fn decode_glb<'a>(
     };
 
     let raw_views_json = doc.list(root, "bufferViews")?;
-    let mut views: V<'_, RawView> = Vec::try_with_capacity_in(raw_views_json.len().min(MAX_INITIAL_ROWS), s)?;
+    let mut views = crate::work_vec::<RawView>(raw_views_json.len().min(MAX_INITIAL_ROWS), s)?;
     for &vj in raw_views_json {
         let buf = doc.uint(vj, "buffer")
             .ok_or(GlbReadError::InvalidStructure { why: "bufferView.buffer missing" })?;
@@ -1273,12 +1288,12 @@ fn decode_glb<'a>(
                 Some(st)
             }
         };
-        views.try_push(RawView { offset, length, stride }).map_err(|r| r.why)?;
+        with alloc = s { views.try_push(RawView { offset, length, stride }) }.map_err(|r| r.why)?;
     }
 
     // 4. Accessors.
     let raw_accs_json = doc.list(root, "accessors")?;
-    let mut accs: V<'_, RawAcc> = Vec::try_with_capacity_in(raw_accs_json.len().min(MAX_INITIAL_ROWS), s)?;
+    let mut accs = crate::work_vec::<RawAcc>(raw_accs_json.len().min(MAX_INITIAL_ROWS), s)?;
     for (ai, &aj) in raw_accs_json.iter().enumerate() {
         let acc_id = count32(ai)?;
         let bad = |why| GlbReadError::BadAccessor { accessor: acc_id, why };
@@ -1329,7 +1344,7 @@ fn decode_glb<'a>(
             return Err(bad("accessor exceeds bufferView"));
         }
         let offset = vrec.offset + offset;
-        accs.try_push(RawAcc { offset, component, normalized, count, comps, comp_size, stride })
+        with alloc = s { accs.try_push(RawAcc { offset, component, normalized, count, comps, comp_size, stride }) }
             .map_err(|r| r.why)?;
     }
 
@@ -1369,12 +1384,12 @@ fn decode_glb<'a>(
     }
 
     let textures_json = doc.list(root, "textures")?;
-    let mut tex_to_image: V<'_, u32> = Vec::try_with_capacity_in(textures_json.len().min(MAX_INITIAL_ROWS), s)?;
+    let mut tex_to_image = crate::work_vec::<u32>(textures_json.len().min(MAX_INITIAL_ROWS), s)?;
     for &tj in textures_json {
         let src_u = doc.uint(tj, "source")
             .ok_or(GlbReadError::InvalidStructure { why: "texture missing source" })?;
         let src = ref_index(src_u, images.len(), "texture.source")?;
-        tex_to_image.try_push(count32(src)?).map_err(|r| r.why)?;
+        with alloc = s { tex_to_image.try_push(count32(src)?) }.map_err(|r| r.why)?;
     }
 
     let resolve_tex = |obj: u32, key: &str| -> Result<Option<u32>, GlbReadError> {
@@ -1506,8 +1521,8 @@ fn decode_glb<'a>(
 
     // 6. Meshes and primitives metadata.
     let meshes_json = doc.list(root, "meshes")?;
-    let mut meshes_meta: V<'_, (u32, u32)> = Vec::try_with_capacity_in(meshes_json.len().min(MAX_INITIAL_ROWS), s)?;
-    let mut prims_meta: V<'_, RawPrim> = Vec::new_in(s);
+    let mut meshes_meta = crate::work_vec::<(u32, u32)>(meshes_json.len().min(MAX_INITIAL_ROWS), s)?;
+    let mut prims_meta = crate::work_vec::<RawPrim>(0, s)?;
     for (mi, &mj) in meshes_json.iter().enumerate() {
         let mesh_id = count32(mi)?;
         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
@@ -1583,21 +1598,21 @@ fn decode_glb<'a>(
                 }
                 None => MaterialRole(count32(materials.len())?),
             };
-            prims_meta
-                .try_push(RawPrim { position, normal, texcoord, tangent, colour, indices, material })
-                .map_err(|r| r.why)?;
+            with alloc = s {
+                prims_meta.try_push(RawPrim { position, normal, texcoord, tangent, colour, indices, material })
+            }.map_err(|r| r.why)?;
         }
         let p_end = count32(prims_meta.len())?;
-        meshes_meta.try_push((p_start, p_end)).map_err(|r| r.why)?;
+        with alloc = s { meshes_meta.try_push((p_start, p_end)) }.map_err(|r| r.why)?;
     }
 
     // 7. Nodes metadata.
     let nodes_json = doc.list(root, "nodes")?;
     // A part can have an extra dequantization node. Grow on demand for other scenes.
     let reserve = nodes_json.len().min(idx(opts.limits.most_parts).saturating_mul(2)).min(MAX_INITIAL_ROWS);
-    let mut raw_nodes: V<'_, RawNode<'_>> = Vec::try_with_capacity_in(reserve, s)?;
-    let mut node_children: V<'_, u32> = Vec::new_in(s);
-    let mut raw_lods: V<'_, RawLod> = Vec::new_in(s);
+    let mut raw_nodes = crate::work_vec::<RawNode<'_>>(reserve, s)?;
+    let mut node_children = crate::work_vec::<u32>(0, s)?;
+    let mut raw_lods = crate::work_vec::<RawLod>(0, s)?;
 
     for &nj in nodes_json {
         let name = doc.get(nj, "name").and_then(|v| doc.as_str(v)).unwrap_or("");
@@ -1605,7 +1620,7 @@ fn decode_glb<'a>(
         for &cj in doc.list(nj, "children")? {
             let cu = doc.as_u64(cj).ok_or(GlbReadError::InvalidStructure { why: "node child not an integer" })?;
             let ci = ref_index(cu, nodes_json.len(), "node.children")?;
-            node_children.try_push(count32(ci)?).map_err(|r| r.why)?;
+            with alloc = s { node_children.try_push(count32(ci)?) }.map_err(|r| r.why)?;
         }
         let c_end = count32(node_children.len())?;
 
@@ -1702,17 +1717,19 @@ fn decode_glb<'a>(
                         Err(GlbReadError::InvalidStructure { why: "LOD distance outside nanometre range" })
                     }
                 };
-                raw_lods.try_push(RawLod {
-                    mesh: lm,
-                    error: distance(error_m)?,
-                    switch_distance: distance(switch_m)?,
-                }).map_err(|r| r.why)?;
+                with alloc = s {
+                    raw_lods.try_push(RawLod {
+                        mesh: lm,
+                        error: distance(error_m)?,
+                        switch_distance: distance(switch_m)?,
+                    })
+                }.map_err(|r| r.why)?;
             }
         }
         let lod_end = count32(raw_lods.len())?;
 
-        raw_nodes
-            .try_push(RawNode {
+        with alloc = s {
+            raw_nodes.try_push(RawNode {
                 name,
                 children: (c_start, c_end),
                 mesh,
@@ -1727,12 +1744,12 @@ fn decode_glb<'a>(
                 mass,
                 lods: (lod_start, lod_end),
             })
-            .map_err(|r| r.why)?;
+        }.map_err(|r| r.why)?;
     }
 
     // 8. Reconstruct scene forest in parent-before-child DFS pre-order.
     let scenes_json = doc.list(root, "scenes")?;
-    let mut roots: V<'_, u32> = Vec::new_in(s);
+    let mut roots = crate::work_vec::<u32>(0, s)?;
     if !scenes_json.is_empty() {
         let scene_idx_u = match doc.get(root, "scene") {
             Some(v) => doc.as_u64(v).ok_or(GlbReadError::InvalidStructure { why: "scene not an integer" })?,
@@ -1746,38 +1763,38 @@ fn decode_glb<'a>(
         for &rj in root_ids {
             let ru = doc.as_u64(rj).ok_or(GlbReadError::InvalidStructure { why: "scenes.nodes item not an integer" })?;
             let ri = ref_index(ru, raw_nodes.len(), "scenes.nodes")?;
-            roots.try_push(count32(ri)?).map_err(|r| r.why)?;
+            with alloc = s { roots.try_push(count32(ri)?) }.map_err(|r| r.why)?;
         }
     } else if !raw_nodes.is_empty() {
         // Fallback when `scenes` is omitted: every node with no parent is a root.
-        let mut has_parent: V<'_, bool> = Vec::try_with_capacity_in(raw_nodes.len(), s)?;
+        let mut has_parent = crate::work_vec::<bool>(raw_nodes.len(), s)?;
         for _ in 0..raw_nodes.len() {
-            has_parent.try_push(false).map_err(|r| r.why)?;
+            with alloc = s { has_parent.try_push(false) }.map_err(|r| r.why)?;
         }
         for &c in node_children.iter() {
             *has_parent.get_mut(idx(c)).ok_or(GlbReadError::InvalidStructure { why: "invalid child" })? = true;
         }
         for (i, &hp) in has_parent.iter().enumerate() {
             if !hp {
-                roots.try_push(count32(i)?).map_err(|r| r.why)?;
+                with alloc = s { roots.try_push(count32(i)?) }.map_err(|r| r.why)?;
             }
         }
     }
 
     let ctx = ReadCtx { bin, accs: &accs, meshes: &meshes_meta, prims: &prims_meta, up: opts.up, scratch: s };
-    let mut visited: V<'_, bool> = Vec::try_with_capacity_in(raw_nodes.len(), s)?;
+    let mut visited = crate::work_vec::<bool>(raw_nodes.len(), s)?;
     for _ in 0..raw_nodes.len() {
-        visited.try_push(false).map_err(|r| r.why)?;
+        with alloc = s { visited.try_push(false) }.map_err(|r| r.why)?;
     }
-    let mut stack: V<'_, (u32, Option<u32>)> = Vec::try_with_capacity_in(roots.len(), s)?;
+    let mut stack = crate::work_vec::<(u32, Option<u32>)>(roots.len(), s)?;
     for &r in roots.iter().rev() {
-        stack.try_push((r, None)).map_err(|r| r.why)?;
+        with alloc = s { stack.try_push((r, None)) }.map_err(|r| r.why)?;
     }
 
     let mut budget = MeshBudget { used: 0, most: (most * 8).min(u64::from(u32::MAX)) };
     // world_matrix composes from leaf to root. Bound every contiguous suffix of
     // the ancestor path, including ones hidden by a small scale near the root.
-    let mut bounds: V<'_, (f64, f64)> = Vec::new_in(s);
+    let mut bounds = crate::work_vec::<(f64, f64)>(0, s)?;
     let mut parts: V<'a, LoadedPart<'a>> = Vec::new_in(a);
     while let Some((node_u, parent_part)) = stack.pop() {
         let ni = idx(node_u);
@@ -1889,7 +1906,7 @@ fn decode_glb<'a>(
         if next_linear > f64::MAX / 2.0 || next_translation > f64::MAX / 2.0 {
             return Err(GlbReadError::InvalidStructure { why: "world transform overflow" });
         }
-        bounds.try_push((next_linear, next_translation)).map_err(|r| r.why)?;
+        with alloc = s { bounds.try_push((next_linear, next_translation)) }.map_err(|r| r.why)?;
         let mesh = match main_mesh_idx {
             Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget, &mut materials)?),
             None => None,
@@ -1921,7 +1938,7 @@ fn decode_glb<'a>(
         }
         for (slot, &kid_u) in kids.iter().enumerate().rev() {
             if collapsed_slot != Some(slot) {
-                stack.try_push((kid_u, Some(part_idx_u))).map_err(|r| r.why)?;
+                with alloc = s { stack.try_push((kid_u, Some(part_idx_u))) }.map_err(|r| r.why)?;
             }
         }
     }

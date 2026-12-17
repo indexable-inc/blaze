@@ -10,7 +10,7 @@
 
 use blaze_cad_mesh::MeshView;
 use blaze_int::idx;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_units::Length;
 
 /// Which axis is up in the scene handed in.
@@ -374,8 +374,9 @@ pub struct Scene<'a> {
 
 /// Children in scene order, shared by the GLB and Flecs writers.
 pub(crate) struct Children<'a> {
-    start: Vec<u32, Alloc<'a>>,
-    kids: Vec<u32, Alloc<'a>>,
+    start: Vec<u32>,
+    kids: Vec<u32>,
+    scratch: Alloc<'a>,
 }
 
 impl<'a> Children<'a> {
@@ -383,12 +384,12 @@ impl<'a> Children<'a> {
         parts: &[Part<'_>],
         scratch: Alloc<'a>,
         overflow: E,
-    ) -> Result<Self, E> {
+    ) -> Result<LinearGuard<Self, fn(Self)>, E> {
         let n = parts.len();
         u32::try_from(n).map_err(|_| overflow)?;
-        let mut start: Vec<u32, _> = Vec::try_with_capacity_in(n.checked_add(1).ok_or(overflow)?, scratch)?;
+        let mut start = crate::work_vec::<u32>(n.checked_add(1).ok_or(overflow)?, scratch)?;
         for _ in parts {
-            start.try_push(0).map_err(|r| r.why)?;
+            with alloc = scratch { start.try_push(0).map_err(|r| r.why)? };
         }
         for parent in parts.iter().filter_map(|part| part.parent) {
             let count = start.get_mut(idx(parent)).ok_or(overflow)?;
@@ -400,10 +401,10 @@ impl<'a> Children<'a> {
             total = total.checked_add(*count).ok_or(overflow)?;
             *count = total;
         }
-        start.try_push(total).map_err(|r| r.why)?;
-        let mut kids = Vec::try_with_capacity_in(idx(total), scratch)?;
+        with alloc = scratch { start.try_push(total).map_err(|r| r.why)? };
+        let mut kids = crate::work_vec::<u32>(idx(total), scratch)?;
         for _ in 0..total {
-            kids.try_push(0).map_err(|r| r.why)?;
+            with alloc = scratch { kids.try_push(0).map_err(|r| r.why)? };
         }
         for (i, part) in parts.iter().enumerate().rev() {
             if let Some(parent) = part.parent {
@@ -412,7 +413,17 @@ impl<'a> Children<'a> {
                 *kids.get_mut(idx(*end)).ok_or(overflow)? = u32::try_from(i).map_err(|_| overflow)?;
             }
         }
-        Ok(Self { start, kids })
+        let children = Self {
+            start: LinearGuard::dismiss(start),
+            kids: LinearGuard::dismiss(kids),
+            scratch,
+        };
+        Ok(LinearGuard::new(children, Self::free))
+    }
+
+    fn free(self) {
+        self.start.drop_with(self.scratch);
+        self.kids.drop_with(self.scratch);
     }
 
     pub(crate) fn get(&self, part: usize) -> Option<&[u32]> {

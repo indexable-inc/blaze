@@ -194,8 +194,8 @@ pub fn unwrap_uvs_planted<'a>(
     let cos_max = raw_cos.max(MIN_CHART_DOT);
 
     // 1. Per-triangle geometric unit normals, areas, and deterministic edge->triangle adjacency.
-    let mut tri_unit_n: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), s)?;
-    let mut tri_area: V<'_, f64> = Vec::try_with_capacity_in(tris.len(), s)?;
+    let mut tri_unit_n: V<'_, D3> = V::try_with_capacity_in(tris.len(), s)?;
+    let mut tri_area: V<'_, f64> = V::try_with_capacity_in(tris.len(), s)?;
     for (t, [a, b, c]) in (0..tri_count).zip(view.iter_corners()) {
         let n_raw = tri_normal(wide(a), wide(b), wide(c));
         let len = length(n_raw);
@@ -211,7 +211,7 @@ pub fn unwrap_uvs_planted<'a>(
     // `shade()` along creases do not shatter smooth UV charts into disconnected islands.
     let vspots = spots(positions, s)?;
     let spot = &vspots.of_vertex;
-    let mut marked_creases: V<'_, (u32, u32)> = Vec::try_with_capacity_in(view.creases().len(), s)?;
+    let mut marked_creases: V<'_, (u32, u32)> = V::try_with_capacity_in(view.creases().len(), s)?;
     for edge in view.creases() {
         let (a, b) = (item(spot, edge.lo().index())?, item(spot, edge.hi().index())?);
         push(&mut marked_creases, if a <= b { (a, b) } else { (b, a) })?;
@@ -253,10 +253,10 @@ pub fn unwrap_uvs_planted<'a>(
     });
 
     let mut chart_of = filled(tris.len(), NONE, s)?;
-    let mut queue: V<'_, u32> = Vec::try_with_capacity_in(tris.len(), s)?;
-    let mut raw_proj_n: V<'_, D3> = Vec::new_in(s);
-    let mut raw_ranges: V<'_, (usize, usize)> = Vec::new_in(s);
-    let mut raw_size: V<'_, u32> = Vec::new_in(s);
+    let mut queue: V<'_, u32> = V::try_with_capacity_in(tris.len(), s)?;
+    let mut raw_proj_n: V<'_, D3> = V::new_in(s);
+    let mut raw_ranges: V<'_, (usize, usize)> = V::new_in(s);
+    let mut raw_size: V<'_, u32> = V::new_in(s);
 
     for &seed in seed_order.iter() {
         if item(&chart_of, at(seed))? != NONE {
@@ -400,7 +400,7 @@ pub fn unwrap_uvs_planted<'a>(
 
     // 3. Compact surviving charts and project each onto its deterministic orthonormal tangent plane.
     let mut remap = filled(raw_count, NONE, s)?;
-    let mut charts: V<'_, Chart> = Vec::new_in(s);
+    let mut charts: V<'_, Chart> = V::new_in(s);
     for cid in 0..raw_count {
         if item(&raw_size, cid)? == 0 {
             continue;
@@ -525,7 +525,7 @@ pub fn unwrap_uvs_planted<'a>(
 
     // 5. Seam vertex splitting & crease remapping.
     let corners = tris.len() * 3;
-    let mut keys: V<'_, (u32, u32, u32)> = Vec::try_with_capacity_in(corners, s)?;
+    let mut keys: V<'_, (u32, u32, u32)> = V::try_with_capacity_in(corners, s)?;
     for (t, (tri, &cid)) in tris.iter().zip(chart_of.iter()).enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             push(&mut keys, (v, cid, len32(t * 3 + k)))?;

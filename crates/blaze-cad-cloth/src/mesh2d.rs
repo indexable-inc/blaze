@@ -18,7 +18,7 @@ use blaze_math::{Vec2, Vec3, round};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::pattern::{PanelSpec, PatternIndex, PatternSet, SeamEaseFinding, Side};
-use crate::{MAX_ELEMENTS, push};
+use crate::{MAX_ELEMENTS, Scratch, push};
 
 /// Errors produced when discretizing a [`PatternSet`] into a simulatable garment mesh.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,7 +238,7 @@ pub fn build_cloth_mesh<'a>(
         | SeamEaseFinding::InvalidGeometry { .. } | SeamEaseFinding::SegmentCountMismatch { .. }
         | SeamEaseFinding::ExcessiveEase { .. } => Mesh2DError::InvalidTopology,
     })?;
-    let mut selected = Vec::new_in(alloc);
+    let mut selected = Scratch::new(alloc);
     for panel in patterns.panels.iter() {
         push(&mut selected, None)?;
         if let Some(l) = layer_filter {
@@ -649,11 +649,11 @@ pub(crate) fn collect_half_edges<'s>(
     triangles: &[[u32; 3]],
     weld: Option<&[u32]>,
     scratch: Alloc<'s>,
-) -> Result<Vec<HalfEdge, Alloc<'s>>, Mesh2DError> {
+) -> Result<Scratch<'s, HalfEdge>, Mesh2DError> {
     if triangles.len() > MAX_ELEMENTS {
         return Err(Mesh2DError::SizeOverflow);
     }
-    let mut edges = Vec::new_in(scratch);
+    let mut edges = Scratch::new(scratch);
     for (ti, &[a, b, c]) in triangles.iter().enumerate() {
         let (a, b, c) = if let Some(rep) = weld {
             let (ra, rb, rc) = (at(rep, idx(a))?, at(rep, idx(b))?, at(rep, idx(c))?);
@@ -699,7 +699,7 @@ pub fn rebuild_bending_hinges(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_
     let edges = collect_half_edges(&mesh.triangles, Some(&mesh.weld_rep), alloc)?;
 
     // Invert the seam membership once, preserving first-seam priority at junctions.
-    let mut folds = Vec::new_in(alloc);
+    let mut folds = Scratch::new(alloc);
     for pair in mesh.seam_pairs.iter() {
         let angle = patterns.seams.get(idx(pair.seam_idx)).ok_or(Mesh2DError::InvalidTopology)?.fold_angle_rad;
         if !angle.is_finite() {

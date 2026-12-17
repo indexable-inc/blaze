@@ -10,7 +10,7 @@
 
 use blaze_cad_field::{Scratch, Tape, eval_grad};
 use blaze_math::{Aabb3, Vec3};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_units::Length;
 
 use crate::compare::compose_grid;
@@ -153,7 +153,7 @@ fn apply_ink_overlay(
     let w_us = usize::try_from(w).map_err(|_| PictureError::Empty { width: w, height: h })?;
     let total = crate::frame_pixels(w, h, crate::MAX_FRAME_PIXELS)?;
 
-    let mut normals: Vec<Option<Vec3>, Alloc<'_>> = Vec::try_with_capacity_in(total, scratch)?;
+    let mut normals = crate::work_vec::<Option<Vec3>>(total, scratch)?;
     let mut sc = Scratch::new(scratch);
     for py in 0..h {
         let row_base = usize::try_from(py).unwrap_or(0).saturating_mul(w_us);
@@ -168,7 +168,7 @@ fn apply_ink_overlay(
             } else {
                 None
             };
-            normals.try_push(n).map_err(|r| r.why)?;
+            with alloc = scratch { normals.try_push(n) }.map_err(|r| r.why)?;
         }
     }
 

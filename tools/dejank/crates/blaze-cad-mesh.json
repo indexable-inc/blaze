@@ -82,6 +82,31 @@
         "crates/blaze-cad-mesh/src/uv_project.rs",
         "crates/blaze-cad-mesh/src/vecs.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Migrate private mesh scratch vectors to cap::Vec",
+      "mechanism": "Pair each scratch buffer with its allocator in the private V guard. DropWith releases elements and storage on success and early returns. Keep public mesh columns and result vectors unchanged.",
+      "files": [
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/cache.rs",
+        "crates/blaze-cad-mesh/src/canon.rs",
+        "crates/blaze-cad-mesh/src/check.rs",
+        "crates/blaze-cad-mesh/src/cluster.rs",
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/digest.rs",
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/measure.rs",
+        "crates/blaze-cad-mesh/src/shade.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs",
+        "crates/blaze-cad-mesh/src/uv.rs",
+        "crates/blaze-cad-mesh/src/uv_project.rs",
+        "crates/blaze-cad-mesh/src/vecs.rs",
+        "crates/blaze-cad-mesh/src/weld.rs"
+      ]
     }
   ],
   "open": [
@@ -113,6 +138,7 @@
     "H255 (P2) Replace four is_none_or calls in mesh processing. Use map_or(true, ...) to retain first-candidate selection and the existing vertex comparisons. Reviewed canon.rs, decompose.rs, simplify.rs, weld.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 (P2) Replaced three as_flattened length calls. cache.rs reuses the adjacency length and vecs.rs counts three corners per triangle. In contour.rs and decompose.rs, sort_unstable_by replaces median selection with the same center and ID comparisons. The zone index stores the median and the decomposition index splits at it. Static review only. No builds or tests ran.",
-    "H326 reviewed all six safe-by-default rules. Replaced panicking accessors, indexing and casts with checked columns, bounded conversions and explicit invalid-input results. Bounded zone reservations and hierarchy depth. Meshed::verified retains a copy of the original checked geometry for an unverified replacement, while try_verified returns None. Static review only, no builds or tests."
+    "H326 reviewed all six safe-by-default rules. Replaced panicking accessors, indexing and casts with checked columns, bounded conversions and explicit invalid-input results. Bounded zone reservations and hierarchy depth. Meshed::verified retains a copy of the original checked geometry for an unverified replacement, while try_verified returns None. Static review only, no builds or tests.",
+    "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran."
   ]
 }

@@ -83,6 +83,31 @@
         "crates/blaze-cad-cloth/src/ipc.rs",
         "crates/blaze-cad-cloth/src/pattern.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H345",
+      "severity": "P1",
+      "summary": "Move private cloth work buffers to blaze_own::cap::Vec.",
+      "mechanism": "The Scratch guard uses the same allocator for growth and DropWith cleanup, including nested buffers and early returns. Public outputs and MeshCollider fields retain their allocator-owning vectors.",
+      "files": [
+        "crates/blaze-cad-cloth/src/collider.rs",
+        "crates/blaze-cad-cloth/src/detail.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-cloth/src/grain.rs",
+        "crates/blaze-cad-cloth/src/inspect.rs",
+        "crates/blaze-cad-cloth/src/ipc.rs",
+        "crates/blaze-cad-cloth/src/lib.rs",
+        "crates/blaze-cad-cloth/src/mesh2d.rs",
+        "crates/blaze-cad-cloth/src/pattern.rs",
+        "crates/blaze-cad-cloth/src/pose_sweep.rs",
+        "crates/blaze-cad-cloth/src/preview.rs",
+        "crates/blaze-cad-cloth/src/psd.rs",
+        "crates/blaze-cad-cloth/src/remesh.rs",
+        "crates/blaze-cad-cloth/src/skin.rs",
+        "crates/blaze-cad-cloth/src/solver.rs",
+        "crates/blaze-cad-cloth/src/subdiv.rs"
+      ]
     }
   ],
   "open": [
@@ -123,6 +148,7 @@
     "H255 (P2) Replace three first_chunk and two div_ceil calls. Read little-endian words and GLB headers with checked slice prefixes. Round grain word and panel row counts with usize quotients and remainder flags. Reviewed gltf_io.rs, grain.rs, pattern.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
     "H279 Reviewed field, mesh, output, picture, math and allocator APIs. References to midpoint occur only in comments and diagnostics. No source changes. Static review only. No builds or tests ran.",
-    "H326 reviewed all six safe-by-default rules. Checked garment, simulation, skin and GLB accesses and numeric conversions, bounded generated storage and validated accessor alignment and finite output. Static review only, no builds or tests."
+    "H326 reviewed all six safe-by-default rules. Checked garment, simulation, skin and GLB accesses and numeric conversions, bounded generated storage and validated accessor alignment and finite output. Static review only, no builds or tests.",
+    "H345 static verification found no production numeric or raw-pointer as casts. No compilation or tests ran."
   ]
 }

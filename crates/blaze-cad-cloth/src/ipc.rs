@@ -21,11 +21,11 @@
 use blaze_cad_mesh::{ClosestTrianglePoint, TriangleRegion};
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, floor, ln};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_units::Length;
 
 use crate::mesh2d::{ClothMesh, Mesh2DError, at, at_mut};
-use crate::push;
+use crate::{Scratch, push};
 
 /// Tuning options for Codimensional IPC barrier projection and CCD clamping.
 #[blaze::args]
@@ -367,7 +367,7 @@ pub fn project_ipc_barriers(
 
     // Build deterministic sorted 1-ring welded adjacency table (triangle edges + internal stitches)
     // so adjacent rings across welded seams or internal bar-tacks are NEVER falsely repelled!
-    let mut adj_pairs: Vec<(u32, u32), Alloc<'_>> = Vec::new_in(scratch);
+    let mut adj_pairs = Scratch::<(u32, u32)>::new(scratch);
     for &[ia, ib, ic] in mesh.triangles.iter() {
         let ra = at(&mesh.weld_rep, idx(ia))?;
         let rb = at(&mesh.weld_rep, idx(ib))?;
@@ -395,7 +395,7 @@ pub fn project_ipc_barriers(
     // --------------------------------------------------------------------------------------------
     // 1. VERTEX-TRIANGLE (VT) SPATIAL HASH & BARRIER / CCD PROJECTION
     // --------------------------------------------------------------------------------------------
-    let mut vert_cells: Vec<(i64, u32), Alloc<'_>> = Vec::new_in(scratch);
+    let mut vert_cells = Scratch::<(i64, u32)>::new(scratch);
     for v in 0..n_verts {
         if idx(at(&mesh.weld_rep, v)?) != v {
             continue;
@@ -421,7 +421,7 @@ pub fn project_ipc_barriers(
     vert_cells.sort_unstable();
     vert_cells.dedup();
 
-    let mut vt_candidates: Vec<(u32, u32), Alloc<'_>> = Vec::new_in(scratch);
+    let mut vt_candidates = Scratch::<(u32, u32)>::new(scratch);
     for ti in 0..n_tris {
         let [ia, ib, ic] = at(&mesh.triangles, ti)?;
         let ra = at(&mesh.weld_rep, idx(ia))?;
@@ -617,7 +617,7 @@ pub fn project_ipc_barriers(
         panel: u16,
     }
 
-    let mut raw_edges: Vec<WeldedEdge, Alloc<'_>> = Vec::new_in(scratch);
+    let mut raw_edges = Scratch::<WeldedEdge>::new(scratch);
     for (ti, &[ia, ib, ic]) in mesh.triangles.iter().enumerate() {
         let ra = at(&mesh.weld_rep, idx(ia))?;
         let rb = at(&mesh.weld_rep, idx(ib))?;
@@ -637,7 +637,7 @@ pub fn project_ipc_barriers(
     }
     raw_edges.sort_unstable_by_key(|e| (e.a, e.b, e.panel, e.raw_a, e.raw_b));
     // Deduplicate to one canonical entry per welded edge (a, b).
-    let mut edges: Vec<WeldedEdge, Alloc<'_>> = Vec::new_in(scratch);
+    let mut edges = Scratch::<WeldedEdge>::new(scratch);
     for e in raw_edges.iter().copied() {
         let dup = edges.last().is_some_and(|prev| prev.a == e.a && prev.b == e.b);
         if !dup {
@@ -647,7 +647,7 @@ pub fn project_ipc_barriers(
 
     let inv_cell = grid_inverse(mesh, prev_pos, d_hat)?;
     let half_pad = 0.5 * d_hat;
-    let mut edge_cells: Vec<(i64, u32), Alloc<'_>> = Vec::new_in(scratch);
+    let mut edge_cells = Scratch::<(i64, u32)>::new(scratch);
     for (ei, e) in edges.iter().enumerate() {
         let edge = u32::try_from(ei).map_err(|_| Mesh2DError::SizeOverflow)?;
         let a = idx(e.a);
@@ -683,7 +683,7 @@ pub fn project_ipc_barriers(
     edge_cells.sort_unstable();
     edge_cells.dedup();
 
-    let mut ee_candidates: Vec<(u32, u32), Alloc<'_>> = Vec::new_in(scratch);
+    let mut ee_candidates = Scratch::<(u32, u32)>::new(scratch);
     let mut remaining = edge_cells.as_slice();
     while let Some(&(key, _)) = remaining.first() {
         let cap = remaining.partition_point(|&(cell, _)| cell == key);

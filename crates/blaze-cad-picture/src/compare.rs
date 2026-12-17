@@ -219,9 +219,9 @@ pub fn compose_grid<'a>(
     let n_bytes = n * 4;
 
     // Recomputing each column width per cell costs rows² scans for a single column.
-    let mut widths = Vec::try_with_capacity_in(crate::idx(cols_eff), alloc)?;
+    let mut widths = crate::work_vec(crate::idx(cols_eff), alloc)?;
     for c in 0..cols_eff {
-        widths.try_push(col_width(c)).map_err(|r| r.why)?;
+        with alloc = alloc { widths.try_push(col_width(c)) }.map_err(|r| r.why)?;
     }
 
     let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n_bytes, alloc)?;

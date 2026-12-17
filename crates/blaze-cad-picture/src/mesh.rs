@@ -18,7 +18,7 @@ use blaze_cad_mesh::{FeatureRegion, MeshView};
 use blaze_cad_out::{Material, Matrix, Transform};
 use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, Vec, cap};
 use blaze_pbr::{
     Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, PostProcessOpts, SmartMaterial, SurfaceMasks, SurfacePbr,
     TextureView, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous, dominant_light, eval_direct_brdf,
@@ -45,8 +45,8 @@ const SAH_BINS: usize = 8;
 const MAX_EXPANDED_BYTES: usize = 1 << 30;
 
 #[inline]
-fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
-    v.try_push(x).map_err(|r| r.why)
+fn push<T>(v: &mut cap::Vec<T>, scratch: Alloc<'_>, x: T) -> Result<(), AllocFailure> {
+    with alloc = scratch { v.try_push(x) }.map_err(|r| r.why)
 }
 
 /// Planted bugs for [`render_mesh_scene_planted`], caught by the test controls.
@@ -437,8 +437,6 @@ impl StoredMaps {
 /// while keeping `blaze-cad-picture` 100% `#![no_std]` sans-IO.
 pub struct PreparedMeshScene<'s> {
     bvh: MeshBvh<'s>,
-    maps: Vec<StoredMaps, Alloc<'s>>,
-    pixels: Vec<u8, Alloc<'s>>,
 }
 
 /// Read-only, `Copy + Send + Sync` view of a [`PreparedMeshScene`] for parallel band rendering.
@@ -456,7 +454,7 @@ impl<'s> PreparedMeshScene<'s> {
         scratch: Alloc<'s>,
     ) -> Result<PreparedMeshScene<'s>, PictureError> {
         let bvh = build_bvh(parts, materials, fallback_colour, scratch, NoPlant)?;
-        Ok(PreparedMeshScene { bvh, maps: Vec::new_in(scratch), pixels: Vec::new_in(scratch) })
+        Ok(PreparedMeshScene { bvh })
     }
 
     /// Copy default role maps into the scene's allocator. Explicit render-time
@@ -466,23 +464,26 @@ impl<'s> PreparedMeshScene<'s> {
             return Err(AllocFailure::CapacityOverflow { what: "baked maps", len: 0, additional: maps.len() }.into());
         }
         MaterialMaps::validate_all(maps)?;
-        self.maps.clear();
-        self.pixels.clear();
+        let buffers = &mut *self.bvh.buffers;
+        let scratch = buffers.scratch;
+        buffers.maps.clear();
+        buffers.pixels.clear();
         for map in maps {
             let mut textures = [None, None, None];
             for (slot, source) in textures.iter_mut().zip([map.base_colour, map.metallic_roughness, map.normal]) {
                 if let Some(tex) = source {
-                    let start = self.pixels.len();
+                    let start = buffers.pixels.len();
                     let len = crate::idx(tex.width).checked_mul(crate::idx(tex.height))
                         .and_then(|n| n.checked_mul(4)).ok_or(PictureError::Unbounded)?;
                     if len > MAX_EXPANDED_BYTES.saturating_sub(start) {
                         return Err(AllocFailure::CapacityOverflow { what: "baked textures", len: start, additional: len }.into());
                     }
-                    self.pixels.try_extend_from_slice(tex.rgba.get(..len).ok_or(PictureError::Unbounded)?)?;
-                    *slot = Some(StoredTexture { width: tex.width, height: tex.height, bytes: start..self.pixels.len() });
+                    let bytes = tex.rgba.get(..len).ok_or(PictureError::Unbounded)?;
+                    with alloc = scratch { buffers.pixels.try_extend_from_slice(bytes) }?;
+                    *slot = Some(StoredTexture { width: tex.width, height: tex.height, bytes: start..buffers.pixels.len() });
                 }
             }
-            push(&mut self.maps, StoredMaps { textures, normal_scale: map.normal_scale })?;
+            push(&mut buffers.maps, scratch, StoredMaps { textures, normal_scale: map.normal_scale })?;
         }
         Ok(self)
     }
@@ -490,9 +491,7 @@ impl<'s> PreparedMeshScene<'s> {
     /// Borrow a `Copy + Send + Sync` view of the built BVH for multi-threaded band rendering.
     #[must_use]
     pub fn as_ref(&self) -> PreparedMeshSceneRef<'_> {
-        PreparedMeshSceneRef { bvh: MeshBvhRef {
-            maps: &self.maps, pixels: &self.pixels, ..self.bvh.as_ref(&[])
-        } }
+        PreparedMeshSceneRef { bvh: self.bvh.as_ref(&[]) }
     }
 
     /// Render rows `[y_start, y_end)` of a full linear HDR + G-buffer PBR frame (`Shading::Pbr`).
@@ -785,24 +784,25 @@ pub fn render_mesh_scene_planted<'a>(
         // only when a translucent backdrop can actually be seen.
         let [_, _, _, background_alpha] = o.background;
         let mut alpha = if !pbr.env_background && background_alpha < 255 {
-            Some(Vec::try_with_capacity_in(n_usize, o.scratch)?)
+            Some(crate::work_vec::<u8>(n_usize, o.scratch)?)
         } else {
             None
         };
-        let mut hdr_buf: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(n_usize, o.scratch)?;
-        let mut gbuf: Vec<GBufferPixel, Alloc<'_>> = Vec::try_with_capacity_in(n_usize, o.scratch)?;
+        let mut hdr_buf = crate::work_vec::<[f64; 3]>(n_usize, o.scratch)?;
+        let mut gbuf = crate::work_vec::<GBufferPixel>(n_usize, o.scratch)?;
         let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n_usize, o.alloc)?;
         for _ in 0..n_usize {
             if let Some(bytes) = &mut alpha {
-                push(bytes, 0u8)?;
+                push(bytes, o.scratch, 0u8)?;
             }
-            push(&mut hdr_buf, [0.0; 3])?;
-            push(&mut gbuf, GBufferPixel::SKY)?;
-            push(&mut depth, f64::INFINITY)?;
+            push(&mut hdr_buf, o.scratch, [0.0; 3])?;
+            push(&mut gbuf, o.scratch, GBufferPixel::SKY)?;
+            depth.try_push(f64::INFINITY).map_err(|r| r.why)?;
         }
         let params = PbrRenderParams::from_mesh_opts(&o);
         let stats = scene.render_rows(
-            view, &params, &pbr, 0, view.height, &mut hdr_buf, &mut gbuf, &mut depth, alpha.as_deref_mut(),
+            view, &params, &pbr, 0, view.height, &mut hdr_buf, &mut gbuf, &mut depth,
+            alpha.as_mut().map(|bytes| bytes.as_mut_slice()),
         )?;
         let mut picture = finish_pbr_frame(&mut hdr_buf, &gbuf, depth, view.width, view.height, &pbr, stats, o.alloc, o.scratch)?;
         if let Some(bytes) = alpha {
@@ -862,7 +862,7 @@ pub fn render_mesh_scene_planted<'a>(
                     stats.hits += 1;
                     any_hit = true;
                     best_t = best_t.min(hit.t);
-                    let tri = bvh.tris.get(crate::idx(hit.tri_idx)).ok_or(PictureError::Unbounded)?;
+                    let tri = bvh.buffers.tris.get(crate::idx(hit.tri_idx)).ok_or(PictureError::Unbounded)?;
                     let frame = hit.frame(tri, origin + dir * hit.t, dir, normal_source);
                     let seed = (i64::from(y) * 1973) ^ (i64::from(x) * 9277);
                     shade_mesh_hit(&bvh, &cam, &ctx, &o, active_highlights, active_maps, sx + sy, seed, frame, hit.t, &mut stats)
@@ -890,7 +890,7 @@ pub fn render_mesh_scene_planted<'a>(
                 o.background
             };
             pixels.try_extend_from_slice(&rgba)?;
-            push(&mut depth, best_t)?;
+            depth.try_push(best_t).map_err(|r| r.why)?;
         }
     }
 
@@ -1000,10 +1000,30 @@ struct EmissiveLight {
     radius: f64,
 }
 
+// One grant owns the geometry and any textures added after construction.
+struct SceneBuffers<'s> {
+    scratch: Alloc<'s>,
+    nodes: cap::Vec<BvhNode>,
+    tris: cap::Vec<WorldTri>,
+    inv_xforms: cap::Vec<Matrix>,
+    maps: cap::Vec<StoredMaps>,
+    pixels: cap::Vec<u8>,
+}
+
+fn free_scene(#[blaze::consumes] buffers: SceneBuffers<'_>) {
+    with alloc = buffers.scratch {
+        buffers.nodes.free();
+        buffers.tris.free();
+        buffers.inv_xforms.free();
+        buffers.maps.free();
+        buffers.pixels.free();
+    }
+}
+
+type SceneGuard<'s> = LinearGuard<SceneBuffers<'s>, for<'b> fn(SceneBuffers<'b>)>;
+
 struct MeshBvh<'s> {
-    nodes: Vec<BvhNode, Alloc<'s>>,
-    tris: Vec<WorldTri, Alloc<'s>>,
-    inv_xforms: Vec<Matrix, Alloc<'s>>,
+    buffers: SceneGuard<'s>,
     scene_bounds: Aabb3,
     emissive_lights: [EmissiveLight; 12],
     emissive_count: usize,
@@ -1027,10 +1047,10 @@ impl MeshBvh<'_> {
     fn as_ref<'a>(&'a self, material_maps: &'a [MaterialMaps<'a>]) -> MeshBvhRef<'a> {
         MeshBvhRef {
             material_maps,
-            maps: &[],
-            pixels: &[],
-            nodes: &self.nodes,
-            tris: &self.tris,
+            maps: &self.buffers.maps,
+            pixels: &self.buffers.pixels,
+            nodes: &self.buffers.nodes,
+            tris: &self.buffers.tris,
             scene_bounds: self.scene_bounds,
             emissive_lights: self.emissive_lights,
             emissive_count: self.emissive_count,
@@ -1064,8 +1084,17 @@ fn build_bvh<'s>(
         return Err(AllocFailure::CapacityOverflow { what: "BVH parts", len: 0, additional: parts.len() }.into());
     }
     let mut total_tris = 0usize;
-    let mut world_xforms: Vec<Matrix, Alloc<'s>> = Vec::try_with_capacity_in(parts.len(), scratch)?;
-    let mut inv_xforms: Vec<Matrix, Alloc<'s>> = Vec::try_with_capacity_in(parts.len(), scratch)?;
+    let mut world_xforms = crate::work_vec::<Matrix>(parts.len(), scratch)?;
+    let mut buffers = SceneGuard::new(SceneBuffers {
+        scratch,
+        nodes: cap::Vec::new(),
+        tris: cap::Vec::new(),
+        inv_xforms: cap::Vec::new(),
+        maps: cap::Vec::new(),
+        pixels: cap::Vec::new(),
+    }, free_scene);
+    let SceneBuffers { nodes, tris, inv_xforms, .. } = &mut *buffers;
+    with alloc = scratch { inv_xforms.try_reserve_exact(parts.len()) }?;
     for part in parts {
         let local = if plant.has(MeshPicturePlant::IgnoreTransform) {
             Matrix::IDENTITY
@@ -1078,8 +1107,8 @@ fn build_bvh<'s>(
                 .compose(local),
             None => local,
         };
-        push(&mut world_xforms, world)?;
-        push(&mut inv_xforms, inverse(&world)?)?;
+        push(&mut world_xforms, scratch, world)?;
+        push(inv_xforms, scratch, inverse(&world)?)?;
         let additional = part.mesh.triangles().len();
         if additional > crate::idx(u32::MAX / 2) - total_tris {
             return Err(AllocFailure::CapacityOverflow { what: "BVH triangles", len: total_tris, additional }.into());
@@ -1091,7 +1120,7 @@ fn build_bvh<'s>(
     if total_tris > MAX_EXPANDED_BYTES / bytes_per_tri {
         return Err(AllocFailure::CapacityOverflow { what: "BVH storage", len: 0, additional: total_tris }.into());
     }
-    let mut tris: Vec<WorldTri, Alloc<'s>> = Vec::try_with_capacity_in(total_tris, scratch)?;
+    with alloc = scratch { tris.try_reserve_exact(total_tris) }?;
     let fb_srgb = fallback_colour.map(|c| f64::from(c) / 255.0);
     let fb_linear = fallback_colour.map(srgb_to_linear);
 
@@ -1211,7 +1240,7 @@ fn build_bvh<'s>(
             {
                 return Err(PictureError::Unbounded);
             }
-            push(&mut tris, WorldTri {
+            push(tris, scratch, WorldTri {
                 a,
                 e1,
                 e2,
@@ -1251,9 +1280,7 @@ fn build_bvh<'s>(
     if tris.is_empty() {
         let zero_light = EmissiveLight { pos: Vec3::ZERO, power: [0.0; 3], radius: 0.05 };
         return Ok(MeshBvh {
-            nodes: Vec::new_in(scratch),
-            tris,
-            inv_xforms,
+            buffers,
             scene_bounds: Aabb3::EMPTY,
             emissive_lights: [zero_light; 12],
             emissive_count: 0,
@@ -1261,17 +1288,17 @@ fn build_bvh<'s>(
     }
 
     let max_nodes = 2 * tris.len() - 1;
-    let mut nodes: Vec<BvhNode, Alloc<'s>> = Vec::try_with_capacity_in(max_nodes, scratch)?;
-    let root_bounds = range_bounds(&tris);
+    with alloc = scratch { nodes.try_reserve_exact(max_nodes) }?;
+    let root_bounds = range_bounds(tris);
     if !(root_bounds.hi - root_bounds.lo).length().is_finite() {
         return Err(PictureError::Unbounded);
     }
-    push(&mut nodes, BvhNode { bounds: root_bounds, first: 0, count: handle(tris.len())? })?;
+    push(nodes, scratch, BvhNode { bounds: root_bounds, first: 0, count: handle(tris.len())? })?;
 
     // At most 32 SAH levels, then at most 31 halvings for a u31 count.
     // DFS needs one deferred sibling per level plus the current node.
-    let mut work: Vec<(u32, usize, usize, u8), Alloc<'s>> = Vec::try_with_capacity_in(64, scratch)?;
-    push(&mut work, (0, 0, tris.len(), 0))?;
+    let mut work = crate::work_vec::<(u32, usize, usize, u8)>(64, scratch)?;
+    push(&mut work, scratch, (0, 0, tris.len(), 0))?;
 
     for _ in 0..max_nodes {
         let Some((node_idx, start, end, depth)) = work.pop() else { break };
@@ -1361,14 +1388,14 @@ fn build_bvh<'s>(
         let right_idx = left_idx.checked_add(1).ok_or(PictureError::Unbounded)?;
         let lb = range_bounds(tris.get(start..mid).ok_or(PictureError::Unbounded)?);
         let rb = range_bounds(tris.get(mid..end).ok_or(PictureError::Unbounded)?);
-        push(&mut nodes, BvhNode { bounds: lb, first: handle(start)?, count: handle(mid - start)? })?;
-        push(&mut nodes, BvhNode { bounds: rb, first: handle(mid)?, count: handle(end - mid)? })?;
+        push(nodes, scratch, BvhNode { bounds: lb, first: handle(start)?, count: handle(mid - start)? })?;
+        push(nodes, scratch, BvhNode { bounds: rb, first: handle(mid)?, count: handle(end - mid)? })?;
         let node = nodes.get_mut(crate::idx(node_idx)).ok_or(PictureError::Unbounded)?;
         node.first = left_idx;
         node.count = 0;
 
-        push(&mut work, (right_idx, mid, end, depth + 1))?;
-        push(&mut work, (left_idx, start, mid, depth + 1))?;
+        push(&mut work, scratch, (right_idx, mid, end, depth + 1))?;
+        push(&mut work, scratch, (left_idx, start, mid, depth + 1))?;
     }
 
     // Deterministically cluster emissive triangles into up to 12 local area lights for noise-free NEE.
@@ -1426,7 +1453,7 @@ fn build_bvh<'s>(
         *light = EmissiveLight { pos, power, radius };
     }
 
-    Ok(MeshBvh { nodes, tris, inv_xforms, scene_bounds: root_bounds, emissive_lights, emissive_count: cluster_n })
+    Ok(MeshBvh { buffers, scene_bounds: root_bounds, emissive_lights, emissive_count: cluster_n })
 }
 
 #[inline]
@@ -1768,7 +1795,7 @@ fn shade_mesh_hit(
     // evaluated in the hit part's exact local frame.
     if !highlights.is_empty() {
         let px_size = cam.tolerance_at(depth, 1.0);
-        let Some(inverse) = bvh.inv_xforms.get(crate::idx(tri.part_idx)) else { return colour };
+        let Some(inverse) = bvh.buffers.inv_xforms.get(crate::idx(tri.part_idx)) else { return colour };
         let p_local = transform_point(inverse, p);
         for h in highlights {
             if h.part_index != tri.part_idx {

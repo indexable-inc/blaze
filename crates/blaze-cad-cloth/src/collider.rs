@@ -121,8 +121,8 @@ impl<'a> MeshCollider<'a> {
         }
         let mut face_normals = Vec::new_in(alloc);
         let mut tri_order = Vec::new_in(alloc);
-        let mut centroids = Vec::new_in(alloc);
-        let mut tri_boxes = Vec::new_in(alloc);
+        let mut centroids = crate::Scratch::new(alloc);
+        let mut tri_boxes = crate::Scratch::new(alloc);
 
         for (ti, &[ia, ib, ic]) in tri_copy.iter().enumerate() {
             let point = |i| pos_copy.get(idx(i)).copied().ok_or(ClothError::Invalid("collider triangle index"));
@@ -163,7 +163,7 @@ impl<'a> MeshCollider<'a> {
             let root_box = range_bounds(&tri_order, &tri_boxes, 0, n_tris)?;
             push(&mut nodes, BvhNode { bounds: root_box, first: 0, count: bvh_id(n_tris)? })?;
 
-            let mut stack = Vec::new_in(alloc);
+            let mut stack = crate::Scratch::new(alloc);
             push(&mut stack, (0usize, 0usize, n_tris))?;
 
             // Each split creates two nonempty children. At most n_tris leaves

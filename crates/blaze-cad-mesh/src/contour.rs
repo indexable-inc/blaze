@@ -351,7 +351,7 @@ impl<'c, T: Copy, M: Copy> PieceTable<'c, T, M> {
     fn new(alloc: Alloc<'c>, limit: u32) -> Self {
         Self {
             spans: blaze_own::BTreeMap::new_in(alloc),
-            rows: Vec::new_in(alloc),
+            rows: V::new_in(alloc),
             limit: blaze_int::idx(limit),
         }
     }
@@ -607,12 +607,12 @@ struct ZoneNode {
 }
 
 fn zone_index<'s>(zones: &[FeatureZone], s: Alloc<'s>) -> Result<V<'s, ZoneNode>, MeshError> {
-    let mut nodes = Vec::try_with_capacity_in(zones.len().min(ZONE_RESERVE), s)?;
-    let mut ids = Vec::try_with_capacity_in(zones.len().min(ZONE_RESERVE), s)?;
+    let mut nodes = V::try_with_capacity_in(zones.len().min(ZONE_RESERVE), s)?;
+    let mut ids = V::try_with_capacity_in(zones.len().min(ZONE_RESERVE), s)?;
     for id in 0..zones.len() {
         push(&mut ids, id)?;
     }
-    let mut ranges = Vec::new_in(s);
+    let mut ranges = V::new_in(s);
     if !zones.is_empty() {
         push(&mut ranges, (0usize, zones.len()))?;
     }
@@ -750,7 +750,7 @@ fn contour<'a>(
         next_child: u8,
         tape_idx: usize,
     }
-    let mut root_cells: V<'_, [i64; 3]> = Vec::new_in(s);
+    let mut root_cells: V<'_, [i64; 3]> = V::new_in(s);
     let [x0, y0, z0] = lo.map(|v| v >> root);
     let [x1, y1, z1] = hi.map(|v| v >> root);
     for z in z0..=z1 {
@@ -761,9 +761,9 @@ fn contour<'a>(
         }
     }
     // Index 0 is the root tape `t`; index `i >= 1` is `&tapes[i - 1]`.
-    let mut tapes: V<'_, Tape<'_>> = Vec::new_in(s);
-    let mut stack: V<'_, SkelFrame> = Vec::new_in(s);
-    let mut kept_pieces: V<'_, ([i64; 3], usize)> = Vec::new_in(s);
+    let mut tapes: V<'_, Tape<'_>> = V::new_in(s);
+    let mut stack: V<'_, SkelFrame> = V::new_in(s);
+    let mut kept_pieces: V<'_, ([i64; 3], usize)> = V::new_in(s);
 
     macro_rules! visit_skel_cell {
         ($c:expr, $sh:expr, $tidx:expr) => {{
@@ -839,9 +839,9 @@ fn contour<'a>(
         }
     }
     kept_pieces.sort_unstable_by_key(|&(c, _)| c);
-    let mut cells: V<'_, [i64; 3]> = Vec::try_with_capacity_in(kept_pieces.len(), s)?;
-    let mut region_tidx: V<'_, usize> = Vec::try_with_capacity_in(kept_pieces.len(), s)?;
-    let mut region_digests: V<'_, Digest> = Vec::try_with_capacity_in(kept_pieces.len(), s)?;
+    let mut cells: V<'_, [i64; 3]> = V::try_with_capacity_in(kept_pieces.len(), s)?;
+    let mut region_tidx: V<'_, usize> = V::try_with_capacity_in(kept_pieces.len(), s)?;
+    let mut region_digests: V<'_, Digest> = V::try_with_capacity_in(kept_pieces.len(), s)?;
     for &(c, tidx) in kept_pieces.iter() {
         push(&mut cells, c)?;
         push(&mut region_tidx, tidx)?;
@@ -852,7 +852,7 @@ fn contour<'a>(
     // Precompute per-zone dyadic `(feature_shift, leaf_shift)` and per-piece cache digests so
     // untouched pieces keep bit-identical `RegionKey`s while pieces overlapping a `FeatureZone`
     // refine ONLY the cells that actually intersect the zone (never the whole piece!).
-    let mut zone_shifts: V<'_, (u32, u32)> = Vec::try_with_capacity_in(o.zones.len().min(ZONE_RESERVE), s)?;
+    let mut zone_shifts: V<'_, (u32, u32)> = V::try_with_capacity_in(o.zones.len().min(ZONE_RESERVE), s)?;
     for z in o.zones {
         let zl = match z.max_error {
             Some(me) => floor_log2(me.as_nm() / 2).max(leaf).min(base_leaf),
@@ -865,9 +865,9 @@ fn contour<'a>(
         push(&mut zone_shifts, (zf, zl))?;
     }
     let zone_nodes = zone_index(o.zones, s)?;
-    let mut hits: V<'_, usize> = Vec::try_with_capacity_in(o.zones.len().min(ZONE_RESERVE), s)?;
-    let mut piece_digests: V<'_, Digest> = Vec::try_with_capacity_in(cells.len(), s)?;
-    let mut piece_has_zone: V<'_, bool> = Vec::try_with_capacity_in(cells.len(), s)?;
+    let mut hits: V<'_, usize> = V::try_with_capacity_in(o.zones.len().min(ZONE_RESERVE), s)?;
+    let mut piece_digests: V<'_, Digest> = V::try_with_capacity_in(cells.len(), s)?;
+    let mut piece_has_zone: V<'_, bool> = V::try_with_capacity_in(cells.len(), s)?;
     for (n, &p) in cells.iter().enumerate() {
         let mut touched = false;
         if !o.zones.is_empty() {
@@ -917,9 +917,9 @@ fn contour<'a>(
     };
 
     // Pass one: every piece's tree.
-    let mut tree: V<'_, TreeCell> = Vec::new_in(s);
-    let mut tree_stack: V<'_, Cell> = Vec::new_in(s);
-    let mut spans: V<'_, (usize, usize)> = Vec::try_with_capacity_in(cells.len(), s)?;
+    let mut tree: V<'_, TreeCell> = V::new_in(s);
+    let mut tree_stack: V<'_, Cell> = V::new_in(s);
+    let mut spans: V<'_, (usize, usize)> = V::try_with_capacity_in(cells.len(), s)?;
     let base_grid = Grid { leaf: base_leaf, piece, feature };
     for (n, &p) in cells.iter().enumerate() {
         let key = own(n)?;
@@ -956,10 +956,10 @@ fn contour<'a>(
     }
 
     // Pass two: every piece's triangles, in canonical order.
-    let mut soup: V<'_, [P3; 3]> = Vec::new_in(s);
+    let mut soup: V<'_, [P3; 3]> = V::new_in(s);
     let most_triangles = o.limits.most_triangles.min(u32::MAX / 3);
-    let mut keys: V<'a, (RegionKey, bool)> = Vec::try_with_capacity_in(cells.len(), o.alloc)?;
-    let mut stopped: V<'_, Cell> = Vec::new_in(s);
+    let mut keys: Vec<(RegionKey, bool), Alloc<'a>> = Vec::try_with_capacity_in(cells.len(), o.alloc)?;
+    let mut stopped: V<'_, Cell> = V::new_in(s);
     let mut ps = PieceScratch::new(s);
     let mut far = 0.0f64;
     for (n, &p) in cells.iter().enumerate() {
@@ -2057,36 +2057,36 @@ struct PieceScratch<'s> {
 impl<'s> PieceScratch<'s> {
     fn new(s: Alloc<'s>) -> PieceScratch<'s> {
         PieceScratch {
-            local_splits: Vec::new_in(s),
-            facets: Vec::new_in(s),
-            walk: Vec::new_in(s),
-            ranges: Vec::new_in(s),
-            squares: Vec::new_in(s),
-            cuts: Vec::new_in(s),
-            pts: Vec::new_in(s),
-            vals: Vec::new_in(s),
-            wv: Vec::new_in(s),
-            segs: Vec::new_in(s),
-            cross: Vec::new_in(s),
-            c_states: Vec::new_in(s),
-            c_active: Vec::new_in(s),
-            c_squeeze: Vec::new_in(s),
-            c_next: Vec::new_in(s),
-            xs: Vec::new_in(s),
-            ys: Vec::new_in(s),
-            zs: Vec::new_in(s),
-            out: Vec::new_in(s),
-            grads: Vec::new_in(s),
-            positions: Vec::new_in(s),
-            links: Vec::new_in(s),
-            marks: Vec::new_in(s),
-            all_poly: Vec::new_in(s),
-            poly_n: Vec::new_in(s),
-            cycles: Vec::new_in(s),
-            seen: Vec::new_in(s),
-            jobs: Vec::new_in(s),
-            cands: Vec::new_in(s),
-            centres: Vec::new_in(s),
+            local_splits: V::new_in(s),
+            facets: V::new_in(s),
+            walk: V::new_in(s),
+            ranges: V::new_in(s),
+            squares: V::new_in(s),
+            cuts: V::new_in(s),
+            pts: V::new_in(s),
+            vals: V::new_in(s),
+            wv: V::new_in(s),
+            segs: V::new_in(s),
+            cross: V::new_in(s),
+            c_states: V::new_in(s),
+            c_active: V::new_in(s),
+            c_squeeze: V::new_in(s),
+            c_next: V::new_in(s),
+            xs: V::new_in(s),
+            ys: V::new_in(s),
+            zs: V::new_in(s),
+            out: V::new_in(s),
+            grads: V::new_in(s),
+            positions: V::new_in(s),
+            links: V::new_in(s),
+            marks: V::new_in(s),
+            all_poly: V::new_in(s),
+            poly_n: V::new_in(s),
+            cycles: V::new_in(s),
+            seen: V::new_in(s),
+            jobs: V::new_in(s),
+            cands: V::new_in(s),
+            centres: V::new_in(s),
         }
     }
 }
@@ -2221,7 +2221,7 @@ fn piece_triangles(
         }
     }
     ps.segs.sort_unstable_by(|x, y| (x.p, x.q).cmp(&(y.p, y.q)));
-    ps.segs.dedup_by(|x, y| x.p == y.p && x.q == y.q);
+    ps.segs.dedup_by_key(|x| (x.p, x.q));
     resolve_crossings_batch(r, leaf_nm, ps, sc, stats)?;
 
     // Each cell's cycles, collected first so all centres' Newton `settle` steps run in 8-wide SIMD.

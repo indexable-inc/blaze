@@ -85,7 +85,7 @@ pub fn inspect_garment_ray<'a>(
     };
     let Some(d_hat) = dir.normalized().filter(|_| valid) else { return Ok(empty()) };
 
-    let mut hits = Vec::new_in(alloc);
+    let mut hits = crate::Scratch::new(alloc);
     let has_rest = garment.rest_pos_m.len() == positions.len();
 
     // Exact double-sided Möller-Trumbore ray-triangle intersection across all garment triangles.

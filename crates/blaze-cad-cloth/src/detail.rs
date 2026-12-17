@@ -20,7 +20,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use crate::grain::FabricGrain;
 use crate::mesh2d::{ClothMesh, Mesh2DError, PanelSlice, at as column, recompute_normals, sample_panel_frame};
 use crate::pattern::{HardwareKind, HardwareMount, PatternSet, SurfacePatchSpec};
-use crate::{ClothError, MAX_ELEMENTS, at, at_mut, push};
+use crate::{ClothError, MAX_ELEMENTS, Scratch, at, at_mut, push};
 
 pub(crate) fn finite_point(p: Vec3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
@@ -321,7 +321,7 @@ impl<'a> GarmentMesh<'a> {
         {
             return Err(Mesh2DError::InvalidInput { what: "draped vertex or weld" });
         }
-        let mut grains = Vec::new_in(scratch);
+        let mut grains = Scratch::new(scratch);
         for spec in patterns.panels.iter() {
             push(&mut grains, (spec.name, spec.grain))?;
         }
@@ -332,7 +332,7 @@ impl<'a> GarmentMesh<'a> {
                 return Err(Mesh2DError::DuplicatePanel { panel: left.0 });
             }
         }
-        let mut hosts = Vec::new_in(scratch);
+        let mut hosts = Scratch::new(scratch);
         for (idx, panel) in cloth.panels.iter().enumerate() {
             push(&mut hosts, (panel.name, idx))?;
         }
@@ -353,8 +353,8 @@ impl<'a> GarmentMesh<'a> {
         let valid_fabric = |idx: usize| idx <= usize::from(u16::MAX) && idx < patterns.fabrics.len();
 
         // Register one PatternPiece PanelMeta per PanelSlice and cache each panel's FabricGrain.
-        let mut panel_id_map = Vec::new_in(scratch);
-        let mut panel_grains = Vec::new_in(scratch);
+        let mut panel_id_map = Scratch::new(scratch);
+        let mut panel_grains = Scratch::new(scratch);
         for pslice in cloth.panels.iter() {
             let pid = self.register_panel(
                 pslice.name,
@@ -378,7 +378,7 @@ impl<'a> GarmentMesh<'a> {
         // 1. Copy outer surface vertices with flat-felled seam trench relief + subtle deterministic
         //    seam micro-puckering evaluated strictly on the canonical welded root `r` so UV-split
         //    left/right seam twins stay bit-for-bit coincident (`0.000 mm` gap)!
-        let mut seam_depth = Vec::new_in(scratch);
+        let mut seam_depth = Scratch::new(scratch);
         seam_depth.try_extend_from_slice(&cloth.seam_depth_m)?;
         for (&root, &depth) in cloth.weld_rep.iter().zip(cloth.seam_depth_m.iter()) {
             let slot = seam_depth.get_mut(idx(root)).ok_or(Mesh2DError::InvalidTopology)?;
@@ -476,9 +476,9 @@ impl<'a> GarmentMesh<'a> {
     ) -> Result<(), Mesh2DError> {
         let n_src = cloth.pos.len();
         // Compute graph distance (in edge hops) from any open border vertex via deterministic BFS.
-        let mut border_dist = Vec::new_in(scratch);
-        let mut queue = Vec::new_in(scratch);
-        let mut first = Vec::new_in(scratch);
+        let mut border_dist = Scratch::new(scratch);
+        let mut queue = Scratch::new(scratch);
+        let mut first = Scratch::new(scratch);
         for i in 0..n_src {
             let r = idx(column(&cloth.weld_rep, i)?);
             let border = column(&cloth.is_open_border, i)? || column(&cloth.is_open_border, r)?;
@@ -490,7 +490,7 @@ impl<'a> GarmentMesh<'a> {
         }
         // Each incidence is linked once, and visited at most once. Even a request for
         // u32::MAX rings terminates when the connected component has been exhausted.
-        let mut next = Vec::new_in(scratch);
+        let mut next = Scratch::new(scratch);
         for tri in cloth.triangles.iter() {
             for &v in tri {
                 let slot = next.len();
@@ -525,11 +525,11 @@ impl<'a> GarmentMesh<'a> {
         }
 
         // Create inner offset vertices only for vertices within `rim_rings` of an open edge.
-        let mut inner_map = Vec::new_in(scratch);
+        let mut inner_map = Scratch::new(scratch);
         for _ in 0..n_src {
             push(&mut inner_map, u32::MAX)?;
         }
-        let mut outer_map = Vec::new_in(scratch);
+        let mut outer_map = Scratch::new(scratch);
         for _ in 0..n_src {
             push(&mut outer_map, u32::MAX)?;
         }
@@ -561,7 +561,7 @@ impl<'a> GarmentMesh<'a> {
         }
 
         // Lazily register one RimLining PanelMeta per panel that emits rim-solidified triangles.
-        let mut rim_panel_ids = Vec::new_in(scratch);
+        let mut rim_panel_ids = Scratch::new(scratch);
         for _ in 0..cloth.panels.len() {
             push(&mut rim_panel_ids, None)?;
         }
@@ -1114,8 +1114,8 @@ impl<'a> GarmentMesh<'a> {
         {
             return Err(ClothError::Invalid("garment curvature topology or vertex attributes"));
         }
-        let mut nbr_sum = Vec::new_in(scratch);
-        let mut nbr_cnt = Vec::new_in(scratch);
+        let mut nbr_sum = Scratch::new(scratch);
+        let mut nbr_cnt = Scratch::new(scratch);
         for _ in 0..n {
             push(&mut nbr_sum, Vec3::ZERO)?;
             push(&mut nbr_cnt, 0u32)?;
@@ -1132,7 +1132,7 @@ impl<'a> GarmentMesh<'a> {
                 *at_mut(&mut nbr_cnt, root)? += 2;
             }
         }
-        let mut colors = Vec::new_in(scratch);
+        let mut colors = Scratch::new(scratch);
         colors.try_extend_from_slice(&self.colors)?;
         for (i, color) in colors.iter_mut().enumerate() {
             let r = self.weld_rep.get(i).copied().map(idx).unwrap_or(i);
