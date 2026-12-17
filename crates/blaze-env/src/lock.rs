@@ -402,10 +402,7 @@ fn unescape_field<'a>(raw: &'a str, line: u32, arena: Arena<'a>) -> Result<&'a s
 
 /// Encodes a [`VerifiedEnvLock`] into canonical `BLZENV01` UTF-8 text with its trailing integrity seal.
 pub fn encode_lock<'a>(verified: &VerifiedEnvLock<'_>, arena: Arena<'a>) -> Result<Encoded<'a>, EnvError> {
-    Ok(Encoded(blaze_text::text_in_arena(&arena, |s| {
-        write_lock_body(&verified.lock, &mut *s);
-        s.str("lock_digest=").show(&verified.digest).byte(b'\n')
-    })))
+    Encoded::sealed(arena, |out| write_lock_body(&verified.lock, out), "lock_digest=", |_| verified.digest.0)
 }
 
 /// Parses and verifies a `BLZENV01` lockfile once (Rule 74), refusing tampered digests,

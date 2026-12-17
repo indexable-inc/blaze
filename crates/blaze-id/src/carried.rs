@@ -4,7 +4,7 @@
 
 use core::{alloc::Allocator, fmt, hash::Hash};
 
-use blaze_hash::{FixedState, Map, MapOpts, hash_map};
+use blaze_hash::{AllocFailure, FixedState, Map, MapOpts, hash_map};
 
 use crate::Portable;
 
@@ -26,12 +26,10 @@ impl<K: Portable + Eq + Hash, V, A: Allocator + Clone> Carried<K, V, A> {
         Carried { map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }) }
     }
 
-    /// An empty table in `alloc`. If the capacity hint cannot be reserved,
-    /// grow on insertion like `new_in`.
-    pub fn with_capacity_in(capacity: usize, alloc: A) -> Carried<K, V, A> {
-        let mut table = Self::new_in(alloc);
-        let _reservation = table.map.try_reserve(capacity);
-        table
+    /// An empty table with room for `capacity` entries, or the allocation failure.
+    pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
+        let map = Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(capacity) })?;
+        Ok(Self { map })
     }
 
     /// Puts `value` under `key`, giving back the value it held before, if any.

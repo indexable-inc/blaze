@@ -21,7 +21,7 @@
 //!    allocations under `blaze_own::testing::Counting::assert_empty()` on every test.
 
 use blaze_own::{
-    Erased,
+    DropWith, Erased, LinearGuard,
     testing::{Counting, TestHeap},
 };
 use bstd::{
@@ -137,7 +137,7 @@ fn direct_g2p_bounds_input_even_when_no_phonemes_are_emitted() {
     with alloc = erased.handle() {
         let bytes = [b'!'; crate::frontend::MAX_INPUT_BYTES + 1];
         let word = core::str::from_utf8(&bytes).expect("ASCII punctuation");
-        let mut phones = blaze_own::cap::CompactVec::new();
+        let mut phones = LinearGuard::new(blaze_own::cap::CompactVec::new(), |v| v.drop_with(erased.handle()));
         crate::word_to_phonemes("café", &mut phones).expect("mixed UTF-8 word");
         let before = phones.len();
         assert!(before > 0);
@@ -149,7 +149,6 @@ fn direct_g2p_bounds_input_even_when_no_phonemes_are_emitted() {
             }),
         );
         assert_eq!(phones.len(), before);
-        phones.free();
     }
     counting.assert_empty();
 }
@@ -162,6 +161,7 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
         // 1. Prompt showcase sentence
         let plan = plan_utterance("Blaze 2040 runs on GPU at 24 kHz!", ProsodyOpts { .. })
             .expect("plan Blaze 2040 sentence");
+        let plan = LinearGuard::new(plan, |v| v.drop_with(erased.handle()));
         assert_eq!(
             plan.normalized_str(),
             "blaze two thousand forty runs on gee pee you at twenty four kilohertz!"
@@ -171,22 +171,23 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
         assert!(plan.duration_ms() >= 1500);
         // Must contain exclamation boundary tone on phrase phonemes
         assert!(plan.phonemes().iter().any(|p| p.tone == BoundaryTone::ExclamationPeak));
-        plan.free();
 
         // 2. Decimals & tech abbreviations
         let norm_dec = normalize_text("API CPU TTS latency is 26.3 ms at 24kHz.")
             .expect("normalize decimals & tech abbreviations");
+        let norm_dec = LinearGuard::new(norm_dec, |v| v.drop_with(erased.handle()));
         assert_eq!(
             norm_dec.as_str(),
             "ay pee eye see pee you tee tee ess latency is twenty six point three milliseconds at twenty four kilohertz."
         );
-        norm_dec.free();
 
         // 3. Intonation contour comparison: statement fall (`.`) vs question rise (`?`)
         let stmt =
             plan_utterance("Blaze is ready.", ProsodyOpts { .. }).expect("plan statement");
+        let stmt = LinearGuard::new(stmt, |v| v.drop_with(erased.handle()));
         let ques =
             plan_utterance("Blaze is ready?", ProsodyOpts { .. }).expect("plan question");
+        let ques = LinearGuard::new(ques, |v| v.drop_with(erased.handle()));
 
         let last_voiced_f0 = |p: &crate::UtterancePlan| -> f32 {
             p.phonemes()
@@ -202,8 +203,6 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
             ques_end_f0 > stmt_end_f0 + 30.0,
             "expected question rise ({ques_end_f0} Hz) > statement fall ({stmt_end_f0} Hz)"
         );
-        stmt.free();
-        ques.free();
     }
     counting.assert_empty();
 }
@@ -216,7 +215,9 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
         let plan =
             plan_utterance("Hello from Blaze GPU text to speech.", ProsodyOpts { .. })
                 .expect("plan showcase speech");
+        let plan = LinearGuard::new(plan, |v| v.drop_with(erased.handle()));
         let track = synthesize_klatt(&plan, SynthOpts { .. }).expect("synthesize Klatt");
+        let track = LinearGuard::new(track, |v| v.drop_with(erased.handle()));
 
         assert_eq!(track.sample_rate_hz, SAMPLE_RATE_HZ);
         assert!(!track.samples().is_empty());
@@ -240,6 +241,7 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
             },
         )
         .expect("encode PCM16 WAV");
+        let wav_pcm = LinearGuard::new(wav_pcm, |v| v.drop_with(erased.handle()));
         let expected_pcm_len = WAV_HEADER_BYTES + track.samples().len() * 2;
         assert_eq!(wav_pcm.as_bytes().len(), expected_pcm_len);
         let hdr_pcm = WavHeader::parse(wav_pcm.as_bytes()).expect("parse PCM16 WAV header");
@@ -258,6 +260,7 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
             },
         )
         .expect("encode Float32 WAV");
+        let wav_f32 = LinearGuard::new(wav_f32, |v| v.drop_with(erased.handle()));
         let expected_f32_len = WAV_HEADER_BYTES + track.samples().len() * 4;
         assert_eq!(wav_f32.as_bytes().len(), expected_f32_len);
         let hdr_f32 = WavHeader::parse(wav_f32.as_bytes()).expect("parse Float32 WAV header");
@@ -266,7 +269,6 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
         assert_eq!(hdr_f32.block_align, 4);
         assert_eq!(hdr_f32.byte_rate, SAMPLE_RATE_HZ * 4);
 
-        wav_f32.free();
         let edge = encode_wav(
             &[
                 -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
@@ -278,13 +280,10 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
             },
         )
         .expect("encode Float32 edge samples");
+        let edge = LinearGuard::new(edge, |v| v.drop_with(erased.handle()));
         let data = &edge.as_bytes()[WAV_HEADER_BYTES..];
         assert_eq!(&data[..24], &[0u8; 24]);
         assert_eq!(&data[24..], &f32::MIN_POSITIVE.to_le_bytes());
-        edge.free();
-        wav_pcm.free();
-        track.free();
-        plan.free();
     }
     counting.assert_empty();
 }
@@ -298,12 +297,15 @@ fn distinct_spectral_formant_peaks_for_vowels_a_i_u() {
         let track_a =
             synthesize_sustained_phoneme(Phoneme::AA, 120.0, 25, SynthOpts { .. })
                 .expect("synth /a/");
+        let track_a = LinearGuard::new(track_a, |v| v.drop_with(erased.handle()));
         let track_i =
             synthesize_sustained_phoneme(Phoneme::IY, 120.0, 25, SynthOpts { .. })
                 .expect("synth /i/");
+        let track_i = LinearGuard::new(track_i, |v| v.drop_with(erased.handle()));
         let track_u =
             synthesize_sustained_phoneme(Phoneme::UW, 120.0, 25, SynthOpts { .. })
                 .expect("synth /u/");
+        let track_u = LinearGuard::new(track_u, |v| v.drop_with(erased.handle()));
 
         // Skip initial 40 ms transient (960 samples) to inspect steady-state vowel spectrum.
         let steady_a = &track_a.samples()[960..];
@@ -339,10 +341,6 @@ fn distinct_spectral_formant_peaks_for_vowels_a_i_u() {
             i_f2_hi > u_f2_hi * 2.5,
             "expected /i/ F2 energy ({i_f2_hi}) >> /u/ F2 energy ({u_f2_hi})"
         );
-
-        track_u.free();
-        track_i.free();
-        track_a.free();
     }
     counting.assert_empty();
 }
@@ -377,6 +375,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
             let emitted =
                 emit_verified_stage_shaders(stage, verified.kernel_ref.max_gpu_fuel())
                     .expect("emit verified structured WGSL & MSL");
+            let emitted = LinearGuard::new(emitted, |v| v.drop_with(erased.handle()));
             assert_eq!(emitted.safety_cert, verified.safety_cert);
             assert!(
                 emitted.wgsl.as_str().contains("@compute"),
@@ -403,12 +402,12 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
                 "expected structured for loop in MSL:\n{}",
                 emitted.msl.as_str()
             );
-            emitted.free();
         }
 
         // 2. Build deterministic quantized weight table (`Int8PerChannel` + `Fp32`).
         let weights = QuantizedWeightTable::build_deterministic(VocoderConfig::COMPACT)
             .expect("build quantized weight table");
+        let weights = LinearGuard::new(weights, |v| v.drop_with(erased.handle()));
         assert!(weights.blake3_digest.iter().any(|&b| b != 0));
         assert!(weights.find("conv1d.weight").is_some());
         assert!(weights.find("layernorm.gamma").is_some());
@@ -416,6 +415,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         // 3. Plan a short utterance (take first 16 prosody frames for fast full-graph execution).
         let plan = plan_utterance("Blaze GPU TTS.", ProsodyOpts { .. })
             .expect("plan vocoder test utterance");
+        let plan = LinearGuard::new(plan, |v| v.drop_with(erased.handle()));
         let frames = &plan.frames()[..plan.frames().len().min(16)];
 
         // 4. Execute full 5-stage graph via `bstd::gpu::{Gpu, GpuBuf, DispatchEncoder, GpuSubmission}`!
@@ -434,6 +434,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
 
         let gpu_res = run_vocoder_gpu(&gpu, &backend, &kernels, &weights, frames)
             .expect("execute 5-stage GPU vocoder pipeline");
+        let gpu_res = LinearGuard::new(gpu_res, |v| v.drop_with(erased.handle()));
 
         // Verify all 5 dispatches completed cleanly with real billing receipts and ZERO VRAM leaks!
         assert_eq!(backend.total_dispatches(), 5);
@@ -473,6 +474,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         // 5. Execute bit-exact CPU reference over the exact same weights & frames!
         let cpu_samples = run_vocoder_cpu_reference(&weights, frames)
             .expect("execute CPU reference vocoder");
+        let cpu_samples = LinearGuard::new(cpu_samples, |v| v.drop_with(erased.handle()));
 
         assert_eq!(gpu_res.samples.len(), cpu_samples.len());
         assert!(!cpu_samples.is_empty());
@@ -496,11 +498,6 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
             }
         }
         assert!(max_abs > 0.01, "vocoder output unexpectedly silent (max_abs={max_abs})");
-
-        cpu_samples.free();
-        gpu_res.free();
-        plan.free();
-        weights.free();
     }
     counting.assert_empty();
 }
@@ -518,6 +515,7 @@ fn double_run_wav_determinism_blake3_and_zero_leaks() {
             WavFormat::Pcm16,
         )
         .expect("run 1 WAV");
+        let wav_a = LinearGuard::new(wav_a, |v| v.drop_with(erased.handle()));
         let wav_b = synthesize_text_to_wav(
             text,
             ProsodyOpts { .. },
@@ -525,13 +523,11 @@ fn double_run_wav_determinism_blake3_and_zero_leaks() {
             WavFormat::Pcm16,
         )
         .expect("run 2 WAV");
+        let wav_b = LinearGuard::new(wav_b, |v| v.drop_with(erased.handle()));
 
         assert_eq!(wav_a.as_bytes().len(), wav_b.as_bytes().len());
         assert_eq!(wav_a.blake3_digest(), wav_b.blake3_digest());
         assert_eq!(wav_a.as_bytes(), wav_b.as_bytes());
-
-        wav_b.free();
-        wav_a.free();
     }
     counting.assert_empty();
 }
@@ -544,6 +540,7 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
         // 1. Out-of-vocabulary English G2P rules (digraphs, -tion, -igh, silent-e, negative numbers, commas).
         let plan = plan_utterance("Bright action, -42, coding!", ProsodyOpts { .. })
             .expect("plan OOV sentence");
+        let plan = LinearGuard::new(plan, |v| v.drop_with(erased.handle()));
         assert_eq!(plan.normalized_str(), "bright action, minus forty two, coding!");
         let syms = plan.phonemes();
         // "bright" -> B R AY T; "action" -> AE K SH AH N
@@ -552,7 +549,6 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
         assert!(syms.iter().any(|p| p.phoneme == Phoneme::NG));
         // Comma pause present (14 frames @ 1.0x rate)
         assert!(syms.iter().any(|p| p.phoneme == Phoneme::Sil && p.duration_frames >= 14));
-        plan.free();
 
         // 2. Stereo WAV encoding round-trip (channels = 2, exact byte count & header fields).
         let stereo_samples = [0.25_f32, -0.25_f32, 0.5_f32, -0.5_f32, 0.0_f32, 1.0_f32];
@@ -564,12 +560,12 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
             },
         )
         .expect("encode stereo PCM16 WAV");
+        let wav_stereo = LinearGuard::new(wav_stereo, |v| v.drop_with(erased.handle()));
         assert_eq!(wav_stereo.as_bytes().len(), WAV_HEADER_BYTES + stereo_samples.len() * 2);
         let hdr = WavHeader::parse(wav_stereo.as_bytes()).expect("parse stereo WAV header");
         assert_eq!(hdr.pcm, Pcm { rate: SAMPLE_RATE_HZ, channels: 2 });
         assert_eq!(hdr.block_align, 4);
         assert_eq!(hdr.byte_rate, SAMPLE_RATE_HZ * 4);
-        wav_stereo.free();
 
         // 3. Loud typed refusals (Rule 3 no-fallback): invalid WAV header, odd stereo buffer, empty vocoder input.
         assert!(WavHeader::parse(b"NOT_A_WAV").is_err());
@@ -586,20 +582,19 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
             }
             Err(_) => {}
         }
-        let mut weights = QuantizedWeightTable::build_deterministic(VocoderConfig::COMPACT)
+        let weights = QuantizedWeightTable::build_deterministic(VocoderConfig::COMPACT)
             .expect("build weights");
-        let empty_result = run_vocoder_cpu_reference(&weights, &[]);
-        // Truncate the first tensor descriptor to force an error after allocating the output.
-        weights.tensors.as_mut_slice()[0].byte_len = 0;
-        let truncated_result = weights.dequantize_tensor("conv1d.weight");
-        weights.free();
-        let empty_rejected = match empty_result {
+        let mut weights = LinearGuard::new(weights, |v| v.drop_with(erased.handle()));
+        let empty_rejected = match run_vocoder_cpu_reference(&weights, &[]) {
             Ok(v) => {
                 v.free();
                 false
             }
             Err(_) => true,
         };
+        // Truncate the first tensor descriptor to force an error after allocating the output.
+        weights.tensors.as_mut_slice()[0].byte_len = 0;
+        let truncated_result = weights.dequantize_tensor("conv1d.weight");
         let truncated_rejected = match truncated_result {
             Ok(v) => {
                 v.free();

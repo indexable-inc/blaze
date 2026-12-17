@@ -36,6 +36,7 @@
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production blaze_own::Vec or `as` casts. blaze-own is a dev dependency only.",
-    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found."
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 static audit found no legacy vectors. Carried::try_with_capacity_in now returns allocation failures. Carried::insert still uses infallible Map growth because tests/identity.rs requires Option and lies outside writable src."
   ]
 }

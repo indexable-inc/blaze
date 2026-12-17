@@ -4,13 +4,13 @@
 //! and typed HTML builders.
 
 use blaze_own::text::format_into;
-use blaze_own::{Alloc, String as OwnString};
+use blaze_own::Alloc;
 
 use super::push_json_str;
 use crate::html::{HtmlDoc, write_escaped, write_href};
 use crate::schema::{Block, Description, FilmBeat, FilmChapter, FilmNum, FilmText, Served};
 use crate::world::SiteWorld;
-use crate::{BuildInputs, SiteGenError};
+use crate::{BuildInputs, RenderBuffer, SiteGenError};
 
 const IX_MARK_SVG: &str = "<svg class=\"ix-mark\" viewBox=\"2 2 20 20\" width=\"20\" height=\"20\" shape-rendering=\"geometricPrecision\" aria-hidden=\"true\"><path d=\"M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5\" fill=\"currentColor\"/></svg>";
 
@@ -66,7 +66,7 @@ const SPEED_ROWS: &[SpeedRow] = &[
     SpeedRow { label: "ripgrep", note: "Text search", cargo_ms: 1_180, blaze_ms: 62 },
 ];
 
-fn write_pixel_paths<'a>(out: &mut OwnString<Alloc<'a>>, rows: &[&str], inks: &[(u8, &str)]) {
+fn write_pixel_paths<'a>(out: &mut RenderBuffer<'a>, rows: &[&str], inks: &[(u8, &str)]) {
     for &(ch, cls) in inks {
         out.push_str("<path class=\"");
         out.push_str(cls);
@@ -91,7 +91,7 @@ fn write_pixel_paths<'a>(out: &mut OwnString<Alloc<'a>>, rows: &[&str], inks: &[
     }
 }
 
-fn write_dither_pattern<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, cls: &str) {
+fn write_dither_pattern<'a>(out: &mut RenderBuffer<'a>, id: &str, cls: &str) {
     let levels: [u8; 8] = [15, 13, 11, 9, 7, 5, 3, 1];
     out.push_str("<pattern id=\"");
     out.push_str(id);
@@ -108,7 +108,7 @@ fn write_dither_pattern<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, cls: &str)
     out.push_str("\"/></pattern>");
 }
 
-fn write_defs<'a>(out: &mut OwnString<Alloc<'a>>) {
+fn write_defs<'a>(out: &mut RenderBuffer<'a>) {
     out.push_str("<svg class=\"defs\" width=\"0\" height=\"0\" aria-hidden=\"true\" focusable=\"false\"><defs>");
     write_dither_pattern(out, "dither-moss", "dz-moss");
     write_dither_pattern(out, "dither-page", "dz-page");
@@ -130,7 +130,7 @@ fn write_defs<'a>(out: &mut OwnString<Alloc<'a>>) {
     out.push_str("</symbol></defs></svg>\n");
 }
 
-fn write_px<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, w: u32, h: u32, cls: &str) {
+fn write_px<'a>(out: &mut RenderBuffer<'a>, id: &str, w: u32, h: u32, cls: &str) {
     out.push_str("<svg class=\"px");
     if !cls.is_empty() {
         out.push(' ');
@@ -139,7 +139,7 @@ fn write_px<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, w: u32, h: u32, cls: &
     format_into(out, format_args!("\" width=\"{w}\" height=\"{h}\" aria-hidden=\"true\" focusable=\"false\"><use href=\"#{id}\"/></svg>"));
 }
 
-fn write_dither<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ink: &str) {
+fn write_dither<'a>(out: &mut RenderBuffer<'a>, cls: &str, ink: &str) {
     out.push_str("<svg class=\"dither");
     if !cls.is_empty() {
         out.push(' ');
@@ -148,9 +148,9 @@ fn write_dither<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ink: &str) {
     format_into(out, format_args!("\" width=\"100%\" height=\"16\" aria-hidden=\"true\" focusable=\"false\"><rect width=\"100%\" height=\"100%\" fill=\"url(#dither-{ink})\"/></svg>"));
 }
 
-fn write_fmt_ms<'a>(out: &mut OwnString<Alloc<'a>>, ms: u32) {
+fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
     if ms >= 10_000 {
-        let tenths = (ms + 50) / 100;
+        let tenths = (u64::from(ms) + 50) / 100;
         format_into(out, format_args!("{}.{} s", tenths / 10, tenths % 10));
     } else if ms >= 1_000 {
         let hundredths = (ms + 5) / 10;
@@ -160,7 +160,7 @@ fn write_fmt_ms<'a>(out: &mut OwnString<Alloc<'a>>, ms: u32) {
     }
 }
 
-fn write_fmt_ratio<'a>(out: &mut OwnString<Alloc<'a>>, cargo_ms: u32, blaze_ms: u32) {
+fn write_fmt_ratio<'a>(out: &mut RenderBuffer<'a>, cargo_ms: u32, blaze_ms: u32) {
     let tenths = (u64::from(cargo_ms) * 10 + u64::from(blaze_ms) / 2) / u64::from(blaze_ms.max(1));
     if tenths >= 100 {
         format_into(out, format_args!("{}\u{00d7}", (tenths + 5) / 10));
@@ -169,12 +169,12 @@ fn write_fmt_ratio<'a>(out: &mut OwnString<Alloc<'a>>, cargo_ms: u32, blaze_ms: 
     }
 }
 
-fn write_bar_pct<'a>(out: &mut OwnString<Alloc<'a>>, ms: u32, scale: u32) {
+fn write_bar_pct<'a>(out: &mut RenderBuffer<'a>, ms: u32, scale: u32) {
     let hundredths = ((u64::from(ms) * 10_000) / u64::from(scale.max(1))).max(50);
     format_into(out, format_args!("{}.{:02}", hundredths / 100, hundredths % 100));
 }
 
-fn write_bar_svg<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ms: u32, scale: u32, name: &str) {
+fn write_bar_svg<'a>(out: &mut RenderBuffer<'a>, cls: &str, ms: u32, scale: u32, name: &str) {
     out.push_str("<svg class=\"sp-svg\" aria-hidden=\"true\"><g class=\"");
     out.push_str(cls);
     out.push_str("\"><rect data-bar=\"");
@@ -188,7 +188,7 @@ fn write_bar_svg<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ms: u32, scale: 
     out.push_str("%\" height=\"33%\" /></g></svg>");
 }
 
-fn write_head_assets<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, title_fonts: bool) {
+fn write_head_assets<'a>(out: &mut RenderBuffer<'a>, served: Served, title_fonts: bool) {
     if title_fonts {
         out.push_str("<link rel=\"preload\" href=\"");
         write_href(out, served, "/fonts/Jersey10-Regular-subset.woff2");
@@ -213,7 +213,7 @@ fn write_head_assets<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, title_f
 
 // Keep the bundled artwork inline for CSS. Custom artwork is rendered in an
 // image context, with no input bytes interpreted as HTML.
-fn write_artwork<'a>(out: &mut OwnString<Alloc<'a>>, svg: &str, bundled: &str) {
+fn write_artwork<'a>(out: &mut RenderBuffer<'a>, svg: &str, bundled: &str) {
     if svg.trim() == bundled.trim() {
         out.push_str(bundled.trim());
     } else if !svg.is_empty() {
@@ -225,7 +225,7 @@ fn write_artwork<'a>(out: &mut OwnString<Alloc<'a>>, svg: &str, bundled: &str) {
     }
 }
 
-fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, yc_svg: &str, is_charter: bool) {
+fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, yc_svg: &str, is_charter: bool) {
     out.push_str("<header class=\"bar\"><div class=\"bar-left\"><a class=\"logo wordmark lnk\" href=\"");
     write_href(out, served, "/");
     out.push_str("\">");
@@ -258,7 +258,7 @@ fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, yc_svg: &str, i
     out.push_str("\">RFCs</a><a class=\"lnk hud-chip\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub<span class=\"chip-ext\" aria-hidden=\"true\">\u{2197}</span></a></nav></header>\n");
 }
 
-fn write_install_block<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, where_tag: &str) {
+fn write_install_block<'a>(out: &mut RenderBuffer<'a>, served: Served, where_tag: &str) {
     out.push_str("<div class=\"install\" data-os=\"unix\"><div class=\"install-os\" role=\"tablist\" aria-label=\"Install platform\">");
     format_into(out, format_args!(
         "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
@@ -278,7 +278,7 @@ fn write_install_block<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, where
     out.push_str("<span data-gh-stars>3,131</span><span class=\"sr\"> stars</span></span></a></div>\n");
 }
 
-fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Result<(), SiteGenError> {
+fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut RenderBuffer<'a>) -> Result<(), SiteGenError> {
     out.push_str("{\"chapters\":[");
     let mut separator = "";
     for &ch_ent in sw.world.parent_children_slice(sw.film_root) {
@@ -354,7 +354,7 @@ pub(crate) fn render_home<'a>(
     served: Served,
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
-) -> Result<OwnString<Alloc<'a>>, SiteGenError> {
+) -> Result<RenderBuffer<'a>, SiteGenError> {
     let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
     let page_title = "blaze: the Rust compiler built for AI agents";
     let desc = "blaze rebuilds your edits in milliseconds, so an agent can check every change it makes. It is a drop-in: your existing Rust projects work unchanged.";
@@ -510,10 +510,10 @@ pub(crate) fn render_home<'a>(
     doc.raw("<div class=\"tip-pop\" id=\"tip-pop\" hidden role=\"tooltip\"></div>\n<script type=\"application/json\" id=\"film-script\">");
     write_film_json(sw, &mut doc.buf)?;
     doc.raw("</script>\n</body>\n</html>\n");
-    Ok(doc.finish())
+    Ok(doc.finish()?)
 }
 
-fn write_manual_sections<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
+fn write_manual_sections<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     let entries: &[(&str, &str, &str, &str, &str, &[&str], Option<&str>)] = &[
         (
             "instant", "01", "Instant", "Rebuild only what changed.",
@@ -592,7 +592,7 @@ pub(crate) fn render_charter<'a>(
     served: Served,
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
-) -> Result<OwnString<Alloc<'a>>, SiteGenError> {
+) -> Result<RenderBuffer<'a>, SiteGenError> {
     let desc = sw
         .world
         .get::<Description>(sw.page_charter)?
@@ -640,7 +640,7 @@ pub(crate) fn render_charter<'a>(
             for &kid in sw.world.parent_children_slice(sec_ent) {
                 if let Some(Block::Paragraph(body)) = sw.world.get::<Block>(kid)? {
                     doc.raw("<p class=\"charter-body\">");
-                    crate::html::render_inline(body, served, &mut cites, &mut doc.buf);
+                    crate::html::render_inline(body, served, &mut cites, &mut doc.buf)?;
                     doc.raw("</p>");
                 }
             }
@@ -656,5 +656,5 @@ pub(crate) fn render_charter<'a>(
     write_href(&mut doc.buf, served, "/paper.pdf");
     doc.raw("\">Paper</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></footer>\n</main>\n</body>\n</html>\n");
 
-    Ok(doc.finish())
+    Ok(doc.finish()?)
 }

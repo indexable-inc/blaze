@@ -1,7 +1,7 @@
 //! Generic [`TextBuffer`] trait and UTF-8 / line / word / delimiter navigation primitives.
 
 use blaze_own::cap::String;
-use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 use crate::Span;
 
@@ -25,12 +25,6 @@ pub struct OwnedBuf<'a> {
     storage: LinearGuard<(String, Alloc<'a>), for<'b> fn((String, Alloc<'b>))>,
 }
 
-impl Clone for OwnedBuf<'_> {
-    fn clone(&self) -> Self {
-        Self::from_str_in(self.as_str(), self.storage.1)
-    }
-}
-
 impl core::fmt::Debug for OwnedBuf<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("OwnedBuf").field(&self.as_str()).finish()
@@ -46,13 +40,13 @@ impl PartialEq for OwnedBuf<'_> {
 impl Eq for OwnedBuf<'_> {}
 
 impl<'a> OwnedBuf<'a> {
-    pub fn from_str_in(s: &str, alloc: Alloc<'a>) -> Self {
-        let text = with alloc = alloc { String::from_str(s) };
+    pub fn try_from_str_in(s: &str, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let text = with alloc = alloc { String::try_from_str(s) }?;
         fn release(#[blaze::consumes] (text, alloc): (String, Alloc<'_>)) {
             text.drop_with(alloc);
         }
         let release: for<'b> fn((String, Alloc<'b>)) = release;
-        Self { storage: LinearGuard::new((text, alloc), release) }
+        Ok(Self { storage: LinearGuard::new((text, alloc), release) })
     }
 
     pub fn as_str(&self) -> &str {
@@ -247,7 +241,7 @@ pub fn motion_word_forward(s: &str, idx: usize, big_word: bool) -> usize {
             i = next_char(s, i);
         }
     }
-    while char_at(s, i).is_some_and(char::is_whitespace) {
+    while char_at(s, i).map_or(false, char::is_whitespace) {
         i = next_char(s, i);
     }
     i
@@ -260,7 +254,7 @@ pub fn motion_word_backward(s: &str, idx: usize, big_word: bool) -> usize {
         return 0;
     }
     i = prev_char(s, i);
-    while i > 0 && char_at(s, i).is_some_and(char::is_whitespace) {
+    while i > 0 && char_at(s, i).map_or(false, char::is_whitespace) {
         i = prev_char(s, i);
     }
     let cls = match char_at(s, i) {
@@ -289,7 +283,7 @@ pub fn motion_word_end(s: &str, idx: usize, big_word: bool) -> usize {
         return i;
     }
     i = next;
-    while i < len && char_at(s, i).is_some_and(char::is_whitespace) {
+    while i < len && char_at(s, i).map_or(false, char::is_whitespace) {
         i = next_char(s, i);
     }
     let Some(first) = char_at(s, i) else { return prev_char(s, len) };
@@ -326,7 +320,7 @@ pub fn motion_word_end_backward(s: &str, idx: usize, big_word: bool) -> usize {
     } else {
         i = prev_char(s, i);
     }
-    while i > 0 && char_at(s, i).is_some_and(char::is_whitespace) {
+    while i > 0 && char_at(s, i).map_or(false, char::is_whitespace) {
         i = prev_char(s, i);
     }
     i
@@ -418,11 +412,11 @@ pub fn motion_paragraph(s: &str, idx: usize, forward: bool) -> usize {
     if forward {
         let mut lb = line_bounds(s, idx);
         // Skip current blank lines, then skip non-blank lines until next blank line or EOF.
-        let mut seen_non_blank = !s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
+        let mut seen_non_blank = !s.get(lb.start..lb.end).map_or(false, |line| line.trim().is_empty());
         while lb.end < s.len() {
             let next_start = lb.end + 1;
             lb = line_bounds(s, next_start);
-            let is_blank = s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
+            let is_blank = s.get(lb.start..lb.end).map_or(false, |line| line.trim().is_empty());
             if is_blank && seen_non_blank {
                 return lb.start;
             }
@@ -433,11 +427,11 @@ pub fn motion_paragraph(s: &str, idx: usize, forward: bool) -> usize {
         s.len()
     } else {
         let mut lb = line_bounds(s, idx);
-        let mut seen_non_blank = !s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
+        let mut seen_non_blank = !s.get(lb.start..lb.end).map_or(false, |line| line.trim().is_empty());
         while lb.start > 0 {
             let prev_end = lb.start - 1;
             lb = line_bounds(s, prev_end);
-            let is_blank = s.get(lb.start..lb.end).is_some_and(|line| line.trim().is_empty());
+            let is_blank = s.get(lb.start..lb.end).map_or(false, |line| line.trim().is_empty());
             if is_blank && seen_non_blank {
                 return lb.start;
             }

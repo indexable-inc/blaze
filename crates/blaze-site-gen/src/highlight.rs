@@ -3,7 +3,7 @@
 //! Replaces `highlight.js` + `site/gen/highlight.ts` cleanly, emitting the exact `.hljs-*` CSS
 //! classes styled by `doc-code` tokens plus `<span class="inlay">...</span>` for `«hint»` spans.
 
-use blaze_own::{Alloc, String as OwnString};
+use crate::RenderBuffer;
 
 use crate::html::push_escaped;
 use crate::schema::CodeLang;
@@ -26,7 +26,7 @@ const RUST_BUILTINS: &[&str] = &[
 ];
 
 /// Highlight `code` into `out` as HTML safe to place inside `<code>...</code>`.
-pub fn highlight_into<'a>(code: &str, lang: CodeLang, out: &mut OwnString<Alloc<'a>>) {
+pub fn highlight_into<'a>(code: &str, lang: CodeLang, out: &mut RenderBuffer<'a>) {
     let trimmed = dedent_bounds(code);
     match lang {
         CodeLang::Plain => write_with_inlays(trimmed, out, |chunk, dst| push_escaped(dst, chunk)),
@@ -42,9 +42,9 @@ fn dedent_bounds(src: &str) -> &str {
 
 /// Split `«hint»` editor inlay segments out of `src`, highlighting code chunks via `emit_code`
 /// and wrapping hints in `<span class="inlay">`.
-fn write_with_inlays<'a, F>(src: &str, out: &mut OwnString<Alloc<'a>>, mut emit_code: F)
+fn write_with_inlays<'a, F>(src: &str, out: &mut RenderBuffer<'a>, mut emit_code: F)
 where
-    F: FnMut(&str, &mut OwnString<Alloc<'a>>),
+    F: FnMut(&str, &mut RenderBuffer<'a>),
 {
     let mut rest = src;
     while let Some((before, after_open)) = rest.split_once('«') {
@@ -68,7 +68,7 @@ where
     }
 }
 
-fn push_span<'a>(out: &mut OwnString<Alloc<'a>>, class: &str, text: &str) {
+fn push_span<'a>(out: &mut RenderBuffer<'a>, class: &str, text: &str) {
     out.push_str("<span class=\"");
     out.push_str(class);
     out.push_str("\">");
@@ -84,7 +84,7 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
+fn highlight_rust_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -93,7 +93,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
         // Line comment: `//...` or `--...` (Lean proof block comments)
         if matches!(b, b'/' | b'-') && bytes.get(i + 1) == Some(&b) {
             let start = i;
-            while bytes.get(i).is_some_and(|&c| c != b'\n') {
+            while bytes.get(i).map_or(false, |&c| c != b'\n') {
                 i += 1;
             }
             let Some(token) = src.get(start..i) else { return };
@@ -134,7 +134,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
         // Attribute: `#[...]`
         if b == b'#' && matches!(bytes.get(i + 1).copied(), Some(b'[' | b'!')) {
             let start = i;
-            while bytes.get(i).is_some_and(|&c| c != b']' && c != b'\n') {
+            while bytes.get(i).map_or(false, |&c| c != b']' && c != b'\n') {
                 i += 1;
             }
             if bytes.get(i) == Some(&b']') {
@@ -147,7 +147,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
         // Number literal
         if b.is_ascii_digit() {
             let start = i;
-            while bytes.get(i).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+            while bytes.get(i).map_or(false, |&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
                 i += 1;
             }
             let Some(token) = src.get(start..i) else { return };
@@ -158,7 +158,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
         if is_ident_start(b) {
             let start = i;
             i += 1;
-            while bytes.get(i).copied().is_some_and(is_ident_continue) {
+            while bytes.get(i).copied().map_or(false, is_ident_continue) {
                 i += 1;
             }
             let Some(word) = src.get(start..i) else { return };
@@ -170,7 +170,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
             } else if RUST_LITERALS.contains(&word) {
                 push_span(out, "hljs-literal", word);
             } else if RUST_BUILTINS.contains(&word)
-                || word.as_bytes().first().is_some_and(|c| c.is_ascii_uppercase())
+                || word.as_bytes().first().map_or(false, |c| c.is_ascii_uppercase())
             {
                 push_span(out, "hljs-type", word);
             } else if is_call {
@@ -188,7 +188,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
     }
 }
 
-fn highlight_toml_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
+fn highlight_toml_chunk<'a>(src: &str, out: &mut RenderBuffer<'a>) {
     for (idx, line) in src.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -223,7 +223,7 @@ fn highlight_toml_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
     }
 }
 
-fn highlight_toml_value<'a>(val: &str, out: &mut OwnString<Alloc<'a>>) {
+fn highlight_toml_value<'a>(val: &str, out: &mut RenderBuffer<'a>) {
     let bytes = val.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -258,7 +258,7 @@ fn highlight_toml_value<'a>(val: &str, out: &mut OwnString<Alloc<'a>>) {
     }
 }
 
-fn highlight_bash<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
+fn highlight_bash<'a>(src: &str, out: &mut RenderBuffer<'a>) {
     for (line_idx, line) in src.split('\n').enumerate() {
         if line_idx > 0 {
             out.push('\n');
@@ -271,7 +271,7 @@ fn highlight_bash<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
         while let Some(&b) = bytes.get(i) {
             if b.is_ascii_whitespace() {
                 let start = i;
-                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                while bytes.get(i).map_or(false, u8::is_ascii_whitespace) {
                     i += 1;
                 }
                 let Some(token) = line.get(start..i) else { return };
@@ -287,7 +287,7 @@ fn highlight_bash<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
                 let quote = b;
                 let start = i;
                 i += 1;
-                while bytes.get(i).is_some_and(|&c| c != quote) {
+                while bytes.get(i).map_or(false, |&c| c != quote) {
                     if quote == b'"' && bytes.get(i) == Some(&b'\\') && i + 1 < len {
                         i += 2;
                         continue;
@@ -314,7 +314,7 @@ fn highlight_bash<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
                 continue;
             }
             let start = i;
-            while bytes.get(i).is_some_and(|&c| {
+            while bytes.get(i).map_or(false, |&c| {
                 !c.is_ascii_whitespace() && !matches!(c, b'|' | b'&' | b';' | b'>' | b'#')
             }) {
                 i += 1;

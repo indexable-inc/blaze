@@ -320,7 +320,7 @@ impl FlatCstSink<'_, '_> {
             return None;
         };
         let parent = self.stack.last().copied();
-        self.nodes.push(CstNode {
+        if let Err(refused) = self.nodes.try_push(CstNode {
             kind,
             start,
             end,
@@ -329,7 +329,10 @@ impl FlatCstSink<'_, '_> {
             last_child: None,
             next_sibling: None,
             is_token,
-        });
+        }) {
+            self.first_error = Some(JsEmitError::Allocation(refused.why));
+            return None;
+        }
         if let Some(p) = parent {
             self.attach_child(p, id);
             if self.first_error.is_some() {
@@ -355,7 +358,9 @@ impl TreeSink for FlatCstSink<'_, '_> {
         }
         with alloc = self.alloc {
             if let Some(id) = self.alloc_node(kind, u32::MAX, 0, false) {
-                self.stack.push(id);
+                if let Err(refused) = self.stack.try_push(id) {
+                    self.first_error = Some(JsEmitError::Allocation(refused.why));
+                }
             }
         }
     }

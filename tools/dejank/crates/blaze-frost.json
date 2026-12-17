@@ -95,6 +95,7 @@
     "H221 was static only. Compilation, Appendix E.1 execution, constant-time behavior and complete erasure of compiler-generated copies remain unverified.",
     "H249 (#4127) replaced Stage-0-incompatible as_chunks in signing.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
-    "H349 static review found no production blaze_own::Vec or `as` casts. The signing and group modules use no legacy vectors."
+    "H349 static review found no production blaze_own::Vec or `as` casts. The signing and group modules use no legacy vectors.",
+    "H405 static review found no legacy containers or caller-controlled production panics. Participant copies use checked equal-length slices and entropy splits a fixed 64-byte array at 32. No source changes."
   ]
 }

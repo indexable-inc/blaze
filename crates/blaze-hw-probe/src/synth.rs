@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::ceil_div;
 use crate::profile::{HardwareProfile, MemLevel, NeuralAccelerator};
@@ -170,25 +170,27 @@ pub fn synthesize_top_k_schedules(
         return Ok(Vec::new());
     }
 
-    let mut ranked = Vec::<(u128, SynthesizedSchedule)>::new();
+    // Keep scratch owned even if candidate growth or result allocation unwinds.
+    let mut ranked = LinearGuard::new(
+        Vec::<(u128, SynthesizedSchedule)>::new(),
+        move |rows| rows.drop_with(alloc),
+    );
     enumerate_verified(&ctx, |score, sched| {
         ranked.push((score, sched));
     });
 
     if ranked.is_empty() {
-        ranked.free();
         return Err(SynthError::NoFeasibleSchedule);
     }
 
     ranked.sort_unstable_by(|(sa, a), (sb, b)| compare_candidates(*sa, a, *sb, b));
     ranked.truncate(top_k);
 
-    let mut out = Vec::with_capacity(ranked.len());
+    let mut out = LinearGuard::new(Vec::with_capacity(ranked.len()), |v| v.drop_with(alloc));
     for (_, sched) in ranked.iter().copied() {
         out.push(sched);
     }
-    ranked.free();
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Simulates exact SRAM bank occupancy for a 2D tile (`tile_rows` rows of `row_bytes` bytes)

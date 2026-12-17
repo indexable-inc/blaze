@@ -3,7 +3,9 @@
 //! and Flecs with zero regexes and zero OS calls.
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
+
+use crate::append_owned;
 
 /// Semantic syntax token class mapped to palette colors by any UI renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,32 +126,41 @@ fn is_keyword(word: &str, lang: &str) -> bool {
 }
 
 /// Tokenize up to `max_lines` of `src` into styled [`CodeLine`]s in `alloc`.
+/// On allocation failure, the error owns only the complete lines. Release either
+/// outcome's vector with `drop_with_alloc_elems` using the same allocator.
 pub fn highlight_code(
     src: &str,
     lang: &str,
     max_lines: usize,
-) -> Vec<CodeLine> using alloc: Alloc<'_> {
+) -> Result<Vec<CodeLine>, Refused<Vec<CodeLine>>> using alloc: Alloc<'_> {
     let style = lang_style(lang);
-    let mut out = Vec::new();
+    let mut out = LinearGuard::new(Vec::<CodeLine>::new(), |v| v.drop_with_alloc_elems(alloc));
     for (line_no, raw_line) in (1..=u32::MAX).zip(src.lines().take(max_lines)) {
-        let mut spans = Vec::new();
-        tokenize_line(raw_line, lang, style, &mut spans);
-        out.push(CodeLine { line_no, spans });
+        let mut spans = LinearGuard::new(Vec::<CodeSpan>::new(), |v| v.drop_with_alloc_elems(alloc));
+        if let Err(why) = tokenize_line(raw_line, lang, style, &mut spans) {
+            return Err(Refused { value: LinearGuard::dismiss(out), why });
+        }
+        let line = CodeLine { line_no, spans: LinearGuard::dismiss(spans) };
+        if let Err(why) = append_owned(&mut out, line) {
+            return Err(Refused { value: LinearGuard::dismiss(out), why });
+        }
     }
-    out
+    Ok(LinearGuard::dismiss(out))
 }
 
-fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) using alloc: Alloc<'_> {
+fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+{
     if text.is_empty() {
-        return;
+        return Ok(());
     }
     if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
         if last.kind == kind {
-            last.text.push_str(text);
-            return;
+            return last.text.try_push_str(text);
         }
     }
-    spans.push(CodeSpan { text: String::from_str(text), kind });
+    let text = String::try_from_str(text)?;
+    append_owned(spans, CodeSpan { text, kind })
 }
 
 fn tokenize_line(
@@ -157,12 +168,11 @@ fn tokenize_line(
     lang: &str,
     style: LangStyle,
     spans: &mut Vec<CodeSpan>,
-) using alloc: Alloc<'_> {
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     // Leading `#` Rust attribute (`#[...]`, `#![...]`) or TOML `[section]` header.
     let trimmed = line.trim_start();
     if matches!(lang, "Rust") && (trimmed.starts_with("#[") || trimmed.starts_with("#![")) {
-        push_span(spans, line, TokenKind::Attr);
-        return;
+        return push_span(spans, line, TokenKind::Attr);
     }
     if matches!(
         lang,
@@ -170,8 +180,7 @@ fn tokenize_line(
     ) && trimmed.starts_with('[')
         && trimmed.ends_with(']')
     {
-        push_span(spans, line, TokenKind::Attr);
-        return;
+        return push_span(spans, line, TokenKind::Attr);
     }
 
     let mut chars = line.chars();
@@ -184,8 +193,7 @@ fn tokenize_line(
             LangStyle::Sql | LangStyle::Lean => ch == '-' && rest.starts_with('-'),
         };
         if is_comment {
-            push_span(spans, line, TokenKind::Comment);
-            return;
+            return push_span(spans, line, TokenKind::Comment);
         }
 
         let kind = if ch == '"' || (ch == '\'' && !(lang == "Rust" && is_rust_lifetime(rest))) {
@@ -247,9 +255,10 @@ fn tokenize_line(
         };
         let Some(token) = line.get(..line.len().saturating_sub(chars.as_str().len())) else { break };
         hash_allowed = token.ends_with(|c: char| c.is_ascii_whitespace() || c == ';');
-        push_span(spans, token, kind);
+        push_span(spans, token, kind)?;
         line = chars.as_str();
     }
+    Ok(())
 }
 
 fn is_rust_lifetime(rest: &str) -> bool {

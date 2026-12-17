@@ -5,8 +5,9 @@ use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World};
 use blaze_json::{Event, Limits, Reader, Str};
-use blaze_own::cap::BrandedVec;
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String as OwnString, Vec as OwnVec};
+use blaze_ecs::guarded::{dismiss_in, guard_in, guard_vec_linear};
+use blaze_own::cap::{BrandedVec, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as OwnString, replace_linear};
 use blaze_ui::ChildOrder;
 
 use crate::error::SiteError;
@@ -34,13 +35,14 @@ impl ChipKind {
 }
 
 /// One unbreakable shaped word or inline picture in em units.
+#[blaze::linear]
 pub struct Word<A: Allocator + Copy> {
     pub text: OwnString<A>,
     pub role: RoleName,
     /// Per code-point glyph index in `SlugFontTable` (`-1` = draws nothing).
-    pub glyphs: OwnVec<i32, A>,
+    pub(crate) glyphs: Vec<i32>,
     /// Per code-point x origin in em of role size (HarfBuzz-kerned).
-    pub xs: OwnVec<f32, A>,
+    pub(crate) xs: Vec<f32>,
     pub adv: f32,
     pub space: f32,
     pub link: Option<u32>,
@@ -52,7 +54,7 @@ pub struct Word<A: Allocator + Copy> {
     pub drop: f32,
     pub raise: f32,
     pub part: Option<u32>,
-    pub scramble: OwnVec<u32, A>,
+    pub(crate) scramble: Vec<u32>,
 }
 
 impl<A: Allocator + Copy> Word<A> {
@@ -60,8 +62,8 @@ impl<A: Allocator + Copy> Word<A> {
         Self {
             text: OwnString::new_in(alloc),
             role,
-            glyphs: OwnVec::new_in(alloc),
-            xs: OwnVec::new_in(alloc),
+            glyphs: Vec::new(),
+            xs: Vec::new(),
             adv: 0.0,
             space: 0.0,
             link: None,
@@ -73,7 +75,7 @@ impl<A: Allocator + Copy> Word<A> {
             drop: 0.0,
             raise: 0.0,
             part: None,
-            scramble: OwnVec::new_in(alloc),
+            scramble: Vec::new(),
         }
     }
 }
@@ -84,87 +86,95 @@ pub struct Link<A: Allocator + Copy> {
     pub note: Option<OwnString<A>>,
 }
 
+#[blaze::linear]
 pub struct RaceRow<A: Allocator + Copy> {
-    pub who: OwnVec<Word<A>, A>,
-    pub took: OwnVec<Word<A>, A>,
+    pub(crate) who: Vec<Word<A>>,
+    pub(crate) took: Vec<Word<A>>,
     pub share: f32,
     pub lead: bool,
 }
 
+#[blaze::linear]
 pub struct Race<A: Allocator + Copy> {
-    pub rows: OwnVec<RaceRow<A>, A>,
+    pub(crate) rows: Vec<RaceRow<A>>,
     pub title: OwnString<A>,
 }
 
 /// Flat arena-indexed list item (zero recursion on arbitrary nesting depth!).
+#[blaze::linear]
 pub struct ItemNode<A: Allocator + Copy> {
-    pub words: OwnVec<Word<A>, A>,
+    pub(crate) words: Vec<Word<A>>,
     /// Child indices into `PageModel::items_arena`.
-    pub children: OwnVec<usize, A>,
+    pub(crate) children: Vec<usize>,
     pub race: Option<Race<A>>,
 }
 
+#[blaze::linear]
 pub struct NoteEntry<A: Allocator + Copy> {
     pub id: OwnString<A>,
-    pub words: OwnVec<Word<A>, A>,
+    pub(crate) words: Vec<Word<A>>,
 }
 
+#[blaze::linear]
 pub enum Block<A: Allocator + Copy> {
     Bar {
-        name: OwnVec<Word<A>, A>,
-        links: OwnVec<Word<A>, A>,
-        backed: OwnVec<Word<A>, A>,
+        name: Vec<Word<A>>,
+        links: Vec<Word<A>>,
+        backed: Vec<Word<A>>,
     },
     Title {
-        words: OwnVec<Word<A>, A>,
+        words: Vec<Word<A>>,
     },
     Label {
-        words: OwnVec<Word<A>, A>,
+        words: Vec<Word<A>>,
     },
     Command {
-        words: OwnVec<Word<A>, A>,
-        parts: OwnVec<OwnString<A>, A>,
+        words: Vec<Word<A>>,
+        parts: Vec<OwnString<A>>,
         copy: OwnString<A>,
-        button: OwnVec<Word<A>, A>,
-        copied: OwnVec<Word<A>, A>,
+        button: Vec<Word<A>>,
+        copied: Vec<Word<A>>,
     },
     List {
         /// Root item indices into `PageModel::items_arena`.
-        items: OwnVec<usize, A>,
+        items: Vec<usize>,
     },
     Soon {
-        label: OwnVec<Word<A>, A>,
-        items: OwnVec<usize, A>,
+        label: Vec<Word<A>>,
+        items: Vec<usize>,
     },
     Sign {
         image: ImageName,
-        closing: OwnVec<Word<A>, A>,
-        words: OwnVec<Word<A>, A>,
-        contact: OwnVec<Word<A>, A>,
+        closing: Vec<Word<A>>,
+        words: Vec<Word<A>>,
+        contact: Vec<Word<A>>,
     },
     Notes {
-        notes: OwnVec<NoteEntry<A>, A>,
+        notes: Vec<NoteEntry<A>>,
     },
     Footer {
-        links: OwnVec<Word<A>, A>,
+        links: Vec<Word<A>>,
     },
 }
 
+#[blaze::linear]
 pub struct TipRow<A: Allocator + Copy> {
-    pub says: OwnVec<Word<A>, A>,
-    pub does: OwnVec<Word<A>, A>,
+    pub(crate) says: Vec<Word<A>>,
+    pub(crate) does: Vec<Word<A>>,
 }
 
+#[blaze::linear]
 pub enum TipKind<A: Allocator + Copy> {
     Text {
-        title: Option<OwnVec<Word<A>, A>>,
-        body: OwnVec<Word<A>, A>,
+        title: Option<Vec<Word<A>>>,
+        body: Vec<Word<A>>,
     },
     Rows {
-        rows: OwnVec<TipRow<A>, A>,
+        rows: Vec<TipRow<A>>,
     },
 }
 
+#[blaze::linear]
 pub struct TipEntry<A: Allocator + Copy> {
     pub key: OwnString<A>,
     pub kind: TipKind<A>,
@@ -172,13 +182,158 @@ pub struct TipEntry<A: Allocator + Copy> {
 
 /// Complete front-page semantic model parsed from `page.<hash>.json`.
 pub struct PageModel<A: Allocator + Copy> {
+    storage: A,
     pub table: OwnString<A>,
-    pub blocks: OwnVec<Block<A>, A>,
-    pub items_arena: OwnVec<ItemNode<A>, A>,
-    pub links: OwnVec<Link<A>, A>,
-    pub tips: OwnVec<TipEntry<A>, A>,
-    pub scramble_note: OwnVec<u32, A>,
-    pub scramble_tip: OwnVec<u32, A>,
+    pub(crate) blocks: Vec<Block<A>>,
+    pub(crate) items_arena: Vec<ItemNode<A>>,
+    pub(crate) links: Vec<Link<A>>,
+    pub(crate) tips: Vec<TipEntry<A>>,
+    pub(crate) scramble_note: Vec<u32>,
+    pub(crate) scramble_tip: Vec<u32>,
+}
+
+// Only the model, ECS component and entity handles outlive their construction scopes.
+// Each owns its storage allocator. Nested rows share that allocator throughout teardown.
+impl<A: Allocator + Copy> Drop for PageModel<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.storage);
+        let alloc = storage.handle();
+        replace_linear(&mut self.blocks, Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.items_arena, Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.links, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.tips, Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.scramble_note, Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.scramble_tip, Vec::new()).drop_with(alloc);
+    }
+}
+
+impl<A: Allocator + Copy> Drop for SiteEcsHandles<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.storage);
+        replace_linear(&mut self.link_entities, Vec::new()).drop_with(storage.handle());
+        replace_linear(&mut self.part_entities, Vec::new()).drop_with(storage.handle());
+    }
+}
+
+impl<A: Allocator + Copy> Drop for EcsWords<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, Vec::new()).drop_with_alloc_elems(Erased::new(self.1).handle());
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for Word<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.glyphs.drop_with(alloc);
+        self.xs.drop_with(alloc);
+        self.scramble.drop_with(alloc);
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for RaceRow<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.who.drop_with_alloc_elems(alloc);
+        self.took.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for Race<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.rows.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for ItemNode<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.words.drop_with_alloc_elems(alloc);
+        self.children.drop_with(alloc);
+        self.race.drop_with(alloc);
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for NoteEntry<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.words.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for Block<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Bar { name, links, backed } => {
+                name.drop_with_alloc_elems(alloc);
+                links.drop_with_alloc_elems(alloc);
+                backed.drop_with_alloc_elems(alloc);
+            }
+            Self::Title { words } | Self::Label { words } => words.drop_with_alloc_elems(alloc),
+            Self::Command { words, parts, button, copied, .. } => {
+                words.drop_with_alloc_elems(alloc);
+                parts.drop_with(alloc);
+                button.drop_with_alloc_elems(alloc);
+                copied.drop_with_alloc_elems(alloc);
+            }
+            Self::List { items } => items.drop_with(alloc),
+            Self::Soon { label, items } => {
+                label.drop_with_alloc_elems(alloc);
+                items.drop_with(alloc);
+            }
+            Self::Sign { closing, words, contact, .. } => {
+                closing.drop_with_alloc_elems(alloc);
+                words.drop_with_alloc_elems(alloc);
+                contact.drop_with_alloc_elems(alloc);
+            }
+            Self::Notes { notes } => notes.drop_with_alloc_elems(alloc),
+            Self::Footer { links } => links.drop_with_alloc_elems(alloc),
+        }
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for TipRow<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.says.drop_with_alloc_elems(alloc);
+        self.does.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for TipKind<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Text { title, body } => {
+                if let Some(title) = title {
+                    title.drop_with_alloc_elems(alloc);
+                }
+                body.drop_with_alloc_elems(alloc);
+            }
+            Self::Rows { rows } => rows.drop_with_alloc_elems(alloc),
+        }
+    }
+}
+
+impl<'a, A: Allocator + Copy> DropWith<Alloc<'a>> for TipEntry<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.kind.drop_with(alloc);
+    }
+}
+
+/// A refused append returns the still-owned row, including all its nested buffers.
+#[blaze::consumes]
+fn append_row<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] rows: &mut Vec<T>,
+    #[blaze::consumes] row: T,
+) -> Result<(), SiteError> using alloc: Alloc<'a> {
+    if let Err(refused) = rows.try_push(row) {
+        refused.value.drop_with(alloc);
+        return Err(SiteError::Alloc(refused.why));
+    }
+    Ok(())
 }
 
 /// ECS component identifying a semantic page node mounted inside `blaze_ecs::World`.
@@ -207,7 +362,7 @@ pub struct SitePressed;
 
 /// Owned HarfBuzz-shaped word stream stored directly as a `blaze_ecs` component so every piece of
 /// text, glyph run, role, and inline icon lives inside the ECS (no external `PageModel` lookup!).
-pub struct EcsWords<A: Allocator + Copy>(pub OwnVec<Word<A>, A>);
+pub struct EcsWords<A: Allocator + Copy>(pub(crate) Vec<Word<A>>, A);
 
 /// Owned clipboard payload component attached to command / copy entities in `blaze_ecs::World`.
 pub struct SiteCopyText<A: Allocator + Copy>(pub OwnString<A>);
@@ -233,49 +388,39 @@ pub struct SiteFeatureList;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SiteFeatureItem;
 
-fn copy_word_in<A: Allocator + Copy>(w: &Word<A>, alloc: A) -> Result<Word<A>, SiteError> {
-    let text = OwnString::try_from_str_in(w.text.as_str(), alloc)?;
-    let mut glyphs = OwnVec::try_with_capacity_in(w.glyphs.len(), alloc)?;
-    for &g in w.glyphs.as_slice() {
-        glyphs.try_push(g).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-    let mut xs = OwnVec::try_with_capacity_in(w.xs.len(), alloc)?;
-    for &x in w.xs.as_slice() {
-        xs.try_push(x).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-    let mut scramble = OwnVec::try_with_capacity_in(w.scramble.len(), alloc)?;
-    for &s in w.scramble.as_slice() {
-        scramble.try_push(s).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-    Ok(Word {
-        text,
-        role: w.role,
-        glyphs,
-        xs,
-        adv: w.adv,
-        space: w.space,
-        link: w.link,
-        chip: w.chip,
-        chip_kind: w.chip_kind,
-        deco: w.deco,
-        image: w.image,
-        rise: w.rise,
-        drop: w.drop,
-        raise: w.raise,
-        part: w.part,
-        scramble,
-    })
-}
-
 fn copy_words_in<A: Allocator + Copy>(
     words: &[Word<A>],
-    alloc: A,
+    storage: A,
 ) -> Result<EcsWords<A>, SiteError> {
-    let mut out = OwnVec::try_with_capacity_in(words.len(), alloc)?;
-    for w in words {
-        out.try_push(copy_word_in(w, alloc)?).map_err(|r| SiteError::Alloc(r.why))?;
+    let erased = Erased::new(storage);
+    with alloc = erased.handle() {
+        let mut out = EcsWords(Vec::try_with_capacity(words.len())?, storage);
+        for w in words {
+            let mut copy = guard_in(Word {
+                text: OwnString::try_from_str_in(w.text.as_str(), storage)?,
+                role: w.role,
+                glyphs: Vec::new(),
+                xs: Vec::new(),
+                adv: w.adv,
+                space: w.space,
+                link: w.link,
+                chip: w.chip,
+                chip_kind: w.chip_kind,
+                deco: w.deco,
+                image: w.image,
+                rise: w.rise,
+                drop: w.drop,
+                raise: w.raise,
+                part: w.part,
+                scramble: Vec::new(),
+            }, erased.handle());
+            copy.0.glyphs.try_extend_from_slice(w.glyphs.as_slice())?;
+            copy.0.xs.try_extend_from_slice(w.xs.as_slice())?;
+            copy.0.scramble.try_extend_from_slice(w.scramble.as_slice())?;
+            append_row(&mut out.0, dismiss_in(copy))?;
+        }
+        Ok(out)
     }
-    Ok(EcsWords(out))
 }
 
 fn extract_domain_from_copy(copy_cmd: &str) -> &str {
@@ -289,11 +434,12 @@ fn extract_domain_from_copy(copy_cmd: &str) -> &str {
 
 /// Entities created when mounting [`PageModel`] into a `blaze_ecs::World`.
 pub struct SiteEcsHandles<A: Allocator + Copy> {
+    storage: A,
     pub root: Entity,
     pub copy_button: Entity,
     pub find_bar: Entity,
-    pub link_entities: OwnVec<Entity, A>,
-    pub part_entities: OwnVec<Entity, A>,
+    pub(crate) link_entities: Vec<Entity>,
+    pub(crate) part_entities: Vec<Entity>,
 }
 
 impl<A: Allocator + Copy> PageModel<A> {
@@ -353,13 +499,14 @@ impl<A: Allocator + Copy> PageModel<A> {
 impl<A: Allocator + Copy + 'static> PageModel<A> {
     pub fn empty_in(alloc: A) -> Self {
         Self {
+            storage: alloc,
             table: OwnString::new_in(alloc),
-            blocks: OwnVec::new_in(alloc),
-            items_arena: OwnVec::new_in(alloc),
-            links: OwnVec::new_in(alloc),
-            tips: OwnVec::new_in(alloc),
-            scramble_note: OwnVec::new_in(alloc),
-            scramble_tip: OwnVec::new_in(alloc),
+            blocks: Vec::new(),
+            items_arena: Vec::new(),
+            links: Vec::new(),
+            tips: Vec::new(),
+            scramble_note: Vec::new(),
+            scramble_tip: Vec::new(),
         }
     }
 
@@ -537,22 +684,26 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
         let dom_owned = OwnString::try_from_str_in(domain_str.unwrap_or(""), storage)?;
         let _ = world.set_singleton(SiteMeta { domain: dom_owned })?;
 
-        let mut link_entities = OwnVec::try_with_capacity_in(self.links.len().min(crate::MAX_INITIAL_CAPACITY), storage)?;
+        let erased = Erased::new(storage);
+        let mut link_entities = guard_in(Vec::new(), erased.handle());
+        with alloc = erased.handle() {
+            link_entities.0.try_reserve(self.links.len().min(crate::MAX_INITIAL_CAPACITY))
+        }?;
         for i in 0..self.links.len() {
             let e = world.spawn()?;
             world.set_copy(e, SiteNodeKind::Link(u32::try_from(i).unwrap_or(0)))?;
             world.relate::<ChildOf>(e, root)?;
-            link_entities.try_push(e).map_err(|r| SiteError::Alloc(r.why))?;
+            with alloc = erased.handle() { link_entities.0.try_push(e) }.map_err(|r| SiteError::Alloc(r.why))?;
         }
 
-        let mut part_entities = OwnVec::new_in(storage);
+        let mut part_entities = guard_in(Vec::new(), erased.handle());
         for block in self.blocks.as_slice() {
             if let Block::Command { parts, .. } = block {
                 for i in 0..parts.len() {
                     let e = world.spawn()?;
                     world.set_copy(e, SiteNodeKind::CommandPart(u32::try_from(i).unwrap_or(0)))?;
                     world.relate::<ChildOf>(e, root)?;
-                    part_entities.try_push(e).map_err(|r| SiteError::Alloc(r.why))?;
+                    with alloc = erased.handle() { part_entities.0.try_push(e) }.map_err(|r| SiteError::Alloc(r.why))?;
                 }
             }
         }
@@ -561,16 +712,24 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
         world.set_copy(find_bar, SiteNodeKind::FindBar)?;
         world.relate::<ChildOf>(find_bar, root)?;
 
-        Ok(SiteEcsHandles { root, copy_button, find_bar, link_entities, part_entities })
+        Ok(SiteEcsHandles {
+            storage,
+            root,
+            copy_button,
+            find_bar,
+            link_entities: dismiss_in(link_entities),
+            part_entities: dismiss_in(part_entities),
+        })
     }
 
     /// Parse `page.<hash>.json` iteratively using zero-AST `blaze_json::Reader`.
-    pub fn parse_json(bytes: &[u8], alloc: A) -> Result<Self, SiteError> {
-        let mut r = Reader::new_in(bytes, Limits::SHIPPED, alloc).map_err(|_| SiteError::JsonParse)?;
-        let mut model = Self::empty_in(alloc);
+    pub fn parse_json(bytes: &[u8], storage: A) -> Result<Self, SiteError> {
+        let mut r = Reader::new_in(bytes, Limits::SHIPPED, storage).map_err(|_| SiteError::JsonParse)?;
+        let mut model = Self::empty_in(storage);
+        let erased = Erased::new(storage);
 
         expect_event(&mut r, Event::StartMap)?;
-        let mut key_buf = OwnString::new_in(alloc);
+        let mut key_buf = OwnString::new_in(storage);
         while let Some(ev) = next_ev(&mut r)? {
             match ev {
                 Event::EndMap => break,
@@ -587,16 +746,20 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                             read_string_into(&mut r, &mut model.table)?;
                         }
                         "blocks" => {
-                            parse_blocks(&mut r, &mut model.blocks, &mut model.items_arena, alloc)?;
+                            with alloc = erased.handle() {
+                                parse_blocks(&mut r, &mut model.blocks, &mut model.items_arena, storage)
+                            }?;
                         }
                         "links" => {
-                            parse_links(&mut r, &mut model.links, alloc)?;
+                            with alloc = erased.handle() { parse_links(&mut r, &mut model.links, storage) }?;
                         }
                         "tips" => {
-                            parse_tips(&mut r, &mut model.tips, alloc)?;
+                            with alloc = erased.handle() { parse_tips(&mut r, &mut model.tips, storage) }?;
                         }
                         "scramble" => {
-                            parse_scramble(&mut r, &mut model.scramble_note, &mut model.scramble_tip, alloc)?;
+                            with alloc = erased.handle() {
+                                parse_scramble(&mut r, &mut model.scramble_note, &mut model.scramble_tip, storage)
+                            }?;
                         }
                         _ => skip_value(&mut r)?,
                     }
@@ -692,9 +855,9 @@ fn model_integer<T: TryFrom<i128>>(event: Event<'_>) -> Result<T, SiteError> {
 
 fn read_number_list<A: Allocator, T>(
     r: &mut Reader<'_, A>,
-    dst: &mut OwnVec<T, A>,
+    dst: &mut Vec<T>,
     decode: impl Fn(Event<'_>) -> Result<T, SiteError>,
-) -> Result<(), SiteError> {
+) -> Result<(), SiteError> using alloc: Alloc<'_> {
     expect_event(r, Event::StartList)?;
     loop {
         let event = next_ev(r)?.ok_or(SiteError::JsonParse)?;
@@ -742,17 +905,18 @@ fn skip_value<A: Allocator>(r: &mut Reader<'_, A>) -> Result<(), SiteError> {
 
 fn parse_word_list<A: Allocator + Copy>(
     r: &mut Reader<'_, A>,
-    out: &mut OwnVec<Word<A>, A>,
-    alloc: A,
-) -> Result<(), SiteError> {
+    out: &mut Vec<Word<A>>,
+    storage: A,
+) -> Result<(), SiteError> using alloc: Alloc<'_> {
     expect_event(r, Event::StartList)?;
-    let mut key = OwnString::new_in(alloc);
-    let mut val_s = OwnString::new_in(alloc);
+    let mut key = OwnString::new_in(storage);
+    let mut val_s = OwnString::new_in(storage);
     while let Some(ev) = next_ev(r)? {
         match ev {
             Event::EndList => break,
             Event::StartMap => {
-                let mut w = Word::empty_in(RoleName::Sub, alloc);
+                let mut word = guard_in(Word::empty_in(RoleName::Sub, storage), alloc);
+                let w = &mut word.0;
                 while let Some(fev) = next_ev(r)? {
                     match fev {
                         Event::EndMap => break,
@@ -793,7 +957,7 @@ fn parse_word_list<A: Allocator + Copy>(
                         }
                     }
                 }
-                out.try_push(w).map_err(|e| SiteError::Alloc(e.why))?;
+                append_row(out, dismiss_in(word))?;
             }
             Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
             | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
@@ -807,16 +971,16 @@ fn parse_word_list<A: Allocator + Copy>(
 /// Parse nested `items: Item[]` iteratively (explicit parent stack, zero recursion!).
 fn parse_item_tree<A: Allocator + Copy>(
     r: &mut Reader<'_, A>,
-    arena: &mut OwnVec<ItemNode<A>, A>,
-    root_out: &mut OwnVec<usize, A>,
+    arena: &mut Vec<ItemNode<A>>,
+    root_out: &mut Vec<usize>,
     cx: &BrandedAlloc<'_, A>,
-) -> Result<(), SiteError> {
-    let alloc = *cx.alloc();
+) -> Result<(), SiteError> using alloc: Alloc<'_> {
+    let storage = *cx.alloc();
     expect_event(r, Event::StartList)?;
     // Stack of `Option<usize>` parent indices (`None` = top-level `root_out`).
     let mut parent_stack = LinearGuard::new(BrandedVec::<Option<usize>>::new(), |v| v.free(cx));
     parent_stack.try_push(cx, None).map_err(|e| SiteError::Alloc(e.why))?;
-    let mut key = OwnString::new_in(alloc);
+    let mut key = OwnString::new_in(storage);
 
     while let Some(parent_opt) = parent_stack.last().copied() {
         let Some(ev) = next_ev(r)? else {
@@ -838,15 +1002,13 @@ fn parse_item_tree<A: Allocator + Copy>(
                                 decode_str_into(k, &mut key)?;
                                 match key.as_str() {
                                     "words" => {
-                                        if let Some(node) = arena.get_mut(cur_idx) {
-                                            parse_word_list(r, &mut node.words, alloc)?;
-                                        }
+                                        let node = arena.get_mut_at(cur_idx).ok_or(SiteError::InvalidModel)?;
+                                        parse_word_list(r, &mut node.words, storage)?;
                                     }
                                     "race" => {
-                                        let race = parse_race(r, alloc)?;
-                                        if let Some(node) = arena.get_mut(cur_idx) {
-                                            node.race = Some(race);
-                                        }
+                                        let node = arena.get_mut_at(cur_idx).ok_or(SiteError::InvalidModel)?;
+                                        let race = parse_race(r, storage)?;
+                                        replace_linear(&mut node.race, Some(race)).drop_with(alloc);
                                     }
                                     "children" => {
                                         expect_event(r, Event::StartList)?;
@@ -866,19 +1028,16 @@ fn parse_item_tree<A: Allocator + Copy>(
             }
             Event::StartMap => {
                 let my_idx = arena.len();
-                arena
-                    .try_push(ItemNode {
-                        words: OwnVec::new_in(alloc),
-                        children: OwnVec::new_in(alloc),
-                        race: None,
-                    })
-                    .map_err(|e| SiteError::Alloc(e.why))?;
+                append_row(arena, ItemNode {
+                    words: Vec::new(),
+                    children: Vec::new(),
+                    race: None,
+                })?;
                 match parent_opt {
                     None => root_out.try_push(my_idx).map_err(|e| SiteError::Alloc(e.why))?,
                     Some(p_idx) => {
-                        if let Some(p) = arena.get_mut(p_idx) {
-                            p.children.try_push(my_idx).map_err(|e| SiteError::Alloc(e.why))?;
-                        }
+                        let p = arena.get_mut_at(p_idx).ok_or(SiteError::InvalidModel)?;
+                        p.children.try_push(my_idx).map_err(|e| SiteError::Alloc(e.why))?;
                     }
                 }
                 // Read item map keys until EndMap or descending into `children`.
@@ -889,15 +1048,13 @@ fn parse_item_tree<A: Allocator + Copy>(
                             decode_str_into(k, &mut key)?;
                             match key.as_str() {
                                 "words" => {
-                                    if let Some(node) = arena.get_mut(my_idx) {
-                                        parse_word_list(r, &mut node.words, alloc)?;
-                                    }
+                                    let node = arena.get_mut_at(my_idx).ok_or(SiteError::InvalidModel)?;
+                                    parse_word_list(r, &mut node.words, storage)?;
                                 }
                                 "race" => {
-                                    let race = parse_race(r, alloc)?;
-                                    if let Some(node) = arena.get_mut(my_idx) {
-                                        node.race = Some(race);
-                                    }
+                                    let node = arena.get_mut_at(my_idx).ok_or(SiteError::InvalidModel)?;
+                                    let race = parse_race(r, storage)?;
+                                    replace_linear(&mut node.race, Some(race)).drop_with(alloc);
                                 }
                                 "children" => {
                                     expect_event(r, Event::StartList)?;
@@ -923,11 +1080,11 @@ fn parse_item_tree<A: Allocator + Copy>(
     Ok(())
 }
 
-fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, alloc: A) -> Result<Race<A>, SiteError> {
+fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, storage: A) -> Result<Race<A>, SiteError> using alloc: Alloc<'_> {
     expect_event(r, Event::StartMap)?;
-    let mut rows = OwnVec::new_in(alloc);
-    let mut title = OwnString::new_in(alloc);
-    let mut key = OwnString::new_in(alloc);
+    let mut rows = guard_vec_linear(Vec::new(), alloc);
+    let mut title = OwnString::new_in(storage);
+    let mut key = OwnString::new_in(storage);
     while let Some(ev) = next_ev(r)? {
         match ev {
             Event::EndMap => break,
@@ -941,20 +1098,21 @@ fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, alloc: A) -> Result<Ra
                             match rev {
                                 Event::EndList => break,
                                 Event::StartMap => {
-                                    let mut row = RaceRow {
-                                        who: OwnVec::new_in(alloc),
-                                        took: OwnVec::new_in(alloc),
+                                    let mut guarded = guard_in(RaceRow {
+                                        who: Vec::new(),
+                                        took: Vec::new(),
                                         share: 0.0,
                                         lead: false,
-                                    };
+                                    }, alloc);
+                                    let row = &mut guarded.0;
                                     while let Some(fev) = next_ev(r)? {
                                         match fev {
                                             Event::EndMap => break,
                                             Event::Key(rk) => {
                                                 decode_str_into(rk, &mut key)?;
                                                 match key.as_str() {
-                                                    "who" => parse_word_list(r, &mut row.who, alloc)?,
-                                                    "took" => parse_word_list(r, &mut row.took, alloc)?,
+                                                    "who" => parse_word_list(r, &mut row.who, storage)?,
+                                                    "took" => parse_word_list(r, &mut row.took, storage)?,
                                                     "share" => row.share = read_f32(r)?,
                                                     "lead" => row.lead = read_bool(r)?,
                                                     _ => skip_value(r)?,
@@ -966,7 +1124,7 @@ fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, alloc: A) -> Result<Ra
                                             }
                                         }
                                     }
-                                    rows.try_push(row).map_err(|e| SiteError::Alloc(e.why))?;
+                                    append_row(&mut rows.0, dismiss_in(guarded))?;
                                 }
                                 Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
                                 | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
@@ -984,38 +1142,38 @@ fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, alloc: A) -> Result<Ra
             }
         }
     }
-    Ok(Race { rows, title })
+    Ok(Race { rows: dismiss_in(rows), title })
 }
 
 fn parse_blocks<A: Allocator + Copy>(
     r: &mut Reader<'_, A>,
-    blocks: &mut OwnVec<Block<A>, A>,
-    arena: &mut OwnVec<ItemNode<A>, A>,
-    alloc: A,
-) -> Result<(), SiteError> {
+    blocks: &mut Vec<Block<A>>,
+    arena: &mut Vec<ItemNode<A>>,
+    storage: A,
+) -> Result<(), SiteError> using alloc: Alloc<'_> {
     expect_event(r, Event::StartList)?;
-    let mut key = OwnString::new_in(alloc);
-    let mut kind_s = OwnString::new_in(alloc);
-    let mut img_s = OwnString::new_in(alloc);
+    let mut key = OwnString::new_in(storage);
+    let mut kind_s = OwnString::new_in(storage);
+    let mut img_s = OwnString::new_in(storage);
 
     while let Some(ev) = next_ev(r)? {
         match ev {
             Event::EndList => break,
             Event::StartMap => {
                 kind_s.clear();
-                let mut name = OwnVec::new_in(alloc);
-                let mut links = OwnVec::new_in(alloc);
-                let mut backed = OwnVec::new_in(alloc);
-                let mut words = OwnVec::new_in(alloc);
-                let mut label = OwnVec::new_in(alloc);
-                let mut parts: OwnVec<OwnString<A>, A> = OwnVec::new_in(alloc);
-                let mut copy = OwnString::new_in(alloc);
-                let mut button = OwnVec::new_in(alloc);
-                let mut copied = OwnVec::new_in(alloc);
-                let mut items = OwnVec::new_in(alloc);
-                let mut closing = OwnVec::new_in(alloc);
-                let mut contact = OwnVec::new_in(alloc);
-                let mut notes = OwnVec::new_in(alloc);
+                let mut name = guard_vec_linear(Vec::new(), alloc);
+                let mut links = guard_vec_linear(Vec::new(), alloc);
+                let mut backed = guard_vec_linear(Vec::new(), alloc);
+                let mut words = guard_vec_linear(Vec::new(), alloc);
+                let mut label = guard_vec_linear(Vec::new(), alloc);
+                let mut parts = guard_in(Vec::<OwnString<A>>::new(), alloc);
+                let mut copy = OwnString::new_in(storage);
+                let mut button = guard_vec_linear(Vec::new(), alloc);
+                let mut copied = guard_vec_linear(Vec::new(), alloc);
+                let mut items = guard_in(Vec::new(), alloc);
+                let mut closing = guard_vec_linear(Vec::new(), alloc);
+                let mut contact = guard_vec_linear(Vec::new(), alloc);
+                let mut notes = guard_vec_linear(Vec::new(), alloc);
                 let mut image = ImageName::Signature;
 
                 while let Some(fev) = next_ev(r)? {
@@ -1025,20 +1183,20 @@ fn parse_blocks<A: Allocator + Copy>(
                             decode_str_into(k, &mut key)?;
                             match key.as_str() {
                                 "kind" => read_string_into(r, &mut kind_s)?,
-                                "name" => parse_word_list(r, &mut name, alloc)?,
-                                "links" => parse_word_list(r, &mut links, alloc)?,
-                                "backed" => parse_word_list(r, &mut backed, alloc)?,
-                                "words" => parse_word_list(r, &mut words, alloc)?,
-                                "label" => parse_word_list(r, &mut label, alloc)?,
+                                "name" => parse_word_list(r, &mut name.0, storage)?,
+                                "links" => parse_word_list(r, &mut links.0, storage)?,
+                                "backed" => parse_word_list(r, &mut backed.0, storage)?,
+                                "words" => parse_word_list(r, &mut words.0, storage)?,
+                                "label" => parse_word_list(r, &mut label.0, storage)?,
                                 "parts" => {
                                     expect_event(r, Event::StartList)?;
                                     while let Some(pev) = next_ev(r)? {
                                         match pev {
                                             Event::EndList => break,
                                             Event::Text(ps) => {
-                                                let mut s = OwnString::new_in(alloc);
+                                                let mut s = OwnString::new_in(storage);
                                                 decode_str_into(ps, &mut s)?;
-                                                parts.try_push(s).map_err(|e| SiteError::Alloc(e.why))?;
+                                                parts.0.try_push(s).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
                                             Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
                                             | Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) => {
@@ -1048,25 +1206,25 @@ fn parse_blocks<A: Allocator + Copy>(
                                     }
                                 }
                                 "copy" => read_string_into(r, &mut copy)?,
-                                "button" => parse_word_list(r, &mut button, alloc)?,
-                                "copied" => parse_word_list(r, &mut copied, alloc)?,
-                                "items" => BrandedAlloc::scope(alloc, |cx| {
-                                    parse_item_tree(r, arena, &mut items, cx)
+                                "button" => parse_word_list(r, &mut button.0, storage)?,
+                                "copied" => parse_word_list(r, &mut copied.0, storage)?,
+                                "items" => BrandedAlloc::scope(storage, |cx| {
+                                    parse_item_tree(r, arena, &mut items.0, cx)
                                 })?,
                                 "image" => {
                                     read_string_into(r, &mut img_s)?;
                                     image = ImageName::from_str(img_s.as_str()).unwrap_or(ImageName::Signature);
                                 }
-                                "closing" => parse_word_list(r, &mut closing, alloc)?,
-                                "contact" => parse_word_list(r, &mut contact, alloc)?,
+                                "closing" => parse_word_list(r, &mut closing.0, storage)?,
+                                "contact" => parse_word_list(r, &mut contact.0, storage)?,
                                 "notes" => {
                                     expect_event(r, Event::StartList)?;
                                     while let Some(nev) = next_ev(r)? {
                                         match nev {
                                             Event::EndList => break,
                                             Event::StartMap => {
-                                                let mut nid = OwnString::new_in(alloc);
-                                                let mut nwords = OwnVec::new_in(alloc);
+                                                let mut nid = OwnString::new_in(storage);
+                                                let mut nwords = guard_vec_linear(Vec::new(), alloc);
                                                 while let Some(nfev) = next_ev(r)? {
                                                     match nfev {
                                                         Event::EndMap => break,
@@ -1074,7 +1232,7 @@ fn parse_blocks<A: Allocator + Copy>(
                                                             decode_str_into(nk, &mut key)?;
                                                             match key.as_str() {
                                                                 "id" => read_string_into(r, &mut nid)?,
-                                                                "words" => parse_word_list(r, &mut nwords, alloc)?,
+                                                                "words" => parse_word_list(r, &mut nwords.0, storage)?,
                                                                 _ => skip_value(r)?,
                                                             }
                                                         }
@@ -1084,9 +1242,10 @@ fn parse_blocks<A: Allocator + Copy>(
                                                         }
                                                     }
                                                 }
-                                                notes
-                                                    .try_push(NoteEntry { id: nid, words: nwords })
-                                                    .map_err(|e| SiteError::Alloc(e.why))?;
+                                                append_row(&mut notes.0, NoteEntry {
+                                                    id: nid,
+                                                    words: dismiss_in(nwords),
+                                                })?;
                                             }
                                             Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
                                             | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
@@ -1106,18 +1265,36 @@ fn parse_blocks<A: Allocator + Copy>(
                 }
 
                 let blk = match kind_s.as_str() {
-                    "bar" => Block::Bar { name, links, backed },
-                    "title" => Block::Title { words },
-                    "label" => Block::Label { words },
-                    "command" => Block::Command { words, parts, copy, button, copied },
-                    "list" => Block::List { items },
-                    "soon" => Block::Soon { label, items },
-                    "sign" => Block::Sign { image, closing, words, contact },
-                    "notes" => Block::Notes { notes },
-                    "footer" => Block::Footer { links },
+                    "bar" => Block::Bar {
+                        name: dismiss_in(name),
+                        links: dismiss_in(links),
+                        backed: dismiss_in(backed),
+                    },
+                    "title" => Block::Title { words: dismiss_in(words) },
+                    "label" => Block::Label { words: dismiss_in(words) },
+                    "command" => Block::Command {
+                        words: dismiss_in(words),
+                        parts: dismiss_in(parts),
+                        copy,
+                        button: dismiss_in(button),
+                        copied: dismiss_in(copied),
+                    },
+                    "list" => Block::List { items: dismiss_in(items) },
+                    "soon" => Block::Soon {
+                        label: dismiss_in(label),
+                        items: dismiss_in(items),
+                    },
+                    "sign" => Block::Sign {
+                        image,
+                        closing: dismiss_in(closing),
+                        words: dismiss_in(words),
+                        contact: dismiss_in(contact),
+                    },
+                    "notes" => Block::Notes { notes: dismiss_in(notes) },
+                    "footer" => Block::Footer { links: dismiss_in(links) },
                     _ => return Err(SiteError::InvalidModel),
                 };
-                blocks.try_push(blk).map_err(|e| SiteError::Alloc(e.why))?;
+                append_row(blocks, blk)?;
             }
             Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
             | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
@@ -1130,16 +1307,16 @@ fn parse_blocks<A: Allocator + Copy>(
 
 fn parse_links<A: Allocator + Copy>(
     r: &mut Reader<'_, A>,
-    out: &mut OwnVec<Link<A>, A>,
-    alloc: A,
-) -> Result<(), SiteError> {
+    out: &mut Vec<Link<A>>,
+    storage: A,
+) -> Result<(), SiteError> using alloc: Alloc<'_> {
     expect_event(r, Event::StartList)?;
-    let mut key = OwnString::new_in(alloc);
+    let mut key = OwnString::new_in(storage);
     while let Some(ev) = next_ev(r)? {
         match ev {
             Event::EndList => break,
             Event::StartMap => {
-                let mut href = OwnString::new_in(alloc);
+                let mut href = OwnString::new_in(storage);
                 let mut tip: Option<OwnString<A>> = None;
                 let mut note: Option<OwnString<A>> = None;
                 while let Some(fev) = next_ev(r)? {
@@ -1150,12 +1327,12 @@ fn parse_links<A: Allocator + Copy>(
                             match key.as_str() {
                                 "href" => read_string_into(r, &mut href)?,
                                 "tip" => {
-                                    let mut s = OwnString::new_in(alloc);
+                                    let mut s = OwnString::new_in(storage);
                                     read_string_into(r, &mut s)?;
                                     tip = Some(s);
                                 }
                                 "note" => {
-                                    let mut s = OwnString::new_in(alloc);
+                                    let mut s = OwnString::new_in(storage);
                                     read_string_into(r, &mut s)?;
                                     note = Some(s);
                                 }
@@ -1181,23 +1358,23 @@ fn parse_links<A: Allocator + Copy>(
 
 fn parse_tips<A: Allocator + Copy>(
     r: &mut Reader<'_, A>,
-    out: &mut OwnVec<TipEntry<A>, A>,
-    alloc: A,
-) -> Result<(), SiteError> {
+    out: &mut Vec<TipEntry<A>>,
+    storage: A,
+) -> Result<(), SiteError> using alloc: Alloc<'_> {
     expect_event(r, Event::StartMap)?;
-    let mut fkey = OwnString::new_in(alloc);
-    let mut kind_s = OwnString::new_in(alloc);
+    let mut fkey = OwnString::new_in(storage);
+    let mut kind_s = OwnString::new_in(storage);
     while let Some(ev) = next_ev(r)? {
         match ev {
             Event::EndMap => break,
             Event::Key(tkey) => {
-                let mut entry_key = OwnString::new_in(alloc);
+                let mut entry_key = OwnString::new_in(storage);
                 decode_str_into(tkey, &mut entry_key)?;
                 expect_event(r, Event::StartMap)?;
                 kind_s.clear();
-                let mut title: Option<OwnVec<Word<A>, A>> = None;
-                let mut body = OwnVec::new_in(alloc);
-                let mut rows = OwnVec::new_in(alloc);
+                let mut title = None;
+                let mut body = guard_vec_linear(Vec::new(), alloc);
+                let mut rows = guard_vec_linear(Vec::new(), alloc);
                 while let Some(fev) = next_ev(r)? {
                     match fev {
                         Event::EndMap => break,
@@ -1206,27 +1383,27 @@ fn parse_tips<A: Allocator + Copy>(
                             match fkey.as_str() {
                                 "kind" => read_string_into(r, &mut kind_s)?,
                                 "title" => {
-                                    let mut t = OwnVec::new_in(alloc);
-                                    parse_word_list(r, &mut t, alloc)?;
+                                    let mut t = guard_vec_linear(Vec::new(), alloc);
+                                    parse_word_list(r, &mut t.0, storage)?;
                                     title = Some(t);
                                 }
-                                "body" => parse_word_list(r, &mut body, alloc)?,
+                                "body" => parse_word_list(r, &mut body.0, storage)?,
                                 "rows" => {
                                     expect_event(r, Event::StartList)?;
                                     while let Some(rev) = next_ev(r)? {
                                         match rev {
                                             Event::EndList => break,
                                             Event::StartMap => {
-                                                let mut says = OwnVec::new_in(alloc);
-                                                let mut does = OwnVec::new_in(alloc);
+                                                let mut says = guard_vec_linear(Vec::new(), alloc);
+                                                let mut does = guard_vec_linear(Vec::new(), alloc);
                                                 while let Some(rfev) = next_ev(r)? {
                                                     match rfev {
                                                         Event::EndMap => break,
                                                         Event::Key(rk) => {
                                                             decode_str_into(rk, &mut fkey)?;
                                                             match fkey.as_str() {
-                                                                "says" => parse_word_list(r, &mut says, alloc)?,
-                                                                "does" => parse_word_list(r, &mut does, alloc)?,
+                                                                "says" => parse_word_list(r, &mut says.0, storage)?,
+                                                                "does" => parse_word_list(r, &mut does.0, storage)?,
                                                                 _ => skip_value(r)?,
                                                             }
                                                         }
@@ -1236,8 +1413,10 @@ fn parse_tips<A: Allocator + Copy>(
                                                         }
                                                     }
                                                 }
-                                                rows.try_push(TipRow { says, does })
-                                                    .map_err(|e| SiteError::Alloc(e.why))?;
+                                                append_row(&mut rows.0, TipRow {
+                                                    says: dismiss_in(says),
+                                                    does: dismiss_in(does),
+                                                })?;
                                             }
                                             Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
                                             | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
@@ -1256,11 +1435,15 @@ fn parse_tips<A: Allocator + Copy>(
                     }
                 }
                 let kind = if kind_s.as_str() == "rows" {
-                    TipKind::Rows { rows }
+                    TipKind::Rows { rows: dismiss_in(rows) }
                 } else {
-                    TipKind::Text { title, body }
+                    let title = match title {
+                        Some(words) => Some(dismiss_in(words)),
+                        None => None,
+                    };
+                    TipKind::Text { title, body: dismiss_in(body) }
                 };
-                out.try_push(TipEntry { key: entry_key, kind }).map_err(|e| SiteError::Alloc(e.why))?;
+                append_row(out, TipEntry { key: entry_key, kind })?;
             }
             Event::StartMap | Event::StartList | Event::EndList | Event::Null
             | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
@@ -1273,12 +1456,12 @@ fn parse_tips<A: Allocator + Copy>(
 
 fn parse_scramble<A: Allocator + Copy>(
     r: &mut Reader<'_, A>,
-    note_out: &mut OwnVec<u32, A>,
-    tip_out: &mut OwnVec<u32, A>,
-    alloc: A,
-) -> Result<(), SiteError> {
+    note_out: &mut Vec<u32>,
+    tip_out: &mut Vec<u32>,
+    storage: A,
+) -> Result<(), SiteError> using alloc: Alloc<'_> {
     expect_event(r, Event::StartMap)?;
-    let mut key = OwnString::new_in(alloc);
+    let mut key = OwnString::new_in(storage);
     while let Some(ev) = next_ev(r)? {
         match ev {
             Event::EndMap => break,

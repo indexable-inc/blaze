@@ -2,7 +2,7 @@
 //!
 //! Stores every node of Blaze's public narrow-waist IR in a single-slab, alignment-sorted
 //! Struct-of-Arrays ([`Soa`]) paired with flat CSR adjacency/payload buffers
-//! ([`UnmanagedLists`]) and an O(1) SwissTable interner keyed by BLAKE3 [`DefHash`].
+//! ([`Lists`] and [`Vec`]) and an O(1) SwissTable interner keyed by BLAKE3 [`DefHash`].
 //!
 //! - Zero stored allocators: every mutating method takes `&BrandedAlloc<'id, A>` and teardown runs
 //!   through [`DropWith`] / [`KernelGraph::free`].
@@ -18,8 +18,8 @@ use core::alloc::Allocator;
 use core::hash::{Hash, Hasher as CoreHasher};
 
 use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
-use blaze_hash::{BuildKeyHasher, cap::Map};
-use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, UnmanagedLists, cap::Soa};
+use blaze_hash::{BuildKeyHasher, cap::{Entry, Map}};
+use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, cap::{Lists, Soa, Vec}};
 use blaze_qtt::Qty;
 
 /// Domain tag for node content hashes.
@@ -234,9 +234,9 @@ impl From<AllocFailure> for GraphError {
     }
 }
 
-/// SoA row tuple stored inside [`KernelGraph`]:
-/// `(DefHash, NodeKind, Qty, op_tag: u32, aux: u32)` packed in one alignment-sorted slab.
-pub type NodeColumns = (DefHash, NodeKind, Qty, u32, u32);
+/// SoA row in [`KernelGraph`] with hash, kind, quantity, opcode, aux metadata
+/// and the exclusive end of each payload in the flat byte buffer.
+pub type NodeColumns = (DefHash, NodeKind, Qty, u32, u32, u32);
 
 /// Cache-line-dense, content-addressed 5-kind SoA graph with O(1) BLAKE3 interning and zero
 /// stored allocators.
@@ -246,8 +246,8 @@ pub type NodeColumns = (DefHash, NodeKind, Qty, u32, u32);
 #[blaze::linear]
 pub struct KernelGraph<'id> {
     nodes: Soa<NodeColumns>,
-    children: UnmanagedLists<'id, NodeIdx<'id>>,
-    payloads: UnmanagedLists<'id, u8>,
+    children: Lists<NodeIdx<'id>>,
+    payloads: Vec<u8>,
     by_hash: Map<DefHash, NodeIdx<'id>, BuildKeyHasher>,
 }
 
@@ -258,8 +258,8 @@ impl<'id> KernelGraph<'id> {
     pub const fn new() -> Self {
         Self {
             nodes: Soa::new(),
-            children: UnmanagedLists::new(),
-            payloads: UnmanagedLists::new(),
+            children: Lists::new(),
+            payloads: Vec::new(),
             by_hash: Map::with_hasher(BuildKeyHasher::new()),
         }
     }
@@ -330,7 +330,7 @@ impl<'id> KernelGraph<'id> {
         let qty = *self.qtys().get(row)?;
         let op_tag = *self.op_tags().get(row)?;
         let aux = *self.aux_col().get(row)?;
-        let payload = self.payloads.get(row)?;
+        let payload = self.payload_of(idx)?;
         let children = self.children.get(row)?;
         Some(NodeView { idx, hash, kind, qty, op_tag, aux, payload, children })
     }
@@ -367,7 +367,13 @@ impl<'id> KernelGraph<'id> {
     #[inline]
     #[must_use]
     pub fn payload_of(&self, idx: NodeIdx<'id>) -> Option<&[u8]> {
-        self.payloads.get(idx.index())
+        let row = idx.index();
+        let ends = self.nodes.column::<5>();
+        let end = *ends.get(row)?;
+        let start = ends.get(..row)?.last().copied().unwrap_or(0);
+        let Ok(start) = usize::try_from(start) else { return None };
+        let Ok(end) = usize::try_from(end) else { return None };
+        self.payloads.as_slice().get(start..end)
     }
 
     /// Counts how many interned nodes have the specified [`NodeKind`], scanning only the 1-byte
@@ -420,43 +426,42 @@ impl<'id> KernelGraph<'id> {
         input: NodeInput<'_, 'id>,
     ) -> Result<InternResult<'id>, GraphError> {
         let hash = self.compute_hash(&input)?;
-        if let Some(&existing) = self.by_hash.get(&hash) {
-            return Ok(InternResult { idx: existing, hash, inserted: false });
-        }
+        let erased = Erased::new(alloc.alloc());
+        // Reserve the hash slot before touching any rows. Publication cannot allocate.
+        let entry = with alloc = erased.handle() { self.by_hash.try_entry(hash) };
+        let vacant = match entry.map_err(|refused| refused.why)? {
+            Entry::Occupied(existing) => {
+                return Ok(InternResult { idx: *existing.get(), hash, inserted: false });
+            }
+            Entry::Vacant(slot) => slot,
+        };
 
-        let raw_idx = u32::try_from(self.nodes.len()).map_err(|_| GraphError::NodeIndexOverflow)?;
+        let prev_len = self.nodes.len();
+        let raw_idx = u32::try_from(prev_len).map_err(|_| GraphError::NodeIndexOverflow)?;
         if raw_idx == u32::MAX {
             return Err(GraphError::NodeIndexOverflow);
         }
         let idx = NodeIdx::new(raw_idx, alloc.brand());
 
-        // Use the graph's branded allocator for the SoA as well as the CSR buffers.
-        let erased = Erased::new(alloc.alloc());
-        with alloc = erased.handle() { self.nodes.try_reserve(1) }?;
-        with alloc = erased.handle() { self.by_hash.try_reserve(1) }?;
-
-        let prev_len = self.nodes.len();
-        self.children.try_push_slice(alloc, input.children)?;
-        if self.payloads.try_push_slice(alloc, input.payload).is_err() {
-            let _ = self.children.pop_row();
-            return Err(GraphError::AllocFailed);
-        }
-
-        let row: NodeColumns = (hash, input.kind, input.qty, input.op_tag, input.aux);
+        let prev_bytes = self.payloads.len();
+        let end = prev_bytes.checked_add(input.payload.len()).ok_or(GraphError::AllocFailed)?;
+        let payload_end = u32::try_from(end).map_err(|_| GraphError::AllocFailed)?;
+        with alloc = erased.handle() { self.payloads.try_extend_from_slice(input.payload) }?;
+        let row: NodeColumns = (hash, input.kind, input.qty, input.op_tag, input.aux, payload_end);
         let pushed = with alloc = erased.handle() { self.nodes.try_push(row) };
         if pushed.is_err() {
-            let _ = self.payloads.pop_row();
-            let _ = self.children.pop_row();
+            self.payloads.truncate(prev_bytes);
             return Err(GraphError::AllocFailed);
         }
-        let inserted = with alloc = erased.handle() { self.by_hash.try_insert(hash, idx) };
-        if inserted.is_err() {
+        // Lists rolls back an unfinished row but cannot pop a committed one.
+        // Commit children last so every earlier mutation can still be undone.
+        let children = with alloc = erased.handle() { self.children.try_push_slice(input.children) };
+        if let Err(failure) = children {
             self.nodes.truncate(prev_len);
-            let _ = self.payloads.pop_row();
-            let _ = self.children.pop_row();
-            return Err(GraphError::AllocFailed);
+            self.payloads.truncate(prev_bytes);
+            return Err(failure.into());
         }
-
+        vacant.insert(idx);
         Ok(InternResult { idx, hash, inserted: true })
     }
 
@@ -465,8 +470,8 @@ impl<'id> KernelGraph<'id> {
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let erased = Erased::new(alloc.alloc());
         self.by_hash.drop_with(erased.handle());
-        self.payloads.free(alloc);
-        self.children.free(alloc);
+        self.payloads.drop_with(erased.handle());
+        self.children.drop_with(erased.handle());
         self.nodes.drop_with(erased.handle());
     }
 }

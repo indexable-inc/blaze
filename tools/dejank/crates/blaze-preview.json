@@ -76,6 +76,7 @@
     "H249 (#4127) aligned TOML preview with upstream blaze-toml without the unavailable data feature, bounded version/path allocations, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production blaze_own::Vec or `as` casts. Preview tables, Markdown blocks and highlighted lines already use cap::Vec.",
-    "H382 static review only. No source changes, compilation or tests. The four skipped chars.next() values are Options. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found."
+    "H382 static review only. No source changes, compilation or tests. The four skipped chars.next() values are Options. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 made highlighting, Markdown, HTML lowering, summaries and table growth fallible. Guards release partial rows, spans, block and line prefixes, and scratch on unwind. The blaze-shell build_preview API reports truncation with complete prefixes or an allocation diagnostic. External blaze_json::read_in still lacks an allocation error. Replaced newer predicate helpers and added refusal regressions. Static review only."
   ]
 }

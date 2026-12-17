@@ -33,7 +33,7 @@ mod types;
 mod tests;
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 use blaze_text::{Put, Show, Writes};
 use parser::SyntaxKind;
 
@@ -44,12 +44,46 @@ fn scoped<'a, T: DropWith<Alloc<'a>>>(
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
-/// Borrow the allocation capability for the duration of a callback to `blaze_text`.
-struct TextSink<'s, 'a>(&'s mut String, Alloc<'a>);
+/// A refused insertion returns ownership of the nested buffers to the caller.
+fn push_owned<'a, T: DropWith<Alloc<'a>>>(
+    dst: &mut Vec<T>,
+    #[blaze::consumes] value: T,
+) -> Result<(), JsEmitError> using alloc: Alloc<'a> {
+    if let Err(refused) = dst.try_push(value) {
+        refused.value.drop_with(alloc);
+        return Err(JsEmitError::Allocation(refused.why));
+    }
+    Ok(())
+}
+
+/// `Put` cannot return errors. Stop at the first failed write and report it at the boundary.
+struct TextSink<'s, 'a> {
+    text: &'s mut String,
+    alloc: Alloc<'a>,
+    status: Result<(), AllocFailure>,
+}
+
+impl<'s, 'a> TextSink<'s, 'a> {
+    fn new(text: &'s mut String, alloc: Alloc<'a>) -> Self {
+        Self { text, alloc, status: Ok(()) }
+    }
+
+    fn write(
+        text: &'s mut String,
+        alloc: Alloc<'a>,
+        emit: impl FnOnce(&mut Self),
+    ) -> Result<(), AllocFailure> {
+        let mut sink = Self::new(text, alloc);
+        emit(&mut sink);
+        sink.status
+    }
+}
 
 impl Put for TextSink<'_, '_> {
     fn put_str(&mut self, text: &str) {
-        with alloc = self.1 { self.0.push_str(text) }
+        if self.status.is_ok() {
+            self.status = with alloc = self.alloc { self.text.try_push_str(text) };
+        }
     }
 }
 
@@ -178,6 +212,7 @@ impl<'a> DropWith<Alloc<'a>> for JsEmitOutput {
 /// Fail-closed typed error returned by [`compile_source_to_js`] (Rule 3, Rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JsEmitError {
+    Allocation(AllocFailure),
     SourceTooLarge { len: usize, limit: usize },
     NodeLimitExceeded { nodes: usize, limit: usize },
     DepthExceeded { depth: u32, limit: u32 },
@@ -191,9 +226,18 @@ pub enum JsEmitError {
     UnsupportedSyntax { kind: SyntaxKind, byte_offset: u32 },
 }
 
+impl From<AllocFailure> for JsEmitError {
+    fn from(why: AllocFailure) -> Self {
+        Self::Allocation(why)
+    }
+}
+
 impl Show for JsEmitError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            JsEmitError::Allocation(why) => {
+                let _ = out.str("blaze-js: allocation failed for ").str(why.what());
+            }
             JsEmitError::SourceTooLarge { len, limit } => {
                 let _ = out
                     .str("blaze-js: source length ")
@@ -290,13 +334,13 @@ pub fn compile_source_to_js(
     })
 }
 
-fn compute_output_digest(js: &str, dts: &str) -> JsDigest using alloc: Alloc<'_> {
-    let mut payload = scoped(Vec::new());
+fn compute_output_digest(js: &str, dts: &str) -> JsDigest {
+    let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-js-es2024-v1");
     let js_len = u64::try_from(js.len()).unwrap_or(u64::MAX);
     let dts_len = u64::try_from(dts.len()).unwrap_or(u64::MAX);
-    payload.extend_from_slice(&js_len.to_le_bytes());
-    payload.extend_from_slice(js.as_bytes());
-    payload.extend_from_slice(&dts_len.to_le_bytes());
-    payload.extend_from_slice(dts.as_bytes());
-    JsDigest(blaze_blake3::derive_key("blaze-js-es2024-v1", payload.as_slice()))
+    hasher.update(&js_len.to_le_bytes());
+    hasher.update(js.as_bytes());
+    hasher.update(&dts_len.to_le_bytes());
+    hasher.update(dts.as_bytes());
+    JsDigest(hasher.finalize())
 }

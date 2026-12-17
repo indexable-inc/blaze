@@ -6,7 +6,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::testing::{Counting, heap};
+use blaze_own::testing::{Counting, every_failure, heap};
 use blaze_own::{
     Alloc, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, cap::CompactVec,
 };
@@ -17,7 +17,7 @@ use crate::games::{
     BorrowGame, BorrowProgram, FrameSplitSpec, GameError, RegionGame, RegionProgram,
     RustTraitGame, SepLogicGame, SepLogicProgram, TraitQuery,
 };
-use crate::graph::{DefHash, KernelGraph, NodeInput, NodeKind};
+use crate::graph::{DefHash, GraphError, KernelGraph, NodeInput, NodeKind};
 use crate::kernel::{
     AccessMode, ArgPattern, ArithClaim, ArithProof, Atom, BoundaryContract, CallBinding,
     CalleeInvocation, DisjointClass, EqStep, EqTermNode, EqualityProof, Fact, HornClause,
@@ -32,6 +32,52 @@ use crate::resource::{ResourceError, ResourceQuery, ResourceSolver};
 // ---------------------------------------------------------------------------
 // 1. 5-Kind Content-Addressed SoA Graph Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn graph_allocation_failure_leaves_the_same_row_available_for_retry() {
+    let base = heap().alloc();
+    let events = every_failure(&base, |failing| {
+        BrandedAlloc::scope(failing, |alloc| -> Result<(), GraphError> {
+            let mut graph = LinearGuard::new(KernelGraph::new(), |g| g.free(alloc));
+            let mut previous = None;
+            for tag in 0_u32..16 {
+                let payload = tag.to_le_bytes();
+                let children = match &previous {
+                    Some(idx) => core::slice::from_ref(idx),
+                    None => &[],
+                };
+                let input = NodeInput {
+                    kind: NodeKind::Term,
+                    qty: Qty::Many,
+                    op_tag: tag,
+                    aux: 0,
+                    payload: &payload,
+                    children,
+                };
+                let hash = graph.compute_hash(&input)?;
+                let len = graph.len();
+                match graph.intern(alloc, input) {
+                    Ok(node) => previous = Some(node.idx),
+                    Err(error) => {
+                        assert_eq!(error, GraphError::AllocFailed);
+                        assert_eq!(graph.len(), len);
+                        assert_eq!(graph.lookup(&hash), None);
+                        // Change both slices so a stale prefix cannot pass the retry.
+                        let bytes: &[u8] = b"retry";
+                        let retry = graph.intern(alloc, NodeInput { payload: bytes, children: &[], ..input })
+                            .expect("only one allocation refused");
+                        assert_eq!(retry.idx.index(), len);
+                        assert_eq!(graph.payload_of(retry.idx), Some(bytes));
+                        assert!(graph.children_of(retry.idx).expect("committed row").is_empty());
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }).expect("graph must propagate every refusal and free its slabs");
+    assert!(events > 0);
+}
 
 #[test]
 fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {

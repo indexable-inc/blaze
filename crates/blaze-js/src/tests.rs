@@ -1,7 +1,7 @@
 #![blaze::sans_io]
 
 use blaze_own::cap::String;
-use blaze_own::testing::{Counting, TestHeap};
+use blaze_own::testing::{Counting, TestHeap, every_failure};
 use blaze_own::{Alloc, Erased};
 use blaze_text::Writes;
 
@@ -25,6 +25,26 @@ fn expect_error(src: &str, opts: JsCompileOpts, message: &str) -> JsEmitError us
             panic!("{message}");
         }
     }
+}
+
+#[test]
+fn refuse_each_worker_allocation_without_leaks() {
+    let events = every_failure(&TestHeap, |failing| -> Result<(), JsEmitError> {
+        let erased = Erased::new(failing);
+        with alloc = erased.handle() {
+            match compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER) {
+                Ok(output) => {
+                    let _output = scoped(output);
+                    Ok(())
+                }
+                Err(err) => {
+                    assert!(matches!(err, JsEmitError::Allocation(_)));
+                    Err(err)
+                }
+            }
+        }
+    }).expect("every refused allocation must surface without leaking");
+    assert!(events > 0);
 }
 
 #[test]
@@ -466,7 +486,7 @@ fn deterministic_double_emit_identical_bytes_and_digest() {
                 .expect("first emit succeeds"),
         );
         let mut hex = scoped(String::new());
-        let _ = TextSink(&mut hex, cx).show(&out1.digest);
+        TextSink::write(&mut hex, cx, |sink| { let _ = sink.show(&out1.digest); }).expect("render");
         assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
         (out1.js.len(), out1.dts.len(), out1.digest)
@@ -581,7 +601,7 @@ fn fail_closed_safety_gate_refuses_unsafe_raw_ptrs_asm_unions_and_extern() {
 
         // 9. Show formatting works without core::fmt.
         let mut msg = scoped(String::new());
-        let _ = TextSink(&mut msg, cx).show(&err);
+        TextSink::write(&mut msg, cx, |sink| { let _ = sink.show(&err); }).expect("render");
         assert!(msg.as_str().contains("source length"));
     });
 }

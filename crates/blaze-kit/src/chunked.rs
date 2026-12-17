@@ -302,7 +302,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
             Chunk::Zeros => false,
             Chunk::Ones => true,
             // SAFETY: a mixed chunk word points at a live block.
-            Chunk::Mixed(block) => unsafe { &(*block).words }.get(bit / 64).is_some_and(|&word| word >> (bit % 64) & 1 != 0),
+            Chunk::Mixed(block) => unsafe { &(*block).words }.get(bit / 64).map_or(false, |&word| word >> (bit % 64) & 1 != 0),
         }
     }
 
@@ -432,15 +432,6 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
                 }
                 Ok(true)
             }
-        }
-    }
-
-    /// [`ChunkedBitSet::try_remove`], panicking with the refusal.
-    #[track_caller]
-    pub fn remove(&mut self, id: I) -> bool {
-        match self.try_remove(id) {
-            Ok(was) => was,
-            Err(failure) => fail(failure),
         }
     }
 

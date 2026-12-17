@@ -24,9 +24,11 @@ fn zero_inline_slots_keep_aligned_zsts_without_allocating() {
 
     let before = DROPS.load(Ordering::Relaxed);
     let alloc = counted();
-    let mut v: InlineVec<Marker, 0, _> = InlineVec::with_capacity_in(usize::MAX, &alloc);
+    let mut v: InlineVec<Marker, 0, _> = InlineVec::try_with_capacity_in(usize::MAX, &alloc).expect("zero-sized elements");
+    assert!(v.remove(0).is_none());
+    assert!(v.swap_remove(usize::MAX).is_none());
     v.push(Marker);
-    v.insert(0, Marker);
+    assert!(v.try_insert(0, Marker).is_ok());
     let align = core::mem::align_of::<Marker>();
     assert_eq!(v.as_ptr().addr() % align, 0);
     assert_eq!(v.as_mut_ptr().addr() % align, 0);
@@ -104,18 +106,18 @@ fn case(tape: &Tape) -> Result<(), Broke> {
                 }
                 5 => {
                     let at = tape.index(model.len() + 1, "at");
-                    v.insert(at, value);
+                    v.try_insert(at, value).map_err(|r| Broke::Harness(format!("{}", r.why)))?;
                     model.insert(at, value);
                     "insert"
                 }
                 6 if !model.is_empty() => {
                     let at = tape.index(model.len(), "at");
-                    ensure(v.remove(at) == model.remove(at), || format!("remove differs from the model"))?;
+                    ensure(v.remove(at) == Some(model.remove(at)), || format!("remove differs from the model"))?;
                     "remove"
                 }
                 7 if !model.is_empty() => {
                     let at = tape.index(model.len(), "at");
-                    ensure(v.swap_remove(at) == model.swap_remove(at), || format!("swap_remove differs"))?;
+                    ensure(v.swap_remove(at) == Some(model.swap_remove(at)), || format!("swap_remove differs"))?;
                     "swap_remove"
                 }
                 8 => {

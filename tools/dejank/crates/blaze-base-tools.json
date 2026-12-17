@@ -40,6 +40,7 @@
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no remaining production `as` casts. Private buffers already use capability vectors. PinsFile.rows, Row.groups and Group.programs retain blaze_own::Vec throughout parsing to preserve their public field types.",
-    "H382 static review only. No source changes, compilation or tests. The digest decoder reports the offending input through PinsWhy::Digest. Kept the existing diagnostic."
+    "H382 static review only. No source changes, compilation or tests. The digest decoder reports the offending input through PinsWhy::Digest. Kept the existing diagnostic.",
+    "H405 static review. PinsFile.rows is now inline FixedVec bounded by Platform::ALL. Parsing, sorted programs, paths, profiles and answers propagate allocation failures. Updated tests and kept guards on capability outputs. Row.groups and Group.programs retain their public Vec types for blaze-proc-macro/src/spawn_route.rs. Replaced is_some_and in pin and sandbox validation for Stage-0."
   ]
 }

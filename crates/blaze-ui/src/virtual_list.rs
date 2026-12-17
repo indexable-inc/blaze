@@ -10,7 +10,7 @@ use core::alloc::Allocator;
 
 use blaze_ecs::Entity;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Erased, Vec as OwnVec};
+use blaze_own::{Alloc, Erased};
 
 use crate::components::{ActionTag, Hidden, TreeRowState};
 use crate::error::UiError;
@@ -36,12 +36,27 @@ pub struct VirtualList<A: Allocator + Copy + 'static> {
     /// Current vertical scroll offset in CSS pixels.
     pub scroll_y: f32,
     /// Fixed pool of reusable ECS row entities (`pool.len() ≈ viewport_rows + 4`).
-    pub pool: OwnVec<Entity, A>,
+    pub(crate) pool: Vec<Entity>,
     /// Logical row zero's action ID, retained when pool slots are recycled.
     action_base: u32,
 }
 
-// Retain one allocator for the three private buffers, independent of the public pool.
+impl<A: Allocator + Copy + 'static> Drop for VirtualList<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.rows.alloc);
+        with alloc = storage.handle() {
+            self.pool.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + Copy + 'static> VirtualList<A> {
+    pub fn pool(&self) -> &[Entity] {
+        self.pool.as_slice()
+    }
+}
+
+// Row buffers and the entity pool share one allocator.
 struct RowStorage<A: Allocator + Copy> {
     alloc: A,
     /// Optional per-row heights and a 1-indexed Fenwick prefix-sum tree.
@@ -75,7 +90,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                 bound_item: Vec::new(),
             },
             scroll_y: 0.0,
-            pool: OwnVec::new_in(alloc),
+            pool: Vec::new(),
             action_base: 0,
         }
     }
@@ -238,8 +253,8 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         }
         // Keep the previous bindings intact until both buffers can hold the new pool.
         let row_storage = Erased::new(self.rows.alloc);
-        self.pool.try_reserve_exact(pool_size.saturating_sub(self.pool.len()))?;
         with alloc = row_storage.handle() {
+            self.pool.try_reserve_exact(pool_size.saturating_sub(self.pool.len()))?;
             let bound = &mut self.rows.bound_item;
             bound.try_reserve_exact(pool_size.saturating_sub(bound.len()))?;
         }
@@ -261,7 +276,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                 TreeRowState { depth: 0, has_children: false, expanded: false, target: None },
                 act,
             )?;
-            self.pool.try_push(row).map_err(|r| UiError::Alloc(r.why))?;
+            with alloc = row_storage.handle() { self.pool.try_push(row) }.map_err(|r| UiError::Alloc(r.why))?;
             with alloc = row_storage.handle() { self.rows.bound_item.try_push(None) }
                 .map_err(|r| UiError::Alloc(r.why))?;
         }

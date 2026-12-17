@@ -11,9 +11,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_ecs::{ChildOf, Entity, World, guarded::guard_in};
+use blaze_ecs::{ChildOf, Entity, World, guarded::{GuardedIn, guard_in}};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString};
 use blaze_ui::slug::SlugFontTable;
 use blaze_ui::slug_shader::{SiteInst, SiteUniform, SlugSiteVaryings, slug_site_fs};
 use blaze_ui::{
@@ -43,30 +43,29 @@ pub struct OgStats {
     pub glyph_count: u32,
 }
 
-struct ShapedRun<A: Allocator + Copy> {
-    glyphs: OwnVec<ShapedGlyph, A>,
+struct ShapedRun<'a> {
+    glyphs: GuardedIn<'a, Vec<ShapedGlyph>>,
     adv_em: f32,
 }
 
-impl<A: Allocator + Copy> ShapedRun<A> {
-    fn empty_in(alloc: A) -> Self {
-        Self { glyphs: OwnVec::new_in(alloc), adv_em: 0.0 }
+impl<'a> ShapedRun<'a> {
+    fn empty_in(alloc: Alloc<'a>) -> Self {
+        Self { glyphs: guard_in(Vec::new(), alloc), adv_em: 0.0 }
     }
 
     fn is_empty(&self) -> bool {
-        self.glyphs.is_empty()
+        self.glyphs.0.is_empty()
     }
 }
 
 /// Convert a slice of ECS-stored [`Word`]s into a [`ShapedRun`] ready for SwiftUI `ShapedText`.
-fn pack_words_run<A: Allocator + Copy>(
+fn pack_words_run<'a, A: Allocator + Copy>(
     words: &[Word<A>],
     theme: SiteTheme,
     override_ink: Option<Rgba>,
     keep_role_colors: bool,
-    alloc: A,
-) -> Result<ShapedRun<A>, SiteError> {
-    let mut glyphs: OwnVec<ShapedGlyph, A> = OwnVec::new_in(alloc);
+) -> Result<ShapedRun<'a>, SiteError> using alloc: Alloc<'a> {
+    let mut glyphs = guard_in(Vec::new(), alloc);
     let mut x_em = 0.0f32;
     let mut last_drawn_end = 0.0f32;
 
@@ -86,7 +85,7 @@ fn pack_words_run<A: Allocator + Copy>(
             }
             let gid = u32::try_from(g).unwrap_or(0);
             let gx = x_em + w.xs.get(k).copied().unwrap_or(0.0);
-            glyphs
+            glyphs.0
                 .try_push(ShapedGlyph { glyph_id: gid, x_em: gx, color: col })
                 .map_err(|r| SiteError::Alloc(r.why))?;
         }
@@ -120,11 +119,12 @@ using alloc: Alloc<'a> {
 /// Query ALL card content directly from `blaze_ecs::World` (`World::query` + `singleton`), compose
 /// the `1200×630` card using SwiftUI-style ECS primitives (`ViewScope`), lay it out with
 /// `blaze_ui::LayoutEngine`, and extract Rust GPU Slug/SDF [`SiteInst`] quads.
+/// Use `storage` for every growth and release of `insts`.
 pub fn build_og_scene<'a, A: Allocator + Copy + 'static>(
     world: &mut World<'a>,
     table: &SlugFontTable<A>,
     dark: bool,
-    insts: &mut OwnVec<SiteInst, A>,
+    insts: &mut Vec<SiteInst>,
     storage: A,
 ) -> Result<OgStats, SiteError>
 using alloc: Alloc<'a> {
@@ -135,17 +135,17 @@ using alloc: Alloc<'a> {
     // -------------------------------------------------------------------------
     // 1. Query ALL text, glyph runs, icons, and metadata strictly FROM the ECS!
     // -------------------------------------------------------------------------
-    let mut wordmark_run = ShapedRun::empty_in(storage);
+    let mut wordmark_run = ShapedRun::empty_in(alloc);
     visit_tagged_words::<SiteWordmark, A>(world, &mut queried, |w| {
         if wordmark_run.is_empty() {
-            wordmark_run = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_1), false, storage)?;
+            wordmark_run = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_1), false)?;
         }
         Ok(())
     })?;
 
     // Backed-by stream (e.g. `Backed by [yc.svg] Y Combinator`): split cleanly at `ImageName::Yc`!
-    let mut backed_before = ShapedRun::empty_in(storage);
-    let mut backed_after = ShapedRun::empty_in(storage);
+    let mut backed_before = ShapedRun::empty_in(alloc);
+    let mut backed_after = ShapedRun::empty_in(alloc);
     let mut has_yc_badge = false;
     let mut yc_letter = OwnString::new_in(storage);
     visit_tagged_words::<SiteBacked, A>(world, &mut queried, |w| {
@@ -154,7 +154,7 @@ using alloc: Alloc<'a> {
         if let Some(pos) = yc_pos {
             has_yc_badge = true;
             if let Some(before) = slice.get(..pos) {
-                backed_before = pack_words_run(before, theme, Some(theme.ink_3), false, storage)?;
+                backed_before = pack_words_run(before, theme, Some(theme.ink_3), false)?;
             }
             if let Some(after) = slice.get(pos + 1..) {
                 // Extract the single-letter monogram from the ECS words (e.g. `"Y"` in `"Backed by Y Combinator"`).
@@ -167,10 +167,10 @@ using alloc: Alloc<'a> {
                         yc_letter.try_push(ch)?;
                     }
                 }
-                backed_after = pack_words_run(after, theme, Some(theme.ink_3), false, storage)?;
+                backed_after = pack_words_run(after, theme, Some(theme.ink_3), false)?;
             }
         } else {
-            backed_before = pack_words_run(slice, theme, Some(theme.ink_3), false, storage)?;
+            backed_before = pack_words_run(slice, theme, Some(theme.ink_3), false)?;
         }
         Ok(())
     })?;
@@ -185,35 +185,35 @@ using alloc: Alloc<'a> {
     };
 
     // Hero headline from `SiteHeroTitle` (automatically stripping trailing superscript footnote mark)
-    let mut hero_run = ShapedRun::empty_in(storage);
+    let mut hero_run = ShapedRun::empty_in(alloc);
     visit_tagged_words::<SiteHeroTitle, A>(world, &mut queried, |w| {
         if hero_run.is_empty() {
             let slice = w.0.as_slice();
             let mut end = slice.len();
-            if slice.last().is_some_and(|wd| wd.role == RoleName::TitleMark || wd.raise > 0.0) {
+            if slice.last().map_or(false, |wd| wd.role == RoleName::TitleMark || wd.raise > 0.0) {
                 end = end.saturating_sub(1);
             }
             if let Some(trimmed) = slice.get(..end) {
-                hero_run = pack_words_run(trimmed, theme, Some(theme.ink_1), false, storage)?;
+                hero_run = pack_words_run(trimmed, theme, Some(theme.ink_1), false)?;
             }
         }
         Ok(())
     })?;
 
     // Install command from `SiteInstallCmd` (preserving role syntax colors!)
-    let mut cmd_run = ShapedRun::empty_in(storage);
+    let mut cmd_run = ShapedRun::empty_in(alloc);
     visit_tagged_words::<SiteInstallCmd, A>(world, &mut queried, |w| {
         if cmd_run.is_empty() {
-            cmd_run = pack_words_run(w.0.as_slice(), theme, None, true, storage)?;
+            cmd_run = pack_words_run(w.0.as_slice(), theme, None, true)?;
         }
         Ok(())
     })?;
 
     // Copy button label from `SiteCopyLabel`
-    let mut copy_run = ShapedRun::empty_in(storage);
+    let mut copy_run = ShapedRun::empty_in(alloc);
     visit_tagged_words::<SiteCopyLabel, A>(world, &mut queried, |w| {
         if copy_run.is_empty() {
-            copy_run = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_2), false, storage)?;
+            copy_run = pack_words_run(w.0.as_slice(), theme, Some(theme.ink_2), false)?;
         }
         Ok(())
     })?;
@@ -232,7 +232,7 @@ using alloc: Alloc<'a> {
                 queried = queried.saturating_add(1);
                 let mut slots = first.iter_mut();
                 while let Some(slot) = slots.next() {
-                    if slot.as_ref().is_some_and(|current| current.0 <= ord.0) {
+                    if slot.as_ref().map_or(false, |current| current.0 <= ord.0) {
                         continue;
                     }
                     let mut displaced = slot.replace((ord.0, entity));
@@ -245,7 +245,7 @@ using alloc: Alloc<'a> {
         for (run, item) in bullet_runs.iter_mut().zip(first) {
             if let Some((_, entity)) = item {
                 let words = world.get::<EcsWords<A>>(entity)?.ok_or(SiteError::InvalidModel)?;
-                *run = Some(pack_words_run(words.0.as_slice(), theme, Some(theme.ink_2), false, storage)?);
+                *run = Some(pack_words_run(words.0.as_slice(), theme, Some(theme.ink_2), false)?);
             }
         }
     }
@@ -277,13 +277,13 @@ using alloc: Alloc<'a> {
                     // Header row (`HStack`): wordmark | [Y] Backed by Y Combinator  <Spacer>  domain
                     col.h_stack(16.0, |hdr| {
                         if !wordmark_run.is_empty() {
-                            hdr.shaped_text(wordmark_run.glyphs, 30.0, wordmark_run.adv_em)?;
+                            hdr.shaped_text(wordmark_run.glyphs.0.as_slice(), 30.0, wordmark_run.adv_em)?;
                         }
                         if !backed_before.is_empty() || has_yc_badge || !backed_after.is_empty() {
                             hdr.divider(1.5, 22.0, theme.line_2)?;
                             hdr.h_stack(9.0, |bk| {
                                 if !backed_before.is_empty() {
-                                    bk.shaped_text(backed_before.glyphs, 20.0, backed_before.adv_em)?;
+                                    bk.shaped_text(backed_before.glyphs.0.as_slice(), 20.0, backed_before.adv_em)?;
                                 }
                                 if has_yc_badge {
                                     bk.z_stack(|badge| {
@@ -307,7 +307,7 @@ using alloc: Alloc<'a> {
                                     .corner_radius(5.0)?;
                                 }
                                 if !backed_after.is_empty() {
-                                    bk.shaped_text(backed_after.glyphs, 20.0, backed_after.adv_em)?;
+                                    bk.shaped_text(backed_after.glyphs.0.as_slice(), 20.0, backed_after.adv_em)?;
                                 }
                                 Ok(())
                             })?;
@@ -333,7 +333,7 @@ using alloc: Alloc<'a> {
 
                     // Hero headline (`ShapedText` queried straight from ECS `SiteHeroTitle`)
                     if !hero_run.is_empty() {
-                        col.shaped_text(hero_run.glyphs, title_size, hero_run.adv_em)?;
+                        col.shaped_text(hero_run.glyphs.0.as_slice(), title_size, hero_run.adv_em)?;
                     }
 
                     // Fixed gap before install command box
@@ -342,13 +342,13 @@ using alloc: Alloc<'a> {
                     // Install command box (`HStack` with rounded plate + stroke + `Spacer` + Copy pill)
                     col.h_stack(16.0, |cmd_box| {
                         if !cmd_run.is_empty() {
-                            cmd_box.shaped_text(cmd_run.glyphs, cmd_size, cmd_run.adv_em)?;
+                            cmd_box.shaped_text(cmd_run.glyphs.0.as_slice(), cmd_size, cmd_run.adv_em)?;
                         }
                         cmd_box.spacer()?;
                         if !copy_run.is_empty() {
                             cmd_box
                                 .z_stack(|pill| {
-                                    pill.shaped_text(copy_run.glyphs, 18.5, copy_run.adv_em)?;
+                                    pill.shaped_text(copy_run.glyphs.0.as_slice(), 18.5, copy_run.adv_em)?;
                                     Ok(())
                                 })?
                                 .padding_xy(22.0, 10.0)?
@@ -374,7 +374,7 @@ using alloc: Alloc<'a> {
                             let dot_col = if idx == 0 { theme.fire } else { theme.ink_4 };
                             list_v.h_stack(16.0, |row| {
                                 row.circle(8.0, dot_col)?;
-                                row.shaped_text(run.glyphs, 25.0, run.adv_em)?;
+                                row.shaped_text(run.glyphs.0.as_slice(), 25.0, run.adv_em)?;
                                 Ok(())
                             })?;
                         }
@@ -414,7 +414,7 @@ using alloc: Alloc<'a> {
         Rect::new(0.0, 0.0, f32::from(u16::try_from(OG_WIDTH).unwrap_or(1200)), f32::from(u16::try_from(OG_HEIGHT).unwrap_or(630))),
         &mut draw,
     )?;
-    let glyph_count = extract_slug_insts(&view_world.0, layout.paint_order.as_slice(), table, insts)?;
+    let glyph_count = extract_slug_insts(&view_world.0, layout.paint_order(), table, insts, storage)?;
 
     Ok(OgStats {
         width: OG_WIDTH,
@@ -428,42 +428,38 @@ using alloc: Alloc<'a> {
 
 /// Render the `1200×630` Open Graph card into an `RGBA8` pixel buffer by executing our **actual
 /// Rust GPU fragment shader** (`gpu::slug::slug_site_fs`) directly on the CPU!
+/// Use `storage` for every growth and release of `rgba_out`.
 pub fn render_og_card_rgba<'a, A: Allocator + Copy + 'static>(
     world: &mut World<'a>,
     table: &SlugFontTable<A>,
     dark: bool,
-    rgba_out: &mut OwnVec<u8, A>,
+    rgba_out: &mut Vec<u8>,
     storage: A,
 ) -> Result<OgStats, SiteError>
 using alloc: Alloc<'a> {
-    let mut insts: OwnVec<SiteInst, A> = OwnVec::new_in(storage);
-    let stats = build_og_scene(world, table, dark, &mut insts, storage)?;
+    let erased = Erased::new(storage);
+    let scratch = erased.handle();
+    let mut insts = guard_in(Vec::new(), scratch);
+    let stats = build_og_scene(world, table, dark, &mut insts.0, storage)?;
 
     let w = usize::try_from(OG_WIDTH).unwrap_or(1200);
     let h = usize::try_from(OG_HEIGHT).unwrap_or(630);
     let total_bytes = w.saturating_mul(h).saturating_mul(4);
-    rgba_out.clear();
-    rgba_out.try_reserve(total_bytes)?;
-
     let theme = if dark { SiteTheme::dark() } else { SiteTheme::light() };
     let [red, green, blue, _] = theme.bg.0;
     let bg_r = float_to_u8(red);
     let bg_g = float_to_u8(green);
     let bg_b = float_to_u8(blue);
-    for _ in 0..w.saturating_mul(h) {
-        rgba_out.try_push(bg_r).map_err(|r| SiteError::Alloc(r.why))?;
-        rgba_out.try_push(bg_g).map_err(|r| SiteError::Alloc(r.why))?;
-        rgba_out.try_push(bg_b).map_err(|r| SiteError::Alloc(r.why))?;
-        rgba_out.try_push(255).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-
-    let erased = Erased::new(storage);
-    let scratch = erased.handle();
     let mut curves_v4 = guard_in(Vec::new(), scratch);
     with alloc = scratch {
-        curves_v4.0.try_reserve_exact(table.curves.len().min(crate::MAX_INITIAL_CAPACITY))?;
-        for &[x, y, z, w] in table.curves.as_slice() {
+        curves_v4.0.try_reserve_exact(table.curves().len().min(crate::MAX_INITIAL_CAPACITY))?;
+        for &[x, y, z, w] in table.curves() {
             curves_v4.0.try_push(vec4(x, y, z, w)).map_err(|r| SiteError::Alloc(r.why))?;
+        }
+        rgba_out.try_reserve(total_bytes.saturating_sub(rgba_out.len()))?;
+        rgba_out.clear();
+        for _ in 0..w.saturating_mul(h) {
+            rgba_out.try_extend_from_slice(&[bg_r, bg_g, bg_b, 255])?;
         }
     }
     let tex_px = [Vec4::splat(1.0)];
@@ -484,10 +480,10 @@ using alloc: Alloc<'a> {
     };
 
     let fb = rgba_out.as_mut_slice();
-    let bands = table.bands.as_slice();
+    let bands = table.bands();
     let curves = curves_v4.0.as_slice();
 
-    for inst in insts.as_slice() {
+    for inst in insts.0.as_slice() {
         let rx = inst.rect.x;
         let ry = inst.rect.y;
         let rw = inst.rect.z;

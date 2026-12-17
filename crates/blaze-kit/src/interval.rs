@@ -9,7 +9,7 @@
 //! # Floor
 //!
 //! 8 bytes per range, whatever its length. `contains` is a binary search over the ranges:
-//! `log2 r` probes, one line for up to 8 ranges. `insert_range` and `remove_range` search, then
+//! `log2 r` probes, one line for up to 8 ranges. `insert_range` and `try_remove_range` search, then
 //! move the ranges after the change once (`O(log r + r)` worst case, `O(log r)` at the end,
 //! where liveness adds).
 //!
@@ -75,7 +75,7 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
     pub fn contains(&self, id: I) -> bool {
         let x = id.to_u32();
         let at = self.runs.partition_point(|r| r.end <= x);
-        self.runs.get(at).is_some_and(|r| r.start <= x)
+        self.runs.get(at).map_or(false, |r| r.start <= x)
     }
 
     /// Whether every id of `range` is in.
@@ -85,7 +85,7 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
             return true;
         }
         let at = self.runs.partition_point(|r| r.end <= start);
-        self.runs.get(at).is_some_and(|r| r.start <= start && end <= r.end)
+        self.runs.get(at).map_or(false, |r| r.start <= start && end <= r.end)
     }
 
     /// Adds `id`; whether it was new. Refuse a singleton whose exclusive end
@@ -101,14 +101,6 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
     /// Adds every id of `range`; whether any was new. Refused with nothing changed.
     pub fn try_insert_range(&mut self, range: Range<I>) -> Result<bool, AllocFailure> {
         self.try_insert_raw(range.start.to_u32(), range.end.to_u32())
-    }
-
-    /// [`IntervalSet::try_insert`], panicking with the refusal.
-    pub fn insert(&mut self, id: I) -> bool {
-        match self.try_insert(id) {
-            Ok(new) => new,
-            Err(failure) => fail(failure),
-        }
     }
 
     /// [`IntervalSet::try_insert_range`], panicking with the refusal.
@@ -158,14 +150,6 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
     /// for one more: refused with nothing changed.
     pub fn try_remove_range(&mut self, range: Range<I>) -> Result<bool, AllocFailure> {
         self.try_remove_raw(range.start.to_u32(), range.end.to_u32())
-    }
-
-    /// [`IntervalSet::try_remove_range`], panicking with the refusal.
-    pub fn remove_range(&mut self, range: Range<I>) -> bool {
-        match self.try_remove_range(range) {
-            Ok(was) => was,
-            Err(failure) => fail(failure),
-        }
     }
 
     fn try_remove_raw(&mut self, start: u32, end: u32) -> Result<bool, AllocFailure> {

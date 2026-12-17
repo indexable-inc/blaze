@@ -133,6 +133,7 @@
     "H271 static review after #4127 found no remaining .is_aligned(), addr, with_addr, is_sorted or Waker::noop calls in src. No source changes, builds or tests.",
     "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",
     "H315 safe-by-default and Stage-0 static audit. Checked production kernel, proof and game code. No changes needed for the six rules. No source edits, compilation or tests.",
-    "H349 static review found no production blaze_own::Vec or `as` casts. The kernel already uses cap::CompactVec and FixedVec."
+    "H349 static review found no production blaze_own::Vec or `as` casts. The kernel already uses cap::CompactVec and FixedVec.",
+    "H405 static audit found no external kernel callers or other legacy containers or direct production panic sites. KernelGraph uses cap::Lists for children and cap::Vec for payload bytes with exclusive ends in NodeColumns. Reserve the hash entry first, roll back bytes and nodes on failure, commit children last and free all buffers through the branded allocator. Added an allocation refusal and retry test, unrun."
   ]
 }

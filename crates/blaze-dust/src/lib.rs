@@ -253,11 +253,14 @@ impl DustMachine {
                     self.progress.capped = true;
                     return true;
                 };
-                child.push_str(cur.path.as_str());
-                if separator {
-                    child.push('/');
+                if child.try_push_str(cur.path.as_str()).is_err()
+                    || (separator && child.try_push('/').is_err())
+                    || child.try_push_str(entry.name).is_err()
+                {
+                    child.drop_with(alloc);
+                    self.progress.capped = true;
+                    return true;
                 }
-                child.push_str(entry.name);
                 if let Err(refused) = self.queue.try_push(QueuedDir { path: child, depth: cur.depth + 1 }) {
                     refused.value.drop_with(alloc);
                     self.progress.capped = true;

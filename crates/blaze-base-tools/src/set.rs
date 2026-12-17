@@ -13,7 +13,7 @@
 use core::fmt;
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 use crate::{
     guard,
@@ -52,6 +52,8 @@ impl<'a> DropWith<Alloc<'a>> for BaseSet<'_> {
 /// Why there is no set to run with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BaseSetError<'t> {
+    /// Collecting the row's programs exhausted storage.
+    Memory(AllocFailure),
     /// The pin file is not of its schema.
     Pins(PinsError<'t>),
     /// The file has no row for the platform.
@@ -66,6 +68,7 @@ impl fmt::Display for BaseSetError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let path = pins::PATH;
         match self {
+            BaseSetError::Memory(why) => write!(f, "collecting programs from {path}: {why}"),
             BaseSetError::Pins(error) => fmt::Display::fmt(error, f),
             BaseSetError::NoRow { platform } => write!(f, "{path} has no base tool set for {platform} (D192)"),
             BaseSetError::NotBuilt { platform } => write!(f, "the base tool set for {platform} is not built yet: {path}"),
@@ -148,12 +151,12 @@ impl fmt::Display for WrongMachine<'_> {
 
 impl core::error::Error for WrongMachine<'_> {}
 
-fn concat(parts: &[&str]) -> String using alloc: Alloc<'_> {
-    let mut out = guard(String::from_str(""), alloc);
+fn concat(parts: &[&str]) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = guard(String::new(), alloc);
     for part in parts {
-        out.push_str(part);
+        out.try_push_str(part)?;
     }
-    LinearGuard::dismiss(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 impl<'t> BaseSet<'t> {
@@ -186,7 +189,7 @@ impl<'t> BaseSet<'t> {
                 return Err(invalid(value, PinsWhy::BadName));
             }
         }
-        let programs = guard(row.programs(), alloc);
+        let programs = guard(row.programs().map_err(BaseSetError::Memory)?, alloc);
         for (&program, &next) in programs.iter().zip(programs.iter().skip(1)) {
             if program == next {
                 return Err(BaseSetError::TwoPrograms { platform, program });
@@ -251,7 +254,7 @@ impl<'t> BaseSet<'t> {
 
     /// The set's folder's name on the toolchain shelf: `base-tools-<digest>`, so two sets never
     /// share one and the name says which bytes are in it.
-    pub fn folder_name(&self) -> String using alloc: Alloc<'_> {
+    pub fn folder_name(&self) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
         concat(&["base-tools-", blaze_hex::encode_array_str(&self.digest.0, &mut [0; 64])])
     }
 
@@ -286,12 +289,12 @@ impl<'s> Program<'s> {
 
     /// Its path as the step's key and records spell it: `/tools/bin/<name>`, the same on every
     /// machine (rule 25).
-    pub fn guest_path(&self) -> String using alloc: Alloc<'_> {
+    pub fn guest_path(&self) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
         concat(&[GUEST_BIN, "/", self.name])
     }
 
     /// Its path on this machine, which the sandbox starts: `<root>/bin/<name>`.
-    pub fn host_path(&self, root: &HostRoot<'_>) -> String using alloc: Alloc<'_> {
+    pub fn host_path(&self, root: &HostRoot<'_>) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
         concat(&[root.path(), "/bin/", self.name])
     }
 }

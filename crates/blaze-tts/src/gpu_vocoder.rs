@@ -646,19 +646,15 @@ pub fn emit_verified_stage_shaders(
 
     let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
-    let msl = match emit_msl(
+    let wgsl = LinearGuard::new(wgsl, |s| s.drop_with(alloc));
+    let msl = emit_msl(
         &module,
         safe.verified(),
         safe.func_idx(),
         emit_opts.with_msl_version(MslTargetVersion::V3_2),
-    ) {
-        Ok(s) => s,
-        Err(_) => {
-            wgsl.free();
-            return Err(TtsError::KernelVerificationFailed { stage: stage.entry_name() });
-        }
-    };
-    Ok(EmittedStageShaders { stage, safety_cert, wgsl, msl })
+    )
+    .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
+    Ok(EmittedStageShaders { stage, safety_cert, wgsl: LinearGuard::dismiss(wgsl), msl })
 }
 
 // =================================================================================================
@@ -797,12 +793,12 @@ impl QuantizedWeightTable {
                         .clamp(-120, 120);
                     let q_i8 = i8::try_from(q_i32).map_err(|_| TtsError::InvalidVocoderConfig)?;
                     let [byte] = q_i8.to_le_bytes();
-                    payload.push(byte);
+                    payload.try_push(byte).map_err(|e| TtsError::Allocation(e.why))?;
                     idx_seq += 1;
                 }
             }
         }
-        tensors.push(TensorDesc {
+        tensors.try_push(TensorDesc {
             name: "conv1d.weight",
             offset_bytes: conv_w_off,
             byte_len: usize_to_u32(conv_w_elems).ok_or(TtsError::InvalidVocoderConfig)?,
@@ -811,17 +807,15 @@ impl QuantizedWeightTable {
             quant: QuantFormat::Int8PerChannel,
             scale: 1.0 / 64.0,
             zero_point: 0,
-        });
+        }).map_err(|e| TtsError::Allocation(e.why))?;
 
         // 2. Conv1D bias: [hidden_channels] (Fp32).
         let conv_b_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         for oc in 0..hid_c {
             let b = 0.02 * cosf(usize_to_f32(oc) * 0.9);
-            for &byte in &b.to_le_bytes() {
-                payload.push(byte);
-            }
+            payload.try_extend_from_slice(&b.to_le_bytes()).map_err(TtsError::Allocation)?;
         }
-        tensors.push(TensorDesc {
+        tensors.try_push(TensorDesc {
             name: "conv1d.bias",
             offset_bytes: conv_b_off,
             byte_len: config.hidden_channels.saturating_mul(4),
@@ -830,17 +824,15 @@ impl QuantizedWeightTable {
             quant: QuantFormat::Fp32,
             scale: 1.0,
             zero_point: 0,
-        });
+        }).map_err(|e| TtsError::Allocation(e.why))?;
 
         // 3. LayerNorm gamma: [hidden_channels] (Fp32).
         let ln_g_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         for oc in 0..hid_c {
             let g = 1.0 + 0.05 * sinf(usize_to_f32(oc));
-            for &byte in &g.to_le_bytes() {
-                payload.push(byte);
-            }
+            payload.try_extend_from_slice(&g.to_le_bytes()).map_err(TtsError::Allocation)?;
         }
-        tensors.push(TensorDesc {
+        tensors.try_push(TensorDesc {
             name: "layernorm.gamma",
             offset_bytes: ln_g_off,
             byte_len: config.hidden_channels.saturating_mul(4),
@@ -849,17 +841,15 @@ impl QuantizedWeightTable {
             quant: QuantFormat::Fp32,
             scale: 1.0,
             zero_point: 0,
-        });
+        }).map_err(|e| TtsError::Allocation(e.why))?;
 
         // 4. LayerNorm beta: [hidden_channels] (Fp32).
         let ln_b_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         for oc in 0..hid_c {
             let beta = 0.01 * cosf(usize_to_f32(oc));
-            for &byte in &beta.to_le_bytes() {
-                payload.push(byte);
-            }
+            payload.try_extend_from_slice(&beta.to_le_bytes()).map_err(TtsError::Allocation)?;
         }
-        tensors.push(TensorDesc {
+        tensors.try_push(TensorDesc {
             name: "layernorm.beta",
             offset_bytes: ln_b_off,
             byte_len: config.hidden_channels.saturating_mul(4),
@@ -868,7 +858,7 @@ impl QuantizedWeightTable {
             quant: QuantFormat::Fp32,
             scale: 1.0,
             zero_point: 0,
-        });
+        }).map_err(|e| TtsError::Allocation(e.why))?;
 
         // Compute deterministic BLAKE3 digest covering config + metadata + payload bytes.
         let mut h = Blake3::new();
@@ -977,7 +967,7 @@ impl QuantizedWeightTable {
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }
-                    out.push(f32_sanitize(val));
+                    out.try_push(f32_sanitize(val)).map_err(|e| TtsError::Allocation(e.why))?;
                 }
             }
             QuantFormat::Int4Group32 => {
@@ -991,7 +981,7 @@ impl QuantizedWeightTable {
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }
-                    out.push(f32_sanitize(val));
+                    out.try_push(f32_sanitize(val)).map_err(|e| TtsError::Allocation(e.why))?;
                 }
             }
             QuantFormat::Fp32 => {
@@ -1001,7 +991,7 @@ impl QuantizedWeightTable {
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }
-                    out.push(f32_sanitize(val));
+                    out.try_push(f32_sanitize(val)).map_err(|e| TtsError::Allocation(e.why))?;
                 }
             }
         }
@@ -1790,21 +1780,19 @@ pub fn extract_acoustic_features(
     }
     let mut feats = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
     feats.try_reserve_exact(frames.len() * VOCODER_IN_CHANNELS).map_err(TtsError::Allocation)?;
-    let mut f0s = CompactVec::try_with_capacity(frames.len()).map_err(TtsError::Allocation)?;
+    let f0s = CompactVec::try_with_capacity(frames.len()).map_err(TtsError::Allocation)?;
+    let mut f0s = LinearGuard::new(f0s, |v| v.drop_with(alloc));
     for frame in frames {
         let frame = frame.bounded();
         let t = formant_target(frame.phoneme).at_progress(frame.progress);
-        feats.push(t.f1_hz / 1000.0);
-        feats.push(t.f2_hz / 2500.0);
-        feats.push(t.f3_hz / 3500.0);
-        feats.push(f32_sanitize(frame.f0_hz / 300.0));
-        feats.push(frame.energy);
-        feats.push(t.voicing);
-        feats.push(t.aspiration);
-        feats.push(t.frication);
-        f0s.push(frame.f0_hz);
+        let features: [f32; VOCODER_IN_CHANNELS] = [
+            t.f1_hz / 1000.0, t.f2_hz / 2500.0, t.f3_hz / 3500.0,
+            f32_sanitize(frame.f0_hz / 300.0), frame.energy, t.voicing, t.aspiration, t.frication,
+        ];
+        feats.try_extend_from_slice(&features).map_err(TtsError::Allocation)?;
+        f0s.try_push(frame.f0_hz).map_err(|e| TtsError::Allocation(e.why))?;
     }
-    Ok((LinearGuard::dismiss(feats), f0s))
+    Ok((LinearGuard::dismiss(feats), LinearGuard::dismiss(f0s)))
 }
 
 /// Projects hidden vocoder activations `[seq_len, hidden_channels]` into harmonic amplitudes,
@@ -1825,23 +1813,24 @@ fn project_vocoder_heads(
     let mut log_mag = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
     harm_amps.try_reserve_exact(layout.harmonic_len).map_err(TtsError::Allocation)?;
     log_mag.try_reserve_exact(layout.spectral_len).map_err(TtsError::Allocation)?;
-    let mut phase = CompactVec::try_with_capacity(layout.spectral_len).map_err(TtsError::Allocation)?;
+    let phase = CompactVec::try_with_capacity(layout.spectral_len).map_err(TtsError::Allocation)?;
+    let mut phase = LinearGuard::new(phase, |v| v.drop_with(alloc));
 
     for row in hidden.chunks_exact(hid_c) {
         for &v in row.iter().cycle().take(nh) {
             let amp = f32_clamp(0.5 + 0.45 * tanh_f32(v), 0.0, 1.0);
-            harm_amps.push(amp);
+            harm_amps.try_push(amp).map_err(|e| TtsError::Allocation(e.why))?;
         }
         let pairs = row.iter().cycle().zip(row.iter().cycle().skip(3));
         for (k, (&v0, &v1)) in pairs.take(n_bins).enumerate() {
             let rolloff = -0.14 * usize_to_f32(k);
             let lm = f32_clamp(-1.8 + 0.85 * tanh_f32(v0) + rolloff, -6.0, 0.5);
             let ph = PI_F32 * tanh_f32(v1 * 0.75);
-            log_mag.push(lm);
-            phase.push(ph);
+            log_mag.try_push(lm).map_err(|e| TtsError::Allocation(e.why))?;
+            phase.try_push(ph).map_err(|e| TtsError::Allocation(e.why))?;
         }
     }
-    Ok((LinearGuard::dismiss(harm_amps), LinearGuard::dismiss(log_mag), phase))
+    Ok((LinearGuard::dismiss(harm_amps), LinearGuard::dismiss(log_mag), LinearGuard::dismiss(phase)))
 }
 
 const fn dispatch_grid(n: u32, workgroup_size: [u32; 3]) -> [u32; 3] {

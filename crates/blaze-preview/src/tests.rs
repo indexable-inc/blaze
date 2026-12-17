@@ -259,11 +259,59 @@ fn previews_github_alerts_and_task_checkboxes() {
 fn shell_hash_mid_word_is_not_comment() {
     let sh = "nix run github:indexable-inc/blaze#life # actual comment\n";
     let alloc = blaze_own::testing::heap().alloc();
-    let raw = with alloc = alloc { crate::highlight_code(sh, "Shell", 8) };
+    let result = with alloc = alloc { crate::highlight_code(sh, "Shell", 8) };
+    let raw = match result {
+        Ok(lines) => lines,
+        Err(prefix) => {
+            prefix.value.drop_with_alloc_elems(alloc);
+            panic!("highlighting failed: {:?}", prefix.why);
+        }
+    };
     let lines = LinearGuard::new(raw, |lines| lines.drop_with_alloc_elems(alloc));
     assert_eq!(lines.len(), 1);
     assert!(!lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("#life")));
     assert!(lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("# actual comment")));
+}
+
+#[test]
+fn fence_allocation_failure_keeps_only_complete_blocks() {
+    let source = "<!--intro-->```rust\nlet x = 1;\nlet y = 2;\n```\n```go\nfunc main() {}\n```";
+    blaze_own::testing::every_failure(&blaze_own::testing::TestHeap, |allocator| {
+        let erased = blaze_own::Erased::new(allocator);
+        let alloc = erased.handle();
+        let result = with alloc = alloc { crate::parse_markdown(source, 8) };
+        let (blocks, outcome) = match result {
+            Ok(blocks) => (blocks, Ok(())),
+            Err(prefix) => (prefix.value, Err(prefix.why)),
+        };
+        let blocks = LinearGuard::new(blocks, |v| v.drop_with_alloc_elems(alloc));
+        if outcome.is_ok() {
+            assert_eq!(blocks.len(), 2);
+        } else {
+            assert!(blocks.len() < 2);
+        }
+        if let Some(first) = blocks.first() {
+            assert!(matches!(first, MdBlock::CodeFence { lines, .. } if lines.len() == 2));
+        }
+        outcome
+    }).expect("all fence allocation failures must release partial output");
+}
+
+#[test]
+fn table_allocation_failures_release_rows_and_cells() {
+    let csv = b"key,value\nname,example\nlocale,en\n";
+    blaze_own::testing::every_failure(&blaze_own::testing::TestHeap, |allocator| {
+        let erased = blaze_own::Erased::new(allocator);
+        let alloc = erased.handle();
+        let sniff = blaze_sniff::sniff_file("example.csv", csv);
+        let size = u64::try_from(csv.len()).expect("fixture length");
+        let result = with alloc = alloc {
+            crate::try_build_preview(sniff, csv, size, PreviewLimits::SHIPPED)
+        };
+        let doc = LinearGuard::new(result?, |doc| doc.drop_with(alloc));
+        assert!(matches!(&doc.body, PreviewBody::Table(table) if table.rows.len() == 2));
+        Ok::<(), blaze_own::AllocFailure>(())
+    }).expect("refused CSV allocation");
 }
 
 #[test]
@@ -272,7 +320,8 @@ fn unmatched_openers_preserve_text_and_allow_other_inline_styles() {
     for opener in ["[", "[x](", "<a>", "<a ", "<B>", "<code>"] {
         let prefix = opener.repeat(4096);
         let text = std::format!("{prefix}<strong>λ</strong>");
-        let raw = with alloc = heap { crate::markdown::parse_inline(&text) };
+        let result = with alloc = heap { crate::markdown::parse_inline(&text) };
+        let raw = result.expect("inline text allocation");
         let spans = LinearGuard::new(raw, |spans| spans.drop_with_alloc_elems(heap));
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].text.as_str(), prefix.as_str());

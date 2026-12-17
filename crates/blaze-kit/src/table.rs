@@ -40,7 +40,7 @@ use core::{
     any::type_name,
     fmt,
     marker::PhantomData,
-    ops::{Index, IndexMut},
+    ops::Index,
     slice,
 };
 
@@ -183,18 +183,6 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
         }
     }
 
-    /// As [`Table::at`], mutably.
-    #[inline]
-    #[track_caller]
-    pub fn at_mut(&mut self, id: I) -> &mut T {
-        let len = self.values.len();
-        let at = id.index();
-        match self.values.get_mut(at) {
-            Some(value) => value,
-            None => out_of_range(type_name::<Self>(), at, len),
-        }
-    }
-
     /// The last entry out, or `None` when empty. Its id is free again: the next push reuses it.
     pub fn pop(&mut self) -> Option<T> {
         self.values.pop()
@@ -251,14 +239,6 @@ impl<I: Id, T, A: Allocator> Index<I> for Table<I, T, A> {
     #[track_caller]
     fn index(&self, id: I) -> &T {
         self.at(id)
-    }
-}
-
-impl<I: Id, T, A: Allocator> IndexMut<I> for Table<I, T, A> {
-    #[inline]
-    #[track_caller]
-    fn index_mut(&mut self, id: I) -> &mut T {
-        self.at_mut(id)
     }
 }
 
@@ -367,9 +347,9 @@ pub struct TableSet<I: Id, A: Allocator> {
 }
 
 // Keep the id brand out of drop checking. Only the integer buffer needs cleanup.
-struct TableWords<A: Allocator> {
-    words: cap::Vec<u64>,
-    alloc: A,
+pub(crate) struct TableWords<A: Allocator> {
+    pub(crate) words: cap::Vec<u64>,
+    pub(crate) alloc: A,
 }
 
 impl<A: Allocator> Drop for TableWords<A> {

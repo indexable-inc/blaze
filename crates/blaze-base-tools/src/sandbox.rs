@@ -24,7 +24,7 @@
 use core::fmt;
 
 use blaze_own::cap::String;
-use blaze_own::{Alloc, FixedString, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, FixedString, LinearGuard};
 
 use crate::{guard, pins::Answers};
 
@@ -62,12 +62,12 @@ const DEVELOPER_WORDS: [&str; 2] = ["Xcode", "CommandLineTools"];
 
 /// Whether `path` is `folder` or under it.
 fn within(path: &str, folder: &str) -> bool {
-    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    path.strip_prefix(folder).map_or(false, |rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether `path` is a folder above `below` (`/a` above `/a/b`).
 fn above(path: &str, below: &str) -> bool {
-    path == "/" || below.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
+    path == "/" || below.strip_prefix(path).map_or(false, |rest| rest.starts_with('/'))
 }
 
 /// Whether `path` is one of the machine's tool folders or under one, or names Apple's
@@ -79,12 +79,12 @@ fn os_tool_path(path: &str) -> bool {
 
 // The host volume may be case-insensitive. Fold only for denials, never grants.
 fn protected_tree(path: &str, folder: &str) -> bool {
-    path.get(..folder.len()).is_some_and(|head| head.eq_ignore_ascii_case(folder))
+    path.get(..folder.len()).map_or(false, |head| head.eq_ignore_ascii_case(folder))
         && matches!(path.as_bytes().get(folder.len()), None | Some(b'/'))
 }
 
 fn canonical(path: &str) -> bool {
-    path.strip_prefix('/').is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+    path.strip_prefix('/').map_or(false, |rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
 }
 
 /// The set's folder on this machine: its real path (Seatbelt matches real paths), absolute,
@@ -164,14 +164,11 @@ pub fn step_env(epoch: SourceDateEpoch) -> [(&'static str, FixedString<20>); 4] 
     [("LC_ALL", text("C")), ("PATH", text(GUEST_BIN)), ("SOURCE_DATE_EPOCH", seconds), ("TZ", text("UTC"))]
 }
 
-fn line(out: &mut String, op: &str, filter: &str, path: &str) using alloc: Alloc<'_> {
-    out.push_str("(allow ");
-    out.push_str(op);
-    out.push_str(" (");
-    out.push_str(filter);
-    out.push_str(" \"");
-    out.push_str(path);
-    out.push_str("\"))\n");
+fn line(out: &mut String, op: &str, filter: &str, path: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    for part in ["(allow ", op, " (", filter, " \"", path, "\"))\n"] {
+        out.try_push_str(part)?;
+    }
+    Ok(())
 }
 
 /// The Seatbelt lines that let a step start and read the set at `root`, in bstd's hermetic
@@ -180,17 +177,17 @@ fn line(out: &mut String, op: &str, filter: &str, path: &str) using alloc: Alloc
 /// set's folder (the programs, clang's resource headers, perl's and python's libraries, the
 /// answers), and the metadata of each folder above it (a path's resolution stats each one).
 /// Nothing under `/bin`, `/usr/bin` or a developer-tools folder: [`HostRoot`] cannot be one.
-pub fn profile_lines(root: &HostRoot<'_>) -> String using alloc: Alloc<'_> {
+pub fn profile_lines(root: &HostRoot<'_>) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
     let path = root.path;
-    let mut out = guard(String::from_str(""), alloc);
-    line(&mut out, "process-exec", "subpath", path);
-    line(&mut out, "file-read*", "subpath", path);
+    let mut out = guard(String::new(), alloc);
+    line(&mut out, "process-exec", "subpath", path)?;
+    line(&mut out, "file-read*", "subpath", path)?;
     for (at, _) in path.match_indices('/').filter(|(at, _)| *at > 0) {
         if let Some(parent) = path.get(..at) {
-            line(&mut out, "file-read-metadata", "literal", parent);
+            line(&mut out, "file-read-metadata", "literal", parent)?;
         }
     }
-    LinearGuard::dismiss(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// The folders a profile may name although they hold the machine's tools: the set's own, and
@@ -231,8 +228,8 @@ impl core::error::Error for OsToolGrant<'_> {}
 pub fn os_tool_in_profile<'p>(profile: &'p str, allows: ProfileAllows<'_>) -> Result<(), OsToolGrant<'p>> {
     let set = allows.set_root.path;
     let sdk_root = allows.sdk_root.filter(|sdk| canonical(sdk) && !OS_TOOL_FOLDERS.iter().any(|folder| protected_tree(folder, sdk)));
-    let inside = |path: &str| within(path, set) || sdk_root.is_some_and(|sdk| within(path, sdk));
-    let over = |path: &str| above(path, set) || sdk_root.is_some_and(|sdk| above(path, sdk));
+    let inside = |path: &str| within(path, set) || sdk_root.map_or(false, |sdk| within(path, sdk));
+    let over = |path: &str| above(path, set) || sdk_root.map_or(false, |sdk| above(path, sdk));
     for (at, text) in profile.lines().enumerate() {
         let mut metadata = text.trim_start().starts_with("(allow file-read-metadata (literal ");
         // Each quoted string is an odd piece of the line split at its quotes; the word before
@@ -255,16 +252,19 @@ pub fn os_tool_in_profile<'p>(profile: &'p str, allows: ProfileAllows<'_>) -> Re
     Ok(())
 }
 
-/// An empty, overlong, space-terminated or non-printable answer.
+/// An invalid answer or a failure writing the answers file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct BadAnswer<'t> {
-    pub key: &'static str,
-    pub value: &'t str,
+pub enum BadAnswer<'t> {
+    Invalid { key: &'static str, value: &'t str },
+    Memory(AllocFailure),
 }
 
 impl fmt::Display for BadAnswer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the answer {} = {:?} must be 1..={} printable ASCII bytes without trailing spaces (D192)", self.key, self.value, crate::pins::MOST_NAME)
+        match self {
+            Self::Invalid { key, value } => write!(f, "the answer {key} = {value:?} must be 1..={} printable ASCII bytes without trailing spaces (D192)", crate::pins::MOST_NAME),
+            Self::Memory(why) => write!(f, "writing {ANSWERS_MEMBER}: {why}"),
+        }
     }
 }
 
@@ -291,15 +291,14 @@ impl<'t> Answers<'t> {
 /// from the pins file. An answer the file cannot hold is refused (the pins reader refuses it
 /// first; a hand-made [`Answers`] meets it here).
 pub fn answers_file<'t>(answers: &Answers<'t>) -> Result<String, BadAnswer<'t>> using alloc: Alloc<'_> {
-    let mut out = guard(String::from_str(""), alloc);
+    let mut out = guard(String::new(), alloc);
     for (key, value) in answers.lines() {
         if !crate::pins::answer_ok(value) {
-            return Err(BadAnswer { key, value });
+            return Err(BadAnswer::Invalid { key, value });
         }
-        out.push_str(key);
-        out.push('=');
-        out.push_str(value);
-        out.push('\n');
+        for part in [key, "=", value, "\n"] {
+            out.try_push_str(part).map_err(BadAnswer::Memory)?;
+        }
     }
     Ok(LinearGuard::dismiss(out))
 }

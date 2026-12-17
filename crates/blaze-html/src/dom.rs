@@ -3,7 +3,7 @@
 //! `<picture>` source selection.
 
 use blaze_own::cap::{BrandedVec, String, Vec};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::entities::decode_entities;
 use crate::tokenizer::{Token, Tokenizer};
@@ -367,12 +367,11 @@ pub struct Node {
     pub kind: NodeKind,
 }
 
-/// Resolved media target from `<picture>` or `<img>`.
-#[derive(PartialEq, Eq)]
-#[blaze::linear]
-pub struct PictureChoice {
-    pub src: String,
-    pub alt: String,
+/// Media attributes borrowed from the selected `<picture>` or `<img>`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PictureChoice<'doc> {
+    pub src: &'doc str,
+    pub alt: &'doc str,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -404,13 +403,6 @@ impl<'a> DropWith<Alloc<'a>> for NodeKind {
 impl<'a> DropWith<Alloc<'a>> for Node {
     fn drop_with(self, alloc: Alloc<'a>) {
         self.kind.drop_with(alloc);
-    }
-}
-
-impl<'a> DropWith<Alloc<'a>> for PictureChoice {
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.src.drop_with(alloc);
-        self.alt.drop_with(alloc);
     }
 }
 
@@ -514,7 +506,7 @@ impl Document {
 
     /// Resolve a `<picture>` element for `scheme`, selecting a matching `<source media="..." srcset="...">`
     /// over the fallback `<img>` child while preserving `alt`, `width`, and `height`.
-    pub fn resolve_picture(&self, picture_id: NodeId, scheme: ColorScheme) -> Option<PictureChoice> using alloc: Alloc<'_> {
+    pub fn resolve_picture(&self, picture_id: NodeId, scheme: ColorScheme) -> Option<PictureChoice<'_>> {
         let mut matched_src: Option<&str> = None;
         let mut fallback_img: Option<NodeId> = None;
 
@@ -543,16 +535,11 @@ impl Document {
         let alt = img_id.and_then(|id| self.attr(id, "alt")).unwrap_or("");
         let width = img_id.and_then(|id| self.attr(id, "width")).and_then(parse_px_dim);
         let height = img_id.and_then(|id| self.attr(id, "height")).and_then(parse_px_dim);
-        Some(PictureChoice {
-            src: String::from_str(src),
-            alt: String::from_str(alt),
-            width,
-            height,
-        })
+        Some(PictureChoice { src, alt, width, height })
     }
 
     /// Resolve a standalone `<img>` element into [`PictureChoice`].
-    pub fn resolve_img(&self, img_id: NodeId) -> Option<PictureChoice> using alloc: Alloc<'_> {
+    pub fn resolve_img(&self, img_id: NodeId) -> Option<PictureChoice<'_>> {
         let src = self.attr(img_id, "src")
             .filter(|url| crate::href::safe_href(url) == *url)
             .unwrap_or("");
@@ -561,27 +548,27 @@ impl Document {
             return None;
         }
         Some(PictureChoice {
-            src: String::from_str(src),
-            alt: String::from_str(alt),
+            src,
+            alt,
             width: self.attr(img_id, "width").and_then(parse_px_dim),
             height: self.attr(img_id, "height").and_then(parse_px_dim),
         })
     }
 
-    fn append_node(&mut self, parent: NodeId, #[blaze::consumes] kind: NodeKind) -> Option<NodeId> using alloc: Alloc<'_> {
+    fn append_node(&mut self, parent: NodeId, #[blaze::consumes] kind: NodeKind) -> Result<Option<NodeId>, AllocFailure> using alloc: Alloc<'_> {
         let Ok(next_idx) = u32::try_from(self.nodes.len()) else {
             kind.drop_with(alloc);
             self.truncated = true;
-            return None;
+            return Ok(None);
         };
         let new_id = NodeId(next_idx);
-        self.nodes.push(Node {
+        crate::push_owned(&mut self.nodes, Node {
             parent: Some(parent),
             first_child: None,
             last_child: None,
             next_sibling: None,
             kind,
-        });
+        })?;
         let prev_last = self.nodes.get(parent.index()).and_then(|p| p.last_child);
         if let Some(prev_id) = prev_last {
             if let Some(prev) = self.nodes.get_mut_at(prev_id.index()) {
@@ -594,12 +581,12 @@ impl Document {
             p.first_child = Some(new_id);
             p.last_child = Some(new_id);
         }
-        Some(new_id)
+        Ok(Some(new_id))
     }
 }
 
 /// Parse an HTML5 document or fragment into an arena [`Document`] using `alloc`.
-pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<'_> {
+pub fn parse_html(src: &str, limits: HtmlLimits) -> Result<Document, AllocFailure> using alloc: Alloc<'_> {
     BrandedAlloc::scope(alloc, |cx| parse_html_scoped(src, limits, cx))
 }
 
@@ -607,24 +594,24 @@ fn parse_html_scoped(
     src: &str,
     limits: HtmlLimits,
     cx: &BrandedAlloc<'_, Alloc<'_>>,
-) -> Document using alloc: Alloc<'_> {
-    let mut nodes = Vec::new();
+) -> Result<Document, AllocFailure> using alloc: Alloc<'_> {
+    let doc = Document { nodes: Vec::new(), attrs: Vec::new(), truncated: limits.max_nodes == 0 };
     if limits.max_nodes == 0 {
-        return Document { nodes, attrs: Vec::new(), truncated: true };
+        return Ok(doc);
     }
-    nodes.push(Node {
+    let mut doc = LinearGuard::new(doc, |d| d.drop_with(alloc));
+    crate::push_owned(&mut doc.nodes, Node {
         parent: None,
         first_child: None,
         last_child: None,
         next_sibling: None,
         kind: NodeKind::Document,
-    });
-    let mut doc = Document { nodes, attrs: Vec::new(), truncated: false };
+    })?;
     let mut open = LinearGuard::new(BrandedVec::<(NodeId, Tag)>::new(), |v| v.free(cx));
-    open.push(cx, (NodeId::ROOT, Tag::Html));
+    open.try_push(cx, (NodeId::ROOT, Tag::Html)).map_err(|e| e.why)?;
 
     let mut tok = Tokenizer::new(src);
-    while let Some(token) = tok.next_token(limits.max_attrs_per_tag) {
+    while let Some(token) = tok.try_next_token(limits.max_attrs_per_tag)? {
         if doc.nodes.len() >= limits.max_nodes {
             token.drop_with(alloc);
             doc.truncated = true;
@@ -638,12 +625,12 @@ fn parse_html_scoped(
                 }
                 // Script and style are raw text. Title and textarea still decode references.
                 let decoded = if matches!(open.last(), Some(&(_, Tag::Script | Tag::Style))) {
-                    String::from_str(raw)
+                    String::try_from_str(raw)?
                 } else {
-                    decode_entities(raw)
+                    decode_entities(raw)?
                 };
                 let parent = open.last().map_or(NodeId::ROOT, |&(id, _)| id);
-                if doc.append_node(parent, NodeKind::Text(decoded)).is_none() {
+                if doc.append_node(parent, NodeKind::Text(decoded))?.is_none() {
                     break;
                 }
             }
@@ -665,32 +652,30 @@ fn parse_html_scoped(
                     doc.truncated = true;
                     break;
                 }
-                let attr_start = u32::try_from(doc.attrs.len()).unwrap_or(u32::MAX);
-                let mut attr_count: u32 = 0;
+                let attrs = LinearGuard::new(attrs, |v| v.drop_with(alloc));
+                let (Ok(attr_start), Ok(attr_count)) = (u32::try_from(doc.attrs.len()), u32::try_from(attrs.len())) else {
+                    doc.truncated = true;
+                    break;
+                };
                 for raw_attr in attrs.iter() {
-                    let mut lname = String::with_capacity(raw_attr.name.len().min(4096));
-                    for ch in raw_attr.name.chars() {
-                        lname.push(ch.to_ascii_lowercase());
-                    }
-                    let val = decode_entities(raw_attr.value);
-                    doc.attrs.push(Attr { name: lname, value: val });
-                    attr_count = attr_count.saturating_add(1);
+                    let mut lname = LinearGuard::new(String::try_from_str(raw_attr.name)?, |s| s.drop_with(alloc));
+                    lname.as_mut_str().make_ascii_lowercase();
+                    let val = decode_entities(raw_attr.value)?;
+                    crate::push_owned(&mut doc.attrs, Attr { name: LinearGuard::dismiss(lname), value: val })?;
                 }
-                attrs.drop_with(alloc);
-                let mut tag_name = String::with_capacity(name.len().min(4096));
-                for ch in name.chars() {
-                    tag_name.push(ch.to_ascii_lowercase());
-                }
+                drop(attrs);
+                let mut tag_name = String::try_from_str(name)?;
+                tag_name.as_mut_str().make_ascii_lowercase();
 
                 let parent = open.last().map_or(NodeId::ROOT, |&(id, _)| id);
                 let Some(new_id) = doc.append_node(
                     parent,
                     NodeKind::Element { tag, tag_name, attr_start, attr_len: attr_count },
-                ) else {
+                )? else {
                     break;
                 };
                 if opens {
-                    open.push(cx, (new_id, tag));
+                    open.try_push(cx, (new_id, tag)).map_err(|e| e.why)?;
                 }
             }
             Token::EndTag { name } => {
@@ -727,7 +712,7 @@ fn parse_html_scoped(
     }
 
     drop(open);
-    doc
+    Ok(LinearGuard::dismiss(doc))
 }
 
 fn apply_implicit_closes(open: &mut BrandedVec<'_, (NodeId, Tag)>, incoming: Tag) {

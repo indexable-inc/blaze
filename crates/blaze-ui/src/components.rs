@@ -11,7 +11,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{Entity, Relation, World};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString, cap::Vec};
 
 use crate::error::UiError;
 use crate::shaders::{GlyphInst, RectInst};
@@ -229,9 +229,25 @@ pub struct ShapedGlyph {
 /// Pre-shaped vector text run stored directly as an ECS component (measured by `LayoutEngine` and
 /// rendered by the Rust GPU Slug fragment shader).
 pub struct ShapedText<A: Allocator + Copy> {
-    pub glyphs: OwnVec<ShapedGlyph, A>,
+    pub(crate) alloc: A,
+    pub(crate) glyphs: Vec<ShapedGlyph>,
     pub size: f32,
     pub adv_em: f32,
+}
+
+impl<A: Allocator + Copy> Drop for ShapedText<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.glyphs.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + Copy> ShapedText<A> {
+    pub fn glyphs(&self) -> &[ShapedGlyph] {
+        self.glyphs.as_slice()
+    }
 }
 
 /// Boolean toggle / checkbox state component.
@@ -326,21 +342,55 @@ pub struct TreeRowState {
 /// sparklines) to stream directly into the same WebGPU SDF/glyph draw calls with the owning
 /// entity's rounded GPU clip rect automatically applied!
 pub struct CanvasBatch<A: Allocator + Copy> {
+    alloc: A,
     /// Local-space (relative to entity's `content_rect` top-left) or screen-space SDF primitives.
-    pub rects: OwnVec<RectInst, A>,
+    rects: Vec<RectInst>,
     /// Local-space or screen-space glyphs.
-    pub glyphs: OwnVec<GlyphInst, A>,
+    glyphs: Vec<GlyphInst>,
     /// When `true`, coordinates in `rects` / `glyphs` are translated by `content_rect.xy`.
     pub local_space: bool,
+}
+
+impl<A: Allocator + Copy> Drop for CanvasBatch<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.rects.clear_and_free();
+            self.glyphs.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + Copy> CanvasBatch<A> {
+    pub fn rects(&self) -> &[RectInst] {
+        self.rects.as_slice()
+    }
+
+    pub fn glyphs(&self) -> &[GlyphInst] {
+        self.glyphs.as_slice()
+    }
 }
 
 impl<A: Allocator + Copy> CanvasBatch<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
-            rects: OwnVec::new_in(alloc),
-            glyphs: OwnVec::new_in(alloc),
+            alloc,
+            rects: Vec::new(),
+            glyphs: Vec::new(),
             local_space: true,
         }
+    }
+
+    pub fn replace(&mut self, rects: &[RectInst], glyphs: &[GlyphInst]) -> Result<(), UiError> {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.rects.try_reserve(rects.len().saturating_sub(self.rects.len()))?;
+            self.glyphs.try_reserve(glyphs.len().saturating_sub(self.glyphs.len()))?;
+            self.clear();
+            self.rects.try_extend_from_slice(rects)?;
+            self.glyphs.try_extend_from_slice(glyphs)?;
+        }
+        Ok(())
     }
 
     pub fn clear(&mut self) {

@@ -9,7 +9,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString, cap::Vec};
 use gpu::prelude::{UVec4, Vec4, uvec4, vec4};
 
 use crate::components::{
@@ -185,7 +185,7 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
     /// HarfBuzz-shaped vector text entity (`ShapedText<A>`) measured accurately in em units.
     pub fn shaped_text(
         &mut self,
-        glyphs: OwnVec<ShapedGlyph, A>,
+        glyphs: &[ShapedGlyph],
         size: f32,
         adv_em: f32,
     ) -> Result<ViewNode<'_, 'a>, UiError>
@@ -196,8 +196,11 @@ impl<'w, 'a, A: Allocator + Copy + 'static> ViewScope<'w, 'a, A> {
             return Err(UiError::CapacityExceeded);
         }
         let w = advance.max(0.0);
+        let storage = Erased::new(self.alloc);
+        let glyphs = with alloc = storage.handle() { Vec::try_from_slice(glyphs) }?;
+        let shaped = ShapedText { alloc: self.alloc, glyphs, size, adv_em };
         let ent = self.spawn_entity(LayoutStyle::default(), WidgetKind::Label)?;
-        self.world.set(ent, ShapedText { glyphs, size, adv_em })?;
+        self.world.set(ent, shaped)?;
         self.world.set_copy(ent, IntrinsicSize(Vec2::new(w, h)))?;
         Ok(ViewNode { world: self.world, entity: ent })
     }
@@ -413,12 +416,15 @@ fn slug_quad(meta: SlugGlyphMeta, x: f32, baseline: f32, size: f32, color: Rgba)
 /// (`ComputedRect` + `PaintStyle` + `ShapedText<A>` / `LabelText<A>` + `TextStyle`).
 ///
 /// Returns the total number of Slug vector glyphs emitted.
+/// Pass the allocator that owns `insts` for growth and use it for teardown.
 pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
     world: &World<'_>,
     paint_order: &[Entity],
     table: &SlugFontTable<A>,
-    insts: &mut OwnVec<SiteInst, A>,
+    insts: &mut Vec<SiteInst>,
+    alloc: A,
 ) -> Result<u32, UiError> {
+    let storage = Erased::new(alloc);
     let mut glyph_count: u32 = 0;
 
     for &ent in paint_order {
@@ -440,8 +446,8 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
             }
             let rad = paint.radius.min(r.w * 0.5).min(r.h * 0.5);
             if !paint.bg.is_transparent() {
-                insts
-                    .try_push(SiteInst {
+                with alloc = storage.handle() {
+                    insts.try_push(SiteInst {
                         rect: vec4(r.x, r.y, r.w, r.h),
                         a: vec4(rad, rad, rad, rad),
                         color: gpu_vec4(paint.bg.0),
@@ -449,11 +455,11 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                         band_tf: ZERO_V4,
                         gdata: ZERO_U4,
                     })
-                    .map_err(|e| UiError::Alloc(e.why))?;
+                }.map_err(|e| UiError::Alloc(e.why))?;
             }
             if paint.border_width > 0.0 && !paint.border.is_transparent() {
-                insts
-                    .try_push(SiteInst {
+                with alloc = storage.handle() {
+                    insts.try_push(SiteInst {
                         rect: vec4(r.x, r.y, r.w, r.h),
                         a: vec4(rad, rad, rad, rad),
                         color: gpu_vec4(paint.border.0),
@@ -461,7 +467,7 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                         band_tf: ZERO_V4,
                         gdata: ZERO_U4,
                     })
-                    .map_err(|e| UiError::Alloc(e.why))?;
+                }.map_err(|e| UiError::Alloc(e.why))?;
             }
         }
 
@@ -483,7 +489,7 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                 if !gx.is_finite() || g.color.0.iter().any(|v| !v.is_finite()) {
                     return Err(UiError::InvalidEntity(ent));
                 }
-                insts.try_push(slug_quad(meta, gx, baseline_y, size, g.color)?)
+                with alloc = storage.handle() { insts.try_push(slug_quad(meta, gx, baseline_y, size, g.color)?) }
                     .map_err(|e| UiError::Alloc(e.why))?;
                 glyph_count = glyph_count.saturating_add(1);
             }
@@ -508,7 +514,7 @@ pub fn extract_slug_insts<A: Allocator + Copy + 'static>(
                 if let Some(glyph) = meta {
                     if glyph.drawable {
                         let x = cr.content_rect.x + offset;
-                        insts.try_push(slug_quad(glyph, x, baseline_y, size, ts.color)?)
+                        with alloc = storage.handle() { insts.try_push(slug_quad(glyph, x, baseline_y, size, ts.color)?) }
                             .map_err(|e| UiError::Alloc(e.why))?;
                         glyph_count = glyph_count.saturating_add(1);
                     }
