@@ -2299,7 +2299,7 @@ fn preflight_entry_wire_bytes(
         if len == 0 {
             return 0;
         }
-        let parts = len.div_ceil(part_limit);
+        let parts = 1 + (len - 1) / part_limit;
         len.saturating_add(parts.saturating_mul(BYTES_PART_OVERHEAD))
     };
 

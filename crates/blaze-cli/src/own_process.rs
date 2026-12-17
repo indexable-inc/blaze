@@ -74,6 +74,7 @@ use blaze_launch::wire::tier_up::{
 use blaze_launch::wire::{LONGEST_FRAME, List, RecordId, split};
 use blaze_mem::Arena;
 use blaze_own::cap::{Soa, Vec as CapVec};
+use blaze_own::pod;
 use blaze_own::{
     Alloc, BrandedAlloc, DropWith, LinearGuard, SharedAlloc, Vec,
 };
@@ -333,7 +334,7 @@ fn hydrate_fleet_pgo<D: Driver>(
     let mut records = with alloc = alloc { Scratch::new() };
     let verified = (|| {
         // Header followed by one BPG3 payload and up to 4096 pointer/address/payload rows.
-        let header = bytes.first_chunk::<48>().ok_or("fleet snapshot header is truncated")?;
+        let header = bytes.get(..48).ok_or("fleet snapshot header is truncated")?;
         if &header[..8] != b"BZFLPG02" || bytes.len() > (16 << 20) {
             return Err("fleet snapshot magic or length is invalid");
         }
@@ -350,7 +351,7 @@ fn hydrate_fleet_pgo<D: Driver>(
         crate::pgo_store::verify_pgo_record(pgo_rec, pgo, alloc).map_err(|_| "fleet BPG3 record failed verification")?;
         let mut previous = None;
         for _ in 0..count {
-            let row = rest.first_chunk::<68>().ok_or("fleet code record header is truncated")?;
+            let row = rest.get(..68).ok_or("fleet code record header is truncated")?;
             let ptr = CasKey(ContentId(row[..32].try_into().map_err(|_| "invalid fleet field")?));
             let rec = CasKey(ContentId(row[32..64].try_into().map_err(|_| "invalid fleet field")?));
             let len = usize::try_from(u32::from_le_bytes(row[64..68].try_into().map_err(|_| "invalid fleet field")?))
@@ -1139,7 +1140,7 @@ impl LaunchHint {
             Err(why) => return Err(store(why)),
         };
         let Some(held) = lent.get(&rec).map_err(store)? else { return Ok(None) };
-        let ([name, verified], []) = held.bytes.as_chunks::<32>() else {
+        let Ok([name, verified]) = pod::from_bytes::<[[u8; 32]; 2]>(held.bytes) else {
             return Err(OwnError::WarmPlan("invalid previous descriptor hint length"));
         };
         if ContentId::of(Self::RECORD, held.bytes) != rec.0 {
@@ -1150,7 +1151,7 @@ impl LaunchHint {
 
     fn save<D: Driver>(self, lent: &Lent<D, StoreAlloc>, ptr: CasKey) -> Result<(), LentError> {
         let ids = [self.name.id().0, self.verified.0];
-        let bytes = ids.as_flattened();
+        let bytes = pod::bytes_of_slice(&ids);
         let rec = CasKey(ContentId::of(Self::RECORD, bytes));
         let tag = ReservedTag::Drive.tag();
         lent.put(&rec, Namespace::LOCAL, tag, bytes)?;
@@ -1199,8 +1200,8 @@ impl DemandHint {
                 return None;
             }
         };
-        let (symbols, tail) = bytes.as_chunks::<32>();
-        if !tail.is_empty() || symbols.is_empty() || symbols.len() > run_parent::DEMAND_LIMIT
+        let Ok(symbols) = pod::cast_slice::<u8, [u8; 32]>(bytes) else { return None };
+        if symbols.is_empty() || symbols.len() > run_parent::DEMAND_LIMIT
             || ContentId::of(Self::RECORD, bytes) != rec.0
         {
             return None;
@@ -1212,7 +1213,7 @@ impl DemandHint {
         if symbols.is_empty() || symbols.len() > run_parent::DEMAND_LIMIT {
             return None;
         }
-        let bytes = symbols.as_flattened();
+        let bytes = pod::bytes_of_slice(symbols);
         let rec = CasKey(ContentId::of(Self::RECORD, bytes));
         let tag = ReservedTag::Drive.tag();
         if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, bytes) {
@@ -1257,7 +1258,9 @@ fn slot_index<D: Driver>(
         return Err(OwnError::WarmPlan("warm symbol index digest mismatch"));
     }
     let index = WarmSlotIndex::read(held.bytes).ok_or_else(|| OwnError::WarmPlan("invalid warm symbol index length"))?;
-    if !held.bytes.as_chunks::<68>().0.windows(2).all(|pair| pair[0][..32] < pair[1][..32]) {
+    let rows = pod::cast_slice::<u8, [u8; 68]>(held.bytes)
+        .map_err(|_| OwnError::WarmPlan("invalid warm symbol index length"))?;
+    if !rows.windows(2).all(|pair| pair[0][..32] < pair[1][..32]) {
         return Err(OwnError::WarmPlan("warm symbol index is not strictly ordered"));
     }
     Ok(Some(index))
@@ -1269,7 +1272,7 @@ fn persist_slot_index<D: Driver>(
     rows: &mut [[u8; 68]],
 ) -> Result<(CasKey, CasKey), LentError> {
     rows.sort_unstable();
-    let bytes = rows.as_flattened();
+    let bytes = pod::bytes_of_slice(rows);
     let tag = ReservedTag::Drive.tag();
     let ptr = slot_index_ptr(name);
     let rec = CasKey(ContentId::of(SLOT_INDEX_RECORD_DOMAIN, bytes));
@@ -1390,18 +1393,17 @@ fn retain_warm_delta<D: Driver>(
     if !ReservedTag::IndexedRoot.is(root.tag) {
         return Ok(false);
     }
-    let (raw, tail) = root.bytes.as_chunks::<32>();
-    if !tail.is_empty() {
-        return Err(OwnError::WarmPlan("malformed warm root index list"));
-    }
+    let raw = pod::cast_slice::<u8, [u8; 32]>(root.bytes)
+        .map_err(|_| OwnError::WarmPlan("malformed warm root index list"))?;
     let mut remaining = pins.len();
     let mut same_image = false;
     for &id in raw {
         let Some(index) = lent.get(&CasKey(ContentId(id))).map_err(OwnError::OptStore)? else {
             return Ok(false);
         };
-        let (keys, tail) = index.bytes.as_chunks::<32>();
-        if !ReservedTag::Index.is(index.tag) || !tail.is_empty() {
+        let keys = pod::cast_slice::<u8, [u8; 32]>(index.bytes)
+            .map_err(|_| OwnError::WarmPlan("malformed warm root index"))?;
+        if !ReservedTag::Index.is(index.tag) {
             return Err(OwnError::WarmPlan("malformed warm root index"));
         }
         // Even after covering all pins, check the remaining indexes exist.
@@ -3362,7 +3364,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
             let Some(&(root_id, _)) = group.first() else { continue };
-            if today_warm_key.is_none_or(|key| key.root_id() != root_id) {
+            if today_warm_key.map_or(true, |key| key.root_id() != root_id) {
                 crate::store::roots::renew_warm_boot_image(lent, &root_id);
             }
         }
@@ -5559,8 +5561,12 @@ mod in_process_jit {
                 if whole > 0 {
                     return Ok(Message::Whole { len: whole });
                 }
-                if let Some(prefix) = into.as_slice().first_chunk::<PREFIX>() {
-                    let body_len = u32::from_be_bytes(*prefix);
+                let body_len = if let [a, b, c, d, ..] = into.as_slice() {
+                    Some(u32::from_be_bytes([*a, *b, *c, *d]))
+                } else {
+                    None
+                };
+                if let Some(body_len) = body_len {
                     if body_len > most {
                         return Err(RunError {
                             step: RunStep::Recv,
@@ -5581,10 +5587,8 @@ mod in_process_jit {
                         if into.is_empty() {
                             return Ok(Message::Closed);
                         }
-                        let want = into.as_slice().first_chunk::<PREFIX>().map_or(PREFIX, |p| {
-                            PREFIX.saturating_add(
-                                usize::try_from(u32::from_be_bytes(*p)).unwrap_or(usize::MAX),
-                            )
+                        let want = body_len.map_or(PREFIX, |len| {
+                            PREFIX.saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
                         });
                         return Err(RunError {
                             step: RunStep::Recv,
@@ -10481,7 +10485,7 @@ mod tests {
         assert!(index.lookup(&[0; 32]).is_none());
         let tag = ReservedTag::Drive.tag();
         let wrong = CasKey(ContentId([0xde; 32]));
-        lent.put(&wrong, Namespace::LOCAL, tag, rows.as_flattened()).expect("miskeyed index");
+        lent.put(&wrong, Namespace::LOCAL, tag, blaze_own::pod::bytes_of_slice(&rows)).expect("miskeyed index");
         lent.point(tag, &keys.0, &wrong).expect("bind miskeyed index");
         match bstd::test::expect_err(slot_index(&lent, name)) {
             OwnError::WarmPlan("warm symbol index digest mismatch") => {}

@@ -380,9 +380,10 @@ struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
-        let (bytes, rest) = self.0.split_first_chunk::<N>().ok_or(ProtocolError::UnexpectedEof)?;
-        self.0 = rest;
-        Ok(*bytes)
+        let bytes = self.0.get(..N).ok_or(ProtocolError::UnexpectedEof)?
+            .try_into().map_err(|_| ProtocolError::UnexpectedEof)?;
+        self.0 = &self.0[N..];
+        Ok(bytes)
     }
 
     fn byte(&mut self) -> Result<u8, ProtocolError> {

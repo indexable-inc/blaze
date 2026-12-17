@@ -424,11 +424,11 @@ pub(crate) fn toolchain_keys<D: Driver>(
     let Some(record) = lent.get(&key).map_err(|why| RootError::Store { class, root, why })? else {
         return Ok(None);
     };
-    let (keys, tail) = record.bytes.as_chunks::<32>();
-    if reach_of(record.tag) != reach || !tail.is_empty() {
-        return Err(RootError::NotIndexed { class, root, key, tag: record.tag });
+    let malformed = RootError::NotIndexed { class, root, key, tag: record.tag };
+    if reach_of(record.tag) != reach {
+        return Err(malformed);
     }
-    Ok(Some(keys))
+    blaze_own::pod::cast_slice::<u8, [u8; 32]>(record.bytes).map(Some).map_err(|_| malformed)
 }
 
 /// Only pointers require a newest-first probe. Ordinary leaves use the

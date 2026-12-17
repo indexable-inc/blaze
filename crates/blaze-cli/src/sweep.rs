@@ -176,7 +176,7 @@ impl<'a> FactFiles<'a> {
             // while still reusing `self.root_reader` across leaves.
             let id = match (self.home, self.home_path) {
                 (Some((cx, home_dir)), Some(home)) => {
-                    if self.root_reader.as_ref().is_none_or(|r| r.is_stalled()) {
+                    if self.root_reader.as_ref().map_or(true, |r| r.is_stalled()) {
                         let created = bstd::procs::hermetic::RootReader::new(cx).map_err(|_| {
                             CliError::Text { what: "cannot open root reader for c-probe runtime closure identity" }
                         })?;
@@ -1616,7 +1616,7 @@ impl<'f> Looked<'f> {
         wanted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         let mut paths: Vec<Path, &Frame> = Vec::new_in(frame);
         for (text, row, which) in wanted.iter() {
-            if paths.last().is_none_or(|last: &Path| last.as_str() != *text) {
+            if paths.last().map_or(true, |last: &Path| last.as_str() != *text) {
                 paths.push(Path::new(text)?);
             }
             let index = u32::try_from(paths.len() - 1).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?;
@@ -1637,7 +1637,9 @@ impl<'f> Looked<'f> {
                 parent_dir(pa).as_bytes().cmp(parent_dir(pb).as_bytes()).then_with(|| a.cmp(&b))
             });
             let worker_count = usize::try_from(workers.get()).map_err(|_| CliError::Text { what: "sweep worker count exceeds address space" })?;
-            let target_shard = paths.len().div_ceil(worker_count.saturating_mul(2)).clamp(32, blaze_core::STAMP_MOST);
+            let shards = worker_count.saturating_mul(2);
+            let target_shard = (paths.len() / shards + usize::from(paths.len() % shards != 0))
+                .clamp(32, blaze_core::STAMP_MOST);
             let mut bounds: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
             let mut shard_start = 0usize;
             let mut cursor = 0usize;

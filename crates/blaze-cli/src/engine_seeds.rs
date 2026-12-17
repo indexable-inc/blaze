@@ -385,7 +385,7 @@ fn close(list: &CrateList<'_>, crates: &mut [CrateAt]) {
     for _ in 0..CrateGraph::len(list) {
         let mut opened = false;
         for at in 0..crates.len() {
-            if crates[at].closed && CrateGraph::deps(list, at).any(|dep| crates.get(dep).is_none_or(|one| !one.closed)) {
+            if crates[at].closed && CrateGraph::deps(list, at).any(|dep| crates.get(dep).map_or(true, |one| !one.closed)) {
                 crates[at].closed = false;
                 opened = true;
             }
@@ -1448,7 +1448,7 @@ impl<'p> RequestTable<'p> {
             let read = read.get().ok_or(EngineCheckError::HeadRecord(HeadReadFault::Form("incomplete member head read at merge")))?;
             let MemberRead::Bad(why) = *read else { continue };
             let recoverable = matches!(why, HeadReadFault::Missing { source: HeadSource::Stored, .. });
-            if member_error.is_none_or(|(soft, first, _)| (recoverable, id) < (soft, first)) {
+            if member_error.map_or(true, |(soft, first, _)| (recoverable, id) < (soft, first)) {
                 member_error = Some((recoverable, id, why));
             }
         }
@@ -1465,7 +1465,7 @@ impl<'p> RequestTable<'p> {
                 DependencyRead::Mounted | DependencyRead::Found | DependencyRead::FoundDecoded(_) => found = found.saturating_add(1),
                 DependencyRead::Absent => {}
                 DependencyRead::Bad(why) => {
-                    if dependency_error.is_none_or(|(first, _)| key < first) {
+                    if dependency_error.map_or(true, |(first, _)| key < first) {
                         dependency_error = Some((key, *why));
                     }
                 }
@@ -1578,8 +1578,9 @@ fn run_of(payload: &[u8], cell: Cell) -> Result<Option<(usize, usize)>, &'static
 /// length within it is refused by name.
 pub(crate) fn runs_from(payload: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
     const NO_FACTS: &str = "a head task's payload does not end in its run facts and their length (engine_heads.rs `ctor_facts`, engine_seeds.rs `runs_from`)";
-    let Some((rest, len)) = payload.split_last_chunk::<4>() else { return Err(NO_FACTS) };
-    let len = usize::try_from(u32::from_le_bytes(*len)).map_err(|_| NO_FACTS)?;
+    let (rest, len) = payload.split_at(payload.len().checked_sub(4).ok_or(NO_FACTS)?);
+    let len = u32::from_le_bytes(len.try_into().map_err(|_| NO_FACTS)?);
+    let len = usize::try_from(len).map_err(|_| NO_FACTS)?;
     let Some(facts_at) = rest.len().checked_sub(len) else { return Err(NO_FACTS) };
     Ok(rest.split_at(facts_at))
 }

@@ -1647,7 +1647,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
         }
         if workers.get() > 1 && frontier.len() >= FRONTIER_PAR_MIN {
             let grain = bstd::par::balanced_grain(frontier.len(), workers, FRONTIER_PAR_MIN);
-            let n_chunks = frontier.len().div_ceil(grain);
+            let n_chunks = frontier.chunks(grain).len();
             let mut chunks: Vec<FrontierChunk, blaze_mem::Kept> = Vec::with_capacity_in(n_chunks, PAR_ALLOC);
             let mut off = 0;
             while off < frontier.len() {
@@ -1768,7 +1768,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
 
     if workers.get() > 1 && checks.len() >= BODY_PAR_MIN {
         let grain = bstd::par::balanced_grain(checks.len(), workers, BODY_PAR_MIN);
-        let n_chunks = checks.len().div_ceil(grain);
+        let n_chunks = checks.chunks(grain).len();
         let mut chunks: Vec<CheckChunk, blaze_mem::Kept> = Vec::with_capacity_in(n_chunks, PAR_ALLOC);
         let mut off = 0;
         while off < checks.len() {
@@ -1880,7 +1880,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
     let views = views_of_for(&edges, units, from, alloc);
     if workers.get() > 1 && views.len() >= BODY_PAR_MIN {
         let grain = bstd::par::balanced_grain(views.len(), workers, BODY_PAR_MIN);
-        let n_chunks = views.len().div_ceil(grain);
+        let n_chunks = views.chunks(grain).len();
         let mut chunks: Vec<ViewChunk, blaze_mem::Kept> = Vec::with_capacity_in(n_chunks, PAR_ALLOC);
         let mut off = 0;
         while off < views.len() {
@@ -4647,7 +4647,7 @@ impl<'a> RunIds<'a> {
                                 }
                             }
                         }
-                        if prev_dir.is_none_or(|pd| pd.key != d.key) {
+                        if prev_dir.map_or(true, |pd| pd.key != d.key) {
                             set_bucket_bit(&mut dirty_mask, b as u8);
                         }
                         total_bodies = total_bodies.saturating_add(u64::from(d.body_count));

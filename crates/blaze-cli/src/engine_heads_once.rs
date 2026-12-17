@@ -1539,7 +1539,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             };
             let row_idx = blaze_ladder::front2::buckets::ImplTables::row_index_of(&tables, &rows, alloc);
             let raw = blaze_ladder::front2::buckets::ImplTables::framed_with_rows(&tables, &row_idx, alloc);
-            if !raw.len().is_multiple_of(16) {
+            if raw.len() % 16 != 0 {
                 return false;
             }
             let mut words: Vec<u128, SharedAlloc<'static>> = Vec::with_capacity_in(raw.len() / 16, self.heap.shared());

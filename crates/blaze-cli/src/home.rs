@@ -36,10 +36,13 @@ impl fmt::Display for Older {
 /// `bytes` when they are form `magic` (or too short to name a form, which the reader refuses
 /// as torn); [`Older`] when their first four bytes name another.
 pub fn current<'b>(file: &'static str, bytes: &'b [u8], magic: &'static [u8; 4]) -> Result<&'b [u8], Older> {
-    match bytes.first_chunk::<4>() {
-        Some(found) if found != magic => Err(Older { file, found: *found, writes: magic }),
-        Some(_) | None => Ok(bytes),
+    if let &[a, b, c, d, ..] = bytes {
+        let found = [a, b, c, d];
+        if &found != magic {
+            return Err(Older { file, found, writes: magic });
+        }
     }
+    Ok(bytes)
 }
 
 /// Record payload format versions mixed into each kind's [`Tool`] key so bumping any record

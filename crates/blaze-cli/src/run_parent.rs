@@ -2944,7 +2944,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             PrefetchPolicy::Wave { weights, .. } => Some(*weights),
         };
         let wave = matches!(policy, PrefetchPolicy::Wave { .. });
-        let cold_run = !wave && pgo_weights.is_none_or(PgoWeights::is_empty);
+        let cold_run = !wave && pgo_weights.map_or(true, PgoWeights::is_empty);
         let only_hot_weighted = !wave && (parent_depth >= COLD_SPEC_MAX_DEPTH || (parent_depth > 0 && !cold_run));
         if only_hot_weighted && cold_run {
             return;
@@ -3085,7 +3085,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         if !self.can_prefetch(spec_limit, spec_limit) {
             return 0;
         }
-        if prior_symbols.is_none() && pgo_weights.is_none_or(PgoWeights::is_empty) {
+        if prior_symbols.is_none() && pgo_weights.map_or(true, PgoWeights::is_empty) {
             return 0;
         }
         if let Err(why) = ensure(&mut self.started, &mut self.front, self.alloc) {

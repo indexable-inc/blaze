@@ -705,7 +705,7 @@ pub(crate) struct FoundEdge {
 pub(crate) fn found_units(list: &CrateList<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, g: blaze_own::Alloc<'static>) -> Scratch<'static, (Name, bool, Name)> {
     with alloc = g {
         let mut units = Scratch::new();
-        for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
+        for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.map_or(true, |s| s.allows(*at))) {
             units.push((root_file(list, at), list.test(at), blaze_drive::key::crate_scope_name(&list.key(at))));
         }
         units.sort_unstable();
@@ -894,7 +894,7 @@ impl Reach {
         with alloc = g {
             let mut units: Scratch<'static, (usize, Reacher)> = Scratch::new();
             let views = UnitViews::new(list, g);
-            for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
+            for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.map_or(true, |s| s.allows(*at))) {
                 let key = list.key(at);
                 let from = names.len();
                 names.extend_from_slice(CrateGraph::name(list, at).as_bytes());

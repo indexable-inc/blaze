@@ -502,12 +502,12 @@ fn reached(lent: &crate::store::CommandLent, name: &str) -> std::collections::BT
     let root = lent.get(&named).expect("root lookup").expect("the named root exists");
     assert_eq!(root.tag, blaze_keyed::kind::ReservedTag::IndexedRoot.tag());
     let mut reached = std::collections::BTreeSet::new();
-    for index in root.bytes.as_chunks::<32>().0 {
-        let index = blaze_cas::Key(ContentId(*index));
+    for index in root.bytes.chunks_exact(32) {
+        let index = blaze_cas::Key(ContentId(index.try_into().expect("a whole key")));
         let held = lent.get(&index).expect("index lookup").expect("the indexed root's child exists");
         assert_eq!(held.tag, blaze_keyed::kind::ReservedTag::Index.tag());
         assert_eq!(held.bytes.len() % 32, 0);
-        reached.extend(held.bytes.as_chunks::<32>().0.iter().map(|key| Key(ContentId(*key))));
+        reached.extend(held.bytes.chunks_exact(32).map(|key| Key(ContentId(key.try_into().expect("a whole key")))));
     }
     reached
 }
@@ -619,7 +619,7 @@ fn beside_of(lent: &crate::store::CommandLent, owner: Key) -> List<Key> {
     let index = blaze_cas::plain::beside_key(blaze_cas::Key(owner.0));
     let held = lent.get(&index).expect("index lookup").expect("the index beside is held");
     assert!(blaze_keyed::kind::ReservedTag::Index.is(held.tag), "the record beside is an index");
-    held.bytes.as_chunks::<32>().0.iter().map(|key| Key(ContentId(*key))).collect()
+    held.bytes.chunks_exact(32).map(|key| Key(ContentId(key.try_into().expect("a whole key")))).collect()
 }
 
 /// The history that stopped a whole-workspace `blaze check` (rule 21): a page's reach index is
@@ -785,7 +785,7 @@ fn payload_history(tape: &blaze_sim::Tape, omit_carried: bool) -> Result<(), bla
             let index = Key(blaze_cas::plain::beside_key(blaze_cas::Key(segment.id)).0);
             if pins.contains(&index) {
                 let bytes = &memory.records[&index.0.0];
-                reached.extend(bytes.as_chunks::<32>().0.iter().map(|key| Key(ContentId(*key))));
+                reached.extend(bytes.chunks_exact(32).map(|key| Key(ContentId(key.try_into().expect("a whole key")))));
             }
         }
         for i in 0..count {

@@ -1122,7 +1122,7 @@ impl LintsStage {
     pub(crate) fn keep(&mut self, kept: UnitKept) {
         match kept {
             UnitKept::Made(made) => {
-                if self.made.last().is_none_or(|last| last.name <= made.name) {
+                if self.made.last().map_or(true, |last| last.name <= made.name) {
                     self.made.push(made);
                 } else {
                     let at = self.made.partition_point(|one| one.name < made.name);

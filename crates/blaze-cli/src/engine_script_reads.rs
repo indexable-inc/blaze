@@ -335,7 +335,7 @@ pub(crate) fn collect_reads<'s>(reads: impl Iterator<Item = (&'s str, Option<Con
     for (at, (subject, digest)) in reads.enumerate() {
         check_count(at, subject, alloc)?;
         let (kind, path) = observed(subject, digest, alloc)?;
-        if kind == ReadKind::Git && path.split_once('\n').is_none_or(|(_, command)| reads_status(command)) {
+        if kind == ReadKind::Git && path.split_once('\n').map_or(true, |(_, command)| reads_status(command)) {
             #[cfg(test)]
             if plant == ReadsPlant::StatusAlwaysOwed && path.contains('\n') {
                 return Err(NoCell::NoStatusView { subject: Subject::from_str_in(subject, alloc) });
@@ -1565,7 +1565,7 @@ impl GitFiles for DirGit<'_> {
     fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Ok(count) = usize::try_from(len) else { return false };
         let Some((path, meta)) = self.meta(rel) else { return false };
-        if meta.dir || at.checked_add(len).is_none_or(|end| end > meta.len) {
+        if meta.dir || at.checked_add(len).map_or(true, |end| end > meta.len) {
             return false;
         }
         let file = match self.root.open_read(self.cx, &path) {

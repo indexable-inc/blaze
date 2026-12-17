@@ -127,13 +127,16 @@ fn encode(entries: &[Entry]) -> Result<std::vec::Vec<u8>, &'static str> {
 }
 
 fn decode(bytes: &[u8]) -> Result<Directory, &'static str> {
-    let (header, body) = bytes.split_first_chunk::<12>().ok_or("short global shard directory")?;
+    if bytes.len() < 12 {
+        return Err("short global shard directory");
+    }
+    let (header, body) = bytes.split_at(12);
     if !is_directory(header) || header[6..8] != 1u16.to_le_bytes() {
         return Err("unknown global shard directory format");
     }
     let count = u32::from_le_bytes(header[8..].try_into().map_err(|_| "invalid global shard count")?);
-    let (rows, tail) = body.as_chunks::<ROW>();
-    if !tail.is_empty() || u32::try_from(rows.len()) != Ok(count) {
+    let rows = body.chunks_exact(ROW);
+    if !rows.remainder().is_empty() || u32::try_from(rows.len()) != Ok(count) {
         return Err("wrong global shard directory length");
     }
     let mut entries = Directory::with_capacity(rows.len());
@@ -222,7 +225,7 @@ fn verify_extent(
 ) -> Result<(), &'static str> {
     if extent.spec.family != family || !is_shard_extent(extent.spec) || extent.spec.logical != logical
         || extent.spec.key().map_err(|error| shard_refusal(error, "invalid shard extent spec"))?.0 != key.0
-        || !extent.file_offset.is_multiple_of(STORE_EXTENT_ALIGNMENT) || !extent.verify_bytes()
+        || extent.file_offset % STORE_EXTENT_ALIGNMENT != 0 || !extent.verify_bytes()
     {
         return Err("global shard extent contract or digest mismatch");
     }
@@ -874,7 +877,7 @@ impl Globals {
         store.pin(GLOBAL_SHARDS_DIR_ROOT, &[key])?;
         if updates_std {
             if let Some(cache) = &self.std_cache {
-                if cache.image.as_ref().is_none_or(|image| image.bundled) {
+                if cache.image.as_ref().map_or(true, |image| image.bundled) {
                     self.persist_std(&cache.paths)?;
                 }
             } else if !cfg!(test) {

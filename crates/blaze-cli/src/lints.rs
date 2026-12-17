@@ -1260,8 +1260,9 @@ pub(crate) fn lint_units_in<S: Split>(
         Some(0) => return Err("zero lint batch size"),
         Some(batch) if prepared.lone.len() > batch => {
             let scope = cx.scope();
-            let mut running = Vec::with_capacity_in(prepared.lone.len().div_ceil(batch), Global);
-            for chunk in prepared.lone.chunks(batch) {
+            let chunks = prepared.lone.chunks(batch);
+            let mut running = Vec::with_capacity_in(chunks.len(), Global);
+            for chunk in chunks {
                 running.push(scope.may_overlap("lint units, a batch of a file's", BATCH_FRAME, move |cx: &bstd::cx::Cx| {
                     let erased = blaze_own::Erased::new(cx.frame());
                     Ok::<_, core::convert::Infallible>(lint_batch(shared, chunk, erased.handle()))
@@ -1409,8 +1410,9 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
         Some(0) => return Err(SparseLintError::Unpooled),
         Some(batch) if prepared.lone.len() > batch => {
             let scope = cx.scope();
-            let mut running = Vec::with_capacity_in(prepared.lone.len().div_ceil(batch), out_alloc);
-            for chunk in prepared.lone.chunks(batch) {
+            let chunks = prepared.lone.chunks(batch);
+            let mut running = Vec::with_capacity_in(chunks.len(), out_alloc);
+            for chunk in chunks {
                 running.push(scope.may_overlap("lint units, a batch of a file's", BATCH_FRAME, move |cx: &bstd::cx::Cx| {
                     let erased = blaze_own::Erased::new(cx.frame());
                     Ok::<_, core::convert::Infallible>(lint_batch_sparse(shared, chunk, erased.handle(), out_alloc))

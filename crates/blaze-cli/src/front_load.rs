@@ -707,7 +707,7 @@ impl OwnedPackRecord {
         let mut bytes: Vec<u8, SharedAlloc<'static>> = Vec::try_with_capacity_in(cap, alloc).map_err(|_| {
             ItemsRecordError::FileItemsUnavailable { file, what: "could not allocate aligned pack record", why: OpenRefusal::Found }
         })?;
-        let start = bytes.as_ptr().addr().wrapping_neg() & 15;
+        let start = (bytes.as_ptr() as usize).wrapping_neg() & 15;
         bytes.resize(start, 0);
         bytes.extend_from_slice(head);
         bytes.extend_from_slice(raw);
@@ -1570,11 +1570,10 @@ impl<'r> ScopeRecords<'r> {
         let read_keys = |key: blaze_cas::Key, tag: ReservedTag| {
             let malformed = || CliError::Start(StartError::PackIndex { key: Key(key.0) });
             let held = lent.get(&key).map_err(cache)?.ok_or_else(malformed)?;
-            let (keys, tail) = held.bytes.as_chunks::<32>();
-            if !tag.is(held.tag) || !tail.is_empty() {
+            if !tag.is(held.tag) {
                 return Err(malformed());
             }
-            Ok(keys)
+            blaze_own::pod::cast_slice::<u8, [u8; 32]>(held.bytes).map_err(|_| malformed())
         };
         // A hit can come from a different launch or toolchain. Renew only
         // after proving every pin is already reachable from this root. Probe
@@ -1724,7 +1723,7 @@ impl<'r> ScopeRecords<'r> {
         verify_digest: bool,
         bump: Bump<'s>,
     ) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
-        if world_at >= self.crates || usize::try_from(file).ok().is_none_or(|f| f >= nfiles) {
+        if world_at >= self.crates || usize::try_from(file).map_or(true, |f| f >= nfiles) {
             return None;
         }
         self.pack_outlines
@@ -4594,7 +4593,7 @@ pub(crate) mod tests {
             }
             assert_eq!(cycle.used(), used);
             assert_eq!(snapshot.expansion_demands(), demands);
-            assert!(stage.is_none_or(|cache| cache.get(Key(entry.record)).is_none()));
+            assert!(stage.map_or(true, |cache| cache.get(Key(entry.record)).is_none()));
             assert!(load.unserved().is_empty());
         }
         assert_eq!(stretch.used(), 0);

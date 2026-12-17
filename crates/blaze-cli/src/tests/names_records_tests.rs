@@ -111,10 +111,10 @@ fn a_crate_scope_record_files_its_names_and_items() {
     assert_eq!((row.name, row.kind, row.module), (Some("f"), ItemKind::Function, m.def.key), "`f`'s row: {row:?}");
 
     // 3. Cut short at every section boundary: a typed refusal.
-    let start = payload.as_ptr().addr();
+    let start = payload.as_ptr() as usize;
     let mut cuts = std::vec::Vec::from([0, HEAD - 1, HEAD]);
     for part in [parts.exports, parts.inner, parts.names, parts.items, parts.tests, parts.expansions, parts.links, parts.cells] {
-        let at = part.as_ptr().addr() - start;
+        let at = part.as_ptr() as usize - start;
         cuts.extend([at, at + part.len()]);
     }
     for cut in cuts.into_iter().filter(|cut| *cut < payload.len()) {

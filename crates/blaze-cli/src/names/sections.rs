@@ -55,7 +55,13 @@ const PLACES: usize = 16;
 /// The head's length: the fixed words, then eight pairs of u64.
 pub(crate) const HEAD: usize = PLACES + SECTIONS * 16;
 /// What each section's place is rounded up to.
-const ALIGN: usize = 16;
+pub(super) const ALIGN: usize = 16;
+
+/// A resident byte slice is bounded by isize::MAX, leaving room for 15 padding bytes.
+#[blaze::pure]
+pub(super) fn next_section(payload: &[u8]) -> usize {
+    (payload.len() + (ALIGN - 1)) & !(ALIGN - 1)
+}
 
 /// One section of the payload, in its order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -187,7 +193,7 @@ fn word(head: &[u8; HEAD], at: usize) -> u64 {
 /// gives the same bytes on any machine.
 pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Vec<u8, Global> {
     let capacity = parts.iter().try_fold(HEAD, |end, part| {
-        end.div_ceil(ALIGN).checked_mul(ALIGN)?.checked_add(part.len())
+        (end.checked_add(ALIGN - 1)? & !(ALIGN - 1)).checked_add(part.len())
     });
     let mut payload = blaze_own::Vec::new_in(Global);
     if let Some(size) = capacity {
@@ -198,9 +204,7 @@ pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Vec
     payload.extend_from_slice(&unresolved.to_le_bytes());
     payload.resize(HEAD, 0);
     for (i, part) in parts.iter().enumerate() {
-        // The resident byte vector cannot exceed isize::MAX, so at most 15 bytes
-        // of padding fit in usize. Use the actual offset instead of summing lengths.
-        let at = payload.len().div_ceil(ALIGN) * ALIGN;
+        let at = next_section(&payload);
         let slot = PLACES + 16 * i;
         payload[slot..slot + 8].copy_from_slice(&(at as u64).to_le_bytes());
         payload[slot + 8..slot + 16].copy_from_slice(&(part.len() as u64).to_le_bytes());
@@ -213,9 +217,8 @@ pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Vec
 /// The seven sections of a `CrateScope` payload, every place and length checked against the
 /// payload's length; a payload cut short anywhere is refused naming the first section it cuts.
 pub(crate) fn sections(payload: &[u8]) -> Result<Sections<'_>, SectionsError> {
-    let Some(head) = payload.first_chunk::<HEAD>() else {
-        return Err(SectionsError::Head { len: payload.len() });
-    };
+    let short = SectionsError::Head { len: payload.len() };
+    let head: &[u8; HEAD] = payload.get(..HEAD).ok_or(short)?.try_into().map_err(|_| short)?;
     let mut magic = [0u8; 4];
     magic.copy_from_slice(&head[..4]);
     let mut words = [0u8; 4];
@@ -232,7 +235,8 @@ pub(crate) fn sections(payload: &[u8]) -> Result<Sections<'_>, SectionsError> {
         let at = word(head, PLACES + 16 * i);
         let len = word(head, PLACES + 16 * i + 8);
         let overflow = SectionsError::Short { section, end: u64::MAX, len: payload.len() };
-        let want = end.div_ceil(ALIGN as u64).checked_mul(ALIGN as u64).ok_or(overflow)?;
+        let mask = (ALIGN - 1) as u64;
+        let want = end.checked_add(mask).ok_or(overflow)? & !mask;
         if at != want {
             return Err(SectionsError::Misplaced { section, at, want });
         }

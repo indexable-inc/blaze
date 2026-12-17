@@ -18,7 +18,7 @@
 //!    `blaze_core::Mapping` records (`exports`, `read`, `names`, `items`, `links`, `expansions`)
 //!    in both directions during a command, and drops to zero memory when the command ends.
 
-use core::cell::{Cell, RefCell, UnsafeCell};
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::alloc::Global;
@@ -46,7 +46,7 @@ use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::items_record::{self, VerifiedItems};
 use blaze_scope::names_record;
 use blaze_scope::resolve::{
-    CrateInput, ParMapWork, ResolveOpts, SharedOutline, SharedPrepares, SourceTexts,
+    CrateInput, ResolveOpts, SharedOutline, SharedPrepares, SourceTexts,
 };
 use blaze_scope::scope_record::Verified as VerifiedExports;
 use blaze_scope::task::{Par, Scratch};
@@ -386,7 +386,7 @@ fn encode_expansions_v2_to_stage_names(
     let mut flat: OwnVec<(ContentId, OwnVec<u8, Global>), Global> = OwnVec::with_capacity_in(n_rec, Global);
     let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
     if par_workers > 1 && n_rec >= 128 {
-        let chunk_size = n_rec.div_ceil(par_workers).max(32);
+        let chunk_size = (n_rec / par_workers + usize::from(n_rec % par_workers != 0)).max(32);
         let scope = cx.scope();
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
         let jobs = with alloc = alloc {
@@ -1825,9 +1825,8 @@ impl Drop for SysrootScratchGuard {
     }
 }
 
-/// Thread-safe [`Par`] implementation for parallel host-sysroot DAG resolution: parallelizes both
-/// `outline_files` and macro-expansion `map` waves across `cx.scope()` with thread-local scratch
-/// frames reclaimed on scope exit (zero `unsafe`, Rule 11 & Rule 70).
+/// Independent files can be outlined in parallel. [`Par::map`] keeps its callbacks and
+/// results on the calling thread because both can borrow thread-local state.
 struct SysrootPar<'c> {
     cx: &'c Cx,
     workers: core::num::NonZeroU32,
@@ -1874,63 +1873,10 @@ impl SysrootPar<'_> {
 
 impl Par for SysrootPar<'_> {
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
-        let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
-        if par_workers <= 1 || n < 4 {
-            out.reserve(n);
-            for i in 0..n {
-                out.push(f(i));
-            }
-            return;
-        }
-        let mut slots: OwnVec<UnsafeCell<Option<T>>, SharedAlloc<'static>> =
-            OwnVec::with_capacity_in(n, self.shared);
-        slots.resize_with(n, || UnsafeCell::new(None));
-        let next = AtomicUsize::new(0);
-        let denom = par_workers.saturating_mul(4).max(1);
-        let stride = if n >= par_workers.saturating_mul(8) { (n / denom).clamp(1, 16) } else { 1 };
-        let work = ParMapWork::new(&f, slots.as_slice(), &next, stride);
-        let scope = self.cx.scope();
-        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-        let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = OwnVec::with_capacity_in(helpers, self.shared);
-        for _ in 0..helpers {
-            jobs.push(scope.may_overlap(
-                "native sysroot: parallel map",
-                64 << 10,
-                move |_| {
-                    let _guard = SysrootScratchGuard::enter();
-                    work.drain();
-                    Ok::<_, core::convert::Infallible>(())
-                },
-            ));
-        }
-        {
-            let _guard = SysrootScratchGuard::enter();
-            work.drain();
-        }
-        let mut failed = None;
-        for job in jobs {
-            if let Err(why) = job.join(self.cx) {
-                failed.get_or_insert(why);
-            }
-        }
-        if let Err(why) = scope.join(self.cx) {
-            failed.get_or_insert(why);
-        }
-        if let Some(why) = failed {
-            self.failure.lock().get_or_insert_with(|| std::format!("parallel map of {n} items failed: {why}"));
-        }
+        let _guard = SysrootScratchGuard::enter();
         out.reserve(n);
-        for (idx, slot) in slots.into_iter().enumerate() {
-            match slot.into_inner() {
-                Some(v) => out.push(v),
-                // Par::map requires one T per input and gives no failure channel. A worker
-                // that unwound mid-call cannot be replayed or replaced with an invented T.
-                None => {
-                    let failure = self.failure.lock().take();
-                    panic!("native sysroot: parallel map item {idx} missing after join: {failure:?}");
-                }
-            }
+        for i in 0..n {
+            out.push(f(i));
         }
     }
 

@@ -83,7 +83,7 @@ fn the_bodies_stage_holds_a_body_its_row_and_findings_alone() {
     many_bodies(&io);
     let (_, lines, _) = said(&io, true);
     let errors = lines.iter().filter(|line| line.contains("error[")).count();
-    assert_eq!(errors, BODIES.div_ceil(EVERY), "every planted E0308 printed:\n{}", lines.join("\n"));
+    assert_eq!(errors, BODIES / EVERY + usize::from(BODIES % EVERY != 0), "every planted E0308 printed:\n{}", lines.join("\n"));
     for i in (0..BODIES).step_by(EVERY) {
         let path = format!("src/lib.rs:{}:", i + 1);
         assert!(lines.iter().any(|line| line.contains(&path) && line.contains("error[types]") && line.contains("found `u8`, expected `u16`")),

@@ -336,7 +336,8 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
 
 fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
     let described = plain::check_segment(bytes);
-    let structurally_readable = bytes.get(..HEADER).zip(bytes.last_chunk::<FOOTER>())
+    let footer = bytes.len().checked_sub(FOOTER).and_then(|at| bytes.get(at..));
+    let structurally_readable = bytes.get(..HEADER).zip(footer)
         .and_then(|(head, foot)| plain::describe(head, foot, bytes.len() as u64));
     let corrupt_before = counts.corrupt_records;
     let index = structurally_readable.and_then(|desc| {
@@ -593,7 +594,7 @@ fn native_device(meta: &blaze_sys::posix::proc::stat) -> u64 {
     #[cfg(target_os = "linux")]
     { meta.st_dev }
     #[cfg(target_os = "macos")]
-    { u64::from(meta.st_dev.cast_unsigned()) }
+    { u64::from(u32::from_ne_bytes(meta.st_dev.to_ne_bytes())) }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

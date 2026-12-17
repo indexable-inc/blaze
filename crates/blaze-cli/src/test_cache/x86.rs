@@ -5,14 +5,15 @@
 use blaze_tier::record::{RecordView, RelocKind};
 
 fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
-    let (head, tail) = (*bytes).split_first_chunk::<N>()?;
-    *bytes = tail;
-    Some(*head)
+    let mut head = [0; N];
+    head.copy_from_slice((*bytes).get(..N)?);
+    *bytes = &(*bytes)[N..];
+    Some(head)
 }
 
 fn imm32(bytes: &mut &[u8], signed: bool) -> Option<u64> {
     let word = u32::from_le_bytes(take(bytes)?);
-    Some(if signed { i64::from(word.cast_signed()).cast_unsigned() } else { u64::from(word) })
+    Some(if signed { i64::from(word as i32) as u64 } else { u64::from(word) })
 }
 
 /// Return the beginning of the proven window. Check the *whole* function
@@ -108,7 +109,7 @@ pub(super) fn proves_call(
                                 return None;
                             }
                             regs[dest] = regs[dest].map(|v| {
-                                if reg == 4 { v << 32 } else { (v.cast_signed() >> 32).cast_unsigned() }
+                                if reg == 4 { v << 32 } else { (v as i64 >> 32) as u64 }
                             });
                         }
                         0x81 | 0x83 => {

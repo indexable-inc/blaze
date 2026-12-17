@@ -240,7 +240,7 @@ fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 
     let erased = blaze_own::Erased::new(&scratch);
     let alloc: Alloc<'_> = erased.handle();
     if let Some(home) = env.home.filter(|home| {
-        env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
+        env.target_sysroot_env.map_or(true, |v| v.trim_end_matches('/').is_empty())
             && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target).is_ok()
     }) {
         if let Err(err) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
@@ -1861,7 +1861,7 @@ fn open_native_run(
             };
             let cross_home = env.home;
             if let Some(home) = cross_home.filter(|home| {
-                env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
+                env.target_sysroot_env.map_or(true, |v| v.trim_end_matches('/').is_empty())
                     && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, sysroot_target).is_ok()
             }) {
                 if let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(

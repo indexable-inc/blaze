@@ -123,7 +123,7 @@ fn normalize(
     for path in [roots.worktree_root, roots.target_dir, roots.cwd] {
         if !path.is_absolute()
             || path.parent().is_none()
-            || path.to_str().is_none_or(|text| text.contains(['=', '\0']))
+            || path.to_str().map_or(true, |text| text.contains(['=', '\0']))
             || has_parent_component(path)
         {
             return Err(Why::InvalidArgument);

@@ -334,7 +334,7 @@ fn text_cell_of<'n>(
     let scope = crate_scope_name(&krate);
     let prefix = krate.prefix();
     let first = subjects.partition_point(|row| row.prefix < prefix);
-    if subjects.get(first).is_none_or(|row| row.prefix != prefix) {
+    if subjects.get(first).map_or(true, |row| row.prefix != prefix) {
         return Ok(Some(CellId { of: scope, cell: WHOLE }));
     }
     let bad = |what| Unplaced { key, why: UnplacedWhy::Record { what } };

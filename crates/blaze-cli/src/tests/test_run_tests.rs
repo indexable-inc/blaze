@@ -385,7 +385,7 @@ impl Zygotes for SimZygote<'_> {
                 (a, b) => a.or(b),
             };
             let internal = self.next_internal();
-            if let Some(at) = heard.filter(|at| *at <= until && internal.is_none_or(|internal| *at <= internal)) {
+            if let Some(at) = heard.filter(|at| *at <= until && internal.map_or(true, |internal| *at <= internal)) {
                 self.now = self.now.max(at);
                 while self.channel.0.front().is_some_and(|(at, _)| *at <= self.now) {
                     if let Some((_, item)) = self.channel.0.pop_front() {

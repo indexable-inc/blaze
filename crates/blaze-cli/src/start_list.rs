@@ -476,7 +476,8 @@ impl<'a> Rows<'a> {
 
     /// The rows a group of `data`, `named` and `values` bytes takes, its code row included.
     pub(crate) fn group_rows(data: usize, named: usize, values: usize) -> usize {
-        data + named + values.div_ceil(VALUES_ROW) + 1
+        let value_rows = values / VALUES_ROW + usize::from(values % VALUES_ROW != 0);
+        data + named + value_rows + 1
     }
 
     /// One first answer's group after the others (the module's doc): `data` (what its answer
@@ -730,7 +731,7 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
     if len > LONGEST {
         return Err(ReadError::Oversized { len });
     }
-    let Some(head) = bytes.first_chunk::<HEAD>() else { return Err(ReadError::Short { len }) };
+    let head = bytes.get(..HEAD).ok_or(ReadError::Short { len })?;
     let mut magic = [0u8; 8];
     magic.copy_from_slice(&head[..8]);
     if magic != MAGIC {

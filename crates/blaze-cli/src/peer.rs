@@ -378,8 +378,9 @@ pub(crate) fn encode_have_segz(nonce: u64, digests: &[ContentId], out: &mut [u8;
 
 /// Decodes a `BLZP` v1 `HAVE_SEGZ` datagram, validating magic, version, kind, and exact length.
 pub(crate) fn decode_have_segz(bytes: &[u8]) -> Option<HaveSegzRef<'_>> {
-    let (head, payload) = bytes.split_first_chunk::<HAVE_HEADER_BYTES>()?;
-    let [m0, m1, m2, m3, ver, kind, c0, c1, n0, n1, n2, n3, n4, n5, n6, n7] = *head;
+    let &[m0, m1, m2, m3, ver, kind, c0, c1, n0, n1, n2, n3, n4, n5, n6, n7, ref payload @ ..] = bytes else {
+        return None;
+    };
     if [m0, m1, m2, m3] != MAGIC || ver != VERSION || kind != KIND_HAVE_SEGZ {
         return None;
     }

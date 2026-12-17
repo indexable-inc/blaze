@@ -23,7 +23,7 @@ fn private_function(view: blaze_surface::FileItemsView<'_>, entry: blaze_surface
         // A root main can expand implicitly (work::may_expand_view).
         && !(item.parent.is_none() && entry.name == "main")
         && view.attrs(item).len() == 0
-        && item.parent.is_none_or(|parent| {
+        && item.parent.map_or(true, |parent| {
             view.item(parent).map_or(false, |entry| entry.item.kind() == blaze_surface::ItemKind::Module)
         })
 }
@@ -436,7 +436,7 @@ impl Schedule {
 
     pub(super) fn ready(&self, name: Name) -> bool {
         // Made rows admitted during engine revalidation are absent from the input plan.
-        self.tasks.ids.get(&name).is_none_or(|id| self.tasks.rows[id.0 as usize].order.is_some())
+        self.tasks.ids.get(&name).map_or(true, |id| self.tasks.rows[id.0 as usize].order.is_some())
     }
 
     pub(super) fn reachable(&self, name: Name) -> bool {

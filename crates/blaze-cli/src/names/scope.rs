@@ -10,7 +10,7 @@
 //! (rule 25).
 
 use core::alloc::{AllocError, Allocator, Layout};
-use core::cell::{RefCell, UnsafeCell};
+use core::cell::RefCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::Global;
@@ -191,7 +191,7 @@ const PAR_CALL_SCRATCH_KEEP: usize = 16 << 20;
 
 std::thread_local! {
     /// Worker-local reusable scratch `Frame` for `FilePar::map` macro calls (lazily reserved on
-    /// first `call_scratch` in the worker, reset between items, trimmed and dropped on helper exit).
+    /// first `call_scratch` in the worker, reset between items, dropped on outermost map exit).
     static PAR_MAP_SCRATCH: RefCell<Option<Frame>> = const { RefCell::new(None) };
     /// Active nesting depth of `ParMapScratchGuard` on this thread so only the outermost exit
     /// trims and releases the worker-local frame.
@@ -432,8 +432,7 @@ struct FilePar<'p> {
     oracle: NamesOracle,
     now: &'p dyn Fn() -> u64,
     seen: RefCell<Option<Seen>>,
-    /// Active depth of parallel `FilePar::map` scopes; while > 0, `call_scratch` hands each
-    /// worker its own chunk-cached `Frame` instead of touching the single-threaded `Metered`.
+    /// Active depth of multi-item maps using the caller's reusable scratch frame.
     in_par_map: AtomicUsize,
     failure: blaze_core::lock::Lock<Option<String>>,
     /// D189 block-scope strategy selected by the enclosing [`ScopeJob`].
@@ -505,59 +504,13 @@ impl Par for FilePar<'_> {
             self.meter.map(n, f, out);
             return;
         }
-        let mut slots: blaze_own::Vec<UnsafeCell<Option<T>>, blaze_own::SharedAlloc<'static>> =
-            blaze_own::Vec::with_capacity_in(n, self.heap);
-        slots.resize_with(n, || UnsafeCell::new(None));
-        let next = AtomicUsize::new(0);
-        let denom = par_workers.saturating_mul(4).max(1);
-        let stride = if n >= par_workers.saturating_mul(8) { (n / denom).clamp(1, 16) } else { 1 };
-        let shared = blaze_scope::resolve::ParMapWork::new(&f, slots.as_slice(), &next, stride);
+        // Par::map allows thread-local captures and results. Run the callbacks on
+        // this worker with scratch active for the whole map, including nested calls.
         self.in_par_map.fetch_add(1, Ordering::AcqRel);
-        let guard = ParMapGuard(&self.in_par_map);
-        let scope = self.cx.scope();
-        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-        let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = blaze_own::Vec::with_capacity_in(helpers, self.heap);
-        for _ in 0..helpers {
-            jobs.push(scope.may_overlap("names: parallel map", 64 << 10, move |_| {
-                let _scratch = ParMapScratchGuard::enter();
-                shared.drain();
-                Ok::<_, core::convert::Infallible>(())
-            }));
-        }
-        {
-            let _scratch = ParMapScratchGuard::enter();
-            shared.drain();
-        }
-        // A helper that failed (a panic in its items: an arena or a frame full, a bug) left its
-        // claimed slots empty. `Par::map` gives every index's value in order, so a failed helper
-        // fails the crate on its own thread (rule 20), naming the helper's failure; never a
-        // result list with holes that the caller zips against its requests (rule 3).
-        let mut failed = None;
-        for job in jobs {
-            if let Err(why) = job.join(self.cx) {
-                failed.get_or_insert(why);
-            }
-        }
-        if let Err(why) = scope.join(self.cx) {
-            failed.get_or_insert(why);
-        }
-        drop(guard);
-        if let Some(why) = failed {
-            self.failure.lock().get_or_insert_with(|| std::format!("names: parallel map of {n} items: a helper failed: {why}"));
-        }
+        let _guard = ParMapGuard(&self.in_par_map);
+        let _scratch = ParMapScratchGuard::enter();
         out.reserve(n);
-        for (idx, slot) in slots.into_iter().enumerate() {
-            match slot.into_inner() {
-                Some(value) => out.push(value),
-                // An unwound worker left no T. The infallible Par::map contract cannot
-                // return a partial vector or replay a potentially effectful call.
-                None => {
-                    let failure = self.failure.lock().take();
-                    panic!("names: parallel map of {n} items: missing item {idx} after join: {failure:?}");
-                }
-            }
-        }
+        self.meter.map(n, f, out);
     }
 
     fn stage(&self, stage: blaze_scope::task::Stage) {
@@ -1172,8 +1125,7 @@ fn resolve_single_pass(
         }
         let done = match solved {
             Ok(done) => done,
-            // The solve panicked (its message is above; a parallel helper's failure reaches
-            // here through `FilePar::map`). The crate fails alone (rule 20), saying which of its
+            // The solve panicked (its message is above). The crate fails alone, saying which of its
             // allocators refused, read at the source as engine_bodies.rs `frame_limit` does:
             // the bstd panic names only the type and size it wanted.
             Err(crate::work::Panicked) => {

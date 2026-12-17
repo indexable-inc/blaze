@@ -1673,9 +1673,8 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     // system-register reads. Trailing read-only literal data at the end of `view.code()` need not
     // be 4-byte-length-aligned, so `chunks_exact(4)` covers every executable instruction word.
     if !view.is_x86_64() {
-        let (chunks, _) = view.code().as_chunks::<4>();
-        for &chunk in chunks {
-            let inst = u32::from_le_bytes(chunk);
+        for chunk in view.code().chunks_exact(4) {
+            let inst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             // `svc #imm`: bits [31:21] == 0b11010100000, bits [4:0] == 0b00001
             if (inst & 0xFFE0_001F) == 0xD400_0001 {
                 return Err((NotKept::Foreign, PurityDetail::Svc));

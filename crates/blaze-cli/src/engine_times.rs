@@ -320,7 +320,7 @@ impl<'a> Times<'a> {
             // At no instant did more than `most` of the step's jobs run, so their time summed is
             // at most `most` times the step's wall, and no job outlasts it: a true lower bound
             // on this run's step, whatever a job's time was made of.
-            let floor = largest.max(work.div_ceil(u64::from(most)));
+            let floor = largest.max(ceil_ns(work, u64::from(most)));
             out.jobs = out.jobs.saturating_add(u32::try_from(group.len()).unwrap_or(u32::MAX));
             out.steps = out.steps.saturating_add(1);
             out.work = out.work.saturating_add(work);
@@ -398,7 +398,7 @@ impl<'a> Times<'a> {
                     best = cp_p;
                     best_via = producer;
                 }
-                if let Some(node_p) = nodes.get(p).filter(|node| ends.is_none_or(|end| node.run.end > end)) {
+                if let Some(node_p) = nodes.get(p).filter(|node| ends.map_or(true, |end| node.run.end > end)) {
                     ends = Some(node_p.run.end);
                     best_last = producer;
                 }
@@ -430,7 +430,7 @@ impl<'a> Times<'a> {
             realized: Chain::default(),
             classes: [0; CLASSES],
             buckets: [[0; LANES]; BUCKETS],
-            bucket: window.duration().div_ceil(BUCKETS as u64).max(1),
+            bucket: ceil_ns(window.duration(), BUCKETS as u64).max(1),
         };
         path.critical = chain(&nodes, &via, &ready, end_at, window, alloc);
         path.critical.length = cp.get(end_at).copied().unwrap_or(0);
@@ -930,6 +930,10 @@ pub(crate) struct PhaseTime {
     pub(crate) account: Option<Account>,
 }
 
+fn ceil_ns(ns: u64, parts: u64) -> u64 {
+    ns / parts + u64::from(ns % parts != 0)
+}
+
 fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
@@ -1098,7 +1102,7 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
             put = put.saturating_add(one.put);
             timed = timed.saturating_add(one.timed);
             if let Some(first) = one.slowest[0] {
-                if largest.is_none_or(|was| first.1 > was.1 || (first.1 == was.1 && first.0 < was.0)) {
+                if largest.map_or(true, |was| first.1 > was.1 || (first.1 == was.1 && first.0 < was.0)) {
                     largest = Some(first);
                 }
             }
@@ -1156,7 +1160,7 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
         }
         let at_once = accounts.most[index];
         if let Some(path) = accounts.path.as_ref().filter(|_| stage == Stage::Names) {
-            let floor = path.critical.length.max(path.work.div_ceil(u64::from(path.most.max(1))));
+            let floor = path.critical.length.max(ceil_ns(path.work, u64::from(path.most.max(1))));
             let _ = writeln!(
                 text,
                 "; floor of the DAG = max(critical path {:.1}, task ms {:.1} / the most at once {}) = {:.1} ms, wall / floor {:.2} (task ms / {} workers {:.1})",
@@ -1171,7 +1175,7 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
             continue;
         }
         if at_once > 0 {
-            let floor = most.max(cpu.div_ceil(u64::from(at_once)));
+            let floor = most.max(ceil_ns(cpu, u64::from(at_once)));
             let _ = writeln!(text, "; floor max(largest task, task ms {:.1} / the most at once {at_once}) = {:.1} ms, wall / floor {:.2}", ms(cpu), ms(floor), ratio(wall, floor));
             continue;
         }

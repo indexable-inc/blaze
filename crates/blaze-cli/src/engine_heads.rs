@@ -750,8 +750,9 @@ impl<'p> SubjectEntries<'p> {
             let workers = usize::try_from(cx.workers().min(max_workers.get())).unwrap_or(1).max(1);
             if workers > 1 && missing.len() >= 32 {
                 let missing_slice = missing.as_slice();
-                let chunks = workers.min(missing_slice.len().div_ceil(16)).max(1);
-                let chunk_len = missing_slice.len().div_ceil(chunks);
+                let len = missing_slice.len();
+                let chunks = workers.min(len / 16 + usize::from(len % 16 != 0)).max(1);
+                let chunk_len = len / chunks + usize::from(len % chunks != 0);
                 let scope = cx.scope();
                 scope.narrow_workers(max_workers, Class::Foreground);
                 let mut running = Vec::with_capacity_in(chunks, frame);
@@ -2225,7 +2226,7 @@ impl SlowestHeads {
         }
         let mut insert_at = None;
         for (i, slot) in self.0.iter().enumerate() {
-            if slot.is_none_or(|(_, prev)| ns > prev) {
+            if slot.map_or(true, |(_, prev)| ns > prev) {
                 insert_at = Some(i);
                 break;
             }
@@ -2382,7 +2383,7 @@ const LARGE_FILE_CHUNK: usize = 32;
 /// The base shard count before whole-file placement. The worker pool affects dispatch only.
 pub(crate) fn split_count(split: HeadSplit, tasks: usize, _total: usize, _workers: usize) -> usize {
     match split {
-        HeadSplit::Rule => tasks.div_ceil(SHARD_TARGET_ITEMS),
+        HeadSplit::Rule => tasks / SHARD_TARGET_ITEMS + usize::from(tasks % SHARD_TARGET_ITEMS != 0),
         HeadSplit::Jobs(n) => usize::try_from(n.get()).unwrap_or(usize::MAX).min(tasks),
         #[cfg(test)]
         HeadSplit::Even(n) => usize::try_from(n.get()).unwrap_or(usize::MAX).min(tasks),
@@ -2407,8 +2408,8 @@ fn greedy_file_splits(files: &[usize], target: usize, limit: usize, split_large:
         end += first;
         if split_large && first >= LARGE_FILE_MIN_TASKS && first > target {
             let chunk = target.max(LARGE_FILE_CHUNK);
-            let pieces = first.div_ceil(chunk);
-            let balanced = first.div_ceil(pieces);
+            let pieces = first / chunk + usize::from(first % chunk != 0);
+            let balanced = first / pieces + usize::from(first % pieces != 0);
             let first_end = start.saturating_add(balanced).min(end);
             pending = (first_end < end).then_some((first_end, end, balanced));
             return Some(start..first_end);
@@ -2426,7 +2427,8 @@ fn greedy_file_splits(files: &[usize], target: usize, limit: usize, split_large:
 /// unless a single oversized file reaches [`LARGE_FILE_MIN_TASKS`] and exceeds `target` with
 /// `requested > 1`, unlocking 128-core parallelism on mega-files.
 pub(crate) fn file_splits(files: &[usize], tasks: usize, requested: usize) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
-    let target = tasks.div_ceil(requested.max(1));
+    let count = requested.max(1);
+    let target = tasks / count + usize::from(tasks % count != 0);
     let split_large = requested > 1;
     let runs = |limit| greedy_file_splits(files, target, limit, split_large);
     let mut limit = target;
@@ -2524,7 +2526,7 @@ fn plan_head_shards<'a, 'p>(
                 } else if files.len() <= 8 {
                     0
                 } else {
-                    len.div_ceil(8)
+                    len / 8 + usize::from(len % 8 != 0)
                 };
                 for range in greedy_file_splits(&files, SHARD_TARGET_ITEMS, limit, true) {
                     // A small mixed file must not drag its private tail into the
@@ -2841,7 +2843,7 @@ impl<'s> Owners<'s> {
         // `b`'s caller of `a::one` read `a` whole and missed `one`'s new head (lane EY,
         // engine_check_rechecks_the_callers_of_an_edited_signature).
         let from = self.subjects.partition_point(|one| one.prefix < prefix);
-        if self.subjects.get(from).is_none_or(|one| one.prefix != prefix) {
+        if self.subjects.get(from).map_or(true, |one| one.prefix != prefix) {
             return Some(HeadAt::Dependency(scope));
         }
         // `g`: the listing's lists are the request heap's, `Listings`' own (kept for the call's
@@ -2918,7 +2920,8 @@ impl<'s> Owners<'s> {
             return None;
         }
         let items = records.items_record(k)?;
-        let first: [u8; 16] = *id.of.subject.0.first_chunk::<16>()?;
+        let mut first = [0u8; 16];
+        first.copy_from_slice(id.of.subject.0.get(..16)?);
         let blaze_scope::items_record::ItemPrefix::One(idx) = items.find_item_prefix(&first) else {
             return None;
         };
@@ -3439,7 +3442,7 @@ impl Listings {
     }
 
     fn keep_bytes(&self, bytes: Vec<u8, SharedAlloc<'static>>) -> Result<crate::engine_heads_once::SliceRef, &'static str> {
-        let hint = bytes.as_ptr().addr() as u64 >> 6;
+        let hint = bytes.as_ptr() as usize as u64 >> 6;
         self.records.get_or_init(|| crate::engine_heads_once::SliceSlab::new(self.heap.shared()))
             .push_vec(hint, bytes).ok_or("the head listing byte slab is full")
     }
@@ -4924,7 +4927,7 @@ impl HeadsStage {
         let mut unique_roots: Vec<(Name, Option<crate::engine_body_plan::OutlineReachMode>), &Frame> = Vec::with_capacity_in(member_count, frame);
         let mut reached_root_index: blaze_hash::Map<Name, usize, blaze_hash::FixedState, &Frame> =
             blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: frame, capacity: None });
-        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at))) {
+        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.map_or(true, |s| s.allows(*at))) {
             let root = list.root(member);
             let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
             let reach_idx = match reached_root_index.get(&root_name).copied() {
@@ -4974,7 +4977,7 @@ impl HeadsStage {
         if active_workers > 1 && unique_roots.len() >= 4 {
             let roots_slice = unique_roots.as_slice();
             let chunks = active_workers.min(roots_slice.len()).max(1);
-            let chunk_len = roots_slice.len().div_ceil(chunks);
+            let chunk_len = roots_slice.len() / chunks + usize::from(roots_slice.len() % chunks != 0);
             let scope = cx.scope();
             scope.narrow_workers(handles.workers, Class::Foreground);
             let mut running = Vec::with_capacity_in(chunks, frame);
@@ -5775,7 +5778,7 @@ impl HeadsStage {
             }
             if made.ns > 0 {
                 for i in 0..top_slow.len() {
-                    if top_slow[i].is_none_or(|(_, _, _, prev)| made.ns > prev) {
+                    if top_slow[i].map_or(true, |(_, _, _, prev)| made.ns > prev) {
                         for j in (i + 1..top_slow.len()).rev() {
                             top_slow[j] = top_slow[j - 1];
                         }
@@ -7198,7 +7201,7 @@ mod nested {
             let work = || [0usize, 2].into_iter().map(|job| HeadWork { job, tasks: &tasks, weights: &weights, api_end: 0 });
             let serial = plan_head_shards(work(), HeadSplit::Rule, 1, alloc).expect("serial plan");
             assert_eq!(serial.total, len * 2);
-            assert_eq!(serial.most_splits, len.div_ceil(SHARD_TARGET_ITEMS));
+            assert_eq!(serial.most_splits, len / SHARD_TARGET_ITEMS + usize::from(len % SHARD_TARGET_ITEMS != 0));
             assert_eq!(serial.split_files, if len > SHARD_TARGET_ITEMS { 2 } else { 0 });
             let expected: std::vec::Vec<_> = [0u32, 2].into_iter().flat_map(|job| (0..len).map(move |at| (job, at))).collect();
             for workers in [1, 2, 4, 8] {

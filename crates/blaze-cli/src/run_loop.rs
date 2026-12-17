@@ -812,12 +812,12 @@ mod tests {
             if self.peer_got.len() >= self.ahead_len {
                 let mut at = self.ahead_len;
                 let mut frames_after_ahead = 0usize;
-                while let Some(prefix) = self.peer_got.get(at..).and_then(|s| s.first_chunk::<4>()) {
-                    let end = at + 4 + u32::from_be_bytes(*prefix) as usize;
-                    if end > self.peer_got.len() {
+                while let Some(&[a, b, c, d, ..]) = self.peer_got.get(at..) {
+                    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+                    if len > self.peer_got.len() - at - 4 {
                         break;
                     }
-                    at = end;
+                    at += 4 + len;
                     frames_after_ahead += 1;
                 }
                 if frames_after_ahead >= 6 {

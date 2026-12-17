@@ -229,7 +229,7 @@ impl NamesMemory {
 
     /// `name`'s scratch among the largest kept, if it is.
     fn keep(&mut self, bytes: u64, name: Name) {
-        let Some(at) = self.largest.iter().position(|kept| kept.is_none_or(|(most, other)| bytes > most || (bytes == most && name < other))) else { return };
+        let Some(at) = self.largest.iter().position(|kept| kept.map_or(true, |(most, other)| bytes > most || (bytes == most && name < other))) else { return };
         for i in (at + 1..LARGEST).rev() {
             self.largest[i] = self.largest[i - 1];
         }
@@ -283,7 +283,7 @@ impl<'l> BodyFrames<'l> {
             }
             sum.grew = sum.grew.saturating_add(bytes);
             sum.bodies += 1;
-            if sum.most.is_none_or(|(most, _)| bytes > most) {
+            if sum.most.map_or(true, |(most, _)| bytes > most) {
                 sum.most = Some((bytes, label));
             }
             if at == InStretch::Later {

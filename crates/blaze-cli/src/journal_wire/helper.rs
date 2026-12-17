@@ -1080,7 +1080,7 @@ mod tests {
                     {
                         oracle(place.seq > newest.seq, || format_in!(TestHeap, "inconsistent places: an ask begun after place {newest} was delivered was given {place}"))?;
                     }
-                    if self.newest.is_none_or(|(newest, _)| newest.instance != place.instance || place.seq > newest.seq) {
+                    if self.newest.map_or(true, |(newest, _)| newest.instance != place.instance || place.seq > newest.seq) {
                         self.newest = Some((place, self.step));
                     }
                     self.cmds[at] = Cmd::ToRead { saved: Saved { helper: Some(place), journal: Some(journal) } };

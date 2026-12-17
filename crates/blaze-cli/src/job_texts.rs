@@ -31,7 +31,7 @@ pub(crate) fn checkout_outline<'a, 'h>(
         .and_then(|i| outlines.get(i))
         .filter(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition));
     let literal = locate(Name::file(real.as_bytes()));
-    let matches = |one: &Outlined<'_>| edition.is_none_or(|byte| one.edition == byte);
+    let matches = |one: &Outlined<'_>| edition.map_or(true, |byte| one.edition == byte);
     if literal.map_or(false, matches) {
         return literal;
     }

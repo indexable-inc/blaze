@@ -288,7 +288,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
 
     pub(crate) fn direct(&self, parent: Key, child: Key) -> bool {
         // Older cached entries have only declarations, with no block kinds.
-        self.calls.0.get(&parent).is_none_or(|calls| calls.as_slice().binary_search(&child).is_ok())
+        self.calls.0.get(&parent).map_or(true, |calls| calls.as_slice().binary_search(&child).is_ok())
     }
 
     // A trap can shorten a path through already stepped wrappers. Propagate

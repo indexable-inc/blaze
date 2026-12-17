@@ -1024,9 +1024,7 @@ fn append_section<A: core::alloc::Allocator>(
     idx: usize,
     bytes: &[u8],
 ) {
-    const ALIGN: usize = 16;
-    // A resident Vec is bounded by isize::MAX, leaving room for up to ALIGN - 1 padding bytes.
-    let at = payload.len().div_ceil(ALIGN) * ALIGN;
+    let at = sections::next_section(payload);
     payload.resize(at, 0);
     payload.extend_from_slice(bytes);
     if let Some(slot) = places.get_mut(idx) {
@@ -1098,14 +1096,15 @@ fn encode_expansions_in(
     let mut flat = blaze_own::Vec::with_capacity_in(n_rec, g);
     let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
     if par_workers > 1 && n_rec >= 128 {
-        let chunk_size = n_rec.div_ceil(par_workers).max(32);
+        let chunk_size = (1 + (n_rec - 1) / par_workers).max(32);
         let scope = cx.scope();
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
         let mut first_err: Option<Unwritten> = None;
         {
-            let mut jobs = crate::guarded::Scratch::with_capacity(n_rec.div_ceil(chunk_size));
+            let chunks = unique.chunks(chunk_size);
+            let mut jobs = crate::guarded::Scratch::with_capacity(chunks.len());
             // Pop the handles in input order so the compressed rows stay ordered.
-            for chunk in unique.chunks(chunk_size).rev() {
+            for chunk in chunks.rev() {
                 let job = scope.may_overlap("names: compress expansion chunk", 256 << 10, move |_| {
                     Ok::<_, core::convert::Infallible>(compress_chunk(chunk))
                 });
@@ -1265,8 +1264,10 @@ impl<'a> NamesPool<'a> {
             item.byte_start.checked_add(item.byte_len).ok_or_else(|| invalid("names chunk span overflow"))?;
             sum.checked_add(item.weight).ok_or_else(|| invalid("combined item weight overflow"))
         })?;
-        let target = weight.div_ceil(u64::from(lanes));
-        let limit = u32::try_from(items.len()).map_err(|_| invalid("too many names rows"))?.div_ceil(lanes).max(8);
+        let width = u64::from(lanes);
+        let target = weight / width + u64::from(weight % width != 0);
+        let rows = u32::try_from(items.len()).map_err(|_| invalid("too many names rows"))?;
+        let limit = (1 + (rows - 1) / lanes).max(8);
         let chunks = split_top_level_chunks(&items, target, limit, Global);
         let mut slots = blaze_own::Vec::with_capacity_in(chunks.len(), Global);
         for chunk in chunks {
@@ -1326,7 +1327,7 @@ impl blaze_scope::items_record::ItemsPar for ItemsWorkers<'_> {
 
 #[expect(clippy::too_many_arguments, reason = "section encoder inputs, each named")]
 fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_scope::crate_scope::CrateScope<'a>, crate_name: &str, member: bool, has_surface: bool, waits: &blaze_scope::waits_on::WaitsOn<'_, 'a>, metered: &metered::Metered<'_>, kept: blaze_own::SharedAlloc<'static>, force_par: bool, worker_scratch: usize) -> Result<ScopeRecord, Unwritten> {
-    const ALIGN: usize = 16;
+    use sections::ALIGN;
     const PLACES: usize = 16;
     let unwritten = |section: &'static str, why: std::string::String| Unwritten { crate_name: crate_name.into(), section, why };
     let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
@@ -1338,16 +1339,14 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         let scope = cx.scope();
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
 
-        // Sections 2 (`names`), 3 (`items`), 4 (`tests`), and 6 (`links`) encode concurrently on
-        // worker threads (each in its own scratch Frame, reset and returning warm chunks on drop
-        // with only >16 MiB outliers trimmed back to 4 MiB), while the calling thread computes
-        // `unresolved` findings and Section 5 (`expansions` + inner parallel zstd).
+        // Only the names and items encoders may access the frozen view on workers.
+        // Test findings and native links need the full crate and stay on its owner.
         let sec2_job = scope.may_overlap("names: encode section 2 (names)", 64 << 10, move |_| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
-                let bytes = blaze_scope::names_record::encode(erased.arena(), names_ref.get())
+                let bytes = names_ref.encode_names(erased.arena())
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
                 let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
@@ -1365,7 +1364,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 let erased = blaze_own::Erased::new(&local);
                 let par = ItemsWorkers { cx, workers };
                 let encoded = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                    blaze_scope::items_record::encode_for_par(names_ref.get(), has_surface, &par, erased.bump().alloc())
+                    names_ref.encode_items(has_surface, &par, erased.bump().alloc())
                 }));
                 let encoded = match encoded {
                     Ok(encoded) => encoded,
@@ -1385,26 +1384,26 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             }
             result
         });
-        let sec4_job = scope.may_overlap("names: encode section 4 (tests)", 64 << 10, move |_| {
+        let sec4_res = crate::work::unwinding_msg(|| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "tests", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
-                Ok::<_, Unwritten>(encode_tests_section(names_ref.get(), member, crate_name, erased.bump().alloc(), kept))
+                Ok::<_, Unwritten>(encode_tests_section(done.names, member, crate_name, erased.bump().alloc(), kept))
             };
             local.reset();
             if local.committed() > SECTION_SCRATCH_TRIM_AT {
                 local.trim(SECTION_SCRATCH_KEEP);
             }
             result
-        });
-        let sec6_job = scope.may_overlap("names: encode section 6 (links)", 64 << 10, move |_| {
+        }, kept);
+        let sec6_res = crate::work::unwinding_msg(|| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
                 let bump = erased.bump();
-                let links = blaze_ladder::native_links::scope_table(names_ref.get(), bump)
+                let links = blaze_ladder::native_links::scope_table(done.names, bump)
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
                 Ok::<_, Unwritten>(copy_to_kept(&links, kept))
             };
@@ -1413,7 +1412,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 local.trim(SECTION_SCRATCH_KEEP);
             }
             result
-        });
+        }, kept);
 
         let unresolved_count = u32::try_from(done.names.notes.len())
             .unwrap_or(u32::MAX)
@@ -1422,16 +1421,14 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
 
         let sec2_res = sec2_job.join(cx);
         let sec3_res = sec3_job.join(cx);
-        let sec4_res = sec4_job.join(cx);
-        let sec6_res = sec6_job.join(cx);
         let scope_res = scope.join(cx);
 
         let (sec2, names_out) = sec2_res.map_err(|why| unwritten("names", blaze_own::format_in!(kept, "{why}").as_str().into()))?;
         let (sec3, items_out) = sec3_res.map_err(|why| unwritten("items", blaze_own::format_in!(kept, "{why}").as_str().into()))?;
         let TestsSection { bytes: sec4, refused: tests_refused, marks: test_marks } =
-            sec4_res.map_err(|why| unwritten("tests", blaze_own::format_in!(kept, "{why}").as_str().into()))?;
+            sec4_res.map_err(|why| unwritten("tests", std::format!("panicked: {}", why.as_str())))??;
         let (sec5, extras, expansions_out) = sec5_res?;
-        let sec6 = sec6_res.map_err(|why| unwritten("link table", blaze_own::format_in!(kept, "{why}").as_str().into()))?;
+        let sec6 = sec6_res.map_err(|why| unwritten("link table", std::format!("panicked: {}", why.as_str())))??;
         if let Err(why) = scope_res {
             return Err(unwritten("scope_record", blaze_own::format_in!(kept, "{why}").as_str().into()));
         }
@@ -1442,7 +1439,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         let lens = [done.record.len(), 0, sec2.len(), sec3.len(), sec4.len(), sec5.len(), sec6.len(), 0];
         let mut total_len = sections::HEAD;
         for len in lens {
-            total_len = total_len.div_ceil(ALIGN).checked_mul(ALIGN)
+            total_len = total_len.checked_add(ALIGN - 1).map(|end| end & !(ALIGN - 1))
                 .and_then(|at| at.checked_add(len)).filter(|&end| end <= isize::MAX as usize)
                 .ok_or_else(|| unwritten("payload", "section lengths overflow".into()))?;
         }
@@ -1482,7 +1479,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                     blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
                         .map_err(|error| unwritten("cell table", blaze_own::format_in!(scratch.alloc(), "{error:?}").as_str().into()))?
                 };
-                let at = payload.len().div_ceil(ALIGN) * ALIGN;
+                let at = sections::next_section(&payload);
                 let final_len = at.checked_add(bytes.len()).filter(|&end| end <= isize::MAX as usize)
                     .ok_or_else(|| unwritten("payload", "cell table length overflow".into()))?;
                 if final_len > payload.capacity() {
@@ -1557,7 +1554,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                     blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
                         .map_err(|error| unwritten("cell table", blaze_own::format_in!(scratch.alloc(), "{error:?}").as_str().into()))?
                 };
-                let at = payload.len().div_ceil(ALIGN) * ALIGN;
+                let at = sections::next_section(&payload);
                 let final_len = at.checked_add(bytes.len()).filter(|&end| end <= isize::MAX as usize)
                     .ok_or_else(|| unwritten("payload", "cell table length overflow".into()))?;
                 if final_len > payload.capacity() {
@@ -1789,7 +1786,7 @@ fn path_arg(message: &mut blaze_own::Vec<u8, impl core::alloc::Allocator>, kind:
         PathKind::Super(depth) => ("super", usize::from(depth)),
         PathKind::DollarCrate(_) => ("$crate", 1),
     };
-    for (i, name) in core::iter::repeat_n(root, count).chain(segments.iter().copied()).enumerate() {
+    for (i, name) in core::iter::repeat(root).take(count).chain(segments.iter().copied()).enumerate() {
         if i > 0 {
             message.extend_from_slice(b"::");
         }
