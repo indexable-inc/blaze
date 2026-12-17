@@ -477,3 +477,392 @@ fn a_patterns_bindings_drop_in_reverse_of_the_order_written() {
     }
     assert!(failed.is_empty(), "{failed}");
 }
+
+/// G has contextual impls and no ordinary destructor. Only supply impl and
+/// item facts so these tests use the same obligation and bump queries as builds.
+struct ContextAdts<'a>(TestAdts<'a>);
+
+const BUFFER: ItemKey = ItemKey(509);
+const HEAP: ItemKey = ItemKey(510);
+const BUMP: ItemKey = ItemKey(511);
+const RELEASE: ItemKey = ItemKey(512);
+const BITS: ItemKey = ItemKey(513);
+const RELEASE_BITS: ItemKey = ItemKey(514);
+const OTHER: ItemKey = ItemKey(515);
+
+impl crate::type_name::TypeNames for ContextAdts<'_> {
+    fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+        out(match item {
+            HEAP => "blaze_own::alloc_ref::Alloc",
+            BUMP => "blaze_own::alloc_ref::Bump",
+            BUFFER => "app::G",
+            RELEASE => "app::G::drop_with",
+            BITS => "blaze_own::cap::BitCol",
+            RELEASE_BITS => "<blaze_own::cap::BitCol as blaze_own::brand::DropWith<blaze_own::alloc_ref::Bump>>::drop_with",
+            OTHER => "app::Other",
+            _item => return false,
+        });
+        true
+    }
+}
+
+impl Adts for ContextAdts<'_> {
+    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
+    fn facts(&self) -> &dyn LayoutFacts { self.0.facts() }
+    fn overflow_checks(&self) -> crate::OverflowChecks { self.0.overflow_checks() }
+    fn ub_checks(&self) -> crate::UbChecks { self.0.ub_checks() }
+    fn abi(&self, item: ItemKey) -> Option<Abi> { self.0.abi(item) }
+    fn int_lit(&self, owner: ItemKey, expr: ExprId) -> Option<u128> { self.0.int_lit(owner, expr) }
+
+    fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
+        self.0.track_caller(instance, ground)
+    }
+
+    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
+        self.0.drop_impl(ty, ground)
+    }
+
+    fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> {
+        Some(self)
+    }
+
+    fn drop_with_impl(
+        &self, ty: PTy, context: PTy, ground: &mut PortableTys<'_>,
+    ) -> Result<Instance, BuildError> {
+        let tys = ground.view();
+        let item = match (tys.get(ty), tys.get(context)) {
+            (Some(PNode::Adt(BUFFER | BITS, _)), Some(PNode::Adt(HEAP, _)))
+            | (Some(PNode::Adt(BUFFER, _)), Some(PNode::Adt(BUMP, _))) => RELEASE,
+            (Some(PNode::Adt(BITS, _)), Some(PNode::Adt(BUMP, _))) => RELEASE_BITS,
+            _unimplemented => return Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl {
+                trait_: ItemKey(516), item: RELEASE,
+            })),
+        };
+        Ok(Instance { item, args: List::EMPTY })
+    }
+}
+
+/// `struct Plain(u32); fn f(plain: Plain) {}`. The trait is known, but neither
+/// type table contains Alloc and Plain has no contextual destructor.
+#[test]
+fn plain_adt_lowers_without_an_alloc_type() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    let plain = ItemKey(520);
+    world.strukt(plain.0, "Plain", &[("0", U32)]);
+    let Some(variant) = world.structs.0.last_mut().and_then(|s| s.variants.0.first_mut()) else {
+        panic!("missing Plain constructor")
+    };
+    variant.ctor = CtorKind::Tuple;
+    world.func(F.0, "f", &[PNode::Adt(plain, List::EMPTY)], UNIT);
+    let mut body = BodyBuf::new();
+    let binding = body.bind("plain");
+    with alloc = alloc { body.params.0.push(binding); }
+    let root = body.block(&[], None);
+    let view = body.view(F, root);
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc), "check Plain",
+    ) else { panic!("missing fixture facts") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(sig) = world.sig(F) else { panic!("missing fixture signature") };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let adts = ContextAdts(TestAdts { world: &world, body: &body });
+    let result = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc);
+    let air = guard(fixture_ok(result, "lower Plain without Alloc"), alloc);
+    let stage = fixture_ok(
+        crate::build_air_stage_b(&air.0, &mut subst, &adts, None, alloc, alloc), "lower Plain to LIR",
+    );
+    assert!(stage.refs.is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextUse {
+    Drop,
+    LiveArray,
+    ReturnArray,
+    LiveEnum,
+    Return,
+    ReturnFirst,
+    Replace,
+    LibraryBits,
+}
+
+fn check_contextual_binding(provider: Option<ItemKey>, usage: ContextUse) {
+    use blaze_typeck::typed_body::{LocalKind, Proj, StmtKind, Unwind};
+    use blaze_typeck::{UsingCap, UsingParam};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    let move_out = matches!(usage, ContextUse::Return | ContextUse::ReturnArray);
+    let partial = usage == ContextUse::ReturnFirst;
+    let elidable = usage == ContextUse::LibraryBits;
+    // The source name G can also denote the library BitCol in this fixture.
+    let key = if elidable { BITS } else { BUFFER };
+    world.strukt(key.0, "G", &[("x", I32)]);
+    world.strukt(HEAP.0, "Alloc", &[("handle", USIZE)]);
+    let buffer = PNode::Adt(key, List::EMPTY);
+    let output = if usage == ContextUse::ReturnArray {
+        world.array(buffer, 1)
+    } else if move_out || partial {
+        buffer
+    } else {
+        UNIT
+    };
+    let mut body = BodyBuf::new();
+    if let Some(key) = provider {
+        if key == BUMP {
+            world.strukt(key.0, "BumpAlloc", &[("handle", USIZE)]);
+        }
+        let ctx = PNode::Adt(key, List::EMPTY);
+        world.func(F.0, "f", &[I32, ctx], output);
+        let method = if elidable { RELEASE_BITS } else { RELEASE };
+        world.func(method.0, "drop_with", &[buffer, ctx], UNIT);
+        let arg = body.bind("arg");
+        let binding = body.bind("alloc");
+        with alloc = alloc { body.params.0.extend_from_slice(&[arg, binding]); }
+    } else {
+        world.func(F.0, "f", &[], output);
+    }
+    let pat = body.bind("buffer");
+    let (init, tail) = if partial {
+        let pair = g_tuple(&mut body, &[42, 43]);
+        let base = body.local(pat);
+        (pair, Some(body.tfield(base, 0)))
+    } else if matches!(usage, ContextUse::LiveArray | ContextUse::ReturnArray) {
+        let element = g_lit(&mut body, 42);
+        (body.array(&[element]), move_out.then(|| body.local(pat)))
+    } else if usage == ContextUse::LiveEnum {
+        // The first variant has no fields. Looking at variant zero alone misses G.
+        world.enum_(517, &[("Empty", CtorKind::Unit, &[]), ("Full", CtorKind::Tuple, &[("0", buffer)])]);
+        let field = g_lit(&mut body, 42);
+        (body.call("Full", &[field]), None)
+    } else {
+        (g_lit(&mut body, 42), move_out.then(|| body.local(pat)))
+    };
+    let root = if usage == ContextUse::Replace {
+        let lhs = body.local(pat);
+        let rhs = g_lit(&mut body, 43);
+        let expr = body.e(Expr::Assign { lhs, rhs });
+        body.block(&[let_stmt(pat, init), Stmt::Expr { expr, semi: true }], tail)
+    } else {
+        body.block(&[let_stmt(pat, init)], tail)
+    };
+    let view = body.view(F, root);
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc), "check buffer binding",
+    ) else { panic!("missing fixture facts") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    assert!(checked.local_region_owners.is_empty());
+    let Some(mut sig) = world.sig(F) else { panic!("missing fixture signature") };
+    // Written capabilities occupy ordinary parameter slots. Annotate the second
+    // slot so choosing the first parameter unconditionally would fail this test.
+    let using = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 1)];
+    if provider.is_some() {
+        sig.using_params = &using;
+    }
+    let mut ground = PortableTys::new_in(alloc);
+    fixture_ok(ground.intern(PNode::Adt(HEAP, List::EMPTY)), "world Alloc type");
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let adts = ContextAdts(TestAdts { world: &world, body: &body });
+    let result = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc);
+    if matches!(usage, ContextUse::LiveArray | ContextUse::LiveEnum) {
+        let Err(BuildError::UnsupportedSig { what }) = result else {
+            panic!("live contextual owners require element or variant teardown")
+        };
+        let expected = if usage == ContextUse::LiveArray {
+            "contextual drop of live array elements"
+        } else {
+            "contextual drop of live enum fields"
+        };
+        assert_eq!(what, expected);
+        return;
+    }
+    if provider.is_none() && !move_out {
+        let Err(BuildError::UnsupportedPat { pat: source, what }) = result else {
+            panic!("missing allocator must identify the binding")
+        };
+        assert_eq!(source, pat);
+        assert_eq!(what, "missing using alloc: Alloc<'_> to drop local");
+        return;
+    }
+    let air = guard(fixture_ok(result, "implicit contextual drop"), alloc);
+    let rows = fixture_ok(air.0.body.verify(), "valid contextual AIR").view();
+    let drops = rows.statements.iter().filter_map(|row| {
+        let StmtKind::DropWith { place, ctx, is_bump_alloc, needs_drop, unwind, .. } = row.kind else {
+            return None;
+        };
+        let place = rows.places.get(place.index())?;
+        let decl = rows.locals.get(place.local.index())?;
+        if decl.kind != LocalKind::Var(pat.0) {
+            return None;
+        }
+        if !partial {
+            assert_eq!(place.projection, None);
+            assert_eq!(decl.drop_context.map(|c| c.binding), Some(ctx));
+        }
+        assert_eq!(rows.locals.get(ctx.index()).map(|c| c.kind), Some(LocalKind::Param(1)));
+        assert_eq!(needs_drop, is_bump_alloc && !elidable);
+        assert_eq!(is_bump_alloc, provider == Some(BUMP));
+        if elidable {
+            assert_eq!(unwind, Unwind::Unreachable);
+        }
+        Some(place.projection)
+    });
+    if partial {
+        // Both fields have obligations in AIR. The move of field 0 leaves
+        // exactly one release in the emitted function.
+        assert!(drops.eq([Some(Proj::Field(0)), Some(Proj::Field(1))]));
+    } else {
+        let count = usize::from(provider.is_some()) + usize::from(usage == ContextUse::Replace);
+        assert_eq!(drops.count(), count);
+    }
+    let stage = fixture_ok(
+        crate::build_air_stage_b(&air.0, &mut subst, &adts, None, alloc, alloc), "contextual drop lowers",
+    );
+    let lir = stage.lir.view();
+    let calls = (0..lir.len()).filter(|&i| matches!(lir.op(i), blaze_lir::Op::Call | blaze_lir::Op::Invoke));
+    if elidable || move_out {
+        assert!(stage.refs.is_empty());
+        assert_eq!(calls.count(), 0);
+        if elidable {
+            assert_eq!(lir.blocks(), 1);
+        }
+    } else {
+        assert_eq!(stage.refs.len(), 1);
+        assert_eq!(stage.refs.first().map(|r| r.item), Some(RELEASE));
+        assert_eq!(calls.count(), if usage == ContextUse::Replace { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn using_alloc_supplies_the_lexical_drop_context() {
+    check_contextual_binding(Some(HEAP), ContextUse::Drop);
+}
+
+#[test]
+fn live_array_of_contextual_owners_is_refused() {
+    check_contextual_binding(Some(HEAP), ContextUse::LiveArray);
+}
+
+#[test]
+fn returning_a_contextual_array_discharges_its_local_drop() {
+    check_contextual_binding(None, ContextUse::ReturnArray);
+}
+
+#[test]
+fn live_enum_with_a_contextual_field_is_refused() {
+    check_contextual_binding(Some(HEAP), ContextUse::LiveEnum);
+}
+
+#[test]
+fn reassignment_drops_the_previous_and_final_contextual_values() {
+    check_contextual_binding(Some(HEAP), ContextUse::Replace);
+}
+
+#[test]
+fn returning_the_buffer_consumes_its_contextual_drop() {
+    check_contextual_binding(Some(HEAP), ContextUse::Return);
+}
+
+#[test]
+fn returning_one_tuple_field_drops_only_the_other_with_alloc() {
+    check_contextual_binding(Some(HEAP), ContextUse::ReturnFirst);
+}
+
+#[test]
+fn returning_the_buffer_needs_no_allocator_for_teardown() {
+    check_contextual_binding(None, ContextUse::Return);
+}
+
+#[test]
+fn bump_context_elides_only_the_proven_library_destructor() {
+    check_contextual_binding(Some(BUMP), ContextUse::Drop);
+    check_contextual_binding(Some(BUMP), ContextUse::LibraryBits);
+}
+
+#[test]
+fn missing_using_alloc_reports_the_source_binding() {
+    check_contextual_binding(None, ContextUse::Drop);
+}
+
+fn check_shadowed_context(provider_key: ItemKey, move_out: bool) {
+    use blaze_typeck::typed_body::{LocalKind, StmtKind};
+    use blaze_typeck::{UsingCap, UsingParam};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.strukt(BUFFER.0, "G", &[("x", I32)]);
+    world.strukt(HEAP.0, "Alloc", &[("handle", USIZE)]);
+    world.strukt(provider_key.0, "Provider", &[("handle", USIZE)]);
+    let heap = PNode::Adt(HEAP, List::EMPTY);
+    world.func(F.0, "f", &[PNode::Adt(provider_key, List::EMPTY), heap], UNIT);
+    let mut body = BodyBuf::new();
+    let arena = body.bind("arena");
+    let param = body.bind("alloc");
+    with alloc = alloc { body.params.0.extend_from_slice(&[arena, param]); }
+    let shadow = body.bind("alloc");
+    let provider = body.local(arena);
+    let inner = body.bind("inner");
+    let first = g_lit(&mut body, 1);
+    let tail = move_out.then(|| body.local(inner));
+    let block = body.block(&[let_stmt(shadow, provider), let_stmt(inner, first)], tail);
+    let outer = body.bind("outer");
+    let root = if move_out {
+        body.block(&[let_stmt(outer, block)], None)
+    } else {
+        let second = g_lit(&mut body, 2);
+        body.block(&[Stmt::Expr { expr: block, semi: true }, let_stmt(outer, second)], None)
+    };
+    let blocks = [block];
+    let view = BodyView { with_stmts: &[StmtId(0)], with_blocks: &blocks, ..body.view(F, root) };
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc), "check with alloc",
+    ) else { panic!("missing lexical capability facts") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(mut sig) = world.sig(F) else { panic!("missing fixture signature") };
+    let caps = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 1)];
+    sig.using_params = &caps;
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let adts = ContextAdts(TestAdts { world: &world, body: &body });
+    let result = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc);
+    if provider_key == OTHER && !move_out {
+        let Err(BuildError::UnsupportedPat { pat, what }) = result else {
+            panic!("an incompatible shadow must diagnose the live inner binding")
+        };
+        assert_eq!(pat, inner);
+        assert_eq!(what, "incompatible using alloc provider to drop local");
+        return;
+    }
+    let air = guard(fixture_ok(result, "lower with alloc"), alloc);
+    let rows = fixture_ok(air.0.body.verify(), "verified lexical capability AIR").view();
+    let mut drops = rows.statements.iter().filter_map(|row| {
+        let StmtKind::DropWith { place, ctx, is_bump_alloc, .. } = row.kind else { return None };
+        let local = rows.places.get(place.index())?.local;
+        let kind = rows.locals.get(local.index())?.kind;
+        if kind != LocalKind::Var(inner.0) && kind != LocalKind::Var(outer.0) {
+            return None;
+        }
+        Some((kind, rows.locals.get(ctx.index())?.kind, is_bump_alloc))
+    });
+    if !move_out {
+        assert_eq!(drops.next(), Some((LocalKind::Var(inner.0), LocalKind::Var(shadow.0), true)));
+    }
+    assert_eq!(drops.next(), Some((LocalKind::Var(outer.0), LocalKind::Param(1), false)));
+    assert_eq!(drops.next(), None);
+}
+
+#[test]
+fn with_alloc_shadows_the_parameter_only_until_its_block_exits() {
+    check_shadowed_context(BUMP, false);
+}
+
+#[test]
+fn incompatible_shadow_cannot_erase_the_alloc_obligation() {
+    check_shadowed_context(OTHER, false);
+    check_shadowed_context(OTHER, true);
+}

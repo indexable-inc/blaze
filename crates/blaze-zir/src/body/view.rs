@@ -120,6 +120,10 @@ pub(crate) struct ColumnBuffers {
     pub(crate) ids: cap::Vec<u32>,
     pub(crate) names: cap::Vec<u64>,
     pub(crate) name_ranges: cap::Vec<Range>,
+    // Sparse, ordered by NameIdx. Keep synthesized bytes outside the source
+    // and expansion coordinate space used by diagnostics and hygiene.
+    pub(crate) synthetic_names: cap::Vec<(NameIdx, usize, usize)>,
+    pub(crate) synthetic_text: cap::Vec<u8>,
     pub(crate) scopes: cap::Vec<Node>,
     pub(crate) consts: cap::Vec<Range>,
     pub(crate) unhandled: cap::Vec<Node>,
@@ -152,6 +156,8 @@ impl ColumnBuffers {
             ids,
             names,
             name_ranges,
+            synthetic_names,
+            synthetic_text,
             scopes,
             consts,
             unhandled,
@@ -180,6 +186,8 @@ impl ColumnBuffers {
         ids.drop_with(alloc);
         names.drop_with(alloc);
         name_ranges.drop_with(alloc);
+        synthetic_names.drop_with(alloc);
+        synthetic_text.drop_with(alloc);
         scopes.drop_with(alloc);
         consts.drop_with(alloc);
         unhandled.drop_with(alloc);
@@ -213,6 +221,8 @@ impl<'a> Columns<'a> {
             ids: cap::Vec::new(),
             names: cap::Vec::new(),
             name_ranges: cap::Vec::new(),
+            synthetic_names: cap::Vec::new(),
+            synthetic_text: cap::Vec::new(),
             scopes: cap::Vec::new(),
             consts: cap::Vec::new(),
             unhandled: cap::Vec::new(),
@@ -255,6 +265,8 @@ impl<'a> Columns<'a> {
             ids: &self.buffers.0.ids,
             names: &self.buffers.0.names,
             name_ranges: &self.buffers.0.name_ranges,
+            synthetic_names: &self.buffers.0.synthetic_names,
+            synthetic_text: &self.buffers.0.synthetic_text,
             scopes: &self.buffers.0.scopes,
             consts: &self.buffers.0.consts,
             unhandled: &self.buffers.0.unhandled,
@@ -403,6 +415,8 @@ pub struct ZirBodyView<'b> {
     pub ids: &'b [u32],
     pub names: &'b [u64],
     name_ranges: &'b [Range],
+    synthetic_names: &'b [(NameIdx, usize, usize)],
+    synthetic_text: &'b [u8],
     pub scopes: &'b [Node],
     consts: &'b [Range],
     pub unhandled: &'b [Node],
@@ -708,9 +722,17 @@ impl<'b> ZirBodyView<'b> {
         self.ranged("name_ranges", self.name_ranges, n.0)
     }
 
-    /// A name as written (`r#` kept).
+    /// A name as written (`r#` kept), or its spelling supplied by lowering.
     pub fn name_text(&self, n: NameIdx) -> Result<&'b str, TextAt> {
-        self.text_at(self.name_range(n)?)
+        let range = self.name_range(n)?;
+        if !range.is_empty() { return self.text_at(range); }
+        let Ok(i) = self.synthetic_names.binary_search_by_key(&n, |&(id, ..)| id) else {
+            return self.text_at(range);
+        };
+        let bad = TextAt::Malformed(range);
+        let &(_, start, end) = self.synthetic_names.get(i).ok_or(bad)?;
+        let bytes = self.synthetic_text.get(start..end).ok_or(bad)?;
+        core::str::from_utf8(bytes).map_err(|_| bad)
     }
 
     /// Looks up the written UTF-8 text (stripping any `r#` prefix) for a hashed [`Name`] if a

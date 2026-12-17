@@ -22,7 +22,7 @@
 //! - "Conditional compilation", `cfg_attr`: a true predicate's attributes stand in its place,
 //!   so `#[cfg_attr(miri, ignore)]` is `ignore` exactly when the unit's cfg holds `miri`.
 //!
-//! `test` is read as the built-in whether written bare or by its prelude path
+//! `test` is read as the built-in whether written bare, as Blaze's `#[blaze::test]`, or by its prelude path
 //! (`::core::prelude::v1::test`, what an attribute macro such as `tokio::test` writes on the
 //! function it returns): that function is an item of the call's expansion, and listed here
 //! under its own key. A path this does not know (`tokio::test` itself) is not `test`.
@@ -382,7 +382,8 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
                 let content = skip_attr_trivia(content);
                 let path = head(content);
                 let rest = content.strip_prefix(path).ok_or(TestsRecordError::Form { item: *key, attr: "path" })?.trim();
-                match prelude_attr(path) {
+                let marker = names.cfg.native_attr(content);
+                match prelude_attr(marker) {
                     "cfg_attr" => {
                         let mut parts = SplitTop::new(args(content));
                         let Some(predicate) = parts.next() else { continue };
@@ -399,7 +400,7 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
                     "unsafe" => stack.push(args(content).trim()),
                     // A bare name after a marker of its kind: rustc's duplicated attribute.
                     "test" => {
-                        twice |= test && path.trim() == "test";
+                        twice |= test && marker == "test";
                         test = true;
                     }
                     "bench" => {
@@ -505,6 +506,23 @@ pub struct TestRow<'a> {
     pub should_panic: ShouldPanic<'a>,
     /// `#[bench]`, not `#[test]`.
     pub bench: bool,
+}
+
+impl TestRow<'_> {
+    /// Names from the test's `using` clause in declaration order, borrowed from its
+    /// signature. Join by key so the fixed BZTS rows stay independent of signature edits.
+    pub fn using_capabilities<'s>(
+        &self,
+        names: &CrateNames<'s>,
+    ) -> Result<impl Iterator<Item = &'s str>, TestsRecordError> {
+        let missing = || TestsRecordError::NoOutline { item: self.key };
+        let (it, at) = names.tables.texts.get(&self.key).ok_or_else(missing)?;
+        let (text, outline) = names.outline_at(*at).ok_or_else(missing)?;
+        let entry = outline.items().get(it.item.at()).ok_or_else(missing)?;
+        let name = entry.name.ok_or(TestsRecordError::NoPath { item: self.key })?;
+        let signature = entry.text(text, blaze_surface::Range::new(name.end, entry.signature.end));
+        Ok(SplitTop::using_parameters(signature).into_iter().flatten())
+    }
 }
 
 /// A tests record, open: the header and bounds checked, nothing parsed.

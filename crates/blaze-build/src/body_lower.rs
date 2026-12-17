@@ -19,7 +19,7 @@ use crate::{
     Abi, Adts, AsyncItems, BecomeRefusal, BuildError, FmtPiece, FnTrait, Intrinsic, Panic, Subst,
     WitnessBuiltin, exec_body, exec_mode,
 };
-use crate::body_layout::{cached_drop_answer, mark_array_ty};
+use crate::body_layout::{AllocLookup, ContextualDrop, cached_drop_answer, contextual_drop, mark_array_ty};
 use crate::checked_lookup::{Adjustments, adjustments, expr_def};
 use crate::coroutine_state::StatePlant;
 use crate::drop_facts::needs_drop;
@@ -286,13 +286,24 @@ pub fn lower_closure_to_air<A: Allocator + Copy>(
     exec_mode(adts.fn_sig_meta(body.owner).fn_mode)?;
     let exec = exec_body(body, checked, subst.scratch)?;
     let closure = exec.expr(closure).ok_or(malformed("a verification closure reached AIR"))?;
-    lower_closure_direct(&exec, closure, which, subst, adts, alloc)?.into_owned(erased.handle())
+    // This entry has only the checked owner body, just like coroutine lowering.
+    lower_closure_direct(&exec, closure, which, None, subst, adts, alloc)?.into_owned(erased.handle())
+}
+
+fn allocator_parameter(sig: &FnSig<'_>) -> Result<Option<usize>, BuildError> {
+    let Some(cap) = sig.using_params.iter().find(|p| p.cap() == crate::UsingCap::Alloc) else {
+        return Ok(None);
+    };
+    let skipped = sig.caller_location_param().is_some_and(|p| p.param_index < cap.param_index);
+    idx(cap.param_index).checked_sub(usize::from(skipped)).map(Some)
+        .ok_or(malformed("an invalid allocator parameter index"))
 }
 
 pub(crate) fn lower_closure_direct<A: Allocator + Copy>(
     exec: &blaze_typeck::CheckedExecBody<'_>,
     closure: ExprId,
     which: FnTrait,
+    owner_sig: Option<&FnSig<'_>>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
@@ -307,7 +318,13 @@ pub(crate) fn lower_closure_direct<A: Allocator + Copy>(
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
         #[cfg(test)]
         crate::lowering_counts::visit();
-        cx.closure(closure, which)?;
+        let provider = match owner_sig.map(allocator_parameter).transpose()? {
+            Some(Some(slot)) => closure::OwnerAlloc::Signature(*body.params.get(slot)
+                .ok_or(malformed("a missing owner allocator parameter"))?),
+            Some(None) => closure::OwnerAlloc::None,
+            None => closure::OwnerAlloc::CheckedParams,
+        };
+        cx.closure(closure, which, provider)?;
         cx.finish_direct(false)
     }
 }
@@ -327,6 +344,8 @@ pub(crate) struct ReadyCoroutine<A: Allocator> {
 
 #[derive(Clone, Copy)]
 pub(super) struct CoroLower {
+    state: Local,
+    unresumed: Block,
     pub(super) cx: PlaceId,
     pub(super) result: PlaceId,
     pub(super) poll_ty: AirTy,
@@ -407,15 +426,26 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             if capture.is_whole() {
                 cx.bind(capture.base, referent)?;
             }
-            if capture.how == CaptureKind::ByValue {
-                cx.schedule(field, false, span)?;
-                if capture.is_whole() {
-                    cx.work.0.upvar_identities.push((field, Identity::Binding(capture.base)));
-                }
+            if capture.how == CaptureKind::ByValue && capture.is_whole() {
+                cx.work.0.upvar_identities.push((field, Identity::Binding(capture.base)));
             }
             cx.work.0.capture_fields.push(capture);
             cx.work.0.captures.push(closure::CapturePlace { field, referent });
         }
+        cx.prepare_captures(expr, closure::CaptureReceiver::Coroutine, closure::OwnerAlloc::CheckedParams)?;
+        let resume_entry = cx.current.take();
+        let unresumed = cx.block(BlockKind::Normal)?;
+        cx.begin(unresumed)?;
+        for i in (0..cx.work.0.live.len()).rev() {
+            let live = *cx.work.0.live.get(i).ok_or(malformed("a coroutine capture drop"))?;
+            if live.drop != DropAction::None {
+                let next = cx.block(BlockKind::Normal)?;
+                cx.emit_drop(live.drop, live.place, next, Unwind::Terminate, span)?;
+                cx.begin(next)?;
+            }
+        }
+        cx.emit(StmtKind::Cancelled, cx.span(root))?;
+        cx.current = resume_entry;
 
         let ret = cx.local_with_identity(
             output,
@@ -427,6 +457,8 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         cx.ret = Some(ret);
         cx.ready = Some((dest, poll, items.ready));
         cx.coro = Some(CoroLower {
+            state: cx.place_row(state)?.local,
+            unresumed,
             cx: cx_param,
             result: dest,
             poll_ty: poll,
@@ -439,18 +471,6 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         if cx.current.is_some() {
             cx.return_now(cx.span(root))?;
         }
-        let unresumed = cx.block(BlockKind::Normal)?;
-        cx.begin(unresumed)?;
-        if !referents.is_empty() && cx.place_needs_drop(env_place)? {
-            let done = cx.block(BlockKind::Normal)?;
-            cx.emit(
-                StmtKind::DropPlace { place: env_place, next: done, unwind: Unwind::Terminate },
-                span,
-            )?;
-            cx.begin(done)?;
-        }
-        cx.emit(StmtKind::Cancelled, cx.span(root))?;
-
         let panic_returned = cx.coroutine_panic_block("panic_const_async_fn_resumed", span)?;
         let panic_panicked = cx.coroutine_panic_block("panic_const_async_fn_resumed_panic", span)?;
 
@@ -593,6 +613,9 @@ struct PendingBlock {
 
 const NO_STMT: u32 = u32::MAX;
 
+pub(crate) const MISSING_DROP_ALLOC: &str = "missing using alloc: Alloc<'_> to drop local";
+pub(crate) const INCOMPATIBLE_DROP_ALLOC: &str = "incompatible using alloc provider to drop local";
+
 #[derive(Clone, Copy)]
 struct Live {
     place: PlaceId,
@@ -602,22 +625,31 @@ struct Live {
     super_block: Option<ExprId>,
 }
 
+#[derive(Clone, Copy)]
+enum DropRefusal {
+    Provider(&'static str),
+    Aggregate(&'static str),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DropAction {
     None,
     Ordinary,
-    Context { binding: Local, needs_drop: bool },
+    Fields { start: usize, end: usize },
+    // A DropPlace used only to prove the value was moved on every exit.
+    Unresolved,
+    Context { binding: Local, needs_drop: bool, is_bump_alloc: bool },
 }
 
 impl DropAction {
     fn statement(self, place: PlaceId, next: Block, unwind: Unwind) -> Option<StmtKind> {
         Some(match self {
-            Self::None => return None,
-            Self::Ordinary => StmtKind::DropPlace { place, next, unwind },
-            Self::Context { binding, needs_drop } => StmtKind::DropWith {
+            Self::None | Self::Fields { .. } => return None,
+            Self::Ordinary | Self::Unresolved => StmtKind::DropPlace { place, next, unwind },
+            Self::Context { binding, needs_drop, is_bump_alloc } => StmtKind::DropWith {
                 place,
                 ctx: binding,
-                is_bump_alloc: false,
+                is_bump_alloc,
                 needs_drop,
                 next,
                 unwind,
@@ -648,7 +680,11 @@ struct LowerScratch {
     bindings: CapVec<Option<PlaceId>>,
     capture_fields: CapVec<blaze_typeck::EnvField>,
     captures: CapVec<closure::CapturePlace>,
+    coroutine_provider: Option<(Local, PlaceId)>,
     live: CapVec<Live>,
+    drop_fields: CapVec<(PlaceId, DropAction)>,
+    scheduled: CapVec<Option<DropAction>>,
+    unresolved: CapVec<(PlaceId, DropRefusal)>,
     // Places borrowed by the current let initializer, including through branch results.
     active_extended: CapVec<ExprId>,
     defers: CapVec<ExprId>,
@@ -670,6 +706,9 @@ impl DropWith<Alloc<'_>> for LowerScratch {
         self.capture_fields.drop_with(alloc);
         self.captures.drop_with(alloc);
         self.live.drop_with(alloc);
+        self.drop_fields.drop_with(alloc);
+        self.scheduled.drop_with(alloc);
+        self.unresolved.drop_with(alloc);
         self.active_extended.drop_with(alloc);
         self.defers.drop_with(alloc);
         self.targets.drop_with(alloc);
@@ -701,6 +740,8 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     callees: Vec<CalleeTarget, A>,
     in_defer: bool,
     using_caps: UsingCapList,
+    active_alloc: Option<PlaceId>,
+    allocator: AllocLookup,
     outline_plan: MonoOutlinePlan<'a>,
     resume: Option<Block>,
     ret: Option<PlaceId>,
@@ -800,7 +841,11 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 bindings,
                 capture_fields: CapVec::new(),
                 captures: CapVec::new(),
+                coroutine_provider: None,
                 live: CapVec::new(),
+                drop_fields: CapVec::new(),
+                scheduled: CapVec::new(),
+                unresolved: CapVec::new(),
                 active_extended: CapVec::new(),
                 defers: CapVec::new(),
                 targets: CapVec::new(),
@@ -817,6 +862,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             callees: Vec::new_in(backing),
             in_defer: false,
             using_caps: UsingCapList::EMPTY,
+            active_alloc: None,
+            allocator: AllocLookup::default(),
             outline_plan: MonoOutlinePlan::empty_in(arena),
             resume: None,
             ret: None,
@@ -919,6 +966,13 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         if naked {
             return self.lower_into(self.body.root, ret);
         }
+        // Resolve the ABI slot before scheduling even the first value parameter.
+        // call_inputs skips the hidden caller location, and a rust-call tuple
+        // may have expanded into multiple AIR locals.
+        if let Some(index) = allocator_parameter(sig)? {
+            self.active_alloc = Some(parameters.get(index).copied().flatten()
+                .ok_or(malformed("a using alloc parameter without an AIR place"))?);
+        }
         if let Some((index, ty, operands)) = tuple {
             let place = self.local(ty, NonParamLocalKind::Temp(self.body.root.0), true)?;
             let value = Value::Aggregate { kind: AggregateKind::Tuple, ty, operands };
@@ -1011,6 +1065,32 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             return Err(malformed("unlinked AIR statements"));
         }
         self.air.0.origins = ix(self.air.0.loans.len())?;
+        if !work.unresolved.is_empty() {
+            let order = stmt_order.as_ref().map(|rows| rows.as_slice());
+            let view = self.air.0.as_lowering(order);
+            let verified = blaze_typeck::typed_body::verify_lowering_in(view, alloc)
+                .map_err(BuildError::AirBody)?;
+            if let Some(place) = crate::drop_lower::live_unresolved_drop(
+                verified.view(), work.unresolved.iter().map(|row| row.0),
+                self.coro.map(|c| (c.state, c.unresumed)), self.backing,
+            )? {
+                // The driver maps these IDs back to item-relative source spans.
+                let what = match work.unresolved.iter().find(|row| row.0 == place).map(|row| row.1) {
+                    Some(DropRefusal::Provider(what)) => what,
+                    Some(DropRefusal::Aggregate(what)) => return Err(BuildError::UnsupportedSig { what }),
+                    None => return Err(malformed("an unresolved drop without a diagnostic")),
+                };
+                let local = self.place_row(place)?.local;
+                let decl = self.air.0.locals.get(local.index()).ok_or(malformed("an AIR drop local"))?;
+                return Err(match decl.kind {
+                    LocalKind::Var(id) => BuildError::UnsupportedPat { pat: PatId(id), what },
+                    LocalKind::Param(i) => self.body.params.get(idx(i)).copied()
+                        .map_or(BuildError::UnsupportedSig { what }, |pat| BuildError::UnsupportedPat { pat, what }),
+                    LocalKind::Temp(id) => BuildError::Unsupported { expr: ExprId(id), what },
+                    LocalKind::DropFlag(_) | LocalKind::Return => BuildError::UnsupportedSig { what },
+                });
+            }
+        }
         let (builder, _) = LinearGuard::dismiss(self.air);
         Ok(DirectAirLowering {
             builder,
@@ -1413,42 +1493,98 @@ using alloc: Alloc<'a> {
         })
     }
 
-    fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
-        let local = self.place_row(place)?.local;
+    fn unresolved_drop(&mut self, place: PlaceId, reason: DropRefusal) -> DropAction {
+        with alloc = self.air.1 {
+            self.work.0.unresolved.push((place, reason));
+        }
+        DropAction::Unresolved
+    }
+
+    fn scheduled_drop(&mut self, place: PlaceId) -> Result<DropAction, BuildError> {
+        let row = self.place_row(place)?;
+        let local = row.local;
         let needs_drop = self.place_needs_drop(place)?;
         let kind = self.air.0.locals.get(local.index()).ok_or(malformed("an AIR local index"))?.kind;
-        let context = if let LocalKind::Var(pat) = kind {
-            self.checked
-                .local_region_owners
-                .iter()
-                .find(|&(source, _)| source.0 == pat)
-                .map(|&(_, context)| self.binding(context))
-                .transpose()?
+        let value = self.ground_row(row.ty)?;
+        let explicit = if let (None, LocalKind::Var(source)) = (row.parent, kind) {
+            let pat = PatId(source);
+            self.checked.local_region_owner_of(pat).map(|owner| (pat, owner))
         } else {
             None
         };
+        let context = if let Some((_, owner)) = explicit {
+            Some(self.binding(owner)?)
+        } else if self.active_alloc == Some(place) {
+            None
+        } else {
+            let ty = self.active_alloc.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
+            match contextual_drop(self.adts, value, ty, self.subst.ground, &mut self.allocator)? {
+                ContextualDrop::None => None,
+                ContextualDrop::Bound => Some(self.active_alloc.ok_or(malformed("a bound drop without a provider"))?),
+                ContextualDrop::Missing => {
+                    return Ok(self.unresolved_drop(place, DropRefusal::Provider(MISSING_DROP_ALLOC)));
+                }
+                ContextualDrop::Incompatible => {
+                    return Ok(self.unresolved_drop(place, DropRefusal::Provider(INCOMPATIBLE_DROP_ALLOC)));
+                }
+            }
+        };
         let drop = if let Some(context) = context {
             let context = self.place_row(context)?;
-            // DropWith carries a Local. A captured owner can be a field of the
-            // closure or coroutine, whose root has a different type and value.
+            // A non-Copy projected provider cannot be materialized as a
+            // context local. As for any mismatch, a move discharges the owner.
             if context.parent.is_some() {
-                return Err(BuildError::UnsupportedSig { what: "an AIR DropWith context in a projected place" });
+                return Ok(self.unresolved_drop(place, DropRefusal::Provider(INCOMPATIBLE_DROP_ALLOC)));
             }
             let binding = context.local;
-            self.air.0.locals.get_mut(local.index()).ok_or(malformed("an AIR drop local"))?.drop_context =
-                Some(DropContext { binding, slot: binding.0 });
-            self.air.0.locals.get_mut(binding.index()).ok_or(malformed("an AIR region binding"))?.region_alloc = true;
-            DropAction::Context { binding, needs_drop }
+            let context_ty = self.ground_row(context.ty)?;
+            let is_bump_alloc = self.adts.is_bump_alloc(context_ty, self.subst.ground);
+            let needs_drop = needs_drop
+                || (is_bump_alloc && self.bump_payload_needs_drop(value, context_ty, explicit, row, context)?);
+            if row.parent.is_none() {
+                self.air.0.locals.get_mut(local.index()).ok_or(malformed("an AIR drop local"))?.drop_context =
+                    Some(DropContext { binding, slot: binding.0 });
+            }
+            if explicit.is_some() || is_bump_alloc {
+                self.air.0.locals.get_mut(binding.index()).ok_or(malformed("an AIR region binding"))?.region_alloc = true;
+            }
+            DropAction::Context { binding, needs_drop, is_bump_alloc }
         } else if needs_drop {
             DropAction::Ordinary
         } else {
             DropAction::None
         };
-        if storage {
-            self.emit(StmtKind::StorageLive(local), span)?;
+        Ok(drop)
+    }
+
+    fn assignment_drop(&mut self, place: PlaceId) -> Result<DropAction, BuildError> {
+        if let Some(action) = self.work.0.scheduled.get(place.index()).copied().flatten() {
+            return Ok(action);
         }
+        let drop = self.scheduled_drop(place)?;
+        self.product_drop(place, drop)
+    }
+
+    fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
+        let drop = self.scheduled_drop(place)?;
+        let drop = self.product_drop(place, drop)?;
+        if storage {
+            self.emit(StmtKind::StorageLive(self.place_row(place)?.local), span)?;
+        }
+        self.remember_drop(place, drop)?;
         with alloc = self.air.1 {
             self.work.0.live.push(Live { place, drop, storage, cleanup: None, super_block: None });
+        }
+        Ok(())
+    }
+
+    fn remember_drop(&mut self, place: PlaceId, drop: DropAction) -> Result<(), BuildError> {
+        with alloc = self.air.1 {
+            let actions = &mut self.work.0.scheduled;
+            if actions.len() <= place.index() {
+                actions.resize(place.index().checked_add(1).ok_or(malformed("an AIR place index overflow"))?, None);
+            }
+            *actions.get_mut(place.index()).ok_or(malformed("a scheduled AIR place"))? = Some(drop);
         }
         Ok(())
     }
@@ -1490,6 +1626,14 @@ using alloc: Alloc<'a> {
     }
 
     fn emit(&mut self, kind: StmtKind, span: Span) -> Result<(), BuildError> {
+        // Coroutine state retains the copyable handle across resume and
+        // cancellation, including before first poll. It needs no extra slot.
+        if let StmtKind::DropWith { ctx, .. } = kind
+            && let Some((local, source)) = self.work.0.coroutine_provider
+            && local == ctx
+        {
+            self.assign(self.root_place(ctx)?, Value::Use(Operand::Copy(source)), span)?;
+        }
         let block = self.current.ok_or(malformed("an AIR statement outside a block"))?;
         let at = ix(self.air.0.statements.len())?;
         if at == NO_STMT {
@@ -1593,12 +1737,13 @@ using alloc: Alloc<'a> {
                 let next = self.block(BlockKind::Normal)?;
                 // Later entries in this range have already been dropped. The
                 // entries above the range are still live on the unwind edge.
-                let unwind = self.unwind_ranges(i, end, span)?;
-                let stmt = live
-                    .drop
-                    .statement(live.place, next, unwind)
-                    .ok_or(malformed("an AIR drop action without a statement"))?;
-                self.emit(stmt, span)?;
+                // Stage B can reject a proposed bump elision after layout.
+                let unwind = if live.drop == DropAction::Unresolved {
+                    Unwind::Unreachable
+                } else {
+                    self.unwind_ranges(i, end, span)?
+                };
+                self.emit_drop(live.drop, live.place, next, unwind, span)?;
                 self.begin(next)?;
             }
             if live.storage {
@@ -1653,11 +1798,7 @@ using alloc: Alloc<'a> {
             };
             let block = self.block(BlockKind::Cleanup)?;
             self.begin(block)?;
-            let statement = live
-                .drop
-                .statement(live.place, next, Unwind::Terminate)
-                .ok_or(malformed("an AIR cleanup without a drop action"))?;
-            self.emit(statement, span)?;
+            self.emit_drop(live.drop, live.place, next, Unwind::Terminate, span)?;
             if i < prefix {
                 self.work.0.live.get_mut(i).ok_or(malformed("an AIR cleanup entry"))?.cleanup = Some(block);
             }

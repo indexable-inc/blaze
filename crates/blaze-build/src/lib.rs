@@ -53,6 +53,9 @@ pub mod shape_mono;
 mod shims;
 pub mod sink_bridge;
 pub mod start;
+pub use start::{
+    CapabilityParam, EntryReturn, HostCapability, HostEntry, ParamPassing, build as build_native_entry,
+};
 pub mod synthetic_item;
 pub mod tls;
 pub mod type_name;
@@ -398,7 +401,36 @@ pub trait Adts {
         _context: PTy,
         _ground: &mut PortableTys<'_>,
     ) -> Result<Instance, BuildError> {
-        Err(BuildError::UnsupportedSig { what: "an AIR DropWith target without an impl plan" })
+        Err(BuildError::NoLangFn { expr: None, name: "drop_with" })
+    }
+
+    /// Does this value require contextual teardown with the allocator capability?
+    /// Pass a provider to check it directly. `None` means the caller exhausted
+    /// both type tables without finding Alloc. Worlds with an independent impl
+    /// index can answer that case precisely.
+    fn drop_with_alloc(
+        &self,
+        ty: PTy,
+        context: Option<PTy>,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<bool, BuildError> {
+        if context.is_none() {
+            return body_layout::library_alloc_drop(self.type_names(), ty, ground.view());
+        }
+        let decision = body_layout::resolve_contextual_drop(
+            self, ty, context, ground, &mut Default::default(),
+            |canonical, ground| match canonical {
+                Some(provider) => body_layout::implements_drop_with(self, ty, provider, ground),
+                None => body_layout::library_alloc_drop(self.type_names(), ty, ground.view()),
+            },
+        )?;
+        Ok(decision != body_layout::ContextualDrop::None)
+    }
+
+    /// Whether this particular context reclaims its storage in bulk. A region
+    /// binding by itself says nothing about the allocator's reclamation policy.
+    fn is_bump_alloc(&self, context: PTy, ground: &PortableTys<'_>) -> bool {
+        body_layout::library_bump(self.type_names(), context, ground.view())
     }
 
     /// The ABI a call of fn item `item` is made with, asked of every fn built or called; no
@@ -1487,6 +1519,7 @@ impl BuildError {
 
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use body_lower::{INCOMPATIBLE_DROP_ALLOC, MISSING_DROP_ALLOC};
         match self {
             BuildError::AirBody(error) => write!(f, "Stage A AIR does not verify: {error:?}"),
             BuildError::AirDrop { statement, what } => {
@@ -1494,6 +1527,15 @@ impl fmt::Display for BuildError {
             }
             BuildError::AirStageB(error) => write!(f, "Stage B AIR lowering: {error}"),
             BuildError::AirSink(error) => write!(f, "AIR sink emission: {error}"),
+            BuildError::Unsupported { expr, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+                write!(f, "{what} at expression {}", expr.0)
+            }
+            BuildError::UnsupportedPat { pat, what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+                write!(f, "{what} at binding {}", pat.0)
+            }
+            BuildError::UnsupportedSig { what: what @ (MISSING_DROP_ALLOC | INCOMPATIBLE_DROP_ALLOC) } => {
+                f.write_str(what)
+            }
             BuildError::Unsupported { expr, what } => {
                 write!(f, "expression {}: {what} is not built to LIR yet", expr.0)
             }
@@ -1974,7 +2016,7 @@ pub fn build_closure<A: Allocator + Copy>(
             .map_err(BuildError::Erasure)?;
         return shims::build_closure_shim(ty, which, subst, adts, alloc);
     }
-    let air = body_lower::lower_closure_direct(&exec, closure, which, subst, adts, alloc)?;
+    let air = body_lower::lower_closure_direct(&exec, closure, which, Some(sig), subst, adts, alloc)?;
     body_layout::build_direct(air, None, subst, adts, alloc)
 }
 

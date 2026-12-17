@@ -25,7 +25,7 @@ use blaze_typeck::{Pat, PatId};
 
 use super::place::{PlaceKind, is_copy_pty};
 use super::{
-    Abi, Adjustments, BecomeRefusal, BuildError, FnTrait, IndexSlots, Instance, IntRepr, Intrinsic,
+    Abi, Adjustments, BecomeRefusal, BuildError, DropAction, FnTrait, IndexSlots, Instance, IntRepr, Intrinsic,
     LayoutCx, Layouts, Lower, NonParamLocalKind, PTR_BYTES, SimdOp, StatePlant, Which, WitnessBuiltin,
     adjustments, expr_def, ground, ix, layout_error, malformed, missing_record,
 };
@@ -1825,7 +1825,18 @@ using alloc: Alloc<'a> {
         field: u32,
     ) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
     {
-        let node = self.node(ty)?;
+        let ty = self.field_ground_type(self.ground_row(ty)?, variant, field)?;
+        self.air_type(ty)
+    }
+
+    pub(super) fn field_ground_type(
+        &mut self,
+        ty: PTy,
+        variant: u32,
+        field: u32,
+    ) -> Result<PTy, BuildError> using alloc: Alloc<'a>
+    {
+        let node = self.subst.ground.view().node(ty).map_err(BuildError::Erasure)?;
         if let PNode::Tuple(fields) | PNode::Record(_, fields) = node {
             let ty = self
                 .subst
@@ -1836,7 +1847,7 @@ using alloc: Alloc<'a> {
                 .get(usize::try_from(field).map_err(|_| malformed("tuple field index"))?)
                 .copied()
                 .ok_or(malformed("a tuple's field index"))?;
-            self.air_type(ty)
+            Ok(ty)
         } else if let PNode::Union(members) = node {
             if field != 0 {
                 return Err(malformed("a union variant field index past 0"));
@@ -1850,37 +1861,51 @@ using alloc: Alloc<'a> {
                 .get(usize::try_from(variant).map_err(|_| malformed("union variant index"))?)
                 .copied()
                 .ok_or(malformed("a union's variant index"))?;
-            self.air_type(ty)
-        } else if let PNode::Adt(item, args) = node {
-            let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-            let fields = adt
-                .variants
-                .get(usize::try_from(variant).map_err(|_| malformed("ADT variant index"))?)
-                .ok_or(malformed("an ADT variant index"))?
-                .fields;
-            if field >= fields.len {
-                return Err(malformed("an ADT field index"));
-            }
-            let absolute = fields.start.checked_add(field).ok_or(malformed("ADT field overflow"))?;
-            let index = usize::try_from(absolute).map_err(|_| malformed("ADT field index"))?;
-            let ty = adt.fields.get(index).ok_or(malformed("ADT field type"))?.ty;
+            Ok(ty)
+        } else {
+            let (types, ty, args, path) = if let PNode::Adt(item, args) = node {
+                let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                let fields = adt
+                    .variants
+                    .get(usize::try_from(variant).map_err(|_| malformed("ADT variant index"))?)
+                    .ok_or(malformed("an ADT variant index"))?
+                    .fields;
+                if field >= fields.len {
+                    return Err(malformed("an ADT field index"));
+                }
+                let absolute = fields.start.checked_add(field).ok_or(malformed("ADT field overflow"))?;
+                let index = usize::try_from(absolute).map_err(|_| malformed("ADT field index"))?;
+                let ty = adt.fields.get(index).ok_or(malformed("ADT field type"))?.ty;
+                (adt.types, ty, args, Some((item, absolute)))
+            } else if let PNode::Closure { owner, ordinal, args } = node {
+                if variant != 0 || field != 0 {
+                    return Err(malformed("a closure environment field index"));
+                }
+                let facts = self.adts.facts().closure(owner, ordinal)
+                    .ok_or(BuildError::ClosureOwnerUnchecked { owner, ordinal })?;
+                (facts.types, facts.env, args, None)
+            } else {
+                return Err(malformed("a field on a non-aggregate type"));
+            };
             let view = self.subst.ground.view();
             let mark = self.expr_scratch.0.ground.len();
             self.expr_scratch.0.ground.extend_from_slice(
                 view.list(args).map_err(BuildError::Erasure)?,
             );
             let ty = ground(
-                adt.types,
+                types,
                 ty,
-                self.expr_scratch.0.ground.get(mark..).ok_or(malformed("ADT field arguments"))?,
+                self.expr_scratch.0.ground.get(mark..).ok_or(malformed("aggregate field arguments"))?,
                 self.subst.ground,
                 self.subst.scratch,
                 self.adts.facts(),
-            ).map_err(|error| error.in_field(item, absolute))?;
+            ).map_err(|error| if let Some((item, absolute)) = path {
+                error.in_field(item, absolute)
+            } else {
+                error
+            })?;
             self.expr_scratch.0.ground.truncate(mark);
-            self.air_type(ty)
-        } else {
-            Err(malformed("a field on a non-aggregate type"))
+            Ok(ty)
         }
     }
 
@@ -2008,10 +2033,7 @@ using alloc: Alloc<'a> {
                 let source = self.operand(rhs)?;
                 let source = self.freeze(source, expr)?;
                 let target = self.place(lhs)?;
-                let drop = self.place_needs_drop(target)?;
-                if drop {
-                    self.drop_assignment_target(target, source, span)?;
-                }
+                self.drop_assignment_target(target, source, span)?;
                 self.assign(target, Value::Use(source), span)?;
                 self.unit(dest, span)
             }
@@ -2156,10 +2178,20 @@ using alloc: Alloc<'a> {
         source: Operand,
         span: Span,
     ) -> Result<(), BuildError> {
+        // A shadowing allocator at the assignment site need not be the
+        // provider that owns the old value. Reuse its scheduled action.
+        let drop = self.assignment_drop(target)?;
+        if drop == DropAction::None {
+            return Ok(());
+        }
         let next = self.block(BlockKind::Normal)?;
-        // DropPlace deinitializes the old value on both edges. For a local
+        // Dropping deinitializes the old value on both edges. For a local
         // replacement, the cleanup ladder then drops the waiting RHS.
-        let mut unwind = self.unwind(self.work.0.live.len(), span)?;
+        let mut unwind = if drop == DropAction::Unresolved {
+            Unwind::Unreachable
+        } else {
+            self.unwind(self.work.0.live.len(), span)?
+        };
         if unwind != Unwind::Unreachable && self.place_row(target)?.parent.is_some() {
             // A projected place may be observed by its owner during cleanup.
             // Install the replacement before giving control back to that owner.
@@ -2175,7 +2207,7 @@ using alloc: Alloc<'a> {
             self.current = current;
             unwind = Unwind::Cleanup(replace);
         }
-        self.emit(StmtKind::DropPlace { place: target, next, unwind }, span)?;
+        self.emit_drop(drop, target, next, unwind, span)?;
         self.begin(next)
     }
 

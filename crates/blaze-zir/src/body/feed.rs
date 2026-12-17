@@ -10,6 +10,7 @@ use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, Output, Reparser, Step, SyntaxKind, Tokens};
 
 use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
+use crate::lower::BindingStream;
 use crate::scratch::{Guarded, guard, vector};
 use crate::{MacroPlace, RangeU32, ZirFile, ZirInst, ZirTag, ZirView, inst_flags};
 use super::expand::{BodyCall, BodyOut, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, LocalMacro};
@@ -141,17 +142,16 @@ struct Level<'l, 't, 'a> {
     // there is no intervening token after a nested expansion.
     caller_end: u32,
     output: Output,
-    at: usize,
+    steps: BindingStream,
     toks: Toks<'l, 't, 'a>,
 }
 
 // Both machine stacks use cap::Vec::push under the scratch allocator, which reserves
 // on growth. Feed each event once, including lazy replays and nested expansions.
 fn run<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, mut toks: Toks<'_, '_, 's>, expand: Option<&mut dyn Expand>) {
-    let mut at = 0;
+    let mut steps = BindingStream::default();
     run_events(m, expand, |m| {
-        let Some((step, next)) = output.step(at) else { return false };
-        at = next;
+        let Some(step) = steps.next(output) else { return false };
         if apply(m, step, &mut toks).is_none() {
             m.parse_error();
             return false;
@@ -184,13 +184,12 @@ fn run_events<'s>(
     // The calls this body has run, every nesting counted: past the budget, a call is refused.
     let mut spent = 0u32;
     loop {
-        if let Some(Level { output, at, toks, caller_end }) = levels.last_mut() {
-            let Some((step, next)) = output.step(*at) else {
+        if let Some(Level { output, steps, toks, caller_end }) = levels.last_mut() {
+            let Some(step) = steps.next(output) else {
                 m.last_end = *caller_end;
                 levels.pop();
                 continue;
             };
-            *at = next;
             if apply(m, step, toks).is_none() {
                 m.parse_error();
                 return;
@@ -277,7 +276,7 @@ fn run_events<'s>(
                 };
                 with alloc = scratch {
                     levels.reserve(1);
-                    levels.push(Level { caller_end: m.last_end, output, at: 0, toks: Toks::Input { ranges, pos: 0, end } });
+                    levels.push(Level { caller_end: m.last_end, output, steps: BindingStream::default(), toks: Toks::Input { ranges, pos: 0, end } });
                 }
             }
             Expansion::Unsupported => m.unexpanded(request, Why::NotExpanded),
@@ -455,7 +454,7 @@ impl ZirTokens<'_> {
 
 enum Replay<'z> {
     Opaque { events: core::slice::Iter<'z, u32>, tokens: ZirTokens<'z> },
-    Lazy { output: Output, at: usize, tokens: Toks<'z, 'z, 'z> },
+    Lazy { output: Output, steps: BindingStream, tokens: Toks<'z, 'z, 'z> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -527,9 +526,8 @@ impl<'z> ZirFeed<'z, '_> {
                 }
                 return Some(true);
             }
-            Some(Replay::Lazy { output, at, tokens }) => {
-                if let Some((step, next)) = output.step(*at) {
-                    *at = next;
+            Some(Replay::Lazy { output, steps, tokens }) => {
+                if let Some(step) = steps.next(output) {
                     apply(m, step, tokens)?;
                     return Some(true);
                 }
@@ -620,7 +618,7 @@ impl<'z> ZirFeed<'z, '_> {
                         Tokens::new(&words, true), &words, true, self.zir.extensions, comptime, &mut adapted,
                     ).with_verification(m.verification());
                     let output = Reparser::for_node(kind, None, None)?.parse(input);
-                    self.replay = Some(Replay::Lazy { output, at: 0, tokens: Toks::Zir(tokens) });
+                    self.replay = Some(Replay::Lazy { output, steps: BindingStream::default(), tokens: Toks::Zir(tokens) });
                 }
             } else if kind == SyntaxKind::TOKEN_TREE && end == self.at && !span.is_empty() {
                 // The writer omits the children of macro definitions' token trees.

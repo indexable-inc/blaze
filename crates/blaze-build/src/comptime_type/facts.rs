@@ -274,6 +274,19 @@ impl<A: Adts + ?Sized> Adts for ComptimeAdts<'_, A> {
         self.inner.drop_with_impl(ty, context, ground)
     }
 
+    fn drop_with_alloc(
+        &self,
+        ty: PTy,
+        context: Option<PTy>,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<bool, BuildError> {
+        self.inner.drop_with_alloc(ty, context, ground)
+    }
+
+    fn is_bump_alloc(&self, context: PTy, ground: &PortableTys<'_>) -> bool {
+        self.inner.is_bump_alloc(context, ground)
+    }
+
     fn abi(&self, item: ItemKey) -> Option<Abi> {
         self.inner.abi(item)
     }
