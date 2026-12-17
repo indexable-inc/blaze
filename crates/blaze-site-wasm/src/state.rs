@@ -6,11 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-use core::fmt::Write as _;
-
 use blaze_ecs::guarded::{Guarded, dismiss_in, guard, guard_in};
 use blaze_ecs::{EcsError, Entity, World};
 use blaze_own::cap::Vec;
+use blaze_own::text::format_into;
 use blaze_own::{Alloc, AllocFailure, String as OwnString};
 
 const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
@@ -398,21 +397,20 @@ impl<'a> SiteClient<'a> {
             out.try_push_str("[]")?;
             return Ok(false);
         };
-        *current = ui;
-
-        let _ = write!(
-            out,
+        // Only primitive numbers and a static str are formatted into the reserved String.
+        format_into(out, format_args!(
             "[{{\"op\":\"bars\",\"target\":\"{}\",\"cargoPct\":\"{}.{:02}%\",\"blazePct\":\"{}.{:02}%\",\"cargoText\":\"",
             row.label,
             cargo_bp / 100,
             cargo_bp % 100,
             blaze_bp / 100,
             blaze_bp % 100,
-        );
+        ));
         fmt_ms_u32(out, cargo_cur);
         out.push_str("\",\"blazeText\":\"");
         fmt_ms_u32(out, blaze_cur);
         out.push_str(if done { "\",\"done\":true}]" } else { "\",\"done\":false}]" });
+        *current = ui;
         Ok(!done)
     }
 }
@@ -445,7 +443,7 @@ fn push_json_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) -> Result<(), Allo
             '\t' => out.try_push_str("\\t")?,
             c if u32::from(c) < 0x20 => {
                 out.try_reserve(6)?;
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                format_into(out, format_args!("\\u{:04x}", u32::from(c)));
             }
             c => out.try_push(c)?,
         }
@@ -570,12 +568,12 @@ fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<OwnString<A
 fn fmt_ms_u32<'a>(out: &mut OwnString<Alloc<'a>>, rounded: u32) {
     if rounded >= 10_000 {
         let tenths = rounded / 100 + u32::from(rounded % 100 >= 50);
-        let _ = write!(out, "{}.{} s", tenths / 10, tenths % 10);
+        format_into(out, format_args!("{}.{} s", tenths / 10, tenths % 10));
     } else if rounded >= 1_000 {
         let hundredths = (rounded + 5) / 10;
-        let _ = write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100);
+        format_into(out, format_args!("{}.{:02} s", hundredths / 100, hundredths % 100));
     } else {
-        let _ = write!(out, "{rounded} ms");
+        format_into(out, format_args!("{rounded} ms"));
     }
 }
 

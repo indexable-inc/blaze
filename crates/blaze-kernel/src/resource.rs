@@ -148,7 +148,7 @@ impl ResourceSolver {
             .try_push(
                 ResourceOp::Alloc { res, mode, qty, scope, disjoint_group, byte_lo, byte_hi },
             )
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         self.resources.push(TrackedResource {
             id: res,
             mode,
@@ -197,7 +197,7 @@ impl ResourceSolver {
         let shared = r.active_shared.checked_add(1).ok_or(ResourceError::CapacityExceeded)?;
         self.trace
             .try_push(ResourceOp::BorrowShared { src, loan, scope })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         self.loans
             .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true })
             .map_err(|_| ResourceError::CapacityExceeded)?;
@@ -238,7 +238,7 @@ impl ResourceSolver {
         }
         self.trace
             .try_push(ResourceOp::BorrowMut { src, loan, scope })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         self.loans
             .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true })
             .map_err(|_| ResourceError::CapacityExceeded)?;
@@ -262,7 +262,7 @@ impl ResourceSolver {
         };
         self.trace
             .try_push(ResourceOp::ReleaseLoan { loan })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         entry.active = false;
         if entry.is_mut {
             slot.active_mut = false;
@@ -317,7 +317,7 @@ impl ResourceSolver {
             .try_push(ResourceOp::SplitFrame {
                 whole, left, right, left_group, right_group, split_at,
             })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         source.live = false;
         source.consumed = true;
         self.resources.push(TrackedResource {
@@ -400,7 +400,7 @@ impl ResourceSolver {
         let first = before.get_mut(l_idx.min(r_idx)).ok_or(invalid)?;
         self.trace
             .try_push(ResourceOp::JoinFrame { left, right, whole, whole_group })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         first.live = false;
         first.consumed = true;
         second.live = false;
@@ -433,7 +433,7 @@ impl ResourceSolver {
         }
         self.trace
             .try_push(ResourceOp::Consume { res })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         r.live = false;
         r.consumed = true;
         Ok(())
@@ -466,7 +466,7 @@ impl ResourceSolver {
         }
         self.trace
             .try_push(ResourceOp::EndScope { scope })
-            .map_err(|_| ResourceError::AllocFailed)?;
+            .map_err(|refused| refused.why)?;
         for r in self.resources.as_mut_slice() {
             if r.live && r.scope == scope {
                 r.live = false;

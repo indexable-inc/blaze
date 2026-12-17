@@ -18,7 +18,7 @@ use core::alloc::Allocator;
 use core::hash::{Hash, Hasher as CoreHasher};
 
 use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
-use blaze_hash::{BuildKeyHasher, UnmanagedMap};
+use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, UnmanagedLists, cap::Soa};
 use blaze_qtt::Qty;
 
@@ -248,7 +248,7 @@ pub struct KernelGraph<'id> {
     nodes: Soa<NodeColumns>,
     children: UnmanagedLists<'id, NodeIdx<'id>>,
     payloads: UnmanagedLists<'id, u8>,
-    by_hash: UnmanagedMap<'id, DefHash, NodeIdx<'id>, BuildKeyHasher>,
+    by_hash: Map<DefHash, NodeIdx<'id>, BuildKeyHasher>,
 }
 
 impl<'id> KernelGraph<'id> {
@@ -260,7 +260,7 @@ impl<'id> KernelGraph<'id> {
             nodes: Soa::new(),
             children: UnmanagedLists::new(),
             payloads: UnmanagedLists::new(),
-            by_hash: UnmanagedMap::with_hasher(BuildKeyHasher::new()),
+            by_hash: Map::with_hasher(BuildKeyHasher::new()),
         }
     }
 
@@ -433,12 +433,10 @@ impl<'id> KernelGraph<'id> {
         // Use the graph's branded allocator for the SoA as well as the CSR buffers.
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() { self.nodes.try_reserve(1) }?;
-        self.by_hash.try_reserve(alloc, 1)?;
+        with alloc = erased.handle() { self.by_hash.try_reserve(1) }?;
 
         let prev_len = self.nodes.len();
-        if self.children.try_push_slice(alloc, input.children).is_err() {
-            return Err(GraphError::AllocFailed);
-        }
+        self.children.try_push_slice(alloc, input.children)?;
         if self.payloads.try_push_slice(alloc, input.payload).is_err() {
             let _ = self.children.pop_row();
             return Err(GraphError::AllocFailed);
@@ -451,7 +449,8 @@ impl<'id> KernelGraph<'id> {
             let _ = self.children.pop_row();
             return Err(GraphError::AllocFailed);
         }
-        if self.by_hash.try_insert(alloc, hash, idx).is_err() {
+        let inserted = with alloc = erased.handle() { self.by_hash.try_insert(hash, idx) };
+        if inserted.is_err() {
             self.nodes.truncate(prev_len);
             let _ = self.payloads.pop_row();
             let _ = self.children.pop_row();
@@ -464,10 +463,10 @@ impl<'id> KernelGraph<'id> {
     /// Frees all backing slabs back to `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.by_hash.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.by_hash.drop_with(erased.handle());
         self.payloads.free(alloc);
         self.children.free(alloc);
-        let erased = Erased::new(alloc.alloc());
         self.nodes.drop_with(erased.handle());
     }
 }

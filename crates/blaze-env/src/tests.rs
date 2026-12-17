@@ -1136,7 +1136,7 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                             arena,
                             SysctlSpec { key: "net.core.rmem_max", value: "67108864" },
                         )
-                        .map_err(|_| broke!(oracle: "sysctl alloc failed"))?;
+                        .map_err(|error| broke!(oracle: "sysctl alloc failed (", error, ")"))?;
                 }
                 sys.canonicalize();
                 let lock = make_lock_for_manifest(
@@ -1151,21 +1151,21 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                 );
                 // Lockfile encode/decode round-trip invariant.
                 let encoded_lock = encode_lock(&lock, arena)
-                    .map_err(|_| broke!(oracle: "encode lock failed"))?
+                    .map_err(|error| broke!(oracle: "encode lock failed (", error, ")"))?
                     .as_str();
                 let decoded_lock = verify_and_decode_lock(encoded_lock, arena)
-                    .map_err(|_| broke!(oracle: "decode lock failed"))?;
+                    .map_err(|error| broke!(oracle: "decode lock failed (", error, ")"))?;
                 if decoded_lock.lock_digest() != lock.lock_digest() {
                     return Err(broke!(oracle: "lock digest mismatch after round-trip"));
                 }
 
                 let plan = diff_system_specs(prev_sys.as_ref(), &sys, arena)
-                    .map_err(|_| broke!(oracle: "diff_system_specs failed"))?;
+                    .map_err(|error| broke!(oracle: "diff_system_specs failed (", error, ")"))?;
                 let verified = VerifiedSwitch::verify(plan, &decoded_lock)
-                    .map_err(|_| broke!(oracle: "VerifiedSwitch rejected matching lock"))?;
+                    .map_err(|error| broke!(oracle: "VerifiedSwitch rejected matching lock (", error, ")"))?;
                 let rec = ledger
                     .commit_switch(arena, &verified)
-                    .map_err(|_| broke!(oracle: "commit_switch failed"))?;
+                    .map_err(|error| broke!(oracle: "commit_switch failed (", error, ")"))?;
                 if ledger.current_id() != Some(rec.gen_id) {
                     return Err(broke!(oracle: "current_id did not flip atomically"));
                 }
@@ -1179,7 +1179,7 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                     let target = ledger.records()[pick_idx];
                     let rolled = ledger
                         .rollback(Some(target.gen_id))
-                        .map_err(|_| broke!(oracle: "rollback to existing generation failed"))?;
+                        .map_err(|error| broke!(oracle: "rollback to existing generation failed (", error, ")"))?;
                     if rolled != target || ledger.current_id() != Some(target.gen_id) {
                         return Err(broke!(oracle: "rollback did not restore exact generation"));
                     }
@@ -1188,9 +1188,9 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
             // 3: Ledger wire round-trip invariant.
             _ => {
                 let wire = encode_ledger(&ledger, arena)
-                    .map_err(|_| broke!(oracle: "encode_ledger failed"))?;
+                    .map_err(|error| broke!(oracle: "encode_ledger failed (", error, ")"))?;
                 let decoded = decode_ledger(wire.as_str(), arena)
-                    .map_err(|_| broke!(oracle: "decode_ledger failed"))?;
+                    .map_err(|error| broke!(oracle: "decode_ledger failed (", error, ")"))?;
                 if decoded != ledger {
                     return Err(broke!(oracle: "ledger round-trip mismatch"));
                 }

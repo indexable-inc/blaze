@@ -996,8 +996,8 @@ impl QuantizedWeightTable {
             }
             QuantFormat::Fp32 => {
                 for chunk in raw.chunks_exact(4) {
-                    let bytes = <[u8; 4]>::try_from(chunk).map_err(|_| TtsError::InvalidVocoderConfig)?;
-                    let val = f32::from_le_bytes(bytes);
+                    let &[a, b, c, d] = chunk else { return Err(TtsError::InvalidVocoderConfig) };
+                    let val = f32::from_le_bytes([a, b, c, d]);
                     if !val.is_finite() {
                         return Err(TtsError::InvalidVocoderConfig);
                     }

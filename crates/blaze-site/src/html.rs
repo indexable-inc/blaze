@@ -45,12 +45,6 @@ pub(crate) fn try_write_fmt<A: Allocator>(
     }
 }
 
-macro_rules! try_write {
-    ($out:expr, $($args:tt)*) => {
-        try_write_fmt($out, format_args!($($args)*))
-    };
-}
-
 /// Project the mounted `blaze_ecs::World` scene graph directly into semantic HTML.
 ///
 /// Walks `world.children_slice(handles.root)` (`ChildOf` relations) and iteratively traverses
@@ -71,12 +65,11 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
     let theme_name = if dark { "dark" } else { "light" };
     let mut projected: u32 = 1; // PageRoot
 
-    try_write!(
-        out,
+    try_write_fmt(out, format_args!(
         "<div class=\"page\" data-theme=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"page-root\">",
         theme_name,
         handles.root.slot(),
-    )?;
+    ))?;
 
     let root_children = world.children_slice(handles.root);
     let mut prev_was_label = false;
@@ -95,11 +88,10 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
 
         match block {
             Block::Bar { name, links, backed } => {
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<header class=\"bar\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:bar\">",
                     ent.slot()
-                )?;
+                ))?;
                 out.try_push_str("<div class=\"bar-left\"><span class=\"wordmark\">")?;
                 emit_words_html(world, handles, model, name.as_slice(), out)?;
                 out.try_push_str("</span><span class=\"bar-div\" aria-hidden=\"true\"></span><span class=\"backed\">")?;
@@ -109,43 +101,39 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</nav></header>")?;
             }
             Block::Title { words } => {
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<h1 class=\"title\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:title\">",
                     ent.slot()
-                )?;
+                ))?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</h1>")?;
             }
             Block::Label { words } => {
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<p class=\"label\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:label\">",
                     ent.slot()
-                )?;
+                ))?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</p>")?;
             }
             Block::Command { words, copy, button, .. } => {
                 let cls = if prev_was_label { "cmd-box after-label" } else { "cmd-box" };
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<div class=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:command\">",
                     cls,
                     ent.slot()
-                )?;
+                ))?;
                 out.try_push_str("<code class=\"cmd-line\">")?;
                 emit_words_html(world, handles, model, words.as_slice(), out)?;
                 out.try_push_str("</code>")?;
 
                 let btn_ent = handles.copy_button;
                 let btn_hov = world.has_tag_typed::<SiteHovered>(btn_ent)?;
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<button type=\"button\" class=\"copy-btn\" data-ecs-entity=\"{}\" data-ecs-kind=\"copy-button\"{} data-copy=\"",
                     btn_ent.slot(),
                     if btn_hov { " data-ecs-hovered=\"1\"" } else { "" }
-                )?;
+                ))?;
                 push_escaped_attr(copy.as_str(), out)?;
                 out.try_push_str("\">")?;
                 emit_words_html(world, handles, model, button.as_slice(), out)?;
@@ -154,22 +142,20 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
             }
             Block::List { .. } => {
                 let cls = if prev_was_command { "list after-cmd" } else { "list" };
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<ul class=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:list\">",
                     cls,
                     ent.slot()
-                )?;
+                ))?;
                 let n = emit_ecs_item_tree(world, handles, model, ent, false, out, alloc)?;
                 projected = projected.saturating_add(n);
                 out.try_push_str("</ul>")?;
             }
             Block::Soon { label, .. } => {
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<section class=\"soon\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:soon\">",
                     ent.slot()
-                )?;
+                ))?;
                 out.try_push_str("<p class=\"label\">")?;
                 emit_words_html(world, handles, model, label.as_slice(), out)?;
                 out.try_push_str("</p><ul class=\"list list-soon\">")?;
@@ -178,11 +164,10 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</ul></section>")?;
             }
             Block::Sign { image, closing, words, contact } => {
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<section class=\"sign\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:sign\">",
                     ent.slot()
-                )?;
+                ))?;
                 if !closing.is_empty() {
                     out.try_push_str("<p class=\"closing\">")?;
                     emit_words_html(world, handles, model, closing.as_slice(), out)?;
@@ -201,11 +186,10 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</section>")?;
             }
             Block::Notes { notes } => {
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<section class=\"notes\" id=\"notes\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:notes\">",
                     ent.slot()
-                )?;
+                ))?;
                 out.try_push_str("<hr class=\"note-rule\" />")?;
                 for n in notes.as_slice() {
                     out.try_push_str("<p class=\"note\" id=\"note-")?;
@@ -219,11 +203,10 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
                 out.try_push_str("</section>")?;
             }
             Block::Footer { links } => {
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<footer class=\"footer\" data-ecs-entity=\"{}\" data-ecs-kind=\"block:footer\">",
                     ent.slot()
-                )?;
+                ))?;
                 emit_words_html(world, handles, model, links.as_slice(), out)?;
                 out.try_push_str("</footer>")?;
             }
@@ -236,13 +219,12 @@ pub fn project_ecs_html<A: Allocator + Copy + 'static>(
     // Also annotate the ECS FindBar entity & projection status badge
     let find_ent = handles.find_bar;
     let find_foc = world.has_tag_typed::<SiteFocused>(find_ent)?;
-    try_write!(
-        out,
+    try_write_fmt(out, format_args!(
         "<div class=\"ecs-badge\" data-ecs-entity=\"{}\" data-ecs-kind=\"find-bar\"{}>HTML ECS projection &middot; {} entities</div>",
         find_ent.slot(),
         if find_foc { " data-ecs-focused=\"1\"" } else { "" },
         projected.saturating_add(1),
-    )?;
+    ))?;
     projected = projected.saturating_add(1);
 
     // Emit hover-card `<template data-tip-key="...">` bank so all tips work identically without WebGPU
@@ -339,12 +321,11 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
                 } else {
                     "sub sub-deep"
                 };
-                try_write!(
-                    out,
+                try_write_fmt(out, format_args!(
                     "<li class=\"{}\" data-ecs-entity=\"{}\" data-ecs-kind=\"list-item\"><div class=\"item-line\">",
                     cls,
                     ent.slot()
-                )?;
+                ))?;
                 emit_words_html(world, handles, model, node.words.as_slice(), out)?;
                 out.try_push_str("</div>")?;
 
@@ -439,12 +420,12 @@ fn emit_words_html<A: Allocator + Copy + 'static>(
             let part_ent = handles.part_entities.get(usize::try_from(pid).unwrap_or(usize::MAX)).copied();
             out.try_push_str("<span class=\"cmd-part\"")?;
             if let Some(pe) = part_ent {
-                try_write!(out, " data-ecs-entity=\"{}\"", pe.slot())?;
+                try_write_fmt(out, format_args!(" data-ecs-entity=\"{}\"", pe.slot()))?;
                 if world.has_tag_typed::<SiteHovered>(pe)? {
                     out.try_push_str(" data-ecs-hovered=\"1\"")?;
                 }
             }
-            try_write!(out, " data-tip=\"part:{pid}\" tabindex=\"0\">")?;
+            try_write_fmt(out, format_args!(" data-tip=\"part:{pid}\" tabindex=\"0\">"))?;
             for k in i..=j {
                 if let Some(pw) = words.get(k) {
                     emit_single_word(pw, out)?;
@@ -543,7 +524,7 @@ fn emit_link_open<A: Allocator + Copy + 'static>(
         }
     }
     if let Some(e) = ent {
-        try_write!(out, " data-ecs-entity=\"{}\"", e.slot())?;
+        try_write_fmt(out, format_args!(" data-ecs-entity=\"{}\"", e.slot()))?;
         if world.has_tag_typed::<SiteHovered>(e)? {
             out.try_push_str(" data-ecs-hovered=\"1\"")?;
         }

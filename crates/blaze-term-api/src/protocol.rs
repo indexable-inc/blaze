@@ -810,9 +810,9 @@ fn parse_attrs_map<'a>(
 fn parse_compact_osc_kv<'a>(
     raw: &[u8],
 ) -> Result<(Map<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
-    let text = core::str::from_utf8(raw).map_err(|_| ApiError::InvalidField {
+    let text = core::str::from_utf8(raw).map_err(|error| ApiError::InvalidField {
         field: "payload",
-        reason: String::from_str("OSC 7770 payload must be valid UTF-8"),
+        reason: formatted(format_args!("OSC 7770 payload must be valid UTF-8 ({error})")),
     })?;
 
     let mut pairs = LinearGuard::new(Vec::<(&str, &str)>::new(), |v| v.drop_with(alloc));

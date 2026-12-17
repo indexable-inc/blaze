@@ -83,6 +83,19 @@
         "crates/blaze-kernel/src/resource.rs",
         "crates/blaze-kernel/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Use cap::Map for the graph interner and consolidate allocation error handling.",
+      "mechanism": "Use the graph allocator for the hash index and share conversions for refused writes. Keep UnmanagedLists for children and payloads because cap::Lists lacks pop_row for rollback. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-kernel/src/egglog.rs",
+        "crates/blaze-kernel/src/games.rs",
+        "crates/blaze-kernel/src/graph.rs",
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/resource.rs"
+      ]
     }
   ],
   "open": [

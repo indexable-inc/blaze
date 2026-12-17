@@ -61,8 +61,8 @@ pub fn export<'a>(
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    let Ok(word) = bytes.get(at..)?.get(..4)?.try_into() else { return None };
-    Some(u32::from_le_bytes(word))
+    let &[a, b, c, d, ..] = bytes.get(at..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 /// Takes a portable form back into `bdd`, whose variables are `space`'s.
@@ -95,7 +95,8 @@ pub fn import<'a>(
     );
     with alloc = alloc { made.try_push((Cond::TRUE, u16::MAX)).map_err(|r| CondError::Alloc(r.why))? };
     for (i, record) in (1..=rows32).zip(records) {
-        let key = u64::from_le_bytes(record.get(..8).ok_or(bad_len)?.try_into().map_err(|_| bad_len)?);
+        let &[a, b, c, d, e, f, g, h, ..] = record else { return Err(bad_len) };
+        let key = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
         let (low, high) = (u32_at(record, 8).ok_or(bad_len)?, u32_at(record, 12).ok_or(bad_len)?);
         for r in [low, high] {
             if r >> 1 >= i {

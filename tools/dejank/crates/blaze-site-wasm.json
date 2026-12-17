@@ -56,6 +56,15 @@
         "crates/blaze-site-wasm/src/lib.rs",
         "crates/blaze-site-wasm/src/state.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Handle all five formatting results in JSON output.",
+      "mechanism": "Reserve space before formatting replay bars, elapsed times and escaped control characters. Commit replay state after writing the JSON. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-site-wasm/src/state.rs"
+      ]
     }
   ],
   "open": [

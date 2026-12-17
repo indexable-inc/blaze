@@ -738,9 +738,8 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
 
 fn read_u32(bytes: &[u8], word_idx: usize) -> Result<u32, UiError> {
     let off = word_idx.checked_mul(4).ok_or(UiError::InvalidGlyphTable)?;
-    let slice = bytes.get(off..off.saturating_add(4)).ok_or(UiError::InvalidGlyphTable)?;
-    let arr = <[u8; 4]>::try_from(slice).map_err(|_| UiError::InvalidGlyphTable)?;
-    Ok(u32::from_le_bytes(arr))
+    let Some(&[a, b, c, d, ..]) = bytes.get(off..) else { return Err(UiError::InvalidGlyphTable) };
+    Ok(u32::from_le_bytes([a, b, c, d]))
 }
 
 fn read_band_u16(bytes: &[u8], bands_at: usize, half_idx: usize) -> Result<u16, UiError> {

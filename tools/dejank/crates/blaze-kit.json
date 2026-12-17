@@ -78,6 +78,15 @@
         "crates/blaze-kit/src/union_find.rs",
         "crates/blaze-kit/src/wheel.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Replace search_keys! with four SearchKey implementations.",
+      "mechanism": "Keep id! and newtype! for bstd re-exports, including the id! test in blaze-std and newtype! output from blaze-bstd-convert. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-kit/src/search.rs"
+      ]
     }
   ],
   "open": [],

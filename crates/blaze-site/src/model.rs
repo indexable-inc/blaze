@@ -680,10 +680,29 @@ fn model_number(event: Event<'_>) -> Result<f32, SiteError> {
 }
 
 fn read_u32<A: Allocator>(r: &mut Reader<'_, A>) -> Result<u32, SiteError> {
-    let Some(Event::Int(n)) = next_ev(r)? else {
+    model_integer(next_ev(r)?.ok_or(SiteError::JsonParse)?)
+}
+
+fn model_integer<T: TryFrom<i128>>(event: Event<'_>) -> Result<T, SiteError> {
+    let Event::Int(n) = event else {
         return Err(SiteError::JsonParse);
     };
-    u32::try_from(n.as_i128()).map_err(|_| SiteError::JsonParse)
+    T::try_from(n.as_i128()).map_err(|_| SiteError::JsonParse)
+}
+
+fn read_number_list<A: Allocator, T>(
+    r: &mut Reader<'_, A>,
+    dst: &mut OwnVec<T, A>,
+    decode: impl Fn(Event<'_>) -> Result<T, SiteError>,
+) -> Result<(), SiteError> {
+    expect_event(r, Event::StartList)?;
+    loop {
+        let event = next_ev(r)?.ok_or(SiteError::JsonParse)?;
+        if matches!(event, Event::EndList) {
+            return Ok(());
+        }
+        dst.try_push(decode(event)?).map_err(|e| SiteError::Alloc(e.why))?;
+    }
 }
 
 fn read_bool<A: Allocator>(r: &mut Reader<'_, A>) -> Result<bool, SiteError> {
@@ -745,32 +764,8 @@ fn parse_word_list<A: Allocator + Copy>(
                                     read_string_into(r, &mut val_s)?;
                                     w.role = RoleName::from_str(val_s.as_str()).unwrap_or(RoleName::Sub);
                                 }
-                                "glyphs" => {
-                                    expect_event(r, Event::StartList)?;
-                                    while let Some(gev) = next_ev(r)? {
-                                        match gev {
-                                            Event::EndList => break,
-                                            Event::Int(n) => {
-                                                let gi = i32::try_from(n.as_i128())
-                                                    .map_err(|_| SiteError::JsonParse)?;
-                                                w.glyphs.try_push(gi).map_err(|e| SiteError::Alloc(e.why))?;
-                                            }
-                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
-                                            | Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) => {
-                                                return Err(SiteError::JsonParse);
-                                            }
-                                        }
-                                    }
-                                }
-                                "xs" => {
-                                    expect_event(r, Event::StartList)?;
-                                    while let Some(xev) = next_ev(r)? {
-                                        if matches!(xev, Event::EndList) {
-                                            break;
-                                        }
-                                        w.xs.try_push(model_number(xev)?).map_err(|e| SiteError::Alloc(e.why))?;
-                                    }
-                                }
+                                "glyphs" => read_number_list(r, &mut w.glyphs, model_integer)?,
+                                "xs" => read_number_list(r, &mut w.xs, model_number)?,
                                 "adv" => w.adv = read_f32(r)?,
                                 "space" => w.space = read_f32(r)?,
                                 "link" => w.link = Some(read_u32(r)?),
@@ -788,23 +783,7 @@ fn parse_word_list<A: Allocator + Copy>(
                                 "drop" => w.drop = read_f32(r)?,
                                 "raise" => w.raise = read_f32(r)?,
                                 "part" => w.part = Some(read_u32(r)?),
-                                "scramble" => {
-                                    expect_event(r, Event::StartList)?;
-                                    while let Some(sev) = next_ev(r)? {
-                                        match sev {
-                                            Event::EndList => break,
-                                            Event::Int(n) => {
-                                                let si = u32::try_from(n.as_i128())
-                                                    .map_err(|_| SiteError::JsonParse)?;
-                                                w.scramble.try_push(si).map_err(|e| SiteError::Alloc(e.why))?;
-                                            }
-                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
-                                            | Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) => {
-                                                return Err(SiteError::JsonParse);
-                                            }
-                                        }
-                                    }
-                                }
+                                "scramble" => read_number_list(r, &mut w.scramble, model_integer)?,
                                 _ => skip_value(r)?,
                             }
                         }
@@ -1311,20 +1290,7 @@ fn parse_scramble<A: Allocator + Copy>(
                     _ => None,
                 };
                 if let Some(dst) = target {
-                    expect_event(r, Event::StartList)?;
-                    while let Some(gev) = next_ev(r)? {
-                        match gev {
-                            Event::EndList => break,
-                            Event::Int(n) => {
-                                let u = u32::try_from(n.as_i128()).map_err(|_| SiteError::JsonParse)?;
-                                dst.try_push(u).map_err(|e| SiteError::Alloc(e.why))?;
-                            }
-                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
-                            | Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) => {
-                                return Err(SiteError::JsonParse);
-                            }
-                        }
-                    }
+                    read_number_list(r, dst, model_integer)?;
                 } else {
                     skip_value(r)?;
                 }

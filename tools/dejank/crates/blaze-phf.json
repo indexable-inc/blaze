@@ -33,6 +33,15 @@
       "files": [
         "crates/blaze-phf/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Remove read! from constant table construction.",
+      "mechanism": "Use checked element lookups with early returns. Keep phf_table! for syntax and name_phf_table! for intern. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-phf/src/lib.rs"
+      ]
     }
   ],
   "open": [],

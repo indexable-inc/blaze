@@ -1418,7 +1418,7 @@ impl ProofKernel {
         let mut trusted = blaze_own::LinearGuard::new(keys, |v| v.drop_with(alloc));
         for ax in axioms {
             let _ = trusted.try_insert((ax.rule_id, ax.lhs_hash, ax.rhs_hash))
-                .map_err(|_| KernelError::AllocFailed)?;
+                .map_err(|refused| refused.why)?;
         }
 
         // Single linear pass over steps recording each step's proven `(lhs, rhs)` pair.

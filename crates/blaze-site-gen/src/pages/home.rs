@@ -3,8 +3,7 @@
 //! Replaces `site/gen/home.ts` and `site/gen/film.ts` cleanly using `SiteWorld` (`blaze-ecs`)
 //! and typed HTML builders.
 
-use core::fmt::Write as _;
-
+use blaze_own::text::format_into;
 use blaze_own::{Alloc, String as OwnString};
 
 use super::push_json_str;
@@ -84,7 +83,7 @@ fn write_pixel_paths<'a>(out: &mut OwnString<Alloc<'a>>, rows: &[&str], inks: &[
                 while bytes.get(x + w) == Some(&ch) {
                     w += 1;
                 }
-                let _ = write!(out, "M{x} {y}h{w}v1h-{w}z");
+                format_into(out, format_args!("M{x} {y}h{w}v1h-{w}z"));
                 x += w;
             }
         }
@@ -102,7 +101,7 @@ fn write_dither_pattern<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, cls: &str)
     for (y, (&lv, row)) in levels.iter().zip(BAYER.iter().cycle()).enumerate() {
         for (x, &t) in row.iter().enumerate() {
             if t < lv {
-                let _ = write!(out, "M{x} {y}h1v1h-1z");
+                format_into(out, format_args!("M{x} {y}h1v1h-1z"));
             }
         }
     }
@@ -137,7 +136,7 @@ fn write_px<'a>(out: &mut OwnString<Alloc<'a>>, id: &str, w: u32, h: u32, cls: &
         out.push(' ');
         out.push_str(cls);
     }
-    let _ = write!(out, "\" width=\"{w}\" height=\"{h}\" aria-hidden=\"true\" focusable=\"false\"><use href=\"#{id}\"/></svg>");
+    format_into(out, format_args!("\" width=\"{w}\" height=\"{h}\" aria-hidden=\"true\" focusable=\"false\"><use href=\"#{id}\"/></svg>"));
 }
 
 fn write_dither<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ink: &str) {
@@ -146,33 +145,33 @@ fn write_dither<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ink: &str) {
         out.push(' ');
         out.push_str(cls);
     }
-    let _ = write!(out, "\" width=\"100%\" height=\"16\" aria-hidden=\"true\" focusable=\"false\"><rect width=\"100%\" height=\"100%\" fill=\"url(#dither-{ink})\"/></svg>");
+    format_into(out, format_args!("\" width=\"100%\" height=\"16\" aria-hidden=\"true\" focusable=\"false\"><rect width=\"100%\" height=\"100%\" fill=\"url(#dither-{ink})\"/></svg>"));
 }
 
 fn write_fmt_ms<'a>(out: &mut OwnString<Alloc<'a>>, ms: u32) {
     if ms >= 10_000 {
         let tenths = (ms + 50) / 100;
-        let _ = write!(out, "{}.{} s", tenths / 10, tenths % 10);
+        format_into(out, format_args!("{}.{} s", tenths / 10, tenths % 10));
     } else if ms >= 1_000 {
         let hundredths = (ms + 5) / 10;
-        let _ = write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100);
+        format_into(out, format_args!("{}.{:02} s", hundredths / 100, hundredths % 100));
     } else {
-        let _ = write!(out, "{ms} ms");
+        format_into(out, format_args!("{ms} ms"));
     }
 }
 
 fn write_fmt_ratio<'a>(out: &mut OwnString<Alloc<'a>>, cargo_ms: u32, blaze_ms: u32) {
     let tenths = (u64::from(cargo_ms) * 10 + u64::from(blaze_ms) / 2) / u64::from(blaze_ms.max(1));
     if tenths >= 100 {
-        let _ = write!(out, "{}\u{00d7}", (tenths + 5) / 10);
+        format_into(out, format_args!("{}\u{00d7}", (tenths + 5) / 10));
     } else {
-        let _ = write!(out, "{}.{}\u{00d7}", tenths / 10, tenths % 10);
+        format_into(out, format_args!("{}.{}\u{00d7}", tenths / 10, tenths % 10));
     }
 }
 
 fn write_bar_pct<'a>(out: &mut OwnString<Alloc<'a>>, ms: u32, scale: u32) {
     let hundredths = ((u64::from(ms) * 10_000) / u64::from(scale.max(1))).max(50);
-    let _ = write!(out, "{}.{:02}", hundredths / 100, hundredths % 100);
+    format_into(out, format_args!("{}.{:02}", hundredths / 100, hundredths % 100));
 }
 
 fn write_bar_svg<'a>(out: &mut OwnString<Alloc<'a>>, cls: &str, ms: u32, scale: u32, name: &str) {
@@ -220,7 +219,7 @@ fn write_artwork<'a>(out: &mut OwnString<Alloc<'a>>, svg: &str, bundled: &str) {
     } else if !svg.is_empty() {
         out.push_str("<img alt=\"\" src=\"data:image/svg+xml,");
         for byte in svg.bytes() {
-            let _ = write!(out, "%{byte:02X}");
+            format_into(out, format_args!("%{byte:02X}"));
         }
         out.push_str("\" />");
     }
@@ -261,18 +260,15 @@ fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, yc_svg: &str, i
 
 fn write_install_block<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, where_tag: &str) {
     out.push_str("<div class=\"install\" data-os=\"unix\"><div class=\"install-os\" role=\"tablist\" aria-label=\"Install platform\">");
-    let _ = write!(
-        out,
+    format_into(out, format_args!(
         "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"true\" data-os-pick=\"unix\" data-cmd=\"{INSTALL_UNIX}\" data-prompt=\"$ \" data-done=\"Copied\" data-track=\"install-os-unix-{where_tag}\">macOS / Linux</button>"
-    );
-    let _ = write!(
-        out,
+    ));
+    format_into(out, format_args!(
         "<button type=\"button\" class=\"os-tab\" role=\"tab\" aria-selected=\"false\" data-os-pick=\"windows\" data-cmd=\"{INSTALL_WIN}\" data-prompt=\"&gt; \" data-done=\"Copied\" data-track=\"install-os-windows-{where_tag}\">Windows <span class=\"os-note\">(experimental)</span></button></div>"
-    );
-    let _ = write!(
-        out,
+    ));
+    format_into(out, format_args!(
         "<code class=\"cmd\" role=\"button\" tabindex=\"0\" data-copy=\"{INSTALL_UNIX}\" data-track=\"copy-install-{where_tag}\"><span class=\"cmd-text\"><span class=\"cmd-prompt\" aria-hidden=\"true\">$ </span><span class=\"cmd-line\">{INSTALL_UNIX}</span></span><span class=\"cmd-hint\" aria-hidden=\"true\"><kbd class=\"cmd-key\">C</kbd>"
-    );
+    ));
     write_px(out, "px-copy", 16, 18, "cmd-mark");
     out.push_str("<span class=\"cmd-label\">Copy</span></span><span class=\"cmd-done\" aria-hidden=\"true\">Copied</span></code><span class=\"sr\" role=\"status\" data-cmd-said></span>");
     out.push_str("<a class=\"repo\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\" data-gh-endpoint=\"");
@@ -298,7 +294,7 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Re
         push_json_str(out, ch.title);
         out.push_str(",\"scene\":");
         push_json_str(out, ch.scene.as_str());
-        let _ = write!(out, ",\"seconds\":{},\"beats\":[", ch.seconds);
+        format_into(out, format_args!(",\"seconds\":{},\"beats\":[", ch.seconds));
         let mut bi = 0usize;
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(beat) = sw.world.get::<FilmBeat>(kid)? {
@@ -311,7 +307,7 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Re
                 bi += 1;
                 out.push_str("{\"text\":");
                 push_json_str(out, beat.text);
-                let _ = write!(out, ",\"from\":{},\"to\":{}", beat.from, beat.to);
+                format_into(out, format_args!(",\"from\":{},\"to\":{}", beat.from, beat.to));
                 if beat.card {
                     out.push_str(",\"card\":true");
                 }
@@ -330,7 +326,7 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Re
                     return Err(SiteGenError::InvalidData { what: "non-finite film number" });
                 }
                 push_json_str(out, num.key);
-                let _ = write!(out, ":{}", num.value);
+                format_into(out, format_args!(":{}", num.value));
             }
         }
         out.push_str("},\"texts\":{");
@@ -426,17 +422,15 @@ pub(crate) fn render_home<'a>(
     doc.raw("<p class=\"pick-head\" aria-hidden=\"true\"><span></span><span>Project</span><span>One scale: the track is 22.8 s</span><span class=\"ph-r\">cargo</span><span class=\"ph-r\">blaze</span><span class=\"ph-r\">faster</span></p><div class=\"picks\" role=\"group\" aria-label=\"Projects\">");
     let scale = 22_810u32;
     for row in SPEED_ROWS {
-        let _ = write!(
-            doc.buf,
+        format_into(&mut doc.buf, format_args!(
             "<button type=\"button\" class=\"pick\" data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"false\">",
             row.label, row.cargo_ms, row.blaze_ms
-        );
+        ));
         write_px(&mut doc.buf, "px-play", 10, 18, "pick-cur");
-        let _ = write!(
-            doc.buf,
+        format_into(&mut doc.buf, format_args!(
             "<span class=\"pick-name\">{}<span class=\"pick-kind\">{}</span></span><span class=\"pick-bars\">",
             row.label, row.note
-        );
+        ));
         write_bar_svg(&mut doc.buf, "sp-cargo", row.cargo_ms, scale, "cargo");
         write_bar_svg(&mut doc.buf, "sp-blaze", row.blaze_ms, scale, "blaze");
         doc.raw("</span><span class=\"pick-c\"><span data-v=\"cargo\">");
@@ -465,11 +459,10 @@ pub(crate) fn render_home<'a>(
         ("verified", "06", "Proofs", true),
         ("gpu", "07", "GPUs", true),
     ] {
-        let _ = write!(
-            doc.buf,
+        format_into(&mut doc.buf, format_args!(
             "<a class=\"ci{}\" href=\"#{id}\"><span class=\"ci-no\" aria-hidden=\"true\">{no}</span><span class=\"ci-label\">{label}</span>",
             if next { " ci-next" } else { "" }
-        );
+        ));
         write_px(&mut doc.buf, "px-play", 5, 9, "ci-go");
         doc.raw("</a>");
     }
@@ -570,12 +563,11 @@ fn write_manual_sections<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
     ];
 
     for &(id, no, label, title, lede, points, art) in entries {
-        let _ = write!(
-            out,
+        format_into(out, format_args!(
             "<section class=\"view\" id=\"{id}\"><div class=\"view-text\"><p class=\"view-head\"><span class=\"view-no\" aria-hidden=\"true\">{no}</span><span class=\"view-meta\"><span class=\"tag\"><span class=\"tag-text\">{label}</span></span></span></p><h2 class=\"view-title\"><a class=\"lnk\" href=\"#{id}\">{title}</a></h2><p class=\"view-lede\">{lede}</p><ul class=\"view-points\">"
-        );
+        ));
         for &pt in points {
-            let _ = write!(out, "<li>{pt}</li>");
+            format_into(out, format_args!("<li>{pt}</li>"));
         }
         out.push_str("</ul></div><div class=\"view-fig\">");
         if let Some(name) = art {

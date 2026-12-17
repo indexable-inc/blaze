@@ -40,6 +40,15 @@
         "crates/blaze-term-api/src/protocol.rs",
         "crates/blaze-term-api/src/registry.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Preserve UTF-8 decoding details in OSC 7770 diagnostics.",
+      "mechanism": "Include the decoder error in the existing InvalidField reason for invalid payloads. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-term-api/src/protocol.rs"
+      ]
     }
   ],
   "open": [],

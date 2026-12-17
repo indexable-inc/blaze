@@ -3,10 +3,10 @@
 mod docs;
 mod home;
 
-use core::fmt::Write as _;
-
+use blaze_own::text::format_into;
 use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 use blaze_sha256::Sha256;
+use bstd::safety::truncate_utf8;
 
 use crate::css;
 use crate::html::{HtmlDoc, write_xml_escaped};
@@ -179,7 +179,7 @@ pub fn render_all<'a>(
     push_text_file(&mut files, "site.json", site_json, true, alloc);
 
     let mut build_json = OwnString::with_capacity_in(64, alloc);
-    let _ = write!(build_json, "{{\"assets\":\"{}\"}}\n", assets_hex.as_str());
+    format_into(&mut build_json, format_args!("{{\"assets\":\"{}\"}}\n", assets_hex.as_str()));
     push_text_file(&mut files, "build.json", build_json, true, alloc);
 
     Ok(files)
@@ -200,7 +200,7 @@ fn push_json_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                format_into(out, format_args!("\\u{:04x}", u32::from(c)));
             }
             c => out.push(c),
         }
@@ -212,9 +212,8 @@ fn push_json_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
 fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut OwnString<Alloc<'a>>) {
     let mut in_tag = false;
     let mut prev_space = true;
-    let mut written = 0usize;
     for ch in html.chars() {
-        if written >= max_bytes {
+        if out.len() >= max_bytes {
             break;
         }
         match ch {
@@ -223,7 +222,6 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut OwnString<Allo
                 in_tag = false;
                 if !prev_space {
                     out.push(' ');
-                    written += 1;
                     prev_space = true;
                 }
             }
@@ -231,13 +229,11 @@ fn strip_html_snippet<'a>(html: &str, max_bytes: usize, out: &mut OwnString<Allo
             c if c.is_whitespace() => {
                 if !prev_space {
                     out.push(' ');
-                    written += 1;
                     prev_space = true;
                 }
             }
             c => {
                 out.push(c);
-                written += c.len_utf8();
                 prev_space = false;
             }
         }
@@ -271,9 +267,10 @@ fn append_search_entries<'a>(
         .and_then(|(_, main)| main.split_once('>'))
         .map(|(_, body)| body)
         .unwrap_or(html);
-    let mut snippet = OwnString::with_capacity_in(512, alloc);
-    strip_html_snippet(body, 600, &mut snippet);
-    push_json_str(out, snippet.as_str());
+    const MAX_SNIPPET_BYTES: usize = 600;
+    let mut snippet = OwnString::with_capacity_in(MAX_SNIPPET_BYTES + 3, alloc);
+    strip_html_snippet(body, MAX_SNIPPET_BYTES, &mut snippet);
+    push_json_str(out, truncate_utf8(snippet.as_str(), MAX_SNIPPET_BYTES));
     out.push('}');
 }
 

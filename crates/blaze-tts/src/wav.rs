@@ -217,27 +217,17 @@ impl WavHeader {
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, TtsError> {
-    let slice = bytes
-        .get(off..).and_then(|tail| tail.get(..2))
-        .ok_or(TtsError::InvalidWavHeader {
-            reason: "truncated u16 header field",
-        })?;
-    let arr: [u8; 2] = slice.try_into().map_err(|_| TtsError::InvalidWavHeader {
-        reason: "invalid u16 header slice",
-    })?;
-    Ok(u16::from_le_bytes(arr))
+    let Some(&[a, b, ..]) = bytes.get(off..) else {
+        return Err(TtsError::InvalidWavHeader { reason: "truncated u16 header field" });
+    };
+    Ok(u16::from_le_bytes([a, b]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, TtsError> {
-    let slice = bytes
-        .get(off..).and_then(|tail| tail.get(..4))
-        .ok_or(TtsError::InvalidWavHeader {
-            reason: "truncated u32 header field",
-        })?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| TtsError::InvalidWavHeader {
-        reason: "invalid u32 header slice",
-    })?;
-    Ok(u32::from_le_bytes(arr))
+    let Some(&[a, b, c, d, ..]) = bytes.get(off..) else {
+        return Err(TtsError::InvalidWavHeader { reason: "truncated u32 header field" });
+    };
+    Ok(u32::from_le_bytes([a, b, c, d]))
 }
 
 /// Deterministically encodes interleaved `f32` audio samples (`[-1.0, 1.0]`) into a RIFF/WAVE

@@ -453,9 +453,9 @@ fn unescape_str_literal<'a>(
         } else {
             ch
         };
-        with alloc = arena.alloc() { out.try_push(decoded) }.map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { out.try_push(decoded) }?;
     }
-    arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
+    arena.try_put_str(out.as_str()).map_err(EnvError::from)
 }
 
 fn parse_u16_literal(raw: &str) -> Option<u16> {
