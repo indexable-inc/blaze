@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-ar",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "BSD and GNU archive parsing and the shared string table index belong together. Member selection stays in blaze-native."
+  },
+  "conclusions": [
+    "H426 moved the archive reader and its tests from blaze-native. The blaze_native::ar path remains available.",
+    "Production dependencies include only blaze-coff and blaze-own. Static review only."
+  ]
+}

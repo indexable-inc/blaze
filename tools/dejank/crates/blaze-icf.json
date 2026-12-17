@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-icf",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Read-only data deduplication and relocation-normalized function folding operate on records independently of the export runner."
+  },
+  "conclusions": [
+    "H426 moved folding from blaze-export. The exporter implements Datum, Source and HashJobs and enables the testing feature for verification in tests.",
+    "Production dependencies include only blaze-code, blaze-own and blaze-tier. Static review only."
+  ]
+}

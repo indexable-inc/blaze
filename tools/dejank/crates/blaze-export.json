@@ -307,63 +307,9 @@
   "placement": {
     "optimal": true,
     "split_candidates": [
-      "sign.rs codesign core",
-      "dwarf.rs line program codec",
-      "icf.rs record folding core",
       "macho_format.rs export trie and bytes.rs field codecs"
     ],
-    "notes": "blaze-exttsp owns function ordering and blaze-unwind owns unwind indexing. The private signing, DWARF and ICF modules inherit no_std in production and forbid unsafe code locally. Public sibling adapters supply exporter types and runner dispatch. The Mach-O trie still shares the lower-level bytes module. No manifest changed."
-  },
-  "extraction_readiness": {
-    "codesign": {
-      "module": "crates/blaze-export/src/sign.rs",
-      "no_std": true,
-      "forbid_unsafe_code": true,
-      "upward_dependencies": [],
-      "adapter": "crates/blaze-export/src/sign_adapter.rs",
-      "reexport": "blaze_export::sign",
-      "ready": true,
-      "recipe": "Move sign.rs to blaze-codesign/src/lib.rs with #![no_std] and the listed dependency. Replace the private sign_core module declaration with use blaze_codesign as sign_core. Keep sign_adapter.rs as pub mod sign for runner dispatch, output storage and patch spans.",
-      "external_dependencies": [
-        "blaze-sha256"
-      ]
-    },
-    "dwarf": {
-      "module": "crates/blaze-export/src/dwarf.rs",
-      "no_std": true,
-      "forbid_unsafe_code": true,
-      "dev_dependencies": [
-        "blaze-mem"
-      ],
-      "upward_dependencies": [],
-      "adapter": "crates/blaze-export/src/dwarf_adapter.rs",
-      "reexport": "blaze_export::dwarf and the DebugFunctionLines, DebugLineFile, DebugLineInfo and DebugLineRow exports at the crate root",
-      "ready": true,
-      "recipe": "Move dwarf.rs to blaze-dwarf/src/lib.rs with #![no_std] and the listed dependencies, alongside dwarf_tests.rs. Replace the private dwarf_core module declaration with use blaze_dwarf as dwarf_core. Keep the Placed and Platform projection and dwarf_export_tests.rs in blaze-export.",
-      "external_dependencies": [
-        "blaze-code",
-        "blaze-leb128",
-        "blaze-own"
-      ]
-    },
-    "icf": {
-      "module": "crates/blaze-export/src/icf.rs",
-      "no_std": true,
-      "forbid_unsafe_code": true,
-      "dev_dependencies": [
-        "blaze-own (std, testing)"
-      ],
-      "upward_dependencies": [],
-      "adapter": "crates/blaze-export/src/icf_adapter.rs",
-      "reexport": "blaze_export::icf, blaze_export::IcfStats and blaze_export::ParamMergeGroup",
-      "ready": true,
-      "recipe": "Move icf.rs to blaze-icf/src/lib.rs with #![no_std], the Blaze tool registration and listed dependencies. Enable the verifier, IcfPlan::free and touch counter under cfg(any(test, feature = \"testing\")) for the exporter dev-dependency. Replace the private icf_core module declaration with use blaze_icf as icf_core. Keep Datum, Source and HashJobs implementations and fault injection in blaze-export.",
-      "external_dependencies": [
-        "blaze-code",
-        "blaze-own",
-        "blaze-tier"
-      ]
-    }
+    "notes": "blaze-export owns executable layout, runner dispatch and format adapters. blaze-codesign, blaze-dwarf and blaze-icf own signing, line tables and folding. The Mach-O export trie shares the local byte codecs."
   },
   "conclusions": [
     "native_merge uses an O(1) word map instead of linear scanning (#3873).",
@@ -381,7 +327,8 @@
     "H324 reviewed all 35 source files, including test code for Stage-0 compatibility. Static review found no production panic calls, unchecked indexing, lossy integer casts, unordered map output or finite-enum wildcard arms. The crate and all five format and algorithm boundaries forbid unsafe code. Public APIs are unchanged. Compilation and runtime behavior were not verified.",
     "H354 moved decoded DWARF line ranges to cap::Vec and removed the remaining integer casts from export code and tests. The public decoder signature and signing, DWARF and ICF boundaries are unchanged. No compilation or tests ran.",
     "H379 fixed 20 of 39 wildcard map_err sites. The other 19 translate payload-free conversions, layout size failures or search misses. Six of 31 let _ sites discarded formatting results. The warmup export already handled errors and set_slot_abi_hash returns bool. Source review covered default and native paths, without compilation or tests.",
-    "H403 switched all five native merge library cleanups to drop_with_alloc_elems while keeping Merged::free and MergedElf::free. Checked field widths and explicit search misses replace redundant error conversions. Mach-O string table narrowing retains the conversion cause and length."
+    "H403 switched all five native merge library cleanups to drop_with_alloc_elems while keeping Merged::free and MergedElf::free. Checked field widths and explicit search misses replace redundant error conversions. Mach-O string table narrowing retains the conversion cause and length.",
+    "H426 retained the sign, dwarf and icf adapters and crate root exports. Signature verification still calls blaze-sha256 directly. Static review found no unchecked production indexing. The UUID command table test now uses cfg(test) and checked bytes::set32 writes. No builds or tests ran."
   ],
   "h403_audit": {
     "wildcard_map_err": 19,

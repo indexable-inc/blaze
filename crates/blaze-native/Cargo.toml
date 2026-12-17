@@ -14,6 +14,9 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# Archive members and relocatable objects consumed by resolution and layout.
+blaze-ar.workspace = true
+blaze-native-object.workspace = true
 # `Vec` and `Alloc`: every table in the allocator the caller names.
 blaze-own.workspace = true
 # `resolve`: the lookup tables (name to definition), blaze-hash's map.
@@ -21,7 +24,7 @@ blaze-hash.workspace = true
 # `layout`: the one A64 `adrp` and low-12 encoders (blaze-code a64.rs), shared with the
 # whole-program layouts and the launcher's thunks (rule 30).
 blaze-code.workspace = true
-# COFF objects, Windows import libraries and the shared ar header.
+# COFF objects and Windows import libraries.
 blaze-coff.workspace = true
 # Install names from macOS SDK text stubs.
 blaze-tbd.workspace = true

@@ -319,7 +319,7 @@ pub(crate) fn push<T>(into: &mut Vec<T>, value: T) -> Result<(), ReadError> usin
 }
 
 /// Bytes occupied by the field, or the instruction for a TLS call marker.
-pub(crate) fn width(kind: RelocKind, platform: Platform) -> usize {
+pub fn width(kind: RelocKind, platform: Platform) -> usize {
     match kind {
         RelocKind::TlsDescCall if platform.is_x86_64() => 2, // call *(%rax)
         RelocKind::Abs64 | RelocKind::Rel64 | RelocKind::Delta64 { .. } => 8,

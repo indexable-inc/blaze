@@ -20,7 +20,15 @@
 //!
 //! Members come out in archive order, which is the order resolution walks them.
 
+#![no_std]
 #![forbid(unsafe_code)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
@@ -185,15 +193,15 @@ fn strip_slash(name: &[u8]) -> &[u8] {
 /// Shared by GNU archive and object string tables. Each reader supplies its own
 /// diagnostic position and translates failures into its format's error type.
 #[derive(Debug)]
-pub(crate) struct NameError {
-    pub(crate) what: &'static str,
-    pub(crate) at: usize,
+pub struct NameError {
+    pub what: &'static str,
+    pub at: usize,
 }
 
 /// Index only long entries. Repeated or suffix references scan at most one cache line
 /// before looking up the next long entry's terminator.
 #[blaze::linear]
-pub(crate) struct Names<'a> {
+pub struct Names<'a> {
     table: &'a [u8],
     terminator: u8,
     ends: Vec<usize>,
@@ -209,7 +217,7 @@ impl<'a> DropWith<Alloc<'a>> for Names<'_> {
 impl<'a> Names<'a> {
     const SHORT: usize = 64;
 
-    pub(crate) fn new(table: &'a [u8], terminator: u8) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+    pub fn new(table: &'a [u8], terminator: u8) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
         let mut ends = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         let mut start = 0;
         for (i, &byte) in table.iter().enumerate() {
@@ -223,7 +231,7 @@ impl<'a> Names<'a> {
         Ok(Self { table, terminator, ends: LinearGuard::dismiss(ends) })
     }
 
-    pub(crate) fn at(&self, offset: usize, at: usize) -> Result<&'a [u8], NameError> {
+    pub fn at(&self, offset: usize, at: usize) -> Result<&'a [u8], NameError> {
         let rest = self.table.get(offset..).ok_or(NameError { what: "a name's offset is outside its string table", at })?;
         if let Some(len) = rest.iter().take(Self::SHORT).position(|&b| b == self.terminator) {
             return rest.get(..len).ok_or(NameError { what: "invalid name range", at });

@@ -1,6 +1,14 @@
 //! Deterministic read-only data deduplication and relocation-normalized function folding.
-#![blaze::sans_io]
+
+#![no_std]
 #![forbid(unsafe_code)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
 
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
@@ -123,7 +131,7 @@ pub struct IcfPlan {
 }
 
 impl IcfPlan {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn free(self) using alloc: Alloc<'_> {
         self.rep.free();
         self.param_groups.free();
@@ -697,7 +705,7 @@ impl ClassSpan {
 
 #[derive(Default)]
 pub struct RefinementWork {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub touches: usize,
 }
 
@@ -1006,7 +1014,7 @@ fn refine_splits(
                 let start = *at(rev_off.as_slice(), q)?;
                 let end = *at(rev_off.as_slice(), q + 1)?;
                 for edge in at(rev_edges.as_slice(), start..end)? {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "testing"))]
                     {
                         _work.touches += 1;
                     }
@@ -1127,7 +1135,7 @@ pub fn fold_records<J: HashJobs>(
     Ok(IcfPlan { rep: LinearGuard::dismiss(rep), param_groups, stats })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyError {
     Setup(FoldError),
@@ -1136,7 +1144,7 @@ pub enum VerifyError {
 }
 
 /// Independently compare each folded pair under the final map.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn verify(
     records: &Records<'_, impl Source>, rep: &[u32],
 ) -> Result<(), VerifyError> using alloc: Alloc<'_> {

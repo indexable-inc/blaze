@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-native-object",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "ELF and Mach-O readers share the object model, relocation checks and format dispatch. Symbol resolution and image layout stay in blaze-native."
+  },
+  "conclusions": [
+    "H426 moved object, elf and macho together. blaze-native re-exports all three modules and object::Platform.",
+    "Production dependencies include only blaze-ar and blaze-own. Static review only."
+  ]
+}

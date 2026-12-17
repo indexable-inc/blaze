@@ -111,6 +111,7 @@ crates/blaze-cli/src/units.rs	MAGIC	none
 crates/blaze-cli/src/unused_deps.rs	MEMBER_DEPS_MAGIC	none
 crates/blaze-cli/src/unused_deps.rs	SEMANTIC_DEPS_MAGIC	none
 crates/blaze-code/src/datum.rs	DATUM_MAGIC	none
+crates/blaze-codesign/src/lib.rs	VERSION	none
 crates/blaze-drive/src/lib.rs	FORMATS	test earlier_answer_formats_are_rejected
 crates/blaze-drive/src/record.rs	MAGIC	none
 crates/blaze-engine/src/pages.rs	FILE_SHARD_MAGIC	none
@@ -134,7 +135,8 @@ crates/blaze-export/src/bundle.rs	MAGIC	none
 crates/blaze-export/src/macho.rs	LC_BUILD_VERSION	none
 crates/blaze-export/src/macho.rs	MH_MAGIC_64	none
 crates/blaze-export/src/macho_format.rs	DYLIB_VERSION	none
-crates/blaze-export/src/sign.rs	VERSION	none
+crates/blaze-export/src/overlay.rs	OVERLAY_MAGIC	none
+crates/blaze-export/src/overlay.rs	OVERLAY_VERSION	none
 crates/blaze-fetch/src/index/record.rs	FORMAT	none
 crates/blaze-fetch/src/index/record.rs	MAGIC	none
 crates/blaze-fetch/src/index/record.rs	VERSION_ROW	none
@@ -209,12 +211,12 @@ crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
 crates/blaze-native/src/descriptor.rs	MH_MAGIC_64	none
 crates/blaze-native/src/descriptor/so.rs	MAGIC	none
-crates/blaze-native/src/elf.rs	MAGIC_BYTES	none
 crates/blaze-native/src/layout.rs	LAYOUT_VERSION	none
-crates/blaze-native/src/macho.rs	LC_BUILD_VERSION	none
-crates/blaze-native/src/macho.rs	LC_VERSION_MIN_MACOSX	none
-crates/blaze-native/src/macho.rs	MAGIC_BYTES	none
-crates/blaze-native/src/macho.rs	MH_MAGIC_64	none
+crates/blaze-native-object/src/elf.rs	MAGIC_BYTES	none
+crates/blaze-native-object/src/macho.rs	LC_BUILD_VERSION	none
+crates/blaze-native-object/src/macho.rs	LC_VERSION_MIN_MACOSX	none
+crates/blaze-native-object/src/macho.rs	MAGIC_BYTES	none
+crates/blaze-native-object/src/macho.rs	MH_MAGIC_64	none
 # blaze-fetch tests previous_magic_is_refused via its re-export. No local blaze-pack test yet.
 crates/blaze-pack/src/pack.rs	MAGIC	none
 crates/blaze-parquet/src/lib.rs	MAGIC	none

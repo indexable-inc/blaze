@@ -96,6 +96,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-ar"
+version = "0.0.0"
+dependencies = [
+ "blaze-coff",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-arrow-ipc"
 version = "0.0.0"
 dependencies = [
@@ -595,6 +603,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-codesign"
+version = "0.0.0"
+dependencies = [
+ "blaze-sha256",
+]
+
+[[package]]
 name = "blaze-coff"
 version = "0.0.0"
 dependencies = [
@@ -751,6 +766,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-dwarf"
+version = "0.0.0"
+dependencies = [
+ "blaze-code",
+ "blaze-leb128",
+ "blaze-mem",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-ecs"
 version = "0.0.0"
 dependencies = [
@@ -888,11 +913,14 @@ version = "0.0.0"
 dependencies = [
  "blaze-build-script",
  "blaze-code",
+ "blaze-codesign",
+ "blaze-dwarf",
  "blaze-emit",
  "blaze-export",
  "blaze-exttsp",
  "blaze-hash",
  "blaze-hex",
+ "blaze-icf",
  "blaze-ids",
  "blaze-leb128",
  "blaze-lir",
@@ -1132,6 +1160,15 @@ name = "blaze-hw-probe"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
+]
+
+[[package]]
+name = "blaze-icf"
+version = "0.0.0"
+dependencies = [
+ "blaze-code",
+ "blaze-own",
+ "blaze-tier",
 ]
 
 [[package]]
@@ -1549,12 +1586,22 @@ dependencies = [
 name = "blaze-native"
 version = "0.0.0"
 dependencies = [
+ "blaze-ar",
  "blaze-code",
  "blaze-coff",
  "blaze-hash",
+ "blaze-native-object",
  "blaze-own",
  "blaze-tbd",
  "blaze-unwind",
+]
+
+[[package]]
+name = "blaze-native-object"
+version = "0.0.0"
+dependencies = [
+ "blaze-ar",
+ "blaze-own",
 ]
 
 [[package]]
