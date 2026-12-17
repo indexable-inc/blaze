@@ -1851,23 +1851,8 @@ pub(crate) fn with_test_toolchain<R>(id: blaze_toolchain::ToolchainId, f: impl F
     f()
 }
 
-/// Whether a downstream start command (`run` / `test` / `build` / `ci`) must skip opening
-/// `CrateScope` records and return the check's failure status directly.
-///
-/// - Any task-level check failure (`failures > 0`, including `error[unsafe-blocked]` or a failed
-///   `MacroModule` / `Script` / `CrateScope` task) leaves required `CrateScope` rows absent from
-///   the answer: ALL start commands (`test`, `run`, `build`, `ci`) stop cleanly with exit code 1
-///   instead of cascading into `RunNamesError::NotAnswered`.
-/// - Body/lint errors with zero task failures (`errors > 0 && failures == 0`) stop `build`
-///   (`stop_on_errors = true`), while `run` and `test` continue to D151's call gate
-///   (`stop_on_errors = false`) so uncalled broken bodies do not block clean runs/tests.
-pub(crate) const fn check_blocks_start(errors: u32, failures: u32, status: Status, stop_on_errors: bool) -> Option<Status> {
-    if failures > 0 || (stop_on_errors && errors > 0) {
-        Some(if status.0 == Status::OK.0 { Status::FAILED } else { status })
-    } else {
-        None
-    }
-}
+use blaze_driver::check_policy::jit_rejection;
+pub(crate) use blaze_driver::check_policy::{check_blocks_start, fallback_rank};
 
 /// What a start reads after its check (section R, "THE CONTRACT OF E3"): the answer the check
 /// just stored, read back in place from the store, and the edge's handles the start needs. The
@@ -2620,7 +2605,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
             .map_err(crate::engine_answer::page_error)?;
         Ok(Some(seen))
     };
-    let mut filtered = crate::engine_lines::Lines::new_in(alloc);
+    let mut filtered = crate::engine_lines::Lines::builder_in(alloc);
     let mut scoped_bodies_whole = true;
     let mut slot_paths: Option<SMap<'_, Name, &str>> = None;
     let mut note_paths: Option<SMap<'_, Name, &str>> = None;
@@ -5556,10 +5541,6 @@ struct JitTarget<'a> {
     stream: bool,
 }
 
-fn jit_rejection(errors: u32, failures: u32, status: Status) -> Option<Status> {
-    check_blocks_start(errors, failures, status, true).or_else(|| (status != Status::OK).then_some(status))
-}
-
 /// Only the selected executable's entry has a known, ground instance
 /// before the walk discovers calls. All state belongs to one check attempt.
 pub(crate) struct EarlyJit {
@@ -6441,11 +6422,6 @@ impl<'a, 'm> Producers<'a, 'm> {
         let view = self.shards.get(&shard).ok_or(EngineCheckError::MissingRecord { name })?;
         Ok(view.lookup_item(item_key_from_content_id(name.subject)).is_some())
     }
-}
-
-/// Coverage dominates freshness. Serial is only a tie-breaker within a checkout.
-pub(crate) fn fallback_rank(requested: usize, overlap: usize, current: bool, serial: u64) -> (bool, usize, bool, u64) {
-    (requested != 0 && overlap == requested, overlap, current, serial)
 }
 
 #[expect(clippy::too_many_arguments, reason = "fallback base lookup helper")]
@@ -9850,7 +9826,7 @@ fn lines_of<'a, 'f>(
             semantic_entered = true;
         }
     }
-    let mut lines = crate::engine_lines::Lines::new_in(alloc);
+    let mut lines = crate::engine_lines::Lines::builder_in(alloc);
     let mut unprinted = 0u32;
     let mut first_unprinted: Option<Name> = None;
     // Whether types and borrows were checked whole is a fact of THE ANSWER, never of this
@@ -10240,7 +10216,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     // reading or overwriting `whole_root`'s rendered view slot.
     let (tally, view_hit, whole) = match (scoped_filtered, view_slot) {
         (Some((filtered, scoped_bodies_whole)), _) => (
-            crate::engine_lines::print_all(cx, root, filtered.blocks(), shown, request_mem_of(request_mem)?.shared(), frame, out)?,
+            crate::engine_lines::print_all(cx, root, filtered.validated()?.blocks(), shown, request_mem_of(request_mem)?.shared(), frame, out)?,
             false,
             scoped_bodies_whole,
         ),
@@ -18925,7 +18901,7 @@ mod ready_notes_tests {
     }
 
     #[test]
-    fn empty_task_findings_keep_plan_and_skipped_notes_and_unused_dependency_keys() {
+    fn empty_task_findings_keep_plan_and_skipped_notes_and_unused_dependency_keys() -> Result<(), crate::CliError> {
         use crate::engine_lines::{Class, Lines, decode_in_frame};
         use blaze_engine::{Answer, Finished, Gen, Phase, Row, SMap, SVec, Stage};
         use bstd::io::{Io, Limits, SimWorld};
@@ -18959,11 +18935,11 @@ mod ready_notes_tests {
         };
         let outside = crate::engine_body_plan::note_name(b"src/orphan.rs");
         let bin = Name::new(Kind::FileItems, ContentId::of("bin", b"src/bin/off.rs"));
-        let mut prior = Lines::new_in(alloc);
+        let mut prior = Lines::builder_in(alloc);
         prior.note(outside, Class::Outside, b"no unit holds this file");
         prior.note(bin, Class::Told, b"required feature is off");
         prior.finding(units, crate::unused_deps::UNUSED_DEPENDENCY_WARN, 0, 1, Some(b"Cargo.toml"), b"unused dependency");
-        let (prior_key, raw) = prior.record();
+        let (prior_key, raw) = prior.validated()?.record();
         let last = decode_in_frame(&raw, frame, alloc).expect("standing lines");
 
         let reads = crate::engine_scope_reads::ScopeReadsAs::DEFAULT;
@@ -18985,8 +18961,9 @@ mod ready_notes_tests {
             &crate::sweep::Rows::new_in(frame), &skipped, None, None, heap, alloc, frame,
         ).expect("carry independent diagnostics");
         assert_eq!(made.unused_dep_keys.as_slice(), &[crate::unused_deps::member_deps_key(key)]);
-        assert_eq!(made.lines.record().0, prior_key);
+        assert_eq!(made.lines.validated()?.record().0, prior_key);
         assert_eq!((made.unprinted, made.first_unprinted, made.standing_bodies_whole), (0, None, true));
+        Ok(())
     }
 
     /// When `last_lines` has zero `Outside` (`Class::Told` on `Kind::BodyCheck`) notes — even if
@@ -18994,7 +18971,7 @@ mod ready_notes_tests {
     /// `unread_outside_notes` returns empty without hashing unread submodules. When an `Outside`
     /// note is present, only the matching unread note(s) are returned sorted.
     #[test]
-    fn unread_outside_notes_skips_when_zero_and_filters_when_present() {
+    fn unread_outside_notes_skips_when_zero_and_filters_when_present() -> Result<(), crate::CliError> {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
         let alloc = blaze_own::testing::heap().shared();
         let slots: std::vec::Vec<std::string::String> = (0..500).map(|i| std::format!("src/m{i}.rs")).collect();
@@ -19005,24 +18982,25 @@ mod ready_notes_tests {
         assert!(empty.is_empty());
 
         // 2. Last lines with non-Told BodyCheck entries only: still 0 outside notes.
-        let mut lines_no_outside = crate::engine_lines::Lines::new_in(alloc);
+        let mut lines_no_outside = crate::engine_lines::Lines::builder_in(alloc);
         let body = Name::new(Kind::BodyCheck, ContentId::of("body warning", b"fn_a"));
         lines_no_outside.note(body, crate::engine_lines::Class::Unchecked, b"normal body note");
-        let (_, raw_no_outside) = lines_no_outside.record();
+        let (_, raw_no_outside) = lines_no_outside.validated()?.record();
         let last_no_outside = crate::engine_lines::decode_in_frame(&raw_no_outside, &frame, alloc).expect("decode");
         assert!(!has_outside_notes(Some(&last_no_outside)), "non-Told BodyCheck note is not an Outside note");
         let skipped = unread_outside_notes(Some(&last_no_outside), slots.iter().map(|s| (s.as_str(), 0u8)), &frame, alloc);
         assert!(skipped.is_empty(), "must skip unread.notes when 0 Outside notes exist");
 
         // 3. Last lines with 1 Outside note (`Class::Told`) for `src/m42.rs`: returns ONLY that note.
-        let mut lines_with_outside = crate::engine_lines::Lines::new_in(alloc);
+        let mut lines_with_outside = crate::engine_lines::Lines::builder_in(alloc);
         let outside_42 = crate::engine_body_plan::note_name(b"src/m42.rs");
         lines_with_outside.note(outside_42, crate::engine_lines::Class::Told, b"file `src/m42.rs`: no unit holds it");
-        let (_, raw_with_outside) = lines_with_outside.record();
+        let (_, raw_with_outside) = lines_with_outside.validated()?.record();
         let last_with_outside = crate::engine_lines::decode_in_frame(&raw_with_outside, &frame, alloc).expect("decode");
         assert!(has_outside_notes(Some(&last_with_outside)));
         let found = unread_outside_notes(Some(&last_with_outside), slots.iter().map(|s| (s.as_str(), 0u8)), &frame, alloc);
         assert_eq!(found.as_slice(), &[outside_42], "must retain only the unread Outside note present in last_lines");
+        Ok(())
     }
 
     /// Regression test for `chrono-tz@0.10.4` (`engine_check.rs` `outline_one_extra`):

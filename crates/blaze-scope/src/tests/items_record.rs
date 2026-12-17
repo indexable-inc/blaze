@@ -169,7 +169,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
     let g = Alloc::global();
     for (k, n) in all.iter().enumerate() {
         let c = n.name;
-        let r = read.record(k).ok_or_else(|| Broke::Harness(format!("crate `{c}` has no items record")))?;
+        let r = rec(read.checked_record(k), c)?.ok_or_else(|| Broke::Harness(format!("crate `{c}` has no items record")))?;
         // Questions 5, 6, 16, 17, 22: the crate's own facts.
         same(fresh.edition(k), r.edition(), &format!("`{c}`'s edition"))?;
         same(fresh.krate(k).cfg.atoms(), rec(r.cfg_atoms(), "cfg atoms")?, &format!("`{c}`'s cfg atoms"))?;
@@ -516,7 +516,9 @@ impl<'i> Tr<'i> for Z { type Gat<'g, 'h> = u8; type Plain = u8; fn f(&self) {} }
     let n = solve_one(TEXT, None);
     let bytes = aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump);
     let read = RecordItems::new(&[n.key], Loaded { records: std::vec![bytes], names: std::vec![n], changed: None }, bump);
-    let r = read.record(0).unwrap_or_else(|| panic!("no record"));
+    let Some(r) = read.checked_record(0).unwrap_or_else(|e| panic!("open items record: {e:?}")) else {
+        panic!("no record");
+    };
     let key_of = |name: &str| -> ItemKey {
         (0..r.items())
             .filter_map(|i| r.identity_at(i).unwrap_or_else(|e| panic!("item row {i}: {e:?}")))
@@ -600,7 +602,9 @@ unsafe impl<T> Gen<[T; 2]> for m::Other<T> {}
     let n = solve_one(TEXT, None);
     let bytes = aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump);
     let read = RecordItems::new(&[n.key], Loaded { records: std::vec![bytes], names: std::vec![n], changed: None }, bump);
-    let r = read.record(0).unwrap_or_else(|| panic!("no record"));
+    let Some(r) = read.checked_record(0).unwrap_or_else(|e| panic!("open items record: {e:?}")) else {
+        panic!("no record");
+    };
     assert!(r.impls() == want.len(), "{} impl rows for {} impls", r.impls(), want.len());
     let mut inherent_done = false;
     for i in 0..r.impls() {
@@ -901,6 +905,9 @@ write_body!();
     impl<'a> crate::resolve::ExpansionSlices<'a> for CountExpansions<'a> {
         fn expansion(&self, call: ItemKey) -> Option<crate::resolve::ExpansionSlice<'a>> {
             self.reads.set(self.reads.get() + 1);
+            if self.reads.get() == 1 {
+                return None;
+            }
             self.names.expansion(call)
         }
     }
@@ -917,6 +924,11 @@ write_body!();
         let row = hb_rec.get(held_body.src.key).expect("held body row present in BZHB");
         if matches!(row.source, HeldBodySource::Expansion(_)) {
             expanded_bodies += 1;
+            assert!(matches!(
+                host.held_source(row),
+                Err(crate::resolve::BodySolveError::HeldBodySource { body, .. }) if body == row.key
+            ));
+            assert!(host.held_source(row).is_ok(), "retry the missing expansion");
         }
         let in_mem = body_scope(c, &deps, &krate, 0, held_body, &texts, prepares, bump).expect("in-memory body_scope");
         let from_rec = body_scope_from_records(&host, row, &deps, krate.into(), 0, &texts, prepares, &crate::task::Scratch::kept, bump)
@@ -961,7 +973,7 @@ write_body!();
         assert_eq!(rec_bytes.as_slice(), mem_bytes.as_slice(), "BodyScope serialized bytes must match bit-for-bit");
     }
     assert_eq!(expanded_bodies, 1, "the macro-written function must be held");
-    assert_eq!(expansions.reads.get(), 1, "only the held body's writing expansion is read");
+    assert_eq!(expansions.reads.get(), 2, "the body solver reuses the successful retry");
 }
 
 fn d189_solve(src: &'static str, bump: blaze_own::Bump<'static>) -> &'static CrateNames<'static> {
@@ -1055,6 +1067,19 @@ fn held_expression_macro_policy_survives_record_reopening() {
 }
 
 #[test]
+fn checked_record_rejects_another_crates_items() -> Result<(), ItemsRecordError> {
+    let bump = super::SyncFrame::leaked();
+    let names = solve_one(ALWAYS, None);
+    let bytes = aligned(&encode(names, bump.alloc())?, bump);
+    let expected = CrateItemKey(blaze_id::ContentId::of("blaze-scope wrong owner test", b"other"));
+    assert_ne!(names.key, expected);
+    let load = Loaded { records: std::vec![bytes], names: std::vec![names], changed: None };
+    let read = RecordItems::new(&[expected], load, bump);
+    assert!(matches!(read.checked_record(0), Err(ItemsRecordError::WrongCrateKey)));
+    Ok(())
+}
+
+#[test]
 fn record_host_rejects_another_crates_items() {
     let bump = super::SyncFrame::leaked();
     let (names, stored, _) = d189_held_expansion(bump);
@@ -1094,6 +1119,35 @@ fn held_expansion_uses_call_key_with_different_items_expansions() {
 }
 
 #[test]
+fn held_source_preserves_corrupt_expansion_origins() {
+    use crate::expansion_origins::OriginsError;
+    use crate::resolve::{BodySolveError, ExpansionSlice, ExpansionSlices};
+
+    struct Corrupt;
+    impl<'a> ExpansionSlices<'a> for Corrupt {
+        fn expansion(&self, _: ItemKey) -> Option<ExpansionSlice<'a>> {
+            panic!("held sources must use the checked expansion reader")
+        }
+
+        fn try_expansion(&self, _: ItemKey) -> Result<Option<ExpansionSlice<'a>>, OriginsError> {
+            Err(OriginsError::Short { len: 1, want: 4 })
+        }
+    }
+
+    let bump = super::SyncFrame::leaked();
+    let (names, stored, row) = d189_held_expansion(bump);
+    let bytes = encode(names, bump.alloc()).unwrap_or_else(|e| panic!("encode items: {e:?}"));
+    let items = ItemsRecord::open(aligned(&bytes, bump), bump.alloc()).unwrap_or_else(|e| panic!("open items: {e:?}"));
+    let files = bump.alloc_slice_copy(names.files.as_slice());
+    let host = RecordHost::new(stored, items, names.tree_record, &Corrupt, files, bump)
+        .unwrap_or_else(|e| panic!("open host: {e:?}"));
+    assert!(matches!(
+        host.held_source(row),
+        Err(BodySolveError::Origins { body, error: OriginsError::Short { len: 1, want: 4 } }) if body == row.key
+    ));
+}
+
+#[test]
 fn held_source_leaves_expansion_text_memos_cold() {
     let bump = super::SyncFrame::leaked();
     let alloc = bump.alloc();
@@ -1108,13 +1162,17 @@ fn held_source_leaves_expansion_text_memos_cold() {
     let (_, expansion) = host.held_source(row).expect("read held body source");
     let text = expansion.expect("writing expansion").text;
 
-    // Each first read must invoke its loader. The external loader collects the origin parts there.
+    // A failed load must leave the next reader free to collect the origin parts.
     for items in [&host.items, &external] {
+        assert!(matches!(
+            items.whole(At::Expansion(call), &|_| None),
+            Err(ItemsRecordError::Gone { call: Some(missing), .. }) if missing == call
+        ));
         let reads = core::cell::Cell::new(0);
         assert_eq!(items.whole(At::Expansion(call), &|_| {
             reads.set(reads.get() + 1);
             Some(text)
         }).expect("read expansion text"), text);
-        assert_eq!(reads.get(), 1, "first expansion read must reach the loader");
+        assert_eq!(reads.get(), 1, "the retry must reach the loader");
     }
 }

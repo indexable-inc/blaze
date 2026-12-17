@@ -52,6 +52,7 @@
   "conclusions": [
     "H554 verification was static only. Driver unit tests and ladder E2E tests were not executed.",
     "H564d removed the duplicate capability mapping in declared_caps. Static review confirmed that blaze_typeck::effect_row::const_using_caps accepts the same EffectSet.",
-    "H576a moved six modules into blaze-driver without adding dependencies. They are body_facts, doctest, head_notes, memory_frames, source_scan and unused_deps_lint. Static review only."
+    "H576a moved six modules into blaze-driver without adding dependencies. They are body_facts, doctest, head_notes, memory_frames, source_scan and unused_deps_lint. Static review only.",
+    "H580a added body_batch, body_notes, body_plan, check_policy, head_shards, line_record, outline_schedule, phase_memory, run_shards and status without new dependencies. Source slots and package selectors live in edition.rs and plan_cfg.rs to preserve stage hashing. Static review only."
   ]
 }

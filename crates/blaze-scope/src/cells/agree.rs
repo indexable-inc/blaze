@@ -5,7 +5,7 @@
 //!
 //! - OLD: the module's written scope (write.rs `scope`, what CrateScope's `exports` and `inner`
 //!   hold), its own binding, else blaze-surface's `through` over the glob edges of the written
-//!   scopes (the old reader, `Names::lookup`);
+//!   scopes (the old reader, `Names::try_lookup`);
 //! - NEW: [`lookup`] (and [`lookup_textual`]) over the module's records at module grain
 //!   (cells/made.rs), every hop a logged cell read.
 //!

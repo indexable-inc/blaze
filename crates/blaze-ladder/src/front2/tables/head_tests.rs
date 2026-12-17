@@ -284,7 +284,8 @@ fn linked_code_id_rejects_an_incomplete_extern_prelude() {
     use blaze_scope::items_record::IncompleteReason;
 
     let (solved, records, _) = paired_world("pub fn producer() {}");
-    let producer = crate::must_some(solved.krate(APP_AT).tables.texts.values()
+    let app = crate::must_some(solved.try_krate(APP_AT), "fixture app");
+    let producer = crate::must_some(app.tables.texts.values()
         .find(|(item, _)| item.name == Some("producer")), "producer").0;
     let key = producer.key;
     let keys = Keys::new_in(a());
@@ -316,8 +317,9 @@ fn producer() -> u32 { 7 }
 const ID: [u8; 32] = code_id_of(producer);
 pub fn caller() -> [u8; 32] { ID }
 ");
+    let app = crate::must_some(solved.try_krate(APP_AT), "fixture app");
     let key = |name: &str| {
-        let (item, _) = crate::must_some(solved.krate(APP_AT).tables.texts.values()
+        let (item, _) = crate::must_some(app.tables.texts.values()
             .find(|(item, _)| item.name == Some(name)), "fixture item");
         checker_of(item.key)
     };

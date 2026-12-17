@@ -53,7 +53,7 @@ impl ByteSink for (&mut blaze_own::cap::Vec<u8>, blaze_own::Alloc<'_>) {
 
 #[expect(
     blaze::legacy_vec_in_blaze_edition,
-    reason = "external callers in blaze-cli, blaze-ladder, and blaze-launcher still pass blaze_own::Vec<u8, A>"
+    reason = "external callers in blaze-cli and blaze-launcher still pass blaze_own::Vec<u8, A>"
 )]
 impl<A: core::alloc::Allocator> ByteSink for blaze_own::Vec<u8, A> {
     fn bytes_mut(&mut self) -> &mut [u8] {

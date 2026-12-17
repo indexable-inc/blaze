@@ -711,7 +711,8 @@ fn walk_pred<'a>(
                         } else {
                             visit(Token::Function(func))?;
                         }
-                        stack.try_reserve(args.len() * 2).map_err(|_| SmtEmitError::AllocFailure)?;
+                        let slots = args.len().checked_mul(2).ok_or(SmtEmitError::AllocFailure)?;
+                        stack.try_reserve(slots).map_err(|_| SmtEmitError::AllocFailure)?;
                         for &arg in args.iter().rev() {
                             stack.push(Expression(arg, next));
                             stack.push(Text(" "));

@@ -41,7 +41,7 @@ pub fn body_place<'p, 'n: 'p, S: NamesSource<'n>>(
     names: S, krate: usize, item: LibKey, len: usize, calling: impl FnOnce() -> Option<&'p str>,
 ) -> Option<BodyPlace<'p>> {
     if let Some(loc) = super::body_host::included_body(names, krate, item) {
-        let from = names.solved()?.crates().get(krate)?.files.get(blaze_own::blaze_int::idx(loc.file))?.path;
+        let from = names.solved()?.try_krate(krate)?.files.get(blaze_own::blaze_int::idx(loc.file))?.path;
         return Some(BodyPlace { from, start: loc.offset, len: u32::try_from(len).ok()? });
     }
     let place = names.place_of(item)?;
@@ -54,7 +54,7 @@ pub fn body_place<'p, 'n: 'p, S: NamesSource<'n>>(
         return None;
     }
     let from = match names.solved() {
-        Some(solved) => solved.krate(krate).files.get(blaze_own::blaze_int::idx(file))?.path,
+        Some(solved) => solved.try_krate(krate)?.files.get(blaze_own::blaze_int::idx(file))?.path,
         None => calling()?,
     };
     Some(BodyPlace { from, start, len: u32::try_from(len).ok()? })

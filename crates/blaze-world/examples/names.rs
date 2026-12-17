@@ -1415,7 +1415,8 @@ impl Defs {
     fn of(&mut self, names: &blaze_scope::resolve::Names<'static>, krate: usize, name: &str) -> Def {
         let map = self.0.entry(krate).or_insert_with(|| {
             let mut map = std::collections::HashMap::new();
-            for file in names.krate(krate).files.iter() {
+            let Some(c) = names.try_krate(krate) else { panic!("missing names for crate {krate} defining `{name}`") };
+            for file in c.files.iter() {
                 let text: &'static str = file.text;
                 let mut proc_attr = false;
                 for line in text.lines() {
@@ -1520,7 +1521,7 @@ fn roots_of(misses: &[Miss]) -> Vec<usize> {
 
 #[expect(clippy::too_many_arguments, reason = "the counting's inputs and its three outputs")]
 fn count(names: &blaze_scope::resolve::Names<'static>, inners: Option<&[blaze_scope::crate_scope::CrateScope<'static>]>, here: usize, defs: &mut Defs, f: &Facts, pkg: &str, causes: &mut Causes, misses: &mut Vec<Miss>) -> Counts {
-    let c = names.krate(here);
+    let Some(c) = names.try_krate(here) else { panic!("missing names for `{pkg}` at {here}") };
     let mut n = Counts { modules: c.tree.modules.len() + c.made.len(), ..Counts::default() };
     for (_, d) in c.decls.values() {
         n.imports += d.uses.len();
@@ -2036,9 +2037,14 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
                 let keys: Vec<blaze_id::CrateItemKey> = inputs.iter().map(|c| c.key).collect();
                 let world = blaze_scope::names_record::RecordNames::new(&keys, Snapshot(&kept), g());
                 for &i in &ten {
+                    let Some(input) = inputs.get(i) else { panic!("missing sample crate {i}") };
                     let before = world.decoded();
                     let start = Instant::now();
-                    let record = world.record(i).unwrap_or_else(|| panic!("no names record of `{}`", inputs[i].name));
+                    let record = match world.try_record(i) {
+                        Ok(Some(record)) => record,
+                        Ok(None) => panic!("no names record for `{}`", input.name),
+                        Err(e) => panic!("cannot read names record for `{}`: {e:?}", input.name),
+                    };
                     let root = record.root_module();
                     let first = record.scope(root).and_then(|s| s.bindings().next());
                     let name: &str = first.map_or("main", |b| b.name);
@@ -2049,7 +2055,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
                     let after = world.decoded();
                     println!(
                         "question: `{}` `{name}` -> {:?} in {:.3} ms: record {} bytes read",
-                        inputs[i].name,
+                        input.name,
                         answer.map(|r| r.consumed),
                         ms(took),
                         after.bytes - before.bytes
@@ -2093,8 +2099,8 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         // program's), through the names library: what a check of `main`'s head asks first.
         if let Some(asked) = flag("--ask") {
             let asked: &'static str = Box::leak(asked.into_boxed_str());
-            let last = world.crates.len() - 1;
-            let root = names.root(last);
+            let Some(last) = world.crates.len().checked_sub(1) else { panic!("--ask requires a crate") };
+            let Some(root) = names.try_root(last) else { panic!("missing root for crate {last}") };
             for name in asked.split(',') {
                 let segments = [name];
                 let written = blaze_scope::names::Written { kind: blaze_surface::PathKind::Plain, segments: &segments[..] };
@@ -2188,7 +2194,7 @@ fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io
         // Each crate: whether it includes an `OUT_DIR` file its build script cannot write yet.
         let mut waits: Vec<bool> = Vec::with_capacity(world.crates.len());
         for (i, c) in world.crates.iter().enumerate() {
-            let cn = names.krate(i);
+            let Some(cn) = names.try_krate(i) else { panic!("missing names for `{}` at {i}", c.package) };
             let mut facts = Facts { proc_macro: c.proc_macro, script_missing: matches!(c.script, Script::Read { .. }) && given(c).is_none(), out_dir: false, cfg_if: false, deps: Vec::new() };
             for call in cn.tables.calls.values() {
                 facts.out_dir |= call.name == "include" && call.input.contains("OUT_DIR");

@@ -697,9 +697,13 @@ pub struct MacroAt<'n> {
 // Solved: each method is the expression front2 wrote, moved.
 
 impl<'n> MacroAt<'n> {
-    fn solved(names: &'n Names<'n>, found: blaze_scope::resolve::ItemAt<'n>) -> Self {
-        let owner = names.krate(found.krate);
-        Self { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition }
+    fn solved(names: &'n Names<'n>, module: ItemKey, len: usize, found: blaze_scope::resolve::ItemAt<'n>) -> Result<Self, PathError> {
+        let owner = names.try_krate(found.krate).ok_or(PathError {
+            module,
+            at: len.saturating_sub(1),
+            why: Why::NotRead { module: found.def.key, layer: Unheld::Step },
+        })?;
+        Ok(Self { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition })
     }
 }
 
@@ -708,7 +712,10 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     where
         'n: 'a,
     {
-        self.krate(krate).code_unit(alloc)
+        match self.try_krate(krate) {
+            Some(c) => c.code_unit(alloc),
+            None => Inventory::Unavailable(IncompleteReason::IncompleteSolve),
+        }
     }
 
     fn code_host_alloc(self) -> Option<Alloc<'n>> {
@@ -734,15 +741,15 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn crate_key(self, krate: usize) -> Option<CrateItemKey> {
-        self.crates().get(krate).map(|c| c.key)
+        self.try_krate(krate).map(|c| c.key)
     }
 
     fn root_module(self, krate: usize) -> Option<ItemKey> {
-        self.crates().get(krate).map(|c| c.root)
+        self.try_root(krate)
     }
 
     fn edition_of(self, krate: usize) -> Option<Edition> {
-        self.crates().get(krate).map(|c| c.edition)
+        self.try_edition(krate)
     }
 
     fn cfg_atoms(self, krate: usize) -> Option<&'n [(&'n str, Option<&'n str>)]> {
@@ -809,13 +816,13 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn variants(self, owner: ItemKey) -> Option<VariantRows<'n>> {
-        let c: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(Names::crate_of(self, owner)?);
+        let c: &'n blaze_scope::resolve::CrateNames<'n> = self.try_krate(Names::crate_of(self, owner)?)?;
         c.tables.enums.get(&owner).map(|vs| VariantRows::Solved(vs.as_slice()))
     }
 
     fn variant_of(self, variant: ItemKey) -> Option<(ItemKey, u32)> {
         let c = Names::crate_of(self, variant)?;
-        self.krate(c).tables.enums.iter().filter_map(|(e, vs)| {
+        self.try_krate(c)?.tables.enums.iter().filter_map(|(e, vs)| {
             let index = vs.iter().position(|v| v.key == variant)?;
             Some((*e, u32::try_from(index).ok()?))
         }).min()
@@ -969,7 +976,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
 
     fn each_member(self, owner: ItemKey, each: &mut dyn FnMut(MemberOf<'n>)) -> bool {
         let Some(c) = Names::crate_of(self, owner) else { return false };
-        let c: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(c);
+        let Some(c) = self.try_krate(c) else { return false };
         let Some(ms) = c.tables.members.get(&owner) else { return false };
         for m in ms.iter() {
             each(MemberOf {
@@ -994,7 +1001,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             return None;
         }
         let c = Names::crate_of(self, member)?;
-        self.krate(c).tables.members.iter().filter_map(|(owner, ms)| ms.iter().find(|m| m.key == member).and_then(|m| m.name.map(|n| (*owner, n)))).min()
+        self.try_krate(c)?.tables.members.iter().filter_map(|(owner, ms)| ms.iter().find(|m| m.key == member).and_then(|m| m.name.map(|n| (*owner, n)))).min()
     }
 
     fn each_impl(self, krate: usize, each: &mut dyn FnMut(ImplAt<'n>)) {
@@ -1034,7 +1041,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             let scratch = blaze_own::Erased::new(frame);
             self.macro_at_cut(module, written, cut, scratch.handle())
         })?;
-        Ok(MacroAt::solved(self, found))
+        MacroAt::solved(self, module, written.segments.len(), found)
     }
 
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
@@ -1042,11 +1049,11 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             let scratch = blaze_own::Erased::new(frame);
             self.item_at(module, Namespace::Macros, written, scratch.handle())
         })?;
-        Ok(MacroAt::solved(self, found))
+        MacroAt::solved(self, module, written.segments.len(), found)
     }
 
     fn module_path(self, module: ItemKey) -> Option<&'n str> {
-        let c: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(Names::crate_of(self, module)?);
+        let c: &'n blaze_scope::resolve::CrateNames<'n> = self.try_krate(Names::crate_of(self, module)?)?;
         c.path_of(module)
     }
 
@@ -1056,7 +1063,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     {
         // The crate that stored the call refused, joined as its record's writer joins it
         // (blaze-scope names_record.rs `refused_row`, the one join).
-        (0..self.crates().len()).find_map(|krate| blaze_scope::names_record::refused_row(self.krate(krate), call, bump))
+        self.crates().iter().copied().find_map(|krate| blaze_scope::names_record::refused_row(krate, call, bump))
     }
 
     fn each_item(self, krate: usize, each: &mut dyn FnMut(ItemKey, ItemKey)) -> bool {
@@ -1111,7 +1118,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>> {
-        let scope = &self.krate(Names::crate_of(self, module)?).done.get(&module)?.scope;
+        let scope = &self.try_krate(Names::crate_of(self, module)?)?.done.get(&module)?.scope;
         Some(scope.as_ref().get(ns, name).copied())
     }
 
@@ -1136,12 +1143,12 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         // A text that does not count (it does not lex, no keyword) answers none: the region
         // walk then refuses the count by name (`Unknown::AdtLifetimes`), as over records,
         // where the record was not written for it (`ItemsRecordError::Generics`).
-        let krate = self.krate(Names::crate_of(self, key)?);
+        let krate = self.try_krate(Names::crate_of(self, key)?)?;
         blaze_scope::items_record::solved_lifetimes(krate, key).ok()?.map(u32::from)
     }
 
     fn assoc_lifetimes(self, trait_: ItemKey, name: blaze_typeck::Name) -> Option<u32> {
-        let krate = self.krate(Names::crate_of(self, trait_)?);
+        let krate = self.try_krate(Names::crate_of(self, trait_)?)?;
         blaze_scope::items_record::solved_assoc_lifetimes(krate, trait_, |m| blaze_typeck::Name::of(m) == name).ok()?.map(u32::from)
     }
 }
@@ -2215,7 +2222,7 @@ impl<'n> Records<'n> {
 
     fn items_of(&'n self, krate: usize) -> Option<&'n ItemsRecord<'n>> {
         // No record: the loader filed `NoRecord` the one time it was asked.
-        self.items.record(krate)
+        self.read(krate, self.items.checked_record(krate)).flatten()
     }
 
     /// Crate `krate`'s items record as these records opened it: opened at the first question
@@ -3332,8 +3339,8 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     fn binds(self, module: ItemKey, ns: Namespace, name: &'n str) -> bool {
         // The names record holds a block's module as any module: its writer writes a scope row
         // for every finished scope of the crate (`names_record::encode`: `CrateNames::done`),
-        // the table `Names::lookup` itself reads. `names::binds` looks the name up IN `module`:
-        // its own binding, then its glob edges, as `Names::lookup` does. (A walk of a written
+        // the table `Names::try_lookup` itself reads. `names::binds` looks the name up IN `module`:
+        // its own binding, then its glob edges, as `Names::try_lookup` does. (A walk of a written
         // `self::name` is not that: `self` passes over a block's module, so it never read the
         // block's own items.) `false` is the answer "no"; a refusal (the scope is not held, an
         // ambiguous or unbounded glob walk) is no answer: a typed gap naming the module, never
@@ -3346,7 +3353,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
                 false
             }
             Err(_) => {
-                self.gap("whether a block's module binds a name: the lookup in the module was refused (ambiguous or past its bound), where `Names::lookup` reads the binding itself", Some(module));
+                self.gap("whether a block's module binds a name: the lookup in the module was refused (ambiguous or past its bound), where `Names::try_lookup` reads the binding itself", Some(module));
                 false
             }
         }
@@ -3499,7 +3506,7 @@ mod tests {
             script: None,
         }];
         let solved = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &Source, &blaze_scope::task::Serial, bump), "solve");
-        let root = solved.root(0);
+        let root = crate::must_some(solved.try_root(0), "root module");
         let names = aligned(&crate::must_ok(names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]), "names"), bump);
         let load = FastLoad {
             names_bytes: &[names], proofs: &[], items_bytes: &[], proc_macros: &[], use_fast: false,

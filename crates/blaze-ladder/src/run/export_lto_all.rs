@@ -72,7 +72,7 @@ use super::{
     ExportLtoTimes, HotCandidate, HotTier, InMemoryBuiltLir, InMemoryLirSlab, LoopHeat,
     LtoBodyOut, LtoProducerId, LtoProgressSink, NoPgoBehavior, ParLtoErr, PreEmitLirHash,
     SymIndexMap, built_lir_size_hint, compute_loop_heat, decode_built_lir,
-    encode_built_lir, find_body_idx, has_normal_return, hash_blzlir02_bytes_for_dedup,
+    try_encode_built_lir, find_body_idx, has_normal_return, hash_blzlir02_bytes_for_dedup,
     hash_built_lir_for_dedup, is_zero_call_leaf, pgo_cumulative_hot_cutoff,
     put_at, should_expand_non_seed,
     should_keep_non_seed, EXPORT_PGO_PROFILE_DOMAIN, HOT_CALLER_HEAT_DIV, HOT_LEAF_THRESHOLD,
@@ -5364,12 +5364,10 @@ where
                 missing_nodes.0.iter().zip(missing_rows.0.iter()).zip(built_batch.into_iter())
             {
                 if let Some(key) = nodes.lir_keys().get(u).copied().flatten() {
-                    let encoded = encode_built_lir(&built, declared.as_slice(), shared)
-                        .ok_or_else(|| ExportLtoError::Record {
+                    let encoded = try_encode_built_lir(&built, declared.as_slice(), shared)
+                        .map_err(|error| ExportLtoError::Record {
                             symbol: nodes.symbols().get(u).map_or([0; 32], |s| s.0),
-                            error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge {
-                                what: "BLZLIR03 cache record",
-                            }),
+                            error: CodeRecordError::LirWrite(error),
                         })?;
                     let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
                     lir_puts_owned.push_in((is_tc, key, encoded));
@@ -9239,7 +9237,7 @@ mod tests {
         VtableData, VtableMethodOffset, VtableSlotOffset, Walk, absorb_vtable,
         classify_body_emit_profile, compute_scc_lpt_critical_path_priorities,
         compute_scc_lto_keys, decode_inline_body, decode_lto_scc_header, decode_thin_summary,
-        encode_built_lir, encode_lto_scc_inline_only, encode_lto_scc_optimized,
+        try_encode_built_lir, encode_lto_scc_inline_only, encode_lto_scc_optimized,
         encode_lto_scc_skipped, encode_thin_summary, extract_direct_calls, guard,
         has_wide_abi_args, hash_blzlir02_bytes_for_dedup, hash_built_lir_for_dedup,
         lpt_emit_order, lpt_sort_missed_sccs, optimize_export_all_par_cached,
@@ -9352,12 +9350,12 @@ mod tests {
                 datum.words.push(Word { at, target, addend: 0 });
             }
         }
-        let mut bytes = crate::code_records::EncodedRecord::new_in(alloc);
-        crate::must_ok(datum.seal(), "seal vtable datum").encode(&mut bytes);
+        let mut bytes = guard(CapVec::new(), alloc);
+        crate::must_ok(datum.seal(), "seal vtable datum").encode(&mut (&mut bytes.0, alloc));
         let mut exact = guard(CapVec::new(), alloc);
         let mut dynamic = guard(CapVec::new(), alloc);
         with alloc = alloc {
-            crate::must_ok(absorb_vtable(64, table, bytes.as_slice(), &mut exact.0, &mut dynamic.0), "absorb vtable");
+            crate::must_ok(absorb_vtable(64, table, bytes.0.as_slice(), &mut exact.0, &mut dynamic.0), "absorb vtable");
         }
         let first = crate::must_some(VtableMethodOffset::from_slot_index(64, 0), "valid vtable slot");
         assert_eq!(exact.0.as_slice(), &[
@@ -9482,7 +9480,7 @@ mod tests {
         let mut foreign = build(None, false, false);
         foreign.c_text.extend_from_slice(b"extra");
         assert_ne!(digest(&foreign, flags, args, &[]), digest(&id, flags, args, b"extra"));
-        let encoded = crate::must_some(encode_built_lir(&foreign, &[], shared), "encode LIR");
+        let encoded = crate::must_ok(try_encode_built_lir(&foreign, &[], shared), "encode LIR");
         let mapped = crate::must_ok(super::super::BuiltLirView::open(encoded.as_slice()), "open mapped LIR");
         let mapped_hash = crate::must_some(hash_blzlir02_bytes_for_dedup(
             encoded.as_slice(), symbol, false, false, &[], None, alloc,
@@ -11237,7 +11235,7 @@ mod tests {
             traps: Vec::new_in(shared),
             c_text: Vec::new_in(shared),
         };
-        let encoded_r0 = crate::must_some(encode_built_lir(&built, &[], shared), "encode BLZLIR03");
+        let encoded_r0 = crate::must_ok(try_encode_built_lir(&built, &[], shared), "encode BLZLIR03");
 
         struct NoFallbackTestBuilder<'w> {
             walk: &'w Walk<'w>,
@@ -11554,7 +11552,7 @@ mod tests {
             traps: Vec::new_in(shared),
             c_text,
         };
-        let encoded_r0 = crate::must_some(encode_built_lir(&built, &[], shared), "encode BLZLIR03");
+        let encoded_r0 = crate::must_ok(try_encode_built_lir(&built, &[], shared), "encode BLZLIR03");
 
         struct SingleCache<'a>(&'a [u8]);
         impl ExportLtoCache for SingleCache<'_> {
@@ -11763,10 +11761,10 @@ mod tests {
         let r_leaf1 = crate::must_ok(walk1.root::<()>((ItemKey(9002), b"leaf_3076"), 16), "register LTO row");
         let sym_leaf = walk1.symbol(r_leaf1);
 
-        let caller_lir = crate::must_some(encode_built_lir(&build_indirect_caller(sym_leaf), &[], shared), "encode caller");
-        let leaf_v1_lir = crate::must_some(encode_built_lir(&build_leaf(1), &[], shared), "encode leaf v1");
-        let leaf_v2_lir = crate::must_some(encode_built_lir(&build_leaf(99), &[], shared), "encode leaf v2");
-        let extra_lir = crate::must_some(encode_built_lir(&build_direct_caller(sym_leaf), &[], shared), "encode extra");
+        let caller_lir = crate::must_ok(try_encode_built_lir(&build_indirect_caller(sym_leaf), &[], shared), "encode caller");
+        let leaf_v1_lir = crate::must_ok(try_encode_built_lir(&build_leaf(1), &[], shared), "encode leaf v1");
+        let leaf_v2_lir = crate::must_ok(try_encode_built_lir(&build_leaf(99), &[], shared), "encode leaf v2");
+        let extra_lir = crate::must_ok(try_encode_built_lir(&build_direct_caller(sym_leaf), &[], shared), "encode extra");
 
         let mut row_lir_keys1 = SharedVec::new_in(shared);
         row_lir_keys1.push_in([0x10; 32]); // caller (identical across both worktrees!)
@@ -12015,10 +12013,10 @@ mod tests {
 
         let (main_lir, main_decls) = build_main();
         let lir_payloads = [
-            crate::must_some(encode_built_lir(&main_lir, main_decls.as_slice(), shared), "encode main"),
-            crate::must_some(encode_built_lir(&build_leaf(3, FnAttrs(0)), &[], shared), "encode helper"),
-            crate::must_some(encode_built_lir(&build_leaf(5, FnAttrs(0).with_inline(Inline::Never)), &[], shared), "encode live"),
-            crate::must_some(encode_built_lir(&build_leaf(7, FnAttrs(0)), &[], shared), "encode addr"),
+            crate::must_ok(try_encode_built_lir(&main_lir, main_decls.as_slice(), shared), "encode main"),
+            crate::must_ok(try_encode_built_lir(&build_leaf(3, FnAttrs(0)), &[], shared), "encode helper"),
+            crate::must_ok(try_encode_built_lir(&build_leaf(5, FnAttrs(0).with_inline(Inline::Never)), &[], shared), "encode live"),
+            crate::must_ok(try_encode_built_lir(&build_leaf(7, FnAttrs(0)), &[], shared), "encode addr"),
         ];
         let lir_keys = [[0xD1; 32], [0xD2; 32], [0xD3; 32], [0xD4; 32]];
 
@@ -12398,11 +12396,11 @@ mod tests {
 
         let lir_keys = [[0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32], [0xE5; 32]];
         let lir_payloads = [
-            crate::must_some(encode_built_lir(&good_lir, good_decls.as_slice(), shared), "enc good"),
-            crate::must_some(encode_built_lir(&bad_lir, bad_decls.as_slice(), shared), "enc bad"),
-            crate::must_some(encode_built_lir(&mid_lir, mid_decls.as_slice(), shared), "enc mid"),
-            crate::must_some(encode_built_lir(&leaf_lir, &[], shared), "enc leaf"),
-            crate::must_some(encode_built_lir(&leak_lir, &[], shared), "enc leak"),
+            crate::must_ok(try_encode_built_lir(&good_lir, good_decls.as_slice(), shared), "enc good"),
+            crate::must_ok(try_encode_built_lir(&bad_lir, bad_decls.as_slice(), shared), "enc bad"),
+            crate::must_ok(try_encode_built_lir(&mid_lir, mid_decls.as_slice(), shared), "enc mid"),
+            crate::must_ok(try_encode_built_lir(&leaf_lir, &[], shared), "enc leaf"),
+            crate::must_ok(try_encode_built_lir(&leak_lir, &[], shared), "enc leak"),
         ];
 
         struct EscCache {
@@ -13147,7 +13145,7 @@ mod tests {
             let built = make_all_built();
             let mut v = SharedVec::with_capacity_in(6, shared);
             for b in built.iter() {
-                v.push_in(crate::must_some(encode_built_lir(b, &[], shared), "encode BLZLIR03"));
+                v.push_in(crate::must_ok(try_encode_built_lir(b, &[], shared), "encode BLZLIR03"));
             }
             v
         };
@@ -13757,7 +13755,7 @@ mod tests {
         // 1. Verify bit-identical BLAKE3 digest between in-memory `BuiltLir` and zero-copy `BLZLIR03` bytes!
         let sample = make_const_leaf(77, FnAttrs(0), Some(ItemKey(999)));
         let sample_sym = Symbol::of_name("sample_fn");
-        let encoded_sample = crate::must_some(encode_built_lir(&sample, &[], shared), "encode BLZLIR03");
+        let encoded_sample = crate::must_ok(try_encode_built_lir(&sample, &[], shared), "encode BLZLIR03");
         let h_mem = crate::must_some(hash_built_lir_for_dedup(&sample, sample_sym, true, true, &[], None, alloc), "in-memory hash");
         let h_wire = crate::must_some(hash_blzlir02_bytes_for_dedup(encoded_sample.as_slice(), sample_sym, true, true, &[], None, alloc), "BLZLIR03 zero-copy hash");
         bstd::test::assert_eq!(h_mem, h_wire, "in-memory BuiltLir hash and zero-copy BLZLIR03 hash MUST be bit-identical");

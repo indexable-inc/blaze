@@ -717,16 +717,16 @@ enum CheckMode<'m> {
 
 /// One bit per row of an immutable record. Only cold misses take a lock. Striping the
 /// first reads keeps the bitmap small and free of destructors in bump storage.
-pub(crate) fn verify_module<T>(
+pub(crate) fn verify_module<T, E>(
     words: &[AtomicU64],
     index: usize,
-    check: impl FnOnce() -> Option<T>,
+    check: impl FnOnce() -> Result<T, E>,
     reopen: impl FnOnce() -> T,
-) -> Option<T> {
+) -> Result<T, E> {
     let Some(word) = words.get(index / 64) else { return check() };
     let bit = 1u64 << (index % 64);
     if word.load(Ordering::Acquire) & bit != 0 {
-        return Some(reopen());
+        return Ok(reopen());
     }
     #[cfg(feature = "parallel")]
     let _guard = {
@@ -737,11 +737,11 @@ pub(crate) fn verify_module<T>(
     };
     #[cfg(feature = "parallel")]
     if word.load(Ordering::Acquire) & bit != 0 {
-        return Some(reopen());
+        return Ok(reopen());
     }
     let view = check()?;
     word.fetch_or(bit, Ordering::Release);
-    Some(view)
+    Ok(view)
 }
 
 /// Per-module verification bitmap for a lazy names or exports record. Each record
@@ -845,7 +845,7 @@ impl<'m> Verified<'m> {
     {
         let CheckMode::Lazy(_) = self.mode else { return self };
         // SAFETY: for_record checks the still-borrowed allocation, length and key.
-        // BZNM's distinct magic fixes the layout. Only scope_at publishes these
+        // BZNM's distinct magic fixes the layout. Only try_scope_at publishes these
         // private bits after checking the exact module row and its textual marks.
         let words = unsafe { cache.for_record(self.bytes, self.head.key) };
         let Some(words) = words else { return self };
@@ -872,26 +872,11 @@ impl<'m> Verified<'m> {
 
     /// `bytes` checked whole as a names record.
     pub fn check(bytes: &'m [u8]) -> Result<Verified<'m>, NamesRecordError> {
-        let head = Head::read(bytes)?;
-        for i in 0..head.modules {
+        let record = NamesRecord::open(Self::check_header(bytes)?);
+        let head = record.head;
+        for (i, module) in record.modules().enumerate() {
             let row = HEADER + i * ROW;
-            let module = key_at(bytes, row);
-            let at = le32(bytes, row + 32);
-            if at != NONE {
-                let (start, len) = (wide(at), wide(le32(bytes, row + 36)));
-                if start.checked_add(len).map_or(true, |end| end > head.blob_len) {
-                    return Err(NamesRecordError::Short { what: "a module scope", at: head.blob_at.saturating_add(start) });
-                }
-                let start = head.blob_at + start;
-                let view = ScopeView::read(&bytes[start..start + len]).map_err(|error| NamesRecordError::Scope { module, error })?;
-                if view.module() != module {
-                    return Err(NamesRecordError::NotItsScope { module, found: view.module() });
-                }
-                let len = view.textual().len();
-                if view.marks().any(|mark| wide(mark.len) > len) {
-                    return Err(NamesRecordError::Short { what: "a textual prefix", at: start });
-                }
-            }
+            let _ = record.try_scope_at(module, i)?;
             let first = le32(bytes, row + 40);
             if first != NONE {
                 let len = usize::from(le16(bytes, row + 44));
@@ -919,7 +904,6 @@ impl<'m> Verified<'m> {
         if variant_end != head.variants {
             return Err(NamesRecordError::VariantPartition { row: head.enums });
         }
-        CrateRootView::read(&bytes[head.root_at..head.root_at + head.root_len]).map_err(NamesRecordError::Root)?;
         // The refused calls: rows by increasing call key, each path and file a UTF-8 range of
         // the texts, its shape and kind known bytes, and each reason a range of the section:
         // words in UTF-8, or a failure's record, read when asked ([`NamesRecord::failed`],
@@ -1017,12 +1001,16 @@ impl<'m> NamesRecord<'m> {
     /// Walk fixed-width rows directly for the cell tables. The chain's first key
     /// offset identifies shared suffixes within this record only.
     #[cfg(feature = "records")]
-    pub(crate) fn each_module(&self, mut visit: impl FnMut(ItemKey, bool, Option<(usize, &'m [ItemKey])>, Option<ScopeView<'m>>)) {
+    pub(crate) fn each_module(
+        &self,
+        mut visit: impl FnMut(ItemKey, bool, Option<(usize, &'m [ItemKey])>, Option<ScopeView<'m>>),
+    ) -> Result<(), NamesRecordError> {
         for (idx, module) in self.modules().enumerate() {
             let row = HEADER + idx * ROW;
             let anonymous = le16(self.bytes, row + 46) & ANONYMOUS != 0;
-            visit(module, anonymous, self.chain_at(row), self.scope_at(module, idx));
+            visit(module, anonymous, self.chain_at(row), self.try_scope_at(module, idx)?);
         }
+        Ok(())
     }
 
     /// Every enum of the crate by key, in key order.
@@ -1036,36 +1024,51 @@ impl<'m> NamesRecord<'m> {
         self.find(HEADER, ROW, self.head.modules, module).map(|i| HEADER + i * ROW)
     }
 
-    /// The module's solved scope, viewed in place; `None` for no such module or a failed one.
+    /// The optional scope for [`World`] callers. Use [`Self::try_scope`] to distinguish corruption.
     pub fn scope(&self, module: ItemKey) -> Option<ScopeView<'m>> {
-        let idx = self.find(HEADER, ROW, self.head.modules, module)?;
-        self.scope_at(module, idx)
+        self.try_scope(module).unwrap_or(None)
     }
 
-    fn scope_at(&self, module: ItemKey, idx: usize) -> Option<ScopeView<'m>> {
+    /// Returns `Ok(None)` for an absent module or one recorded without a solved scope.
+    pub fn try_scope(&self, module: ItemKey) -> Result<Option<ScopeView<'m>>, NamesRecordError> {
+        let Some(idx) = self.find(HEADER, ROW, self.head.modules, module) else { return Ok(None) };
+        self.try_scope_at(module, idx)
+    }
+
+    fn try_scope_at(&self, module: ItemKey, idx: usize) -> Result<Option<ScopeView<'m>>, NamesRecordError> {
         let bytes: &'m [u8] = self.bytes;
         let row = HEADER + idx * ROW;
         let at = le32(bytes, row + 32);
+        let len = wide(le32(bytes, row + 36));
         if at == NONE {
-            return None;
+            if len != 0 {
+                return Err(NamesRecordError::Short { what: "an absent module scope", at: row + 36 });
+            }
+            return Ok(None);
         }
-        let rel = usize::try_from(at).ok()?;
-        let len = usize::try_from(le32(bytes, row + 36)).ok()?;
+        let rel = wide(at);
         if rel.checked_add(len).map_or(true, |end| end > self.head.blob_len) {
-            return None;
+            return Err(NamesRecordError::Short { what: "a module scope", at: self.head.blob_at.saturating_add(rel) });
         }
-        let start = self.head.blob_at.checked_add(rel)?;
-        let part = bytes.get(start..start.checked_add(len)?)?;
+        // Head::read bounded the entire blob within bytes.
+        let start = self.head.blob_at + rel;
+        let part = bytes.get(start..start + len).ok_or(NamesRecordError::Short { what: "a module scope", at: start })?;
         // SAFETY: Full verified this exact immutable row. Lazy only invokes reopen
         // after acquiring the bit published by a successful read of the same row.
         let reopen = || unsafe { ScopeView::trusted(part) };
         match self.mode {
-            CheckMode::Full => Some(reopen()),
+            CheckMode::Full => Ok(Some(reopen())),
             CheckMode::Lazy(words) => verify_module(words, idx, || {
-                let Ok(view) = ScopeView::read(part) else { return None };
+                let view = ScopeView::read(part).map_err(|error| NamesRecordError::Scope { module, error })?;
+                if view.module() != module {
+                    return Err(NamesRecordError::NotItsScope { module, found: view.module() });
+                }
                 let len = view.textual().len();
-                (view.module() == module && view.marks().all(|mark| wide(mark.len) <= len)).then_some(view)
-            }, reopen),
+                if view.marks().any(|mark| wide(mark.len) > len) {
+                    return Err(NamesRecordError::Short { what: "a textual prefix", at: start });
+                }
+                Ok(view)
+            }, reopen).map(Some),
         }
     }
 
@@ -1533,16 +1536,16 @@ mod sizing_tests {
     #[test]
     fn module_proofs_are_single_flight_and_local_to_the_record_and_row() {
         let words = [AtomicU64::new(0), AtomicU64::new(0)];
-        assert_eq!(verify_module(&words, 0, || Some(1), || 2), Some(1));
-        assert_eq!(verify_module(&words, 0, || Some(1), || 2), Some(2));
-        assert_eq!(verify_module(&[], 0, || Some(1), || 2), Some(1));
+        assert_eq!(verify_module(&words, 0, || Ok::<_, ()>(1), || 2), Ok(1));
+        assert_eq!(verify_module(&words, 0, || Ok::<_, ()>(1), || 2), Ok(2));
+        assert_eq!(verify_module(&[], 0, || Ok::<_, ()>(1), || 2), Ok(1));
         let checks = AtomicU64::new(0);
         let read = || {
             let check = || {
                 checks.fetch_add(1, Ordering::Relaxed);
-                Some(())
+                Ok::<_, ()>(())
             };
-            assert_eq!(verify_module(&words, 63, check, || ()), Some(()));
+            assert_eq!(verify_module(&words, 63, check, || ()), Ok(()));
         };
         #[cfg(feature = "parallel")]
         std::thread::scope(|workers| {
@@ -1553,9 +1556,9 @@ mod sizing_tests {
         read();
         read();
         assert_eq!(checks.load(Ordering::Relaxed), 1);
-        assert!(verify_module(&words, 64, || None, || ()).is_none());
-        assert!(verify_module(&words, 64, || None, || ()).is_none());
-        assert!(verify_module(&[AtomicU64::new(0)], 63, || None, || ()).is_none());
+        assert!(verify_module(&words, 64, || Err(()), || ()).is_err());
+        assert!(verify_module(&words, 64, || Err(()), || ()).is_err());
+        assert!(verify_module(&[AtomicU64::new(0)], 63, || Err(()), || ()).is_err());
     }
 
     struct OneFile<'a>(&'a str, &'a str);
@@ -1607,12 +1610,69 @@ mod sizing_tests {
         assert!(World::<&str>::root(&world, head.key).is_some());
         assert!(World::<&str>::root(&world, other).is_none());
         let wrong = RecordNames::new(&[other], OneRecord(record), bump.alloc());
-        assert!(wrong.record(0).is_none());
+        assert!(matches!(wrong.try_record(0), Ok(None)));
         let corrupt = RecordNames::new(&[head.key], OneRecord(&record[..4]), bump.alloc());
         assert!(matches!(corrupt.try_record(0), Err(NamesRecordError::NotThisRecord)));
         assert_eq!(corrupt.decoded(), Decoded::default());
         let ambiguous = RecordNames::new(&[head.key, other, head.key], OneRecord(record), bump.alloc());
         assert_eq!(ambiguous.crate_of(head.root_module), None);
+    }
+
+    #[test]
+    fn lazy_scope_distinguishes_corruption_from_absence() -> Result<(), NamesRecordError> {
+        let bump = crate::tests::SyncFrame::leaked();
+        let (bytes, head) = two_enums(bump);
+        let mut corrupt = bytes.to_vec();
+        let root = find_row(&bytes, HEADER, ROW, head.modules, head.root_module)
+            .ok_or(NamesRecordError::Short { what: "root module row", at: HEADER })?;
+        let start = head.blob_at + wide(le32(&bytes, HEADER + root * ROW + 32));
+        let magic = corrupt.get_mut(start).ok_or(NamesRecordError::Short { what: "a module scope", at: start })?;
+        *magic ^= 1;
+        let corrupt = aligned(&corrupt, bump);
+        let lazy = NamesRecord::open(Verified::check_header(corrupt)?.bind_bump_cache(bump));
+        let absent = ItemKey(ContentId::of("blaze-scope missing module", b"absent"));
+        assert!(matches!(lazy.try_scope(absent), Ok(None)));
+        for _ in 0..2 {
+            assert!(matches!(lazy.try_scope(head.root_module), Err(NamesRecordError::Scope { module, .. }) if module == head.root_module));
+        }
+        assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::Scope { module, .. }) if module == head.root_module));
+        #[cfg(feature = "records")]
+        {
+            use crate::names_cells::{CellsError, NameCell, seen_by_record};
+            let cell = NameCell::Module { module: head.root_module };
+            assert!(matches!(seen_by_record(&lazy, None, &[], cell), Err(CellsError::Names(NamesRecordError::Scope { .. }))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absent_scope_requires_zero_length() -> Result<(), NamesRecordError> {
+        let bump = crate::tests::SyncFrame::leaked();
+        let (mut bytes, head) = two_enums(bump);
+        let root = find_row(&bytes, HEADER, ROW, head.modules, head.root_module)
+            .ok_or(NamesRecordError::Short { what: "root module row", at: HEADER })?;
+        let offset = HEADER + root * ROW + 32;
+        let length = offset + 4;
+        assert_ne!(le32(&bytes, length), 0);
+        bytes
+            .get_mut(offset..length)
+            .ok_or(NamesRecordError::Short { what: "scope offset", at: offset })?
+            .copy_from_slice(&NONE.to_le_bytes());
+        let corrupt = aligned(&bytes, bump);
+        let lazy = NamesRecord::open(Verified::check_header(corrupt)?);
+        assert!(matches!(lazy.try_scope(head.root_module), Err(NamesRecordError::Short { at, .. }) if at == length));
+        assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::Short { at, .. }) if at == length));
+        #[cfg(feature = "records")]
+        {
+            use crate::names_cells::{try_mod_exports_digest, try_mod_names_digest};
+            assert!(matches!(try_mod_names_digest(&lazy, head.root_module), Err(NamesRecordError::Short { at, .. }) if at == length));
+            assert!(matches!(try_mod_exports_digest(&lazy, head.root_module), Err(NamesRecordError::Short { at, .. }) if at == length));
+        }
+
+        bytes.get_mut(length..length + 4).ok_or(NamesRecordError::Short { what: "scope length", at: length })?.fill(0);
+        let absent = NamesRecord::open(Verified::check(aligned(&bytes, bump))?);
+        assert!(matches!(absent.try_scope(head.root_module), Ok(None)));
+        Ok(())
     }
 
     #[test]

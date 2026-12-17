@@ -109,10 +109,10 @@ fn trait_queries_report_the_layer_of_an_unheld_scope() {
         aligned(&encode(blaze_own::Arena::of(bump), s.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)
     }).collect();
     let all = RecordNames::new(&keys, Loaded(bytes.clone()), g);
-    let k0 = all.record(0).expect("k0");
+    let Some(k0) = all.try_record(0).unwrap_or_else(|e| panic!("open k0: {e:?}")) else { panic!("missing k0") };
     let a = k0.scope(k0.root_module()).expect("root").get(Namespace::Types, "a").expect("a").def.key;
     let t = k0.scope(a).expect("a").get(Namespace::Types, "T").expect("T").def.key;
-    let user = all.record(2).expect("user");
+    let Some(user) = all.try_record(2).unwrap_or_else(|e| panic!("open user: {e:?}")) else { panic!("missing user") };
     let module = user.root_module();
     let both = user.scope(module).expect("user root").get(Namespace::Types, "both").expect("both").def.key;
     let prelude = user.crate_root().head().prelude.expect("core::prelude::rust_2021");

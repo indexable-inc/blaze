@@ -959,7 +959,8 @@ mod tests {
             let solved = crate::must_ok(resolve_crates(&[input], Sysroot::default(), &Files(last), &Serial, bump), "resolve fixture");
             let names: &'static blaze_scope::resolve::Names<'static> =
                 blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, alloc));
-            let root = crate::must_some(names.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("root")), "root function").0;
+            let user = crate::must_some(names.try_krate(0), "user crate");
+            let root = crate::must_some(user.tables.texts.values().find(|(row, _)| row.name == Some("root")), "root function").0;
             let item = checker_of(root.key);
             let symbol = item_code_id(names, item, Some(root.text));
             let keys = Keys::new_in(alloc);

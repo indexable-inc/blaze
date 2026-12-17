@@ -47,12 +47,13 @@ use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 use blaze_scope::GuardedVec;
 use blaze_scope::graph::{CrateId, Sysroot};
+use blaze_scope::names::PathError;
 use blaze_scope::resolve::{
     CrateInput, CrateNames, ExpandNote, Lexed, MAX_MADE_MODULES, MadeNote, Names, NamesNote, RecordError,
     SourceTexts, resolve_crates,
 };
 use blaze_scope::task::{ItemText, Loc, WalkNote};
-use blaze_surface::{BuiltinDerive, CallShape, DeclsBuilder, Edition, Namespace, Path, PathKind, ScopeError};
+use blaze_surface::{BuiltinDerive, CallShape, DeclsBuilder, Def, Edition, Namespace, Path, PathKind, ScopeError};
 
 /// Every name is a slice of a text leaked for the run: a source file or an expansion.
 type N = &'static str;
@@ -371,7 +372,7 @@ impl blaze_scope::task::Par for Threads {
         }
         std::thread::scope(|scope| {
             let mut jobs = Vec::new();
-            for chunk in files.chunks(files.len().div_ceil(self.0)) {
+            for chunk in files.chunks(1 + (files.len() - 1) / self.0) {
                 let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
                     chunk.iter().map(|&(path, text)| {
                         let extensions = edition::default_extensions_for_path(path, defaults);
@@ -568,7 +569,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
                 }
                 if let Some(t) = &d.target {
                     let pred = t.as_str().strip_prefix("cfg(").and_then(|it| it.strip_suffix(')'));
-                    if !pred.is_some_and(|pred| cfg.eval(pred).unwrap_or(false)) {
+                    if !pred.map_or(false, |pred| cfg.eval(pred).unwrap_or(false)) {
                         continue;
                     }
                 }
@@ -775,7 +776,7 @@ impl Packages {
                     };
                     let mut found: Vec<PathBuf> = entries
                         .map(|entry| entry.unwrap_or_else(|error| input_error(format_args!("listing {}: {error}", vendor.display()))).path())
-                        .filter(|p| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&prefix)).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())))
+                        .filter(|p| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&prefix)).map_or(false, |v| v.starts_with(|c: char| c.is_ascii_digit())))
                         .collect();
                     found.sort();
                     match found.as_slice() {
@@ -1057,12 +1058,12 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> s
             std::process::exit(2);
         });
         if times.is_empty() {
-            print_graph(&names);
+            print_graph(&names)?;
         }
         times.push((threads, ms));
         for wave in names.graph().waves() {
             for id in wave {
-                let c = names.krate(id.index());
+                let c = names.try_krate(id.index()).ok_or_else(|| Error::other(format!("missing names for crate {}", id.index())))?;
                 let (digest, scopes) = scopes_digest(c)?;
                 println!("names digest {}: {} over {scopes} scopes", c.name, blaze_hex::Hex(&digest.0[..8]));
             }
@@ -1105,7 +1106,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> s
     let std_in_graph = names.graph().sysroot().std.is_some();
     for wave in names.graph().waves() {
         for id in wave {
-            let f = names.krate(id.index());
+            let f = names.try_krate(id.index()).ok_or_else(|| Error::other(format!("missing names for crate {}", id.index())))?;
             let name = f.name;
             let std_absent = !f.root_attrs.no_std && !f.root_attrs.no_core && !std_in_graph && matches!(f.implicit.std, blaze_unit_graph::StdIs::Rust);
             let c = count(f, std_absent);
@@ -1159,7 +1160,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> s
         }
     }
     if set == "hello" {
-        hello_report(&names);
+        hello_report(&names).map_err(|error| Error::other(format!("resolving hello paths: {error}")))?;
     }
     println!("  peak RSS so far {:.1} MB", peak_rss_mb()?);
     if disagrees {
@@ -1170,20 +1171,21 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> s
 }
 
 /// The graph, by wave: each crate, its features and the names of its dependencies.
-fn print_graph(names: &Names<'static>) {
+fn print_graph(names: &Names<'static>) -> io::Result<()> {
     println!("  graph (dependency order, by wave):");
     for (w, wave) in names.graph().waves().enumerate() {
         let list: Vec<String> = wave
             .iter()
             .map(|id| {
-                let c = names.graph().get(*id);
+                let c = names.graph().get(*id).ok_or_else(|| Error::other(format!("wave {w} references missing crate {}", id.index())))?;
                 let features = if c.features.is_empty() { String::new() } else { format!(" [{}]", c.features.join(", ")) };
                 let deps: Vec<&str> = c.deps.iter().map(|d| d.name).collect();
-                format!("{}{features} <- {{{}}}", c.name, deps.join(", "))
+                Ok(format!("{}{features} <- {{{}}}", c.name, deps.join(", ")))
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
         println!("    wave {w}: {}", list.join("; "));
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1194,7 +1196,7 @@ const MAX_REACH: usize = 1 << 18;
 
 /// The crate `key` is of.
 fn crate_of<'n>(names: &'n Names<'static>, key: ItemKey) -> Option<&'n CrateNames<'static>> {
-    names.crate_of(key).map(|at| names.krate(at))
+    names.try_krate(names.crate_of(key)?)
 }
 
 /// A module's path, or an item's: its module's path and its name (`core::result::Result`), or
@@ -1228,40 +1230,44 @@ fn describe(names: &Names<'static>, key: ItemKey) -> String {
 
 /// `name` in `ns` as written in `module` of `f`: the module's scope (own and globs), its
 /// crate's extern prelude (types), then the standard prelude; `crate`, `self` and `super`.
-fn name_in(names: &Names<'static>, f: &CrateNames<'static>, module: ItemKey, ns: Namespace, name: N) -> Option<ItemKey> {
+fn name_in(names: &Names<'static>, f: &CrateNames<'static>, module: ItemKey, ns: Namespace, name: N) -> Result<Option<Def>, PathError> {
     match name {
-        "crate" => return Some(f.root),
-        "self" => return Some(module),
-        "super" => return f.chains.get(&module).and_then(|c| c.get(1)).copied(),
+        "crate" => return Ok(Some(Def::module(f.root))),
+        "self" => return Ok(Some(Def::module(module))),
+        "super" => return Ok(f.chains.get(&module).and_then(|c| c.get(1)).copied().map(Def::module)),
         _ => {}
     }
-    if let Some(b) = names.lookup(module, ns, name) {
-        return Some(b.def.key);
+    if let Some(b) = names.try_lookup(module, ns, name)? {
+        return Ok(Some(b.def));
     }
     if ns == Namespace::Types {
         if let Some((_, root)) = f.crate_root.as_ref().extern_prelude.iter().find(|(n, _)| *n == name) {
-            return Some(*root);
+            return Ok(Some(Def::module(*root)));
         }
     }
-    let prelude = f.crate_root.as_ref().head.prelude?;
-    names.lookup(prelude, ns, name).map(|b| b.def.key)
+    let Some(prelude) = f.crate_root.as_ref().head.prelude else { return Ok(None) };
+    Ok(names.try_lookup(prelude, ns, name)?.map(|b| b.def))
 }
 
 /// A path written in `module` of `f`, resolved segment by segment through the finished
 /// scopes: the definitions of its segments, in order, as far as they resolve.
-fn resolve_written(names: &Names<'static>, f: &CrateNames<'static>, module: ItemKey, segments: &[N], bang: bool) -> Vec<ItemKey> {
+fn resolve_written(names: &Names<'static>, f: &CrateNames<'static>, module: ItemKey, segments: &[N], bang: bool) -> Result<Vec<ItemKey>, PathError> {
     let mut out = Vec::new();
-    let Some(last) = segments.len().checked_sub(1) else { return out };
+    let Some(last) = segments.len().checked_sub(1) else { return Ok(out) };
     let ns_of = |at: usize| if at < last { vec![Namespace::Types] } else if bang { vec![Namespace::Macros] } else { vec![Namespace::Types, Namespace::Values] };
-    let mut current: Option<ItemKey> = None;
+    let mut current: Option<Def> = None;
     for (at, segment) in segments.iter().enumerate() {
         let mut found = None;
         for ns in ns_of(at) {
             found = match current {
-                None => name_in(names, f, module, ns, segment),
+                None => name_in(names, f, module, ns, segment)?,
                 Some(m) => match *segment {
-                    "super" => crate_of(names, m).and_then(|o| o.chains.get(&m)).and_then(|c| c.get(1)).copied(),
-                    _ => names.lookup(m, ns, segment).map(|b| b.def.key),
+                    "super" => crate_of(names, m.key)
+                        .and_then(|o| o.chains.get(&m.key))
+                        .and_then(|c| c.get(1))
+                        .copied()
+                        .map(Def::module),
+                    name => names.try_lookup(m.key, ns, name)?.map(|b| b.def),
                 },
             };
             if found.is_some() {
@@ -1269,26 +1275,29 @@ fn resolve_written(names: &Names<'static>, f: &CrateNames<'static>, module: Item
             }
         }
         let Some(def) = found else { break };
-        out.push(def);
+        out.push(def.key);
+        if !def.has_scope() {
+            break;
+        }
         current = Some(def);
     }
-    out
+    Ok(out)
 }
 
 /// What the owner's `main` names resolve to, and the modules and items of bstd, core and
 /// alloc reachable from them by the names their texts write.
-fn hello_report(names: &Names<'static>) {
+fn hello_report(names: &Names<'static>) -> Result<(), PathError> {
     let Some(hello) = names.crates().iter().copied().find(|f| f.name == "hello_world") else {
         println!("  hello: the owner's crate is not in the set");
-        return;
+        return Ok(());
     };
     println!("\n  hello: the names of `main` (src/main.rs), resolved from its root module:");
     let mut start = Vec::new();
     for (name, ns) in [("Cx", Namespace::Types), ("Io", Namespace::Types), ("Result", Namespace::Types), ("Error", Namespace::Types), ("Ok", Namespace::Values)] {
-        match name_in(names, hello, hello.root, ns, name) {
+        match name_in(names, hello, hello.root, ns, name)? {
             Some(def) => {
-                println!("    {name:<7} -> {}", describe(names, def));
-                start.push(def);
+                println!("    {name:<7} -> {}", describe(names, def.key));
+                start.push(def.key);
             }
             None => println!("    {name:<7} -> not found"),
         }
@@ -1349,7 +1358,7 @@ fn hello_report(names: &Names<'static>) {
                 items.entry(f.name.to_string()).or_default().insert(describe(names, text.key));
             }
             for (segments, bang) in paths_in(text.text) {
-                for def in resolve_written(names, f, text.module, &segments, bang) {
+                for def in resolve_written(names, f, text.module, &segments, bang)? {
                     if seen.insert(def) {
                         queue.push_back(def);
                     }
@@ -1386,28 +1395,28 @@ fn hello_report(names: &Names<'static>) {
     );
     let per: Vec<String> = by_crate.iter().map(|(k, n)| format!("{k} {n}")).collect();
     println!("    modules reached per crate: {}", per.join(", "));
-    macro_report(names, hello);
+    macro_report(names, hello)
 }
 
 /// What item-position macros made: the program entry (`main` as the entry attribute rewrote
 /// it, with `bstd_hosted_start` in it), bstd's `Placement` and `Reach` `Clone` impls, and each
 /// derive applied (expanded with text) against its uses, by name, across bstd.
-fn macro_report(names: &Names<'static>, hello: &CrateNames<'static>) {
+fn macro_report(names: &Names<'static>, hello: &CrateNames<'static>) -> Result<(), PathError> {
     println!("\n  macros: what item-position calls made");
-    match name_in(names, hello, hello.root, Namespace::Values, "main") {
-        Some(main) => match hello.tables.texts.get(&main) {
+    match name_in(names, hello, hello.root, Namespace::Values, "main")? {
+        Some(main) => match hello.tables.texts.get(&main.key) {
             Some((t, at)) => {
                 let made = matches!(at, blaze_scope::resolve::At::Expansion(_));
                 let hosted = t.text.contains("bstd_hosted_start");
                 println!("    hello `main`: made by an expansion {made}; holds `bstd_hosted_start` {hosted}");
             }
-            None => println!("    hello `main`: {} has no text", describe(names, main)),
+            None => println!("    hello `main`: {} has no text", describe(names, main.key)),
         },
         None => println!("    hello `main`: not found"),
     }
     let Some(bstd) = names.crates().iter().copied().find(|f| f.name == "bstd") else {
         println!("    bstd: not in the set");
-        return;
+        return Ok(());
     };
     for ty in ["Placement", "Reach"] {
         let impls: Vec<&str> = bstd.tables.impls.iter().map(|i| i.header).filter(|h| h.contains("Clone") && h.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == ty)).collect();
@@ -1416,6 +1425,7 @@ fn macro_report(names: &Names<'static>, hello: &CrateNames<'static>) {
     derive_counts("bstd", &[bstd]);
     let all: Vec<&CrateNames<'static>> = names.crates().iter().copied().collect();
     derive_counts("every crate of the set", &all);
+    Ok(())
 }
 
 /// Derive calls by the derive's last segment: applied (expanded with text) against used.
@@ -1429,7 +1439,7 @@ fn derive_counts(what: &str, crates: &[&CrateNames<'static>]) {
             let last = call.name.rsplit("::").next().unwrap_or(call.name).trim();
             let row = by_name.entry(last).or_default();
             row.0 += 1;
-            if f.expansions.get(key).is_some_and(|e| e.made.is_some()) {
+            if f.expansions.get(key).map_or(false, |e| e.made.is_some()) {
                 row.1 += 1;
             }
         }

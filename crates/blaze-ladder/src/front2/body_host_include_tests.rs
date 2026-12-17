@@ -180,7 +180,7 @@ fn package() -> CrateInput<'static> {
 fn encode<'a>(
     frame: &'a Frame, bump: blaze_own::Bump<'a>, solved: &blaze_scope::resolve::Names<'a>, original: Original,
 ) -> Kept<'a> {
-    let pkg = solved.krate(0);
+    let pkg = crate::must_some(solved.try_krate(0), "package");
     let (_, at) = crate::must_some(pkg.tables.texts.values().find(|(row, _)| row.name == Some("generated")), "generated function");
     let blaze_scope::resolve::At::Expansion(call) = *at else {
         panic!("the macro-made function is placed in an expansion")
@@ -236,10 +236,12 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
         };
         let original = Original { lib, app: app_text, last: Some(last) };
         let solved = crate::must_ok(resolve_crates(&[pkg, app], Sysroot::default(), &original, par, bump), "resolve");
-        let root = crate::must_some(solved.krate(1).tables.texts.values().find(|(row, _)| row.name == Some("root")), "app root").0;
+        let app_names = crate::must_some(solved.try_krate(1), "app");
+        let pkg_names = crate::must_some(solved.try_krate(0), "package");
+        let root = crate::must_some(app_names.tables.texts.values().find(|(row, _)| row.name == Some("root")), "app root").0;
         if par.block_scopes() == BlockScopes::Bodies {
-            assert!(solved.krate(1).bodies.iter().any(|body| body.src.key == root.key));
-            assert!(solved.krate(0).bodies.iter().any(|body| body.src.text.contains("require_capability!")));
+            assert!(app_names.bodies.iter().any(|body| body.src.key == root.key));
+            assert!(pkg_names.bodies.iter().any(|body| body.src.text.contains("require_capability!")));
         }
         let kept = encode(&frame, bump, &solved, original);
         let log = &*frame.alloc(Log::new(&["pkg", "app"], alloc));
@@ -277,7 +279,7 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
         // A missing host is distinct from a missing record. The diagnostic
         // must identify the item requesting the include, even in a dependency.
         if par.block_scopes() == BlockScopes::Modules {
-            let f = crate::must_some(solved.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("f")), "function f").0;
+            let f = crate::must_some(pkg_names.tables.texts.values().find(|(row, _)| row.name == Some("f")), "function f").0;
             let refused = Err(DigestError::At("code_id_of host refused include", f.key));
             assert_eq!(linked_code_id(
                 &solved, None, &keys, item, root.key, root.text, &[],
@@ -305,7 +307,7 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
         ), Err(DigestError::Incomplete(reason)));
         assert!(incomplete.errors().iter().any(|error| matches!(error,
             super::source::SourceError::Gap { question, key: Some(key) }
-                if *question == reason.message() && *key == solved.krate(0).root
+                if *question == reason.message() && *key == pkg_names.root
         )));
         expected
     };

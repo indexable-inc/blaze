@@ -75,7 +75,7 @@ use crate::code_records::reads::{self, Answers, ReadKind, ReadLog, ReadPlant, Re
 #[cfg(any(test, feature = "testing"))]
 use crate::code_records::CodeStore;
 use crate::code_records::{CodeKey, PolyCanonicalArtifact, PolyKeyParts, poly_code_key};
-use crate::code_records::{Builder, Callee, CodeBody, CodeRecordError, Declared, DirectIselCounters, EncodedRecord, EntryError, EntryView, InstanceNames, ReadRows, VtableDatum, make_body_entry_with_vtables, make_entry_with_vtables_tracked};
+use crate::code_records::{Builder, Callee, CodeBody, CodeRecordError, Declared, DirectIselCounters, EntryError, EntryView, InstanceNames, ReadRows, VtableDatum, make_body_entry_with_vtables, make_entry_with_vtables_tracked};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::{IntoWorldBridge, LazyRefusal, StaticMade, WorldBridge};
@@ -100,7 +100,7 @@ pub mod export_lto;
 pub(crate) mod session {
     use super::{
         Alloc, BuiltCallee, BuiltForeignStatic, BuiltLir, Callee, CapVec, CodeRecordError,
-        Covariant, EncodedRecord, InstanceNames, Isa, ItemKey, List, Named, PolyShapeKey,
+        Covariant, InstanceNames, Isa, ItemKey, List, Named, OwnedVec, PolyShapeKey,
         QuotientKey, RunError, TargetAbi, func_needs_soft_float, guard,
     };
     use crate::front2::builtins_shim::{Bound, BoundRef, Routines};
@@ -273,7 +273,7 @@ pub(crate) mod session {
     pub(super) fn build_owned_lir_in<A: core::alloc::Allocator + Copy>(
         func: blaze_lir::Verified<'_>,
         names: &InstanceNames<'_>,
-        vtable_data: &[(blaze_code::record::Symbol, EncodedRecord<'_>)],
+        vtable_data: &[(blaze_code::record::Symbol, OwnedVec<'_, u8>)],
         traps: &[blaze_code::record::TrapSource],
         name: impl Fn() -> Named,
         alloc: A,
@@ -855,9 +855,9 @@ impl EntryLirCapture<'_> {
         let mut bytes = blaze_own::Vec::new_in(self.shared);
         export_lto::encode_built_lir_checked_into(
             &owned, declared.len(), |i| declared.get(i).map(|row| (row.tabled, row.name)), scratch, &mut bytes,
-        ).ok_or_else(|| RunError::CodeRecord {
+        ).map_err(|error| RunError::CodeRecord {
             function: name(),
-            error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "BLZLIR03 capture" }),
+            error: CodeRecordError::LirWrite(error),
         })?;
         *self.out = Some(bytes);
         Ok(())
@@ -1914,7 +1914,7 @@ impl MakerState {
         value: &crate::seam::SeamData,
         kind: StaticItem,
         template: bool,
-    ) -> Result<EncodedRecord<'static>, crate::code_records::statics::StaticRecordError> {
+    ) -> Result<EntryBuffer<'static>, crate::code_records::statics::StaticRecordError> {
         let alloc = self.core.work.alloc;
         self.core.static_entry_with_vtables(program, value, kind, template, &[], &[], &[], alloc)
     }
@@ -2084,7 +2084,7 @@ impl MakerCore {
         extra_declared: &[Declared<'_>],
         carried_vtables: &[VtableDatum<'_>],
         out_alloc: Alloc<'a>,
-    ) -> Result<EncodedRecord<'a>, crate::code_records::statics::StaticRecordError> {
+    ) -> Result<EntryBuffer<'a>, crate::code_records::statics::StaticRecordError> {
         use crate::code_records::statics::{StaticFnTarget, make_static_entry_with_targets, make_template_entry_with_targets};
 
         let ground = &mut self.work.ground;
@@ -5544,7 +5544,7 @@ fn post_lir_abi<P: FrontEnd>(
 /// and declaration. Never normalize self references or address-taken symbols.
 fn post_lir_key(
     abi: ContentId, func: blaze_lir::Verified<'_>, names: &InstanceNames<'_>,
-    data: &[(blaze_code::record::Symbol, EncodedRecord<'_>)], traps: &[blaze_code::record::TrapSource],
+    data: &[(blaze_code::record::Symbol, OwnedVec<'_, u8>)], traps: &[blaze_code::record::TrapSource],
     declared: &[Declared<'_>], name: impl Fn() -> Named, scratch: Alloc<'_>,
 ) -> Result<ContentId, RunError> {
     let mut key = blaze_ids::Hasher::new("blaze-ladder JIT resolved LIR 1");
@@ -5561,9 +5561,9 @@ fn post_lir_key(
         let mut bytes = blaze_own::Vec::new_in(scratch);
         export_lto::encode_built_lir_checked_into(
             &owned, declared.len(), |i| declared.get(i).map(|row| (row.tabled, row.name)), scratch, &mut bytes,
-        ).ok_or_else(|| RunError::CodeRecord {
+        ).map_err(|error| RunError::CodeRecord {
             function: name(),
-            error: CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "JIT resolved LIR" }),
+            error: CodeRecordError::LirWrite(error),
         })?;
         key.update(&[1]).update(bytes.as_slice());
     }
@@ -9143,7 +9143,7 @@ fn vtable_rows<'f, P: FrontEnd>(
     at: List,
     want: VtableRef,
     gaps: &mut RefGaps<'f>,
-    data: &mut CapVec<(blaze_code::record::Symbol, EncodedRecord<'f>)>,
+    data: &mut CapVec<(blaze_code::record::Symbol, OwnedVec<'f, u8>)>,
 ) -> Result<(), RunError> {
     let world = asking.world();
     let adts = &world;
@@ -9294,8 +9294,8 @@ fn vtable_rows<'f, P: FrontEnd>(
             let sealed = datum.seal().map_err(|why| RunError::CodeRecord { function: name(), error: CodeRecordError::VtableDatum(why) })?;
             // Still check the datum for errors, but no failed attempt emits bytes.
             if gaps.is_empty() && (with alloc = alloc { reach.carried_symbols.insert(symbol.0) }) {
-                let mut bytes = EncodedRecord::new_in(alloc);
-                sealed.encode(&mut bytes);
+                let mut bytes = OwnedVec::new_in(alloc);
+                sealed.encode(&mut (&mut *bytes, alloc));
                 with alloc = alloc { data.push((symbol, bytes)) };
             }
         }
@@ -10652,7 +10652,7 @@ mod ask_progress_tests {
 
     fn test_item_key<'n>(names: &Names<'n>, alloc: Alloc<'_>, name: &'n str, namespace: Namespace) -> ItemKey {
         let written = Written { kind: PathKind::Plain, segments: &[name] };
-        let found = names::path(names, names.root(0), namespace, written, alloc)
+        let found = names::path(names, crate::must_some(names.try_root(0), "test crate root"), namespace, written, alloc)
             .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
         checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
     }

@@ -335,16 +335,7 @@ pub(crate) struct PhaseRow {
     pub(crate) kept_on_heap: i64,
 }
 
-/// A stage's phases' memory, summed ([`PhaseLedger::add`]): the arena's most is the most of any
-/// one of its phases; the rest are sums.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct StageMem {
-    pub(crate) phases: u32,
-    pub(crate) arena_most: u64,
-    pub(crate) returned: u64,
-    pub(crate) live_at_end: u64,
-    pub(crate) kept_on_heap: i64,
-}
+pub(crate) use blaze_driver::phase_memory::{StageMem, row};
 
 /// Every stage's [`StageMem`] of one request, and its phases' arenas made and dropped.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -362,51 +353,8 @@ impl PhaseLedger {
     /// One phase ended: its row added to its stage's; that stage's sum now (for the board).
     pub(crate) fn add(&mut self, row: PhaseRow) -> StageMem {
         let at = &mut self.stages[row.stage.index()];
-        at.phases += 1;
-        at.arena_most = at.arena_most.max(row.arena_most);
-        at.returned = at.returned.saturating_add(row.returned);
-        at.live_at_end = at.live_at_end.saturating_add(row.live_at_end);
-        at.kept_on_heap = at.kept_on_heap.saturating_add(row.kept_on_heap);
+        at.record(row.arena_most, row.returned, row.live_at_end, row.kept_on_heap);
         *at
-    }
-}
-
-/// A stage's line, no line's end: the status's and the end profile's one form (engine_status.rs
-/// `write_status`). The gigabytes for a person, then every number in bytes for a reader.
-pub(crate) fn row(stage: Stage, at: &StageMem, into: &mut impl fmt::Write) -> fmt::Result {
-    write!(
-        into,
-        "memory ({stage:?}): arena most {} GB, returned {} GB · kept past the phase on the heap {} GB (floor 0) · in bytes: arena most {}, returned {}, kept past the phase on the heap {}, phases {}, blocks left live {}",
-        Gb(at.arena_most),
-        Gb(at.returned),
-        SignedGb(at.kept_on_heap),
-        at.arena_most,
-        at.returned,
-        at.kept_on_heap,
-        at.phases,
-        at.live_at_end
-    )
-}
-
-/// Gigabytes (10^9) to a tenth.
-struct Gb(u64);
-
-impl fmt::Display for Gb {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let tenths = self.0 / 100_000_000;
-        write!(f, "{}.{}", tenths / 10, tenths % 10)
-    }
-}
-
-/// Signed gigabytes to a tenth.
-struct SignedGb(i64);
-
-impl fmt::Display for SignedGb {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0 < 0 {
-            f.write_str("-")?;
-        }
-        Gb(self.0.unsigned_abs()).fmt(f)
     }
 }
 

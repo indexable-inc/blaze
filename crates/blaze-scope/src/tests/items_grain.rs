@@ -111,7 +111,9 @@ fn an_edit_voids_only_the_items_it_touches() {
     assert!(a == b, "the record encodes to different bytes twice");
     let bytes = aligned(&a, bump);
     let original = RecordItems::new(&[names.key], Now { record: bytes, text: BEFORE }, bump);
-    let record = original.record(0).expect("the original items record");
+    let Some(record) = original.checked_record(0).unwrap_or_else(|e| panic!("open original items record: {e:?}")) else {
+        panic!("missing original items record");
+    };
     let (f, gk) = (key_of(record, "f"), key_of(record, "g"));
     let was_f = record.item(f).expect("read item record").unwrap_or_else(|| panic!("no row for `f`"));
     let was_g = record.item(gk).expect("read item record").unwrap_or_else(|| panic!("no row for `g`"));

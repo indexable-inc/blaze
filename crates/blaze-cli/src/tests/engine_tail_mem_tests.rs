@@ -62,7 +62,7 @@ fn printed(kept: bool) -> (std::string::String, engine_lines::Tally) {
     let out = io.need_out().expect("out");
     let request = crate::engine_phase_mem::RequestMem::new().expect("the request's arena");
     let made = fixture();
-    let mut lines = engine_lines::Lines::new_in(request.shared());
+    let mut lines = engine_lines::Lines::builder_in(request.shared());
     for f in 0..FILES {
         let path = path_of(f, &made);
         let name = blaze_drive::Name::file(path.as_bytes());
@@ -74,6 +74,7 @@ fn printed(kept: bool) -> (std::string::String, engine_lines::Tally) {
         }
     }
     let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", frame);
+    let Ok(lines) = lines.validated() else { panic!("invalid diagnostic fixture") };
     let tally = if kept {
         print::with_frames_kept(|| engine_lines::print_all(&cx, &root, lines.blocks(), &mut shown, request.shared(), frame, &out))
     } else {
@@ -108,7 +109,7 @@ fn the_tail_holds_one_file_and_one_line() {
 /// block holds. CONTROL: the four waiters count as failures, and no one line counts them all
 /// (the old "4 task(s) not run: each waits on a task that failed").
 #[test]
-fn waiters_are_grouped_under_their_cause() {
+fn waiters_are_grouped_under_their_cause() -> Result<(), crate::CliError> {
     let io = Io::simulated(SimWorld::new(22, Limits::USUAL));
     write(&io, "Cargo.toml", MANIFEST);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -116,7 +117,7 @@ fn waiters_are_grouped_under_their_cause() {
     let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("a path")).expect("open");
     let out = io.need_out().expect("out");
     let request = crate::engine_phase_mem::RequestMem::new().expect("the request's arena");
-    let mut lines = engine_lines::Lines::new_in(request.shared());
+    let mut lines = engine_lines::Lines::builder_in(request.shared());
     let id = |n: u8| blaze_ids::ContentId([n; 32]);
     let script = blaze_drive::Name::new(blaze_drive::Kind::Script, id(7));
     let lost = blaze_drive::Name::new(blaze_drive::Kind::Script, id(8));
@@ -128,6 +129,7 @@ fn waiters_are_grouped_under_their_cause() {
     lines.note(body, engine_lines::Class::Waited, not_checked::waited::words(scope(1), None, frame).as_bytes());
     lines.note(scope(4), engine_lines::Class::Waited, not_checked::waited::words(lost, Some(("c", false)), frame).as_bytes());
     let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", frame);
+    let lines = lines.validated()?;
     let tally = engine_lines::print_all(&cx, &root, lines.blocks(), &mut shown, request.shared(), frame, &out).expect("printed");
     let said = stdout(&io);
     let grouped = "3 task(s) not run: each waits on a task that failed: the build script of a failed: no module; 2 crates not checked because of it (3 tasks in all): `a`, `b`";
@@ -139,4 +141,5 @@ fn waiters_are_grouped_under_their_cause() {
     for line in said.lines().filter(|line| line.contains("task(s) not run")) {
         println!("waiters: {line}");
     }
+    Ok(())
 }

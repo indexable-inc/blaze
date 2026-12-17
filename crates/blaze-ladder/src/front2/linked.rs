@@ -83,7 +83,7 @@ impl<'a> Linked<'a> {
             |at, link| {
                 let missing = RootsError::NoSuchCrate { krate: at, crates: crates.len() };
                 let c = crates.get(at).ok_or(missing)?;
-                let externs = graph.externs(CrateId(u32::try_from(at).map_err(|_| missing)?), c.root_attrs);
+                let externs = graph.try_externs(CrateId(u32::try_from(at).map_err(|_| missing)?), c.root_attrs).ok_or(missing)?;
                 for dep in externs.prelude.iter() {
                     link(dep.krate.index());
                 }

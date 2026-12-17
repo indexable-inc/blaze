@@ -132,7 +132,10 @@ fn of_unit(crates: &UnitCrates<'_>, unit: u32) -> usize {
 
 /// The crate the root's imported `TokenStream` is of, if the import resolved.
 fn imported(names: &Names<'_>, krate: usize) -> Option<usize> {
-    names.try_lookup(names.root(krate), Namespace::Types, "TokenStream").expect("read crate root").and_then(|b| names.crate_of(b.def.key))
+    let Some(root) = names.try_root(krate) else { panic!("missing fixture crate {krate}") };
+    names.try_lookup(root, Namespace::Types, "TokenStream")
+        .unwrap_or_else(|error| panic!("read crate root: {error:?}"))
+        .and_then(|b| names.crate_of(b.def.key))
 }
 
 /// Expected line: `test units::macro_crate_prelude::a_proc_macro_test_harness_has_proc_macro_in_its_extern_prelude ... ok`.
@@ -241,16 +244,22 @@ pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }
 
     // Positive: `extern crate proc_macro;` resolves `proc_macro::TokenStream` cleanly.
     let pos = run(WITH_EXTERN);
-    let pos_ext = pos.graph().externs(crate::graph::CrateId(u32::try_from(app).expect("fixture fits u32")), crate::graph::RootAttrs { no_std: true, ..crate::graph::RootAttrs::default() });
+    let Ok(id) = u32::try_from(app) else { panic!("fixture index {app} exceeds u32") };
+    let attrs = crate::graph::RootAttrs { no_std: true, ..crate::graph::RootAttrs::default() };
+    let Some(pos_ext) = pos.graph().try_externs(crate::graph::CrateId(id), attrs) else {
+        panic!("missing fixture crate {app}");
+    };
     assert!(pos_ext.prelude.iter().all(|d| d.name != "proc_macro"), "proc_macro must NOT be in Externs::prelude");
     assert!(pos_ext.deps.iter().any(|d| d.name == "proc_macro" && d.krate.index() == target_pm), "proc_macro must be in Externs::deps");
     assert_eq!(imported(&pos, app), Some(target_pm), "`extern crate proc_macro;` resolves `proc_macro::TokenStream` to target `proc_macro`");
-    let pos_errors: usize = pos.krate(app).done.values().map(|r| r.scope.0.errors.len()).sum();
+    let Some(pos_app) = pos.try_krate(app) else { panic!("missing fixture crate {app}") };
+    let pos_errors: usize = pos_app.done.values().map(|r| r.scope.0.errors.len()).sum();
     assert_eq!(pos_errors, 0, "expected 0 resolution errors with `extern crate proc_macro;`, notes: {:?}", pos.notes(app));
 
     // Negative control: without `extern crate proc_macro;`, `proc_macro` is NOT in scope.
     let neg = run(WITHOUT_EXTERN);
     assert_eq!(imported(&neg, app), None, "without `extern crate proc_macro;`, `proc_macro::TokenStream` must NOT resolve");
-    let neg_errors: usize = neg.krate(app).done.values().map(|r| r.scope.0.errors.len()).sum();
+    let Some(neg_app) = neg.try_krate(app) else { panic!("missing fixture crate {app}") };
+    let neg_errors: usize = neg_app.done.values().map(|r| r.scope.0.errors.len()).sum();
     assert!(neg_errors > 0, "expected unresolved error without `extern crate proc_macro;`");
 }

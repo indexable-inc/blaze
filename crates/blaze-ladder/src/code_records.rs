@@ -595,6 +595,8 @@ pub enum CodeRecordError {
     AirBuild(blaze_build::BuildError),
     /// The record did not seal.
     Seal(FormError),
+    /// A BLZLIR03 section could not be written.
+    LirWrite(blaze_lir::persist::SectionWriteError),
     /// A reference has no symbol.
     Symbol(SymbolError),
     /// The store refused it.
@@ -630,6 +632,7 @@ impl fmt::Display for CodeRecordError {
             CodeRecordError::AirSink(why) => why.fmt(f),
             CodeRecordError::AirBuild(why) => why.fmt(f),
             CodeRecordError::Seal(why) => why.fmt(f),
+            CodeRecordError::LirWrite(why) => write!(f, "BLZLIR03 section write failed: {why:?}"),
             CodeRecordError::Symbol(why) => why.fmt(f),
             CodeRecordError::Store(why) => why.fmt(f),
             CodeRecordError::Entry(why) => why.fmt(f),

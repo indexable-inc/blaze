@@ -86,13 +86,11 @@ pub(crate) fn reported_path<'o>(outlined: &'o [Outlined<'_>], name: Name) -> std
 /// Where the rule is (rule 19).
 const RULE: &str = "engine_body_plan.rs";
 
-/// The words of an entry a unit holds the file of, but whose records hold no body at the entry
-/// (engine_bodies.rs `groups`): not that unit's body ([`BodyIs::Absent`]), never a refusal.
-pub(crate) const ENTRY_ABSENT: &str = "no body of its crate's records is at this entry (a `cfg` left it out, or a macro replaced it)";
-
-/// The refusal of a planned body whose file a unit holds, but whose records' walk of the file
-/// listed no entry at its name: a fault of the plan or the records, named (rule 3).
-pub(crate) const NO_ENTRY: &str = "its crate's records list no entry with a body at this name, though they hold its file (engine_body_plan.rs `decide`)";
+#[cfg(test)]
+pub(crate) use blaze_driver::body_plan::NO_ENTRY;
+pub(crate) use blaze_driver::body_plan::{
+    BodyIs, Decision, ENTRY_ABSENT, FileIs, OutsideIs, source_with_cfg,
+};
 
 /// The refusal of a row whose unit the plan's reach gives the file, and which made no claim on
 /// it while others did: the setup did not visit the unit whose row was entered (engine_bodies.rs
@@ -105,51 +103,11 @@ const OUTSIDE_DOMAIN: &str = "blaze-cli engine bodies no unit's 1";
 /// The domain of a plan note's block name ([`note_name`]).
 const NOTE_DOMAIN: &str = "blaze-cli engine body plan file note 1";
 
-/// The domain of a shared body's row source ([`source_at_views`]).
-const VIEWS_DOMAIN: &str = "blaze-cli engine body rows at views 1";
-
-/// The domain of a body's row source folded with its cumulative cfg-attribute chain
-/// ([`source_with_cfg`]).
-const CFG_SOURCE_DOMAIN: &str = "blaze-cli engine body row cfg 1";
-
-/// Folds the cumulative cfg-attribute chain hash (file `#![cfg]`s + enclosing ancestors' `#[cfg]`s
-/// + entry's own `#[cfg]`s) into a body's `source` so editing any enclosing `#[cfg]` moves the
-/// body's task key directly without needing `Decision::Absent` to read `Section::Items` (rule 21).
-pub(crate) fn source_with_cfg(source: ContentId, cfg: ContentId) -> ContentId {
-    let mut h = blaze_ids::Hasher::new(CFG_SOURCE_DOMAIN);
-    h.update(&source.0);
-    h.update(&cfg.0);
-    h.finish()
-}
-
-/// The source of each row of a body two units or more reach (D191): its text's source and every
-/// such unit's view, in rank. A row's block names the units its body's rows are at
-/// (engine_lines.rs `VIEW`, how a finding only some rows hold is printed), so they are inputs of
-/// its key (rule 21): a unit that comes to reach the file, or leaves it, enters every row of its
-/// bodies again, and a standing row's block never names a stale set. A body one unit reaches
-/// keeps its text's source: its row and its output are as before D191.
 pub(crate) fn source_at_views(source: ContentId, views: &[ViewKey]) -> ContentId {
-    let mut h = blaze_ids::Hasher::new(VIEWS_DOMAIN);
-    h.update(&source.0);
-    for view in views.iter() {
-        h.update(&view.0.0);
-    }
-    h.finish()
+    blaze_driver::body_plan::source_at_views(source, views.iter().map(|view| view.0))
 }
 
 pub(crate) use blaze_cli_records::unit::Unit;
-
-/// What one unit's records say of one file its module tree reaches.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum FileIs {
-    /// Its items record lists the file, and the file's entries were read through its records.
-    Held,
-    /// Its items record lists no file at the path: a `cfg` on the `mod` cut it in this unit.
-    NotHeld,
-    /// The unit's records could not say (they did not open, its scope was cut, its file's text
-    /// did not read): refused by name.
-    Refused(&'static str),
-}
 
 /// One unit's word on one file, by the file's name: a claim is made without the file's outline
 /// (a standing member's claims are its members record's, engine_members_record.rs), and a
@@ -165,24 +123,6 @@ pub(crate) struct FileClaim<'f> {
     pub(crate) reads: &'f [CellId],
 }
 
-/// What one unit's records say of one body (an outline entry) of a file it holds.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum BodyIs {
-    /// The records hold it: the unit can check it.
-    Held,
-    /// The records hold no body at the entry ([`ENTRY_ABSENT`]): not this unit's body.
-    Absent,
-    /// The records hold it but cannot give it a check, and why.
-    Refused(&'static str),
-}
-
-impl BodyIs {
-    /// A body's word from a refusal's words: [`ENTRY_ABSENT`] is no refusal.
-    pub(crate) fn of_refusal(why: &'static str) -> BodyIs {
-        if why == ENTRY_ABSENT { BodyIs::Absent } else { BodyIs::Refused(why) }
-    }
-}
-
 /// One unit's word on one body; `took` is the caller's index of what it found for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct BodyClaim {
@@ -190,21 +130,6 @@ pub(crate) struct BodyClaim {
     pub(crate) unit: u32,
     pub(crate) is: BodyIs,
     pub(crate) took: u32,
-}
-
-/// What one unit's row of one body is ([`Holders::decide`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Decision {
-    /// No member unit claimed its file (no unit's module tree reaches it).
-    Unreached,
-    /// The unit's records hold it: the unit checks it (`took`: its claim's index).
-    Taken { took: u32, unit: u32 },
-    /// The unit's records refused it, or refused its file.
-    Refused { why: &'static str, took: Option<u32> },
-    /// The unit holds its file, not the entry (a `cfg` in the file, or a macro replaced it).
-    Absent { took: Option<u32> },
-    /// The unit does not hold its file.
-    NotHeld,
 }
 
 /// Every member unit's word on the files and bodies it reaches: what each body's
@@ -285,31 +210,13 @@ impl<'f> Holders<'f> {
             };
         };
         let claim = &claims[at];
-        match claim.is {
-            FileIs::NotHeld => {
-                passed.push(unit);
-                Decision::NotHeld
-            }
-            FileIs::Refused(why) => {
-                reads.extend_from_slice(claim.reads);
-                Decision::Refused { why, took: None }
-            }
-            FileIs::Held => match self.body_claim(name, unit) {
-                Some(BodyClaim { is: BodyIs::Held, took, .. }) => Decision::Taken { took: *took, unit },
-                Some(BodyClaim { is: BodyIs::Absent, took, .. }) => {
-                    passed.push(unit);
-                    Decision::Absent { took: Some(*took) }
-                }
-                Some(BodyClaim { is: BodyIs::Refused(why), took, .. }) => {
-                    reads.extend_from_slice(claim.reads);
-                    Decision::Refused { why: *why, took: Some(*took) }
-                }
-                None => {
-                    reads.extend_from_slice(claim.reads);
-                    Decision::Refused { why: NO_ENTRY, took: None }
-                }
-            },
+        let decision = claim.is.decide(unit, || self.body_claim(name, unit).map(|one| (one.is, one.took)));
+        match decision {
+            Decision::NotHeld | Decision::Absent { .. } => passed.push(unit),
+            Decision::Refused { .. } => reads.extend_from_slice(claim.reads),
+            Decision::Taken { .. } | Decision::Unreached => {}
         }
+        decision
     }
 
     /// Whether NO unit holds body `name` of file `file`, and why: the plan's note and count
@@ -318,24 +225,11 @@ impl<'f> Holders<'f> {
     /// (its claim is the members record's, engine_bodies.rs `groups`), so it holds the file and
     /// may hold the body. `None`: some unit holds it or refused it, or that is not known.
     pub(crate) fn outside(&self, name: Name, file: Name, reachers: usize) -> Option<OutsideIs> {
-        let claims = self.file_claims(file);
-        if claims.is_empty() || claims.len() < reachers {
-            return None;
-        }
-        let mut held_file = false;
-        for claim in claims.iter() {
-            match claim.is {
-                FileIs::Refused(_) => return None,
-                FileIs::NotHeld => {}
-                FileIs::Held => {
-                    held_file = true;
-                    if self.body_claim(name, claim.unit).map(|one| one.is) != Some(BodyIs::Absent) {
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(if held_file { OutsideIs::EntryAbsent } else { OutsideIs::FileNotHeld })
+        blaze_driver::body_plan::outside(
+            self.file_claims(file).iter().map(|claim| (claim.unit, claim.is)),
+            reachers,
+            |unit| self.body_claim(name, unit).map(|one| one.is),
+        )
     }
 
     /// The not-held proofs for each unit, shared by every decision in this phase.
@@ -1221,15 +1115,6 @@ pub(crate) fn row_named(rows: &[TaskRow], name: Name) -> Option<&TaskRow> {
 /// The out of a body no unit holds: a function of its name alone (its reads say why).
 pub(crate) fn outside_out(name: Name) -> ContentId {
     ContentId::of(OUTSIDE_DOMAIN, &name.subject.0)
-}
-
-/// Why a body is no unit's.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum OutsideIs {
-    /// No unit holds its file.
-    FileNotHeld,
-    /// Units hold its file, none holds its entry.
-    EntryAbsent,
 }
 
 /// The bodies of this request no unit holds, by name: said once a file, counted.

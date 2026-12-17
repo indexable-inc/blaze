@@ -183,7 +183,7 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
             .map_err(|error| NoMacro::Names(macro_lookup_error(MacroDefError::Path(error))))?;
         let allowed = !blaze_expand::denies_rust_macros(caller);
         let names: &Names<'p> = self.names;
-        let owner = names.crates().get(found.krate)
+        let owner = names.try_krate(found.krate)
             .ok_or(NoMacro::Names(MacroLookupError::NoSource { krate: found.krate }))?;
         let is_library = names.allows_library_macros(owner.key);
         let allow_declarative = allowed || is_library;
@@ -261,6 +261,6 @@ impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
     /// The crate of the body's module.
     fn local_site(&self) -> Option<DefSite> {
         let krate = self.names.crate_of(self.module)?;
-        Some(DefSite { krate: self.names.krate(krate).key, module: None })
+        Some(DefSite { krate: self.names.try_krate(krate)?.key, module: None })
     }
 }

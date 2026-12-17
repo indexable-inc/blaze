@@ -159,7 +159,6 @@ pub(crate) fn abort_dependency<'b>(
     list: &blaze_world::crate_list::CrateList<'b>,
     tests: impl IntoIterator<Item = usize>,
 ) -> Option<(usize, usize)> {
-    use blaze_world::crate_list::CrateGraph as _;
     if profile == blaze_manifest::layout::panic::ProfilePanic::Unwind {
         return None;
     }
@@ -242,7 +241,6 @@ impl<'n> RunProcs<'n, '_> {
             .map_err(|error| said(format_args!("no proc-macro runner: the names world: {error}")))?;
         let world = names.made().ok_or_else(|| said(format_args!("no proc-macro runner: the names world was made and not kept (names.rs `world`)")))?;
         if let Some(checkout_dirs) = members {
-            use blaze_world::crate_list::CrateGraph as _;
             let list = names.list();
             let proc_macros = (0..list.len())
                 .filter(|&at| list.proc_macro(at))
@@ -1601,8 +1599,6 @@ pub(crate) fn validate_crate_list_invariants<'n>(
     list: &blaze_world::crate_list::CrateList<'n>,
     alloc: Alloc<'_>,
 ) -> Result<(), RunIdsError<'n>> {
-    use blaze_world::crate_list::CrateGraph as _;
-
     let n = list.len();
     for at in 0..n {
         if list.member(at) {
@@ -2355,8 +2351,6 @@ pub(crate) fn native_image_for_cached<'r>(
     watch: &dyn blaze_screen::Watch,
     frame: &bstd::mem::Frame,
 ) -> Result<crate::engine_native::ProgramImage<'r>, crate::engine_native::NativeError<'r>> {
-    use blaze_world::crate_list::CrateGraph as _;
-
     let memo_key = (|| -> Result<Option<blaze_cas::Key>, StartError> {
         let Some(platform) = crate::native_image::platform_for(standing.target) else {
             return Ok(None);
@@ -3938,29 +3932,6 @@ mod tests {
             let status = super::finish_prebuilt(&cx, &err, Ok(super::Status(code)), cleanup).expect("child status");
             assert_eq!(status.0, code);
         }
-    }
-
-    #[test]
-    fn check_blocks_start_stops_all_commands_on_task_failures_without_breaking_d151() {
-        let code = |errors: u32, failures: u32, status: super::Status, stop_on_errors: bool| -> Option<u8> {
-            crate::engine_check::check_blocks_start(errors, failures, status, stop_on_errors).map(|s| s.0)
-        };
-
-        // `error[unsafe-blocked]` or failed `MacroModule` / `CrateScope`: 1 failure, 0 errors.
-        // Every downstream runner (`test`, `run`, `build`, `ci`) must exit cleanly with status 1
-        // before querying missing `CrateScope` rows.
-        assert_eq!(code(0, 1, super::Status::FAILED, false), Some(super::Status::FAILED.0));
-        assert_eq!(code(0, 1, super::Status::FAILED, true), Some(super::Status::FAILED.0));
-        assert_eq!(code(0, 1, super::Status::OK, false), Some(super::Status::FAILED.0));
-
-        // Body-level compile errors with zero task failures: `build` stops (`stop_on_errors = true`),
-        // while `test` / `run` proceed to D151's per-call gate (`stop_on_errors = false`).
-        assert_eq!(code(2, 0, super::Status::FAILED, true), Some(super::Status::FAILED.0));
-        assert_eq!(code(2, 0, super::Status::FAILED, false), None);
-
-        // Clean check: all commands proceed.
-        assert_eq!(code(0, 0, super::Status::OK, false), None);
-        assert_eq!(code(0, 0, super::Status::OK, true), None);
     }
 
     #[test]

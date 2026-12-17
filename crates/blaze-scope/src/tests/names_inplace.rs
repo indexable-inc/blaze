@@ -252,7 +252,8 @@ fn a_names_record_answers_in_place_with_no_allocation() {
     let c = counting.handle();
     let read = RecordNames::new(&keys, Loaded(records.clone()), c);
     for k in 0..keys.len() {
-        assert!(read.record(k).is_some(), "crate {k}'s names record does not open");
+        let record = read.try_record(k).unwrap_or_else(|e| panic!("open crate {k}'s names record: {e:?}"));
+        assert!(record.is_some(), "crate {k}'s names record is missing");
     }
     let k0 = NamesRecord::open(Verified::check(records[0]).unwrap_or_else(|e| panic!("k0's record does not check: {e:?}")));
 

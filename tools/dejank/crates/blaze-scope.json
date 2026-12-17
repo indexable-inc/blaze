@@ -4,9 +4,9 @@
   "edition_2026_11_ready": false,
   "edition_blockers": [
     "Unit tests depend on std collections, allocations, formatting, filesystem access, Instant, thread_local!, threads, mutexes and unwind handling. The package also has a tests/ directory.",
-    "ItemRow fields are read through Deref at blaze-ladder/src/front2/item_shown.rs:205. SourceFile and ExpansionText expose text at blaze-ladder/src/front2/source.rs:845,908. ModuleChains and ModuleChain supply get and iter at blaze-bootstrap/src/scope.rs:282.",
-    "GuardedVec supplies slice methods at blaze-ladder/src/front2/body_host.rs:336. Guarded and GuardedVec also use DerefMut throughout the solver.",
-    "Unsafe operations include Guarded::drop, NamesRecord decoding and Send/Sync implementations in resolve.rs and crate_env.rs. Production indexing includes CrateGraph::get and Names::krate."
+    "ItemRow fields are read through Deref at blaze-ladder/src/front2/item_shown.rs:205. SourceFile and ExpansionText expose text at blaze-ladder/src/front2/source.rs:863,926. ModuleChains and ModuleChain supply get and iter at blaze-bootstrap/src/scope.rs:282.",
+    "GuardedVec supplies slice methods at blaze-ladder/src/front2/body_host.rs:347. Guarded and GuardedVec also use DerefMut throughout the solver.",
+    "Unsafe operations include Guarded::drop, NamesRecord decoding and Send/Sync implementations in resolve.rs and crate_env.rs. Production indexing includes Names::krate."
   ],
   "wave": 4,
   "last_pr": 4122,
@@ -502,12 +502,41 @@
         "crates/blaze-scope/src/tests/mod.rs",
         "crates/blaze-scope/src/tests/recursion_limit.rs"
       ]
+    },
+    {
+      "lane": "H580b",
+      "severity": "P1",
+      "summary": "Add checked lookups, record reads and module digests. Reject (NONE, nonzero) scope rows and keep lazy exports rebinds O(1) in module count. Retry missing expansions and stop example paths at definitions without scopes.",
+      "mechanism": "Replaced div_ceil and is_some_and in examples/crates.rs. The example keeps Def through name lookup and records each def.key before stopping when Def::has_scope is false. Replaced RecordItems::record and Names::lookup with RecordItems::checked_record and Names::try_lookup. RecordItems::checked_record returns ItemsRecordError::WrongCrateKey when the loaded crate key differs from the expected key. Migrated callers in scope and world to RecordNames::try_record. CrateGraph::get returns Option alongside CrateGraph::try_externs and Names::{try_krate, try_edition, try_root}. CheckedHead::{try_rebind, try_rebind_with_bitmap} report RebindError and DepRecord::try_scope reports RecordRead. Lazy header checks verify strict module key order once. CheckedHead::try_rebind and its bitmap variant reuse that order for the same immutable mapping and recheck the header and crate name in O(1) with respect to module count. Full proofs still revalidate the entire record. Verified::check and NamesRecord::try_scope reject (NONE, nonzero) and accept only (NONE, 0) for an absent scope. try_mod_names_digest and try_mod_exports_digest propagate NamesRecordError from try_scope. The Binding, Module and Textual arms of seen_by_record, link digests and ancestry walks propagate these errors to callers as CellsError::Names. RecordHost caches only successful ExpansionSlice reads, so missing reads and errors can be retried. It reports ExpansionSlices::try_expansion errors as BodySolveError::Origins. Static review only.",
+      "files": [
+        "crates/blaze-ladder/src/front2/source.rs",
+        "crates/blaze-ladder/tests/front2_bstd_rt_std.rs",
+        "crates/blaze-scope/examples/crates.rs",
+        "crates/blaze-scope/src/body_macros.rs",
+        "crates/blaze-scope/src/cells/agree.rs",
+        "crates/blaze-scope/src/crate_scope.rs",
+        "crates/blaze-scope/src/graph.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names_cells.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/scope_record.rs",
+        "crates/blaze-scope/src/tests/items_grain.rs",
+        "crates/blaze-scope/src/tests/items_record.rs",
+        "crates/blaze-scope/src/tests/macro_crate_prelude.rs",
+        "crates/blaze-scope/src/tests/names_cells.rs",
+        "crates/blaze-scope/src/tests/names_inplace.rs",
+        "crates/blaze-scope/src/tests/scope_record.rs",
+        "crates/blaze-world/examples/names.rs",
+        "crates/blaze-world/src/tests.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "H408. Require graph-bound IDs or typed lookup failures for CrateGraph::{get,externs} and Names::{krate,edition,root}. Port callers together and remove the panicking entry points.",
+      "summary": "H408. Migrate remaining callers of CrateGraph::externs and Names::{krate, edition, root} in bootstrap, CLI, ladder examples and tests to the checked accessors added in H580b, then remove the panicking wrappers.",
       "files": [
         "crates/blaze-scope/src/graph.rs",
         "crates/blaze-scope/src/resolve.rs"
@@ -516,18 +545,19 @@
     },
     {
       "severity": "P1",
-      "summary": "H385. Replace RecordNames::record and cached World reads with try_record/try_cached error propagation. Make RecordItems::checked_record the public query, replace Names::lookup with try_lookup and give Prepares::keep typed missing-name and StreamError failures.",
+      "summary": "H385. World::scope still returns Option, so NamesRecord::scope treats lazy validation errors as absence at that boundary. The mod_names_digest and mod_exports_digest compatibility wrappers map errors to None. Migrate engine_names.rs and scope tests to try_mod_names_digest and try_mod_exports_digest before removing the wrappers. Propagate NamesRecord::try_scope errors through record-backed traversal and replace RecordNames::cached, which panics on validation errors. Migrate the CLI names_records_tests.rs caller to try_record before deleting RecordNames::record.",
       "files": [
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names_cells.rs",
         "crates/blaze-scope/src/names_record.rs",
-        "crates/blaze-scope/src/items_record.rs",
-        "crates/blaze-scope/src/resolve.rs",
-        "crates/blaze-scope/src/prepares.rs"
+        "crates/blaze-cli/src/engine_names.rs",
+        "crates/blaze-cli/src/tests/names_records_tests.rs"
       ],
       "blocked_by": null
     },
     {
       "severity": "P1",
-      "summary": "H408. expansion_records::compress_chunk still returns blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A> to crates/blaze-cli/src/names.rs:1090, crates/blaze-cli/src/native_sysroot.rs:377 and crates/blaze-cli/src/engine_answer.rs:7618. Migrate retained output and callers together. ScratchBump::decode takes the bump slice from blaze_zstd::decompress_in without copying.",
+      "summary": "H408. expansion_records::compress_chunk still returns blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A> to crates/blaze-cli/src/names.rs:1138, crates/blaze-cli/src/native_sysroot.rs:377 and crates/blaze-cli/src/engine_answer.rs:7618. Migrate retained output and callers together. ScratchBump::decode takes the bump slice from blaze_zstd::decompress_in without copying.",
       "files": [
         "crates/blaze-scope/src/expansion_records.rs"
       ],
@@ -535,18 +565,12 @@
     },
     {
       "severity": "P1",
-      "summary": "H385. Give CheckedHead::{rebind,rebind_with_bitmap}, lazy DepRecord reads and ExpansionSlices::expansion a typed corruption result distinct from absence. Port the CLI loader with these signatures.",
+      "summary": "H385. CLI engine_names.rs still uses Option-returning CheckedHead rebind methods and DepRecord::scope. In front_load.rs, OwnExpansionSlices implements expansion, so the default try_expansion cannot distinguish load failures reported as None from absence. Migrate these callers and the remaining fallible lazy DepRecord getters before removing lossy wrappers. When porting the CLI loader, update the comments at crates/blaze-cli/src/engine_names.rs:2098,3294. Initial lazy header checks scan module keys once. Only same-mapping rebinds remain O(1) in module count.",
       "files": [
         "crates/blaze-scope/src/scope_record.rs",
-        "crates/blaze-scope/src/resolve.rs"
-      ],
-      "blocked_by": null
-    },
-    {
-      "severity": "P2",
-      "summary": "Replace the integer ceiling division and Option predicate methods in the example outside the H322 source and test paths.",
-      "files": [
-        "crates/blaze-scope/examples/crates.rs"
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-cli/src/engine_names.rs",
+        "crates/blaze-cli/src/front_load.rs"
       ],
       "blocked_by": null
     }
@@ -560,7 +584,7 @@
     "H472 supersedes H439's suffix rule for macro expansion. A .bl path enables syntax extensions. StdIs supplies the caller's macro policy. Workspace unit keys hash the syntax edition and Blaze manifest. Kept call keys require a separate caller check before reuse.",
     "H439 static review found only fixture and documentation macro_rules! text. Removed numeric casts throughout src, moved test durations, atomics and formatting traits to core, handed one-group solve tables to the bump instead of mem::forget, and wired ExpandCx::blaze_edition on Watched, ParHost, and Host (honoring StdIs::blaze_edition and .bl files) for the blaze-2026.11+ macro ban. ParExpansionCx carries the edition into workers, Watched preserves it across build-script overlays, and both kept lookups check macro eligibility before reuse. No build.rs or external normal dependencies.",
     "H408 supersedes earlier compression notes. Scope now writes via ZstdEncoder::compress_to. ScratchBump::decode retains blaze_zstd::decompress_in for Vec::into_bump_slice. The other callers are crates/blaze-fetch/src/native.rs:329, crates/blaze-pack/src/pack.rs:956, crates/blaze-git/src/slab.rs:596, crates/blaze-cli/src/store/record_codec.rs:363 via bstd::zstd and crates/blaze-std/src/tests/forms.rs:599 via crate::zstd.",
-    "H408 found no external CrateGraph::wave callers. CrateGraph::get remains indexed for crates/blaze-scope/examples/crates.rs:1167 and externs. Source fixtures still contain Rust macro syntax and test-only std vectors. Production frame containers are gone. Static review only.",
+    "H408 found no external CrateGraph::wave callers. H580b changed CrateGraph::get to return Option. Source fixtures still contain Rust macro syntax and test-only std vectors. Production frame containers are gone. Static review only.",
     "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876).",
     "HeldBody::cut, ModuleOrigin, #[link] parsing, and caller-aware traits_exported_for landed in H27 (#3888).",
     "DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm imports, and scaling/directory hardening landed in H55 (#3928).",
@@ -568,7 +592,7 @@
     "H172 removed names::traits_exported and Names::traits_exported after confirming zero callers. Bootstrap uses traits_exported_for and ladder owns a separate NamesSource method.",
     "H172 extracted the scanner and its input-independent tests into blaze-lib-features. The scope adapter preserves scan, scan_by, scan_with and the GuardedVec listing fields.",
     "H191 (#4052) bounded graph walks and record arithmetic and audited unsafe sites. H219 supersedes its shared cache and map handling.",
-    "CrateGraph::get, wave and externs require a valid CrateId from the same graph. Names::krate, edition and root require an in-range index from that resolution. These infallible accessors can panic on invalid indices.",
+    "CrateGraph::externs requires a valid CrateId from the same graph. Names::krate, edition and root require an in-range index from that resolution. These infallible accessors can panic on invalid indices.",
     "H219 retains the CLI signature &Prepares<'static> but bounds each returned allocator and definition by the live owner. The generic Par::map drivers have no Send or Sync bounds, so ParMapWork now evaluates on the caller. Helpers publish completion only. Restoring parallel evaluation needs typed driver inputs and exclusively owned slots in blaze-cli/src/names/scope.rs and blaze-cli/src/native_sysroot.rs.",
     "H219 (#4092) removed Sync and shortened the outer get borrow. With parallel and records enabled, Send plus get still permits access to the single-threaded source allocator. Even a scoped callback over the full CrateNames could use it during the call.",
     "H259 closed the H82 placement note. Ladder H197 (#4063) delegates owner_cut to body_cut and passes the same PlacedBodyAt slice to file_surface_placed and surface_key_placed. The body host tracks physical include origins. Bootstrap H179 (#4039) retains included file identities and checked held-body ranges separately.",
@@ -578,13 +602,13 @@
     "H322 found zero get callers. Copies may encode concurrently. Neither encoder mutates source tables, invokes their allocator or exposes a source handle. ItemsPar receives Send tasks and a Sync callback. The source and test sweep was static only, without compilation or tests.",
     "H356 found no remaining production casts. Test casts remain. The public compress_chunk result and the reusable buffer passed to ZstdEncoder::compress_into still require blaze_own::Vec. The decoder also returns that type. The reusable buffer avoids retaining a fresh compressed allocation per record in bump storage. Reviewed callers and teardown by source inspection only, without compilation or tests.",
     "H385 replaced builtins!, ring_source!, definition! and item! in attr_values.rs. Embedded Rust fixtures remain input data. HeadNames::item_kind had no external implementations or callers. All four implementations now propagate record failures. Source review only, without builds or tests.",
-    "H385 counts direct Rust call sites outside the defining package, including tests and examples. Paths below are relative to crates/. Counts come from rg and receiver inspection.",
+    "H385 historical inventory before H564a and H580b counts direct Rust call sites outside the defining package, including tests and examples. Paths below are relative to crates/. Counts come from rg and receiver inspection.",
     "blaze-scope/src/graph.rs CrateGraph::get (365) has 0 external calls plus blaze-scope/examples/crates.rs:1167. wave (380) has 0 external calls. externs (399) has 3 at blaze-bootstrap/src/front.rs:1933 and blaze-ladder/src/front2/index.rs:314, linked.rs:85.",
     "blaze-scope/src/resolve.rs Names::krate (1249) has 140 external calls. Production 67 across blaze-bootstrap/src/{front.rs 36, lower.rs 7, scope.rs 3} and blaze-ladder/src/front2/{source.rs 11, census_why.rs 3, program.rs 2, shared_keys.rs 2, body_left.rs 1, internal_symbol.rs 1, world_items.rs 1}. Tests 68 across blaze-cli/src 17, blaze-world/src/tests.rs 8, blaze-ladder/src/front2 11 and blaze-ladder/tests 32. Examples 5 across blaze-world/examples/names.rs 3 and blaze-ladder/examples/{names.rs,check_speed.rs} 1 each. Also port blaze-scope/examples/crates.rs:1055,1096,1185.",
     "Names::edition (1258) has 9 calls at blaze-bootstrap/src/{front.rs 4, lower.rs 4} and blaze-ladder/tests/jit_run/expand_census.rs:119. Names::root (1263) has 177. Production 9 at blaze-bootstrap/src/front.rs 6 and blaze-ladder/src/front2/{program.rs:873,1304, shared_keys.rs:252}. Tests 166 across blaze-world/src/tests.rs 2, blaze-ladder/src/{front2/source.rs:3471, front2/surface_names.rs:257, run/make_one.rs:10620} and blaze-ladder/tests 161. Examples 2 at blaze-world/examples/names.rs:2045 and blaze-ladder/examples/names.rs:96.",
     "blaze-scope/src/names_record.rs RecordNames::record (1377) has 2 calls at blaze-world/examples/names.rs:1989 and blaze-cli/src/tests/names_records_tests.rs:96. cached panics on invalid records. Four names::path calls also reach World there at 1995,2069 and 98,101 respectively. prepares.rs Prepares::keep (171) has 1 call at blaze-ladder/src/front2/scoped.rs:400 for Rules/Macro2. The proc branch expects an export name and successful copy.",
     "blaze-scope/src/items_record.rs RecordItems::record has 1 call at blaze-ladder/src/front2/source.rs:2204. resolve.rs Names::lookup has 3 at blaze-world/src/tests.rs:835,904 and blaze-ladder/tests/front2_bstd_rt_std.rs:94. scope_record.rs CheckedHead::rebind_with_bitmap and rebind have 1 each at blaze-cli/src/engine_names.rs:3281,3282. resolve.rs ExpansionSlices::expansion has 1 external implementation at blaze-cli/src/front_load.rs:2613.",
-    "blaze-scope/src/expansion_records.rs:719 defines compress_chunk, not blaze_zstd. Its blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A> result has 3 direct calls in blaze-cli/src/{names.rs:1090, native_sysroot.rs:377, engine_answer.rs:7618}. The names.rs closure runs at 1112 and 1131. native_sysroot.rs drops errors via .ok().",
+    "blaze-scope/src/expansion_records.rs:732 defines compress_chunk. Its blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A> result has 3 direct calls in blaze-cli/src/{names.rs:1138, native_sysroot.rs:377, engine_answer.rs:7618}. The names.rs closure runs at 1160 and 1179. native_sysroot.rs drops errors via .ok().",
     "blaze-zstd/src/encode.rs:350 ZstdEncoder::compress_into takes &mut blaze_own::Vec<u8, A>. Its 3 calls are blaze-scope/src/expansion_records.rs:505, blaze-pack/src/pack.rs:582 and blaze-parquet/src/compress.rs:56. Scope passes comp_buf through write_with_encoder and compress_one (483,710) and allocates it at 524,726,803. compress_with_dict_into (361) has 1 call at blaze-pack/src/pack.rs:580.",
     "blaze-zstd/src/lib.rs:194 decompress_in returns blaze_own::Vec<u8, A>. Its 6 calls are blaze-scope/src/expansion_records.rs:394 (ScratchBump::decode), blaze-pack/src/pack.rs:956, blaze-fetch/src/native.rs:329, blaze-git/src/slab.rs:596, blaze-cli/src/store/record_codec.rs:363 and blaze-std/src/tests/forms.rs:599. decompress_with_dict_in (204) has 1 at blaze-pack/src/pack.rs:954. blaze-zstd/src/decode.rs:266 ZstdDecoder::decompress_into has 1 at blaze-parquet/src/compress.rs:112. ZstdDecoder::{decompress,decompress_with_dict,decompress_with_dict_into} have 0 external calls.",
     "H552 Prelude resolution and its record tests use RelPath and Url.",

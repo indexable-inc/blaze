@@ -4,7 +4,8 @@
 //! This file holds what the driver and `blaze-cli` share: the options ([`ExportLtoOpts`]), the
 //! typed error ([`ExportLtoError`]), the cache and progress/clock seams ([`ExportLtoCache`],
 //! [`LtoProgressSink`]) and timings ([`ExportLtoTimes`]), the `BLZLIR03` pre-LTO [`BuiltLir`]
-//! codec ([`encode_built_lir`], [`decode_built_lir`]) and its key ([`built_lir_cache_key`]), the
+//! codec ([`try_encode_built_lir`], [`try_encode_built_lir_in`], [`decode_built_lir`])
+//! and its key ([`built_lir_cache_key`]), the
 //! typed float intrinsic lowering run before inlining ([`prepare_built_lir_in_place`]), static
 //! loop-heat scoring for hot-body ranking, and the non-seed keep/expand filters.
 
@@ -1074,15 +1075,31 @@ fn write_traps(traps: &[TrapSource], mut put: impl FnMut(&[u8])) -> Option<()> {
     Some(())
 }
 
-/// Canonical `BLZLIR03` encoder writing all 10 sections 16-byte-aligned into `out` (Rule 30:
-/// the single home shared by `export_lto`, `code_pool`, and `run_parent`).
-pub fn encode_built_lir_with_declared_into<'d, A: Allocator, B: Allocator>(
+/// Compatibility name used by `blaze-cli` in `code_pool/body_cache.rs`.
+pub use self::encode_built_lir_in as encode_built_lir_with_declared_into;
+
+/// Compatibility adapter for `blaze-cli`. Use [`try_encode_built_lir_in`] to retain write errors.
+pub fn encode_built_lir_in<'d, A: Allocator, B: Allocator>(
     built: &BuiltLir<A>,
     declared_len: usize,
     declared_row: impl FnMut(usize) -> (ItemKey, &'d [u8]),
     scratch: Alloc<'_>,
     out: &mut Vec<u8, B>,
 ) -> Option<()> {
+    match try_encode_built_lir_in(built, declared_len, declared_row, scratch, out) {
+        Ok(()) => Some(()),
+        Err(_) => None,
+    }
+}
+
+/// Write all ten 16-byte-aligned `BLZLIR03` sections into `out`, reading declared rows on demand.
+pub fn try_encode_built_lir_in<'d, A: Allocator, B: Allocator>(
+    built: &BuiltLir<A>,
+    declared_len: usize,
+    declared_row: impl FnMut(usize) -> (ItemKey, &'d [u8]),
+    scratch: Alloc<'_>,
+    out: &mut Vec<u8, B>,
+) -> Result<(), SectionWriteError> {
     encode_built_lir_sections(built, declared_len, scratch, out, |bytes| {
         codec::put_declared(bytes, declared_len, declared_row)
     })
@@ -1094,7 +1111,7 @@ pub(super) fn encode_built_lir_checked_into<'d, A: Allocator, B: Allocator>(
     declared_row: impl FnMut(usize) -> Option<(ItemKey, &'d [u8])>,
     scratch: Alloc<'_>,
     out: &mut Vec<u8, B>,
-) -> Option<()> {
+) -> Result<(), SectionWriteError> {
     encode_built_lir_sections(built, declared_len, scratch, out, |bytes| {
         codec::put_declared_checked(bytes, declared_len, declared_row)
     })
@@ -1143,16 +1160,13 @@ fn encode_built_lir_sections<A: Allocator, B: Allocator>(
     scratch: Alloc<'_>,
     out: &mut Vec<u8, B>,
     write_declared: impl FnOnce(&mut SectionPayload<'_, B>) -> Option<()>,
-) -> Option<()> {
+) -> Result<(), SectionWriteError> {
     out.clear();
-    // The CLI-facing callbacks expose only success or failure.
-    match try_encode_built_lir_sections(built, declared_len, scratch, out, write_declared) {
-        Ok(()) => Some(()),
-        Err(_) => {
-            out.clear();
-            None
-        }
+    let result = try_encode_built_lir_sections(built, declared_len, scratch, out, write_declared);
+    if result.is_err() {
+        out.clear();
     }
+    result
 }
 
 fn try_encode_built_lir_sections<A: Allocator, B: Allocator>(
@@ -1164,6 +1178,8 @@ fn try_encode_built_lir_sections<A: Allocator, B: Allocator>(
 ) -> Result<(), SectionWriteError> {
     use codec::ByteSink;
 
+    // blaze_lir::persist::to_bytes_in panics on scratch OOM until blaze-lir exposes
+    // a fallible serializer for this format.
     let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
     let est = blaze_lir::persist::section_header_len(BUILT_LIR_SECTIONS)
         .saturating_add(160)
@@ -1214,16 +1230,28 @@ fn try_encode_built_lir_sections<A: Allocator, B: Allocator>(
     w.try_finish(out)
 }
 
+/// Compatibility adapter for `blaze-cli`. Use [`try_encode_built_lir`] to retain write errors.
 pub fn encode_built_lir(
     built: &BuiltLir<SharedAlloc<'static>>,
     declared: &[DeclaredRow],
     alloc: SharedAlloc<'static>,
 ) -> Option<Vec<u8, SharedAlloc<'static>>> {
+    match try_encode_built_lir(built, declared, alloc) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+pub fn try_encode_built_lir(
+    built: &BuiltLir<SharedAlloc<'static>>,
+    declared: &[DeclaredRow],
+    alloc: SharedAlloc<'static>,
+) -> Result<Vec<u8, SharedAlloc<'static>>, SectionWriteError> {
     let mut out: Vec<u8, SharedAlloc<'static>> = Vec::new_in(alloc);
     encode_built_lir_sections(built, declared.len(), alloc.local(), &mut out, |bytes| {
         codec::put_declared_rows(bytes, declared)
     })?;
-    Some(out)
+    Ok(out)
 }
 
 /// Why a cached `BuiltLir` record is not one: its cause kept, never `None` (rule 3).
@@ -1975,8 +2003,9 @@ mod tests {
         Alloc, Arch, BUILT_LIR_SECTIONS, BlockKind, BuiltCallee, BuiltForeignStatic, BuiltLir,
         BuiltLirDecodeError, BuiltLirView, DeclaredRow, ExportLtoOpts, Flags, FnAttrs, Inline,
         Isa, ItemKey, LoopHeat, Machine, Op, SharedAlloc, Subject, Symbol, TrapKind, TrapSource,
-        Ty, Vec, compute_loop_heat, decode_built_lir, encode_built_lir, hash_blzlir02_bytes_for_dedup,
+        Ty, Vec, compute_loop_heat, decode_built_lir, hash_blzlir02_bytes_for_dedup,
         hash_built_lir_for_dedup, prepare_built_lir_in_place, should_expand_non_seed, should_keep_non_seed,
+        try_encode_built_lir, try_encode_built_lir_in,
     };
     use blaze_emit::{ScratchOrder, OptRecordAbiOpts};
     use blaze_lir::{
@@ -2526,11 +2555,26 @@ mod tests {
         decl_name.extend_from_slice(&0u32.to_le_bytes());
         let mut declared: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
         declared.push((ItemKey(0x5566_7788), decl_name));
-        let encoded = crate::must_some(encode_built_lir(&built, declared.as_slice(), shared), "encode_built_lir succeeds");
+        let encoded = crate::must_ok(try_encode_built_lir(&built, declared.as_slice(), shared), "encode BLZLIR03");
         let mut partial = Vec::new_in(shared);
+        let (key, name) = crate::must_some(declared.as_slice().first(), "fixture has one declared row");
+        assert_eq!(
+            try_encode_built_lir_in(&built, 1, |_| (*key, name.as_slice()), alloc, &mut partial),
+            Ok(()),
+        );
+        assert_eq!(partial.as_slice(), encoded.as_slice());
+        assert!(matches!(
+            try_encode_built_lir_in(&built, usize::MAX, |_| (ItemKey(0), &[]), alloc, &mut partial),
+            Err(super::SectionWriteError::Allocation(blaze_own::AllocFailure::CapacityOverflow {
+                len: 0,
+                additional: usize::MAX,
+                ..
+            })),
+        ));
+        assert!(partial.is_empty());
         assert_eq!(
             super::encode_built_lir_checked_into(&built, 1, |_| None, alloc, &mut partial),
-            None,
+            Err(super::SectionWriteError::Payload { index: super::SEC_DECLARED }),
         );
         assert!(partial.is_empty());
         // Exercise every metadata section, including C names, weak statics and trap subjects.
