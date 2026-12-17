@@ -11,7 +11,9 @@
 //!   product from two corners are each caught (controls);
 //! - [`sin_cos_turns`] is exact at the quarter, eighth and twelfth turns.
 
-use core::{fmt, simd::Simd};
+use core::fmt;
+use core::simd::Simd;
+use core::simd::num::{SimdFloat, SimdInt};
 
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -372,8 +374,8 @@ fn lanes_case(tape: &Tape) -> Result<(), Broken<MathBroken>> {
     lanes_equal_scalar::<4>(tape)?;
     lanes_equal_scalar::<8>(tape)?;
     // The f32 forms.
-    let xs: [f32; 4] = core::array::from_fn(|_| draw(tape) as f32);
-    let v = Simd::<f32, 4>::from_array(xs);
+    let v = Simd::<f64, 4>::from_array(core::array::from_fn(|_| draw(tape))).cast::<f32>();
+    let xs = v.to_array();
     let pairs: [(&'static str, [f32; 4], fn(f32) -> f32); 4] = [
         ("sinf", crate::sinf_lanes(v).to_array(), crate::sinf),
         ("expf", crate::expf_lanes(v).to_array(), crate::expf),
@@ -471,12 +473,13 @@ fn containment(tape: &Tape, plant: impl Planted<IntervalPlant>) -> Result<(), Br
         if t.coin("full significand") {
             let m = t.int_in((1i64 << 52)..=((1i64 << 53) - 1), "m53");
             let e = t.int_in(-60i32..=8, "e53");
-            let v = m as f64 * crate::exp2(f64::from(e));
+            let [m] = Simd::from_array([m]).cast::<f64>().to_array();
+            let v = m * crate::exp2(f64::from(e));
             if t.coin("negative") { -v } else { v }
         } else {
             let m = t.int_in(-(1i64 << 16)..=(1 << 16), "m");
             let e = t.int_in(-12i32..=12, "e");
-            m as f64 * crate::exp2(f64::from(e))
+            f64::from(i32::try_from(m).unwrap()) * crate::exp2(f64::from(e))
         }
     };
     let ends = |t: &Tape| {

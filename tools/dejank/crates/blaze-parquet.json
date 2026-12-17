@@ -1,9 +1,18 @@
 {
   "crate": "blaze-parquet",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "lane": "H447",
+      "summary": "Removed test-only extern crate alloc. Unit tests use blaze_own buffers on TestHeap, borrowed slices and fixed arrays. Assert empty delta output directly without a cast.",
+      "files": [
+        "crates/blaze-parquet/src/lib.rs",
+        "crates/blaze-parquet/src/tests.rs"
+      ]
+    },
     {
       "pr": 3925,
       "lane": "H43",
@@ -119,6 +128,7 @@
     "notes": "Self-contained #![no_std] Parquet codec over blaze-columns; Wave-2 hardening complete across H43 (#3925) and H92 (#3947)."
   },
   "conclusions": [
+    "H447 static review found no listed edition blocker in src or #4279 caller mismatch. Reviewed File projections, Writer, Concat, LZ4 and metadata ownership. blaze-causal and integration tests use retained signatures. The remaining std imports are in integration targets tests/duckdb.rs:7 (Global, PathBuf, Command) and tests/measure.rs:8 (Global, BTreeMap, Instant). Both also use std filesystem and environment APIs and inherit the package edition.",
     "Parquet <-> Zstd seam verified clean: output limits, error mapping, and prefix preservation align, and uncompressed page size mismatches are rejected during recoding (#3947, H92).",
     "Parquet <-> LEB128 seam verified clean with exact integer widths and exhaustive error mapping; no direct blaze-deflate dependency exists; Parquet <-> Arrow IPC share blaze-columns without interface mismatch (#3947, H92).",
     "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected unknown page types and recomputed uncompressed chunk/group metadata during concat recoding, and validated INT32/INT64 DECIMAL precision and scale bounds in read.rs.",

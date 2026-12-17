@@ -173,13 +173,6 @@ impl<A: Allocator> ComponentSchemas<A> {
     }
 }
 
-impl<A: Allocator> core::ops::Deref for ComponentSchemas<A> {
-    type Target = [SchemaDesc<A>];
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
 impl<A: Allocator> Drop for ComponentSchemas<A> {
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
@@ -431,10 +424,11 @@ impl<A: Allocator> TypeDesc<A> {
                         true
                     }
                     (Self::EcsWorld { components: a }, Self::EcsWorld { components: b }) => {
+                        let (a, b) = (a.as_slice(), b.as_slice());
                         if a.len() != b.len() {
                             return false;
                         }
-                        for (x, y) in a.as_slice().iter().zip(b.as_slice()) {
+                        for (x, y) in a.iter().zip(b) {
                             if !compare_schema(x, y, next, &mut pairs) {
                                 return false;
                             }

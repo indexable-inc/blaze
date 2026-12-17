@@ -2,8 +2,6 @@
 //! the byte-at-a-time copies they replaced, refusals, the shortest-form read, and allocation.
 //! Moved with the code from blaze-format's `leb/tests.rs`.
 
-use std::{vec, vec::Vec as StdVec};
-
 use blaze_own::{Alloc, Vec};
 use blaze_sim::{Config, Tape};
 
@@ -20,11 +18,11 @@ fn heap() -> Alloc<'static> {
 /// The copies this crate replaced, kept as the spec: a byte at a time, as every linker,
 /// DWARF writer and the cold columns wrote and read them.
 mod reference {
-    use std::vec::Vec;
+    use blaze_own::{Alloc, Vec};
 
-    pub fn uleb(out: &mut Vec<u8>, mut value: u64) {
+    pub fn uleb(out: &mut Vec<u8, Alloc<'_>>, mut value: u64) {
         loop {
-            let byte = (value & 0x7f) as u8;
+            let byte = value.to_le_bytes()[0] & 0x7f;
             value >>= 7;
             if value == 0 {
                 out.push(byte);
@@ -34,9 +32,9 @@ mod reference {
         }
     }
 
-    pub fn sleb(out: &mut Vec<u8>, mut value: i64) {
+    pub fn sleb(out: &mut Vec<u8, Alloc<'_>>, mut value: i64) {
         loop {
-            let byte = (value & 0x7f) as u8;
+            let byte = value.to_le_bytes()[0] & 0x7f;
             value >>= 7;
             let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
             if done {
@@ -137,7 +135,7 @@ mod reference {
     pub fn padded(mut value: i64, signed: bool) -> [u8; 5] {
         let mut bytes = [0x80; 5];
         for byte in &mut bytes {
-            *byte |= (value & 0x7f) as u8;
+            *byte |= value.to_le_bytes()[0] & 0x7f;
             value >>= 7;
         }
         bytes[4] &= if signed { 0x7f } else { 0x0f };
@@ -147,7 +145,7 @@ mod reference {
     pub fn put_padded(place: &mut [u8], value: i64) {
         let last = place.len() - 1;
         for (at, byte) in place.iter_mut().enumerate() {
-            let bits = (value >> (7 * at).min(63)) as u8 & 0x7f;
+            let bits = (value >> (7 * at).min(63)).to_le_bytes()[0] & 0x7f;
             *byte = if at == last { bits } else { bits | 0x80 };
         }
     }
@@ -157,16 +155,16 @@ mod reference {
     }
 }
 
-fn u(value: u64) -> StdVec<u8> {
+fn u(value: u64) -> Vec<u8, Alloc<'static>> {
     let mut out = Vec::new_in(heap());
     write_u64_in(&mut out, value);
-    out.as_slice().to_vec()
+    out
 }
 
-fn s(value: i64) -> StdVec<u8> {
+fn s(value: i64) -> Vec<u8, Alloc<'static>> {
     let mut out = Vec::new_in(heap());
     write_i64_in(&mut out, value);
-    out.as_slice().to_vec()
+    out
 }
 
 const UNSIGNED: [u64; 16] = [
@@ -183,7 +181,7 @@ const UNSIGNED: [u64; 16] = [
     1 << 56,
     (1 << 63) - 1,
     1 << 63,
-    u32::MAX as u64,
+    Cast::<u32, u64>::widen(u32::MAX),
     u64::MAX - 1,
     u64::MAX,
 ];
@@ -206,7 +204,7 @@ const SIGNED: [i64; 20] = [
     -(1 << 55) - 1,
     (1 << 62) - 1,
     -(1 << 62),
-    i32::MIN as i64,
+    Cast::<i32, i64>::widen(i32::MIN),
     i64::MIN,
     i64::MAX,
 ];
@@ -215,36 +213,36 @@ const SIGNED: [i64; 20] = [
 #[test]
 fn dwarf_tables() {
     for (value, bytes) in [(2u64, &[2u8][..]), (127, &[127]), (128, &[0x80, 1]), (129, &[0x81, 1]), (130, &[0x82, 1]), (12857, &[0xb9, 100])] {
-        assert_eq!(u(value), bytes, "{value}");
+        assert_eq!(u(value).as_slice(), bytes, "{value}");
     }
     for (value, bytes) in [(2i64, &[2u8][..]), (-2, &[0x7e]), (127, &[0xff, 0]), (-127, &[0x81, 0x7f]), (128, &[0x80, 1]), (-128, &[0x80, 0x7f]), (129, &[0x81, 1]), (-129, &[0xff, 0x7e])] {
-        assert_eq!(s(value), bytes, "{value}");
+        assert_eq!(s(value).as_slice(), bytes, "{value}");
     }
 }
 
 #[test]
 fn unsigned() {
-    assert_eq!(u(0), [0]);
-    assert_eq!(u(127), [0x7f]);
-    assert_eq!(u(128), [0x80, 0x01]);
-    assert_eq!(u(300), [0xac, 0x02]);
-    assert_eq!(u(624_485), [0xe5, 0x8e, 0x26]);
-    assert_eq!(u(u32::MAX.into()), [0xff, 0xff, 0xff, 0xff, 0x0f]);
-    assert_eq!(u(u64::MAX), [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+    assert_eq!(u(0).as_slice(), [0]);
+    assert_eq!(u(127).as_slice(), [0x7f]);
+    assert_eq!(u(128).as_slice(), [0x80, 0x01]);
+    assert_eq!(u(300).as_slice(), [0xac, 0x02]);
+    assert_eq!(u(624_485).as_slice(), [0xe5, 0x8e, 0x26]);
+    assert_eq!(u(u32::MAX.into()).as_slice(), [0xff, 0xff, 0xff, 0xff, 0x0f]);
+    assert_eq!(u(u64::MAX).as_slice(), [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
 }
 
 #[test]
 fn signed() {
-    assert_eq!(s(0), [0]);
-    assert_eq!(s(-1), [0x7f]);
-    assert_eq!(s(63), [0x3f]);
-    assert_eq!(s(64), [0xc0, 0x00]);
-    assert_eq!(s(-64), [0x40]);
-    assert_eq!(s(-65), [0xbf, 0x7f]);
-    assert_eq!(s(-123_456), [0xc0, 0xbb, 0x78]);
-    assert_eq!(s(i32::MIN.into()), [0x80, 0x80, 0x80, 0x80, 0x78]);
-    assert_eq!(s(i64::MIN), [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f]);
-    assert_eq!(s(i64::MAX), [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+    assert_eq!(s(0).as_slice(), [0]);
+    assert_eq!(s(-1).as_slice(), [0x7f]);
+    assert_eq!(s(63).as_slice(), [0x3f]);
+    assert_eq!(s(64).as_slice(), [0xc0, 0x00]);
+    assert_eq!(s(-64).as_slice(), [0x40]);
+    assert_eq!(s(-65).as_slice(), [0xbf, 0x7f]);
+    assert_eq!(s(-123_456).as_slice(), [0xc0, 0xbb, 0x78]);
+    assert_eq!(s(i32::MIN.into()).as_slice(), [0x80, 0x80, 0x80, 0x80, 0x78]);
+    assert_eq!(s(i64::MIN).as_slice(), [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f]);
+    assert_eq!(s(i64::MAX).as_slice(), [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
 }
 
 #[test]
@@ -266,19 +264,19 @@ fn lengths_are_what_is_written() {
     for value in UNSIGNED {
         assert_eq!(len_u64(value), u(value).len(), "{value:#x}");
         let (bytes, len) = encode_u64(value);
-        assert_eq!(&bytes[..len], u(value));
+        assert_eq!(&bytes[..len], u(value).as_slice());
         let mut place = [0xaa; 11];
         assert_eq!(put_u64(&mut place, value), Ok(u(value).len()));
-        assert_eq!(&place[..u(value).len()], u(value));
+        assert_eq!(&place[..u(value).len()], u(value).as_slice());
         assert!(place[u(value).len()..].iter().all(|&byte| byte == 0xaa), "{value:#x}");
     }
     for value in SIGNED {
         assert_eq!(len_i64(value), s(value).len(), "{value}");
         let (bytes, len) = encode_i64(value);
-        assert_eq!(&bytes[..len], s(value));
+        assert_eq!(&bytes[..len], s(value).as_slice());
         let mut place = [0xaa; 11];
         assert_eq!(put_i64(&mut place, value), Ok(s(value).len()));
-        assert_eq!(&place[..s(value).len()], s(value), "{value}");
+        assert_eq!(&place[..s(value).len()], s(value).as_slice(), "{value}");
     }
 }
 
@@ -360,9 +358,9 @@ fn padded() {
     assert_eq!(put_padded_u64(&mut [0; 11], 0), Err(LebError::Overflow));
     let mut ten = [0; 10];
     assert_eq!(put_padded_u64(&mut ten, u64::MAX), Ok(()));
-    assert_eq!(ten.to_vec(), u(u64::MAX));
+    assert_eq!(ten, u(u64::MAX).as_slice());
     assert_eq!(put_padded_i64(&mut ten, i64::MIN), Ok(()));
-    assert_eq!(ten.to_vec(), s(i64::MIN));
+    assert_eq!(ten, s(i64::MIN).as_slice());
 }
 
 #[test]
@@ -496,10 +494,10 @@ fn writes_match_the_reference() {
         let value = sized(tape);
         let sign = tape.bool("sign");
         let lead: usize = tape.int_in(0..=11, "lead");
-        let signed = if sign { !value as i64 } else { value as i64 };
+        let signed = i64::from_ne_bytes((if sign { !value } else { value }).to_ne_bytes());
         let mut ours = Vec::new_in(heap());
         ours.resize(lead, 0xaa);
-        let mut theirs = vec![0xaa; lead];
+        let mut theirs = Vec::from_elem_in(0xaa, lead, heap());
         write_u64_in(&mut ours, value);
         reference::uleb(&mut theirs, value);
         assert_eq!(ours.as_slice(), theirs.as_slice());
@@ -517,7 +515,7 @@ fn writes_match_the_reference() {
 #[test]
 fn reads_match_the_reference() {
     blaze_sim::check(Config::DEFAULT, |tape| {
-        let bytes: StdVec<u8> = tape.bytes(0..=23, "bytes");
+        let bytes = tape.bytes(0..=23, "bytes");
         let at: usize = tape.int_in(0..=3, "at");
         let reads = |read: &dyn Fn(&mut usize) -> Option<i128>| {
             let mut at = at;
@@ -552,8 +550,8 @@ fn written_values_read_back() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let value = sized(tape);
         let sign = tape.bool("sign");
-        let tail: StdVec<u8> = tape.bytes(0..=9, "tail");
-        let signed = if sign { !value as i64 } else { value as i64 };
+        let tail = tape.bytes(0..=9, "tail");
+        let signed = i64::from_ne_bytes((if sign { !value } else { value }).to_ne_bytes());
         let mut bytes = Vec::new_in(heap());
         write_u64_in(&mut bytes, value);
         write_i64_in(&mut bytes, signed);
@@ -572,7 +570,8 @@ fn padded_matches_the_reference() {
         let value: i32 = tape.int("value");
         let len: usize = tape.int_in(1..=MAX_LEN, "len");
         let wide: i64 = tape.int("wide");
-        assert_eq!(padded_u32(value as u32), reference::padded(i64::from(value as u32), false));
+        let unsigned = u32::from_ne_bytes(value.to_ne_bytes());
+        assert_eq!(padded_u32(unsigned), reference::padded(i64::from(unsigned), false));
         assert_eq!(padded_i32(value), reference::padded(value.into(), true));
         let (mut ours, mut theirs) = ([0; MAX_LEN], [0; MAX_LEN]);
         let fits = len_i64(wide) <= len;
@@ -582,7 +581,7 @@ fn padded_matches_the_reference() {
             assert_eq!(ours, theirs);
             assert_eq!(read_i64(&ours[..len], &mut 0), Ok(wide));
         }
-        let wide = wide as u64;
+        let wide = u64::from_ne_bytes(wide.to_ne_bytes());
         let fits = len_u64(wide) <= len;
         assert_eq!(put_padded_u64(&mut ours[..len], wide).is_ok(), fits);
         if fits {

@@ -186,7 +186,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// `[with ..] body [order by ..] [limit ..] [offset ..]`.
     fn query(&mut self) -> Parsed<'s, Query<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let outer = self.enter(2)?;
         let start = self.tok.span;
@@ -508,7 +508,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// An operand in the query grammar: the subset's, the forms only this grammar has, and
     /// any number of `::type` after a primary.
     pub(super) fn query_operand(&mut self, min: u8) -> Parsed<'s, Node<'s, A>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let start = self.tok.span;
         if self.at_keyword(Keyword::Not) && min <= NOT {

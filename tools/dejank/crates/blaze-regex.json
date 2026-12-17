@@ -1,5 +1,6 @@
 {
   "crate": "blaze-regex",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -73,6 +74,13 @@
         "crates/blaze-regex/src/parse.rs",
         "crates/blaze-regex/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Removed the unused test-only std import.",
+      "files": [
+        "crates/blaze-regex/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -82,6 +90,7 @@
     "notes": "Self-contained #![no_std] regex parser and NFA engine; Wave-2 hardening complete in H43 (#3925) and re-verified clean in H92 (#3947)."
   },
   "conclusions": [
+    "H447 static review found no #4279 caller mismatches. Only local tests call find_all, replace_all and split, supplying alloc and guarding successful results with scan_output. blaze-regex-dfa borrows capture names via capture_name. No edition blockers found.",
     "Escape parsing, inline-flag validation, compilation limits, and NFA execution budgets are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
     "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks) and preserved empty-alternative priority and capture slots in greedy repetitions with nullable bodies in nfa.rs.",
     "Wave-3 H188 audit hardened regex compile/match complexity bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",

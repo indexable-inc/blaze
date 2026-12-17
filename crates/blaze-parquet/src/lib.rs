@@ -84,9 +84,6 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate alloc;
-
 use core::fmt;
 
 use blaze_columns::ColumnError;

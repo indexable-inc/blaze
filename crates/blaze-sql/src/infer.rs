@@ -1255,7 +1255,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         columns: Option<Place>,
         f: impl FnOnce(&mut Self) -> Result<T, TypeError<'s>>,
     ) -> Result<T, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let saved = (self.aggregates_refused, self.columns_refused);
         self.aggregates_refused = aggregates;
@@ -1475,7 +1475,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         &mut self,
         e: &Expr<'s, X>,
     ) -> Result<Shape<'s>, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if self.depth >= MAX_DEPTH {
             return err(TypeErrorKind::TooDeep { limit: MAX_DEPTH }, e.span);
@@ -1494,7 +1494,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         e: &Expr<'s, X>,
         place: Place,
     ) -> Result<Ty<'s>, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         match self.synth(e)? {
             Shape::Typed(ty) => Ok(ty),
@@ -1513,7 +1513,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         storage: Storage,
         place: Place,
     ) -> Result<bool, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let shape = self.synth(e)?;
         self.fixed_shape(shape, what(e), e.span, storage, place)
@@ -1552,7 +1552,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         e: &Expr<'s, X>,
         place: Place,
     ) -> Result<bool, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         self.fixed(e, Storage::Boolean, place)
     }
@@ -1583,7 +1583,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     fn synth_kind<X: Allocator>(&mut self, e: &Expr<'s, X>) -> Result<Shape<'s>, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let ty = match &e.kind {
             ExprKind::Null => return Ok(Shape::Null),
@@ -1740,7 +1740,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         first: &Expr<'s, X>,
         rest: &[ChainLink<'s, X>],
     ) -> Result<Shape<'s>, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let mut running = self.synth(first)?;
         let mut left = Side { what: what(first), span: first.span };
@@ -1855,7 +1855,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         's: 'e,
         I: Iterator<Item = &'e Expr<'s, X>> + Clone,
     {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let mut nullable = false;
         let mut has_param = false;
@@ -1936,7 +1936,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         's: 'e,
         I: Iterator<Item = &'e Expr<'s, X>> + Clone,
     {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let mut anchor: Option<Ty<'s>> = None;
         let mut any_nullable = false;
@@ -1987,7 +1987,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         otherwise: Option<&Expr<'s, X>>,
         at: Span,
     ) -> Result<Ty<'s>, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         match operand {
             Some(operand) => {
@@ -2020,7 +2020,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         args: &CallArgs<'s, X>,
         at: Span,
     ) -> Result<Ty<'s>, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let Some(function) = funcs::lookup(name) else {
             return err(TypeErrorKind::UnknownFunction { name: name.text }, name.span);
@@ -2071,7 +2071,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         args: &[Expr<'s, X>],
         at: Span,
     ) -> Result<Ty<'s>, TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let place = Place::Argument(function.name);
         let Some(first) = args.first() else {
@@ -2410,7 +2410,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         group_by: &Coverage<'_, 's, X, A>,
         depth: u32,
     ) -> Result<(), TypeError<'s>> {
-        #[cfg(test)]
+        #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         if depth >= MAX_DEPTH {
             return err(TypeErrorKind::TooDeep { limit: MAX_DEPTH }, e.span);
@@ -2621,7 +2621,7 @@ fn for_each_child<'s, X: Allocator, E>(
     e: &Expr<'s, X>,
     f: &mut impl FnMut(&Expr<'s, X>) -> Result<(), E>,
 ) -> Result<(), E> {
-    #[cfg(test)]
+    #[cfg(all(test, target_thread_local))]
     crate::tests::stack::touch();
     match &e.kind {
         ExprKind::Null

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-tab",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -97,6 +98,7 @@
     "notes": "Self-contained #![no_std] tabular text codec; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
   },
   "conclusions": [
+    "H447 static review found no #4279 caller mismatches. blaze-state supplies alloc and a guarded cap::String to write_into and reads WriteError::path(). Only local code calls write_typed_pretty and write_typed_with, with guarded or explicitly released output. Already on blaze-2026.11.",
     "Copied column-key expansion is bounded by 16x input (clamped 64 KiB..=256 MiB) and the writer falls back to ordinary maps so valid written output always round-trips within reader limits (#3947, H92).",
     "Cross-crate seam audit with blaze-json and blaze-toml confirmed consistent blaze-data::Value handling and zero P0/P1 mismatches (#3947, H92).",
     "Wave-3 H188 audit eliminated quadratic column lookups and duplicate header allocations and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",

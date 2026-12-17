@@ -15,11 +15,11 @@
 //! message to it: a `Bind` must name a statement it parsed whose description was the one
 //! expected.
 
-use std::format;
-use std::string::{String, ToString};
-use std::vec::Vec;
-
 use alloc::alloc::Global;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use blaze_int::Int;
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sim::{Broke, Tape};
 
@@ -272,11 +272,11 @@ fn other_oid(oid: u32) -> u32 {
 }
 
 fn statement_id(k: usize) -> StatementId {
-    StatementId(k as u64)
+    StatementId(k.widen_to::<u64>())
 }
 
 fn query_id(k: usize, j: usize) -> QueryId {
-    QueryId((k * 16 + j) as u64)
+    QueryId((k * 16 + j).widen_to::<u64>())
 }
 
 /// A round of the plan: a statement's prepare, or its `j`th query.
@@ -389,7 +389,7 @@ impl<'p> Peer<'p> {
 
     fn on_message(&mut self, tag: u8, body: &[u8]) -> Result<(), Broke> {
         let bad =
-            |why: String| Broke::Oracle(format!("the client's {:?} message: {why}", tag as char));
+            |why: String| Broke::Oracle(format!("the client's {:?} message: {why}", char::from(tag)));
         let mut reader = Body(body);
         match (&self.stage, tag) {
             (PeerStage::Startup, 0) => {
@@ -571,7 +571,7 @@ impl<'p> Peer<'p> {
                     other => return Err(format!("a Sync of a round not sent whole ({other:?})")),
                 }
             }
-            (reading, _) => return Err(format!("{:?} while reading {reading:?}", tag as char)),
+            (reading, _) => return Err(format!("{:?} while reading {reading:?}", char::from(tag))),
         }
         Ok(())
     }
@@ -703,7 +703,12 @@ fn check_bind(reader: &mut Body<'_>, params: &[ParamType], values: &[Value]) -> 
     }
     for (index, (param, value)) in params.iter().zip(values).enumerate() {
         let len = reader.i32()?;
-        let body = if len < 0 { None } else { Some(reader.take(len as usize)?) };
+        let body = if len == -1 {
+            None
+        } else {
+            let len = usize::try_from(len).map_err(|_| format!("invalid bind length {len}"))?;
+            Some(reader.take(len)?)
+        };
         let decoded = match (*param, value, body) {
             (ParamType::Scalar(_) | ParamType::Array(_), Value::Of(Owned::Null), None) => continue,
             (ParamType::Scalar(storage), Value::Of(want), Some(body)) => {
@@ -789,7 +794,7 @@ fn planned_end(plan: &Plan, round: RoundOf) -> Option<(End, usize)> {
             let execution = planned.executions.get(j)?;
             let all = execution.rows.len();
             let changed = match planned.columns {
-                Some(_) => all as u64,
+                Some(_) => all.widen_to::<u64>(),
                 None => u64::from(execution.count),
             };
             Some(match execution.answer {
@@ -882,8 +887,10 @@ impl<'p> Run<'p> {
     }
 
     fn query_round(&self, id: QueryId) -> Result<RoundOf, Broke> {
-        let k = (id.0 / 16) as usize;
-        let j = (id.0 % 16) as usize;
+        let Ok(index) = usize::try_from(id.0) else {
+            return oracle(format!("an event of {id}, which was not asked"));
+        };
+        let (k, j) = (index / 16, index % 16);
         if k >= self.plan.statements.len() {
             return oracle(format!("an event of {id}, which was not asked"));
         }
@@ -958,7 +965,9 @@ impl<'p> Run<'p> {
                     self.seen.ready = true;
                 }
                 Said::Prepared(statement, end) => {
-                    let k = statement.0 as usize;
+                    let Ok(k) = usize::try_from(statement.0) else {
+                        return oracle(format!("an invalid statement id {statement}"));
+                    };
                     let Some(asked) = self.asked.get_mut(k) else {
                         return oracle(format!("an outcome of {statement}, which was not prepared"));
                     };
@@ -1209,7 +1218,7 @@ fn run(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
         password: PASSWORD,
         startup_deadline: plan.startup_deadline,
     };
-    let nonce: [u8; 18] = core::array::from_fn(|at| (at as u8).wrapping_mul(37));
+    let nonce: [u8; 18] = core::array::from_fn(|at| u8::try_from(at).unwrap().wrapping_mul(37));
     let mut connection = Connection::new(config, nonce, Global);
     if let Some(plant) = plant {
         connection.plant(plant);

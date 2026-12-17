@@ -2,14 +2,11 @@
 //! text of any kind refused without a panic, spans that slice the source, and each refusal by
 //! its own kind with a message that quotes the token.
 
-extern crate std;
-
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use blaze_own::testing::TestHeap;
-use std::boxed::Box;
-use std::string::String;
-use std::string::ToString;
-use std::vec::Vec;
-use std::{eprintln, format};
 
 use blaze_sim::{Broke, Config, Tape};
 
@@ -20,9 +17,10 @@ use crate::ast::{
 };
 use crate::desc::Storage;
 use crate::lex::keyword;
-use crate::parse::{MAX_DEPTH, STACK_MOST, SyntaxErrorKind, TEXT_MOST, parse, parse_query};
+use crate::parse::{MAX_DEPTH, SyntaxErrorKind, TEXT_MOST, parse, parse_query};
 use crate::print;
 use crate::same::same;
+#[cfg(target_thread_local)]
 use crate::tests::stack;
 
 // Generated trees. Every string is leaked so the tree can borrow it for `'static`; a test
@@ -150,11 +148,11 @@ fn expr_kind(tape: &Tape, depth: u32) -> Ex {
         }
         9 => {
             // 1 to 4 links of one level; operands of any kind, nested chains among them.
-            let ops = CHAIN_LEVELS[below(tape, 5) as usize];
+            let ops = *tape.one_of(&CHAIN_LEVELS, "chain level");
             let first = sub(tape, depth);
             let mut rest = Vec::new_in(TestHeap);
             for _ in 0..1 + below(tape, 4) {
-                let op = ops[below(tape, ops.len() as u32) as usize];
+                let op = *tape.one_of(ops, "chain operator");
                 rest.push(ChainLink { op, operand: expr(tape, depth + 1) });
             }
             ExprKind::Chain { first, rest }
@@ -188,9 +186,9 @@ fn expr_kind(tape: &Tape, depth: u32) -> Ex {
             let otherwise = if coin(tape) { Some(sub(tape, depth)) } else { None };
             ExprKind::Case { operand, arms, otherwise }
         }
-        16 => ExprKind::Cast { operand: sub(tape, depth), to: TYPES[below(tape, 5) as usize] },
+        16 => ExprKind::Cast { operand: sub(tape, depth), to: *tape.one_of(&TYPES, "cast type") },
         17 => {
-            let op = COMPARE[below(tape, 8) as usize];
+            let op = *tape.one_of(&COMPARE, "comparison");
             ExprKind::Compare { op, left: sub(tape, depth), right: sub(tape, depth) }
         }
         _ => {
@@ -321,7 +319,9 @@ struct Spans<'t> {
 
 impl Spans<'_> {
     fn slice(&mut self, span: Span, want: &str) {
-        let got = self.text.get(span.start as usize..span.end as usize);
+        let start = usize::try_from(span.start).unwrap();
+        let end = usize::try_from(span.end).unwrap();
+        let got = self.text.get(start..end);
         if got != Some(want) {
             self.wrong.push(format!("{want:?}: span {span:?} slices {got:?}"));
         }
@@ -453,7 +453,7 @@ impl Spans<'_> {
     }
 
     fn statement(&mut self, statement: &Statement<'_, TestHeap>) {
-        let whole = Span { start: 0, end: self.text.len() as u32 };
+        let whole = Span { start: 0, end: u32::try_from(self.text.len()).unwrap() };
         match statement {
             Statement::Select(select) => {
                 self.result_columns(&select.columns, whole);
@@ -1022,7 +1022,7 @@ fn text_over_text_most_is_refused() {
 /// parentheses inside chains, prefix runs, `-(` (two calls of the parser's recursion per
 /// level, its worst case) and `case` inside `case`.
 fn texts_at_the_bound() -> [String; 5] {
-    let depth = MAX_DEPTH as usize - 1;
+    let depth = usize::try_from(MAX_DEPTH).unwrap() - 1;
     let mut cases = String::from("1");
     let mut sums = String::from("1");
     for _ in 0..depth {
@@ -1050,78 +1050,30 @@ fn a_tree_as_deep_as_the_bound_round_trips() {
     }
 }
 
-/// What the stack table measures: a name, the text, and the levels of its tree (for bytes
-/// per level). The texts at the bound, then the long chains, whose bytes show that a chain's
-/// length costs no stack.
-fn measured_texts() -> Vec<(&'static str, String, usize)> {
-    let at_the_bound = ["nested-sums", "negations", "nots", "neg-parens", "cases"];
-    let depth = MAX_DEPTH as usize;
-    let mut texts: Vec<(&'static str, String, usize)> = at_the_bound
-        .into_iter()
-        .zip(texts_at_the_bound())
-        .map(|(name, text)| (name, text, depth))
-        .collect();
-    let [ands, sums] = long_chains();
-    // `a = 1 and ..` is a chain over comparisons over leaves: 3 levels; `1 + ..` is 2.
-    texts.push(("long-and", ands, 3));
-    texts.push(("long-sum", sums, 2));
-    texts
-}
-
-/// The invariant: parsing, printing, reparsing and comparing ([`same`]) each statement at
-/// [`MAX_DEPTH`], and each long chain, use at most [`STACK_MOST`] bytes of stack, as the
-/// probe in `tests::stack` measures from the recursive functions' `touch` calls. It runs on
-/// a 32 MiB thread so a wrong bound fails this test, naming each phase over it, instead of
-/// aborting the process. Prints `name phase bytes bytes_per_level` per measurement. Dropping
-/// a tree is not measured by the probe (drop glue calls no `touch`); the drops run on the
-/// same big thread, so they are exercised but not bounded here.
+#[cfg(target_thread_local)]
+/// Parsing, printing, reparsing and comparing each statement at [`MAX_DEPTH`] and each
+/// long chain must fit [`crate::parse::STACK_MOST`]. Drop glue does not call the probe.
 #[test]
 fn a_tree_at_the_bound_uses_at_most_stack_most() {
-    let worker = std::thread::Builder::new()
-        .name(String::from("stack-measure"))
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| -> Result<Vec<String>, String> {
-            let mut over = Vec::new();
-            for (name, text, levels) in measured_texts() {
-                let mut record = |phase: &str, bytes: usize| {
-                    let per_level = bytes / levels;
-                    eprintln!("{name} {phase} {bytes} {per_level}");
-                    if bytes > STACK_MOST {
-                        over.push(format!("{name} {phase}: {bytes} bytes, over {STACK_MOST}"));
-                    }
-                };
-                let (tree, bytes) = stack::used(|| parse(&text, TestHeap));
-                record("parse", bytes);
-                let Ok(tree) = tree else {
-                    return Err(format!("{name}: the text did not parse"));
-                };
-                let mut printed = String::new();
-                let (done, bytes) = stack::used(|| print::print(&tree, &mut printed));
-                record("print", bytes);
-                if done.is_err() {
-                    return Err(format!("{name}: the tree did not print"));
-                }
-                let (back, bytes) = stack::used(|| parse(&printed, TestHeap));
-                record("reparse", bytes);
-                let Ok(back) = back else {
-                    return Err(format!("{name}: the printed text did not parse"));
-                };
-                let (equal, bytes) = stack::used(|| same(&back, &tree));
-                record("same", bytes);
-                if !equal {
-                    return Err(format!("{name}: the printed text reads back as another tree"));
-                }
-                drop(back);
-                drop(tree);
-            }
-            Ok(over)
-        })
-        .unwrap_or_else(|error| panic!("the measuring thread did not start: {error}"));
-    match worker.join() {
-        Ok(Ok(over)) => assert!(over.is_empty(), "over STACK_MOST: {}", over.join("; ")),
-        Ok(Err(why)) => panic!("{why}"),
-        Err(_) => panic!("the measuring thread panicked"),
+    let nested = ["nested-sums", "negations", "nots", "neg-parens", "cases"]
+        .into_iter()
+        .zip(texts_at_the_bound());
+    let flat = ["long-and", "long-sum"].into_iter().zip(long_chains());
+    let mut failures = Vec::new();
+    for (name, text) in nested.chain(flat) {
+        let tree = stack::measure(&mut failures, name, "parse", || parse(&text, TestHeap))
+            .unwrap_or_else(|error| panic!("{name}: the text did not parse: {error}"));
+        let mut printed = String::new();
+        stack::measure(&mut failures, name, "print", || print::print(&tree, &mut printed))
+            .unwrap_or_else(|error| panic!("{name}: the tree did not print: {error}"));
+        let back = stack::measure(&mut failures, name, "reparse", || parse(&printed, TestHeap))
+            .unwrap_or_else(|error| panic!("{name}: the printed text did not parse: {error}"));
+        assert!(
+            stack::measure(&mut failures, name, "same", || same(&back, &tree)),
+            "{name}: the printed text reads back as another tree"
+        );
     }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
 
 #[test]

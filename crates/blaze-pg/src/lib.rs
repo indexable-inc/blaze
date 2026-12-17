@@ -89,9 +89,6 @@
 
 extern crate alloc;
 
-#[cfg(test)]
-extern crate std;
-
 pub mod codec;
 mod conn;
 pub mod error;

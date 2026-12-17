@@ -1,5 +1,6 @@
 {
   "crate": "blaze-sqlite",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -75,6 +76,15 @@
       "lane": "H410",
       "summary": "Text::push_str now returns Result<(), TryReserveError>. Propagate failures through fmt::Write and Connection::create, and reserve the full NUL-terminated buffer fallibly before copying bytes. Error::Buffer retains the reservation failure and operation for direct appends and C buffers.",
       "files": ["crates/blaze-sqlite/src/lib.rs"]
+    },
+    {
+      "lane": "H447",
+      "summary": "Replaced test casts with blaze_int::idx and checked placeholder numbers. Static #4279 review found both Connection::create appends and fmt::Write handle Text::push_str failures. No external SQLite callers found. Edition blockers are the external libsqlite3-sys C dependency, std in production and tests, and impl Deref for Text. The FFI retains its unsafe opt-in.",
+      "files": [
+        "crates/blaze-sqlite/src/tests/driver.rs",
+        "crates/blaze-sqlite/src/tests/injection.rs",
+        "crates/blaze-sqlite/src/tests/refine.rs"
+      ]
     }
   ],
   "open": [],

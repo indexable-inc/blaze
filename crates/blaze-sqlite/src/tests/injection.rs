@@ -10,6 +10,7 @@
 
 use std::alloc::Global;
 
+use blaze_int::idx;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_sql::desc::{Param, Slot, Storage, ValueRef};
 use blaze_sql::schema::{Column, Schema, Table};
@@ -183,7 +184,7 @@ fn bind_named(
                 "{text}: placeholder {k} is {slot:?}, and the statement has no list"
             ));
         };
-        let Some(param) = params.get(param as usize) else {
+        let Some(param) = params.get(idx(param)) else {
             return Err(format!(
                 "{text}: placeholder {k} binds parameter {param}, past the description's"
             ));

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-pg",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -94,6 +95,15 @@
         "crates/blaze-pg/src/scram.rs",
         "crates/blaze-pg/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H447",
+      "summary": "Removed test-only std, switched the wire fixtures and simulator to alloc and replaced 20 casts with checked or lossless conversions. The Bind oracle accepts only -1 for NULL.",
+      "files": [
+        "crates/blaze-pg/src/lib.rs",
+        "crates/blaze-pg/src/tests.rs",
+        "crates/blaze-pg/src/tests/sim.rs"
+      ]
     }
   ],
   "open": [],
@@ -103,6 +113,7 @@
     "notes": "Independent sans-IO PostgreSQL wire protocol core aligned with blaze-sql contracts; single-crate and cross-crate tuple audits complete (#3909, #3935)."
   },
   "conclusions": [
+    "H447 static review of #4279 found no external Rust callers or remaining put_bare calls. The connection and tests handle the fallible client_first result and the new capacity errors. No builds or tests ran.",
     "Scalar and array OIDs, big-endian widths, -1 NULL framing, array flags, parameter count and type validation, failed-bind rollback, statement generations, and failed-query deadlines verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
     "Binary text decoding rejects embedded NUL bytes with their exact offset for both scalar text and array elements (#3935).",
     "Wave-3 H188 audit hardened wire pre-allocation, bounded event buffering, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",

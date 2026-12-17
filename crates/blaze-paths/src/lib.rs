@@ -14,7 +14,6 @@
 #![deny(blaze::std_use)]
 
 use core::fmt;
-use core::ops::Deref;
 
 /// Maximum byte length of a compile-time [`ConstPath`].
 pub const MAX_LEN: usize = 96;
@@ -234,14 +233,6 @@ const fn validate_relative_bytes(bytes: &[u8]) -> Result<(), ConstPathError> {
         rest = tail;
     }
     Ok(())
-}
-
-impl Deref for ConstPath {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
 }
 
 impl AsRef<str> for ConstPath {

@@ -3,16 +3,18 @@
 //! trips with their planted-bug controls; and the reader's caps, each drawn and reached.
 
 use core::fmt;
-use std::{format, string::String as StdString, string::ToString, vec::Vec as StdVec};
+use core::iter::repeat_n;
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, DropWith, LinearGuard, String, cap};
+use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, String, Vec, cap, format_in};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
     BytesAs, Duplicates, Error, Event, Expected, JsonPlant, KeyOrder, Limits, Reader, StreamError, StreamWhat, Style,
     Unwritable, What, WriteOptions, Writer, line_col, read_in, to_string_in, to_string_planted,
 };
+
+type TestString = String<Alloc<'static>>;
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
@@ -53,12 +55,12 @@ fn typed_shortcuts_read_strictly_and_write() {
 
     let unknown = read(br#"{"suite": "u", "timeout": 1, "timout": 2}"#);
     let Err(FromJsonError::Shape(error)) = unknown else { panic!("an unknown field is refused") };
-    assert!(error.to_string().contains("unknown field \"timout\""), "{error}");
+    assert!(format_in!(heap(), "{error}").contains("unknown field \"timout\""), "{error}");
     let syntax = read(b"{\"suite\": ");
     assert!(matches!(syntax, Err(FromJsonError::Syntax(Error { at: 10, .. }))));
     let kind = read(br#"{"suite": "u", "timeout": "30"}"#);
     let Err(FromJsonError::Shape(error)) = kind else { panic!("text is no integer") };
-    assert_eq!(error.to_string(), "timeout: expected integer, found text");
+    assert_eq!(format_in!(heap(), "{error}"), "timeout: expected integer, found text");
 }
 
 fn read(text: &str) -> V {
@@ -70,21 +72,21 @@ fn read(text: &str) -> V {
 
 fn refused(text: &[u8]) -> Error {
     match read_in(text, Limits::SHIPPED, heap()) {
-        Ok(value) => panic!("{:?} read as {value:?}", StdString::from_utf8_lossy(text)),
+        Ok(value) => panic!("{text:?} read as {value:?}"),
         Err(error) => error,
     }
 }
 
-fn compact(value: &V) -> StdString {
-    to_string_in(value, WriteOptions::COMPACT, heap()).unwrap().as_str().to_string()
+fn compact(value: &V) -> TestString {
+    to_string_in(value, WriteOptions::COMPACT, heap()).unwrap()
 }
 
 #[test]
 fn values_read_as_written() {
     let v = read(r#" {"a": [1, -2, 2.5, "x", true, false, null], "b": {}, "c": []} "#);
     assert_eq!(v, value!(in heap(); {"a": [1, -2, 2.5, "x", true, false, null], "b": {}, "c": []}));
-    let keys: StdVec<&str> = v.as_map().unwrap().iter().map(|(k, _)| k).collect();
-    assert_eq!(keys, ["a", "b", "c"], "the text's order");
+    let keys = v.as_map().unwrap().iter().map(|(k, _)| k).collect_in(heap());
+    assert_eq!(keys.as_slice(), ["a", "b", "c"], "the text's order");
     assert_eq!(read("0"), V::Int(Int::from_u64(0)));
     assert_eq!(read("-0.0").as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
     assert_eq!(read("1E+2").as_f64(), Some(100.0));
@@ -96,12 +98,13 @@ fn big_numbers_are_exact_or_refused() {
     assert_eq!(read("18446744073709551615").as_u64(), Some(u64::MAX));
     assert_eq!(read("-9223372036854775808").as_i64(), Some(i64::MIN));
     assert_eq!(compact(&V::Int(Int::from_i64(i64::MIN))), "-9223372036854775808");
-    assert_eq!(refused(i128::MIN.to_string().as_bytes()).what, What::IntegerOutOfRange);
+    assert_eq!(refused(format_in!(heap(), "{}", i128::MIN).as_bytes()).what, What::IntegerOutOfRange);
     assert_eq!(refused(b"18446744073709551616"), Error { at: 0, what: What::IntegerOutOfRange });
     assert_eq!(refused(b"[-9223372036854775809]"), Error { at: 1, what: What::IntegerOutOfRange });
     assert_eq!(refused(b"1e400"), Error { at: 0, what: What::FloatOutOfRange });
     assert_eq!(read("9007199254740993").as_u64(), Some(9007199254740993), "never through a float");
-    let long = format!("1{}", "0".repeat(100));
+    let mut long = String::from_str_in("1", heap());
+    long.extend(repeat_n('0', 100));
     assert_eq!(refused(long.as_bytes()).what, What::NumberTooLong { most: 100 });
 }
 
@@ -203,23 +206,21 @@ fn what_rfc_8259_leaves_out_is_refused() {
 
 #[test]
 fn nesting_is_bounded() {
-    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let deep = |n: usize| {
+        let mut text = String::new_in(heap());
+        text.extend(repeat_n('[', n));
+        text.extend(repeat_n(']', n));
+        text
+    };
     assert!(read_in(deep(128).as_bytes(), Limits::SHIPPED, heap()).is_ok());
     assert_eq!(refused(deep(129).as_bytes()), Error { at: 128, what: What::TooDeep { most: 128 } });
     let small = Limits { most_bytes: 3, ..Limits::SHIPPED };
     assert_eq!(read_in(b"[1] ", small, heap()).unwrap_err().what, What::TooLarge { len: 4, most: 3 });
 }
 
-/// `body` on a thread with a 64 KiB stack, where a recursion on depth overflows long before a
-/// million levels. The allocator handle is not `Send`, so `body` takes its own from `heap()`.
-fn small_stack(body: impl FnOnce() + Send + 'static) {
-    let thread = std::thread::Builder::new().stack_size(64 << 10).spawn(body).unwrap();
-    thread.join().unwrap();
-}
-
 /// `n` levels, lists and maps by turns, around a `0`.
-fn nested_text(n: usize) -> StdString {
-    let mut text = StdString::new();
+fn nested_text(n: usize) -> TestString {
+    let mut text = String::new_in(heap());
     for i in 0..n {
         text.push_str(if i % 2 == 0 { "[" } else { "{\"k\":" });
     }
@@ -231,32 +232,32 @@ fn nested_text(n: usize) -> StdString {
 }
 
 #[test]
-fn deep_nesting_reads_writes_and_drops_in_a_small_stack() {
+fn deep_nesting_reads_writes_and_drops_at_one_million_levels() {
     for (n, limits) in [(128, Limits::SHIPPED), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::SHIPPED })] {
-        small_stack(move || {
-            let alloc = heap();
-            let text = nested_text(n);
-            let value = read_in(text.as_bytes(), limits, alloc).unwrap();
-            let written = to_string_in(&value, WriteOptions::COMPACT, alloc).unwrap();
-            assert_eq!(written.as_str(), text, "write(read(text)) is the text");
-            // Pretty text indents each level, so it is quadratic in the depth: the default only.
-            let options = if n <= 128 { WriteOptions::PRETTY } else { WriteOptions::COMPACT };
-            let pretty = to_string_in(&value, options, alloc).unwrap();
-            // Compared as text: `==` on values recurses, the one walk here that may.
-            let again = read_in(pretty.as_bytes(), limits, alloc).unwrap().copy_in(alloc);
-            assert_eq!(to_string_in(&again, WriteOptions::COMPACT, alloc).unwrap().as_str(), text);
-            let mut out = String::new_in(alloc);
-            let mut writer = Writer::new_in(&mut out, alloc);
-            let mut reader = Reader::new_in(text.as_bytes(), limits, alloc).unwrap();
-            while let Some(item) = reader.next().unwrap() {
-                writer.event(&item.event).unwrap();
-            }
-            writer.finish().unwrap();
-            assert_eq!(out.as_str(), text, "the event writer at the same depth");
-            let past = nested_text(n + 1);
-            assert_eq!(read_in(past.as_bytes(), limits, alloc).unwrap_err().what, What::TooDeep { most: n });
-            drop(value);
-        });
+        let alloc = heap();
+        let text = nested_text(n);
+        let value = read_in(text.as_bytes(), limits, alloc).unwrap();
+        let written = to_string_in(&value, WriteOptions::COMPACT, alloc).unwrap();
+        assert_eq!(written.as_str(), text.as_str(), "write(read(text)) is the text");
+        // Indentation is quadratic at depth. Reuse the compact output for the deep case.
+        let input = if n <= 128 { to_string_in(&value, WriteOptions::PRETTY, alloc).unwrap() } else { written };
+        drop(value);
+        // Compared as text: `==` on values recurses, the one walk here that may.
+        let again = read_in(input.as_bytes(), limits, alloc).unwrap().copy_in(alloc);
+        assert_eq!(to_string_in(&again, WriteOptions::COMPACT, alloc).unwrap().as_str(), text.as_str());
+        drop(again);
+        let mut out = String::new_in(alloc);
+        let mut writer = Writer::new_in(&mut out, alloc);
+        let mut reader = Reader::new_in(text.as_bytes(), limits, alloc).unwrap();
+        while let Some(item) = reader.next().unwrap() {
+            writer.event(&item.event).unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(out.as_str(), text.as_str(), "the event writer at the same depth");
+        let past = nested_text(n + 1);
+        // Avoid recursively formatting a million-level value if the depth check regresses.
+        let error = read_in(past.as_bytes(), limits, alloc).map(drop).unwrap_err();
+        assert_eq!(error.what, What::TooDeep { most: n });
     }
 }
 
@@ -267,7 +268,7 @@ fn errors_carry_line_and_column() {
     assert_eq!(error.line_col(text.as_bytes()), (3, 3));
     assert_eq!(line_col(b"ab\ncd", 4), (2, 2));
     assert_eq!(line_col("é\nx".as_bytes(), 2), (1, 2), "columns count characters");
-    assert!(error.to_string().contains("byte"), "{error}");
+    assert!(format_in!(heap(), "{error}").contains("byte"), "{error}");
 }
 
 #[test]
@@ -313,11 +314,15 @@ fn custom_base64_symbols_cannot_break_json_strings() {
         ..WriteOptions::COMPACT
     };
     let text = to_string_in(&value, options(&SPECIAL), heap()).unwrap();
-    let decoded = format!("\"\\\n{}==", "\"".repeat(63));
-    assert_eq!(read(text.as_str()), V::Text(String::from_str_in(&decoded, heap())));
+    let mut decoded = String::from_str_in("\"\\\n", heap());
+    decoded.extend(repeat_n('"', 63));
+    decoded.push_str("==");
+    assert_eq!(read(text.as_str()), V::Text(decoded));
     let text = to_string_in(&value, options(&NUL), heap()).unwrap();
-    let decoded = format!("\0BC{}==", "\0".repeat(63));
-    assert_eq!(read(text.as_str()), V::Text(String::from_str_in(&decoded, heap())));
+    let mut decoded = String::from_str_in("\0BC", heap());
+    decoded.extend(repeat_n('\0', 63));
+    decoded.push_str("==");
+    assert_eq!(read(text.as_str()), V::Text(decoded));
 }
 
 #[test]
@@ -339,7 +344,7 @@ fn what_json_cannot_say_is_refused_by_path() {
     assert_eq!(to_string_in(&v, base64, heap()).unwrap().as_str(), r#"{"a":[0,"aGk="]}"#);
     let nan = value!(in heap(); {"x y": f64::NAN});
     let error = to_string_in(&nan, WriteOptions::COMPACT, heap()).unwrap_err();
-    assert_eq!(error.to_string(), r#""x y": NaN has no JSON form"#);
+    assert_eq!(format_in!(heap(), "{error}"), r#""x y": NaN has no JSON form"#);
     for x in [f64::INFINITY, f64::NEG_INFINITY] {
         let error = to_string_in(&V::Float(x), WriteOptions::COMPACT, heap()).unwrap_err();
         assert_eq!(error.what, Unwritable::NonFinite(x));
@@ -350,17 +355,17 @@ fn what_json_cannot_say_is_refused_by_path() {
 fn the_reader_streams_events() {
     let text = br#"{"a": [1, "x\n"], "b": "y"}"#;
     let mut reader = Reader::new_in(text, Limits::SHIPPED, heap()).unwrap();
-    let mut seen = StdVec::new();
+    let mut seen = Vec::new_in(heap());
     while let Some(item) = reader.next().unwrap() {
         let shown = match item.event {
-            Event::Key(k) | Event::Text(k) => format!("{}:{}{}", item.at, k.raw(), if k.as_plain().is_some() { "" } else { "*" }),
+            Event::Key(k) | Event::Text(k) => format_in!(heap(), "{}:{}{}", item.at, k.raw(), if k.as_plain().is_some() { "" } else { "*" }),
             Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) |
-            Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => format!("{}:{:?}", item.at, item.event),
+            Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => format_in!(heap(), "{}:{:?}", item.at, item.event),
         };
         seen.push(shown);
     }
     assert_eq!(
-        seen,
+        seen.as_slice(),
         ["0:StartMap", "1:a", "6:StartList", "7:Int(Int(NonNegative(1)))", "10:x\\n*", "15:EndList", "18:b", "23:y", "26:EndMap"]
     );
 }
@@ -410,12 +415,12 @@ fn draw_value(tape: &Tape, depth: u32) -> V {
 }
 
 /// `value` as JSON in `options`, through the planted writer.
-fn written(value: &V, options: WriteOptions, plant: impl Planted<JsonPlant>) -> Result<StdString, Broken<TripBroken>> {
+fn written(value: &V, options: WriteOptions, plant: impl Planted<JsonPlant>) -> Result<TestString, Broken<TripBroken>> {
     let a = heap();
     let out = with alloc = a { to_string_planted(value, options, plant) }
-        .map_err(|e| Broken::Harness(e.to_string()))?;
+        .map_err(|e| Broken::Harness(format_in!(heap(), "{e}").as_str().into()))?;
     let out = LinearGuard::new(out, |s: cap::String| s.drop_with(a));
-    Ok(out.as_str().to_string())
+    Ok(String::from_str_in(out.as_str(), heap()))
 }
 
 /// read(write(v)) == v in both styles, and the events copied through the writer give the
@@ -427,22 +432,22 @@ fn round_trip(tape: &Tape, plant: impl Planted<JsonPlant> + Copy) -> Result<(), 
         match read_in(text.as_bytes(), Limits::SHIPPED, heap()) {
             Ok(back) if back == v => {}
             Ok(back) => {
-                return Err(Broken::Oracle(TripBroken::Differs { value: format!("{v:?}"), back: format!("{back:?}") }));
+                return Err(Broken::Oracle(TripBroken::Differs { value: format_in!(heap(), "{v:?}"), back: format_in!(heap(), "{back:?}") }));
             }
-            Err(error) => return Err(Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), text, error })),
+            Err(error) => return Err(Broken::Oracle(TripBroken::Unread { value: format_in!(heap(), "{v:?}"), text, error })),
         }
     }
     let text = written(&v, WriteOptions::COMPACT, plant)?;
     let mut out = String::new_in(heap());
     let mut writer = Writer::new_in(&mut out, heap());
     let mut reader =
-        Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()).map_err(|e| Broken::Harness(e.to_string()))?;
+        Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()).map_err(|e| Broken::Harness(format_in!(heap(), "{e}").as_str().into()))?;
     while let Some(item) = reader.next().map_err(|error| Broken::Oracle(TripBroken::Reader { error }))? {
         writer.event(&item.event).map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
     }
     writer.finish().map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
     if out.as_str() != text.as_str() {
-        return Err(Broken::Oracle(TripBroken::Events { events: out.as_str().to_string(), text }));
+        return Err(Broken::Oracle(TripBroken::Events { events: out, text }));
     }
     Ok(())
 }
@@ -451,15 +456,15 @@ fn round_trip(tape: &Tape, plant: impl Planted<JsonPlant> + Copy) -> Result<(), 
 #[derive(Clone, PartialEq, Debug)]
 enum TripBroken {
     /// The text written for a value was refused by the reader.
-    Unread { value: StdString, text: StdString, error: Error },
+    Unread { value: TestString, text: TestString, error: Error },
     /// The value read back is not the one written.
-    Differs { value: StdString, back: StdString },
+    Differs { value: TestString, back: TestString },
     /// The event reader refused text `read_in` took.
     Reader { error: Error },
     /// The event writer refused the reader's events.
     Writer { error: StreamError },
     /// The reader's events through the writer gave other text.
-    Events { events: StdString, text: StdString },
+    Events { events: TestString, text: TestString },
 }
 
 impl fmt::Display for TripBroken {
@@ -546,7 +551,7 @@ enum CapBroken {
     /// Refused as a number too long when none is past `most_number_len`.
     NumberUnder { longest: usize, most: usize },
     /// Read although past a cap, or refused for another reason within all three.
-    Wrong { len: usize, depth: usize, longest: usize, limits: Limits, got: StdString },
+    Wrong { len: usize, depth: usize, longest: usize, limits: Limits, got: TestString },
 }
 
 impl fmt::Display for CapBroken {
@@ -588,7 +593,7 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
     let v = draw_value(tape, 3);
     let text = compact(&v);
     let (len, depth, longest) = (text.len(), depth_of(&v), longest_number(&v));
-    let wrong = |got: StdString| Broken::Oracle(CapBroken::Wrong { len, depth, longest, limits, got });
+    let wrong = |got: TestString| Broken::Oracle(CapBroken::Wrong { len, depth, longest, limits, got });
     match read_in(text.as_bytes(), limits, heap()) {
         Err(Error { what: What::TooLarge { .. }, .. }) => {
             tape.reach(CapPoint::TooLarge);
@@ -611,9 +616,9 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
                 false => Err(Broken::Oracle(CapBroken::NumberUnder { longest, most: limits.most_number_len })),
             }
         }
-        Err(error) => Err(wrong(error.to_string())),
+        Err(error) => Err(wrong(format_in!(heap(), "{error}"))),
         Ok(_) if len > limits.most_bytes || depth > limits.most_depth || longest > limits.most_number_len => {
-            Err(wrong(StdString::from("read")))
+            Err(wrong(String::from_str_in("read", heap())))
         }
         Ok(_) => Ok(()),
     }

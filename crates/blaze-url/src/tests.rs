@@ -4,7 +4,10 @@
 //! - [`HostPort::parse`] of `host:port` is [`HostPort::new`] of the host and the port: the
 //!   same name, or the same refusal; and a name prints as what parses back to it.
 
-use std::{format, string::String};
+use alloc::{
+    format,
+    string::{String, ToString},
+};
 
 use blaze_sim::{Config, Tape};
 
@@ -27,7 +30,7 @@ fn parse_of_host_and_port_is_new_of_them() {
         let parsed = HostPort::parse(&joined).map_err(|error| error.why);
         assert_eq!(new, parsed, "HostPort::new({host:?}, {port}) and HostPort::parse({joined:?})");
         if let Ok(name) = new {
-            assert_eq!(HostPort::parse(&std::string::ToString::to_string(&name)).as_ref(), Ok(&name), "{name} prints as it parses");
+            assert_eq!(HostPort::parse(&name.to_string()).as_ref(), Ok(&name), "{name} prints as it parses");
         }
     });
 }

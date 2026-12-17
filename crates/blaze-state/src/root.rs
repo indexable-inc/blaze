@@ -45,7 +45,8 @@ mod snapshot_tests {
         let h = heap();
         let alloc = h.alloc();
         let schema = Sample::schema_desc(alloc).expect("schema");
-        let default = schema.fields[0].default.as_ref().expect("default");
+        let field = schema.fields().first().expect("sample field");
+        let default = field.default.as_ref().expect("default");
         assert!(matches!(default, Value::Float(x) if *x == f64::from(0.1_f32)));
     }
 

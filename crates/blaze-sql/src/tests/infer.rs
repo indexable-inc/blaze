@@ -1,14 +1,12 @@
 //! Inference's typing rules, one test per rule (the accepted form with its exact description,
 //! the refused form with its error), and rendering's exact text and slots for both engines.
 
-extern crate std;
-
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use blaze_own::testing::TestHeap;
 use core::any::TypeId;
-use std::format;
-use std::string::String;
-use std::vec;
-use std::vec::Vec;
 
 use blaze_sim::{Config, Tape};
 
@@ -1276,7 +1274,7 @@ fn numbered_in_order(text: &[u8], slots: &[Slot], backend: Backend) -> bool {
         }
         at += 1 + digits.len();
     }
-    if next - 1 != slots.len() as u64 {
+    if u64::try_from(slots.len()) != Ok(next - 1) {
         return false;
     }
     (0..8).all(|param| {
@@ -1287,7 +1285,7 @@ fn numbered_in_order(text: &[u8], slots: &[Slot], backend: Backend) -> bool {
                 Slot::ListItem { .. } | Slot::Scalar { .. } | Slot::Array { .. } => None,
             })
             .collect();
-        indices.iter().copied().eq(0..indices.len() as u32)
+        indices.iter().enumerate().all(|(i, &index)| u32::try_from(i) == Ok(index))
     })
 }
 
@@ -1319,7 +1317,10 @@ fn numbered_in_order_for_any_lists(tape: &Tape) {
             .count()
     };
     match backend {
-        Backend::Sqlite => assert_eq!((items(0), items(2)), (a as usize, b as usize)),
+        Backend::Sqlite => {
+            assert_eq!(u32::try_from(items(0)), Ok(a));
+            assert_eq!(u32::try_from(items(2)), Ok(b));
+        }
         Backend::Postgres => assert_eq!(out.slots.len(), 3),
     }
 }
@@ -1341,6 +1342,7 @@ fn the_oracle_catches_a_skipped_placeholder() {
 // Stack.
 
 /// How many operands the long chains of [`statements_at_the_bound`] have.
+#[cfg(target_thread_local)]
 const LONG_CHAIN: usize = 20_000;
 
 /// Statements whose one expression is exactly [`crate::parse::MAX_DEPTH`] deep, each typing,
@@ -1348,9 +1350,10 @@ const LONG_CHAIN: usize = 20_000;
 /// chain), nested parentheses around `-`, a `not` run over a boolean column, and `case` inside
 /// `case`. Then two flat chains of [`LONG_CHAIN`] operands, 2 deep however long: `long-and`
 /// (comparisons `and`-ed in a `where`) and `long-sum` (additions over an integer column), so
-/// the table shows a chain's length costs no stack.
+/// the stack budget also covers long flat chains.
+#[cfg(target_thread_local)]
 fn statements_at_the_bound() -> [(&'static str, String); 6] {
-    let depth = crate::parse::MAX_DEPTH as usize - 1;
+    let depth = usize::try_from(crate::parse::MAX_DEPTH).unwrap() - 1;
     let mut cases = String::from("active");
     let mut sums = String::from("age");
     for _ in 0..depth {
@@ -1376,48 +1379,25 @@ fn statements_at_the_bound() -> [(&'static str, String); 6] {
     ]
 }
 
+#[cfg(target_thread_local)]
 /// The invariant: checking (parse and inference) and rendering for each engine a statement at
 /// [`crate::parse::MAX_DEPTH`] each use at most [`crate::parse::STACK_MOST`] bytes of stack, as
-/// `tests::stack` measures from the recursive functions' `touch` calls. It runs on a 32 MiB
-/// thread so a wrong bound fails this test, naming each measurement over it, instead of
-/// aborting the process. Prints `name phase bytes bytes_per_level` per measurement.
+/// measured on the current test thread.
 #[test]
 fn inferring_and_rendering_at_the_bound_use_at_most_the_stack_bound() {
-    use crate::parse::{MAX_DEPTH, STACK_MOST};
     use crate::tests::stack;
-    let worker = std::thread::Builder::new()
-        .name(String::from("stack-measure-infer"))
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| -> Result<Vec<String>, String> {
-            let mut over = Vec::new();
-            let mut record = |name: &str, phase: &str, bytes: usize| {
-                let per_level = bytes / MAX_DEPTH as usize;
-                std::eprintln!("{name} {phase} {bytes} {per_level}");
-                if bytes > STACK_MOST {
-                    over.push(format!("{name} {phase}: {bytes} bytes, over {STACK_MOST}"));
-                }
-            };
-            for (name, text) in statements_at_the_bound() {
-                let (checked, bytes) = stack::used(|| crate::check(&SCHEMA, &text, TestHeap));
-                record(name, "check", bytes);
-                let checked =
-                    checked.map_err(|error| format!("{name}: `{text}` did not check: {error}"))?;
-                for (backend, phase) in
-                    [(Backend::Sqlite, "render-sqlite"), (Backend::Postgres, "render-postgres")]
-                {
-                    let (out, bytes) = stack::used(|| render(&checked, backend, &[], TestHeap));
-                    record(name, phase, bytes);
-                    out.map_err(|error| {
-                        format!("{name}: `{text}` did not render for {backend:?}: {error}")
-                    })?;
-                }
-            }
-            Ok(over)
+    let mut failures = Vec::new();
+    for (name, text) in statements_at_the_bound() {
+        let checked = stack::measure(&mut failures, name, "check", || {
+            crate::check(&SCHEMA, &text, TestHeap)
         })
-        .unwrap_or_else(|error| panic!("the measuring thread did not start: {error}"));
-    match worker.join() {
-        Ok(Ok(over)) => assert!(over.is_empty(), "over STACK_MOST: {}", over.join("; ")),
-        Ok(Err(why)) => panic!("{why}"),
-        Err(_) => panic!("the measuring thread panicked"),
+        .unwrap_or_else(|error| panic!("{name}: `{text}` did not check: {error}"));
+        for (backend, phase) in
+            [(Backend::Sqlite, "render-sqlite"), (Backend::Postgres, "render-postgres")]
+        {
+            stack::measure(&mut failures, name, phase, || render(&checked, backend, &[], TestHeap))
+                .unwrap_or_else(|error| panic!("{name}: did not render for {backend:?}: {error}"));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
 }
