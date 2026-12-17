@@ -107,7 +107,7 @@ fn a_wrong_count_of_own_arguments_is_e0107() {
         let u16_ = b.ty(PNode::Uint(UintTy::U16));
         let u8_ = b.ty(PNode::Uint(UintTy::U8));
         let own = [u16_, u8_];
-        let ty = out_of(&mut b, tr, s, &own[..got as usize]);
+        let ty = out_of(&mut b, tr, s, &own[..blaze_own::blaze_int::idx(got)]);
         let (_, root) = body(&mut b, ty);
         let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
         let mut counts = c.diags.iter().filter(|d| d.code == DiagCode::GenericArgCount).map(|d| d.because);

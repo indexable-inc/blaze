@@ -416,10 +416,10 @@ fn supertrait_overflow_returns_limit_supertraits() {
     let fn_out = fx.proj(fn_once, &[p0, empty_tup], "Output", u32_);
     // Build a chain of 66 traits: T65 -> T64 -> ... -> T0 -> Fn() -> u32.
     let mut prev = fx.tr("Chain0", 1, [fn_bound, fn_out].into(), &[]);
-    for i in 1..66u32 {
+    for i in 1..66u8 {
         let mut buf = *b"Chain00";
-        buf[5] = b'0' + (i / 10) as u8;
-        buf[6] = b'0' + (i % 10) as u8;
+        buf[5] = b'0' + i / 10;
+        buf[6] = b'0' + i % 10;
         let name = core::str::from_utf8(&buf).expect("ascii");
         let b = fx.bound(prev, &[p0]);
         prev = fx.tr(name, 1, [b].into(), &[]);

@@ -1383,11 +1383,9 @@ fn language_copy(v: TyView) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::format;
-    use std::string::String;
-    use std::vec::Vec;
+    use core::fmt::Write;
 
-    use blaze_own::Alloc;
+    use blaze_own::{FixedString, FixedVec};
 
     use crate::body::{Expr, IntSuffix};
     use crate::diag::DiagCode;
@@ -1408,59 +1406,60 @@ mod tests {
     #[test]
     fn large_struct_literal_200_fields_fru_and_accesses_are_exact_and_deterministic() {
         const N: usize = 200;
-        let names: Vec<String> = (0..N).map(|i| format!("f{i}")).collect();
+        let names: [_; N] = core::array::from_fn(|i| {
+            let mut name = FixedString::<4>::new();
+            write!(name, "f{i}").expect("field name");
+            name
+        });
         let mut fx = Fx::new();
         let u8_ = fx.ty(PNode::Uint(UintTy::U8));
         let u16_ = fx.ty(PNode::Uint(UintTy::U16));
         let u32_ = fx.ty(PNode::Uint(UintTy::U32));
         let unit = fx.unit();
-        let field_defs: Vec<(&str, crate::portable::PTy)> = names
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.as_str(), match i % 3 { 0 => u8_, 1 => u16_, _ => u32_ }))
-            .collect();
+        let field_defs: [_; N] = core::array::from_fn(|i| {
+            (names[i].as_str(), match i % 3 { 0 => u8_, 1 => u16_, _ => u32_ })
+        });
         fx.strukt("Big", 0, &field_defs);
-        let main = fx.func("main", 0, &[], unit, Vec::new());
-        let missing_fn = fx.func("missing_fn", 0, &[], unit, Vec::new());
+        let main = fx.func("main", 0, &[], unit, [].into());
+        let missing_fn = fx.func("missing_fn", 0, &[], unit, [].into());
         fx.finish();
 
         // Body 1: construct 200-field struct in reverse order, update half via `..s`, and read all 200 fields.
         let mut b = Bb::new();
-        let mut inits: Vec<(&str, ExprId)> = Vec::with_capacity(N);
+        let mut inits = FixedVec::<_, N>::new();
         for i in (0..N).rev() {
             let v = match i % 3 {
                 0 => b.int(Some(IntSuffix::Uint(UintTy::U8))),
                 1 => b.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            inits.push((names[i].as_str(), v));
+            inits.push((names[i].as_str(), v)).expect("one initializer per field");
         }
         let lit = b.struct_lit(&["Big"], &inits, None);
         let s_pat = b.bind("s");
-        let mut stmts = Vec::with_capacity(N + 2);
-        stmts.push(b.let_(s_pat, None, lit));
+        let mut stmts = FixedVec::<_, { N + 2 }>::new();
+        stmts.push(b.let_(s_pat, None, lit)).expect("initial binding");
 
-        let mut fru_inits: Vec<(&str, ExprId)> = Vec::with_capacity(N / 2);
+        let mut fru_inits = FixedVec::<_, { N / 2 }>::new();
         for i in (0..N).step_by(2) {
             let v = match i % 3 {
                 0 => b.int(Some(IntSuffix::Uint(UintTy::U8))),
                 1 => b.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            fru_inits.push((names[i].as_str(), v));
+            fru_inits.push((names[i].as_str(), v)).expect("even fields");
         }
         let s_base = b.local(s_pat);
         let fru_expr = b.struct_lit(&["Big"], &fru_inits, Some(s_base));
         let s2_pat = b.bind("s2");
-        stmts.push(b.let_(s2_pat, None, fru_expr));
+        stmts.push(b.let_(s2_pat, None, fru_expr)).expect("update binding");
 
-        let mut field_exprs = Vec::with_capacity(N);
-        for name in &names {
+        let field_exprs = names.each_ref().map(|name| {
             let recv = b.local(s2_pat);
             let fe = b.e(Expr::Field { base: recv, name: Name::of(name.as_str()) });
-            field_exprs.push(fe);
-            stmts.push(b.semi(fe));
-        }
+            stmts.push(b.semi(fe)).expect("one read per field");
+            fe
+        });
         let root = b.block(&stmts, None);
 
         let c1 = run_check(&fx, &b, main, root);
@@ -1487,7 +1486,7 @@ mod tests {
 
         // Body 2: omit field `f137` and verify `MissingFields` names `f137` deterministically.
         let mut b2 = Bb::new();
-        let mut partial: Vec<(&str, ExprId)> = Vec::with_capacity(N - 1);
+        let mut partial = FixedVec::<_, { N - 1 }>::new();
         for i in 0..N {
             if i == 137 {
                 continue;
@@ -1497,7 +1496,7 @@ mod tests {
                 1 => b2.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b2.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            partial.push((names[i].as_str(), v));
+            partial.push((names[i].as_str(), v)).expect("all but f137");
         }
         let bad_lit = b2.struct_lit(&["Big"], &partial, None);
         let st = b2.semi(bad_lit);
@@ -1523,8 +1522,8 @@ mod tests {
         let tls_default = fx.konst("ConnectOpts::tls::default", bool_);
         fx.set_field_defaults(opts, &[None, Some(port_default), Some(tls_default)]);
 
-        let _connect = fx.func("connect", 0, &[opts_ty], u16_, Vec::new());
-        let caller = fx.func("caller", 0, &[], unit, Vec::new());
+        let _connect = fx.func("connect", 0, &[opts_ty], u16_, [].into());
+        let caller = fx.func("caller", 0, &[], unit, [].into());
         let bad_default = fx.konst("BadOpts::port::default", u16_);
         fx.finish();
 
@@ -1632,13 +1631,11 @@ mod tests {
             }
         }
 
-        struct MiniTypes<'a> {
-            aliases: Vec<(Name, crate::portable::PTy)>,
-            field_names: Vec<(Name, String)>,
-            alloc: Alloc<'a>,
+        struct MiniTypes {
+            field_names: FixedVec<(Name, FixedString<16>), 8>,
         }
 
-        impl crate::zir::Types for MiniTypes<'_> {
+        impl crate::zir::Types for MiniTypes {
             fn ty(
                 &mut self,
                 view: &blaze_zir::body::view::ZirBodyView<'_>,
@@ -1653,9 +1650,11 @@ mod tests {
                     }
                     TypeRef::Union(members) => {
                         let ids = view.ids(members)?;
-                        let mut out = blaze_own::Vec::with_capacity_in(ids.len(), self.alloc);
+                        let alloc = tys.alloc();
+                        let mut out = crate::scratch_vec(alloc);
                         for &id in ids {
-                            out.push(self.ty(view, blaze_zir::body::form::TypeId(id), tys)?);
+                            let member = self.ty(view, blaze_zir::body::form::TypeId(id), tys)?;
+                            with alloc = alloc { out.try_push(member) }.map_err(|r| crate::error::table_alloc(r.why))?;
                         }
                         let list = tys.intern_list(&out)?;
                         Ok(tys.intern(PNode::Union(list))?)
@@ -1667,14 +1666,7 @@ mod tests {
                             "u8" => tys.intern(PNode::Uint(UintTy::U8))?,
                             "u16" => tys.intern(PNode::Uint(UintTy::U16))?,
                             "bool" => tys.intern(PNode::Bool)?,
-                            other => {
-                                let key = Name::of(other);
-                                if let Some(&(_, ty)) = self.aliases.iter().find(|&&(nm, _)| nm == key) {
-                                    ty
-                                } else {
-                                    return Err(crate::zir::Refused::Form { what: "unknown path", range });
-                                }
-                            }
+                            _ => return Err(crate::zir::Refused::Form { what: "unknown path", range }),
                         })
                     }
                     TypeRef::Ref { .. } | TypeRef::OutRef { .. } | TypeRef::Ptr { .. } | TypeRef::Tuple(..)
@@ -1704,7 +1696,9 @@ mod tests {
 
             fn note_record_field_name(&mut self, name: Name, text: &str) {
                 if !self.field_names.iter().any(|(nm, _)| *nm == name) {
-                    self.field_names.push((name, String::from(text)));
+                    let mut spelling = FixedString::new();
+                    spelling.try_push_str(text).expect("fixture field name");
+                    self.field_names.push((name, spelling)).expect("fixture field table");
                 }
             }
 
@@ -1732,11 +1726,11 @@ mod tests {
         let union_list = fx.t.intern_list(&[narrow_a_ty, cd_ty]).expect("union list");
         let union_ty = fx.ty(PNode::Union(union_list));
 
-        let fn_checked = fx.func("checked_merge", 0, &[a_ty, b_ty], merged_ty, Vec::new());
-        let fn_inferred = fx.func("inferred_merge", 0, &[a_ty, b_ty], bool_t, Vec::new());
-        let fn_ab_only = fx.func("ab_only", 0, &[a_ty, b_ty], ab_only_ty, Vec::new());
-        let fn_tuple_err = fx.func("tuple_err", 0, &[a_ty, b_ty], ab_only_ty, Vec::new());
-        let fn_union = fx.func("in_union", 0, &[c_only_ty], union_ty, Vec::new());
+        let fn_checked = fx.func("checked_merge", 0, &[a_ty, b_ty], merged_ty, [].into());
+        let fn_inferred = fx.func("inferred_merge", 0, &[a_ty, b_ty], bool_t, [].into());
+        let fn_ab_only = fx.func("ab_only", 0, &[a_ty, b_ty], ab_only_ty, [].into());
+        let fn_tuple_err = fx.func("tuple_err", 0, &[a_ty, b_ty], ab_only_ty, [].into());
+        let fn_union = fx.func("in_union", 0, &[c_only_ty], union_ty, [].into());
         fx.finish();
 
         let check_src = |src: &str, owner: ItemKey| -> (ExprId, crate::Checked<'static>) {
@@ -1750,7 +1744,7 @@ mod tests {
             )
             .expect("body lowers");
             let mut body_tys = PortableTys::new_in(alloc);
-            let mut env = MiniTypes { aliases: Vec::new(), field_names: Vec::new(), alloc };
+            let mut env = MiniTypes { field_names: FixedVec::new() };
             let tb = with alloc = alloc { crate::zir::to_typeck(&lowered.view(), owner, &mut body_tys, &mut env) }
                 .expect("to_typeck");
             let root = tb.root;

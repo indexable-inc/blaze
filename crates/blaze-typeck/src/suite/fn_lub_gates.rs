@@ -136,7 +136,7 @@ fn finish(w: &World, bb: &Bb, owner: ItemKey, root: ExprId, x: PatId, srcs: Vec<
         diags: c.diags.iter().map(|d| (d.code, d.at.start)).collect(),
         adj: srcs.iter().map(|&e| adjusts(&w.fx, &c, e)).collect(),
         srcs,
-        x: show(&w.fx, c.types.view(), c.local_ty[x.0 as usize]),
+        x: show(&w.fx, c.types.view(), c.local_ty[x.ix()]),
     }
 }
 

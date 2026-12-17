@@ -1293,14 +1293,14 @@ mod tests {
     #[test]
     fn immovable_copy_impl_is_rejected() {
         let mut fx = Fx::new();
-        let copy_tr = fx.tr("Copy", 0, std::vec::Vec::new(), &[]);
+        let copy_tr = fx.tr("Copy", 0, Default::default(), &[]);
         fx.lang(LangItem::Copy, copy_tr);
         let u64_t = fx.ty(PNode::Uint(UintTy::U64));
         let unit_t = fx.unit();
         let doc_k = fx.strukt("BadCopyDoc", 0, &[("val", u64_t)]);
         fx.set_attrs(doc_k, TypeAttrs(TypeAttrs::IMMOVABLE));
         let doc_t = fx.ty(PNode::Adt(doc_k, List::EMPTY));
-        fx.imp("copy_bad_doc", 0, doc_t, Some((copy_tr, &[])), &[], std::vec::Vec::new());
+        fx.imp("copy_bad_doc", 0, doc_t, Some((copy_tr, &[])), &[], Default::default());
         let f = fx.func("use_bad_copy", 0, &[], unit_t, Default::default());
         fx.finish();
 

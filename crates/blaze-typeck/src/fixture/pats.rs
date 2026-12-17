@@ -3,22 +3,22 @@
 //! peel under an ADT field; NEVER COMPILED when written, 2026-11-17). Each pattern is placed at
 //! 1000 + its id, as [`Bb::bind`] places one.
 
-use super::Bb;
+use super::{Bb, ordinal};
 use crate::body::{Arm, BindAnn, BodyPath, Expr, Pat, Segment};
 use crate::ids::{ExprId, List, Mutbl, Name, PatId, PathIdx, Range, ScopeId};
 
 impl Bb {
     fn push_pat(&mut self, p: Pat) -> PatId {
-        let at = self.pats.len() as u32;
+        let at = ordinal(self.pats.len());
         self.pats.push(p);
         self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
         PatId(at)
     }
 
     fn pat_list(&mut self, elems: &[PatId]) -> List {
-        let start = self.pat_lists.len() as u32;
+        let start = ordinal(self.pat_lists.len());
         self.pat_lists.extend_from_slice(elems);
-        List { start, len: elems.len() as u32 }
+        List { start, len: ordinal(elems.len()) }
     }
 
     /// `lit` pattern (`true`, `false`, `0`, ...).
@@ -28,14 +28,14 @@ impl Bb {
 
     /// Unit-variant or const path pattern `segments[0]::segments[1]::..`.
     pub fn path_pat(&mut self, segments: &[&str]) -> PatId {
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         for s in segments {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
-        let path = self.paths.len() as u32;
+        let path = ordinal(self.paths.len());
         self.paths.push(BodyPath {
             scope: ScopeId(0),
-            segments: List { start, len: segments.len() as u32 },
+            segments: List { start, len: ordinal(segments.len()) },
             lang: None,
             anchor: None,
             inferred_enum: false,
@@ -69,30 +69,30 @@ impl Bb {
 
     /// As in ZIR, `rest` is the insertion point of `..` among the explicit patterns.
     pub(crate) fn variant_pat_rest(&mut self, segments: &[&str], elems: &[PatId], rest: Option<u32>) -> PatId {
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         for s in segments {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
-        let path = PathIdx(self.paths.len() as u32);
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
+        let path = PathIdx(ordinal(self.paths.len()));
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: ordinal(segments.len()) }, lang: None, anchor: None, inferred_enum: false });
         let elems = self.pat_list(elems);
         self.push_pat(Pat::TupleStruct { path, elems, rest })
     }
 
     /// Leading-dot inferred enum unit variant pattern `.Variant`.
     pub fn inferred_variant_pat(&mut self, variant: &str) -> PatId {
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
-        let path = PathIdx(self.paths.len() as u32);
+        let path = PathIdx(ordinal(self.paths.len()));
         self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
         self.push_pat(Pat::Path(path))
     }
 
     /// Leading-dot inferred enum tuple variant pattern `.Variant(elems..)`.
     pub fn inferred_variant_tuple_pat(&mut self, variant: &str, elems: &[PatId]) -> PatId {
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
-        let path = PathIdx(self.paths.len() as u32);
+        let path = PathIdx(ordinal(self.paths.len()));
         self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
         let elems = self.pat_list(elems);
         self.push_pat(Pat::TupleStruct { path, elems, rest: None })
@@ -100,15 +100,15 @@ impl Bb {
 
     /// Leading-dot inferred enum struct variant pattern `.Variant { fields.., .. }`.
     pub fn inferred_variant_struct_pat(&mut self, variant: &str, fields: &[(&str, PatId)], rest: bool) -> PatId {
-        let start = self.segments.len() as u32;
+        let start = ordinal(self.segments.len());
         self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
-        let path = PathIdx(self.paths.len() as u32);
+        let path = PathIdx(ordinal(self.paths.len()));
         self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
-        let fstart = self.field_pats.len() as u32;
+        let fstart = ordinal(self.field_pats.len());
         for &(name, pat) in fields {
             self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
         }
-        let flist = List { start: fstart, len: fields.len() as u32 };
+        let flist = List { start: fstart, len: ordinal(fields.len()) };
         self.push_pat(Pat::Struct { path, fields: flist, rest })
     }
 
@@ -129,11 +129,11 @@ impl Bb {
 
     /// `match scrutinee { pat if guard => body, .. }`: each arm's guard, if any.
     pub fn match_guarded(&mut self, scrutinee: ExprId, arms: &[(PatId, Option<ExprId>, ExprId)]) -> ExprId {
-        let start = self.arms.len() as u32;
+        let start = ordinal(self.arms.len());
         for &(pat, guard, body) in arms {
             self.arms.push(Arm { pat, guard, body });
         }
-        self.e(Expr::Match { scrutinee, arms: List { start, len: arms.len() as u32 } })
+        self.e(Expr::Match { scrutinee, arms: List { start, len: ordinal(arms.len()) } })
     }
 
     /// `*operand`.

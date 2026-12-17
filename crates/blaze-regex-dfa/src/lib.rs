@@ -38,7 +38,7 @@ use core::fmt;
 
 use blaze_own::blaze_int::idx as wide;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, swap_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, replace_linear, swap_linear};
 use blaze_regex::parse::{AnchorKind, Ast, CharRange, Node, NodeId, ParseOptions, parse_pattern};
 use blaze_regex::{Regex, RegexError, RegexLimits};
 
@@ -210,6 +210,52 @@ pub enum RegexDfaPlant {
     SkipComplementCheck,
 }
 
+/// Read-only rows retained by a compiled matcher or its analysis report.
+/// The compiler grows these through the erased handle of `storage`. Keep the
+/// original provider with the completed rows so they can outlive that handle.
+#[derive(Debug)]
+pub struct DfaTable<T, A: Allocator> {
+    rows: CapVec<T>,
+    storage: A,
+}
+
+impl<T, A: Allocator> DfaTable<T, A> {
+    fn new(storage: A) -> Self {
+        Self { rows: CapVec::new(), storage }
+    }
+
+    fn with_capacity(count: usize, storage: A) -> Result<Self, RegexDfaError> using alloc: Alloc<'_> {
+        let rows = CapVec::try_with_capacity(count).map_err(RegexDfaError::alloc)?;
+        Ok(Self { rows, storage })
+    }
+
+    /// All rows in compilation order.
+    pub fn as_slice(&self) -> &[T] {
+        self.rows.as_slice()
+    }
+
+    /// Number of initialized rows.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether this table has no rows.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Borrow a row by its zero-based index.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.rows.get(index)
+    }
+}
+
+impl<T, A: Allocator> Drop for DfaTable<T, A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rows, CapVec::new()).drop_with_fn(&self.storage, drop);
+    }
+}
+
 /// A dead / unreachable regex match arm proven by exact DFA language inclusion.
 #[derive(Debug)]
 pub struct DeadArm<A: Allocator> {
@@ -235,20 +281,20 @@ pub struct CaptureBinding<A: Allocator> {
 #[derive(Debug)]
 pub struct ArmCaptures<A: Allocator> {
     pub arm_index: usize,
-    pub bindings: Vec<CaptureBinding<A>, A>,
+    pub bindings: DfaTable<CaptureBinding<A>, A>,
 }
 
 /// Full compile-time analysis and compiled single-pass matcher produced by [`check_regex_match`].
 #[derive(Debug)]
 pub struct RegexMatchReport<A: Allocator> {
     /// All dead / shadowed arms in source order.
-    pub dead_arms: Vec<DeadArm<A>, A>,
+    pub dead_arms: DfaTable<DeadArm<A>, A>,
     /// `true` iff `has_wildcard` or `Σ* ⊆ ⋃_i L(R_i)`.
     pub exhaustive: bool,
     /// When `!exhaustive`, a shortest concrete string not matched by any arm.
     pub missing_witness: Option<String<A>>,
     /// Exact named `&str` capture bindings declared by each arm.
-    pub arm_captures: Vec<ArmCaptures<A>, A>,
+    pub arm_captures: DfaTable<ArmCaptures<A>, A>,
     /// Compiled single-pass multi-arm DFA (+ optional reverse-trie suffix fast path).
     pub compiled: CompiledMultiDfa<A>,
 }
@@ -298,7 +344,7 @@ struct DenseRange {
 /// Disjoint, sorted partition of all Unicode scalars into equivalence classes (minterms).
 #[derive(Debug)]
 pub struct MintermTable<A: Allocator> {
-    ranges: Vec<DenseRange, A>,
+    ranges: DfaTable<DenseRange, A>,
     ascii_class: [u16; 128],
 }
 
@@ -362,19 +408,13 @@ impl<A: Allocator> MintermTable<A> {
     /// If every non-ASCII Unicode scalar (`>= 0x80`) maps to one single minterm class, returns
     /// `Some(class)`; otherwise `None`.
     pub fn non_ascii_uniform_class(&self) -> Option<u16> {
-        let mut found: Option<u16> = None;
-        for (cls_idx, r) in self.ranges.as_slice().iter().enumerate() {
-            if r.hi < 128 {
-                continue;
-            }
-            let cls = u16::try_from(cls_idx).ok()?;
-            match found {
-                None => found = Some(cls),
-                Some(prev) if prev == cls => {}
-                Some(_) => return None,
-            }
+        // The ranges partition scalar space in order. A uniform tail either
+        // includes U+007F or starts in the very next class at U+0080.
+        let lo = self.ranges.as_slice().last()?.lo;
+        if lo > 0x80 {
+            return None;
         }
-        found
+        self.ascii_class.last()?.checked_add(u16::from(lo == 0x80))
     }
 
     fn build(
@@ -442,13 +482,12 @@ impl<A: Allocator> MintermTable<A> {
             return Err(error);
         }
 
-        let mut ranges: Vec<DenseRange, A> =
-            Vec::try_with_capacity_in(num_classes, output).map_err(RegexDfaError::alloc)?;
+        let mut ranges: DfaTable<DenseRange, A> = DfaTable::with_capacity(num_classes, output)?;
         for pair in splits.as_slice().windows(2) {
             let &[lo, end] = pair else { return Err(error) };
             let hi = end.checked_sub(1).ok_or(error)?;
             let rep = pick_representative(lo, hi).ok_or(error)?;
-            ranges.try_push(DenseRange { lo, hi, rep }).map_err(|r| RegexDfaError::alloc(r.why))?;
+            ranges.rows.try_push(DenseRange { lo, hi, rep }).map_err(|r| RegexDfaError::alloc(r.why))?;
         }
 
         // Each ASCII interval contains at least one distinct ASCII scalar.
@@ -1013,9 +1052,9 @@ pub struct CompleteDfa<A: Allocator> {
     num_states: usize,
     minterms: MintermTable<A>,
     start: u32,
-    transitions: Vec<u32, A>,
+    transitions: DfaTable<u32, A>,
     /// Winning arm index (`0..m`) or [`NO_ARM`] for non-accepting states.
-    accept: Vec<u16, A>,
+    accept: DfaTable<u16, A>,
 }
 
 impl<A: Allocator> CompleteDfa<A> {
@@ -1230,8 +1269,8 @@ fn subset_construct<A: Allocator + Copy>(
     let mut stack = scratch(CapVec::new(), alloc);
     let mut steps = scratch(CapVec::new(), alloc);
     let mut parents = scratch(CapVec::new(), alloc);
-    let mut transitions = Vec::new_in(output);
-    let mut accept = Vec::new_in(output);
+    let mut transitions = DfaTable::new(output);
+    let mut accept = DfaTable::new(output);
     let mut arms = scratch(CapVec::try_with_capacity(arm_count).map_err(RegexDfaError::alloc)?, alloc);
     for _ in 0..arm_count {
         arms.try_push(ArmReach::default()).map_err(|r| RegexDfaError::alloc(r.why))?;
@@ -1280,8 +1319,8 @@ fn subset_construct<A: Allocator + Copy>(
         if winner != NO_ARM {
             arms.get_mut(usize::from(winner)).ok_or(error)?.wins = true;
         }
-        accept.try_push(winner).map_err(|r| RegexDfaError::alloc(r.why))?;
-        transitions.try_reserve(k).map_err(RegexDfaError::alloc)?;
+        accept.rows.try_push(winner).map_err(|r| RegexDfaError::alloc(r.why))?;
+        transitions.rows.try_reserve(k).map_err(RegexDfaError::alloc)?;
         for class in 0..k {
             // Even an empty subset must clear and hash a full row.
             fuel = fuel.checked_sub(width).and_then(|f| f.checked_sub(steps.len())).ok_or(error)?;
@@ -1298,7 +1337,7 @@ fn subset_construct<A: Allocator + Copy>(
                 parents.try_push((state, minterms.rep_char(class)))
                     .map_err(|r| RegexDfaError::alloc(r.why))?;
             }
-            transitions.try_push(target).map_err(|r| RegexDfaError::alloc(r.why))?;
+            transitions.rows.try_push(target).map_err(|r| RegexDfaError::alloc(r.why))?;
         }
     }
     let dfa = CompleteDfa { num_states: accept.len(), minterms, start, transitions, accept };
@@ -1489,19 +1528,18 @@ fn minimize_dfa<A: Allocator + Copy>(
     let start = *owner.get(start_state).ok_or(error)?;
     let remap = |id: usize| if id == start { 0 } else if id == 0 { start } else { id };
     let count = blocks.len();
-    let mut transitions = Vec::try_with_capacity_in(count.checked_mul(k).ok_or(error)?, output)
-        .map_err(RegexDfaError::alloc)?;
-    let mut accept = Vec::try_with_capacity_in(count, output).map_err(RegexDfaError::alloc)?;
+    let mut transitions = DfaTable::with_capacity(count.checked_mul(k).ok_or(error)?, output)?;
+    let mut accept = DfaTable::with_capacity(count, output)?;
     for id in 0..count {
         let block = blocks.get(remap(id)).ok_or(error)?;
         let rep = *order.get(block.start).ok_or(error)?;
         let tag = *dfa.accept.get(rep).ok_or(error)?;
-        accept.try_push(tag).map_err(|r| RegexDfaError::alloc(r.why))?;
+        accept.rows.try_push(tag).map_err(|r| RegexDfaError::alloc(r.why))?;
         for class in 0..k {
             let next = dfa.transition(rep, class).ok_or(error)?;
             let target = error.index(usize::try_from(next))?;
             let mapped = error.index(u32::try_from(remap(*owner.get(target).ok_or(error)?)))?;
-            transitions.try_push(mapped).map_err(|r| RegexDfaError::alloc(r.why))?;
+            transitions.rows.try_push(mapped).map_err(|r| RegexDfaError::alloc(r.why))?;
         }
     }
     Ok(CompleteDfa { num_states: count, minterms: dfa.minterms, start: 0, transitions, accept })
@@ -1531,15 +1569,15 @@ pub struct TrieEdge {
 /// exact first-match arm priority across overlapping suffixes (e.g. `.tar.gz` vs `.gz`).
 #[derive(Debug)]
 pub struct ReverseSuffixTrie<A: Allocator> {
-    nodes: Vec<TrieNode, A>,
-    edges: Vec<TrieEdge, A>,
+    nodes: DfaTable<TrieNode, A>,
+    edges: DfaTable<TrieEdge, A>,
 }
 
 impl<A: Allocator> ReverseSuffixTrie<A> {
     /// Match `input` in `O(max_suffix_len)` backwards steps from the end of `input`.
     pub fn match_arm(&self, input: &str) -> Option<usize> {
         let mut node_idx = 0usize;
-        let mut best = self.nodes.first()?.best_arm;
+        let mut best = self.nodes.as_slice().first()?.best_arm;
         for &b in input.as_bytes().iter().rev() {
             let node = self.nodes.get(node_idx)?;
             let start = wide(node.edges_start);
@@ -1642,17 +1680,15 @@ fn try_build_reverse_suffix_trie<A: Allocator + Copy>(
         *slot = (*slot).min(arm_u16);
     }
 
-    let mut nodes: Vec<TrieNode, A> =
-        Vec::try_with_capacity_in(best_arms.len(), output).map_err(RegexDfaError::alloc)?;
-    let mut edges = Vec::try_with_capacity_in(best_arms.len() - 1, output)
-        .map_err(RegexDfaError::alloc)?;
+    let mut nodes: DfaTable<TrieNode, A> = DfaTable::with_capacity(best_arms.len(), output)?;
+    let mut edges = DfaTable::with_capacity(best_arms.len() - 1, output)?;
     for (idx, list) in adj.as_mut_slice().iter_mut().enumerate() {
         let best_arm = *best_arms.get(idx).ok_or(error)?;
         let edges_start = error.index(u32::try_from(edges.len()))?;
         list.as_mut_slice().sort_unstable_by_key(|e| e.byte);
         let edges_len = error.index(u16::try_from(list.len()))?;
-        edges.try_extend_from_slice(list.as_slice()).map_err(RegexDfaError::alloc)?;
-        nodes.try_push(TrieNode { best_arm, edges_start, edges_len })
+        edges.rows.try_extend_from_slice(list.as_slice()).map_err(RegexDfaError::alloc)?;
+        nodes.rows.try_push(TrieNode { best_arm, edges_start, edges_len })
             .map_err(|r| RegexDfaError::alloc(r.why))?;
     }
 
@@ -1701,7 +1737,7 @@ pub struct CompiledMultiDfa<A: Allocator> {
     dfa: CompleteDfa<A>,
     suffix_fast_path: Option<ReverseSuffixTrie<A>>,
     /// Per-arm PikeVM regex compiled only for arms that declare named captures `(?<name>...)`.
-    capture_extractors: Vec<Option<Regex<A>>, A>,
+    capture_extractors: DfaTable<Option<Regex<A>>, A>,
     max_steps: usize,
 }
 
@@ -1853,7 +1889,7 @@ fn check_in<A: Allocator + Copy>(
 
     // An arm is live iff it wins at a reachable subset. The first subset
     // containing its accept tag supplies a shortest witness even if it loses.
-    let mut dead_arms = Vec::new_in(output);
+    let mut dead_arms = DfaTable::new(output);
     let mut witness_chars = MAX_WITNESS_CHARS;
     for (arm_index, reach) in discovery.arms.as_slice().iter().enumerate() {
         if !reach.wins {
@@ -1867,7 +1903,7 @@ fn check_in<A: Allocator + Copy>(
                     (Some(winner), Some(discovery.witness(state, &mut witness_chars, output)?))
                 }
             };
-            dead_arms.try_push(DeadArm { arm_index, shadowed_by, witness })
+            dead_arms.rows.try_push(DeadArm { arm_index, shadowed_by, witness })
                 .map_err(|r| RegexDfaError::alloc(r.why))?;
         }
     }
@@ -1882,17 +1918,16 @@ fn check_in<A: Allocator + Copy>(
     let suffix_fast_path = try_build_reverse_suffix_trie(asts.as_slice(), limits, output)?;
 
     // Only build capture extractors after the combined automaton fits.
-    let mut arm_captures = Vec::try_with_capacity_in(arms.len(), output).map_err(RegexDfaError::alloc)?;
-    let mut capture_extractors = Vec::try_with_capacity_in(arms.len(), output)
-        .map_err(RegexDfaError::alloc)?;
+    let mut arm_captures = DfaTable::with_capacity(arms.len(), output)?;
+    let mut capture_extractors = DfaTable::with_capacity(arms.len(), output)?;
     let mut capture_states = MAX_CAPTURE_STATES;
     for (arm_idx, (arm, ast)) in arms.iter().zip(asts.as_slice()).enumerate() {
-        let mut bindings: Vec<CaptureBinding<A>, A> = Vec::new_in(output);
+        let mut bindings: DfaTable<CaptureBinding<A>, A> = DfaTable::new(output);
         for &nc in ast.named_captures.as_slice() {
             let name = String::try_from_str_in(ast.capture_name(nc), output)
                 .map_err(RegexDfaError::alloc)?;
             let group = nfa_limit(Some(arm_idx), limits.max_nfa_states).index(usize::try_from(nc.group))?;
-            bindings.try_push(CaptureBinding { name, group }).map_err(|r| RegexDfaError::alloc(r.why))?;
+            bindings.rows.try_push(CaptureBinding { name, group }).map_err(|r| RegexDfaError::alloc(r.why))?;
         }
 
         let extractor = if bindings.is_empty() {
@@ -1912,10 +1947,10 @@ fn check_in<A: Allocator + Copy>(
             Some(re)
         };
 
-        arm_captures
+        arm_captures.rows
             .try_push(ArmCaptures { arm_index: arm_idx, bindings })
             .map_err(|r| RegexDfaError::alloc(r.why))?;
-        capture_extractors.try_push(extractor).map_err(|r| RegexDfaError::alloc(r.why))?;
+        capture_extractors.rows.try_push(extractor).map_err(|r| RegexDfaError::alloc(r.why))?;
     }
 
     let compiled = CompiledMultiDfa {
@@ -1967,6 +2002,24 @@ mod tests {
     }
 
     #[test]
+    fn nested_report_tables_release_partial_capture_bindings_on_refusal() {
+        use blaze_own::testing::{TestHeap, every_failure};
+
+        let arms = [
+            RegexArm { pattern: "(?<first>a)(?<second>b)" },
+            RegexArm { pattern: "(?<shadowed>ab)" },
+        ];
+        let events = every_failure(&TestHeap, |provider| {
+            let report = check_regex_match(&arms, false, RegexDfaLimits::SHIPPED, provider)?;
+            assert_eq!(report.dead_arms.len(), 1);
+            assert_eq!(report.arm_captures.len(), 2);
+            assert_eq!(report.compiled.match_arm("ab"), Some(0));
+            Ok::<(), RegexDfaError>(())
+        }).expect("release nested binding tables, names, witnesses and extractors");
+        assert!(events > 0);
+    }
+
+    #[test]
     fn shadowed_arm_reports_concrete_witness_matching_both() {
         let h = heap();
         let a = h.alloc();
@@ -1975,7 +2028,7 @@ mod tests {
         let report =
             check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, a).expect("check_regex_match");
         assert_eq!(report.dead_arms.len(), 1, "arm 1 must be flagged as dead/shadowed");
-        let dead = &report.dead_arms[0];
+        let dead = &report.dead_arms.as_slice()[0];
         assert_eq!(dead.arm_index, 1);
         assert_eq!(dead.shadowed_by, Some(0));
         let witness = dead.witness.as_ref().expect("concrete witness string").as_str();
@@ -2012,9 +2065,9 @@ mod tests {
         ];
         let report = check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, h.alloc()).expect("check");
         assert_eq!(report.dead_arms.len(), 2);
-        assert_eq!(report.dead_arms[0].shadowed_by, Some(0));
-        assert_eq!(report.dead_arms[1].arm_index, 4);
-        assert_eq!(report.dead_arms[1].shadowed_by, Some(2));
+        assert_eq!(report.dead_arms.as_slice()[0].shadowed_by, Some(0));
+        assert_eq!(report.dead_arms.as_slice()[1].arm_index, 4);
+        assert_eq!(report.dead_arms.as_slice()[1].shadowed_by, Some(2));
         assert_eq!(report.compiled.match_arm("d"), Some(3));
     }
 
@@ -2109,10 +2162,12 @@ mod tests {
 
         let report = check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, a).expect("check");
         assert!(report.dead_arms.is_empty());
-        assert_eq!(report.arm_captures[0].bindings.len(), 2);
-        assert_eq!(report.arm_captures[0].bindings[0].name.as_str(), "ver");
-        assert_eq!(report.arm_captures[0].bindings[1].name.as_str(), "rest");
-        assert!(report.arm_captures[1].bindings.is_empty());
+        let captures = report.arm_captures.as_slice();
+        let bindings = captures[0].bindings.as_slice();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].name.as_str(), "ver");
+        assert_eq!(bindings[1].name.as_str(), "rest");
+        assert!(captures[1].bindings.is_empty());
 
         let matched = with alloc = a { report.compiled.match_and_capture("/v2/users/42") }
             .expect("match_and_capture")
@@ -2290,6 +2345,20 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_tail_can_share_or_follow_the_last_ascii_class() {
+        for (pattern, uniform) in [("a", true), ("\u{7f}", true), ("λ", false)] {
+            let arms = [RegexArm { pattern }];
+            let report = check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, heap().alloc())
+                .expect("compile scalar split");
+            let table = report.compiled.minterms();
+            assert_eq!(
+                table.non_ascii_uniform_class().map(usize::from),
+                uniform.then(|| table.classify('\u{80}')),
+            );
+        }
+    }
+
+    #[test]
     fn combined_discovery_preserves_losing_tags_before_minimization() {
         let a = heap().alloc();
         let arms = [
@@ -2300,7 +2369,7 @@ mod tests {
         ];
         let report = check_regex_match(&arms, false, RegexDfaLimits::SHIPPED, a).expect("analysis");
         assert_eq!(report.dead_arms.len(), 1);
-        let dead = &report.dead_arms[0];
+        let dead = &report.dead_arms.as_slice()[0];
         assert_eq!(dead.arm_index, 2);
         assert_eq!(dead.shadowed_by, Some(0));
         assert_eq!(dead.witness.as_ref().expect("covered").as_str(), "aa");
@@ -2332,11 +2401,11 @@ mod tests {
         ];
         let report = check_regex_match(&arms, false, RegexDfaLimits::SHIPPED, a).expect("scalars");
         assert_eq!(report.dead_arms.len(), 2);
-        assert_eq!(report.dead_arms[0].arm_index, 0);
-        assert!(report.dead_arms[0].witness.is_none());
-        assert_eq!(report.dead_arms[0].shadowed_by, None);
-        assert_eq!(report.dead_arms[1].shadowed_by, Some(2));
-        assert_eq!(report.dead_arms[1].witness.as_ref().expect("max").as_str(), "\u{10ffff}");
+        assert_eq!(report.dead_arms.as_slice()[0].arm_index, 0);
+        assert!(report.dead_arms.as_slice()[0].witness.is_none());
+        assert_eq!(report.dead_arms.as_slice()[0].shadowed_by, None);
+        assert_eq!(report.dead_arms.as_slice()[1].shadowed_by, Some(2));
+        assert_eq!(report.dead_arms.as_slice()[1].witness.as_ref().expect("max").as_str(), "\u{10ffff}");
         let compiled = &report.compiled;
         assert_eq!(compiled.match_arm("\0"), Some(4));
         assert_eq!(compiled.match_arm("\u{d7fe}"), None);

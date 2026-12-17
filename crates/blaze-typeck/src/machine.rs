@@ -281,8 +281,7 @@ pub(crate) enum NameIndexKey {
 /// (`head`/`prev`) so per-expression queries (`has`, `last_ty`, `rows_rev`) are O(1) while
 /// `push` and `truncate` remain O(1) per row.
 ///
-/// Implements read-only `Deref<Target = Soa<...>>` and intentionally no `DerefMut` so every
-/// mutation goes through `push`, `truncate`, `set_kind`, or `set_kind_ty`.
+/// Exposes read-only row and column access so mutations also maintain the index.
 pub(crate) struct AdjustLog<'a> {
     rows: Soa<(ExprId, AdjustKind, Ty), Alloc<'a>>,
     head: Vec<usize, Alloc<'a>>,
@@ -362,14 +361,23 @@ impl<'a> AdjustLog<'a> {
         let cur = self.head.get(e.ix()).copied().unwrap_or(usize::MAX);
         AdjustRowsRev { prev: &self.prev, cur }
     }
-}
-
-impl<'a> core::ops::Deref for AdjustLog<'a> {
-    type Target = Soa<(ExprId, AdjustKind, Ty), Alloc<'a>>;
 
     #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.rows
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, row: usize) -> Option<(&ExprId, &AdjustKind, &Ty)> {
+        self.rows.get(row)
+    }
+
+    #[inline]
+    pub(crate) fn column<const I: usize>(&self) -> &[<(ExprId, AdjustKind, Ty) as blaze_own::soa::ColumnAt<I>>::T]
+    where
+        (ExprId, AdjustKind, Ty): blaze_own::soa::ColumnAt<I>,
+    {
+        self.rows.column::<I>()
     }
 }
 
@@ -4077,12 +4085,12 @@ fn normalization_reuses_scratch_after_projection_bindings_change() -> Result<(),
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut world = Fx::new();
-    let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
+    let trait_ = world.tr("HasOutput", 1, Default::default(), &["Output"]);
     let boolean = world.ty(PNode::Bool);
     let byte = world.u8();
     let word = world.u16();
-    world.imp("HasOutput for bool", 0, boolean, Some((trait_, &[])), &[("Output", byte)], std::vec![]);
-    world.imp("HasOutput for u8", 0, byte, Some((trait_, &[])), &[("Output", word)], std::vec![]);
+    world.imp("HasOutput for bool", 0, boolean, Some((trait_, &[])), &[("Output", byte)], Default::default());
+    world.imp("HasOutput for u8", 0, byte, Some((trait_, &[])), &[("Output", word)], Default::default());
     world.finish();
 
     let mut body = Bb::new();
@@ -4135,12 +4143,12 @@ fn projection_equality_keeps_the_term_and_place() -> Result<(), Stop> {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut world = Fx::new();
-    let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
+    let trait_ = world.tr("HasOutput", 1, Default::default(), &["Output"]);
     let boolean = world.ty(PNode::Bool);
     let receipt = world.strukt("Receipt", 0, &[]);
     // By path: a world trait in scope has an `adt(&self, ..)` that plain method lookup finds first.
     let output = Fx::adt(&mut world, receipt, &[]);
-    world.imp("HasOutput for bool", 0, boolean, Some((trait_, &[])), &[("Output", output)], std::vec![]);
+    world.imp("HasOutput for bool", 0, boolean, Some((trait_, &[])), &[("Output", output)], Default::default());
     world.finish();
 
     let mut body = Bb::new();

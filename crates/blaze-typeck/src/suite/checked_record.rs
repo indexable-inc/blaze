@@ -156,7 +156,7 @@ fn the_record_refuses_by_name() {
     assert!(matches!(decode(cut, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Length { .. })), "a cut record decoded");
     let rec = CheckedRecord::open(&bytes).unwrap_or_else(|e| panic!("open: {e}"));
     assert!(rec.rows(Col::TyNodes) > 0, "the body has types");
-    let ty_nodes_at = rec.col_bytes(Col::TyNodes).as_ptr() as usize - bytes.as_ptr() as usize;
+    let ty_nodes_at = rec.col_bytes(Col::TyNodes).as_ptr().addr() - bytes.as_ptr().addr();
     let mut tagged = bytes[..].to_vec();
     tagged[ty_nodes_at] = 0xee;
     match decode(&tagged, blaze_own::testing::heap().alloc()) {
@@ -185,7 +185,7 @@ fn captured_places_round_trip_and_refuse_by_name() {
     assert!(with[..] == bytes_of(&back)[..], "the decoded place rows re-encode equal");
     // The projection column's first byte is the kind tag.
     let with_rec = CheckedRecord::open(&with).unwrap_or_else(|e| panic!("open with places: {e}"));
-    let at = with_rec.col_bytes(Col::CaptureProjs).as_ptr() as usize - with.as_ptr() as usize;
+    let at = with_rec.col_bytes(Col::CaptureProjs).as_ptr().addr() - with.as_ptr().addr();
     let mut kind = with[..].to_vec();
     kind[at] = 3;
     match decode(&kind, blaze_own::testing::heap().alloc()) {
@@ -240,7 +240,7 @@ fn capture_paths_recognize_out_references_and_reject_stale_rows() {
         assert_eq!(cover(&c, &[broken], &path), Cover::NotCaptured);
     }
     // A stale type row for the index cannot replace a missing body expression.
-    let past = ExprId(b.exprs.len() as u32);
+    let past = ExprId(crate::fixture::ordinal(b.exprs.len()));
     c.expr_ty.push(target);
     b.exprs[1] = Expr::Index { base: e, index: past };
     let indexed = b.view(ItemKey(0), ExprId(1));
@@ -277,7 +277,7 @@ fn capture_lookups_are_owner_local_and_decode_refuses_descending_owners() {
 
     let record = CheckedRecord::open(&bytes).expect("open");
     for (col, column) in [(Col::Captures, "captures"), (Col::CapturePlaces, "capture_places")] {
-        let at = record.col_bytes(col).as_ptr() as usize - bytes.as_ptr() as usize;
+        let at = record.col_bytes(col).as_ptr().addr() - bytes.as_ptr().addr();
         let mut bad = bytes[..].to_vec();
         bad[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
         assert_eq!(decode(&bad, alloc).map(drop), Err(CheckedRecordError::NotCanonical { column, row: 1 }));
@@ -315,9 +315,9 @@ fn the_record_is_read_in_place() {
     let bytes = bytes_of(&c);
     let rec = CheckedRecord::open(&bytes).unwrap_or_else(|e| panic!("open: {e}"));
     for (i, &t) in c.expr_ty.iter().enumerate() {
-        assert_eq!(rec.expr_ty(ExprId(i as u32)), Some(t), "expression {i}");
+        assert_eq!(rec.expr_ty(ExprId(crate::fixture::ordinal(i))), Some(t), "expression {i}");
     }
-    assert_eq!(rec.expr_ty(ExprId(c.expr_ty.len() as u32)), None, "control: no row past the column");
+    assert_eq!(rec.expr_ty(ExprId(crate::fixture::ordinal(c.expr_ty.len()))), None, "control: no row past the column");
     let e = c.callees.column::<0>()[0];
     assert_eq!(rec.callee_of(e), Some((c.callees.column::<1>()[0], c.callees.column::<2>()[0])));
     let none = ExprId(u32::MAX);
@@ -328,12 +328,15 @@ fn the_record_is_read_in_place() {
 /// past the list decodes to none.
 #[test]
 fn every_lang_tag_decodes_to_its_item() {
+    let mut tags = (0u8..108).chain(109..=u8::MAX);
     for &item in &LangItem::ALL {
-        assert_eq!(LangItem::of_tag(item as u8), Some(item));
+        let tag = tags.next().expect("each lang item has a byte tag");
+        assert_eq!(item.tag(), tag);
+        assert_eq!(LangItem::of_tag(tag), Some(item));
     }
     assert_eq!(LangItem::of_tag(108), None, "retired tag");
-    assert_eq!(LangItem::DropWith as u8, 109);
-    assert_eq!(LangItem::of_tag(LangItem::Hash as u8 + 1), None, "past the list");
+    assert_eq!(LangItem::DropWith.tag(), 109);
+    assert_eq!(tags.next().and_then(LangItem::of_tag), None, "past the list");
 }
 
 /// A record written with the previous layout magic (`bzchkd14`) is rejected cleanly.

@@ -163,7 +163,7 @@ fn an_async_closure_called_twice_is_async_fn_mut() {
     let (fx, _b, c, awaited) = mutating_case(true);
     assert!(c.diags.is_empty(), "{:?}", c.diags);
     for e in awaited {
-        assert_eq!(crate::fixture::show(&fx, c.types.view(), c.expr_ty[e.0 as usize]), "()");
+        assert_eq!(crate::fixture::show(&fx, c.types.view(), c.expr_ty[e.ix()]), "()");
     }
     let (_fx, _b, c, _) = mutating_case(false);
     assert!(
@@ -237,7 +237,7 @@ fn a_borrowing_async_closure_call_future_is_decided() {
         let s1 = b.semi(e3);
         let e4 = b.block(&[s1], None);
         let closure = b.async_closure(&[], e4);
-        if let Some(Expr::Closure { is_move: m, .. }) = b.exprs.get_mut(closure.0 as usize) {
+        if let Some(Expr::Closure { is_move: m, .. }) = b.exprs.get_mut(closure.ix()) {
             *m = is_move;
         }
         let c = b.bind("c");

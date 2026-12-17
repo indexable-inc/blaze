@@ -56,102 +56,259 @@ pub mod record_flags {
     pub const ALL: u32 = DROP_ELABORATED | STAGE_B | HAS_WITNESSES;
 }
 
-// The LIR schema generates owned columns, teardown, and record.rs's wire
-// columns. A generic function cannot declare the corresponding named fields.
-macro_rules! air_lir_meta {
-    ($($column:ident: $ty:ty),* $(,)?) => {
-        /// Owned LIR metadata. Operation columns stay with the Stage A or Stage B body.
-        #[blaze::linear]
-        pub struct AirLirMeta {
-            pub head: Head,
-            $(pub $column: Vec<$ty>,)*
-        }
-
-        impl AirLirMeta {
-            pub fn new(head: Head) -> Self {
-                Self { head, $($column: Vec::new(),)* }
-            }
-
-            pub fn view(&self) -> LirTablesView<'_> {
-                LirTablesView { head: self.head, $($column: &self.$column,)* }
-            }
-        }
-
-        impl Default for AirLirMeta {
-            fn default() -> Self {
-                Self::new(Head::default())
-            }
-        }
-
-        impl core::fmt::Debug for AirLirMeta {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                core::fmt::Debug::fmt(&self.view(), f)
-            }
-        }
-
-        impl DropWith<Alloc<'_>> for AirLirMeta {
-            fn drop_with(self, alloc: Alloc<'_>) {
-                $(self.$column.drop_with(alloc);)*
-            }
-        }
-    };
+/// Owned LIR metadata. Operation columns stay with the Stage A or Stage B body.
+#[blaze::linear]
+pub struct AirLirMeta {
+    pub head: Head,
+    pub compounds: Vec<CompoundRec>,
+    pub compound_tys: Vec<u16>,
+    pub sigs: Vec<SigRec>,
+    pub sig_params: Vec<ParamRec>,
+    pub param_facts: Vec<ParamFactsRec>,
+    pub mem_attrs: Vec<MemAttrsRec>,
+    pub ranges: Vec<RangeRec>,
+    pub refs: Vec<RefRec>,
+    pub datas: Vec<DataRec>,
+    pub data_bytes: Vec<u8>,
+    pub data_relocs: Vec<DataRelocRec>,
+    pub data_positions: Vec<DataPositionRec>,
+    pub intrinsics: Vec<IntrinsicRec>,
+    pub slots: Vec<SlotRec>,
+    pub asms: Vec<AsmRec>,
+    pub asm_pieces: Vec<AsmPieceRec>,
+    pub asm_operands: Vec<AsmOperandRec>,
+    pub names: Vec<u8>,
+    pub asm_text: Vec<u8>,
+    pub spans: Vec<SpanRef>,
+    pub span_scopes: Vec<u32>,
+    pub span_inlined: Vec<u32>,
+    pub variables: Vec<VarRec>,
+    pub scope_parents: Vec<u32>,
+    pub inlined: Vec<InlinedRec>,
+    pub features: Vec<u8>,
 }
 
-macro_rules! air_lir_columns {
-    ($m:ident) => {$m! {
-    compounds: CompoundRec,
-    compound_tys: u16,
-    sigs: SigRec,
-    sig_params: ParamRec,
-    param_facts: ParamFactsRec,
-    mem_attrs: MemAttrsRec,
-    ranges: RangeRec,
-    refs: RefRec,
-    datas: DataRec,
-    data_bytes: u8,
-    data_relocs: DataRelocRec,
-    data_positions: DataPositionRec,
-    intrinsics: IntrinsicRec,
-    slots: SlotRec,
-    asms: AsmRec,
-    asm_pieces: AsmPieceRec,
-    asm_operands: AsmOperandRec,
-    names: u8,
-    asm_text: u8,
-    spans: SpanRef,
-    span_scopes: u32,
-    span_inlined: u32,
-    variables: VarRec,
-    scope_parents: u32,
-    inlined: InlinedRec,
-    features: u8,
-    }};
+impl AirLirMeta {
+    pub fn new(head: Head) -> Self {
+        Self {
+            head,
+            compounds: Vec::new(),
+            compound_tys: Vec::new(),
+            sigs: Vec::new(),
+            sig_params: Vec::new(),
+            param_facts: Vec::new(),
+            mem_attrs: Vec::new(),
+            ranges: Vec::new(),
+            refs: Vec::new(),
+            datas: Vec::new(),
+            data_bytes: Vec::new(),
+            data_relocs: Vec::new(),
+            data_positions: Vec::new(),
+            intrinsics: Vec::new(),
+            slots: Vec::new(),
+            asms: Vec::new(),
+            asm_pieces: Vec::new(),
+            asm_operands: Vec::new(),
+            names: Vec::new(),
+            asm_text: Vec::new(),
+            spans: Vec::new(),
+            span_scopes: Vec::new(),
+            span_inlined: Vec::new(),
+            variables: Vec::new(),
+            scope_parents: Vec::new(),
+            inlined: Vec::new(),
+            features: Vec::new(),
+        }
+    }
+
+    pub fn view(&self) -> LirTablesView<'_> {
+        LirTablesView {
+            head: self.head,
+            compounds: &self.compounds,
+            compound_tys: &self.compound_tys,
+            sigs: &self.sigs,
+            sig_params: &self.sig_params,
+            param_facts: &self.param_facts,
+            mem_attrs: &self.mem_attrs,
+            ranges: &self.ranges,
+            refs: &self.refs,
+            datas: &self.datas,
+            data_bytes: &self.data_bytes,
+            data_relocs: &self.data_relocs,
+            data_positions: &self.data_positions,
+            intrinsics: &self.intrinsics,
+            slots: &self.slots,
+            asms: &self.asms,
+            asm_pieces: &self.asm_pieces,
+            asm_operands: &self.asm_operands,
+            names: &self.names,
+            asm_text: &self.asm_text,
+            spans: &self.spans,
+            span_scopes: &self.span_scopes,
+            span_inlined: &self.span_inlined,
+            variables: &self.variables,
+            scope_parents: &self.scope_parents,
+            inlined: &self.inlined,
+            features: &self.features,
+        }
+    }
 }
 
-pub(crate) use air_lir_columns;
-air_lir_columns!(air_lir_meta);
-
-// Declare distinct nominal handles together with their one-word codecs.
-macro_rules! ids {
-    ($($name:ident),* $(,)?) => {
-        $(
-            #[repr(transparent)]
-            #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-            pub struct $name(pub u32);
-            impl $name {
-                pub const fn index(self) -> usize { idx(self.0) }
-            }
-            impl Wire for $name {
-                const WORDS: usize = 1;
-                fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
-                fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
-            }
-        )*
-    };
+impl Default for AirLirMeta {
+    fn default() -> Self {
+        Self::new(Head::default())
+    }
 }
 
-// ItemId is a record-local reference directory row, never a process-local item index.
-ids!(AirTy, ItemId, Local, PlaceId, Block, CalleeId, ConstId, ConstBitsId);
+impl core::fmt::Debug for AirLirMeta {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.view(), f)
+    }
+}
+
+impl DropWith<Alloc<'_>> for AirLirMeta {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.compounds.drop_with(alloc);
+        self.compound_tys.drop_with(alloc);
+        self.sigs.drop_with(alloc);
+        self.sig_params.drop_with(alloc);
+        self.param_facts.drop_with(alloc);
+        self.mem_attrs.drop_with(alloc);
+        self.ranges.drop_with(alloc);
+        self.refs.drop_with(alloc);
+        self.datas.drop_with(alloc);
+        self.data_bytes.drop_with(alloc);
+        self.data_relocs.drop_with(alloc);
+        self.data_positions.drop_with(alloc);
+        self.intrinsics.drop_with(alloc);
+        self.slots.drop_with(alloc);
+        self.asms.drop_with(alloc);
+        self.asm_pieces.drop_with(alloc);
+        self.asm_operands.drop_with(alloc);
+        self.names.drop_with(alloc);
+        self.asm_text.drop_with(alloc);
+        self.spans.drop_with(alloc);
+        self.span_scopes.drop_with(alloc);
+        self.span_inlined.drop_with(alloc);
+        self.variables.drop_with(alloc);
+        self.scope_parents.drop_with(alloc);
+        self.inlined.drop_with(alloc);
+        self.features.drop_with(alloc);
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AirTy(pub u32);
+
+impl AirTy {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for AirTy {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
+
+/// Record-local reference directory row, never a process-local item index.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ItemId(pub u32);
+
+impl ItemId {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for ItemId {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Local(pub u32);
+
+impl Local {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for Local {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PlaceId(pub u32);
+
+impl PlaceId {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for PlaceId {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Block(pub u32);
+
+impl Block {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for Block {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct CalleeId(pub u32);
+
+impl CalleeId {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for CalleeId {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ConstId(pub u32);
+
+impl ConstId {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for ConstId {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ConstBitsId(pub u32);
+
+impl ConstBitsId {
+    pub const fn index(self) -> usize { idx(self.0) }
+}
+
+impl Wire for ConstBitsId {
+    const WORDS: usize = 1;
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Range {
@@ -697,264 +854,1315 @@ impl Wire for Range {
     }
 }
 
-// Generate the enum/struct declarations and their wire codecs from the
-// same field lists so changes to the schema cannot leave a stale decoder.
-macro_rules! wire_enum {
-    ($(#[$meta:meta])* pub enum $name:ident {
-        $($variant:ident $(($($arg:ident: $arg_ty:ty),+))?
-            $({$($field:ident: $ty:ty),* $(,)?})? = $tag:literal),* $(,)?
-    }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        pub enum $name {
-            $($variant $(($($arg_ty),+))? $({$($field: $ty),*})?,)*
+// Each wire enum reserves a tag and enough words for its largest payload.
+// The writer emits only the active fields and leaves the remaining words zero.
+const fn widest_payload(mut widths: &[usize]) -> usize {
+    let mut widest = 0;
+    while let Some((&width, rest)) = widths.split_first() {
+        if width > widest {
+            widest = width;
         }
-
-        impl Wire for $name {
-            const WORDS: usize = {
-                let mut max = 0;
-                $(
-                    let width = 1usize $( $(+ <$arg_ty as Wire>::WORDS)+ )? $( $(+ <$ty as Wire>::WORDS)* )?;
-                    if width > max { max = width; }
-                )*
-                max
-            };
-
-            fn write(self, out: &mut WordWriter<'_>) {
-                match self {
-                    $(Self::$variant $(($($arg),+))? $({$($field),*})? => {
-                        out.put($tag);
-                        $($($arg.write(out);)+)?
-                        $($($field.write(out);)*)?
-                    },)*
-                }
-            }
-
-            fn read(input: &mut WordReader<'_>) -> Option<Self> {
-                let tag = input.next()?;
-                $(if tag == $tag {
-                    return Some(Self::$variant $(( $(<$arg_ty as Wire>::read(input)?,)+ ))?
-                        $({$($field: <$ty as Wire>::read(input)?),*})?);
-                })*
-                None
-            }
-        }
-    };
+        widths = rest;
+    }
+    widest
 }
 
-macro_rules! wire_struct {
-    ($(#[$meta:meta])* pub struct $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-        pub struct $name { $(pub $field: $ty,)* }
-        impl Wire for $name {
-            const WORDS: usize = 0 $(+ <$ty as Wire>::WORDS)*;
-            fn write(self, out: &mut WordWriter<'_>) { $(self.$field.write(out);)* }
-            fn read(input: &mut WordReader<'_>) -> Option<Self> {
-                Some(Self { $($field: <$ty as Wire>::read(input)?,)* })
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LocalKind {
+    Return,
+    Param(u32),
+    Var(u32),
+    Temp(u32),
+    DropFlag(Local),
+}
+
+impl Wire for LocalKind {
+    const WORDS: usize = 1 + widest_payload(&[
+        u32::WORDS,
+        Local::WORDS,
+    ]);
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Return => out.put(0),
+            Self::Param(index) => {
+                out.put(1);
+                index.write(out);
+            }
+            Self::Var(binding) => {
+                out.put(2);
+                binding.write(out);
+            }
+            Self::Temp(expression) => {
+                out.put(3);
+                expression.write(out);
+            }
+            Self::DropFlag(local) => {
+                out.put(4);
+                local.write(out);
             }
         }
-    };
-}
+    }
 
-wire_enum! {
-    pub enum LocalKind {
-        Return = 0,
-        Param(index: u32) = 1,
-        Var(binding: u32) = 2,
-        Temp(expression: u32) = 3,
-        DropFlag(local: Local) = 4,
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Return,
+            1 => Self::Param(Wire::read(input)?),
+            2 => Self::Var(Wire::read(input)?),
+            3 => Self::Temp(Wire::read(input)?),
+            4 => Self::DropFlag(Wire::read(input)?),
+            _ => return None,
+        })
     }
 }
 
-wire_struct! {
-    pub struct DropContext { binding: Local, slot: u32 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DropContext {
+    pub binding: Local,
+    pub slot: u32,
 }
 
-wire_struct! {
-    pub struct LocalDecl {
-        ty: AirTy,
-        kind: LocalKind,
-        mutable: bool,
-        drop_context: Option<DropContext>,
-        region_alloc: bool,
+impl Wire for DropContext {
+    const WORDS: usize = Local::WORDS + u32::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.binding.write(out);
+        self.slot.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self { binding: Wire::read(input)?, slot: Wire::read(input)? })
     }
 }
 
-wire_enum! {
-    pub enum Proj {
-        Field(index: u32) = 0,
-        Fields(mask: FieldMask) = 1,
-        Deref = 2,
-        DerefBox = 3,
-        Index(local: Local) = 4,
-        ConstIndex { offset: u32, min_length: u32, from_end: bool } = 5,
-        Subslice { from: u32, to: u32, from_end: bool } = 6,
-        Downcast(variant: u32) = 7,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LocalDecl {
+    pub ty: AirTy,
+    pub kind: LocalKind,
+    pub mutable: bool,
+    pub drop_context: Option<DropContext>,
+    pub region_alloc: bool,
+}
+
+impl Wire for LocalDecl {
+    const WORDS: usize = AirTy::WORDS + LocalKind::WORDS + bool::WORDS + Option::<DropContext>::WORDS + bool::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.ty.write(out);
+        self.kind.write(out);
+        self.mutable.write(out);
+        self.drop_context.write(out);
+        self.region_alloc.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self {
+            ty: Wire::read(input)?,
+            kind: Wire::read(input)?,
+            mutable: Wire::read(input)?,
+            drop_context: Wire::read(input)?,
+            region_alloc: Wire::read(input)?,
+        })
     }
 }
 
-wire_struct! {
-    /// A root local or a projection of a preceding place in the same local.
-    pub struct Place {
-        local: Local,
-        parent: Option<PlaceId>,
-        projection: Option<Proj>,
-        ty: AirTy,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Proj {
+    Field(u32),
+    Fields(FieldMask),
+    Deref,
+    DerefBox,
+    Index(Local),
+    ConstIndex { offset: u32, min_length: u32, from_end: bool },
+    Subslice { from: u32, to: u32, from_end: bool },
+    Downcast(u32),
+}
+
+impl Wire for Proj {
+    const WORDS: usize = 1 + widest_payload(&[
+        u32::WORDS,
+        FieldMask::WORDS,
+        Local::WORDS,
+        u32::WORDS + u32::WORDS + bool::WORDS,
+    ]);
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Field(index) => {
+                out.put(0);
+                index.write(out);
+            }
+            Self::Fields(mask) => {
+                out.put(1);
+                mask.write(out);
+            }
+            Self::Deref => out.put(2),
+            Self::DerefBox => out.put(3),
+            Self::Index(local) => {
+                out.put(4);
+                local.write(out);
+            }
+            Self::ConstIndex { offset, min_length, from_end } => {
+                out.put(5);
+                offset.write(out);
+                min_length.write(out);
+                from_end.write(out);
+            }
+            Self::Subslice { from, to, from_end } => {
+                out.put(6);
+                from.write(out);
+                to.write(out);
+                from_end.write(out);
+            }
+            Self::Downcast(variant) => {
+                out.put(7);
+                variant.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Field(Wire::read(input)?),
+            1 => Self::Fields(Wire::read(input)?),
+            2 => Self::Deref,
+            3 => Self::DerefBox,
+            4 => Self::Index(Wire::read(input)?),
+            5 => Self::ConstIndex {
+                offset: Wire::read(input)?,
+                min_length: Wire::read(input)?,
+                from_end: Wire::read(input)?,
+            },
+            6 => Self::Subslice {
+                from: Wire::read(input)?,
+                to: Wire::read(input)?,
+                from_end: Wire::read(input)?,
+            },
+            7 => Self::Downcast(Wire::read(input)?),
+            _ => return None,
+        })
     }
 }
 
-wire_enum! {
-    pub enum ConstKind {
-        Scalar { bits: u128 } = 0,
-        Bytes(bytes: Range) = 1,
-        Item { item: ItemId, args: Range } = 2,
-        Promoted(index: u32) = 3,
-        FnItem { item: ItemId, args: Range } = 4,
-        StaticAddr(item: ItemId) = 5,
-        Anon(expression: u32) = 6,
-        Param(index: u32) = 7,
-        CStr(bytes: Range) = 8,
+/// A root local or a projection of a preceding place in the same local.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Place {
+    pub local: Local,
+    pub parent: Option<PlaceId>,
+    pub projection: Option<Proj>,
+    pub ty: AirTy,
+}
+
+impl Wire for Place {
+    const WORDS: usize = Local::WORDS + Option::<PlaceId>::WORDS + Option::<Proj>::WORDS + AirTy::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.local.write(out);
+        self.parent.write(out);
+        self.projection.write(out);
+        self.ty.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self {
+            local: Wire::read(input)?,
+            parent: Wire::read(input)?,
+            projection: Wire::read(input)?,
+            ty: Wire::read(input)?,
+        })
     }
 }
 
-wire_struct! {
-    pub struct ConstDecl { ty: AirTy, kind: ConstKind }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ConstKind {
+    Scalar { bits: u128 },
+    Bytes(Range),
+    Item { item: ItemId, args: Range },
+    Promoted(u32),
+    FnItem { item: ItemId, args: Range },
+    StaticAddr(ItemId),
+    Anon(u32),
+    Param(u32),
+    CStr(Range),
 }
 
-wire_enum! {
-    pub enum Operand {
-        Copy(place: PlaceId) = 0,
-        Move(place: PlaceId) = 1,
-        Const(value: ConstId) = 2,
+impl Wire for ConstKind {
+    const WORDS: usize = 1 + widest_payload(&[
+        u128::WORDS,
+        Range::WORDS,
+        ItemId::WORDS + Range::WORDS,
+        u32::WORDS,
+        ItemId::WORDS,
+    ]);
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Scalar { bits } => {
+                out.put(0);
+                bits.write(out);
+            }
+            Self::Bytes(bytes) => {
+                out.put(1);
+                bytes.write(out);
+            }
+            Self::Item { item, args } => {
+                out.put(2);
+                item.write(out);
+                args.write(out);
+            }
+            Self::Promoted(index) => {
+                out.put(3);
+                index.write(out);
+            }
+            Self::FnItem { item, args } => {
+                out.put(4);
+                item.write(out);
+                args.write(out);
+            }
+            Self::StaticAddr(item) => {
+                out.put(5);
+                item.write(out);
+            }
+            Self::Anon(expression) => {
+                out.put(6);
+                expression.write(out);
+            }
+            Self::Param(index) => {
+                out.put(7);
+                index.write(out);
+            }
+            Self::CStr(bytes) => {
+                out.put(8);
+                bytes.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Scalar { bits: Wire::read(input)? },
+            1 => Self::Bytes(Wire::read(input)?),
+            2 => Self::Item { item: Wire::read(input)?, args: Wire::read(input)? },
+            3 => Self::Promoted(Wire::read(input)?),
+            4 => Self::FnItem { item: Wire::read(input)?, args: Wire::read(input)? },
+            5 => Self::StaticAddr(Wire::read(input)?),
+            6 => Self::Anon(Wire::read(input)?),
+            7 => Self::Param(Wire::read(input)?),
+            8 => Self::CStr(Wire::read(input)?),
+            _ => return None,
+        })
     }
 }
 
-wire_enum! {
-    pub enum Callee {
-        FnItem { item: ItemId, args: Range } = 0,
-        Method { item: ItemId, args: Range } = 1,
-        Intrinsic { item: ItemId, args: Range } = 2,
-        Value(value: Operand) = 3,
-        WitnessMethod { witness: Operand, method: u32 } = 4,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ConstDecl {
+    pub ty: AirTy,
+    pub kind: ConstKind,
+}
+
+impl Wire for ConstDecl {
+    const WORDS: usize = AirTy::WORDS + ConstKind::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.ty.write(out);
+        self.kind.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self { ty: Wire::read(input)?, kind: Wire::read(input)? })
     }
 }
 
-wire_enum! {
-    pub enum BorrowKind { Shared = 0, Mut = 1, TwoPhase = 2, Shallow = 3, Out = 4 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Operand {
+    Copy(PlaceId),
+    Move(PlaceId),
+    Const(ConstId),
 }
 
-wire_enum! {
-    pub enum BinOp {
-        Add = 0, Sub = 1, Mul = 2, Div = 3, Rem = 4, BitXor = 5, BitAnd = 6, BitOr = 7,
-        Shl = 8, Shr = 9, Eq = 10, Lt = 11, Le = 12, Ne = 13, Ge = 14, Gt = 15,
-        Cmp = 16, Offset = 17,
+impl Wire for Operand {
+    const WORDS: usize = 1 + widest_payload(&[
+        PlaceId::WORDS,
+        ConstId::WORDS,
+    ]);
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Copy(place) => {
+                out.put(0);
+                place.write(out);
+            }
+            Self::Move(place) => {
+                out.put(1);
+                place.write(out);
+            }
+            Self::Const(value) => {
+                out.put(2);
+                value.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Copy(Wire::read(input)?),
+            1 => Self::Move(Wire::read(input)?),
+            2 => Self::Const(Wire::read(input)?),
+            _ => return None,
+        })
     }
 }
 
-wire_enum! {
-    pub enum UnOp { Not = 0, Neg = 1, PtrMetadata = 2 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Callee {
+    FnItem { item: ItemId, args: Range },
+    Method { item: ItemId, args: Range },
+    Intrinsic { item: ItemId, args: Range },
+    Value(Operand),
+    WitnessMethod { witness: Operand, method: u32 },
 }
 
-wire_enum! {
-    pub enum CastKind {
-        IntToInt = 0, IntToFloat = 1, FloatToInt = 2, FloatToFloat = 3,
-        PtrToPtr = 4, FnPtrToPtr = 5, ExposeAddr = 6, FromExposedAddr = 7,
-        Transmute = 8, Unsize = 9, ReifyFnPointer = 10, ClosureFnPointer = 11,
-        UnsafeFnPointer = 12, MutToConstPointer = 13, ArrayToPointer = 14,
+impl Wire for Callee {
+    const WORDS: usize = 1 + widest_payload(&[
+        ItemId::WORDS + Range::WORDS,
+        Operand::WORDS,
+        Operand::WORDS + u32::WORDS,
+    ]);
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::FnItem { item, args } => {
+                out.put(0);
+                item.write(out);
+                args.write(out);
+            }
+            Self::Method { item, args } => {
+                out.put(1);
+                item.write(out);
+                args.write(out);
+            }
+            Self::Intrinsic { item, args } => {
+                out.put(2);
+                item.write(out);
+                args.write(out);
+            }
+            Self::Value(value) => {
+                out.put(3);
+                value.write(out);
+            }
+            Self::WitnessMethod { witness, method } => {
+                out.put(4);
+                witness.write(out);
+                method.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::FnItem { item: Wire::read(input)?, args: Wire::read(input)? },
+            1 => Self::Method { item: Wire::read(input)?, args: Wire::read(input)? },
+            2 => Self::Intrinsic { item: Wire::read(input)?, args: Wire::read(input)? },
+            3 => Self::Value(Wire::read(input)?),
+            4 => Self::WitnessMethod { witness: Wire::read(input)?, method: Wire::read(input)? },
+            _ => return None,
+        })
     }
 }
 
-wire_enum! {
-    pub enum AggregateKind { Tuple = 0, Array = 1, Adt(variant: u32) = 2, Closure = 3, Coroutine = 4 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BorrowKind {
+    Shared,
+    Mut,
+    TwoPhase,
+    Shallow,
+    Out,
 }
 
-wire_enum! {
-    pub enum Value {
-        Use(operand: Operand) = 0,
-        RawAddress { place: PlaceId, mutable: bool } = 1,
-        Binary { op: BinOp, lhs: Operand, rhs: Operand } = 2,
-        CheckedBinary { op: BinOp, lhs: Operand, rhs: Operand } = 3,
-        Unary { op: UnOp, operand: Operand } = 4,
-        Cast { kind: CastKind, operand: Operand, ty: AirTy } = 5,
-        Aggregate { kind: AggregateKind, ty: AirTy, operands: Range } = 6,
-        Repeat { operand: Operand, count: ConstId } = 7,
-        Len(place: PlaceId) = 8,
-        Discriminant(place: PlaceId) = 9,
-        SizeOf(ty: AirTy) = 10,
-        AlignOf(ty: AirTy) = 11,
-        ThreadLocalAddr(value: ConstId) = 12,
-        OffsetOf { ty: AirTy, fields: Range } = 13,
-        FormatArgs { template: u32, args: Range } = 14,
+impl Wire for BorrowKind {
+    const WORDS: usize = 1;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(match self {
+            Self::Shared => 0,
+            Self::Mut => 1,
+            Self::TwoPhase => 2,
+            Self::Shallow => 3,
+            Self::Out => 4,
+        });
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Shared,
+            1 => Self::Mut,
+            2 => Self::TwoPhase,
+            3 => Self::Shallow,
+            4 => Self::Out,
+            _ => return None,
+        })
     }
 }
 
-wire_enum! {
-    pub enum Unwind { Continue = 0, Cleanup(block: Block) = 1, Unreachable = 2, Terminate = 3 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitXor,
+    BitAnd,
+    BitOr,
+    Shl,
+    Shr,
+    Eq,
+    Lt,
+    Le,
+    Ne,
+    Ge,
+    Gt,
+    Cmp,
+    Offset,
 }
 
-wire_enum! {
-    pub enum ClosureKind { Fn = 0, FnMut = 1, FnOnce = 2 }
+impl Wire for BinOp {
+    const WORDS: usize = 1;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(match self {
+            Self::Add => 0,
+            Self::Sub => 1,
+            Self::Mul => 2,
+            Self::Div => 3,
+            Self::Rem => 4,
+            Self::BitXor => 5,
+            Self::BitAnd => 6,
+            Self::BitOr => 7,
+            Self::Shl => 8,
+            Self::Shr => 9,
+            Self::Eq => 10,
+            Self::Lt => 11,
+            Self::Le => 12,
+            Self::Ne => 13,
+            Self::Ge => 14,
+            Self::Gt => 15,
+            Self::Cmp => 16,
+            Self::Offset => 17,
+        });
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Add,
+            1 => Self::Sub,
+            2 => Self::Mul,
+            3 => Self::Div,
+            4 => Self::Rem,
+            5 => Self::BitXor,
+            6 => Self::BitAnd,
+            7 => Self::BitOr,
+            8 => Self::Shl,
+            9 => Self::Shr,
+            10 => Self::Eq,
+            11 => Self::Lt,
+            12 => Self::Le,
+            13 => Self::Ne,
+            14 => Self::Ge,
+            15 => Self::Gt,
+            16 => Self::Cmp,
+            17 => Self::Offset,
+            _ => return None,
+        })
+    }
 }
 
-wire_enum! {
-    pub enum SuspendKind { Await = 0, Do { operand: Operand, dest: PlaceId } = 1 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UnOp {
+    Not,
+    Neg,
+    PtrMetadata,
 }
 
-wire_enum! {
-    pub enum AssertKind {
-        Overflow(op: BinOp) = 0,
-        OverflowNeg = 1,
-        Bounds = 2,
-        DivisionByZero = 3,
-        RemainderByZero = 4,
-        ResumedAfterReturn = 5,
-        ResumedAfterPanic = 6,
-        User = 7,
+impl Wire for UnOp {
+    const WORDS: usize = 1;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(match self {
+            Self::Not => 0,
+            Self::Neg => 1,
+            Self::PtrMetadata => 2,
+        });
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Not,
+            1 => Self::Neg,
+            2 => Self::PtrMetadata,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CastKind {
+    IntToInt,
+    IntToFloat,
+    FloatToInt,
+    FloatToFloat,
+    PtrToPtr,
+    FnPtrToPtr,
+    ExposeAddr,
+    FromExposedAddr,
+    Transmute,
+    Unsize,
+    ReifyFnPointer,
+    ClosureFnPointer,
+    UnsafeFnPointer,
+    MutToConstPointer,
+    ArrayToPointer,
+}
+
+impl Wire for CastKind {
+    const WORDS: usize = 1;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(match self {
+            Self::IntToInt => 0,
+            Self::IntToFloat => 1,
+            Self::FloatToInt => 2,
+            Self::FloatToFloat => 3,
+            Self::PtrToPtr => 4,
+            Self::FnPtrToPtr => 5,
+            Self::ExposeAddr => 6,
+            Self::FromExposedAddr => 7,
+            Self::Transmute => 8,
+            Self::Unsize => 9,
+            Self::ReifyFnPointer => 10,
+            Self::ClosureFnPointer => 11,
+            Self::UnsafeFnPointer => 12,
+            Self::MutToConstPointer => 13,
+            Self::ArrayToPointer => 14,
+        });
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::IntToInt,
+            1 => Self::IntToFloat,
+            2 => Self::FloatToInt,
+            3 => Self::FloatToFloat,
+            4 => Self::PtrToPtr,
+            5 => Self::FnPtrToPtr,
+            6 => Self::ExposeAddr,
+            7 => Self::FromExposedAddr,
+            8 => Self::Transmute,
+            9 => Self::Unsize,
+            10 => Self::ReifyFnPointer,
+            11 => Self::ClosureFnPointer,
+            12 => Self::UnsafeFnPointer,
+            13 => Self::MutToConstPointer,
+            14 => Self::ArrayToPointer,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AggregateKind {
+    Tuple,
+    Array,
+    Adt(u32),
+    Closure,
+    Coroutine,
+}
+
+impl Wire for AggregateKind {
+    const WORDS: usize = 1 + u32::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Tuple => out.put(0),
+            Self::Array => out.put(1),
+            Self::Adt(variant) => {
+                out.put(2);
+                variant.write(out);
+            }
+            Self::Closure => out.put(3),
+            Self::Coroutine => out.put(4),
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Tuple,
+            1 => Self::Array,
+            2 => Self::Adt(Wire::read(input)?),
+            3 => Self::Closure,
+            4 => Self::Coroutine,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Value {
+    Use(Operand),
+    RawAddress { place: PlaceId, mutable: bool },
+    Binary { op: BinOp, lhs: Operand, rhs: Operand },
+    CheckedBinary { op: BinOp, lhs: Operand, rhs: Operand },
+    Unary { op: UnOp, operand: Operand },
+    Cast { kind: CastKind, operand: Operand, ty: AirTy },
+    Aggregate { kind: AggregateKind, ty: AirTy, operands: Range },
+    Repeat { operand: Operand, count: ConstId },
+    Len(PlaceId),
+    Discriminant(PlaceId),
+    SizeOf(AirTy),
+    AlignOf(AirTy),
+    ThreadLocalAddr(ConstId),
+    OffsetOf { ty: AirTy, fields: Range },
+    FormatArgs { template: u32, args: Range },
+}
+
+impl Wire for Value {
+    const WORDS: usize = 1 + widest_payload(&[
+        Operand::WORDS,
+        PlaceId::WORDS + bool::WORDS,
+        BinOp::WORDS + Operand::WORDS + Operand::WORDS,
+        UnOp::WORDS + Operand::WORDS,
+        CastKind::WORDS + Operand::WORDS + AirTy::WORDS,
+        AggregateKind::WORDS + AirTy::WORDS + Range::WORDS,
+        Operand::WORDS + ConstId::WORDS,
+        PlaceId::WORDS,
+        AirTy::WORDS,
+        ConstId::WORDS,
+        AirTy::WORDS + Range::WORDS,
+        u32::WORDS + Range::WORDS,
+    ]);
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Use(operand) => {
+                out.put(0);
+                operand.write(out);
+            }
+            Self::RawAddress { place, mutable } => {
+                out.put(1);
+                place.write(out);
+                mutable.write(out);
+            }
+            Self::Binary { op, lhs, rhs } => {
+                out.put(2);
+                op.write(out);
+                lhs.write(out);
+                rhs.write(out);
+            }
+            Self::CheckedBinary { op, lhs, rhs } => {
+                out.put(3);
+                op.write(out);
+                lhs.write(out);
+                rhs.write(out);
+            }
+            Self::Unary { op, operand } => {
+                out.put(4);
+                op.write(out);
+                operand.write(out);
+            }
+            Self::Cast { kind, operand, ty } => {
+                out.put(5);
+                kind.write(out);
+                operand.write(out);
+                ty.write(out);
+            }
+            Self::Aggregate { kind, ty, operands } => {
+                out.put(6);
+                kind.write(out);
+                ty.write(out);
+                operands.write(out);
+            }
+            Self::Repeat { operand, count } => {
+                out.put(7);
+                operand.write(out);
+                count.write(out);
+            }
+            Self::Len(place) => {
+                out.put(8);
+                place.write(out);
+            }
+            Self::Discriminant(place) => {
+                out.put(9);
+                place.write(out);
+            }
+            Self::SizeOf(ty) => {
+                out.put(10);
+                ty.write(out);
+            }
+            Self::AlignOf(ty) => {
+                out.put(11);
+                ty.write(out);
+            }
+            Self::ThreadLocalAddr(value) => {
+                out.put(12);
+                value.write(out);
+            }
+            Self::OffsetOf { ty, fields } => {
+                out.put(13);
+                ty.write(out);
+                fields.write(out);
+            }
+            Self::FormatArgs { template, args } => {
+                out.put(14);
+                template.write(out);
+                args.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Use(Wire::read(input)?),
+            1 => Self::RawAddress { place: Wire::read(input)?, mutable: Wire::read(input)? },
+            2 => Self::Binary { op: Wire::read(input)?, lhs: Wire::read(input)?, rhs: Wire::read(input)? },
+            3 => Self::CheckedBinary { op: Wire::read(input)?, lhs: Wire::read(input)?, rhs: Wire::read(input)? },
+            4 => Self::Unary { op: Wire::read(input)?, operand: Wire::read(input)? },
+            5 => Self::Cast {
+                kind: Wire::read(input)?,
+                operand: Wire::read(input)?,
+                ty: Wire::read(input)?,
+            },
+            6 => Self::Aggregate {
+                kind: Wire::read(input)?,
+                ty: Wire::read(input)?,
+                operands: Wire::read(input)?,
+            },
+            7 => Self::Repeat { operand: Wire::read(input)?, count: Wire::read(input)? },
+            8 => Self::Len(Wire::read(input)?),
+            9 => Self::Discriminant(Wire::read(input)?),
+            10 => Self::SizeOf(Wire::read(input)?),
+            11 => Self::AlignOf(Wire::read(input)?),
+            12 => Self::ThreadLocalAddr(Wire::read(input)?),
+            13 => Self::OffsetOf { ty: Wire::read(input)?, fields: Wire::read(input)? },
+            14 => Self::FormatArgs { template: Wire::read(input)?, args: Wire::read(input)? },
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Unwind {
+    Continue,
+    Cleanup(Block),
+    Unreachable,
+    Terminate,
+}
+
+impl Wire for Unwind {
+    const WORDS: usize = 1 + Block::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Continue => out.put(0),
+            Self::Cleanup(block) => {
+                out.put(1);
+                block.write(out);
+            }
+            Self::Unreachable => out.put(2),
+            Self::Terminate => out.put(3),
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Continue,
+            1 => Self::Cleanup(Wire::read(input)?),
+            2 => Self::Unreachable,
+            3 => Self::Terminate,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ClosureKind {
+    Fn,
+    FnMut,
+    FnOnce,
+}
+
+impl Wire for ClosureKind {
+    const WORDS: usize = 1;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(match self {
+            Self::Fn => 0,
+            Self::FnMut => 1,
+            Self::FnOnce => 2,
+        });
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Fn,
+            1 => Self::FnMut,
+            2 => Self::FnOnce,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SuspendKind {
+    Await,
+    Do { operand: Operand, dest: PlaceId },
+}
+
+impl Wire for SuspendKind {
+    const WORDS: usize = 1 + Operand::WORDS + PlaceId::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Await => out.put(0),
+            Self::Do { operand, dest } => {
+                out.put(1);
+                operand.write(out);
+                dest.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Await,
+            1 => Self::Do { operand: Wire::read(input)?, dest: Wire::read(input)? },
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AssertKind {
+    Overflow(BinOp),
+    OverflowNeg,
+    Bounds,
+    DivisionByZero,
+    RemainderByZero,
+    ResumedAfterReturn,
+    ResumedAfterPanic,
+    User,
+}
+
+impl Wire for AssertKind {
+    const WORDS: usize = 1 + BinOp::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Overflow(op) => {
+                out.put(0);
+                op.write(out);
+            }
+            Self::OverflowNeg => out.put(1),
+            Self::Bounds => out.put(2),
+            Self::DivisionByZero => out.put(3),
+            Self::RemainderByZero => out.put(4),
+            Self::ResumedAfterReturn => out.put(5),
+            Self::ResumedAfterPanic => out.put(6),
+            Self::User => out.put(7),
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Overflow(Wire::read(input)?),
+            1 => Self::OverflowNeg,
+            2 => Self::Bounds,
+            3 => Self::DivisionByZero,
+            4 => Self::RemainderByZero,
+            5 => Self::ResumedAfterReturn,
+            6 => Self::ResumedAfterPanic,
+            7 => Self::User,
+            _ => return None,
+        })
     }
 }
 
 /// An AIR-only assembly template piece. Its operands are a constant ID and an integer format.
 pub const ASM_CONST_PIECE: u32 = 2;
 
-wire_enum! {
-    /// The target architecture used when checking the assembly's registers.
-    pub enum AsmArch { Aarch64 = 0, X86_64 = 1 }
+/// The target architecture used when checking the assembly's registers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AsmArch {
+    Aarch64,
+    X86_64,
 }
 
-wire_enum! {
-    pub enum StmtKind {
-        Nop = 0,
-        Assign { dest: PlaceId, value: Value } = 1,
-        BorrowPlace { dest: PlaceId, place: PlaceId, kind: BorrowKind, loan: u32 } = 2,
-        TwoPhaseActivate(loan: u32) = 3,
-        LoadPlace { dest: PlaceId, place: PlaceId } = 4,
-        StorePlace { place: PlaceId, value: Operand } = 5,
-        MovePlace { dest: PlaceId, place: PlaceId } = 6,
-        DropPlace { place: PlaceId, next: Block, unwind: Unwind } = 7,
-        DropWith { place: PlaceId, ctx: Local, is_bump_alloc: bool, needs_drop: bool, next: Block, unwind: Unwind } = 8,
-        StorageLive(local: Local) = 9,
-        StorageDead(local: Local) = 10,
-        CallPoly { callee: CalleeId, witness_args: Range, using_args: Range, args: Range, dest: Option<PlaceId>, next: Option<Block>, unwind: Unwind } = 11,
-        MakeClosure { dest: PlaceId, callee: CalleeId, captures: Range, kind: ClosureKind } = 12,
-        Suspend { kind: SuspendKind, resume: Block, drop: Block } = 13,
-        SwitchInt { on: Operand, cases: Range, otherwise: Block } = 14,
-        Goto(next: Block) = 15,
-        Return = 16,
-        Resume = 17,
-        Unreachable = 18,
-        InlineAsm { asm: u32, arch: AsmArch, operands: Range, outputs: Range, next: Option<Block>, unwind: Unwind } = 19,
-        Intrinsic { callee: CalleeId, args: Range, dest: Option<PlaceId>, next: Option<Block>, unwind: Unwind } = 20,
-        Assert { cond: Operand, expected: bool, kind: AssertKind, msg: Range, next: Block, unwind: Unwind } = 21,
-        Assume(cond: Operand) = 22,
-        RefineCheck { cond: Operand, next: Block, unwind: Unwind } = 23,
-        SetDiscriminant { place: PlaceId, variant: u32 } = 24,
-        Cancelled = 25,
-        Terminate = 26,
-        FakeRead(place: PlaceId) = 27,
-        Deinit(place: PlaceId) = 28,
-        Defer(block: Block) = 29,
-        TailCall { callee: CalleeId, args: Range } = 30,
+impl Wire for AsmArch {
+    const WORDS: usize = 1;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(match self {
+            Self::Aarch64 => 0,
+            Self::X86_64 => 1,
+        });
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Aarch64,
+            1 => Self::X86_64,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StmtKind {
+    Nop,
+    Assign { dest: PlaceId, value: Value },
+    BorrowPlace { dest: PlaceId, place: PlaceId, kind: BorrowKind, loan: u32 },
+    TwoPhaseActivate(u32),
+    LoadPlace { dest: PlaceId, place: PlaceId },
+    StorePlace { place: PlaceId, value: Operand },
+    MovePlace { dest: PlaceId, place: PlaceId },
+    DropPlace { place: PlaceId, next: Block, unwind: Unwind },
+    DropWith {
+        place: PlaceId,
+        ctx: Local,
+        is_bump_alloc: bool,
+        needs_drop: bool,
+        next: Block,
+        unwind: Unwind,
+    },
+    StorageLive(Local),
+    StorageDead(Local),
+    CallPoly {
+        callee: CalleeId,
+        witness_args: Range,
+        using_args: Range,
+        args: Range,
+        dest: Option<PlaceId>,
+        next: Option<Block>,
+        unwind: Unwind,
+    },
+    MakeClosure { dest: PlaceId, callee: CalleeId, captures: Range, kind: ClosureKind },
+    Suspend { kind: SuspendKind, resume: Block, drop: Block },
+    SwitchInt { on: Operand, cases: Range, otherwise: Block },
+    Goto(Block),
+    Return,
+    Resume,
+    Unreachable,
+    InlineAsm {
+        asm: u32,
+        arch: AsmArch,
+        operands: Range,
+        outputs: Range,
+        next: Option<Block>,
+        unwind: Unwind,
+    },
+    Intrinsic {
+        callee: CalleeId,
+        args: Range,
+        dest: Option<PlaceId>,
+        next: Option<Block>,
+        unwind: Unwind,
+    },
+    Assert {
+        cond: Operand,
+        expected: bool,
+        kind: AssertKind,
+        msg: Range,
+        next: Block,
+        unwind: Unwind,
+    },
+    Assume(Operand),
+    RefineCheck { cond: Operand, next: Block, unwind: Unwind },
+    SetDiscriminant { place: PlaceId, variant: u32 },
+    Cancelled,
+    Terminate,
+    FakeRead(PlaceId),
+    Deinit(PlaceId),
+    Defer(Block),
+    TailCall { callee: CalleeId, args: Range },
+}
+
+impl Wire for StmtKind {
+    const WORDS: usize = 1 + widest_payload(&[
+        PlaceId::WORDS + Value::WORDS,
+        PlaceId::WORDS + PlaceId::WORDS + BorrowKind::WORDS + u32::WORDS,
+        u32::WORDS,
+        PlaceId::WORDS + PlaceId::WORDS,
+        PlaceId::WORDS + Operand::WORDS,
+        PlaceId::WORDS + Block::WORDS + Unwind::WORDS,
+        PlaceId::WORDS + Local::WORDS + bool::WORDS + bool::WORDS + Block::WORDS + Unwind::WORDS,
+        Local::WORDS,
+        CalleeId::WORDS + Range::WORDS + Range::WORDS + Range::WORDS + Option::<PlaceId>::WORDS + Option::<Block>::WORDS
+            + Unwind::WORDS,
+        PlaceId::WORDS + CalleeId::WORDS + Range::WORDS + ClosureKind::WORDS,
+        SuspendKind::WORDS + Block::WORDS + Block::WORDS,
+        Operand::WORDS + Range::WORDS + Block::WORDS,
+        Block::WORDS,
+        u32::WORDS + AsmArch::WORDS + Range::WORDS + Range::WORDS + Option::<Block>::WORDS + Unwind::WORDS,
+        CalleeId::WORDS + Range::WORDS + Option::<PlaceId>::WORDS + Option::<Block>::WORDS + Unwind::WORDS,
+        Operand::WORDS + bool::WORDS + AssertKind::WORDS + Range::WORDS + Block::WORDS + Unwind::WORDS,
+        Operand::WORDS,
+        Operand::WORDS + Block::WORDS + Unwind::WORDS,
+        PlaceId::WORDS + u32::WORDS,
+        PlaceId::WORDS,
+        CalleeId::WORDS + Range::WORDS,
+    ]);
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        match self {
+            Self::Nop => out.put(0),
+            Self::Assign { dest, value } => {
+                out.put(1);
+                dest.write(out);
+                value.write(out);
+            }
+            Self::BorrowPlace { dest, place, kind, loan } => {
+                out.put(2);
+                dest.write(out);
+                place.write(out);
+                kind.write(out);
+                loan.write(out);
+            }
+            Self::TwoPhaseActivate(loan) => {
+                out.put(3);
+                loan.write(out);
+            }
+            Self::LoadPlace { dest, place } => {
+                out.put(4);
+                dest.write(out);
+                place.write(out);
+            }
+            Self::StorePlace { place, value } => {
+                out.put(5);
+                place.write(out);
+                value.write(out);
+            }
+            Self::MovePlace { dest, place } => {
+                out.put(6);
+                dest.write(out);
+                place.write(out);
+            }
+            Self::DropPlace { place, next, unwind } => {
+                out.put(7);
+                place.write(out);
+                next.write(out);
+                unwind.write(out);
+            }
+            Self::DropWith { place, ctx, is_bump_alloc, needs_drop, next, unwind } => {
+                out.put(8);
+                place.write(out);
+                ctx.write(out);
+                is_bump_alloc.write(out);
+                needs_drop.write(out);
+                next.write(out);
+                unwind.write(out);
+            }
+            Self::StorageLive(local) => {
+                out.put(9);
+                local.write(out);
+            }
+            Self::StorageDead(local) => {
+                out.put(10);
+                local.write(out);
+            }
+            Self::CallPoly { callee, witness_args, using_args, args, dest, next, unwind } => {
+                out.put(11);
+                callee.write(out);
+                witness_args.write(out);
+                using_args.write(out);
+                args.write(out);
+                dest.write(out);
+                next.write(out);
+                unwind.write(out);
+            }
+            Self::MakeClosure { dest, callee, captures, kind } => {
+                out.put(12);
+                dest.write(out);
+                callee.write(out);
+                captures.write(out);
+                kind.write(out);
+            }
+            Self::Suspend { kind, resume, drop } => {
+                out.put(13);
+                kind.write(out);
+                resume.write(out);
+                drop.write(out);
+            }
+            Self::SwitchInt { on, cases, otherwise } => {
+                out.put(14);
+                on.write(out);
+                cases.write(out);
+                otherwise.write(out);
+            }
+            Self::Goto(next) => {
+                out.put(15);
+                next.write(out);
+            }
+            Self::Return => out.put(16),
+            Self::Resume => out.put(17),
+            Self::Unreachable => out.put(18),
+            Self::InlineAsm { asm, arch, operands, outputs, next, unwind } => {
+                out.put(19);
+                asm.write(out);
+                arch.write(out);
+                operands.write(out);
+                outputs.write(out);
+                next.write(out);
+                unwind.write(out);
+            }
+            Self::Intrinsic { callee, args, dest, next, unwind } => {
+                out.put(20);
+                callee.write(out);
+                args.write(out);
+                dest.write(out);
+                next.write(out);
+                unwind.write(out);
+            }
+            Self::Assert { cond, expected, kind, msg, next, unwind } => {
+                out.put(21);
+                cond.write(out);
+                expected.write(out);
+                kind.write(out);
+                msg.write(out);
+                next.write(out);
+                unwind.write(out);
+            }
+            Self::Assume(cond) => {
+                out.put(22);
+                cond.write(out);
+            }
+            Self::RefineCheck { cond, next, unwind } => {
+                out.put(23);
+                cond.write(out);
+                next.write(out);
+                unwind.write(out);
+            }
+            Self::SetDiscriminant { place, variant } => {
+                out.put(24);
+                place.write(out);
+                variant.write(out);
+            }
+            Self::Cancelled => out.put(25),
+            Self::Terminate => out.put(26),
+            Self::FakeRead(place) => {
+                out.put(27);
+                place.write(out);
+            }
+            Self::Deinit(place) => {
+                out.put(28);
+                place.write(out);
+            }
+            Self::Defer(block) => {
+                out.put(29);
+                block.write(out);
+            }
+            Self::TailCall { callee, args } => {
+                out.put(30);
+                callee.write(out);
+                args.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Nop,
+            1 => Self::Assign { dest: Wire::read(input)?, value: Wire::read(input)? },
+            2 => Self::BorrowPlace {
+                dest: Wire::read(input)?,
+                place: Wire::read(input)?,
+                kind: Wire::read(input)?,
+                loan: Wire::read(input)?,
+            },
+            3 => Self::TwoPhaseActivate(Wire::read(input)?),
+            4 => Self::LoadPlace { dest: Wire::read(input)?, place: Wire::read(input)? },
+            5 => Self::StorePlace { place: Wire::read(input)?, value: Wire::read(input)? },
+            6 => Self::MovePlace { dest: Wire::read(input)?, place: Wire::read(input)? },
+            7 => Self::DropPlace {
+                place: Wire::read(input)?,
+                next: Wire::read(input)?,
+                unwind: Wire::read(input)?,
+            },
+            8 => Self::DropWith {
+                place: Wire::read(input)?,
+                ctx: Wire::read(input)?,
+                is_bump_alloc: Wire::read(input)?,
+                needs_drop: Wire::read(input)?,
+                next: Wire::read(input)?,
+                unwind: Wire::read(input)?,
+            },
+            9 => Self::StorageLive(Wire::read(input)?),
+            10 => Self::StorageDead(Wire::read(input)?),
+            11 => Self::CallPoly {
+                callee: Wire::read(input)?,
+                witness_args: Wire::read(input)?,
+                using_args: Wire::read(input)?,
+                args: Wire::read(input)?,
+                dest: Wire::read(input)?,
+                next: Wire::read(input)?,
+                unwind: Wire::read(input)?,
+            },
+            12 => Self::MakeClosure {
+                dest: Wire::read(input)?,
+                callee: Wire::read(input)?,
+                captures: Wire::read(input)?,
+                kind: Wire::read(input)?,
+            },
+            13 => Self::Suspend {
+                kind: Wire::read(input)?,
+                resume: Wire::read(input)?,
+                drop: Wire::read(input)?,
+            },
+            14 => Self::SwitchInt {
+                on: Wire::read(input)?,
+                cases: Wire::read(input)?,
+                otherwise: Wire::read(input)?,
+            },
+            15 => Self::Goto(Wire::read(input)?),
+            16 => Self::Return,
+            17 => Self::Resume,
+            18 => Self::Unreachable,
+            19 => Self::InlineAsm {
+                asm: Wire::read(input)?,
+                arch: Wire::read(input)?,
+                operands: Wire::read(input)?,
+                outputs: Wire::read(input)?,
+                next: Wire::read(input)?,
+                unwind: Wire::read(input)?,
+            },
+            20 => Self::Intrinsic {
+                callee: Wire::read(input)?,
+                args: Wire::read(input)?,
+                dest: Wire::read(input)?,
+                next: Wire::read(input)?,
+                unwind: Wire::read(input)?,
+            },
+            21 => Self::Assert {
+                cond: Wire::read(input)?,
+                expected: Wire::read(input)?,
+                kind: Wire::read(input)?,
+                msg: Wire::read(input)?,
+                next: Wire::read(input)?,
+                unwind: Wire::read(input)?,
+            },
+            22 => Self::Assume(Wire::read(input)?),
+            23 => Self::RefineCheck {
+                cond: Wire::read(input)?,
+                next: Wire::read(input)?,
+                unwind: Wire::read(input)?,
+            },
+            24 => Self::SetDiscriminant { place: Wire::read(input)?, variant: Wire::read(input)? },
+            25 => Self::Cancelled,
+            26 => Self::Terminate,
+            27 => Self::FakeRead(Wire::read(input)?),
+            28 => Self::Deinit(Wire::read(input)?),
+            29 => Self::Defer(Wire::read(input)?),
+            30 => Self::TailCall { callee: Wire::read(input)?, args: Wire::read(input)? },
+            _ => return None,
+        })
     }
 }
 
@@ -971,34 +2179,166 @@ impl StmtKind {
     }
 }
 
-wire_struct! {
-    /// Byte positions relative to the owning item.
-    #[derive(Default)]
-    pub struct Span { lo: u32, hi: u32 }
+/// Byte positions relative to the owning item.
+#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Span {
+    pub lo: u32,
+    pub hi: u32,
 }
 
-wire_struct! {
-    pub struct Statement { kind: StmtKind, span: Span }
+impl Wire for Span {
+    const WORDS: usize = u32::WORDS + u32::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.lo.write(out);
+        self.hi.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self { lo: Wire::read(input)?, hi: Wire::read(input)? })
+    }
 }
 
-wire_enum! {
-    pub enum BlockKind { Normal = 0, Cleanup = 1, Catch = 2, Terminate = 3 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Statement {
+    pub kind: StmtKind,
+    pub span: Span,
 }
 
-wire_struct! {
-    pub struct BlockDecl { stmts: Range, kind: BlockKind }
+impl Wire for Statement {
+    const WORDS: usize = StmtKind::WORDS + Span::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.kind.write(out);
+        self.span.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self { kind: Wire::read(input)?, span: Wire::read(input)? })
+    }
 }
 
-wire_struct! {
-    pub struct SwitchCase { value: u128, target: Block }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BlockKind {
+    Normal,
+    Cleanup,
+    Catch,
+    Terminate,
 }
 
-wire_struct! {
-    pub struct LoanDecl { place: PlaceId, kind: BorrowKind, origin: u32, statement: u32 }
+impl Wire for BlockKind {
+    const WORDS: usize = 1;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(match self {
+            Self::Normal => 0,
+            Self::Cleanup => 1,
+            Self::Catch => 2,
+            Self::Terminate => 3,
+        });
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(match input.next()? {
+            0 => Self::Normal,
+            1 => Self::Cleanup,
+            2 => Self::Catch,
+            3 => Self::Terminate,
+            _ => return None,
+        })
+    }
 }
 
-wire_struct! {
-    pub struct Subset { statement: u32, from: u32, into: u32 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BlockDecl {
+    pub stmts: Range,
+    pub kind: BlockKind,
+}
+
+impl Wire for BlockDecl {
+    const WORDS: usize = Range::WORDS + BlockKind::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.stmts.write(out);
+        self.kind.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self { stmts: Wire::read(input)?, kind: Wire::read(input)? })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SwitchCase {
+    pub value: u128,
+    pub target: Block,
+}
+
+impl Wire for SwitchCase {
+    const WORDS: usize = u128::WORDS + Block::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.value.write(out);
+        self.target.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self { value: Wire::read(input)?, target: Wire::read(input)? })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LoanDecl {
+    pub place: PlaceId,
+    pub kind: BorrowKind,
+    pub origin: u32,
+    pub statement: u32,
+}
+
+impl Wire for LoanDecl {
+    const WORDS: usize = PlaceId::WORDS + BorrowKind::WORDS + u32::WORDS + u32::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.place.write(out);
+        self.kind.write(out);
+        self.origin.write(out);
+        self.statement.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self {
+            place: Wire::read(input)?,
+            kind: Wire::read(input)?,
+            origin: Wire::read(input)?,
+            statement: Wire::read(input)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Subset {
+    pub statement: u32,
+    pub from: u32,
+    pub into: u32,
+}
+
+impl Wire for Subset {
+    const WORDS: usize = u32::WORDS + u32::WORDS + u32::WORDS;
+
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.statement.write(out);
+        self.from.write(out);
+        self.into.write(out);
+    }
+
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self {
+            statement: Wire::read(input)?,
+            from: Wire::read(input)?,
+            into: Wire::read(input)?,
+        })
+    }
 }
 
 blaze_format::record! {
@@ -1069,187 +2409,283 @@ blaze_format::record! {
     }
 }
 
-// One column declaration drives both the in-memory and persisted body types.
-macro_rules! body_columns {
-    ($m:ident) => {
-        $m! {
-            locals: LocalDecl => 8,
-            places: Place => 14,
-            consts: ConstDecl => 6,
-            callees: Callee => 4,
-            blocks: BlockDecl => 3,
-            statements: Statement => 16,
-            operands: Operand => 2,
-            asm_outputs: Option<PlaceId> => 2,
-            cases: SwitchCase => 5,
-            loans: LoanDecl => 4,
-            subsets: Subset => 3,
-        }
-    };
+/// Incremental construction of flat Stage A tables.
+#[blaze::linear]
+pub struct AirBodyBuilder {
+    pub tys: PortableTys,
+    pub lir: AirLirMeta,
+    pub metadata: ItemMetadata,
+    pub flags: u32,
+    pub origins: u32,
+    pub refs: Vec<RefEntry>,
+    pub local_items: Vec<LocalItemEntry>,
+    pub data: Vec<u8>,
+    pub locals: Vec<LocalDecl>,
+    pub places: Vec<Place>,
+    pub consts: Vec<ConstDecl>,
+    pub callees: Vec<Callee>,
+    pub blocks: Vec<BlockDecl>,
+    pub statements: Vec<Statement>,
+    pub operands: Vec<Operand>,
+    pub asm_outputs: Vec<Option<PlaceId>>,
+    pub cases: Vec<SwitchCase>,
+    pub loans: Vec<LoanDecl>,
+    pub subsets: Vec<Subset>,
 }
 
-macro_rules! define_body {
-    ($($column:ident: $ty:ty => $width:literal,)*) => {
-        /// Incremental construction of flat Stage A tables.
-        #[blaze::linear]
-        pub struct AirBodyBuilder {
-            pub tys: PortableTys,
-            pub lir: AirLirMeta,
-            pub metadata: ItemMetadata,
-            pub flags: u32,
-            pub origins: u32,
-            pub refs: Vec<RefEntry>,
-            pub local_items: Vec<LocalItemEntry>,
-            pub data: Vec<u8>,
-            $(pub $column: Vec<$ty>,)*
+impl AirBodyBuilder {
+    pub fn new(tys: PortableTys) -> Self {
+        Self {
+            tys,
+            lir: AirLirMeta::default(),
+            metadata: ItemMetadata::default(),
+            flags: 0,
+            origins: 0,
+            refs: Vec::new(),
+            local_items: Vec::new(),
+            data: Vec::new(),
+            locals: Vec::new(),
+            places: Vec::new(),
+            consts: Vec::new(),
+            callees: Vec::new(),
+            blocks: Vec::new(),
+            statements: Vec::new(),
+            operands: Vec::new(),
+            asm_outputs: Vec::new(),
+            cases: Vec::new(),
+            loans: Vec::new(),
+            subsets: Vec::new(),
         }
+    }
 
-        impl AirBodyBuilder {
-            pub fn new(tys: PortableTys) -> Self {
-                Self {
-                    tys,
-                    lir: AirLirMeta::default(),
-                    metadata: ItemMetadata::default(),
-                    flags: 0,
-                    origins: 0,
-                    refs: Vec::new(),
-                    local_items: Vec::new(),
-                    data: Vec::new(),
-                    $($column: Vec::new(),)*
-                }
-            }
+    pub fn finish(self) -> AirBody {
+        AirBody { body: self, verified: false }
+    }
 
-            pub fn finish(self) -> AirBody {
-                AirBody { body: self, verified: false }
-            }
+    /// Borrow the builder's columns in logical statement order, before verification.
+    pub fn as_lowering<'a>(&'a self, stmt_order: Option<&'a [u32]>) -> LoweringView<'a> {
+        LoweringView { stmt_order, ..LoweringView::from_air_body_view(self.view()) }
+    }
+}
 
-            /// Borrow the builder's columns in logical statement order, before verification.
-            pub fn as_lowering<'a>(&'a self, stmt_order: Option<&'a [u32]>) -> LoweringView<'a> {
-                LoweringView { stmt_order, ..LoweringView::from_air_body_view(self.view()) }
-            }
+impl DropWith<Alloc<'_>> for AirBodyBuilder {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.tys.drop_with(alloc);
+        self.lir.drop_with(alloc);
+        self.refs.drop_with(alloc);
+        self.local_items.drop_with(alloc);
+        self.data.drop_with(alloc);
+        self.locals.drop_with(alloc);
+        self.places.drop_with(alloc);
+        self.consts.drop_with(alloc);
+        self.callees.drop_with(alloc);
+        self.blocks.drop_with(alloc);
+        self.statements.drop_with(alloc);
+        self.operands.drop_with(alloc);
+        self.asm_outputs.drop_with(alloc);
+        self.cases.drop_with(alloc);
+        self.loans.drop_with(alloc);
+        self.subsets.drop_with(alloc);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AirBodyView<'a> {
+    pub tys: PortableTysView<'a>,
+    pub lir: LirTablesView<'a>,
+    pub metadata: ItemMetadata,
+    pub flags: u32,
+    pub origins: u32,
+    pub refs: &'a [RefEntry],
+    pub local_items: &'a [LocalItemEntry],
+    pub data: &'a [u8],
+    pub locals: &'a [LocalDecl],
+    pub places: &'a [Place],
+    pub consts: &'a [ConstDecl],
+    pub callees: &'a [Callee],
+    pub blocks: &'a [BlockDecl],
+    pub statements: &'a [Statement],
+    pub operands: &'a [Operand],
+    pub asm_outputs: &'a [Option<PlaceId>],
+    pub cases: &'a [SwitchCase],
+    pub loans: &'a [LoanDecl],
+    pub subsets: &'a [Subset],
+}
+
+/// Borrowed Stage A columns. Statement references (including loans) are logical.
+#[derive(Clone, Copy, Debug)]
+pub struct LoweringView<'a> {
+    pub tys: PortableTysView<'a>,
+    pub lir: LirTablesView<'a>,
+    pub metadata: ItemMetadata,
+    pub flags: u32,
+    pub origins: u32,
+    pub refs: &'a [RefEntry],
+    pub local_items: &'a [LocalItemEntry],
+    pub data: &'a [u8],
+    /// Logical to physical permutation. Omit for canonical storage.
+    pub stmt_order: Option<&'a [u32]>,
+    pub locals: &'a [LocalDecl],
+    pub places: &'a [Place],
+    pub consts: &'a [ConstDecl],
+    pub callees: &'a [Callee],
+    pub blocks: &'a [BlockDecl],
+    pub statements: &'a [Statement],
+    pub operands: &'a [Operand],
+    pub asm_outputs: &'a [Option<PlaceId>],
+    pub cases: &'a [SwitchCase],
+    pub loans: &'a [LoanDecl],
+    pub subsets: &'a [Subset],
+}
+
+impl<'a> LoweringView<'a> {
+    pub fn from_air_body_view(view: AirBodyView<'a>) -> Self {
+        Self {
+            tys: view.tys,
+            lir: view.lir,
+            metadata: view.metadata,
+            flags: view.flags,
+            origins: view.origins,
+            refs: view.refs,
+            local_items: view.local_items,
+            data: view.data,
+            stmt_order: None,
+            locals: view.locals,
+            places: view.places,
+            consts: view.consts,
+            callees: view.callees,
+            blocks: view.blocks,
+            statements: view.statements,
+            operands: view.operands,
+            asm_outputs: view.asm_outputs,
+            cases: view.cases,
+            loans: view.loans,
+            subsets: view.subsets,
         }
+    }
 
-        impl DropWith<Alloc<'_>> for AirBodyBuilder {
-            fn drop_with(self, alloc: Alloc<'_>) {
-                self.tys.drop_with(alloc);
-                self.lir.drop_with(alloc);
-                self.refs.drop_with(alloc);
-                self.local_items.drop_with(alloc);
-                self.data.drop_with(alloc);
-                $(self.$column.drop_with(alloc);)*
-            }
+    fn columns(self) -> Columns<'a> {
+        Columns {
+            stmt_order: self.stmt_order,
+            tys: self.tys,
+            lir: self.lir,
+            metadata: self.metadata,
+            flags: self.flags,
+            origins: self.origins,
+            refs: self.refs,
+            local_items: self.local_items,
+            data: self.data,
+            locals: Rows::Typed(self.locals),
+            places: Rows::Typed(self.places),
+            consts: Rows::Typed(self.consts),
+            callees: Rows::Typed(self.callees),
+            blocks: Rows::Typed(self.blocks),
+            statements: Rows::Typed(self.statements),
+            operands: Rows::Typed(self.operands),
+            asm_outputs: Rows::Typed(self.asm_outputs),
+            cases: Rows::Typed(self.cases),
+            loans: Rows::Typed(self.loans),
+            subsets: Rows::Typed(self.subsets),
         }
+    }
+}
 
-        #[derive(Clone, Copy, Debug)]
-        pub struct AirBodyView<'a> {
-            pub tys: PortableTysView<'a>,
-            pub lir: LirTablesView<'a>,
-            pub metadata: ItemMetadata,
-            pub flags: u32,
-            pub origins: u32,
-            pub refs: &'a [RefEntry],
-            pub local_items: &'a [LocalItemEntry],
-            pub data: &'a [u8],
-            $(pub $column: &'a [$ty],)*
+impl AirBodyBuilder {
+    fn view(&self) -> AirBodyView<'_> {
+        AirBodyView {
+            tys: self.tys.view(),
+            lir: self.lir.view(),
+            metadata: self.metadata,
+            flags: self.flags,
+            origins: self.origins,
+            refs: &self.refs,
+            local_items: &self.local_items,
+            data: &self.data,
+            locals: &self.locals,
+            places: &self.places,
+            consts: &self.consts,
+            callees: &self.callees,
+            blocks: &self.blocks,
+            statements: &self.statements,
+            operands: &self.operands,
+            asm_outputs: &self.asm_outputs,
+            cases: &self.cases,
+            loans: &self.loans,
+            subsets: &self.subsets,
         }
+    }
+}
 
-        /// Borrowed Stage A columns. Statement references (including loans) are logical.
-        #[derive(Clone, Copy, Debug)]
-        pub struct LoweringView<'a> {
-            pub tys: PortableTysView<'a>,
-            pub lir: LirTablesView<'a>,
-            pub metadata: ItemMetadata,
-            pub flags: u32,
-            pub origins: u32,
-            pub refs: &'a [RefEntry],
-            pub local_items: &'a [LocalItemEntry],
-            pub data: &'a [u8],
-            /// Logical to physical permutation. Omit for canonical storage.
-            pub stmt_order: Option<&'a [u32]>,
-            $(pub $column: &'a [$ty],)*
-        }
+#[derive(Clone, Copy)]
+struct Columns<'a> {
+    stmt_order: Option<&'a [u32]>,
+    tys: PortableTysView<'a>,
+    lir: LirTablesView<'a>,
+    metadata: ItemMetadata,
+    flags: u32,
+    origins: u32,
+    refs: &'a [RefEntry],
+    local_items: &'a [LocalItemEntry],
+    data: &'a [u8],
+    locals: Rows<'a, LocalDecl, 8>,
+    places: Rows<'a, Place, 14>,
+    consts: Rows<'a, ConstDecl, 6>,
+    callees: Rows<'a, Callee, 4>,
+    blocks: Rows<'a, BlockDecl, 3>,
+    statements: Rows<'a, Statement, 16>,
+    operands: Rows<'a, Operand, 2>,
+    asm_outputs: Rows<'a, Option<PlaceId>, 2>,
+    cases: Rows<'a, SwitchCase, 5>,
+    loans: Rows<'a, LoanDecl, 4>,
+    subsets: Rows<'a, Subset, 3>,
+}
 
-        impl<'a> LoweringView<'a> {
-            pub fn from_air_body_view(view: AirBodyView<'a>) -> Self {
-                Self {
-                    tys: view.tys,
-                    lir: view.lir,
-                    metadata: view.metadata,
-                    flags: view.flags,
-                    origins: view.origins,
-                    refs: view.refs,
-                    local_items: view.local_items,
-                    data: view.data,
-                    stmt_order: None,
-                    $($column: view.$column,)*
-                }
-            }
+/// A Stage A record whose tables have been checked, borrowed in place.
+#[derive(Clone, Copy)]
+pub struct OpenAirBody<'a>(Columns<'a>);
 
-            fn columns(self) -> Columns<'a> {
-                Columns {
-                    stmt_order: self.stmt_order,
-                    tys: self.tys,
-                    lir: self.lir,
-                    metadata: self.metadata,
-                    flags: self.flags,
-                    origins: self.origins,
-                    refs: self.refs,
-                    local_items: self.local_items,
-                    data: self.data,
-                    $($column: Rows::Typed(self.$column),)*
-                }
-            }
-        }
-
-        impl AirBodyBuilder {
-            fn view(&self) -> AirBodyView<'_> {
-                AirBodyView {
-                    tys: self.tys.view(),
-                    lir: self.lir.view(),
-                    metadata: self.metadata,
-                    flags: self.flags,
-                    origins: self.origins,
-                    refs: &self.refs,
-                    local_items: &self.local_items,
-                    data: &self.data,
-                    $($column: &self.$column,)*
-                }
-            }
-        }
-
-        #[derive(Clone, Copy)]
-        struct Columns<'a> {
-            stmt_order: Option<&'a [u32]>,
-            tys: PortableTysView<'a>,
-            lir: LirTablesView<'a>,
-            metadata: ItemMetadata,
-            flags: u32,
-            origins: u32,
-            refs: &'a [RefEntry],
-            local_items: &'a [LocalItemEntry],
-            data: &'a [u8],
-            $($column: Rows<'a, $ty, $width>,)*
-        }
-
-        /// A Stage A record whose tables have been checked, borrowed in place.
-        #[derive(Clone, Copy)]
-        pub struct OpenAirBody<'a>(Columns<'a>);
-
-        impl<'a> OpenAirBody<'a> {
-            pub fn tys(self) -> PortableTysView<'a> { self.0.tys }
-            pub fn lir(self) -> LirTablesView<'a> { self.0.lir }
-            pub fn metadata(self) -> ItemMetadata { self.0.metadata }
-            pub fn flags(self) -> u32 { self.0.flags }
-            pub fn origins(self) -> u32 { self.0.origins }
-            pub fn refs(self) -> &'a [RefEntry] { self.0.refs }
-            pub fn local_items(self) -> &'a [LocalItemEntry] { self.0.local_items }
-            pub fn data(self) -> &'a [u8] { self.0.data }
-            $(pub fn $column(self) -> impl ExactSizeIterator<Item = $ty> + 'a {
-                let rows = self.0.$column;
-                CheckedRows { rows, remaining: 0..rows.len() }
-            })*
-        }
-    };
+impl<'a> OpenAirBody<'a> {
+    pub fn tys(self) -> PortableTysView<'a> { self.0.tys }
+    pub fn lir(self) -> LirTablesView<'a> { self.0.lir }
+    pub fn metadata(self) -> ItemMetadata { self.0.metadata }
+    pub fn flags(self) -> u32 { self.0.flags }
+    pub fn origins(self) -> u32 { self.0.origins }
+    pub fn refs(self) -> &'a [RefEntry] { self.0.refs }
+    pub fn local_items(self) -> &'a [LocalItemEntry] { self.0.local_items }
+    pub fn data(self) -> &'a [u8] { self.0.data }
+    pub fn locals(self) -> impl ExactSizeIterator<Item = LocalDecl> + 'a {
+        CheckedRows::new(self.0.locals)
+    }
+    pub fn places(self) -> impl ExactSizeIterator<Item = Place> + 'a {
+        CheckedRows::new(self.0.places)
+    }
+    pub fn consts(self) -> impl ExactSizeIterator<Item = ConstDecl> + 'a {
+        CheckedRows::new(self.0.consts)
+    }
+    pub fn callees(self) -> impl ExactSizeIterator<Item = Callee> + 'a {
+        CheckedRows::new(self.0.callees)
+    }
+    pub fn blocks(self) -> impl ExactSizeIterator<Item = BlockDecl> + 'a {
+        CheckedRows::new(self.0.blocks)
+    }
+    pub fn statements(self) -> impl ExactSizeIterator<Item = Statement> + 'a {
+        CheckedRows::new(self.0.statements)
+    }
+    pub fn operands(self) -> impl ExactSizeIterator<Item = Operand> + 'a {
+        CheckedRows::new(self.0.operands)
+    }
+    pub fn asm_outputs(self) -> impl ExactSizeIterator<Item = Option<PlaceId>> + 'a {
+        CheckedRows::new(self.0.asm_outputs)
+    }
+    pub fn cases(self) -> impl ExactSizeIterator<Item = SwitchCase> + 'a {
+        CheckedRows::new(self.0.cases)
+    }
+    pub fn loans(self) -> impl ExactSizeIterator<Item = LoanDecl> + 'a {
+        CheckedRows::new(self.0.loans)
+    }
+    pub fn subsets(self) -> impl ExactSizeIterator<Item = Subset> + 'a {
+        CheckedRows::new(self.0.subsets)
+    }
 }
 
 /// Owned Stage A body. Verification returns a borrow so editing and proof cannot overlap.
@@ -1258,8 +2694,6 @@ pub struct AirBody {
     body: AirBodyBuilder,
     verified: bool,
 }
-
-body_columns!(define_body);
 
 impl DropWith<Alloc<'_>> for AirBody {
     fn drop_with(self, alloc: Alloc<'_>) {
@@ -1493,6 +2927,12 @@ impl<T: Wire, const N: usize> Rows<'_, T, N> {
 struct CheckedRows<'a, T, const N: usize> {
     rows: Rows<'a, T, N>,
     remaining: core::ops::Range<usize>,
+}
+
+impl<'a, T: Wire, const N: usize> CheckedRows<'a, T, N> {
+    fn new(rows: Rows<'a, T, N>) -> Self {
+        Self { rows, remaining: 0..rows.len() }
+    }
 }
 
 impl<T: Wire, const N: usize> Iterator for CheckedRows<'_, T, N> {
@@ -2246,150 +3686,214 @@ fn table_rows<T>(rows: &[T], first: u32, len: u32) -> Option<&[T]> {
     rows.get(idx(first)..idx(end))
 }
 
-macro_rules! air_body_record {
-    ($($column:ident: $ty:ty => $width:literal,)*) => {
-        blaze_format::record! {
-            #[derive(Clone, Copy)]
-            struct AirBodyRecord: 1 {
-                magic: [u8; 8],
-                version: u32,
-                flags: u32,
-                metadata: ItemMetadata,
-                lir: Rel<LirMetaRecord>,
-                origins: u32,
-                nodes: Slice<TyWords>,
-                lists: Slice<u32>,
-                const_bits: Slice<[u32; 4]>,
-                refs: Slice<RefEntry>,
-                local_items: Slice<LocalItemEntry>,
-                data: Slice<u8>,
-                $($column: Slice<[u32; $width]>,)*
-            }
-        }
-
-        // record! guarantees repr(C) without padding. Skip the fixed header,
-        // then walk every slice in the same order in preflight and emission.
-        fn stage_a_fields() -> (usize, record::FieldOffsets) {
-            let lir = size_of::<[u8; 8]>() + 2 * size_of::<u32>() + size_of::<ItemMetadata>();
-            let first = lir + size_of::<Rel<LirMetaRecord>>() + size_of::<u32>();
-            (lir, record::FieldOffsets::new(first))
-        }
-
-        /// Encode verified Stage A columns in the BZAIR01 envelope.
-        pub fn encode_air_record<P: WriterIn>(body: &VerifiedAirBody<'_>, alloc: P) -> P::Buffer {
-            let body = body.view();
-            let mut out = Writer::new(WriterOpts {
-                schema: AirBodyRecord::SCHEMA,
-                alloc,
-                capacity: None,
-            });
-            let nodes = Placed::push(&mut out, body.tys.nodes);
-            let lists = Placed::push(&mut out, body.tys.lists);
-            let const_bits = Placed::push(&mut out, body.tys.const_bits);
-            let refs = Placed::push(&mut out, body.refs);
-            let local_items = Placed::push(&mut out, body.local_items);
-            out.pad(blaze_format::ALIGN);
-            let data = Placed::push(&mut out, body.data);
-            $(let $column = Placed::push_each(
-                &mut out,
-                body.$column.len(),
-                body.$column.iter().copied().map(write_words::<$ty, $width>),
-            );)*
-            let lir = LirMetaRecord::write(&mut out, body.lir);
-            let at = out.next::<AirBodyRecord>();
-            let (lir_field, mut fields) = stage_a_fields();
-            let root = out.push(&AirBodyRecord {
-                magic: BZAIR_MAGIC,
-                version: BZAIR_VERSION,
-                flags: body.flags,
-                metadata: body.metadata,
-                origins: body.origins,
-                lir: Rel::between(at + lir_field.widen_to::<u64>(), lir),
-                nodes: nodes.slice(at + fields.next::<Slice<TyWords>>().widen_to::<u64>()),
-                lists: lists.slice(at + fields.next::<Slice<u32>>().widen_to::<u64>()),
-                const_bits: const_bits.slice(at + fields.next::<Slice<[u32; 4]>>().widen_to::<u64>()),
-                refs: refs.slice(at + fields.next::<Slice<RefEntry>>().widen_to::<u64>()),
-                local_items: local_items.slice(at + fields.next::<Slice<LocalItemEntry>>().widen_to::<u64>()),
-                data: data.slice(at + fields.next::<Slice<u8>>().widen_to::<u64>()),
-                $($column: $column.slice(at + fields.next::<Slice<[u32; $width]>>().widen_to::<u64>()),)*
-            });
-            out.finish(root)
-        }
-
-        impl Columns<'_> {
-            // The infallible writer uses i32-relative offsets and u32 counts.
-            fn encoded_layout(&self) -> Option<()> {
-                $(if <$ty as Wire>::WORDS > $width { return None; })*
-                let (lir_field, mut fields) = stage_a_fields();
-                let mut layout = record::Layout::new(None);
-                layout.column::<TyWords>(self.tys.len(), fields.next::<Slice<TyWords>>())?;
-                layout.column::<u32>(self.tys.lists.len(), fields.next::<Slice<u32>>())?;
-                layout.column::<[u32; 4]>(self.tys.const_bits.len(), fields.next::<Slice<[u32; 4]>>())?;
-                layout.column::<RefEntry>(self.refs.len(), fields.next::<Slice<RefEntry>>())?;
-                layout.column::<LocalItemEntry>(self.local_items.len(), fields.next::<Slice<LocalItemEntry>>())?;
-                layout.pad_data()?;
-                layout.column::<u8>(self.data.len(), fields.next::<Slice<u8>>())?;
-                $(layout.column::<[u32; $width]>(self.$column.len(), fields.next::<Slice<[u32; $width]>>())?;)*
-                layout.lir(self.lir, lir_field)?;
-                layout.finish::<AirBodyRecord>()?;
-                layout.within_budget()
-            }
-        }
-
-        fn stage_a_layout(
-            bytes: &[u8],
-            root: &blaze_format::Verified<AirBodyRecord>,
-            lir: &blaze_format::Verified<LirMetaRecord>,
-        ) -> Option<()> {
-            let mut layout = record::Layout::new(Some(bytes));
-            layout.slice(field!(root, AirBodyRecord, nodes))?;
-            layout.slice(field!(root, AirBodyRecord, lists))?;
-            layout.slice(field!(root, AirBodyRecord, const_bits))?;
-            layout.slice(field!(root, AirBodyRecord, refs))?;
-            layout.slice(field!(root, AirBodyRecord, local_items))?;
-            layout.pad_data()?;
-            layout.slice(field!(root, AirBodyRecord, data))?;
-            $(layout.slice(field!(root, AirBodyRecord, $column))?;)*
-            layout.lir_record(lir)?;
-            layout.root(root)
-        }
-
-        fn open_stage_a_record<'a>(bytes: &'a [u8], work: &mut usize) -> Result<OpenAirBody<'a>, AirBodyRecordError> {
-            if bytes.len() > MAX_RECORD_BYTES {
-                return Err(AirBodyRecordError::Header);
-            }
-            let root = blaze_format::open::<AirBodyRecord>(bytes).map_err(AirBodyRecordError::Format)?;
-            if root.magic != BZAIR_MAGIC || root.version != BZAIR_VERSION {
-                return Err(AirBodyRecordError::Header);
-            }
-            let Some(lir) = field!(root, AirBodyRecord, lir).target() else {
-                return Err(AirBodyRecordError::Header);
-            };
-            stage_a_layout(bytes, root, lir).ok_or(AirBodyRecordError::Header)?;
-            let columns = Columns {
-                stmt_order: None,
-                tys: PortableTysView {
-                    owner: None,
-                    nodes: field!(root, AirBodyRecord, nodes).items().as_slice(),
-                    lists: field!(root, AirBodyRecord, lists).items().as_slice(),
-                    const_bits: field!(root, AirBodyRecord, const_bits).items().as_slice(),
-                },
-                lir: LirMetaRecord::view(lir),
-                metadata: root.metadata,
-                flags: root.flags,
-                origins: root.origins,
-                refs: field!(root, AirBodyRecord, refs).items().as_slice(),
-                local_items: field!(root, AirBodyRecord, local_items).items().as_slice(),
-                data: field!(root, AirBodyRecord, data).items().as_slice(),
-                $($column: Rows::Wire(field!(root, AirBodyRecord, $column).items().as_slice()),)*
-            };
-            columns.verify_rows_and_edges(None, work).map_err(AirBodyRecordError::StageA)?;
-            Ok(OpenAirBody(columns))
-        }
-    };
+blaze_format::record! {
+    #[derive(Clone, Copy)]
+    struct AirBodyRecord: 1 {
+        magic: [u8; 8],
+        version: u32,
+        flags: u32,
+        metadata: ItemMetadata,
+        lir: Rel<LirMetaRecord>,
+        origins: u32,
+        nodes: Slice<TyWords>,
+        lists: Slice<u32>,
+        const_bits: Slice<[u32; 4]>,
+        refs: Slice<RefEntry>,
+        local_items: Slice<LocalItemEntry>,
+        data: Slice<u8>,
+        locals: Slice<[u32; 8]>,
+        places: Slice<[u32; 14]>,
+        consts: Slice<[u32; 6]>,
+        callees: Slice<[u32; 4]>,
+        blocks: Slice<[u32; 3]>,
+        statements: Slice<[u32; 16]>,
+        operands: Slice<[u32; 2]>,
+        asm_outputs: Slice<[u32; 2]>,
+        cases: Slice<[u32; 5]>,
+        loans: Slice<[u32; 4]>,
+        subsets: Slice<[u32; 3]>,
+    }
 }
 
-body_columns!(air_body_record);
+// record! guarantees repr(C) without padding. Skip the fixed header,
+// then walk every slice in the same order in preflight and emission.
+fn stage_a_fields() -> (usize, record::FieldOffsets) {
+    let lir = size_of::<[u8; 8]>() + 2 * size_of::<u32>() + size_of::<ItemMetadata>();
+    let first = lir + size_of::<Rel<LirMetaRecord>>() + size_of::<u32>();
+    (lir, record::FieldOffsets::new(first))
+}
+
+fn place_rows<const N: usize, T: Wire, P: WriterIn>(out: &mut Writer<P>, rows: &[T]) -> Placed {
+    Placed::push_each(out, rows.len(), rows.iter().copied().map(write_words::<T, N>))
+}
+
+/// Encode verified Stage A columns in the BZAIR01 envelope.
+pub fn encode_air_record<P: WriterIn>(body: &VerifiedAirBody<'_>, alloc: P) -> P::Buffer {
+    let body = body.view();
+    let mut out = Writer::new(WriterOpts {
+        schema: AirBodyRecord::SCHEMA,
+        alloc,
+        capacity: None,
+    });
+    let nodes = Placed::push(&mut out, body.tys.nodes);
+    let lists = Placed::push(&mut out, body.tys.lists);
+    let const_bits = Placed::push(&mut out, body.tys.const_bits);
+    let refs = Placed::push(&mut out, body.refs);
+    let local_items = Placed::push(&mut out, body.local_items);
+    out.pad(blaze_format::ALIGN);
+    let data = Placed::push(&mut out, body.data);
+    let locals = place_rows::<8, _, _>(&mut out, body.locals);
+    let places = place_rows::<14, _, _>(&mut out, body.places);
+    let consts = place_rows::<6, _, _>(&mut out, body.consts);
+    let callees = place_rows::<4, _, _>(&mut out, body.callees);
+    let blocks = place_rows::<3, _, _>(&mut out, body.blocks);
+    let statements = place_rows::<16, _, _>(&mut out, body.statements);
+    let operands = place_rows::<2, _, _>(&mut out, body.operands);
+    let asm_outputs = place_rows::<2, _, _>(&mut out, body.asm_outputs);
+    let cases = place_rows::<5, _, _>(&mut out, body.cases);
+    let loans = place_rows::<4, _, _>(&mut out, body.loans);
+    let subsets = place_rows::<3, _, _>(&mut out, body.subsets);
+    let lir = LirMetaRecord::write(&mut out, body.lir);
+    let at = out.next::<AirBodyRecord>();
+    let (lir_field, mut fields) = stage_a_fields();
+    let root = out.push(&AirBodyRecord {
+        magic: BZAIR_MAGIC,
+        version: BZAIR_VERSION,
+        flags: body.flags,
+        metadata: body.metadata,
+        origins: body.origins,
+        lir: Rel::between(at + lir_field.widen_to::<u64>(), lir),
+        nodes: nodes.slice(at + fields.next::<Slice<TyWords>>().widen_to::<u64>()),
+        lists: lists.slice(at + fields.next::<Slice<u32>>().widen_to::<u64>()),
+        const_bits: const_bits.slice(at + fields.next::<Slice<[u32; 4]>>().widen_to::<u64>()),
+        refs: refs.slice(at + fields.next::<Slice<RefEntry>>().widen_to::<u64>()),
+        local_items: local_items.slice(at + fields.next::<Slice<LocalItemEntry>>().widen_to::<u64>()),
+        data: data.slice(at + fields.next::<Slice<u8>>().widen_to::<u64>()),
+        locals: locals.slice(at + fields.next::<Slice<[u32; 8]>>().widen_to::<u64>()),
+        places: places.slice(at + fields.next::<Slice<[u32; 14]>>().widen_to::<u64>()),
+        consts: consts.slice(at + fields.next::<Slice<[u32; 6]>>().widen_to::<u64>()),
+        callees: callees.slice(at + fields.next::<Slice<[u32; 4]>>().widen_to::<u64>()),
+        blocks: blocks.slice(at + fields.next::<Slice<[u32; 3]>>().widen_to::<u64>()),
+        statements: statements.slice(at + fields.next::<Slice<[u32; 16]>>().widen_to::<u64>()),
+        operands: operands.slice(at + fields.next::<Slice<[u32; 2]>>().widen_to::<u64>()),
+        asm_outputs: asm_outputs.slice(at + fields.next::<Slice<[u32; 2]>>().widen_to::<u64>()),
+        cases: cases.slice(at + fields.next::<Slice<[u32; 5]>>().widen_to::<u64>()),
+        loans: loans.slice(at + fields.next::<Slice<[u32; 4]>>().widen_to::<u64>()),
+        subsets: subsets.slice(at + fields.next::<Slice<[u32; 3]>>().widen_to::<u64>()),
+    });
+    out.finish(root)
+}
+
+impl Columns<'_> {
+    // The infallible writer uses i32-relative offsets and u32 counts.
+    fn encoded_layout(&self) -> Option<()> {
+        if LocalDecl::WORDS > 8 { return None; }
+        if Place::WORDS > 14 { return None; }
+        if ConstDecl::WORDS > 6 { return None; }
+        if Callee::WORDS > 4 { return None; }
+        if BlockDecl::WORDS > 3 { return None; }
+        if Statement::WORDS > 16 { return None; }
+        if Operand::WORDS > 2 { return None; }
+        if Option::<PlaceId>::WORDS > 2 { return None; }
+        if SwitchCase::WORDS > 5 { return None; }
+        if LoanDecl::WORDS > 4 { return None; }
+        if Subset::WORDS > 3 { return None; }
+        let (lir_field, mut fields) = stage_a_fields();
+        let mut layout = record::Layout::new(None);
+        layout.column::<TyWords>(self.tys.len(), fields.next::<Slice<TyWords>>())?;
+        layout.column::<u32>(self.tys.lists.len(), fields.next::<Slice<u32>>())?;
+        layout.column::<[u32; 4]>(self.tys.const_bits.len(), fields.next::<Slice<[u32; 4]>>())?;
+        layout.column::<RefEntry>(self.refs.len(), fields.next::<Slice<RefEntry>>())?;
+        layout.column::<LocalItemEntry>(self.local_items.len(), fields.next::<Slice<LocalItemEntry>>())?;
+        layout.pad_data()?;
+        layout.column::<u8>(self.data.len(), fields.next::<Slice<u8>>())?;
+        layout.column::<[u32; 8]>(self.locals.len(), fields.next::<Slice<[u32; 8]>>())?;
+        layout.column::<[u32; 14]>(self.places.len(), fields.next::<Slice<[u32; 14]>>())?;
+        layout.column::<[u32; 6]>(self.consts.len(), fields.next::<Slice<[u32; 6]>>())?;
+        layout.column::<[u32; 4]>(self.callees.len(), fields.next::<Slice<[u32; 4]>>())?;
+        layout.column::<[u32; 3]>(self.blocks.len(), fields.next::<Slice<[u32; 3]>>())?;
+        layout.column::<[u32; 16]>(self.statements.len(), fields.next::<Slice<[u32; 16]>>())?;
+        layout.column::<[u32; 2]>(self.operands.len(), fields.next::<Slice<[u32; 2]>>())?;
+        layout.column::<[u32; 2]>(self.asm_outputs.len(), fields.next::<Slice<[u32; 2]>>())?;
+        layout.column::<[u32; 5]>(self.cases.len(), fields.next::<Slice<[u32; 5]>>())?;
+        layout.column::<[u32; 4]>(self.loans.len(), fields.next::<Slice<[u32; 4]>>())?;
+        layout.column::<[u32; 3]>(self.subsets.len(), fields.next::<Slice<[u32; 3]>>())?;
+        layout.lir(self.lir, lir_field)?;
+        layout.finish::<AirBodyRecord>()?;
+        layout.within_budget()
+    }
+}
+
+fn stage_a_layout(
+    bytes: &[u8],
+    root: &blaze_format::Verified<AirBodyRecord>,
+    lir: &blaze_format::Verified<LirMetaRecord>,
+) -> Option<()> {
+    let mut layout = record::Layout::new(Some(bytes));
+    layout.slice(field!(root, AirBodyRecord, nodes))?;
+    layout.slice(field!(root, AirBodyRecord, lists))?;
+    layout.slice(field!(root, AirBodyRecord, const_bits))?;
+    layout.slice(field!(root, AirBodyRecord, refs))?;
+    layout.slice(field!(root, AirBodyRecord, local_items))?;
+    layout.pad_data()?;
+    layout.slice(field!(root, AirBodyRecord, data))?;
+    layout.slice(field!(root, AirBodyRecord, locals))?;
+    layout.slice(field!(root, AirBodyRecord, places))?;
+    layout.slice(field!(root, AirBodyRecord, consts))?;
+    layout.slice(field!(root, AirBodyRecord, callees))?;
+    layout.slice(field!(root, AirBodyRecord, blocks))?;
+    layout.slice(field!(root, AirBodyRecord, statements))?;
+    layout.slice(field!(root, AirBodyRecord, operands))?;
+    layout.slice(field!(root, AirBodyRecord, asm_outputs))?;
+    layout.slice(field!(root, AirBodyRecord, cases))?;
+    layout.slice(field!(root, AirBodyRecord, loans))?;
+    layout.slice(field!(root, AirBodyRecord, subsets))?;
+    layout.lir_record(lir)?;
+    layout.root(root)
+}
+
+fn open_stage_a_record<'a>(bytes: &'a [u8], work: &mut usize) -> Result<OpenAirBody<'a>, AirBodyRecordError> {
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(AirBodyRecordError::Header);
+    }
+    let root = blaze_format::open::<AirBodyRecord>(bytes).map_err(AirBodyRecordError::Format)?;
+    if root.magic != BZAIR_MAGIC || root.version != BZAIR_VERSION {
+        return Err(AirBodyRecordError::Header);
+    }
+    let Some(lir) = field!(root, AirBodyRecord, lir).target() else {
+        return Err(AirBodyRecordError::Header);
+    };
+    stage_a_layout(bytes, root, lir).ok_or(AirBodyRecordError::Header)?;
+    let columns = Columns {
+        stmt_order: None,
+        tys: PortableTysView {
+            owner: None,
+            nodes: field!(root, AirBodyRecord, nodes).items().as_slice(),
+            lists: field!(root, AirBodyRecord, lists).items().as_slice(),
+            const_bits: field!(root, AirBodyRecord, const_bits).items().as_slice(),
+        },
+        lir: LirMetaRecord::view(lir),
+        metadata: root.metadata,
+        flags: root.flags,
+        origins: root.origins,
+        refs: field!(root, AirBodyRecord, refs).items().as_slice(),
+        local_items: field!(root, AirBodyRecord, local_items).items().as_slice(),
+        data: field!(root, AirBodyRecord, data).items().as_slice(),
+        locals: Rows::Wire(field!(root, AirBodyRecord, locals).items().as_slice()),
+        places: Rows::Wire(field!(root, AirBodyRecord, places).items().as_slice()),
+        consts: Rows::Wire(field!(root, AirBodyRecord, consts).items().as_slice()),
+        callees: Rows::Wire(field!(root, AirBodyRecord, callees).items().as_slice()),
+        blocks: Rows::Wire(field!(root, AirBodyRecord, blocks).items().as_slice()),
+        statements: Rows::Wire(field!(root, AirBodyRecord, statements).items().as_slice()),
+        operands: Rows::Wire(field!(root, AirBodyRecord, operands).items().as_slice()),
+        asm_outputs: Rows::Wire(field!(root, AirBodyRecord, asm_outputs).items().as_slice()),
+        cases: Rows::Wire(field!(root, AirBodyRecord, cases).items().as_slice()),
+        loans: Rows::Wire(field!(root, AirBodyRecord, loans).items().as_slice()),
+        subsets: Rows::Wire(field!(root, AirBodyRecord, subsets).items().as_slice()),
+    };
+    columns.verify_rows_and_edges(None, work).map_err(AirBodyRecordError::StageA)?;
+    Ok(OpenAirBody(columns))
+}
 
 // The in-memory verifier exposes a Copy row diagnostic. Record readers keep
 // the original FormatError (including schema IDs and bounds) via walk_local_items.

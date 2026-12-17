@@ -362,12 +362,12 @@ impl StructBody {
 
     /// A path `segments[0]::segments[1]..` with no generic arguments.
     fn path(&mut self, segments: &[&str]) -> crate::ids::PathIdx {
-        let start = self.segments.len() as u32;
+        let start = crate::fixture::ordinal(self.segments.len());
         for s in segments {
             self.segments.push(crate::body::Segment { name: crate::ids::Name::of(s), generic_args: crate::ids::List::EMPTY, has_args: false });
         }
-        let at = self.paths.len() as u32;
-        let segs = crate::ids::List { start, len: segments.len() as u32 };
+        let at = crate::fixture::ordinal(self.paths.len());
+        let segs = crate::ids::List { start, len: crate::fixture::ordinal(segments.len()) };
         self.paths.push(crate::body::BodyPath { scope: crate::ids::ScopeId(0), segments: segs, lang: None, anchor: None, inferred_enum: false });
         crate::ids::PathIdx(at)
     }

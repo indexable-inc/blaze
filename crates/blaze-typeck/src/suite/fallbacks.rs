@@ -143,8 +143,8 @@ fn a_defaults_literal_with_no_record_type_is_a_finding() {
         (DefaultsAt::LetU8, DiagCode::Mismatch),
     ] {
         let (got, lit, yes) = defaults_case(at);
-        let lit_at = lit.ix() as u32;
-        let yes_at = yes.ix() as u32;
+        let lit_at = lit.0;
+        let yes_at = yes.0;
         match got {
             Ok(found) => {
                 assert!(found.contains(&(want, lit_at)), "{at:?}: no {want:?} at the literal: {found:?}");

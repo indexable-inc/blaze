@@ -349,8 +349,6 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
-
     use crate::columns::AdjustKind;
     use crate::fixture::{Bb, Fx, show};
     use crate::ids::{ExprId, FnPtrHeader, ItemKey, Mutbl, UintTy};
@@ -380,9 +378,9 @@ mod tests {
         let slice = fx.ty(PNode::Slice(u8_));
         let r_arr = fx.r(Mutbl::Mut, arr);
         let r_slice = fx.r(Mutbl::Mut, slice);
-        fx.func("f_a", 0, &[u8_], u8_, Vec::new());
-        fx.func("f_b", 0, &[u8_], u8_, Vec::new());
-        let main = fx.func("main", 0, &[fn_ptr, r_arr, r_slice], unit, Vec::new());
+        fx.func("f_a", 0, &[u8_], u8_, [].into());
+        fx.func("f_b", 0, &[u8_], u8_, [].into());
+        let main = fx.func("main", 0, &[fn_ptr, r_arr, r_slice], unit, [].into());
         fx.finish();
 
         let mut b = Bb::new();
@@ -392,24 +390,20 @@ mod tests {
 
         // 1. 200-arm match: 199 arms of `f_a`, last arm `f_b` -> all 200 reify via `fn_lub`.
         let scr1 = b.bool();
-        let mut match_arms = Vec::with_capacity(ARMS);
-        let mut match_exprs = Vec::with_capacity(ARMS);
-        for i in 0..ARMS {
+        let match_arms: [_; ARMS] = core::array::from_fn(|i| {
             let pat = b.wild();
             let arm = b.path(&[if i + 1 < ARMS { "f_a" } else { "f_b" }]);
-            match_arms.push((pat, arm));
-            match_exprs.push(arm);
-        }
+            (pat, arm)
+        });
         let m1 = b.match_(scr1, &match_arms);
         let f1 = b.bind("f1");
         let s1 = b.let_(f1, None, m1);
 
         // 2. 200-element array: 199 elements of `f_a`, last element `p_fn: fn(u8) -> u8`
         //    -> all 199 earlier elements reify via `lub_earlier_to_new`.
-        let mut arr_elems = Vec::with_capacity(ARMS);
-        for i in 0..ARMS {
-            arr_elems.push(if i + 1 < ARMS { b.path(&["f_a"]) } else { b.local(p_fn) });
-        }
+        let arr_elems: [_; ARMS] = core::array::from_fn(|i| {
+            if i + 1 < ARMS { b.path(&["f_a"]) } else { b.local(p_fn) }
+        });
         let arr_expr = b.array(&arr_elems);
         let f2 = b.bind("f2");
         let s2 = b.let_(f2, None, arr_expr);
@@ -418,14 +412,11 @@ mod tests {
         //    on arms 1..199), last arm `p_slice: &mut [u8]` -> earlier reborrows overwritten
         //    in place and unsized via `lub_earlier_to_new` + `AdjustLog`.
         let scr2 = b.bool();
-        let mut reborrow_arms = Vec::with_capacity(ARMS);
-        let mut reborrow_exprs = Vec::with_capacity(ARMS);
-        for i in 0..ARMS {
+        let reborrow_arms: [_; ARMS] = core::array::from_fn(|i| {
             let pat = b.wild();
             let arm = b.local(if i + 1 < ARMS { p_arr } else { p_slice });
-            reborrow_arms.push((pat, arm));
-            reborrow_exprs.push(arm);
-        }
+            (pat, arm)
+        });
         let m2 = b.match_(scr2, &reborrow_arms);
         let f3 = b.bind("f3");
         let s3 = b.let_(f3, None, m2);
@@ -442,7 +433,7 @@ mod tests {
         for i in 0..c1.adjusts.len() {
             let e = c1.adjusts.column::<0>()[i];
             let k = c1.adjusts.column::<1>()[i];
-            if match_exprs.contains(&e) && k == AdjustKind::ReifyFnPointer {
+            if match_arms.iter().any(|&(_, arm)| arm == e) && k == AdjustKind::ReifyFnPointer {
                 m1_reified += 1;
             }
         }
@@ -450,19 +441,15 @@ mod tests {
 
         // Every earlier arm in `m2` (0..199) has exactly 3 adjustments: Deref, Borrow(Mut), Unsize
         // (noop reborrows replaced in place, never stacked).
-        for &arm in &reborrow_exprs[..ARMS - 1] {
-            let kinds: Vec<AdjustKind> = (0..c1.adjusts.len())
+        for &(_, arm) in reborrow_arms.iter().take(ARMS - 1) {
+            let kinds = (0..c1.adjusts.len())
                 .filter(|&i| c1.adjusts.column::<0>()[i] == arm)
-                .map(|i| c1.adjusts.column::<1>()[i])
-                .collect();
-            assert_eq!(
-                kinds,
-                std::vec![
-                    AdjustKind::Deref { overloaded: None },
-                    AdjustKind::Borrow { mutbl: Mutbl::Mut, two_phase: false, raw: false },
-                    AdjustKind::Unsize,
-                ],
-            );
+                .map(|i| c1.adjusts.column::<1>()[i]);
+            assert!(kinds.eq([
+                AdjustKind::Deref { overloaded: None },
+                AdjustKind::Borrow { mutbl: Mutbl::Mut, two_phase: false, raw: false },
+                AdjustKind::Unsize,
+            ]), "unexpected reborrow adjustments for {arm:?}");
         }
 
         // Exact determinism across independent runs.

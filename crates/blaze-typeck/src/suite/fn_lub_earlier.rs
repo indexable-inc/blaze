@@ -91,7 +91,7 @@ fn finish(fx: &Fx, b: &Bb, main: ItemKey, root: ExprId, x: PatId, srcs: Vec<Expr
         diags: c.diags.iter().map(|d| (d.code, d.at.start)).collect(),
         adj: srcs.iter().map(|&e| adjusts(fx, &c, e)).collect(),
         srcs,
-        x: show(fx, c.types.view(), c.local_ty[x.0 as usize]),
+        x: show(fx, c.types.view(), c.local_ty[x.ix()]),
     }
 }
 

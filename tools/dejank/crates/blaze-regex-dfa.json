@@ -6,6 +6,16 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H483",
+      "severity": "P1",
+      "summary": "Replace nine allocator-storing vector fields with capability-backed DFA tables.",
+      "mechanism": "DfaTable retains the original provider for automatic teardown. Its Drop drains nested rows and frees the backing buffer once, including on partial construction. Determine a uniform non-ASCII tail from the final range and ASCII boundary. Add nested allocation-refusal and scalar-boundary tests.",
+      "files": [
+        "crates/blaze-regex-dfa/src/lib.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H281",
       "severity": "P1",
       "summary": "Replace four Stage-0 integer ceiling divisions.",
@@ -58,6 +68,10 @@
     "H307 applies absolute limits even when callers request larger budgets. Static review only.",
     "H374 adds an allocation refusal test for scratch teardown. Source review only.",
     "H420 searched crates, scripts and tools. No external MatchedArm or match_and_capture callers. No production push, unwrap, expect or unchecked indexing sites found. Added capture refusal and multibyte suffix cases. Static review only.",
-    "H420 retained check_regex_match and its shared planted variant's allocator-generic output. blaze-build/src/body_lower/expr.rs calls check_regex_match via blaze_typeck::regex_dfa with RegexArm and RegexDfaLimits, reads report.arm_captures, bindings and compiled, and uses CompiledMultiDfa, CompleteDfa, MintermTable, ReverseSuffixTrie and NO_ARM. It relies on automatic report teardown. This also retains RegexMatchReport.dead_arms and missing_witness, DeadArm.witness, CaptureBinding.name, ArmCaptures.bindings, CompiledMultiDfa.capture_extractors, CompleteDfa.transitions and accept, MintermTable.ranges and ReverseSuffixTrie.nodes and edges. Subset construction can return its DFA unchanged from minimization."
-  ]
+    "H420 retained check_regex_match and its shared planted variant's allocator-generic output. blaze-build/src/body_lower/expr.rs calls check_regex_match via blaze_typeck::regex_dfa with RegexArm and RegexDfaLimits, reads report.arm_captures, bindings and compiled, and uses CompiledMultiDfa, CompleteDfa, MintermTable, ReverseSuffixTrie and NO_ARM. It relies on automatic report teardown. This also retains RegexMatchReport.dead_arms and missing_witness, DeadArm.witness, CaptureBinding.name, ArmCaptures.bindings, CompiledMultiDfa.capture_extractors, CompleteDfa.transitions and accept, MintermTable.ranges and ReverseSuffixTrie.nodes and edges. Subset construction can return its DFA unchanged from minimization.",
+    "H483 Static source review found no remaining 2026.11 blocker. The public bindings, arm_captures and dead_arms fields now expose read-only DfaTable values. The workspace uses slice access and automatic report destruction. The compile and match entry points retain their allocator contracts.",
+    "H483 PR #4314 static audit found no caller or teardown defect. Reviewed the typeck re-export, blaze-build regex lowering, match_and_capture and its tests, including partial capture and witness construction. No build or test ran."
+  ],
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": []
 }

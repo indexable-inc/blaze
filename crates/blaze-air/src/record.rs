@@ -12,7 +12,7 @@ use blaze_lir::func::{
 use blaze_own::blaze_int::{Int, idx};
 use blaze_zir::{ItemMetadata, blaze_flags, repr_flags};
 
-use super::{BZAIR_MAGIC, BZAIR_VERSION, air_lir_columns, record_flags, valid_lir};
+use super::{BZAIR_MAGIC, BZAIR_VERSION, record_flags, valid_lir};
 
 /// `record!` requires padding-free repr(C). Walk fields in declaration order
 /// for both preflight and emission, including fields for empty columns.
@@ -112,56 +112,201 @@ impl<'a> Layout<'a> {
     }
 }
 
-macro_rules! lir_meta_record {
-    ($($name:ident: $ty:ty,)*) => {
-        blaze_format::record! {
-            #[derive(Clone, Copy)]
-            pub(super) struct LirMetaRecord: 1 {
-                head: Head,
-                $($name: Slice<$ty>,)*
-            }
-        }
-
-        impl LirMetaRecord {
-            pub(super) fn write<P: WriterIn>(out: &mut Writer<P>, tables: LirTablesView<'_>) -> u64 {
-                $(let $name = Placed::push(out, tables.$name);)*
-                let at = out.next::<Self>();
-                let mut fields = FieldOffsets::new(size_of::<Head>());
-                out.push(&Self {
-                    head: tables.head,
-                    $($name: $name.slice(at + fields.next::<Slice<$ty>>().widen_to::<u64>()),)*
-                })
-            }
-
-            pub(super) fn view(root: &Verified<Self>) -> LirTablesView<'_> {
-                LirTablesView {
-                    head: root.head,
-                    $($name: field!(root, LirMetaRecord, $name).items().as_slice(),)*
-                }
-            }
-        }
-
-        impl Layout<'_> {
-            pub(super) fn lir(&mut self, tables: LirTablesView<'_>, field: usize) -> Option<()> {
-                let outer = self.latest_root;
-                self.latest_root = usize::MAX;
-                let mut fields = FieldOffsets::new(size_of::<Head>());
-                $(self.column::<$ty>(tables.$name.len(), fields.next::<Slice<$ty>>())?;)*
-                let start = self.place::<LirMetaRecord>(1)?;
-                if start > self.latest_root { return None; }
-                self.latest_root = outer;
-                self.constrain(start, field)
-            }
-
-            pub(super) fn lir_record(&mut self, lir: &Verified<LirMetaRecord>) -> Option<()> {
-                $(self.slice(field!(lir, LirMetaRecord, $name))?;)*
-                (self.place::<LirMetaRecord>(1)? == Verified::at(lir)).then_some(())
-            }
-        }
-    };
+// Keep the wire order in sync with LirTablesView and AirLirMeta.
+blaze_format::record! {
+    #[derive(Clone, Copy)]
+    pub(super) struct LirMetaRecord: 1 {
+        head: Head,
+        compounds: Slice<CompoundRec>,
+        compound_tys: Slice<u16>,
+        sigs: Slice<SigRec>,
+        sig_params: Slice<ParamRec>,
+        param_facts: Slice<ParamFactsRec>,
+        mem_attrs: Slice<MemAttrsRec>,
+        ranges: Slice<RangeRec>,
+        refs: Slice<RefRec>,
+        datas: Slice<DataRec>,
+        data_bytes: Slice<u8>,
+        data_relocs: Slice<DataRelocRec>,
+        data_positions: Slice<DataPositionRec>,
+        intrinsics: Slice<IntrinsicRec>,
+        slots: Slice<SlotRec>,
+        asms: Slice<AsmRec>,
+        asm_pieces: Slice<AsmPieceRec>,
+        asm_operands: Slice<AsmOperandRec>,
+        names: Slice<u8>,
+        asm_text: Slice<u8>,
+        spans: Slice<SpanRef>,
+        span_scopes: Slice<u32>,
+        span_inlined: Slice<u32>,
+        variables: Slice<VarRec>,
+        scope_parents: Slice<u32>,
+        inlined: Slice<InlinedRec>,
+        features: Slice<u8>,
+    }
 }
 
-air_lir_columns!(lir_meta_record);
+impl LirMetaRecord {
+    pub(super) fn write<P: WriterIn>(out: &mut Writer<P>, tables: LirTablesView<'_>) -> u64 {
+        let compounds = Placed::push(out, tables.compounds);
+        let compound_tys = Placed::push(out, tables.compound_tys);
+        let sigs = Placed::push(out, tables.sigs);
+        let sig_params = Placed::push(out, tables.sig_params);
+        let param_facts = Placed::push(out, tables.param_facts);
+        let mem_attrs = Placed::push(out, tables.mem_attrs);
+        let ranges = Placed::push(out, tables.ranges);
+        let refs = Placed::push(out, tables.refs);
+        let datas = Placed::push(out, tables.datas);
+        let data_bytes = Placed::push(out, tables.data_bytes);
+        let data_relocs = Placed::push(out, tables.data_relocs);
+        let data_positions = Placed::push(out, tables.data_positions);
+        let intrinsics = Placed::push(out, tables.intrinsics);
+        let slots = Placed::push(out, tables.slots);
+        let asms = Placed::push(out, tables.asms);
+        let asm_pieces = Placed::push(out, tables.asm_pieces);
+        let asm_operands = Placed::push(out, tables.asm_operands);
+        let names = Placed::push(out, tables.names);
+        let asm_text = Placed::push(out, tables.asm_text);
+        let spans = Placed::push(out, tables.spans);
+        let span_scopes = Placed::push(out, tables.span_scopes);
+        let span_inlined = Placed::push(out, tables.span_inlined);
+        let variables = Placed::push(out, tables.variables);
+        let scope_parents = Placed::push(out, tables.scope_parents);
+        let inlined = Placed::push(out, tables.inlined);
+        let features = Placed::push(out, tables.features);
+        let at = out.next::<Self>();
+        let mut fields = FieldOffsets::new(size_of::<Head>());
+        out.push(&Self {
+            head: tables.head,
+            compounds: compounds.slice(at + fields.next::<Slice<CompoundRec>>().widen_to::<u64>()),
+            compound_tys: compound_tys.slice(at + fields.next::<Slice<u16>>().widen_to::<u64>()),
+            sigs: sigs.slice(at + fields.next::<Slice<SigRec>>().widen_to::<u64>()),
+            sig_params: sig_params.slice(at + fields.next::<Slice<ParamRec>>().widen_to::<u64>()),
+            param_facts: param_facts.slice(at + fields.next::<Slice<ParamFactsRec>>().widen_to::<u64>()),
+            mem_attrs: mem_attrs.slice(at + fields.next::<Slice<MemAttrsRec>>().widen_to::<u64>()),
+            ranges: ranges.slice(at + fields.next::<Slice<RangeRec>>().widen_to::<u64>()),
+            refs: refs.slice(at + fields.next::<Slice<RefRec>>().widen_to::<u64>()),
+            datas: datas.slice(at + fields.next::<Slice<DataRec>>().widen_to::<u64>()),
+            data_bytes: data_bytes.slice(at + fields.next::<Slice<u8>>().widen_to::<u64>()),
+            data_relocs: data_relocs.slice(at + fields.next::<Slice<DataRelocRec>>().widen_to::<u64>()),
+            data_positions: data_positions.slice(at + fields.next::<Slice<DataPositionRec>>().widen_to::<u64>()),
+            intrinsics: intrinsics.slice(at + fields.next::<Slice<IntrinsicRec>>().widen_to::<u64>()),
+            slots: slots.slice(at + fields.next::<Slice<SlotRec>>().widen_to::<u64>()),
+            asms: asms.slice(at + fields.next::<Slice<AsmRec>>().widen_to::<u64>()),
+            asm_pieces: asm_pieces.slice(at + fields.next::<Slice<AsmPieceRec>>().widen_to::<u64>()),
+            asm_operands: asm_operands.slice(at + fields.next::<Slice<AsmOperandRec>>().widen_to::<u64>()),
+            names: names.slice(at + fields.next::<Slice<u8>>().widen_to::<u64>()),
+            asm_text: asm_text.slice(at + fields.next::<Slice<u8>>().widen_to::<u64>()),
+            spans: spans.slice(at + fields.next::<Slice<SpanRef>>().widen_to::<u64>()),
+            span_scopes: span_scopes.slice(at + fields.next::<Slice<u32>>().widen_to::<u64>()),
+            span_inlined: span_inlined.slice(at + fields.next::<Slice<u32>>().widen_to::<u64>()),
+            variables: variables.slice(at + fields.next::<Slice<VarRec>>().widen_to::<u64>()),
+            scope_parents: scope_parents.slice(at + fields.next::<Slice<u32>>().widen_to::<u64>()),
+            inlined: inlined.slice(at + fields.next::<Slice<InlinedRec>>().widen_to::<u64>()),
+            features: features.slice(at + fields.next::<Slice<u8>>().widen_to::<u64>()),
+        })
+    }
+
+    pub(super) fn view(root: &Verified<Self>) -> LirTablesView<'_> {
+        LirTablesView {
+            head: root.head,
+            compounds: field!(root, LirMetaRecord, compounds).items().as_slice(),
+            compound_tys: field!(root, LirMetaRecord, compound_tys).items().as_slice(),
+            sigs: field!(root, LirMetaRecord, sigs).items().as_slice(),
+            sig_params: field!(root, LirMetaRecord, sig_params).items().as_slice(),
+            param_facts: field!(root, LirMetaRecord, param_facts).items().as_slice(),
+            mem_attrs: field!(root, LirMetaRecord, mem_attrs).items().as_slice(),
+            ranges: field!(root, LirMetaRecord, ranges).items().as_slice(),
+            refs: field!(root, LirMetaRecord, refs).items().as_slice(),
+            datas: field!(root, LirMetaRecord, datas).items().as_slice(),
+            data_bytes: field!(root, LirMetaRecord, data_bytes).items().as_slice(),
+            data_relocs: field!(root, LirMetaRecord, data_relocs).items().as_slice(),
+            data_positions: field!(root, LirMetaRecord, data_positions).items().as_slice(),
+            intrinsics: field!(root, LirMetaRecord, intrinsics).items().as_slice(),
+            slots: field!(root, LirMetaRecord, slots).items().as_slice(),
+            asms: field!(root, LirMetaRecord, asms).items().as_slice(),
+            asm_pieces: field!(root, LirMetaRecord, asm_pieces).items().as_slice(),
+            asm_operands: field!(root, LirMetaRecord, asm_operands).items().as_slice(),
+            names: field!(root, LirMetaRecord, names).items().as_slice(),
+            asm_text: field!(root, LirMetaRecord, asm_text).items().as_slice(),
+            spans: field!(root, LirMetaRecord, spans).items().as_slice(),
+            span_scopes: field!(root, LirMetaRecord, span_scopes).items().as_slice(),
+            span_inlined: field!(root, LirMetaRecord, span_inlined).items().as_slice(),
+            variables: field!(root, LirMetaRecord, variables).items().as_slice(),
+            scope_parents: field!(root, LirMetaRecord, scope_parents).items().as_slice(),
+            inlined: field!(root, LirMetaRecord, inlined).items().as_slice(),
+            features: field!(root, LirMetaRecord, features).items().as_slice(),
+        }
+    }
+}
+
+impl Layout<'_> {
+    pub(super) fn lir(&mut self, tables: LirTablesView<'_>, field: usize) -> Option<()> {
+        let outer = self.latest_root;
+        self.latest_root = usize::MAX;
+        let mut fields = FieldOffsets::new(size_of::<Head>());
+        self.column::<CompoundRec>(tables.compounds.len(), fields.next::<Slice<CompoundRec>>())?;
+        self.column::<u16>(tables.compound_tys.len(), fields.next::<Slice<u16>>())?;
+        self.column::<SigRec>(tables.sigs.len(), fields.next::<Slice<SigRec>>())?;
+        self.column::<ParamRec>(tables.sig_params.len(), fields.next::<Slice<ParamRec>>())?;
+        self.column::<ParamFactsRec>(tables.param_facts.len(), fields.next::<Slice<ParamFactsRec>>())?;
+        self.column::<MemAttrsRec>(tables.mem_attrs.len(), fields.next::<Slice<MemAttrsRec>>())?;
+        self.column::<RangeRec>(tables.ranges.len(), fields.next::<Slice<RangeRec>>())?;
+        self.column::<RefRec>(tables.refs.len(), fields.next::<Slice<RefRec>>())?;
+        self.column::<DataRec>(tables.datas.len(), fields.next::<Slice<DataRec>>())?;
+        self.column::<u8>(tables.data_bytes.len(), fields.next::<Slice<u8>>())?;
+        self.column::<DataRelocRec>(tables.data_relocs.len(), fields.next::<Slice<DataRelocRec>>())?;
+        self.column::<DataPositionRec>(tables.data_positions.len(), fields.next::<Slice<DataPositionRec>>())?;
+        self.column::<IntrinsicRec>(tables.intrinsics.len(), fields.next::<Slice<IntrinsicRec>>())?;
+        self.column::<SlotRec>(tables.slots.len(), fields.next::<Slice<SlotRec>>())?;
+        self.column::<AsmRec>(tables.asms.len(), fields.next::<Slice<AsmRec>>())?;
+        self.column::<AsmPieceRec>(tables.asm_pieces.len(), fields.next::<Slice<AsmPieceRec>>())?;
+        self.column::<AsmOperandRec>(tables.asm_operands.len(), fields.next::<Slice<AsmOperandRec>>())?;
+        self.column::<u8>(tables.names.len(), fields.next::<Slice<u8>>())?;
+        self.column::<u8>(tables.asm_text.len(), fields.next::<Slice<u8>>())?;
+        self.column::<SpanRef>(tables.spans.len(), fields.next::<Slice<SpanRef>>())?;
+        self.column::<u32>(tables.span_scopes.len(), fields.next::<Slice<u32>>())?;
+        self.column::<u32>(tables.span_inlined.len(), fields.next::<Slice<u32>>())?;
+        self.column::<VarRec>(tables.variables.len(), fields.next::<Slice<VarRec>>())?;
+        self.column::<u32>(tables.scope_parents.len(), fields.next::<Slice<u32>>())?;
+        self.column::<InlinedRec>(tables.inlined.len(), fields.next::<Slice<InlinedRec>>())?;
+        self.column::<u8>(tables.features.len(), fields.next::<Slice<u8>>())?;
+        let start = self.place::<LirMetaRecord>(1)?;
+        if start > self.latest_root { return None; }
+        self.latest_root = outer;
+        self.constrain(start, field)
+    }
+
+    pub(super) fn lir_record(&mut self, lir: &Verified<LirMetaRecord>) -> Option<()> {
+        self.slice(field!(lir, LirMetaRecord, compounds))?;
+        self.slice(field!(lir, LirMetaRecord, compound_tys))?;
+        self.slice(field!(lir, LirMetaRecord, sigs))?;
+        self.slice(field!(lir, LirMetaRecord, sig_params))?;
+        self.slice(field!(lir, LirMetaRecord, param_facts))?;
+        self.slice(field!(lir, LirMetaRecord, mem_attrs))?;
+        self.slice(field!(lir, LirMetaRecord, ranges))?;
+        self.slice(field!(lir, LirMetaRecord, refs))?;
+        self.slice(field!(lir, LirMetaRecord, datas))?;
+        self.slice(field!(lir, LirMetaRecord, data_bytes))?;
+        self.slice(field!(lir, LirMetaRecord, data_relocs))?;
+        self.slice(field!(lir, LirMetaRecord, data_positions))?;
+        self.slice(field!(lir, LirMetaRecord, intrinsics))?;
+        self.slice(field!(lir, LirMetaRecord, slots))?;
+        self.slice(field!(lir, LirMetaRecord, asms))?;
+        self.slice(field!(lir, LirMetaRecord, asm_pieces))?;
+        self.slice(field!(lir, LirMetaRecord, asm_operands))?;
+        self.slice(field!(lir, LirMetaRecord, names))?;
+        self.slice(field!(lir, LirMetaRecord, asm_text))?;
+        self.slice(field!(lir, LirMetaRecord, spans))?;
+        self.slice(field!(lir, LirMetaRecord, span_scopes))?;
+        self.slice(field!(lir, LirMetaRecord, span_inlined))?;
+        self.slice(field!(lir, LirMetaRecord, variables))?;
+        self.slice(field!(lir, LirMetaRecord, scope_parents))?;
+        self.slice(field!(lir, LirMetaRecord, inlined))?;
+        self.slice(field!(lir, LirMetaRecord, features))?;
+        (self.place::<LirMetaRecord>(1)? == Verified::at(lir)).then_some(())
+    }
+}
 
 blaze_format::record! {
     #[derive(Clone, Copy, Debug)]
@@ -241,27 +386,11 @@ enum Ty {
     MutNewtypeRef(u32),
 }
 
-// Keep the enum declaration and the byte decoder in wire order together.
-macro_rules! opcodes {
-    ($($op:ident,)*) => {
-        /// Operands live in `extra`, addressed by the corresponding `data` entry.
-        /// Branch destinations are instruction indices, never byte offsets.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u8)]
-        enum Op {
-            $($op,)*
-        }
-
-        impl Op {
-            fn from_byte(byte: u8) -> Option<Self> {
-                const OPS: &[Op] = &[$(Op::$op,)*];
-                OPS.get(usize::from(byte)).copied()
-            }
-        }
-    };
-}
-
-opcodes! {
+/// Operands live in `extra`, addressed by the corresponding `data` entry.
+/// Branch destinations are instruction indices, never byte offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Op {
     Nop,
     Const,
     Param,
@@ -316,6 +445,23 @@ opcodes! {
     CapabilityValue,
     NewtypePack,
     NewtypeField,
+}
+
+impl Op {
+    fn from_byte(byte: u8) -> Option<Self> {
+        // Persisted Stage B opcode order.
+        const OPS: &[Op] = &[
+            Op::Nop, Op::Const, Op::Param, Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Rem, Op::Eq, Op::Ne,
+            Op::Lt, Op::Le, Op::Gt, Op::Ge, Op::BitAnd, Op::BitOr, Op::BitXor, Op::Shl, Op::Shr, Op::Neg,
+            Op::Not, Op::Load, Op::Store, Op::Address, Op::Read, Op::Write, Op::Jump, Op::Branch,
+            Op::Return, Op::Drop, Op::Live, Op::Dead, Op::Take, Op::ArrayEmpty, Op::ArrayAppend,
+            Op::ArrayRepeat, Op::Index, Op::SetIndex, Op::Slice, Op::Len, Op::RawAddress, Op::RefToRaw,
+            Op::RawRead, Op::RawWrite, Op::UnsafeEnter, Op::UnsafeExit, Op::EnumStart, Op::EnumAppend,
+            Op::Discriminant, Op::Payload, Op::CallArg, Op::CapabilityValue, Op::NewtypePack,
+            Op::NewtypeField,
+        ];
+        OPS.get(usize::from(byte)).copied()
+    }
 }
 
 #[derive(Clone, Copy)]

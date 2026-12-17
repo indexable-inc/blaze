@@ -274,7 +274,7 @@ impl TraitBitMatrix {
             if !eligible {
                 *blanket_or_wildcard_mask.get_mut(word).ok_or(crate::CheckError::Limit(crate::Limit::Table))? |= flag;
             }
-            with alloc = alloc { slots.try_insert(key, slot) }.map_err(|r| table_alloc(r.why))?;
+            let _previous = with alloc = alloc { slots.try_insert(key, slot) }.map_err(|r| table_alloc(r.why))?;
             with alloc = alloc { columns.try_push(Column { key, eligible }) }.map_err(|r| table_alloc(r.why))?;
         }
         let mut rows = crate::scratch_vec(alloc);

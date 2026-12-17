@@ -621,7 +621,7 @@ pub(super) fn hidden_body_nodes<'w, W: World>(
         let key = (q, h.ty);
         let node = h.types.node(h.ty)?;
         if leave {
-            finished.value_mut().try_insert(key, true).map_err(|r| table_alloc(r.why))?;
+            let _previous = finished.value_mut().try_insert(key, true).map_err(|r| table_alloc(r.why))?;
             if matches!(node, PNode::Closure { .. } | PNode::Coroutine { .. }) {
                 ordered.try_push((q, h)).map_err(|r| table_alloc(r.why))?;
             }
@@ -635,7 +635,7 @@ pub(super) fn hidden_body_nodes<'w, W: World>(
         if finished.len() >= MAX_NODES || work.len() >= MAX_NODES {
             return Err(CheckError::Limit(Limit::HiddenBodyNodes { record: q, node: h.ty, limit: MAX_NODES }).into());
         }
-        finished.value_mut().try_insert(key, false).map_err(|r| table_alloc(r.why))?;
+        let _previous = finished.value_mut().try_insert(key, false).map_err(|r| table_alloc(r.why))?;
         work.try_push((q, h, true)).map_err(|r| table_alloc(r.why))?;
         children.clear();
         if !matches!(node, PNode::Future(..)) {

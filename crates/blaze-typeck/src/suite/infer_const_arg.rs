@@ -53,8 +53,8 @@ fn a_const_generic_argument_underscore_takes_the_arguments_length() {
     let codes: Vec<DiagCode> = c.diags.iter().map(|d| d.code).collect();
     assert!(codes.is_empty(), "unexpected diagnostics {codes:?}");
     let types = c.types.view();
-    assert_eq!(show(&fx, types, c.expr_ty[callee.0 as usize]), "fn take<2>");
-    assert_eq!(show(&fx, types, c.expr_ty[rep.0 as usize]), "[u8; 2]");
+    assert_eq!(show(&fx, types, c.expr_ty[callee.ix()]), "fn take<2>");
+    assert_eq!(show(&fx, types, c.expr_ty[rep.ix()]), "[u8; 2]");
 }
 
 /// `let x = [0u8; _];`: a repeat whose length is an inferred const (a hole, no count) that

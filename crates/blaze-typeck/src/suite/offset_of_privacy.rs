@@ -52,7 +52,7 @@ fn case(ty: &str, fields: &[&str]) -> (Vec<Finding>, ExprId, std::string::String
     let s = b.let_(o, None, e);
     let root = b.block(&[s], None);
     let c = check_body(&fx, &b, f, root, Plant::None, InferPlant::None);
-    let shown = show(&fx, c.types.view(), c.expr_ty[e.0 as usize]);
+    let shown = show(&fx, c.types.view(), c.expr_ty[e.ix()]);
     (c.diags.iter().map(|d| (d.code, d.node, d.name)).collect(), e, shown)
 }
 
