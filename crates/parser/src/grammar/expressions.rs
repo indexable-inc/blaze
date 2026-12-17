@@ -1,6 +1,23 @@
 mod atom;
 
-use super::*;
+use super::{
+    BlockLike, CompletedMarker, Marker, PATH_NAME_REF_KINDS, PATH_NAME_REF_OR_INDEX_KINDS, Parser,
+    Sink, SyntaxKind, TokenSet, attributes, delimited, depth_limit_error, error_block, generic_args,
+    items, name_ref, name_ref_mod_path, name_ref_mod_path_or_index, name_ref_or_index, paths,
+    patterns, types, uniq,
+};
+use crate::SyntaxKind::{
+    AMP, AMP2, AMPEQ, ARG_LIST, AS_KW, AT, AWAIT_EXPR, AWAIT_KW, BANG, BIN_EXPR, CALL_EXPR, CARET,
+    CARETEQ, CAST_EXPR, COLON, COLON2, COMMA, CONST_KW, CRATE_KW, DOT, DOT2, DOT2EQ, DO_EXPR, DO_KW,
+    ELSE_KW, EOF, EQ, EQ2, EXPR_STMT, FAT_ARROW, FIELD_EXPR, FLOAT_NUMBER, GHOST_KW, GTEQ, IDENT,
+    INDEX_EXPR, INNER_DOC_COMMENT, INT_NUMBER, LET_ELSE, LET_KW, LET_STMT, LTEQ, L_ANGLE, L_BRACK,
+    L_CURLY, L_PAREN, MACRO_CALL, MACRO_EXPR, MATCH_KW, METHOD_CALL_EXPR, MINUS, MINUSEQ, MUT_KW,
+    NEQ, OUT_KW, PATH_EXPR, PERCENT, PERCENTEQ, PIPE, PIPE2, PIPEEQ, PIPE_GT, PLUS, PLUSEQ, POUND,
+    PREFIX_EXPR, QUESTION, RANGE_EXPR, RAW_KW, RECORD_EXPR, RECORD_EXPR_FIELD,
+    RECORD_EXPR_FIELD_LIST, REF_EXPR, REGION_KW, REGION_STMT, R_ANGLE, R_BRACK, R_CURLY, R_PAREN,
+    SELF_KW, SELF_TYPE_KW, SEMICOLON, SHL, SHLEQ, SHR, SHREQ, SLASH, SLASHEQ, STAR, STAREQ,
+    SUPER_KW, TRY_EXPR, UNDERSCORE,
+};
 
 pub(super) use atom::{EXPR_RECOVERY_SET, LITERAL_FIRST, array_expr, literal, parse_asm_expr};
 pub(crate) use atom::{block_expr, const_block, match_arm_list};
@@ -187,7 +204,7 @@ pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
     if p.eat(EQ) {
         // test let_stmt_init
         // fn f() { let x = 92; }
-        expr_after_eq = expressions::expr(p);
+        expr_after_eq = expr(p);
     } else if is_ghost {
         p.error("`ghost let` statement requires an initializer (`= <expr>`)");
     }
@@ -246,7 +263,7 @@ fn region_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
         types::ascription(p);
     }
     if p.eat(EQ) {
-        expressions::expr(p);
+        expr(p);
     }
     match with_semi {
         Semicolon::Forbidden => (),
@@ -322,7 +339,7 @@ enum Associativity {
 /// requires parentheses to disambiguate. We just treat them as left associative.
 #[rustfmt::skip]
 fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
-    use Associativity::*;
+    use Associativity::{Left, Right};
     const NOT_AN_OP: (u8, SyntaxKind, Associativity) = (0, AT, Left);
     let op = p.current();
     if op == PIPE {

@@ -1,6 +1,16 @@
 use crate::grammar::attributes::OUTER_ATTR_FIRST;
 
-use super::*;
+use super::{
+    CompletedMarker, Marker, Parser, Sink, TokenSet, attributes, delimited, depth_limit_error,
+    expressions, generic_args, items, lifetime, name, name_ref_or_upper_self, paths, types, verify,
+};
+use crate::SyntaxKind::{
+    ASYNC_KW, BANG, BY_KW, COLON, COMMA, CONST_KW, CONST_PARAM, EQ, ERROR, FOR_KW,
+    GENERIC_PARAM_LIST, IDENT, IMPL_KW, LIFETIME_IDENT, LIFETIME_PARAM, L_ANGLE, L_BRACK, L_CURLY,
+    L_PAREN, PLUS, QUESTION, R_ANGLE, R_BRACK, R_PAREN, SELF_TYPE_KW, SEMICOLON, SLASH, TILDE,
+    TYPE_BOUND, TYPE_BOUND_LIST, TYPE_KW, TYPE_PARAM, USE_BOUND_GENERIC_ARGS, USE_KW, WHERE_CLAUSE,
+    WHERE_KW, WHERE_PRED,
+};
 
 pub(super) fn opt_generic_param_list<S: Sink>(p: &mut Parser<'_, S>) {
     if p.at(L_ANGLE) {

@@ -39,7 +39,13 @@ use crate::unescape::{
 
 use crate::{
     Edition, Message,
-    SyntaxKind::{self, *},
+    SyntaxKind::{
+        self, AMP, AT, BANG, BYTE, BYTE_STRING, CARET, CHAR, COLON, COMMA, COMMENT, C_STRING,
+        DOLLAR, DOT, EOF, EQ, ERROR, FLOAT_NUMBER, FRONTMATTER, IDENT, INNER_DOC_COMMENT,
+        INT_NUMBER, LAZY_BODY, LIFETIME_IDENT, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MINUS,
+        OUTER_DOC_COMMENT, PERCENT, PIPE, PLUS, POUND, QUESTION, REGEX_STRING, R_ANGLE, R_BRACK,
+        R_CURLY, R_PAREN, SEMICOLON, SHEBANG, SLASH, STAR, STRING, TILDE, UNDERSCORE, WHITESPACE,
+    },
 };
 
 /// The tokens of a text, the last an `EOF` of no length.
@@ -902,7 +908,14 @@ fn err_to_msg(error: &EscapeError, mode: Mode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{LONG, LexedStr, legacy_c_prefix, source_len_fits};
+    use crate::{
+        Edition,
+        SyntaxKind::{
+            self, BYTE_STRING, COMMENT, C_STRING, FLOAT_NUMBER, FN_KW, IDENT, INT_NUMBER,
+            LIFETIME_IDENT, MATCH_KW, POUND, REGEX_STRING, STRING, WHITESPACE,
+        },
+    };
 
     #[test]
     fn empty_exponent_does_not_hide_an_unsupported_float_base() {

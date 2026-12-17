@@ -1,7 +1,14 @@
 use crate::grammar::attributes::OUTER_ATTR_FIRST;
 use crate::parser::TraitParamScan;
 
-use super::*;
+use super::{
+    Marker, Parser, Sink, TokenSet, attributes, lifetime, patterns, types, uniq, verify,
+};
+use crate::SyntaxKind::{
+    AMP, AMP2, BANG, COLON, COLON2, COMMA, COMPTIME_KW, DOT, DOT2, DOT3, EOF, IDENT, INT_NUMBER,
+    LIFETIME_IDENT, L_ANGLE, L_CURLY, L_PAREN, MINUS, MUT_KW, NAME, NAME_REF, PARAM, PARAM_LIST,
+    PIPE, R_CURLY, R_PAREN, SELF_KW, SELF_PARAM, UNDERSCORE, UNIQ_KW,
+};
 
 // test param_list
 // fn a() {}
@@ -43,7 +50,7 @@ fn list_<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
 }
 
 fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
-    use Flavor::*;
+    use Flavor::{Closure, FnDef, FnPointer, TraitFn2015};
 
     let (bra, ket) = match flavor {
         Closure => (PIPE, PIPE),

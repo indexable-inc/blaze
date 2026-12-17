@@ -12,7 +12,13 @@
 //! the pinned nightly accepts parses differently. hir-def's body lowering refuses them in a crate
 //! without `#![feature(blaze_verify)]`.
 
-use super::*;
+use super::{Parser, Sink, expressions, patterns, types};
+use crate::SyntaxKind::{
+    self, AMP2, AS_KW, BANG, CARET, COLON, COLON2, COMMA, CONST_KW, DECREASES_KW, DOT, ENSURES_KW,
+    EOF, EQ, ERROR, IDENT, INVARIANT_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, NEQ, PERCENT, PIPE,
+    PLUS, QUESTION, RECOMMENDS_KW, REQUIRES_KW, RET_TYPE, R_ANGLE, R_BRACK, R_CURLY, R_PAREN,
+    SEMICOLON, SLASH, SPEC_CLAUSE, THIN_ARROW, TYPE_KW, WHERE_KW,
+};
 
 fn at_clause_end<S: Sink>(p: &Parser<'_, S>) -> bool {
     matches!(p.current(), EOF | L_CURLY | SEMICOLON | R_CURLY)

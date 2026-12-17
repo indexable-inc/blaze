@@ -39,7 +39,7 @@ pub(crate) fn scan(bytes: &[u8]) -> Option<Literal> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Error, Literal, scan};
 
     #[test]
     fn only_regex_prefixes_are_opaque() {

@@ -3,8 +3,8 @@
 //! Each function in this module and its children corresponds
 //! to a production of the formal grammar. Submodules roughly
 //! correspond to different *areas* of the grammar. By convention,
-//! each submodule starts with `use super::*` import and exports
-//! "public" productions via `pub(super)`.
+//! each submodule imports the productions it needs by name and
+//! exposes shared productions via `pub(super)`.
 //!
 //! See docs for [`Parser`] to learn about API,
 //! available to the grammar, and see docs for [`Event`](super::event::Event)
@@ -41,17 +41,25 @@ mod uniq;
 mod verify;
 
 use crate::{
-    SyntaxKind::{self, *},
+    SyntaxKind::{
+        self, ABI, ASSOC_ITEM_LIST, AS_KW, BLOCK_EXPR, COLON, CRATE_KW, DEFER_EXPR, EOF,
+        ERRDEFER_EXPR, ERROR, EXTERN_ITEM_LIST, EXTERN_KW, FOR_EXPR, IDENT, IF_EXPR, INT_NUMBER,
+        IN_KW, ITEM_LIST, LAZY_BODY, LET_KW, LIFETIME, LIFETIME_IDENT, LOOP_EXPR, L_BRACK, L_CURLY,
+        L_PAREN, MATCH_ARM_LIST, MATCH_EXPR, NAME, NAME_REF, PUB_KW, RECORD_EXPR_FIELD_LIST,
+        RECORD_FIELD_LIST, RECORD_TYPE, RENAME, RET_TYPE, R_CURLY, R_PAREN, SELF_KW, SELF_TYPE_KW,
+        STRING, SUPER_KW, THIN_ARROW, TOKEN_TREE, TRAIT, UNDERSCORE, USE_TREE_LIST, VARIANT_LIST,
+        VISIBILITY, VISIBILITY_INNER, WHILE_EXPR, WITH_EXPR,
+    },
     TokenSet,
     parser::{CompletedMarker, Marker, Parser},
     sink::Sink,
 };
 
 pub(crate) mod entry {
-    use super::*;
-
     pub(crate) mod prefix {
-        use super::*;
+        use crate::grammar::{
+            Parser, Sink, attributes, expressions, items, opt_visibility, paths, patterns, types,
+        };
 
         pub(crate) fn vis<S: Sink>(p: &mut Parser<'_, S>) {
             opt_visibility(p, false);
@@ -93,7 +101,12 @@ pub(crate) mod entry {
     }
 
     pub(crate) mod top {
-        use super::*;
+        use crate::{
+            SyntaxKind::{
+                EOF, ERROR, FRONTMATTER, MACRO_ITEMS, MACRO_STMTS, R_CURLY, SHEBANG, SOURCE_FILE,
+            },
+            grammar::{Parser, Sink, attributes, expressions, items, patterns, top_level_item, types},
+        };
 
         pub(crate) fn source_file<S: Sink>(p: &mut Parser<'_, S>) {
             let m = p.start_list(SOURCE_FILE);

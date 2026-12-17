@@ -182,33 +182,28 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
         let caller = self.names.caller_edition(self.module)
             .map_err(|error| NoMacro::Names(macro_lookup_error(MacroDefError::Path(error))))?;
         let allowed = !blaze_expand::denies_rust_macros(caller);
-        let rules_item = match (self.prepared.filter(|_| allowed), found.macro_src) {
-            (Some(prepared), Some(src @ MacroSrc { body: MacroBody::Rules(_) | MacroBody::Macro2 { .. }, .. })) => {
-                if let Some(kept) = prepared.get(found.def.key) {
-                    return Ok(resolved(kept));
-                }
-                Some((prepared, found.def.key, src))
-            }
-            (None, _) | (Some(_), None) => None,
-            (Some(_), Some(MacroSrc {
-                body: MacroBody::BuiltinFn(_) | MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) | MacroBody::Proc { .. },
-                ..
-            })) => None,
-        };
         let names: &Names<'p> = self.names;
-        let built = match rules_item {
-            Some((prepared, item, src)) => {
-                let owner = names.krate(found.krate);
-                prepared.keep_source(item, src, owner.key, owner.proc_key, owner.edition, shape)
-                    .map(resolved).map_err(MacroDefError::Refused)
+        let owner = names.crates().get(found.krate)
+            .ok_or(NoMacro::Names(MacroLookupError::NoSource { krate: found.krate }))?;
+        let is_library = names.allows_library_macros(owner.key);
+        let allow_declarative = allowed || is_library;
+        if let (Some(prepared), Some(src @ MacroSrc { body: MacroBody::Rules(_) | MacroBody::Macro2 { .. }, .. })) =
+            (self.prepared.filter(|_| allow_declarative), found.macro_src)
+        {
+            let item = found.def.key;
+            let kept = match prepared.get(item) {
+                Some(kept) => kept,
+                None => prepared.keep_source(item, src, owner.key, owner.proc_key, owner.edition, shape, is_library)
+                    .map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))?,
+            };
+            // Another graph may have cached this sysroot item as an ordinary dependency.
+            if allowed || kept.def().is_library_macro() {
+                return Ok(resolved(kept));
             }
-            None => {
-                let names: &Names<'a> = names;
-                names.definition_at(found, shape, caller, alloc).map(Resolved::Def)
-            }
-        };
-        match built {
-            Ok(resolved) => Ok(resolved),
+        }
+        let names: &Names<'a> = names;
+        match names.definition_at(found, shape, caller, alloc) {
+            Ok(def) => Ok(Resolved::Def(def)),
             Err(MacroDefError::NoSource { krate, .. }) if allowed => {
                 // A procedural macro: its crate's runner, by the name it is defined under. The
                 // last segment is that name unless a `use .. as` renamed it, which the names do
@@ -216,7 +211,6 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
                 // RUNNER's key, as blaze-scope's `definition_of` does (the runner knows a crate
                 // by no other key); a crate no runner holds has no definition.
                 let name = segments.last().copied().unwrap_or(first);
-                let owner = names.krate(krate);
                 let no_source = || NoMacro::Names(MacroLookupError::NoSource { krate });
                 let Some(runner) = owner.proc_key else { return Err(no_source()) };
                 let at = DefAt {

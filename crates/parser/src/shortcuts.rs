@@ -13,7 +13,11 @@ use core::mem;
 
 use crate::{
     Edition, LexedStr, Message, OutlineStep, Step,
-    SyntaxKind::{self, *},
+    SyntaxKind::{
+        self, COMMENT, CONST, ENUM, ERROR, EXTERN_CRATE, FN, IMPL, MACRO_CALL, MACRO_DEF,
+        MACRO_RULES, MODULE, RECORD_FIELD, STATIC, STRUCT, TRAIT, TUPLE_FIELD, TYPE_ALIAS, UNION,
+        USE, VARIANT, WHITESPACE,
+    },
     event::EventDrive,
 };
 

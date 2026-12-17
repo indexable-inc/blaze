@@ -1,4 +1,11 @@
-use super::*;
+use super::ITEM_RECOVERY_SET;
+use crate::SyntaxKind::{
+    AS_KW, COLON2, COMMA, DOT, IDENT, L_CURLY, R_CURLY, SEMICOLON, STAR, USE, USE_KW, USE_TREE,
+    USE_TREE_LIST,
+};
+use crate::grammar::{
+    Marker, Parser, Sink, TokenSet, delimited, depth_limit_error, opt_rename, paths,
+};
 
 // test use_item
 // use std::collections;

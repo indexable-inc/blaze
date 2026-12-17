@@ -804,7 +804,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             let digest = digest.unwrap_or_else(|| crate::asked::macro_digest(Some(src)));
             self.read(ValueRead::Macro { def: def.key, digest });
             let definition = match definition_of(src, krate, runner, edition, CallShape::FnLike, alloc) {
-                Ok(definition) => definition,
+                Ok(definition) => definition.with_library_macro(self.cx.allows_library_macros(krate)),
                 Err(note) => {
                     let mut text = GuardedString::new_in(alloc);
                     write!(text, "{note:?}").map_err(|fmt::Error| self.refused(ValueWhy::Definition { mac, note: "definition diagnostic formatting failed" }))?;

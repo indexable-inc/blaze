@@ -78,17 +78,20 @@ impl<'a> Names<'a> {
     fn empty(alloc: Alloc<'a>) -> Self {
         Self { bytes: guard(Vec::new(), alloc), helpers: guard(Vec::new(), alloc) }
     }
-}
 
-impl Clone for Names<'_> {
-    fn clone(&self) -> Self {
-        let alloc = self.bytes.1;
+    fn clone_in<'b>(&self, alloc: Alloc<'b>) -> Names<'b> {
         with alloc = alloc {
-            Self {
+            Names {
                 bytes: guard(self.bytes.0.clone_in(), alloc),
                 helpers: guard(self.helpers.0.clone_in(), alloc),
             }
         }
+    }
+}
+
+impl Clone for Names<'_> {
+    fn clone(&self) -> Self {
+        self.clone_in(self.bytes.1)
     }
 }
 
@@ -160,6 +163,23 @@ impl fmt::Display for DefinitionError {
 impl core::error::Error for DefinitionError {}
 
 impl<'a> MacroDefinition<'a> {
+    /// Copies the checked streams and name table into `alloc`, preserving the
+    /// name offsets and content digest because the bytes are unchanged.
+    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> MacroDefinition<'b> {
+        MacroDefinition {
+            kind: self.kind,
+            body: self.body.clone_in(alloc),
+            params: self.params.as_ref().map(|p| p.clone_in(alloc)),
+            names: self.names.clone_in(alloc),
+            proc_name: self.proc_name,
+            at: self.at,
+            dollar_crate: self.dollar_crate,
+            library_macro: self.library_macro,
+            transparency: self.transparency,
+            content: self.content,
+        }
+    }
+
     /// `macro_rules! m { body }`: `body` the tokens inside the braces.
     pub fn rules(body: TokenStream<'a>, at: DefAt) -> MacroDefinition<'a> {
         let alloc = body.allocator();

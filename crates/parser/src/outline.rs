@@ -126,8 +126,12 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
 mod tests {
     use blaze_ids::rng::SplitMix64;
 
-    use super::*;
-    use crate::{Edition, Input};
+    use super::lazy_block_len;
+    use crate::{
+        Edition, Input,
+        SyntaxKind::{self, EOF, IDENT, OUTER_DOC_COMMENT},
+        Tokens,
+    };
 
     #[test]
     fn a_nested_lazy_body_does_not_take_its_parents_close() {
@@ -144,7 +148,7 @@ mod tests {
         assert_eq!(lazy_block_len(&input, usize::MAX), None);
     }
 
-    /// Reference scan without [`WATCHED`], using an unbounded attribute stack.
+    /// Reference scan without [`super::WATCHED`], using an unbounded attribute stack.
     fn reference(input: &Input, start: usize) -> Option<u32> {
         let input = Tokens::from(input);
         if input.kind(start) != SyntaxKind::L_CURLY {

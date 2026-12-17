@@ -43,7 +43,7 @@ impl TokenSet {
 
 #[test]
 fn token_set_works_for_tokens() {
-    use crate::SyntaxKind::*;
+    use crate::SyntaxKind::{EOF, PLUS, SHEBANG};
     let ts = TokenSet::new(&[EOF, SHEBANG]);
     assert!(ts.contains(EOF));
     assert!(ts.contains(SHEBANG));

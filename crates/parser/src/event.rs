@@ -13,7 +13,7 @@ use crate::scratch;
 
 use crate::{
     Message,
-    SyntaxKind::{self, *},
+    SyntaxKind::{self, TOMBSTONE},
     output::Output,
 };
 

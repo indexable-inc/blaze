@@ -1,4 +1,7 @@
-use super::*;
+use crate::SyntaxKind::{
+    COLON, CONST, CONST_KW, EQ, L_ANGLE, MUT_KW, SEMICOLON, STATIC, STATIC_KW, TYPE_KW, UNDERSCORE,
+};
+use crate::grammar::{Marker, Parser, Sink, assoc_name, expressions, generic_params, name, types};
 
 // test const_item
 // const C: u32 = 92;

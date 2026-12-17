@@ -469,7 +469,26 @@ impl<'a> Classes<'a> {
 /// Build only the selected kernel in production and all raw kernels for differential tests.
 #[cfg(all(target_arch = "x86_64", any(test, target_feature = "sse2")))]
 mod x86 {
-    use core::arch::x86_64::*;
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
+    use core::arch::x86_64::{
+        __m128i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_min_epu8, _mm_movemask_epi8,
+        _mm_or_si128, _mm_set1_epi8, _mm_sub_epi8,
+    };
+    #[cfg(any(test, not(all(
+        target_feature = "avx2", target_feature = "avx512bw", target_feature = "avx512vbmi"
+    ))))]
+    use core::arch::x86_64::_mm_loadu_si128;
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
+    use core::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
+        _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+    };
+    #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
+    use core::arch::x86_64::{
+        __m512i, _mm512_loadu_si512, _mm512_mask_mov_epi8, _mm512_movepi8_mask,
+        _mm512_permutex2var_epi8, _mm512_set1_epi8, _mm512_test_epi8_mask,
+    };
 
     use super::Raw;
     #[cfg(target_feature = "avx2")]
@@ -721,7 +740,11 @@ mod x86 {
 
 #[cfg(all(target_arch = "aarch64", any(test, target_feature = "neon")))]
 mod arm {
-    use core::arch::aarch64::*;
+    use core::arch::aarch64::{
+        int8x16_t, uint8x16_t, uint8x16x4_t, vandq_u8, vdupq_n_s8, vdupq_n_u8, vgetq_lane_u64,
+        vld1q_s8, vld1q_u8, vld1q_u8_x4, vpaddq_u8, vqtbx4q_u8, vreinterpretq_u64_u8,
+        vshlq_n_u8, vshlq_u8, vsriq_n_u8, vsubq_s8, vsubq_u8, vuzp1q_u8, vuzp2q_u8,
+    };
 
     #[cfg(target_feature = "neon")]
     use super::{Block, RING_BLOCKS, finish};

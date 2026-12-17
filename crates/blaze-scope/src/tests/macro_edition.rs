@@ -226,29 +226,84 @@ fn expression_only_block_calls_still_obey_macro_policy() {
 }
 
 #[test]
-fn body_lookup_cannot_reuse_a_dependency_definition_across_callers() {
-    use blaze_zir::body::by_name::{MacroNames, NoMacro, PathAt};
+fn blaze_bodies_reuse_only_sysroot_macros_prepared_by_rust() {
+    use crate::graph::CrateId;
+    use crate::resolve::resolve_crates;
+    use blaze_expand::{
+        Call, CallSite, ExpandCx, Expanded, HostAsk, HostError, HostWhy, IncludeAs, Included,
+        MacroDefinition, Place, PlaceOf, ProcCall, ProcKind, Produced, TokenStream, expand, expand_prepared,
+    };
+    use blaze_own::Alloc;
+    use blaze_zir::body::by_name::{MacroNames, NoMacro, PathAt, Resolved};
     use blaze_zir::body::expand::MacroLookupError;
+
+    // No sysroot lookup on the host. Expansion must see the cached definition's flag.
+    struct Blaze;
+    impl ExpandCx for Blaze {
+        fn blaze_edition(&self) -> Option<edition::BlazeEdition> { Some(Blaze2026_11) }
+        fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
+            Err(HostError { ask: HostAsk::Env, why: HostWhy::Refused })
+        }
+        fn cfg(&self, _: &TokenStream<'_>) -> Result<bool, HostError> {
+            Err(HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })
+        }
+        fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
+            Err(HostError { ask: HostAsk::Include, why: HostWhy::Refused })
+        }
+        fn place(&self, _: PlaceOf) -> Result<Place<'_>, HostError> {
+            Err(HostError { ask: HostAsk::Place, why: HostWhy::Refused })
+        }
+        fn run_proc_macro<'a>(&self, _: &MacroDefinition<'_>, _: ProcCall<'_>, _: Alloc<'a>) -> Result<Produced<'a>, HostError> {
+            Err(HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused })
+        }
+    }
 
     static FILES: Texts = Texts(&[
         &[("/rust/lib.rs", "#![no_core]")],
         &[("/blaze/lib.rs", "#![no_core]")],
         &[("/dep/lib.rs", "#![no_core]\n#[macro_export] macro_rules! make { () => { 1 } }")],
+        &[("/core/lib.rs", "#![no_core]\n#[macro_export] macro_rules! make { () => { 2 } }")],
     ]);
-    let mut rust = input("rust", "/rust/lib.rs", &[("dep", 2)]);
+    const DEPS: &[(&str, usize)] = &[("dep", 2), ("lib", 3)];
+    let mut rust = input("rust", "/rust/lib.rs", DEPS);
     rust.edition = Edition::E2024;
     rust.implicit.prelude = Prelude::Rust(edition::Edition::Edition2024);
-    let blaze = CrateInput { deps: &[("dep", 2)], ..caller("/blaze/lib.rs", StdIs::Bstd(Blaze2026_11)) };
-    let names = resolved(&[rust, blaze, input("dep", "/dep/lib.rs", &[])], &FILES);
+    let blaze = CrateInput { deps: DEPS, ..caller("/blaze/lib.rs", StdIs::Bstd(Blaze2026_11)) };
+    let crates = [rust, blaze, input("dep", "/dep/lib.rs", &[]), input("core", "/core/lib.rs", &[])];
+    let sysroot = Sysroot { core: Some(CrateId(3)), ..Sysroot::default() };
     let bump = super::SyncFrame::leaked();
+    let Ok(names) = resolve_crates(&crates, sysroot, &FILES, &Serial, bump) else { panic!("resolve body callers") };
     let prepared = Prepares::new_in(bump);
     let scope = |i| crate::body_macros::Scoped { names: &names, module: names.root(i), prepared: Some(prepared) };
-    assert!(scope(0).resolve("dep::make", PathAt::default(), blaze_expand::ProcKind::FnLike, bump.alloc()).is_ok());
-    assert!(!prepared.is_empty());
+    let lookup = |i, path: &str| scope(i).resolve(path, PathAt::default(), ProcKind::FnLike, bump.alloc());
+    let Ok(Resolved::Prepared(user)) = lookup(0, "dep::make") else { panic!("Rust must prepare the user macro") };
+    let Ok(Resolved::Prepared(library)) = lookup(0, "lib::make") else { panic!("Rust must prepare the core macro") };
+    assert!(!user.def().is_library_macro());
+    assert!(library.def().is_library_macro());
+    let Ok(Resolved::Prepared(hit)) = lookup(1, "lib::make") else { panic!("Blaze must reuse the core macro") };
+    assert!(core::ptr::eq(hit, library));
+    let args = TokenStream::new_in(bump.alloc());
+    let call = Call::fn_like(&args, CallSite::root(Edition::E2024));
+    assert!(matches!(expand_prepared(hit, &call, &Blaze, bump.alloc()), Ok(Expanded::Expansion(exp))
+        if exp.tokens.len() == 1 && exp.tokens.text_at(0) == "2" && exp.diagnostics.is_empty()));
     assert!(matches!(
-        scope(1).resolve("dep::make", PathAt::default(), blaze_expand::ProcKind::FnLike, bump.alloc()),
+        lookup(1, "dep::make"),
         Err(NoMacro::Names(MacroLookupError::Refused { category: "MacrosForbiddenInBlazeEdition", .. }))
     ));
+
+    // Rust first saw the same crate as an ordinary dependency in a graph without a sysroot.
+    let ordinary = resolved(&crates, &FILES);
+    let shared = Prepares::new_in(bump);
+    let before = crate::body_macros::Scoped { names: &ordinary, module: ordinary.root(0), prepared: Some(shared) };
+    let Ok(Resolved::Prepared(unmarked)) = before.resolve("lib::make", PathAt::default(), ProcKind::FnLike, bump.alloc())
+        else { panic!("Rust must prepare the ordinary dependency") };
+    assert!(!unmarked.def().is_library_macro());
+    let after = crate::body_macros::Scoped { names: &names, module: names.root(1), prepared: Some(shared) };
+    let Ok(Resolved::Def(def)) = after.resolve("lib::make", PathAt::default(), ProcKind::FnLike, bump.alloc())
+        else { panic!("Blaze must rebuild the unmarked core definition") };
+    assert!(def.is_library_macro());
+    assert!(matches!(expand(&def, &call, &Blaze, bump.alloc()), Ok(Expanded::Expansion(exp))
+        if exp.tokens.len() == 1 && exp.tokens.text_at(0) == "2" && exp.diagnostics.is_empty()));
 }
 
 #[test]
