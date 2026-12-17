@@ -592,7 +592,7 @@ fn compact_keeps_shared_runtime_nodes_and_rebuilds_lists_in_source_order() {
         ..b.view(ItemKey(1), root)
     };
     let alloc = blaze_own::testing::heap().alloc();
-    let (result, ids) = with alloc = alloc { compact(&body, None).expect("compact fixture") };
+    let (result, ids) = with alloc = alloc { crate::tests::success(compact(&body, None)) };
     let v = result.view(body.types);
     assert_eq!(v.source_exprs, &[slot, value, local, tail, root]);
     assert_eq!(v.source_pats, &[param]);
@@ -632,7 +632,7 @@ fn compact_rewrites_nested_patterns_arms_and_captured_locals() {
     let root = b.block(&[skip], Some(f));
     let body = BodyView { ghost_lets: &[skip], ..b.view(ItemKey(2), root) };
     let alloc = blaze_own::testing::heap().alloc();
-    let (result, _) = with alloc = alloc { compact(&body, None).expect("compact fixture") };
+    let (result, _) = with alloc = alloc { crate::tests::success(compact(&body, None)) };
     let v = result.view(body.types);
     assert_eq!(v.source_pats, &[p, x, arm]);
     assert_eq!(v.pat_lists, &[PatId(0)]);
@@ -671,7 +671,7 @@ fn wired_inline_for_block_retains_its_unlinked_placeholders() {
         original.value_mut().inline_fors.push(InlineForSite {
             expr: site, pat, iter, body: template, kind: InlineForKind::Zip { lhs, rhs },
         });
-        compact(&body, Some(&original)).expect("compact inline for")
+        crate::tests::success(compact(&body, Some(&original)))
     };
     assert_eq!(result.source_exprs.as_slice(), &[lhs, rhs, iter, template, site, root]);
     assert_eq!(result.source_pats.as_slice(), &[pat]);

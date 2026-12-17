@@ -1383,6 +1383,7 @@ fn language_copy(v: TyView) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::success;
     use core::fmt::Write;
 
     use blaze_own::{FixedString, FixedVec};
@@ -1397,7 +1398,7 @@ mod tests {
     fn run_check(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> crate::Checked<'static> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
-        match crate::check_with(&b.view(owner, root), fx, &mut cx, &crate::world::Needs::new_in(alloc), crate::machine::Plant::None, alloc).expect("check") {
+        match success(crate::check_with(&b.view(owner, root), fx, &mut cx, &crate::world::Needs::new_in(alloc), crate::machine::Plant::None, alloc)) {
             crate::Outcome::Done(c) => c,
             crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
         }
@@ -1408,7 +1409,7 @@ mod tests {
         const N: usize = 200;
         let names: [_; N] = core::array::from_fn(|i| {
             let mut name = FixedString::<4>::new();
-            write!(name, "f{i}").expect("field name");
+            success(write!(name, "f{i}"));
             name
         });
         let mut fx = Fx::new();
@@ -1433,12 +1434,12 @@ mod tests {
                 1 => b.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            inits.push((names[i].as_str(), v)).expect("one initializer per field");
+            success(inits.push((names[i].as_str(), v)));
         }
         let lit = b.struct_lit(&["Big"], &inits, None);
         let s_pat = b.bind("s");
         let mut stmts = FixedVec::<_, { N + 2 }>::new();
-        stmts.push(b.let_(s_pat, None, lit)).expect("initial binding");
+        success(stmts.push(b.let_(s_pat, None, lit)));
 
         let mut fru_inits = FixedVec::<_, { N / 2 }>::new();
         for i in (0..N).step_by(2) {
@@ -1447,17 +1448,17 @@ mod tests {
                 1 => b.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            fru_inits.push((names[i].as_str(), v)).expect("even fields");
+            success(fru_inits.push((names[i].as_str(), v)));
         }
         let s_base = b.local(s_pat);
         let fru_expr = b.struct_lit(&["Big"], &fru_inits, Some(s_base));
         let s2_pat = b.bind("s2");
-        stmts.push(b.let_(s2_pat, None, fru_expr)).expect("update binding");
+        success(stmts.push(b.let_(s2_pat, None, fru_expr)));
 
         let field_exprs = names.each_ref().map(|name| {
             let recv = b.local(s2_pat);
             let fe = b.e(Expr::Field { base: recv, name: Name::of(name.as_str()) });
-            stmts.push(b.semi(fe)).expect("one read per field");
+            success(stmts.push(b.semi(fe)));
             fe
         });
         let root = b.block(&stmts, None);
@@ -1496,7 +1497,7 @@ mod tests {
                 1 => b2.int(Some(IntSuffix::Uint(UintTy::U16))),
                 _ => b2.int(Some(IntSuffix::Uint(UintTy::U32))),
             };
-            partial.push((names[i].as_str(), v)).expect("all but f137");
+            success(partial.push((names[i].as_str(), v)));
         }
         let bad_lit = b2.struct_lit(&["Big"], &partial, None);
         let st = b2.semi(bad_lit);
@@ -1697,8 +1698,8 @@ mod tests {
             fn note_record_field_name(&mut self, name: Name, text: &str) {
                 if !self.field_names.iter().any(|(nm, _)| *nm == name) {
                     let mut spelling = FixedString::new();
-                    spelling.try_push_str(text).expect("fixture field name");
-                    self.field_names.push((name, spelling)).expect("fixture field table");
+                    success(spelling.try_push_str(text));
+                    success(self.field_names.push((name, spelling)));
                 }
             }
 
@@ -1723,7 +1724,7 @@ mod tests {
         let narrow_a_ty = fx.record(&[("a", i32_t)]);
         let cd_ty = fx.record(&[("c", bool_t), ("d", i32_t)]);
         let c_only_ty = fx.record(&[("c", bool_t)]);
-        let union_list = fx.t.intern_list(&[narrow_a_ty, cd_ty]).expect("union list");
+        let union_list = success(fx.t.intern_list(&[narrow_a_ty, cd_ty]));
         let union_ty = fx.ty(PNode::Union(union_list));
 
         let fn_checked = fx.func("checked_merge", 0, &[a_ty, b_ty], merged_ty, [].into());
@@ -1734,31 +1735,29 @@ mod tests {
         fx.finish();
 
         let check_src = |src: &str, owner: ItemKey| -> (ExprId, crate::Checked<'static>) {
-            let lowered = blaze_zir::body::lower_body_with_extensions(
+            let lowered = success(blaze_zir::body::lower_body_with_extensions(
                 src,
                 blaze_surface::Edition::E2024,
                 blaze_zir::Extensions::ALL_BLAZE,
                 &mut TestCfg,
                 &mut blaze_zir::body::NoModule,
                 alloc,
-            )
-            .expect("body lowers");
+            ));
             let mut body_tys = PortableTys::new_in(alloc);
             let mut env = MiniTypes { field_names: FixedVec::new() };
-            let tb = with alloc = alloc { crate::zir::to_typeck(&lowered.view(), owner, &mut body_tys, &mut env) }
-                .expect("to_typeck");
+            let tb = with alloc = alloc {
+                success(crate::zir::to_typeck(&lowered.view(), owner, &mut body_tys, &mut env))
+            };
             let root = tb.root;
             let mut cx = InferCtx::new_in(alloc);
-            let checked = match crate::check_with(
+            let checked = match success(crate::check_with(
                 &tb.view(body_tys.view()),
                 &fx,
                 &mut cx,
                 &crate::world::Needs::new_in(alloc),
                 crate::machine::Plant::None,
                 alloc,
-            )
-            .expect("check_with")
-            {
+            )) {
                 crate::Outcome::Done(c) => c,
                 crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
             };
@@ -1777,7 +1776,7 @@ mod tests {
         let (root3, c3) = check_src("fn ab_only(a: A, b: B) { .{ ..a, ..b } }", fn_ab_only);
         assert!(c3.diags.is_empty(), "two-spread merge failed: {:?}", c3.diags);
         let tv3 = c3.types.view();
-        let PNode::Record(schema3, flist3) = tv3.node(c3.expr_ty[root3.ix()]).expect("root record") else {
+        let PNode::Record(schema3, flist3) = success(tv3.node(c3.expr_ty[root3.ix()])) else {
             panic!("expected merged PNode::Record");
         };
         assert_eq!(
@@ -1786,7 +1785,7 @@ mod tests {
         );
         let want_schema = RecordSchema::of_sorted_names(&[Name::of("a"), Name::of("b"), Name::of("z")]);
         assert_eq!(schema3, want_schema);
-        assert_eq!(tv3.list(flist3).expect("field tys").len(), 3);
+        assert_eq!(success(tv3.list(flist3)).len(), 3);
 
         // 4. User-written `.{ ..(a, b) }` (single spread of a tuple) must STILL be rejected with Mismatch!
         let (_, c4) = check_src("fn tuple_err(a: A, b: B) { .{ ..(a, b) } }", fn_tuple_err);

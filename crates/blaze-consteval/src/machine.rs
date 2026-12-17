@@ -140,6 +140,52 @@ fn malformed_integer<'a>(what: &'static str) -> impl FnOnce(core::num::TryFromIn
     move |_| malformed(what)
 }
 
+pub(super) fn ground_failure<'a>(error: blaze_typeck::CheckError) -> Refusal<'a> {
+    use blaze_typeck::{CheckError, Limit};
+    if let CheckError::Limit(Limit::Allocation(cause)) = error {
+        scratch_failure(cause)
+    } else if let CheckError::Limit(Limit::Table) = error {
+        Refusal::Malformed { what: "the ground table is full" }
+    } else if let CheckError::Limit(_) = error {
+        Refusal::Unsupported { what: "ground type table limit exceeded" }
+    } else {
+        Refusal::Malformed { what: "invalid ground type or argument list" }
+    }
+}
+
+fn key_failure<'a>(error: blaze_build::BuildError) -> Stop<'a> {
+    use blaze_build::BuildError;
+    use blaze_build::vtable::VtableError;
+    if let BuildError::Erasure(cause) = error {
+        Stop::Refused(ground_failure(cause))
+    } else if let BuildError::Vtable { error: VtableError::Allocation(cause), .. } = error {
+        Stop::Refused(scratch_failure(cause))
+    } else if let BuildError::Malformed { what } = error {
+        malformed(what)
+    } else if let BuildError::UnsupportedSig { what } = error {
+        unsupported(what)
+    } else {
+        Stop::Refused(layout::ground_refusal(&error, None, Refusal::Malformed { what: "invalid instance key inputs" }))
+    }
+}
+
+fn data_failure<'a>(error: blaze_build::data::DataError) -> Stop<'a> {
+    use blaze_build::data::DataError;
+    match error {
+        DataError::Empty => malformed("a record with no allocation"),
+        DataError::Align { .. } => malformed("a record allocation with excessive alignment"),
+        DataError::Reloc { .. } => malformed("an out-of-bounds, overlapping or unordered relocation"),
+        DataError::Local { .. } => malformed("a relocation past the record's allocations"),
+        DataError::NoStatic { static_ } => Stop::Refused(Refusal::Missing { what: "static", item: static_ }),
+        DataError::Twice { .. } => malformed("duplicate records for a static"),
+        DataError::TooLarge => malformed("a record exceeding the data format's size limit"),
+        DataError::Memory(cause) => Stop::Refused(scratch_failure(cause)),
+        DataError::NoFn { .. } => malformed("a missing function address"),
+        DataError::Placement => malformed("invalid record placement"),
+        DataError::NoVtable { .. } => malformed("a missing vtable address"),
+    }
+}
+
 #[inline(always)]
 const fn unsupported<'a>(what: &'static str) -> Stop<'a> {
     Stop::Refused(Refusal::Unsupported { what })
@@ -174,7 +220,7 @@ fn reflected_instance<'a>(
         return Err(unsupported(FnCodeHashError::MissingBody.what()));
     }
     let digest = blaze_build::intrinsics::fn_code_id(code, ordinal, args, ground, alloc)
-        .map_err(|_| malformed("code reflection arguments past the ground table"))?;
+        .map_err(key_failure)?;
     if digest == [0; 32] {
         return Err(malformed("code reflection produced a zero instance identity"));
     }
@@ -513,7 +559,7 @@ fn explicit_discriminant<'a, W: ConstWorld>(world: &W, adt: ItemKey, v: u32, (bi
     let written = crate::layout::LayoutFacts::discriminant(world, adt, v).map_err(|m| Stop::Need(Need { kind: NeedKind::Value, item: m.item, args: List::EMPTY }))?;
     let Some(d) = written else { return Ok(None) };
     if let Some(item) = world.explicit_discriminant(adt, v) {
-        let key = RecordKey::of(instance_key(world.code_id(item), List::EMPTY, PTys::EMPTY, alloc).map_err(|_| malformed("an instance key"))?);
+        let key = RecordKey::of(instance_key(world.code_id(item), List::EMPTY, PTys::EMPTY, alloc).map_err(key_failure)?);
         with alloc = alloc { reads.try_push(key.0)?; }
     }
     // LayoutFacts supplies an evaluated value. Truncating it here would
@@ -1217,7 +1263,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             let c = codes.list.get(host_index(ci)).ok_or(malformed("a root past the code table"))?;
             (c.code_id, c.ret)
         };
-        let key = RecordKey::of(instance_key(code_id, args, self.ground.view(), self.alloc).map_err(|_| malformed("an instance's arguments past the ground table"))?);
+        let key = RecordKey::of(instance_key(code_id, args, self.ground.view(), self.alloc).map_err(key_failure)?);
         if self.work.frames.is_empty() {
             self.enter(codes, ci, 0, 0)?;
         }
@@ -1295,7 +1341,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         with alloc = self.alloc { args_buf.try_extend_from_slice(type_list(self.ground.view(), args).ok_or(malformed("a trait object's arguments past the ground table"))?)?; }
         let shape = self.world.code_id(principal);
         let table = vtable_key(concrete, principal, &args_buf, shape, self.ground, self.alloc)
-            .map_err(|_| malformed("a vtable's types past the ground table"))?;
+            .map_err(key_failure)?;
         // A record can name several views of the same emitted table. Keep the
         // ordinary key for a bare principal and hash extra facts as type trees.
         let key = if predicates.len == 1 {
@@ -1328,16 +1374,16 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     with alloc = self.alloc { types.try_push(term)?; }
                 }
             }
-            let types = self.ground.intern_list(&types).map_err(|_| malformed("the ground table is full"))?;
+            let types = self.ground.intern_list(&types).map_err(ground_failure)?;
             let identity = instance_key(shape.finish(), types, self.ground.view(), self.alloc)
-                .map_err(|_| malformed("a vtable's predicates past the ground table"))?;
+                .map_err(key_failure)?;
             VtableKey(identity.0)
         };
         Ok(ConstVtable { key, object, vtable: VtableRef { concrete, principal, args, slot_mask: None } })
     }
 
     fn instance(&self, item: ItemKey, args: List) -> R<'a, InstanceKey> {
-        instance_key(self.world.code_id(item), args, self.ground.view(), self.alloc).map_err(|_| malformed("an instance's arguments past the ground table"))
+        instance_key(self.world.code_id(item), args, self.ground.view(), self.alloc).map_err(key_failure)
     }
 
     /// Pushes a frame running code `ci` with registers from `base`; its value goes to the
@@ -2288,7 +2334,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }.ok_or(malformed("a static initializer without a root type"))?;
         self.read_add(body.hash);
         let ty = blaze_build::ground(body.types, *ty, &[], self.ground, self.alloc, world)
-            .map_err(|_| unsupported("a static's declared type has no ground form"))?;
+            .map_err(|error| {
+                if let blaze_build::BuildError::Erasure(cause) = error {
+                    Stop::Refused(ground_failure(cause))
+                } else {
+                    Stop::Refused(layout::ground_refusal(&error, None, Refusal::Unsupported {
+                        what: "a static's declared type has no ground form",
+                    }))
+                }
+            })?;
         self.work.statics.insert(item, (id, StaticLayout::Declared(ty)));
         Ok(Some(ty))
     }
@@ -2717,7 +2771,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 return Err(unsupported("constant record relocations require 64-bit pointers"));
             }
         }
-        rec.check().map_err(|_| malformed("a record that breaks blaze-build's data form"))?;
+        rec.check().map_err(data_failure)?;
         // The record's binary searches need a unique row for each key.
         if !record.mut_statics.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
             return Err(malformed("a record with unsorted or duplicate mutable static targets"));
@@ -3751,7 +3805,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             // An irreducible alias anywhere in the answer makes
                             // inequality unknown. Only ground trees have type IDs.
                             blaze_build::instance::type_id_hash(ty, self.ground.view(), self.alloc)
-                                .map_err(|_| Stop::Refused(Refusal::Projection { trait_, name }))?;
+                                .map_err(|error| {
+                                    if let blaze_build::BuildError::Malformed { .. } = error {
+                                        Stop::Refused(Refusal::Projection { trait_, name })
+                                    } else {
+                                        key_failure(error)
+                                    }
+                                })?;
                             return self.build_option_val(rt, None);
                         }
                     } else {
@@ -4075,8 +4135,16 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn record_type_id(&mut self, t: PTy) -> R<'a, u128> {
+        use blaze_build::BuildError;
         let bits = blaze_build::instance::type_id_hash(t, self.ground.view(), self.alloc)
-            .map_err(|_| unsupported("`type_id` of a type that is not ground (an alias, parameter or inference variable left)"))?;
+            .map_err(|error| {
+                // The instance hasher identifies non-ground nodes only by this diagnostic.
+                if let BuildError::Malformed { what: "a type with no ground form in an instance's arguments" } = error {
+                    unsupported("`type_id` of a type that is not ground (an alias, parameter or inference variable left)")
+                } else {
+                    key_failure(error)
+                }
+            })?;
         self.work.type_ids.entry(bits).or_insert(TypeIdTarget::Ty(t));
         Ok(bits)
     }
@@ -4903,7 +4971,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         mut_statics.sort_unstable();
         mut_statics.dedup();
         let data = DataRecord { allocs };
-        data.check().map_err(|_| malformed("a record that breaks blaze-build's data form"))?;
+        data.check().map_err(data_failure)?;
         let mut reads = Vec::new_in(self.alloc);
         reads.try_reserve(self.work.reads.len())?;
         reads.extend(self.work.reads.iter().copied());
@@ -5299,7 +5367,14 @@ fn word<'a>(bytes: &[u8], at: u64) -> R<'a, u64> {
 /// Keep the constructor private even to the interpreter. A proof travels with
 /// its type, so publication cannot reinterpret the checked bytes again.
 mod validity {
-    use super::*;
+    use super::{
+        AdtKind, Alloc, AllocId, Allocator, ConstWorld, HashSet, Held, IntTy, ItemKey, Layout,
+        LenIdx, MOST_PARTS, Machine, Mutbl, NO_ALLOC, Origin, PNode, PTy, Place, Pointer, R,
+        ReflectedFields, Refusal, Repr, Scalar, StaticLayout, Stop, TyInfo, UintTy, Val, Valid,
+        VtableRef, discriminants_planted, host_count, host_index, layout, malformed,
+        malformed_integer, mask, reflected_fields, scratch_vec, smax, smin, type_list, umax,
+        unsupported,
+    };
     use blaze_build::layout::WrappingRange;
 
     pub(super) struct CheckedValue(Val, PTy);

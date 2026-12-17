@@ -281,7 +281,23 @@ pub(super) const fn enabled(mask: u128, rule: Rule) -> bool {
     mask & rule.bit() != 0
 }
 
-use Rule::*;
+use Rule::{
+    PathStatements, NoopMethodCall, UnusedVariables, UnusedAssignments, UnreachableCode, EqOp, ErasingOp,
+    AbsurdExtremeComparisons, NeverLoop, SelfAssignment, IneffectiveBitMask, OutOfBoundsIndexing,
+    CastAbsToUnsigned, MisrefactoredAssignOp, BoolComparison, UnnecessaryCast, CloneOnCopy,
+    RedundantPatternMatching, MatchBool, SingleMatch, OrThenUnwrap, SingleCharPattern, IterNth, IterCount,
+    OrFunCall, ExpectFunCall, LenZero, EquatableIfLet, AlmostCompleteRange, OptionIfLetElse, ManualMemcpy,
+    UselessVec, CmpOwned, ManualStrip, RedundantClone, SignificantDropInScrutinee, CollectionIsNeverRead,
+    CastSliceDifferentSizes, ImpossibleComparisons, RedundantComparisons, InvertedSaturatingSub,
+    PanickingUnwrap, ZstOffset, ConstIsEmpty, OptionZipNone, RedundantLocals, SingleRangeInVecInit,
+    ZeroRepeatSideEffects, ManualContains, AsPtrCastMut, IterOnEmptyCollections, IterOnSingleItems,
+    SearchIsSome, UnnecessaryStructInitialization, UnusedResults, TrivialNumericCasts, TrivialCasts,
+    UnconditionalPanic, AmbiguousWidePointerComparisons, UnpredictableFunctionPointerComparisons,
+    IterNextLoop, CharIndicesAsByteIndices, InfiniteIter, LetUnderscoreLock, NotUnsafePtrArgDeref,
+    ReadLineWithoutTrim, SizeOfInElementCount, UninitVec, UnitReturnExpectingOrd, UnsoundCollectionTransmute,
+    UnusedIoAmount, IfLetMutex, FunctionItemReferences, ForgettingReferences, DroppingReferences,
+    ForgettingCopyTypes, DroppingCopyTypes, WhileImmutableCondition,
+};
 
 const CLONE_RULES: u128 = NoopMethodCall.bit() | CloneOnCopy.bit();
 const STRING_PATTERNS: u128 = SingleCharPattern.bit();
@@ -682,12 +698,13 @@ impl LintRow {
 
 #[cfg(test)]
 #[test]
-fn lint_row_preserves_full_payload_and_reserves_missing() {
+fn lint_row_preserves_full_payload_and_reserves_missing() -> Result<(), CheckError> {
     let rows = [0, u128::MAX];
     assert_eq!(LintRow::MISSING.get(&rows), None);
-    assert_eq!(LintRow::new(0).unwrap().get(&rows), Some(&0));
-    assert_eq!(LintRow::new(1).unwrap().get(&rows), Some(&u128::MAX));
+    assert_eq!(LintRow::new(0)?.get(&rows), Some(&0));
+    assert_eq!(LintRow::new(1)?.get(&rows), Some(&u128::MAX));
     assert!(matches!(LintRow::new(idx(u32::MAX)), Err(CheckError::Limit(Limit::Table))));
+    Ok(())
 }
 
 pub(super) struct Pass<'s, 'b, 'w, 'c, 'a, W: World, C: TypeCtx> {

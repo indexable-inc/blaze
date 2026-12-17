@@ -21,7 +21,13 @@ use crate as tc;
 use crate::{CheckError, ItemKey, Name, PTy, PTys, PortableTys};
 
 use blaze_zir::body::fmt::{Count, Presentation, fmt_spec};
-use blaze_zir::body::form::*;
+use blaze_zir::body::form::{
+    Arm, BadRow, BlockKind, BodyRange, Bound, Closure, ConstIdx, CoroutineKind, CoroutineSource,
+    DiagKind, Expr, ExprId, Field, FieldInit, FieldPat, FmtArg, FmtPiece, FnMode, GenericArg,
+    GenericParam, InferredVariantPat, IntSuffix, IntTy, LangItem, List, Lit, LoopSource,
+    MatchSource, MethodCall, NONE, NameIdx, Node, Param, Pat, PatId, PathIdx, RowIdx, ScopeId,
+    SegKind, Segment, Stmt, StmtId, StructBase, TypeId, TypeRef, UintTy, UnOp, WherePred, Why,
+};
 use blaze_zir::body::view::{TextAt, ZirBodyView, head};
 
 /// Why a body has no blaze-typeck form.
@@ -3799,13 +3805,20 @@ fn lower_record_type_in(
 
 #[cfg(test)]
 mod record_ops_tests {
-    use super::*;
+    use super::{
+        Alloc, BadRow, ConstIdx, DropWith, ExprId, FnMode, IntTy, Name, PTy, PatEnd, PatRange,
+        PortableTys, Refused, TypeId, TypeRef, Types, UintTy, ZirBodyView, collect_type_regions,
+        head, lower_record_type_ref, parse_pattern_type, pattern_alternatives, scratch_vec, tc,
+        to_typeck, verification_mode,
+    };
+    use crate::tests::{present, success};
     use blaze_own::cap;
+    use blaze_zir::body::form::FloatTy;
 
     #[test]
     fn only_unquoted_pipes_separate_pattern_alternatives() {
         let range = blaze_surface::Range { start: 0, end: 0 };
-        let parsed = parse_pattern_type(r"char is '\'' | '|' | '\\'", range).expect("char alternatives");
+        let parsed = success(parse_pattern_type(r"char is '\'' | '|' | '\\'", range));
         for (slot, ch) in parsed.ranges.iter().zip(['\'', '|', '\\']) {
             let end = Some(PatEnd::Char(u32::from(ch)));
             assert_eq!(*slot, Some(PatRange { start: end, end, inclusive: true }));
@@ -3821,16 +3834,16 @@ mod record_ops_tests {
     }
 
     fn alias_regions<const N: usize>(src: &str, out: &mut [Name; N]) -> Result<usize, BadRow> {
-        let lowered = blaze_zir::body::lower_signature_with_extensions(
+        let lowered = success(blaze_zir::body::lower_signature_with_extensions(
             src,
             blaze_surface::Edition::E2024,
             blaze_zir::Extensions::ALL_BLAZE,
             &mut TestCfg,
             blaze_own::testing::heap().alloc(),
-        ).expect("alias lowers");
+        ));
         let view = lowered.view();
         assert!(view.diags.is_empty(), "{:?}", view.diags);
-        let root = TypeId(view.head_opt(head::TY).expect("alias type"));
+        let root = TypeId(present(view.head_opt(head::TY)));
         collect_type_regions(&view, root, out)
     }
 
@@ -3899,17 +3912,16 @@ mod record_ops_tests {
         }
 
         fn lower_alias_sig(&mut self, src: &str, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
-            let lowered = blaze_zir::body::lower_signature_with_extensions(
+            let lowered = success(blaze_zir::body::lower_signature_with_extensions(
                 src,
                 blaze_surface::Edition::E2024,
                 blaze_zir::Extensions::ALL_BLAZE,
                 &mut TestCfg,
                 self.alloc,
-            )
-            .expect("signature lowers");
+            ));
             let view = lowered.view();
             assert!(view.diags.is_empty(), "diags: {:?}", view.diags);
-            let root = TypeId(view.head_opt(head::TY).expect("alias target type"));
+            let root = TypeId(present(view.head_opt(head::TY)));
             self.ty(&view, root, tys)
         }
     }
@@ -3983,8 +3995,6 @@ mod record_ops_tests {
     /// Use the real parser, body lowerer and inference engine. Only the other items' heads
     /// come from the fixture, so a dropped qualifier or block marker fails the test.
     fn check_modes(src: &str, mode: blaze_zir::FnMode) -> Result<tc::Checked<'static>, &'static str> {
-        use blaze_zir::FnMode;
-
         struct VerifyCfg;
         impl blaze_zir::body::Cfg for VerifyCfg {
             fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
@@ -4191,27 +4201,27 @@ mod record_ops_tests {
     }
 
     #[test]
-    fn record_spread_canonical_utf8_order_matches_explicit_record() {
+    fn record_spread_canonical_utf8_order_matches_explicit_record() -> Result<(), Refused> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = PortableTys::new_in(alloc);
         let mut env = RecordTestTypes::new(alloc);
 
         // Deliberately spread fields whose UTF-8 names span both sides of `c` (`a` < `c` < `z`),
         // which previously broke when spreads pushed `""` as their sort key (zir.rs:3299).
-        let a_ty = env.lower_alias_sig("type A = { z: u8 };", &mut tys).expect("A");
+        let a_ty = env.lower_alias_sig("type A = { z: u8 };", &mut tys)?;
         env.define_alias("A", a_ty);
-        let b_ty = env.lower_alias_sig("type B = { a: bool };", &mut tys).expect("B");
+        let b_ty = env.lower_alias_sig("type B = { a: bool };", &mut tys)?;
         env.define_alias("B", b_ty);
 
-        let spread_ab_c = env.lower_alias_sig("type R1 = { ..A, ..B, c: i32 };", &mut tys).expect("R1");
-        let spread_c_ba = env.lower_alias_sig("type R2 = { c: i32, ..B, ..A };", &mut tys).expect("R2");
-        let explicit_abc = env.lower_alias_sig("type R3 = { a: bool, c: i32, z: u8 };", &mut tys).expect("R3");
+        let spread_ab_c = env.lower_alias_sig("type R1 = { ..A, ..B, c: i32 };", &mut tys)?;
+        let spread_c_ba = env.lower_alias_sig("type R2 = { c: i32, ..B, ..A };", &mut tys)?;
+        let explicit_abc = env.lower_alias_sig("type R3 = { a: bool, c: i32, z: u8 };", &mut tys)?;
 
         assert_eq!(spread_ab_c, spread_c_ba, "{{ ..A, ..B, c: i32 }} must equal {{ c: i32, ..B, ..A }}");
         assert_eq!(spread_ab_c, explicit_abc, "{{ ..A, ..B, c: i32 }} must equal explicit {{ a: bool, c: i32, z: u8 }}");
 
         let tv = tys.view();
-        let tc::PNode::Record(schema, flist) = tv.node(spread_ab_c).expect("record node") else {
+        let tc::PNode::Record(schema, flist) = tv.node(spread_ab_c)? else {
             panic!("expected PNode::Record");
         };
         assert_eq!(
@@ -4219,29 +4229,30 @@ mod record_ops_tests {
             Some(&[Name::of("a"), Name::of("c"), Name::of("z")][..]),
             "canonical field order must be UTF-8 sorted [a, c, z]"
         );
-        let bool_ty = tys.intern(tc::PNode::Bool).expect("bool");
-        let i32_ty = tys.intern(tc::PNode::Int(IntTy::I32)).expect("i32");
-        let u8_ty = tys.intern(tc::PNode::Uint(UintTy::U8)).expect("u8");
-        assert_eq!(tys.view().list(flist).expect("field tys"), &[bool_ty, i32_ty, u8_ty]);
+        let bool_ty = tys.intern(tc::PNode::Bool)?;
+        let i32_ty = tys.intern(tc::PNode::Int(IntTy::I32))?;
+        let u8_ty = tys.intern(tc::PNode::Uint(UintTy::U8))?;
+        assert_eq!(tys.view().list(flist)?, &[bool_ty, i32_ty, u8_ty]);
+        Ok(())
     }
 
     #[test]
-    fn record_type_omission_removes_fields_and_rejects_missing_field() {
+    fn record_type_omission_removes_fields_and_rejects_missing_field() -> Result<(), Refused> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = PortableTys::new_in(alloc);
         let mut env = RecordTestTypes::new(alloc);
 
-        let a_ty = env.lower_alias_sig("type A = { a: i32, b: u8, x: f32 };", &mut tys).expect("A");
+        let a_ty = env.lower_alias_sig("type A = { a: i32, b: u8, x: f32 };", &mut tys)?;
         env.define_alias("A", a_ty);
-        let b_ty = env.lower_alias_sig("type B = { b: u16, z: i32 };", &mut tys).expect("B");
+        let b_ty = env.lower_alias_sig("type B = { b: u16, z: i32 };", &mut tys)?;
         env.define_alias("B", b_ty);
 
-        let omit_b = env.lower_alias_sig("type Narrow = { ..A, -b };", &mut tys).expect("Narrow");
-        let expect_narrow = env.lower_alias_sig("type ExpectNarrow = { a: i32, x: f32 };", &mut tys).expect("ExpectNarrow");
+        let omit_b = env.lower_alias_sig("type Narrow = { ..A, -b };", &mut tys)?;
+        let expect_narrow = env.lower_alias_sig("type ExpectNarrow = { a: i32, x: f32 };", &mut tys)?;
         assert_eq!(omit_b, expect_narrow);
 
-        let composed = env.lower_alias_sig("type Composed = { ..A, ..B, -x, -b, y: bool };", &mut tys).expect("Composed");
-        let expect_composed = env.lower_alias_sig("type ExpectComposed = { a: i32, y: bool, z: i32 };", &mut tys).expect("ExpectComposed");
+        let composed = env.lower_alias_sig("type Composed = { ..A, ..B, -x, -b, y: bool };", &mut tys)?;
+        let expect_composed = env.lower_alias_sig("type ExpectComposed = { a: i32, y: bool, z: i32 };", &mut tys)?;
         assert_eq!(composed, expect_composed);
 
         // Omitting a nonexistent field `-nope` must produce a clear refusal, never silently ignore typos.
@@ -4250,29 +4261,30 @@ mod record_ops_tests {
             matches!(err, Err(Refused::Form { what, .. }) if what.contains("omits a field that is not present")),
             "expected omission error on `-nope`, got {err:?}"
         );
+        Ok(())
     }
 
     #[test]
-    fn record_merge_and_omission_inside_structural_union_type() {
+    fn record_merge_and_omission_inside_structural_union_type() -> Result<(), Refused> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = PortableTys::new_in(alloc);
         let mut env = RecordTestTypes::new(alloc);
 
-        let a_ty = env.lower_alias_sig("type A = { a: i32, b: u8 };", &mut tys).expect("A");
+        let a_ty = env.lower_alias_sig("type A = { a: i32, b: u8 };", &mut tys)?;
         env.define_alias("A", a_ty);
-        let c_ty = env.lower_alias_sig("type C = { c: bool };", &mut tys).expect("C");
+        let c_ty = env.lower_alias_sig("type C = { c: bool };", &mut tys)?;
         env.define_alias("C", c_ty);
 
         let union_ty = env
-            .lower_alias_sig("type U = { ..A, -b } | { ..C, d: i32 };", &mut tys)
-            .expect("union of composed records");
-        let expect_lhs = env.lower_alias_sig("type L = { a: i32 };", &mut tys).expect("L");
-        let expect_rhs = env.lower_alias_sig("type R = { c: bool, d: i32 };", &mut tys).expect("R");
+            .lower_alias_sig("type U = { ..A, -b } | { ..C, d: i32 };", &mut tys)?;
+        let expect_lhs = env.lower_alias_sig("type L = { a: i32 };", &mut tys)?;
+        let expect_rhs = env.lower_alias_sig("type R = { c: bool, d: i32 };", &mut tys)?;
 
         let tv = tys.view();
-        let tc::PNode::Union(members) = tv.node(union_ty).expect("union node") else {
+        let tc::PNode::Union(members) = tv.node(union_ty)? else {
             panic!("expected PNode::Union");
         };
-        assert_eq!(tv.list(members).expect("members"), &[expect_lhs, expect_rhs]);
+        assert_eq!(tv.list(members)?, &[expect_lhs, expect_rhs]);
+        Ok(())
     }
 }

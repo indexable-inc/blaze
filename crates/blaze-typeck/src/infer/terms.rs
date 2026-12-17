@@ -1569,7 +1569,7 @@ fn type_and_const_slots_are_distinct_in_terms_and_canonical_keys() -> Result<(),
         let words = rigid_round_trip(&mut terms, STy(node.bits()))?;
         let mut decode = blaze_solve::canon::Decode::new_in(alloc);
         assert!(decode.run(&mut other, &words)?.is_none());
-        let rebuilt = decode.take_ty().expect("wide slot in a different arena");
+        let Some(rebuilt) = decode.take_ty() else { panic!("wide slot in a different arena") };
         assert_eq!(&rigid_round_trip(&mut other, rebuilt)?[..], &words[..]);
     }
     let bound = STy(wide_bound.node().bits());
@@ -1764,7 +1764,7 @@ fn canonical_slots_decode_as_fresh_variables_of_their_original_sort() -> Result<
     assert_eq!(&canon.orig[..], &[r, t, n]);
     let mut decode = Decode::new_in(alloc);
     assert!(decode.run(&mut terms, &words)?.is_none());
-    let rebuilt = decode.take_ty().expect("decoded reference");
+    let Some(rebuilt) = decode.take_ty() else { panic!("decoded reference") };
     let K::Ref(rr, arr, s::Mutbl::Not) = terms.kind(rebuilt) else { panic!("lost reference") };
     let K::Array(tt, nn) = terms.kind(arr) else { panic!("lost array") };
     for (original, fresh, expected) in [(r, rr, SVarKind::Region), (t, tt, SVarKind::Ty), (n, nn, SVarKind::Const)] {

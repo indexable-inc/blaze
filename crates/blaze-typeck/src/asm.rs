@@ -143,7 +143,7 @@ impl AsmClass {
 
     /// Whether the class takes a value of asm type `t` (the module's table).
     fn allows(self, t: AsmTy) -> bool {
-        use Scalar::*;
+        use Scalar::{F32, F64, I8, I16, I32, I64};
         match (self, t) {
             (AsmClass::A64Reg, AsmTy::Scalar(s)) => matches!(s, I8 | I16 | I32 | I64 | F32 | F64),
             (AsmClass::A64Vreg, AsmTy::Scalar(s)) => matches!(s, I8 | I16 | I32 | I64 | F32 | F64),
@@ -574,7 +574,9 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AsmArch, AsmClass, AsmKind, AsmOperand, AsmReg, AsmTy, CheckError, DiagCode, Expr, List, Scalar,
+    };
     use crate::body::IntSuffix;
     use crate::fixture::{Bb, Fx};
     use crate::ids::{Mutbl, UintTy};
@@ -634,7 +636,9 @@ mod tests {
         body.asm_operands = &ops;
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = crate::InferCtx::new_in(alloc);
-        let result = crate::check(&body, &fx, &mut cx, &crate::Needs::new_in(alloc), alloc).expect("asm check");
+        let result = crate::tests::success(crate::check(
+            &body, &fx, &mut cx, &crate::Needs::new_in(alloc), alloc,
+        ));
         let crate::Outcome::Done(c) = result else { panic!("unexpected missing asm facts") };
         assert_eq!(c.diags.len(), 3, "{:?}", c.diags);
         for (code, at) in [

@@ -1244,7 +1244,18 @@ pub fn check_body_rcap_classifier(
 #[cfg(test)]
 mod tests {
     use core::fmt::Write;
-    use super::*;
+    use super::{
+        AsyncSignalSafetyError, CapClassId, CapClassifier, CapClassifierError, CapabilityFindingKind,
+        CheckError, EffectSet, ItemKey, Limit, MAX_WALK_DEPTH, MAX_WALK_STEPS, Name, PClause,
+        PNode, PTy, PTys, PreExecBodyFinding, ReachCap, Reads, SansIoBodyFinding, Stop,
+        SyscallPolicyError, SyscallSet, TypeAttrs, World, capability_param_mask,
+        check_actor_spawn_closure, check_adt_capabilities, check_adt_capabilities_classified,
+        check_adt_capabilities_strict, check_adt_generic_capability_params,
+        check_body_rcap_classifier, check_body_syscall_policy, check_fork_safe_closure,
+        check_fork_safe_closure_in, check_item_query_params, check_pre_exec_body,
+        check_sans_io_body, check_sans_io_body_in, check_sans_io_effects, is_capability_trait_in,
+    };
+    use crate::tests::success;
     use crate::fixture::Fx;
 
     const ALL_DOMAINS: [SyscallSet; 8] = [
@@ -1432,11 +1443,11 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         assert_eq!(
-            check_sans_io_body(&fx, sans_io_fn, EffectSet::PURE, SyscallSet::EMPTY, alloc).expect("pure sans_io"),
+            success(check_sans_io_body(&fx, sans_io_fn, EffectSet::PURE, SyscallSet::EMPTY, alloc)),
             Ok(())
         );
         assert_eq!(
-            check_sans_io_body(&fx, sans_io_fn, EffectSet::SUSPEND, SyscallSet::EMPTY, alloc).expect("suspend sans_io"),
+            success(check_sans_io_body(&fx, sans_io_fn, EffectSet::SUSPEND, SyscallSet::EMPTY, alloc)),
             Err(SansIoBodyFinding {
                 owner: sans_io_fn,
                 error: SyscallPolicyError::SansIoViolation {
@@ -1446,14 +1457,13 @@ mod tests {
             })
         );
         assert_eq!(
-            check_sans_io_body(&fx, driver_fn, EffectSet::SUSPEND, SyscallSet::FS, alloc).expect("driver suspend"),
+            success(check_sans_io_body(&fx, driver_fn, EffectSet::SUSPEND, SyscallSet::FS, alloc)),
             Ok(())
         );
 
         // Verify `check_sans_io_body_in` records the `Question::Attrs(owner)` read on `Reads`.
         let mut reads = Reads::new_in(&fx, alloc);
-        let verdict = check_sans_io_body_in(&mut reads, sans_io_fn, EffectSet::BLOCK, SyscallSet::SYNC)
-            .expect("reads verdict");
+        let verdict = success(check_sans_io_body_in(&mut reads, sans_io_fn, EffectSet::BLOCK, SyscallSet::SYNC));
         assert_eq!(
             verdict,
             Err(SansIoBodyFinding {
@@ -1577,7 +1587,9 @@ mod tests {
         fx.finish();
 
         let alloc = blaze_own::testing::heap().alloc();
-        let findings = check_adt_capabilities_strict(&fx, data, 1, alloc).map(|rows| crate::guard_nested_vec(rows, alloc)).unwrap();
+        let findings = crate::guard_nested_vec(
+            success(check_adt_capabilities_strict(&fx, data, 1, alloc)), alloc,
+        );
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, CapabilityFindingKind::ConcreteCapability(cap));
         assert_eq!(findings[0].path.as_slice(), &[Name::of("real"), Name::of("value")]);
@@ -2175,15 +2187,21 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         // Clean item query passes with zero findings.
-        let clean_res = check_item_query_params(&fx, clean_q, alloc).map(|rows| crate::guard_nested_vec(rows, alloc)).expect("clean query");
+        let clean_res = crate::guard_nested_vec(
+            success(check_item_query_params(&fx, clean_q, alloc)), alloc,
+        );
         assert!(clean_res.is_empty());
 
         // Non-item-query function skips check completely.
-        let bundle_res = check_item_query_params(&fx, coarse_fn, alloc).map(|rows| crate::guard_nested_vec(rows, alloc)).expect("bundle query");
+        let bundle_res = crate::guard_nested_vec(
+            success(check_item_query_params(&fx, coarse_fn, alloc)), alloc,
+        );
         assert!(bundle_res.is_empty());
 
         // Bad item query catches all 8 coarse parameters with exact metadata.
-        let bad_res = check_item_query_params(&fx, bad_q, alloc).map(|rows| crate::guard_nested_vec(rows, alloc)).expect("bad query");
+        let bad_res = crate::guard_nested_vec(
+            success(check_item_query_params(&fx, bad_q, alloc)), alloc,
+        );
         assert_eq!(bad_res.len(), 8);
 
         assert_eq!(bad_res[0].param_index, 1);
@@ -2296,93 +2314,90 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         // 1. `CapClassifier::SANS_IO_PURE` admits `Alloc` while rejecting `Clock` and `IoNet`.
-        let ok_sans = check_adt_capabilities_classified(
+        let ok_sans = crate::guard_nested_vec(success(check_adt_capabilities_classified(
             &fx,
             sans_io_alloc_only,
             0,
             CapClassifier::SANS_IO_PURE,
             &cap_classes,
             alloc,
-        ).map(|rows| crate::guard_nested_vec(rows, alloc))
-        .expect("check");
+        )), alloc);
         assert!(ok_sans.is_empty(), "SANS_IO_PURE must admit Alloc: {:?}", ok_sans.as_slice());
 
-        let bad_clock = check_adt_capabilities_classified(
+        let bad_clock = crate::guard_nested_vec(success(check_adt_capabilities_classified(
             &fx,
             sans_io_with_clock,
             0,
             CapClassifier::SANS_IO_PURE,
             &cap_classes,
             alloc,
-        ).map(|rows| crate::guard_nested_vec(rows, alloc))
-        .expect("check");
+        )), alloc);
         assert_eq!(bad_clock.len(), 1);
         assert_eq!(bad_clock[0].kind, CapabilityFindingKind::ConcreteCapability(clock_cap));
 
-        let bad_net = check_adt_capabilities_classified(
+        let bad_net = crate::guard_nested_vec(success(check_adt_capabilities_classified(
             &fx,
             sans_io_with_net,
             0,
             CapClassifier::SANS_IO_PURE,
             &cap_classes,
             alloc,
-        ).map(|rows| crate::guard_nested_vec(rows, alloc))
-        .expect("check");
+        )), alloc);
         assert_eq!(bad_net.len(), 1);
         assert_eq!(bad_net[0].kind, CapabilityFindingKind::ConcreteCapability(net_cap));
 
         // 2. Custom `only[Io] ∩ except[IoFs]` admits `IoNet` and rejects `IoFs` & `Alloc`.
         let net_only = CapClassifier::ALL.only(CapClassId::Io).except(CapClassId::IoFs);
-        let net_ok = check_adt_capabilities_classified(
+        let net_ok = crate::guard_nested_vec(success(check_adt_capabilities_classified(
             &fx,
             sans_io_with_net,
             0,
             net_only,
             &cap_classes,
             alloc,
-        ).map(|rows| crate::guard_nested_vec(rows, alloc))
-        .expect("check");
+        )), alloc);
         assert!(net_ok.is_empty());
 
-        let fs_bad = check_adt_capabilities_classified(
+        let fs_bad = crate::guard_nested_vec(success(check_adt_capabilities_classified(
             &fx,
             sans_io_with_fs,
             0,
             net_only,
             &cap_classes,
             alloc,
-        ).map(|rows| crate::guard_nested_vec(rows, alloc))
-        .expect("check");
+        )), alloc);
         assert_eq!(fs_bad.len(), 1);
         assert_eq!(fs_bad[0].kind, CapabilityFindingKind::ConcreteCapability(fs_cap));
 
-        let alloc_bad = check_adt_capabilities_classified(
+        let alloc_bad = crate::guard_nested_vec(success(check_adt_capabilities_classified(
             &fx,
             sans_io_alloc_only,
             0,
             net_only,
             &cap_classes,
             alloc,
-        ).map(|rows| crate::guard_nested_vec(rows, alloc))
-        .expect("check");
+        )), alloc);
         assert_eq!(alloc_bad.len(), 1);
         assert_eq!(alloc_bad[0].kind, CapabilityFindingKind::ConcreteCapability(alloc_cap));
 
         // 3. `check_actor_spawn_closure` (`ACTOR_SPAWN_SAFE`): accepts `Alloc + Container<IoNet>`,
         //    rejects `Container<LocalRegion>` and `NonPortable` with exact field paths!
-        let spawn_ok = check_actor_spawn_closure(&fx, actor_ok, 0, &cap_classes, alloc).map(|rows| crate::guard_nested_vec(rows, alloc))
-            .expect("check");
+        let spawn_ok = crate::guard_nested_vec(
+            success(check_actor_spawn_closure(&fx, actor_ok, 0, &cap_classes, alloc)), alloc,
+        );
         assert!(spawn_ok.is_empty(), "Alloc + IoNet must pass ACTOR_SPAWN_SAFE: {:?}", spawn_ok.as_slice());
 
-        let spawn_reg = check_actor_spawn_closure(&fx, actor_local_region, 0, &cap_classes, alloc).map(|rows| crate::guard_nested_vec(rows, alloc))
-            .expect("check");
+        let spawn_reg = crate::guard_nested_vec(
+            success(check_actor_spawn_closure(&fx, actor_local_region, 0, &cap_classes, alloc)), alloc,
+        );
         assert_eq!(spawn_reg.len(), 1);
         assert_eq!(spawn_reg[0].kind, CapabilityFindingKind::ConcreteCapability(region_cap));
         assert_eq!(spawn_reg[0].via_adt, Some(container));
         assert_eq!(spawn_reg[0].path.as_slice(), &[Name::of("boxed"), Name::of("item")]);
 
-        let spawn_np = check_actor_spawn_closure(&fx, actor_non_portable, 0, &cap_classes, alloc).map(|rows| crate::guard_nested_vec(rows, alloc))
-            .expect("check");
+        let spawn_np = crate::guard_nested_vec(
+            success(check_actor_spawn_closure(&fx, actor_non_portable, 0, &cap_classes, alloc)), alloc,
+        );
         assert_eq!(spawn_np.len(), 1);
         assert_eq!(spawn_np[0].kind, CapabilityFindingKind::ConcreteCapability(non_portable_cap));
 
@@ -2431,7 +2446,7 @@ mod tests {
         let mut inner = Fx::adt(&mut fx, cap, &[]);
         for i in 0..=MAX_WALK_DEPTH {
             let mut name = blaze_own::FixedString::<32>::new();
-            write!(name, "Layer{i}").expect("layer name");
+            success(write!(name, "Layer{i}"));
             let layer = fx.strukt(&name, 0, &[("inside", inner)]);
             inner = Fx::adt(&mut fx, layer, &[]);
         }
@@ -2476,7 +2491,7 @@ mod tests {
         for i in 0..MAX_SUPERTRAIT_STEPS {
             let parent = fx.bound(root, &[param]);
             let mut name = blaze_own::FixedString::<32>::new();
-            write!(name, "Sub{i}").expect("supertrait name");
+            success(write!(name, "Sub{i}"));
             root = fx.tr(&name, 1, [parent].into(), &[]);
         }
         fx.finish();
@@ -2559,7 +2574,9 @@ mod tests {
             adt_reads: core::cell::Cell::new(0),
         };
         let alloc = blaze_own::testing::heap().alloc();
-        let findings = check_adt_capabilities_strict(&world, root, 0, alloc).map(|rows| crate::guard_nested_vec(rows, alloc)).expect("walk");
+        let findings = crate::guard_nested_vec(
+            success(check_adt_capabilities_strict(&world, root, 0, alloc)), alloc,
+        );
         // Link skipped its active Entry ancestor. Shared inherits that incomplete walk.
         assert_eq!(world.adt_reads.get(), 2);
         assert_eq!(findings.len(), 1);
@@ -2570,6 +2587,7 @@ mod tests {
 
 #[cfg(test)]
 mod closure_forwarding {
+    use crate::tests::present;
     use crate::columns::{CaptureKind, Checked, UsingPassMode};
     use crate::diag::DiagCode;
     use crate::fixture::{Bb, Fx};
@@ -2671,7 +2689,7 @@ mod closure_forwarding {
 
     fn only_capture(c: &Checked<'_>, closure: ExprId, binding: PatId) -> CaptureKind {
         let mut fields = c.env_fields_by::<crate::Places>(closure);
-        let field = fields.next().expect("missing lexical capability");
+        let field = present(fields.next());
         assert_eq!(field.base, binding);
         assert!(field.is_whole());
         assert_eq!(fields.next(), None);
@@ -2903,7 +2921,7 @@ mod closure_forwarding {
         assert_eq!(diag.code, DiagCode::MissingCapability);
         assert_eq!(diag.at, bb.view(p.plain, root).expr_range(call));
         assert_eq!(diag.name, Some(Name::of("alloc")));
-        let expected = diag.expected.expect("missing capability must identify its type");
+        let expected = present(diag.expected);
         assert!(matches!(c.types.view().node(expected), Ok(crate::PNode::Adt(key, _)) if key == p.fx.key_of("Alloc")));
         assert!(diag.found.is_none());
         assert!(c.call_using_args_of(call).is_empty());

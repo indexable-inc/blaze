@@ -1112,7 +1112,11 @@ mod tests {
     use blaze_own::testing::heap;
     use blaze_ty::view_ty::{FieldSet, PlaceViewTy, ViewMut};
 
-    use super::*;
+    use super::{
+        BasePlaceId, CheckError, Checked, DiagCode, DropWith, Expr, ExprId, FieldView, ItemKey,
+        Malformed, Mutbl, Name, PNode, PatId, ScopedCallArg, ViewCheckError, ViewScope,
+        infer_private_method_view, infer_private_method_view_with_bindings,
+    };
 
     // ExportState fields mirroring the CachedHitSink split scenario:
     const EXPORT_STATE: u32 = 100;
@@ -1311,7 +1315,7 @@ mod tests {
 
     #[test]
     fn reordered_arguments_use_formal_views_and_inferred_receiver_edges() -> Result<(), CheckError> {
-        use blaze_own::{DropWith, LinearGuard};
+        use blaze_own::LinearGuard;
         use crate::{CallArgSpec, Needs, Outcome};
 
         let alloc = heap().alloc();

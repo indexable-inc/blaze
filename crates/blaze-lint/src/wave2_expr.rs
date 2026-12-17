@@ -136,7 +136,16 @@ pub(super) fn check(
     in_use: bool,
     function_end: Option<usize>,
 ) -> Option<Span> {
-    use Check::*;
+    use Check::{
+        BoxCollection, ByRefPeekablePeek, BytesCount, BytesNth, CastNanToInt, CollapsibleReplace,
+        DigitAsciiRadix, DoubleEndedIteratorLast, ElseFormatting, EmptyEnum, EmptyLoop,
+        EmptyStruct, ForUnbounded, IgnoreCaseCmp, IneffectiveOpenOptions, JoinAbsolutePaths,
+        LetUnit, ManualClear, ManualStrRepeat, MissingElse, MissingTransmuteAnnotations,
+        MultiAssignments, NeedlessAsBytes, NeedlessCharacterIteration, NoEffectReplace,
+        PathBufPushOverwrite, RcCloneInVecInit, RepeatVecWithCapacity, SingleElementLoop,
+        SlicedStringAsBytes, StringAsBytes, StringCharsAny, SuspiciousOpenOptions, ToDigitIsSome,
+        UnaryFormatting, UnusedRounding, UnusedUnit, WhileFloat,
+    };
     if in_use {
         return None;
     }

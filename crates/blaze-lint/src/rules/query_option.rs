@@ -310,8 +310,12 @@ mod tests {
         let children = |text: &str| {
             let alloc = blaze_own::testing::heap().alloc();
             let mut out = Findings::new_in(alloc);
-            let first = text.find("fn a").map_or(0, |at| at as u32);
-            let holes = [Span::new(first, first + "fn a(&self) -> bool;".len() as u32)];
+            let method = "fn a(&self) -> bool;";
+            let Some(at) = text.find(method) else { panic!("missing {method} in {text}") };
+            let (Ok(first), Ok(end)) = (u32::try_from(at), u32::try_from(at + method.len())) else {
+                panic!("method span exceeds u32 in {text}");
+            };
+            let holes = [Span::new(first, end)];
             let unit = Unit { text, holes: &holes, scope: FILE };
             match lint(&RuleSet::only(&[R]), &unit, alloc, &mut out) {
                 Ok(linted) => crate::rules::tests::Rows::from_iter(linted.children.iter().map(|child| child.query)),

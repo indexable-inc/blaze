@@ -3467,7 +3467,10 @@ fn typeck_float(f: blaze_ty::FloatTy) -> crate::ids::FloatTy {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CheckError, FulfillErrorKind, Goal, InferCtx, Name, Normalized, Obligation, Reads, Region,
+        State, Stop, Ty, TyFlags, TyKind, TyList, TyView, TypeCtx, VarKind, terms,
+    };
 
     #[test]
     fn view_lists_retain_object_bounds_and_function_headers() -> Result<(), CheckError> {

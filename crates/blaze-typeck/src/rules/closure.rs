@@ -1661,6 +1661,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 #[cfg(test)]
 #[test]
 fn capture_probes_reuse_storage_but_clear_outer_bindings() {
+    use crate::tests::{present, success};
     use crate::fixture::{Bb, Fx};
     use crate::infer::InferCtx;
     use crate::machine::Plant;
@@ -1676,16 +1677,17 @@ fn capture_probes_reuse_storage_but_clear_outer_bindings() {
     let fx = Fx::new();
     let mut cx = InferCtx::new_in(alloc);
     let reads = Reads::new_in(&fx, alloc);
-    let mut m = Machine::new_in(b.view(ItemKey(42), outer), reads, &mut cx, Plant::None, alloc).expect("checker");
-    assert!(m.captures_nothing(outer).expect("outer binds x"));
-    let first_epoch = m.capture_bound.as_ref().expect("scratch").epoch;
-    assert!(!m.captures_nothing(inner).expect("inner captures x"));
-    assert_eq!(m.capture_bound.as_ref().expect("scratch").epoch, first_epoch + 1);
+    let mut m = success(Machine::new_in(b.view(ItemKey(42), outer), reads, &mut cx, Plant::None, alloc));
+    assert!(success(m.captures_nothing(outer)));
+    let first_epoch = present(m.capture_bound.as_ref()).epoch;
+    assert!(!success(m.captures_nothing(inner)));
+    assert_eq!(present(m.capture_bound.as_ref()).epoch, first_epoch + 1);
     assert!(m.captures.is_empty() && m.capture_uses.is_empty());
 }
 
 #[cfg(test)]
 mod capability_lifetimes {
+    use crate::tests::{present, success};
     use crate::fixture::{Bb, Fx};
     use crate::infer::InferPlant;
     use crate::machine::Plant;
@@ -1764,7 +1766,7 @@ mod capability_lifetimes {
         let view = BodyView { proof_blocks: &[proof], ..b.view(owner, root) };
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
-        let checked = match check(&view, &fx, &mut cx, &Needs::new_in(alloc), alloc).expect("check") {
+        let checked = match success(check(&view, &fx, &mut cx, &Needs::new_in(alloc), alloc)) {
             Outcome::Done(c) => c,
             Outcome::Need(n) => panic!("unexpected needs {n:?}"),
         };
@@ -1796,7 +1798,7 @@ mod capability_lifetimes {
         assert_eq!(diag.at, b.view(owner, root).expr_range(arg));
         for (expr, mode) in [(inner, CaptureKind::ByValue), (outer, CaptureKind::ByRef)] {
             let mut fields = ck.env_fields_by::<Places>(expr);
-            let field = fields.next().expect("missing forwarded reference");
+            let field = present(fields.next());
             assert_eq!((field.base, field.how), (alloc, mode));
             assert!(fields.next().is_none());
         }
@@ -1820,7 +1822,7 @@ mod capability_lifetimes {
         let [arg] = ck.call_using_args_of(call) else { panic!("expected one implicit argument") };
         assert_eq!((arg.binding, arg.pass), (alloc, UsingPassMode::CopyLocal));
         let mut fields = ck.env_fields_by::<Places>(closure);
-        let field = fields.next().expect("the borrow checker needs the captured reference");
+        let field = present(fields.next());
         assert!(fields.next().is_none());
         assert!(field.is_whole());
         assert_eq!((field.base, field.how), (alloc, CaptureKind::ByValue));
@@ -1854,7 +1856,7 @@ mod capability_lifetimes {
         assert_eq!(diag.at, b.view(owner, root).expr_range(outer));
         for closure in [inner, outer] {
             let mut fields = ck.env_fields_by::<Places>(closure);
-            let field = fields.next().expect("each closure must carry the local region");
+            let field = present(fields.next());
             assert_eq!((field.base, field.how), (tmp, CaptureKind::ByRef));
             assert!(fields.next().is_none());
         }

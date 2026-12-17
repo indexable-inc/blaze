@@ -4,11 +4,9 @@
 //!
 //! `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator only.
 
-use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
+use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use bstd::int::Int as _;
-
-use crate::LintOutput;
 
 /// The hit offsets and their referenced bytes share one lifetime and allocator.
 #[blaze::linear]
@@ -63,7 +61,11 @@ fn source_tokens(text: &str) -> Vec<SourceToken> using alloc: Alloc<'_> {
 /// Pure-syntax scanner for `core::fmt` usage outside `crates/blaze-text/src/adapt*`
 /// (replaces the standalone tokenizer formerly in `scripts/src/bin/fmts.rs`).
 pub mod core_fmt {
-    use super::*;
+    use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
+    use blaze_own::{Alloc, cap::Vec};
+    use bstd::int::Int as _;
+
+    use crate::LintOutput;
 
     const MACROS: [&str; 8] =
         ["format", "write", "writeln", "format_args", "print", "println", "eprint", "eprintln"];
@@ -405,7 +407,11 @@ pub mod core_fmt {
 /// Pure-syntax scanner for binary magic byte literals (`b"BZ..."`, `b"BLZ..."`, and `const *MAGIC*`
 /// byte string literals) outside `#[cfg(test)]` / `#[test]` items (replaces `scripts/src/bin/magic.rs`).
 pub mod magic {
-    use super::*;
+    use blaze_lex::{LiteralKind, TokenKind};
+    use blaze_own::{Alloc, cap::Vec};
+
+    use super::{ScanColumns, SourceToken, source_tokens};
+    use crate::LintOutput;
 
     /// One decoded magic literal site inside a file, indexing into [`ScanColumns::data`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -701,7 +707,12 @@ pub mod magic {
 /// Closed-vocabulary string literal scanner (`BLAZE_*`/`CARGO_*` env vars, `--flag-name` CLI
 /// flags, and Rust target triples) outside attributes and `extern "..."` ABIs.
 pub mod vocab {
-    use super::*;
+    use blaze_lex::{LiteralKind, TokenKind};
+    use blaze_own::{Alloc, cap::Vec};
+    use bstd::int::Int as _;
+
+    use super::{ScanColumns, source_tokens};
+    use crate::LintOutput;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(u8)]

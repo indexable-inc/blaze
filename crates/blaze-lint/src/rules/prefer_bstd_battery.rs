@@ -1184,11 +1184,10 @@ mod tests {
             "msg: {}",
             msg.as_str()
         );
-        assert!(
-            msg.as_str().ends_with(blaze_lint_defs::batteries::lookup_external_crate("serde_json").unwrap().note),
-            "msg: {}",
-            msg.as_str()
-        );
+        let Some(battery) = blaze_lint_defs::batteries::lookup_external_crate("serde_json") else {
+            panic!("serde_json missing from registry");
+        };
+        assert!(msg.as_str().ends_with(battery.note), "msg: {}", msg.as_str());
     }
 
     #[test]
@@ -1331,7 +1330,10 @@ mod tests {
             let alloc = blaze_own::testing::heap().alloc();
             let zir = parsed_zir(src, alloc);
             let view = zir.view();
-            let units = Units::plan_zir(view, alloc).expect("plan");
+            let units = match Units::plan_zir(view, alloc) {
+                Ok(units) => units,
+                Err(err) => panic!("plan: {err:?}"),
+            };
             let none = RuleSet::only(&[]);
             let only = RuleSet::only(&[R]);
             let mut scopes = with alloc = alloc { Vec::from_elem(FILE, units.list.len()) };
@@ -1348,7 +1350,10 @@ mod tests {
                     let extra = module_bindings_zir(view, at);
                     scope = scope.with_module_bindings(extra, at != 0);
                 }
-                let own = units.own(at, src, alloc).expect("own");
+                let own = match units.own(at, src, alloc) {
+                    Ok(own) => own,
+                    Err(err) => panic!("own unit {at}: {err:?}"),
+                };
                 let plan = units.list[at];
                 let geom = Geometry {
                     base: plan.base,
@@ -1357,8 +1362,10 @@ mod tests {
                 };
                 if !units.children_of(at).is_empty() {
                     out.clear();
-                    let walked = lint_own_in(&none, &own, scope, geom, None, alloc, &mut out)
-                        .expect("parent scope walk");
+                    let walked = match lint_own_in(&none, &own, scope, geom, None, alloc, &mut out) {
+                        Ok(walked) => walked,
+                        Err(err) => panic!("parent scope walk at unit {at}: {err:?}"),
+                    };
                     for (&child, &given) in
                         units.children_of(at).iter().zip(walked.children.iter())
                     {
@@ -1366,10 +1373,13 @@ mod tests {
                     }
                 }
                 out.clear();
-                let _ = lint_own_in(&only, &own, scope, geom, None, alloc, &mut out)
-                    .expect("item lint");
+                if let Err(err) = lint_own_in(&only, &own, scope, geom, None, alloc, &mut out) {
+                    panic!("item lint at unit {at}: {err:?}");
+                }
                 for finding in out.list.iter() {
-                    let range = real_range(geom.holes, finding.range).expect("finding range in source");
+                    let Some(range) = real_range(geom.holes, finding.range) else {
+                        panic!("finding range outside source at unit {at}");
+                    };
                     hits.push(range.of(&src[crate::index(plan.base)..crate::index(plan.end)]));
                 }
             }
@@ -1387,7 +1397,10 @@ mod tests {
             lint_item_grain(with_bstd_url)
         );
         // `top_level_battery_bound` agrees with `module_bindings` at file root.
-        let url_bit = 1u128 << lookup_external_crate_index("url").expect("url in registry");
+        let Some(url_index) = lookup_external_crate_index("url") else {
+            panic!("url missing from registry");
+        };
+        let url_bit = 1u128 << url_index;
         assert_eq!(top_level_battery_bound(with_bstd_url), url_bit);
 
         // 2. Without `use bstd::url;`, the exact same item body MUST emit 1 finding (`url`).

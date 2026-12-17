@@ -642,7 +642,16 @@ impl Stream<'_, '_> {
         in_use: bool,
         function_end: Option<usize>,
     ) -> Option<Span> {
-        use Check::*;
+        use Check::{
+            AlmostSwapped, ApproxConstant, AsciiCheck, AssignmentFormatting, BadMask, CamelCase,
+            ClosureCall, CognitiveComplexity, CollapseElseIf, CollapseIf, DebugMut,
+            DoubleComparisons, DoubleNegations, DuplicateArgument, EmptyRanges,
+            ExcessivePrecision, FormatString, IdentityOp, LetAndReturn, MutRangeBound,
+            NeedlessBool, NeedlessElse, NeedlessReturn, RangeContains, RedundantField,
+            RedundantSemicolons, RedundantVisibility, SameCondition, SharedBranches, SnakeCase,
+            UnneededField, UnusedBraces, UnusedParens, UpperCase, UseSelf, VecPush, WhileTrue,
+            ZeroDivided,
+        };
         let prev = i.wrapping_sub(1);
         let before_prev = i.wrapping_sub(2);
         let next = i + 1;
@@ -1046,8 +1055,9 @@ enum Compare {
     Ne,
 }
 
+use Compare::{Eq, Ge, Gt, Le, Lt, Ne};
+
 fn comparison(v: Tokens<'_>, start: usize) -> Option<(Compare, usize)> {
-    use Compare::*;
     let eq = v.pair(start, v.at(start), "=");
     let op = match (v.at(start), eq) {
         ("<", false) => Lt,
@@ -1079,7 +1089,6 @@ fn comparisons(v: Tokens<'_>, i: usize) -> Option<(usize, Compare, usize, Compar
 }
 
 fn double_comparison(v: Tokens<'_>, i: usize) -> Option<Span> {
-    use Compare::*;
     let (left, a, rhs, b, end) = comparisons(v, i)?;
     if !v.is(i + 2, v.at(left)) || !v.is(end, v.at(rhs)) {
         return None;
@@ -1093,7 +1102,6 @@ fn double_comparison(v: Tokens<'_>, i: usize) -> Option<Span> {
 }
 
 fn range_comparison(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
-    use Compare::*;
     let (left, a, rhs, b, end) = comparisons(v, i)?;
     if !v.is(i, "&") {
         return None;
@@ -1134,7 +1142,11 @@ fn vec_push(v: Tokens<'_>, i: usize) -> Option<Span> {
 }
 
 fn approx_constant(s: &str) -> bool {
-    use core::f64::consts::*;
+    use core::f64::consts::{
+        E, FRAC_1_PI, FRAC_1_SQRT_2, FRAC_2_PI, FRAC_2_SQRT_PI, FRAC_PI_2, FRAC_PI_3,
+        FRAC_PI_4, FRAC_PI_6, FRAC_PI_8, LN_2, LN_10, LOG2_10, LOG2_E, LOG10_2, LOG10_E,
+        PI, SQRT_2, TAU,
+    };
     const CONSTANTS: &[f64] = &[PI, TAU, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4,
         FRAC_PI_6, FRAC_PI_8, FRAC_1_PI, FRAC_2_PI, FRAC_2_SQRT_PI, SQRT_2,
         FRAC_1_SQRT_2, E, LOG2_E, LOG10_E, LN_2, LN_10, LOG2_10, LOG10_2];

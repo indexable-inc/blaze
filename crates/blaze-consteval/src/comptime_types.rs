@@ -722,7 +722,16 @@ impl DropWith<Alloc<'_>> for ComptimeTypeEvaluator {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AirBodyProvider, AirTypeExpr, CachedComptimeType, ComptimeEnumBuilder, ComptimeEvalLimits,
+        ComptimeStructBuilder, ComptimeType, ComptimeTypeArena, ComptimeTypeError,
+        ComptimeTypeEvaluator, ComptimeTypeExpr, ComptimeTypeKey, ComptimeTypeLimits,
+        ConstEnumEvalResult, ConstEvalHost, ConstTypeEvalResult, ConstVal, ConstevalTypeHook,
+        DropWith, EnumDesc, EnumRepr, EnumVariantDesc, FieldDesc, FieldVis, Hasher, HostBodyAdapter,
+        LinearGuard, MAX_SYNTHESIZED_FIELDS, RecordKey, StructDesc, StructRepr, StructTransform,
+        TypeKey, TypeSynthesisError, comptime_invocation_key, comptime_type_record_key,
+        hash_comptime_type_args, key_of_fn_key,
+    };
     use blaze_comptime::PrimType;
     use blaze_typeck::comptime_types::{
         self as tc, ComptimeEvalFailure as Failure, ComptimeTypeEvaluatorHook,

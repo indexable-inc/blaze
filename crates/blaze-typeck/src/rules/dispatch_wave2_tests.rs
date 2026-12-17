@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    ActiveLintMask, Bb, BinOp, BodyView, Expr, ExprId, Fx, IntSuffix, LangItem, Level, LintId,
+    Mutbl, PNode, PTy, UintTy, assert_finding, check, pair, pair_with_text, range_paths,
+};
 use crate::body::UnOp;
 use crate::ids::FnPtrHeader;
 use crate::world::{CtorKind, Def};

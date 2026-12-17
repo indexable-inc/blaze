@@ -246,7 +246,7 @@ fn casts() {
     assert_eq!(int("u64", "-1i32 as u32 as u64"), Ok(0xFFFF_FFFF));
     assert_eq!(int("u8", "3.9f64 as u8"), Ok(3));
     assert_eq!(int("u8", "-1.0f64 as u8"), Ok(0));
-    assert_eq!(int("i32", "1e10f64 as i32"), Ok(i32::MAX as u128));
+    assert_eq!(int("i32", "1e10f64 as i32"), Ok(u128::from(i32::MAX.unsigned_abs())));
     assert_eq!(int("i32", "(0.0f64 / 0.0) as i32"), Ok(0));
     assert_eq!(int("char", "97u8 as char"), Ok(97));
     assert_eq!(int("u32", "'\\u{1F600}' as u32"), Ok(0x1F600));

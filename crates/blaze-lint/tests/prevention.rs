@@ -111,11 +111,19 @@ fn deep_and_incomplete_token_streams_reach_the_end_of_the_item_pass() {
     }
 }
 
+#[track_caller]
+fn linted<T>(result: Result<T, blaze_lint::LintError>) -> T {
+    match result {
+        Ok(pass) => pass,
+        Err(error) => panic!("lint fixture failed: {error:?}"),
+    }
+}
+
 fn expect(rule: Rule, text: &str, count: usize) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
-    lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out).expect("lint fixture");
+    linted(lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out));
     assert_eq!(out.list.len(), count, "{rule:?} in {text}");
     assert!(out.list.iter().all(|f| f.rule() == rule && !f.range.of(text).is_empty()));
 }
@@ -124,7 +132,7 @@ fn blaze_spans(rule: Rule, text: &str, expected: &[&str]) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE.in_blaze_edition() };
-    assert!(lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out).is_ok(), "{rule:?} in {text}");
+    linted(lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out));
     assert_eq!(out.list.len(), expected.len(), "{rule:?} in {text}");
     for (hit, &span) in out.list.iter().zip(expected) {
         assert_eq!(hit.rule(), rule);
@@ -252,11 +260,14 @@ fn legacy_vec_default_reaches_imports_types_and_constructors() {
         fn make() { let x: AVec<u8> = UnmanagedVec::new(); let y = FrameVec::<u8>::new(); }";
     let expected = ["UnmanagedVec", "FrameVec", "AVec", "UnmanagedVec", "FrameVec"];
     for written in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
-        let package = edition::PackageEdition::of_manifest(written).unwrap();
+        let package = match edition::PackageEdition::of_manifest(written) {
+            Ok(package) => package,
+            Err(error) => panic!("invalid fixture edition {written}: {error:?}"),
+        };
         let marks = RootMarks::NONE.with_blaze_edition(package.is_blaze());
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: marks.scope(FILE) };
-        lint(&marks.rules(Step::Rust.rules()), &unit, alloc, &mut out).expect("lint fixture");
+        linted(lint(&marks.rules(Step::Rust.rules()), &unit, alloc, &mut out));
         let hits = out.list.iter().filter(|f| f.rule() == Rule::LegacyVecInBlazeEdition);
         let spans = hits.map(|f| f.range.of(text));
         if package.is_blaze() {
@@ -418,7 +429,8 @@ fn third_word_subsets_preserve_cost_and_absolute_spans_across_item_holes() -> Re
     let text = "mod outer { fn emit(m: HashMap<K, V>) {
         v.reserve(read_usize(r)?); x.div_ceil(n); for kv in m { write(kv); }
     } }";
-    let start = u32::try_from(text.find("fn emit").unwrap())?;
+    let Some(at) = text.find("fn emit") else { panic!("missing emit function in fixture") };
+    let start = u32::try_from(at)?;
     let hole = Span::new(start, u32::try_from(text.len())? - 2);
     let alloc = blaze_own::testing::heap().alloc();
     for subset in 1u8..8 {
@@ -430,13 +442,13 @@ fn third_word_subsets_preserve_cost_and_absolute_spans_across_item_holes() -> Re
         }
         let mut whole = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: FILE };
-        let pass = lint(&rules, &unit, alloc, &mut whole).unwrap();
+        let pass = linted(lint(&rules, &unit, alloc, &mut whole));
         let mut split = Findings::new_in(alloc);
         let parent = Unit { text, holes: &[hole], scope: FILE };
-        let root = lint(&rules, &parent, alloc, &mut split).unwrap();
+        let root = linted(lint(&rules, &parent, alloc, &mut split));
         assert!(split.list.is_empty());
         let child = Unit { text: hole.of(text), holes: &[], scope: root.children[0] };
-        lint(&rules, &child, alloc, &mut split).unwrap();
+        linted(lint(&rules, &child, alloc, &mut split));
         assert_eq!(u32::try_from(whole.list.len())?, subset.count_ones());
         assert_eq!(split.list.len(), whole.list.len());
         for (i, rule) in RULES.into_iter().enumerate() {

@@ -380,11 +380,11 @@ impl<A: Allocator> HeadRegions<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::ids::{FnPtrHeader, Mutbl, UintTy};
+    use super::{ColView, HeadRegions, Outlives, ParamsView, RegionsUnread, UnreadWhy};
+    use crate::ids::{FnPtrHeader, ItemKey, Mutbl, Name, UintTy};
     use crate::portable::{PNode, PortableTys};
-    use crate::regions::{Arity, Count};
-    use crate::ids::Name;
+    use crate::regions::{Arity, Count, LifetimeParams, Region, RegionCol, RegionError};
+    use crate::tests::{present, success};
     use blaze_own::Alloc;
 
     /// No ADT, opaque or alias is in the toy types.
@@ -407,11 +407,11 @@ mod tests {
 
     /// `fn(&'b u8, &'a u8) -> &'a u8` of `fn f<'a, 'b>`: [Param(1), Param(0), Param(0)].
     fn sig_of(t: &mut PortableTys<'static>, slots: &[Region]) -> RegionCol<Alloc<'static>> {
-        let u = t.intern(PNode::Uint(UintTy::U8)).unwrap();
-        let r = t.intern(PNode::Ref(Mutbl::Not, u)).unwrap();
-        let io = t.intern_list(&[r, r, r]).unwrap();
-        let f = t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
-        RegionCol::lay(&t.view(), f, &NoNominal, slots, blaze_own::testing::heap().alloc()).unwrap()
+        let u = success(t.intern(PNode::Uint(UintTy::U8)));
+        let r = success(t.intern(PNode::Ref(Mutbl::Not, u)));
+        let io = success(t.intern_list(&[r, r, r]));
+        let f = success(t.intern(PNode::FnPtr(io, FnPtrHeader::RUST)));
+        success(RegionCol::lay(&t.view(), f, &NoNominal, slots, blaze_own::testing::heap().alloc()))
     }
 
     /// A view reads what the owned column and parameters read; two columns that differ in one
@@ -436,8 +436,8 @@ mod tests {
         assert_eq!(v.slot(3), None);
 
         let mut params = LifetimeParams::new_in(2, blaze_own::testing::heap().alloc());
-        params.set_late(1).unwrap();
-        params.add_outlives(b, a).unwrap();
+        success(params.set_late(1));
+        success(params.add_outlives(b, a));
         let p = ParamsView::of(&params);
         assert_eq!(p.count(), 2);
         assert_eq!(p.is_late(1), Ok(true));
@@ -447,7 +447,7 @@ mod tests {
 
         let mut head = HeadRegions::new_in(params, blaze_own::testing::heap().alloc());
         head.sig = Some(filed);
-        let sig = head.sig_view().expect("a sig");
+        let sig = present(head.sig_view());
         assert!(sig.col.same(&v));
         assert!(sig.written_output.is_none());
 

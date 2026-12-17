@@ -1786,6 +1786,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::{present, success};
     use blaze_own::testing::heap;
     use blaze_ty::{Ty, UintTy};
     use blaze_ty::out_ref_ty::{OutRefError, OutRefTy, UnwindDropPlan};
@@ -1824,7 +1825,7 @@ mod tests {
         }
         let view = b.view(ItemKey(42), e);
         assert_eq!(super::direct_out_param(&view, &map, e), Some(OutParamId(0)));
-        super::collect_out_params_in_subtree(&view, &map, e, &mut captured, alloc).unwrap();
+        success(super::collect_out_params_in_subtree(&view, &map, e, &mut captured, alloc));
         assert_eq!(captured.as_slice(), &[OutParamId(0)]);
         captured.clear();
         let cycle = ExprId(0);
@@ -2017,8 +2018,8 @@ mod tests {
             entry: OutBlockId(0),
             exit_expr: ExprId(10),
         };
-        let proof = check_out_ref_flow(&body, h.alloc()).unwrap();
-        let mask = super::FieldInitMask::empty(2).unwrap().set_field(1).unwrap();
+        let proof = success(check_out_ref_flow(&body, h.alloc()));
+        let mask = success(present(super::FieldInitMask::empty(2)).set_field(1));
         assert_eq!(
             proof.unwind_plans(),
             &[
@@ -2045,7 +2046,7 @@ mod tests {
         let name = Name::of("dst");
         let expr = ExprId(1);
         for (ty, state) in [
-            (OutRefTy::Slice(elem), InitState::PartialFields(FieldInitMask::all(2).unwrap())),
+            (OutRefTy::Slice(elem), InitState::PartialFields(present(FieldInitMask::all(2)))),
             (OutRefTy::Slice(elem), InitState::MovedOut),
             (OutRefTy::Single(elem), InitState::PartialSlice { initialized_prefix: 0 }),
         ] {
@@ -2512,7 +2513,7 @@ mod tests {
             OutFlowOp::Read { expr: ExprId(6), param: p0 },
         ];
         let blocks_ok = [OutFlowBlock { ops: &ops_ok }];
-        let proof = check_out_ref_flow(
+        let proof = success(check_out_ref_flow(
             &OutFlowBody {
                 params: &params,
                 blocks: &blocks_ok,
@@ -2520,19 +2521,13 @@ mod tests {
                 exit_expr: ExprId(7),
             },
             h.alloc(),
-        )
-        .expect("piecewise init of all 3 fields must succeed");
-        let placement = proof.placement_for(p0).expect("must mint PlacementProof");
+        ));
+        let placement = present(proof.placement_for(p0));
         assert_eq!(placement.kind(), PlacementKind::PiecewiseFields { field_count: 3 });
         assert!(placement.is_piecewise());
         assert!(placement.allows_direct_slot_lowering());
 
-        let expected_mask = FieldInitMask::empty(3)
-            .unwrap()
-            .set_field(2)
-            .unwrap()
-            .set_field(0)
-            .unwrap();
+        let expected_mask = success(present(FieldInitMask::empty(3)).set_field(2).and_then(|mask| mask.set_field(0)));
         assert_eq!(
             proof.unwind_plans(),
             &[UnwindSitePlan {

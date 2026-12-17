@@ -1260,16 +1260,15 @@ mod tests {
         // `ty_memo` or `adt_no_args_memo` with `false`.
         let mut cx2 = InferCtx::new_in(alloc);
         let reads = crate::world::Reads::new_in(&fx, alloc);
-        let mut m = crate::machine::Machine::new_in(
+        let mut m = crate::tests::success(crate::machine::Machine::new_in(
             b.view(owner, root),
             reads,
             &mut cx2,
             crate::machine::Plant::None,
             alloc,
-        )
-        .expect("machine");
+        ));
         let empty = m.common.empty;
-        let outer_ty = m.mk(crate::ty::TyView::Adt(outer_key, empty)).expect("outer ty");
+        let outer_ty = crate::tests::success(m.mk(crate::ty::TyView::Adt(outer_key, empty)));
         let mut cache = super::ImmovableCache::new_in(alloc);
         assert_eq!(
             m.is_ty_immovable(outer_ty, &mut cache),

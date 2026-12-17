@@ -318,6 +318,7 @@ impl ComputeContractChecker {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::{failure, present, success};
     use core::fmt::Write as _;
 
     use blaze_own::FixedString;
@@ -393,16 +394,10 @@ mod tests {
                     ComputeContractChecker::for_edition(ed, EffectSet::PURE, Some(mode));
                 assert_eq!(checker.device_mode(), Some(mode));
 
-                let pure_proof = checker
-                    .check_body_effects(EffectSet::PURE)
-                    .expect("pure device body must pass")
-                    .expect("device body must mint DeviceProof");
+                let pure_proof = present(success(checker.check_body_effects(EffectSet::PURE)));
                 assert_eq!(pure_proof.mode(), mode);
 
-                let dev_proof = checker
-                    .check_body_effects(EffectSet::DEVICE)
-                    .expect("DEVICE-marked pure body must pass")
-                    .expect("device body must mint DeviceProof");
+                let dev_proof = present(success(checker.check_body_effects(EffectSet::DEVICE)));
                 assert_eq!(dev_proof.mode(), mode);
             }
         }
@@ -414,10 +409,7 @@ mod tests {
             EffectSet::PANIC,
             Some(DeviceMode::TrapOnPanic),
         );
-        let trap_proof = trap_2027_declared
-            .check_body_effects(EffectSet::PANIC)
-            .expect("declared panic allowed in TrapOnPanic")
-            .expect("returns DeviceProof");
+        let trap_proof = present(success(trap_2027_declared.check_body_effects(EffectSet::PANIC)));
         assert_eq!(trap_proof.mode(), DeviceMode::TrapOnPanic);
 
         let trap_2027_undeclared = ComputeContractChecker::for_edition(
@@ -435,7 +427,7 @@ mod tests {
             EffectSet::PANIC,
             Some(DeviceMode::StrictNoPanic),
         );
-        let strict_panic_err = strict_device.check_body_effects(EffectSet::PANIC).unwrap_err();
+        let strict_panic_err = failure(strict_device.check_body_effects(EffectSet::PANIC));
         let ComputeContractDiag::DeviceIneligible(reason) = strict_panic_err else {
             panic!("expected DeviceIneligible for panic in StrictNoPanic, got {strict_panic_err:?}");
         };
@@ -456,7 +448,7 @@ mod tests {
                     forbidden,
                     Some(mode),
                 );
-                let err = checker.check_body_effects(forbidden).unwrap_err();
+                let err = failure(checker.check_body_effects(forbidden));
                 let ComputeContractDiag::DeviceIneligible(reason) = err else {
                     panic!("expected DeviceIneligible for {forbidden} in {mode}, got {err:?}");
                 };
@@ -484,10 +476,10 @@ mod tests {
 
         // STRICT scope accepts STRICT callee and rejects TENSOR_CORE_F32 (`ExceedsAllowedRelaxation`).
         let strict_proof: NumericProof =
-            checker.check_callee_numeric(NumericContract::STRICT).expect("STRICT refines STRICT");
+            success(checker.check_callee_numeric(NumericContract::STRICT));
         assert_eq!(core::mem::size_of_val(&strict_proof), 0);
 
-        let relax_err = checker.check_callee_numeric(NumericContract::TENSOR_CORE_F32).unwrap_err();
+        let relax_err = failure(checker.check_callee_numeric(NumericContract::TENSOR_CORE_F32));
         assert_eq!(
             relax_err,
             ComputeContractDiag::NumericRefinementViolation(
@@ -501,9 +493,7 @@ mod tests {
 
         // Enter `with numeric(TENSOR_CORE_F32)`: enables online reductions & tensor cores,
         // accepts strict f32, REASSOCIATIVE_F32, and TENSOR_CORE_F32 callees.
-        checker
-            .push_numeric_scope(NumericContract::TENSOR_CORE_F32)
-            .expect("push TENSOR_CORE_F32 scope");
+        success(checker.push_numeric_scope(NumericContract::TENSOR_CORE_F32));
         assert_eq!(checker.numeric_depth(), 2);
         assert_eq!(checker.current_numeric(), NumericContract::TENSOR_CORE_F32);
         assert!(checker.allows_online_reduction());
@@ -514,15 +504,9 @@ mod tests {
             flags: NumericFlags::STRICT,
             fast_exp_ulp: 0,
         };
-        let p_strict_f32 = checker
-            .check_callee_numeric(strict_f32)
-            .expect("strict f32 refines TENSOR_CORE_F32");
-        let p_reassoc = checker
-            .check_callee_numeric(NumericContract::REASSOCIATIVE_F32)
-            .expect("REASSOCIATIVE_F32 refines TENSOR_CORE_F32");
-        let p_tensor = checker
-            .check_callee_numeric(NumericContract::TENSOR_CORE_F32)
-            .expect("TENSOR_CORE_F32 refines TENSOR_CORE_F32");
+        let p_strict_f32 = success(checker.check_callee_numeric(strict_f32));
+        let p_reassoc = success(checker.check_callee_numeric(NumericContract::REASSOCIATIVE_F32));
+        let p_tensor = success(checker.check_callee_numeric(NumericContract::TENSOR_CORE_F32));
         assert_eq!(p_strict_f32, p_reassoc);
         assert_eq!(p_reassoc, p_tensor);
 
@@ -544,19 +528,13 @@ mod tests {
             flags: NumericFlags::FAST_COMPUTE,
             fast_exp_ulp: 2,
         };
-        checker.push_numeric_scope(fast_native).expect("push fast_native scope");
+        success(checker.push_numeric_scope(fast_native));
         assert_eq!(checker.numeric_depth(), 3);
         assert!(checker.allows_online_reduction());
         assert!(!checker.allows_tensor_core());
-        let p_nat_strict = checker
-            .check_callee_numeric(NumericContract::STRICT)
-            .expect("STRICT refines fast_native");
-        let p_nat_reassoc = checker
-            .check_callee_numeric(NumericContract::REASSOCIATIVE_F32)
-            .expect("REASSOCIATIVE_F32 refines fast_native");
-        let p_nat_tensor = checker
-            .check_callee_numeric(NumericContract::TENSOR_CORE_F32)
-            .expect("TENSOR_CORE_F32 refines fast_native");
+        let p_nat_strict = success(checker.check_callee_numeric(NumericContract::STRICT));
+        let p_nat_reassoc = success(checker.check_callee_numeric(NumericContract::REASSOCIATIVE_F32));
+        let p_nat_tensor = success(checker.check_callee_numeric(NumericContract::TENSOR_CORE_F32));
         assert_eq!(p_nat_strict, p_nat_reassoc);
         assert_eq!(p_nat_reassoc, p_nat_tensor);
 
@@ -575,12 +553,10 @@ mod tests {
 
         // Bounded stack guard (Rule 18): pushing past `MAX_NUMERIC_SCOPE_DEPTH` returns overflow.
         for _ in 1..MAX_NUMERIC_SCOPE_DEPTH {
-            checker
-                .push_numeric_scope(NumericContract::REASSOCIATIVE_F32)
-                .expect("within depth bound");
+            success(checker.push_numeric_scope(NumericContract::REASSOCIATIVE_F32));
         }
         assert_eq!(checker.numeric_depth(), MAX_NUMERIC_SCOPE_DEPTH);
-        let overflow = checker.push_numeric_scope(NumericContract::TENSOR_CORE_F32).unwrap_err();
+        let overflow = failure(checker.push_numeric_scope(NumericContract::TENSOR_CORE_F32));
         assert_eq!(
             overflow,
             ComputeContractDiag::NumericStackOverflow { max_depth: MAX_NUMERIC_SCOPE_DEPTH }
@@ -617,7 +593,7 @@ mod tests {
 
         // Divergent (`Varying`) control flow rejects both workgroup and subgroup reductions.
         assert_eq!(checker.join_ctrl_uniformity(Uniformity::Varying), Uniformity::Varying);
-        let workgroup_err = checker.check_convergent_reduction(Uniformity::Uniform).unwrap_err();
+        let workgroup_err = failure(checker.check_convergent_reduction(Uniformity::Uniform));
         assert_eq!(
             workgroup_err,
             ComputeContractDiag::DivergentReduction {

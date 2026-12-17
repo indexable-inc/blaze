@@ -511,6 +511,7 @@ pub fn plan_drop_with(
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::success;
     use super::{
         BindingForm, BorrowState, ContextNeed, DropWithPlant, DropWithResolveError,
         ResolvedContext, ScopeBinding, TyId, can_supply, resolve_drop_with_context,
@@ -521,8 +522,8 @@ mod tests {
     use crate::{ItemKey, PNode, PTy, PortableTys, UintTy};
 
     fn nominal(tys: &mut PortableTys<'_>, id: u128, args: &[PTy]) -> PTy {
-        let list = tys.intern_list(args).unwrap();
-        tys.intern(PNode::Adt(ItemKey(id), list)).unwrap()
+        let list = success(tys.intern_list(args));
+        success(tys.intern(PNode::Adt(ItemKey(id), list)))
     }
 
     fn site(tys: &PortableTys<'_>, owner: PTy, value: PTy) -> DropWithPlan {
@@ -539,7 +540,7 @@ mod tests {
             tys.view(),
             value,
             owner,
-            |key| DropItem::from_path(paths[usize::try_from(key.0).unwrap()]),
+            |key| DropItem::from_path(paths[success(usize::try_from(key.0))]),
             |ty| matches!(tys.view().node(ty), Ok(PNode::Uint(_))),
             || true,
         )
@@ -556,8 +557,8 @@ mod tests {
     #[test]
     fn bump_and_branded_arena_elide_plain_containers() {
         let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
-        let word = tys.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let index = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let word = success(tys.intern(PNode::Uint(UintTy::U32)));
+        let index = success(tys.intern(PNode::Uint(UintTy::Usize)));
         let vec = nominal(&mut tys, 2, &[word, index]);
         let string = nominal(&mut tys, 3, &[index]);
         let boxed = nominal(&mut tys, 4, &[word]);
@@ -573,8 +574,8 @@ mod tests {
     #[test]
     fn heap_global_erased_and_unrelated_owners_keep_teardown() {
         let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
-        let word = tys.intern(PNode::Uint(UintTy::U32)).unwrap();
-        let index = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let word = success(tys.intern(PNode::Uint(UintTy::U32)));
+        let index = success(tys.intern(PNode::Uint(UintTy::Usize)));
         let vec = nominal(&mut tys, 2, &[word, index]);
         for key in [1, 5, 6, 7, 11, 15, 16, 17, 18, 19] {
             let owner = nominal(&mut tys, key, &[]);
@@ -588,9 +589,9 @@ mod tests {
     fn destructors_generic_parameters_and_user_containers_keep_teardown() {
         let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
         let bump = nominal(&mut tys, 0, &[]);
-        let index = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let index = success(tys.intern(PNode::Uint(UintTy::Usize)));
         let dropping = nominal(&mut tys, 9, &[]);
-        let generic = tys.intern(PNode::Param(0)).unwrap();
+        let generic = success(tys.intern(PNode::Param(0)));
         let nested = nominal(&mut tys, 4, &[index]);
         let hasher = nominal(&mut tys, 14, &[]);
         let unknown = nominal(&mut tys, 8, &[]);

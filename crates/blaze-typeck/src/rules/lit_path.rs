@@ -1321,6 +1321,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 fn concat_checks_both_handles_before_reusing_a_list() {
     use crate::fixture::{Bb, Fx};
     use crate::machine::Plant;
+    use crate::tests::success;
     use crate::world::Reads;
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -1329,9 +1330,9 @@ fn concat_checks_both_handles_before_reusing_a_list() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = success(Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc));
     let empty = m.common.empty;
-    let one = m.mk_list(&[m.common.bool_]).unwrap();
+    let one = success(m.mk_list(&[m.common.bool_]));
     let bad = TyList(m.common.bool_.0);
     let other = TyList(m.common.char_.0);
     for list in [empty, one] {

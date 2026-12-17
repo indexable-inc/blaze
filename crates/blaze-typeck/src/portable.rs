@@ -3476,6 +3476,7 @@ mod ptys_view_tests {
     };
     use crate::hash::{ContentHash, StableHasher};
     use crate::ids::{IntTy, ItemKey, List, Mutbl, Name, RecordSchema, UintTy};
+    use crate::tests::success;
     use blaze_own::Vec;
     use blaze_own::testing::heap;
 
@@ -3503,7 +3504,7 @@ mod ptys_view_tests {
     fn node_slots_compare_content_on_a_probe_collision() {
         use core::hash::BuildHasher;
 
-        let mut table = PortableTys::with_capacity_in(2, 0, 0, heap().alloc()).expect("eight-slot table");
+        let mut table = success(PortableTys::with_capacity_in(2, 0, 0, heap().alloc()));
         // Nine keys guarantee a shared initial slot in the eight-slot table.
         let mut first = [None; 8];
         for i in 0..9 {
@@ -3527,14 +3528,14 @@ mod ptys_view_tests {
         let mut base = PortableTys::new_in(alloc);
         let schema = RecordSchema(7);
         let plain = PNode::Record(schema, List::EMPTY);
-        let tagged = base.intern_record_with_defaults(schema, List::EMPTY, 9).expect("tagged");
+        let tagged = success(base.intern_record_with_defaults(schema, List::EMPTY, 9));
         for i in 0..2048 {
             assert_eq!(base.intern(PNode::Param(i)), Ok(PTy(i + 1)));
         }
-        let ordinary = base.intern(plain).expect("ordinary");
+        let ordinary = success(base.intern(plain));
         assert_ne!(ordinary, tagged);
         {
-            let mut overlay = PortableTys::over(&base, alloc).expect("overlay");
+            let mut overlay = success(PortableTys::over(&base, alloc));
             assert_eq!(overlay.intern(plain), Ok(ordinary));
             assert_eq!(overlay.intern_record_with_defaults(schema, List::EMPTY, 9), Ok(tagged));
             for i in 0..2048 {
@@ -3583,22 +3584,22 @@ mod ptys_view_tests {
         const SCHEMA: RecordSchema = RecordSchema(7);
         const RECORD: PNode = PNode::Record(SCHEMA, List::EMPTY);
         let alloc = heap().alloc();
-        let base = PortableTys::new_stable(
+        let base = success(PortableTys::new_stable(
             alloc, column(&[RECORD, PNode::Char]), column(&[PTy(0)]),
             column(&[(SCHEMA, List::EMPTY)]), column(&[]), column(&[(PTy(0), 1)]),
-        ).expect("stable table");
+        ));
         assert_eq!(base.intern_record_with_defaults_shared(SCHEMA, List::EMPTY, 1), Ok(PTy(0)));
-        let mut overlay = PortableTys::over(&base, alloc).expect("overlay");
-        let sibling = PortableTys::over(&base, alloc).expect("sibling");
-        let ty = overlay.intern_record_with_defaults(SCHEMA, List::EMPTY, 2).expect("own record");
-        let list = overlay.intern_list(&[ty]).expect("own list");
+        let mut overlay = success(PortableTys::over(&base, alloc));
+        let sibling = success(PortableTys::over(&base, alloc));
+        let ty = success(overlay.intern_record_with_defaults(SCHEMA, List::EMPTY, 2));
+        let list = success(overlay.intern_list(&[ty]));
         drop(sibling);
         assert!(base.intern_shared(PNode::Char).is_err());
         assert!(base.intern_list_shared(&[PTy(0)]).is_err());
         assert!(base.register_record_schema_shared(SCHEMA, &[]).is_err());
         assert_eq!(overlay.view().record_defaults_tag(PTy(0)), 1);
         assert_eq!(overlay.view().record_defaults_tag(ty), 2);
-        assert_eq!(overlay.view().list(list).expect("list"), &[ty]);
+        assert_eq!(success(overlay.view().list(list)), &[ty]);
         overlay.clear();
         assert_eq!(base.intern_shared(PNode::Char), Ok(PTy(1)));
         assert!(base.intern_list_shared(&[PTy(0)]).is_ok());
@@ -3611,8 +3612,8 @@ mod ptys_view_tests {
         let alloc = heap().alloc();
         let mut base = PortableTys::new_in(alloc);
         let schema = RecordSchema(7);
-        base.register_record_schema(schema, &[Name(1)]).expect("original");
-        let mut overlay = PortableTys::over(&base, alloc).expect("overlay");
+        success(base.register_record_schema(schema, &[Name(1)]));
+        let mut overlay = success(PortableTys::over(&base, alloc));
         assert_eq!(overlay.register_record_schema(schema, &[Name(1)]), Ok(()));
         assert_eq!(overlay.register_record_schema(schema, &[Name(2)]), Err(Full));
         assert_eq!(overlay.view().record_field_index(schema, Name(1)), Some(0));
@@ -3625,16 +3626,16 @@ mod ptys_view_tests {
         const NAMES: &[Name] = &[Name(22), Name(11)];
         let alloc = heap().alloc();
         let mut base = PortableTys::new_in(alloc);
-        base.register_record_schema(RecordSchema(7), &[Name(10)]).expect("base");
-        base.register_record_schema(RecordSchema::EMPTY, &[]).expect("empty");
+        success(base.register_record_schema(RecordSchema(7), &[Name(10)]));
+        success(base.register_record_schema(RecordSchema::EMPTY, &[]));
         let kept = {
-            let overlay = PortableTys::over_stable(
+            let overlay = success(PortableTys::over_stable(
                 &base, alloc, column(&[]), column(&[]),
                 column(&[(ADDED, List { start: 1, len: 2 })]), column(NAMES), column(&[]),
-            ).expect("overlay");
+            ));
             let before = overlay.view();
-            overlay.register_record_schema_shared(ADDED, NAMES).expect("new");
-            overlay.register_record_schema_shared(ADDED, NAMES).expect("duplicate");
+            success(overlay.register_record_schema_shared(ADDED, NAMES));
+            success(overlay.register_record_schema_shared(ADDED, NAMES));
             assert_eq!(before.record_field_index(ADDED, Name(11)), Some(1));
             assert_eq!(before.record_schemas().count(), 2);
             let after = overlay.view();
@@ -3642,25 +3643,25 @@ mod ptys_view_tests {
             assert!(after.record_schemas().skip(before.record_schemas_len()).eq([(ADDED, NAMES)]));
             assert_eq!(after.record_schemas().nth(1), Some((RecordSchema::EMPTY, &[][..])));
             assert_eq!(after.record_schemas().nth(usize::MAX), None);
-            let fork = overlay.fork_in(alloc).expect("fork");
+            let fork = success(overlay.fork_in(alloc));
             assert!(fork.view().record_schemas().eq(after.record_schemas()));
-            overlay.keep_in(alloc).expect("keep").clone_in(alloc)
+            success(overlay.keep_in(alloc)).clone_in(alloc)
         };
-        base.register_record_schema(RecordSchema(9), &[Name(12)]).expect("base growth");
-        let snapshot = kept.view(&base).expect("truncated snapshot");
+        success(base.register_record_schema(RecordSchema(9), &[Name(12)]));
+        let snapshot = success(kept.view(&base));
         assert_eq!(snapshot.record_names(RecordSchema(9)), None);
         assert_eq!(snapshot.record_names(ADDED), Some(NAMES));
         let mut wrong = PortableTys::new_in(alloc);
-        wrong.register_record_schema(RecordSchema(7), NAMES).expect("longer range");
-        wrong.register_record_schema(RecordSchema::EMPTY, &[]).expect("empty");
+        success(wrong.register_record_schema(RecordSchema(7), NAMES));
+        success(wrong.register_record_schema(RecordSchema::EMPTY, &[]));
         assert!(kept.view(&wrong).is_err());
     }
 
     #[test]
     fn failed_schema_append_hides_uncommitted_names_and_leaves_no_index_entry() {
-        let mut table = PortableTys::new_stable(
+        let mut table = success(PortableTys::new_stable(
             heap().alloc(), column(&[]), column(&[]), column(&[]), column(&[Name(3)]), column(&[]),
-        ).expect("table");
+        ));
         let live = table.view();
         assert!(table.register_record_schema_shared(RecordSchema(4), &[Name(3)]).is_err());
         assert_eq!(live.record_names(RecordSchema(4)), None);
@@ -3679,14 +3680,14 @@ mod ptys_view_tests {
             encode_pnode(PNode::Tuple(List { start: 1, len: 2 })),
         ];
         let view = PTysView::new(&nodes, &[0, 1, 2], &[[7, 1 << 32]], &[9], &[[1, 1], [2, 2]]);
-        view.validate().expect("valid record definitions");
+        success(view.validate());
         let mut dst = PortableTys::new_in(heap().alloc());
-        let root = dst.copy_from_view(view, PTy(3), None).expect("import");
+        let root = success(dst.copy_from_view(view, PTy(3), None));
         let copied = dst.view();
         assert_eq!(copied.record_schemas_len(), 1);
         assert_eq!(copied.record_names(schema), Some(&[Name(9)][..]));
-        let PNode::Tuple(fields) = copied.node(root).unwrap() else { panic!("missing tuple") };
-        let values = copied.list(fields).unwrap();
+        let PNode::Tuple(fields) = success(copied.node(root)) else { panic!("missing tuple") };
+        let values = success(copied.list(fields));
         assert_eq!(copied.record_defaults_tag(values[0]), 1);
         assert_eq!(copied.record_defaults_tag(values[1]), 2);
     }
@@ -3718,10 +3719,10 @@ mod ptys_view_tests {
     fn failed_defaults_append_hides_the_node_from_live_and_fresh_views() {
         const SCHEMA: RecordSchema = RecordSchema(7);
         const RECORD: PNode = PNode::Record(SCHEMA, List::EMPTY);
-        let mut table = PortableTys::new_stable(
+        let mut table = success(PortableTys::new_stable(
             heap().alloc(), column(&[RECORD, RECORD, PNode::Bool]), column(&[]),
             column(&[]), column(&[]), column(&[(PTy(0), 1)]),
-        ).expect("stable table");
+        ));
         let live = table.view();
         assert_eq!(table.intern_record_with_defaults_shared(SCHEMA, List::EMPTY, 1), Ok(PTy(0)));
         assert_eq!(live.get(PTy(0)), Some(&RECORD));
@@ -3740,7 +3741,7 @@ mod ptys_view_tests {
     #[test]
     fn failed_append_does_not_publish_a_node_slot() {
         let mut index = super::OwnIndex::new_in(heap().alloc());
-        let place = super::place_node(None, &mut index, &[], PNode::Bool).expect("place");
+        let place = success(super::place_node(None, &mut index, &[], PNode::Bool));
         assert!(place.finish(|| Err(super::table_full(super::Full))).is_err());
         assert!(index.node_index.probe(&[], &PNode::Bool).is_err());
     }
@@ -3751,7 +3752,7 @@ mod ptys_view_tests {
         let nodes = [rec, encode_pnode(PNode::Bool), rec];
         let defaults = [[0, 1], [2, 4]];
         let view = PTysView::new(&nodes, &[], &[], &[], &defaults);
-        view.validate().expect("ordered sparse tags");
+        success(view.validate());
         assert_eq!(view.record_defaults_tag(PTy(0)), 1);
         assert_eq!(view.record_defaults_tag(PTy(1)), 0);
         assert_eq!(view.record_defaults_tag(PTy(2)), 4);
@@ -3776,7 +3777,7 @@ mod ptys_view_tests {
         let mut dst = PortableTys::new_in(heap().alloc());
         assert!(dst.copy_from_view(src, PTy(2), None).is_err());
         let preds = [0; super::MAX_OBJECT_PREDS + 1];
-        let list = List { start: 0, len: u32::try_from(preds.len()).expect("small list") };
+        let list = List { start: 0, len: success(u32::try_from(preds.len())) };
         let oversized = [nodes[0], encode_pnode(PNode::Dynamic(list))];
         let src = PTysView::flat(&oversized, &preds);
         let limit = super::CheckError::Limit(crate::error::Limit::ObjectPreds);
@@ -3790,16 +3791,16 @@ mod ptys_view_tests {
     #[test]
     fn zero_copy_ptys_view_round_trips_and_matches_ptys_hash() {
         let mut t = PortableTys::new_in(heap().alloc());
-        let u32_t = t.intern(PNode::Uint(UintTy::U32)).expect("u32");
-        let i64_t = t.intern(PNode::Int(IntTy::I64)).expect("i64");
-        let ref_u32 = t.intern(PNode::Ref(Mutbl::Mut, u32_t)).expect("ref");
-        let list = t.intern_list(&[u32_t, i64_t, ref_u32]).expect("list");
-        let adt = t.intern(PNode::Adt(ItemKey(0xDEAD_BEEF_CAFE_BABE), list)).expect("adt");
+        let u32_t = success(t.intern(PNode::Uint(UintTy::U32)));
+        let i64_t = success(t.intern(PNode::Int(IntTy::I64)));
+        let ref_u32 = success(t.intern(PNode::Ref(Mutbl::Mut, u32_t)));
+        let list = success(t.intern_list(&[u32_t, i64_t, ref_u32]));
+        let adt = success(t.intern(PNode::Adt(ItemKey(0xDEAD_BEEF_CAFE_BABE), list)));
         let schema = RecordSchema(42);
         let f_names = [Name(10), Name(20)];
-        t.register_record_schema(schema, &f_names).expect("schema");
-        let r_list = t.intern_list(&[u32_t, i64_t]).expect("r_list");
-        let rec = t.intern(PNode::Record(schema, r_list)).expect("rec");
+        success(t.register_record_schema(schema, &f_names));
+        let r_list = success(t.intern_list(&[u32_t, i64_t]));
+        let rec = success(t.intern(PNode::Record(schema, r_list)));
 
         let ptys = t.view();
         let alloc = heap().alloc();
@@ -3811,7 +3812,7 @@ mod ptys_view_tests {
         let encoded_names = Vec::from_iter_in(ptys.record_names_iter().map(|n| n.0), alloc);
 
         let view = PTysView::new(&encoded_nodes, &encoded_lists, &encoded_schemas, &encoded_names, &[]);
-        view.validate().expect("valid zero-copy view");
+        success(view.validate());
         assert_eq!(view.len(), ptys.len());
         assert_eq!(view.lists_len(), ptys.lists_len());
         assert_eq!(view.get(adt), ptys.get(adt).copied());
@@ -3830,13 +3831,13 @@ mod ptys_view_tests {
 
         // copy_from_view copies cleanly into another PortableTys.
         let mut dst = PortableTys::new_in(heap().alloc());
-        let copied = dst.copy_from_view(view, adt, None).expect("copy_from_view");
+        let copied = success(dst.copy_from_view(view, adt, None));
         assert_eq!(dst.view().get(copied), Some(&PNode::Adt(ItemKey(0xDEAD_BEEF_CAFE_BABE), list)));
-        dst.copy_from_view(view, rec, None).expect("copy record");
+        success(dst.copy_from_view(view, rec, None));
         assert_eq!(dst.view().record_names(schema), Some(&f_names[..]));
         dst.clear();
         assert_eq!(dst.view().record_names(schema), None);
-        dst.copy_from(ptys, rec, None).expect("copy owned record");
+        success(dst.copy_from(ptys, rec, None));
         assert_eq!(dst.view().record_field_index(schema, Name(20)), Some(1));
 
         // Non-canonical unused word is rejected by decode_pnode / validate.

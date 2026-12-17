@@ -10,7 +10,10 @@ use crate::{
 const FILE: Scope = Scope::file(TestBits::NONE, false, false);
 
 fn check(name: &str, positive: &str, negative: &[&str]) {
-    let id = blaze_lint_defs::lint(name).expect("canonical lint").id();
+    let Some(lint) = blaze_lint_defs::lint(name) else {
+        panic!("unknown canonical lint {name}");
+    };
+    let id = lint.id();
     let active = ActiveLintMask::from_set(&LintSet::of(&[id]));
     assert!(!active.is_empty(), "{name}");
     let alloc = blaze_own::testing::heap().alloc();
@@ -21,8 +24,11 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
     {
         syntax.clear();
         let unit = Unit { text, holes: &[], scope: FILE };
-        lint_with_wave1(&RuleSet::only(&[]), &unit, Wave1Options { active }, alloc,
-            &mut findings, &mut syntax).unwrap();
+        if let Err(error) = lint_with_wave1(
+            &RuleSet::only(&[]), &unit, Wave1Options { active }, alloc, &mut findings, &mut syntax,
+        ) {
+            panic!("{name} on {text:?} failed: {error:?}");
+        }
         assert_eq!(syntax.len(), expected, "{name} on {text:?}: {:?}", syntax.as_slice());
         for finding in &syntax[..] {
             assert_eq!(finding.lint, id);
@@ -413,7 +419,7 @@ fn all_lints_share_the_walk() -> Result<(), crate::LintError> {
 }
 
 #[test]
-fn empty_mask_runs_no_handlers() {
+fn empty_mask_runs_no_handlers() -> Result<(), crate::LintError> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut scratch = Scratch::new_in(alloc);
     let mut findings = Findings::new_in(alloc);
@@ -423,13 +429,14 @@ fn empty_mask_runs_no_handlers() {
     let mut stream = Stream::new(ActiveLintMask::EMPTY, true, &mut syntax, alloc);
     let done = crate::lint_in_scratch_with_wave1(
         &RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
-    ).unwrap();
+    )?;
     assert_eq!(done.walk_visits, crate::index(done.tokens));
     assert!(done.tokens > 0);
     assert_eq!(stream.handlers, 0);
     drop(stream);
     assert!(syntax.is_empty());
     assert!(findings.list.iter().any(|f| f.template.rule() == Rule::LeftUndone));
+    Ok(())
 }
 
 #[test]
@@ -452,7 +459,10 @@ fn activation_uses_registry_levels() {
         ("clippy::restriction", Level::Allow),
         ("clippy::cargo", Level::Allow),
     ] {
-        for lint in group(name).unwrap().lints {
+        let Some(group) = group(name) else {
+            panic!("unknown lint group {name}");
+        };
+        for lint in group.lints {
             assert_eq!(lint.default_level, level, "{}", lint.name);
             if level != Level::Allow {
                 enabled.insert(lint.id());

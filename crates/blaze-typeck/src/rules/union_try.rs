@@ -275,7 +275,11 @@ pub fn check_union_match_narrowing<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AdjustKind, ExprId, MatchArm, MatchExhaustiveness, NarrowResult, PatId, TryWidenPlan,
+        Ty, TyCx, UnionError, UnionMatchArmInput, UnionPat, UnionTryError, UnionTy,
+        check_union_match_narrowing, check_union_try_operator, check_union_try_sites,
+    };
     use crate::infer::item_key;
     use blaze_ty::{List, Mutability, Region, UintTy};
 

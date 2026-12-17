@@ -825,7 +825,8 @@ pub fn suggest_from_pgo(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FnSpan, Heat, HotSite, PgoHints, enclosing_fn, function_runs, suggest_from_pgo};
+    use crate::Span;
 
     #[test]
     fn shortest_enclosing_function_with_input_order_ties() {

@@ -416,16 +416,16 @@ fn erased_closure_does_not_occupy_a_runtime_ordinal_or_capture_slot() {
     let root = b.block(&[ghost_let, keep], None);
     let body = BodyView { ghost_lets: &[ghost_let], ..b.view(owner, root) };
     let mut cx = InferCtx::new_in(alloc);
-    let checked = match check(&body, &fx, &mut cx, &Needs::new_in(alloc), alloc).expect("check") {
+    let checked = match crate::tests::success(check(&body, &fx, &mut cx, &Needs::new_in(alloc), alloc)) {
         Outcome::Done(c) => c,
         Outcome::Need(n) => panic!("unexpected needs {n:?}"),
     };
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
     assert_eq!(checked.closures.len(), 2);
     let projected = with alloc = alloc { project_exec(&body, &checked) };
-    let exec = projected.expect("project").expect("exec");
+    let exec = crate::tests::present(crate::tests::success(projected));
     assert_eq!(exec.expr(erased), None);
-    let runtime = exec.expr(live).expect("retained closure");
+    let runtime = crate::tests::present(exec.expr(live));
     let rows = exec.checked();
     assert_eq!(rows.closures.column::<0>(), &[runtime]);
     assert_eq!(rows.captures.column::<0>(), &[runtime]);
@@ -442,6 +442,6 @@ fn erased_closure_does_not_occupy_a_runtime_ordinal_or_capture_slot() {
     for fn_mode in [FnMode::Spec, FnMode::Proof] {
         let logical = BodyView { fn_mode, ..body };
         let projected = with alloc = alloc { project_exec(&logical, &checked) };
-        assert!(projected.expect("logical").is_none());
+        assert!(crate::tests::success(projected).is_none());
     }
 }

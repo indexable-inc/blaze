@@ -531,7 +531,7 @@ fn write_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ContentId, CrateInputs, DeferredReads, ItemKey, MacroInput, closure, macro_inputs};
 
     #[test]
     fn deferred_graph_and_radix_scratch_release_every_allocation_on_refusal() -> Result<(), blaze_own::testing::EveryFailure<()>> {

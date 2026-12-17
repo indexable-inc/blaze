@@ -80,6 +80,7 @@ fn unsizing_filter_defers_to_the_solver_past_its_budget() {
     use crate::fixture::{Bb, Fx};
     use crate::ids::ItemKey;
     use crate::machine::Plant;
+    use crate::tests::success;
     use crate::world::Reads;
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -88,13 +89,13 @@ fn unsizing_filter_defers_to_the_solver_past_its_budget() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = success(Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc));
     let wide = [m.common.u8_; crate::u32_to_usize(MAX_WALK) + 1];
-    let exact = m.mk_list(&wide[1..]).unwrap();
+    let exact = success(m.mk_list(&wide[1..]));
     assert_eq!(m.target_reaches_unsized(exact), Ok(false));
-    let over = m.mk_list(&wide).unwrap();
+    let over = success(m.mk_list(&wide));
     assert_eq!(m.target_reaches_unsized(over), Ok(true));
-    let nested = m.mk(TyView::Adt(ItemKey(43), exact)).unwrap();
-    let outer = m.mk_list(&[nested]).unwrap();
+    let nested = success(m.mk(TyView::Adt(ItemKey(43), exact)));
+    let outer = success(m.mk_list(&[nested]));
     assert_eq!(m.target_reaches_unsized(outer), Ok(true));
 }

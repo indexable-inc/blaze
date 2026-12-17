@@ -57,7 +57,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::Rule;
     use crate::rules::tests::{found, none, FILE};
 
     #[test]

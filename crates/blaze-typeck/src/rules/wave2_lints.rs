@@ -208,7 +208,12 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     pub(super) fn wave2_expr(&mut self, e: ExprId, expr: Expr, mask: u128) -> Result<(), Stop> {
-        use Rule::*;
+        use Rule::{
+            AsPtrCastMut, CastSliceDifferentSizes, CharIndicesAsByteIndices, FunctionItemReferences,
+            IfLetMutex, ImpossibleComparisons, InvertedSaturatingSub, IterNextLoop, NotUnsafePtrArgDeref,
+            RedundantComparisons, SingleRangeInVecInit, TrivialCasts, TrivialNumericCasts,
+            UnconditionalPanic, UnnecessaryStructInitialization, ZeroRepeatSideEffects,
+        };
         let body = self.machine.body;
         if enabled(mask, CharIndicesAsByteIndices) {
             if let Expr::Match { scrutinee, arms } = expr {
@@ -359,7 +364,10 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     pub(super) fn wave2_method(
         &mut self, e: ExprId, receiver: ExprId, callee: ItemKey, tag: MethodTag, mask: u128,
     ) -> Result<(), Stop> {
-        use Rule::*;
+        use Rule::{
+            ConstIsEmpty, InfiniteIter, IterOnEmptyCollections, IterOnSingleItems, ManualContains,
+            OptionZipNone, PanickingUnwrap, SearchIsSome, UninitVec, UnitReturnExpectingOrd, ZstOffset,
+        };
         let body = self.machine.body;
         let Expr::MethodCall { name, args, .. } = body.expr(e)? else { return Ok(()) };
         if enabled(mask, PanickingUnwrap) && self.option_method(receiver, name, callee)?
@@ -691,7 +699,10 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     fn wave2_call(&mut self, e: ExprId, callee: ExprId, args: List, mask: u128) -> Result<(), Stop> {
-        use Rule::*;
+        use Rule::{
+            DroppingCopyTypes, DroppingReferences, ForgettingCopyTypes, ForgettingReferences,
+            SizeOfInElementCount, UnsoundCollectionTransmute,
+        };
         let body = self.machine.body;
         if !matches!(self.view(callee), TyView::FnDef(..)) {
             return Ok(());

@@ -3725,7 +3725,7 @@ mod fingerprint_tests {
                 cache.begin_body_reuse(ItemKey(100));
             }
             cache.fill_trait(child, &mut reads)?;
-            let row = cache.traits.get(&child.0).expect("filled child");
+            let Some(row) = cache.traits.get(&child.0) else { panic!("filled child") };
             assert_eq!(row.flags.has(STraitFlags::DYN_COMPATIBLE), member.is_none());
             Ok((reads.digest(Question::TraitDef(child))?, row.digest))
         };
@@ -3778,7 +3778,7 @@ mod fingerprint_tests {
         let mut fresh_set: std::vec::Vec<(Question, u64)> = fresh_list
             .questions()
             .iter()
-            .map(|&q| (q, fresh_list.hash_of(&q).expect("recorded digest")))
+            .map(|&q| (q, crate::tests::present(fresh_list.hash_of(&q))))
             .collect();
         fresh_set.sort();
         fresh_set.dedup();
@@ -3802,7 +3802,7 @@ mod fingerprint_tests {
         assert!(cache.has(SQ::TraitDef(SDef(atomic_primitive.0))));
 
         cache.begin_body_reuse(ItemKey(101));
-        let row = cache.traits.get(&atomic_primitive.0).expect("cached trait");
+        let Some(row) = cache.traits.get(&atomic_primitive.0) else { panic!("cached trait") };
         cache.touch_row(&row.touched_gen, row.reads);
         let mut replayed_set: std::vec::Vec<(Question, u64)> = std::vec::Vec::new();
         cache.for_each_replayed_read(|q, d| replayed_set.push((q, d)));

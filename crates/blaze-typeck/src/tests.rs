@@ -28,6 +28,28 @@ use crate::toy::{FieldTy, ToyStruct, ToyWorld, struct_key};
 use crate::world::{HolePlant, Needs, Question};
 use crate::{Outcome, check_with};
 
+#[track_caller]
+pub(crate) fn success<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected success, got {error:?}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn failure<T: core::fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("expected failure, got {value:?}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn present<T>(value: Option<T>) -> T {
+    let Some(value) = value else { panic!("expected Some, got None") };
+    value
+}
+
 /// A body under construction: owned columns a `BodyView` borrows.
 struct BodyBuf {
     exprs: Vec<Expr, TestHeap>,

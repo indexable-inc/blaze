@@ -475,7 +475,7 @@ pub enum ClosureKind {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CheckError, ItemKey, Mutbl, Name, TyFlags, TyView, TypeCtx, VarKind};
     use crate::InferCtx;
 
     #[test]

@@ -182,13 +182,13 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[inline(always)]
 const fn window_short(bytes: &[u8]) -> u64 {
-    let mut w = 0u64;
+    let mut buf = [0u8; 8];
     let mut i = 0;
     while i < bytes.len() {
-        w |= (bytes[i] as u64) << (8 * i);
+        buf[i] = bytes[i];
         i += 1;
     }
-    w
+    u64::from_le_bytes(buf)
 }
 
 #[inline(always)]
@@ -235,9 +235,19 @@ const EMPTY_SLOT: u8 = u8::MAX;
 const SHORT_SLOTS_LEN: usize = 4096;
 const SHORT_SLOT_SHIFT: u32 = 64 - SHORT_SLOTS_LEN.trailing_zeros();
 
+// Both multiplier searches and slot tables run at compile time. The shifts
+// leave at most two bytes, so zero-extension preserves the entire index.
+const _: () = assert!(SHORT_SLOT_SHIFT >= 48 && LONG_SLOT_SHIFT >= 48);
+
+#[inline(always)]
+const fn slot_index(slot: u64) -> usize {
+    let [lo, hi, ..] = slot.to_le_bytes();
+    usize::from_le_bytes(crate::zero_extend([lo, hi]))
+}
+
 #[inline(always)]
 const fn short_slot(w0: u64, multiplier: u64) -> usize {
-    (w0.wrapping_mul(multiplier) >> SHORT_SLOT_SHIFT) as usize
+    slot_index(w0.wrapping_mul(multiplier) >> SHORT_SLOT_SHIFT)
 }
 
 static SHORT_W0: [u64; SHORT_COUNT] = {
@@ -332,7 +342,8 @@ const LONG_SLOT_SHIFT: u32 = 64 - LONG_SLOTS_LEN.trailing_zeros();
 
 #[inline(always)]
 const fn long_slot(w0: u64, w1: u64, len: usize, multiplier: u64) -> usize {
-    ((w0 ^ w1.rotate_left(13) ^ (len as u64)).wrapping_mul(multiplier) >> LONG_SLOT_SHIFT) as usize
+    let len = u64::from_le_bytes(crate::zero_extend(len.to_le_bytes()));
+    slot_index((w0 ^ w1.rotate_left(13) ^ len).wrapping_mul(multiplier) >> LONG_SLOT_SHIFT)
 }
 
 #[derive(Clone, Copy)]

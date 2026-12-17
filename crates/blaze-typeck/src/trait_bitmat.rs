@@ -358,7 +358,10 @@ impl TraitBitMatrix {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ImplPolarity, ItemKey, LangItem, ObligationFilter, PNode, Question, ResolveError, Shape,
+        TraitBitMatrix, idx,
+    };
     use blaze_own::Vec;
     use super::BitMatVerdict::{NeedFullSolver, ProvenUnconditional, ProvenUnsat};
     use crate::fixture::Fx;
@@ -410,7 +413,7 @@ mod tests {
                 let verdict = matrix.verdict(tr, &[node]);
                 match verdict {
                     ProvenUnconditional(i) => {
-                        let key = row.impl_key(i).unwrap();
+                        let Some(key) = row.impl_key(i) else { panic!("missing impl at ordinal {i}") };
                         assert_eq!(full, Ok(Some((key, List::EMPTY))));
                         assert_eq!(key, if node == PNode::Bool { plain_b } else { plain_unit });
                         assert!(crate::holds(&fx, tr, &[arg], &ground, alloc)?);
@@ -587,7 +590,7 @@ mod tests {
         assert!(matches!(TraitBitMatrix::compile(&fx, &[tr], &[PNode::Bool], alloc),
             Err(ResolveError::Missing(q)) if q == question));
         let mut ground = PortableTys::new_in(alloc);
-        let arg = ground.intern(PNode::Bool).unwrap();
+        let arg = crate::tests::success(ground.intern(PNode::Bool));
         assert_eq!(crate::select_impl(&fx, tr, &[arg], &mut ground, alloc), Err(ResolveError::Missing(question)));
     }
 }

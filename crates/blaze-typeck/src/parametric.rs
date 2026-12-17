@@ -306,10 +306,15 @@ pub fn infer_parametric_summary(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ParametricBodyEvidence::{Complete, Incomplete};
-    use ParametricBodyUse::{Call, Intrinsic};
-    use ParametricIntrinsic::{Layout, Nominal};
+    use super::{
+        LayoutIntrinsicKind, NominalIntrinsicKind, NominalOptOutMask, ParametricBitMask,
+        ParametricBodyEvidence::{Complete, Incomplete}, ParametricBodyUse::{Call, Intrinsic},
+        ParametricCalleeSummary, ParametricDecl, ParametricIntrinsic::{Layout, Nominal},
+        ParametricProof, ParametricVerdict, ParametricViolation, argument_params,
+        check_parametric_body, infer_parametric_summary, type_index,
+    };
+    use crate::tests::success;
+    use crate::{Name, PNode, Range};
 
     const SPAN: Range = Range { start: 15, end: 32 };
     const ALL: ParametricDecl = ParametricDecl {
@@ -339,7 +344,7 @@ mod tests {
         use LayoutIntrinsicKind::{AlignOf, AlignOfVal, MinAlignOf, NeedsDrop, SizeOf, SizeOfVal};
         for kind in [SizeOf, AlignOf, NeedsDrop, SizeOfVal, AlignOfVal, MinAlignOf] {
             let uses = [Intrinsic { intrinsic: Layout(kind), params: &[1], span: SPAN }];
-            let proof = check_parametric_body(ALL, Complete(&uses)).unwrap();
+            let proof = success(check_parametric_body(ALL, Complete(&uses)));
             assert_eq!(proof.layout.to_raw(), 2);
             assert_eq!(proof.parametric.to_raw(), 3);
             assert_eq!(proof.verdict(1), ParametricVerdict::LayoutDependent);
@@ -356,11 +361,11 @@ mod tests {
         let subset = ParametricDecl { required: ParametricBitMask(2), ..ALL };
         let map = ParametricDecl { nominal: NominalOptOutMask(1), ..ALL };
         for decl in [subset, map] {
-            let proof = check_parametric_body(decl, Complete(&uses)).unwrap();
+            let proof = success(check_parametric_body(decl, Complete(&uses)));
             assert_eq!(proof.parametric.to_raw(), 2);
         }
-        assert_eq!(check_parametric_body(map, Complete(&[])).unwrap().parametric.to_raw(), 2);
-        assert_eq!(check_parametric_body(subset, Complete(&[])).unwrap().parametric.to_raw(), 3);
+        assert_eq!(success(check_parametric_body(map, Complete(&[]))).parametric.to_raw(), 2);
+        assert_eq!(success(check_parametric_body(subset, Complete(&[]))).parametric.to_raw(), 3);
     }
 
     #[test]
@@ -382,20 +387,20 @@ mod tests {
     fn nested_argument_checks_the_callee_slot_and_propagates_layout() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = crate::PortableTys::new_in(alloc);
-        let k = tys.intern(PNode::Param(0)).unwrap();
-        let v = tys.intern(PNode::Param(2)).unwrap();
-        let slice = tys.intern(PNode::Slice(v)).unwrap();
-        let fields = tys.intern_list(&[k, slice, slice]).unwrap();
-        let arg = tys.intern(PNode::Tuple(fields)).unwrap();
+        let k = success(tys.intern(PNode::Param(0)));
+        let v = success(tys.intern(PNode::Param(2)));
+        let slice = success(tys.intern(PNode::Slice(v)));
+        let fields = success(tys.intern_list(&[k, slice, slice]));
+        let arg = success(tys.intern(PNode::Tuple(fields)));
         let consts = [(1, k)];
         assert_eq!(type_index(1, &consts), None);
         assert_eq!(type_index(2, &consts), Some(1));
-        let params = argument_params(tys.view(), arg, &consts, alloc).unwrap();
+        let params = success(argument_params(tys.view(), arg, &consts, alloc));
         assert_eq!(params.len(), 2);
         let name = Name::of("observe");
         let callee = ParametricCalleeSummary::from_head(name, ParametricBitMask(4));
         let call = |callee_param_index| Call { callee, callee_param_index, params: &params, span: SPAN };
-        let proof = check_parametric_body(ALL, Complete(&[call(2)])).unwrap();
+        let proof = success(check_parametric_body(ALL, Complete(&[call(2)])));
         assert_eq!(proof.layout.to_raw(), 3);
         assert_eq!(proof.parametric.to_raw(), 3);
         let subset = ParametricDecl { required: ParametricBitMask(1), ..ALL };
