@@ -73,11 +73,10 @@ impl CoroutineTable {
         let function = program.function(i);
         let Some((body, _)) = function.body else { return 0 };
         let view = body.view(program.body_types(i));
-        if view.fn_mode != blaze_typeck::FnMode::Exec {
+        let Some(exec) = blaze_typeck::CheckedExecBody::from_published(&view, done) else {
+            // Only a projected executable body can supply coroutine facts.
             return 0;
-        }
-        let exec = blaze_typeck::CheckedExecBody::from_published(&view, done)
-            .expect("the front end publishes only projected executable bodies");
+        };
         let sig = program.sig(i);
         let generics = sig.parent_count + sig.own_count;
         let mut added = 0;
@@ -95,7 +94,7 @@ impl CoroutineTable {
     /// its facts were refused.
     pub(crate) fn get(&self, owner: ItemKey, ordinal: u32) -> Option<CoroutineFacts<'_>> {
         let at = self.rows.binary_search_by_key(&(owner, ordinal), |r| (r.0, r.1)).ok()?;
-        let (env, output) = *self.rows[at].2.as_ref().ok()?;
+        let (env, output) = *self.rows.get(at)?.2.as_ref().ok()?;
         Some(CoroutineFacts { types: self.tys.view(), env, output })
     }
 
@@ -106,8 +105,8 @@ impl CoroutineTable {
 }
 
 struct StatesInner {
-    /// Each state made: its instance (its arguments are `args[start..start + len]`) and shape.
-    made: Vec<(ItemKey, u32, u32, u32, StateShape), Alloc<'static>>,
+    /// Each state made: its instance, argument range (start, end), and shape.
+    made: Vec<(ItemKey, u32, usize, usize, StateShape), Alloc<'static>>,
     args: Vec<PTy, Alloc<'static>>,
 }
 
@@ -115,7 +114,7 @@ impl StatesInner {
     fn find(&self, owner: ItemKey, ordinal: u32, args: &[PTy]) -> Option<StateShape> {
         self.made
             .iter()
-            .find(|m| m.0 == owner && m.1 == ordinal && self.args.get(m.2 as usize..(m.2 + m.3) as usize) == Some(args))
+            .find(|m| m.0 == owner && m.1 == ordinal && self.args.get(m.2..m.3) == Some(args))
             .map(|m| m.4)
     }
 
@@ -125,10 +124,7 @@ impl StatesInner {
             .find(|m| {
                 m.0 == owner
                     && m.1 == ordinal
-                    && usize::try_from(m.2)
-                        .ok()
-                        .zip(usize::try_from(m.2.saturating_add(m.3)).ok())
-                        .and_then(|(s, e)| self.args.get(s..e))
+                    && self.args.get(m.2..m.3)
                         .is_some_and(|stored| {
                             stored.len() == args.len() && args.iter().zip(stored.iter()).all(|(&a, &b)| pty_eq_across(arg_tys, a, own_tys, b))
                         })
@@ -140,9 +136,8 @@ impl StatesInner {
 /// Structural equality of two portable types residing in different `PTys` tables (bounded,
 /// zero-allocation, used when matching constant-evaluation types against the build's ground table).
 pub(crate) fn pty_eq_across(ta: PTys<'_>, a: PTy, tb: PTys<'_>, b: PTy) -> bool {
-    let mut stack = [(PTy(0), PTy(0)); 256];
+    let mut stack = [(a, b); 256];
     let mut sp = 1usize;
-    stack[0] = (a, b);
     let mut steps = 0u32;
     while sp > 0 {
         steps += 1;
@@ -261,7 +256,17 @@ pub(crate) fn pty_eq_across(ta: PTys<'_>, a: PTy, tb: PTys<'_>, b: PTy) -> bool 
                     return false;
                 }
             }
-            _ => return false,
+            (
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_),
+                _,
+            ) => return false,
         }
     }
     true
@@ -305,10 +310,10 @@ impl States {
         if s.find(owner, ordinal, args).is_some() {
             return;
         }
-        // Both counts fit: a ground table holds at most `u32::MAX` types.
-        let (start, len) = (s.args.len() as u32, args.len() as u32);
+        let start = s.args.len();
         s.args.extend_from_slice(args);
-        s.made.push((owner, ordinal, start, len, shape));
+        let end = s.args.len();
+        s.made.push((owner, ordinal, start, end, shape));
     }
 
     /// Forgets the state recorded for that instance: the lay that recorded it stopped before
@@ -317,7 +322,7 @@ impl States {
     pub(crate) fn forget(&self, owner: ItemKey, ordinal: u32, args: &[PTy]) {
         let mut s = self.inner.borrow_mut();
         let StatesInner { made, args: all } = &mut *s;
-        made.retain(|m| !(m.0 == owner && m.1 == ordinal && all.get(m.2 as usize..(m.2 + m.3) as usize) == Some(args)));
+        made.retain(|m| !(m.0 == owner && m.1 == ordinal && all.get(m.2..m.3) == Some(args)));
     }
 }
 

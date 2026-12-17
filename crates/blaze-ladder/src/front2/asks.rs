@@ -172,7 +172,9 @@ impl Store<'_> {
     /// An impl or inherent question answered on the spot under `Once` (check.rs
     /// `trait_question` / `inherent_question` filed its answer row): one fact made.
     pub(super) fn answered(&self, fact: Fact) {
-        self.asked.borrow_mut().made[fact.index()] += 1;
+        if let Some(count) = self.asked.borrow_mut().made.get_mut(fact.index()) {
+            *count = count.saturating_add(1);
+        }
     }
 }
 
@@ -204,15 +206,17 @@ pub fn need_of_question(q: tc::Question) -> Need {
     let fact = super::tables::cost::fact_of_kind(tc::question_kind(q));
     let mut h = blaze_ids::Hasher::new(QUESTION_DOMAIN);
     // `Feed` never fails and a derived `Debug` fails only when its writer does.
-    if write!(Feed(&mut h), "{q:?}").is_err() {
-        unreachable!("a hasher's `fmt::Write` refused a question's text");
-    }
+    let _ = write!(Feed(&mut h), "{q:?}");
     let subject = h.finish();
     let detail = match q {
         Question::ImplsOf(..) => {
             let mut d = [0u8; 16];
-            d.copy_from_slice(&subject.0[..16]);
-            d[0] |= 1;
+            for (dst, src) in d.iter_mut().zip(subject.0.iter()) {
+                *dst = *src;
+            }
+            if let Some(first) = d.first_mut() {
+                *first |= 1;
+            }
             Detail(d)
         }
         Question::FnSig(_) | Question::Predicates(_) | Question::Adt(_) | Question::ImplHeader(_)
@@ -261,7 +265,7 @@ pub fn ask_seed<'n>(store: &Store<'n>, keys: &Keys, seeds: &dyn HeadSeed<'n>, wa
     let counts: Counts = *asker.counts();
     store.asked.borrow_mut().add(&counts);
     let out = match got {
-        Ok(Asked::Ready(Given::Made(_))) if counts.made[need.fact.index()] > 0 => match plant {
+        Ok(Asked::Ready(Given::Made(_))) if counts.made.get(need.fact.index()).is_some_and(|&count| count > 0) => match plant {
             AsksPlant::Clean => Ok(Imported::Made),
             AsksPlant::RefuseMade => Err(AskRefused { need, why: "PLANTED (AsksPlant::RefuseMade): a made head answered as refused" }),
         },

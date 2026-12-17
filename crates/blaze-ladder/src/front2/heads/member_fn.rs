@@ -106,10 +106,7 @@ pub(super) fn takes_self(v: &ZirBodyView<'_>) -> Result<bool, Why> {
 pub fn member_fn_want<'n, S: NamesSource<'n>>(names: S, keys: &Keys, key: ItemKey) -> Option<Want> {
     let Some(Origin::Member { container, kind: MemberKind::Fn, .. }) = keys.origin(key) else { return None };
     let lib = keys.library_in(names, *container)?;
-    match names.detail_of(lib) {
-        Some(ItemDetail::Impl) => Some(Want::MemberFn(lib, key)),
-        _ => None,
-    }
+    matches!(names.detail_of(lib), Some(ItemDetail::Impl)).then_some(Want::MemberFn(lib, key))
 }
 
 /// The want that makes the head of the member `key` (a fn or a constant of a trait or an impl)
@@ -121,11 +118,12 @@ pub fn member_fn_want<'n, S: NamesSource<'n>>(names: S, keys: &Keys, key: ItemKe
 pub fn member_head_want<'n, S: NamesSource<'n>>(names: S, keys: &Keys, key: ItemKey) -> Option<Want> {
     let Some(Origin::Member { container, kind, .. }) = keys.origin(key) else { return None };
     let lib = keys.library_in(names, *container)?;
-    match (names.detail_of(lib)?, kind) {
-        (ItemDetail::Impl, MemberKind::Fn) => Some(Want::MemberFn(lib, key)),
-        (ItemDetail::Impl, MemberKind::Const) => Some(Want::Impl(lib)),
-        (ItemDetail::Trait, MemberKind::Fn | MemberKind::Const) => Some(Want::Members(lib)),
-        _ => None,
+    let detail = names.detail_of(lib)?;
+    match kind {
+        MemberKind::Fn | MemberKind::Const if matches!(detail, ItemDetail::Trait) => Some(Want::Members(lib)),
+        MemberKind::Fn => matches!(detail, ItemDetail::Impl).then_some(Want::MemberFn(lib, key)),
+        MemberKind::Const => matches!(detail, ItemDetail::Impl).then_some(Want::Impl(lib)),
+        MemberKind::Type | MemberKind::Ctor | MemberKind::Anon => None,
     }
 }
 
@@ -136,9 +134,12 @@ impl<'n> Store<'n> {
     pub(super) fn member_fn<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, impl_: LibKey, fn_: ItemKey, lowered: &mut Option<FrameLowering<'n>>) -> Result<(), Why> {
         let whole = Range::new(0, 0);
         let ck = checker_of(impl_);
-        let name: &str = match keys.origin(fn_) {
+        let origin = keys.origin(fn_);
+        let name: &str = match origin {
             Some(Origin::Member { container, kind: MemberKind::Fn, name }) if *container == ck => name,
-            other => return Err(Why::Program(format!("member fn {fn_:?} is filed as {other:?}, not as a fn of impl {ck:?}").into_boxed_str(), whole)),
+            Some(Origin::Item(_) | Origin::Member { .. }) | None => {
+                return Err(Why::Program(format!("member fn {fn_:?} is filed as {origin:?}, not as a fn of impl {ck:?}").into_boxed_str(), whole));
+            }
         };
         let alloc = self.tys.alloc();
         let ms = with alloc = alloc { members(names, impl_) }
@@ -165,7 +166,7 @@ impl<'n> Store<'n> {
             if let Some(delegate_expr) = blaze_zir::impl_delegate_expr(header, edition) {
                 let trait_lib = match self.member_frames.get(&ck).map(|f| f.self_) {
                     Some(SelfTy::Ty(_, Some((tlib, _)))) => Some(tlib),
-                    _ => None,
+                    Some(SelfTy::None | SelfTy::Trait(_) | SelfTy::Ty(_, None)) | None => None,
                 };
                 if let Some(trait_lib) = trait_lib {
                     let trait_ms = with alloc = alloc { members(names, trait_lib) }
@@ -180,7 +181,7 @@ impl<'n> Store<'n> {
                         }?;
                         let synth_text = match lowered.as_ref() {
                             Some(frame) if frame.scope == impl_ && frame.text == synth_buf.0.as_str() => frame.text,
-                            _ => self.locals.keep_text(synth_buf.0.as_str()),
+                            Some(_) | None => self.locals.keep_text(synth_buf.0.as_str()),
                         };
                         let synth_member = Member {
                             lib: impl_,
@@ -234,16 +235,16 @@ impl<'n> Store<'n> {
 fn push_usize(out: &mut cap::String, mut n: usize) using alloc: Alloc<'_> {
     let mut buf = [0u8; 20];
     let mut pos = buf.len();
-    loop {
+    for digit in buf.iter_mut().rev() {
         pos -= 1;
-        buf[pos] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        *digit = b'0' + u8::try_from(n % 10).unwrap_or(0);
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
-        out.push_str(s);
+    for &digit in buf.iter().skip(pos) {
+        out.push(char::from(digit));
     }
 }
 
@@ -271,16 +272,15 @@ using alloc: Alloc<'a>
     // The colon scan counts all brackets together (even the '>' of an arrow),
     // independently of the top-level comma scan. Keep '::' in unnamed 2015 types.
     fn type_start(text: &str, t: Tok, depth: &mut usize) -> Option<usize> {
-        match t.kind {
-            L_PAREN | L_BRACK | L_CURLY | L_ANGLE => *depth += 1,
-            R_PAREN | R_BRACK | R_CURLY | R_ANGLE => *depth = (*depth).saturating_sub(1),
-            COLON if *depth == 0
-                && text.as_bytes().get(t.end) != Some(&b':')
-                && t.start.checked_sub(1).and_then(|i| text.as_bytes().get(i)) != Some(&b':') =>
-            {
-                return Some(t.end);
-            }
-            _ => {}
+        if matches!(t.kind, L_PAREN | L_BRACK | L_CURLY | L_ANGLE) {
+            *depth += 1;
+        } else if matches!(t.kind, R_PAREN | R_BRACK | R_CURLY | R_ANGLE) {
+            *depth = (*depth).saturating_sub(1);
+        } else if t.kind == COLON && *depth == 0
+            && text.as_bytes().get(t.end) != Some(&b':')
+            && t.start.checked_sub(1).and_then(|i| text.as_bytes().get(i)) != Some(&b':')
+        {
+            return Some(t.end);
         }
         None
     }
@@ -310,7 +310,7 @@ using alloc: Alloc<'a>
     if lexed.errors().next().is_some() {
         return Err(Why::Program(format!("delegated trait method `{method_name}` failed to lex").into_boxed_str(), whole));
     }
-    let mut toks = guard(cap::Vec::with_capacity(lexed.len()), alloc);
+    let mut toks = guard(cap::Vec::with_capacity(lexed.len().min(1024)), alloc);
     let mut offset = 0usize;
     for i in 0..lexed.len() {
         let start = offset;
@@ -321,6 +321,10 @@ using alloc: Alloc<'a>
         }
     }
     let word = |t: Tok| trait_fn_text.get(t.start..t.end).unwrap_or("");
+    let is_arrow = |i: usize, t: Tok| {
+        i.checked_sub(1).and_then(|j| toks.0.get(j))
+            .is_some_and(|prev| prev.kind == MINUS && prev.end == t.start)
+    };
 
     // Locate the `fn` keyword at bracket depth 0 (skipping outer attributes `#[...]`).
     let mut depth = 0usize;
@@ -329,20 +333,17 @@ using alloc: Alloc<'a>
     let mut is_async = false;
     for (i, &t) in toks.0.iter().enumerate() {
         if depth == 0 {
-            match t.kind {
-                UNSAFE_KW => is_unsafe = true,
-                ASYNC_KW => is_async = true,
-                FN_KW => {
-                    fn_idx = Some(i);
-                    break;
-                }
-                _ => {}
+            is_unsafe |= t.kind == UNSAFE_KW;
+            is_async |= t.kind == ASYNC_KW;
+            if t.kind == FN_KW {
+                fn_idx = Some(i);
+                break;
             }
         }
-        match t.kind {
-            L_PAREN | L_BRACK | L_CURLY => depth += 1,
-            R_PAREN | R_BRACK | R_CURLY => depth = depth.saturating_sub(1),
-            _ => {}
+        if matches!(t.kind, L_PAREN | L_BRACK | L_CURLY) {
+            depth += 1;
+        } else if matches!(t.kind, R_PAREN | R_BRACK | R_CURLY) {
+            depth = depth.saturating_sub(1);
         }
     }
     let Some(fn_idx) = fn_idx else {
@@ -358,75 +359,62 @@ using alloc: Alloc<'a>
         let mut paren_depth = 0usize;
         let mut expect_param = true;
         let mut i = at;
-        while i < toks.0.len() {
-            let t = toks.0[i];
-            match t.kind {
-                L_ANGLE => {
-                    angle_depth += 1;
-                    if angle_depth == 1 {
-                        expect_param = true;
-                    }
-                }
-                R_ANGLE => {
-                    let is_arrow = i > 0
-                        && toks.0[i - 1].kind == MINUS
-                        && toks.0[i - 1].end == t.start;
-                    if !is_arrow {
-                        angle_depth = angle_depth.saturating_sub(1);
-                        if angle_depth == 0 {
-                            at = i + 1;
-                            break;
-                        }
-                    }
-                }
-                L_PAREN | L_BRACK | L_CURLY => paren_depth += 1,
-                R_PAREN | R_BRACK | R_CURLY => paren_depth = paren_depth.saturating_sub(1),
-                COMMA if angle_depth == 1 && paren_depth == 0 => {
+        while let Some(&t) = toks.0.get(i) {
+            if t.kind == L_ANGLE {
+                angle_depth += 1;
+                if angle_depth == 1 {
                     expect_param = true;
                 }
-                LIFETIME_IDENT if angle_depth == 1 && paren_depth == 0 && expect_param => {
-                    expect_param = false;
+            } else if t.kind == R_ANGLE && !is_arrow(i, t) {
+                angle_depth = angle_depth.saturating_sub(1);
+                if angle_depth == 0 {
+                    at = i + 1;
+                    break;
                 }
-                CONST_KW if angle_depth == 1 && paren_depth == 0 && expect_param => {
-                    if let Some(&nt) = toks.0.get(i + 1) {
-                        if nt.kind == IDENT {
-                            generic_args.0.push(word(nt));
-                            i += 1;
+            } else if matches!(t.kind, L_PAREN | L_BRACK | L_CURLY) {
+                paren_depth += 1;
+            } else if matches!(t.kind, R_PAREN | R_BRACK | R_CURLY) {
+                paren_depth = paren_depth.saturating_sub(1);
+            } else if angle_depth == 1 && paren_depth == 0 {
+                if t.kind == COMMA {
+                    expect_param = true;
+                } else if expect_param && matches!(t.kind, LIFETIME_IDENT | CONST_KW | IDENT) {
+                    if t.kind == IDENT {
+                        generic_args.0.push(word(t));
+                    } else if t.kind == CONST_KW {
+                        if let Some(&nt) = toks.0.get(i + 1) {
+                            if nt.kind == IDENT {
+                                generic_args.0.push(word(nt));
+                                i += 1;
+                            }
                         }
                     }
                     expect_param = false;
                 }
-                IDENT if angle_depth == 1 && paren_depth == 0 && expect_param => {
-                    generic_args.0.push(word(t));
-                    expect_param = false;
-                }
-                _ => {}
             }
             i += 1;
         }
     }
 
     // Locate parameter list `(...)`.
-    if !toks.0.get(at).is_some_and(|t| t.kind == L_PAREN) {
+    let Some(lparen) = toks.0.get(at).filter(|t| t.kind == L_PAREN) else {
         return Err(Why::Program(format!("delegated trait method `{method_name}` has no parameter list").into_boxed_str(), whole));
-    }
+    };
     let lparen_idx = at;
     let mut p_depth = 0usize;
     let mut rparen_idx = None;
     for (i, &t) in toks.0.iter().enumerate().skip(lparen_idx) {
-        match t.kind {
-            L_PAREN => p_depth += 1,
-            R_PAREN => {
-                p_depth = p_depth.saturating_sub(1);
-                if p_depth == 0 {
-                    rparen_idx = Some(i);
-                    break;
-                }
+        if t.kind == L_PAREN {
+            p_depth += 1;
+        } else if t.kind == R_PAREN {
+            p_depth = p_depth.saturating_sub(1);
+            if p_depth == 0 {
+                rparen_idx = Some((i, t));
+                break;
             }
-            _ => {}
         }
     }
-    let Some(rparen_idx) = rparen_idx else {
+    let Some((rparen_idx, rparen)) = rparen_idx else {
         return Err(Why::Program(format!("delegated trait method `{method_name}` has unclosed `(`").into_boxed_str(), whole));
     };
 
@@ -438,13 +426,16 @@ using alloc: Alloc<'a>
         let mut ang_depth = 0usize;
         let mut colon_depth = 0usize;
         let mut ty_start = None;
-        for i in lparen_idx + 1..=rparen_idx {
+        for (i, &t) in toks.0.iter().enumerate().take(rparen_idx + 1).skip(lparen_idx + 1) {
             let at_end = i == rparen_idx;
-            let is_comma = !at_end && br_depth == 0 && ang_depth == 0 && toks.0[i].kind == COMMA;
+            let is_comma = !at_end && br_depth == 0 && ang_depth == 0 && t.kind == COMMA;
             if at_end || is_comma {
                 if p_start < i {
-                    let s = toks.0[p_start].start;
-                    let e = toks.0[i - 1].end;
+                    let (Some(first), Some(last)) = (toks.0.get(p_start), toks.0.get(i - 1)) else {
+                        return Err(Why::Program(format!("delegated trait method `{method_name}` has an invalid parameter span").into_boxed_str(), whole));
+                    };
+                    let s = first.start;
+                    let e = last.end;
                     if let Some(slice) = trait_fn_text.get(s..e) {
                         let trimmed = slice.trim();
                         if !trimmed.is_empty() {
@@ -464,21 +455,17 @@ using alloc: Alloc<'a>
                 ty_start = None;
                 continue;
             }
-            let t = toks.0[i];
             if !param_spans.0.is_empty() && ty_start.is_none() {
                 ty_start = type_start(trait_fn_text, t, &mut colon_depth);
             }
-            match t.kind {
-                L_PAREN | L_BRACK | L_CURLY => br_depth += 1,
-                R_PAREN | R_BRACK | R_CURLY => br_depth = br_depth.saturating_sub(1),
-                L_ANGLE if br_depth == 0 => ang_depth += 1,
-                R_ANGLE if br_depth == 0 => {
-                    let is_arrow = i > 0 && toks.0[i - 1].kind == MINUS && toks.0[i - 1].end == t.start;
-                    if !is_arrow {
-                        ang_depth = ang_depth.saturating_sub(1);
-                    }
-                }
-                _ => {}
+            if matches!(t.kind, L_PAREN | L_BRACK | L_CURLY) {
+                br_depth += 1;
+            } else if matches!(t.kind, R_PAREN | R_BRACK | R_CURLY) {
+                br_depth = br_depth.saturating_sub(1);
+            } else if br_depth == 0 && t.kind == L_ANGLE {
+                ang_depth += 1;
+            } else if br_depth == 0 && t.kind == R_ANGLE && !is_arrow(i, t) {
+                ang_depth = ang_depth.saturating_sub(1);
             }
         }
     }
@@ -490,18 +477,15 @@ using alloc: Alloc<'a>
     let mut sig_end_byte = trait_fn_text.len();
     let mut tail_depth = 0usize;
     let mut skip_brace_depth: Option<usize> = None;
-    for i in rparen_idx + 1..toks.0.len() {
-        let t = toks.0[i];
+    for (i, &t) in toks.0.iter().enumerate().skip(rparen_idx + 1) {
         if let Some(target_d) = skip_brace_depth {
-            match t.kind {
-                L_CURLY | L_PAREN | L_BRACK => tail_depth += 1,
-                R_CURLY | R_PAREN | R_BRACK => {
-                    tail_depth = tail_depth.saturating_sub(1);
-                    if tail_depth == target_d {
-                        skip_brace_depth = None;
-                    }
+            if matches!(t.kind, L_CURLY | L_PAREN | L_BRACK) {
+                tail_depth += 1;
+            } else if matches!(t.kind, R_CURLY | R_PAREN | R_BRACK) {
+                tail_depth = tail_depth.saturating_sub(1);
+                if tail_depth == target_d {
+                    skip_brace_depth = None;
                 }
-                _ => {}
             }
             continue;
         }
@@ -512,8 +496,9 @@ using alloc: Alloc<'a>
             }
             if t.kind == L_CURLY {
                 let is_using_or_const = i > rparen_idx + 1
-                    && (toks.0[i - 1].kind == CONST_KW
-                        || (toks.0[i - 1].kind == IDENT && word(toks.0[i - 1]) == "using"));
+                    && toks.0.get(i - 1).is_some_and(|&prev| {
+                        prev.kind == CONST_KW || (prev.kind == IDENT && word(prev) == "using")
+                    });
                 if is_using_or_const {
                     skip_brace_depth = Some(tail_depth);
                     tail_depth += 1;
@@ -523,18 +508,23 @@ using alloc: Alloc<'a>
                 break;
             }
         }
-        match t.kind {
-            L_PAREN | L_BRACK | L_CURLY => tail_depth += 1,
-            R_PAREN | R_BRACK | R_CURLY => tail_depth = tail_depth.saturating_sub(1),
-            _ => {}
+        if matches!(t.kind, L_PAREN | L_BRACK | L_CURLY) {
+            tail_depth += 1;
+        } else if matches!(t.kind, R_PAREN | R_BRACK | R_CURLY) {
+            tail_depth = tail_depth.saturating_sub(1);
         }
     }
 
+    let prefix = trait_fn_text.get(..lparen.end).ok_or_else(|| {
+        Why::Program(format!("delegated trait method `{method_name}` has an invalid prefix span").into_boxed_str(), whole)
+    })?;
+    let suffix = trait_fn_text.get(rparen.start..sig_end_byte).ok_or_else(|| {
+        Why::Program(format!("delegated trait method `{method_name}` has an invalid suffix span").into_boxed_str(), whole)
+    })?.trim_end();
     let mut out = guard(
-        cap::String::with_capacity(trait_fn_text.len() + delegate_expr.len() + 64),
+        cap::String::with_capacity(trait_fn_text.len().saturating_add(delegate_expr.len()).saturating_add(64).min(4096)),
         alloc,
     );
-    let prefix = trait_fn_text.get(..toks.0[lparen_idx].end).unwrap_or("");
     out.0.push_str(prefix);
     out.0.push_str(self_param);
     let arg_count = param_spans.0.len().saturating_sub(1);
@@ -544,7 +534,6 @@ using alloc: Alloc<'a>
         out.0.push_str(": ");
         out.0.push_str(ty_slice);
     }
-    let suffix = trait_fn_text.get(toks.0[rparen_idx].start..sig_end_byte).unwrap_or(")").trim_end();
     out.0.push_str(suffix);
     out.0.push_str(" { ");
     if is_unsafe {

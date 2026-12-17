@@ -162,7 +162,7 @@ pub fn syntax_name(kind: SyntaxKind) -> Option<&'static str> {
         NAME | NAME_REF => "a name",
         NEVER_TYPE => "the never type `!`",
         NOT_NULL => "a `!null` pattern type",
-        OFFSET_OF_EXPR => "`offset_of!`",
+        OFFSET_OF_EXPR => "the `offset_of` macro",
         OR_PAT => "an or-pattern `a | b`",
         PARAM => "a parameter",
         PARAM_LIST => "a parameter list",
@@ -238,6 +238,26 @@ pub fn syntax_name(kind: SyntaxKind) -> Option<&'static str> {
         SPEC_CLAUSE => "a specification clause (`requires`, `ensures`)",
         UNION_TYPE => "an error union type",
         RECORD_TYPE => "a record type",
-        _ => return None,
+        TOMBSTONE | EOF | DOLLAR | SEMICOLON | COMMA | L_PAREN | R_PAREN | L_CURLY | R_CURLY | L_BRACK | R_BRACK
+        | L_ANGLE | R_ANGLE | AT | POUND | TILDE | QUESTION | AMP | PIPE | PLUS | STAR | SLASH | CARET | PERCENT
+        | UNDERSCORE | DOT | DOT2 | DOT3 | DOT2EQ | COLON | COLON2 | EQ | EQ2 | FAT_ARROW | BANG | NEQ | MINUS
+        | THIN_ARROW | LTEQ | GTEQ | PLUSEQ | MINUSEQ | PIPEEQ | AMPEQ | CARETEQ | SLASHEQ | STAREQ | PERCENTEQ
+        | AMP2 | PIPE2 | SHL | SHR | SHLEQ | SHREQ | SELF_TYPE_KW | ABSTRACT_KW | AS_KW | BECOME_KW | BOX_KW
+        | BREAK_KW | CONST_KW | CONTINUE_KW | CRATE_KW | DO_KW | ELSE_KW | ENUM_KW | EXTERN_KW | FALSE_KW
+        | FINAL_KW | FN_KW | FOR_KW | IF_KW | IMPL_KW | IN_KW | LET_KW | LOOP_KW | MACRO_KW | MATCH_KW | MOD_KW
+        | MOVE_KW | MUT_KW | OVERRIDE_KW | PRIV_KW | PUB_KW | REF_KW | RETURN_KW | SELF_KW | STATIC_KW
+        | STRUCT_KW | SUPER_KW | TRAIT_KW | TRUE_KW | TYPE_KW | TYPEOF_KW | UNSAFE_KW | UNSIZED_KW | USE_KW
+        | VIRTUAL_KW | WHERE_KW | WHILE_KW | YIELD_KW | ASM_KW | ASYNC_KW | ATT_SYNTAX_KW | AUTO_KW | AWAIT_KW
+        | BIKESHED_KW | BUILTIN_KW | CFG_ATTR_KW | CFG_KW | CLOBBER_ABI_KW | DEFAULT_KW | DEREF_KW | DYN_KW
+        | FORMAT_ARGS_KW | GEN_KW | GLOBAL_ASM_KW | INCLUDE_BYTES_KW | INLATEOUT_KW | INOUT_KW | IS_KW | LABEL_KW
+        | LATEOUT_KW | MACRO_RULES_KW | MAY_UNWIND_KW | NAKED_ASM_KW | NOMEM_KW | NORETURN_KW | NOSTACK_KW
+        | NULL_KW | OFFSET_OF_KW | OPTIONS_KW | OUT_KW | PATTERN_TYPE_KW | PIN_KW | PRESERVES_FLAGS_KW | PURE_KW
+        | RAW_KW | READONLY_KW | SAFE_KW | SYM_KW | TRY_KW | UNION_KW | YEET_KW | BYTE | BYTE_STRING | CHAR
+        | C_STRING | FLOAT_NUMBER | INT_NUMBER | STRING | COMMENT | ERROR | FRONTMATTER | IDENT
+        | INNER_DOC_COMMENT | LIFETIME_IDENT | NEWLINE | OUTER_DOC_COMMENT | SHEBANG | WHITESPACE
+        | UNWRAP_BINDER_KW | WRAP_BINDER_KW | DECREASES_KW | ENSURES_KW | INVARIANT_KW | RECOMMENDS_KW
+        | REQUIRES_KW | UNIQ_KW | LAZY_BODY | INLINE_KW | DEFER_KW | USING_KW | WITH_KW | REGION_KW | COMPTIME_KW
+        | MACHINE_KW | STATE_KW | ON_KW | REGEX_STRING | REGEX_PAT | QUESTION_COLON | PIPE_GT | BY_KW
+        | ERRDEFER_KW | F_STRING | SPEC_KW | PROOF_KW | GHOST_KW | __LAST => return None,
     })
 }

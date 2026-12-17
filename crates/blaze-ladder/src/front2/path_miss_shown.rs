@@ -58,9 +58,9 @@ pub(super) fn path_miss_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, sp
 /// a call's callee (`crate::a::f(1)`), else `value` (rustc's E0425 words: "cannot find function
 /// `f` in module `a`", "cannot find value `x` in this scope").
 pub(super) fn kind_at(v: &tc::BodyView<'_>, at: tc::Range) -> &'static str {
-    let callee = v.exprs.iter().any(|e| match e {
-        tc::Expr::Call { callee, .. } => v.expr_ranges.get(callee.ix()).is_some_and(|r| r.start <= at.start && at.end <= r.end),
-        _ => false,
+    let callee = v.exprs.iter().any(|e| {
+        let tc::Expr::Call { callee, .. } = e else { return false };
+        v.expr_ranges.get(callee.ix()).is_some_and(|r| r.start <= at.start && at.end <= r.end)
     });
     if callee { "function" } else { "value" }
 }

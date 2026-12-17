@@ -273,8 +273,8 @@ impl<'n> Rows<'n> {
         }
     }
 
-    fn str(&self, s: Span) -> &str {
-        &self.text[s.at as usize..s.end as usize]
+    fn str(&self, s: Span) -> Option<&str> {
+        self.text.as_str().get(s.at as usize..s.end as usize)
     }
 }
 

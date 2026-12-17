@@ -126,10 +126,10 @@ pub fn extract_pattern(
     for clause in clauses {
         if let tc::PClause::Trait { trait_, args: cargs } = *clause {
             if trait_ == drop_with_tr {
-                if let Ok(list) = store_tys.list(cargs) {
-                    if list.len() >= 2 && ptys_equal(store_tys, list[1], store_tys, ctx_ty, 0) {
-                        if count < delegates.len() {
-                            delegates[count] = Some(list[0]);
+                if let Ok(&[inner, context, ..]) = store_tys.list(cargs) {
+                    if ptys_equal(store_tys, context, store_tys, ctx_ty, 0) {
+                        if let Some(slot) = delegates.get_mut(count) {
+                            *slot = Some(inner);
                             count += 1;
                         }
                     }
@@ -149,16 +149,24 @@ pub fn shape_of(tys: tc::PTys<'_>, ty: tc::PTy) -> Option<tc::Shape> {
         tc::PNode::Slice(_) => Some(tc::Shape::Slice),
         tc::PNode::Ref(m, _) => Some(tc::Shape::Ref(m)),
         tc::PNode::Ptr(m, _) => Some(tc::Shape::Ptr(m)),
-        _ => None,
+        tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(..) | tc::PNode::Uint(..)
+        | tc::PNode::Float(..) | tc::PNode::Str | tc::PNode::Never | tc::PNode::Record(..)
+        | tc::PNode::Union(..) | tc::PNode::OutRef(..) | tc::PNode::Pat(..) | tc::PNode::FnDef(..)
+        | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. } | tc::PNode::Future(..) | tc::PNode::Coroutine { .. }
+        | tc::PNode::Param(..) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Infer
+        | tc::PNode::Error | tc::PNode::ConstValue { .. } | tc::PNode::ConstParam(..) | tc::PNode::Dynamic(..)
+        | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. } | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..) => None,
     }
 }
 
 /// Peels at most one top-level reference from `ty` in `tys`, returning `(base_ty, BindingForm)`.
 pub fn peel_binding_ty(tys: tc::PTys<'_>, ty: tc::PTy) -> (tc::PTy, BindingForm) {
-    match tys.node(ty) {
-        Ok(tc::PNode::Ref(tc::Mutbl::Not, inner)) => (inner, BindingForm::SharedRef),
-        Ok(tc::PNode::Ref(tc::Mutbl::Mut, inner)) => (inner, BindingForm::MutRef),
-        _ => (ty, BindingForm::Owned),
+    let Ok(tc::PNode::Ref(mutability, inner)) = tys.node(ty) else {
+        return (ty, BindingForm::Owned);
+    };
+    match mutability {
+        tc::Mutbl::Not => (inner, BindingForm::SharedRef),
+        tc::Mutbl::Mut => (inner, BindingForm::MutRef),
     }
 }
 
@@ -235,7 +243,15 @@ pub fn ptys_equal(
                     .zip(sb.iter())
                     .all(|(&x, &y)| ptys_equal(tys_a, x, tys_b, y, depth + 1))
         }
-        _ => false,
+        (tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(..) | tc::PNode::Uint(..)
+        | tc::PNode::Float(..) | tc::PNode::Str | tc::PNode::Never | tc::PNode::Tuple(..)
+        | tc::PNode::Record(..) | tc::PNode::Union(..) | tc::PNode::Ref(..) | tc::PNode::OutRef(..)
+        | tc::PNode::Ptr(..) | tc::PNode::Array(..) | tc::PNode::Slice(..) | tc::PNode::Pat(..)
+        | tc::PNode::Adt(..) | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. }
+        | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Param(..) | tc::PNode::Alias { .. }
+        | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. }
+        | tc::PNode::ConstParam(..) | tc::PNode::Dynamic(..) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
+        | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..), _) => false,
     }
 }
 
@@ -257,14 +273,13 @@ pub fn unify_pattern(
     };
     match pn {
         tc::PNode::Param(i) | tc::PNode::ConstParam(i) => {
-            let idx = i as usize;
-            if idx >= MAX_IMPL_PARAMS {
+            let Some(slot) = subst.get_mut(i as usize) else {
                 return false;
-            }
-            match subst[idx] {
+            };
+            match *slot {
                 Some(prev) => ptys_equal(val_tys, prev, val_tys, val, depth + 1),
                 None => {
-                    subst[idx] = Some(val);
+                    *slot = Some(val);
                     true
                 }
             }
@@ -320,7 +335,11 @@ pub fn unify_pattern(
                     .zip(sv.iter())
                     .all(|(&x, &y)| unify_pattern(pat_tys, x, val_tys, y, subst, depth + 1))
         }
-        _ => false,
+        tc::PNode::Record(..) | tc::PNode::Union(..) | tc::PNode::OutRef(..) | tc::PNode::Pat(..)
+        | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. } | tc::PNode::Future(..)
+        | tc::PNode::Coroutine { .. } | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Infer
+        | tc::PNode::Error | tc::PNode::Dynamic(..) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
+        | tc::PNode::ExAuto(..) | tc::PNode::Foreign(..) => false,
     }
 }
 
@@ -410,18 +429,12 @@ where
                     first = false;
                     ok = true;
                 } else {
-                    let mut kept = 0;
-                    for read in 0..acc.0.len() {
-                        let a = acc.0[read];
-                        if inner_needs.0.iter().any(|b| {
+                    acc.0.retain_mut(|a| {
+                        inner_needs.0.iter().any(|b| {
                             a.kind == b.kind
                                 && ptys_equal(store_tys, a.base_pat, store_tys, b.base_pat, 0)
-                        }) {
-                            acc.0[kept] = a;
-                            kept += 1;
-                        }
-                    }
-                    acc.0.truncate(kept);
+                        })
+                    });
                     if acc.0.is_empty() {
                         ok = false;
                         break;
@@ -438,10 +451,13 @@ where
         let Ok(ctx_node) = store_tys.node(pat.ctx_ty) else {
             continue;
         };
-        let (kind, base_pat) = match ctx_node {
-            tc::PNode::Ref(tc::Mutbl::Not, inner) => (NeedKind::Shared, inner),
-            tc::PNode::Ref(tc::Mutbl::Mut, inner) => (NeedKind::Exclusive, inner),
-            _ => (NeedKind::ByValue, pat.ctx_ty),
+        let (kind, base_pat) = if let tc::PNode::Ref(mutability, inner) = ctx_node {
+            match mutability {
+                tc::Mutbl::Not => (NeedKind::Shared, inner),
+                tc::Mutbl::Mut => (NeedKind::Exclusive, inner),
+            }
+        } else {
+            (NeedKind::ByValue, pat.ctx_ty)
         };
         // If this concrete-context impl carries `where T: DropWith<ctx_ty>` delegate bounds
         // (e.g. `impl<'a, T: DropWith<&'a Ctx>> DropWith<&'a Ctx> for Vec<T>`), verify every

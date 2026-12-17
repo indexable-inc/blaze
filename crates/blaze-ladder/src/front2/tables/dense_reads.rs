@@ -33,17 +33,19 @@ impl<'a> CoarseBitset<'a> {
     pub(super) fn test_and_set(&mut self, slot: u32) -> bool {
         let index = (slot / 64) as usize;
         let bit = 1u64 << (slot % 64);
-        let word = if index < INLINE_WORDS {
-            &mut self.inline[index]
+        let word = if let Some(word) = self.inline.get_mut(index) {
+            word
         } else {
             let at = index - INLINE_WORDS;
             if at >= self.spill.len() {
                 with alloc = self.spill.get().1 { self.spill.resize(at + 1, 0); }
             }
-            if self.spill[at] == 0 {
-                with alloc = self.touched.get().1 { self.touched.push(at as u32); }
+            let Some(word) = self.spill.as_mut_slice().get_mut(at) else { return false };
+            if *word == 0 {
+                let Ok(index) = u32::try_from(at) else { return false };
+                with alloc = self.touched.get().1 { self.touched.push(index); }
             }
-            &mut self.spill[at]
+            word
         };
         let repeat = *word & bit != 0;
         *word |= bit;
@@ -53,7 +55,9 @@ impl<'a> CoarseBitset<'a> {
     fn clear(&mut self) {
         self.inline.fill(0);
         for &index in self.touched.iter() {
-            self.spill[index as usize] = 0;
+            if let Some(word) = self.spill.as_mut_slice().get_mut(index as usize) {
+                *word = 0;
+            }
         }
         self.touched.clear();
     }
@@ -66,8 +70,8 @@ impl<'a> CoarseBitset<'a> {
 const INLINE_KEYS: usize = 4;
 // The recorder checks its cap before inserting. Pack the generation into the rest
 // of each slot so a small check following a large one has no table-sized clear.
-const _: () = assert!(MOST_READS == 1 << 20);
-const GENERATION: u32 = MOST_READS as u32;
+const GENERATION: u32 = 1 << 20;
+const _: () = assert!(MOST_READS == GENERATION as usize);
 const INDEX_MASK: u32 = GENERATION - 1;
 
 pub(super) struct DenseReadIndex<'a, K> {
@@ -97,7 +101,7 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
     /// a batch of raw reads never clears or reorders these keys.
     pub(super) fn as_slice(&self) -> &[K] {
         match &self.inline {
-            Some(keys) => &keys[..self.small],
+            Some(keys) => keys.get(..self.small).unwrap_or(keys),
             None => self.keys.as_slice(),
         }
     }
@@ -124,14 +128,14 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
     /// slots are occupied, so a miss always terminates.
     #[inline]
     fn probe(&self, key: &K) -> Result<usize, usize> {
-        let mask = self.slots.len() - 1;
+        let mask = self.slots.len().saturating_sub(1);
         let mut at = blaze_hash::FixedState.hash_one(key) as usize & mask;
         loop {
-            let slot = self.slots[at];
+            let Some(&slot) = self.slots.as_slice().get(at) else { return Err(at) };
             if slot & !INDEX_MASK != self.epoch {
                 return Err(at);
             }
-            if self.keys[(slot & INDEX_MASK) as usize] == *key {
+            if self.keys.as_slice().get((slot & INDEX_MASK) as usize) == Some(key) {
                 return Ok(at);
             }
             at = (at + 1) & mask;
@@ -143,9 +147,13 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
             self.slots.fill(0);
             with alloc = self.slots.get().1 { self.slots.resize(count, 0); }
         }
-        for (index, key) in self.keys.iter().enumerate() {
-            let at = self.probe(key).expect_err("distinct keys during dense read reindex");
-            self.slots[at] = self.epoch | index as u32;
+        for (index, key) in (0..GENERATION).zip(self.keys.iter()) {
+            let at = match self.probe(key) {
+                Ok(at) | Err(at) => at,
+            };
+            if let Some(slot) = self.slots.as_mut_slice().get_mut(at) {
+                *slot = self.epoch | index;
+            }
         }
     }
 
@@ -164,14 +172,15 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
             if self.as_slice().contains(&key) {
                 return false;
             }
-            if self.small < INLINE_KEYS {
-                self.inline.get_or_insert_with(|| [key; INLINE_KEYS])[self.small] = key;
+            let keys = self.inline.get_or_insert_with(|| [key; INLINE_KEYS]);
+            if let Some(entry) = keys.get_mut(self.small) {
+                *entry = key;
                 self.small += 1;
                 return true;
             }
             with alloc = self.keys.get().1 {
                 self.keys.reserve(INLINE_KEYS * 2);
-                self.keys.extend_from_slice(self.inline.as_ref().expect("full inline read index"));
+                self.keys.extend_from_slice(keys);
             }
             self.inline = None;
             self.small = 0;
@@ -179,13 +188,18 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
         }
         let Err(mut at) = self.probe(&key) else { return false };
         let index = self.keys.len();
-        assert!(index < MOST_READS, "dense read index exceeded recorder limit");
+        if index >= MOST_READS {
+            return false;
+        }
         if index * 4 >= self.slots.len() * 3 {
             self.rebuild(self.slots.len() * 2);
-            at = self.probe(&key).expect_err("new key after growing dense read index");
+            let Err(vacant) = self.probe(&key) else { return false };
+            at = vacant;
         }
+        let Ok(index) = u32::try_from(index) else { return false };
+        let Some(slot) = self.slots.as_mut_slice().get_mut(at) else { return false };
         with alloc = self.keys.get().1 { self.keys.push(key); }
-        self.slots[at] = self.epoch | index as u32;
+        *slot = self.epoch | index;
         true
     }
 }

@@ -179,7 +179,9 @@ impl<'t, 'n> Tables<'t, 'n> {
     fn crate16(self, krate: usize) -> [u8; 16] {
         let mut out = [0u8; 16];
         if let Some(key) = self.records.crate_key(krate) {
-            out.copy_from_slice(&key.0.0[..16]);
+            for (dst, src) in out.iter_mut().zip(key.0.0.iter()) {
+                *dst = *src;
+            }
         }
         out
     }

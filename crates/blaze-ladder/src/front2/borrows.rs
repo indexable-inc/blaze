@@ -111,7 +111,7 @@ impl FieldRegions {
         if (start, len) == NO_ROW {
             return None;
         }
-        self.list.as_slice().get(start as usize..start as usize + len as usize)
+        self.list.as_slice().get(start as usize..)?.get(..len as usize)
     }
 }
 
@@ -287,7 +287,9 @@ impl BorrowRefused {
             BorrowRefused::LinearUngathered { at: blaze_borrow::lower::linear::MetAt::Range { lo, hi }, .. } => Some((*lo, *hi)),
             BorrowRefused::RegionsUnread { start, end, .. } => Some((*start, *end)),
             BorrowRefused::CallUnrelated { start, end, .. } => Some((*start, *end)),
-            _ => None,
+            BorrowRefused::LinearUngathered { at: blaze_borrow::lower::linear::MetAt::Row { .. }, .. }
+            | BorrowRefused::Untyped(_) | BorrowRefused::FactUnknown { .. } | BorrowRefused::FactUnread(_)
+            | BorrowRefused::TypeTable(_) | BorrowRefused::Bound(_) => None,
         }
     }
 }
@@ -306,9 +308,12 @@ impl core::fmt::Display for BorrowRefused {
                     (UnreadWhy::Refused { what }, Some(u)) => {
                         f.write_str("[")?;
                         u.class(&mut *f)?;
+                        use super::head_record::Unlaid;
                         match u {
-                            super::head_record::Unlaid::NotLaid { part, .. } => write!(f, "] {what}, in {part}. ")?,
-                            _ => write!(f, "] {what}. ")?,
+                            Unlaid::NotLaid { part, .. } => write!(f, "] {what}, in {part}. ")?,
+                            Unlaid::Counts | Unlaid::NoContainer | Unlaid::Undeclared | Unlaid::LifetimeArgs
+                            | Unlaid::ObjectDefault | Unlaid::NoType | Unlaid::Form | Unlaid::Columns
+                            | Unlaid::NotMade | Unlaid::Disagree => write!(f, "] {what}. ")?,
                         }
                     }
                     (UnreadWhy::Refused { what }, None) => write!(f, "[Refused: {what}] ")?,
@@ -359,7 +364,8 @@ impl core::fmt::Display for BorrowRefused {
                     write!(f, "[Closure/{why:?}] ")?;
                 }
             }
-            _ => {}
+            Self::Untyped(_) | Self::FactUnknown { .. } | Self::TypeTable(_) | Self::Bound(_)
+            | Self::AdtNotMade { .. } => {}
         }
         write!(f, "{}: {self:?}", self.text())
     }
@@ -461,7 +467,21 @@ fn stricter_reason(form: blaze_borrow::lower::Form) -> Option<(&'static str, &'s
         Form::ClosureObjectSigUnread => ("ClosureObjectSigUnread", "ObjectUnread"),
         // blaze-borrow records no other form as `coarse` (lib.rs `Lowered::coarse`): no
         // bracket, the note's rest names the form by its `Debug`.
-        _ => return None,
+        Form::Closure { .. } | Form::ConstBlockBodyUnchecked | Form::ConstBlockResultStatic | Form::AsyncBlock
+        | Form::Await | Form::Coroutine | Form::InlineAsm | Form::AsyncClosure | Form::AwaitOperand
+        | Form::InteriorTable | Form::Union | Form::StaticMut | Form::DestructuringAssign | Form::OrPatternBinding
+        | Form::SlicePatternBinding | Form::PeelUnderAdtField | Form::BindingMode | Form::FieldRegionsUnaligned { .. }
+        | Form::CopyArgsUnaligned { .. } | Form::GuardMovesBinding | Form::CallWritesLifetimes { .. }
+        | Form::CalleeUnknown | Form::RegionsUnread { .. } | Form::CalleeValueUnknown | Form::CapturePlace
+        | Form::CalleeParamPastArgs { .. } | Form::CallOutlivesUnread { .. } | Form::CallTieUnplaced { .. }
+        | Form::ParamOutlivesUnread { .. } | Form::SigUnaligned | Form::SigPositionsUnaligned { .. }
+        | Form::SigColumnRoot | Form::CallOutputUntied { .. } | Form::SigColumnType | Form::AsyncOutputUnread
+        | Form::AsyncFnCapture | Form::RpitCapturesUnread | Form::ElisionAmbiguous | Form::LetOutsideCondition
+        | Form::Missing | Form::UnknownAdt | Form::UnknownLocal | Form::UnknownField | Form::UnknownVariant
+        | Form::BreakTarget | Form::TypeNode | Form::Malformed | Form::Bound | Form::Builder | Form::IdentityTwice
+        | Form::SuperLet | Form::ClosureClauseUnread { .. } | Form::ClosureSigUnaligned { .. }
+        | Form::ClosureCallUnaligned { .. } | Form::ClosureSigHigherRanked { .. } | Form::ClosureSigErased
+        | Form::OneRule { .. } | Form::DropFactUnread { .. } | Form::DropFactUnaligned { .. } => return None,
     })
 }
 
@@ -888,8 +908,8 @@ impl Facts for ReadBy<'_, '_> {
     }
     fn field(&self, adt: tc::ItemKey, variant: u32, name: tc::Name) -> Option<u32> {
         let (first, count) = self.facts.variant(adt, variant)?;
-        let names = self.facts.fields.as_slice().get(first as usize..(first + count) as usize)?;
-        names.iter().position(|n| *n == name).map(|i| i as u32)
+        let names = self.facts.fields.as_slice().get(first as usize..)?.get(..count as usize)?;
+        u32::try_from(names.iter().position(|n| *n == name)?).ok()
     }
     fn field_count(&self, adt: tc::ItemKey, variant: u32) -> Option<u32> {
         self.facts.variant(adt, variant).map(|(_, count)| count)
@@ -899,29 +919,29 @@ impl Facts for ReadBy<'_, '_> {
         if field >= count {
             return None;
         }
-        self.facts.field_params.as_slice().get((first + field) as usize).copied().flatten()
+        self.facts.field_params.as_slice().get(first.checked_add(field)? as usize).copied().flatten()
     }
     fn field_lead(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<FieldLead> {
         let (first, count) = self.facts.variant(adt, variant)?;
         if field >= count {
             return None;
         }
-        self.facts.field_leads.as_slice().get((first + field) as usize).copied()
+        self.facts.field_leads.as_slice().get(first.checked_add(field)? as usize).copied()
     }
     fn field_regions(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<&[FieldRegion]> {
         let row = self.facts.field_regions.get().0.get(&adt)?;
         if variant as usize >= row.variant_count {
             return None;
         }
-        let &(_, _, first, count) = self.facts.variants.as_slice().get(row.first_variant + variant as usize)?;
+        let &(_, _, first, count) = self.facts.variants.as_slice().get(row.first_variant.checked_add(variant as usize)?)?;
         if field >= count {
             return None;
         }
-        let field_idx = first as usize - row.first_field + field as usize;
+        let field_idx = (first as usize).checked_sub(row.first_field)?.checked_add(field as usize)?;
         if let Some((start, len)) = row.suppressed {
             if let Ok(fi) = u32::try_from(field_idx) {
                 if self.facts.suppressed_field_regions.as_slice()
-                    .get(start as usize..start as usize + len as usize)
+                    .get(start as usize..)?.get(..len as usize)
                     .is_some_and(|sl| sl.iter().any(|&x| x == fi))
                 {
                     return None;
@@ -1006,14 +1026,14 @@ impl Facts for ReadBy<'_, '_> {
     }
     fn assoc_item(&self, trait_: tc::ItemKey, name: tc::Name) -> Option<tc::ItemKey> {
         let at = self.facts.assoc_items.binary_search_by_key(&(trait_.0, name), |&(k, n, _)| (k, n)).ok()?;
-        Some(self.facts.assoc_items[at].2)
+        Some(self.facts.assoc_items.as_slice().get(at)?.2)
     }
     fn owner_trait_impl(&self, trait_: tc::ItemKey) -> Option<blaze_typeck::borrow_air::OwnerTraitImpl> {
         self.facts.owner_trait_impls.iter().copied().find(|oti| oti.trait_ == trait_)
     }
     fn deref_impl(&self, adt: tc::ItemKey) -> Option<tc::ItemKey> {
         let at = self.facts.deref_impls.binary_search_by_key(&adt.0, |&(k, _)| k).ok()?;
-        Some(self.facts.deref_impls[at].1)
+        Some(self.facts.deref_impls.as_slice().get(at)?.1)
     }
     fn is_zero_slot_builtin_assoc(&self, trait_: tc::ItemKey, name: tc::Name) -> bool {
         (Some(trait_) == self.facts.discriminant_kind && name == tc::Name::of("Discriminant"))
@@ -1067,15 +1087,13 @@ impl blaze_borrow::lower::LowerFacts for ReadBy<'_, '_> {
 
 fn sort_unique_by_key<T: Copy, K: Ord>(values: &mut Vec<T>, key: impl Fn(&T) -> K) {
     values.sort_unstable_by_key(&key);
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || key(&values[kept - 1]) != key(&value) {
-            values[kept] = value;
-            kept += 1;
-        }
-    }
-    values.truncate(kept);
+    let mut previous = None;
+    values.retain_mut(|value| {
+        let current = key(value);
+        let keep = previous.as_ref() != Some(&current);
+        previous = Some(current);
+        keep
+    });
 }
 
 /// Collects a trait's sorted direct `Self` supertraits and `Self: 'r` outlives bounds (excluding
@@ -1108,9 +1126,8 @@ fn trait_self_supers(
 fn pty_eq_across(ta: tc::PTys<'_>, a: tc::PTy, tb: tc::PTys<'_>, b: tc::PTy) -> bool {
     use tc::PNode as N;
 
-    let mut stack = [(tc::PTy(0), tc::PTy(0)); 64];
+    let mut stack = [(a, b); 64];
     let mut sp = 1usize;
-    stack[0] = (a, b);
     for _ in 0..256 {
         if sp == 0 {
             return true;
@@ -1344,11 +1361,13 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
 ) -> Result<(bool, Option<(u32, u32)>), FactUnread> using alloc: Alloc<'a> {
     let generics = r.store.adts.get(&root).ok_or(FactUnread::Unmade { item: root, why: AdtUnmade::NoRow, what: "an auto-`Copy` struct's row" })?.generics;
     let start = need.len();
-    need.resize(start + generics as usize, false);
+    let bound = FactUnread::Bound { item: root, what: "a body's copy-argument masks", most: u32::MAX };
+    let offset = u32::try_from(start).map_err(|_| bound)?;
+    let end = offset.checked_add(generics).ok_or(bound)?;
+    need.resize(end as usize, false);
     let walked = auto_copy_walk(r, langs, root, start, need);
     if matches!(walked, Ok(true)) && generics > 0 {
-        let start = u32::try_from(start).map_err(|_| FactUnread::Bound { item: root, what: "a body's copy-argument masks", most: u32::MAX })?;
-        return Ok((true, Some((start, generics))));
+        return Ok((true, Some((offset, generics))));
     }
     need.truncate(start);
     walked.map(|copy| (copy, None))
@@ -1400,7 +1419,7 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
             N::Param(p) => match env {
                 None => {
                     let slot = need
-                        .get_mut(start + p as usize)
+                        .as_mut_slice().get_mut(start..).and_then(|mask| mask.get_mut(p as usize))
                         .ok_or(FactUnread::Malformed { item: root, what: "an auto-`Copy` struct's field names a type parameter past its generics" })?;
                     *slot = true;
                 }
@@ -1534,7 +1553,7 @@ impl Words {
 
     pub fn as_str(&self) -> &str {
         // Only whole characters are ever written ([`Words::write_str`]): always UTF-8.
-        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+        core::str::from_utf8(self.bytes.get(..self.len as usize).unwrap_or_default()).unwrap_or("")
     }
 }
 
@@ -1551,14 +1570,15 @@ impl core::fmt::Write for Words {
         while !s.is_char_boundary(end) {
             end -= 1;
         }
-        self.bytes[at..at + end].copy_from_slice(&s.as_bytes()[..end]);
+        self.bytes.get_mut(at..at + end).ok_or(core::fmt::Error)?
+            .copy_from_slice(s.as_bytes().get(..end).ok_or(core::fmt::Error)?);
         let mut len = at + end;
         if end < s.len() {
-            self.bytes[len..len + 3].copy_from_slice(b"...");
+            self.bytes.get_mut(len..len + 3).ok_or(core::fmt::Error)?.copy_from_slice(b"...");
             len += 3;
             self.cut = true;
         }
-        self.len = len as u16;
+        self.len = u16::try_from(len).map_err(|_| core::fmt::Error)?;
         Ok(())
     }
 }
@@ -1950,7 +1970,9 @@ fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
                     continue;
                 }
                 for &(vk, vlo, vlen) in visited.iter() {
-                    if vk == t && lt_pool[vlo..vlo + vlen] == lt_pool[t_lo..t_lo + t_len] {
+                    if vk == t && lt_pool.as_slice().get(vlo..).and_then(|v| v.get(..vlen))
+                        .is_some_and(|v| Some(v) == lt_pool.as_slice().get(t_lo..).and_then(|u| u.get(..t_len)))
+                    {
                         continue 'walk;
                     }
                 }
@@ -2014,9 +2036,16 @@ fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
                         stack.push((key, 0, 0));
                     }
                     while let Some(i) = cursor {
-                        let (at, next) = next_view[i];
+                        let Some(&(at, next)) = next_view.as_slice().get(i) else {
+                            note_unread(&mut g.unread, FactUnread::Malformed { item: key, what: "supertrait view link" });
+                            break;
+                        };
+                        let Some(view) = views.get(at) else {
+                            note_unread(&mut g.unread, FactUnread::Malformed { item: key, what: "supertrait view" });
+                            break;
+                        };
                         let start = lt_pool.len();
-                        for &reg in views[at].col.own() {
+                        for &reg in view.col.own() {
                             let mapped = map_region(reg, &lt_pool);
                             lt_pool.push(mapped);
                         }
@@ -2361,9 +2390,16 @@ impl<'n> super::tables::seeds::HeadSeed<'n> for ViewSeeds<'n> {
             let cell = super::tables::head::cell_of(self.records, need).map_err(super::tables::seeds::SeedError::Freeze)?;
             let id = super::tables::head::cell_id(cell);
             let mut item = [0; 16];
-            item.copy_from_slice(&id.of.subject.0[..16]);
-            store.maps.const_text_reads.as_ref().expect("private view's input recorder")
-                .read(ViewRead::Head { item, part: 0 });
+            for (byte, &source) in item.iter_mut().zip(id.of.subject.0.iter()) {
+                *byte = source;
+            }
+            let recorder = store.maps.const_text_reads.as_ref().ok_or_else(|| {
+                use super::tables::head::{FreezeError, FreezeFailure};
+                super::tables::seeds::SeedError::Freeze(FreezeError::failed(FreezeFailure::OwnerScope {
+                    want: need, why: "missing private receiver input recorder",
+                }))
+            })?;
+            recorder.read(ViewRead::Head { item, part: 0 });
         }
         Ok(seeded)
     }
@@ -2421,8 +2457,12 @@ fn shared_view<'n, S: NamesSource<'n>>(
     if let Some(error) = store.seed_error.take() {
         r.store.seed_error.get_or_insert(error);
     }
-    let full = |_| FactUnread::Bound { item: method.key, what: "private receiver dependency reads", most: MOST_READS as u32 };
-    let inputs = store.maps.const_text_reads.take().expect("private view's constant recorder").finish().map_err(full)?;
+    let full = |_| FactUnread::Bound {
+        item: method.key, what: "private receiver dependency reads", most: u32::try_from(MOST_READS).unwrap_or(u32::MAX),
+    };
+    let inputs = store.maps.const_text_reads.take().ok_or(FactUnread::Malformed {
+        item: method.key, what: "private receiver constant recorder",
+    })?.finish().map_err(full)?;
     reads.replay(Ok(&inputs));
     let inputs = reads.finish().map_err(full)?;
     for &read in inputs.iter() {
@@ -2561,8 +2601,7 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let roots = queue.len();
     let mut summaries = Covariant::new(Vec::new(), alloc);
     let mut views = Covariant::new(Vec::new(), alloc);
-    while summaries.len() < queue.len() {
-        let method = queue[summaries.len()];
+    while let Some(&method) = queue.as_slice().get(summaries.len()) {
         let summary = method_summary(r, method, alloc)?;
         for edge in &summary.uses {
             if queue.len() < MAX_METHODS {
@@ -2581,21 +2620,25 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     // path. No body check runs inside this caller-specific fixed point.
     for _round in 0..=summaries.len() * 2 {
         let mut changed = false;
-        for (i, summary) in summaries.iter().enumerate() {
-            if views[i].is_whole() { continue; }
-            let mut next = views[i];
+        for (i, (summary, method)) in summaries.iter().zip(queue.iter()).enumerate() {
+            let missing = FactUnread::Malformed { item: method.key, what: "private receiver view" };
+            let current = *views.as_slice().get(i).ok_or(missing)?;
+            if current.is_whole() { continue; }
+            let mut next = current;
             for edge in &summary.uses {
-                let inferred = if edge.param == 0 { slots.get(&edge.key).map(|&j| views[j]) } else { None };
-                next = next.union(&inferred.or(edge.declared).unwrap_or(queue[i].whole));
+                let inferred = if edge.param == 0 {
+                    slots.get(&edge.key).map(|&j| views.as_slice().get(j).copied().ok_or(missing)).transpose()?
+                } else { None };
+                next = next.union(&inferred.or(edge.declared).unwrap_or(method.whole));
             }
-            changed |= next != views[i];
-            views[i] = next;
+            changed |= next != current;
+            *views.as_mut_slice().get_mut(i).ok_or(missing)? = next;
         }
         if !changed { break; }
     }
-    for i in 0..roots {
-        if !views[i].is_whole() {
-            out.push((queue[i].key.0, 0, views[i]));
+    for (method, &view) in queue.iter().zip(views.iter()).take(roots) {
+        if !view.is_whole() {
+            out.push((method.key.0, 0, view));
         }
     }
     if roots != 0 {
@@ -2678,9 +2721,9 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
                                 }
                             }
                         }
-                        for &sup in &work[start..] {
+                        for &sup in work.iter().skip(start) {
                             if let Some(impls) = answer_impls(r, sup, tc_shape) {
-                                if let &[imp] = &impls[..] {
+                                if let &[imp] = impls.as_slice() {
                                     if let Some(lib) = r.keys.library_in(r.names, imp) {
                                         if noted(&mut g.unread, container_head(r, imp, lib, false)).is_some() {
                                             if let Some(sup_ih) = r.store.impls.get(&imp) {
@@ -2825,8 +2868,9 @@ fn gather_transitive_trait_heads<'n, 'a, S: NamesSource<'n>>(
     let mut ti = 0usize;
     traits.sort_unstable();
     dedup_sorted(traits);
-    while ti < traits.len() && traits.len() < 1024 {
-        let tk = tc::ItemKey(traits[ti]);
+    while traits.len() < 1024 {
+        let Some(&key) = traits.as_slice().get(ti) else { break };
+        let tk = tc::ItemKey(key);
         ti += 1;
         if let Some(lib) = r.keys.library_in(r.names, tk) {
             if matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait)) {
@@ -2956,7 +3000,10 @@ fn gather_alias_copy<'n, 'a, S: NamesSource<'n>>(
         if !is_copy {
             let mut cursor = first.get().0.get(&key).copied();
             while let Some(i) = cursor {
-                let (sup, ty, next) = bounds[i];
+                let Some(&(sup, ty, next)) = bounds.as_slice().get(i) else {
+                    note_unread(&mut g.unread, FactUnread::Malformed { item: owner, what: "owner bound link" });
+                    break;
+                };
                 if pty_eq_across(r.store.tys.view(), ty, body_tys, tc::PTy(id)) && reaches_copy(r, sup, g) {
                     is_copy = true;
                     break;
@@ -3000,7 +3047,7 @@ fn gather_rpitit_metadata<'n, 'a, S: NamesSource<'n>>(
     let traits: &[u128] = &work.traits;
     let selected: &[(u128, Option<tc::Name>)] = &work.selected;
     for i in 0..opaques.len() {
-        let ok_u128 = opaques[i];
+        let Some(&ok_u128) = opaques.as_slice().get(i) else { break };
         if let Some(twin) = r.store.rpitit_defaults.get(&tc::ItemKey(ok_u128)) {
             opaques.push(twin.source.0);
         }
@@ -3055,14 +3102,16 @@ fn gather_rpitit_metadata<'n, 'a, S: NamesSource<'n>>(
         for s in tr_rows.rows.iter() {
             if let Some(&impl_fn) = functions.get().0.get(&s.fn_name) {
                 g.impl_fns.push((imp_u128, s.fn_name, impl_fn));
-                if items[..initial].binary_search(&impl_fn.0).is_err() && new_impl_fns.insert(impl_fn) {
+                if items.as_slice().get(..initial).is_some_and(|prefix| prefix.binary_search(&impl_fn.0).is_err())
+                    && new_impl_fns.insert(impl_fn)
+                {
                     items.push(impl_fn.0);
                 }
             }
         }
     }
     let mut stack = Covariant::new(Vec::new(), alloc);
-    for &k in &items[initial..] {
+    for &k in items.iter().skip(initial) {
         let impl_fn = tc::ItemKey(k);
         if !r.store.fns.contains_key(&impl_fn) {
             if let Some(w) = member_fn_want(r.names, &*r.keys, impl_fn) {
@@ -3330,15 +3379,25 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
     let lifetimes = row.lifetimes;
     let (variants_from, fields_from) = (g.variants.len(), g.fields.len());
     for (vi, v) in row.variants.iter().enumerate() {
-        let first = g.fields.len() as u32;
-        for f in row.fields.get(v.fields.range()).unwrap_or(&[]) {
+        let Some(fields) = row.fields.get(v.fields.range()) else {
+            note_unread(&mut g.unread, FactUnread::Malformed { item: key, what: "ADT variant field range" });
+            return;
+        };
+        let (Ok(vi), Ok(first), Ok(count)) = (u32::try_from(vi), u32::try_from(g.fields.len()), u32::try_from(fields.len())) else {
+            note_unread(&mut g.unread, FactUnread::Bound { item: key, what: "ADT variant or field index", most: u32::MAX });
+            return;
+        };
+        if first.checked_add(count).is_none() {
+            note_unread(&mut g.unread, FactUnread::Bound { item: key, what: "ADT field table", most: u32::MAX });
+            return;
+        }
+        for f in fields {
             g.fields.push(f.name);
             let lead = field_lead(r.store.tys.view(), f.ty);
             g.field_params.push(if let FieldLead::Param(p) = lead { Some(p) } else { None });
             g.field_leads.push(lead);
         }
-        let count = g.fields.len() as u32 - first;
-        g.variants.push((k, vi as u32, first, count));
+        g.variants.push((k, vi, first, count));
         variant_lens.push(count);
     }
     let regions = row.field_regions.clone();
@@ -3394,7 +3453,7 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
     }
     let deref_impl = langs.deref.and_then(|tr| {
         let impls = answer_impls(r, tr, tc::Shape::Adt(key))?;
-        let &[imp] = &impls[..] else { return None };
+        let &[imp] = impls.as_slice() else { return None };
         g.deref_impls.push((k, imp));
         Some(imp.0)
     });
@@ -3427,19 +3486,27 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
     let mut absent = Covariant::new(Vec::new(), alloc);
     let spans = if plant == FactsPlant::NoFieldRegions {
         absent.resize(field_count, NO_ROW);
-        &absent[..]
+        absent.as_slice()
     } else if let Some((s, len)) = suppressed {
-        absent.extend_from_slice(&regions.at[..]);
-        if let Some(sl) = g.suppressed_field_regions.as_slice().get(s as usize..s as usize + len as usize) {
+        absent.extend_from_slice(regions.at.as_slice());
+        if let Some(sl) = g.suppressed_field_regions.as_slice().get(s as usize..).and_then(|tail| tail.get(..len as usize)) {
             for &fi in sl {
                 if let Some(slot) = absent.as_mut_slice().get_mut(fi as usize) {
                     *slot = NO_ROW;
                 }
             }
         }
-        &absent[..]
+        absent.as_slice()
     } else {
-        &regions.at[..]
+        regions.at.as_slice()
+    };
+    let (Some(fields), Some(field_params), Some(field_leads)) = (
+        g.fields.as_slice().get(fields_from..),
+        g.field_params.as_slice().get(fields_from..),
+        g.field_leads.as_slice().get(fields_from..),
+    ) else {
+        note_unread(&mut g.unread, FactUnread::Malformed { item: key, what: "ADT field columns" });
+        return;
     };
     let read = adt_read(
         k,
@@ -3448,9 +3515,9 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
             drop_impl,
             facts,
             variant_lens: variant_lens.as_slice(),
-            fields: &g.fields[fields_from..],
-            field_params: &g.field_params[fields_from..],
-            field_leads: &g.field_leads[fields_from..],
+            fields,
+            field_params,
+            field_leads,
             field_regions: spans,
             region_list: &regions.list,
             copy_args,
@@ -3484,15 +3551,7 @@ fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
 ) using alloc: Alloc<'a> {
     let GatherCtx { owner, c, langs, plant } = ctx;
     if !owner_copy_adts.is_empty() && plant != FactsPlant::NoCopyArgs {
-        let mut kept = 0usize;
-        for i in 0..g.copy_args.len() {
-            let entry = g.copy_args[i];
-            if owner_copy_adts.binary_search(&entry.0).is_err() {
-                g.copy_args[kept] = entry;
-                kept += 1;
-            }
-        }
-        g.copy_args.truncate(kept);
+        g.copy_args.retain_mut(|entry| owner_copy_adts.binary_search(&entry.0).is_err());
         for &adt_k in owner_copy_adts {
             if let Ok(at) = g.adts.binary_search_by_key(&adt_k, |&(ak, _)| ak) {
                 if let Some((_, af)) = g.adts.as_mut_slice().get_mut(at) {
@@ -3506,7 +3565,10 @@ fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
     for (idx, node) in body_tys.nodes().enumerate() {
         let tc::PNode::Adt(k, _) = *node else { continue };
         let Ok(at) = g.adts.binary_search_by_key(&k.0, |&(ak, _)| ak) else { continue };
-        let af = g.adts[at].1;
+        let Some(&(_, af)) = g.adts.as_slice().get(at) else {
+            note_unread(&mut g.unread, FactUnread::Malformed { item: k, what: "ADT facts row" });
+            return;
+        };
         let Ok(pty_id) = u32::try_from(idx) else { continue };
         if af.needs_drop && !af.drop_impl {
             let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(adt_facts, alloc));
@@ -3585,11 +3647,11 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
     // `Inner<'static>` rechecks the body; the type check's reads hold only its types.
     let mut names = Covariant::new(Vec::<tc::Name>::new(), alloc);
     let mut i = 0;
-    while i < selected.len() {
-        let imp = selected[i].0;
+    while let Some(&(imp, _)) = selected.get(i) {
         names.clear();
-        while i < selected.len() && selected[i].0 == imp {
-            if let Some(n) = selected[i].1 {
+        while let Some(&(key, name)) = selected.get(i) {
+            if key != imp { break; }
+            if let Some(n) = name {
                 names.push(n);
             }
             i += 1;
@@ -3631,7 +3693,7 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
         let arity = ShapeArity { declared: super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names }, regions };
         let mut shape = blaze_typeck::borrow_air::ShapeBuf::new_in(alloc);
         let out = r.store.fn_output(key).unwrap_or(f.output);
-        match blaze_typeck::borrow_air::read_shape(r.store.tys.view(), &f.inputs[..], out, &arity, &mut shape, alloc) {
+        match blaze_typeck::borrow_air::read_shape(r.store.tys.view(), f.inputs.as_slice(), out, &arity, &mut shape, alloc) {
             Ok(()) => g.shapes.push((k, shape)),
             Err(why) => g.shape_refused.push((k, why)),
         }
@@ -3643,7 +3705,7 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
     for &k in items.iter() {
         let key = tc::ItemKey(k);
         let head = r.store.fns.get(&key);
-        let clauses = r.store.preds.get(&key).map(|p| &p.clauses[..]);
+        let clauses = r.store.preds.get(&key).map(|p| p.clauses.as_slice());
         let extra_outlives: &[(u32, tc::regions::Region)] = if k == owner.0 { param_outlives } else { &[] };
         g.calls.gather(k, head, clauses, r.store.tys.view(), regions, future, extra_outlives, alloc);
         g.ties.gather(k, head, clauses, r.store.tys.view(), regions);
@@ -3870,7 +3932,11 @@ fn walk_store_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
         predicates(tc::ItemKey(k), &mut walk, g);
     }
     for i in 0..g.assoc_items.len() {
-        predicates(g.assoc_items[i].2, &mut walk, g);
+        let Some(&(_, _, item)) = g.assoc_items.as_slice().get(i) else {
+            note_unread(&mut g.unread, FactUnread::Malformed { item: owner, what: "associated item row" });
+            return;
+        };
+        predicates(item, &mut walk, g);
     }
     for &k in work.traits.iter() {
         if let Some(def) = r.store.trait_defs.probe(tc::ItemKey(k)).loaded() {
@@ -4004,7 +4070,7 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
                 let sw = swap_one(it)?;
                 if out.is_empty() {
                     if sw == it { continue; }
-                    out.extend_from_slice(&items[..i]);
+                    out.extend_from_slice(items.get(..i)?);
                 }
                 out.push(sw);
             }
@@ -4100,11 +4166,12 @@ const MOST_RPITIT_STEPS: u32 = 256;
 /// `Unified::VarianceUnknown` (blaze-borrow variance.rs), never a silent `In`.
 fn adt_variances_in(table: &super::adt_facts::AdtFactsTable<'_>, key: u128, list: &mut Vec<blaze_typeck::borrow_air::Variance>) -> Option<(u32, u32)> using alloc: Alloc<'_> {
     let given = table.variances(key)?;
-    let lo = list.len() as u32;
+    let lo = u32::try_from(list.len()).ok()?;
+    let hi = lo.checked_add(u32::try_from(given.len()).ok()?)?;
     for v in given.iter() {
         list.push(v.answer());
     }
-    Some((lo, list.len() as u32))
+    Some((lo, hi))
 }
 
 /// The types body owner `owner` assumes well-formed (RFC 1214, "Implied bounds"): its
@@ -4281,7 +4348,7 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                 for o in outlives.iter() {
                     match *o {
                         tc::region_facts::Outlives::Region { long, short } => input.declared_region(long, short),
-                        tc::region_facts::Outlives::Type { clause, region } => match Map::get(&by_number, &clause).map(|&i| &clauses[i]) {
+                        tc::region_facts::Outlives::Type { clause, region } => match Map::get(&by_number, &clause).and_then(|&i| clauses.get(i)) {
                             Some(c) if c.binders == 0 => input.declared_type(tys, &arity, c.col.ty(), Ok(c.col.as_slice()), region),
                             Some(_) => {}
                             None => input.outlives_refused(refused("a declared `T: 'r` of an ADT has no clause column")),
@@ -4374,11 +4441,13 @@ fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowF
     } else if let Form::CallWritesLifetimes { callee, lacks } = refusal.form {
         let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
         let shape_why = if let CallLacks::Shape = lacks {
-            facts.shape_refused.binary_search_by_key(&callee.0, |&(k, _)| k).ok().map(|i| facts.shape_refused[i].1)
+            facts.shape_refused.binary_search_by_key(&callee.0, |&(k, _)| k).ok()
+                .and_then(|i| facts.shape_refused.as_slice().get(i)).map(|&(_, why)| why)
         } else { None };
         BorrowRefused::CallUnrelated { callee, item, head, lacks, shape_why, start, end }
     } else if let Some(&(adt, why)) = facts.unmade().first().filter(|_| refusal.form == Form::UnknownAdt) {
-        BorrowRefused::AdtNotMade { adt: tc::ItemKey(adt), why, others: facts.unmade().len() as u32 - 1, start, end }
+        let others = u32::try_from(facts.unmade().len() - 1).unwrap_or(u32::MAX);
+        BorrowRefused::AdtNotMade { adt: tc::ItemKey(adt), why, others, start, end }
     } else {
         BorrowRefused::Lower(refusal)
     }
@@ -4628,7 +4697,14 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         if let Some(usage) = closure_usage {
             if usage != ClosureEnvUse::FnOnceOnly {
                 if let FlowOf::Closure(closure) = of {
-                    prepare_closure_env(closure, done, usage, externals.as_deref_mut().expect("closure flow has externals"), &mut forbid_env_escape, alloc);
+                    let Some(external_rows) = externals.as_deref_mut() else {
+                        verdict.refused = Some(BorrowRefused::FactUnread(FactUnread::Malformed {
+                            item: body.owner, what: "closure flow externals",
+                        }));
+                        verdict.within = nested_range(&view, of);
+                        break;
+                    };
+                    prepare_closure_env(closure, done, usage, external_rows, &mut forbid_env_escape, alloc);
                 }
             }
         }
@@ -4648,12 +4724,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     // are kept, as before, except these).
     if let Some((c, of)) = coarse {
         if verdict.findings.iter().any(reads_regions) {
-            // Order is established below, so each discarded finding costs one swap.
-            for index in (0..verdict.findings.len()).rev() {
-                if reads_regions(&verdict.findings[index]) {
-                    verdict.findings.remove_swap(index);
-                }
-            }
+            verdict.findings.retain_mut(|finding| !reads_regions(finding));
             if verdict.refused.is_none() {
                 verdict.refused = Some(BorrowRefused::Stricter(c));
                 verdict.within = nested_range(&view, of);
@@ -4712,7 +4783,8 @@ fn file_flow<'a>(
             let mut parts: Option<Option<blaze_flow::LoanParts>> = None;
             let (span, (code, text)) = match (*b, of) {
                 (BorrowFinding::Invalidated { at, loan, span, returned }, _) => {
-                    parts = Some(record.loan_parts.binary_search_by_key(&(at, loan), |p| (p.at, p.loan)).ok().map(|i| record.loan_parts[i]));
+                    parts = Some(record.loan_parts.binary_search_by_key(&(at, loan), |p| (p.at, p.loan)).ok()
+                        .and_then(|i| record.loan_parts.as_slice().get(i)).copied());
                     (span, invalidated_words(flow, at, loan, returned))
                 }
                 // A nested body's outlives result is its owner's to prove: a closure's, between
@@ -4743,7 +4815,7 @@ fn file_flow<'a>(
                 // From a placeholder of the body's type parameter (blaze-borrow
                 // param_outlives.rs): E0310 when every bound on it was read; else not checked,
                 // by name (as the nested arm above: findings already made are kept).
-                (BorrowFinding::UnprovenOutlives { span, from, .. }, _) => match Map::get(&by_origin, &from).map(|&i| &params[i]) {
+                (BorrowFinding::UnprovenOutlives { span, from, .. }, _) => match Map::get(&by_origin, &from).and_then(|&i| params.get(i)) {
                     Some(p) if p.certain => {
                         (span, ("E0310", "the parameter type may not live long enough: the callee needs a bound the caller does not declare"))
                     }
@@ -4929,10 +5001,13 @@ fn borrow_and_decide<'n, 'a, S: NamesSource<'n>>(
         let checked = with alloc = scratch { borrows_of(r, body, done, &mut rows, &mut interiors, show, plant) };
         let decision = if done.stalled.is_empty() || !done.diags.is_empty() {
             Decision::Nothing
-        } else {
-            let exec = tc::CheckedExecBody::from_published(&body.typeck.view(tc::PTys::EMPTY), done)
-                .expect("the borrow checker receives the published executable pair");
+        } else if let Some(exec) = tc::CheckedExecBody::from_published(&body.typeck.view(tc::PTys::EMPTY), done) {
             decide_stalled_goals(r, body, &exec, &interiors, &mut ExtendScratch(&mut rows, scratch), scratch, alloc)
+        } else {
+            Decision::Refused(super::project::Refused::Check(super::check::CheckFail::Check {
+                owner: body.owner,
+                error: tc::CheckError::Malformed(tc::Malformed::ExecProjection { owner: body.owner }),
+            }))
         };
         let mut verdict = BorrowVerdict::new_in(alloc);
         verdict.refused = checked.refused;

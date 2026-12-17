@@ -730,29 +730,25 @@ fn format_const_value<B: Allocator>(tys: PTys<'_>, ty: PTy, bits: u128, out: &mu
             }
         }
         Ok(PNode::Int(i)) => {
-            let signed = match i {
-                IntTy::I8 => i128::from(i8::from_le_bytes([bits.to_le_bytes()[0]])),
-                IntTy::I16 => {
-                    let b = bits.to_le_bytes();
-                    i128::from(i16::from_le_bytes([b[0], b[1]]))
-                }
-                IntTy::I32 => {
-                    let b = bits.to_le_bytes();
-                    i128::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                }
-                IntTy::I64 | IntTy::Isize => {
-                    let b = bits.to_le_bytes();
-                    i128::from(i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-                }
-                IntTy::I128 => i128::from_le_bytes(bits.to_le_bytes()),
-                IntTy::Bits(w) => {
-                    let shift = 128 - u32::from(w.get());
-                    ((bits << shift) as i128) >> shift
-                }
+            // Move the sign bit to bit 127 before the arithmetic shift back.
+            let shift = match i {
+                IntTy::I8 => 120,
+                IntTy::I16 => 112,
+                IntTy::I32 => 96,
+                IntTy::I64 | IntTy::Isize => 64,
+                IntTy::I128 => 0,
+                IntTy::Bits(w) => 128 - u32::from(w.get()),
             };
+            let signed = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
             let _ = write!(out, "{signed}");
         }
-        _ => {
+        Ok(PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..)
+           | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+           | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+           | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+           | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+           | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+           | PNode::ExAuto(..) | PNode::Foreign(..)) | Err(_) => {
             let _ = write!(out, "{bits}");
         }
     }
@@ -1159,7 +1155,7 @@ where
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
     let mut synthetic_expr = with alloc = scratch {
-        let mut flags = guard(Vec::with_capacity(body_view.exprs.len()), alloc);
+        let mut flags = guard(Vec::new(), alloc);
         flags.0.resize(body_view.exprs.len(), false);
         flags
     };
@@ -1222,7 +1218,7 @@ where
     // 3. Binding hints: locals, match arms (including narrowed union residuals), if-let, closure params.
     if opts.bindings {
         let mut skip_pat = with alloc = scratch {
-            let mut flags = guard(Vec::with_capacity(body_view.pats.len()), alloc);
+            let mut flags = guard(Vec::new(), alloc);
             flags.0.resize(body_view.pats.len(), false);
             flags
         };
@@ -1369,9 +1365,10 @@ where
                     // Only show overloaded deref coercions when target type differs from
                     // the expression's inner referenced type (e.g. `&String -> str`).
                     let src_ty = checked.expr_ty.get(eid.ix()).copied();
-                    let redundant = src_ty.is_some_and(|st| match checked_tys.node(st) {
-                        Ok(PNode::Ref(_, inner)) => inner == target_ty,
-                        _ => st == target_ty,
+                    let redundant = src_ty.is_some_and(|st| if let Ok(PNode::Ref(_, inner)) = checked_tys.node(st) {
+                        inner == target_ty
+                    } else {
+                        st == target_ty
                     });
                     if redundant {
                         continue;
@@ -1474,7 +1471,15 @@ fn mark_expr_shallow_synthetic(body: &BodyView<'_>, root: ExprId, marked: &mut [
                     }
                 }
             }
-            _ => {}
+            Expr::Return { value: None } | Expr::Break { value: None, .. } | Expr::Missing | Expr::Lit(..) | Expr::Local(..)
+            | Expr::Path(..) | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+            | Expr::Loop { .. } | Expr::Continue { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+            | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
+            | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+            | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+            | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..)
+            | Expr::Defer(..) | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. }
+            | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
         }
     }
 }
@@ -1548,7 +1553,13 @@ fn write_default_field_entry<'a, 'n, S, A>(
                     }
                 }
             }
-            _ => {}
+            Ok(PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never
+               | PNode::Tuple(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+               | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+               | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+               | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+               | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+               | PNode::ExAuto(..) | PNode::Foreign(..)) | Err(_) => {}
         }
     }
 
@@ -1578,7 +1589,8 @@ fn find_expr_variant(checked: &Checked<'_>, eid: ExprId) -> Option<usize> {
     match defs.get(at)? {
         tc::Def::Ctor { variant, .. } => usize::try_from(*variant).ok(),
         tc::Def::Adt(_) => Some(0),
-        _ => None,
+        tc::Def::Fn(_) | tc::Def::Const(_) | tc::Def::Static(..) | tc::Def::Trait(_) | tc::Def::TyParam(_)
+        | tc::Def::Prim(_) | tc::Def::SelfTy | tc::Def::Alias(_) => None,
     }
 }
 
@@ -1594,7 +1606,7 @@ fn dedup_hints<A: Allocator>(hints: &mut OwnVec<Hint<A>, A>) {
                         && p.kind == c.kind
                         && p.label.as_str() == c.label.as_str()
                 }
-                _ => false,
+                (None, _) | (Some(_), None) => false,
             }
         };
         if !is_dup {
@@ -1702,7 +1714,7 @@ fn has_leading_keyword(header: &str, kw: &str) -> bool {
                             break;
                         }
                     }
-                    _ => {}
+                    Some(_) | None => {}
                 }
                 i += 1;
             }
@@ -1946,7 +1958,7 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                 let Some(name) = it.name else { continue };
                 let byte_start = match NamesSource::item_start(&names, lib_key) {
                     Some((At::File(0), off)) => usize::try_from(off).unwrap_or(0),
-                    _ => source.find(it.text).unwrap_or(0),
+                    Some((At::File(_) | At::Expansion(_), _)) | None => source.find(it.text).unwrap_or(0),
                 };
                 with alloc = scratch {
                     candidates.0.push(FnCandidate::Free {
@@ -1961,7 +1973,7 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                 let Some(impl_it) = NamesSource::text_of(&names, lib_key) else { continue };
                 let container_start = match NamesSource::item_start(&names, lib_key) {
                     Some((At::File(0), off)) => usize::try_from(off).unwrap_or(0),
-                    _ => source.find(impl_it.text).unwrap_or(0),
+                    Some((At::File(_) | At::Expansion(_), _)) | None => source.find(impl_it.text).unwrap_or(0),
                 };
                 let container_name = impl_it.impl_header.map_or("impl", short_impl_target);
                 let mut search_from = 0usize;
@@ -1989,7 +2001,10 @@ pub(super) fn inspect_source_detailed<A: Allocator + Copy>(
                     }
                 });
             }
-            _ => {}
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Const
+            | ItemKind::Static | ItemKind::TypeAlias | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+            | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2 | ItemKind::TraitAlias
+            | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => {}
         }
     }
 
@@ -2202,8 +2217,8 @@ fn lower_with_consts<'n>(
     let mut lens = 0u32;
     loop {
         match lower(&mut front.keys, store) {
-            Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
-                let c = error.need_const().expect("matched a missing constant");
+            Err(error) if lens < MOST_LENS => {
+                let Some(c) = error.need_const() else { return Err(LowerStepError::Body(error)) };
                 lens += 1;
                 let mut records = Records {
                     names,
@@ -2229,7 +2244,7 @@ fn lower_with_consts<'n>(
 pub fn render_annotated<A: Allocator + Copy>(output: &InspectOutput<A>, alloc: A) -> OwnString<A> {
     let source = output.source.as_str();
     let lines = LineIndex::new(source, alloc);
-    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2), alloc);
+    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2).min(65536), alloc);
 
     // Compute line-number gutter width from the last inspected line.
     let max_line = output.items.iter().map(|it| it.end_line).max().unwrap_or(1);

@@ -212,7 +212,7 @@ pub fn lay_out<F: Arity + ?Sized>(tys: tc::PTys<'_>, ty: tc::PTy, arity: &F, col
                     stack.0.push(Step::Enter { ty: c, parent: me, nth: kids - 1 });
                 }
                 for (j, &c) in list.iter().enumerate().rev() {
-                    stack.0.push(Step::Enter { ty: c, parent: me, nth: j as u32 });
+                    stack.0.push(Step::Enter { ty: c, parent: me, nth: u32::try_from(j).map_err(|_| LaidError::Bound { ty })? });
                 }
             }
         }
@@ -265,49 +265,51 @@ pub fn constrain_field(
     // Unmarked subtrees contribute no constraints (Bi) in the forward pass.
     ctx.resize(laid.len(), Solving::Bi);
     for (i, n) in laid.iter().enumerate().rev() {
-        let Some(slots) = col.get(n.start as usize..n.start as usize + n.own as usize) else {
-            return Err(VarianceRefusal::ParamPast { index: n.start, count: col.len() as u32 });
-        };
-        if matches!(n.node, N::Param(_) | N::ConstParam(_)) {
-            ctx[i] = Solving::Co;
-        }
-        for r in slots {
-            if matches!(r, Region::Param(_)) {
-                ctx[i] = Solving::Co;
-                break;
-            }
+        let invalid = VarianceRefusal::ParamPast { index: n.parent, count: u32::try_from(i).unwrap_or(u32::MAX) };
+        let slots = col.get(n.start as usize..).and_then(|tail| tail.get(..n.own as usize))
+            .ok_or(VarianceRefusal::ParamPast { index: n.start, count: u32::try_from(col.len()).unwrap_or(u32::MAX) })?;
+        let current = ctx.as_mut_slice().get_mut(i).ok_or(invalid)?;
+        if matches!(n.node, N::Param(_) | N::ConstParam(_)) || slots.iter().any(|r| matches!(r, Region::Param(_))) {
+            *current = Solving::Co;
         }
         if n.parent != NO_PARENT {
             if n.parent as usize >= i {
-                return Err(VarianceRefusal::ParamPast { index: n.parent, count: i as u32 });
+                return Err(invalid);
             }
-            if ctx[i] != Solving::Bi {
-                ctx[n.parent as usize] = Solving::Co;
+            if *current != Solving::Bi {
+                *ctx.as_mut_slice().get_mut(n.parent as usize).ok_or(invalid)? = Solving::Co;
             }
         }
     }
     for (i, n) in laid.iter().enumerate() {
-        if ctx[i] == Solving::Bi {
+        let invalid = VarianceRefusal::ParamPast { index: n.parent, count: u32::try_from(i).unwrap_or(u32::MAX) };
+        if *ctx.as_slice().get(i).ok_or(invalid)? == Solving::Bi {
             continue;
         }
         let v = if n.parent == NO_PARENT {
             Solving::Co
         } else {
             let parent = n.parent as usize;
-            child_variance(laid[parent], ctx[parent], n.nth, of)?
+            child_variance(*laid.get(parent).ok_or(invalid)?, *ctx.as_slice().get(parent).ok_or(invalid)?, n.nth, of)?
         };
-        ctx[i] = v;
+        *ctx.as_mut_slice().get_mut(i).ok_or(invalid)? = v;
         if v == Solving::Bi {
             continue;
         }
         // Its own slots.
         for s in 0..n.own {
-            let Some(&r) = col.get((n.start + s) as usize) else { return Err(VarianceRefusal::ParamPast { index: n.start + s, count: col.len() as u32 }) };
+            let Some(&r) = col.get(n.start as usize..).and_then(|tail| tail.get(s as usize)) else {
+                return Err(VarianceRefusal::ParamPast { index: n.start.saturating_add(s), count: u32::try_from(col.len()).unwrap_or(u32::MAX) });
+            };
             let Region::Param(x) = r else { continue };
             let at = match n.node {
                 N::Ref(..) | N::Dynamic(_) => v,
                 N::Adt(k, _) => declared(v, k.0, s, of)?,
-                _ => v.then(Solving::In),
+                N::Tuple(..) | N::Record(..) | N::Union(..) | N::FnDef(..) | N::FnPtr(..) | N::Opaque(..) | N::Alias { .. }
+                | N::ExTrait(..) | N::OutRef(..) | N::Ptr(..) | N::Slice(..) | N::Array(..) | N::Pat(..) | N::ExProj { .. }
+                | N::Infer | N::Closure { .. } | N::Future(..) | N::Coroutine { .. } | N::Bool | N::Char | N::Int(..)
+                | N::Uint(..) | N::Float(..) | N::Str | N::Never | N::Param(..) | N::Error | N::ConstValue { .. }
+                | N::ConstParam(..) | N::ExAuto(..) | N::Foreign(..) => v.then(Solving::In),
             };
             let Some(slot) = out.get_mut(x as usize).filter(|_| x < lifetimes) else {
                 return Err(VarianceRefusal::ParamPast { index: x, count: lifetimes });
@@ -318,7 +320,7 @@ pub fn constrain_field(
             if p >= generics {
                 return Err(VarianceRefusal::ParamPast { index: p, count: generics });
             }
-            Ok((lifetimes + p) as usize)
+            (lifetimes as usize).checked_add(p as usize).ok_or(VarianceRefusal::ParamPast { index: p, count: generics })
         };
         match n.node {
             N::Param(p) => {
@@ -333,7 +335,11 @@ pub fn constrain_field(
                     *slot = slot.meet(Solving::In);
                 }
             }
-            _ => {}
+            N::Tuple(..) | N::Record(..) | N::Union(..) | N::Adt(..) | N::FnDef(..) | N::FnPtr(..) | N::Opaque(..)
+            | N::Alias { .. } | N::Dynamic(..) | N::ExTrait(..) | N::Ref(..) | N::OutRef(..) | N::Ptr(..) | N::Slice(..)
+            | N::Array(..) | N::Pat(..) | N::ExProj { .. } | N::Infer | N::Closure { .. } | N::Future(..)
+            | N::Coroutine { .. } | N::Bool | N::Char | N::Int(..) | N::Uint(..) | N::Float(..) | N::Str | N::Never
+            | N::Error | N::ConstValue { .. } | N::ExAuto(..) | N::Foreign(..) => {}
         }
     }
     Ok(())
@@ -359,15 +365,18 @@ fn child_variance(p: LaidNode, pv: Solving, nth: u32, of: &dyn VarianceOf) -> Re
         N::Slice(_) | N::Array(..) | N::Pat(..) | N::Tuple(_) | N::Record(..) | N::Union(_) => pv,
         // Argument `nth` is the ADT's parameter `lifetimes + nth`: its lifetimes are its own
         // slots, laid before its children.
-        N::Adt(k, _) => declared(pv, k.0, p.own + nth, of)?,
+        N::Adt(k, _) => declared(pv, k.0, p.own.checked_add(nth).ok_or(VarianceRefusal::Unsolved { adt: k.0, index: u32::MAX })?, of)?,
         N::FnPtr(..) => {
-            if nth + 1 == p.kids {
+            if nth.checked_add(1) == Some(p.kids) {
                 pv
             } else {
                 pv.then(Solving::Contra)
             }
         }
-        _ => pv.then(Solving::In),
+        N::FnDef(..) | N::Opaque(..) | N::Alias { .. } | N::Dynamic(..) | N::ExTrait(..) | N::OutRef(..)
+        | N::ExProj { .. } | N::Infer | N::Closure { .. } | N::Future(..) | N::Coroutine { .. } | N::Bool | N::Char
+        | N::Int(..) | N::Uint(..) | N::Float(..) | N::Str | N::Never | N::Param(..) | N::Error | N::ConstValue { .. }
+        | N::ConstParam(..) | N::ExAuto(..) | N::Foreign(..) => pv.then(Solving::In),
     })
 }
 

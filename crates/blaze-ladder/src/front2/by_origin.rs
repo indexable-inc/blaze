@@ -524,12 +524,12 @@ pub fn predicates_unmade<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, stor
 /// a head not made yet is wanted; anything else is refused by name. Never "no parameters" for a
 /// head that is not made (the old `.unwrap_or(&[])`).
 pub fn const_params_of<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &'s Store<'n>, item: ItemKey) -> Result<&'s [(u32, PTy)], Unmade<'s>> {
-    let lib_row = |key: ItemKey| keys.library_in(names, key).and_then(|lib| store.maps.const_params.get(&lib)).map(|c| &c[..]);
+    let lib_row = |key: ItemKey| keys.library_in(names, key).and_then(|lib| store.maps.const_params.get(&lib)).map(|c| c.as_slice());
     if let Some(params) = lib_row(item) {
         return Ok(params);
     }
     if let Some(f) = store.fns.get(&item) {
-        return Ok(&f.consts[..]);
+        return Ok(f.consts.as_slice());
     }
     if let Some(why) = store.fn_gaps.get(&item) {
         return Err(Unmade::Refused(Refusal::FnHead(item, why)));
@@ -540,17 +540,17 @@ pub fn const_params_of<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, store:
         // An opaque of a type alias (front2/tait.rs): its const parameters are the alias's.
         WorldKind::Opaque { fn_, index } if super::tait::of_alias(index) => match kind_of_key(names, keys, fn_).map_err(|e| Unmade::Refused(Refusal::Fill(e)))? {
             KeyKind::Item(ItemKind::TypeAlias(lib)) => match store.maps.const_params.get(&lib) {
-                Some(c) => Ok(&c[..]),
+                Some(c) => Ok(c.as_slice()),
                 None => Err(want_unmade(names, keys, store, fn_)),
             },
             other => Err(refuse(other.class())),
         },
         WorldKind::Opaque { fn_, .. } => match store.fns.get(&fn_) {
-            Some(f) => Ok(&f.consts[..]),
+            Some(f) => Ok(f.consts.as_slice()),
             None => Err(want_unmade(names, keys, store,fn_)),
         },
         WorldKind::Key(KeyKind::Item(ItemKind::Variant { enum_, .. })) => match store.maps.const_params.get(&enum_) {
-            Some(c) => Ok(&c[..]),
+            Some(c) => Ok(c.as_slice()),
             None => Err(want_unmade(names, keys, store,item)),
         },
         WorldKind::Key(KeyKind::Ctor { container, .. }) => match lib_row(container) {
@@ -567,9 +567,9 @@ pub fn const_params_of<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, store:
                 return Err(want_unmade(names, keys, store,item));
             };
             match own {
-                0 => Ok(&params[..]),
+                0 => Ok(params.as_slice()),
                 _ => match store.gat_const_params.get(&item) {
-                    Some(c) => Ok(&c[..]),
+                    Some(c) => Ok(c.as_slice()),
                     None => Err(Unmade::Refused(Refusal::Kind(KindGap::GatConstParams { key: item, own, path: path(names, keys, store, item) }))),
                 },
             }

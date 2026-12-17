@@ -80,8 +80,9 @@ impl<'a> Linked<'a> {
             roots,
             alloc,
             |at, link| {
-                let c = crates[at];
-                let externs = graph.externs(CrateId(at as u32), c.root_attrs);
+                let missing = RootsError::NoSuchCrate { krate: at, crates: crates.len() };
+                let c = crates.get(at).ok_or(missing)?;
+                let externs = graph.externs(CrateId(u32::try_from(at).map_err(|_| missing)?), c.root_attrs);
                 for dep in externs.prelude.iter() {
                     link(dep.krate.index());
                 }
@@ -97,14 +98,11 @@ impl<'a> Linked<'a> {
                         }
                     }
                 }
-                Ok::<(), core::convert::Infallible>(())
+                Ok::<(), RootsError>(())
             },
-            |i| Ok(crates[i].implicit.proc_macro),
+            |i| crates.get(i).map(|c| c.implicit.proc_macro).ok_or(RootsError::NoSuchCrate { krate: i, crates: crates.len() }),
         );
-        match closure {
-            Ok(linked) => linked,
-            Err(never) => match never {},
-        }
+        closure?
     }
 
     /// The link closure over ANY reading of each crate's links (the one work list, rule 30):
@@ -132,7 +130,10 @@ impl<'a> Linked<'a> {
         let mut linked: OwnVec<bool, Alloc<'a>> = OwnVec::from_elem_in(false, crates, alloc);
         let mut work: OwnVec<usize, Alloc<'a>> = OwnVec::with_capacity_in(sorted.len(), alloc);
         for &krate in sorted.iter() {
-            linked[krate] = true;
+            let Some(slot) = linked.get_mut(krate) else {
+                return Ok(Err(RootsError::NoSuchCrate { krate, crates }));
+            };
+            *slot = true;
             work.push(krate);
         }
         while let Some(at) = work.pop() {
@@ -140,11 +141,11 @@ impl<'a> Linked<'a> {
             let mut named: OwnVec<usize, Alloc<'a>> = OwnVec::new_in(alloc);
             links(at, &mut |i| named.push(i))?;
             for i in named {
-                if i >= crates {
+                let Some(slot) = linked.get_mut(i) else {
                     return Ok(Err(RootsError::NoSuchCrate { krate: i, crates }));
-                }
-                if !linked[i] && links_unit(false, proc_macro(i)?) {
-                    linked[i] = true;
+                };
+                if !*slot && links_unit(false, proc_macro(i)?) {
+                    *slot = true;
                     work.push(i);
                 }
             }

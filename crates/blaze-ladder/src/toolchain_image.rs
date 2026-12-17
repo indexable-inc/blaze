@@ -277,7 +277,7 @@ impl<'id> ToolchainImageBuilder<'id> {
             let eb = usize::try_from(b).ok().and_then(|i| staged.get(i));
             match (ea, eb) {
                 (Some(la), Some(lb)) => (la.kind, la.key).cmp(&(lb.kind, lb.key)),
-                _ => a.cmp(&b),
+                (None, Some(_)) | (Some(_), None) | (None, None) => a.cmp(&b),
             }
         });
 

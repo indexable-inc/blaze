@@ -173,7 +173,12 @@ fn lang_containers<'n, C: MemberCatalog<'n>>(catalog: C, krate: usize, alloc: Al
     catalog.catalog_each_lang(krate, &mut |_, lib| match catalog.catalog_kind_of_item(lib) {
         Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => with alloc = alloc { containers.push((lib, kind)) },
         Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => with alloc = alloc { containers.push((lib, ItemKind::Struct)) },
-        _ => {}
+        Some(ItemKind::Function | ItemKind::Const | ItemKind::Static
+        | ItemKind::Struct | ItemKind::Enum | ItemKind::Union
+        | ItemKind::TypeAlias | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+        | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+        | ItemKind::TraitAlias | ItemKind::ExternBlock | ItemKind::MacroCall
+        | ItemKind::Error | ItemKind::Unhandled) | None => {}
     });
     containers
 }
@@ -322,7 +327,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// A hint that cannot be located or does not file `key` is ignored so the caller falls
     /// through cleanly to [`LazyProgram::locate`].
     pub(crate) fn prepare_local(&mut self, key: ItemKey, enclosers: &[ItemKey]) {
-        if key.0.to_be_bytes()[8] & LibKey::INNER == 0 {
+        if !super::shared::is_body_local(key) {
             return;
         }
         for &encloser in enclosers {
@@ -430,7 +435,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         };
         // A member's eighth byte is a hash byte. Only check the inner bit after ruling it out.
         let rows = format!("its item, module and variant rows; the {members} members' keys of its {containers} traits, impls and tuple or unit structs");
-        if key.0.to_be_bytes()[8] & LibKey::INNER == 0 {
+        if !super::shared::is_body_local(key) {
             return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: format!("{rows}; not an item declared in a body (its key's inner bit is clear)").into_boxed_str() });
         }
         self.locate_local(key, krate, &rows)
@@ -509,14 +514,20 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         }
         let key_bytes = key.0.to_be_bytes();
         let prefix = key_bytes.get(..8)?;
-        for (&trait_lib, _) in self.store.maps.traits.iter() {
+        let mut traits = Vec::new_in(self.alloc);
+        traits.extend(self.store.maps.traits.iter().map(|(&key, _)| key));
+        traits.sort_unstable();
+        for trait_lib in traits {
             if trait_lib.0.0.get(..8) == Some(prefix) {
                 if let Some(row) = probe_container_member(names, trait_lib, key) {
                     return Some(row);
                 }
             }
         }
-        for (&impl_ck, _) in self.store.impls.iter() {
+        let mut impls = Vec::new_in(self.alloc);
+        impls.extend(self.store.impls.iter().map(|(&key, _)| key));
+        impls.sort_unstable();
+        for impl_ck in impls {
             let impl_bytes = impl_ck.0.to_be_bytes();
             if impl_bytes.get(..8) == Some(prefix) {
                 let lib = self.front.keys.library_in(names, impl_ck);
@@ -608,7 +619,11 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }
             }
             Some(ItemKind::Trait | ItemKind::Impl) => with alloc = alloc { containers.push(lib) },
-            _ => {}
+            Some(ItemKind::Struct | ItemKind::Enum | ItemKind::Union
+            | ItemKind::TypeAlias | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+            | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+            | ItemKind::TraitAlias | ItemKind::ExternBlock | ItemKind::MacroCall
+            | ItemKind::Error | ItemKind::Unhandled) | None => {}
         });
         if !listed {
             return Err(self.unlisted_crate(krate));
@@ -767,8 +782,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 let Some(ix) = self.local_rows.get_mut(&krate) else { break };
                 if let Some(chain) = ix.nested_queue.pop() {
                     Some((None, chain))
-                } else if ix.after_call_next < ix.after_call.len() {
-                    let entry = ix.after_call[ix.after_call_next].clone();
+                } else if let Some(entry) = ix.after_call.get(ix.after_call_next).cloned() {
                     ix.after_call_next += 1;
                     Some((entry.member, entry.chain))
                 } else {

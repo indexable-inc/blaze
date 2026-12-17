@@ -196,7 +196,7 @@ fn verify_pure_comptime_lir(verified: blaze_lir::Verified<'_>) -> Result<(), Dir
                 } else if view.op(def) == Op::Iconst {
                     // Narrow immediates are zero-padded. Above 32 bits the immediate
                     // is sign-extended, so -1 still has all 32 stored bits set.
-                    let word = view.data[def];
+                    let &word = view.data.get(def).ok_or(DirectExecError::UnsafeComptimeOp { op, at })?;
                     let width = ty.bits(view.head.ptr_bits).min(32);
                     let minus_one = u32::MAX >> (32 - width);
                     word != 0 && (matches!(op, Op::Udiv | Op::Urem) || word != minus_one)
@@ -273,7 +273,11 @@ impl CompiledComptime {
             // written supplies exactly the requested data length, and the
             // distance to the first aligned byte is at most align - 1.
             let skip = (align - data.as_ptr() as usize % align) % align;
-            let relro = &mut data[skip..skip + relro_len];
+            let got = data.len().saturating_sub(skip);
+            let Some(relro) = data.get_mut(skip..skip + relro_len) else {
+                place_res = Err(PlaceError::Size { symbol: sym, what: "relro", want: relro_len, got });
+                return;
+            };
             let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
             let mut words = PureLeafWords;
             place_res = place(&rec_view, sym, at, &mut words, code, relro);

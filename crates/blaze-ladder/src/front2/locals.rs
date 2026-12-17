@@ -37,7 +37,7 @@ use blaze_scope::crate_roots::TextMarks;
 use super::source::NamesSource;
 use blaze_surface::{ItemDetail, Rename, UseForm};
 use blaze_typeck::ItemKey;
-use parser::SyntaxKind;
+use parser::SyntaxKind as K;
 
 use super::foreign_locals::{ForeignKind, LocalForeign};
 use super::heads::HeadError;
@@ -69,22 +69,83 @@ pub enum LocalKind {
 impl LocalKind {
     fn of(syntax: u16) -> LocalKind {
         match blaze_zir::syntax_kind(syntax) {
-            SyntaxKind::FN => LocalKind::Fn,
-            SyntaxKind::CONST => LocalKind::Const,
-            SyntaxKind::STATIC => LocalKind::Static,
-            SyntaxKind::STRUCT => LocalKind::Struct,
-            SyntaxKind::ENUM => LocalKind::Enum,
-            SyntaxKind::UNION => LocalKind::Union,
-            SyntaxKind::TRAIT => LocalKind::Trait,
-            SyntaxKind::TYPE_ALIAS => LocalKind::TypeAlias,
-            SyntaxKind::IMPL => LocalKind::Impl,
-            SyntaxKind::USE => LocalKind::Use,
-            SyntaxKind::MODULE => LocalKind::Mod,
-            SyntaxKind::EXTERN_BLOCK => LocalKind::ExternBlock,
-            SyntaxKind::EXTERN_CRATE => LocalKind::ExternCrate,
-            SyntaxKind::MACRO_RULES => LocalKind::MacroRules,
-            SyntaxKind::MACRO_DEF => LocalKind::MacroDef,
-            _ => LocalKind::Other,
+            K::FN => LocalKind::Fn,
+            K::CONST => LocalKind::Const,
+            K::STATIC => LocalKind::Static,
+            K::STRUCT => LocalKind::Struct,
+            K::ENUM => LocalKind::Enum,
+            K::UNION => LocalKind::Union,
+            K::TRAIT => LocalKind::Trait,
+            K::TYPE_ALIAS => LocalKind::TypeAlias,
+            K::IMPL => LocalKind::Impl,
+            K::USE => LocalKind::Use,
+            K::MODULE => LocalKind::Mod,
+            K::EXTERN_BLOCK => LocalKind::ExternBlock,
+            K::EXTERN_CRATE => LocalKind::ExternCrate,
+            K::MACRO_RULES => LocalKind::MacroRules,
+            K::MACRO_DEF => LocalKind::MacroDef,
+            K::TOMBSTONE | K::EOF | K::DOLLAR | K::SEMICOLON | K::COMMA | K::L_PAREN
+            | K::R_PAREN | K::L_CURLY | K::R_CURLY | K::L_BRACK | K::R_BRACK | K::L_ANGLE
+            | K::R_ANGLE | K::AT | K::POUND | K::TILDE | K::QUESTION | K::AMP
+            | K::PIPE | K::PLUS | K::STAR | K::SLASH | K::CARET | K::PERCENT
+            | K::UNDERSCORE | K::DOT | K::DOT2 | K::DOT3 | K::DOT2EQ | K::COLON
+            | K::COLON2 | K::EQ | K::EQ2 | K::FAT_ARROW | K::BANG | K::NEQ
+            | K::MINUS | K::THIN_ARROW | K::LTEQ | K::GTEQ | K::PLUSEQ | K::MINUSEQ
+            | K::PIPEEQ | K::AMPEQ | K::CARETEQ | K::SLASHEQ | K::STAREQ | K::PERCENTEQ
+            | K::AMP2 | K::PIPE2 | K::SHL | K::SHR | K::SHLEQ | K::SHREQ
+            | K::SELF_TYPE_KW | K::ABSTRACT_KW | K::AS_KW | K::BECOME_KW | K::BOX_KW | K::BREAK_KW
+            | K::CONST_KW | K::CONTINUE_KW | K::CRATE_KW | K::DO_KW | K::ELSE_KW | K::ENUM_KW
+            | K::EXTERN_KW | K::FALSE_KW | K::FINAL_KW | K::FN_KW | K::FOR_KW | K::IF_KW
+            | K::IMPL_KW | K::IN_KW | K::LET_KW | K::LOOP_KW | K::MACRO_KW | K::MATCH_KW
+            | K::MOD_KW | K::MOVE_KW | K::MUT_KW | K::OVERRIDE_KW | K::PRIV_KW | K::PUB_KW
+            | K::REF_KW | K::RETURN_KW | K::SELF_KW | K::STATIC_KW | K::STRUCT_KW | K::SUPER_KW
+            | K::TRAIT_KW | K::TRUE_KW | K::TYPE_KW | K::TYPEOF_KW | K::UNSAFE_KW | K::UNSIZED_KW
+            | K::USE_KW | K::VIRTUAL_KW | K::WHERE_KW | K::WHILE_KW | K::YIELD_KW | K::ASM_KW
+            | K::ASYNC_KW | K::ATT_SYNTAX_KW | K::AUTO_KW | K::AWAIT_KW | K::BIKESHED_KW | K::BUILTIN_KW
+            | K::CFG_ATTR_KW | K::CFG_KW | K::CLOBBER_ABI_KW | K::DEFAULT_KW | K::DEREF_KW | K::DYN_KW
+            | K::FORMAT_ARGS_KW | K::GEN_KW | K::GLOBAL_ASM_KW | K::INCLUDE_BYTES_KW | K::INLATEOUT_KW | K::INOUT_KW
+            | K::IS_KW | K::LABEL_KW | K::LATEOUT_KW | K::MACRO_RULES_KW | K::MAY_UNWIND_KW | K::NAKED_ASM_KW
+            | K::NOMEM_KW | K::NORETURN_KW | K::NOSTACK_KW | K::NULL_KW | K::OFFSET_OF_KW | K::OPTIONS_KW
+            | K::OUT_KW | K::PATTERN_TYPE_KW | K::PIN_KW | K::PRESERVES_FLAGS_KW | K::PURE_KW | K::RAW_KW
+            | K::READONLY_KW | K::SAFE_KW | K::SYM_KW | K::TRY_KW | K::UNION_KW | K::YEET_KW
+            | K::BYTE | K::BYTE_STRING | K::CHAR | K::C_STRING | K::FLOAT_NUMBER | K::INT_NUMBER
+            | K::STRING | K::COMMENT | K::ERROR | K::FRONTMATTER | K::IDENT | K::INNER_DOC_COMMENT
+            | K::LIFETIME_IDENT | K::NEWLINE | K::OUTER_DOC_COMMENT | K::SHEBANG | K::WHITESPACE | K::ABI
+            | K::ARG_LIST | K::ARRAY_EXPR | K::ARRAY_TYPE | K::ASM_CLOBBER_ABI | K::ASM_CONST | K::ASM_DIR_SPEC
+            | K::ASM_EXPR | K::ASM_LABEL | K::ASM_OPERAND_EXPR | K::ASM_OPERAND_NAMED | K::ASM_OPTION | K::ASM_OPTIONS
+            | K::ASM_REG_OPERAND | K::ASM_REG_SPEC | K::ASM_SYM | K::ASSOC_ITEM_LIST | K::ASSOC_TYPE_ARG | K::ATTR
+            | K::AWAIT_EXPR | K::BECOME_EXPR | K::BIN_EXPR | K::BLOCK_EXPR | K::BOX_PAT | K::BREAK_EXPR
+            | K::CALL_EXPR | K::CAST_EXPR | K::CFG_ATOM | K::CFG_ATTR_META | K::CFG_COMPOSITE | K::CFG_META
+            | K::CFG_PRED_EXPR | K::CFG_PRED_PAT | K::CLOSURE_EXPR | K::CONST_ARG | K::CONST_BLOCK_PAT | K::CONST_PARAM
+            | K::CONTINUE_EXPR | K::DEREF_PAT | K::DOC_COMMENT | K::DYN_TRAIT_TYPE | K::EXPR_STMT | K::EXTERN_ITEM_LIST
+            | K::FIELD_EXPR | K::FN_PTR_TYPE | K::FORMAT_ARGS_ARG | K::FORMAT_ARGS_EXPR | K::FOR_BINDER | K::FOR_EXPR
+            | K::FOR_TYPE | K::GENERIC_ARG_LIST | K::GENERIC_PARAM_LIST | K::GUARD_PAT | K::IDENT_PAT | K::IF_EXPR
+            | K::IMPL_RESTRICTION | K::IMPL_TRAIT_TYPE | K::INCLUDE_BYTES_EXPR | K::INDEX_EXPR | K::INFER_TYPE | K::ITEM_LIST
+            | K::KEY_VALUE_META | K::LABEL | K::LET_ELSE | K::LET_EXPR | K::LET_STMT | K::LIFETIME
+            | K::LIFETIME_ARG | K::LIFETIME_PARAM | K::LITERAL | K::LITERAL_PAT | K::LOOP_EXPR | K::MACRO_CALL
+            | K::MACRO_EXPR | K::MACRO_ITEMS | K::MACRO_PAT | K::MACRO_STMTS | K::MACRO_TYPE | K::MATCH_ARM
+            | K::MATCH_ARM_LIST | K::MATCH_EXPR | K::MATCH_GUARD | K::METHOD_CALL_EXPR | K::MUT_RESTRICTION | K::NAME
+            | K::NAME_REF | K::NEVER_TYPE | K::NOT_NULL | K::OFFSET_OF_EXPR | K::OR_PAT | K::PARAM
+            | K::PARAM_LIST | K::PARENTHESIZED_ARG_LIST | K::PAREN_EXPR | K::PAREN_PAT | K::PAREN_TYPE | K::PATH
+            | K::PATH_EXPR | K::PATH_META | K::PATH_PAT | K::PATH_SEGMENT | K::PATH_TYPE | K::PATTERN_TYPE
+            | K::PREFIX_EXPR | K::PTR_TYPE | K::RANGE_EXPR | K::RANGE_PAT | K::RECORD_EXPR | K::RECORD_EXPR_FIELD
+            | K::RECORD_EXPR_FIELD_LIST | K::RECORD_FIELD | K::RECORD_FIELD_LIST | K::RECORD_PAT | K::RECORD_PAT_FIELD | K::RECORD_PAT_FIELD_LIST
+            | K::REF_EXPR | K::REF_PAT | K::REF_TYPE | K::RENAME | K::REST_PAT | K::RETURN_EXPR
+            | K::RETURN_TYPE_SYNTAX | K::RET_TYPE | K::SELF_PARAM | K::SLICE_PAT | K::SLICE_TYPE | K::SOURCE_FILE
+            | K::STMT_LIST | K::TOKEN_TREE | K::TOKEN_TREE_META | K::TRY_BLOCK_MODIFIER | K::TRY_EXPR | K::TUPLE_EXPR
+            | K::TUPLE_FIELD | K::TUPLE_FIELD_LIST | K::TUPLE_PAT | K::TUPLE_STRUCT_PAT | K::TUPLE_TYPE | K::TYPE_ANCHOR
+            | K::TYPE_ARG | K::TYPE_BOUND | K::TYPE_BOUND_LIST | K::TYPE_PARAM | K::UNDERSCORE_EXPR | K::UNSAFE_META
+            | K::USE_BOUND_GENERIC_ARGS | K::USE_TREE | K::USE_TREE_LIST | K::VARIANT | K::VARIANT_LIST | K::VISIBILITY
+            | K::VISIBILITY_INNER | K::WHERE_CLAUSE | K::WHERE_PRED | K::WHILE_EXPR | K::WILDCARD_PAT | K::YEET_EXPR
+            | K::YIELD_EXPR | K::UNWRAP_BINDER_KW | K::WRAP_BINDER_KW | K::UNSAFE_BINDER_CAST_EXPR | K::UNSAFE_BINDER_TYPE | K::DECREASES_KW
+            | K::ENSURES_KW | K::INVARIANT_KW | K::RECOMMENDS_KW | K::REQUIRES_KW | K::SPEC_CLAUSE | K::UNIQ_KW
+            | K::UNION_TYPE | K::RECORD_TYPE | K::LAZY_BODY | K::INLINE_KW | K::DO_EXPR | K::DEFER_EXPR
+            | K::DEFER_KW | K::USING_CLAUSE | K::USING_PARAM | K::WITH_EXPR | K::WITH_BINDING | K::REGION_STMT
+            | K::IN_REGION_TYPE | K::USING_KW | K::WITH_KW | K::REGION_KW | K::COMPTIME_KW | K::MACHINE_KW
+            | K::STATE_KW | K::ON_KW | K::EFFECT_ROW | K::REFINED_TYPE | K::MACHINE_DEF | K::MACHINE_STATE
+            | K::MACHINE_TRANSITION | K::REGEX_STRING | K::REGEX_PAT | K::QUESTION_COLON | K::PIPE_GT | K::BY_KW
+            | K::ERRDEFER_KW | K::ERRDEFER_EXPR | K::IMPL_DELEGATE | K::F_STRING | K::SPEC_KW | K::PROOF_KW
+            | K::GHOST_KW | K::__LAST => LocalKind::Other,
         }
     }
 
@@ -172,7 +233,9 @@ impl LocalKind {
             LocalKind::Trait => "a trait in a block that a macro call wrote or that is in a local item's body",
             LocalKind::Mod => "a mod in a block that a macro call wrote or that is in a local item's body",
             LocalKind::ExternCrate => "an extern crate in a block that a macro call wrote or that is in a local item's body",
-            other => other.form(),
+            LocalKind::Fn | LocalKind::Const | LocalKind::Static | LocalKind::Impl
+            | LocalKind::Use | LocalKind::ExternBlock | LocalKind::MacroRules
+            | LocalKind::MacroDef | LocalKind::Other => self.form(),
         }
     }
 
@@ -183,7 +246,10 @@ impl LocalKind {
             LocalKind::Fn => ItemDetail::Fn { body_holds_items: true },
             LocalKind::Const => ItemDetail::Const { body_holds_items: true },
             LocalKind::Static => ItemDetail::Static { body_holds_items: true },
-            _ => return None,
+            LocalKind::Struct | LocalKind::Enum | LocalKind::Union | LocalKind::Trait
+            | LocalKind::TypeAlias | LocalKind::Impl | LocalKind::Use | LocalKind::Mod
+            | LocalKind::ExternBlock | LocalKind::ExternCrate | LocalKind::MacroRules
+            | LocalKind::MacroDef | LocalKind::Other => return None,
         })
     }
 }
@@ -641,7 +707,7 @@ impl<'n> Locals<'n> {
         let edits: &'n [super::anon::TextEdit] = if edits.is_empty() { &[] } else { self.frame.alloc_slice_copy(edits) };
         let expansion = match (owner.expansion, exp_text) {
             (Some(exp), Some(t)) => Some((exp.call, &*self.frame.alloc_str(t), exp.root_call_offset)),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
         let maps = self.head_anons.get().1;
         with alloc = maps {
@@ -711,7 +777,9 @@ impl<'n> Locals<'n> {
     /// 19), never for a check. One body's rows hold its own key: the answer is the one match
     /// (a `use` tree of several leaves is several rows at one range: the first).
     pub fn row_of_gap(&self, gap: &LocalGap) -> Option<(ItemKey, Row<'n>)> {
-        self.bodies.iter().find_map(|(&owner, b)| b.rows.iter().find(|r| r.key == gap.item && r.range == gap.range).map(|r| (owner, *r)))
+        self.bodies.iter()
+            .filter_map(|(&owner, b)| b.rows.iter().find(|r| r.key == gap.item && r.range == gap.range).map(|r| (owner, *r)))
+            .min_by_key(|(owner, _)| *owner)
     }
 
     /// The key every local item of `at`'s body is derived under: the body's own, by its
@@ -850,7 +918,7 @@ impl<'n> Locals<'n> {
                             (Some(m), Some(first)) => {
                                 m.mark_of(first).map_err(|_| bad(Why::Unsupported("a use path in a block whose first segment is not in the text its marks are of", range)))?
                             }
-                            _ => None,
+                            (None, _) | (Some(_), None) => None,
                         };
                         let path: &'n [&'n str] = self.copy_slice(&leaf.segments);
                         with alloc = alloc {
@@ -941,23 +1009,24 @@ impl<'n> Locals<'n> {
                     // A chain is at most as long as the body's blocks.
                     for _ in 0..nested.blocks.len() {
                         let Some(here) = b else { break };
-                        if core::mem::replace(&mut known[here as usize], true) {
+                        let invalid = || bad(Why::Unsupported("a local item with an invalid enclosing block", range));
+                        let index = usize::try_from(here).map_err(|_| invalid())?;
+                        let seen = known.as_mut_slice().get_mut(index).ok_or_else(invalid)?;
+                        if core::mem::replace(seen, true) {
                             break;
                         }
-                        b = nested.blocks[here as usize].parent;
+                        b = nested.blocks.get(index).ok_or_else(invalid)?.parent;
                     }
-                }
-                with alloc = alloc {
-                    rows.push(Row { scope: s, kind, name, key: parent, range, path: &[], abs: false, first_mark: None, module: in_module });
                 }
                 // The key: derived from the body's, by kind, name and ordinal among the rows
                 // before it of the same kind and name (text order: no dependence on which body
                 // was checked first).
-                let last = rows.len() - 1;
-                let ordinal = u32::try_from(rows[..last].iter().filter(|r| r.kind == kind && r.name == name).count())
+                let ordinal = u32::try_from(rows.iter().filter(|r| r.kind == kind && r.name == name).count())
                     .map_err(|_| bad(Why::Unsupported("too many local items with the same name and kind", range)))?;
                 let key = super::nested_exports::local_key(crate_key, parent, kind.tag(), name, ordinal);
-                rows[last].key = key;
+                with alloc = alloc {
+                    rows.push(Row { scope: s, kind, name, key, range, path: &[], abs: false, first_mark: None, module: in_module });
+                }
                 let ck = keys.local(key, kind).map_err(HeadError::key)?;
                 with alloc = maps {
                     self.heads.insert(ck, LocalHead { lib: key, kind, text, module: at.module, names_at, enclosing: at.owner, scope: s, range, copied, marks });
@@ -1050,8 +1119,8 @@ impl<'n> Locals<'n> {
                     Some(p) => usize::try_from(p).ok().and_then(|idx| exp_modules.get().0.get(idx)).copied().flatten(),
                 };
                 let name = blaze_scope::expanded_blocks::expansion_block_name(call_key, ordinal, alloc);
-                exp_modules.as_mut_slice()[b] =
-                    outer.map(|o| blaze_scope::task::key_of(crate_key, o, "mod", name.as_str(), 0));
+                let Some(slot) = exp_modules.as_mut_slice().get_mut(b) else { return (None, None) };
+                *slot = outer.map(|o| blaze_scope::task::key_of(crate_key, o, "mod", name.as_str(), 0));
             }
             let wrap = blaze_scope::expanded_blocks::WRAP_OPEN;
             let wrapped_offset = wrap.saturating_add(ha.expr_offset);
@@ -1065,7 +1134,7 @@ impl<'n> Locals<'n> {
                 .rev()
                 .find(|(_, b)| b.open < wrapped_offset && wrapped_end < b.close)
                 .and_then(|(idx, _)| exp_modules.get().0.get(idx).copied().flatten());
-            let mut mapped: Covariant<'a, Vec<Option<LibKey>>> = Covariant::new(with alloc = alloc { Vec::with_capacity(nested.blocks.len()) }, alloc);
+            let mut mapped: Covariant<'a, Vec<Option<LibKey>>> = Covariant::new(with alloc = alloc { Vec::with_capacity(nested.blocks.len().min(4096)) }, alloc);
             let mut any = false;
             for blk in nested.blocks.iter() {
                 let module = if blk.open >= ha.prefix {
@@ -1128,7 +1197,7 @@ impl<'n> Locals<'n> {
             .rev()
             .find(|(_, b)| b.open < ha.expr_offset && expr_end < b.close)
             .and_then(|(idx, _)| owner_modules.get(idx).copied().flatten());
-        let mut mapped: Covariant<'a, Vec<Option<LibKey>>> = Covariant::new(with alloc = alloc { Vec::with_capacity(nested.blocks.len()) }, alloc);
+        let mut mapped: Covariant<'a, Vec<Option<LibKey>>> = Covariant::new(with alloc = alloc { Vec::with_capacity(nested.blocks.len().min(4096)) }, alloc);
         let mut any = false;
         for blk in nested.blocks.iter() {
             let module = if blk.open >= ha.prefix {
@@ -1301,34 +1370,23 @@ fn strip_leading_trivia(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("//") {
-            match rest.find('\n') {
-                Some(nl) => s = &rest[nl + 1..],
+            match rest.split_once('\n') {
+                Some((_, tail)) => s = tail,
                 None => return "",
             }
         } else if let Some(mut rest) = s.strip_prefix("/*") {
             let mut depth = 1usize;
             while depth > 0 {
-                let bytes = rest.as_bytes();
-                let mut i = 0;
-                let mut matched = false;
-                while i + 1 < bytes.len() {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        rest = &rest[i + 2..];
-                        matched = true;
-                        break;
-                    }
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        rest = &rest[i + 2..];
-                        matched = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !matched {
+                let Some(i) = rest.as_bytes().windows(2).position(|pair| pair == b"/*" || pair == b"*/") else {
                     return "";
+                };
+                if rest.as_bytes().get(i) == Some(&b'/') {
+                    depth += 1;
+                } else {
+                    depth -= 1;
                 }
+                let Some(tail) = rest.get(i + 2..) else { return "" };
+                rest = tail;
             }
             s = rest;
         } else {
@@ -1342,17 +1400,17 @@ fn strip_leading_trivia(mut s: &str) -> &str {
 pub(super) fn use_tree(text: &str) -> &str {
     let t = text.trim_end();
     let t = t.strip_suffix(';').unwrap_or(t);
-    let mut from = 0;
     // The first `use` that is a whole word.
     let bytes = t.as_bytes();
-    while let Some(i) = t[from..].find("use") {
-        let at = from + i;
-        let before = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        let after = bytes.get(at + 3).map_or(true, |c| !(c.is_ascii_alphanumeric() || *c == b'_'));
-        if before && after {
-            return t[at + 3..].trim();
+    for (at, word) in t.match_indices("use") {
+        let before = at.checked_sub(1).and_then(|i| bytes.get(i));
+        let end = at + word.len();
+        let boundary = |c: &u8| !(c.is_ascii_alphanumeric() || *c == b'_');
+        if before.map_or(true, boundary) && bytes.get(end).map_or(true, boundary) {
+            if let Some(suffix) = t.get(end..) {
+                return suffix.trim();
+            }
         }
-        from = at + 3;
     }
     t.trim()
 }

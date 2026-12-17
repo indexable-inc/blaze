@@ -45,15 +45,19 @@ fn binding_order(callees: &mut Vec<ItemKey, Alloc<'_>>, values: usize, alloc: Al
         return;
     }
     if callees.len() <= 8 {
-        let mut kept = 0;
-        for i in 0..callees.len() {
-            let k = callees[i];
-            if !callees[..kept].contains(&k) {
-                callees[kept] = k;
-                kept += 1;
+        let mut seen = [None; 8];
+        callees.retain(|&key| {
+            for entry in &mut seen {
+                if *entry == Some(key) {
+                    return false;
+                }
+                if entry.is_none() {
+                    *entry = Some(key);
+                    break;
+                }
             }
-        }
-        callees.truncate(kept);
+            true
+        });
     } else {
         let mut seen = Map::new_in(alloc);
         callees.retain(|&k| seen.insert(k, ()).is_none());
@@ -117,7 +121,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let elapsed_ns = |from: Option<core::time::Duration>| -> u64 {
             match (clock, from) {
                 (Some(c), Some(t0)) => u64::try_from(c.now().saturating_sub(t0).as_nanos()).unwrap_or(u64::MAX),
-                _ => 0,
+                (None, _) | (Some(_), None) => 0,
             }
         };
         let t_open = clock.map(|c| c.now());
@@ -486,10 +490,15 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// The seam's `done`: row `i`'s body is dropped (its head facts stay).
     pub(super) fn done_row(&mut self, i: usize) {
-        let Some(slot) = self.rows.cols.lives_mut().get_mut(i).and_then(Option::take) else { return };
-        self.live[slot as usize] = None;
+        let Some(row) = self.rows.cols.lives_mut().get_mut(i) else { return };
+        let Some(slot) = *row else { return };
+        let Some(body) = self.live.as_mut_slice().get_mut(slot as usize) else { return };
+        if body.take().is_none() {
+            return;
+        }
+        *row = None;
         with alloc = self.alloc { self.free_live.push(slot); }
-        self.counts.live -= 1;
+        self.counts.live = self.counts.live.saturating_sub(1);
     }
 
     /// How fn `key`'s body is lowered and its head made.
@@ -731,7 +740,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     let lib = self.front.keys.library_in(self.front.names, trait_)?;
                     (self.front.names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Trait)).then_some((trait_, lib))
                 }),
-            _ => None,
+            Some(Origin::Item(_)) | None
+            | Some(Origin::Member { kind: MemberKind::Const | MemberKind::Type | MemberKind::Ctor | MemberKind::Anon, .. }) => None,
         };
         if let Some((trait_, trait_lib)) = trait_members.filter(|&(_, lib)| !self.store.made(Want::Members(lib))) {
             self.make_want(Want::Members(trait_lib), trait_, "row (trait members for impl method)")?;
@@ -1015,12 +1025,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// reads it), anything else as [`LazyRefusal::Check`].
     fn check_refusal(&self, function: &str, error: CheckFail) -> LazyRefusal {
         use crate::front2::world_items::Gap;
-        let local = match &error {
-            CheckFail::Gap { gaps, .. } => gaps.iter().find_map(|g| match g {
-                Gap::Local(l) => Some((*l, gaps.len() - 1)),
-                _ => None,
-            }),
-            _ => None,
+        let local = if let CheckFail::Gap { gaps, .. } = &error {
+            gaps.iter().find_map(|g| {
+                if let Gap::Local(l) = g {
+                    Some((*l, gaps.len().saturating_sub(1)))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
         };
         // What the gap names: a local item (its head: the body it is declared in, and its head
         // as written), or a row of a body named by the body's key (a `use`: the body whose
@@ -1029,24 +1043,15 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             // A diagnostic: its words and its `file:line` (rule 19: the checker's range is
             // relative to the body's own item, rule 71; a body of an item declared in a body is
             // placed through the items around it, as a gap is below).
-            let placed = match &error {
-                CheckFail::Diags { owner, diags, .. } => diags
-                    .first()
-                    .and_then(|(_, range, _)| self.file_line(*owner, range.start, range.end.saturating_sub(range.start))),
-                _ => None,
-            };
-            if let Some((at, _)) = placed {
-                let function = Box::from(function);
-                return match error {
-                    CheckFail::Diags { diags, .. } => {
-                        let others = diags.len().saturating_sub(1);
-                        match diags.into_iter().next() {
-                            Some((code, _, about)) => LazyRefusal::Diagnostic { function, code: code.code(), about, at: at.into_boxed_str(), others },
-                            None => LazyRefusal::Diagnostic { function, code: "", about: Box::from(""), at: at.into_boxed_str(), others: 0 },
-                        }
+            if let CheckFail::Diags { owner, diags, .. } = &error {
+                if let Some((code, range, about)) = diags.first() {
+                    if let Some((at, _)) = self.file_line(*owner, range.start, range.end.saturating_sub(range.start)) {
+                        return LazyRefusal::Diagnostic {
+                            function: Box::from(function), code: code.code(), about: about.clone(),
+                            at: at.into_boxed_str(), others: diags.len().saturating_sub(1),
+                        };
                     }
-                    error => self.check_failed(&function, error),
-                };
+                }
             }
             return self.check_failed(function, error);
         };
@@ -1060,7 +1065,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             (None, Some((body, row))) => (body, None, Some(row)),
             (None, None) => return self.check_failed(function, error),
         };
-        let found = self.file_line(enclosing_key, gap.range.start, gap.range.end - gap.range.start);
+        let found = self.file_line(enclosing_key, gap.range.start, gap.range.end.saturating_sub(gap.range.start));
         let (at, written) = match found {
             Some((at, written)) => (at, written),
             None => (format!("at {}..{} of its enclosing item, which is in no file the source answers", gap.range.start, gap.range.end), None),
@@ -1204,9 +1209,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// The ADT `k` (library item `lib`) made and filed under its key, or refused by name.
     fn adt_row(&mut self, lib: LibKey, k: ItemKey) -> Result<(), LazyRefusal> {
-        self.make_want(Want::Adt(lib), k, "adt_row").map_err(|e| match e {
-            LazyRefusal::Head { item, why } => LazyRefusal::Adt { adt: item, why },
-            other => other,
+        self.make_want(Want::Adt(lib), k, "adt_row").map_err(|e| {
+            if let LazyRefusal::Head { item, why } = e {
+                LazyRefusal::Adt { adt: item, why }
+            } else {
+                e
+            }
         })?;
         if !self.store.adts.contains_key(&k) {
             return Err(LazyRefusal::Adt { adt: self.refused_shown(k), why: Box::from("made, but no row filed under its key") });
@@ -1557,7 +1565,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// a caller can resolve the function instances named by the value while it builds the entry.
     pub fn static_value(&self, item: ItemKey) -> Result<&crate::seam::SeamData, LazyRefusal> {
         let at = self.statics.values.binary_search_by_key(&item, |(x, _)| *x).map_err(|_| LazyRefusal::NoStatic { item })?;
-        Ok(&self.statics.values[at].1)
+        self.statics.values.get(at).map(|pair| &pair.1).ok_or(LazyRefusal::NoStatic { item })
     }
 
     /// The object table of each `dyn` principal `checked`'s types or the heads' table name
@@ -1681,15 +1689,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if let Some(tys) = &self.refork {
             return tys.view();
         }
-        let Some(live) = self.live_of(i) else {
-            unreachable!("body types require a live function row {i}");
-        };
         // keep_body validated this overlay before publishing the slot. The
         // head columns are append-only and the store is never replaced.
-        match live.made.tys.view(&self.store.tys) {
-            Ok(types) => types,
-            Err(error) => unreachable!("live row {i} lost its checked head prefix: {error:?}"),
-        }
+        let why = match self.live_of(i) {
+            Some(live) => match live.made.tys.view(&self.store.tys) {
+                Ok(types) => return types,
+                Err(error) => format!("lost checked head prefix: {error:?}"),
+            },
+            None => String::from("body types require a live function row"),
+        };
+        self.internal_bindings.borrow_mut().refused.get_or_insert_with(|| {
+            Front2Refusal::Lazy(LazyRefusal::Head {
+                item: format!("function row {i}").into_boxed_str(), why: why.into_boxed_str(),
+            })
+        });
+        PTys::EMPTY
     }
 
     /// Ensures the defining head (and RPITIT default twin row, if `opaque` is an
@@ -1770,15 +1784,27 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         made.tys.view(&self.store.tys)
             .map_err(|error| self.check_failed(function, CheckFail::Check { owner: made.typeck.owner, error }))?;
         let lits = literals(&made, function, self.store.tys.alloc()).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
-        let live = Live { row: i as u32, made, lits };
-        let slot = if let Some(slot) = self.free_live.pop() {
-            self.live[slot as usize] = Some(live);
-            slot as usize
+        let invalid = |why: &'static str| LazyRefusal::Head { item: function.into(), why: why.into() };
+        let row = u32::try_from(i).map_err(|_| invalid("function row exceeds u32"))?;
+        let target = self.rows.cols.lives_mut().get_mut(i).ok_or_else(|| invalid("missing function row"))?;
+        if target.is_some() {
+            return Err(invalid("function row already has a live body"));
+        }
+        let live = Live { row, made, lits };
+        let slot = if let Some(&slot) = self.free_live.last() {
+            let entry = self.live.as_mut_slice().get_mut(slot as usize).ok_or_else(|| invalid("missing free body slot"))?;
+            if entry.is_some() {
+                return Err(invalid("free body slot still in use"));
+            }
+            let _ = self.free_live.pop();
+            *entry = Some(live);
+            slot
         } else {
+            let slot = u32::try_from(self.live.len()).map_err(|_| invalid("body slot exceeds u32"))?;
             with alloc = self.alloc { self.live.push(Some(live)); }
-            self.live.len() - 1
+            slot
         };
-        self.rows.cols.lives_mut()[i] = Some(slot as u32);
+        *target = Some(slot);
         self.rows.mark_checked(i);
         self.counts.live += 1;
         Ok(())

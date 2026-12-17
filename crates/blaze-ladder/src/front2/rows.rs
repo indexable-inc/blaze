@@ -84,18 +84,20 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     /// still reads what it read.
     pub fn insert(&self, k: K, v: V) -> Option<&V> {
         let filed = self.rows.len();
-        if filed >= MOST_ROWS {
-            panic!("a heads store's table is past its {MOST_ROWS} rows (front2 rows.rs `MOST_ROWS`)");
-        }
+        let i = match u32::try_from(filed) {
+            Ok(i) if filed < MOST_ROWS => i,
+            Ok(_) | Err(_) => {
+                panic!("a heads store's table is past its {MOST_ROWS} rows (front2 rows.rs `MOST_ROWS`)");
+            }
+        };
         // The one appender: every insert takes it and drops it before returning, and the table
         // is not `Sync`, so another is never out here.
         let Some(mut appender) = self.rows.appender() else {
             panic!("a heads store's table was filed while another insert into it was filing (front2 rows.rs)");
         };
-        let i = appender.push((k, v));
+        // As the sole appender, we publish exactly at the checked index above.
+        appender.push((k, v));
         drop(appender);
-        // `i` is `filed`, below `MOST_ROWS` (2^22), so it fits.
-        let i = i as u32;
         let mut index = self.at.borrow_mut();
         let (at, storage) = &mut **index;
         let erased = Erased::new(&*storage);
@@ -155,7 +157,11 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     /// The live rows, in the order filed; rows filed while iterating are not seen.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
         let filed = self.rows.len();
-        (0..filed).filter_map(move |i| self.rows.get(i).map(|row| (i, row))).filter(move |(i, (k, _))| self.at.borrow().0.get(k) == Some(&(*i as u32))).map(|(_, (k, v))| (k, v))
+        (0..filed).filter_map(move |i| {
+            let (k, v) = self.rows.get(i)?;
+            let &live = self.at.borrow().0.get(k)?;
+            (live as usize == i).then_some((k, v))
+        })
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
@@ -242,7 +248,9 @@ impl<T: Copy, A: Allocator> StableColumn<T, A> {
         match self.count.get() {
             0 => (core::ptr::null_mut(), 0),
             n => {
-                let (at, layout) = self.bufs.borrow()[n - 1];
+                let Some(&(at, layout)) = self.bufs.borrow().get(n - 1) else {
+                    return (core::ptr::null_mut(), 0);
+                };
                 // One zero-sized allocation can hold the entire bounded column.
                 let width = core::mem::size_of::<T>();
                 let room = if width == 0 { MOST_ENTRIES } else { layout.size() / width };
@@ -263,7 +271,7 @@ impl<T: Copy, A: Allocator> blaze_typeck::Stable<T> for StableColumn<T, A> {
         let (mut at, room) = self.live();
         if end > room {
             let count = self.count.get();
-            if count == BUFFERS {
+            if count >= BUFFERS || (len > 0 && at.is_null()) {
                 return Err(blaze_typeck::Full);
             }
             let grown = room.saturating_mul(2).max(end).max(FIRST_ROOM).min(MOST_ENTRIES);
@@ -281,7 +289,14 @@ impl<T: Copy, A: Allocator> blaze_typeck::Stable<T> for StableColumn<T, A> {
                 // len` entries, so the two do not overlap and both are aligned for `T`.
                 unsafe { core::ptr::copy_nonoverlapping(at, made.as_ptr(), len) };
             }
-            self.bufs.borrow_mut()[count] = (made, layout);
+            let mut bufs = self.bufs.borrow_mut();
+            let Some(slot) = bufs.get_mut(count) else {
+                drop(bufs);
+                // SAFETY: this fresh buffer was never published.
+                unsafe { self.alloc.deallocate(made.cast::<u8>(), layout) };
+                return Err(blaze_typeck::Full);
+            };
+            *slot = (made, layout);
             self.count.set(count + 1);
             at = made.as_ptr();
         }
@@ -322,7 +337,7 @@ impl<T: Copy, A: Allocator> StableColumn<T, A> {
         // subsequent clear or drop must never free a block a second time.
         let count = self.count.replace(keep);
         self.len.set(0);
-        for &(at, layout) in &self.bufs.get_mut()[keep..count] {
+        for &(at, layout) in self.bufs.get_mut().iter().take(count).skip(keep) {
             // SAFETY: each retired slot is an allocation from extend with its
             // original layout and allocator. The exclusive borrow rules out
             // outstanding views, and T: Copy needs no destructor.

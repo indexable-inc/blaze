@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ladder",
   "status": "clean",
-  "wave": 6,
-  "last_pr": 4029,
+  "wave": 7,
+  "last_pr": 4141,
   "fixed": [
     {
       "pr": 3874,
@@ -177,7 +177,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4141,
       "lane": "H283",
       "severity": "P1",
       "summary": "Replace remaining Stage-0 host APIs and audit dependency signatures after #4114.",
@@ -197,6 +197,16 @@
         "crates/blaze-ladder/src/static_entry.rs",
         "crates/blaze-ladder/tests/jit_run/front2_field_defaults_run.rs",
         "crates/blaze-ladder/tests/ladder_rungs/front_equal.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H308",
+      "severity": "P1",
+      "summary": "Andrew's 6 Safe-by-Default / zero-prod-panic compliance, determinism, and Stage-0 trap audit across all 240 blaze-ladder production files and 347 test files.",
+      "mechanism": "Audited all 240 production files in crates/blaze-ladder/src/** (182 files modified) and all 347 test files: eliminated ~86 explicit panic/unwrap/expect/unreachable sites and 2 RefCell reentry paths, replaced ~2,390 unchecked slice/vec/str index expressions with checked .get()/.get_mut()/iterators, replaced ~392 lossy narrowing 'as' casts with try_from/checked bounds, capped ~122 parsed/wire/cached with_capacity reservations, hardened 8 unordered map/set iteration paths for determinism, expanded ~593 finite-enum '_ =>' wildcard matches to explicit arms, and fixed 2 remaining Stage-0 traps plus cross-crate verified enum arms and imports.",
+      "files": [
+        "crates/blaze-ladder/src/"
       ]
     }
   ],
@@ -225,6 +235,7 @@
     "H228 screened 240 source and 347 test files against 47 workspace dependencies and the ladder test API. Static checks only. Inferred types, macro expansion, feature combinations and first-build success remain unverified.",
     "H283 reviewed 80 commits through #4126 against 47 workspace dependencies and the ladder self-dependency. No stale callers found. #4114 preserves blaze_typeck::typed_body via blaze_air and blaze_typeck::regex_dfa via blaze_regex_dfa. Ladder uses the AIR re-export and has no regex DFA callers.",
     "H283 checked GoalShare::get/put, Prepares::get/alloc/keep, and TrapKind::wire_byte/from_wire_byte. Native keys import LAYOUT_VERSION (9). Typed::new supplies pat_const_args. Ladder has no calls to consteval len_of or eval_discriminant and no direct Lanes or MFunc construction.",
-    "H283 scanned 240 source and 347 test Rust files. Static source verification only. No compilation or tests ran."
+    "H283 scanned 240 source and 347 test Rust files. Static source verification only. No compilation or tests ran.",
+    "H308 audited all 240 production files (182 modified) and 347 test files for Andrew's 6 Safe-by-Default / zero-prod-panic rules, determinism, and Stage-0 traps: removed ~86 panic sites, ~2,390 unchecked indexing sites, ~392 narrowing casts, ~122 unbounded capacity reservations, ~593 finite-enum wildcards, 8 unordered iteration paths, and 2 Stage-0 traps; adversarial diff + cross-crate enum/import review verified 9,146 Ident:: occurrences and fixed 9 issues. Remaining infallible-signature panics/indexing in front2/{rows,program,texts}.rs are documented interface blockers. Static verification only; no local compilation or tests ran."
   ]
 }

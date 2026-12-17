@@ -16,7 +16,7 @@
 
 use core::cell::UnsafeCell;
 #[cfg(target_arch = "aarch64")]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The bytes of one stub.
 pub const LEN: usize = 40;
@@ -43,17 +43,18 @@ pub const fn code(stub: u32) -> [u8; LEN] {
         // brk #0: never run; the literal words are 8-aligned after it.
         0xd420_0000,
     ];
-    let mut out = [0u8; LEN];
-    let mut i = 0;
-    while i < words.len() {
-        let bytes = words[i].to_le_bytes();
-        out[i * 4] = bytes[0];
-        out[i * 4 + 1] = bytes[1];
-        out[i * 4 + 2] = bytes[2];
-        out[i * 4 + 3] = bytes[3];
-        i += 1;
-    }
-    out
+    let [a, b, c, d, e, f] = words;
+    let [a0, a1, a2, a3] = a.to_le_bytes();
+    let [b0, b1, b2, b3] = b.to_le_bytes();
+    let [c0, c1, c2, c3] = c.to_le_bytes();
+    let [d0, d1, d2, d3] = d.to_le_bytes();
+    let [e0, e1, e2, e3] = e.to_le_bytes();
+    let [f0, f1, f2, f3] = f.to_le_bytes();
+    [
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3,
+        d0, d1, d2, d3, e0, e1, e2, e3, f0, f1, f2, f3,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
 }
 
 /// What [`enter`] keeps of its caller for [`leave`]: `x19` to `x28`, `x29`, `x30`, `sp`, `d8`
@@ -160,7 +161,7 @@ pub struct Stops {
     jump: UnsafeCell<Jump>,
     /// The thread [`Stops::run`] is on (`pthread_self`, as an integer); 0 before a run.
     #[cfg(target_arch = "aarch64")]
-    thread: AtomicUsize,
+    thread: AtomicU64,
     /// By stub number: the refusal, for the one case that cannot go back to the runner.
     said: Box<[Box<str>]>,
 }
@@ -170,7 +171,7 @@ impl Stops {
         Stops {
             jump: UnsafeCell::new(Jump([0; 21])),
             #[cfg(target_arch = "aarch64")]
-            thread: AtomicUsize::new(0),
+            thread: AtomicU64::new(0),
             said,
         }
     }
@@ -236,7 +237,10 @@ pub unsafe extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
             unsafe { leave(stops.jump.get(), stub) }
         }
     }
-    let said = stops.said.get(stub as usize).map_or("a stub this run did not make", |s| &**s);
+    let said = match usize::try_from(stub) {
+        Ok(index) => stops.said.get(index),
+        Err(_) => None,
+    }.map_or("a stub this run did not make", |s| &**s);
     let parts: [&[u8]; 3] = [b"blaze run: the program called a function that is not built yet, on a thread it started: ", said.as_bytes(), b"\n"];
     for part in parts {
         #[cfg(unix)]
@@ -274,11 +278,11 @@ pub unsafe extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn thread_token() -> usize {
+fn thread_token() -> u64 {
     #[cfg(target_os = "macos")]
-    { blaze_sys::posix::thread::pthread_self() as usize }
+    { blaze_sys::posix::thread::pthread_self() as usize as u64 }
     #[cfg(target_os = "linux")]
-    { blaze_sys::posix::thread::thread_id() as usize }
+    { blaze_sys::posix::thread::thread_id() }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { 0 }
 }

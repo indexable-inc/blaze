@@ -72,7 +72,7 @@ impl TlsVars {
     pub(crate) fn len(&self) -> u32 {
         // Only index_of pushes, and it refuses the next key at CAP.
         const _: () = assert!(index::CAP <= u32::MAX as u64);
-        self.order.len() as u32
+        u32::try_from(self.order.len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -116,9 +116,9 @@ impl TlsVars {
             }
         }
         found.0.sort_unstable_by_key(|f| f.0);
-        for pair in found.0.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(data_error(DataError::Twice { static_: pair[0].0 }));
+        for (left, right) in found.0.iter().zip(found.0.iter().skip(1)) {
+            if left.0 == right.0 {
+                return Err(data_error(DataError::Twice { static_: left.0 }));
             }
         }
         self.parts_of(found.0.as_slice())
@@ -136,24 +136,27 @@ impl TlsVars {
         let mut head = DataAlloc { bytes: Default::default(), align: 3, mutable: true, relocs: Default::default() };
         // Placement relocates vars and create_key fills key and root.
         head.bytes.extend_from_slice(&blaze_code::tls::descriptor(0, 0, count, count, 0));
-        head.relocs.push(DataReloc { offset: index::DESC_VARS as u32, target: DataTarget::Local(1) });
+        let vars = u32::try_from(index::DESC_VARS).map_err(|_| data_error(DataError::TooLarge))?;
+        head.relocs.push(DataReloc { offset: vars, target: DataTarget::Local(1) });
         // Written once here, before any body that names an index runs: the rows are immutable.
         let mut rows = DataAlloc { bytes: Default::default(), align: 3, mutable: false, relocs: Default::default() };
         rows.bytes.reserve(self.order.len() * row_bytes);
         let mut templates = Vec::with_capacity_in(self.order.len(), Global);
+        let init = usize::try_from(index::ROW_INIT).map_err(|_| data_error(DataError::TooLarge))?;
         for (n, &key) in self.order.iter().enumerate() {
             let Ok(at) = found.binary_search_by_key(&key, |f| f.0) else {
                 return Err(data_error(DataError::NoStatic { static_: key }));
             };
-            let template = template_of(key, found[at].1)?;
+            let record = found.get(at).ok_or_else(|| data_error(DataError::NoStatic { static_: key }))?;
+            let template = template_of(key, record.1)?;
             // template_of checked a nonempty record with alignment at most 4 KiB.
             // The slice length fits isize, so var_row's allocation rounding fits u64.
-            let root = &template.allocs[0];
+            let root = template.allocs.first().ok_or_else(|| data_error(DataError::Empty))?;
             let size = root.bytes.len() as u64;
             // At least a pointer's alignment: macOS's `aligned_alloc` refuses less (EINVAL).
             let align = 1u64 << root.align.max(3);
             rows.bytes.extend_from_slice(&index::var_row(size, align, 0, size));
-            let offset = n * row_bytes + index::ROW_INIT as usize;
+            let offset = n * row_bytes + init;
             let offset = u32::try_from(offset).map_err(|_| data_error(DataError::TooLarge))?;
             rows.relocs.push(DataReloc { offset, target: DataTarget::Static(template_key(key)) });
             templates.push((template_key(key), template));
@@ -173,10 +176,7 @@ fn data_error(error: DataError) -> RunError {
 /// The key of thread-local `key`'s template static: derived from its own, so no item of the
 /// program has it (the image refuses two records under one key, `DataError::Twice`).
 fn template_key(key: ItemKey) -> ItemKey {
-    let id = ContentId::of(TEMPLATE_DOMAIN, &key.0.to_le_bytes()).0;
-    let mut low = [0u8; 16];
-    low.copy_from_slice(&id[..16]);
-    ItemKey(u128::from_le_bytes(low))
+    ItemKey(ContentId::of(TEMPLATE_DOMAIN, &key.0.to_le_bytes()).fingerprint().0)
 }
 
 /// Thread-local `key`'s evaluated record as its template: the same allocations, the value's
@@ -250,7 +250,13 @@ pub unsafe fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     const {
         assert!(size_of::<PthreadDtor>() == size_of::<usize>(), "pthread destructor is one address");
         assert!(align_of::<PthreadDtor>() == align_of::<usize>(), "pthread destructor has pointer alignment");
+        assert!(index::DESC_KEY == 0 && index::DESC_ROOT == 8);
     }
+    // SAFETY: the caller owns this entire initialized descriptor exclusively
+    // until publication. The checked address range fits in one host pointer.
+    let bytes = unsafe { &mut *(desc as *mut [u8; index::DESC_BYTES]) };
+    let (key_word, rest) = bytes.as_mut_slice().split_first_chunk_mut::<8>().ok_or(PlaceError::NoDescriptor)?;
+    let (root_slot, _) = rest.split_first_chunk_mut::<8>().ok_or(PlaceError::NoDescriptor)?;
     // SAFETY: the caller guarantees a nonzero ender is a live C destructor.
     // The assertions above establish the size and alignment of the read.
     let destructor: PthreadDtor = unsafe { core::ptr::read(core::ptr::addr_of!(ender).cast::<PthreadDtor>()) };
@@ -272,14 +278,9 @@ pub unsafe fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
             return Err(PlaceError::TlsRoot { offset });
         }
     };
-    // SAFETY: the caller owns this entire initialized descriptor exclusively
-    // until publication. The checked address range fits in one host pointer.
-    let bytes = unsafe { &mut *(desc as *mut [u8; index::DESC_BYTES]) };
     // Linux pthread_key_t is only 32 bits. Initialize the whole word on both hosts.
-    let key_at = index::DESC_KEY as usize;
-    let root_at = index::DESC_ROOT as usize;
-    bytes[key_at..key_at + 8].copy_from_slice(&u64::from(key).to_le_bytes());
-    bytes[root_at..root_at + 8].copy_from_slice(&root.to_le_bytes());
+    *key_word = u64::from(key).to_le_bytes();
+    *root_slot = root.to_le_bytes();
     Ok(())
 }
 

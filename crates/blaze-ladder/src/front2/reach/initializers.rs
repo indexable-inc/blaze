@@ -159,7 +159,7 @@ impl Initializers {
                 let (q, f) = (queue.len(), fns.len());
                 queue_targets(r, &scope, body.owner, &mut c, queue);
                 needs.read(r, body.owner, Some(&body), &c, queue, fns);
-                note_edges(edges, k, &queue[q..], &fns[f..]);
+                note_edges(edges, k, queue.get(q..).unwrap_or(&[]), fns.get(f..).unwrap_or(&[]));
                 c
             };
             let c = checked;

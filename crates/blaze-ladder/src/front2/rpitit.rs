@@ -104,9 +104,10 @@ const MOST_NODES: usize = 1 << 16;
 /// its own domain, so it is no fn's opaque and no library item.
 pub fn default_key(opaque: ItemKey) -> ItemKey {
     let id = blaze_ids::ContentId::of("blaze-ladder front2 rpitit default key 1", &opaque.0.to_be_bytes());
-    let mut first = [0u8; 16];
-    first[..8].copy_from_slice(&opaque.0.to_be_bytes()[..8]);
-    first[8..].copy_from_slice(&id.0[..8]);
+    let mut first = opaque.0.to_be_bytes();
+    for (dst, byte) in first.iter_mut().skip(8).zip(id.0.iter()) {
+        *dst = *byte;
+    }
     ItemKey(u128::from_be_bytes(first))
 }
 
@@ -244,10 +245,10 @@ fn twin(store: &Store<'_>, view: PTys<'_>, fk: ItemKey, o: ItemKey, args: List) 
 /// expected; a rebuild of the type around it is not made).
 fn swap_self(store: &Store<'_>, view: PTys<'_>, t: PTy, o: ItemKey, args: List, me: PTy) -> Result<PTy, &'static str> {
     const PAST: &str = "its `impl Trait`'s bounds name a type past the heads' type table";
-    match view.node(t).map_err(|_| PAST)? {
-        PNode::Opaque(k, l) if k == o && l == args => return Ok(me),
-        PNode::Opaque(k, _) if k == o => return Err("its `impl Trait`'s bounds name that opaque with other arguments"),
-        _ => {}
+    if let PNode::Opaque(k, l) = view.node(t).map_err(|_| PAST)? {
+        if k == o {
+            return if l == args { Ok(me) } else { Err("its `impl Trait`'s bounds name that opaque with other arguments") };
+        }
     }
     let mut work: Vec<PTy, Alloc<'static>> = Vec::new_in(store.work_alloc());
     work.push(t);
@@ -275,7 +276,7 @@ fn swap_self(store: &Store<'_>, view: PTys<'_>, t: PTy, o: ItemKey, args: List, 
 /// place.
 pub fn impl_assoc<'s>(store: &'s Store<'_>, impl_: ItemKey, head: &ImplHead, rows: &TraitRows) -> Result<&'s [(Name, PTy)], Need> {
     if let Some(v) = store.rpitit_impls.get(&impl_) {
-        return Ok(&v[..]);
+        return Ok(v.as_slice());
     }
     let alloc = store.tys.alloc();
     let view = store.tys.view();
@@ -298,7 +299,7 @@ pub fn impl_assoc<'s>(store: &'s Store<'_>, impl_: ItemKey, head: &ImplHead, row
     store
         .rpitit_impls
         .insert_absent(impl_, all)
-        .map(|v| &v[..])
+        .map(|v| v.as_slice())
         .ok_or(Need::Refused(impl_, "the heads store kept no row of the impl's synthetic associated types it filed"))
 }
 

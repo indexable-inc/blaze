@@ -311,9 +311,10 @@ pub fn prim_name(ty: PNode) -> Option<&'static str> {
 /// `None` for every other type, and for an unknown type of an expression that is not
 /// self-typed (`1 << 3` would be an `i32` without the parameter's type: a wrong width).
 pub fn written_ty(ty: PNode, edition: parser::Edition, text: &str) -> Option<&'static str> {
-    match ty {
-        PNode::Infer if self_typed(edition, text) => Some("_"),
-        _ => prim_name(ty),
+    if matches!(ty, PNode::Infer) && self_typed(edition, text) {
+        Some("_")
+    } else {
+        prim_name(ty)
     }
 }
 
@@ -404,8 +405,9 @@ fn request_key(key: ItemKey, domain: &'static str) -> LibKey {
     let first = key.0.to_be_bytes();
     let rest = ContentId::of(domain, &first);
     let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(&first);
-    bytes[16..].copy_from_slice(&rest.0[..16]);
+    for (dst, src) in bytes.iter_mut().zip(first.iter().chain(rest.0.iter())) {
+        *dst = *src;
+    }
     blaze_id::ItemKey(ContentId(bytes))
 }
 
@@ -735,7 +737,7 @@ pub fn self_value_typed<H: super::types::Heads + ?Sized>(
     let Some(mut ask) = ty.and_then(|ty| Ask::of_self(module, ty, edition, source, self_ty, self_node)) else { return Err(Why::ConstPath(source.into(), r)) };
     if let Some(alloc) = heads.mark_alloc() {
         let carried_marks = if let Some(marks) = marks {
-            let mark_edits = edits.as_ref().map_or(&[][..], |edits| edits.as_slice());
+            let mark_edits = edits.as_ref().map(|edits| edits.as_slice()).unwrap_or(&[]);
             match head_marks_with_edits(marks, orig_source.trim(), source, mark_edits, alloc, r)? {
                 Some(rows) => Some(rows),
                 None if names_crate(source) => {
@@ -847,7 +849,7 @@ pub(super) fn names_crate(text: &str) -> bool {
     let mut from = 0usize;
     while let Some(i) = text.get(from..).and_then(|t| t.find("crate")) {
         let (s, e) = (from + i, from + i + 5);
-        if (s == 0 || !word(b[s - 1])) && b.get(e).map_or(true, |&c| !word(c)) {
+        if s.checked_sub(1).and_then(|j| b.get(j)).map_or(true, |&c| !word(c)) && b.get(e).map_or(true, |&c| !word(c)) {
             return true;
         }
         from = e;

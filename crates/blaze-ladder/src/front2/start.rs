@@ -180,7 +180,7 @@ pub fn linked_lang_start<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'_>) -> 
             }
             match found {
                 Some(first) if first != key => two = Some((first, key)),
-                _ => found = Some(key),
+                Some(_) | None => found = Some(key),
             }
         });
         if let Some((first, second)) = two {

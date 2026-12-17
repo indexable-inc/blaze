@@ -60,10 +60,10 @@ fn is_ident_byte(b: u8) -> bool {
 fn ident(s: &str) -> Option<(&str, &str)> {
     let body = s.strip_prefix("r#").unwrap_or(s);
     let len = body.bytes().take_while(|b| is_ident_byte(*b)).count();
-    if len == 0 || body.as_bytes()[0].is_ascii_digit() {
+    if len == 0 || body.as_bytes().first()?.is_ascii_digit() {
         return None;
     }
-    Some((&body[..len], &body[len..]))
+    Some((body.get(..len)?, body.get(len..)?))
 }
 
 /// The offset after the first whole-word `extern` followed, past whitespace, by the whole word
@@ -71,19 +71,19 @@ fn ident(s: &str) -> Option<(&str, &str)> {
 fn after_keywords(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut from = 0usize;
-    while let Some(i) = text[from..].find("extern") {
+    while let Some(i) = text.get(from..)?.find("extern") {
         let at = from + i;
         from = at + "extern".len();
-        let before = at == 0 || !is_ident_byte(bytes[at - 1]);
+        let before = at == 0 || !is_ident_byte(*bytes.get(at - 1)?);
         if !before {
             continue;
         }
-        let rest = &text[from..];
+        let rest = text.get(from..)?;
         let gap = rest.len() - rest.trim_start().len();
         if gap == 0 {
             continue;
         }
-        let rest = &rest[gap..];
+        let rest = rest.get(gap..)?;
         if let Some(after) = rest.strip_prefix("crate") {
             if !after.bytes().next().is_some_and(is_ident_byte) {
                 return Some(from + gap + "crate".len());
@@ -96,7 +96,7 @@ fn after_keywords(text: &str) -> Option<usize> {
 /// What the `extern crate` item `text` binds (see the module's doc for the grammar).
 pub fn extern_crate_binding(text: &str) -> Result<ExternBinding<'_>, ExternCrateUnread> {
     let at = after_keywords(text).ok_or(ExternCrateUnread::NoKeywords)?;
-    let rest = text[at..].trim_start();
+    let rest = text.get(at..).ok_or(ExternCrateUnread::NoKeywords)?.trim_start();
     let (krate, rest) = ident(rest).ok_or(ExternCrateUnread::NoCrateName)?;
     let rest = rest.trim_start();
     if let Some(end) = rest.strip_prefix(';') {

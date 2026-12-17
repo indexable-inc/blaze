@@ -111,7 +111,8 @@ impl<'a> Requirements<'a> {
     /// Files closure `closure`'s requirement `r` (each once, the columns kept sorted).
     pub fn add(&mut self, closure: tc::ExprId, r: Requirement) {
         let (lo, hi) = run_of(&self.closures, closure);
-        let at = match self.needs[lo..hi].binary_search(&r) {
+        let Some(run) = self.needs.as_slice().get(lo..hi) else { return };
+        let at = match run.binary_search(&r) {
             Ok(_) => return,
             Err(i) => lo + i,
         };
@@ -124,7 +125,7 @@ impl<'a> Requirements<'a> {
     /// Closure `closure`'s requirements, in order.
     pub fn of(&self, closure: tc::ExprId) -> &[Requirement] {
         let (lo, hi) = run_of(&self.closures, closure);
-        &self.needs[lo..hi]
+        self.needs.as_slice().get(lo..hi).unwrap_or(&[])
     }
 }
 
@@ -145,12 +146,12 @@ pub fn nested_inner_first<'a>(view: &tc::BodyView<'_>, alloc: Alloc<'a>) -> Cova
     // overlapping ranges.  The owner must still be lowered after every body it contains, so
     // order by strict containment depth first and use length only as the stable tie-breaker.
     let mut out = guard(Vec::new(), alloc);
-    for (i, x) in view.exprs.iter().enumerate() {
-        let e = tc::ExprId(i as u32);
+    for (i, x) in (0u32..=u32::MAX).zip(view.exprs.iter()) {
+        let e = tc::ExprId(i);
         if matches!(x, tc::Expr::Closure { .. })
             || (matches!(x, tc::Expr::AsyncBlock { .. }) && FlowOf::AsyncBlock(e).is_nested(view))
         {
-            let range = view.expr_ranges.get(i).copied().unwrap_or_default();
+            let range = view.expr_ranges.get(e.ix()).copied().unwrap_or_default();
             with alloc = alloc {
                 out.0.push((range.start, range.end, range.end.saturating_sub(range.start), e));
             }
@@ -198,7 +199,7 @@ fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_>
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let mut counts = guard(Vec::new(), alloc);
     counts.0.resize(ranks as usize, 0u32);
-    let mut remaining = &mut rows[..];
+    let mut remaining = &mut *rows;
     while let Some(&(start, end_rank, _, _)) = remaining.first() {
         let len = remaining.iter().take_while(|row| (row.0, row.1) == (start, end_rank)).count();
         let (group, rest) = remaining.split_at_mut(len);
@@ -207,12 +208,14 @@ fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_>
         let mut depth = 0;
         let mut i = rank;
         while i != 0 {
-            depth += counts.0[i - 1];
+            let Some(&count) = counts.0.as_slice().get(i - 1) else { return };
+            depth += count;
             i &= i - 1;
         }
+        let Ok(group_len) = u32::try_from(group.len()) else { return };
         i = rank;
-        while i <= counts.0.len() {
-            counts.0[i - 1] += group.len() as u32;
+        while let Some(count) = counts.0.as_mut_slice().get_mut(i - 1) {
+            *count += group_len;
             i += i & i.wrapping_neg();
         }
         for row in group {
@@ -420,7 +423,7 @@ pub fn nested_range(view: &tc::BodyView<'_>, of: FlowOf) -> Option<(u32, u32)> {
     match of {
         FlowOf::Closure(e) | FlowOf::AsyncBlock(e) if of.is_nested(view) => view.expr_ranges.get(e.ix()).map(|r| (r.start, r.end)),
         FlowOf::ConstBlock(e) => view.expr_ranges.get(e.ix()).map(|r| (r.start, r.end)),
-        _ => None,
+        FlowOf::Owner | FlowOf::Closure(_) | FlowOf::AsyncBlock(_) => None,
     }
 }
 
@@ -432,13 +435,16 @@ pub fn next_nested(view: &tc::BodyView<'_>, at: FlowOf) -> Option<FlowOf> {
         FlowOf::Owner => 0,
         FlowOf::Closure(e) | FlowOf::AsyncBlock(e) | FlowOf::ConstBlock(e) => e.ix() + 1,
     };
-    for i in from..view.exprs.len() {
-        let e = tc::ExprId(i as u32);
-        match view.exprs[i] {
-            tc::Expr::Closure { .. } => return Some(FlowOf::Closure(e)),
-            tc::Expr::AsyncBlock { .. } => return Some(FlowOf::AsyncBlock(e)),
-            tc::Expr::ConstBlock { .. } => return Some(FlowOf::ConstBlock(e)),
-            _ => {}
+    for (i, expr) in view.exprs.iter().enumerate().skip(from) {
+        let e = tc::ExprId(u32::try_from(i).ok()?);
+        if matches!(expr, tc::Expr::Closure { .. }) {
+            return Some(FlowOf::Closure(e));
+        }
+        if matches!(expr, tc::Expr::AsyncBlock { .. }) {
+            return Some(FlowOf::AsyncBlock(e));
+        }
+        if matches!(expr, tc::Expr::ConstBlock { .. }) {
+            return Some(FlowOf::ConstBlock(e));
         }
     }
     None
@@ -503,10 +509,8 @@ pub enum ClosureEnvUse {
 
 fn unwrap_parens(view: &tc::BodyView<'_>, mut cur: tc::ExprId) -> tc::ExprId {
     for _ in 0..16 {
-        match view.exprs.get(cur.ix()) {
-            Some(&tc::Expr::Paren(inner)) => cur = inner,
-            _ => break,
-        }
+        let Some(&tc::Expr::Paren(inner)) = view.exprs.get(cur.ix()) else { break };
+        cur = inner;
     }
     cur
 }
@@ -527,10 +531,8 @@ fn unadjusted_to_closure(view: &tc::BodyView<'_>, done: &tc::Checked<'_>, mut cu
         if cur == closure {
             return true;
         }
-        match view.exprs.get(cur.ix()) {
-            Some(&tc::Expr::Paren(inner)) => cur = inner,
-            _ => return false,
-        }
+        let Some(&tc::Expr::Paren(inner)) = view.exprs.get(cur.ix()) else { return false };
+        cur = inner;
     }
     false
 }
@@ -544,13 +546,19 @@ fn arg_contains_closure(view: &tc::BodyView<'_>, done: &tc::Checked<'_>, args: t
 
 fn peel_to_dyn(tys: tc::PTys<'_>, mut ty: tc::PTy, facts: &ReadBy<'_, '_>) -> Option<tc::PTy> {
     for _ in 0..8 {
+        use tc::PNode as N;
         match tys.node(ty).ok()? {
             tc::PNode::Dynamic(_) => return Some(ty),
             tc::PNode::Ref(_, inner) | tc::PNode::Ptr(_, inner) => ty = inner,
             tc::PNode::Adt(k, args) if facts.adt(k).is_some_and(|a| a.is_box) => {
                 ty = *tys.list(args).ok()?.first()?;
             }
-            _ => return None,
+            N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+            | N::Tuple(_) | N::Record(..) | N::Union(_) | N::OutRef(_) | N::Array(..) | N::Slice(_)
+            | N::Pat(..) | N::Adt(..) | N::FnDef(..) | N::FnPtr(..) | N::Closure { .. } | N::Future(..)
+            | N::Coroutine { .. } | N::Param(_) | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
+            | N::ConstValue { .. } | N::ConstParam(_) | N::ExTrait(..) | N::ExProj { .. } | N::ExAuto(_)
+            | N::Foreign(_) => return None,
         }
     }
     None
@@ -576,24 +584,22 @@ pub fn classify_closure_env_use<'a>(
     let Some(&sig_from) = done.closures.column::<4>().get(row) else {
         return ClosureEnvUse::Unknown;
     };
-    let is_fn_or_mut = |tr: tc::ItemKey| Some(tr) == langs.fn_traits[0] || Some(tr) == langs.fn_traits[1];
-    let is_fn_once = |tr: tc::ItemKey| Some(tr) == langs.fn_traits[2];
+    let [fn_, fn_mut, fn_once] = langs.fn_traits;
+    let is_fn_or_mut = |tr: tc::ItemKey| Some(tr) == fn_ || Some(tr) == fn_mut;
+    let is_fn_once = |tr: tc::ItemKey| Some(tr) == fn_once;
     let check_call_fn_once_only = |expr: tc::ExprId, clause_nth: u32, expect_fn_once: bool| -> ClosureEnvUse {
-        let call_expr = match view.exprs.get(expr.ix()) {
+        let direct = matches!(view.exprs.get(expr.ix()),
             Some(tc::Expr::MethodCall { args, .. } | tc::Expr::Call { args, .. })
-                if arg_contains_closure(view, done, *args, closure) =>
-            {
-                Some(expr)
-            }
-            _ => view.exprs.iter().enumerate().find_map(|(ix, x)| match *x {
-                tc::Expr::Call { callee, args }
-                    if unwrap_parens(view, callee) == expr && arg_contains_closure(view, done, args, closure) =>
-                {
-                    u32::try_from(ix).ok().map(tc::ExprId)
+                if arg_contains_closure(view, done, *args, closure));
+        let call_expr = direct.then_some(expr).or_else(|| {
+            view.exprs.iter().enumerate().find_map(|(ix, x)| {
+                let tc::Expr::Call { callee, args } = *x else { return None };
+                if unwrap_parens(view, callee) != expr || !arg_contains_closure(view, done, args, closure) {
+                    return None;
                 }
-                _ => None,
-            }),
-        };
+                u32::try_from(ix).ok().map(tc::ExprId)
+            })
+        });
         let Some(call_expr) = call_expr else {
             return ClosureEnvUse::Unknown;
         };
@@ -609,9 +615,9 @@ pub fn classify_closure_env_use<'a>(
                 .column::<0>()
                 .iter()
                 .position(|&x| x == e)
-                .and_then(|pos| match done.expr_defs.column::<1>().get(pos).copied() {
-                    Some(tc::Def::Fn(k)) => Some(k),
-                    _ => None,
+                .and_then(|pos| {
+                    let tc::Def::Fn(k) = *done.expr_defs.column::<1>().get(pos)? else { return None };
+                    Some(k)
                 })
         };
         let Some(callee_key) = callee_of(expr).or_else(|| callee_of(call_expr)).or_else(|| def_fn_of(expr)) else {
@@ -782,20 +788,20 @@ pub fn classify_closure_env_use<'a>(
             }
             let parent = view.exprs.iter().enumerate().find_map(|(ix, expr)| {
                 let pe = tc::ExprId(u32::try_from(ix).ok()?);
-                match *expr {
-                    tc::Expr::Paren(inner) | tc::Expr::Cast { operand: inner, .. } if inner == cur => Some((pe, false)),
-                    tc::Expr::Ref { operand: inner, .. } if inner == cur => Some((pe, true)),
-                    tc::Expr::Call { args, .. } => {
-                        let es = view.expr_lists.get(args.range())?;
-                        if es != [cur] {
-                            return None;
-                        }
-                        let &pty = done.expr_ty.get(pe.ix())?;
-                        let Ok(tc::PNode::Adt(k, _)) = tys.node(pty) else { return None };
-                        facts.adt(k).is_some_and(|a| a.is_box).then_some((pe, false))
-                    }
-                    _ => None,
+                if matches!(*expr, tc::Expr::Paren(inner) | tc::Expr::Cast { operand: inner, .. } if inner == cur) {
+                    return Some((pe, false));
                 }
+                if matches!(*expr, tc::Expr::Ref { operand, .. } if operand == cur) {
+                    return Some((pe, true));
+                }
+                let tc::Expr::Call { args, .. } = *expr else { return None };
+                let es = view.expr_lists.get(args.range())?;
+                if es != [cur] {
+                    return None;
+                }
+                let &pty = done.expr_ty.get(pe.ix())?;
+                let Ok(tc::PNode::Adt(k, _)) = tys.node(pty) else { return None };
+                facts.adt(k).is_some_and(|a| a.is_box).then_some((pe, false))
             });
             let Some((pe, is_ref)) = parent else {
                 break;
@@ -821,7 +827,9 @@ pub fn classify_closure_env_use<'a>(
                     tc::SupertraitOrigin::Object { .. } => check_object_use(true),
                     tc::SupertraitOrigin::Other => ClosureEnvUse::Unknown,
                 },
-                _ => ClosureEnvUse::Unknown,
+                Some(tc::PClause::Trait { .. } | tc::PClause::Projection { .. } | tc::PClause::Const { .. }
+                    | tc::PClause::TypeOutlives { .. } | tc::PClause::RegionOutlives { .. }
+                    | tc::PClause::ForFields { .. } | tc::PClause::RowLacks { .. }) | None => ClosureEnvUse::Unknown,
             }
         }
         tc::SigFrom::Object => check_object_use(false),
@@ -905,7 +913,8 @@ pub(crate) fn apply_closure_env<'a>(
         return false;
     }
     for &(idx, pos) in promotions.0.iter() {
-        externals[idx].1 = External::Capture(pos);
+        let Some(entry) = externals.get_mut(idx) else { return false };
+        entry.1 = External::Capture(pos);
     }
     with alloc = forbid_env_escape.get().1 {
         forbid_env_escape.extend_from_slice(&forbidden.0);
@@ -978,8 +987,7 @@ pub fn env_escapes_closure<'a>(
     with alloc = alloc {
         reached.0.push(from);
         let mut i = 0usize;
-        while i < reached.0.len() {
-            let cur = reached.0[i];
+        while let Some(&cur) = reached.0.as_slice().get(i) {
             i += 1;
             for &(a, b) in known {
                 if a == cur && !reached.0.contains(&b) {
@@ -1053,19 +1061,14 @@ fn non_local_bound(
         let to = ids.0.insert_full(target).0;
         vertices.0.resize(ids.0.len(), Vertex::default());
         let index = edges.0.len();
-        edges.0.push(Edge {
-            from,
-            to,
-            next_out: vertices.0[from].outgoing,
-            next_in: vertices.0[to].incoming,
-        });
-        vertices.0[from].outgoing = Some(index);
-        vertices.0[to].incoming = Some(index);
+        let next_out = vertices.0.as_mut_slice().get_mut(from)?.outgoing.replace(index);
+        let next_in = vertices.0.as_mut_slice().get_mut(to)?.incoming.replace(index);
+        edges.0.push(Edge { from, to, next_out, next_in });
     }
     // The first external for an origin wins, even when it is local.
     for &(origin, external) in externals.iter().rev() {
         if let Some(i) = ids.0.get_index_of(&origin) {
-            vertices.0[i].need = owner_need_of(external);
+            vertices.0.as_mut_slice().get_mut(i)?.need = owner_need_of(external);
         }
     }
 
@@ -1073,25 +1076,26 @@ fn non_local_bound(
     // for lower bounds, and is the upper bound only when no non-static owner is reachable.
     let mut queue = guard(Vec::new(), alloc);
     let mut candidates = guard(Vec::new(), alloc);
-    vertices.0[root].reached = true;
+    vertices.0.as_mut_slice().get_mut(root)?.reached = true;
     queue.0.push(root);
     let mut cursor = 0;
-    while cursor < queue.0.len() {
-        let u = queue.0[cursor];
+    while let Some(&u) = queue.0.as_slice().get(cursor) {
+        let vertex = vertices.0.as_slice().get(u)?;
         cursor += 1;
-        if let Some(need) = vertices.0[u].need {
+        if let Some(need) = vertex.need {
             if need != Need::Static {
                 candidates.0.push((u, need));
             } else if direction == BoundDirection::Lower {
                 return Some(Need::Static);
             }
         }
-        let mut next = vertices.0[u].outgoing;
+        let mut next = vertex.outgoing;
         while let Some(i) = next {
-            let edge = &edges.0[i];
+            let edge = edges.0.as_slice().get(i)?;
             next = edge.next_out;
-            if !vertices.0[edge.to].reached {
-                vertices.0[edge.to].reached = true;
+            let target = vertices.0.as_mut_slice().get_mut(edge.to)?;
+            if !target.reached {
+                target.reached = true;
                 queue.0.push(edge.to);
             }
         }
@@ -1100,22 +1104,24 @@ fn non_local_bound(
         return (direction == BoundDirection::Upper).then_some(Need::Static);
     }
     if candidates.0.len() == 1 {
-        return Some(candidates.0[0].1);
+        return Some(candidates.0.first()?.1);
     }
 
     // Iterative Kosaraju, restricted to the rooted subgraph. A frame remembers the next edge
     // so returning from a child never restarts its parent's adjacency list.
     let mut frames = guard(Vec::new(), alloc);
     let mut finished = guard(Vec::new(), alloc);
-    vertices.0[root].visited = true;
-    frames.0.push((root, vertices.0[root].outgoing));
+    let root_vertex = vertices.0.as_mut_slice().get_mut(root)?;
+    root_vertex.visited = true;
+    frames.0.push((root, root_vertex.outgoing));
     while let Some((u, next)) = frames.0.pop() {
         if let Some(i) = next {
-            let edge = &edges.0[i];
+            let edge = edges.0.as_slice().get(i)?;
             frames.0.push((u, edge.next_out));
-            if !vertices.0[edge.to].visited {
-                vertices.0[edge.to].visited = true;
-                frames.0.push((edge.to, vertices.0[edge.to].outgoing));
+            let target = vertices.0.as_mut_slice().get_mut(edge.to)?;
+            if !target.visited {
+                target.visited = true;
+                frames.0.push((edge.to, target.outgoing));
             }
         } else {
             finished.0.push(u);
@@ -1132,20 +1138,22 @@ fn non_local_bound(
     let mut components = guard(Vec::<Component>::new(), alloc);
     queue.0.clear();
     while let Some(start) = finished.0.pop() {
-        if vertices.0[start].component.is_none() {
+        let start_vertex = vertices.0.as_mut_slice().get_mut(start)?;
+        if start_vertex.component.is_none() {
             let id = components.0.len();
             let mut component = Component { dominated: false, has_candidate: false };
-            vertices.0[start].component = Some(id);
+            start_vertex.component = Some(id);
             queue.0.push(start);
             while let Some(u) = queue.0.pop() {
-                if let Some(need) = vertices.0[u].need {
+                let vertex = vertices.0.as_slice().get(u)?;
+                if let Some(need) = vertex.need {
                     component.has_candidate |= need != Need::Static;
                 }
-                let mut next = vertices.0[u].incoming;
+                let mut next = vertex.incoming;
                 while let Some(i) = next {
-                    let edge = &edges.0[i];
+                    let edge = edges.0.as_slice().get(i)?;
                     next = edge.next_in;
-                    let pred = &mut vertices.0[edge.from];
+                    let pred = vertices.0.as_mut_slice().get_mut(edge.from)?;
                     if pred.reached {
                         match pred.component {
                             None => {
@@ -1153,7 +1161,7 @@ fn non_local_bound(
                                 queue.0.push(edge.from);
                             }
                             Some(other) if other != id => {
-                                let prior = &components.0[other];
+                                let prior = components.0.as_slice().get(other)?;
                                 component.dominated |= prior.dominated || prior.has_candidate;
                             }
                             Some(_) => {}
@@ -1167,8 +1175,8 @@ fn non_local_bound(
 
     let mut first = None;
     for &(u, need) in candidates.0.iter() {
-        let id = vertices.0[u].component?;
-        if !components.0[id].dominated {
+        let id = vertices.0.as_slice().get(u)?.component?;
+        if !components.0.as_slice().get(id)?.dominated {
             if let Some((first_id, first_need)) = first {
                 if first_id != id && first_need != need {
                     return None;

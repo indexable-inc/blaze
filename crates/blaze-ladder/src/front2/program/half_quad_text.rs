@@ -40,6 +40,8 @@ pub(super) struct HalfQuad {
 /// literal's own text (trimmed, its suffix kept).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HalfQuadRefusal {
+    /// The exact conversion exceeds the host's integer or address range.
+    TooLarge,
     /// The text does not start with a decimal digit (`.5`, an empty text).
     NoLeadingDigit,
     /// A byte that is no decimal digit where a digit, `_`, `.` or an exponent was wanted.
@@ -54,6 +56,7 @@ impl HalfQuadRefusal {
     /// The form, as a refusal's `what` names it.
     pub(super) fn what(self) -> &'static str {
         match self {
+            HalfQuadRefusal::TooLarge => "a float literal too large for exact conversion",
             HalfQuadRefusal::NoLeadingDigit => "a float literal that does not start with a decimal digit",
             HalfQuadRefusal::NotADigit { .. } => "a float literal with a byte that is no decimal digit",
             HalfQuadRefusal::EmptyExponent => "a float literal whose exponent has no digit",
@@ -66,7 +69,7 @@ impl fmt::Display for HalfQuadRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HalfQuadRefusal::NotADigit { at } | HalfQuadRefusal::StrayPoint { at } => write!(f, "{} (byte {at})", self.what()),
-            HalfQuadRefusal::NoLeadingDigit | HalfQuadRefusal::EmptyExponent => f.write_str(self.what()),
+            HalfQuadRefusal::NoLeadingDigit | HalfQuadRefusal::EmptyExponent | HalfQuadRefusal::TooLarge => f.write_str(self.what()),
         }
     }
 }
@@ -132,8 +135,8 @@ pub(super) fn half_quad(text: &str, alloc: Alloc<'_>) -> Result<HalfQuad, HalfQu
     let mut frac: i64 = 0;
     let mut point = false;
     let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
             c @ b'0'..=b'9' => {
                 if point {
                     frac += 1;
@@ -159,8 +162,8 @@ pub(super) fn half_quad(text: &str, alloc: Alloc<'_>) -> Result<HalfQuad, HalfQu
             i += 1;
         }
         let mut any = false;
-        while i < bytes.len() {
-            match bytes[i] {
+        while let Some(&byte) = bytes.get(i) {
+            match byte {
                 c @ b'0'..=b'9' => {
                     any = true;
                     exp = (exp * 10 + i64::from(c - b'0')).min(EXP_CAP);
@@ -185,43 +188,43 @@ pub(super) fn half_quad(text: &str, alloc: Alloc<'_>) -> Result<HalfQuad, HalfQu
     let e10 = exp - frac;
     let total = e10 + digits;
     if total - 1 >= QUAD_OVER {
-        return Ok(HalfQuad { half: half_bits(HALF.infinity()), quad: QUAD.infinity() });
+        return Ok(HalfQuad { half: half_bits(HALF.infinity())?, quad: QUAD.infinity() });
     }
     if total <= QUAD_UNDER {
         return Ok(HalfQuad { half: 0, quad: 0 });
     }
-    let (q, k, sticky) = quotient(d, e10, alloc);
-    Ok(HalfQuad { half: half_bits(round(HALF, q, k, sticky)), quad: round(QUAD, q, k, sticky) })
+    let (q, k, sticky) = quotient(d, e10, alloc)?;
+    Ok(HalfQuad { half: half_bits(round(HALF, q, k, sticky))?, quad: round(QUAD, q, k, sticky) })
 }
 
 /// A binary16's bits from [`round`]'s, which are at most `HALF.infinity()` (0x7c00).
-fn half_bits(bits: u128) -> u16 {
+fn half_bits(bits: u128) -> Result<u16, HalfQuadRefusal> {
     // `round` returns at most the format's infinity, which is 15 bits wide at binary16.
-    bits as u16
+    u16::try_from(bits).map_err(|_| HalfQuadRefusal::TooLarge)
 }
 
 /// `(q, k, sticky)` with `d * 10^e10 = (q + f) * 2^-k`, `0 <= f < 1`, `sticky` = `f != 0`,
 /// and `2^(Q_BITS - 2) <= q < 2^Q_BITS`. `d` is nonzero.
-fn quotient<'a>(d: Big<'a>, e10: i64, alloc: Alloc<'a>) -> (u128, i64, bool) {
+fn quotient<'a>(d: Big<'a>, e10: i64, alloc: Alloc<'a>) -> Result<(u128, i64, bool), HalfQuadRefusal> {
     let mut n = d;
     let mut m = Big::new(alloc);
     m.mul_add_small(1, 1);
     if e10 >= 0 {
-        n.mul_pow10(e10.unsigned_abs());
+        n.mul_pow10(e10.unsigned_abs())?;
     } else {
-        m.mul_pow10(e10.unsigned_abs());
+        m.mul_pow10(e10.unsigned_abs())?;
     }
     // n / m lies in [2^(bn - bm - 1), 2^(bn - bm + 1)); scaled by 2^k it lies in
     // [2^(Q_BITS - 2), 2^Q_BITS).
-    let k = i64::from(Q_BITS - 1) - (n.bits() - m.bits());
+    let k = i64::from(Q_BITS - 1).checked_sub(n.bits()? - m.bits()?).ok_or(HalfQuadRefusal::TooLarge)?;
     if k >= 0 {
-        n.shl(k.unsigned_abs());
+        n.shl(k.unsigned_abs())?;
     } else {
-        m.shl(k.unsigned_abs());
+        m.shl(k.unsigned_abs())?;
     }
     // Restoring division, one bit of `q` a step from bit Q_BITS - 1 down: `m` is the divisor
     // shifted to the step's bit.
-    m.shl(u64::from(Q_BITS - 1));
+    m.shl(u64::from(Q_BITS - 1))?;
     let mut q = 0u128;
     for bit in (0..Q_BITS).rev() {
         if n.cmp(&m) != Ordering::Less {
@@ -230,7 +233,7 @@ fn quotient<'a>(d: Big<'a>, e10: i64, alloc: Alloc<'a>) -> (u128, i64, bool) {
         }
         m.shr1();
     }
-    (q, k, !n.is_zero())
+    Ok((q, k, !n.is_zero()))
 }
 
 /// The bits of the value `(q + f) * 2^-k` (`f` in `[0, 1)`, nonzero when `sticky`) in
@@ -255,7 +258,7 @@ fn round(fmt: Format, q: u128, k: i64, sticky: bool) -> u128 {
     } else if drop == 128 {
         (0, q >> 127 == 1, q & ((1u128 << 127) - 1) != 0)
     } else {
-        let d = drop as u32;
+        let d = drop;
         (q >> d, (q >> (d - 1)) & 1 == 1, q & ((1u128 << (d - 1)) - 1) != 0)
     };
     let up = half && (sticky || rest || m & 1 == 1);
@@ -282,42 +285,49 @@ impl<'a> Big<'a> {
 
     /// `self = self * mul + add` (`mul` nonzero).
     fn mul_add_small(&mut self, mul: u32, add: u32) {
-        let mut carry = u64::from(add);
+        let mut carry = add;
         for limb in self.limbs.iter_mut() {
-            let x = u64::from(*limb) * u64::from(mul) + carry;
-            *limb = x as u32;
-            carry = x >> 32;
+            let x = u64::from(*limb) * u64::from(mul) + u64::from(carry);
+            let [a, b, c, d, e, f, g, h] = x.to_le_bytes();
+            *limb = u32::from_le_bytes([a, b, c, d]);
+            carry = u32::from_le_bytes([e, f, g, h]);
         }
         if carry != 0 {
-            self.limbs.push(carry as u32);
+            self.limbs.push(carry);
         }
     }
 
     /// `self = self * 10^n`.
-    fn mul_pow10(&mut self, mut n: u64) {
+    fn mul_pow10(&mut self, mut n: u64) -> Result<(), HalfQuadRefusal> {
         while n >= 9 {
             self.mul_add_small(1_000_000_000, 0);
             n -= 9;
         }
         if n > 0 {
-            self.mul_add_small(10u32.pow(n as u32), 0);
+            let exponent = u32::try_from(n).map_err(|_| HalfQuadRefusal::TooLarge)?;
+            self.mul_add_small(10u32.pow(exponent), 0);
         }
+        Ok(())
     }
 
     /// The number of significant bits (0 for zero).
-    fn bits(&self) -> i64 {
+    fn bits(&self) -> Result<i64, HalfQuadRefusal> {
         match self.limbs.last() {
-            None => 0,
-            Some(&top) => (self.limbs.len() as i64 - 1) * 32 + i64::from(32 - top.leading_zeros()),
+            None => Ok(0),
+            Some(&top) => {
+                let count = i64::try_from(self.limbs.len()).map_err(|_| HalfQuadRefusal::TooLarge)?;
+                let width = count.checked_mul(32).ok_or(HalfQuadRefusal::TooLarge)?;
+                Ok(width - i64::from(top.leading_zeros()))
+            }
         }
     }
 
     /// `self = self << n`.
-    fn shl(&mut self, n: u64) {
+    fn shl(&mut self, n: u64) -> Result<(), HalfQuadRefusal> {
         if self.is_zero() || n == 0 {
-            return;
+            return Ok(());
         }
-        let bits = (n % 32) as u32;
+        let bits = n % 32;
         if bits != 0 {
             let mut carry = 0u32;
             for limb in self.limbs.iter_mut() {
@@ -329,13 +339,15 @@ impl<'a> Big<'a> {
                 self.limbs.push(carry);
             }
         }
-        let words = (n / 32) as usize;
+        let words = usize::try_from(n / 32).map_err(|_| HalfQuadRefusal::TooLarge)?;
         if words != 0 {
             let old = self.limbs.len();
-            self.limbs.resize(old + words, 0);
+            let len = old.checked_add(words).ok_or(HalfQuadRefusal::TooLarge)?;
+            self.limbs.resize(len, 0);
             self.limbs.copy_within(0..old, words);
-            self.limbs[..words].fill(0);
+            self.limbs.as_mut_slice().get_mut(..words).ok_or(HalfQuadRefusal::TooLarge)?.fill(0);
         }
+        Ok(())
     }
 
     /// `self = self >> 1`.
@@ -354,12 +366,12 @@ impl<'a> Big<'a> {
     fn cmp(&self, other: &Big<'_>) -> Ordering {
         match self.limbs.len().cmp(&other.limbs.len()) {
             Ordering::Equal => {}
-            unequal => return unequal,
+            unequal @ (Ordering::Less | Ordering::Greater) => return unequal,
         }
         for (a, b) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
             match a.cmp(b) {
                 Ordering::Equal => {}
-                unequal => return unequal,
+                unequal @ (Ordering::Less | Ordering::Greater) => return unequal,
             }
         }
         Ordering::Equal
@@ -367,17 +379,13 @@ impl<'a> Big<'a> {
 
     /// `self = self - other`, where `other <= self`.
     fn sub(&mut self, other: &Big<'_>) {
-        let mut borrow = 0u64;
+        let mut borrow = false;
         for (i, limb) in self.limbs.iter_mut().enumerate() {
-            let a = u64::from(*limb);
-            let b = u64::from(other.limbs.get(i).copied().unwrap_or(0)) + borrow;
-            if a >= b {
-                *limb = (a - b) as u32;
-                borrow = 0;
-            } else {
-                *limb = (a + (1u64 << 32) - b) as u32;
-                borrow = 1;
-            }
+            let rhs = other.limbs.get(i).copied().unwrap_or(0);
+            let (diff, underflow) = limb.overflowing_sub(rhs);
+            let (next, carried) = diff.overflowing_sub(u32::from(borrow));
+            *limb = next;
+            borrow = underflow || carried;
         }
         while self.limbs.last() == Some(&0) {
             self.limbs.pop();

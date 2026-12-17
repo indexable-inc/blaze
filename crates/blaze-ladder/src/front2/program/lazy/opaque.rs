@@ -44,9 +44,9 @@ impl<A: Allocator + Copy> Reverse<A> {
             };
             for ordinal in 0..4 {
                 let source = opaque_key(key, ordinal);
-                index.by_key.entry(source.0 as u64).or_insert(at);
+                index.by_key.entry((source.0 & u128::from(u64::MAX)) as u64).or_insert(at);
                 if let Owner::Member(_) = owner {
-                    index.by_key.entry(default_key(source).0 as u64).or_insert(at + 1);
+                    index.by_key.entry((default_key(source).0 & u128::from(u64::MAX)) as u64).or_insert(at + 1);
                 }
             }
         }
@@ -54,17 +54,21 @@ impl<A: Allocator + Copy> Reverse<A> {
     }
 
     fn members(alloc: A, list: impl FnOnce(&mut dyn FnMut(ItemKey))) -> Self {
+        let mut keys = Vec::new_in(alloc);
+        list(&mut |key| keys.push(key));
+        // Collisions use the first owner, independently of the member map's order.
+        keys.sort_unstable();
         let mut rows = Vec::new_in(alloc);
-        list(&mut |key| {
+        for key in keys {
             rows.push(Owner::Member(key));
             rows.push(Owner::Twin(key));
-        });
+        }
         Self::new_in(rows, alloc)
     }
 
     fn get(&self, opaque: ItemKey) -> Option<Owner> {
-        let at = *self.by_key.get(&(opaque.0 as u64))?;
-        Some(self.rows[at])
+        let at = *self.by_key.get(&((opaque.0 & u128::from(u64::MAX)) as u64))?;
+        self.rows.get(at).copied()
     }
 }
 
@@ -153,10 +157,11 @@ impl<'n> Owners<'n> {
     pub(super) fn loaded_twin(&mut self, store: &super::Store<'_>, opaque: ItemKey) -> Option<ItemKey> {
         // The store can contain a twin source beyond the cold search ordinals.
         // Keys only accumulate. Hash each source once, even across head fills.
-        if self.seen.len() != store.opaques.len() && !self.twins.contains_key(&opaque) {
+        if self.seen.len() != store.opaques.len() {
             for &source in store.opaques.keys() {
                 if self.seen.insert(source, ()).is_none() {
-                    self.twins.entry(default_key(source)).or_insert(source);
+                    let winner = self.twins.entry(default_key(source)).or_insert(source);
+                    *winner = (*winner).min(source);
                 }
             }
         }

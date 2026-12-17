@@ -161,7 +161,7 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
 pub(super) fn included_body<'n, S: NamesSource<'n>>(names: S, krate: usize, item: LibKey) -> Option<blaze_scope::task::Loc> {
     let solved = names.solved()?.crates().get(krate)?;
     let index = solved.bodies.binary_search_by_key(&item, |body| body.src.key).ok()?;
-    let src = solved.bodies[index].src;
+    let src = solved.bodies.get(index)?.src;
     src.included_dir?;
     let file = solved.files.get(src.loc.file as usize)?;
     let start = src.loc.offset as usize;
@@ -333,15 +333,15 @@ impl<E: Expand> Expand for Tracking<'_, '_, E> {
     fn expand_body<'out>(&mut self, call: BodyCall<'_>, cfg: &mut dyn blaze_zir::body::Cfg, out: &mut BodyOut<'out>) -> Expansion using alloc: Alloc<'out> {
         let parent = match call.input {
             CallInput::Text(_) => None,
-            CallInput::Expanded { expansion, .. } => self.origins.binary_search_by_key(&expansion, |row| row.0).ok().map(|i| {
-                let (_, mut site, words) = self.origins[i];
-                if !words.is_empty() {
-                    site.byte = call.expansions.holding(call.range.start).and_then(|(_, offset)| {
-                        words.binary_search_by_key(&offset, |w| w.0).ok().map(|j| words[j].1)
-                    });
-                }
-                site
-            }),
+            CallInput::Expanded { expansion, .. } => self.origins.binary_search_by_key(&expansion, |row| row.0).ok()
+                .and_then(|i| self.origins.as_slice().get(i)).map(|&(_, mut site, words)| {
+                    if !words.is_empty() {
+                        site.byte = call.expansions.holding(call.range.start).and_then(|(_, offset)| {
+                            words.binary_search_by_key(&offset, |w| w.0).ok().and_then(|j| words.get(j)).map(|w| w.1)
+                        });
+                    }
+                    site
+                }),
         };
         if let Some(site) = parent {
             with alloc = self.files.bump.alloc() {
@@ -378,8 +378,8 @@ impl<E: Expand> Expand for Tracking<'_, '_, E> {
     }
 }
 
-/// Cache both a successful body lookup and a refusal. Like LazyCell, panic on
-/// recursive access or if the initializer previously panicked.
+/// Cache a successful lookup or a refusal. Refuse recursive access while
+/// the outer call owns the initializer.
 struct Lookup<T, F> {
     init: Cell<Option<F>>,
     answer: OnceCell<Option<T>>,
@@ -394,7 +394,7 @@ impl<T: Copy, F: FnOnce() -> Option<T>> Lookup<T, F> {
         if let Some(answer) = self.answer.get() {
             return *answer;
         }
-        let init = self.init.take().expect("recursive or poisoned body lookup initialization");
+        let init = self.init.take()?;
         *self.answer.get_or_init(init)
     }
 }

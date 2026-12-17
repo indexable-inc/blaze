@@ -74,7 +74,7 @@ impl core::fmt::Display for Refused {
 pub fn symbol(link_name: Option<&str>) -> Result<&str, Refused> {
     match link_name {
         Some(name) if name.len() > PREFIX.len() && name.starts_with(PREFIX) => Ok(name),
-        _ => Err(Refused::LlvmIntrinsicName),
+        Some(_) | None => Err(Refused::LlvmIntrinsicName),
     }
 }
 

@@ -284,7 +284,7 @@ pub fn check_body_metered<'n, S: NamesSource<'n>>(
 /// item-relative in the fn's text, as its body's own misses are. A caller's check never asks
 /// for its callee's, so each is said once, by the fn's own body.
 fn signature_misses<'r, 'n, S: NamesSource<'n>>(r: &'r Records<'_, 'n, S>, owner: ItemKey) -> impl Iterator<Item = (tc::DiagCode, tc::Range, Box<str>)> + 'r {
-    let misses: &'r [super::type_miss::HeadMiss] = r.store.type_misses.get(&owner).map_or(&[], |m| &m[..]);
+    let misses: &'r [super::type_miss::HeadMiss] = r.store.type_misses.get(&owner).map_or(&[], |m| m.as_slice());
     misses.iter().map(super::type_miss::HeadMiss::finding)
 }
 
@@ -579,7 +579,11 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
                     let _ = r.store.is_auto_copy_pub(r.names, r.keys, d);
                 }
             }
-            _ => {}
+            Question::TraitsInScope(_) | Question::Path(..) | Question::LangPath(_)
+            | Question::Const(_) | Question::Opaque(_) | Question::AssocParent(_)
+            | Question::ConstHolds(..) | Question::Closure(..) | Question::Coroutine(..)
+            | Question::MemberVisible(..) | Question::MemberUnstable(..)
+            | Question::ConstCall(_) | Question::SameCrate(_) => {}
         }
         Ok(())
     })
@@ -1006,7 +1010,8 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 }
                 false
             }
-            _ => true,
+            Fill::Store(_) | Fill::Impls(..) | Fill::Inherent(..) | Fill::ConstHolds(..)
+            | Fill::DefineOpaque(_) | Fill::OwnerBody(_) => true,
         });
         if !inferred_targets.is_empty() && !r.store.inferring_output_stack.is_empty() {
             r.store.inferred_output_wanted = inferred_targets.first().copied();
@@ -1155,7 +1160,7 @@ fn collect_done_diags<'n, S: NamesSource<'n>>(
 /// that does not make what is asked). Questions are `Copy` and `Ord`: no text is made per round.
 struct RoundHoles {
     /// `(holes, new)` of each round, in order.
-    per_round: blaze_own::Vec<(u32, u32), blaze_own::Alloc<'static>>,
+    per_round: blaze_own::Vec<(usize, usize), blaze_own::Alloc<'static>>,
     /// Each distinct hole and the first round it was met in, sorted by the question.
     seen: blaze_own::Vec<(Question, u32), blaze_own::Alloc<'static>>,
 }
@@ -1165,15 +1170,15 @@ impl RoundHoles {
         RoundHoles { per_round: blaze_own::Vec::new_in(alloc), seen: blaze_own::Vec::new_in(alloc) }
     }
 
-    fn round(&mut self, round: u32, missing: &[Question]) -> u32 {
-        let mut new = 0u32;
+    fn round(&mut self, round: u32, missing: &[Question]) -> usize {
+        let mut new = 0usize;
         for &q in missing {
             if let Err(at) = self.seen.binary_search_by(|(s, _)| s.cmp(&q)) {
                 self.seen.insert_shift(at, (q, round));
                 new += 1;
             }
         }
-        self.per_round.push((missing.len() as u32, new));
+        self.per_round.push((missing.len(), new));
         new
     }
 
@@ -1201,9 +1206,10 @@ impl RoundHoles {
         for q in last.iter().take(MOST_HOLES_SHOWN) {
             let text = format!("{q:?}");
             let kind = text.split('(').next().unwrap_or("");
-            match self.seen.binary_search_by(|(s, _)| s.cmp(q)) {
-                Ok(at) => { let _ = write!(s, " {kind} first met in round {}", self.seen[at].1); }
-                Err(_) => { let _ = write!(s, " {kind} met in no round counted"); }
+            let at = self.seen.partition_point(|(s, _)| s < q);
+            match self.seen.get(at).filter(|(s, _)| s == q) {
+                Some((_, round)) => { let _ = write!(s, " {kind} first met in round {round}"); }
+                None => { let _ = write!(s, " {kind} met in no round counted"); }
             }
         }
         s
@@ -1266,10 +1272,7 @@ fn future_goal_trait(tys: tc::PTys<'_>, d: &tc::Diag) -> Option<ItemKey> {
         return None;
     };
     let Some(found) = d.found else { return None };
-    match tys.node(found) {
-        Ok(tc::PNode::Opaque(..) | tc::PNode::Coroutine { .. }) => Some(trait_),
-        _ => None,
-    }
+    matches!(tys.node(found), Ok(tc::PNode::Opaque(..) | tc::PNode::Coroutine { .. })).then_some(trait_)
 }
 
 /// Makes every fill a round of the check noted; the number dropped.
@@ -1298,7 +1301,7 @@ fn make_round<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records
     }
     match refused {
         Some((_, e)) if made == 0 => Err(e.at(r, owner)),
-        _ => Ok(dropped),
+        Some(_) | None => Ok(dropped),
     }
 }
 
@@ -1397,7 +1400,7 @@ pub(crate) fn key_shown_in<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store:
             Some(p) => format!("`{p}`"),
             None => format!("`{name}` of {}", super::row_path::shown_name(names, keys, store, *container)),
         },
-        _ => match store.locals.head(k) {
+        Some(Origin::Item(_)) | None => match store.locals.head(k) {
             // An item declared in a body (a static a macro call writes in a block, tracing's
             // `callsite2!`'s `static __CALLSITE`) has no row of the names source, so it printed
             // "an item the names source holds no path for": its declared name (the body's own
@@ -1560,7 +1563,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
             Ok(tc::PNode::Adt(k, l)) => {
                 seq.push(Step::Text(item_shown(r, k)));
                 let args = list(l);
-                let args = &args[..adt_args_shown(r, tys, k, args)];
+                let args = args.get(..adt_args_shown(r, tys, k, args)).unwrap_or(args);
                 if !args.is_empty() {
                     seq.push(Step::Lit("<"));
                     joined(&mut seq, args, ", ");
@@ -1807,7 +1810,16 @@ fn const_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
             format!("{v}")
         }
         Ok(tc::PNode::Adt(k, _)) => format!("variant #{bits} of {}", item_shown(r, k)),
-        _ => format!("a constant of bits {bits:#x}"),
+        Ok(
+            tc::PNode::Float(_) | tc::PNode::Str | tc::PNode::Never | tc::PNode::Tuple(_)
+            | tc::PNode::Record(..) | tc::PNode::Union(_) | tc::PNode::Ref(..) | tc::PNode::OutRef(_)
+            | tc::PNode::Ptr(..) | tc::PNode::Array(..) | tc::PNode::Slice(_) | tc::PNode::Pat(..)
+            | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. }
+            | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Param(_)
+            | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error
+            | tc::PNode::ConstValue { .. } | tc::PNode::ConstParam(_) | tc::PNode::Dynamic(_)
+            | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. } | tc::PNode::ExAuto(_) | tc::PNode::Foreign(_),
+        ) | Err(_) => format!("a constant of bits {bits:#x}"),
     }
 }
 
@@ -1823,7 +1835,7 @@ pub(super) fn diag_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: 
 fn unmet_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>, g: tc::UnmetGoal) -> String {
     let (tc::UnmetGoal::Trait { trait_, args } | tc::UnmetGoal::Projection { trait_, args, .. }) = g;
     let all: Vec<String> = tys.list(args).map(|l| l.iter().map(|&t| ty_shown(r, tys, t)).collect()).unwrap_or_default();
-    let (self_, rest) = all.split_first().map_or(("?", &[][..]), |(s, rest)| (s.as_str(), rest));
+    let (self_, rest): (&str, &[String]) = all.split_first().map_or(("?", &[]), |(s, rest)| (s.as_str(), rest));
     let tr = if rest.is_empty() { item_shown(r, trait_).to_string() } else { format!("{}<{}>", item_shown(r, trait_), rest.join(", ")) };
     match g {
         tc::UnmetGoal::Trait { .. } => format!("`{self_}: {tr}`"),
@@ -1970,7 +1982,7 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                     t,
                     "`; disambiguate with `with (...)` or a `T in r` region annotation",
                 ]),
-                _ => "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`".into(),
+                (Some(_), None) | (None, None) => "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`".into(),
             }
         }
         None if d.code == tc::DiagCode::IntrinsicTraitNotScopable => {
@@ -1989,7 +2001,7 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                     n,
                     "` cannot be scoped or overridden via `with`; soundness traits (`Copy`, `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) stay globally coherent",
                 ]),
-                _ => "intrinsic or `#[blaze::coherent]` trait cannot be scoped or overridden via `with`; soundness traits stay globally coherent".into(),
+                (None, Some(_)) | (None, None) => "intrinsic or `#[blaze::coherent]` trait cannot be scoped or overridden via `with`; soundness traits stay globally coherent".into(),
             }
         }
         None if d.code == tc::DiagCode::AmbiguousScopedInstance => {
@@ -2003,7 +2015,7 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                     t,
                     "`: multiple active `with` bindings in the same scope match",
                 ]),
-                _ => "ambiguous scoped trait instance: multiple active `with` bindings in the same scope match".into(),
+                (Some(_), None) | (None, Some(_)) | (None, None) => "ambiguous scoped trait instance: multiple active `with` bindings in the same scope match".into(),
             }
         }
         None if d.code == tc::DiagCode::RegionEscape => match ty(d.found) {
@@ -2463,9 +2475,8 @@ fn name_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: &Spelling<'
         Ok(text) => return format!("about `{text}`"),
         Err(u) => u,
     };
-    let adt = match found.map(|t| tys.node(t)) {
-        Some(Ok(tc::PNode::Adt(k, _))) => k,
-        _ => return format!("about {unspelled:?} (a name the body does not spell)"),
+    let Some(Ok(tc::PNode::Adt(adt, _))) = found.map(|t| tys.node(t)) else {
+        return format!("about {unspelled:?} (a name the body does not spell)");
     };
     let Some(lib) = r.keys.library_in(r.names, adt) else {
         return format!("about {unspelled:?} (a name the body does not spell, in {} which is no library item)", item_shown(r, adt));
@@ -2604,7 +2615,7 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
     // A member whose container is not an impl is a trait's.
     let of_trait = match r.keys.origin(item) {
         Some(Origin::Member { container, .. }) => !r.store.impls.contains_key(container),
-        _ => false,
+        Some(Origin::Item(_)) | None => false,
     };
     if !of_trait {
         return Ok(Target::Body(item));
@@ -2680,7 +2691,10 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
                 let mut asked: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> = blaze_own::Vec::with_capacity_in(args_slice.len(), alloc);
                 asked.extend_from_slice(args_slice);
                 let given = tc::holds(&world, trait_, &asked, ground, alloc).and_then(|given| match (given, copy) {
-                    (true, Some(copy)) => tc::holds(&world, copy, &asked[..1], ground, alloc).map(|_| true),
+                    (true, Some(copy)) => match asked.get(..1) {
+                        Some(receiver) => tc::holds(&world, copy, receiver, ground, alloc).map(|_| true),
+                        None => Ok(false),
+                    },
                     (given, _) => Ok(given),
                 });
                 match given {
@@ -2752,7 +2766,7 @@ pub(super) fn resolve_instance_with_scratch<'n, 's, S: NamesSource<'n>>(
 fn instance_module<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, item: ItemKey) -> Result<Option<LibKey>, CheckFail> {
     let container = match r.keys.origin(item) {
         Some(Origin::Member { container, .. }) if !r.store.impls.contains_key(container) => *container,
-        _ => return Ok(None),
+        Some(Origin::Member { .. } | Origin::Item(_)) | None => return Ok(None),
     };
     let Some(module) = r.keys.library_in(r.names, container) else {
         let mut gaps = Vec::new_in(Global);
@@ -3057,16 +3071,14 @@ fn shown_args(v: tc::PTys<'_>, args: tc::List) -> Box<str> {
     for &t in list {
         let node = v.node(t);
         out.push_str(&format!("{node:?}"));
-        let kids = match node {
-            Ok(tc::PNode::Adt(_, l) | tc::PNode::Dynamic(l) | tc::PNode::FnDef(_, l)) => v.list(l).ok(),
-            _ => None,
-        };
-        if let Some(kids) = kids {
-            out.push_str(" of [");
-            for &k in kids {
-                out.push_str(&format!("{:?}; ", v.node(k)));
+        if let Ok(tc::PNode::Adt(_, l) | tc::PNode::Dynamic(l) | tc::PNode::FnDef(_, l)) = node {
+            if let Ok(kids) = v.list(l) {
+                out.push_str(" of [");
+                for &k in kids {
+                    out.push_str(&format!("{:?}; ", v.node(k)));
+                }
+                out.push(']');
             }
-            out.push(']');
         }
         out.push_str(", ");
     }
@@ -3178,8 +3190,11 @@ pub fn eval_len<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,c: LibKey) ->
     if r.consts.is_none() { return eval_len_inner(r, c) }
     let capture = r.store.maps.capture_const(r.store.work_alloc());
     let result = eval_len_inner(r, c);
-    let inputs = r.store.maps.finish_capture(capture).expect("the pooled world's source recorder");
-    r.store.maps.const_proofs.as_mut().expect("the pooled world's source proofs").finish(start, c, inputs);
+    let inputs = r.store.maps.finish_capture(capture)
+        .ok_or_else(|| ConstFail::Eval(format!("constant {c:?}: missing pooled source recorder").into_boxed_str()))?;
+    let proofs = r.store.maps.const_proofs.as_mut()
+        .ok_or_else(|| ConstFail::Eval(format!("constant {c:?}: missing pooled source proofs").into_boxed_str()))?;
+    proofs.finish(start, c, inputs);
     result
 }
 
@@ -3388,7 +3403,7 @@ fn eval_where_const<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, cond: It
     let answer = match evaluated.ok().and_then(super::consts::int_of) {
         Some(0) => tc::ConstHolds::False,
         Some(1) => tc::ConstHolds::True,
-        _ => tc::ConstHolds::Error,
+        Some(_) | None => tc::ConstHolds::Error,
     };
     r.consts = Some((consts, prepared));
     r.store.where_const_answers.insert((cond, digest), answer);

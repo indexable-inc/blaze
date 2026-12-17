@@ -14,7 +14,7 @@
 //! `argv[0]` is the program's name: the package's, as the run parent names the child
 //! (blaze-cli own_process.rs `arg0: package`), then the words after `blaze run --`.
 //!
-//! The C buffers are allocated once and refilled for each exclusive [`CArgsGuard`].
+//! Sequential calls reuse the C buffers. Overlapping calls get independent writable copies.
 
 use core::cell::{RefCell, RefMut};
 use core::fmt;
@@ -43,6 +43,7 @@ pub struct Argv<'a> {
     rest: &'a [&'a str],
     /// `1 + rest.len()`, checked to fit (invariant 4).
     argc: i32,
+    alloc: Alloc<'a>,
     buffers: RefCell<Buffers<'a>>,
 }
 
@@ -65,7 +66,13 @@ pub struct CArgs {
 /// Exclusive access to the writable C buffers for one invocation.
 pub struct CArgsGuard<'a> {
     args: CArgs,
-    _borrow: RefMut<'a, Vec<*const u8>>,
+    _storage: CStorage<'a>,
+}
+
+enum CStorage<'a> {
+    // Mapping the borrow to the pointer vector keeps the entire RefCell locked.
+    Reused(RefMut<'a, Vec<*const u8>>),
+    Independent(Buffers<'a>),
 }
 
 impl Deref for CArgsGuard<'_> {
@@ -124,11 +131,11 @@ impl<'a> Argv<'a> {
             }))?;
             index += 1;
         }
-        // Reserve both buffers up front so each invocation can refill them without growing.
+        // Reserve both buffers up front so sequential invocations never grow them.
         with alloc = alloc {
             let text = Covariant::new(Vec::try_with_capacity(bytes).map_err(ArgvError::Alloc)?, alloc);
             let pointers = Covariant::new(Vec::try_with_capacity(count + 1).map_err(ArgvError::Alloc)?, alloc);
-            Ok(Argv { name, rest, argc, buffers: RefCell::new(Buffers { text, pointers }) })
+            Ok(Argv { name, rest, argc, alloc, buffers: RefCell::new(Buffers { text, pointers }) })
         }
     }
 
@@ -155,15 +162,35 @@ impl<'a> Argv<'a> {
         core::iter::once(self.name).chain(self.rest.iter().copied())
     }
 
-    /// Restore both the argument bytes and pointer array after possible C writes.
-    ///
-    /// # Panics
-    /// If a previous guard is still live.
+    /// Restore the arguments after possible C writes. A reentrant invocation owns
+    /// its buffers until its guard drops, even if the first invocation ends sooner.
     pub fn c(&self) -> CArgsGuard<'_> {
-        let mut buffers = self.buffers.borrow_mut();
-        let Buffers { text, pointers } = &mut *buffers;
-        let alloc = text.get().1;
-        with alloc = alloc {
+        let mut storage = match self.buffers.try_borrow_mut() {
+            Ok(mut buffers) => {
+                self.refill(&mut buffers);
+                CStorage::Reused(RefMut::map(buffers, |b| &mut *b.pointers))
+            }
+            Err(_) => {
+                let mut buffers = Buffers {
+                    text: Covariant::new(Vec::new(), self.alloc),
+                    pointers: Covariant::new(Vec::new(), self.alloc),
+                };
+                self.refill(&mut buffers);
+                CStorage::Independent(buffers)
+            }
+        };
+        let pointers = match &mut storage {
+            CStorage::Reused(pointers) => pointers.as_mut_slice(),
+            CStorage::Independent(buffers) => buffers.pointers.as_mut_slice(),
+        };
+        let argv = NonNull::from(pointers).cast::<*const u8>();
+        let args = CArgs { argc: self.argc, argv };
+        CArgsGuard { args, _storage: storage }
+    }
+
+    fn refill(&self, buffers: &mut Buffers<'_>) {
+        let Buffers { text, pointers } = buffers;
+        with alloc = self.alloc {
             text.clear();
             pointers.clear();
             for arg in self.strings() {
@@ -178,10 +205,6 @@ impl<'a> Argv<'a> {
             }
             pointers.push(core::ptr::null());
         }
-        let mut pointers = RefMut::map(buffers, |b| &mut *b.pointers);
-        let argv = NonNull::from(pointers.as_mut_slice()).cast::<*const u8>();
-        let args = CArgs { argc: self.argc, argv };
-        CArgsGuard { args, _borrow: pointers }
     }
 }
 

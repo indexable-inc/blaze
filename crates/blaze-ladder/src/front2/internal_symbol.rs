@@ -232,7 +232,7 @@ fn carries<'n, S: NamesSource<'n>>(names: S, krate: usize, text: &str, role: Rol
     let atoms = names.cfg_atoms(krate).ok_or(())?;
     let sig = blaze_zir::body::lower_signature(text, names.edition_of(krate).ok_or(())?, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| ())?;
     let v = sig.view();
-    if role == Role::Definition && v.head[head::FLAGS] & blaze_zir::body::machine::sig::HAS_BODY == 0 {
+    if role == Role::Definition && *v.head.get(head::FLAGS).ok_or(())? & blaze_zir::body::machine::sig::HAS_BODY == 0 {
         return Ok(false);
     }
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| ())? {

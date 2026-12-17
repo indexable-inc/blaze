@@ -363,7 +363,9 @@ impl<'n> Index<'n> {
         let mut impls = Covariant::new(Vec::new(), alloc);
         let mut langs = Covariant::new(Map::new(), alloc);
         let named = |krate: usize| {
-            let c = &names.crates()[krate];
+            let Some(c) = names.crates().get(krate) else {
+                return (std::format!("missing crate {krate}"), std::string::String::from("no file"));
+            };
             (std::string::String::from(c.name), c.files.first().map_or(std::string::String::from("no file"), |file| std::string::String::from(file.path)))
         };
         // One rule for impls and lang rows: the linked crates. It covers what two special

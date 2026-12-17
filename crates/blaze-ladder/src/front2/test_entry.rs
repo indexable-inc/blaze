@@ -141,7 +141,13 @@ pub fn head_shape(store: &super::heads::Store<'_>, test: LibKey, key: ItemKey) -
         // An `async fn`'s own future is its opaque type number 0 (keys.rs `opaque_key`).
         PNode::Opaque(opaque, _) if opaque == opaque_key(key, 0) => return Err(TestEntryRefusal::Async { test }),
         PNode::Opaque(..) => return Err(TestEntryRefusal::OpaqueReturn { test }),
-        _ => {}
+        PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+        | PNode::Never | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+        | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..)
+        | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+        | PNode::Param(..) | PNode::Alias { .. } | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+        | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+        | PNode::ExAuto(..) | PNode::Foreign(..) => {}
     }
     Ok(HeadShape::Returns(output))
 }

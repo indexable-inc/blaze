@@ -252,6 +252,8 @@ const REGIONS_DOMAIN: &str = "blaze.head-record.regions.v1";
 /// The most terms one head holds, and the deepest one term's walk goes: past either, refused.
 const MOST_TERMS: u32 = 1 << 20;
 const MOST_STACK: usize = 1 << 16;
+// Bound speculative allocation until the decoder has actually read the entries.
+const INITIAL_ROWS: usize = 1024;
 
 const K_FN: u8 = 1;
 const K_ADT: u8 = 2;
@@ -646,7 +648,9 @@ impl<'n> HeadRef<'_, 'n> {
     pub fn text(&self) -> Option<&'n str> {
         match self {
             HeadRef::Fn { head, .. } => Some(head.text),
-            _ => None,
+            HeadRef::FnRefused { .. } | HeadRef::Adt { .. } | HeadRef::Ctor { .. } | HeadRef::Trait { .. }
+            | HeadRef::Impl { .. } | HeadRef::Alias { .. } | HeadRef::AliasRefused { .. } | HeadRef::TraitAlias { .. }
+            | HeadRef::Opaque { .. } => None,
         }
     }
 }
@@ -913,11 +917,11 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
     let lives = store.lives_of(at);
     let adt_life = match lives {
         Some(LifeOf::Adt(l)) => Some(l),
-        _ => None,
+        None | Some(LifeOf::Container(_) | LifeOf::Fn(_)) => None,
     };
     let container_life = match lives {
         Some(LifeOf::Container(l)) => Some(l),
-        _ => None,
+        None | Some(LifeOf::Adt(_) | LifeOf::Fn(_)) => None,
     };
     Ok(match at {
         HeadAt::Fn(k) => {
@@ -1028,7 +1032,11 @@ fn self_same(a: SelfTy, b: SelfTy, l: &impl Fn(List, List) -> bool) -> bool {
         (SelfTy::Trait(x), SelfTy::Trait(y)) => x == y,
         (SelfTy::Ty(x, None), SelfTy::Ty(y, None)) => x == y,
         (SelfTy::Ty(x, Some((t1, a1))), SelfTy::Ty(y, Some((t2, a2)))) => x == y && t1 == t2 && l(a1, a2),
-        _ => false,
+        (SelfTy::None, SelfTy::Trait(_) | SelfTy::Ty(..))
+        | (SelfTy::Trait(_), SelfTy::None | SelfTy::Ty(..))
+        | (SelfTy::Ty(..), SelfTy::None | SelfTy::Trait(_))
+        | (SelfTy::Ty(_, None), SelfTy::Ty(_, Some(_)))
+        | (SelfTy::Ty(_, Some(_)), SelfTy::Ty(_, None)) => false,
     }
 }
 
@@ -1127,7 +1135,7 @@ fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
             match body.first() {
                 Some(b'{') => Some(signature),
                 Some(b'=') => bytes.get(..signature.len() + 1),
-                _ => None,
+                None | Some(_) => None,
             }
         }
     }
@@ -1230,17 +1238,9 @@ pub fn encode_with_digests_into<'b>(
         regions_fit_head(head, r.regions(), tys)?;
     }
     let meta = encode_into_scratch(head, tys, Text::Kept, Parts::WithRegions, origin, scratch)?;
-    let header_end = [
-        MAGIC[0],
-        MAGIC[1],
-        MAGIC[2],
-        MAGIC[3],
-        VERSION.to_le_bytes()[0],
-        VERSION.to_le_bytes()[1],
-        VERSION.to_le_bytes()[2],
-        VERSION.to_le_bytes()[3],
-        meta.kind,
-    ];
+    let [m0, m1, m2, m3] = MAGIC;
+    let [v0, v1, v2, v3] = VERSION.to_le_bytes();
+    let header_end = [m0, m1, m2, m3, v0, v1, v2, v3, meta.kind];
     let count_le = meta.count.to_le_bytes();
     out.reserve(header_end.len() + count_le.len() + scratch.terms.len() + scratch.body.len());
     out.extend_from_slice(&header_end);
@@ -1876,12 +1876,13 @@ impl Out<'_, '_, '_, '_> {
                 continue;
             }
             let end = taken.checked_add(len as usize).ok_or(E::TooBig { what: "an ADT's field regions" })?;
-            if start as usize != taken || end > regions.list.len() {
+            if start as usize != taken {
                 return Err(E::Shape { what: "an ADT's field region ranges are not contiguous" });
             }
             self.flag(true);
             self.u32(len);
-            for &region in &regions.list[taken..end] {
+            let slots = regions.list.as_slice().get(taken..end).ok_or(E::Shape { what: "an ADT's field regions run past the list" })?;
+            for &region in slots {
                 match region {
                     FieldRegion::Static => self.byte(0),
                     FieldRegion::Lifetime(i) => {
@@ -2491,8 +2492,7 @@ impl Out<'_, '_, '_, '_> {
         if self.stack.len() + self.kids.len() > MOST_STACK {
             return Err(E::TooBig { what: "a term's walk" });
         }
-        for i in (0..self.kids.len()).rev() {
-            let k = self.kids[i];
+        for &k in self.kids.iter().rev() {
             if !self.seen.contains_key(&k) {
                 self.stack.push((k, false));
             }
@@ -2813,7 +2813,7 @@ impl<'n> DecodedHead<'n> {
     pub fn encode<'b>(&self, tys: PTys<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeadRecordError> {
         encode_with_origins(self.as_ref(), tys, alloc, &|key| {
             let at = self.origins.0.binary_search_by_key(&key, |&(k, _)| k).map_err(|_| E::MissingOpaqueOrigin { key })?;
-            Ok(self.origins.0[at].1)
+            self.origins.0.get(at).map(|entry| entry.1).ok_or(E::MissingOpaqueOrigin { key })
         })
     }
 }
@@ -2978,7 +2978,7 @@ impl<'r> In<'r, '_, '_, '_> {
     #[cold]
     #[inline(never)]
     fn take_err(&mut self) -> E {
-        self.err.take().expect("failed head read without a diagnostic")
+        self.err.take().unwrap_or(E::Shape { what: "failed head read without a diagnostic" })
     }
 
     #[cold]
@@ -3031,8 +3031,10 @@ impl<'r> In<'r, '_, '_, '_> {
         }
         let kind = self.u8("the head's kind")?;
         let terms = self.count("the term table")?;
-        // Each term starts with at least a 1-byte tag, so `self.bytes.len()` safely bounds capacity.
-        self.locals.reserve(terms.min(self.bytes.len()), self.scratch_alloc);
+        if u32::try_from(terms).map_or(true, |n| n > MOST_TERMS) {
+            return self.fail(E::TooBig { what: "a head's terms" });
+        }
+        self.locals.reserve(terms, self.scratch_alloc);
         for _ in 0..terms {
             self.node()?;
         }
@@ -3081,8 +3083,9 @@ impl<'r> In<'r, '_, '_, '_> {
     fn dedup_origins(&mut self) -> Option<()> {
         self.origins.0.sort_unstable_by_key(|&(key, _)| key);
         for pair in self.origins.0.windows(2) {
-            let (key, first) = &pair[0];
-            let (next, second) = &pair[1];
+            let [(key, first), (next, second)] = pair else {
+                return self.fail(E::Shape { what: "incomplete opaque origin pair" });
+            };
             if key == next && first != second {
                 let error = E::ConflictingOpaqueOrigin { key: *key, origins: Box::new((*first, *second)) };
                 return self.fail(error);
@@ -3131,7 +3134,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let key = self.lib("a refused alias's key")?;
         let n = self.count("a refused alias's why")?;
         let text = self.take(n, "a refused alias's why")?;
-        let mut why = Vec::with_capacity_in(n, self.alloc);
+        let mut why = Vec::with_capacity_in(text.len(), self.alloc);
         why.extend_from_slice(text);
         Some(self.box_head(Head::AliasRefused { key, why }))
     }
@@ -3141,7 +3144,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let key = self.key("a refused fn's key")?;
         let n = self.count("a refused fn's why")?;
         let text = self.take(n, "a refused fn's why")?;
-        let mut why = Vec::with_capacity_in(n, self.alloc);
+        let mut why = Vec::with_capacity_in(text.len(), self.alloc);
         why.extend_from_slice(text);
         Some(self.box_head(Head::FnRefused { key, why }))
     }
@@ -3194,7 +3197,8 @@ impl<'r> In<'r, '_, '_, '_> {
     }
     #[inline(always)]
     fn u8(&mut self, what: &'static str) -> Option<u8> {
-        Some(self.array::<1>(what)?[0])
+        let [byte] = self.array::<1>(what)?;
+        Some(byte)
     }
     #[inline(always)]
     fn u32(&mut self, what: &'static str) -> Option<u32> {
@@ -3275,7 +3279,7 @@ impl<'r> In<'r, '_, '_, '_> {
     /// `n` entries into a list in the reader's allocator.
     fn own<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T, Mem>> {
         let n = self.count(what)?;
-        let mut v = Vec::with_capacity_in(n, self.alloc);
+        let mut v = Vec::with_capacity_in(n.min(INITIAL_ROWS), self.alloc);
         for _ in 0..n {
             let x = one(self)?;
             v.push(x);
@@ -3478,7 +3482,7 @@ impl<'r> In<'r, '_, '_, '_> {
     fn record_field_names(&mut self, schema: blaze_typeck::RecordSchema, n: u32) -> Option<()> {
         let alloc = self.scratch_alloc;
         with alloc = alloc {
-            let capacity = usize::try_from(n).unwrap_or(0).min(self.bytes.len());
+            let capacity = self.accept(usize::try_from(n).map_err(|_| E::TooBig { what: "a record's field names" }))?.min(INITIAL_ROWS);
             let mut names = guard(CapVec::with_capacity(capacity), alloc);
             for _ in 0..n {
                 names.0.push(self.name("a record's field name")?);
@@ -3645,10 +3649,10 @@ impl<'r> In<'r, '_, '_, '_> {
             Some((r.key("a projection's trait")?, r.name("a projection's name")?, r.u32("a projection's lifetime count")?))
         })?;
         let traits = self.arity_rows("a head's region arity: traits", |r| Some((r.key("a trait's key")?, r.u32("a trait's lifetime count")?)))?;
-        if !adts.windows(2).all(|w| w[0].0 < w[1].0)
-            || !opaques.windows(2).all(|w| w[0].0 < w[1].0)
-            || !aliases.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
-            || !traits.windows(2).all(|w| w[0].0 < w[1].0)
+        if !adts.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
+            || !opaques.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
+            || !aliases.windows(2).all(|w| matches!(w, [a, b] if (a.0, a.1) < (b.0, b.1)))
+            || !traits.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
         {
             return self.fail(E::Shape { what: "a head's region arity table is not in strict key order" });
         }
@@ -3661,7 +3665,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let n = self.count(what)?;
         let alloc = self.alloc;
         with alloc = alloc {
-            let mut rows = Covariant::new(CapVec::with_capacity(n), alloc);
+            let mut rows = Covariant::new(CapVec::with_capacity(n.min(INITIAL_ROWS)), alloc);
             for _ in 0..n {
                 rows.push(one(self)?);
             }
@@ -3762,7 +3766,7 @@ impl<'r> In<'r, '_, '_, '_> {
         } else {
             let alloc = self.alloc;
             with alloc = alloc {
-                let mut slots = guard(CapVec::with_capacity(n), alloc);
+                let mut slots = guard(CapVec::with_capacity(n.min(INITIAL_ROWS)), alloc);
                 for _ in 0..n {
                     slots.0.push(self.rregion()?);
                 }
@@ -3997,9 +4001,11 @@ impl<'r> In<'r, '_, '_, '_> {
             for _ in &fields {
                 if self.flag("a field's region row is present")? {
                     let len = self.count("a field's region count")?;
-                    let end = field_region_list.len().checked_add(len).or_else(|| self.fail(E::TooBig { what: "an ADT's field regions" }))?;
-                    u32::try_from(end).ok().or_else(|| self.fail(E::TooBig { what: "an ADT's field regions" }))?;
-                    field_region_at.push((field_region_list.len() as u32, len as u32));
+                    let too_big = || E::TooBig { what: "an ADT's field regions" };
+                    let start = self.accept(u32::try_from(field_region_list.len()).map_err(|_| too_big()))?;
+                    let count = self.accept(u32::try_from(len).map_err(|_| too_big()))?;
+                    start.checked_add(count).or_else(|| self.fail(too_big()))?;
+                    field_region_at.push((start, count));
                     for _ in 0..len {
                         field_region_list.push(self.field_region(lifetimes, generics)?);
                     }
@@ -4195,7 +4201,7 @@ impl<'r> In<'r, '_, '_, '_> {
                     };
                     *c = Outlives { subject, lifetime: r.name("an outlives clause's bound")? };
                 }
-                Some(AssocWhere::of(&clauses[..n]))
+                Some(AssocWhere::of(kept))
             })?;
             let consts = self.opt("an associated type's const parameters", |r| r.const_params_own())?;
             let bounds = self.opt("an associated type's item bounds", |r| r.preds())?;
@@ -4351,13 +4357,15 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     PClause::ForFields { container: c2, trait_: t2, args: a2 },
                 ) => c1 == c2 && t1 == t2 && l(a1, a2),
                 (PClause::RowLacks { row: r1, field: f1 }, PClause::RowLacks { row: r2, field: f2 }) => r1 == r2 && f1 == f2,
-                _ => false,
+                (PClause::Trait { .. } | PClause::Projection { .. } | PClause::Const { .. }
+                | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+                | PClause::ForFields { .. } | PClause::RowLacks { .. }, _) => false,
             })
     };
     let preds = |x: Option<&Preds>, y: Option<&Preds>| match (x, y) {
         (None, None) => true,
         (Some(p), Some(q)) => clauses(&p.clauses, &q.clauses) && p.conds.iter().map(|c| c.0).eq(q.conds.iter().map(|c| c.0)),
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     };
     let lib_lists = |x: &[(LibKey, List)], y: &[(LibKey, List)]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.0 == q.0 && l(p.1, q.1));
     match (a, b) {
@@ -4472,7 +4480,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     (AssocRegionsRef::None, AssocRegionsRef::None) | (AssocRegionsRef::HeadRefused, AssocRegionsRef::HeadRefused) => true,
                     (AssocRegionsRef::Laid(a), AssocRegionsRef::Laid(b)) => regions_same(Some(a), Some(b)),
                     (AssocRegionsRef::Unlaid(a), AssocRegionsRef::Unlaid(b)) => a == b,
-                    _ => false,
+                    (AssocRegionsRef::None | AssocRegionsRef::HeadRefused | AssocRegionsRef::Laid(_) | AssocRegionsRef::Unlaid(_), _) => false,
                 }),
                 "a trait's associated types' regions"
             );
@@ -4491,7 +4499,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                 match (x1, x2) {
                     (None, None) => true,
                     (Some(x), Some(y)) => clauses(&x.supertraits, &y.supertraits) && x.assoc[..] == y.assoc[..] && x.consts[..] == y.consts[..],
-                    _ => false,
+                    (Some(_), None) | (None, Some(_)) => false,
                 },
                 "a trait's members part"
             );
@@ -4523,7 +4531,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                             && x.bounds.iter().zip(&y.bounds).all(|(a, b)| a.param == b.param && a.trait_ == b.trait_ && l(a.args, b.args))
                             && self_same(x.self_, y.self_, &l)
                     }
-                    _ => false,
+                    (Some(_), None) | (None, Some(_)) => false,
                 },
                 "an impl's members' frame"
             );
@@ -4569,7 +4577,9 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(k1 == k2 && w1.same(w2), "a refused fn's key and why");
             None
         }
-        _ => Some("the head's kind"),
+        (HeadRef::Fn { .. } | HeadRef::FnRefused { .. } | HeadRef::Adt { .. } | HeadRef::Ctor { .. } | HeadRef::Trait { .. }
+            | HeadRef::Impl { .. } | HeadRef::Alias { .. } | HeadRef::AliasRefused { .. } | HeadRef::TraitAlias { .. }
+            | HeadRef::Opaque { .. }, _) => Some("the head's kind"),
     }
 }
 
@@ -4580,7 +4590,7 @@ fn life_same<T>(a: Option<Result<&T, LifeRefusal>>, b: Option<Result<&T, LifeRef
         (None, None) => true,
         (Some(Ok(x)), Some(Ok(y))) => eq(x, y),
         (Some(Err(x)), Some(Err(y))) => x == y,
-        _ => false,
+        (Some(_), None) | (None, Some(_)) | (Some(Ok(_)), Some(Err(_))) | (Some(Err(_)), Some(Ok(_))) => false,
     }
 }
 
@@ -4594,7 +4604,7 @@ fn regions_same(a: Option<&FiledRegions>, b: Option<&FiledRegions>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => x.parts.arity == y.parts.arity && x.regions().same(y.regions()),
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -4653,7 +4663,12 @@ impl FiledRegions {
                         PNode::Opaque(k, _) => note(&mut arity.opaques, k, own),
                         PNode::Alias { trait_, name, .. } | PNode::ExProj { trait_, name, .. } => note_alias(&mut arity.aliases, trait_, name, own),
                         PNode::ExTrait(k, _) => note(&mut arity.traits, k, own),
-                        _ => false,
+                        PNode::Bool | PNode::Char | PNode::Never | PNode::Str | PNode::Int(_) | PNode::Uint(_)
+                        | PNode::Float(_) | PNode::Ref(..) | PNode::Ptr(..) | PNode::OutRef(_) | PNode::Slice(_)
+                        | PNode::Tuple(_) | PNode::Union(_) | PNode::Dynamic(_) | PNode::FnDef(..) | PNode::ExAuto(_)
+                        | PNode::Foreign(_) | PNode::Closure { .. } | PNode::Coroutine { .. } | PNode::Param(_)
+                        | PNode::ConstParam(_) | PNode::Array(..) | PNode::Pat(..) | PNode::Record(..)
+                        | PNode::FnPtr(..) | PNode::Future(..) | PNode::ConstValue { .. } | PNode::Infer | PNode::Error => false,
                     }
                 };
                 Ok(())
@@ -4708,7 +4723,7 @@ impl blaze_typeck::region_facts::HeadRegionRead for FiledRegions {
 /// `(k, n)` into the key-sorted `v`; whether `k` was there with another count.
 fn note(v: &mut CapVec<(ItemKey, u32)>, k: ItemKey, n: u32) -> bool using alloc: Alloc<'_> {
     match v.binary_search_by(|e| e.0.cmp(&k)) {
-        Ok(i) => v[i].1 != n,
+        Ok(i) => v.get(i).map_or(true, |entry| entry.1 != n),
         Err(i) => {
             v.insert_shift(i, (k, n));
             false
@@ -4718,7 +4733,7 @@ fn note(v: &mut CapVec<(ItemKey, u32)>, k: ItemKey, n: u32) -> bool using alloc:
 
 fn note_alias(v: &mut CapVec<(ItemKey, Name, u32)>, trait_: ItemKey, name: Name, n: u32) -> bool using alloc: Alloc<'_> {
     match v.binary_search_by(|e| (e.0, e.1).cmp(&(trait_, name))) {
-        Ok(i) => v[i].2 != n,
+        Ok(i) => v.get(i).map_or(true, |entry| entry.2 != n),
         Err(i) => {
             v.insert_shift(i, (trait_, name, n));
             false
@@ -4749,25 +4764,25 @@ impl PartialEq for ArityTable {
 impl Arity for ArityTable {
     fn trait_lifetimes(&self, trait_: ItemKey) -> Count {
         match self.traits.binary_search_by(|e| e.0.cmp(&trait_)) {
-            Ok(i) => Count::Known(self.traits[i].1),
+            Ok(i) => self.traits.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.1)),
             Err(_) => Count::NotKnown,
         }
     }
     fn adt_lifetimes(&self, adt: ItemKey) -> Count {
         match self.adts.binary_search_by(|e| e.0.cmp(&adt)) {
-            Ok(i) => Count::Known(self.adts[i].1),
+            Ok(i) => self.adts.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.1)),
             Err(_) => Count::NotKnown,
         }
     }
     fn opaque_captures(&self, opaque: ItemKey) -> Count {
         match self.opaques.binary_search_by(|e| e.0.cmp(&opaque)) {
-            Ok(i) => Count::Known(self.opaques[i].1),
+            Ok(i) => self.opaques.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.1)),
             Err(_) => Count::NotKnown,
         }
     }
     fn alias_lifetimes(&self, trait_: ItemKey, name: Name) -> Count {
         match self.aliases.binary_search_by(|e| (e.0, e.1).cmp(&(trait_, name))) {
-            Ok(i) => Count::Known(self.aliases[i].2),
+            Ok(i) => self.aliases.as_slice().get(i).map_or(Count::NotKnown, |row| Count::Known(row.2)),
             Err(_) => Count::NotKnown,
         }
     }
@@ -4806,7 +4821,7 @@ fn check_parts(r: &HeadRegions<Mem>) -> Result<(), E> {
     let count = r.params.count();
     let inside = |what: &'static str, x: RRegion| match x {
         RRegion::Param(index) if index >= count => Err(E::regions(what, RegionError::LifetimePast { index, count })),
-        _ => Ok(()),
+        RRegion::Static | RRegion::Param(_) | RRegion::Late { .. } => Ok(()),
     };
     each_col(r, &mut |col, what| col.as_slice().iter().try_for_each(|&s| inside(what, s)))?;
     for &c in r.outlives.iter() {
@@ -4818,14 +4833,14 @@ fn check_parts(r: &HeadRegions<Mem>) -> Result<(), E> {
             }
         }
     }
-    if !r.clauses.windows(2).all(|w| w[0].nth < w[1].nth) {
+    if !r.clauses.windows(2).all(|w| matches!(w, [a, b] if a.nth < b.nth)) {
         return Err(E::Shape { what: "a head's clause columns are not in strict clause order" });
     }
-    if !r.fields.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)) {
+    if !r.fields.windows(2).all(|w| matches!(w, [a, b] if (a.0, a.1) < (b.0, b.1))) {
         return Err(E::Shape { what: "a head's field columns are not in strict (variant, field) order" });
     }
     // Strict name order: each name once, and the bytes one order for one set (rule 25).
-    if !r.impl_assoc.windows(2).all(|w| w[0].0 < w[1].0) {
+    if !r.impl_assoc.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0)) {
         return Err(E::Shape { what: "an impl's associated type columns are not in strict name order" });
     }
     Ok(())
@@ -4838,10 +4853,8 @@ fn check_parts(r: &HeadRegions<Mem>) -> Result<(), E> {
 fn regions_fit_head(head: HeadRef<'_, '_>, r: &HeadRegions<Mem>, tys: PTys<'_>) -> Result<(), E> {
     let sig_over = |inputs: &[PTy], output: PTy, what: &'static str| -> Result<(), E> {
         let Some(sig) = r.sig.as_ref() else { return Ok(()) };
-        let fits = match tys.node(sig.ty()) {
-            Ok(PNode::FnPtr(l, _)) => tys.list(l).is_ok_and(|io| io.len() == inputs.len() + 1 && io[..inputs.len()] == *inputs && io[inputs.len()] == output),
-            _ => false,
-        };
+        let Ok(PNode::FnPtr(l, _)) = tys.node(sig.ty()) else { return Err(E::Shape { what }) };
+        let fits = tys.list(l).is_ok_and(|io| io.split_last() == Some((&output, inputs)));
         if fits { Ok(()) } else { Err(E::Shape { what }) }
     };
     match head {
@@ -4892,8 +4905,12 @@ pub fn regions_key(at: HeadAt) -> ItemKey {
 /// files, so a reader names the cause while the head is rebuilt.
 pub fn form_of(e: &HeadRecordError) -> Option<u32> {
     match *e {
-        HeadRecordError::Version { found } => Some(found),
-        _ => None,
+        E::Version { found } => Some(found),
+        E::NotThisRecord | E::Short { .. } | E::Byte { .. } | E::Order { .. } | E::Trailing { .. }
+        | E::TooBig { .. } | E::Unencoded { .. } | E::Outside { .. } | E::Shape { .. } | E::NoText
+        | E::Text { .. } | E::NotMade { .. } | E::MissingOpaqueOrigin { .. } | E::OpaqueOwner { .. }
+        | E::InvalidOpaqueOrigin { .. } | E::InvalidOpaqueRow { .. } | E::ConflictingOpaqueOrigin { .. }
+        | E::MissingOpaqueRow { .. } | E::Table(_) | E::Regions { .. } => None,
     }
 }
 
@@ -5020,10 +5037,11 @@ impl Unlaid {
         match self {
             Unlaid::NotLaid { why, part } => {
                 let (tag, n) = part.bytes();
-                let n = n.to_le_bytes();
-                [why.byte(), tag, n[0], n[1], n[2], n[3]]
+                let [a, b, c, d] = n.to_le_bytes();
+                [why.byte(), tag, a, b, c, d]
             }
-            _ => [0; Unlaid::DETAIL],
+            Unlaid::Form | Unlaid::Columns | Unlaid::NotMade | Unlaid::Disagree | Unlaid::Counts
+            | Unlaid::NoContainer | Unlaid::Undeclared | Unlaid::LifetimeArgs | Unlaid::ObjectDefault | Unlaid::NoType => [0; Unlaid::DETAIL],
         }
     }
 
@@ -5033,11 +5051,15 @@ impl Unlaid {
         let kind = Unlaid::ALL.into_iter().find(|u| u.byte() == b)?;
         match kind {
             Unlaid::NotLaid { .. } => {
-                let why = NotLaidWhy::of_byte(detail[0])?;
-                let part = SigPart::of_bytes(detail[1], u32::from_le_bytes([detail[2], detail[3], detail[4], detail[5]]))?;
+                let [cause, tag, a, b, c, d] = detail;
+                let why = NotLaidWhy::of_byte(cause)?;
+                let part = SigPart::of_bytes(tag, u32::from_le_bytes([a, b, c, d]))?;
                 Some(Unlaid::NotLaid { why, part })
             }
-            other => (detail == [0; Unlaid::DETAIL]).then_some(other),
+            Unlaid::Form | Unlaid::Columns | Unlaid::NotMade | Unlaid::Disagree | Unlaid::Counts
+            | Unlaid::NoContainer | Unlaid::Undeclared | Unlaid::LifetimeArgs | Unlaid::ObjectDefault | Unlaid::NoType => {
+                (detail == [0; Unlaid::DETAIL]).then_some(kind)
+            }
         }
     }
 
@@ -5152,26 +5174,27 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
 
     fn clauses(&self, item: ItemKey) -> Result<&[ClauseView<'_>], RegionsUnread> {
         if let Some(v) = self.views.get(&item) {
-            return Ok(&v[..]);
+            return Ok(v.as_slice());
         }
         let r = self.made(item)?;
-        let outlives = &r.regions().outlives[..];
+        let outlives = r.regions().outlives.as_slice();
         let mut v = Vec::with_capacity_in(r.regions().clauses.len(), self.alloc);
         for c in r.regions().clauses.iter() {
             v.push(ClauseView::of_in(c, outlives));
         }
         self.views.insert(item, v);
-        self.views.get(&item).map(|v| &v[..]).ok_or(RegionsUnread { item, why: UnreadWhy::NoHead })
+        self.views.get(&item).map(|v| v.as_slice()).ok_or(RegionsUnread { item, why: UnreadWhy::NoHead })
     }
 
     fn outlives(&self, item: ItemKey) -> Result<&[ROutlives], RegionsUnread> {
-        Ok(&self.made(item)?.regions().outlives[..])
+        Ok(self.made(item)?.regions().outlives.as_slice())
     }
 
     fn field(&self, adt: ItemKey, variant: u32, field: u32) -> Result<ColView<'_>, RegionsUnread> {
         let r = self.made(adt)?;
         let at = r.regions().fields.binary_search_by(|e| (e.0, e.1).cmp(&(variant, field))).map_err(|_| RegionsUnread { item: adt, why: UnreadWhy::NoHead })?;
-        Ok(ColView::of(&r.regions().fields[at].2))
+        let entry = r.regions().fields.get(at).ok_or(RegionsUnread { item: adt, why: UnreadWhy::NoHead })?;
+        Ok(ColView::of(&entry.2))
     }
 
     fn impl_header(&self, impl_: ItemKey) -> Result<(ColView<'_>, Option<ColView<'_>>), RegionsUnread> {
@@ -5192,7 +5215,8 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
         let r = self.made(impl_)?;
         // Strict name order (`check_parts`): one search.
         let at = r.regions().impl_assoc.binary_search_by(|e| e.0.cmp(&name)).map_err(|_| RegionsUnread { item: impl_, why: UnreadWhy::NoHead })?;
-        Ok(ColView::of(&r.regions().impl_assoc[at].1))
+        let entry = r.regions().impl_assoc.get(at).ok_or(RegionsUnread { item: impl_, why: UnreadWhy::NoHead })?;
+        Ok(ColView::of(&entry.1))
     }
 }
 
@@ -5230,6 +5254,14 @@ pub enum DefOrigin<'m> {
         index: u32,
         flags: u8,
     },
+}
+
+/// A fixed-width wire field and the bytes following it.
+fn split_array<const N: usize>(bytes: &[u8]) -> Option<([u8; N], &[u8])> {
+    let (field, rest) = split_bytes(bytes, N)?;
+    let mut value = [0u8; N];
+    value.copy_from_slice(field);
+    Some((value, rest))
 }
 
 impl<'m> DefOrigin<'m> {
@@ -5275,8 +5307,8 @@ impl<'m> DefOrigin<'m> {
                 let (cont_b, r1) = split_bytes(rest, 32).ok_or_else(|| E::Short { what: "DefOrigin::Member container", at: 1 })?;
                 let (&kind_b, r2) = r1.split_first().ok_or_else(|| E::Short { what: "DefOrigin::Member kind", at: 33 })?;
                 let kind = member_kind_of_byte(kind_b)?;
-                let (len_b, r3) = split_bytes(r2, 4).ok_or_else(|| E::Short { what: "DefOrigin::Member name len", at: 34 })?;
-                let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
+                let (len_b, r3) = split_array(r2).ok_or_else(|| E::Short { what: "DefOrigin::Member name len", at: 34 })?;
+                let len = usize::try_from(u32::from_le_bytes(len_b))
                     .map_err(|_| E::TooBig { what: "DefOrigin::Member name len" })?;
                 let (name, r4) = split_bytes(r3, len).ok_or_else(|| E::Short { what: "DefOrigin::Member name", at: 38 })?;
                 let (src_b, tail) = split_bytes(r4, 32).ok_or_else(|| E::Short { what: "DefOrigin::Member source_member", at: 38 + len })?;
@@ -5296,11 +5328,11 @@ impl<'m> DefOrigin<'m> {
             }
             2 => {
                 let (def_b, r1) = split_bytes(rest, 16).ok_or_else(|| E::Short { what: "DefOrigin::Opaque definer", at: 1 })?;
-                let (idx_b, r2) = split_bytes(r1, 4).ok_or_else(|| E::Short { what: "DefOrigin::Opaque index", at: 17 })?;
+                let (idx_b, r2) = split_array(r1).ok_or_else(|| E::Short { what: "DefOrigin::Opaque index", at: 17 })?;
                 let (&flags, tail) = r2.split_first().ok_or_else(|| E::Short { what: "DefOrigin::Opaque flags", at: 21 })?;
                 let mut def = [0u8; 16];
                 def.copy_from_slice(def_b);
-                let index = u32::from_le_bytes([idx_b[0], idx_b[1], idx_b[2], idx_b[3]]);
+                let index = u32::from_le_bytes(idx_b);
                 Ok((DefOrigin::Opaque { definer: ItemKey(u128::from_le_bytes(def)), index, flags }, tail))
             }
             byte => Err(E::Byte { what: "DefOrigin tag", byte }),
@@ -5505,12 +5537,13 @@ impl FnRowFacts {
 
     /// Canonical 32-byte little-endian encoding (zero uninitialized padding).
     pub const fn to_le_bytes(self) -> [u8; 32] {
-        let fa = self.fn_attrs.to_le_bytes();
-        let cv = self.c_variadic.to_le_bytes();
-        let iv = self.intrinsic.to_le_bytes();
-        let oi = self.owner_index.to_le_bytes();
-        let r0 = self.reserved[0].to_le_bytes();
-        let r1 = self.reserved[1].to_le_bytes();
+        let [fa_0, fa_1, fa_2, fa_3] = self.fn_attrs.to_le_bytes();
+        let [cv_0, cv_1, cv_2, cv_3] = self.c_variadic.to_le_bytes();
+        let [iv_0, iv_1, iv_2, iv_3] = self.intrinsic.to_le_bytes();
+        let [oi_0, oi_1, oi_2, oi_3] = self.owner_index.to_le_bytes();
+        let [r0, r1] = self.reserved;
+        let [r0_0, r0_1, r0_2, r0_3] = r0.to_le_bytes();
+        let [r1_0, r1_1, r1_2, r1_3] = r1.to_le_bytes();
         [
             self.kind,
             self.abi,
@@ -5520,59 +5553,68 @@ impl FnRowFacts {
             self.alloc_shim,
             self.intrinsic_kind,
             self.fn_mode as u8,
-            fa[0], fa[1], fa[2], fa[3],
-            cv[0], cv[1], cv[2], cv[3],
-            iv[0], iv[1], iv[2], iv[3],
-            oi[0], oi[1], oi[2], oi[3],
-            r0[0], r0[1], r0[2], r0[3],
-            r1[0], r1[1], r1[2], r1[3],
+            fa_0, fa_1, fa_2, fa_3,
+            cv_0, cv_1, cv_2, cv_3,
+            iv_0, iv_1, iv_2, iv_3,
+            oi_0, oi_1, oi_2, oi_3,
+            r0_0, r0_1, r0_2, r0_3,
+            r1_0, r1_1, r1_2, r1_3,
         ]
     }
 
     /// Strictly verifies and decodes a 32-byte little-endian [`FnRowFacts`].
     pub fn from_le_bytes(b: [u8; 32]) -> Result<FnRowFacts, HeadRecordError> {
-        if FnRowKind::from_byte(b[0]).is_none() {
-            return Err(E::Byte { what: "FnRowFacts::kind", byte: b[0] });
+        let [
+            kind, abi, nounwind, track_caller, is_std_internal, alloc_shim, intrinsic_kind, mode,
+            fa_0, fa_1, fa_2, fa_3,
+            cv_0, cv_1, cv_2, cv_3,
+            iv_0, iv_1, iv_2, iv_3,
+            oi_0, oi_1, oi_2, oi_3,
+            r0_0, r0_1, r0_2, r0_3,
+            r1_0, r1_1, r1_2, r1_3,
+        ] = b;
+        if FnRowKind::from_byte(kind).is_none() {
+            return Err(E::Byte { what: "FnRowFacts::kind", byte: kind });
         }
-        if b[1] != u8::MAX && blaze_build::Abi::from_byte(b[1]).is_none() {
-            return Err(E::Byte { what: "FnRowFacts::abi", byte: b[1] });
+        if abi != u8::MAX && blaze_build::Abi::from_byte(abi).is_none() {
+            return Err(E::Byte { what: "FnRowFacts::abi", byte: abi });
         }
-        if b[2] > 2 {
-            return Err(E::Byte { what: "FnRowFacts::nounwind", byte: b[2] });
+        if nounwind > 2 {
+            return Err(E::Byte { what: "FnRowFacts::nounwind", byte: nounwind });
         }
-        if b[3] > 1 {
-            return Err(E::Byte { what: "FnRowFacts::track_caller", byte: b[3] });
+        if track_caller > 1 {
+            return Err(E::Byte { what: "FnRowFacts::track_caller", byte: track_caller });
         }
-        if b[4] > 1 {
-            return Err(E::Byte { what: "FnRowFacts::is_std_internal", byte: b[4] });
+        if is_std_internal > 1 {
+            return Err(E::Byte { what: "FnRowFacts::is_std_internal", byte: is_std_internal });
         }
-        if b[6] > 2 {
-            return Err(E::Byte { what: "FnRowFacts::intrinsic_kind", byte: b[6] });
+        if intrinsic_kind > 2 {
+            return Err(E::Byte { what: "FnRowFacts::intrinsic_kind", byte: intrinsic_kind });
         }
-        let fn_mode = match b[7] {
+        let fn_mode = match mode {
             0 => tc::FnMode::Exec,
             1 => tc::FnMode::Proof,
             2 => tc::FnMode::Spec,
             byte => return Err(E::Byte { what: "FnRowFacts::fn_mode", byte }),
         };
-        let r0 = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
-        let r1 = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
+        let r0 = u32::from_le_bytes([r0_0, r0_1, r0_2, r0_3]);
+        let r1 = u32::from_le_bytes([r1_0, r1_1, r1_2, r1_3]);
         if r0 != 0 || r1 != 0 {
             return Err(E::Shape { what: "FnRowFacts reserved words must be zero" });
         }
         Ok(FnRowFacts {
-            kind: b[0],
-            abi: b[1],
-            nounwind: b[2],
-            track_caller: b[3],
-            is_std_internal: b[4],
-            alloc_shim: b[5],
-            intrinsic_kind: b[6],
+            kind,
+            abi,
+            nounwind,
+            track_caller,
+            is_std_internal,
+            alloc_shim,
+            intrinsic_kind,
             fn_mode,
-            fn_attrs: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-            c_variadic: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-            intrinsic: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
-            owner_index: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
+            fn_attrs: u32::from_le_bytes([fa_0, fa_1, fa_2, fa_3]),
+            c_variadic: u32::from_le_bytes([cv_0, cv_1, cv_2, cv_3]),
+            intrinsic: u32::from_le_bytes([iv_0, iv_1, iv_2, iv_3]),
+            owner_index: u32::from_le_bytes([oi_0, oi_1, oi_2, oi_3]),
             reserved: [0, 0],
         })
     }
@@ -5596,11 +5638,12 @@ impl<'m> ObjectTraitView<'m> {
     /// Reads direct supertrait `index` (`0..super_count()`).
     pub fn super_at(&self, index: usize) -> Option<blaze_build::vtable::ObjectSuper> {
         let off = index.checked_mul(24)?;
-        let row = self.supers_raw.get(off..off + 24)?;
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&row[..16]);
-        let start = u32::from_le_bytes([row[16], row[17], row[18], row[19]]);
-        let len = u32::from_le_bytes([row[20], row[21], row[22], row[23]]);
+        let row = self.supers_raw.get(off..off.checked_add(24)?)?;
+        let (k, rest) = split_array(row)?;
+        let (start, rest) = split_array(rest)?;
+        let (len, _) = split_array(rest)?;
+        let start = u32::from_le_bytes(start);
+        let len = u32::from_le_bytes(len);
         Some(blaze_build::vtable::ObjectSuper {
             trait_: ItemKey(u128::from_le_bytes(k)),
             args: List { start, len },
@@ -5617,10 +5660,9 @@ impl<'m> ObjectTraitView<'m> {
     pub fn method_at(&self, index: usize) -> Option<blaze_build::vtable::ObjectMethod> {
         use blaze_build::vtable::{MethodDispatch, ObjectMethod};
         let off = index.checked_mul(20)?;
-        let row = self.methods_raw.get(off..off + 20)?;
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&row[..16]);
-        let dispatch = match row[16] {
+        let row = self.methods_raw.get(off..off.checked_add(20)?)?;
+        let (k, rest) = split_array(row)?;
+        let dispatch = match *rest.first()? {
             0 => MethodDispatch::None,
             1 => MethodDispatch::Direct,
             2 => MethodDispatch::ByValueShim,
@@ -5657,23 +5699,26 @@ impl<'m> AdtHeadView<'m> {
 
     pub fn variant_at(&self, index: usize) -> Option<tc::Variant> {
         let off = index.checked_mul(36)?;
-        let row = self.variants_raw.get(off..off + 36)?;
-        let mut k = [0u8; 16];
-        k.copy_from_slice(&row[..16]);
-        let name = u64::from_le_bytes([row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
-        let ctor = match row[24] {
+        let row = self.variants_raw.get(off..off.checked_add(36)?)?;
+        let (k, rest) = split_array(row)?;
+        let (name, rest) = split_array(rest)?;
+        let name = u64::from_le_bytes(name);
+        let ([ctor, cold, _, _], rest) = split_array::<4>(rest)?;
+        let ctor = match ctor {
             0 => tc::CtorKind::Braces,
             1 => tc::CtorKind::Tuple,
             2 => tc::CtorKind::Unit,
             _ => return None,
         };
-        let start = u32::from_le_bytes([row[28], row[29], row[30], row[31]]);
-        let len = u32::from_le_bytes([row[32], row[33], row[34], row[35]]);
+        let (start, rest) = split_array(rest)?;
+        let (len, _) = split_array(rest)?;
+        let start = u32::from_le_bytes(start);
+        let len = u32::from_le_bytes(len);
         Some(tc::Variant {
             key: ItemKey(u128::from_le_bytes(k)),
             name: Name(name),
             ctor,
-            is_cold: row[25] != 0,
+            is_cold: cold != 0,
             fields: List { start, len },
         })
     }
@@ -5685,9 +5730,11 @@ impl<'m> AdtHeadView<'m> {
 
     pub fn field_at(&self, index: usize) -> Option<tc::Field> {
         let off = index.checked_mul(12)?;
-        let row = self.fields_raw.get(off..off + 12)?;
-        let name = u64::from_le_bytes([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
-        let ty = u32::from_le_bytes([row[8], row[9], row[10], row[11]]);
+        let row = self.fields_raw.get(off..off.checked_add(12)?)?;
+        let (name, rest) = split_array(row)?;
+        let (ty, _) = split_array(rest)?;
+        let name = u64::from_le_bytes(name);
+        let ty = u32::from_le_bytes(ty);
         Some(tc::Field { name: Name(name), ty: PTy(ty) })
     }
 
@@ -5695,7 +5742,7 @@ impl<'m> AdtHeadView<'m> {
     pub fn discriminant(&self, variant: u32) -> Option<i128> {
         let idx = usize::try_from(variant).ok()?;
         let off = idx.checked_mul(16)?;
-        let row = self.discrs_raw.get(off..off + 16)?;
+        let row = self.discrs_raw.get(off..off.checked_add(16)?)?;
         let mut arr = [0u8; 16];
         arr.copy_from_slice(row);
         Some(i128::from_le_bytes(arr))
@@ -5710,7 +5757,7 @@ impl<'m> AdtHeadView<'m> {
     /// Decodes local type node `index` (`0..ty_node_count()`).
     pub fn ty_node_at(&self, index: usize) -> Option<PNode> {
         let off = index.checked_mul(HEAD_TY_BYTES)?;
-        read_head_ty(self.ty_nodes_raw.get(off..off + HEAD_TY_BYTES)?.try_into().ok()?)
+        read_head_ty(self.ty_nodes_raw.get(off..off.checked_add(HEAD_TY_BYTES)?)?.try_into().ok()?)
     }
 
     /// Number of embedded `u32` list words in this ADT's local portable type table.
@@ -5722,8 +5769,8 @@ impl<'m> AdtHeadView<'m> {
     /// Reads local type list entry `index` (`0..ty_list_count()`).
     pub fn ty_list_at(&self, index: usize) -> Option<PTy> {
         let off = index.checked_mul(4)?;
-        let row = self.ty_lists_raw.get(off..off + 4)?;
-        Some(PTy(u32::from_le_bytes([row[0], row[1], row[2], row[3]])))
+        let (row, _) = split_array(self.ty_lists_raw.get(off..)?)?;
+        Some(PTy(u32::from_le_bytes(row)))
     }
 }
 
@@ -5806,20 +5853,22 @@ impl<'m> HeadView<'m> {
 
     /// Opens and strictly verifies an extended `BZHV` record in place.
     pub fn open_extended(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
-        let (hdr, mut rest) = split_bytes(bytes, 28).ok_or_else(|| E::Short { what: "BZHV header", at: 0 })?;
-        if &hdr[..4] != EXTENDED_HEAD_MAGIC.as_slice() {
+        let short = || E::Short { what: "BZHV header", at: 0 };
+        let (hdr, mut rest) = split_bytes(bytes, 28).ok_or_else(short)?;
+        let (magic, hdr) = split_bytes(hdr, 4).ok_or_else(short)?;
+        if magic != EXTENDED_HEAD_MAGIC.as_slice() {
             return Err(E::NotThisRecord);
         }
-        let found = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let (version, hdr) = split_array(hdr).ok_or_else(short)?;
+        let found = u32::from_le_bytes(version);
         if found != EXTENDED_HEAD_VERSION {
             return Err(E::Version { found });
         }
-        let mut key_b = [0u8; 16];
-        key_b.copy_from_slice(&hdr[8..24]);
+        let (key_b, trailer) = split_array(hdr).ok_or_else(short)?;
         let key = ItemKey(u128::from_le_bytes(key_b));
-        let kind = head_view_kind_of_bzhd(hdr[24])?;
-        let flags = hdr[25];
-        if hdr[26] != 0 || hdr[27] != 0 {
+        let &[kind, flags, r0, r1] = trailer else { return Err(short()) };
+        let kind = head_view_kind_of_bzhd(kind)?;
+        if r0 != 0 || r1 != 0 {
             return Err(E::Shape { what: "BZHV header reserved bytes must be zero" });
         }
         let (origin, after_origin) = DefOrigin::decode(rest)?;
@@ -5867,8 +5916,8 @@ impl<'m> HeadView<'m> {
             None
         };
 
-        let (bzhd_len_b, after_len) = split_bytes(rest, 4).ok_or_else(|| E::Short { what: "BZHV raw_bzhd len", at: bytes.len() - rest.len() })?;
-        let bzhd_len = usize::try_from(u32::from_le_bytes([bzhd_len_b[0], bzhd_len_b[1], bzhd_len_b[2], bzhd_len_b[3]]))
+        let (bzhd_len_b, after_len) = split_array(rest).ok_or_else(|| E::Short { what: "BZHV raw_bzhd len", at: bytes.len() - rest.len() })?;
+        let bzhd_len = usize::try_from(u32::from_le_bytes(bzhd_len_b))
             .map_err(|_| E::TooBig { what: "BZHV raw_bzhd len" })?;
         let (raw_bzhd, trailing) = split_bytes(after_len, bzhd_len).ok_or_else(|| E::Short { what: "BZHV raw_bzhd", at: bytes.len() - after_len.len() })?;
         if !trailing.is_empty() {
@@ -6047,8 +6096,8 @@ fn write_utf8_slice(out: &mut RecordBytes<'_>, s: &str, what: &'static str) -> R
 }
 
 fn read_utf8_slice<'m>(bytes: &'m [u8], what: &'static str) -> Result<(&'m str, &'m [u8]), HeadRecordError> {
-    let (len_b, rest) = split_bytes(bytes, 4).ok_or_else(|| E::Short { what, at: 0 })?;
-    let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
+    let (len_b, rest) = split_array(bytes).ok_or_else(|| E::Short { what, at: 0 })?;
+    let len = usize::try_from(u32::from_le_bytes(len_b))
         .map_err(|_| E::TooBig { what })?;
     let (slice, tail) = split_bytes(rest, len).ok_or_else(|| E::Short { what, at: 4 })?;
     let s = core::str::from_utf8(slice).map_err(|_| E::Shape { what })?;
@@ -6056,19 +6105,20 @@ fn read_utf8_slice<'m>(bytes: &'m [u8], what: &'static str) -> Result<(&'m str, 
 }
 
 fn decode_object_trait_view<'m>(bytes: &'m [u8]) -> Result<(ObjectTraitView<'m>, &'m [u8]), HeadRecordError> {
-    let (hdr, rest) = split_bytes(bytes, 40).ok_or_else(|| E::Short { what: "ObjectTraitView header", at: 0 })?;
-    let mut shape = [0u8; 32];
-    shape.copy_from_slice(&hdr[..32]);
-    let sc = usize::try_from(u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]])).map_err(|_| E::TooBig { what: "ObjectTrait supers" })?;
-    let mc = usize::try_from(u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]])).map_err(|_| E::TooBig { what: "ObjectTrait methods" })?;
+    let short = || E::Short { what: "ObjectTraitView header", at: 0 };
+    let (shape, rest) = split_array(bytes).ok_or_else(short)?;
+    let (sc, rest) = split_array(rest).ok_or_else(short)?;
+    let (mc, rest) = split_array(rest).ok_or_else(short)?;
+    let sc = usize::try_from(u32::from_le_bytes(sc)).map_err(|_| E::TooBig { what: "ObjectTrait supers" })?;
+    let mc = usize::try_from(u32::from_le_bytes(mc)).map_err(|_| E::TooBig { what: "ObjectTrait methods" })?;
     let sbytes = sc.checked_mul(24).ok_or(E::TooBig { what: "ObjectTrait supers bytes" })?;
     let mbytes = mc.checked_mul(20).ok_or(E::TooBig { what: "ObjectTrait methods bytes" })?;
     let (supers_raw, r1) = split_bytes(rest, sbytes).ok_or_else(|| E::Short { what: "ObjectTrait supers", at: 40 })?;
     let (methods_raw, tail) = split_bytes(r1, mbytes).ok_or_else(|| E::Short { what: "ObjectTrait methods", at: 40 + sbytes })?;
-    for i in 0..mc {
-        let row = &methods_raw[i * 20..(i + 1) * 20];
-        if row[16] > 2 || row[17] != 0 || row[18] != 0 || row[19] != 0 {
-            return Err(E::Byte { what: "ObjectMethod dispatch/padding", byte: row[16] });
+    for row in methods_raw.chunks_exact(20) {
+        let &[.., dispatch, a, b, c] = row else { return Err(E::Short { what: "ObjectMethod", at: 40 + sbytes }) };
+        if dispatch > 2 || a != 0 || b != 0 || c != 0 {
+            return Err(E::Byte { what: "ObjectMethod dispatch/padding", byte: dispatch });
         }
     }
     Ok((ObjectTraitView { shape: ContentId(shape), supers_raw, methods_raw }, tail))
@@ -6167,9 +6217,12 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
     use blaze_typeck::typed_body::{AirTy, ConstBitsId, ItemId, PortableTy as T, Range, encode_ty};
 
     let mut row = [0; HEAD_TY_BYTES];
-    let (words, extra) = row.split_at_mut(20);
-    let item = |extra: &mut [u8], key: ItemKey| {
-        extra[..16].copy_from_slice(&key.0.to_le_bytes());
+    let [tag, _, _, _, payload @ ..] = &mut row;
+    let mut identity = [0; 16];
+    let mut member = [0; 8];
+    let extra = &mut identity;
+    let item = |extra: &mut [u8; 16], key: ItemKey| {
+        *extra = key.0.to_le_bytes();
         ItemId(0)
     };
     let range = |l: List| Range { start: l.start, end: l.start.wrapping_add(l.len) };
@@ -6221,30 +6274,31 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
         PNode::FnPtr(l, h) => T::FnPtr { sig: range(l), header: h.bits() },
         PNode::Future(e, a, b) => T::Future { ordinal: e.0, env: AirTy(a.0), output: AirTy(b.0) },
         PNode::Alias { trait_, name, args } => {
-            extra[16..].copy_from_slice(&name.0.to_le_bytes());
+            member = name.0.to_le_bytes();
             T::Alias { item: item(extra, trait_), member: ItemId(0), args: range(args) }
         },
         PNode::ExProj { trait_, name, args, term } => {
-            extra[16..].copy_from_slice(&name.0.to_le_bytes());
+            member = name.0.to_le_bytes();
             T::ExProjection { item: item(extra, trait_), args: range(args), term: AirTy(term.0) }
         },
         PNode::ConstValue { ty, bits } => {
-            extra[..16].copy_from_slice(&bits.to_le_bytes());
+            *extra = bits.to_le_bytes();
             T::ConstValue { ty: AirTy(ty.0), bits: ConstBitsId(0) }
         },
         PNode::Infer => {
-            words[0] = HEAD_TY_INFER;
+            *tag = HEAD_TY_INFER;
             return row;
         }
         PNode::Error => {
-            words[0] = HEAD_TY_ERROR;
+            *tag = HEAD_TY_ERROR;
             return row;
         }
     };
     let wire = encode_ty(ty);
-    words[0] = wire.tag;
-    for (bytes, word) in words[4..].chunks_exact_mut(4).zip(wire.w) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+    *tag = wire.tag;
+    let words = wire.w.into_iter().flat_map(u32::to_le_bytes);
+    for (dst, byte) in payload.iter_mut().zip(words.chain(identity).chain(member)) {
+        *dst = byte;
     }
     row
 }
@@ -6252,14 +6306,14 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
 fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
     use blaze_typeck::typed_body::{PortableTy as T, Range, TyWords, decode_ty};
 
-    let key = ItemKey(u128::from_le_bytes(row[20..36].try_into().ok()?));
-    let name = Name(u64::from_le_bytes(row[36..44].try_into().ok()?));
+    let key = ItemKey(u128::from_le_bytes(row.get(20..36)?.try_into().ok()?));
+    let name = Name(u64::from_le_bytes(row.get(36..44)?.try_into().ok()?));
     let list = |r: Range| List { start: r.start, len: r.end.wrapping_sub(r.start) };
     let mut words = [0; 4];
-    for (word, bytes) in words.iter_mut().zip(row[4..20].chunks_exact(4)) {
+    for (word, bytes) in words.iter_mut().zip(row.get(4..20)?.chunks_exact(4)) {
         *word = u32::from_le_bytes(bytes.try_into().ok()?);
     }
-    let ty = match row[0] {
+    let ty = match *row.first()? {
         HEAD_TY_INFER => PNode::Infer,
         HEAD_TY_ERROR => PNode::Error,
         tag => match decode_ty(TyWords::new(tag, words))? {
@@ -6319,45 +6373,48 @@ fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
 }
 
 fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
-    let (hdr, rest) = split_bytes(bytes, 68).ok_or_else(|| E::Short { what: "AdtHeadView header", at: 0 })?;
-    let kind = match hdr[0] {
+    let short = || E::Short { what: "AdtHeadView header", at: 0 };
+    let (hdr, rest) = split_bytes(bytes, 68).ok_or_else(short)?;
+    let &[kind, repr_bits, int_tag, int_byte, packed_tag, pack, align_tag, alignment,
+        g0, g1, g2, g3, vflags, reserved, wlo, whi, ..] = hdr else {
+        return Err(short());
+    };
+    let kind = match kind {
         0 => tc::AdtKind::Struct,
         1 => tc::AdtKind::Enum,
         2 => tc::AdtKind::Union,
         byte => return Err(E::Byte { what: "AdtHeadView kind", byte }),
     };
-    let repr_bits = hdr[1];
     if repr_bits & !0x3f != 0 {
         return Err(E::Byte { what: "AdtHeadView repr_bits", byte: repr_bits });
     }
-    for tag in [2, 4, 6] {
-        if hdr[tag] == 0 && hdr[tag + 1] != 0 {
+    for (tag, payload) in [(int_tag, int_byte), (packed_tag, pack), (align_tag, alignment)] {
+        if tag == 0 && payload != 0 {
             return Err(E::Shape { what: "an absent AdtHeadView repr option has a nonzero payload" });
         }
     }
-    let int = match hdr[2] {
+    let int = match int_tag {
         0 => None,
-        1 => Some(IntRepr::Signed(int_of(hdr[3]).ok_or_else(|| E::Byte { what: "an integer type", byte: hdr[3] })?)),
-        2 => Some(IntRepr::Unsigned(uint_of(hdr[3]).ok_or_else(|| E::Byte { what: "an unsigned integer type", byte: hdr[3] })?)),
+        1 => Some(IntRepr::Signed(int_of(int_byte).ok_or_else(|| E::Byte { what: "an integer type", byte: int_byte })?)),
+        2 => Some(IntRepr::Unsigned(uint_of(int_byte).ok_or_else(|| E::Byte { what: "an unsigned integer type", byte: int_byte })?)),
         byte => return Err(E::Byte { what: "AdtHeadView repr int tag", byte }),
     };
-    let packed = match hdr[4] {
+    let packed = match packed_tag {
         0 => None,
-        1 => Some(hdr[5]),
+        1 => Some(pack),
         byte => return Err(E::Byte { what: "AdtHeadView repr packed tag", byte }),
     };
-    let align = match hdr[6] {
+    let align = match align_tag {
         0 => None,
-        1 => Some(hdr[7]),
+        1 => Some(alignment),
         byte => return Err(E::Byte { what: "AdtHeadView repr align tag", byte }),
     };
-    let generics = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    let vflags = hdr[12];
+    let generics = u32::from_le_bytes([g0, g1, g2, g3]);
     let has_wire = repr_bits & 32 != 0;
-    if vflags & !0x03 != 0 || hdr[13] != 0 || (!has_wire && (hdr[14] != 0 || hdr[15] != 0)) {
+    if vflags & !0x03 != 0 || reserved != 0 || (!has_wire && (wlo != 0 || whi != 0)) {
         return Err(E::Byte { what: "AdtHeadView valid flags", byte: vflags });
     }
-    let wire_version = has_wire.then_some(u16::from_le_bytes([hdr[14], hdr[15]]));
+    let wire_version = has_wire.then_some(u16::from_le_bytes([wlo, whi]));
     let repr = ReprAttrs {
         c: repr_bits & 1 != 0,
         int,
@@ -6370,10 +6427,8 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadV
         wire_version,
     };
     let repr = crate::front_words::check_repr(repr).map_err(|what| E::Shape { what })?;
-    let mut vs = [0u8; 16];
-    vs.copy_from_slice(&hdr[16..32]);
-    let mut ve = [0u8; 16];
-    ve.copy_from_slice(&hdr[32..48]);
+    let vs: [u8; 16] = hdr.get(16..32).ok_or_else(short)?.try_into().map_err(|_| short())?;
+    let ve: [u8; 16] = hdr.get(32..48).ok_or_else(short)?.try_into().map_err(|_| short())?;
     if (vflags & 1 == 0 && vs != [0; 16]) || (vflags & 2 == 0 && ve != [0; 16]) {
         return Err(E::Shape { what: "an absent AdtHeadView valid range bound has a nonzero payload" });
     }
@@ -6381,12 +6436,16 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadV
         start: (vflags & 1 != 0).then_some(u128::from_le_bytes(vs)),
         end: (vflags & 2 != 0).then_some(u128::from_le_bytes(ve)),
     };
-    let vc = usize::try_from(u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]])).map_err(|_| E::TooBig { what: "AdtHeadView variants" })?;
-    let field_count = u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]]);
+    let count = |range: core::ops::Range<usize>| {
+        let word = hdr.get(range).ok_or_else(short)?.try_into().map_err(|_| short())?;
+        Ok::<u32, HeadRecordError>(u32::from_le_bytes(word))
+    };
+    let vc = usize::try_from(count(48..52)?).map_err(|_| E::TooBig { what: "AdtHeadView variants" })?;
+    let field_count = count(52..56)?;
     let fc = usize::try_from(field_count).map_err(|_| E::TooBig { what: "AdtHeadView fields" })?;
-    let dc = usize::try_from(u32::from_le_bytes([hdr[56], hdr[57], hdr[58], hdr[59]])).map_err(|_| E::TooBig { what: "AdtHeadView discrs" })?;
-    let nc = usize::try_from(u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]])).map_err(|_| E::TooBig { what: "AdtHeadView ty nodes" })?;
-    let lc = usize::try_from(u32::from_le_bytes([hdr[64], hdr[65], hdr[66], hdr[67]])).map_err(|_| E::TooBig { what: "AdtHeadView ty lists" })?;
+    let dc = usize::try_from(count(56..60)?).map_err(|_| E::TooBig { what: "AdtHeadView discrs" })?;
+    let nc = usize::try_from(count(60..64)?).map_err(|_| E::TooBig { what: "AdtHeadView ty nodes" })?;
+    let lc = usize::try_from(count(64..68)?).map_err(|_| E::TooBig { what: "AdtHeadView ty lists" })?;
     let vbytes = vc.checked_mul(36).ok_or(E::TooBig { what: "AdtHeadView variants bytes" })?;
     let fbytes = fc.checked_mul(12).ok_or(E::TooBig { what: "AdtHeadView fields bytes" })?;
     let dbytes = dc.checked_mul(16).ok_or(E::TooBig { what: "AdtHeadView discrs bytes" })?;
@@ -6397,46 +6456,56 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadV
     let (discrs_raw, r3) = split_bytes(r2, dbytes).ok_or_else(|| E::Short { what: "AdtHeadView discrs", at: 68 + vbytes + fbytes })?;
     let (ty_nodes_raw, r4) = split_bytes(r3, nbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty nodes", at: 68 + vbytes + fbytes + dbytes })?;
     let (ty_lists_raw, tail) = split_bytes(r4, lbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
+    let variant_key = |row: &[u8]| -> Result<[u8; 16], E> {
+        let bad = || E::Shape { what: "an incomplete AdtHeadView variant key" };
+        row.get(..16).ok_or_else(bad)?.try_into().map_err(|_| bad())
+    };
     for row in variants_raw.chunks_exact(36) {
-        if row[..16] == [0; 16] || row[..16] == owner.0.to_le_bytes() {
+        let key = variant_key(row)?;
+        if key == [0; 16] || key == owner.0.to_le_bytes() {
             return Err(E::Shape { what: "an AdtHeadView variant key is zero or equals its owner" });
         }
-        let start = u32::from_le_bytes([row[28], row[29], row[30], row[31]]);
-        let len = u32::from_le_bytes([row[32], row[33], row[34], row[35]]);
+        let Some(&[ctor, cold, marked, padding, s0, s1, s2, s3, l0, l1, l2, l3]) = row.get(24..) else {
+            return Err(E::Shape { what: "an incomplete AdtHeadView variant" });
+        };
+        let start = u32::from_le_bytes([s0, s1, s2, s3]);
+        let len = u32::from_le_bytes([l0, l1, l2, l3]);
         if start.checked_add(len).map_or(true, |end| end > field_count) {
             return Err(E::Shape { what: "a variant's fields run past the ADT's" });
         }
-        if row[25] > 1 {
-            return Err(E::Byte { what: "AdtHeadView variant cold marker", byte: row[25] });
+        if cold > 1 {
+            return Err(E::Byte { what: "AdtHeadView variant cold marker", byte: cold });
         }
-        if row[26] > 1 || (row[26] != 0 && kind != tc::AdtKind::Enum) {
-            return Err(E::Byte { what: "AdtHeadView variant non-exhaustive marker", byte: row[26] });
+        if marked > 1 || (marked != 0 && kind != tc::AdtKind::Enum) {
+            return Err(E::Byte { what: "AdtHeadView variant non-exhaustive marker", byte: marked });
         }
-        if row[24] > 2 || row[27] != 0 {
-            return Err(E::Byte { what: "AdtHeadView variant ctor/padding", byte: row[24] });
+        if ctor > 2 || padding != 0 {
+            return Err(E::Byte { what: "AdtHeadView variant ctor/padding", byte: ctor });
         }
-        if kind == tc::AdtKind::Union && row[24] == 1 {
+        if kind == tc::AdtKind::Union && ctor == 1 {
             return Err(E::Shape { what: "a union cannot have a tuple constructor" });
         }
     }
     // Sort full keys in scratch so even a shared prefix costs O(n log n).
     // The mapped rows stay in declaration order.
     const INLINE_KEYS: usize = 16;
-    let duplicate = |keys: &mut [[u8; 16]]| {
+    let duplicate = |keys: &mut [[u8; 16]]| -> Result<bool, E> {
         for (key, row) in keys.iter_mut().zip(variants_raw.chunks_exact(36)) {
-            key.copy_from_slice(&row[..16]);
+            *key = variant_key(row)?;
         }
         keys.sort_unstable();
-        keys.windows(2).any(|pair| pair[0] == pair[1])
+        Ok(keys.windows(2).any(|pair| matches!(pair, [a, b] if a == b)))
     };
-    let has_duplicate = if vc <= INLINE_KEYS {
-        duplicate(&mut [[0; 16]; INLINE_KEYS][..vc])
+    let mut inline = [[0; 16]; INLINE_KEYS];
+    let has_duplicate = if let Some(keys) = inline.get_mut(..vc) {
+        duplicate(keys)?
     } else {
         blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
-            let mut keys = Vec::with_capacity_in(vc, frame);
-            keys.resize(vc, [0u8; 16]);
+            let rows = variants_raw.chunks_exact(36).len();
+            let mut keys = Vec::try_with_capacity_in(rows, frame).map_err(|_| E::TooBig { what: "AdtHeadView variant keys" })?;
+            keys.resize(rows, [0u8; 16]);
             duplicate(&mut keys)
-        })
+        })?
     };
     if has_duplicate {
         return Err(E::Shape { what: "duplicate AdtHeadView variant key" });

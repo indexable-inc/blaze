@@ -202,7 +202,7 @@ fn source_digest<'a, 'n: 'a, S: super::source::NamesSource<'n>>(
     for file in files.iter() {
         inputs.digested_file(file.package, file.id);
     }
-    inputs.expansions(&mut expansions[..], alloc)
+    inputs.expansions(&mut expansions, alloc)
         .ok_or(Unit("code_id_of invalid expansion digests or insufficient scratch"))?;
     let syntax = blaze_zir::parser_edition(edition);
     for (key, definition) in macros.iter() {
@@ -710,7 +710,7 @@ fn fixed_symbol_name(name: &str) -> FixedString<96> {
         while end > 0 && !name.is_char_boundary(end) {
             end -= 1;
         }
-        &name[..end]
+        name.get(..end).unwrap_or_default()
     };
     if out.try_push_str(prefix).is_err() {
         debug_assert!(false, "UTF-8 prefix exceeded FixedString<96> capacity");

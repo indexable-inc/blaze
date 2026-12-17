@@ -157,9 +157,10 @@ impl Fact {
     /// order of their bytes.
     pub fn bytes(&self) -> [u8; 25] {
         let mut out = [0u8; 25];
-        out[0] = self.kind as u8;
-        out[1..17].copy_from_slice(&self.key.to_be_bytes());
-        out[17..25].copy_from_slice(&self.detail.to_be_bytes());
+        let bytes = core::iter::once(self.kind as u8).chain(self.key.to_be_bytes()).chain(self.detail.to_be_bytes());
+        for (dst, byte) in out.iter_mut().zip(bytes) {
+            *dst = byte;
+        }
         out
     }
 }
@@ -240,7 +241,7 @@ impl<'a> BodyReads<'a> {
     /// The row of `fact`, if the body's check asked for it.
     pub fn get(&self, fact: Fact) -> Option<Read> {
         let at = self.rows.binary_search_by(|row| row.fact.cmp(&fact)).ok()?;
-        Some(self.rows[at])
+        self.rows.as_slice().get(at).copied()
     }
 
     /// The rows of one kind about one key (an item's head: `(FactKind::Head, key)`).
@@ -487,21 +488,25 @@ pub fn facts_with_buckets<'a>(
         }
     }
     rows.sort_unstable();
-    let mut kept = 0;
-    for i in 0..rows.len() {
-        let row = rows[i];
-        if kept > 0 && rows[kept - 1].fact == row.fact {
-            if let (Some(first), Some(second)) = (rows[kept - 1].answer, row.answer) {
-                if first != second {
-                    return Err(ReadsError::TwoAnswers { fact: row.fact, first, second });
+    let mut previous: Option<Read> = None;
+    let mut conflict = None;
+    rows.retain_mut(|row| {
+        if let Some(prev) = previous {
+            if prev.fact == row.fact {
+                if let (Some(first), Some(second)) = (prev.answer, row.answer) {
+                    if first != second && conflict.is_none() {
+                        conflict = Some(ReadsError::TwoAnswers { fact: row.fact, first, second });
+                    }
                 }
+                return false;
             }
-            continue;
         }
-        rows[kept] = row;
-        kept += 1;
+        previous = Some(*row);
+        true
+    });
+    if let Some(error) = conflict {
+        return Err(error);
     }
-    rows.truncate(kept);
     Ok(rows)
 }
 

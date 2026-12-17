@@ -77,7 +77,7 @@ fn written_in_header<'n, S: NamesSource<'n>>(names: S, k: LibKey, start: u32, en
 fn header_at(text: &str, header: &str) -> Option<usize> {
     let same = (header.as_ptr() as usize).checked_sub(text.as_ptr() as usize);
     if let Some(off) = same {
-        if text.get(off..off + header.len()) == Some(header) {
+        if text.get(off..).is_some_and(|tail| tail.starts_with(header)) {
             return Some(off);
         }
     }

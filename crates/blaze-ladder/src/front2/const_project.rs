@@ -187,7 +187,7 @@ impl<'w> ProjectAsk<'w> {
         // the projection itself, which `normalize_ground` would ask again until its round bound.
         let unground = match out {
             Ok(Some(t)) => unground_node(ground, t),
-            _ => None,
+            Ok(None) | Err(_) => None,
         };
         match out {
             Ok(Some(t)) if fills.is_empty() && gaps.is_empty() && unground.is_none() => Ok(t),

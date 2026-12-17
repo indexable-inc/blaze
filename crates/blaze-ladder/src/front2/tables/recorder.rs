@@ -62,7 +62,9 @@ const BUCKET_DOMAIN: &str = "blaze-ladder front2 tables bucket cell 1";
 pub fn bucket_cell(key: &[u8]) -> [u8; 16] {
     let id = blaze_id::ContentId::of(BUCKET_DOMAIN, key);
     let mut cell = [0u8; 16];
-    cell.copy_from_slice(&id.0[..16]);
+    for (byte, source) in cell.iter_mut().zip(id.0) {
+        *byte = source;
+    }
     cell
 }
 
@@ -126,12 +128,15 @@ impl TableRead {
             TableRead::Text { .. } => *b"definition text\0",
             TableRead::File { file, .. } => {
                 let mut cell = *b"file bytes\0\0\0\0\0\0";
-                cell[12..16].copy_from_slice(&file.to_le_bytes());
+                for (byte, source) in cell.iter_mut().skip(12).zip(file.to_le_bytes()) {
+                    *byte = source;
+                }
                 cell
             }
             TableRead::Head { part, .. } => {
                 let mut cell = [0u8; 16];
-                cell[0] = part;
+                let [first, ..] = &mut cell;
+                *first = part;
                 cell
             }
             TableRead::Impls { bucket, .. } => bucket,
@@ -165,13 +170,11 @@ impl TableRead {
             }
             TableRead::Names(NameCell::MemberOf { member }) => Some(member.crate_prefix()),
             TableRead::Names(NameCell::VariantOf { variant }) => Some(variant.crate_prefix()),
-            TableRead::Names(NameCell::Beginning { first }) => Some([
-                first[0], first[1], first[2], first[3], first[4], first[5], first[6], first[7],
-            ]),
+            TableRead::Names(NameCell::Beginning { first }) | TableRead::Head { item: first, .. } => {
+                let [a, b, c, d, e, f, g, h, ..] = first;
+                Some([a, b, c, d, e, f, g, h])
+            }
             TableRead::Signature { key } | TableRead::Text { key } => Some(key.crate_prefix()),
-            TableRead::Head { item, .. } => Some([
-                item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7],
-            ]),
             TableRead::Impls { .. }
             | TableRead::File { .. }
             | TableRead::Names(
@@ -321,8 +324,8 @@ impl ReadTally {
     /// 25); empty slots left out.
     pub fn most_offering(&self, most: usize) -> ([(usize, u64); ASK_SLOTS], usize) {
         let mut slots = [(0usize, 0u64); ASK_SLOTS];
-        for (i, s) in slots.iter_mut().enumerate() {
-            *s = (i, self.by_kind[i]);
+        for (s, pair) in slots.iter_mut().zip(self.by_kind.iter().copied().enumerate()) {
+            *s = pair;
         }
         slots.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let shown = slots.iter().take(most).take_while(|s| s.1 > 0).count();
@@ -374,7 +377,7 @@ impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
     pub(super) fn contains(&self, key: K, slot: usize) -> bool {
         let len = self.inline_len.get();
         if len == u8::MAX {
-            let cell = &self.inline[slot & (N - 1)];
+            let Some(cell) = self.inline.get(slot & (N - 1)) else { return false };
             if cell.get() == key {
                 return true;
             }
@@ -399,7 +402,9 @@ impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
             let mut overflow = self.overflow.borrow_mut();
             let set = overflow.get_or_insert_with(|| Covariant::new(Set::new(), alloc));
             with alloc = set.get().1 { set.insert(key); }
-            self.inline[slot & (N - 1)].set(key);
+            if let Some(cell) = self.inline.get(slot & (N - 1)) {
+                cell.set(key);
+            }
             return;
         }
         let idx = usize::from(len);
@@ -419,7 +424,9 @@ impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
             }
             set.insert(key);
         }
-        self.inline[slot & (N - 1)].set(key);
+        if let Some(cell) = self.inline.get(slot & (N - 1)) {
+            cell.set(key);
+        }
         self.inline_len.set(u8::MAX);
     }
 
@@ -484,13 +491,13 @@ impl<'a> BindingSeenFilter<'a> {
     #[inline]
     fn contains(&self, module: ItemKey, ns: Namespace, name: &str) -> bool {
         let hash = binding_seen_hash(module, ns, name);
-        let l0_slot = (hash as usize) & (BINDING_FILTER_L0 - 1);
+        let Some(l0) = self.l0.get((hash as usize) & (BINDING_FILTER_L0 - 1)) else { return false };
         let state = self.state.borrow();
         if state.entries.is_empty() {
             return false;
         }
         let name_bytes = name.as_bytes();
-        if let Some(idx) = self.l0[l0_slot].get().checked_sub(1) {
+        if let Some(idx) = l0.get().checked_sub(1) {
             if state.entries.as_slice().get(idx as usize).is_some_and(|entry| {
                 entry.hash == hash
                     && entry.module == module
@@ -517,7 +524,7 @@ impl<'a> BindingSeenFilter<'a> {
                         .get(entry.at as usize..entry.at as usize + entry.len as usize)
                     == Some(name_bytes)
             {
-                self.l0[l0_slot].set(cur.saturating_add(1));
+                l0.set(cur.saturating_add(1));
                 return true;
             }
             cur = entry.next;
@@ -541,7 +548,7 @@ impl<'a> BindingSeenFilter<'a> {
             return;
         }
         let hash = binding_seen_hash(module, ns, name);
-        let l0_slot = (hash as usize) & (BINDING_FILTER_L0 - 1);
+        let Some(l0) = self.l0.get((hash as usize) & (BINDING_FILTER_L0 - 1)) else { return };
         let name_bytes = name.as_bytes();
         if let Some(&head) = state.buckets.get().0.get(&hash) {
             let mut cur = head;
@@ -557,7 +564,7 @@ impl<'a> BindingSeenFilter<'a> {
                         .get(entry.at as usize..entry.at as usize + entry.len as usize)
                         == Some(name_bytes)
                 {
-                    self.l0[l0_slot].set(cur.saturating_add(1));
+                    l0.set(cur.saturating_add(1));
                     return;
                 }
                 cur = entry.next;
@@ -576,7 +583,7 @@ impl<'a> BindingSeenFilter<'a> {
             });
             state.buckets.insert(hash, idx);
         }
-        self.l0[l0_slot].set(idx.saturating_add(1));
+        l0.set(idx.saturating_add(1));
     }
 
     fn clear(&self) {
@@ -762,9 +769,9 @@ impl PlacedKeys<'_> {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<PlacedCell>> + '_ {
         // A broken batch boundary must never silently shorten a caller's zip with raw reads.
-        self.keys[self.batch.clone()].iter().map(|key| match key {
-            ReadKey::Raw(_) => None,
-            ReadKey::Placed(cell) => Some(*cell),
+        self.batch.clone().map(move |index| match self.keys.get(index) {
+            Some(ReadKey::Raw(_)) | None => None,
+            Some(ReadKey::Placed(cell)) => Some(*cell),
         })
     }
 }
@@ -980,7 +987,7 @@ impl<'a> Recorder<'a> {
             memo: self.memo.get(),
             filtered: self.filtered.get(),
             covered: self.covered.get(),
-            by_kind: core::array::from_fn(|i| self.by_kind[i].get()),
+            by_kind: core::array::from_fn(|i| self.by_kind.get(i).map_or(0, Cell::get)),
         }
     }
 
@@ -1191,8 +1198,9 @@ impl<'a> Recorder<'a> {
         let added = (reads.len() - start) as u64;
         self.offered.set(self.offered.get().saturating_add(added));
         let slot = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
-        let count = &self.by_kind[slot];
-        count.set(count.get().saturating_add(added));
+        if let Some(count) = self.by_kind.get(slot) {
+            count.set(count.get().saturating_add(added));
+        }
     }
 
     pub fn seed_preplaced_one(&self, read: TableRead, cell: Option<PlacedCell>) {
@@ -1243,8 +1251,9 @@ impl Recorder<'_> {
         }
         self.offered.set(self.offered.get().saturating_add(1));
         let slot = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
-        let c = &self.by_kind[slot];
-        c.set(c.get().saturating_add(1));
+        if let Some(c) = self.by_kind.get(slot) {
+            c.set(c.get().saturating_add(1));
+        }
         true
     }
 
@@ -1272,7 +1281,31 @@ impl Recorder<'_> {
         match read {
             TableRead::Names(NameCell::Binding { module, .. }) => self.or_mod_bloom(module, u128::MAX),
             TableRead::Names(NameCell::Module { module } | NameCell::Textual { module }) => self.or_mod_bloom(module, 0),
-            _ => {}
+            TableRead::Signature { .. }
+            | TableRead::Text { .. }
+            | TableRead::File { .. }
+            | TableRead::Head { .. }
+            | TableRead::Impls { .. }
+            | TableRead::Names(
+                NameCell::Item { .. }
+                | NameCell::Expansion { .. }
+                | NameCell::Members { .. }
+                | NameCell::Variants { .. }
+                | NameCell::MemberOf { .. }
+                | NameCell::VariantOf { .. }
+                | NameCell::Beginning { .. }
+                | NameCell::Root { .. }
+                | NameCell::Lang { .. }
+                | NameCell::Incoherent { .. }
+                | NameCell::InternalSymbols { .. }
+                | NameCell::Links { .. }
+                | NameCell::Exports { .. }
+                | NameCell::ImplRows { .. }
+                | NameCell::Files { .. }
+                | NameCell::Extensions { .. }
+                | NameCell::CfgAtoms { .. }
+                | NameCell::Whole { .. },
+            ) => {}
         }
     }
 
@@ -1340,7 +1373,7 @@ impl Recorder<'_> {
 
     fn memoize(&self, scratch: &mut BodyReadScratch<'_>, read: TableRead) {
         self.allocating.set(Some("the raw read placement memo"));
-        if scratch.mapped.len() == MEMO_LIMIT {
+        if scratch.mapped.len() >= MEMO_LIMIT {
             scratch.mapped.clear();
         }
         scratch.mapped.insert(read);
@@ -1450,7 +1483,7 @@ impl Recorder<'_> {
             Some(cell) => ReadKey::Placed(cell),
             None => ReadKey::Raw(read),
         };
-        if scratch.seen.len() == MOST_READS {
+        if scratch.seen.len() >= MOST_READS {
             if !scratch.seen.contains(&key) {
                 self.full.set(true);
             }
@@ -1485,7 +1518,24 @@ impl Recorder<'_> {
                     self.covered.set(self.covered.get().saturating_add(1));
                 }
             }
-            _ => {}
+            NameCell::Whole { section: Section::Items | Section::Expansions, .. }
+            | NameCell::Item { .. }
+            | NameCell::Expansion { .. }
+            | NameCell::Members { .. }
+            | NameCell::Variants { .. }
+            | NameCell::MemberOf { .. }
+            | NameCell::VariantOf { .. }
+            | NameCell::Beginning { .. }
+            | NameCell::Root { .. }
+            | NameCell::Lang { .. }
+            | NameCell::Incoherent { .. }
+            | NameCell::InternalSymbols { .. }
+            | NameCell::Links { .. }
+            | NameCell::Exports { .. }
+            | NameCell::ImplRows { .. }
+            | NameCell::Files { .. }
+            | NameCell::Extensions { .. }
+            | NameCell::CfgAtoms { .. } => {}
         }
     }
 }

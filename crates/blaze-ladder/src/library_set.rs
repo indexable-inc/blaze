@@ -70,7 +70,7 @@ pub fn root_names_toolchain(text: &str, edition: blaze_surface::Edition, cfg: &b
 pub fn toolchain_for(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>, panic: blaze_build::Panic, alloc: Alloc<'_>) -> Result<Toolchain, RunError> {
     match (library_of(files, root, new, panic, alloc)?, new.shelf) {
         (Library::Shelf, Some(shelf)) => Toolchain::open(&mut DirShelf::new(shelf.into())).map_err(RunError::Crates),
-        _ => Ok(Toolchain::none(alloc)),
+        (Library::None, Some(_) | None) | (Library::Shelf, None) => Ok(Toolchain::none(alloc)),
     }
 }
 

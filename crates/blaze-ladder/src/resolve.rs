@@ -118,13 +118,14 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
         if let (Some(k), false, Some(&"crate")) = (dollar, abs, segments.first()) {
             kind = blaze_surface::PathKind::DollarCrate(k);
         }
-        let w = Written { kind, segments: segments.get(skip..).unwrap_or(&[]) };
+        let limit = ResolveError::Path(PathError { module, at: segments.len(), why: Why::Unbounded });
+        let w = Written { kind, segments: segments.get(skip..).ok_or(limit)? };
         // The segments `to_path` read as the path's head (`crate`, `self`, `super`): counted in
         // the path as WRITTEN, in a refusal's segment as in `consumed` below, so `at` indexes
         // `segments`. (The library's `at` indexes what follows the head: `crate::a::f` with no
         // `f` is its segment 1, the written path's 2; read as the written one, the prefix before
         // it was `crate` alone, a path of no segments, and an E0425 became a refusal `Empty`.)
-        let head = (segments.len() - w.segments.len()) as u32;
+        let head = skip;
         let first = match ns {
             Ns::Type => Namespace::Types,
             Ns::Value => Namespace::Values,
@@ -134,26 +135,26 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
             Ns::Value => Namespace::Types,
         };
         let found = match self.names.walk(module, first, w) {
-            Err(PathError { at, why: Why::NotFound, .. }) if at + 1 == w.segments.len() => {
+            Err(PathError { at, why: Why::NotFound, .. }) if at.checked_add(1) == Some(w.segments.len()) => {
                 self.names.walk(module, other, w)
             }
             // `E::V` asked as a value that stops at the enum `E`: a struct-like variant is in
             // the type namespace only (the Reference, "Namespaces"; "Struct expressions": its
             // path names the variant), so the whole path is asked there; a value answer that
             // is not a variant stays as it was (`E::assoc_fn` is type-relative).
-            Ok(f) if ns == Ns::Value && f.def.kind == DefKind::Enum && f.consumed + 1 == w.segments.len() => {
+            Ok(f) if ns == Ns::Value && f.def.kind == DefKind::Enum && f.consumed.checked_add(1) == Some(w.segments.len()) => {
                 match self.names.walk(module, Namespace::Types, w) {
                     Ok(t) if t.consumed == w.segments.len() && !self.names.has_text(t.def.key) => Ok(t),
-                    _ => Ok(f),
+                    Ok(_) | Err(_) => Ok(f),
                 }
             }
             r => r,
         }
-        .map_err(|e| ResolveError::Path(PathError { at: e.at + head as usize, ..e }))?;
-        let consumed = found.consumed as u32 + head;
+        .map_err(|e| ResolveError::Path(PathError { at: e.at.saturating_add(head), ..e }))?;
+        let consumed = u32::try_from(found.consumed.checked_add(head).ok_or(limit)?).map_err(|_| limit)?;
         // A variant is no item of a module: its enum is the prefix one segment shorter.
         if !self.names.has_text(found.def.key) && found.def.kind != DefKind::Module && found.consumed >= 2 {
-            let prefix = Written { kind: w.kind, segments: &w.segments[..found.consumed - 1] };
+            let prefix = Written { kind: w.kind, segments: w.segments.get(..found.consumed - 1).ok_or(limit)? };
             if let Ok(e) = self.names.walk(module, Namespace::Types, prefix) {
                 if e.def.kind == DefKind::Enum {
                     if let Some(index) = self.variant_index(e.def.key, found.def.key) {
@@ -235,7 +236,10 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
             ItemKind::TypeAlias => Kind::TypeAlias,
             ItemKind::Module | ItemKind::ExternCrate => Kind::Module,
             ItemKind::MacroRules | ItemKind::Macro2 => Kind::Macro,
-            _ => Kind::Other(self.detail(def.key).ok_or(ResolveError::NoText { key: def.key })?),
+            ItemKind::Impl | ItemKind::Use | ItemKind::Variant | ItemKind::Field | ItemKind::ExternBlock
+            | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => {
+                Kind::Other(self.detail(def.key).ok_or(ResolveError::NoText { key: def.key })?)
+            }
         })
     }
 
@@ -258,7 +262,9 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
     /// The index of `variant` among `adt`'s variants.
     pub fn variant_index(&self, adt: ItemKey, variant: ItemKey) -> Option<u32> {
         let vs = self.names.variants(adt)?;
-        vs.iter().position(|v| v.key == variant).map(|i| i as u32)
+        let index = vs.iter().position(|v| v.key == variant)?;
+        let Ok(index) = u32::try_from(index) else { return None };
+        Some(index)
     }
 
     /// The traits method resolution may use in `module`, sorted.
@@ -273,7 +279,8 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
     pub fn macro_body(&self, module: ItemKey, abs: bool, segments: &[&str], _alloc: Alloc<'_>) -> Result<Option<blaze_scope::task::MacroBody<'n>>, ResolveError> {
         let krate = self.krate_key(module)?;
         let (kind, skip) = to_path_head(abs, segments, None, krate);
-        let w = Written { kind, segments: &segments[skip..] };
+        let rest = segments.get(skip..).ok_or(ResolveError::Path(PathError { module, at: skip, why: Why::Unbounded }))?;
+        let w = Written { kind, segments: rest };
         self.names.macro_body_of(module, w).map_err(ResolveError::Path)
     }
 

@@ -895,6 +895,9 @@ impl CellAsk {
 /// (a body's own failure is a [`Done`] with `failed`).
 #[derive(Debug)]
 pub enum TaskError {
+    /// The optional differential check produced two distinct answers for one body.
+    #[cfg(feature = "asks-oracle")]
+    Oracle(std::string::String),
     /// A head the body needed could not be filed from the request's frozen heads.
     Seed { body: Name, error: SeedError },
     /// No head cell holds the fact of checker key `key`, an item of a kind with a head
@@ -1034,7 +1037,8 @@ impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
 
     #[inline]
     fn key_slot(key: ItemKey) -> usize {
-        usize::from(key.0.0[31]) ^ (usize::from(key.0.0[30]) << 4)
+        let [.., high, low] = key.0.0;
+        usize::from(low) ^ (usize::from(high) << 4)
     }
 }
 
@@ -1052,16 +1056,31 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
         match read {
             TableRead::Names(NameCell::Item { key }) => self.record_filtered(read, &filters().item, key, Self::key_slot(key)),
             TableRead::Impls { krate, bucket } => {
-                self.record_filtered(read, &filters().impls, (krate, bucket), usize::from(krate[15] ^ bucket[0]));
+                let [.., last] = krate;
+                let [first, ..] = bucket;
+                self.record_filtered(read, &filters().impls, (krate, bucket), usize::from(last ^ first));
             }
-            TableRead::Names(NameCell::Root { krate }) => self.record_filtered(read, &filters().root, krate, usize::from(krate[7])),
+            TableRead::Names(NameCell::Root { krate }) => {
+                let [.., last] = krate;
+                self.record_filtered(read, &filters().root, krate, usize::from(last));
+            }
             TableRead::Names(NameCell::Module { module }) => self.record_filtered(read, &filters().module, module, Self::key_slot(module)),
             TableRead::Names(NameCell::Textual { module }) => self.record_filtered(read, &filters().textual, module, Self::key_slot(module)),
             TableRead::Names(NameCell::Members { owner }) => self.record_filtered(read, &filters().members, owner, Self::key_slot(owner)),
             TableRead::Names(NameCell::MemberOf { member }) => self.record_filtered(read, &filters().member_of, member, Self::key_slot(member)),
             TableRead::Names(NameCell::Variants { owner }) => self.record_filtered(read, &filters().variants, owner, Self::key_slot(owner)),
-            TableRead::Head { item, part: 0 } => self.record_filtered(read, &filters().head, u128::from_be_bytes(item), usize::from(item[15])),
-            _ => self.record_unfiltered(read),
+            TableRead::Head { item, part: 0 } => {
+                let [.., last] = item;
+                self.record_filtered(read, &filters().head, u128::from_be_bytes(item), usize::from(last));
+            }
+            TableRead::Head { .. } | TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::File { .. }
+            | TableRead::Names(
+                NameCell::Binding { .. } | NameCell::Expansion { .. } | NameCell::VariantOf { .. }
+                | NameCell::Beginning { .. } | NameCell::Lang { .. } | NameCell::Incoherent { .. }
+                | NameCell::InternalSymbols { .. } | NameCell::Links { .. } | NameCell::ImplRows { .. }
+                | NameCell::Files { .. } | NameCell::Extensions { .. } | NameCell::CfgAtoms { .. }
+                | NameCell::Exports { .. } | NameCell::Whole { .. }
+            ) => self.record_unfiltered(read),
         }
     }
 
@@ -1116,6 +1135,8 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
 impl core::fmt::Display for TaskError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(feature = "asks-oracle")]
+            TaskError::Oracle(detail) => f.write_str(detail),
             TaskError::NotABody { name } => write!(f, "the task {name:?} names no body (front2 tables/task.rs)"),
             TaskError::Lang(twice) => write!(f, "two lang items under one name: {twice:?}"),
             TaskError::Facts(error) => write!(f, "the body's read list: {error}"),
@@ -1398,13 +1419,17 @@ fn record_body_observed<'n, 'w>(
     // run both ways first, their answers equal or the test fails naming both.
     #[cfg(feature = "asks-oracle")]
     if let Err(differ) = compare_asks(tables, task, frame, work, super::super::asks::AsksPlant::Clean) {
-        panic!("{differ}");
+        let mut detail = std::string::String::new();
+        write!(detail, "{differ}").map_err(|_| TaskError::Write)?;
+        return Err(TaskError::Oracle(detail));
     }
     // The run memo's oracle over the same bodies (recorder.rs `Repeats`): a repeated question
     // muted must leave every body's read list byte-equal.
     #[cfg(feature = "asks-oracle")]
     if let Err(differ) = compare_repeats(tables, task, frame, work, RepeatsPlant::Clean) {
-        panic!("{differ}");
+        let mut detail = std::string::String::new();
+        write!(detail, "{differ}").map_err(|_| TaskError::Write)?;
+        return Err(TaskError::Oracle(detail));
     }
     record_body_as(
         tables,
@@ -1437,8 +1462,10 @@ impl core::fmt::Display for AsksDiffer<'_> {
         write!(f, "the one ask: ")?;
         for fact in blaze_ask::Fact::ALL {
             let i = fact.index();
-            if asked.asked[i] + asked.made[i] > 0 {
-                write!(f, "{} asked {} made {}; ", fact.name(), asked.asked[i], asked.made[i])?;
+            let count = *asked.asked.get(i).ok_or(core::fmt::Error)?;
+            let made = *asked.made.get(i).ok_or(core::fmt::Error)?;
+            if count != 0 || made != 0 {
+                write!(f, "{} asked {count} made {made}; ", fact.name())?;
             }
         }
         writeln!(f, "read {} failed {}", asked.read, asked.failed)?;
@@ -1451,7 +1478,8 @@ impl core::fmt::Display for AsksDiffer<'_> {
         for (side, r) in [("again", &self.again), ("once", &self.once)] {
             writeln!(f, "--- {side}: out {:?} failed {} findings {} reads {} locals {}", r.out, r.failed, r.findings, r.reads.len(), r.locals.len())?;
             if let Some(at) = self.again.reads.iter().zip(self.once.reads.iter()).position(|(a, b)| a != b) {
-                writeln!(f, "first read apart at {at}: {:?}", r.reads[at])?;
+                let read = r.reads.as_slice().get(at).ok_or(core::fmt::Error)?;
+                writeln!(f, "first read apart at {at}: {read:?}")?;
             }
             writeln!(f, "{}", core::str::from_utf8(&r.bytes).unwrap_or("(the verdict text is not UTF-8)"))?;
         }
@@ -1699,8 +1727,8 @@ impl core::fmt::Display for RepeatsDiffer<'_> {
             (Ok(o), Ok(q)) => {
                 writeln!(f, "offer: {} reads, out {:?}, tally {:?}", o.reads.len(), o.out, o.read_tally)?;
                 writeln!(f, "quiet: {} reads, out {:?}, tally {:?}", q.reads.len(), q.out, q.read_tally)?;
-                match o.reads.iter().zip(q.reads.iter()).position(|(a, b)| a != b) {
-                    Some(at) => writeln!(f, "first read apart at {at}: offer {:?}, quiet {:?}", o.reads[at], q.reads[at]),
+                match o.reads.iter().zip(q.reads.iter()).enumerate().find(|(_, (a, b))| a != b) {
+                    Some((at, (offer, quiet))) => writeln!(f, "first read apart at {at}: offer {offer:?}, quiet {quiet:?}"),
                     None => writeln!(f, "one list is a prefix of the other"),
                 }
             }
@@ -1746,27 +1774,28 @@ pub fn compare_repeats<'n, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &Body
     let drop = match (plant, &offer) {
         (RepeatsPlant::DropFirst, Ok(o)) => o.reads.iter().find_map(|r| match r {
             TableRead::Names(cell) => Some(*cell),
-            _ => None,
+            TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::File { .. }
+            | TableRead::Head { .. } | TableRead::Impls { .. } => None,
         }),
-        _ => None,
+        (RepeatsPlant::Clean, _) | (RepeatsPlant::DropFirst, Err(_)) => None,
     };
     let quiet = run(Repeats::Quiet, drop);
-    let equal = match (&offer, &quiet) {
-        (Ok(a), Ok(o)) => a.out == o.out && a.failed == o.failed && a.findings == o.findings && a.bytes.as_slice() == o.bytes.as_slice() && a.reads.as_slice() == o.reads.as_slice(),
+    match (&offer, &quiet) {
+        (Ok(a), Ok(o)) => {
+            if a.out == o.out && a.failed == o.failed && a.findings == o.findings && a.bytes.as_slice() == o.bytes.as_slice() && a.reads.as_slice() == o.reads.as_slice() {
+                return Ok((a.read_tally, o.read_tally));
+            }
+        }
         (Err(a), Err(o)) => {
             let mut at = Covariant::new(CapString::new(), work);
             let mut ot = Covariant::new(CapString::new(), work);
-            write!(at, "{a}").is_ok() && write!(ot, "{o}").is_ok() && at.as_str() == ot.as_str()
+            if write!(at, "{a}").is_ok() && write!(ot, "{o}").is_ok() && at.as_str() == ot.as_str() {
+                return Ok(Default::default());
+            }
         }
-        _ => false,
-    };
-    if !equal {
-        return Err(RepeatsDiffer { body: task.planned.name, offer, quiet });
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => {}
     }
-    Ok(match (&offer, &quiet) {
-        (Ok(o), Ok(q)) => (o.read_tally, q.read_tally),
-        _ => Default::default(),
-    })
+    Err(RepeatsDiffer { body: task.planned.name, offer, quiet })
 }
 
 /// Borrows a body task's resettable scratch allocator (`work: Alloc<'w>`) as `Alloc<'static>`
@@ -1972,7 +2001,7 @@ fn body_world<'v, 'n, 'w, 's>(
                 reuse: Some(ReuseHold { ss, heads_alloc, snapshot, facts_crate, reuse_buckets }),
             }
         }
-        _ => {
+        (None, _) | (Some(_), false) => {
             let front = Front2 { names: view, resolver: crate::resolve::Paths { names: view }, texts: Texts::empty(), keys: Keys::new_in(world_alloc), index, frame: frame.frame };
             let world = blaze_own::Box::new_in(ProjectWorld::over_with_pointers(front, frame.prepared, pointers, world_alloc), alloc);
             BodyWorldGuard { world: Some(world), reuse: None }
@@ -2296,11 +2325,11 @@ fn local_path<'n, 'a, T>(
     reached: &[Reached<'n, T>],
     owners: &mut Option<Covariant<'a, CapMap<ItemKey, usize>>>,
     within: Option<(BodyRef<'n>, &'n str)>,
-) -> Option<Covariant<'a, CapString>> using alloc: Alloc<'a> {
-    let (mut parent, leaf) = within?;
-    let root = reached[0].listed.body;
+) -> Result<Option<Covariant<'a, CapString>>, TaskError> using alloc: Alloc<'a> {
+    let Some((mut parent, leaf)) = within else { return Ok(None) };
+    let root = reached.first().ok_or(TaskError::Write)?.listed.body;
     if parent == root {
-        return Some(Covariant::new(CapString::from_str(leaf), alloc));
+        return Ok(Some(Covariant::new(CapString::from_str(leaf), alloc)));
     }
     // Only nested diagnostics need an index. Build it once so sibling paths never
     // rescan the reached list looking for the same parent.
@@ -2316,11 +2345,13 @@ fn local_path<'n, 'a, T>(
     let mut names = crate::guarded::guard(CapVec::new(), alloc);
     let mut before = reached.len();
     while parent != root {
-        let BodyRef::Free(key) = parent else { unreachable!("each_from lists each local as a free item") };
-        let index = *owners.get().0.get(&key).expect("each_from visits every local parent");
-        assert!(index < before, "each_from visits a parent before its children");
+        let BodyRef::Free(key) = parent else { return Err(TaskError::Write) };
+        let index = *owners.get().0.get(&key).ok_or(TaskError::Write)?;
+        if index >= before {
+            return Err(TaskError::Write);
+        }
         before = index;
-        let (outer, name) = reached[index].within.expect("each_from marks every non-root fn with its parent");
+        let (outer, name) = reached.get(index).and_then(|row| row.within).ok_or(TaskError::Write)?;
         names.0.push(name);
         parent = outer;
     }
@@ -2330,7 +2361,7 @@ fn local_path<'n, 'a, T>(
         path.push_str("::");
     }
     path.push_str(leaf);
-    Some(path)
+    Ok(Some(path))
 }
 
 /// Append one verdict's lines in print order without an intermediate list.
@@ -2340,31 +2371,32 @@ fn append_said<'n, 'a>(
     borrows: &BorrowVerdict<'_>,
     names: &'n Records<'n>,
     keys: &Keys,
-    mut local_path: impl FnMut() -> Option<Covariant<'a, CapString>>,
+    mut local_path: impl FnMut() -> Result<Option<Covariant<'a, CapString>>, TaskError>,
 ) -> Result<(), TaskError> {
     let alloc = said.get().1;
     let text = |s: &str| with alloc = alloc { Covariant::new(CapString::from_str(s), alloc) };
     let first = said.len();
-    let mut push = |what, start, end, words| {
+    let mut push = |what, start, end, words| -> Result<(), TaskError> {
         let within = if said.len() == first {
-            local_path()
+            local_path()?
         } else {
-            said[first].within.as_ref().map(|path| text(path.as_str()))
+            said.as_slice().get(first).ok_or(TaskError::Write)?.within.as_ref().map(|path| text(path.as_str()))
         };
         with alloc = alloc { said.push(Said { within, what, start, end, words }) };
+        Ok(())
     };
     for d in verdict.diagnostics.iter() {
-        push(SaidWhat::Type { code: d.code }, d.start, d.end, text(d.text.as_str()));
+        push(SaidWhat::Type { code: d.code }, d.start, d.end, text(d.text.as_str()))?;
     }
     for d in verdict.findings.iter() {
-        push(SaidWhat::Lint { lint: d.lint }, d.start, d.end, text(d.text.as_str()));
+        push(SaidWhat::Lint { lint: d.lint }, d.start, d.end, text(d.text.as_str()))?;
     }
     if let Some(refused) = &verdict.refused {
         let cause = super::super::said::refused_cause(names, keys, refused);
         let words = super::super::said::refused_words(names, refused);
-        push(SaidWhat::NotChecked { cause: text(&cause) }, 0, 0, text(&words));
+        push(SaidWhat::NotChecked { cause: text(&cause) }, 0, 0, text(&words))?;
     } else if let Some(words) = super::super::said::gap_words(&verdict.gaps) {
-        push(SaidWhat::NotChecked { cause: text(super::super::said::GAP_CAUSE) }, 0, 0, text(&words));
+        push(SaidWhat::NotChecked { cause: text(super::super::said::GAP_CAUSE) }, 0, 0, text(&words))?;
     }
     // The three parts of a borrow finding (rule 19): the conflicting action is the finding's
     // own range and words; the borrow and the later use follow, item-relative (rule 71) until
@@ -2384,7 +2416,7 @@ fn append_said<'n, 'a>(
         if d.borrowed.is_some() {
             with alloc = alloc { words.push_str(" (byte ranges within the item)") };
         }
-        push(SaidWhat::Borrow { code: d.code }, d.start, d.end, words);
+        push(SaidWhat::Borrow { code: d.code }, d.start, d.end, words)?;
     }
     if let Some(refused) = borrows.refused.as_ref().filter(|refused| !matches!(refused, BorrowRefused::Untyped(_))) {
         let (start, end) = refused.range().unwrap_or((0, 0));
@@ -2394,14 +2426,20 @@ fn append_said<'n, 'a>(
                 write!(words, "{}", bound.in_function(ItemShown::of(names, keys, *function))),
             // Rule 19: an unknown variance names its ADT by path; the `[Unified/VarianceUnknown]`
             // class prefix stays first, so refusals still split by it.
-            BorrowRefused::Stricter(step) => match step.form {
-                blaze_borrow::lower::Form::Unified { why: blaze_borrow::lower::Unified::VarianceUnknown { adt } } =>
-                    write!(words, "{refused} (variance of `{}` unknown)", ItemShown::of(names, keys, adt)),
-                _ => write!(words, "{refused}"),
+            BorrowRefused::Stricter(step) => {
+                if let blaze_borrow::lower::Form::Unified { why: blaze_borrow::lower::Unified::VarianceUnknown { adt } } = step.form {
+                    write!(words, "{refused} (variance of `{}` unknown)", ItemShown::of(names, keys, adt))
+                } else {
+                    write!(words, "{refused}")
+                }
             },
-            _ => write!(words, "{refused}"),
+            BorrowRefused::Bound(blaze_flow::Bound::InvalidFlow { .. } | blaze_flow::Bound::Passes { .. })
+            | BorrowRefused::Untyped(_) | BorrowRefused::FactUnknown { .. } | BorrowRefused::FactUnread(_)
+            | BorrowRefused::TypeTable(_) | BorrowRefused::Lower(_) | BorrowRefused::NestedOutlives { .. }
+            | BorrowRefused::AdtNotMade { .. } | BorrowRefused::LinearUngathered { .. }
+            | BorrowRefused::RegionsUnread { .. } | BorrowRefused::CallUnrelated { .. } => write!(words, "{refused}"),
         }.map_err(|_| TaskError::Write)?;
-        push(SaidWhat::BorrowsNotChecked, start, end, words);
+        push(SaidWhat::BorrowsNotChecked, start, end, words)?;
     }
     Ok(())
 }
@@ -2524,7 +2562,7 @@ fn fact_read<'n>(names: &'n Records<'n>, keys: &Keys, kind: FactKind, key: u128,
             let want = fact_cell(names, keys, fact).map_err(refused)?;
             let id = head_cell_id(want);
             let mut item = [0u8; 16];
-            item.copy_from_slice(&id.of.subject.0[..16]);
+            item.copy_from_slice(id.of.subject.0.get(..16).ok_or(TaskError::Write)?);
             Ok(Some(TableRead::Head { item, part: 0 }))
         }
         FactHolder::Names { lib, .. } => Ok(Some(TableRead::Names(NameCell::Item { key: lib }))),
@@ -2541,7 +2579,7 @@ pub fn cell_id(view: Tables<'_, '_>, read: TableRead) -> Result<Option<CellId>, 
     // sixteen, so also verify its full prefix against the indexed crate.
     let crate_by = |prefix: &[u8]| {
         let mut bytes = [0; 32];
-        bytes[..prefix.len()].copy_from_slice(prefix);
+        bytes.get_mut(..prefix.len())?.copy_from_slice(prefix);
         let at = records.crate_of(ItemKey(ContentId(bytes)))?;
         records.crate_key(at).filter(|key| key.0.0.starts_with(prefix))
     };
@@ -2560,7 +2598,7 @@ pub fn cell_id(view: Tables<'_, '_>, read: TableRead) -> Result<Option<CellId>, 
         ReadOf::File { krate, .. } if krate == blaze_scope::BUILTIN_PREFIX => return Ok(None),
         ReadOf::File { krate, file } => {
             let mut bytes = [0; 32];
-            bytes[..8].copy_from_slice(&krate);
+            bytes.get_mut(..8).ok_or(TaskError::Write)?.copy_from_slice(&krate);
             let at = records.crate_of(ItemKey(ContentId(bytes))).ok_or(TaskError::NoCrate { prefix: krate })?;
             let key = records
                 .crate_key(at)
@@ -2589,9 +2627,9 @@ pub fn cell_id(view: Tables<'_, '_>, read: TableRead) -> Result<Option<CellId>, 
 fn impls_name(view: Tables<'_, '_>, krate: [u8; 16]) -> Result<Name, TaskError> {
     let records = view.records();
     let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(&krate);
+    bytes.get_mut(..16).ok_or(TaskError::Write)?.copy_from_slice(&krate);
     let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&krate[..8]);
+    prefix.copy_from_slice(krate.get(..8).ok_or(TaskError::Write)?);
     let key = records
         .crate_of(ItemKey(ContentId(bytes)))
         .and_then(|at| records.crate_key(at))
@@ -2667,7 +2705,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                     None => {
                         let records = self.tables.records();
                         let mut bytes = [0; 32];
-                        bytes[..8].copy_from_slice(&krate);
+                        bytes.get_mut(..8).ok_or(TaskError::Write)?.copy_from_slice(&krate);
                         let key = records
                             .crate_of(ItemKey(ContentId(bytes)))
                             .and_then(|at| records.crate_key(at))
@@ -2684,7 +2722,16 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                 };
                 return Ok(Some(CellId { of, cell: Cell(read.cell()) }));
             }
-            _ => {}
+            TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::Head { .. } | TableRead::File { .. }
+            | TableRead::Names(
+                NameCell::Binding { .. } | NameCell::Module { .. } | NameCell::Textual { .. }
+                | NameCell::Item { .. } | NameCell::Members { .. } | NameCell::MemberOf { .. }
+                | NameCell::Variants { .. } | NameCell::Expansion { .. } | NameCell::VariantOf { .. }
+                | NameCell::Beginning { .. } | NameCell::Lang { .. } | NameCell::Incoherent { .. }
+                | NameCell::InternalSymbols { .. } | NameCell::Links { .. } | NameCell::ImplRows { .. }
+                | NameCell::Files { .. } | NameCell::Extensions { .. } | NameCell::CfgAtoms { .. }
+                | NameCell::Exports { .. } | NameCell::Whole { .. }
+            ) => {}
         }
         if let Some(id) = self.ids.get().0.get(&read) {
             self.hits += 1;

@@ -205,7 +205,8 @@ pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, poi
             Kind::Enum | Kind::Union | Kind::Builtin(_) | Kind::WideInt { .. } => return Ok(Ok(Receiver::Other)),
             // A type alias (its right-hand side is not read here), a trait (a bare trait
             // object), anything else.
-            _ => return Ok(Err(Unread::TypedReceiver)),
+            Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::Trait | Kind::TraitAlias
+            | Kind::TypeAlias | Kind::Variant { .. } | Kind::Macro | Kind::Other(_) => return Ok(Err(Unread::TypedReceiver)),
         }
         let which = pointers.which(found.key);
         match which {

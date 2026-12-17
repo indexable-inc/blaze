@@ -91,7 +91,7 @@ impl ConstSelectRefused {
             (SelectWhy::NoImpl, None) | (SelectWhy::Solver(tc::ResolveError::NotGround { .. }), None) => {
                 ConstFail::TraitConstNoSelf { item: self.constant, constant: self.constant }
             }
-            _ => ConstFail::SelectConst { refused: self },
+            (SelectWhy::Solver(_) | SelectWhy::NoLibraryTrait, _) => ConstFail::SelectConst { refused: self },
         }
     }
 }

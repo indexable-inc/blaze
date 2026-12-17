@@ -515,7 +515,7 @@ pub struct WalkEdgeCache<'a> {
     index: Covariant<'a, Map<([u8; 32], [u8; 32]), u32>>,
 }
 
-fn slice_range<T>(buf: &[T], range: (u32, u32)) -> Option<&[T]> {
+pub(super) fn slice_range<T>(buf: &[T], range: (u32, u32)) -> Option<&[T]> {
     let start = usize::try_from(range.0).ok()?;
     let len = usize::try_from(range.1).ok()?;
     let end = start.checked_add(len)?;
@@ -1011,7 +1011,7 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
     };
     let u32_at = |at: usize| -> Result<u32, NameError> {
         let bytes = name.get(at..at + 4).ok_or(NameError::Truncated { at })?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| NameError::Truncated { at })?))
     };
     crate_item(key_at(0)?);
     // The item's key (16) and the count of arguments (4); at no argument, nothing more.
@@ -1136,10 +1136,12 @@ impl<'a> DeclaredList<'a> {
         self.rows.is_empty() && self.statics.is_empty() && self.thread_locals.is_empty()
     }
 
-    /// Row `i`: its tabled fn and its instance name.
+    /// Row `i`: its tabled fn and its instance name, or a zero key and empty name if absent.
     pub fn row(&self, i: usize) -> (ItemKey, &[u8]) {
-        let (tabled, start, end) = self.rows[i];
-        (tabled, &self.text[start..end])
+        let Some(&(tabled, start, end)) = self.rows.as_slice().get(i) else {
+            return (ItemKey(0), &[]);
+        };
+        (tabled, self.text.as_slice().get(start..end).unwrap_or(&[]))
     }
 }
 
@@ -1179,7 +1181,7 @@ impl Form for EntryForm {
     }
 
     fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
-        if entry.starts_with(&STATIC_ENTRY_MAGIC[..]) {
+        if entry.starts_with(&STATIC_ENTRY_MAGIC) {
             let view = StaticEntryView::read(entry)?;
             view.each_declared(
                 |d| {
@@ -1210,7 +1212,7 @@ impl Form for EntryForm {
     /// A code entry's (or `BLZLRS01` LIR-only stub's) read-list rows; a static's entry carries
     /// none (the module doc's OPEN).
     fn reads(&self, entry: &[u8]) -> Result<u32, EntryError> {
-        if entry.starts_with(&STATIC_ENTRY_MAGIC[..]) {
+        if entry.starts_with(&STATIC_ENTRY_MAGIC) {
             return Ok(0);
         }
         if entry.starts_with(LIR_STUB_MAGIC) {
@@ -1325,7 +1327,9 @@ pub enum RowKind {
 /// [`each_item`] lists the item and the key takes its crate's fact).
 fn static_name(item: ItemKey) -> [u8; 20] {
     let mut name = [0u8; 20];
-    name[..16].copy_from_slice(&item.0.to_le_bytes());
+    for (dst, byte) in name.iter_mut().zip(item.0.to_le_bytes()) {
+        *dst = byte;
+    }
     name
 }
 
@@ -1508,7 +1512,7 @@ impl<E: fmt::Display> fmt::Display for WalkError<E> {
             WalkError::NoCrateFact { tabled, item } => write!(f, "an instance of fn {:#x} names item {:#x}, whose crate has no fact (body_ids.rs `BodyIds::crate_fact`): its record's key would miss that crate (rule 21)", tabled.0, item.0),
             WalkError::Name { tabled, why } => write!(f, "an instance of fn {:#x}: {why}", tabled.0),
             WalkError::TwoTabled { symbol, first, second } => {
-                write!(f, "the instance of symbol {} is declared as tabled under fn {:#x} and under fn {:#x}: one instance is built from one fn (body_ids.rs `Walk`)", blaze_hex::Hex(&symbol.0[..6]), first.0, second.0)
+                write!(f, "the instance of symbol {} is declared as tabled under fn {:#x} and under fn {:#x}: one instance is built from one fn (body_ids.rs `Walk`)", blaze_hex::Hex(symbol.0.get(..6).ok_or(fmt::Error)?), first.0, second.0)
             }
             WalkError::Store(why) => why.fmt(f),
             WalkError::Entry { tabled, found: true, why } => write!(f, "the stored entry of an instance of fn {:#x}: {why}", tabled.0),
@@ -1790,19 +1794,18 @@ impl<'a> Walk<'a> {
         self.recursion_limit = limit;
     }
 
-    /// Row `row`'s declarer: the row whose step first reached it; `None` for a root.
+    /// Row `row`'s declarer: the row whose step first reached it; `None` for a root or absent row.
     pub fn declarer(&self, row: usize) -> Option<usize> {
-        match self.rows.declarer()[row] {
+        match *self.rows.declarer().get(row)? {
             NO_ROW => None,
             d => usize::try_from(d).ok(),
         }
     }
 
     /// The rows row `row`'s entry declares, in the entry's order; empty while it is
-    /// [`How::Waiting`].
+    /// [`How::Waiting`] or if the row is absent.
     pub fn declared(&self, row: usize) -> &[u32] {
-        let (at, len) = self.rows.declares()[row];
-        &self.edges[at as usize..(at + len) as usize]
+        self.rows.declares().get(row).and_then(|&range| slice_range(self.edges.as_slice(), range)).unwrap_or(&[])
     }
 
     /// The row of the instance `symbol`, if the walk has reached it.
@@ -1824,7 +1827,10 @@ impl<'a> Walk<'a> {
     /// extra callee discovered during export LTO) so [`local_enclosers_of`] can still trace the
     /// declarer chain for body-local functions.
     pub fn root_from<E>(&mut self, declarer: usize, entry: (ItemKey, &[u8]), most: usize) -> Result<usize, WalkError<E>> {
-        let by = (declarer < self.rows.len()).then(|| u32::try_from(declarer).ok()).flatten().unwrap_or(NO_ROW);
+        if declarer >= self.rows.len() {
+            return Err(WalkError::NotBegun { tabled: entry.0 });
+        }
+        let by = u32::try_from(declarer).map_err(|_| WalkError::Cap { most })?;
         self.reach(entry.0, entry.1, RowKind::Instance, most, by)
     }
 
@@ -1840,9 +1846,9 @@ impl<'a> Walk<'a> {
         self.reach(item, &static_name(item), RowKind::ThreadLocal, most, NO_ROW)
     }
 
-    /// Whether row `row` is a fn instance or a static.
+    /// Kind of row `row`, or [`RowKind::Instance`] for an absent row.
     pub fn kind(&self, row: usize) -> RowKind {
-        self.rows.kinds()[row]
+        self.rows.kinds().get(row).copied().unwrap_or(RowKind::Instance)
     }
 
     /// Instances reached.
@@ -1854,29 +1860,32 @@ impl<'a> Walk<'a> {
         self.rows.is_empty()
     }
 
+    /// The symbol, or all zeroes for an absent row.
     pub fn symbol(&self, row: usize) -> Symbol {
-        self.rows.symbols()[row]
+        self.rows.symbols().get(row).copied().unwrap_or(Symbol([0; 32]))
     }
 
-    /// Row `row`'s key; `None` for an instance made without one, or not stepped yet.
+    /// Row `row`'s key; `None` for absent, unkeyed or unstepped rows.
     pub fn key(&self, row: usize) -> Option<CodeKey> {
-        match self.rows.how()[row] {
+        match *self.rows.how().get(row)? {
             How::Done(stepped) => stepped.key(),
             How::Waiting | How::Making => None,
         }
     }
 
+    /// The tabled fn, or a zero key for an absent row.
     pub fn tabled(&self, row: usize) -> ItemKey {
-        self.rows.tabled()[row]
+        self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0))
     }
 
+    /// The instance name, or empty for an absent row.
     pub fn name(&self, row: usize) -> &[u8] {
-        let (at, len) = self.rows.names()[row];
-        &self.arena[at as usize..(at + len) as usize]
+        self.rows.names().get(row).and_then(|&range| slice_range(self.arena.as_slice(), range)).unwrap_or(&[])
     }
 
+    /// The step state, or [`How::Waiting`] for an absent row.
     pub fn how(&self, row: usize) -> How {
-        self.rows.how()[row]
+        self.rows.how().get(row).copied().unwrap_or(How::Waiting)
     }
 
     pub fn counts(&self) -> Counts {
@@ -1905,35 +1914,41 @@ impl<'a> Walk<'a> {
 
     fn slot_of(symbol: &Symbol, mask: usize) -> usize {
         let mut first = [0u8; 8];
-        first.copy_from_slice(&symbol.0[..8]);
-        (u64::from_le_bytes(first) as usize) & mask
+        for (dst, &byte) in first.iter_mut().zip(symbol.0.iter()) {
+            *dst = byte;
+        }
+        (u64::from_le_bytes(first) & mask as u64) as usize
     }
 
     /// The row of `symbol`, or the empty slot it would take.
     fn find(&self, symbol: &Symbol) -> Result<usize, usize> {
-        let mask = self.slots.len() - 1;
+        let mask = self.slots.len().saturating_sub(1);
         let symbols = self.rows.symbols();
         let mut at = Walk::slot_of(symbol, mask);
         loop {
-            match self.slots[at] {
-                0 => return Err(at),
-                n if symbols[n as usize - 1] == *symbol => return Ok(n as usize - 1),
-                _ => at = (at + 1) & mask,
+            let Some(row) = self.slots.as_slice().get(at).and_then(|n| n.checked_sub(1)) else {
+                return Err(at);
+            };
+            if symbols.get(row as usize) == Some(symbol) {
+                return Ok(row as usize);
             }
+            at = (at + 1) & mask;
         }
     }
 
     /// The slots doubled (16 at first) and every row filed again.
-    fn grow(&mut self) {
-        let len = (self.slots.len() * 2).max(16);
+    fn grow<E>(&mut self, most: usize) -> Result<(), WalkError<E>> {
+        let len = self.slots.len().checked_mul(2).ok_or(WalkError::Cap { most })?.max(16);
         with alloc = self.alloc {
             self.slots = Covariant::new(CapVec::from_elem(0, len), self.alloc);
         }
-        for row in 0..self.rows.len() {
-            if let Err(at) = self.find(&self.rows.symbols()[row]) {
-                self.slots.as_mut_slice()[at] = u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1);
+        for (row, symbol) in self.rows.symbols().iter().enumerate() {
+            if let Err(at) = self.find(symbol) {
+                let slot = self.slots.as_mut_slice().get_mut(at).ok_or(WalkError::Cap { most })?;
+                *slot = u32::try_from(row + 1).map_err(|_| WalkError::Cap { most })?;
             }
         }
+        Ok(())
     }
 
     /// The item a fn instance row instantiates: its name's first 16 bytes (rustc's `def_id`).
@@ -1945,15 +1960,15 @@ impl<'a> Walk<'a> {
 
     /// Return the count of matching ancestors and the first bit distinguishing
     /// this key from its candidate leaf. At most 128 branches at any walk depth.
-    fn depth_of(&self, item: ItemKey, mut at: usize) -> (u32, u32) {
+    fn depth_of(&self, item: ItemKey, mut at: usize) -> Option<(u32, u32)> {
         loop {
-            match self.depth_nodes[at] {
-                DepthNode::Branch { bit, children } => at = children[((item.0 >> bit) & 1) as usize],
+            match *self.depth_nodes.as_slice().get(at)? {
+                DepthNode::Branch { bit, children: [left, right] } => at = if (item.0 >> bit) & 1 == 0 { left } else { right },
                 DepthNode::Leaf(row) => {
-                    let prior = Walk::item_of(self.name(row)).expect("only instances with an item enter the depth trie");
+                    let prior = Walk::item_of(self.name(row))?;
                     let split = (prior.0 ^ item.0).trailing_zeros();
-                    let depth = if split == u128::BITS { self.rows.depth()[row] + 1 } else { 0 };
-                    return (depth, split);
+                    let depth = if split == u128::BITS { self.rows.depth().get(row)?.checked_add(1)? } else { 0 };
+                    return Some((depth, split));
                 }
             }
         }
@@ -1961,19 +1976,21 @@ impl<'a> Walk<'a> {
 
     /// Copy only the branches above the new split, sharing the rest with the
     /// declarer. Equal keys replace the leaf after all existing branches.
-    fn insert_depth(&mut self, at: usize, item: ItemKey, split: u32, leaf: usize) -> usize {
-        let node = match self.depth_nodes[at] {
-            DepthNode::Branch { bit, mut children } if bit < split => {
-                let side = ((item.0 >> bit) & 1) as usize;
-                children[side] = self.insert_depth(children[side], item, split, leaf);
+    fn insert_depth(&mut self, at: usize, item: ItemKey, split: u32, leaf: usize) -> Option<usize> {
+        let node = match *self.depth_nodes.as_slice().get(at)? {
+            DepthNode::Branch { bit, children: [left, right] } if bit < split => {
+                let children = if (item.0 >> bit) & 1 == 0 {
+                    [self.insert_depth(left, item, split, leaf)?, right]
+                } else {
+                    [left, self.insert_depth(right, item, split, leaf)?]
+                };
                 DepthNode::Branch { bit, children }
             }
             DepthNode::Leaf(_) | DepthNode::Branch { .. } => {
                 if split == u128::BITS {
-                    return leaf;
+                    return Some(leaf);
                 }
-                let mut children = [at; 2];
-                children[((item.0 >> split) & 1) as usize] = leaf;
+                let children = if (item.0 >> split) & 1 == 0 { [leaf, at] } else { [at, leaf] };
                 DepthNode::Branch { bit: split, children }
             }
         };
@@ -1981,7 +1998,7 @@ impl<'a> Walk<'a> {
         with alloc = self.alloc {
             self.depth_nodes.push(node);
         }
-        index
+        Some(index)
     }
 
     /// The instance `name` tabled as `tabled` (or the static `tabled`, named by [`static_name`]),
@@ -1992,19 +2009,18 @@ impl<'a> Walk<'a> {
             .flatten();
         if name.len() > WALK_MOST_NAME {
             let mut heads = [None; 3];
-            let mut n = 0;
+            let mut slots = heads.iter_mut();
             // The first items, as far as the name lists; a name that does not list still names
             // its tabled fn and declarer, so its listing error is not the one reported.
             let _ = each_item(name, |item| {
-                if n < heads.len() {
-                    heads[n] = Some(item);
-                    n += 1;
+                if let Some(slot) = slots.next() {
+                    *slot = Some(item);
                 }
             });
             return Err(WalkError::NameTooLarge { tabled, declarer: declarer_fn, bytes: name.len(), most: WALK_MOST_NAME, heads });
         }
-        if (self.rows.len() + 1) * 2 > self.slots.len() {
-            self.grow();
+        if self.rows.len() >= self.slots.len() / 2 {
+            self.grow::<E>(most)?;
         }
         let symbol = match kind {
             RowKind::Instance => fn_symbol_of_name(name),
@@ -2013,19 +2029,20 @@ impl<'a> Walk<'a> {
         };
         match self.find(&symbol) {
             Ok(row) if self.rows.tabled().get(row).copied() == Some(tabled) => Ok(row),
-            Ok(row) => Err(WalkError::TwoTabled { symbol, first: self.rows.tabled()[row], second: tabled }),
+            Ok(row) => Err(WalkError::TwoTabled { symbol, first: self.tabled(row), second: tabled }),
             Err(_) if self.rows.len() >= most => Err(WalkError::Cap { most }),
-            Err(_) if self.arena.len() + name.len() > u32::MAX as usize => Err(WalkError::ArenaFull { tabled, bytes: self.arena.len(), adding: name.len() }),
+            Err(_) if self.arena.len() > (u32::MAX as usize).saturating_sub(name.len()) => Err(WalkError::ArenaFull { tabled, bytes: self.arena.len(), adding: name.len() }),
             Err(at) => {
                 let row = self.rows.len();
+                let slot_value = u32::try_from(row + 1).map_err(|_| WalkError::Cap { most })?;
                 let inherited = match declarer {
                     NO_ROW => None,
-                    by => self.rows.depth_roots()[by as usize],
+                    by => *self.rows.depth_roots().get(by as usize).ok_or(WalkError::NotBegun { tabled })?,
                 };
                 let (depth, depth_root) = match (kind, Walk::item_of(name)) {
                     (RowKind::Instance, Some(item)) => {
                         let (depth, split) = match inherited {
-                            Some(root) => self.depth_of(item, root),
+                            Some(root) => self.depth_of(item, root).ok_or(WalkError::NotBegun { tabled })?,
                             None => (0, u128::BITS),
                         };
                         if depth > self.recursion_limit {
@@ -2036,7 +2053,7 @@ impl<'a> Walk<'a> {
                             self.depth_nodes.push(DepthNode::Leaf(row));
                         }
                         let root = match inherited {
-                            Some(root) => self.insert_depth(root, item, split, leaf),
+                            Some(root) => self.insert_depth(root, item, split, leaf).ok_or(WalkError::NotBegun { tabled })?,
                             None => leaf,
                         };
                         (depth, Some(root))
@@ -2045,9 +2062,7 @@ impl<'a> Walk<'a> {
                 };
                 let name_at = u32::try_from(self.arena.len()).unwrap_or(u32::MAX);
                 let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
-                if let Some(slot) = self.slots.as_mut_slice().get_mut(at) {
-                    *slot = u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1);
-                }
+                *self.slots.as_mut_slice().get_mut(at).ok_or(WalkError::Cap { most })? = slot_value;
                 self.rows.push(WalkRow {
                     symbol,
                     tabled,
@@ -2220,7 +2235,8 @@ impl<'a> Walk<'a> {
                 let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
                 return Err(WalkError::Making { tabled });
             }
-            Some(How::Waiting) | None => {}
+            Some(How::Waiting) => {}
+            None => return Err(WalkError::NotBegun { tabled: ItemKey(0) }),
         }
         let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
         let Some((under, bytes)) = crate::code_records::entry_under(store, key).map_err(WalkError::Store)? else {
@@ -2287,7 +2303,8 @@ impl<'a> Walk<'a> {
                 let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
                 return Err(WalkError::Making { tabled });
             }
-            Some(How::Waiting) | None => {}
+            Some(How::Waiting) => {}
+            None => return Err(WalkError::NotBegun { tabled: ItemKey(0) }),
         }
         let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
         let symbol = self.rows.symbols().get(row).copied().unwrap_or(Symbol([0u8; 32]));
@@ -2586,7 +2603,8 @@ impl<'a> Walk<'a> {
                 let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
                 return Err(WalkError::Making { tabled });
             }
-            Some(How::Waiting) | None => {}
+            Some(How::Waiting) => {}
+            None => return Err(WalkError::NotBegun { tabled: ItemKey(0) }),
         }
         let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
         let keyed = self.key_row(row, ids, builder, producer, scratch)?;
@@ -2733,18 +2751,17 @@ impl<'a> Walk<'a> {
     /// a refusal the row's edges so far are dropped and its `How` is left as it was.
     fn reach_declared<E>(&mut self, row: usize, stepped: Stepped, most: usize, declared: &DeclaredList<'_>) -> Result<(), WalkError<E>> {
         let start = self.edges.len();
-        let (instances, statics) = (declared.len(), declared.statics().len());
         let by = u32::try_from(row).map_err(|_| WalkError::Cap { most })?;
-        for i in 0..instances + statics + declared.thread_locals().len() {
-            let reached = if i < instances {
-                let (callee, callee_name) = declared.row(i);
-                self.reach(callee, callee_name, RowKind::Instance, most, by)
-            } else if i < instances + statics {
-                let item = declared.statics()[i - instances];
-                self.reach(item, &static_name(item), RowKind::Static, most, by)
-            } else {
-                let item = declared.thread_locals()[i - instances - statics];
-                self.reach(item, &static_name(item), RowKind::ThreadLocal, most, by)
+        let instances = (0..declared.len()).map(|i| {
+            let (item, name) = declared.row(i);
+            (item, RowKind::Instance, Some(name))
+        });
+        let statics = declared.statics().iter().map(|&item| (item, RowKind::Static, None));
+        let tls = declared.thread_locals().iter().map(|&item| (item, RowKind::ThreadLocal, None));
+        for (item, kind, name) in instances.chain(statics).chain(tls) {
+            let reached = match name {
+                Some(name) => self.reach(item, name, kind, most, by),
+                None => self.reach(item, &static_name(item), kind, most, by),
             };
             match reached {
                 Ok(callee_row) => {

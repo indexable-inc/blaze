@@ -50,7 +50,7 @@ pub enum RowRefusal {
 /// Each closure of each body checked clean in this command, by owner and ordinal.
 pub struct ClosureRows<A: Allocator + Clone> {
     /// `(owner, first row, row count)`, sorted by owner.
-    owners: Vec<(ItemKey, u32, u32), A>,
+    owners: Vec<(ItemKey, usize, u32), A>,
     rows: Vec<Row, A>,
 }
 
@@ -101,9 +101,12 @@ impl<A: Allocator + Copy> ClosureRows<A> {
             Err(at) => at,
         };
         let scratch = into.alloc();
-        let count = checked.closures.len() as u32;
+        let Ok(count) = u32::try_from(checked.closures.len()) else {
+            // An unrepresentable owner must not publish a truncated row range.
+            return;
+        };
         let generics = param_count(checked.types.view());
-        let first = self.rows.len() as u32;
+        let first = self.rows.len();
         let kinds = checked.closures.column::<1>();
         for ordinal in 0..count {
             // The capture tuple is the record's own (`Checked::closures` column 3: the captured
@@ -111,12 +114,13 @@ impl<A: Allocator + Copy> ClosureRows<A> {
             // read; the layout's environment is the whole-binding rows, which a place capture
             // is not (rule 30: one answer in the owner and out of it).
             let got = match blaze_build::layout::closure_facts(body, checked, ordinal, generics, into, scratch) {
-                Ok((_, sig, _)) => match checked.closures.column::<3>()[ordinal as usize] {
-                    None => Ok((kinds[ordinal as usize], sig, None)),
-                    Some(upvars) => match places_env(body, checked, ordinal, upvars, into, scratch) {
-                        Ok(env) => Ok((kinds[ordinal as usize], sig, Some(env))),
+                Ok((_, sig, _)) => match (kinds.get(ordinal as usize), checked.closures.column::<3>().get(ordinal as usize)) {
+                    (Some(&kind), Some(&None)) => Ok((kind, sig, None)),
+                    (Some(&kind), Some(&Some(upvars))) => match places_env(body, checked, ordinal, upvars, into, scratch) {
+                        Ok(env) => Ok((kind, sig, Some(env))),
                         Err(e) => Err(RowRefusal::Copy(build_error_text(&e))),
                     },
+                    (None, _) | (Some(_), None) => Err(RowRefusal::Copy("a closure's kind or capture row is missing")),
                 },
                 Err(e) => Err(RowRefusal::Copy(build_error_text(&e))),
             };
@@ -134,12 +138,13 @@ impl<A: Allocator + Copy> ClosureRows<A> {
         let Ok(at) = self.owners.binary_search_by_key(&owner, |o| o.0) else {
             return Err(Missing::NotChecked);
         };
-        let (_, first, count) = self.owners[at];
+        let &(_, first, count) = self.owners.get(at).ok_or(Missing::NotChecked)?;
         if ordinal >= count {
             return Err(Missing::NoSuchClosure { count });
         }
-        let row = self.rows[(first + ordinal) as usize];
-        debug_assert_eq!(row.ordinal, ordinal);
+        let row = first.checked_add(ordinal as usize).and_then(|i| self.rows.get(i))
+            .filter(|r| r.ordinal == ordinal)
+            .ok_or(Missing::Refused(RowRefusal::Copy("the filed closure row is missing")))?;
         row.got.map_err(Missing::Refused)
     }
 
@@ -211,9 +216,54 @@ fn places_env(
 /// The refusal's static text: `copy_written` refuses with `Malformed` or `UnsupportedSig`, each
 /// carrying one; any other is named by its kind.
 fn build_error_text(e: &blaze_build::BuildError) -> &'static str {
+    use blaze_build::BuildError;
     match e {
-        blaze_build::BuildError::Malformed { what } | blaze_build::BuildError::UnsupportedSig { what } => what,
-        _ => "blaze-build refused a node of the signature or a capture (not `Malformed` or `UnsupportedSig`)",
+        BuildError::Malformed { what } | BuildError::UnsupportedSig { what } => what,
+        BuildError::Erasure(..)
+        | BuildError::AirBody(..)
+        | BuildError::AirDrop { .. }
+        | BuildError::AirStageB(..)
+        | BuildError::AirSink(..)
+        | BuildError::NoCleanup { .. }
+        | BuildError::Unsupported { .. }
+        | BuildError::Operator { .. }
+        | BuildError::UnsupportedPat { .. }
+        | BuildError::UnsupportedType { .. }
+        | BuildError::MalformedField { .. }
+        | BuildError::Diagnostics { .. }
+        | BuildError::NoLiteralValue { .. }
+        | BuildError::NoPatValue { .. }
+        | BuildError::NoLangFn { .. }
+        | BuildError::Select(..)
+        | BuildError::NoAbi { .. }
+        | BuildError::NoStatic { .. }
+        | BuildError::NoConstValue { .. }
+        | BuildError::NoConstBlockValue { .. }
+        | BuildError::NoPromotedValue { .. }
+        | BuildError::NoConstFnInstance { .. }
+        | BuildError::NoConstVtable { .. }
+        | BuildError::NoPatConstValue { .. }
+        | BuildError::MissingRecord { .. }
+        | BuildError::OpaqueOwnerUnchecked { .. }
+        | BuildError::ClosureOwnerUnchecked { .. }
+        | BuildError::CoroutineOwnerUnchecked { .. }
+        | BuildError::NoAdt { .. }
+        | BuildError::Projection { .. }
+        | BuildError::Intrinsic { .. }
+        | BuildError::Target { .. }
+        | BuildError::CAbi { .. }
+        | BuildError::Vtable { .. }
+        | BuildError::Lir(..)
+        | BuildError::Verify(..)
+        | BuildError::Coroutine(..)
+        | BuildError::CoroutineRecipe { .. }
+        | BuildError::Unsize { .. }
+        | BuildError::TrackCaller { .. }
+        | BuildError::FieldOrder { .. }
+        | BuildError::Become { .. }
+        | BuildError::UnsizeTailsPast { .. } => {
+            "blaze-build refused a node of the signature or a capture (not `Malformed` or `UnsupportedSig`)"
+        }
     }
 }
 

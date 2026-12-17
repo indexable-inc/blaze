@@ -59,20 +59,24 @@ fn index_in<A: Allocator + Copy>(image: WorldImage<'_>, alloc: A) -> Vec<Rows, A
     let mut rows = Vec::from_elem_in(empty, items as usize, alloc);
     for i in 0..bodies.len() {
         if let Some(row) = bodies.get(i) {
-            rows[row.fn_item as usize].function = i;
+            if let Some(entry) = rows.get_mut(row.fn_item as usize) {
+                entry.function = i;
+            }
         }
     }
     // Preserve the former linear search's first match for sparse columns.
     for i in 0..constants.len() {
         if let Some(row) = constants.get(i) {
-            let slot = &mut rows[row.item_id as usize].constant;
-            *slot = (*slot).min(i);
+            if let Some(entry) = rows.get_mut(row.item_id as usize) {
+                entry.constant = entry.constant.min(i);
+            }
         }
     }
     for i in 0..opaques.len() {
         if let Some(row) = opaques.get(i) {
-            let slot = &mut rows[row.item_id as usize].opaque;
-            *slot = (*slot).min(i);
+            if let Some(entry) = rows.get_mut(row.item_id as usize) {
+                entry.opaque = entry.opaque.min(i);
+            }
         }
     }
     rows
@@ -86,8 +90,9 @@ pub struct SharedWorld<'w> {
 
 impl<'w> SharedWorld<'w> {
     pub fn new(image: WorldImage<'w>, alloc: SharedAlloc<'static>) -> Self {
+        // TableView derives its row count from the validated byte slice and row width.
         let count = read!(image, v => v.checked_bodies().len()) as usize;
-        let mut decoded = Vec::with_capacity_in(count, alloc);
+        let mut decoded = Vec::with_capacity_in(count.min(4096), alloc);
         decoded.resize_with(count, super::typed::Decoded::default);
         let tables = Tables { rows: index_in(image, alloc), decoded };
         Self { image, index: Arc::new_in(tables, alloc) }
@@ -207,7 +212,7 @@ impl<'w> WorldBridge<'w> {
         }
         let result = match &self.index {
             Index::Local(_) => blaze_typeck::checked_record::decode(bytes, alloc),
-            Index::Shared(tables) => tables.decoded[id.0 as usize].copy(|| bytes, *Arc::allocator(tables), alloc),
+            Index::Shared(tables) => tables.decoded.get(id.0 as usize)?.copy(|| bytes, *Arc::allocator(tables), alloc),
         };
         Some((id, result.map_err(|why| super::typed::TypedGap::Record { key, why })))
     }

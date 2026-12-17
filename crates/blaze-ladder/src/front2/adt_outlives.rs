@@ -103,16 +103,21 @@ impl<'a> OutlivesBuf<'a> {
 /// Every requirement of one type laid out as `laid` over `col` (a field's type, a signature's,
 /// an impl header's): each reference's and each ADT's, anywhere in it, into `out`.
 pub fn requirements_of(laid: &[LaidNode], col: &[Region], mode: Mode, req: &dyn Required, out: &mut OutlivesBuf<'_>) -> Result<(), OutlivesRefusal> {
+    use blaze_typeck::PNode as N;
     for (i, n) in laid.iter().enumerate() {
         match n.node {
-            blaze_typeck::PNode::Ref(..) => {
+            N::Ref(..) => {
                 let Some(&r) = col.get(n.start as usize) else { continue };
                 if let Some(c) = child_of(laid, i, 0) {
                     outlives(laid, col, c, r, mode, out);
                 }
             }
-            blaze_typeck::PNode::Adt(k, _) => apply(laid, col, i, k.0, mode, req, out)?,
-            _ => {}
+            N::Adt(k, _) => apply(laid, col, i, k.0, mode, req, out)?,
+            N::Tuple(..) | N::Record(..) | N::Union(..) | N::FnDef(..) | N::FnPtr(..) | N::Opaque(..) | N::Alias { .. }
+            | N::Dynamic(..) | N::ExTrait(..) | N::OutRef(..) | N::Ptr(..) | N::Slice(..) | N::Array(..) | N::Pat(..)
+            | N::ExProj { .. } | N::Infer | N::Closure { .. } | N::Future(..) | N::Coroutine { .. } | N::Bool | N::Char
+            | N::Int(..) | N::Uint(..) | N::Float(..) | N::Str | N::Never | N::Param(..) | N::Error | N::ConstValue { .. }
+            | N::ConstParam(..) | N::ExAuto(..) | N::Foreign(..) => {}
         }
     }
     Ok(())
@@ -173,6 +178,7 @@ const fn target_taken(target: Region, mode: Mode) -> bool {
 
 /// The subtree at `at` outlives `target`: each of its components does.
 fn outlives(laid: &[LaidNode], col: &[Region], at: usize, target: Region, mode: Mode, out: &mut OutlivesBuf<'_>) {
+    use blaze_typeck::PNode as N;
     if !target_taken(target, mode) {
         return;
     }
@@ -186,12 +192,16 @@ fn outlives(laid: &[LaidNode], col: &[Region], at: usize, target: Region, mode: 
         let Some(m) = laid.get(d) else { return };
         match m.node {
             // A projection, an opaque type: one component this record does not hold.
-            blaze_typeck::PNode::Alias { .. } | blaze_typeck::PNode::Opaque(..) => {
+            N::Alias { .. } | N::Opaque(..) => {
                 d = (m.after as usize).max(d + 1);
                 continue;
             }
-            blaze_typeck::PNode::Param(p) => out.param(p, target),
-            _ => {}
+            N::Param(p) => out.param(p, target),
+            N::Tuple(..) | N::Record(..) | N::Union(..) | N::Adt(..) | N::FnDef(..) | N::FnPtr(..) | N::Dynamic(..)
+            | N::ExTrait(..) | N::Ref(..) | N::OutRef(..) | N::Ptr(..) | N::Slice(..) | N::Array(..) | N::Pat(..)
+            | N::ExProj { .. } | N::Infer | N::Closure { .. } | N::Future(..) | N::Coroutine { .. } | N::Bool | N::Char
+            | N::Int(..) | N::Uint(..) | N::Float(..) | N::Str | N::Never | N::Error | N::ConstValue { .. }
+            | N::ConstParam(..) | N::ExAuto(..) | N::Foreign(..) => {}
         }
         for &r in col.get(m.start as usize..(m.start + m.own) as usize).unwrap_or(&[]).iter() {
             if let Region::Param(_) = r {

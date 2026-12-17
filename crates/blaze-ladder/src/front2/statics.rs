@@ -62,13 +62,13 @@ impl Statics {
     /// Static `item`'s kind; `None` for an item that is no static of the program.
     pub fn kind(&self, item: ItemKey) -> Option<StaticItem> {
         let at = self.kinds.binary_search_by_key(&item, |(k, _)| *k).ok()?;
-        Some(self.kinds[at].1)
+        Some(self.kinds.get(at)?.1)
     }
 
     /// Static `item`'s C symbol when an `extern` block declares it; `None` for any other.
     pub fn foreign(&self, item: ItemKey) -> Option<&str> {
         let at = self.foreign.binary_search_by_key(&item, |(k, _)| *k).ok()?;
-        Some(&self.foreign[at].1)
+        Some(&self.foreign.get(at)?.1)
     }
 }
 

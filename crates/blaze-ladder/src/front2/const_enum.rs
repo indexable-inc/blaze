@@ -70,14 +70,15 @@ pub(super) fn fieldless<'n, S: NamesSource<'n>>(names: S, key: LibKey, v: &ZirBo
     if generics != 0 || !matches!(names.detail_of(key), Some(ItemDetail::Enum)) {
         return Ok(None);
     }
-    let rows = v.rows(v.list(head::FIELDS))?;
+    let fields = v.list(head::FIELDS);
+    let rows = v.rows(fields)?;
     for &row in rows {
         let variant = lf::Variant::decode(row)?;
         if !matches!(variant.shape, lf::Shape::Unit) {
             return Ok(None);
         }
     }
-    Ok(Some(rows.len() as u32))
+    Ok(Some(fields.len))
 }
 
 /// What a written const argument is where the parameter's type is `want`.
@@ -99,10 +100,10 @@ pub(super) enum Term {
 /// enum it is [`Term::Is`] its value, the node `PortableTys::variant_value` makes; of another
 /// enum [`Term::OtherEnum`]. Anything else there is refused by name ([`NOT_A_VARIANT`]).
 pub(super) fn term(tys: &mut PortableTys<'_>, resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>, want: PTy, text: &str, r: Range) -> Result<Term, Why> {
-    let enum_ = match tys.view().get(want) {
-        Some(&PNode::Adt(k, l)) if l.len == 0 => k,
-        _ => return Ok(Term::NotEnum),
-    };
+    let Some(&PNode::Adt(enum_, args)) = tys.view().get(want) else { return Ok(Term::NotEnum) };
+    if args.len != 0 {
+        return Ok(Term::NotEnum);
+    }
     let (abs, rest) = match text.strip_prefix("::") {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -115,13 +116,10 @@ pub(super) fn term(tys: &mut PortableTys<'_>, resolve: &dyn Fn(bool, &[&str]) ->
         if !ident {
             return Err(Why::Unsupported(NOT_A_VARIANT, r));
         }
-        if n == MAX_SEGMENTS {
-            return Err(Why::Unsupported(TOO_LONG, r));
-        }
-        segs[n] = s;
+        *segs.get_mut(n).ok_or(Why::Unsupported(TOO_LONG, r))? = s;
         n += 1;
     }
-    let found = resolve(abs, &segs[..n]).map_err(|e| Why::Resolve(e, r))?;
+    let found = resolve(abs, segs.get(..n).ok_or(Why::Unsupported(TOO_LONG, r))?).map_err(|e| Why::Resolve(e, r))?;
     match found.kind {
         Kind::Variant { adt, index } if found.consumed as usize == n => {
             let of = checker_of(adt);
@@ -134,6 +132,7 @@ pub(super) fn term(tys: &mut PortableTys<'_>, resolve: &dyn Fn(bool, &[&str]) ->
             let ty = intern(tys, PNode::Adt(enum_, none))?;
             Ok(Term::Is(intern(tys, PNode::ConstValue { ty, bits: u128::from(index) })?))
         }
-        _ => Err(Why::Unsupported(NOT_A_VARIANT, r)),
+        Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::Struct | Kind::Enum | Kind::Union | Kind::Trait | Kind::TraitAlias
+        | Kind::TypeAlias | Kind::Variant { .. } | Kind::Macro | Kind::Builtin(..) | Kind::WideInt { .. } | Kind::Other(..) => Err(Why::Unsupported(NOT_A_VARIANT, r)),
     }
 }

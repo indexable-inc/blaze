@@ -658,8 +658,8 @@ pub(super) fn ensure_want<'n, S: super::source::NamesSource<'n>>(
     let mut lens = 0;
     loop {
         match r.store.ensure(r.names, r.keys, want) {
-            Err(error) if lens < MOST_ADT_LENS && error.need_const().is_some() => {
-                let c = error.need_const().expect("matched a missing constant");
+            Err(error) if lens < MOST_ADT_LENS => {
+                let Some(c) = error.need_const() else { return Err(WantError::Head(error)) };
                 lens += 1;
                 if let Err(error) = super::check::eval_len(r, c) {
                     return Err(WantError::Const { key: c, error });
@@ -981,7 +981,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 Err(e) => match self.left_out.as_deref_mut() {
                     Some(out) => {
                         let d = format!("{e:?}");
-                        let class = format!("check: {}", &d[..d.find(['(', ' ', '{']).unwrap_or(d.len())]);
+                        let class = format!("check: {}", d.split(['(', ' ', '{']).next().unwrap_or(&d));
                         let whole = format!("{e}").into_boxed_str();
                         let row = LeftOut::reached(records, class.into_boxed_str(), whole, Front2Refusal::Check(e));
                         out.push((fn_shown(records, m.owner).into_boxed_str(), row));
@@ -1221,7 +1221,7 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 let adt = fn_shown(records, k).into_boxed_str();
                 match self.left_out.as_deref_mut() {
                     Some(out) => {
-                        let cut = why.char_indices().nth(160).map_or(&*why, |(i, _)| &why[..i]);
+                        let cut = why.char_indices().nth(160).and_then(|(i, _)| why.get(..i)).unwrap_or(&why);
                         let class = format!("ADT row: {cut}").into_boxed_str();
                         self.left.insert(k, (&*class).into());
                         out.push((adt, LeftOut::named(class, Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why })));
@@ -1652,8 +1652,11 @@ impl<'n> Front2Program<'n> {
     /// with no body, or a body whose spelling cannot be made, has no world: the question is the
     /// world's own refusal naming the fn, and only the instance that asked it is refused.
     fn in_world<T>(&self, i: usize, f: impl FnOnce(&BodyWorld<'_, 'n>) -> T) -> Result<T, ResolveError> {
-        let key = self.fns[i].key;
-        let Some(body) = self.fns[i].body.as_ref() else {
+        let row = self.fns.get(i).ok_or(ResolveError::Check(tc::CheckError::Malformed(tc::Malformed::List {
+            column: "front2 function rows", start: u32::try_from(i).unwrap_or(u32::MAX), len: 1,
+        })))?;
+        let key = row.key;
+        let Some(body) = row.body.as_ref() else {
             return super::world_items::ctor_world(self.front.names, &self.front.keys, &self.front.index, &self.store, self.buckets.as_ref(), key, &self.asked, &self.asked_gaps, f);
         };
         let view = body.lowered.view();
@@ -1973,7 +1976,7 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
     let v = sig.view();
     // A body (`{ .. }`, not `;`) is the signature lowering's own flag (blaze-zir machine.rs
     // `sig::HAS_BODY`), as the frozen fn head's qualifiers read by const_fn_fact.rs.
-    let has_body = v.head[head::FLAGS] & blaze_zir::body::machine::sig::HAS_BODY != 0;
+    let has_body = *v.head.get(head::FLAGS).ok_or_else(|| refuse(String::from("missing signature flags")))? & blaze_zir::body::machine::sig::HAS_BODY != 0;
     let intrinsic_declared = super::intrinsic_rule::Declared { has_body, must_be_overridden: false };
     let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), extern_weak: false };
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
@@ -2102,7 +2105,7 @@ pub(super) fn projection_why<P: crate::seam::FrontEnd>(program: &P, trait_: Item
         Some(Ok(tc::PNode::Adt(k, _))) => program.item_named(k).map_or_else(|| format!("ADT {:#x}", k.0), |p| format!("`{p}`")),
         Some(Ok(n)) => {
             let d = format!("{n:?}");
-            String::from(&d[..d.find(['(', ' ', '{']).unwrap_or(d.len())])
+            String::from(d.split(['(', ' ', '{']).next().unwrap_or(&d))
         }
         Some(Err(_)) | None => String::from("(no Self)"),
     };
@@ -2140,19 +2143,23 @@ fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Litera
         function: path.into(),
         what: "a `format_args!` whose lowering's rows (expression, `FormatArgs`, pieces or their text) the view does not hold",
         // `u.expr` is an index of `t.exprs`, which `expr_ranges` parallels (as below).
-        range: t.expr_ranges[u.expr.0 as usize],
+        range: t.expr_ranges.get(u.expr.ix()).copied().unwrap_or(tc::Range { start: 0, end: 0 }),
     })?;
     let mut out = Literals { templates, ..Literals::new(alloc) };
     for (e, x) in t.exprs.iter().enumerate() {
         let tc::Expr::Lit(lit) = x else { continue };
-        let id = t.source_expr(ExprId(e as u32));
-        let range = t.expr_ranges[e];
+        let range = *t.expr_ranges.get(e).ok_or_else(|| Front2Refusal::Literal {
+            function: path.into(), what: "a missing literal expr range", range: tc::Range { start: 0, end: 0 },
+        })?;
         let refuse = |what| Front2Refusal::Literal { function: path.into(), what, range };
+        let id = t.source_expr(ExprId(u32::try_from(e).map_err(|_| refuse("a literal expr index exceeding u32"))?));
         let text = view.expr_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or_else(|| refuse("a literal whose text the lowering does not hold"))?;
-        let start = out.texts.text.len() as u32;
+        let start = u32::try_from(out.texts.text.len()).map_err(|_| refuse("literal text exceeding u32"))?;
+        let end = start.checked_add(u32::try_from(text.len()).map_err(|_| refuse("literal text exceeding u32"))?)
+            .ok_or_else(|| refuse("literal text exceeding u32"))?;
         out.texts.text.push_str(text);
         out.texts.exprs.push(id);
-        out.texts.expr_ranges.push(tc::Range { start, end: out.texts.text.len() as u32 });
+        out.texts.expr_ranges.push(tc::Range { start, end });
         match lit {
             tc::Lit::Str | tc::Lit::ByteStr(_) => {
                 let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a string literal"))?;
@@ -2176,14 +2183,18 @@ fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Litera
     }
     for (p, x) in t.pats.iter().enumerate() {
         let (tc::Pat::Lit(lit) | tc::Pat::NegLit(lit)) = x else { continue };
-        let id = t.source_pat(PatId(p as u32));
-        let range = t.pat_ranges[p];
+        let range = *t.pat_ranges.get(p).ok_or_else(|| Front2Refusal::Literal {
+            function: path.into(), what: "a missing literal pat range", range: tc::Range { start: 0, end: 0 },
+        })?;
         let refuse = |what| Front2Refusal::Literal { function: path.into(), what, range };
+        let id = t.source_pat(PatId(u32::try_from(p).map_err(|_| refuse("a literal pat index exceeding u32"))?));
         let text = view.pat_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or_else(|| refuse("a literal pattern whose text the lowering does not hold"))?;
-        let start = out.texts.text.len() as u32;
+        let start = u32::try_from(out.texts.text.len()).map_err(|_| refuse("literal text exceeding u32"))?;
+        let end = start.checked_add(u32::try_from(text.len()).map_err(|_| refuse("literal text exceeding u32"))?)
+            .ok_or_else(|| refuse("literal text exceeding u32"))?;
         out.texts.text.push_str(text);
         out.texts.pats.push(id);
-        out.texts.pat_ranges.push(tc::Range { start, end: out.texts.text.len() as u32 });
+        out.texts.pat_ranges.push(tc::Range { start, end });
         match lit {
             tc::Lit::Int(_) | tc::Lit::Char => {
                 out.int_pats.push((id, int_value(text).ok_or_else(|| refuse("this literal pattern"))?));
@@ -2251,7 +2262,7 @@ impl FrontEnd for Front2Program<'_> {
         let key = super::alloc_shim::bound(self.front.names, &self.front.index, &self.store, key, self.store.tys.alloc())
             .or_else(|| lazy::seam_rules::export_binding(self.front.names, &self.front.keys, &self.store, self.front.index.scope(), key, || Ok(())).ok().flatten())
             .unwrap_or(key);
-        let tabled = self.by_key.get(&key).map(|&i| self.fns[i].abi);
+        let tabled = self.by_key.get(&key).and_then(|&i| self.fns.get(i)).map(|row| row.abi);
         lazy::seam_rules::fn_abi(tabled, self.front.names, &self.store, key)
     }
 
@@ -2260,7 +2271,7 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn impl_header_text(&self, i: usize) -> Option<&str> {
-        let owner = self.fns[i].key;
+        let owner = self.fns.get(i)?.key;
         let container = self.store.fns.get(&owner)?.container?;
         if !self.store.impls.contains_key(&container) {
             return None;
@@ -2329,9 +2340,12 @@ impl FrontEnd for Front2Program<'_> {
     /// The fills the instance questions' worlds noted, made as the body check makes its own
     /// (check.rs `make_all`).
     fn make_asked(&mut self, i: usize) -> Result<bool, crate::run::RunError> {
+        let row = self.fns.get(i).ok_or_else(|| crate::run::RunError::Front2(Front2Refusal::NoHead {
+            function: format!("function row {i}").into_boxed_str(),
+        }))?;
         let fills = core::mem::replace(self.asked.get_mut(), Vec::new_in(Global));
         let mut gaps = core::mem::replace(self.asked_gaps.get_mut(), Vec::new_in(Global));
-        let owner = self.fns[i].key;
+        let owner = row.key;
         if fills.is_empty() {
             // As the lazy program's: a refused answer is the instance's refusal by name.
             if gaps.is_empty() {
@@ -2339,7 +2353,7 @@ impl FrontEnd for Front2Program<'_> {
             }
             gaps.sort_unstable_by_key(|g| format!("{g:?}"));
             gaps.dedup_by_key(|g| format!("{g:?}"));
-            return Err(crate::run::RunError::Front2(Front2Refusal::Asked { function: self.fns[i].path.clone(), error: CheckFail::Gap { owner, gaps } }));
+            return Err(crate::run::RunError::Front2(Front2Refusal::Asked { function: row.path.clone(), error: CheckFail::Gap { owner, gaps } }));
         }
         // With the evaluator the program keeps, as the lazy program's `make_asked` (its
         // comment says why: a head these fills make may name a constant).
@@ -2353,7 +2367,7 @@ impl FrontEnd for Front2Program<'_> {
             consts: Some((&mut self.consts, self.prepared)),
         };
         super::check::make_all(&mut records, fills, owner)
-            .map_err(|error| crate::run::RunError::Front2(Front2Refusal::Asked { function: self.fns[i].path.clone(), error }))?;
+            .map_err(|error| crate::run::RunError::Front2(Front2Refusal::Asked { function: row.path.clone(), error }))?;
         Ok(true)
     }
 
@@ -2396,7 +2410,7 @@ impl FrontEnd for Front2Program<'_> {
     /// The digest filed in the store when fn `i`'s body was checked: its `Checked` holds no
     /// list (front2 body_reads.rs).
     fn body_reads(&self, i: usize, _checked: &Checked<'static>) -> Option<super::body_reads::ReadsDigest> {
-        self.store.reads.get(self.fns[i].key)
+        self.store.reads.get(self.fns.get(i)?.key)
     }
 
     /// Each body was checked once, in `new` (rule 77); this hands the results over.
@@ -2419,7 +2433,10 @@ impl FrontEnd for Front2Program<'_> {
     /// only this body here, and this table goes when it is tested equal.
     fn check_one(&mut self, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, crate::run::RunError> {
         let Some(i) = self.by_key.get(&key).copied() else { return Ok(None) };
-        Ok(self.fns[i].checked.take().map(|done| (i, done)))
+        let row = self.fns.get_mut(i).ok_or_else(|| crate::run::RunError::Front2(Front2Refusal::NoHead {
+            function: format!("{key:?} at row {i}").into_boxed_str(),
+        }))?;
+        Ok(row.checked.take().map(|done| (i, done)))
     }
 
     fn fn_lang(&self, l: FnLang) -> Option<ItemKey> {
@@ -2479,7 +2496,7 @@ impl FrontEnd for Front2Program<'_> {
         let mut out = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
         for &imp in keys.iter() {
             if let Some(h) = self.store.impls.get(&imp) {
-                let clauses = self.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                let clauses = self.store.preds.get(&imp).map_or(&[] as &[tc::PClause], |p| p.clauses.as_slice());
                 if let Some(pat) = super::drop_with::extract_pattern(
                     drop_with_trait,
                     tys,
@@ -2638,23 +2655,23 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn int_lit(&self, owner: ItemKey, e: ExprId) -> Option<u128> {
-        let s = &self.fns[self.fn_index(owner)?].lits.ints;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.ints;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn int_pat(&self, owner: ItemKey, p: PatId) -> Option<u128> {
-        let s = &self.fns[self.fn_index(owner)?].lits.int_pats;
-        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.int_pats;
+        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn string(&self, owner: ItemKey, e: ExprId) -> Option<&[u8]> {
-        let s = &self.fns[self.fn_index(owner)?].lits.strings;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| &*s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.strings;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| &*row.1)
     }
 
     fn format_template(&self, owner: ItemKey, e: ExprId) -> Option<&[blaze_build::FmtPiece<'_>]> {
-        let s = &self.fns[self.fn_index(owner)?].lits.templates;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| s[i].1.pieces())
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.templates;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1.pieces())
     }
 
     /// Core's `#[lang = "format_argument"] pub struct Argument<'a>` (library/core/src/fmt/rt.rs).
@@ -2670,18 +2687,18 @@ impl FrontEnd for Front2Program<'_> {
     }
 
     fn float_lit(&self, owner: ItemKey, e: ExprId) -> Option<(u64, u32)> {
-        let s = &self.fns[self.fn_index(owner)?].lits.floats;
-        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.floats;
+        s.binary_search_by_key(&e.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn float_pat(&self, owner: ItemKey, p: PatId) -> Option<(u64, u32)> {
-        let s = &self.fns[self.fn_index(owner)?].lits.float_pats;
-        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().map(|i| s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.float_pats;
+        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| row.1)
     }
 
     fn str_pat(&self, owner: ItemKey, p: PatId) -> Option<&[u8]> {
-        let s = &self.fns[self.fn_index(owner)?].lits.str_pats;
-        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().map(|i| &*s[i].1)
+        let s = &self.fns.get(self.fn_index(owner)?)?.lits.str_pats;
+        s.binary_search_by_key(&p.0, |(x, _)| x.0).ok().and_then(|i| s.get(i)).map(|row| &*row.1)
     }
 
     /// In the first tabled body's world: selection and the projection step read the impls and
@@ -2701,7 +2718,7 @@ impl FrontEnd for Front2Program<'_> {
 
     fn const_record(&self, item: ItemKey) -> Option<&DataRecord<Global>> {
         let at = self.const_values.binary_search_by_key(&item, |(k, _)| *k).ok()?;
-        Some(&self.const_values[at].1)
+        Some(&self.const_values.get(at)?.1)
     }
 
     /// `need` at ground `args` (types of `from`) by the evaluator the program kept: a constant
@@ -2866,7 +2883,7 @@ impl FrontEnd for Front2Program<'_> {
     fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)> {
         let adt = self.store.ctors.get(&key)?.adt;
         let variant = self.store.adts.get(&adt)?.variants.iter().position(|v| v.key == key)?;
-        Some((adt, variant as u32))
+        Some((adt, u32::try_from(variant).ok()?))
     }
 
     fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled> {
