@@ -1,9 +1,11 @@
 {
   "crate": "blaze-http",
   "status": "clean",
-  "lane": "H314",
+  "lane": "H332",
   "wave": 4,
-  "last_pr": 4102,
+  "last_pr": 4165,
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
   "fixed": [
     {
       "pr": 3913,
@@ -125,6 +127,16 @@
       "lane": "H314",
       "summary": "Replaced four guarded split_at calls in HTTP/3 ticket and DER parsing with paired slice lookups, preserving truncation errors.",
       "files": ["crates/blaze-http/src/h3/config.rs"]
+    },
+    {
+      "lane": "H332",
+      "severity": "P1",
+      "summary": "Replace 9 production usize as u64 casts in HTTP/3.",
+      "mechanism": "Use u64::try_from(...).unwrap_or(u64::MAX) for 5 frame lengths (payload, SETTINGS, close reason and two varint widths) and 4 QPACK operands (two static table indices and name and value lengths).",
+      "files": [
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/qpack.rs"
+      ]
     }
   ],
   "open": [],
@@ -140,6 +152,7 @@
     "All 21 production modules hold zero explicit panics, zero unchecked indexing/slicing, bounded driver/request/inbox/response queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 rejects oversized HTTP/3 DATA before its first fragment reaches the caller.",
     "H276 static audit. Reviewed H1, TLS, QUIC, core driver, allocator, simulation and codec calls, including the optional h3 path. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
-    "H314 static sign-off. All 21 production modules passed the six checks. No explicit panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire output, partial_cmp unwraps or finite-enum wildcards found. The crate forbids unsafe code. All 27 source files, including tests, were clear of listed Stage-0 traps. No compilation or tests ran."
+    "H314 static sign-off. All 21 production modules passed the six checks. No explicit panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire output, partial_cmp unwraps or finite-enum wildcards found. The crate forbids unsafe code. All 27 source files, including tests, were clear of listed Stage-0 traps. No compilation or tests ran.",
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
   ]
 }

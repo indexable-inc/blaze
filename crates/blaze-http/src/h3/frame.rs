@@ -199,7 +199,7 @@ fn read_payload(bytes: &[u8], ty: u64, a: usize) -> Result<Option<Frame<'_>>, Fr
 /// Appends a frame of `ty` around `payload`.
 pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, ty: u64, payload: &[u8]) {
     varint::put(out, ty);
-    varint::put(out, payload.len() as u64);
+    varint::put(out, u64::try_from(payload.len()).unwrap_or(u64::MAX));
     out.extend_from_slice(payload);
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn put_settings<A: Allocator>(out: &mut Vec<u8, A>) {
         n.saturating_add(varint::len(id)).saturating_add(varint::len(value))
     });
     varint::put(out, SETTINGS);
-    varint::put(out, len as u64);
+    varint::put(out, u64::try_from(len).unwrap_or(u64::MAX));
     for (id, value) in OURS {
         varint::put(out, id);
         varint::put(out, value);
@@ -344,10 +344,10 @@ pub(crate) fn close_reason(reason: &str) -> &str {
 /// known before it is written, so nothing is staged).
 pub(crate) fn put_close<A: Allocator>(out: &mut Vec<u8, A>, code: u32, reason: &str) {
     let reason = close_reason(reason);
-    let body = 4u64.saturating_add(reason.len() as u64);
+    let body = 4u64.saturating_add(u64::try_from(reason.len()).unwrap_or(u64::MAX));
     let capsule = body
-        .saturating_add(varint::len(CLOSE_WEBTRANSPORT_SESSION) as u64)
-        .saturating_add(varint::len(body) as u64);
+        .saturating_add(u64::try_from(varint::len(CLOSE_WEBTRANSPORT_SESSION)).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(varint::len(body)).unwrap_or(u64::MAX));
     varint::put(out, DATA);
     varint::put(out, capsule);
     varint::put(out, CLOSE_WEBTRANSPORT_SESSION);

@@ -1,9 +1,11 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
-  "lane": "H314",
+  "lane": "H332",
   "wave": 4,
-  "last_pr": 4102,
+  "last_pr": 4165,
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
   "fixed": [
     {
       "pr": 3913,
@@ -61,6 +63,13 @@
       "files": [
         "crates/blaze-h1/src/response.rs"
       ]
+    },
+    {
+      "lane": "H332",
+      "severity": "P1",
+      "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
+      "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
+      "files": []
     }
   ],
   "open": [],
@@ -75,6 +84,7 @@
     "Production HTTP/1.1 request, response, and redirect paths hold zero panics, zero direct indexing, zero narrowing casts, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 allows tabs in field values while preserving strict status separators and header names.",
     "H276 static audit. HTTP/3 uses the exported valid_authority predicate at all three call sites. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
-    "H314 static review. Field validation admits only space and horizontal tab among ASCII whitespace, so OWS trimming preserves header values and Connection token handling. No compilation or tests ran."
+    "H314 static review. Field validation admits only space and horizontal tab among ASCII whitespace, so OWS trimming preserves header values and Connection token handling. No compilation or tests ran.",
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
   ]
 }
