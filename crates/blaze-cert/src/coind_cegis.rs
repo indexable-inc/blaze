@@ -23,7 +23,7 @@ use blaze_own::Alloc;
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert,
-    PredId, eval_bin_bv, eval_cmp_bv, eval_un_bv, prove_bv, width_mask,
+    PredId, eval_bin_bv, eval_cmp_bv, eval_un_bv, prove_bv, validate_builder, width_mask,
 };
 use crate::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
 use crate::guarded::{Guarded, format_scratch, guard};
@@ -493,9 +493,7 @@ impl TransitionSystem for RingBufferMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let head = state[0];
-        let len = state[1];
-        let cap = state[2];
+        let &[head, len, cap, ..] = state else { return b.invalid_pred() };
         let zero = b.bv_const(0, 8);
         let one = b.bv_const(1, 8);
         let max_cap = b.bv_const(128, 8);
@@ -508,9 +506,7 @@ impl TransitionSystem for RingBufferMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let head = state[0];
-        let len = state[1];
-        let cap = state[2];
+        let &[head, len, cap, ..] = state else { return b.invalid_pred() };
         let one = b.bv_const(1, 8);
         let max_cap = b.bv_const(128, 8);
 
@@ -528,13 +524,9 @@ impl TransitionSystem for RingBufferMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let head = state[0];
-        let len = state[1];
-        let cap = state[2];
-        let op = event[0];
-        let n_head = next_state[0];
-        let n_len = next_state[1];
-        let n_cap = next_state[2];
+        let &[head, len, cap, ..] = state else { return b.invalid_pred() };
+        let &[op, ..] = event else { return b.invalid_pred() };
+        let &[n_head, n_len, n_cap, ..] = next_state else { return b.invalid_pred() };
 
         let zero8 = b.bv_const(0, 8);
         let one8 = b.bv_const(1, 8);
@@ -604,9 +596,7 @@ impl TransitionSystem for BoundedRetryMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let retries = state[0];
-        let max_retries = state[1];
-        let phase = state[2];
+        let &[retries, max_retries, phase, ..] = state else { return b.invalid_pred() };
 
         let zero8 = b.bv_const(0, 8);
         let one8 = b.bv_const(1, 8);
@@ -621,9 +611,7 @@ impl TransitionSystem for BoundedRetryMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let retries = state[0];
-        let max_retries = state[1];
-        let phase = state[2];
+        let &[retries, max_retries, phase, ..] = state else { return b.invalid_pred() };
 
         let one8 = b.bv_const(1, 8);
         let cap200 = b.bv_const(200, 8);
@@ -645,13 +633,9 @@ impl TransitionSystem for BoundedRetryMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let retries = state[0];
-        let max_retries = state[1];
-        let phase = state[2];
-        let ev = event[0];
-        let n_retries = next_state[0];
-        let n_max = next_state[1];
-        let n_phase = next_state[2];
+        let &[retries, max_retries, phase, ..] = state else { return b.invalid_pred() };
+        let &[ev, ..] = event else { return b.invalid_pred() };
+        let &[n_retries, n_max, n_phase, ..] = next_state else { return b.invalid_pred() };
 
         let zero8 = b.bv_const(0, 8);
         let one8 = b.bv_const(1, 8);
@@ -958,13 +942,13 @@ impl TransitionSystem for PipelineStageMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let stage = state[0];
+        let &[stage, ..] = state else { return b.invalid_pred() };
         let zero = b.bv_const(0, 8);
         b.cmp(BvCmp::Eq, stage, zero)
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let stage = state[0];
+        let &[stage, ..] = state else { return b.invalid_pred() };
         let fault = b.bv_const(3, 8);
         b.cmp(BvCmp::Ne, stage, fault)
     }
@@ -976,9 +960,9 @@ impl TransitionSystem for PipelineStageMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let stage = state[0];
-        let advance = event[0];
-        let n_stage = next_state[0];
+        let &[stage, ..] = state else { return b.invalid_pred() };
+        let &[advance, ..] = event else { return b.invalid_pred() };
+        let &[n_stage, ..] = next_state else { return b.invalid_pred() };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -1166,8 +1150,7 @@ impl TransitionSystem for CountdownProgressMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let retries = state[0];
-        let max_retries = state[1];
+        let &[retries, max_retries, ..] = state else { return b.invalid_pred() };
         let zero = b.bv_const(0, 8);
         let one = b.bv_const(1, 8);
         let cap = b.bv_const(200, 8);
@@ -1178,8 +1161,7 @@ impl TransitionSystem for CountdownProgressMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let retries = state[0];
-        let max_retries = state[1];
+        let &[retries, max_retries, ..] = state else { return b.invalid_pred() };
         let one = b.bv_const(1, 8);
         let cap = b.bv_const(200, 8);
         let m_lo = b.cmp(BvCmp::Uge, max_retries, one);
@@ -1195,10 +1177,8 @@ impl TransitionSystem for CountdownProgressMachine {
         _event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let retries = state[0];
-        let max_retries = state[1];
-        let n_retries = next_state[0];
-        let n_max = next_state[1];
+        let &[retries, max_retries, ..] = state else { return b.invalid_pred() };
+        let &[n_retries, n_max, ..] = next_state else { return b.invalid_pred() };
 
         let one = b.bv_const(1, 8);
         let can_inc = b.cmp(BvCmp::Ult, retries, max_retries);
@@ -1212,11 +1192,13 @@ impl TransitionSystem for CountdownProgressMachine {
 
 impl LivenessSpec for CountdownProgressMachine {
     fn done(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        b.cmp(BvCmp::Eq, state[0], state[1])
+        let &[retries, max, ..] = state else { return b.invalid_pred() };
+        b.cmp(BvCmp::Eq, retries, max)
     }
 
     fn rank(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> BvId {
-        b.bv_bin(BvBinOp::Sub, state[1], state[0])
+        let &[retries, max, ..] = state else { return b.invalid_term() };
+        b.bv_bin(BvBinOp::Sub, max, retries)
     }
 }
 
@@ -1249,16 +1231,10 @@ pub struct SynthProgram<'a> {
 }
 
 fn eval_node_rec(nodes: &[SynthExpr], node_id: u32, width: u8, env: &[u64]) -> u64 {
-    let pos = idx(node_id);
-    if pos >= nodes.len() {
-        return 0;
-    }
+    let Some(&node) = nodes.get(idx(node_id)) else { return 0 };
     let mask = width_mask(width);
-    match nodes[pos] {
-        SynthExpr::Var(i) => {
-            let p = idx(i);
-            if p < env.len() { env[p] & mask } else { 0 }
-        }
+    match node {
+        SynthExpr::Var(i) => env.get(idx(i)).copied().unwrap_or(0) & mask,
         SynthExpr::Const(v) => v & mask,
         SynthExpr::Un(op, a) => {
             let va = eval_node_rec(nodes, a, width, env);
@@ -1288,9 +1264,12 @@ fn lower_node_rec(
     b: &mut BvBuilder<'_>,
     param_ids: &[BvId],
 ) -> BvId {
-    let pos = idx(node_id);
-    match nodes[pos] {
-        SynthExpr::Var(i) => param_ids[idx(i)],
+    let Some(&node) = nodes.get(idx(node_id)) else { return b.invalid_term() };
+    match node {
+        SynthExpr::Var(i) => match param_ids.get(idx(i)) {
+            Some(&id) if b.term_width(id) == width => id,
+            Some(_) | None => b.invalid_term(),
+        },
         SynthExpr::Const(v) => b.bv_const(v, width),
         SynthExpr::Un(op, a) => {
             let va = lower_node_rec(nodes, a, width, b, param_ids);
@@ -1345,11 +1324,7 @@ fn write_node_rust(
     node_id: u32,
     param_names: &[&str],
 ) -> fmt::Result {
-    let pos = idx(node_id);
-    if pos >= nodes.len() {
-        return out.write_str("0");
-    }
-    match nodes[pos] {
+    match *nodes.get(idx(node_id)).ok_or(fmt::Error)? {
         SynthExpr::Var(i) => {
             let p = idx(i);
             if let Some(name) = param_names.get(p) {
@@ -1392,18 +1367,55 @@ fn write_node_rust(
 }
 
 impl<'a> SynthProgram<'a> {
-    /// Evaluate the synthesized program on concrete parameter values `env`.
+    // Public pools may contain cycles, deep chains or exponentially shared subtrees.
+    // Validate before emitting any text or modifying a proof builder.
+    fn can_expand(&self) -> bool {
+        fn visit(nodes: &[SynthExpr], id: u32, depth: u16, fuel: &mut u32) -> bool {
+            let Some(next) = depth.checked_sub(1) else { return false };
+            let Some(left) = fuel.checked_sub(1) else { return false };
+            *fuel = left;
+            let Some((children, tail)) = nodes.split_at_checked(idx(id)) else { return false };
+            let Some(&node) = tail.first() else { return false };
+            match node {
+                SynthExpr::Var(_) | SynthExpr::Const(_) => true,
+                SynthExpr::Un(_, a) => visit(children, a, next, fuel),
+                SynthExpr::Bin(_, a, b) => {
+                    visit(children, a, next, fuel) && visit(children, b, next, fuel)
+                }
+                SynthExpr::Ite { lhs, rhs, then_e, else_e, .. } => {
+                    visit(children, lhs, next, fuel)
+                        && visit(children, rhs, next, fuel)
+                        && visit(children, then_e, next, fuel)
+                        && visit(children, else_e, next, fuel)
+                }
+            }
+        }
+        let mut fuel = 65_536;
+        (1..=64).contains(&self.width)
+            && visit(self.nodes.0.as_slice(), self.root, 256, &mut fuel)
+    }
+
+    /// Evaluate on concrete parameters. Invalid or oversized programs evaluate to zero.
     pub fn eval(&self, env: &[u64]) -> u64 {
+        if !self.can_expand() {
+            return 0;
+        }
         eval_node_rec(self.nodes.0.as_slice(), self.root, self.width, env)
     }
 
     /// Lower the synthesized program into `b` over `param_ids`.
     pub fn lower_to_bv(&self, b: &mut BvBuilder<'_>, param_ids: &[BvId]) -> BvId {
+        if !self.can_expand() {
+            return b.invalid_term();
+        }
         lower_node_rec(self.nodes.0.as_slice(), self.root, self.width, b, param_ids)
     }
 
     /// Render the synthesized program as clean, idiomatic Rust source.
     pub fn format_rust(&self, param_names: &[&str], out: &mut impl Write) -> fmt::Result {
+        if !self.can_expand() {
+            return Err(fmt::Error);
+        }
         write_node_rust(out, self.nodes.0.as_slice(), self.root, param_names)
     }
 }
@@ -1626,37 +1638,27 @@ fn eval_expr_across_corpus(
     let mask = width_mask(width);
     match expr {
         SynthExpr::Var(p) => {
-            let pi = idx(p);
-            let mut row = 0usize;
-            while row < corpus_len {
-                let v = corpus[row * num_params + pi] & mask;
-                scratch_outs.push(v);
-                row += 1;
+            for row in corpus.chunks_exact(num_params.max(1)) {
+                let Some(&value) = row.get(idx(p)) else { return };
+                scratch_outs.push(value & mask);
             }
         }
         SynthExpr::Const(c) => {
             let masked = c & mask;
-            let mut row = 0usize;
-            while row < corpus_len {
+            for _ in 0..corpus_len {
                 scratch_outs.push(masked);
-                row += 1;
             }
         }
         SynthExpr::Un(op, a) => {
-            let sa = pool.sig_slice(idx(a));
-            let mut row = 0usize;
-            while row < corpus_len {
-                scratch_outs.push(eval_un_bv(op, sa[row], width));
-                row += 1;
+            for &value in pool.sig_slice(idx(a)) {
+                scratch_outs.push(eval_un_bv(op, value, width));
             }
         }
         SynthExpr::Bin(op, a, c) => {
             let sa = pool.sig_slice(idx(a));
             let sc = pool.sig_slice(idx(c));
-            let mut row = 0usize;
-            while row < corpus_len {
-                scratch_outs.push(eval_bin_bv::<false>(op, sa[row], sc[row], width));
-                row += 1;
+            for (&left, &right) in sa.iter().zip(sc) {
+                scratch_outs.push(eval_bin_bv::<false>(op, left, right, width));
             }
         }
         SynthExpr::Ite { cmp, lhs, rhs, then_e, else_e } => {
@@ -1664,15 +1666,8 @@ fn eval_expr_across_corpus(
             let sr = pool.sig_slice(idx(rhs));
             let st = pool.sig_slice(idx(then_e));
             let se = pool.sig_slice(idx(else_e));
-            let mut row = 0usize;
-            while row < corpus_len {
-                let v = if eval_cmp_bv(cmp, sl[row], sr[row], width) {
-                    st[row]
-                } else {
-                    se[row]
-                };
-                scratch_outs.push(v);
-                row += 1;
+            for ((&left, &right), (&t, &e)) in sl.iter().zip(sr).zip(st.iter().zip(se)) {
+                scratch_outs.push(if eval_cmp_bv(cmp, left, right, width) { t } else { e });
             }
         }
     }
@@ -1687,33 +1682,31 @@ fn passes_corpus(
     cand_outs: &[u64],
     eval_env: &mut [u64],
 ) -> bool {
-    let mut row = 0usize;
-    while row < corpus_len {
-        let base = row * num_params;
-        let mut p = 0usize;
-        while p < num_params {
-            eval_env[p] = corpus[base + p];
-            p += 1;
+    if cand_outs.len() != corpus_len {
+        return false;
+    }
+    let mut remaining = corpus;
+    for &candidate in cand_outs {
+        let Some((row, rest)) = remaining.split_at_checked(num_params) else { return false };
+        let Some((result, args)) = eval_env.split_last_mut() else { return false };
+        if args.len() != row.len() {
+            return false;
         }
-        eval_env[num_params] = cand_outs[row];
+        args.copy_from_slice(row);
+        *result = candidate;
         if !eval_b.eval_pred(ens_pred, eval_env, &[]) {
             return false;
         }
-        row += 1;
+        remaining = rest;
     }
-    true
+    remaining.is_empty()
 }
 
 fn corpus_contains(corpus: &[u64], num_params: usize, corpus_len: usize, tuple: &[u64]) -> bool {
-    let mut row = 0usize;
-    while row < corpus_len {
-        let base = row * num_params;
-        if &corpus[base..base + num_params] == tuple {
-            return true;
-        }
-        row += 1;
+    if num_params == 0 {
+        return corpus_len != 0 && tuple.is_empty();
     }
-    false
+    corpus.chunks_exact(num_params).any(|row| row == tuple)
 }
 
 fn seed_initial_corpus<'a>(
@@ -1749,15 +1742,12 @@ fn seed_initial_corpus<'a>(
         if corpus_len >= max_seeds {
             break;
         }
-        let mut p = 0usize;
-        while p < num_params {
-            let mask = width_mask(params[p].1);
-            let val = pat[p % 4] & mask;
-            eval_env[p] = val;
-            p += 1;
+        let Some((result, args)) = eval_env.split_last_mut() else { break };
+        *result = 0;
+        for ((arg, &(_, width)), &value) in args.iter_mut().zip(params).zip(pat.iter().cycle()) {
+            *arg = value & width_mask(width);
         }
-        eval_env[num_params] = 0;
-        let row = &eval_env[..num_params];
+        let Some((_, row)) = eval_env.split_last() else { break };
         if eval_b.eval_pred(req_pred, eval_env, &[])
             && !corpus_contains(corpus.0.as_slice(), num_params, corpus_len, row)
         {
@@ -1818,9 +1808,12 @@ fn test_and_maybe_store<'a>(
     pruned: &mut u32,
     alloc: Alloc<'a>,
 ) -> Option<SynthProgram<'a>> {
-    *checked = checked.saturating_add(1);
+    *checked = checked.checked_add(1)?;
     with alloc = alloc {
         eval_expr_across_corpus(expr, width, corpus, num_params, corpus_len, pool, scratch_outs);
+    }
+    if scratch_outs.len() != corpus_len {
+        return None;
     }
     if passes_corpus(
         eval_b,
@@ -1837,7 +1830,10 @@ fn test_and_maybe_store<'a>(
         return Some(program);
     }
     *pruned = pruned.saturating_add(1);
-    if store_in_pool {
+    // Each insertion costs one candidate. At MAX no later candidate can
+    // consume this entry. This keeps both one-based bucket IDs and the
+    // remapped program root (at most the pool length) strictly below MAX.
+    if store_in_pool && *checked < u32::MAX {
         let inserted = pool.try_insert(expr, scratch_outs.as_slice(), alloc);
         if !inserted {
             *pruned = pruned.saturating_add(1);
@@ -2030,7 +2026,7 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
     let params = spec.params();
     let out_width = spec.out_width();
 
-    if out_width == 0 || out_width > 64 {
+    if out_width == 0 || out_width > 64 || params.len() >= idx(u32::MAX) {
         return SynthVerdict::NotFound { candidates_checked: 0, cegis_rounds: 0 };
     }
     for &(_, w) in params {
@@ -2047,6 +2043,11 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
     let eval_res_id = eval_b.add_bv_var("__result", out_width);
     let eval_req = spec.requires(&mut eval_b, eval_param_ids.0.as_slice());
     let eval_ens = spec.ensures(&mut eval_b, eval_param_ids.0.as_slice(), eval_res_id);
+    eval_b.add_assume(eval_req);
+    eval_b.set_goal(eval_ens);
+    if validate_builder(&eval_b, |_| ()).is_err() {
+        return SynthVerdict::NotFound { candidates_checked: 0, cegis_rounds: 0 };
+    }
 
     let mut eval_storage = with alloc = alloc {
         guard(Vec::from_elem(0u64, num_params + 1), alloc)
@@ -2097,8 +2098,8 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
         match prove_bv(&verify_b, opts.bv_opts, alloc) {
             BvVerdict::Proved(cert) => {
                 let mut rust_source = guard(String::new(), alloc);
-                if let Err(err) = program.format_rust(param_names.0.as_slice(), &mut rust_source) {
-                    unreachable!("formatting `{spec_name}` into an owned string failed: {err}");
+                if program.format_rust(param_names.0.as_slice(), &mut rust_source).is_err() {
+                    return SynthVerdict::NotFound { candidates_checked: total_checked, cegis_rounds };
                 }
                 let spec_desc =
                     format_scratch(alloc, format_args!("cegis_spec:{spec_name}:u{out_width}"));
@@ -2197,8 +2198,7 @@ impl SynthSpec for MaxU8Spec {
     }
 
     fn ensures(&self, b: &mut BvBuilder<'_>, params: &[BvId], result: BvId) -> PredId {
-        let x = params[0];
-        let y = params[1];
+        let &[x, y, ..] = params else { return b.invalid_pred() };
         let ge_x = b.cmp(BvCmp::Uge, result, x);
         let ge_y = b.cmp(BvCmp::Uge, result, y);
         let eq_x = b.cmp(BvCmp::Eq, result, x);
@@ -2233,7 +2233,7 @@ impl SynthSpec for DoubleU16Spec {
     }
 
     fn ensures(&self, b: &mut BvBuilder<'_>, params: &[BvId], result: BvId) -> PredId {
-        let x = params[0];
+        let &[x, ..] = params else { return b.invalid_pred() };
         let sum = b.bv_bin(BvBinOp::Add, x, x);
         b.cmp(BvCmp::Eq, result, sum)
     }
@@ -2264,8 +2264,7 @@ impl SynthSpec for XorSwapCancelU16Spec {
     }
 
     fn ensures(&self, b: &mut BvBuilder<'_>, params: &[BvId], result: BvId) -> PredId {
-        let x = params[0];
-        let y = params[1];
+        let &[x, y, ..] = params else { return b.invalid_pred() };
         let cancelled = b.bv_bin(BvBinOp::BitXor, result, y);
         b.cmp(BvCmp::Eq, cancelled, x)
     }
@@ -2288,6 +2287,30 @@ pub fn run_builtin_cegis_demos<'a>() -> Guarded<'a, Vec<SynthVerdict<'a>>> using
 // ============================================================================
 
 const MAX_CIC_LOWER_DEPTH: u32 = 256;
+
+// A depth limit alone still permits exponential expansion of shared operands during
+// type inference. Charge every edge once before starting the trial lowering.
+fn fits_cic_budget(f: &CicFn<'_>, id: CicExprId, depth: u32, fuel: &mut u32) -> bool {
+    if depth > MAX_CIC_LOWER_DEPTH || *fuel == 0 {
+        return false;
+    }
+    *fuel -= 1;
+    let Some(expr) = f.expr(id) else { return false };
+    match expr {
+        CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::IntLit(_)
+        | CicExpr::UintLit(_) | CicExpr::Trap | CicExpr::Ub => true,
+        CicExpr::UnOp { arg, .. } => fits_cic_budget(f, arg, depth + 1, fuel),
+        CicExpr::BinOp { lhs, rhs, .. } => {
+            fits_cic_budget(f, lhs, depth + 1, fuel)
+                && fits_cic_budget(f, rhs, depth + 1, fuel)
+        }
+        CicExpr::Select { cond, then_val, else_val } => {
+            fits_cic_budget(f, cond, depth + 1, fuel)
+                && fits_cic_budget(f, then_val, depth + 1, fuel)
+                && fits_cic_budget(f, else_val, depth + 1, fuel)
+        }
+    }
+}
 
 #[inline]
 const fn low_u64_of_i128(val: i128) -> u64 {
@@ -2646,6 +2669,17 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
             )));
         }
 
+        let mut fuel = 65_536;
+        for clauses in [spec_fn.requires.as_slice(), spec_fn.ensures.as_slice()] {
+            for &id in clauses {
+                if !fits_cic_budget(spec_fn, id, 0, &mut fuel) {
+                    return Err(format_scratch(alloc, format_args!(
+                        "dynamic cegis `{}` invalid or oversized contract expression {id:?}",
+                        spec_fn.name.as_str()
+                    )));
+                }
+            }
+        }
         let mut params = guard(Vec::with_capacity(spec_fn.params.len()), alloc);
         for param in spec_fn.params.as_slice() {
             let Some(w) = param.ty.bit_width() else {
@@ -2666,42 +2700,20 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
             params.0.push((param.name, w));
         }
 
-        // Trial-lower every `requires` and `ensures` clause once so `SynthSpec` lowering is
-        // guaranteed total (Rule 3: no silent fallback; Rule 74: verify once).
+        // Check the actual conjunctions too. Individual clauses can fit even
+        // when composing them exceeds the builder's depth or ID budget.
+        let spec = Self { spec_fn, params, out_width };
         let mut trial_b = BvBuilder::new_in(alloc);
-        let trial_params = add_named_vars(&mut trial_b, "", params.0.as_slice(), alloc);
+        let trial_params = add_named_vars(&mut trial_b, "", spec.params(), alloc);
         let trial_res = trial_b.add_bv_var("__result", out_width);
-        for &req_id in spec_fn.requires.as_slice() {
-            if lower_cic_pred(spec_fn, req_id, &mut trial_b, trial_params.0.as_slice(), None, 0)
-                .is_none()
-            {
-                return Err(format_scratch(alloc, format_args!(
-                    "dynamic cegis `{}` could not lower `requires` expr {:?}",
-                    spec_fn.name.as_str(),
-                    req_id
-                )));
-            }
-        }
-        for &ens_id in spec_fn.ensures.as_slice() {
-            if lower_cic_pred(
-                spec_fn,
-                ens_id,
-                &mut trial_b,
-                trial_params.0.as_slice(),
-                Some(trial_res),
-                0,
-            )
-            .is_none()
-            {
-                return Err(format_scratch(alloc, format_args!(
-                    "dynamic cegis `{}` could not lower `ensures` expr {:?}",
-                    spec_fn.name.as_str(),
-                    ens_id
-                )));
-            }
-        }
-
-        Ok(Self { spec_fn, params, out_width })
+        let req = spec.requires(&mut trial_b, trial_params.0.as_slice());
+        let ens = spec.ensures(&mut trial_b, trial_params.0.as_slice(), trial_res);
+        trial_b.add_assume(req);
+        trial_b.set_goal(ens);
+        validate_builder(&trial_b, |why| format_scratch(alloc, format_args!(
+            "dynamic cegis `{}` could not lower contract: {why}", spec_fn.name.as_str()
+        )))?;
+        Ok(spec)
     }
 }
 
@@ -2719,35 +2731,33 @@ impl<'f, 's, 'a> SynthSpec for DynamicBvSpec<'f, 's, 'a> {
     }
 
     fn requires(&self, b: &mut BvBuilder<'_>, params: &[BvId]) -> PredId {
-        let reqs = self.spec_fn.requires.as_slice();
-        if reqs.is_empty() {
+        let Some((&first, rest)) = self.spec_fn.requires.as_slice().split_first() else {
             return b.pred_const(true);
-        }
-        let mut acc = lower_cic_pred(self.spec_fn, reqs[0], b, params, None, 0)
-            .unwrap_or_else(|| b.pred_const(false));
-        let mut i = 1usize;
-        while i < reqs.len() {
-            let next = lower_cic_pred(self.spec_fn, reqs[i], b, params, None, 0)
-                .unwrap_or_else(|| b.pred_const(false));
+        };
+        let Some(mut acc) = lower_cic_pred(self.spec_fn, first, b, params, None, 0) else {
+            return b.invalid_pred();
+        };
+        for &clause in rest {
+            let Some(next) = lower_cic_pred(self.spec_fn, clause, b, params, None, 0) else {
+                return b.invalid_pred();
+            };
             acc = b.pred_and(acc, next);
-            i += 1;
         }
         acc
     }
 
     fn ensures(&self, b: &mut BvBuilder<'_>, params: &[BvId], result: BvId) -> PredId {
-        let enss = self.spec_fn.ensures.as_slice();
-        if enss.is_empty() {
+        let Some((&first, rest)) = self.spec_fn.ensures.as_slice().split_first() else {
             return b.pred_const(false);
-        }
-        let mut acc = lower_cic_pred(self.spec_fn, enss[0], b, params, Some(result), 0)
-            .unwrap_or_else(|| b.pred_const(false));
-        let mut i = 1usize;
-        while i < enss.len() {
-            let next = lower_cic_pred(self.spec_fn, enss[i], b, params, Some(result), 0)
-                .unwrap_or_else(|| b.pred_const(false));
+        };
+        let Some(mut acc) = lower_cic_pred(self.spec_fn, first, b, params, Some(result), 0) else {
+            return b.invalid_pred();
+        };
+        for &clause in rest {
+            let Some(next) = lower_cic_pred(self.spec_fn, clause, b, params, Some(result), 0) else {
+                return b.invalid_pred();
+            };
             acc = b.pred_and(acc, next);
-            i += 1;
         }
         acc
     }

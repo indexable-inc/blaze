@@ -181,9 +181,9 @@ impl VerifyingKey {
         signature: &[u8; 64],
         plant: impl Planted<Plant>,
     ) -> Result<(), Refused> {
-        let (r_bytes, s_bytes) = signature.split_at(32);
-        let r_bytes: &[u8; 32] = r_bytes.try_into().expect("a signature's first half is 32 bytes");
-        let s_bytes: &[u8; 32] = s_bytes.try_into().expect("a signature's second half is 32 bytes");
+        let ([r_bytes, s_bytes], []) = signature.as_chunks::<32>() else {
+            return Err(Refused::Mismatch);
+        };
         if !scalar::is_canonical_planted(s_bytes, plant) && !plant.has(Plant::SRangeUnchecked) {
             return Err(Refused::SNotBelowOrder);
         }
@@ -237,9 +237,9 @@ pub(crate) fn same_point(computed: &Point, r: &Point, plant: impl Planted<Plant>
 /// A bug a control plants, to show the tests catch it (D165, rule 78): taken through the
 /// `Planted<Plant>` seam, which shipped code fills with [`NoPlant`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "shipped code passes NoPlant; only the controls make a plant"))]
 pub(crate) enum Plant {
     /// The code as it is.
+    #[cfg(test)]
     None,
     /// Step 4 skipped: S at or above L taken.
     SRangeUnchecked,

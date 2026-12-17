@@ -2757,8 +2757,9 @@ fn install_word<'a>(
         check_def(env, thm_word_lt_irrefl, &[], ty, pf, true)?;
     }
 
-    let (thm_word_eq_symm, thm_word_rem_zero_mul_div) =
-        install_word_div_theorems(env, logic, bools, nats, word_c, word0, word_eq_c, word_mul_c, word_div_c, word_rem_c)?;
+    let (thm_word_eq_symm, thm_word_rem_zero_mul_div) = install_word_div_theorems(
+        env, logic, bools, nats, word_c, word0, [word_eq_c, word_mul_c, word_div_c, word_rem_c],
+    )?;
 
     Ok(WordDecls {
         ty_word,
@@ -3562,7 +3563,6 @@ fn install_word_rem_zero_mul_div<'a>(
 /// Constructive, zero-axiom Euclidean division & `Word.eq` symmetry theorems:
 /// - `Word.eq_symm : ∀ a b, Word.eq a b = true → Word.eq b a = true`
 /// - `Word.rem_zero_mul_div : ∀ a b, Word.eq (Word.rem a b) 0 = true → Word.eq (Word.mul (Word.div a b) b) a = true`
-#[expect(clippy::too_many_arguments, reason = "explicit CIC prelude decl handles passed from install_word")]
 fn install_word_div_theorems<'a>(
     env: &mut KernelEnv<'a>,
     logic: &CoreLogic,
@@ -3570,11 +3570,9 @@ fn install_word_div_theorems<'a>(
     nats: &NatDecls,
     word_c: ExprId,
     word0: ExprId,
-    word_eq_c: ExprId,
-    word_mul_c: ExprId,
-    word_div_c: ExprId,
-    word_rem_c: ExprId,
+    word_ops: [ExprId; 4],
 ) -> Result<(NameId, NameId), KernelError> {
+    let [word_eq_c, word_mul_c, word_div_c, word_rem_c] = word_ops;
     let zero_lvl = env.level_zero();
     let one_lvl = env.mk_level_nat(1);
     let ctx = WordDivCtx {

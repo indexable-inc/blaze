@@ -115,7 +115,7 @@ impl Isa {
     /// Every CPU that uses this value or its copies must support AVX2 and its
     /// prerequisites (including AVX and SSE4.2), with OS support for XMM/YMM state.
     #[cfg(target_arch = "x86_64")]
-    #[allow(unsafe_code, reason = "a constructor whose contract is the CPU's AVX2")]
+    #[expect(unsafe_code, reason = "a constructor whose contract is the CPU's AVX2")]
     pub const unsafe fn avx2_unchecked() -> Isa {
         Isa { kind: IsaKind::Avx2 }
     }
@@ -128,7 +128,7 @@ impl Isa {
     /// prerequisites (including AVX2, FMA and F16C), with OS support for XMM,
     /// YMM, ZMM and opmask state.
     #[cfg(target_arch = "x86_64")]
-    #[allow(unsafe_code, reason = "a constructor whose contract is the CPU's AVX-512F")]
+    #[expect(unsafe_code, reason = "a constructor whose contract is the CPU's AVX-512F")]
     pub const unsafe fn avx512_unchecked() -> Isa {
         Isa { kind: IsaKind::Avx512 }
     }

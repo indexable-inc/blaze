@@ -113,6 +113,11 @@ pub enum ParamFactKind {
 
 /// Verify a [`CicFn`] theorem or `requires`/`ensures` contract inside `KernelEnv`.
 pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> ProveVerdict<'a> {
+    if !func.has_id_space() {
+        return ProveVerdict::Refused {
+            reason: format_scratch(alloc, format_args!("CIC parameter or expression IDs exhausted")),
+        };
+    }
     // 1. Vacuity control (before spending proof fuel).
     if opts.check_vacuity && !(with alloc = alloc { check_vacuity(func, opts.falsify_samples, opts.seed) }) {
         return ProveVerdict::Vacuous {
@@ -259,7 +264,12 @@ pub fn prove_refinement<'a>(
     };
 
     // Build parameter FVars.
-    let params = lower_params(&mut env, &prelude, before);
+    let params = match lower_params(&mut env, &prelude, before) {
+        Ok(params) => params,
+        Err(e) => return ProveVerdict::Refused {
+            reason: format_scratch(alloc, format_args!("failed to bind refinement parameters: {e}")),
+        },
+    };
     let fvar_exprs = params.exprs();
 
     let val_ty = lower_ty_to_cic(&mut env, &prelude, before.ret_ty);
@@ -480,7 +490,12 @@ pub fn prove_param_refinement<'a>(
         }
     };
 
-    let params = lower_params(&mut env, &prelude, func);
+    let params = match lower_params(&mut env, &prelude, func) {
+        Ok(params) => params,
+        Err(e) => return ProveVerdict::Refused {
+            reason: format_scratch(alloc, format_args!("failed to bind predicate parameters: {e}")),
+        },
+    };
     let target_fv = params.exprs()[idx(param_idx)];
     let (_, target_ty) = params.binders()[idx(param_idx)];
     let conclusion = match build_param_pred_prop(&mut env, &prelude, target_fv, target_ty, kind) {
@@ -928,15 +943,15 @@ fn normalize_with_proof<'a>(
         let mut rebuilt = head;
 
         for i in 0..cur_args.len() {
-            let arg_i = cur_args[i];
+            let (&arg_i, rest) = cur_args.as_slice().get(i..)?.split_first()?;
             let (norm_i, pf_i) = normalize_with_proof(env, prelude, arg_i, budget, depth + 1)?;
             if norm_i != arg_i && !env.is_def_eq(arg_i, norm_i).unwrap_or(false) {
                 let arg_ty = env.infer_type(arg_i).ok()?;
                 // Build function `fun x : arg_ty => head cur_args[..i] x cur_args[i+1..]`
-                let (x_id, x_fv) = env.mk_fresh_fvar(arg_ty);
+                let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(arg_ty) else { return None };
                 let mut app = rebuilt;
                 app = env.mk_app(app, x_fv);
-                for &rest_arg in &cur_args.as_slice()[i + 1..] {
+                for &rest_arg in rest {
                     app = env.mk_app(app, rest_arg);
                 }
                 let abs = env.abstract_fvar(app, x_id).ok()?;
@@ -945,20 +960,20 @@ fn normalize_with_proof<'a>(
 
                 let mut next_expr = rebuilt;
                 next_expr = env.mk_app(next_expr, norm_i);
-                for &rest_arg in &cur_args.as_slice()[i + 1..] {
+                for &rest_arg in rest {
                     next_expr = env.mk_app(next_expr, rest_arg);
                 }
                 cur_pf = cic_eq_trans(env, prelude, orig_ty, expr, cur, next_expr, cur_pf, step_pf)
                     .ok()?;
                 cur = next_expr;
-                cur_args[i] = norm_i;
+                *cur_args.as_mut_slice().get_mut(i)? = norm_i;
                 budget.steps = budget.steps.saturating_add(1);
             } else if norm_i != arg_i {
                 // Definitionally equal argument change: rebuild `cur` with no extra proof step.
-                cur_args[i] = norm_i;
+                *cur_args.as_mut_slice().get_mut(i)? = norm_i;
                 cur = env.mk_apps(head, cur_args.as_slice());
             }
-            rebuilt = env.mk_app(rebuilt, cur_args[i]);
+            rebuilt = env.mk_app(rebuilt, norm_i);
         }
     }
 
@@ -1015,35 +1030,29 @@ fn try_single_root_rewrite<'a>(
     let w_1 = cic_word_lit(env, prelude, 1);
 
     // Unary rewrites
-    if args.len() == 1 {
-        let a = args[0];
+    if let &[a] = args {
         let (ah, aargs) = env.unpack_app_spine(a);
-        let aargs = aargs.0.as_slice();
+        let &[inner] = aargs.0.as_slice() else { return None };
         if name == prelude.bool_not
-            && aargs.len() == 1
             && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.bool_not)
         {
-            return apply_eq_lemma(env, prelude, cur, prelude.thm_bool_not_not, &[aargs[0]]);
+            return apply_eq_lemma(env, prelude, cur, prelude.thm_bool_not_not, &[inner]);
         }
         if name == prelude.word_neg
-            && aargs.len() == 1
             && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_neg)
         {
-            return apply_eq_lemma(env, prelude, cur, prelude.thm_word_neg_neg, &[aargs[0]]);
+            return apply_eq_lemma(env, prelude, cur, prelude.thm_word_neg_neg, &[inner]);
         }
         if name == prelude.word_not
-            && aargs.len() == 1
             && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_not)
         {
-            return apply_eq_lemma(env, prelude, cur, prelude.thm_word_not_not, &[aargs[0]]);
+            return apply_eq_lemma(env, prelude, cur, prelude.thm_word_not_not, &[inner]);
         }
         return None;
     }
 
     // Binary rewrites
-    if args.len() == 2 {
-        let a = args[0];
-        let b = args[1];
+    if let &[a, b] = args {
 
         // Bool binary rules
         if name == prelude.bool_and {
@@ -1105,15 +1114,15 @@ fn try_single_root_rewrite<'a>(
             }
             let (ah, aargs) = env.unpack_app_spine(a);
             let aargs = aargs.0.as_slice();
-            if aargs.len() == 2
-                && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.nat_add)
+            if let (&[x, y], true) = (aargs,
+                matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.nat_add))
             {
                 return apply_eq_lemma(
                     env,
                     prelude,
                     cur,
                     prelude.thm_nat_add_assoc,
-                    &[aargs[0], aargs[1], b],
+                    &[x, y, b],
                 );
             }
             if cmp_expr(env, a, b, 0) == Ordering::Greater {
@@ -1147,15 +1156,15 @@ fn try_single_root_rewrite<'a>(
             }
             let (ah, aargs) = env.unpack_app_spine(a);
             let aargs = aargs.0.as_slice();
-            if aargs.len() == 2
-                && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_add)
+            if let (&[x, y], true) = (aargs,
+                matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_add))
             {
                 return apply_eq_lemma(
                     env,
                     prelude,
                     cur,
                     prelude.thm_word_add_assoc,
-                    &[aargs[0], aargs[1], b],
+                    &[x, y, b],
                 );
             }
             if cmp_expr(env, a, b, 0) == Ordering::Greater {
@@ -1212,10 +1221,7 @@ fn try_single_root_rewrite<'a>(
     }
 
     // Ternary rewrites (`word_select`)
-    if args.len() == 3 && name == prelude.word_select {
-        let c = args[0];
-        let t = args[1];
-        let e = args[2];
+    if let (&[c, t, e], true) = (args, name == prelude.word_select) {
         if env.is_def_eq(c, b_true).unwrap_or(false) {
             return apply_eq_lemma(env, prelude, cur, prelude.thm_word_select_true, &[t, e]);
         }
@@ -1294,7 +1300,7 @@ fn try_prove_refinement_direct<'a>(
                 .ok()?;
 
                 // Lift `Eq v_after v_before` through `Outcome.ok` and transport `refines_refl`.
-                let (x_id, x_fv) = env.mk_fresh_fvar(actual_v_ty);
+                let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(actual_v_ty) else { return None };
                 let ok_x = cic_outcome_ok(env, prelude, val_ty, x_fv).ok()?;
                 let ok_x_abs = env.abstract_fvar(ok_x, x_id).ok()?;
                 let ok_fn = env.mk_lam(actual_v_ty, ok_x_abs);
@@ -1313,7 +1319,7 @@ fn try_prove_refinement_direct<'a>(
                 let out_ty = env.infer_type(before_out).ok()?;
                 let eq_before_after =
                     cic_eq_symm(env, prelude, out_ty, after_out, before_out, eq_out).ok()?;
-                let (o_id, o_fv) = env.mk_fresh_fvar(out_ty);
+                let Ok((o_id, o_fv)) = env.try_mk_fresh_fvar(out_ty) else { return None };
                 let ref_o_before =
                     cic_outcome_refines(env, prelude, val_ty, o_fv, before_out).ok()?;
                 let motive_abs = env.abstract_fvar(ref_o_before, o_id).ok()?;
@@ -1338,7 +1344,7 @@ fn try_prove_refinement_direct<'a>(
     // Wrap unused precondition lambdas `fun (_ : req_p) => ...`.
     let mut pf = body_pf;
     for &req_p in req_props.iter().rev() {
-        let (h_id, _) = env.mk_fresh_fvar(req_p);
+        let Ok((h_id, _)) = env.try_mk_fresh_fvar(req_p) else { return None };
         let abs = env.abstract_fvar(pf, h_id).ok()?;
         pf = env.mk_lam(req_p, abs);
     }
@@ -1425,7 +1431,7 @@ fn prove_open_goal<'a>(
 
     // 1. Introduce `ForallE` binders (`∀ x : A, B` or `P → Q`).
     if let Expr::ForallE { binder_ty, body } = env.expr(goal_w) {
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
+        let Ok((fv_id, fv)) = env.try_mk_fresh_fvar(binder_ty) else { return None };
         let body_inst = env.instantiate(body, fv).ok()?;
         let mark = hyps.len();
         hyps.push(LocalHyp { fvar_id: Some(fv_id), expr: fv, ty: binder_ty });
@@ -1458,11 +1464,9 @@ fn prove_open_goal<'a>(
             let lw = env.whnf(lhs).unwrap_or(lhs);
             let (lh, largs) = env.unpack_app_spine(lw);
             let largs = largs.0.as_slice();
-            if largs.len() == 2
-                && matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.bool_and)
+            if let (&[a, b], true) = (largs,
+                matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.bool_and))
             {
-                let a = largs[0];
-                let b = largs[1];
                 let ga = cic_eq(env, prelude, bool_ty, a, b_true).ok()?;
                 let gb = cic_eq(env, prelude, bool_ty, b, b_true).ok()?;
                 if let (Some(pa), Some(pb)) = (
@@ -1472,7 +1476,7 @@ fn prove_open_goal<'a>(
                     // Build `Eq Bool (bool_and a b) true` from `pa : a = true` and `pb : b = true`:
                     // `congr_arg (fun x => bool_and x b) pa : bool_and a b = bool_and true b (≡ b)`
                     // chained with `pb : b = true`!
-                    let (x_id, x_fv) = env.mk_fresh_fvar(bool_ty);
+                    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(bool_ty) else { return None };
                     let and_x_b = prelude.mk_app2(env, prelude.bool_and, x_fv, b);
                     let f_abs = env.abstract_fvar(and_x_b, x_id).ok()?;
                     let f_lam = env.mk_lam(bool_ty, f_abs);
@@ -1615,9 +1619,8 @@ fn try_close_euclidean_div<'a>(
     }
 
     let (lh, largs) = env.unpack_app_spine(lhs);
-    let largs = largs.0.as_slice();
-    if largs.len() != 2
-        || !matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.word_eq)
+    let &[left, right] = largs.0.as_slice() else { return None };
+    if !matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.word_eq)
     {
         return None;
     }
@@ -1625,27 +1628,25 @@ fn try_close_euclidean_div<'a>(
     // Match either `(Word.mul (Word.div a b) b, a)` or `(a, Word.mul (Word.div a b) b)`.
     let mut match_mul_div = |mul_side: ExprId, a_side: ExprId| -> Option<(ExprId, ExprId)> {
         let (mh, margs) = env.unpack_app_spine(mul_side);
-        let margs = margs.0.as_slice();
-        if margs.len() != 2
-            || !matches!(env.expr(mh), Expr::Const { name, .. } if name == prelude.word_mul)
+        let &[div, factor] = margs.0.as_slice() else { return None };
+        if !matches!(env.expr(mh), Expr::Const { name, .. } if name == prelude.word_mul)
         {
             return None;
         }
-        let (dh, dargs) = env.unpack_app_spine(margs[0]);
-        let dargs = dargs.0.as_slice();
-        if dargs.len() == 2
-            && matches!(env.expr(dh), Expr::Const { name, .. } if name == prelude.word_div)
-            && env.is_def_eq(dargs[0], a_side).unwrap_or(false)
-            && env.is_def_eq(dargs[1], margs[1]).unwrap_or(false)
+        let (dh, dargs) = env.unpack_app_spine(div);
+        let &[num, den] = dargs.0.as_slice() else { return None };
+        if matches!(env.expr(dh), Expr::Const { name, .. } if name == prelude.word_div)
+            && env.is_def_eq(num, a_side).unwrap_or(false)
+            && env.is_def_eq(den, factor).unwrap_or(false)
         {
-            return Some((a_side, margs[1]));
+            return Some((a_side, factor));
         }
         None
     };
 
-    let (a, b, swapped) = if let Some((a, b)) = match_mul_div(largs[0], largs[1]) {
+    let (a, b, swapped) = if let Some((a, b)) = match_mul_div(left, right) {
         (a, b, false)
-    } else if let Some((a, b)) = match_mul_div(largs[1], largs[0]) {
+    } else if let Some((a, b)) = match_mul_div(right, left) {
         (a, b, true)
     } else {
         return None;
@@ -1662,9 +1663,8 @@ fn try_close_euclidean_div<'a>(
             continue;
         }
         let (hh, hargs) = env.unpack_app_spine(h_lhs);
-        let hargs = hargs.0.as_slice();
-        if hargs.len() != 2
-            || !matches!(env.expr(hh), Expr::Const { name, .. } if name == prelude.word_eq)
+        let &[lhs_arg, rhs_arg] = hargs.0.as_slice() else { continue };
+        if !matches!(env.expr(hh), Expr::Const { name, .. } if name == prelude.word_eq)
         {
             continue;
         }
@@ -1674,18 +1674,17 @@ fn try_close_euclidean_div<'a>(
                 return false;
             }
             let (rh, rargs) = env.unpack_app_spine(rem_side);
-            let rargs = rargs.0.as_slice();
-            rargs.len() == 2
-                && matches!(env.expr(rh), Expr::Const { name, .. } if name == prelude.word_rem)
-                && env.is_def_eq(rargs[0], a).unwrap_or(false)
-                && env.is_def_eq(rargs[1], b).unwrap_or(false)
+            let &[num, den] = rargs.0.as_slice() else { return false };
+            matches!(env.expr(rh), Expr::Const { name, .. } if name == prelude.word_rem)
+                && env.is_def_eq(num, a).unwrap_or(false)
+                && env.is_def_eq(den, b).unwrap_or(false)
         };
 
-        let h_rem_pf = if match_rem(hargs[0], hargs[1]) {
+        let h_rem_pf = if match_rem(lhs_arg, rhs_arg) {
             h.expr
-        } else if match_rem(hargs[1], hargs[0]) {
+        } else if match_rem(rhs_arg, lhs_arg) {
             let sym_c = env.mk_const(prelude.thm_word_eq_symm, &[]);
-            env.mk_apps(sym_c, &[hargs[0], hargs[1], h.expr])
+            env.mk_apps(sym_c, &[lhs_arg, rhs_arg, h.expr])
         } else {
             continue;
         };
@@ -1823,7 +1822,7 @@ fn try_unpack_word_var<'a>(
     let motive = env.mk_lam(word_ty, abs_goal);
 
     // Build `minor : ∀ (n : Nat), motive (Word.mk n)`
-    let (n_id, n_fv) = env.mk_fresh_fvar(nat_ty);
+    let Ok((n_id, n_fv)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
     let mk_c = env.mk_const(prelude.word_mk, &[]);
     let w_n = env.mk_app(mk_c, n_fv);
     let sub_goal = env.instantiate(abs_goal, w_n).ok()?;
@@ -1931,7 +1930,7 @@ fn peel_nat_proof<'a>(
     if peel_k == 0 {
         // Tail case: `∀ m : Nat, body_abs[0 := m]` — prove directly (usually `ex falso` from
         // `blt (succ^K m) K = false = true`, or `rfl` for lower-bound conclusions like `NonZero`!).
-        let (m_id, m_fv) = env.mk_fresh_fvar(nat_ty);
+        let Ok((m_id, m_fv)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
         let inst = env.instantiate(body_abs, m_fv).ok()?;
         let mark = base_hyps.len();
         base_hyps.push(LocalHyp { fvar_id: None, expr: m_fv, ty: nat_ty });
@@ -1955,7 +1954,7 @@ fn peel_nat_proof<'a>(
     let pf_zero = prove_open_goal(env, prelude, base_hyps, g_zero, budget, depth + 1, bool_splits)?;
 
     // Shifted successor body: `body_succ(m) := body_abs[0 := Nat.succ m]`
-    let (m_id, m_fv) = env.mk_fresh_fvar(nat_ty);
+    let Ok((m_id, m_fv)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
     let succ_m = env.mk_app(succ_c, m_fv);
     let body_succ_open = env.instantiate(body_abs, succ_m).ok()?;
     let body_succ_abs = env.abstract_fvar(body_succ_open, m_id).ok()?;
@@ -1975,9 +1974,9 @@ fn peel_nat_proof<'a>(
 
     // Build `succ_minor : ∀ (m : Nat) (_ih : motive m), motive (Nat.succ m) := fun m _ => tail_fn m`
     let motive = env.mk_lam(nat_ty, body_abs);
-    let (k_id, k_fv) = env.mk_fresh_fvar(nat_ty);
+    let Ok((k_id, k_fv)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
     let ih_ty = env.instantiate(body_abs, k_fv).ok()?;
-    let (ih_id, _) = env.mk_fresh_fvar(ih_ty);
+    let Ok((ih_id, _)) = env.try_mk_fresh_fvar(ih_ty) else { return None };
     let tail_k = env.mk_app(tail_fn, k_fv);
     let inner_abs = env.abstract_fvar(tail_k, ih_id).ok()?;
     let inner_lam = env.mk_lam(ih_ty, inner_abs);
@@ -2009,9 +2008,9 @@ fn try_nat_structural_induction<'a>(
     let g_zero = env.instantiate(body_abs, zero_c).ok()?;
     let pf_zero = prove_open_goal(env, prelude, base_hyps, g_zero, budget, depth + 1, bool_splits)?;
 
-    let (k_id, k_fv) = env.mk_fresh_fvar(nat_ty);
+    let Ok((k_id, k_fv)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
     let ih_ty = env.instantiate(body_abs, k_fv).ok()?;
-    let (ih_id, ih_fv) = env.mk_fresh_fvar(ih_ty);
+    let Ok((ih_id, ih_fv)) = env.try_mk_fresh_fvar(ih_ty) else { return None };
     let succ_k = env.mk_app(succ_c, k_fv);
     let g_succ = env.instantiate(body_abs, succ_k).ok()?;
 

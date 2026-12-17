@@ -310,6 +310,13 @@ fn truncated_and_flipped_bytes_never_panic() {
         assert!(View::read(&b.0[..n]).is_err(), "a prefix of {n} of {} bytes read as a derivation", b.0.len());
     }
     assert!(matches!(View::read(&[]), Err(FormatError::Short { have: 0 })));
+    let view = View::read(&b.0).expect("valid chain");
+    for id in [StepId(view.rows()), StepId(u32::MAX)] {
+        assert_eq!(view.goal(id).len(), 0);
+        assert_eq!(view.nested_len(id), 0);
+        assert_eq!(view.nested(id).next(), None);
+        assert!(matches!(view.step(id), crate::Step::Coinductive { target: StepId(u32::MAX) }));
+    }
     // Every byte flipped: a format error, a refusal or (a flip the check cannot see, as in a
     // reserved bit of a def key it then finds missing) a check result; never a panic.
     let mut m = b;

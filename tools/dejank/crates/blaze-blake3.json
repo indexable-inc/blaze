@@ -13,18 +13,30 @@
       "files": [
         "crates/blaze-blake3/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P1",
+      "summary": "Replace all bare #[allow(unsafe_code)] with target-gated #[expect(unsafe_code)] and remove redundant CPUID unsafe block",
+      "mechanism": "Replaced #[allow(unsafe_code)] across cpu.rs, engine.rs, and lib.rs with justified, cfg-matched #[expect(unsafe_code, reason = ...)]; removed redundant unsafe block and #[allow(unused_unsafe)] around safe __cpuid/__cpuid_count in cpu.rs; tightened internal chunk splitting in lib.rs while preserving all #3912 fail-closed chunk/subtree/XOF/batch/padding guards and #4020 conditional #![forbid(unsafe_code)]; verified all 8 files clean of Stage-0 traps and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-blake3/src/cpu.rs",
+        "crates/blaze-blake3/src/engine.rs",
+        "crates/blaze-blake3/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![deny(unsafe_code)] BLAKE3 primitive crate owning its counters, chaining values, stack, and XOF state; clean after H46 (#3912) and H78 (#3936)."
+    "notes": "Self-contained #![no_std] #![deny(unsafe_code)] (with conditional #![forbid(unsafe_code)]) BLAKE3 primitive crate owning its counters, chaining values, stack, and XOF state; clean after H46 (#3912), H78 (#3936), H143 (#4020), and H187."
   },
   "conclusions": [
     "Streaming chunk/subtree/XOF counter bounds and Drop zeroization of keyed state and output readers are enforced by construction (#3912).",
     "Cross-crate crypto seam verified (#3936): exposes canonical 32-byte digests (64-byte block / 1024-byte chunk) via hash and streaming Hasher, consumed consistently by blaze-security and blaze-pqc.",
-    "Unconditional #![no_std] and #![deny(unsafe_code)] hygiene verified (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "Unconditional #![no_std] and #![deny(unsafe_code)] / conditional #![forbid(unsafe_code)] hygiene verified (#3936, #4020).",
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, cfg-matched #[expect(unsafe_code)] on all unsafe sites, and intact #3912 fail-closed crypto bounds across all 8 files (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187)."
   ]
 }

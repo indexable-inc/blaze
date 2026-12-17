@@ -152,7 +152,8 @@ impl<'d> Words<'d> {
 
     /// Appends every word to `out` (the decoder takes `&[u32]`; the bytes need not be aligned).
     pub fn copy_into(&self, out: &mut CapVec<u32>) using alloc: Alloc<'_> {
-        out.extend_from_iter(self.bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        let (words, _) = self.bytes.as_chunks::<4>();
+        out.extend_from_iter(words.iter().copied().map(u32::from_le_bytes));
     }
 }
 
@@ -245,8 +246,7 @@ impl core::fmt::Display for BuildError {
 impl core::error::Error for BuildError {}
 
 fn le32(b: &[u8], o: usize) -> Option<u32> {
-    let s = b.get(o..o.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    Some(u32::from_le_bytes(*b.get(o..)?.first_chunk::<4>()?))
 }
 
 /// Writes a derivation step by step (post-order) and then its bytes.
@@ -321,12 +321,13 @@ impl<'a> Builder<'a> {
     /// Appends a back-edge for `goal`: the step it closes a cycle with is an ancestor, written
     /// later and named by [`Builder::close_cycle`].
     pub fn back_edge<T: Tys>(&mut self, tys: &T, goal: Pred) -> Result<StepId, BuildError> {
-        let r = self.push_row(tys, goal, By::Auto, &[]).map(|row| {
+        let r = self.push_row(tys, goal, By::Auto, &[]).and_then(|row| {
             // The row is the last one: mark it a back-edge with no target yet.
-            let last = self.tag.0.len() - 1;
-            self.tag.0[last] = TAG_COINDUCTIVE;
-            self.payload.0[last] = UNSET;
-            row
+            let tag = self.tag.0.last_mut().ok_or(BuildError::Empty)?;
+            let payload = self.payload.0.last_mut().ok_or(BuildError::Empty)?;
+            *tag = TAG_COINDUCTIVE;
+            *payload = UNSET;
+            Ok(row)
         });
         self.spend(r)
     }
@@ -367,9 +368,9 @@ impl<'a> Builder<'a> {
         for &t in args {
             self.canon.term(tys, &mut self.scratch, t).map_err(BuildError::Canon)?;
         }
-        let n_args = self.scratch.len() - split;
+        let (goal_words, arg_words) = self.scratch.split_at_checked(split).ok_or(BuildError::Empty)?;
         grow(self.goal_words.0.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
-        grow(self.arg_words.0.len(), n_args, Table::ArgWords, MAX_ARG_WORDS)?;
+        grow(self.arg_words.0.len(), arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?;
         grow(self.nested.0.len(), nested.len(), Table::Nested, MAX_NESTED)?;
         if def.is_some() {
             grow(self.defs.0.len(), 1, Table::Defs, MAX_DEFS)?;
@@ -387,8 +388,8 @@ impl<'a> Builder<'a> {
             if let Some(d) = def {
                 self.defs.0.push(d);
             }
-            self.goal_words.0.extend_from_slice(&self.scratch[..split]);
-            self.arg_words.0.extend_from_slice(&self.scratch[split..]);
+            self.goal_words.0.extend_from_slice(goal_words);
+            self.arg_words.0.extend_from_slice(arg_words);
             for &c in nested {
                 self.nested.0.push(c.0);
             }
@@ -404,12 +405,13 @@ impl<'a> Builder<'a> {
     /// Names the ancestor `target` the back-edge `back` closes a cycle with.
     pub fn close_cycle(&mut self, back: StepId, target: StepId) -> Result<(), BuildError> {
         let b = idx(back.0);
-        let open = self.tag.0.get(b) == Some(&TAG_COINDUCTIVE) && self.payload.0.get(b) == Some(&UNSET);
-        let r = if !open || target.0 <= back.0 || idx(target.0) >= self.rows() {
-            Err(BuildError::BackEdge { row: back.0, target: target.0 })
-        } else {
-            self.payload.0[b] = target.0;
-            Ok(())
+        let valid = self.tag.0.get(b) == Some(&TAG_COINDUCTIVE) && target.0 > back.0 && idx(target.0) < self.rows();
+        let r = match self.payload.0.get_mut(b) {
+            Some(slot) if valid && *slot == UNSET => {
+                *slot = target.0;
+                Ok(())
+            }
+            Some(_) | None => Err(BuildError::BackEdge { row: back.0, target: target.0 }),
         };
         self.spend(r)
     }
@@ -610,6 +612,10 @@ impl<'d> View<'d> {
 
     /// `[start, end)` of row `i` in an end-offset column.
     fn range(&self, at: usize, i: u32) -> (u32, u32) {
+        // A StepId can be supplied by a caller independently of this view.
+        if i >= self.rows {
+            return (0, 0);
+        }
         let end = self.col(at, i);
         let start = if i == 0 { 0 } else { self.col(at, i - 1) };
         (start, end)
@@ -621,12 +627,12 @@ impl<'d> View<'d> {
         Words { bytes: &self.bytes[s..e] }
     }
 
-    /// Row `i`'s goal words (`i < rows`).
+    /// Row `i`'s goal words, empty for an out-of-range row.
     pub fn goal(&self, i: StepId) -> Words<'d> {
         self.words(self.goal_words, self.range(self.goal_end, i.0))
     }
 
-    /// Row `i`'s nested steps, in order.
+    /// Row `i`'s nested steps, in order, empty for an out-of-range row.
     pub fn nested(&self, i: StepId) -> impl Iterator<Item = StepId> + '_ {
         let (s, e) = self.range(self.nested_end, i.0);
         (s..e).map(move |k| StepId(self.col(self.nested, k)))
@@ -638,29 +644,33 @@ impl<'d> View<'d> {
         e - s
     }
 
-    /// Row `i`'s step.
+    /// Row `i`'s step. Out-of-range IDs yield an unclosed back-edge, which
+    /// can never be a valid step in a checked certificate.
     pub fn step(&self, i: StepId) -> Step<'d> {
+        let invalid = Step::Coinductive { target: StepId(UNSET) };
+        if i.0 >= self.rows {
+            return invalid;
+        }
         let p = self.col(self.payload, i.0);
         let args = self.words(self.arg_words, self.range(self.arg_end, i.0));
-        let def = || {
-            // In bounds: `read` checked the index against the keys' count.
-            let o = self.defs + 16 * idx(p);
-            let mut a = [0u8; 16];
-            a.copy_from_slice(&self.bytes[o..o + 16]);
-            Def(u128::from_le_bytes(a))
-        };
         match self.bytes[self.tag + idx(i.0)] {
-            TAG_IMPL => Step::Impl { impl_: def(), args },
-            TAG_NORMALIZE => Step::Normalize { impl_: def(), args },
+            tag @ (TAG_IMPL | TAG_NORMALIZE) => {
+                // Only these tags have a payload bounded by the key count.
+                let o = self.defs + 16 * idx(p);
+                let Some(key) = self.bytes.get(o..).and_then(|s| s.first_chunk::<16>()) else { return invalid };
+                let impl_ = Def(u128::from_le_bytes(*key));
+                if tag == TAG_IMPL { Step::Impl { impl_, args } } else { Step::Normalize { impl_, args } }
+            }
             TAG_ENV => Step::Env { clause: p },
             TAG_BUILTIN => match Builtin::from_code(p) {
                 Some(b) => Step::Builtin(b),
-                None => unreachable!("View::read checked row {}'s builtin code {p}", i.0),
+                None => invalid,
             },
             TAG_AUTO => Step::Auto,
             TAG_OBJECT => Step::Object { bound: p },
             TAG_ALIAS_BOUND => Step::AliasBound { bound: p },
-            _ => Step::Coinductive { target: StepId(p) },
+            TAG_COINDUCTIVE => Step::Coinductive { target: StepId(p) },
+            _ => invalid,
         }
     }
 }

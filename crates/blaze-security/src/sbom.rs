@@ -346,7 +346,7 @@ impl<'a> DropWith<Alloc<'a>> for CveAuditVerdict {
     }
 }
 
-fn validate_caller_graph(fns: &[ReachableFn]) -> Result<(), (u32, Option<u32>)>
+fn validate_caller_graph(fns: &[ReachableFn], fn_count: u32) -> Result<(), (u32, Option<u32>)>
 using alloc: Alloc<'_>
 {
     const UNVISITED: u8 = 0;
@@ -355,31 +355,34 @@ using alloc: Alloc<'_>
     let cap = alloc;
     let mut state = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
     let mut path = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    let fn_count = u32::try_from(fns.len()).expect("fn count fits u32");
-    for (idx, f) in fns.iter().enumerate() {
+    for (idx, f) in (0..fn_count).zip(fns) {
         if let Some(caller) = f.caller_idx {
             if caller >= fn_count {
-                return Err((u32::try_from(idx).expect("fn index fits u32"), Some(caller)));
+                return Err((idx, Some(caller)));
             }
         }
         state.push(UNVISITED);
     }
     // Each node enters and leaves the path at most once, even across shared tails.
-    for idx in 0..fns.len() {
-        let mut cur = idx;
-        while state.as_slice()[cur] != ACYCLIC {
-            if state.as_slice()[cur] == VISITING {
-                return Err((u32::try_from(idx).expect("fn index fits u32"), None));
+    for (start, idx) in (0..fn_count).enumerate() {
+        let mut cur = start;
+        loop {
+            let mark = state.as_mut_slice().get_mut(cur).ok_or((idx, None))?;
+            if *mark == ACYCLIC {
+                break;
             }
-            state.as_mut_slice()[cur] = VISITING;
+            if *mark == VISITING {
+                return Err((idx, None));
+            }
+            *mark = VISITING;
             path.push(cur);
-            match fns[cur].caller_idx {
-                Some(parent) => cur = usize::try_from(parent).expect("parent fits usize"),
+            match fns.get(cur).ok_or((idx, None))?.caller_idx {
+                Some(parent) => cur = usize::try_from(parent).map_err(|_| (idx, Some(parent)))?,
                 None => break,
             }
         }
         while let Some(node) = path.pop() {
-            state.as_mut_slice()[node] = ACYCLIC;
+            *state.as_mut_slice().get_mut(node).ok_or((idx, None))? = ACYCLIC;
         }
     }
     Ok(())
@@ -389,10 +392,16 @@ fn push_u32(out: &mut Vec<u8>, v: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) using alloc: Alloc<'_> {
-    let len = u32::try_from(s.len()).expect("str length fits u32");
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), SbomBuildError> using alloc: Alloc<'_> {
+    let end = out.len().saturating_add(4).saturating_add(s.len());
+    let too_large = SbomBuildError::PayloadTooLarge { len: end, max: MAX_SBOM_BYTES };
+    if end > MAX_SBOM_BYTES {
+        return Err(too_large);
+    }
+    let len = u32::try_from(s.len()).map_err(|_| too_large)?;
     push_u32(out, len);
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 /// Serializes `input` into the deterministic canonical `BZSBM01` binary format.
@@ -403,92 +412,96 @@ pub fn encode_canonical_sbom(input: &BuildSbomInput) -> Result<Vec<u8>, SbomBuil
 using alloc: Alloc<'_>
 {
     let cap = alloc;
-    let pkg_count = input.packages.len();
-    if pkg_count > usize::try_from(MAX_SBOM_PACKAGES).expect("u32 fits usize") {
-        return Err(SbomBuildError::TooManyPackages { count: pkg_count });
+    let too_many_pkgs = SbomBuildError::TooManyPackages { count: input.packages.len() };
+    let pkg_count = u32::try_from(input.packages.len()).map_err(|_| too_many_pkgs)?;
+    if pkg_count > MAX_SBOM_PACKAGES {
+        return Err(too_many_pkgs);
     }
-    let fn_count = input.reachable_fns.len();
-    if fn_count > usize::try_from(MAX_SBOM_FNS).expect("u32 fits usize") {
-        return Err(SbomBuildError::TooManyFunctions { count: fn_count });
+    let too_many_fns = SbomBuildError::TooManyFunctions { count: input.reachable_fns.len() };
+    let fn_count = u32::try_from(input.reachable_fns.len()).map_err(|_| too_many_fns)?;
+    if fn_count > MAX_SBOM_FNS {
+        return Err(too_many_fns);
     }
 
-    if let Err((fn_index, bad_caller)) = validate_caller_graph(input.reachable_fns.as_slice()) {
+    let fns = input.reachable_fns.as_slice();
+    if let Err((fn_index, bad_caller)) = validate_caller_graph(fns, fn_count) {
         return match bad_caller {
             Some(caller_idx) => Err(SbomBuildError::InvalidCallerIndex {
                 fn_index,
                 caller_idx,
-                fn_count: u32::try_from(fn_count).expect("fn_count fits u32"),
+                fn_count,
             }),
             None => Err(SbomBuildError::CallerCycle { fn_index }),
         };
     }
 
     // Canonical package permutation.
-    let mut pkg_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..pkg_count {
-        pkg_order.push(i);
+    let mut pkg_order = LinearGuard::new(Vec::<&SbomPackage>::new(), |v| v.drop_with(cap));
+    for pkg in input.packages.as_slice() {
+        pkg_order.push(pkg);
     }
-    let pkgs = input.packages.as_slice();
-    pkg_order.as_mut_slice().sort_by(|&a, &b| {
-        pkgs[a]
-            .name
+    pkg_order.as_mut_slice().sort_by(|a, b| {
+        a.name
             .as_str()
-            .cmp(pkgs[b].name.as_str())
-            .then_with(|| pkgs[a].version.as_str().cmp(pkgs[b].version.as_str()))
-            .then_with(|| pkgs[a].source_digest.cmp(&pkgs[b].source_digest))
-            .then_with(|| pkgs[a].license.as_str().cmp(pkgs[b].license.as_str()))
+            .cmp(b.name.as_str())
+            .then_with(|| a.version.as_str().cmp(b.version.as_str()))
+            .then_with(|| a.source_digest.cmp(&b.source_digest))
+            .then_with(|| a.license.as_str().cmp(b.license.as_str()))
     });
 
     // Canonical reachable function permutation + inverse index map for `caller_idx`.
-    let mut fn_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..fn_count {
-        fn_order.push(i);
+    let mut fn_order = LinearGuard::new(Vec::<(usize, &ReachableFn)>::new(), |v| v.drop_with(cap));
+    for entry in fns.iter().enumerate() {
+        fn_order.push(entry);
     }
-    let fns = input.reachable_fns.as_slice();
-    fn_order.as_mut_slice().sort_by(|&a, &b| {
-        fns[a]
-            .crate_name
+    fn_order.as_mut_slice().sort_by(|(_, a), (_, b)| {
+        a.crate_name
             .as_str()
-            .cmp(fns[b].crate_name.as_str())
-            .then_with(|| fns[a].symbol_path.as_str().cmp(fns[b].symbol_path.as_str()))
-            .then_with(|| fns[a].def_hash.cmp(&fns[b].def_hash))
-            .then_with(|| fns[a].emitted_bytes.cmp(&fns[b].emitted_bytes))
+            .cmp(b.crate_name.as_str())
+            .then_with(|| a.symbol_path.as_str().cmp(b.symbol_path.as_str()))
+            .then_with(|| a.def_hash.cmp(&b.def_hash))
+            .then_with(|| a.emitted_bytes.cmp(&b.emitted_bytes))
     });
 
     let mut old_to_new = LinearGuard::new(Vec::<u32>::new(), |v| v.drop_with(cap));
     for _ in 0..fn_count {
         old_to_new.push(0);
     }
-    for (new_idx, &old_idx) in fn_order.as_slice().iter().enumerate() {
-        old_to_new.as_mut_slice()[old_idx] = u32::try_from(new_idx).expect("new_idx fits u32");
+    for (new_idx, &(old_idx, _)) in (0..fn_count).zip(fn_order.as_slice()) {
+        // old_idx comes directly from enumerating fns, with one slot per function.
+        old_to_new.as_mut_slice()[old_idx] = new_idx;
     }
 
     let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
     out.extend_from_slice(&SBOM_MAGIC);
     out.push(SBOM_VERSION);
-    push_str(&mut out, input.binary_name.as_str());
-    push_str(&mut out, input.target_triple.as_str());
+    push_str(&mut out, input.binary_name.as_str())?;
+    push_str(&mut out, input.target_triple.as_str())?;
     out.extend_from_slice(&input.binary_sha256);
 
-    push_u32(&mut out, u32::try_from(pkg_count).expect("pkg_count fits u32"));
-    for &idx in pkg_order.as_slice() {
-        let p = &pkgs[idx];
-        push_str(&mut out, p.name.as_str());
-        push_str(&mut out, p.version.as_str());
+    push_u32(&mut out, pkg_count);
+    for &p in pkg_order.as_slice() {
+        push_str(&mut out, p.name.as_str())?;
+        push_str(&mut out, p.version.as_str())?;
         out.extend_from_slice(&p.source_digest);
-        push_str(&mut out, p.license.as_str());
+        push_str(&mut out, p.license.as_str())?;
     }
 
-    push_u32(&mut out, u32::try_from(fn_count).expect("fn_count fits u32"));
-    for &old_idx in fn_order.as_slice() {
-        let f = &fns[old_idx];
+    push_u32(&mut out, fn_count);
+    for &(old_idx, f) in fn_order.as_slice() {
         out.extend_from_slice(&f.def_hash);
-        push_str(&mut out, f.crate_name.as_str());
-        push_str(&mut out, f.symbol_path.as_str());
+        push_str(&mut out, f.crate_name.as_str())?;
+        push_str(&mut out, f.symbol_path.as_str())?;
         push_u32(&mut out, f.emitted_bytes);
         let remapped_caller = match f.caller_idx {
             Some(old_parent) => {
-                old_to_new.as_slice()[usize::try_from(old_parent).expect("parent fits usize")]
+                let invalid = SbomBuildError::InvalidCallerIndex {
+                    fn_index: u32::try_from(old_idx).map_err(|_| too_many_fns)?,
+                    caller_idx: old_parent,
+                    fn_count,
+                };
+                let parent = usize::try_from(old_parent).map_err(|_| invalid)?;
+                *old_to_new.as_slice().get(parent).ok_or(invalid)?
             }
             None => NO_CALLER_SENTINEL,
         };
@@ -659,7 +672,7 @@ using alloc: Alloc<'_>
         return Err(SbomVerifyError::TrailingBytes { remaining: cur.remaining() });
     }
 
-    if let Err((fn_index, bad_caller)) = validate_caller_graph(reachable_fns.as_slice()) {
+    if let Err((fn_index, bad_caller)) = validate_caller_graph(reachable_fns.as_slice(), fn_count) {
         return match bad_caller {
             Some(caller_idx) => {
                 Err(SbomVerifyError::InvalidCallerIndex { fn_index, caller_idx, fn_count })
@@ -696,16 +709,12 @@ using alloc: Alloc<'_>
     let cap = alloc;
     let fns = verified_sbom.reachable_fns();
 
-    let mut matched_indices = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for (idx, f) in fns.iter().enumerate() {
-        if f.crate_name.as_str() == target_crate
+    let mut matches = fns.iter().filter(|f| {
+        f.crate_name.as_str() == target_crate
             && f.symbol_path.as_str().starts_with(target_symbol_prefix)
-        {
-            matched_indices.push(idx);
-        }
-    }
+    }).peekable();
 
-    if matched_indices.is_empty() {
+    if matches.peek().is_none() {
         let crate_present = verified_sbom
             .packages()
             .iter()
@@ -728,32 +737,20 @@ using alloc: Alloc<'_>
         v.drop_with(cap);
     });
 
-    for &start_idx in matched_indices.as_slice() {
-        matched_symbols.push(String::from_str(fns[start_idx].symbol_path.as_str()));
-
-        // Walk caller_idx upward from matched function to root entrypoint (`caller_idx == None`).
-        let mut rev_indices = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-        let mut cur = Some(start_idx);
-        let mut guard_steps = 0usize;
-        while let Some(idx) = cur {
-            rev_indices.push(idx);
-            guard_steps += 1;
-            if guard_steps > fns.len() {
-                break;
-            }
-            cur = fns[idx].caller_idx.map(|p| usize::try_from(p).expect("caller fits usize"));
-        }
-
-        // Reverse into root -> ... -> vulnerable symbol order.
+    for start in matches {
+        matched_symbols.push(String::from_str(start.symbol_path.as_str()));
         let mut chain = LinearGuard::new(Vec::<String>::new(), |v| {
             v.drop_with_alloc_elems(cap);
         });
-        let mut i = rev_indices.len();
-        while i > 0 {
-            i -= 1;
-            let fn_idx = rev_indices.as_slice()[i];
-            chain.push(String::from_str(fns[fn_idx].symbol_path.as_str()));
+        // VerifiedSbom proves that every parent exists and no chain contains a cycle.
+        let mut current = Some(start);
+        while let Some(f) = current {
+            chain.push(String::from_str(f.symbol_path.as_str()));
+            current = f.caller_idx.and_then(|parent| {
+                fns.get(usize::try_from(parent).unwrap_or(usize::MAX))
+            });
         }
+        chain.as_mut_slice().reverse();
         call_chains.push(LinearGuard::dismiss(chain));
     }
 
@@ -768,15 +765,13 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 /// Percent-encode a PURL component (RFC 3986 unreserved bytes pass through verbatim;
 /// delimiters, whitespace, and control bytes are encoded as `%XX`).
 fn push_purl_component(out: &mut String, s: &str) using alloc: Alloc<'_> {
-    let mut encoded = [b'%', 0, 0];
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            encoded[1] = HEX_UPPER[usize::from(b >> 4)];
-            encoded[2] = HEX_UPPER[usize::from(b & 0x0f)];
-            let pct = core::str::from_utf8(&encoded).expect("ASCII percent-encoding is valid UTF-8");
-            out.push_str(pct);
+            out.push('%');
+            out.push(char::from(HEX_UPPER[usize::from(b >> 4)]));
+            out.push(char::from(HEX_UPPER[usize::from(b & 0x0f)]));
         }
     }
 }
@@ -784,12 +779,9 @@ fn push_purl_component(out: &mut String, s: &str) using alloc: Alloc<'_> {
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 fn push_hex_lower(out: &mut String, bytes: &[u8]) using alloc: Alloc<'_> {
-    let mut pair = [0u8; 2];
     for &b in bytes {
-        pair[0] = HEX_LOWER[usize::from(b >> 4)];
-        pair[1] = HEX_LOWER[usize::from(b & 0x0f)];
-        let s = core::str::from_utf8(&pair).expect("ASCII hex digits are valid UTF-8");
-        out.push_str(s);
+        out.push(char::from(HEX_LOWER[usize::from(b >> 4)]));
+        out.push(char::from(HEX_LOWER[usize::from(b & 0x0f)]));
     }
 }
 
@@ -799,17 +791,16 @@ fn push_u32_dec(out: &mut String, mut n: u32) using alloc: Alloc<'_> {
         return;
     }
     let mut digits = [0u8; 10];
-    let mut len = 0usize;
-    while n > 0 {
-        let d = u8::try_from(n % 10).expect("digit fits u8");
-        digits[len] = b'0' + d;
-        len += 1;
+    for digit in &mut digits {
+        if n == 0 {
+            break;
+        }
+        let [d, ..] = (n % 10).to_le_bytes();
+        *digit = b'0' + d;
         n /= 10;
     }
-    let mut i = len;
-    while i > 0 {
-        i -= 1;
-        out.push(char::from(digits[i]));
+    for &digit in digits.iter().rev().skip_while(|&&d| d == 0) {
+        out.push(char::from(digit));
     }
 }
 
@@ -823,7 +814,7 @@ fn push_json_str(out: &mut String, text: &str) using alloc: Alloc<'_> {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if u32::from(c) < 0x20 => {
-                let code = u8::try_from(u32::from(c)).expect("control char fits u8");
+                let [code, ..] = u32::from(c).to_le_bytes();
                 out.push_str("\\u00");
                 push_hex_lower(out, &[code]);
             }
@@ -877,7 +868,7 @@ pub fn emit_cyclonedx_json(sbom: &VerifiedSbom) -> String using alloc: Alloc<'_>
     out.push_str("],\"properties\":[{\"name\":\"blaze:reachable_functions\",\"value\":\"");
     push_u32_dec(
         &mut out,
-        u32::try_from(sbom.reachable_fns().len()).expect("reachable fn count fits u32"),
+        u32::try_from(sbom.reachable_fns().len()).unwrap_or(u32::MAX),
     );
     out.push_str("\"}],\"blazeReachability\":[");
 

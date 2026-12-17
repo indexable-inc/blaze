@@ -728,11 +728,9 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let phase = state[0];
-        let shared_count = state[1];
-        let other_mut = state[2];
-        let moved = state[3];
-        let ub_flag = state[4];
+        let &[phase, shared_count, other_mut, moved, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let p0 = b.cmp(BvCmp::Eq, phase, c0);
@@ -744,11 +742,9 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let phase = state[0];
-        let shared_count = state[1];
-        let other_mut = state[2];
-        let moved = state[3];
-        let ub_flag = state[4];
+        let &[phase, shared_count, other_mut, moved, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -816,19 +812,17 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let phase = state[0];
-        let shared_count = state[1];
-        let other_mut = state[2];
-        let moved = state[3];
-        let ub_flag = state[4];
+        let &[phase, shared_count, other_mut, moved, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
-        let op = event[0];
+        let &[op] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_phase = next_state[0];
-        let n_shared = next_state[1];
-        let n_other_mut = next_state[2];
-        let n_moved = next_state[3];
-        let n_ub = next_state[4];
+        let &[n_phase, n_shared, n_other_mut, n_moved, n_ub] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c0 = b.bv_const(0, 8);
         let c1 = b.bv_const(1, 8);
@@ -1189,7 +1183,8 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
 
             match extracted {
                 Some((lv, cv, off, from, to))
-                    if lv >= 1 && cv < lv && cv == off && from <= cv && cv < to && off + 1 == to =>
+                    if lv >= 1 && cv < lv && cv == off && from <= cv && cv < to
+                        && off.checked_add(1) == Some(to) =>
                 {
                     FlowSoundnessReport {
                         name: guard(String::from_str(NAME), alloc),
@@ -1204,7 +1199,7 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
                         counterexample: Some(ce_str),
                     }
                 }
-                _ => failed_report(
+                Some(_) | None => failed_report(
                     NAME,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
                     format_scratch(

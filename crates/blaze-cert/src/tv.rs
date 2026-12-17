@@ -20,7 +20,6 @@
 
 use core::fmt;
 
-use blaze_int::Int;
 use crate::bv_lrat::{width_mask as mask_width, sign_extend_u64 as to_signed};
 use crate::opt_gate::splitmix64;
 use blaze_own::cap::{String, Vec};
@@ -156,7 +155,11 @@ impl AirFuncBuilder {
     }
 
     pub fn push(&mut self, op: AirOp) -> AirNodeId using alloc: Alloc<'_> {
-        let id = AirNodeId(self.nodes.len().narrow_or_stop::<u16>());
+        // Retain the first excess node so validation rejects the whole function.
+        if self.nodes.len() > MAX_AIR_NODES {
+            return AirNodeId(u16::MAX);
+        }
+        let id = AirNodeId(u16::try_from(self.nodes.len()).unwrap_or(u16::MAX));
         self.nodes.push(op);
         id
     }
@@ -180,7 +183,7 @@ pub struct AirCounterexample {
 impl AirCounterexample {
     /// Active input parameter values (`0..param_count`).
     pub fn active_inputs(&self) -> &[u64] {
-        &self.inputs[..usize::from(self.param_count)]
+        self.inputs.get(..usize::from(self.param_count)).unwrap_or(&self.inputs)
     }
 }
 
@@ -294,7 +297,10 @@ fn validate_func(func: &AirFunc) -> Result<(), AirMalformedError> {
         });
     }
     for (idx, &op) in func.nodes.iter().enumerate() {
-        let node_id = AirNodeId(idx.narrow_or_stop::<u16>());
+        let node_id = AirNodeId(u16::try_from(idx).map_err(|_| AirMalformedError::TooManyNodes {
+            count: func.nodes.len(),
+            max: MAX_AIR_NODES,
+        })?);
         let check_ref = |target: AirNodeId| -> Result<(), AirMalformedError> {
             if usize::from(target.0) >= idx {
                 return Err(AirMalformedError::NonTopologicalRef { node: node_id, target });
@@ -388,7 +394,7 @@ fn eval_node(
     fuel_limit: u64,
 ) -> Option<AirOutcome> {
     let idx = usize::from(node.0);
-    if let Some(cached) = cache[idx] {
+    if let Some(cached) = *cache.get(idx)? {
         return Some(cached);
     }
     if *fuel_used >= fuel_limit {
@@ -397,10 +403,10 @@ fn eval_node(
     *fuel_used += 1;
 
     let mask = mask_width(width);
-    let op = func.nodes[idx];
+    let op = *func.nodes.as_slice().get(idx)?;
 
     let outcome = match op {
-        AirOp::Param(p) => AirOutcome::Ok(inputs[usize::from(p)] & mask),
+        AirOp::Param(p) => AirOutcome::Ok(*inputs.get(usize::from(p))? & mask),
         AirOp::Const(c) => AirOutcome::Ok(c & mask),
         AirOp::Trap => AirOutcome::Trap,
         AirOp::Ub => AirOutcome::Ub,
@@ -454,29 +460,29 @@ fn eval_node(
             let lhs = match eval_node(func, a, width, inputs, cache, fuel_used, fuel_limit)? {
                 AirOutcome::Ok(v) => v,
                 other => {
-                    cache[idx] = Some(other);
+                    *cache.get_mut(idx)? = Some(other);
                     return Some(other);
                 }
             };
             let rhs = match eval_node(func, b, width, inputs, cache, fuel_used, fuel_limit)? {
                 AirOutcome::Ok(v) => v,
                 other => {
-                    cache[idx] = Some(other);
+                    *cache.get_mut(idx)? = Some(other);
                     return Some(other);
                 }
             };
-            eval_binop(op, lhs, rhs, width, mask)
+            eval_binop(op, lhs, rhs, width, mask)?
         }
     };
 
-    cache[idx] = Some(outcome);
+    *cache.get_mut(idx)? = Some(outcome);
     Some(outcome)
 }
 
-fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> AirOutcome {
+fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> Option<AirOutcome> {
     let a = lhs & mask;
     let b = rhs & mask;
-    match op {
+    Some(match op {
         AirOp::Add(_, _) => AirOutcome::Ok(a.wrapping_add(b) & mask),
         AirOp::Sub(_, _) => AirOutcome::Ok(a.wrapping_sub(b) & mask),
         AirOp::Mul(_, _) => AirOutcome::Ok(a.wrapping_mul(b) & mask),
@@ -504,7 +510,7 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> AirOutcome
             if b >= u64::from(width) {
                 AirOutcome::Ub
             } else {
-                let sh = b.narrow_or_stop::<u32>();
+                let Ok(sh) = u32::try_from(b) else { return None };
                 AirOutcome::Ok(a.wrapping_shl(sh) & mask)
             }
         }
@@ -512,7 +518,7 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> AirOutcome
             if b >= u64::from(width) {
                 AirOutcome::Ub
             } else {
-                let sh = b.narrow_or_stop::<u32>();
+                let Ok(sh) = u32::try_from(b) else { return None };
                 AirOutcome::Ok(a.wrapping_shr(sh) & mask)
             }
         }
@@ -520,7 +526,7 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> AirOutcome
             if b >= u64::from(width) {
                 AirOutcome::Ub
             } else {
-                let sh = b.narrow_or_stop::<u32>();
+                let Ok(sh) = u32::try_from(b) else { return None };
                 AirOutcome::Ok(to_signed(a, width).wrapping_shr(sh).cast_unsigned() & mask)
             }
         }
@@ -552,10 +558,8 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> AirOutcome
         AirOp::Ult(_, _) => AirOutcome::Ok(u64::from(a < b) & mask),
         AirOp::Slt(_, _) => AirOutcome::Ok(u64::from(to_signed(a, width) < to_signed(b, width)) & mask),
         AirOp::Param(_) | AirOp::Const(_) | AirOp::Not(_) | AirOp::Neg(_)
-        | AirOp::Select { .. } | AirOp::Assume { .. } | AirOp::Trap | AirOp::Ub => {
-            unreachable!("eval_binop only called for binary AirOp variants")
-        }
-    }
+        | AirOp::Select { .. } | AirOp::Assume { .. } | AirOp::Trap | AirOp::Ub => return None,
+    })
 }
 
 fn edge_values_for_width(width: u8) -> ([u64; 12], usize) {
@@ -621,7 +625,7 @@ fn choose_reduced_exhaustive_width(before: &AirFunc, after: &AirFunc) -> u8 {
                     }
                 }
                 AirOp::Shl(_, rhs) | AirOp::LShr(_, rhs) | AirOp::AShr(_, rhs) => {
-                    let AirOp::Const(sh) = func.nodes[usize::from(rhs.0)] else {
+                    let Some(&AirOp::Const(sh)) = func.nodes.as_slice().get(usize::from(rhs.0)) else {
                         return 0;
                     };
                     if (sh & full_mask) >= u64::from(target) {
@@ -684,25 +688,22 @@ pub fn validate_air_refinement(
         }))
     };
 
-    // Special case: 0-parameter constant function — 1 exact evaluation suffices.
-    if params == 0 {
-        if let Some(result) = check(width, &[0; MAX_AIR_PARAMS]) {
-            return result;
-        }
-        return AirTvResult::Verified {
-            width,
-            exhaustive_width: width,
-            exact_exhaustive: true,
-            vectors_checked,
-            fuel_used,
-            rlimit,
-        };
-    }
-
     // Stage 1: Full-width edge-case concrete refinement vectors.
     let (edges, edge_len) = edge_values_for_width(width);
     match params {
-        0 => unreachable!("constant functions were checked above"),
+        0 => {
+            if let Some(result) = check(width, &[0; MAX_AIR_PARAMS]) {
+                return result;
+            }
+            return AirTvResult::Verified {
+                width,
+                exhaustive_width: width,
+                exact_exhaustive: true,
+                vectors_checked,
+                fuel_used,
+                rlimit,
+            };
+        }
         1 => {
             for &e0 in &edges[..edge_len] {
                 let mut inputs = [0u64; MAX_AIR_PARAMS];
@@ -728,7 +729,9 @@ pub fn validate_air_refinement(
             // Diagonal + single-parameter edge sweeps for 3..=8 parameters.
             for &e in &edges[..edge_len] {
                 let mut inputs = [0; MAX_AIR_PARAMS];
-                inputs[..usize::from(params)].fill(e);
+                for slot in inputs.iter_mut().take(usize::from(params)) {
+                    *slot = e;
+                }
                 if let Some(result) = check(width, &inputs) {
                     return result;
                 }
@@ -765,11 +768,9 @@ pub fn validate_air_refinement(
         while code < total {
             let mut tmp = code;
             let mut rw_inputs = [0u64; MAX_AIR_PARAMS];
-            let mut idx = 0usize;
-            while idx < usize::from(params) {
-                rw_inputs[idx] = tmp & (domain - 1);
+            for slot in rw_inputs.iter_mut().take(usize::from(params)) {
+                *slot = tmp & (domain - 1);
                 tmp >>= input_w;
-                idx += 1;
             }
             if let Some(result) = check(eval_w, &rw_inputs) {
                 if eval_w == width || !matches!(result, AirTvResult::Counterexample(_)) {
@@ -777,8 +778,8 @@ pub fn validate_air_refinement(
                 }
                 // Lift the candidate both zero-extended and sign-extended.
                 let mut sext_inputs = [0u64; MAX_AIR_PARAMS];
-                for i in 0..usize::from(params) {
-                    sext_inputs[i] = sign_extend_from_to(rw_inputs[i], input_w, width);
+                for (slot, &value) in sext_inputs.iter_mut().zip(&rw_inputs).take(usize::from(params)) {
+                    *slot = sign_extend_from_to(value, input_w, width);
                 }
                 for cand in [rw_inputs, sext_inputs] {
                     if let Some(result) = check(width, &cand) {
@@ -1066,7 +1067,7 @@ mod tests {
                 let rem = b.push(AirOp::SRem(x, minus_one));
                 let div = b.push(AirOp::SDiv(x, minus_one));
                 let mut before = LinearGuard::new(LinearGuard::dismiss(b).finish(rem), |f| f.drop_with(alloc));
-                assert_eq!(eval_binop(AirOp::SDiv(x, minus_one), min, neg_one, w, neg_one), AirOutcome::Trap);
+                assert_eq!(eval_binop(AirOp::SDiv(x, minus_one), min, neg_one, w, neg_one), Some(AirOutcome::Trap));
 
                 let mut a = LinearGuard::new(AirFuncBuilder::new(w, 1), |a| a.drop_with(alloc));
                 let zero = a.push(AirOp::Const(0));
@@ -1108,7 +1109,7 @@ mod tests {
                     AirTvResult::Verified { exact_exhaustive: true, .. }
                 ));
                 for op in [AirOp::UDiv(x, x), AirOp::URem(x, x), AirOp::SDiv(x, x), AirOp::SRem(x, x)] {
-                    assert_eq!(eval_binop(op, min, 0, w, neg_one), AirOutcome::Trap);
+                    assert_eq!(eval_binop(op, min, 0, w, neg_one), Some(AirOutcome::Trap));
                 }
             }
         }
@@ -1126,11 +1127,11 @@ mod tests {
                 (AirOp::LShr(x, x), min, 1),
                 (AirOp::AShr(x, x), min, mask),
             ] {
-                assert_eq!(eval_binop(op, lhs, limit - 1, w, mask), AirOutcome::Ok(last));
-                assert_eq!(eval_binop(op, lhs, limit, w, mask), AirOutcome::Ub);
+                assert_eq!(eval_binop(op, lhs, limit - 1, w, mask), Some(AirOutcome::Ok(last)));
+                assert_eq!(eval_binop(op, lhs, limit, w, mask), Some(AirOutcome::Ub));
                 // At width 1, the raw count 2 truncates to zero.
                 let above = if w == 1 { AirOutcome::Ok(lhs) } else { AirOutcome::Ub };
-                assert_eq!(eval_binop(op, lhs, limit + 1, w, mask), above);
+                assert_eq!(eval_binop(op, lhs, limit + 1, w, mask), Some(above));
             }
         }
     }

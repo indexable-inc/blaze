@@ -13,18 +13,28 @@
       "files": [
         "crates/blaze-rng/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P1",
+      "summary": "Eliminate partial-buffer slicing, narrowing casts, and redundant unreachable! in blaze-rng",
+      "mechanism": "Replaced partial-buffer slicing in fill_bytes with bounded chunk iteration, extracted high output bytes without narrowing casts, checked index conversions without silent fallbacks, and removed the redundant unreachable! arm in choose!; verified zero Stage-0 traps, zero finite-enum wildcards, and zero bare #[allow(...)].",
+      "files": [
+        "crates/blaze-rng/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Dependency-free #![no_std] #![forbid(unsafe_code)] deterministic SplitMix64 PRNG explicitly scoped to simulation, testing, and jitter (never key generation); clean after H46 (#3912) and H78 (#3936)."
+    "notes": "Dependency-free #![no_std] #![forbid(unsafe_code)] deterministic SplitMix64 PRNG explicitly scoped to simulation, testing, and jitter (never key generation); clean after H46 (#3912), H78 (#3936), and H187."
   },
   "conclusions": [
     "below(n) uses unbiased rejection sampling over u64 with deterministic draw-consumption tests (#3912).",
     "Cross-crate security seam verified (#3936): neither blaze-tls nor blaze-pqc declares a dependency on blaze-rng, guaranteeing zero accidental non-CSPRNG leakage into key or nonce generation.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and bounded chunk/index handling across lib.rs (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187)."
   ]
 }

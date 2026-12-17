@@ -174,7 +174,7 @@ impl UnsafeAuditProof {
         self.proof_digest
     }
 
-    /// Number of `unsafe` blocks verified.
+    /// Number of `unsafe` blocks verified, saturated at u32::MAX.
     #[inline]
     #[must_use]
     pub const fn verified_blocks(&self) -> u32 {
@@ -192,17 +192,14 @@ pub fn compute_unsafe_def_hash(
     fn_path: &str,
     normalized_body: &[u8],
 ) -> [u8; 32] {
-    let mut hasher = blaze_blake3::Hasher::new();
-    hasher.update(UNSAFE_DEF_HASH_DOMAIN);
-    hasher.update(&u32::try_from(crate_name.len()).expect("crate_name fits u32").to_le_bytes());
-    hasher.update(crate_name.as_bytes());
-    hasher.update(&u32::try_from(fn_path.len()).expect("fn_path fits u32").to_le_bytes());
-    hasher.update(fn_path.as_bytes());
-    hasher.update(
-        &u32::try_from(normalized_body.len()).expect("body fits u32").to_le_bytes(),
-    );
-    hasher.update(normalized_body);
-    hasher.finalize()
+    let wide = u32::try_from(crate_name.len()).is_err()
+        || u32::try_from(fn_path.len()).is_err()
+        || u32::try_from(normalized_body.len()).is_err();
+    let mut hash = crate::ProofHash::new(UNSAFE_DEF_HASH_DOMAIN, wide);
+    hash.field(crate_name.as_bytes());
+    hash.field(fn_path.as_bytes());
+    hash.field(normalized_body);
+    hash.inner.finalize()
 }
 
 /// Signs an `unsafe` block audit approval over
@@ -252,7 +249,9 @@ using alloc: Alloc<'_>
     let mut failures = LinearGuard::new(Vec::<UnsafeAuditFailure>::new(), |v| {
         v.drop_with_alloc_elems(cap);
     });
-    let mut approved_pubkeys = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
+    let mut approved = LinearGuard::new(Vec::<(&UnsafeBlockRecord, [u8; 32])>::new(), |v| {
+        v.drop_with(cap);
+    });
 
     for block in blocks {
         if block.reason.as_str().trim().is_empty() {
@@ -262,7 +261,6 @@ using alloc: Alloc<'_>
                 fn_path: String::from_str(block.fn_path.as_str()),
                 kind: UnsafeAuditFailureKind::MissingSafetyReason,
             });
-            approved_pubkeys.push([0u8; 32]);
             continue;
         }
 
@@ -309,7 +307,7 @@ using alloc: Alloc<'_>
         }
 
         match verified_by {
-            Some(pk) => approved_pubkeys.push(pk),
+            Some(pk) => approved.push((block, pk)),
             None => {
                 let kind = best_failure.unwrap_or(UnsafeAuditFailureKind::MissingApproval);
                 failures.push(UnsafeAuditFailure {
@@ -318,7 +316,6 @@ using alloc: Alloc<'_>
                     fn_path: String::from_str(block.fn_path.as_str()),
                     kind,
                 });
-                approved_pubkeys.push([0u8; 32]);
             }
         }
     }
@@ -328,35 +325,27 @@ using alloc: Alloc<'_>
     }
 
     // Compute canonical order-independent BLAKE3 proof digest.
-    let mut order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..blocks.len() {
-        order.push(i);
-    }
-    order.as_mut_slice().sort_by(|&a, &b| {
-        blocks[a]
-            .crate_name
-            .as_str()
-            .cmp(blocks[b].crate_name.as_str())
-            .then_with(|| blocks[a].fn_path.as_str().cmp(blocks[b].fn_path.as_str()))
-            .then_with(|| blocks[a].def_hash.cmp(&blocks[b].def_hash))
+    approved.as_mut_slice().sort_unstable_by(|(a, _), (b, _)| {
+        a.crate_name.as_str().cmp(b.crate_name.as_str())
+            .then_with(|| a.fn_path.as_str().cmp(b.fn_path.as_str()))
+            .then_with(|| a.def_hash.cmp(&b.def_hash))
     });
 
-    let mut hasher = blaze_blake3::Hasher::new();
-    hasher.update(UNSAFE_PROOF_DOMAIN);
-    hasher.update(&u32::try_from(blocks.len()).expect("block count fits u32").to_le_bytes());
-    for &idx in order.as_slice() {
-        let b = &blocks[idx];
-        hasher.update(&b.def_hash);
-        hasher.update(&u32::try_from(b.crate_name.len()).expect("len fits u32").to_le_bytes());
-        hasher.update(b.crate_name.as_bytes());
-        hasher.update(&u32::try_from(b.fn_path.len()).expect("len fits u32").to_le_bytes());
-        hasher.update(b.fn_path.as_bytes());
-        hasher.update(&approved_pubkeys.as_slice()[idx]);
+    let wide = u32::try_from(blocks.len()).is_err() || blocks.iter().any(|b| {
+        u32::try_from(b.crate_name.len()).is_err() || u32::try_from(b.fn_path.len()).is_err()
+    });
+    let mut hash = crate::ProofHash::new(UNSAFE_PROOF_DOMAIN, wide);
+    hash.length(blocks.len());
+    for (b, pubkey) in approved.as_slice() {
+        hash.inner.update(&b.def_hash);
+        hash.field(b.crate_name.as_bytes());
+        hash.field(b.fn_path.as_bytes());
+        hash.inner.update(pubkey);
     }
 
     Ok(UnsafeAuditProof {
-        proof_digest: hasher.finalize(),
-        verified_blocks: u32::try_from(blocks.len()).expect("block count fits u32"),
+        proof_digest: hash.inner.finalize(),
+        verified_blocks: u32::try_from(blocks.len()).unwrap_or(u32::MAX),
         _sealed: (),
     })
 }

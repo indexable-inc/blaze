@@ -20,18 +20,34 @@
         "crates/blaze-security/src/tlog.rs",
         "crates/blaze-security/src/unsafe_audit.rs"
       ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P0",
+      "summary": "Eliminate reachable untrusted-input panics and ambiguous length-prefix narrowing across blaze-security",
+      "mechanism": "Added private domain-separated ProofHash in lib.rs preserving v1 32-bit length hashes while avoiding truncation/panics on oversized fields with preflighted 64-bit length transcripts; replaced unchecked indexing, slice splitting, duplicate/graph traversals, and narrowing length casts across cap_lock, hop_chain, pkg_caps, sbom, tlog, and unsafe_audit with checked/iterator-based fail-closed handling; verified signing.rs and all 9 files clean of Stage-0 traps, finite-enum wildcards, and bare #[allow(...)].",
+      "files": [
+        "crates/blaze-security/src/cap_lock.rs",
+        "crates/blaze-security/src/hop_chain.rs",
+        "crates/blaze-security/src/lib.rs",
+        "crates/blaze-security/src/pkg_caps.rs",
+        "crates/blaze-security/src/sbom.rs",
+        "crates/blaze-security/src/tlog.rs",
+        "crates/blaze-security/src/unsafe_audit.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean #![no_std] #![forbid(unsafe_code)] supply-chain policy, capability-lock, SBOM, and transparency-log crate over blaze-ed25519 and blaze-blake3; optional future consolidation could unify Ed25519 signing with blaze-pqc; clean after H46 (#3912) and H78 (#3936)."
+    "notes": "Clean #![no_std] #![forbid(unsafe_code)] supply-chain policy, capability-lock, SBOM, and transparency-log crate over blaze-ed25519 and blaze-blake3; optional future consolidation could unify Ed25519 signing with blaze-pqc; clean after H46 (#3912), H78 (#3936), and H187."
   },
   "conclusions": [
     "Ed25519 signing buffers are fenced-zeroized, 32-byte digest/key/root comparisons are constant-time across all policy modules, CycloneDX output escapes PURLs/JSON per RFC 3986/8259, and caller-graph validation is O(N) (#3912).",
     "Cross-crate crypto seam verified (#3936): signing.rs consumes blaze-ed25519::sha512 and re-exports blaze-ed25519 verification over 32-byte seeds and 64-byte signatures; sbom/cap_lock/tlog hash canonical payloads with blaze-blake3.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and panic-free untrusted-input handling across all 9 source files (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 panic-free sweep (#3912, #3936, H187)."
   ]
 }

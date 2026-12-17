@@ -125,12 +125,9 @@ impl TransitionSystem for BorrowRegionMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let slot_state = state[0];
-        let shared_count = state[1];
-        let mut_active = state[2];
-        let slot_region = state[3];
-        let max_ref_region = state[4];
-        let ub_flag = state[5];
+        let &[slot_state, shared_count, mut_active, slot_region, max_ref_region, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let zero = b.bv_const(0, 8);
         let c0 = b.cmp(BvCmp::Eq, slot_state, zero);
@@ -143,12 +140,9 @@ impl TransitionSystem for BorrowRegionMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let slot_state = state[0];
-        let shared_count = state[1];
-        let mut_active = state[2];
-        let slot_region = state[3];
-        let max_ref_region = state[4];
-        let ub_flag = state[5];
+        let &[slot_state, shared_count, mut_active, slot_region, max_ref_region, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
@@ -210,22 +204,17 @@ impl TransitionSystem for BorrowRegionMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let slot_state = state[0];
-        let shared_count = state[1];
-        let mut_active = state[2];
-        let slot_region = state[3];
-        let max_ref_region = state[4];
-        let ub_flag = state[5];
+        let &[slot_state, shared_count, mut_active, slot_region, max_ref_region, ub_flag] = state else {
+            return b.invalid_pred();
+        };
 
-        let op = event[0];
-        let target_region = event[1];
+        let &[op, target_region] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_slot_state = next_state[0];
-        let n_shared_count = next_state[1];
-        let n_mut_active = next_state[2];
-        let n_slot_region = next_state[3];
-        let n_max_ref_region = next_state[4];
-        let n_ub_flag = next_state[5];
+        let &[n_slot_state, n_shared_count, n_mut_active, n_slot_region, n_max_ref_region, n_ub_flag] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
@@ -452,10 +441,9 @@ impl TransitionSystem for LinearResourceMachine {
     }
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let st = state[0];
-        let count = state[1];
-        let leaked = state[2];
-        let dbl = state[3];
+        let &[st, count, leaked, dbl] = state else {
+            return b.invalid_pred();
+        };
         let zero = b.bv_const(0, 8);
         let c0 = b.cmp(BvCmp::Eq, st, zero);
         let c1 = b.cmp(BvCmp::Eq, count, zero);
@@ -465,10 +453,9 @@ impl TransitionSystem for LinearResourceMachine {
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-        let st = state[0];
-        let count = state[1];
-        let leaked = state[2];
-        let dbl = state[3];
+        let &[st, count, leaked, dbl] = state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
@@ -496,16 +483,16 @@ impl TransitionSystem for LinearResourceMachine {
         event: &[BvId],
         next_state: &[BvId],
     ) -> PredId {
-        let st = state[0];
-        let count = state[1];
-        let leaked = state[2];
-        let dbl = state[3];
-        let op = event[0];
+        let &[st, count, leaked, dbl] = state else {
+            return b.invalid_pred();
+        };
+        let &[op] = event else {
+            return b.invalid_pred();
+        };
 
-        let n_st = next_state[0];
-        let n_count = next_state[1];
-        let n_leaked = next_state[2];
-        let n_dbl = next_state[3];
+        let &[n_st, n_count, n_leaked, n_dbl] = next_state else {
+            return b.invalid_pred();
+        };
 
         let c_zero = b.bv_const(0, 8);
         let c_one = b.bv_const(1, 8);
