@@ -846,7 +846,7 @@ fn parse_port_u16(port_s: &str, full: &str) -> Result<u16, GrantSpecError> {
                 got: trunc_fixed(full),
             });
         }
-        let Some(next) = acc.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u16)) else {
+        let Some(next) = acc.checked_mul(10).and_then(|v| v.checked_add(u16::from(b - b'0'))) else {
             return Err(GrantSpecError::InvalidValue {
                 field: "net",
                 reason: "port out of range (must be 0..=65535)",
@@ -875,7 +875,7 @@ fn parse_time_u64(raw: &str) -> Result<u64, GrantSpecError> {
                 got: trunc_fixed(raw),
             });
         }
-        let Some(next) = acc.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u64)) else {
+        let Some(next) = acc.checked_mul(10).and_then(|v| v.checked_add(u64::from(b - b'0'))) else {
             return Err(GrantSpecError::InvalidValue {
                 field: "time",
                 reason: "epoch seconds out of range (must be <= i64::MAX)",
@@ -884,7 +884,7 @@ fn parse_time_u64(raw: &str) -> Result<u64, GrantSpecError> {
         };
         acc = next;
     }
-    if acc > i64::MAX as u64 {
+    if i64::try_from(acc).is_err() {
         return Err(GrantSpecError::InvalidValue {
             field: "time",
             reason: "epoch seconds out of range (must be <= i64::MAX)",
@@ -1531,9 +1531,9 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                 return Err(self.syntax("truncated `\\uXXXX` escape in JSON string"));
             };
             let digit = match b {
-                b'0'..=b'9' => (b - b'0') as u16,
-                b'a'..=b'f' => (b - b'a' + 10) as u16,
-                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
                 _ => return Err(self.syntax("non-hex digit in `\\uXXXX` escape")),
             };
             value = (value << 4) | digit;
@@ -1780,10 +1780,10 @@ impl<const N: usize> fmt::Write for TruncWriter<'_, N> {
     }
 }
 
-fn trunc_fixed<const N: usize>(s: &str) -> FixedString<N> {
+pub(crate) fn trunc_fixed<const N: usize>(s: &str) -> FixedString<N> {
     let mut out = FixedString::<N>::new();
     for ch in s.chars() {
-        if out.try_push(ch).is_err() {
+        if ch.len_utf8() > N - out.len() || out.try_push(ch).is_err() {
             break;
         }
     }

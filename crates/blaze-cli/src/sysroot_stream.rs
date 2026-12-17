@@ -22,6 +22,7 @@ use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace, seal_segment};
 use blaze_cli_spec::blaze_app::BLAZE_APP;
@@ -33,6 +34,8 @@ use blaze_keyed::exec::RecordRef;
 use blaze_keyed::kind::{ReservedTag, Tag, TagReach};
 use blaze_keyed::store::StoreError;
 use blaze_own::{Alloc, Heap, SharedAlloc, Vec as OwnVec};
+#[cfg(any(feature = "fetch", test))]
+use bstd::int::Cast;
 use blaze_remote::store_bundle::{
     BundleDirEntry, EXECUTABLE_PAGE_TAG, StoreBundleError, StoreBundleExpect, StoreBundleHeader, StoreBundleLimits,
     StoreBundleMeta, StoreBundleSummary, StreamBundleDecoder, pack_startup_store_bundle,
@@ -1533,7 +1536,7 @@ fn verify_range_segments_parallel(
         if batches.len() != total {
             return Err(SysrootError::Bundle(StoreBundleError::Malformed {
                 what: "verified range segment count disagrees with missing plan",
-                at: total as u64,
+                at: Cast::<usize, u64>::widen(total),
             }));
         }
         batches.sort_unstable_by_key(|b| b.index);
@@ -2089,7 +2092,7 @@ fn plan_missing_against_store<D: Driver>(
     let mut cached_segments = std::vec::Vec::new();
     // Resolve fallible probes before the planner's infallible lookup. The
     // checked prefix assigns each entry its position in the directory.
-    let mut cached = OwnVec::with_capacity_in(prefix.entries.len(), shared);
+    let mut cached = GuardedVec::with_capacity_in(prefix.entries.len(), shared.into());
     let mut verified = VerifiedPacks::new();
     for (index, entry) in prefix.entries.as_slice().iter().enumerate() {
         if usize::try_from(entry.index).map_err(|why| SysrootError::IndexSize { what: "segment index", why })? != index {
@@ -2211,14 +2214,13 @@ where
         RangeResponse::FullStream(stream) => return run_full_stream(stream),
         RangeResponse::Partial { bytes, etag, total_len } => (bytes, etag, total_len),
     };
-    let mut wire_bytes_fetched = probe_buf.len() as u64;
+    let tail_start = Cast::<usize, u64>::widen(probe_buf.len());
 
     // Validate the fixed header, coordinates, digest pin, and limits BEFORE any follow-up fetch!
     let probe_hdr = inspect_store_bundle(&probe_buf).map_err(SysrootError::Bundle)?;
     validate_bundle_header(&probe_hdr, Some(expect), StoreBundleLimits::DEFAULT).map_err(SysrootError::Bundle)?;
     let dir_end = bundle_prefix_len(&probe_hdr).map_err(SysrootError::Bundle)?;
-    if (probe_buf.len() as u64) < dir_end {
-        let tail_start = probe_buf.len() as u64;
+    if tail_start < dir_end {
         match fetch_range(tail_start, dir_end)? {
             RangeResponse::FullStream(stream) => return run_full_stream(stream),
             RangeResponse::Partial { bytes, etag, total_len } => {
@@ -2238,13 +2240,13 @@ where
                     probe_total_len = total_len;
                 }
                 let need = dir_end.saturating_sub(tail_start);
-                if (bytes.len() as u64) != need {
+                let received = Cast::<usize, u64>::widen(bytes.len());
+                if received != need {
                     return Err(SysrootError::Bundle(StoreBundleError::Malformed {
                         what: "bundle directory range response length mismatch",
-                        at: (probe_buf.len() + bytes.len()) as u64,
+                        at: tail_start.saturating_add(received),
                     }));
                 }
-                wire_bytes_fetched = wire_bytes_fetched.saturating_add(bytes.len() as u64);
                 probe_buf.extend_from_slice(&bytes);
             }
         }
@@ -2255,7 +2257,9 @@ where
     if prefix.header.segment_count == 0 {
         return Err(SysrootError::EmptyBundle);
     }
-    if probe_buf.len() as u64 > prefix.total_wire_bytes {
+    let probe_len = Cast::<usize, u64>::widen(probe_buf.len());
+    let mut wire_bytes_fetched = probe_len;
+    if probe_len > prefix.total_wire_bytes {
         return Err(SysrootError::Bundle(StoreBundleError::Malformed {
             what: "trailing bytes after final sysroot extent",
             at: prefix.total_wire_bytes,
@@ -2302,7 +2306,7 @@ where
             .map_err(|why| SysrootError::IndexSize { what: "missing segment count", why })?);
     for range in plan.ranges.as_slice() {
         let expected_len = range.byte_len();
-        let fetched_slice: std::vec::Vec<u8> = if range.end_offset <= probe_buf.len() as u64 {
+        let fetched_slice: std::vec::Vec<u8> = if range.end_offset <= probe_len {
             let start = usize::try_from(range.start_offset)
                 .map_err(|why| SysrootError::IndexSize { what: "probe range start", why })?;
             let end = usize::try_from(range.end_offset)
@@ -2331,7 +2335,8 @@ where
                             ),
                         });
                     }
-                    if bytes.len() as u64 != expected_len {
+                    let received = Cast::<usize, u64>::widen(bytes.len());
+                    if received != expected_len {
                         return Err(SysrootError::Http {
                             url: url_label.to_owned(),
                             detail: format!(
@@ -2343,7 +2348,7 @@ where
                             ),
                         });
                     }
-                    wire_bytes_fetched = wire_bytes_fetched.saturating_add(bytes.len() as u64);
+                    wire_bytes_fetched = wire_bytes_fetched.saturating_add(received);
                     bytes
                 }
             }
@@ -2490,8 +2495,8 @@ fn stage_sysroot_https<D: Driver>(
                     if !quiet && !announced_dir && progress.directory_ready {
                         announced_dir = true;
                         if let (Some(hdr), Some(total_wire)) = (decoder.header(), progress.total_wire_bytes) {
-                            let wire_mib = total_wire as f64 / (1024.0 * 1024.0);
-                            let raw_mib = hdr.total_raw_bytes as f64 / (1024.0 * 1024.0);
+                            let wire_mib = crate::metric(total_wire) / (1024.0 * 1024.0);
+                            let raw_mib = crate::metric(hdr.total_raw_bytes) / (1024.0 * 1024.0);
                             if let Err(out_err) = err_out.line(
                                 cx,
                                 format_args!(
@@ -2532,8 +2537,8 @@ fn stage_sysroot_https<D: Driver>(
         url,
         |hdr, plan| {
             if !quiet {
-                let fetch_mib = plan.range_fetch_bytes as f64 / (1024.0 * 1024.0);
-                let saved_mib = plan.bytes_saved_via_range as f64 / (1024.0 * 1024.0);
+                let fetch_mib = crate::metric(plan.range_fetch_bytes) / (1024.0 * 1024.0);
+                let saved_mib = crate::metric(plan.bytes_saved_via_range) / (1024.0 * 1024.0);
                 if let Err(out_err) = err_out.line(
                     cx,
                     format_args!(
@@ -2656,7 +2661,7 @@ fn stage_sysroot_https<D: Driver>(
                 };
                 match ev {
                     blaze_http::Event::Body { bytes, .. } => {
-                        if body.len().checked_add(bytes.len()).map_or(true, |n| n as u64 > declared_span) {
+                        if body.len().checked_add(bytes.len()).map_or(true, |n| Cast::<usize, u64>::widen(n) > declared_span) {
                             return Err(SysrootError::Http {
                                 url: url.to_owned(),
                                 detail: format!("HTTP 206 range body exceeded Content-Range span {declared_span} bytes"),
@@ -2675,7 +2680,7 @@ fn stage_sysroot_https<D: Driver>(
                     }
                 }
             }
-            if body.len() as u64 != declared_span {
+            if Cast::<usize, u64>::widen(body.len()) != declared_span {
                 return Err(SysrootError::Http {
                     url: url.to_owned(),
                     detail: format!(
@@ -2737,9 +2742,9 @@ pub(crate) fn run(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv = OwnVec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
+    let mut argv = GuardedVec::with_capacity_in(args.len(), erased.handle());
+    argv.extend_from_iter(args.each());
     let help = |command: &bstd::cli::CommandSpec<'_>, path: &[&str]| -> Result<Status, CliError> {
         let mut buf = blaze_own::String::new_in(frame);
         if let Err(fmt_err) = format_help_with_path_into(command, path, out.is_terminal(), &mut buf) {
@@ -2976,7 +2981,7 @@ pub(crate) fn run(
                         .ok_or_else(|| CliError::Usage("signed shard fetch requires BLAZE_SHARD_ORIGIN"))?;
                     let keys = crate::env_var(env, "BLAZE_SHARD_PUBLIC_KEYS")?
                         .ok_or_else(|| CliError::Usage("signed shard fetch requires BLAZE_SHARD_PUBLIC_KEYS"))?;
-                    let mut pins = OwnVec::new_in(frame);
+                    let mut pins = GuardedVec::new_in(erased.handle());
                     for key in keys.split(',') {
                         pins.push(parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key).map_err(sysroot_err)?);
                     }

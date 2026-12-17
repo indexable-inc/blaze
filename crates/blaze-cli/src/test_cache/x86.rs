@@ -12,8 +12,12 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
 }
 
 fn imm32(bytes: &mut &[u8], signed: bool) -> Option<u64> {
-    let word = u32::from_le_bytes(take(bytes)?);
-    Some(if signed { i64::from(word as i32) as u64 } else { u64::from(word) })
+    let word = take(bytes)?;
+    Some(if signed {
+        u64::from_ne_bytes(i64::from(i32::from_le_bytes(word)).to_ne_bytes())
+    } else {
+        u64::from(u32::from_le_bytes(word))
+    })
 }
 
 /// Return the beginning of the proven window. Check the *whole* function
@@ -43,7 +47,7 @@ pub(super) fn proves_call(
     let mut bytes = code;
     let mut proof = None;
     let mut first = None;
-    let mut regs = [None; 16];
+    let mut regs: [Option<u64>; 16] = [None; 16];
     // tpde_x64::home spills each SSA value into a disjoint eight-byte
     // RBP-relative slot. Only track full-width accesses to those exact slots.
     let mut homes = [None; 64];
@@ -109,7 +113,12 @@ pub(super) fn proves_call(
                                 return None;
                             }
                             regs[dest] = regs[dest].map(|v| {
-                                if reg == 4 { v << 32 } else { (v as i64 >> 32) as u64 }
+                                if reg == 4 {
+                                    v << 32
+                                } else {
+                                    let signed = i64::from_ne_bytes(v.to_ne_bytes()) >> 32;
+                                    u64::from_ne_bytes(signed.to_ne_bytes())
+                                }
                             });
                         }
                         0x81 | 0x83 => {

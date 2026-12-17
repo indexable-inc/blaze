@@ -440,12 +440,12 @@ fn live(
         let finished = conn.finish(&cx.until(driver.clock.after(CONN_WAIT)));
         let took = driver.clock.now().since(began).map_or(0, as_ns);
         let Answered { said, death } = answered?;
-        let flush_ms = driver.last_flush_ns as f64 / 1e6;
+        let flush_ms = crate::metric(driver.last_flush_ns) / 1e6;
         let overlay = OverlayStatus { driver, current: death.is_none() };
         out.line_with(cx, |line| {
             line.str("journal helper: ask ").int(id.0).str(": ").put_display(&said);
             match &finished {
-                Ok(()) => line.str("; ").float_fixed(took as f64 / 1e6, 2)
+                Ok(()) => line.str("; ").float_fixed(crate::metric(took) / 1e6, 2)
                     .str(" ms (its flush ").float_fixed(flush_ms, 2).str(" ms); "),
                 Err(error) => line.str("; its hang-up failed: ").put_display(error).str("; "),
             }
@@ -675,7 +675,7 @@ impl<'h, 'd> Driver<'h, 'd> {
         let mut items = 0;
         self.last_delta_files = tree.drain_deltas(|file| items += file.items.len());
         self.last_delta_items = items;
-        self.overlay_delta_hits += self.last_delta_files as u64;
+        self.overlay_delta_hits += bstd::int::Cast::<usize, u64>::widen(self.last_delta_files);
         self.last_lthash = tree.workspace_lthash();
         Ok(())
     }
@@ -751,10 +751,10 @@ impl<'h, 'd> Driver<'h, 'd> {
         let Some(answer) = answer else {
             return Err(HelperError::Loop { asks: self.asks }.into());
         };
-        let mut names: Vec<&str, &Frame> = Vec::new_in(frame);
+        let mut names = blaze_build_script::guarded::GuardedVec::new_in(blaze_own::Alloc::of(frame));
         let vouched = match answer {
             Answer::Vouched { since, .. } => {
-                names.extend(core.names_since(since));
+                names.extend_from_iter(core.names_since(since));
                 names.sort_unstable();
                 names.dedup();
                 true

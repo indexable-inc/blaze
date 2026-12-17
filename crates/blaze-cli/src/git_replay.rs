@@ -41,12 +41,15 @@ pub fn replay_bypasses() -> u64 {
     BYPASSES.load(Ordering::Relaxed)
 }
 
-/// Why `git_replay.rs` drops an error and falls back to bypassing whole-command replay
-/// ([`bstd::error::ignored`]).
+/// Failures in optional replay must not change a completed command's result.
 #[derive(Clone, Copy)]
 enum Ignore {
     OpenBypass,
     CaptureEnvBypass,
+    StoreReceipt,
+    StoreBuild,
+    Materialize,
+    StagingCleanup,
 }
 
 impl bstd::error::Why for Ignore {
@@ -55,6 +58,10 @@ impl bstd::error::Why for Ignore {
             Ignore::OpenBypass => {
                 "git-replay-open-bypass: optional clean-tree replay skipped when command setup returns an error; normal execution will surface it"
             }
+            Ignore::StoreReceipt => "git-replay-store-receipt: a failed receipt write leaves future commands to verify the tree again",
+            Ignore::StoreBuild => "git-replay-store-build: the completed build does not depend on caching its output",
+            Ignore::Materialize => "git-replay-materialize: normal execution supplies the artifact when replay cannot restore it",
+            Ignore::StagingCleanup => "git-replay-staging-cleanup: deleting a private staging path cannot change the publication result",
             Ignore::CaptureEnvBypass => {
                 "git-replay-env-bypass: optional clean-tree replay skipped when environment variable inspection fails; normal execution will surface it"
             }
@@ -434,7 +441,7 @@ fn encode_receipt(key: ReplayKey, receipt: &ReplayReceipt) -> io::Result<Vec<u8>
     push_bytes(&mut bytes, &receipt.check_output)?;
     let checksum = blaze_blake3::hash(&bytes);
     bytes.extend_from_slice(&checksum);
-    if bytes.len() as u64 > MAX_RECEIPT {
+    if bstd::int::Cast::<usize, u64>::widen(bytes.len()) > MAX_RECEIPT {
         return Err(invalid("replay receipt exceeds its byte limit"));
     }
     Ok(bytes)
@@ -479,13 +486,13 @@ fn try_decode_receipt(key: ReplayKey, bytes: &[u8]) -> Option<ReplayReceipt> {
         return None;
     }
     let status_code = input.byte()?;
-    let artifact_mode = u32::from_le_bytes(input.take(4)?.try_into().ok()?);
+    let artifact_mode = u32::from_le_bytes(input.array()?);
     if artifact_mode & !0o777 != 0 {
         return None;
     }
     let artifact_cas_key = match input.byte()? {
         0 => None,
-        1 => Some(input.take(32)?.try_into().ok()?),
+        1 => Some(input.array()?),
         _ => return None,
     };
     let mut tracked_env = Vec::new();
@@ -501,7 +508,7 @@ fn try_decode_receipt(key: ReplayKey, bytes: &[u8]) -> Option<ReplayReceipt> {
     let mut rerun_if_changed = Vec::new();
     for _ in 0..input.count()? {
         let path = input.string()?;
-        rerun_if_changed.push((path, input.take(32)?.try_into().ok()?));
+        rerun_if_changed.push((path, input.array()?));
     }
     let check_output = input.bytes()?.to_vec();
     let receipt = ReplayReceipt {
@@ -524,11 +531,20 @@ impl<'a> ReceiptReader<'a> {
         Some(part)
     }
 
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let part = match self.0.get(..N)?.try_into() {
+            Ok(part) => part,
+            Err(_) => return None,
+        };
+        self.0 = self.0.get(N..)?;
+        Some(part)
+    }
+
     fn byte(&mut self) -> Option<u8> {
         self.take(1)?.first().copied()
     }
     fn len(&mut self) -> Option<usize> {
-        usize::try_from(u32::from_le_bytes(self.take(4)?.try_into().ok()?)).ok()
+        Some(bstd::int::idx(u32::from_le_bytes(self.array()?)))
     }
     fn count(&mut self) -> Option<usize> {
         let count = self.len()?;
@@ -790,7 +806,13 @@ impl CommandReplay {
             }
         }
         let frame = cx.frame();
-        let checkout = crate::checkout::checkout(flags.dir, frame).ok()?;
+        let checkout = match crate::checkout::checkout(flags.dir, frame) {
+            Ok(value) => value,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::OpenBypass);
+                return None;
+            }
+        };
         let located = match crate::run_package::locate_with_manifest(
             cx,
             fs,
@@ -811,12 +833,33 @@ impl CommandReplay {
         {
             return None;
         }
-        let worktree = std::env::current_dir().ok()?.join(located.at).canonicalize().ok()?;
         let manifest_path = located.manifest.unwrap_or("Cargo.toml");
-        let manifest = fs::symlink_metadata(worktree.join(manifest_path)).ok()?;
-        let manifest_stat = metadata_stat(&manifest).ok()?;
-        let snapshot =
-            located.root.stat(cx, &bstd::path::Path::new(manifest_path).ok()?).ok()??;
+        let inspect = || -> io::Result<_> {
+            let worktree = std::env::current_dir()?.join(located.at).canonicalize()?;
+            let manifest = fs::symlink_metadata(worktree.join(manifest_path))?;
+            Ok((worktree, metadata_stat(&manifest)?))
+        };
+        let (worktree, manifest_stat) = match inspect() {
+            Ok(value) => value,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::OpenBypass);
+                return None;
+            }
+        };
+        let manifest = match bstd::path::Path::new(manifest_path) {
+            Ok(value) => value,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::OpenBypass);
+                return None;
+            }
+        };
+        let snapshot = match located.root.stat(cx, &manifest) {
+            Ok(value) => value,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::OpenBypass);
+                return None;
+            }
+        }?;
         if manifest_stat.ino == 0
             || manifest_stat.ino != snapshot.stamp.ino
             || manifest_stat.dev != snapshot.stamp.dev
@@ -847,15 +890,20 @@ impl CommandReplay {
         };
         let store_path = home.format_subpath(blaze_paths::home::names::STORE, frame);
         // Check can replay before opening the engine and its worker lease.
-        let mut replay_fs =
-            OsGitReplay::new(worktree, PathBuf::from(store_path.as_str()), 1, secret).ok()?;
+        let mut replay_fs = match OsGitReplay::new(worktree, PathBuf::from(store_path.as_str()), 1, secret) {
+            Ok(value) => value,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::OpenBypass);
+                return None;
+            }
+        };
         replay_fs.require_closed_inputs = command == ReplayCommandKind::Check;
         replay_fs.capture_env(env)?;
 
         let mut flags_hash =
             blaze_ids::Hasher::new_keyed(secret.as_bytes(), "blaze-cli git replay command 1");
         flags_hash.part(replay_fs.worktree.as_os_str().as_encoded_bytes());
-        flags_hash.update(&(args.len() as u64).to_le_bytes());
+        flags_hash.update(&(bstd::int::Cast::<usize, u64>::widen(args.len())).to_le_bytes());
         for arg in args.each() {
             flags_hash.part(arg.as_bytes());
         }
@@ -868,7 +916,14 @@ impl CommandReplay {
             packages_hash.part(package.as_bytes());
         }
         let mut toolchain = blaze_ids::Hasher::new("blaze-cli git replay toolchain 1");
-        toolchain.part(host.build_id().ok()?.as_bytes()).update(&blaze_toolchain::PINNED.0);
+        let build = match host.build_id() {
+            Ok(value) => value,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::OpenBypass);
+                return None;
+            }
+        };
+        toolchain.part(build.as_bytes()).update(&blaze_toolchain::PINNED.0);
         let target = match flags.target_triple() {
             Ok(target) => target,
             Err(err) => {
@@ -891,7 +946,7 @@ impl CommandReplay {
     }
 
     pub(crate) fn with_workers(mut self, workers: core::num::NonZeroU32) -> Self {
-        self.fs.workers = workers.get() as usize;
+        self.fs.workers = bstd::int::idx(workers.get());
         self
     }
 
@@ -935,34 +990,47 @@ impl CommandReplay {
             Ok(ReplayVerdict::Bypass(_)) | Err(_) => false,
         };
         if may_publish {
-            let _ = self.fs.store_receipt(key, receipt);
+            if let Err(error) = self.fs.store_receipt(key, receipt) {
+                bstd::error::ignored(error, Ignore::StoreReceipt);
+            }
         }
     }
 
     pub(crate) fn materialize(&self, receipt: &ReplayReceipt, output: &Path) -> bool {
         receipt.status_code == bstd::entry::Status::OK.0
             && receipt.artifact_cas_key.map_or(false, |key| {
-                self.fs.materialize_artifact(key, receipt.artifact_mode, output).is_ok()
+                match self.fs.materialize_artifact(key, receipt.artifact_mode, output) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        bstd::error::ignored(error, Ignore::Materialize);
+                        false
+                    }
+                }
             })
     }
 
     pub(crate) fn store_build(&self, key: ReplayKey, output: &Path, frozen_inputs: &[u8]) {
-        let Ok(metadata) = fs::symlink_metadata(output) else { return };
-        if !metadata.is_file() {
-            return;
+        let prepare = || -> io::Result<Option<ReplayReceipt>> {
+            let metadata = fs::symlink_metadata(output)?;
+            if !metadata.is_file() {
+                return Ok(None);
+            }
+            let stat = metadata_stat(&metadata)?;
+            let bytes = read_limited(output, MAX_INDEX)?;
+            if metadata_stat(&fs::symlink_metadata(output)?)? != stat {
+                return Ok(None);
+            }
+            let artifact = self.fs.store_artifact(&bytes)?;
+            let mut receipt = self.receipt()?;
+            receipt.artifact_cas_key = Some(artifact);
+            receipt.artifact_mode = stat.mode & 0o777;
+            Ok(Some(receipt))
+        };
+        match prepare() {
+            Ok(Some(receipt)) => self.store(key, &receipt, frozen_inputs),
+            Ok(None) => {}
+            Err(error) => bstd::error::ignored(error, Ignore::StoreBuild),
         }
-        let Ok(stat) = metadata_stat(&metadata) else { return };
-        let Ok(bytes) = read_limited(output, MAX_INDEX) else { return };
-        if fs::symlink_metadata(output).and_then(|metadata| metadata_stat(&metadata)).ok()
-            != Some(stat)
-        {
-            return;
-        }
-        let Ok(artifact) = self.fs.store_artifact(&bytes) else { return };
-        let Ok(mut receipt) = self.receipt() else { return };
-        receipt.artifact_cas_key = Some(artifact);
-        receipt.artifact_mode = stat.mode & 0o777;
-        self.store(key, &receipt, frozen_inputs);
     }
 }
 
@@ -1003,7 +1071,13 @@ impl OsGitReplay {
         }
         if let Some(env) = env {
             for (name, value) in env.each_os() {
-                let name = name.to_str().ok()?;
+                let name = match name.to_str() {
+                    Ok(value) => value,
+                    Err(error) => {
+                        bstd::error::ignored(error, Ignore::CaptureEnvBypass);
+                        return None;
+                    }
+                };
                 if !REQUIRED.contains(&name) {
                     let value = if name.starts_with("BLAZE_") || name.starts_with("CARGO_") {
                         let raw = match crate::env_var(Some(env), name) {
@@ -1337,7 +1411,7 @@ fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
+    if bstd::int::Cast::<usize, u64>::widen(bytes.len()) > max {
         return Err(invalid("replay input exceeds its byte limit"));
     }
     Ok(bytes)
@@ -1350,7 +1424,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
     {
         use blaze_sys::posix::io::OpenFlags;
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(OpenFlags::NO_FOLLOW.with(OpenFlags::NONBLOCK).bits() as i32);
+        options.custom_flags(i32::from_ne_bytes(OpenFlags::NO_FOLLOW.with(OpenFlags::NONBLOCK).bits().to_ne_bytes()));
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     if !fs::symlink_metadata(path)?.is_file() {
@@ -1396,7 +1470,7 @@ impl GitObjectReader {
             let pack = path.with_extension("pack");
             let pack_len = fs::symlink_metadata(&pack)?.len();
             let index = read_limited(&path, MAX_INDEX.saturating_sub(bytes))?;
-            bytes += index.len() as u64;
+            bytes += bstd::int::Cast::<usize, u64>::widen(index.len());
             self.packs.push(pack);
             indexes.push((index, pack_len));
         }
@@ -1441,7 +1515,7 @@ impl ObjectSource<Global> for GitObjectReader {
         let mut bytes = Vec::new();
         file.take(len).read_to_end(&mut bytes).map_err(|_| StoreWhy::IdxShort)?;
         out.extend_from_slice(&bytes);
-        Ok(bytes.len() as u64 == len)
+        Ok(bstd::int::Cast::<usize, u64>::widen(bytes.len()) == len)
     }
 }
 
@@ -1482,8 +1556,14 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("record"));
-        let _ = fs::remove_dir(&self.0);
+        match fs::remove_file(self.0.join("record")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => bstd::error::ignored(error, Ignore::StagingCleanup),
+        }
+        if let Err(error) = fs::remove_dir(&self.0) {
+            bstd::error::ignored(error, Ignore::StagingCleanup);
+        }
     }
 }
 

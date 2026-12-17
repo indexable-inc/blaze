@@ -302,7 +302,7 @@ impl<E: fmt::Display> fmt::Display for SingleflightError<E> {
                 f,
                 "singleflight timed out waiting for peer fetch of {} after {:.3} ms ({polls} polls)",
                 blaze_hex::Hex(&scope.0[..8]),
-                *waited_ns as f64 / 1e6,
+                crate::metric(*waited_ns) / 1e6,
             ),
             SingleflightError::Lock(e) => write!(f, "singleflight lock error: {e}"),
             SingleflightError::MissingResult => f.write_str("singleflight ended without a matching result"),

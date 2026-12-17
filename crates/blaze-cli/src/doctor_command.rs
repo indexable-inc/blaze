@@ -335,10 +335,11 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
 }
 
 fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
+    let len = bstd::int::Cast::<usize, u64>::widen(bytes.len());
     let described = plain::check_segment(bytes);
     let footer = bytes.len().checked_sub(FOOTER).and_then(|at| bytes.get(at..));
     let structurally_readable = bytes.get(..HEADER).zip(footer)
-        .and_then(|(head, foot)| plain::describe(head, foot, bytes.len() as u64));
+        .and_then(|(head, foot)| plain::describe(head, foot, len));
     let corrupt_before = counts.corrupt_records;
     let index = structurally_readable.and_then(|desc| {
         let at = usize::try_from(desc.index_at).ok()?;
@@ -362,7 +363,7 @@ fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
             }
         }
     }
-    if described.is_ok_and(|description| plain::Segment::of(&description, bytes.len() as u64).id == id)
+    if described.is_ok_and(|description| plain::Segment::of(&description, len).id == id)
         && counts.corrupt_records == corrupt_before
     {
         counts.good_segments += 1;
@@ -446,7 +447,7 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Resu
             counts.unreadable_segments += 1;
             continue;
         };
-        if entries.len_of(index) < (HEADER + FOOTER) as u64 || entries.len_of(index) > plain::SEGMENT_MOST {
+        if entries.len_of(index) < bstd::int::Cast::<usize, u64>::widen(HEADER + FOOTER) || entries.len_of(index) > plain::SEGMENT_MOST {
             counts.corrupt_segments += 1;
             continue;
         }

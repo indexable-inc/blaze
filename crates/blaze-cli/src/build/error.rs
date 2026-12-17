@@ -28,6 +28,7 @@ pub(super) enum Ignore {
     /// A worker's failure found while ending a run that already returned an error: the first
     /// error is the one the export stops with.
     AfterFailure,
+    StageCleanup,
     /// Keeping the program's root failed, and the export stops with that error; the toolchain
     /// root's own failure in the same checkpoint is the second one.
     AfterRootFailure,
@@ -53,6 +54,7 @@ impl bstd::error::Why for Ignore {
             Ignore::DispatcherEnded => "dispatcher-ended: the done channel was closed by the dispatcher, which ended first; no one waits for the message",
             Ignore::CommandStopped => "command-stopped: the command was cancelled; the dispatcher's own cx.check ends its wait on the same stop",
             Ignore::AfterFailure => "after-failure: a worker's failure found while ending an export that already stopped with an error; the first error is returned",
+            Ignore::StageCleanup => "stage-cleanup: return the executable publication failure if removing the staging file also failed",
             Ignore::AfterRootFailure => "after-root-failure: keeping the program root failed and the export stops with it; the toolchain root's failure in the same checkpoint is the second",
             Ignore::HandStoppedTold => "hand-stopped-told: a worker's result was not taken in time; the worker sends HandStopped instead, which fails the export naming the row",
             Ignore::ProcsAnswerNotTaken => "procs-answer-not-taken: the proc-macro runner answer was not taken; the stop it returns fails the export",
@@ -337,7 +339,9 @@ pub(super) fn box_err(error: ExportCliError, heap: &'static blaze_own::Heap) -> 
 pub(super) fn export_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> String<SharedAlloc<'static>> {
     use core::fmt::Write as _;
     let mut s = String::new_in(alloc);
-    let _ = write!(s, "{why}");
+    if s.write_fmt(why).is_err() {
+        s.push_str(" [export error formatting failed]");
+    }
     s
 }
 

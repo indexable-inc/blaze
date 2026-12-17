@@ -10,6 +10,7 @@ use blaze_core::Driver;
 use blaze_ids::ContentId;
 use blaze_ids::extent::{ExtentId, MANIFEST_MAGIC};
 use blaze_keyed::kind::{ReservedTag, Tag};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_own::{BrandedAlloc, Heap, LinearGuard, Vec};
 use blaze_profile::{
     AUXILIARY_CHIP, SEGMENT_CHIP, AppHash, CodeRecordContext, CodeRecordIdentity, CodeRecordInput, DefHash, GenerationId,
@@ -323,7 +324,7 @@ fn segment_context() -> CodeRecordContext {
 }
 
 struct InstallPage {
-    bytes: OwnedBytes,
+    bytes: GuardedVec<'static, u8>,
     def: DefHash,
     digest: ExtentId,
     executable_index: Option<u32>,
@@ -334,7 +335,7 @@ impl InstallPage {
     fn payload(payload: &[u8], executable_index: Option<u32>, alloc: StoreAlloc) -> Self {
         let chip = if executable_index.is_some() { EXECUTABLE_CHIP } else { AUXILIARY_CHIP };
         Self {
-            bytes: Vec::from_slice_in(payload, alloc),
+            bytes: GuardedVec::from_slice_in(payload, alloc),
             def: compute_def_hash(payload),
             digest: record_payload_digest(chip, payload),
             executable_index,
@@ -344,7 +345,7 @@ impl InstallPage {
 
     fn segment(entry: &BundleDirEntry, raw: &[u8], alloc: StoreAlloc) -> Self {
         Self {
-            bytes: Vec::from_slice_in(raw, alloc),
+            bytes: GuardedVec::from_slice_in(raw, alloc),
             def: DefHash(entry.extent.id.0),
             digest: entry.extent.id,
             executable_index: None,
@@ -360,7 +361,7 @@ fn install_pages<'id, D: Driver>(
     alloc: &BrandedAlloc<'id, StoreAlloc>,
     profile: &mut ProfileStore<'id>,
     options: InstallOptions<'_>,
-    mut pages: Vec<InstallPage, StoreAlloc>,
+    mut pages: GuardedVec<'static, InstallPage>,
     stats: RangeStats,
 ) -> Result<InstallReport, ProfileCliError> {
     let heap = *alloc.alloc();
@@ -379,7 +380,7 @@ fn install_pages<'id, D: Driver>(
 
     // Repeated executable pages are legal, and their occurrence number is stable across apps.
     let mut seen = blaze_own::BTreeMap::<DefHash, u32, StoreAlloc>::new_in(heap);
-    let mut occurrences = Vec::with_capacity_in(pages.len(), heap);
+    let mut occurrences = GuardedVec::with_capacity_in(pages.len(), heap);
     for page in &pages {
         let occurrence = if page.executable_index.is_some() {
             let next = seen.entry(page.def).or_insert(0);
@@ -394,7 +395,7 @@ fn install_pages<'id, D: Driver>(
             cache_payload(lent, page.digest, &page.bytes)?;
         }
     }
-    let mut records = Vec::with_capacity_in(pages.len(), heap);
+    let mut records = GuardedVec::with_capacity_in(pages.len(), heap);
     let target = page_context(options.target.as_bytes());
     let segment = segment_context();
     for (page, occurrence) in pages.iter().zip(&occurrences) {
@@ -420,7 +421,7 @@ pub(crate) fn install_local_binary<'id, D: Driver>(
     options: InstallOptions<'_>,
     bytes: &[u8],
 ) -> Result<InstallReport, ProfileCliError> {
-    let mut pages = Vec::new_in(*alloc.alloc());
+    let mut pages = GuardedVec::new_in(*alloc.alloc());
     for (index, page) in bytes.chunks(PAGE_BYTES).enumerate() {
         let index = u32::try_from(index).map_err(|_| ProfileCliError::Input("executable has too many pages"))?;
         pages.push(InstallPage::payload(page, Some(index), *alloc.alloc()));
@@ -488,7 +489,7 @@ pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
     if prefix.header.target.as_str() != options.target {
         return Err(ProfileCliError::Input("BZEX01 bundle target does not match the requested install target"));
     }
-    let mut pages = Vec::new_in(heap);
+    let mut pages = GuardedVec::new_in(heap);
     let mut executable_len = 0u64;
     let mut collect = |entry: BundleDirEntry, raw: &[u8]| -> Result<(), ProfileCliError> {
         for row in bundle_records(entry, raw)? {
@@ -498,7 +499,7 @@ pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
                 if executable_index.is_none() || payload.is_empty() {
                     return Err(ProfileCliError::Input("invalid BZEX01 executable page"));
                 }
-                executable_len = executable_len.checked_add(payload.len() as u64)
+                executable_len = executable_len.checked_add(bstd::int::Cast::<usize, u64>::widen(payload.len()))
                     .ok_or_else(|| ProfileCliError::Input("BZEX01 executable length overflow"))?;
             }
             pages.push(InstallPage::payload(payload, executable_index, heap));
@@ -511,7 +512,7 @@ pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
     };
     // Materialize verified hits once. Release the profile lock before any
     // transport read, then commit against the latest generation.
-    let mut digests = Vec::new_in(heap);
+    let mut digests = GuardedVec::new_in(heap);
     with_profile(cx, home, alloc, |profile| {
         for entry in &prefix.entries {
             let cached = cached_bundle_segment(lent, entry)?;
@@ -579,7 +580,7 @@ pub(crate) struct GenerationEntry {
 }
 
 pub(crate) enum ProfileOutput {
-    Generations(Vec<GenerationEntry, StoreAlloc>),
+    Generations(GuardedVec<'static, GenerationEntry>),
     Generation(GenerationId),
     Pin,
     Resolved(Option<ResolvedCommand>),
@@ -623,8 +624,8 @@ pub(crate) fn execute_profile_command<'id>(
         let output = match action {
             ProfileAction::List => {
                 let active = profile.generations().active_generation_id();
-                let mut entries = Vec::new_in(*alloc.alloc());
-                entries.extend(profile.generations().generations().map(|g| GenerationEntry {
+                let mut entries = GuardedVec::new_in(*alloc.alloc());
+                entries.extend_from_iter(profile.generations().generations().map(|g| GenerationEntry {
                     id: g.id, parent: g.parent, pinned: g.pinned, active: active == Some(g.id),
                 }));
                 return Ok(ProfileOutput::Generations(entries));
@@ -785,9 +786,9 @@ fn with_cli_args<'args>(
     run: impl for<'alloc> FnOnce(Matches<'args, blaze_own::Alloc<'alloc>>) -> Result<Status, CliError>,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each().skip(1));
     let erased = blaze_own::Erased::new(frame);
+    let mut argv = GuardedVec::with_capacity_in(args.len(), erased.handle());
+    argv.extend_from_iter(args.each().skip(1));
     match parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle())
         .map_err(crate::parse_error_to_cli)?
     {

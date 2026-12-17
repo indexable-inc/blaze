@@ -252,11 +252,9 @@ impl StackBuf {
 impl fmt::Write for StackBuf {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let bytes = s.as_bytes();
-        let take = bytes.len().min(self.buf.len().saturating_sub(self.len));
-        if let (Some(dst), Some(src)) = (self.buf.get_mut(self.len..self.len + take), bytes.get(..take)) {
-            dst.copy_from_slice(src);
-            self.len += take;
-        }
+        let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
+        self.buf.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(bytes);
+        self.len = end;
         Ok(())
     }
 }
@@ -271,33 +269,33 @@ fn write_kb1(out: &mut impl fmt::Write, bytes: u64) -> fmt::Result {
     write!(out, "{}.{}", tenths / 10, tenths % 10)
 }
 
-fn format_time_col(entry: &FnCompileStat) -> StackBuf {
+fn format_time_col(entry: &FnCompileStat) -> Result<StackBuf, fmt::Error> {
     let (lower_ns, build_ns, emit_ns) = (entry.lower_ns, entry.build_ns, entry.emit_ns);
     let total = lower_ns.saturating_add(build_ns).saturating_add(emit_ns);
     let mut buf = StackBuf::new();
-    let _ = write_ms1(&mut buf, total);
-    let _ = buf.write_str("ms (");
-    let _ = write_ms1(&mut buf, lower_ns);
-    let _ = buf.write_str("/");
-    let _ = write_ms1(&mut buf, build_ns);
-    let _ = buf.write_str("/");
-    let _ = write_ms1(&mut buf, emit_ns);
-    let _ = buf.write_str(")");
+    write_ms1(&mut buf, total)?;
+    buf.write_str("ms (")?;
+    write_ms1(&mut buf, lower_ns)?;
+    buf.write_str("/")?;
+    write_ms1(&mut buf, build_ns)?;
+    buf.write_str("/")?;
+    write_ms1(&mut buf, emit_ns)?;
+    buf.write_str(")")?;
     let regular = entry.lower_breakdown.regular;
     if regular.count != 0 {
-        let _ = write!(buf, " regular(n={}", regular.count);
+        write!(buf, " regular(n={}", regular.count)?;
         for (label, elapsed) in [
             ("air", regular.checked_to_air),
             ("address_scan", regular.address_scan),
             ("stage_b", regular.stage_b),
         ] {
-            let _ = write!(buf, " {label}=");
-            let _ = write_ms1(&mut buf, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
-            let _ = buf.write_str("ms");
+            write!(buf, " {label}=")?;
+            write_ms1(&mut buf, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))?;
+            buf.write_str("ms")?;
         }
-        let _ = buf.write_str(")");
+        buf.write_str(")")?;
     }
-    buf
+    Ok(buf)
 }
 
 fn dominant_lower_subphase(b: &LowerBreakdown) -> Option<(&'static str, u64)> {
@@ -322,22 +320,22 @@ fn dominant_lower_subphase(b: &LowerBreakdown) -> Option<(&'static str, u64)> {
     (best_ns > 0).then_some((best_name, best_ns))
 }
 
-fn format_lower_top_col(b: &LowerBreakdown) -> StackBuf {
+fn format_lower_top_col(b: &LowerBreakdown) -> Result<StackBuf, fmt::Error> {
     let mut buf = StackBuf::new();
     match dominant_lower_subphase(b) {
         Some((name, ns)) => {
-            let _ = buf.write_str(name);
-            let _ = buf.write_str(" ");
-            let _ = write_ms1(&mut buf, ns);
-            let _ = buf.write_str("ms");
+            buf.write_str(name)?;
+            buf.write_str(" ")?;
+            write_ms1(&mut buf, ns)?;
+            buf.write_str("ms")?;
             if let ("type_record", Some(peak)) = (name, b.type_record_peak) {
-                let _ = write!(buf, " (n={} max={:?} ", b.type_record_count, peak.source);
-                let _ = write_ms1(&mut buf, peak.ns);
-                let _ = write!(buf, "ms owner={:032x})", peak.owner.0);
+                write!(buf, " (n={} max={:?} ", b.type_record_count, peak.source)?;
+                write_ms1(&mut buf, peak.ns)?;
+                write!(buf, "ms owner={:032x})", peak.owner.0)?;
                 if peak.rounds != 0 {
-                    let _ = write!(buf, " peak_rounds={} round_time=", peak.rounds);
-                    let _ = write_ms1(&mut buf, peak.rounds_ns);
-                    let _ = buf.write_str("ms");
+                    write!(buf, " peak_rounds={} round_time=", peak.rounds)?;
+                    write_ms1(&mut buf, peak.rounds_ns)?;
+                    buf.write_str("ms")?;
                 }
             }
             // Nested timings explain the dominant phase without competing
@@ -351,38 +349,38 @@ fn format_lower_top_col(b: &LowerBreakdown) -> StackBuf {
                 ("ref_fills", b.ref_fills),
             ] {
                 if label != name && elapsed >= Duration::from_micros(50) {
-                    let _ = write!(buf, " {label}=");
-                    let _ = write_ms1(&mut buf, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
-                    let _ = buf.write_str("ms");
+                    write!(buf, " {label}=")?;
+                    write_ms1(&mut buf, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))?;
+                    buf.write_str("ms")?;
                 }
             }
             if b.ref_retries != 0 {
-                let _ = write!(buf, " ref_retries={}", b.ref_retries);
+                write!(buf, " ref_retries={}", b.ref_retries)?;
             }
         }
         None => {
-            let _ = buf.write_str("-");
+            buf.write_str("-")?;
         }
     }
-    buf
+    Ok(buf)
 }
 
 /// Formats the top-10 slowest and top-10 largest compiled function tables for `.blaze/start.txt`
 /// and `--stats`, including the dominant `lower` sub-phase from [`LowerBreakdown`].
-pub(crate) fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopStats) {
+pub(crate) fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopStats) -> fmt::Result {
     if !top.slowest.is_empty() {
-        let _ = writeln!(out, "build top-{TOP_FN_LIMIT} slowest compiled fns:");
-        let _ = writeln!(
+        writeln!(out, "build top-{TOP_FN_LIMIT} slowest compiled fns:")?;
+        writeln!(
             out,
             "  {:>2}  {:<30}  {:<22}  {:>8}  {:>6}  {:>12}  {}",
             "#", "total_ms (lower/build/emit)", "lower_top", "insts", "blocks", "frame_est_kb", "fn"
-        );
+        )?;
         for (idx, entry) in top.slowest.iter().enumerate() {
-            let time_buf = format_time_col(entry);
-            let lower_top_buf = format_lower_top_col(&entry.lower_breakdown);
+            let time_buf = format_time_col(entry)?;
+            let lower_top_buf = format_lower_top_col(&entry.lower_breakdown)?;
             let mut kb_buf = StackBuf::new();
-            let _ = write_kb1(&mut kb_buf, entry.frame_estimate);
-            let _ = writeln!(
+            write_kb1(&mut kb_buf, entry.frame_estimate)?;
+            writeln!(
                 out,
                 "  {:>2}  {:<30}  {:<22}  {:>8}  {:>6}  {:>12}  {}",
                 idx + 1,
@@ -392,22 +390,22 @@ pub(crate) fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopSt
                 entry.blocks,
                 kb_buf.as_str(),
                 entry.name.as_str()
-            );
+            )?;
         }
     }
     if !top.largest.is_empty() {
-        let _ = writeln!(out, "build top-{TOP_FN_LIMIT} largest compiled fns (by LIR insts / frame_estimate):");
-        let _ = writeln!(
+        writeln!(out, "build top-{TOP_FN_LIMIT} largest compiled fns (by LIR insts / frame_estimate):")?;
+        writeln!(
             out,
             "  {:>2}  {:>8}  {:>6}  {:>12}  {:<30}  {:<22}  {}",
             "#", "insts", "blocks", "frame_est_kb", "total_ms (lower/build/emit)", "lower_top", "fn"
-        );
+        )?;
         for (idx, entry) in top.largest.iter().enumerate() {
-            let time_buf = format_time_col(entry);
-            let lower_top_buf = format_lower_top_col(&entry.lower_breakdown);
+            let time_buf = format_time_col(entry)?;
+            let lower_top_buf = format_lower_top_col(&entry.lower_breakdown)?;
             let mut kb_buf = StackBuf::new();
-            let _ = write_kb1(&mut kb_buf, entry.frame_estimate);
-            let _ = writeln!(
+            write_kb1(&mut kb_buf, entry.frame_estimate)?;
+            writeln!(
                 out,
                 "  {:>2}  {:>8}  {:>6}  {:>12}  {:<30}  {:<22}  {}",
                 idx + 1,
@@ -417,9 +415,10 @@ pub(crate) fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopSt
                 time_buf.as_str(),
                 lower_top_buf.as_str(),
                 entry.name.as_str()
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -598,10 +597,10 @@ mod tests {
             ..LowerBreakdown::default()
         };
         assert_eq!(
-            format_lower_top_col(&breakdown).as_str(),
+            format_lower_top_col(&breakdown).expect("lower phase column").as_str(),
             "resolve_refs 8.0ms fact_consts=3.0ms fact_statics=1.0ms consts=2.0ms vtables=7.0ms seal_reads=0.5ms ref_fills=6.0ms ref_retries=2",
         );
-        assert_eq!(format_lower_top_col(&LowerBreakdown::default()).as_str(), "-");
+        assert_eq!(format_lower_top_col(&LowerBreakdown::default()).expect("empty column").as_str(), "-");
     }
 
     #[test]
@@ -612,7 +611,7 @@ mod tests {
 
         let mut top = CompileTopStats::new_in(shared);
         let mut empty_tables = String::new_in(erased.handle());
-        format_top_fn_tables(&mut empty_tables, &top);
+        format_top_fn_tables(&mut empty_tables, &top).expect("write tables");
         assert!(empty_tables.as_str().is_empty());
 
         let mut breakdown = zero_lower_breakdown();
@@ -643,7 +642,7 @@ mod tests {
             entry_bytes: 40_960,
         });
         let mut tables = String::new_in(erased.handle());
-        format_top_fn_tables(&mut tables, &top);
+        format_top_fn_tables(&mut tables, &top).expect("write tables");
         let rendered = tables.as_str();
         assert!(rendered.contains("build top-10 slowest compiled fns:"), "{rendered}");
         assert!(rendered.contains("build top-10 largest compiled fns (by LIR insts / frame_estimate):"), "{rendered}");

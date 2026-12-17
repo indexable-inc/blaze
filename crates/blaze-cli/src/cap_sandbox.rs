@@ -155,18 +155,6 @@ pub(crate) fn to_cli_error(err: &CapSandboxError) -> CliError {
     CliError::CapSandbox(msg)
 }
 
-fn trunc_128(raw: &str) -> FixedString<128> {
-    let mut out = FixedString::<128>::new();
-    let mut kept = raw.len().min(128);
-    while kept > 0 && !raw.is_char_boundary(kept) {
-        kept -= 1;
-    }
-    if let Some(prefix) = raw.get(..kept) {
-        let _ = out.try_push_str(prefix);
-    }
-    out
-}
-
 /// Strips trailing slashes (preserving `"/"`) and resolves relative paths against `workspace_root`
 /// before validating via [`FixedPath::from_canonical`].
 pub(crate) fn canonicalize_cli_path(
@@ -303,7 +291,7 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
                 let canonical_ws = canonicalize_cli_path(ws, None).map_err(|error| {
                     CapSandboxError::BadFlagValue {
                         flag: CapFlagKind::WorkspaceRoot,
-                        value: trunc_128(ws),
+                        value: crate::grant_spec::trunc_fixed(ws),
                         error,
                     }
                 })?;
@@ -320,14 +308,14 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
             let path = canonicalize_cli_path(raw_item, workspace_root).map_err(|error| {
                 CapSandboxError::BadFlagValue {
                     flag: CapFlagKind::AllowRead,
-                    value: trunc_128(raw_item),
+                    value: crate::grant_spec::trunc_fixed(raw_item),
                     error,
                 }
             })?;
             let rule = FsRule::new(FsAccess::Read, path.as_str()).map_err(|error| {
                 CapSandboxError::BadFlagValue {
                     flag: CapFlagKind::AllowRead,
-                    value: trunc_128(raw_item),
+                    value: crate::grant_spec::trunc_fixed(raw_item),
                     error,
                 }
             })?;
@@ -340,14 +328,14 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
             let path = canonicalize_cli_path(raw_item, workspace_root).map_err(|error| {
                 CapSandboxError::BadFlagValue {
                     flag: CapFlagKind::AllowWrite,
-                    value: trunc_128(raw_item),
+                    value: crate::grant_spec::trunc_fixed(raw_item),
                     error,
                 }
             })?;
             let rule = FsRule::new(FsAccess::Write, path.as_str()).map_err(|error| {
                 CapSandboxError::BadFlagValue {
                     flag: CapFlagKind::AllowWrite,
-                    value: trunc_128(raw_item),
+                    value: crate::grant_spec::trunc_fixed(raw_item),
                     error,
                 }
             })?;
@@ -359,7 +347,7 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
         for raw_item in raw_list.split(',') {
             let rule = parse_net_rule(raw_item).map_err(|error| CapSandboxError::BadFlagValue {
                 flag: CapFlagKind::AllowNet,
-                value: trunc_128(raw_item),
+                value: crate::grant_spec::trunc_fixed(raw_item),
                 error,
             })?;
             policy.allow_net(rule, alloc).map_err(CapSandboxError::Cap)?;
@@ -371,7 +359,7 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
             let trimmed = raw_item.trim();
             let rule = EnvRule::new(trimmed).map_err(|error| CapSandboxError::BadFlagValue {
                 flag: CapFlagKind::AllowEnv,
-                value: trunc_128(raw_item),
+                value: crate::grant_spec::trunc_fixed(raw_item),
                 error,
             })?;
             policy.allow_env(rule, alloc).map_err(CapSandboxError::Cap)?;
@@ -383,7 +371,7 @@ pub(crate) fn build_capability_policy<'id, A: Allocator>(
             let trimmed = raw_item.trim();
             let rule = ProcRule::new(trimmed).map_err(|error| CapSandboxError::BadFlagValue {
                 flag: CapFlagKind::AllowRun,
-                value: trunc_128(raw_item),
+                value: crate::grant_spec::trunc_fixed(raw_item),
                 error,
             })?;
             policy.allow_proc(rule, alloc).map_err(CapSandboxError::Cap)?;

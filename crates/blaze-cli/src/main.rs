@@ -234,6 +234,16 @@ use bstd::{Cx, Io, entry::Error};
 
 use crate::phases::Phases;
 
+/// Both halves and the power-of-two scale are exact in binary64. Only the final
+/// sum rounds, to the nearest representable value with ties to even.
+#[blaze::pure]
+pub(crate) fn metric(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let low = u32::from_le_bytes([a, b, c, d]);
+    let high = u32::from_le_bytes([e, f, g, h]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
+
 /// Maximal nonempty runs whose adjacent pairs satisfy `same`.
 pub(crate) fn adjacent_runs<'a, T>(
     mut rest: &'a [T],
@@ -1099,8 +1109,11 @@ pub(crate) fn parse_flags_in<'a>(
     if args.len() <= 1 {
         return Ok(Flags::empty());
     }
-    let mut argv: Vec<&'a str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each().skip(1));
+    let argv = with alloc = frame.arena().alloc() {
+        let mut argv = guarded::Scratch::with_capacity(args.len());
+        argv.extend_from_iter(args.each().skip(1));
+        argv
+    };
     parse_command_words(argv.as_slice(), frame, package)
 }
 
@@ -1770,24 +1783,30 @@ fn transport_args(args: Args, alloc: blaze_own::SharedAlloc<'static>) -> (Args, 
         return (args, true);
     }
     if args.get(1) == Some("status") {
-        let mut words = Vec::new_in(alloc);
-        words.push("blaze");
-        words.push("daemon");
-        words.extend(args.each().skip(1));
+        let words = with alloc = alloc.local() {
+            let mut words = guarded::Scratch::new();
+            words.push("blaze");
+            words.push("daemon");
+            words.extend_from_iter(args.each().skip(1));
+            words
+        };
         return (Args::from_list(bstd::args::ArgList::from_slices_in(words.as_slice(), alloc)), true);
     }
     if !args.each().skip(1).take_while(|word| *word != "--").any(|word| word == "--no-daemon") {
         return (args, false);
     }
-    let mut words = Vec::with_capacity_in(args.len(), alloc);
-    let mut guest = false;
-    for (index, word) in args.each().enumerate() {
-        if index != 0 && !guest && word == "--no-daemon" {
-            continue;
+    let words = with alloc = alloc.local() {
+        let mut words = guarded::Scratch::with_capacity(args.len());
+        let mut guest = false;
+        for (index, word) in args.each().enumerate() {
+            if index != 0 && !guest && word == "--no-daemon" {
+                continue;
+            }
+            guest |= index != 0 && word == "--";
+            words.push(word);
         }
-        guest |= index != 0 && word == "--";
-        words.push(word);
-    }
+        words
+    };
     (Args::from_list(bstd::args::ArgList::from_slices_in(words.as_slice(), alloc)), true)
 }
 
@@ -1908,8 +1927,11 @@ fn write_program_error(
 ) -> Result<(), CliError> {
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);
-    let mut argv = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each().skip(1).take_while(|word| *word != "--"));
+    let argv = with alloc = frame.arena().alloc() {
+        let mut argv = guarded::Scratch::with_capacity(args.len());
+        argv.extend_from_iter(args.each().skip(1).take_while(|word| *word != "--"));
+        argv
+    };
     let mut view = None;
     let mut color = Choice::Auto;
     if let Ok(bstd::cli::ParseOutcome::Matched(parsed)) =
@@ -1981,9 +2003,12 @@ fn try_write_cli_parse_error(
     err: &Out,
 ) -> Result<bool, bstd::out::OutError> {
     let frame = cx.frame();
-    let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-    let guest = matches!(args.get(1), Some("run" | "test"));
-    argv.extend(args.each().skip(1).take_while(|word| !guest || *word != "--"));
+    let argv = with alloc = frame.arena().alloc() {
+        let mut argv = guarded::Scratch::with_capacity(args.len());
+        let guest = matches!(args.get(1), Some("run" | "test"));
+        argv.extend_from_iter(args.each().skip(1).take_while(|word| !guest || *word != "--"));
+        argv
+    };
     let tail = argv.as_slice();
     let erased = blaze_own::Erased::new(frame);
     let Err(cli_err) = bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, tail, erased.handle()) else {
@@ -2096,8 +2121,11 @@ fn command(
     }
     let Some(spec) = blaze_cli_spec::blaze_app::find_subcommand(sub) else {
         let frame = cx.frame();
-        let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-        argv.extend(args.each());
+        let argv = with alloc = frame.arena().alloc() {
+            let mut argv = guarded::Scratch::with_capacity(args.len());
+            argv.extend_from_iter(args.each());
+            argv
+        };
         let erased = blaze_own::Erased::new(frame);
         let cli_err = match bstd::cli::parse_in(
             &blaze_cli_spec::blaze_app::BLAZE_APP,
@@ -2164,7 +2192,7 @@ fn command(
     let selected_packages = if matches!(spec.name, "check" | "build" | "patch") {
         extract_packages(effective_args, cx.frame())
     } else {
-        Vec::new_in(cx.frame())
+        with alloc = cx.frame().arena().alloc() { guarded::Scratch::new() }
     };
     let packages = match &program_flags {
         Some(flags) => flags.packages.as_slice(),
@@ -2303,13 +2331,16 @@ fn expand_json_spec_args(
         },
         _other => return Ok(JsonSpecExpansion::Passthrough),
     };
-    let mut slices: Vec<&str, &Frame> = Vec::with_capacity_in(argv_owned.len(), cx.frame());
-    for word in argv_owned.iter() {
-        if word.as_str().contains('\0') {
-            return Err(CliError::Usage("inline JSON arguments cannot contain NUL bytes"));
+    let slices = with alloc = cx.frame().arena().alloc() {
+        let mut slices = guarded::Scratch::with_capacity(argv_owned.len());
+        for word in argv_owned.iter() {
+            if word.as_str().contains('\0') {
+                return Err(CliError::Usage("inline JSON arguments cannot contain NUL bytes"));
+            }
+            slices.push(word.as_str());
         }
-        slices.push(word.as_str());
-    }
+        slices
+    };
     let arg_list = bstd::args::ArgList::from_slices_in(slices.as_slice(), heap.shared());
     Ok(JsonSpecExpansion::Expanded(Args::from_list(arg_list)))
 }
@@ -2385,25 +2416,27 @@ fn extract_manifest_path(args: &Args) -> Result<Option<&str>, CliError> {
 /// Extracts explicit `-p` / `--package` values from `args` before any `--` passthrough
 /// separator so `units::lay` and `Graph::new` prune unreachable workspace proc-macros and
 /// external crate fetches. Returns empty when `--workspace` / `--all` is present.
-fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> Vec<&'a str, &'f Frame> {
-    let mut out = Vec::new_in(frame);
-    let mut iter = args.each().skip(2).take_while(|a| *a != "--");
-    while let Some(arg) = iter.next() {
-        if arg == blaze_cli_spec::FLAG_WORKSPACE || arg == "--all" {
-            out.clear();
-            return out;
-        }
-        if matches!(arg, "-p" | "--package") {
-            if let Some(val) = iter.next().filter(|val| !val.is_empty()).filter(|val| !val.starts_with('-')) {
-                out.push(val);
+fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> guarded::Scratch<'f, &'a str> {
+    with alloc = frame.arena().alloc() {
+        let mut out = guarded::Scratch::new();
+        let mut iter = args.each().skip(2).take_while(|a| *a != "--");
+        while let Some(arg) = iter.next() {
+            if arg == blaze_cli_spec::FLAG_WORKSPACE || arg == "--all" {
+                out.clear();
+                return out;
             }
-        } else if let Some(val) = arg.strip_prefix("--package=").or_else(|| arg.strip_prefix("-p=")) {
-            if !val.is_empty() {
-                out.push(val);
+            if matches!(arg, "-p" | "--package") {
+                if let Some(val) = iter.next().filter(|val| !val.is_empty()).filter(|val| !val.starts_with('-')) {
+                    out.push(val);
+                }
+            } else if let Some(val) = arg.strip_prefix("--package=").or_else(|| arg.strip_prefix("-p=")) {
+                if !val.is_empty() {
+                    out.push(val);
+                }
             }
         }
+        out
     }
-    out
 }
 
 /// Maximum size of a JSON request read from stdin by `blaze rpc` (1 MiB, rule 18).
@@ -2475,7 +2508,7 @@ enum RpcDispatchKind {
 
 struct RpcDispatch<'r, 'a> {
     kind: RpcDispatchKind,
-    argv: Vec<&'r str, blaze_own::Alloc<'a>>,
+    argv: guarded::Scratch<'a, &'r str>,
     artifact: Option<&'r str>,
     stats: bool,
     plain: bool,
@@ -2488,13 +2521,13 @@ struct RpcPlanError {
     message: &'static str,
 }
 
-fn rpc_push_safety<'r, 'a>(argv: &mut Vec<&'r str, blaze_own::Alloc<'a>>, safety: &'r blaze_api::ASafetyPolicy<'a>) {
+fn rpc_push_safety<'r, 'a>(argv: &mut guarded::Scratch<'a, &'r str>, safety: &'r blaze_api::ASafetyPolicy<'a>) using alloc: blaze_own::Alloc<'a> {
     if safety.allow_all_unsafe {
         argv.push("--allow-unsafe");
     }
 }
 
-fn rpc_push_debug<'r, 'a>(argv: &mut Vec<&'r str, blaze_own::Alloc<'a>>, debug: blaze_api::DebugOpts) {
+fn rpc_push_debug<'r, 'a>(argv: &mut guarded::Scratch<'a, &'r str>, debug: blaze_api::DebugOpts) using alloc: blaze_own::Alloc<'a> {
     if debug.stats {
         argv.push("--stats");
     }
@@ -2509,252 +2542,254 @@ fn rpc_push_debug<'r, 'a>(argv: &mut Vec<&'r str, blaze_own::Alloc<'a>>, debug: 
 fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a>) -> Result<RpcDispatch<'r, 'a>, RpcPlanError> {
     use blaze_api::{CompileMode, Request, Target, WhyQuery};
 
-    let mut argv = Vec::new_in(alloc);
-    argv.push("blaze");
-    match req {
-        Request::Check { target, safety, debug } => {
-            argv.push("check");
-            match target {
-                Target::Workspace => {}
-                Target::Package(pkg) => {
-                    argv.push("-p");
-                    argv.push(pkg.as_str());
-                }
-                Target::Packages(pkgs) => {
-                    if pkgs.is_empty() {
+    with alloc = alloc {
+        let mut argv = guarded::Scratch::new();
+        argv.push("blaze");
+        match req {
+            Request::Check { target, safety, debug } => {
+                argv.push("check");
+                match target {
+                    Target::Workspace => {}
+                    Target::Package(pkg) => {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                    Target::Packages(pkgs) => {
+                        if pkgs.is_empty() {
+                            return Err(RpcPlanError {
+                                code: "invalid_target",
+                                path: Some("target.names"),
+                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                            });
+                        }
+                        for pkg in pkgs.iter() {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                    }
+                    Target::Bin { .. } => {
                         return Err(RpcPlanError {
                             code: "invalid_target",
-                            path: Some("target.names"),
-                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                            path: Some("target"),
+                            message: "target kind `bin` is not valid for `check`",
                         });
                     }
-                    for pkg in pkgs.iter() {
+                    Target::Test { package, filter } => {
+                        if filter.is_some() {
+                            return Err(RpcPlanError {
+                                code: "invalid_target",
+                                path: Some("target.filter"),
+                                message: "target kind `test` with `filter` is only valid for `test`",
+                            });
+                        }
+                        if let Some(pkg) = package {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                    }
+                }
+                rpc_push_safety(&mut argv, safety);
+                rpc_push_debug(&mut argv, *debug);
+                Ok(RpcDispatch {
+                    kind: RpcDispatchKind::Check,
+                    argv,
+                    artifact: None,
+                    stats: debug.stats,
+                    plain: debug.plain,
+                })
+            }
+            Request::Build { target, mode, out, safety, debug } => {
+                argv.push("build");
+                match target {
+                    Target::Workspace => {}
+                    Target::Package(pkg) => {
                         argv.push("-p");
                         argv.push(pkg.as_str());
                     }
-                }
-                Target::Bin { .. } => {
-                    return Err(RpcPlanError {
-                        code: "invalid_target",
-                        path: Some("target"),
-                        message: "target kind `bin` is not valid for `check`",
-                    });
-                }
-                Target::Test { package, filter } => {
-                    if filter.is_some() {
+                    Target::Packages(pkgs) => {
+                        if pkgs.is_empty() {
+                            return Err(RpcPlanError {
+                                code: "invalid_target",
+                                path: Some("target.names"),
+                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                            });
+                        }
+                        for pkg in pkgs.iter() {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                    }
+                    Target::Bin { package, name } => {
+                        if let Some(pkg) = package {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                        argv.push("--bin");
+                        argv.push(name.as_str());
+                    }
+                    Target::Test { .. } => {
                         return Err(RpcPlanError {
                             code: "invalid_target",
-                            path: Some("target.filter"),
-                            message: "target kind `test` with `filter` is only valid for `test`",
+                            path: Some("target"),
+                            message: "target kind `test` is not valid for `build`",
                         });
                     }
-                    if let Some(pkg) = package {
+                }
+                match *mode {
+                    CompileMode::Jit { eager: false } => {
+                        argv.push("--jit");
+                    }
+                    CompileMode::Jit { eager: true } => {
+                        argv.push("--jit");
+                        argv.push("--compile-all");
+                    }
+                    CompileMode::ExperimentalAot { opt_all: false } => {
+                        argv.push("--aot-experimental");
+                    }
+                    CompileMode::ExperimentalAot { opt_all: true } => {
+                        argv.push("--aot-experimental");
+                        argv.push("--opt-all");
+                    }
+                }
+                if let Some(out_path) = out {
+                    argv.push("--output");
+                    argv.push(out_path.as_str());
+                }
+                rpc_push_safety(&mut argv, safety);
+                rpc_push_debug(&mut argv, *debug);
+                Ok(RpcDispatch {
+                    kind: RpcDispatchKind::Build,
+                    argv,
+                    artifact: out.as_ref().map(|s| s.as_str()),
+                    stats: debug.stats,
+                    plain: debug.plain,
+                })
+            }
+            Request::Run { target, args, safety, debug } => {
+                argv.push("run");
+                argv.push("--quiet");
+                match target {
+                    Target::Workspace => {}
+                    Target::Package(pkg) => {
                         argv.push("-p");
                         argv.push(pkg.as_str());
                     }
-                }
-            }
-            rpc_push_safety(&mut argv, safety);
-            rpc_push_debug(&mut argv, *debug);
-            Ok(RpcDispatch {
-                kind: RpcDispatchKind::Check,
-                argv,
-                artifact: None,
-                stats: debug.stats,
-                plain: debug.plain,
-            })
-        }
-        Request::Build { target, mode, out, safety, debug } => {
-            argv.push("build");
-            match target {
-                Target::Workspace => {}
-                Target::Package(pkg) => {
-                    argv.push("-p");
-                    argv.push(pkg.as_str());
-                }
-                Target::Packages(pkgs) => {
-                    if pkgs.is_empty() {
+                    Target::Packages(pkgs) => {
+                        if pkgs.is_empty() {
+                            return Err(RpcPlanError {
+                                code: "invalid_target",
+                                path: Some("target.names"),
+                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                            });
+                        }
+                        for pkg in pkgs.iter() {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                    }
+                    Target::Bin { package, name } => {
+                        if let Some(pkg) = package {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                        argv.push("--bin");
+                        argv.push(name.as_str());
+                    }
+                    Target::Test { .. } => {
                         return Err(RpcPlanError {
                             code: "invalid_target",
-                            path: Some("target.names"),
-                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                            path: Some("target"),
+                            message: "target kind `test` is not valid for `run`",
                         });
                     }
-                    for pkg in pkgs.iter() {
+                }
+                rpc_push_safety(&mut argv, safety);
+                rpc_push_debug(&mut argv, *debug);
+                if !args.is_empty() {
+                    argv.push("--");
+                    for arg in args.iter() {
+                        argv.push(arg.as_str());
+                    }
+                }
+                Ok(RpcDispatch {
+                    kind: RpcDispatchKind::Run,
+                    argv,
+                    artifact: None,
+                    stats: debug.stats,
+                    plain: debug.plain,
+                })
+            }
+            Request::Test { target, safety, debug } => {
+                argv.push("test");
+                let mut test_filter: Option<&'r str> = None;
+                match target {
+                    Target::Workspace => {}
+                    Target::Package(pkg) => {
                         argv.push("-p");
                         argv.push(pkg.as_str());
                     }
-                }
-                Target::Bin { package, name } => {
-                    if let Some(pkg) = package {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
+                    Target::Packages(pkgs) => {
+                        if pkgs.is_empty() {
+                            return Err(RpcPlanError {
+                                code: "invalid_target",
+                                path: Some("target.names"),
+                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                            });
+                        }
+                        for pkg in pkgs.iter() {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
                     }
-                    argv.push("--bin");
-                    argv.push(name.as_str());
+                    Target::Bin { package, name } => {
+                        if let Some(pkg) = package {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                        argv.push("--bin");
+                        argv.push(name.as_str());
+                    }
+                    Target::Test { package, filter } => {
+                        if let Some(pkg) = package {
+                            argv.push("-p");
+                            argv.push(pkg.as_str());
+                        }
+                        test_filter = filter.as_ref().map(|f| f.as_str());
+                    }
                 }
-                Target::Test { .. } => {
-                    return Err(RpcPlanError {
-                        code: "invalid_target",
-                        path: Some("target"),
-                        message: "target kind `test` is not valid for `build`",
-                    });
+                rpc_push_safety(&mut argv, safety);
+                rpc_push_debug(&mut argv, *debug);
+                if let Some(flt) = test_filter {
+                    argv.push("--");
+                    argv.push(flt);
                 }
+                Ok(RpcDispatch {
+                    kind: RpcDispatchKind::Test,
+                    argv,
+                    artifact: None,
+                    stats: debug.stats,
+                    plain: debug.plain,
+                })
             }
-            match *mode {
-                CompileMode::Jit { eager: false } => {
-                    argv.push("--jit");
-                }
-                CompileMode::Jit { eager: true } => {
-                    argv.push("--jit");
-                    argv.push("--compile-all");
-                }
-                CompileMode::ExperimentalAot { opt_all: false } => {
-                    argv.push("--aot-experimental");
-                }
-                CompileMode::ExperimentalAot { opt_all: true } => {
-                    argv.push("--aot-experimental");
-                    argv.push("--opt-all");
-                }
+            Request::Why { query } => {
+                argv.push("why");
+                let kind = match query {
+                    WhyQuery::Summary { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Summary {
+                        limit: usize::try_from(*limit).unwrap_or(usize::MAX),
+                    }),
+                    WhyQuery::Top { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Top {
+                        limit: usize::try_from(*limit).unwrap_or(usize::MAX),
+                    }),
+                    WhyQuery::Wasted { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Wasted {
+                        limit: usize::try_from(*limit).unwrap_or(usize::MAX),
+                    }),
+                    WhyQuery::Target { target } => {
+                        argv.push(target.as_str());
+                        RpcDispatchKind::WhyTarget
+                    }
+                };
+                Ok(RpcDispatch { kind, argv, artifact: None, stats: false, plain: false })
             }
-            if let Some(out_path) = out {
-                argv.push("--output");
-                argv.push(out_path.as_str());
-            }
-            rpc_push_safety(&mut argv, safety);
-            rpc_push_debug(&mut argv, *debug);
-            Ok(RpcDispatch {
-                kind: RpcDispatchKind::Build,
-                argv,
-                artifact: out.as_ref().map(|s| s.as_str()),
-                stats: debug.stats,
-                plain: debug.plain,
-            })
-        }
-        Request::Run { target, args, safety, debug } => {
-            argv.push("run");
-            argv.push("--quiet");
-            match target {
-                Target::Workspace => {}
-                Target::Package(pkg) => {
-                    argv.push("-p");
-                    argv.push(pkg.as_str());
-                }
-                Target::Packages(pkgs) => {
-                    if pkgs.is_empty() {
-                        return Err(RpcPlanError {
-                            code: "invalid_target",
-                            path: Some("target.names"),
-                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
-                        });
-                    }
-                    for pkg in pkgs.iter() {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                }
-                Target::Bin { package, name } => {
-                    if let Some(pkg) = package {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                    argv.push("--bin");
-                    argv.push(name.as_str());
-                }
-                Target::Test { .. } => {
-                    return Err(RpcPlanError {
-                        code: "invalid_target",
-                        path: Some("target"),
-                        message: "target kind `test` is not valid for `run`",
-                    });
-                }
-            }
-            rpc_push_safety(&mut argv, safety);
-            rpc_push_debug(&mut argv, *debug);
-            if !args.is_empty() {
-                argv.push("--");
-                for arg in args.iter() {
-                    argv.push(arg.as_str());
-                }
-            }
-            Ok(RpcDispatch {
-                kind: RpcDispatchKind::Run,
-                argv,
-                artifact: None,
-                stats: debug.stats,
-                plain: debug.plain,
-            })
-        }
-        Request::Test { target, safety, debug } => {
-            argv.push("test");
-            let mut test_filter: Option<&'r str> = None;
-            match target {
-                Target::Workspace => {}
-                Target::Package(pkg) => {
-                    argv.push("-p");
-                    argv.push(pkg.as_str());
-                }
-                Target::Packages(pkgs) => {
-                    if pkgs.is_empty() {
-                        return Err(RpcPlanError {
-                            code: "invalid_target",
-                            path: Some("target.names"),
-                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
-                        });
-                    }
-                    for pkg in pkgs.iter() {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                }
-                Target::Bin { package, name } => {
-                    if let Some(pkg) = package {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                    argv.push("--bin");
-                    argv.push(name.as_str());
-                }
-                Target::Test { package, filter } => {
-                    if let Some(pkg) = package {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                    test_filter = filter.as_ref().map(|f| f.as_str());
-                }
-            }
-            rpc_push_safety(&mut argv, safety);
-            rpc_push_debug(&mut argv, *debug);
-            if let Some(flt) = test_filter {
-                argv.push("--");
-                argv.push(flt);
-            }
-            Ok(RpcDispatch {
-                kind: RpcDispatchKind::Test,
-                argv,
-                artifact: None,
-                stats: debug.stats,
-                plain: debug.plain,
-            })
-        }
-        Request::Why { query } => {
-            argv.push("why");
-            let kind = match query {
-                WhyQuery::Summary { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Summary {
-                    limit: usize::try_from(*limit).unwrap_or(usize::MAX),
-                }),
-                WhyQuery::Top { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Top {
-                    limit: usize::try_from(*limit).unwrap_or(usize::MAX),
-                }),
-                WhyQuery::Wasted { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Wasted {
-                    limit: usize::try_from(*limit).unwrap_or(usize::MAX),
-                }),
-                WhyQuery::Target { target } => {
-                    argv.push(target.as_str());
-                    RpcDispatchKind::WhyTarget
-                }
-            };
-            Ok(RpcDispatch { kind, argv, artifact: None, stats: false, plain: false })
         }
     }
 }
@@ -2902,7 +2937,7 @@ fn emit_rpc_error<'a>(
 fn read_rpc_stdin<'f>(frame: &'f Frame) -> Result<&'f str, &'static str> {
     use std::io::Read as _;
     let stdin = std::io::stdin();
-    let mut locked = stdin.lock().take((MAX_RPC_INPUT_BYTES as u64) + 1);
+    let mut locked = stdin.lock().take(bstd::int::Cast::<usize, u64>::widen(MAX_RPC_INPUT_BYTES) + 1);
     let mut bytes = std::vec::Vec::new();
     if locked.read_to_end(&mut bytes).is_err() {
         return Err("failed to read JSON request from stdin");
@@ -2935,8 +2970,11 @@ fn rpc_command(
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
-    let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
+    let argv = with alloc = frame.arena().alloc() {
+        let mut argv = guarded::Scratch::with_capacity(args.len());
+        argv.extend_from_iter(args.each());
+        argv
+    };
     let parsed = match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
         argv.as_slice().get(1..).unwrap_or(&[]),
@@ -3226,20 +3264,22 @@ fn explain(cx: &Cx, asked: Option<&str>, out: &Out) -> Result<Status, CliError> 
 /// `borrows_whole`: no body said its borrows were not checked (`print::Shown::borrows_unchecked`);
 /// the borrows stage also needs every body's types checked (an ill-typed body is not borrow
 /// checked), and is built only with `body_types::BORROWS_ARE_ERRORS` (work.rs `CHECK_STAGES`).
-fn check_coverage(names_held: bool, types_whole: bool, borrows_whole: bool, frame: &Frame) -> (Vec<&'static str, &Frame>, Vec<&'static str, &Frame>) {
-    let mut ran = Vec::new_in(frame);
-    let mut not = Vec::new_in(frame);
-    for (stage, built, _) in work::CHECK_STAGES {
-        match built
-            && (names_held || stage != work::NAMES_STAGE)
-            && (types_whole || stage != work::TYPES_STAGE)
-            && ((types_whole && borrows_whole) || stage != work::BORROWS_STAGE)
-        {
-            true => ran.push(stage),
-            false => not.push(stage),
+fn check_coverage(names_held: bool, types_whole: bool, borrows_whole: bool, frame: &Frame) -> (guarded::Scratch<'_, &'static str>, guarded::Scratch<'_, &'static str>) {
+    with alloc = frame.arena().alloc() {
+        let mut ran = guarded::Scratch::new();
+        let mut not = guarded::Scratch::new();
+        for (stage, built, _) in work::CHECK_STAGES {
+            match built
+                && (names_held || stage != work::NAMES_STAGE)
+                && (types_whole || stage != work::TYPES_STAGE)
+                && ((types_whole && borrows_whole) || stage != work::BORROWS_STAGE)
+            {
+                true => ran.push(stage),
+                false => not.push(stage),
+            }
         }
+        (ran, not)
     }
-    (ran, not)
 }
 
 #[cfg(test)]

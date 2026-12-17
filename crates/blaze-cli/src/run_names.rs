@@ -331,7 +331,7 @@ impl<'b> TestsDeltaCache<'b> {
     /// strict `(scope_at, crate_key)` ordering, and 16-byte-aligned entry slices). Returns `None`
     /// on any mismatch so callers cleanly rebuild from `CrateScope` records.
     pub(crate) fn open(bytes: &'b [u8]) -> Option<Self> {
-        if (bytes.as_ptr() as usize) % TEST_INVENTORY_ALIGN != 0 {
+        if bytes.as_ptr().addr() % TEST_INVENTORY_ALIGN != 0 {
             return None;
         }
         if bytes.len() < TEST_INVENTORY_HEADER {
@@ -448,7 +448,7 @@ impl<'b> TestsDeltaCache<'b> {
             let padded = slice.len().checked_add(TEST_INVENTORY_ALIGN - 1)? & !(TEST_INVENTORY_ALIGN - 1);
             total = total.checked_add(padded)?;
         }
-        if total > isize::MAX as usize {
+        if isize::try_from(total).is_err() {
             return None;
         }
         with alloc = alloc {
@@ -608,7 +608,7 @@ impl<'b> Stood<'b> {
             return Err(FormError::Magic);
         }
         let short = || FormError::Short { len: bytes.len() };
-        let count = u32_at(bytes, 80).ok_or_else(short)? as usize;
+        let count = bstd::int::idx(u32_at(bytes, 80).ok_or_else(short)?);
         if count > MOST_ROWS {
             return Err(FormError::Rows { count });
         }
@@ -1814,13 +1814,12 @@ pub(crate) struct RunEnvs<'n> {
     home_root: Option<crate::store::HomeRoot<'n>>,
     frame: &'n Frame,
     /// Reader crate `k`'s environment, or the words of why it could not be made: made once.
-    made: Vec<core::cell::OnceCell<Result<&'n blaze_scope::crate_env::CrateEnv<'n>, &'static str>>, &'n Frame>,
+    made: &'n [core::cell::OnceCell<Result<&'n blaze_scope::crate_env::CrateEnv<'n>, &'static str>>],
 }
 
 impl<'n> RunEnvs<'n> {
     pub(crate) fn new(list: &'n CrateList<'static>, rows: &'n [usize], scripts: &'n [(usize, Input)], snapshot: &'n StoreSnapshot, home_root: Option<crate::store::HomeRoot<'n>>, frame: &'n Frame) -> RunEnvs<'n> {
-        let mut made = Vec::with_capacity_in(rows.len(), frame);
-        made.resize_with(rows.len(), core::cell::OnceCell::new);
+        let made = frame.alloc_slice_fill_with(rows.len(), |_| core::cell::OnceCell::new());
         RunEnvs { list, rows, scripts, snapshot, home_root, frame, made }
     }
 
@@ -1941,13 +1940,10 @@ pub(crate) fn read_crates<'n, 'm: 'n>(
         crates.push(Crate { records, name: crate_name, package: list.shown_from(*at), world_at: *at });
     }
     let (packs, corrected) = kept.lazy_trees(env, program.graph.out, program.list).map_err(|why| RunNamesError::Trees { why })?;
-    let mut rows: Vec<usize, &'n Frame> = Vec::with_capacity_in(program.crates.len(), frame);
-    rows.extend(program.crates.iter().map(|(at, _)| *at));
-    let mut scripts: Vec<(usize, Input), &'n Frame> = Vec::with_capacity_in(program.scripts.len(), frame);
-    scripts.extend_from_slice(&program.scripts);
-    let mut lang: Vec<usize, &'n Frame> = Vec::with_capacity_in(program.lang.len(), frame);
-    lang.extend_from_slice(&program.lang);
-    Ok(RunCrates { list, crates: RunScope::Opened(crates.into_bump_slice()), rows: rows.into_bump_slice(), scripts: scripts.into_bump_slice(), lang: lang.into_bump_slice(), corrected, packs, dirs, snapshot, from: PackHome::of(env), heap })
+    let rows = frame.alloc_slice_from_iter(program.crates.iter().map(|(at, _)| *at));
+    let scripts = frame.alloc_slice_copy(&program.scripts);
+    let lang = frame.alloc_slice_copy(&program.lang);
+    Ok(RunCrates { list, crates: RunScope::Opened(crates.into_bump_slice()), rows, scripts, lang, corrected, packs, dirs, snapshot, from: PackHome::of(env), heap })
 }
 
 /// Like [`read_crates`], opening only the owner crate upfront (typically already cached in `read`
@@ -1974,33 +1970,27 @@ pub(crate) fn read_crates_by_need<'n, 'm: 'n>(
                 .records(cx, store, &own_input, list.key(own_at), heap.alloc())
                 .map_err(|error| unread(own_name, error))?;
             let own = Crate { records: own_records, name: own_name, package: list.shown_from(own_at), world_at: own_at };
-            let mut rest: Vec<crate::front_load::Unopened, &'n Frame> = Vec::with_capacity_in(rest_rows.len(), frame);
-            for &(at, input) in rest_rows {
-                rest.push(crate::front_load::Unopened {
-                    input,
-                    key: list.key(at),
-                    world_at: at,
-                    name: CrateGraph::name(list, at),
-                    package: list.shown_from(at),
-                });
-            }
-            RunScope::ByNeed(ByNeedScope { own, rest: rest.into_bump_slice(), records: by_need })
+            let rest = frame.alloc_slice_from_iter(rest_rows.iter().map(|&(at, input)| crate::front_load::Unopened {
+                input,
+                key: list.key(at),
+                world_at: at,
+                name: CrateGraph::name(list, at),
+                package: list.shown_from(at),
+            }));
+            RunScope::ByNeed(ByNeedScope { own, rest, records: by_need })
         }
         None => RunScope::Opened(&[]),
     };
     let (packs, corrected) = kept.lazy_trees(env, program.graph.out, program.list).map_err(|why| RunNamesError::Trees { why })?;
-    let mut rows: Vec<usize, &'n Frame> = Vec::with_capacity_in(program.crates.len(), frame);
-    rows.extend(program.crates.iter().map(|(at, _)| *at));
-    let mut scripts: Vec<(usize, Input), &'n Frame> = Vec::with_capacity_in(program.scripts.len(), frame);
-    scripts.extend_from_slice(&program.scripts);
-    let mut lang: Vec<usize, &'n Frame> = Vec::with_capacity_in(program.lang.len(), frame);
-    lang.extend_from_slice(&program.lang);
+    let rows = frame.alloc_slice_from_iter(program.crates.iter().map(|(at, _)| *at));
+    let scripts = frame.alloc_slice_copy(&program.scripts);
+    let lang = frame.alloc_slice_copy(&program.lang);
     Ok(RunCrates {
         list,
         crates: scope,
-        rows: rows.into_bump_slice(),
-        scripts: scripts.into_bump_slice(),
-        lang: lang.into_bump_slice(),
+        rows,
+        scripts,
+        lang,
         corrected,
         packs,
         dirs,

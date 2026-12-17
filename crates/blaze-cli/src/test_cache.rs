@@ -20,7 +20,6 @@
 //!   changed functions trigger forward postings lookup (`Postings`), and undone edits hit
 //!   previously filed `BZTR` passes via `Effect::Look`.
 
-use core::fmt::Write as _;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{INDEX_KEYS_MOST, Lent, LentError, Namespace, ROOT_LIFE_NS};
@@ -46,6 +45,7 @@ use blaze_scope::tests_record::{ShouldPanic, TestRow};
 use blaze_typeck::ItemKey;
 
 use crate::engine_listing_record::dedup_sorted_by_key;
+use bstd::int::Int as _;
 use crate::guarded::{Scratch, dedup_sorted};
 use crate::run_ids::RunIds;
 use crate::run_names::TestUnit;
@@ -563,7 +563,7 @@ pub(crate) fn is_closed_verified_entry(
     if !decl_ok || !ok {
         return false;
     }
-    let drop_impl_kind = blaze_ladder::code_records::reads::ReadKind::DropImpl as u8;
+    use blaze_ladder::code_records::reads::ReadKind;
     for row in view.reads() {
         let Ok((question, _)) = row else {
             return false;
@@ -571,7 +571,7 @@ pub(crate) fn is_closed_verified_entry(
         // Read-list question layout (`code_reads.rs::question_head`): 1-byte kind + 8-byte extra + instance name.
         // `ReadKind::DropImpl` encodes sentinel head `ItemKey(0)` with the queried type in its
         // argument list (`code_reads.rs`); skip only that sentinel while checking every real item.
-        let is_drop_impl = question.first().copied() == Some(drop_impl_kind);
+        let is_drop_impl = question.first().copied().and_then(ReadKind::of) == Some(ReadKind::DropImpl);
         let Some(q_name) = question.get(9..) else {
             return false;
         };
@@ -1105,7 +1105,11 @@ pub(crate) fn test_id(
     }
     hash_builder(&mut h, builder);
     if unit.tests.harnessed() {
-        h.part(&[output as u8]);
+        h.part(&[match output {
+            crate::test_args::OutputMode::Quiet => 0,
+            crate::test_args::OutputMode::Show => 1,
+            crate::test_args::OutputMode::NoCapture => 2,
+        }]);
     } else {
         for arg in args {
             h.part(arg.as_bytes());
@@ -1241,7 +1245,7 @@ fn decode_pass_output(bytes: &[u8]) -> Option<result::Captured<'_>> {
     let total = u64::from_le_bytes(header[4..12].try_into().ok()?);
     let digest = header[12..].try_into().ok()?;
     let tail = &bytes[PASS_OUTPUT_HEADER..];
-    (total != 0 && tail.len() as u64 == total.min(result::OUTPUT_CAP as u64))
+    (total != 0 && tail.len().widen_to::<u64>() == total.min(result::OUTPUT_CAP.widen_to::<u64>()))
         .then_some(result::Captured { digest, total, tail })
 }
 
@@ -1487,12 +1491,12 @@ pub(crate) fn format_purity_detail(detail: PurityDetail<'_>, alloc: Alloc<'stati
         match detail {
             PurityDetail::Symbol(name) => out.push_str(name),
             PurityDetail::WeakOutside(name) => {
-                let _ = write!(out, "weak extern `{name}`");
+                blaze_own::text::format_into(&mut out, format_args!("weak extern `{name}`"));
             }
             PurityDetail::UnnamedOutside => out.push_str("unnamed foreign symbol"),
             PurityDetail::Svc => out.push_str("aarch64 svc"),
             PurityDetail::Mrs(sysreg) => {
-                let _ = write!(out, "aarch64 mrs(0x{sysreg:08x})");
+                blaze_own::text::format_into(&mut out, format_args!("aarch64 mrs(0x{sysreg:08x})"));
             }
             PurityDetail::Malformed => out.push_str("malformed record"),
         }

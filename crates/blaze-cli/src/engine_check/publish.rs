@@ -2,6 +2,7 @@
 //! individual CrateScope and ImplBucket keys for their existing record readers.
 //! Signatures share a constructor/semantic-dependency record within each shard.
 
+use bstd::int::idx;
 use blaze_build::compiled_world::{ItemShardView, ShardId, item_key_from_content_id, shard_count_for_items, shard_index_for_key};
 use blaze_drive::record::{Stored, WholeView};
 use blaze_drive::{Key, Kind, Locate, Name, Part};
@@ -96,7 +97,7 @@ impl<'m> Standing<'_, 'm> {
                     name, record: key, key: shard,
                 })?;
                 let frame = ItemShardView::from_bytes(held.bytes)
-                    .map_err(|_| CliError::Text { what: "invalid standing Signature shard" })?;
+                    .map_err(|error| super::EngineCheckError::Shard { what: "invalid standing Signature shard", error })?;
                 if frame_key(held.bytes) != shard {
                     return Err(CliError::Text { what: "standing Signature group names a different shard" });
                 }
@@ -132,9 +133,9 @@ pub(super) fn unchanged<'a>(
     slots.resize(old.len(), false);
     for &bytes in old {
         let header = ItemShardView::from_bytes(bytes)
-            .map_err(|_| CliError::Text { what: "invalid retained Names/Heads shard" })?.header();
-        let slot = header.shard_index as usize;
-        if header.shard_count as usize != old.len() || slot >= slots.len() || slots[slot] {
+            .map_err(|error| super::EngineCheckError::Shard { what: "invalid retained Names/Heads shard", error })?.header();
+        let slot = idx(header.shard_index);
+        if idx(header.shard_count) != old.len() || slot >= slots.len() || slots[slot] {
             return Err(CliError::Text { what: "inconsistent retained Names/Heads partition" });
         }
         slots[slot] = true;
@@ -185,8 +186,8 @@ pub(super) fn publish<'a>(
         }
         count
     };
-    let mut partitions = SVec::with_capacity_in(count as usize, alloc);
-    partitions.resize_with(count as usize, || SVec::new_in(alloc));
+    let mut partitions = SVec::with_capacity_in(idx(count), alloc);
+    partitions.resize_with(idx(count), || SVec::new_in(alloc));
     for (name, key) in &rows {
         let item = item_key(*name);
         if name.kind != Kind::Signature {
@@ -203,7 +204,7 @@ pub(super) fn publish<'a>(
         }
         updated.push((item, hash, payload));
         let id = shard_index_for_key(item, count);
-        let partition = partitions.get_mut(id.0 as usize).ok_or(CliError::Text { what: "invalid Names/Heads shard index" })?;
+        let partition = partitions.get_mut(idx(id.0)).ok_or(CliError::Text { what: "invalid Names/Heads shard index" })?;
         partition.push((*name, payload, part, previous));
     }
     let local = Alloc::from(alloc);
@@ -217,7 +218,7 @@ pub(super) fn publish<'a>(
     if count != set.manifest().shard_count() {
         return Err(CliError::Text { what: "Names/Heads partition changed during commit" });
     }
-    let mut keys = SVec::with_capacity_in(count as usize, alloc);
+    let mut keys = SVec::with_capacity_in(idx(count), alloc);
     let mut puts = u32::try_from(dirty.len()).unwrap_or(u32::MAX);
     let mut relocated = SVec::new_in(alloc);
     let mut members = SVec::new_in(alloc);

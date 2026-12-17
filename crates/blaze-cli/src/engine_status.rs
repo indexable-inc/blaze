@@ -287,7 +287,25 @@ impl CoordinatorOp {
     /// Four low bits hold the operation (`0..=15`); the remaining bits hold exact nanoseconds for
     /// commands lasting up to ~36 years. Saturate rather than wrap beyond that range.
     fn pack(self, now_ns: u64) -> u64 {
-        (now_ns.min(u64::MAX >> 4) << 4) | u64::from(self as u8)
+        let tag = match self {
+            Self::Idle => 0,
+            Self::Planning => 1,
+            Self::AdmitPipeline => 2,
+            Self::Dispatch => 3,
+            Self::CollectWait => 4,
+            Self::Merge => 5,
+            Self::PutPhase => 6,
+            Self::FlushStore => 7,
+            Self::ServeFound => 8,
+            Self::NextPhase => 9,
+            Self::PhaseArena => 10,
+            Self::Finish => 11,
+            Self::MakeLines => 12,
+            Self::PrintAnswer => 13,
+            Self::SaveAnswer => 14,
+            Self::CommitStore => 15,
+        };
+        (now_ns.min(u64::MAX >> 4) << 4) | tag
     }
 
     fn unpack(packed: u64) -> (Self, u64) {
@@ -625,7 +643,8 @@ impl<'r> Board<'r> {
 
     /// `who` writes the stopped status, unless the other claimed it first.
     pub(crate) fn claim(&self, who: Claim) -> bool {
-        self.claimed.compare_exchange(0, who as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        let tag = match who { Claim::Driver => 1, Claim::Watcher => 2 };
+        self.claimed.compare_exchange(0, tag, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     /// A phase of `stage` begins now with `known` tasks.
@@ -633,7 +652,9 @@ impl<'r> Board<'r> {
         let counts = &self.counts[stage.index()];
         counts.known.fetch_add(known, Ordering::AcqRel);
         counts.phase_from.store(now.saturating_add(1), Ordering::Release);
-        self.stage.store(stage.index() as u8 + 1, Ordering::Release);
+        const { assert!(STAGES <= 255) };
+        let index = bstd::int::Cast::<usize, u8>::truncate(stage.index());
+        self.stage.store(index + 1, Ordering::Release);
         PhaseMark { stage, started: counts.started.load(Ordering::Acquire), done: counts.done.load(Ordering::Acquire), refused: counts.refused.load(Ordering::Acquire) }
     }
 
@@ -968,7 +989,7 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
         for one in longest.iter().flatten() {
             writeln!(into, "did not stop: `{}` (running {} s)", one.label.as_str(), Secs(now.saturating_sub(one.from_ns)))?;
         }
-        let unnamed = count.saturating_sub(longest.iter().flatten().count() as u64);
+        let unnamed = count.saturating_sub(bstd::int::Cast::<usize, u64>::widen(longest.iter().flatten().count()));
         if unnamed > 0 {
             writeln!(into, "did not stop: {unnamed} more task(s) not named (past the {LONGEST} longest)")?;
         }

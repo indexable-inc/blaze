@@ -415,7 +415,7 @@ impl<'a> StageBProgram<'a> {
             if !body.statics.is_empty() || !body.tls.is_empty() || !body.vtables.is_empty()
                 || !view.data_relocs.is_empty()
                 || view.slots.len() > 64
-                || view.slots.iter().fold(0usize, |n, s| n.saturating_add(s.size as usize)) > MAX_FRAME_BYTES
+                || view.slots.iter().fold(0usize, |n, s| n.saturating_add(bstd::int::idx(s.size))) > MAX_FRAME_BYTES
                 || !blaze_lir::interp::supports_body(view)
             {
                 return Ok(None);
@@ -427,10 +427,10 @@ impl<'a> StageBProgram<'a> {
                 declarations.entry(symbol.0).or_insert(index);
             }
             for reference in body.func.refs.iter_mut() {
-                if reference.kind != RefKind::Func as u32 {
+                if RefKind::from_word(reference.kind) != Some(RefKind::Func) {
                     return Ok(None);
                 }
-                let Some(&BuiltCallee::Symbol(symbol)) = body.funcs.get(reference.place as usize) else {
+                let Some(&BuiltCallee::Symbol(symbol)) = body.funcs.get(bstd::int::idx(reference.place)) else {
                     return Ok(None);
                 };
                 let index = match indices.get(&symbol.0).copied() {
@@ -483,7 +483,7 @@ impl<'a> StageBProgram<'a> {
         // Every frame except the entry consumes at least one call instruction.
         let slots = self.functions.iter().map(|f| f.slots.len()).max().unwrap_or(0);
         if slots != 0 {
-            policy.max_steps = policy.max_steps.min(MAX_SLOT_RECORDS / slots as u64 - 1);
+            policy.max_steps = policy.max_steps.min(MAX_SLOT_RECORDS / bstd::int::Cast::<usize, u64>::widen(slots) - 1);
         }
     }
 }
@@ -491,10 +491,10 @@ impl<'a> StageBProgram<'a> {
 impl CalleeProvider for StageBProgram<'_> {
     fn lookup_callee_from(&self, caller: View<'_>, id: RefId) -> Option<View<'_>> {
         let reference = caller.refs.get(id.index())?;
-        if reference.kind != RefKind::Func as u32 {
+        if RefKind::from_word(reference.kind) != Some(RefKind::Func) {
             return None;
         }
-        let view = self.functions.get(reference.place as usize)?.view();
+        let view = self.functions.get(bstd::int::idx(reference.place))?.view();
         Some(view)
     }
 }

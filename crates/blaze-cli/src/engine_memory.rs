@@ -215,12 +215,12 @@ impl NamesMemory {
             self.wave_frame = (frame, wave);
         }
         scratch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let at_once = scratch.len().min(workers as usize);
+        let at_once = scratch.len().min(bstd::int::idx(workers));
         let sum = scratch.iter().take(at_once).fold(0u64, |sum, (bytes, _)| sum.saturating_add(*bytes));
         if sum > self.at_once.0 {
             self.at_once = (sum, u32::try_from(at_once).unwrap_or(workers), wave);
         }
-        self.tasks += scratch.len() as u64;
+        self.tasks += bstd::int::Cast::<usize, u64>::widen(scratch.len());
         self.scratch = scratch.iter().fold(self.scratch, |sum, (bytes, _)| sum.saturating_add(*bytes));
         for &(bytes, name) in scratch.iter().take(LARGEST) {
             self.keep(bytes, name);

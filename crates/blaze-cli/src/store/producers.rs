@@ -105,8 +105,8 @@ fn tool_bytes(tool: Option<Tool>) -> [u8; 32] {
 /// one rule for a record's kind, `Sharing::place`'s too).
 pub(super) fn kind_of(bytes: &[u8]) -> u8 {
     match open(bytes) {
-        Ok(Stored::Whole(view)) => view.name.kind as u8,
-        Ok(Stored::Shape(view)) => view.name.kind as u8,
+        Ok(Stored::Whole(view)) => view.name.kind.wire_byte(),
+        Ok(Stored::Shape(view)) => view.name.kind.wire_byte(),
         Err(_) => NOT_A_DRIVE_RECORD,
     }
 }
@@ -114,7 +114,7 @@ pub(super) fn kind_of(bytes: &[u8]) -> u8 {
 /// Bytes of a table of `producers` entries, padded to 8.
 pub(super) fn table_len(producers: u32) -> u64 {
     // Even u32::MAX entries of 34 bytes plus seven pad bytes fit in u64.
-    u64::from(producers) * ENTRY as u64 + pad(producers as usize) as u64
+    u64::from(producers) * bstd::int::Cast::<usize, u64>::widen(ENTRY) + bstd::int::Cast::<usize, u64>::widen(pad(bstd::int::idx(producers)))
 }
 
 /// The table of a pack whose records all have one tool (a seal: one command, one tool): each
@@ -131,7 +131,7 @@ impl OneTool {
     }
 
     pub(super) fn see(&mut self, kind: u8) {
-        self.seen[kind as usize] = true;
+        self.seen[usize::from(kind)] = true;
     }
 
     /// After every kind is seen: each one's index, in kind order.
@@ -147,7 +147,7 @@ impl OneTool {
     }
 
     pub(super) fn index(&self, kind: u8) -> u16 {
-        self.rank[kind as usize]
+        self.rank[usize::from(kind)]
     }
 
     pub(super) fn count(&self) -> u32 {
@@ -158,7 +158,7 @@ impl OneTool {
     pub(super) fn write<E>(&self, tool: Option<Tool>, push: &mut dyn FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         let tool = tool_bytes(tool);
         for kind in 0..256u16 {
-            if self.seen[kind as usize] {
+            if self.seen[usize::from(kind)] {
                 push(&Producer { kind, tool }.entry())?;
             }
         }
@@ -261,13 +261,13 @@ pub(super) fn old_or_torn(cx: &Cx, file: &File<ReadOnly>, len: u64, footer: &[u8
         return Untaken::Refused;
     }
     let word = le_u32(&footer[4..]);
-    let Some(at_index) = len.checked_sub(FOOTER as u64) else { return Untaken::Refused };
+    let Some(at_index) = len.checked_sub(bstd::int::Cast::<usize, u64>::widen(FOOTER)) else { return Untaken::Refused };
     // A format 3 pack with its word torn: format 3's numbers (count u32, producers u32, index
     // offset) meet the length, and its index and footer, the word set back to 3, digest to its
     // name. The digest is streamed in pieces; BLAKE3's derive-key mode hashes pieces as the
     // whole (`ContentId::of` is that mode over one piece: store.rs `tests::torn` proves the two
     // agree, since a torn word must be refused there).
-    let rows3 = u64::from(le_u32(&footer[8..])).checked_mul(ROW as u64);
+    let rows3 = u64::from(le_u32(&footer[8..])).checked_mul(bstd::int::Cast::<usize, u64>::widen(ROW));
     let index3 = le_u64(&footer[16..]);
     if rows3.map_or(false, |rows| index3.checked_add(rows) == Some(at_index)) {
         let Ok(rows) = usize::try_from(at_index - index3) else { return Untaken::Refused };
@@ -288,7 +288,7 @@ pub(super) fn old_or_torn(cx: &Cx, file: &File<ReadOnly>, len: u64, footer: &[u8
         // Format 2's footer: the count (u64), the index's offset, the payloads' digest; the pack
         // named by the digest of its index and footer. Valid when both hold.
         2 => {
-            let rows2 = le_u64(&footer[8..]).checked_mul(ROW as u64);
+            let rows2 = le_u64(&footer[8..]).checked_mul(bstd::int::Cast::<usize, u64>::widen(ROW));
             let index2 = le_u64(&footer[16..]);
             if !rows2.map_or(false, |rows| index2.checked_add(rows) == Some(at_index)) {
                 return Untaken::Refused;

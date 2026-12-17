@@ -407,16 +407,16 @@ pub(crate) struct ByOffsets;
 impl UnitKey for ByOffsets {
     fn source(units: &Units<'_>, at: usize, text: &str, _own: &OwnUnit<'_>, scope: Scope, marks: RootMarks, variants: Option<&Variants<'_>>) -> Result<ContentId, &'static str> {
         let plan = units.list[at];
-        let own = &text.as_bytes()[plan.base as usize..plan.end as usize];
+        let own = &text.as_bytes()[bstd::int::idx(plan.base)..bstd::int::idx(plan.end)];
         let mut h = Hasher::new("blaze-cli lint unit source 1");
-        h.update(&(own.len() as u32).to_le_bytes()).update(&scope.key().0).update(&marks.key().0);
+        h.update(&(plan.end - plan.base).to_le_bytes()).update(&scope.key().0).update(&marks.key().0);
         if let Some(read) = variants.and_then(|variants| variants.unit_key(plan.base, plan.end - plan.base, units.holes_of(at))) {
             h.update(b"variant-count").update(&read);
         }
         let mut from = 0;
         for hole in units.holes_of(at) {
-            h.update(&own[from..hole.start as usize]).update(&hole.start.to_le_bytes()).update(&hole.end.to_le_bytes());
-            from = hole.end as usize;
+            h.update(&own[from..bstd::int::idx(hole.start)]).update(&hole.start.to_le_bytes()).update(&hole.end.to_le_bytes());
+            from = bstd::int::idx(hole.end);
         }
         h.update(&own[from..]);
         Ok(h.finish())
@@ -1610,37 +1610,37 @@ pub(crate) fn fix_at<'f>(
     end: u32,
     frame: &'f bstd::mem::Frame,
     scratch: &bstd::mem::Frame,
-) -> Option<crate::fix::Change<'f>> {
+) -> Result<Option<crate::fix::Change<'f>>, blaze_lint::LintError> {
     if !matches!(rule, Rule::UnusedImport | Rule::UnusedMut | Rule::Renamed | Rule::VariantCount) {
-        return None;
+        return Ok(None);
     }
     let erased = blaze_own::Erased::new(scratch);
     let alloc = erased.handle();
     let mut findings = Findings::new_in(alloc);
     let scope = Scope::file(TestBits::NONE, false, false);
     if rule == Rule::UnusedImport {
-        let _ = blaze_lint::lint_file_imports(text, scope, alloc, &mut findings);
+        blaze_lint::lint_file_imports(text, scope, alloc, &mut findings)?;
     }
     let only = RuleSet::only(&[rule]);
-    let _ = blaze_lint::lint(&only, &blaze_lint::Unit { text, holes: &[], scope }, alloc, &mut findings);
+    blaze_lint::lint(&only, &blaze_lint::Unit { text, holes: &[], scope }, alloc, &mut findings)?;
     let want = Span::new(start, end);
-    let finding = findings.list.iter().find(|f| f.range == want)?;
-    let fix = findings.fixes_of(finding).first()?;
+    let Some(finding) = findings.list.iter().find(|f| f.range == want) else { return Ok(None) };
+    let Some(fix) = findings.fixes_of(finding).first() else { return Ok(None) };
     let edits = findings.edits_of(fix);
-    let [edit] = edits else { return None };
+    let [edit] = edits else { return Ok(None) };
     let insert = if edit.text.is_empty() {
         ""
     } else {
         frame.alloc_str(findings.text_of(edit))
     };
-    Some(crate::fix::Change {
+    Ok(Some(crate::fix::Change {
         start: edit.range.start,
         end: edit.range.end,
         insert,
         reason: blaze_report::frame::words::HelpKind::LintFix,
         args: [rule.name(), ""],
         given: 1,
-    })
+    }))
 }
 
 /// The engine's findings `list` as bytes (each little-endian): their count; then each finding's

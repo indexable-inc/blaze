@@ -47,6 +47,7 @@
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
+use crate::guarded::Scratch;
 use core::time::Duration;
 
 use blaze_cas::Key as CasKey;
@@ -428,7 +429,7 @@ pub enum How {
 impl fmt::Display for Taken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "published: set {}", blaze_hex::Hex(&self.set.0[..6]))?;
-        let ms = |ns: u64| ns as f64 / 1e6;
+        let ms = |ns: u64| crate::metric(ns) / 1e6;
         match self.how {
             How::Took => write!(
                 f,
@@ -569,7 +570,7 @@ impl fmt::Display for TakeError {
                 f,
                 "singleflight timed out waiting for peer fetch of {} after {:.3} ms ({polls} polls)",
                 blaze_hex::Hex(&scope.0[..8]),
-                *waited_ns as f64 / 1e6,
+                crate::metric(*waited_ns) / 1e6,
             )?,
             TakeError::SingleflightLock(error) => write!(f, "singleflight lock error: {error}")?,
             TakeError::SingleflightMissingResult => f.write_str("singleflight ended without a matching result")?,
@@ -1193,13 +1194,13 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
         let mut counted = Counted { origin: &mut *origin, heads: 0, reads: 0 };
 
         // Filter out already-local keys before planning so sparse vs dense selection sees exact need.
-        let mut missing_keys: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::new_in(alloc);
+        let mut missing_keys: Scratch<'_, ContentId> = with alloc = alloc { Scratch::new() };
         let mut already: u32 = 0;
         let effective_need: Option<&[ContentId]> = if let Some(keys) = needed_keys {
-            missing_keys.reserve(keys.len());
+            with alloc = alloc { missing_keys.reserve(keys.len()); }
             for &k in keys {
                 if !place.contains(Key(k)).map_err(TakeError::Place)? {
-                    missing_keys.push(k);
+                    with alloc = alloc { missing_keys.push(k); }
                 } else {
                     already = already.saturating_add(1);
                 }
@@ -1250,9 +1251,9 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
             }
 
             // 3a. Handle LAN P2P probes first.
-            let mut origin_wire_actions: blaze_own::Vec<(u32, Object, usize, u64), StoreAlloc> = blaze_own::Vec::new_in(alloc);
-            let mut origin_range_actions: blaze_own::Vec<(u32, Object, u64, usize, u64), StoreAlloc> = blaze_own::Vec::new_in(alloc);
-            let mut peer_wire_actions: blaze_own::Vec<(u32, ContentId, u64), StoreAlloc> = blaze_own::Vec::new_in(alloc);
+            let mut origin_wire_actions: Scratch<'_, (u32, Object, usize, u64)> = with alloc = alloc { Scratch::new() };
+            let mut origin_range_actions: Scratch<'_, (u32, Object, u64, usize, u64)> = with alloc = alloc { Scratch::new() };
+            let mut peer_wire_actions: Scratch<'_, (u32, ContentId, u64)> = with alloc = alloc { Scratch::new() };
 
             for &action in actions.as_slice() {
                 match action {
@@ -1274,21 +1275,21 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
                         machine.peer_probed(wave_id, mask).map_err(TakeError::Pack)?;
                     }
                     PackAction::FetchPeerWire { id, segment, raw_len, .. } => {
-                        peer_wire_actions.push((id, segment, raw_len));
+                        with alloc = alloc { peer_wire_actions.push((id, segment, raw_len)); }
                     }
                     PackAction::FetchOriginWire { id, object, wire_len, deadline_ns, .. } => {
                         if wire_len > SEGMENT_TAKEN_MOST {
                             return Err(TakeError::TooLarge { what: "pack wire segment", len: wire_len, most: SEGMENT_TAKEN_MOST });
                         }
                         let len = usize::try_from(wire_len).map_err(|_| TakeError::TooLarge { what: "pack wire segment", len: wire_len, most: SEGMENT_TAKEN_MOST })?;
-                        origin_wire_actions.push((id, object, len, deadline_ns));
+                        with alloc = alloc { origin_wire_actions.push((id, object, len, deadline_ns)); }
                     }
                     PackAction::FetchOriginRange { id, object, at, len, deadline_ns, .. } => {
                         if u64::from(len) > SEGMENT_TAKEN_MOST {
                             return Err(TakeError::TooLarge { what: "pack range", len: u64::from(len), most: SEGMENT_TAKEN_MOST });
                         }
-                        let len_usize = usize::try_from(len).map_err(|_| TakeError::TooLarge { what: "pack range", len: u64::from(len), most: SEGMENT_TAKEN_MOST })?;
-                        origin_range_actions.push((id, object, at, len_usize, deadline_ns));
+                        let len_usize = bstd::int::idx(len);
+                        with alloc = alloc { origin_range_actions.push((id, object, at, len_usize, deadline_ns)); }
                     }
                 }
             }
@@ -1365,27 +1366,27 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
             // 3c. Execute batched origin wire + coalesced range reads via ONE `Origin::read_batch`.
             let total_origin = origin_wire_actions.len() + origin_range_actions.len();
             if total_origin > 0 {
-                let mut bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> = blaze_own::Vec::with_capacity_in(total_origin, alloc);
+                let mut bufs: Scratch<'_, blaze_own::Vec<u8, blaze_mem::Kept>> = with alloc = alloc { Scratch::with_capacity(total_origin) };
                 for &(_, _, len, _) in origin_wire_actions.as_slice() {
                     let mut b = blaze_own::Vec::with_capacity_in(len, kept_alloc);
                     b.resize(len, 0);
-                    bufs.push(b);
+                    with alloc = alloc { bufs.push(b); }
                 }
                 for &(_, _, _, len, _) in origin_range_actions.as_slice() {
                     let mut b = blaze_own::Vec::with_capacity_in(len, kept_alloc);
                     b.resize(len, 0);
-                    bufs.push(b);
+                    with alloc = alloc { bufs.push(b); }
                 }
-                let mut reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> = blaze_own::Vec::with_capacity_in(total_origin, alloc);
+                let mut reads: Scratch<'_, BatchRead<'_>> = with alloc = alloc { Scratch::with_capacity(total_origin) };
                 let (wire_bufs, range_bufs) = bufs.as_mut_slice().split_at_mut(origin_wire_actions.len());
                 for (&(id, object, _, deadline_ns), buf) in origin_wire_actions.as_slice().iter().zip(wire_bufs.iter_mut()) {
-                    reads.push(BatchRead { id, object, at: 0, into: buf.as_mut_slice(), deadline_ns });
+                    with alloc = alloc { reads.push(BatchRead { id, object, at: 0, into: buf.as_mut_slice(), deadline_ns }); }
                 }
                 for (&(id, object, at, _, deadline_ns), buf) in origin_range_actions.as_slice().iter().zip(range_bufs.iter_mut()) {
-                    reads.push(BatchRead { id, object, at, into: buf.as_mut_slice(), deadline_ns });
+                    with alloc = alloc { reads.push(BatchRead { id, object, at, into: buf.as_mut_slice(), deadline_ns }); }
                 }
-                let mut outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> = blaze_own::Vec::with_capacity_in(total_origin, alloc);
-                outcomes.resize(total_origin, BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+                let mut outcomes: Scratch<'_, BatchOutcome> = with alloc = alloc { Scratch::with_capacity(total_origin) };
+                with alloc = alloc { outcomes.resize(total_origin, BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 }); }
                 let mut now_fn = || now_ns(clock);
                 counted.read_batch(reads.as_mut_slice(), &mut now_fn, outcomes.as_mut_slice());
                 drop(reads);
@@ -1575,10 +1576,10 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
 ) -> Result<(), TakeError> {
     let kept_alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
     let batch_cap = pack_digests.len().min(PACK_INDEX_IN_FLIGHT);
-    let mut pack_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> =
-        blaze_own::Vec::with_capacity_in(batch_cap, alloc);
+    let mut pack_bufs: Scratch<'_, blaze_own::Vec<u8, blaze_mem::Kept>> =
+        with alloc = alloc { Scratch::with_capacity(batch_cap) };
     for _ in 0..batch_cap {
-        pack_bufs.push(blaze_own::Vec::new_in(kept_alloc));
+        with alloc = alloc { pack_bufs.push(blaze_own::Vec::new_in(kept_alloc)); }
     }
     let bound = usize::try_from(PACK_INDEX_MOST)
         .unwrap_or(usize::MAX - 1)
@@ -1593,22 +1594,22 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
 
         // Round 0: parallel initial ranged GET of all pack indices in this batch.
         let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
-        let mut reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> = blaze_own::Vec::with_capacity_in(batch_len, alloc);
+        let mut reads: Scratch<'_, BatchRead<'_>> = with alloc = alloc { Scratch::with_capacity(batch_len) };
         if let Some(active_bufs) = pack_bufs.as_mut_slice().get_mut(..batch_len) {
             for (i, (&pack_digest, buf)) in batch.iter().zip(active_bufs.iter_mut()).enumerate() {
                 buf.clear();
                 buf.resize(initial_want, 0);
-                reads.push(BatchRead {
+                with alloc = alloc { reads.push(BatchRead {
                     id: u32::try_from(i).unwrap_or(0),
                     object: Object::PackIndex(pack_digest),
                     at: 0,
                     into: buf.as_mut_slice(),
                     deadline_ns: deadline,
-                });
+                }); }
             }
         }
-        let mut outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> = blaze_own::Vec::with_capacity_in(batch_len, alloc);
-        outcomes.resize(batch_len, BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+        let mut outcomes: Scratch<'_, BatchOutcome> = with alloc = alloc { Scratch::with_capacity(batch_len) };
+        with alloc = alloc { outcomes.resize(batch_len, BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 }); }
         let mut now_fn = || now_ns(clock);
         counted.read_batch(reads.as_mut_slice(), &mut now_fn, outcomes.as_mut_slice());
         drop(reads);
@@ -1658,7 +1659,7 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
             }
             let mut old_lens = [0usize; PACK_INDEX_IN_FLIGHT];
             let mut wants = [0usize; PACK_INDEX_IN_FLIGHT];
-            let mut active_indices: blaze_own::Vec<usize, StoreAlloc> = blaze_own::Vec::with_capacity_in(batch_len, alloc);
+            let mut active_indices: Scratch<'_, usize> = with alloc = alloc { Scratch::with_capacity(batch_len) };
             for i in 0..batch_len {
                 if !unfinished.get(i).copied().unwrap_or(false) {
                     continue;
@@ -1681,11 +1682,11 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
                 if let Some(buf) = pack_bufs.as_mut_slice().get_mut(i) {
                     buf.resize(at + want, 0);
                 }
-                active_indices.push(i);
+                with alloc = alloc { active_indices.push(i); }
             }
             let cont_deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
-            let mut cont_reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> =
-                blaze_own::Vec::with_capacity_in(active_indices.len(), alloc);
+            let mut cont_reads: Scratch<'_, BatchRead<'_>> =
+                with alloc = alloc { Scratch::with_capacity(active_indices.len()) };
             if let Some(active_bufs) = pack_bufs.as_mut_slice().get_mut(..batch_len) {
                 for (i, (&pack_digest, buf)) in batch.iter().zip(active_bufs.iter_mut()).enumerate() {
                     if !unfinished.get(i).copied().unwrap_or(false) {
@@ -1694,19 +1695,19 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
                     let at = old_lens.get(i).copied().unwrap_or(0);
                     let want = wants.get(i).copied().unwrap_or(0);
                     if let Some(tail) = buf.as_mut_slice().get_mut(at..at + want) {
-                        cont_reads.push(BatchRead {
+                        with alloc = alloc { cont_reads.push(BatchRead {
                             id: u32::try_from(i).unwrap_or(0),
                             object: Object::PackIndex(pack_digest),
                             at: u64::try_from(at).unwrap_or(u64::MAX),
                             into: tail,
                             deadline_ns: cont_deadline,
-                        });
+                        }); }
                     }
                 }
             }
-            let mut cont_outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> =
-                blaze_own::Vec::with_capacity_in(cont_reads.len(), alloc);
-            cont_outcomes.resize(cont_reads.len(), BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+            let mut cont_outcomes: Scratch<'_, BatchOutcome> =
+                with alloc = alloc { Scratch::with_capacity(cont_reads.len()) };
+            with alloc = alloc { cont_outcomes.resize(cont_reads.len(), BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 }); }
             let mut cont_now = || now_ns(clock);
             counted.read_batch(cont_reads.as_mut_slice(), &mut cont_now, cont_outcomes.as_mut_slice());
             drop(cont_reads);
@@ -1743,16 +1744,16 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
 
         // Verify all fetched pack indices in this batch ONCE (parallelized across `cx` workers
         // when >1 pack is present, Rule 74), then register in deterministic `pack_digests` order.
-        let mut verify_inputs: blaze_own::Vec<(ContentId, &[u8]), StoreAlloc> =
-            blaze_own::Vec::with_capacity_in(batch_len, alloc);
+        let mut verify_inputs: Scratch<'_, (ContentId, &[u8])> =
+            with alloc = alloc { Scratch::with_capacity(batch_len) };
         for (i, &pack_digest) in batch.iter().enumerate() {
             let bytes = pack_bufs.as_slice().get(i).map_or(&[][..], blaze_own::Vec::as_slice);
-            verify_inputs.push((pack_digest, bytes));
+            with alloc = alloc { verify_inputs.push((pack_digest, bytes)); }
         }
-        let mut verified_slots: blaze_own::Vec<Option<Result<VerifiedPackIndex<'_>, Refused>>, StoreAlloc> =
-            blaze_own::Vec::with_capacity_in(batch_len, alloc);
+        let mut verified_slots: Scratch<'_, Option<Result<VerifiedPackIndex<'_>, Refused>>> =
+            with alloc = alloc { Scratch::with_capacity(batch_len) };
         for _ in 0..batch_len {
-            verified_slots.push(None);
+            with alloc = alloc { verified_slots.push(None); }
         }
         if let Some(cx) = cx.filter(|_| batch_len > 1) {
             let scope = cx.scope();
@@ -1931,7 +1932,7 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
     let wave_len = wave_rows.len();
 
     // Validate every row's declared lengths BEFORE allocating or fetching any bytes.
-    let mut wire_lens: blaze_own::Vec<usize, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
+    let mut wire_lens: Scratch<'_, usize> = with alloc = alloc { Scratch::with_capacity(wave_len) };
     for row in wave_rows {
         if row.len > SEGMENT_TAKEN_MOST {
             return Err(TakeError::TooLarge { what: "a segment's length", len: row.len, most: SEGMENT_TAKEN_MOST });
@@ -1941,7 +1942,7 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
         }
         let wire_len = usize::try_from(row.wire_len)
             .map_err(|_| TakeError::TooLarge { what: "a wire segment's length", len: row.wire_len, most: SEGMENT_TAKEN_MOST })?;
-        wire_lens.push(wire_len);
+        with alloc = alloc { wire_lens.push(wire_len); }
     }
 
     // Optional LAN `blaze peer` P2P `BZS1` acceleration (zero-trust: full canonical BLPS BLAKE3
@@ -1953,22 +1954,22 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
     }
     let mut lan_hit_mask = 0u32;
     if let Some((cx, lan_cfg)) = lan.filter(|_| taken.peer.asks() && !wave_rows.is_empty()) {
-        let mut digests: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
+        let mut digests: Scratch<'_, ContentId> = with alloc = alloc { Scratch::with_capacity(wave_len) };
         for row in wave_rows {
-            digests.push(row.segment);
+            with alloc = alloc { digests.push(row.segment); }
         }
         let (nonce, port_seed) = lan_probe_seeds(set, generation, wave_start, now_ns(clock));
         let probed = crate::peer::probe_lan_segz(cx, lan_cfg.net, clock, nonce, port_seed, lan_cfg.targets, digests.as_slice(), lan_cfg.wait);
         if let Some((peer_addr, peer_mask)) = taken.peer.after_probe(probed, lan_cfg.wait) {
-            let mut lan_wire_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> =
-                blaze_own::Vec::with_capacity_in(wave_len, alloc);
+            let mut lan_wire_bufs: Scratch<'_, blaze_own::Vec<u8, blaze_mem::Kept>> =
+                with alloc = alloc { Scratch::with_capacity(wave_len) };
             for _ in 0..wave_len {
-                lan_wire_bufs.push(blaze_own::Vec::new_in(kept_alloc));
+                with alloc = alloc { lan_wire_bufs.push(blaze_own::Vec::new_in(kept_alloc)); }
             }
-            let mut lan_decoded: blaze_own::Vec<Option<VerifiedWireSegment<'_, blaze_mem::Kept>>, StoreAlloc> =
-                blaze_own::Vec::with_capacity_in(wave_len, alloc);
+            let mut lan_decoded: Scratch<'_, Option<VerifiedWireSegment<'_, blaze_mem::Kept>>> =
+                with alloc = alloc { Scratch::with_capacity(wave_len) };
             for _ in 0..wave_len {
-                lan_decoded.push(None);
+                with alloc = alloc { lan_decoded.push(None); }
             }
             let verifying_lan = now_ns(clock);
             let wave = fetch_wave_from_lan_peer(
@@ -2012,18 +2013,18 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
 
     if !origin_items.is_empty() {
         let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
-        let mut reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> = blaze_own::Vec::with_capacity_in(origin_items.len(), alloc);
+        let mut reads: Scratch<'_, BatchRead<'_>> = with alloc = alloc { Scratch::with_capacity(origin_items.len()) };
         for (i, row, buf) in origin_items.as_mut_slice().iter_mut() {
-            reads.push(BatchRead {
+            with alloc = alloc { reads.push(BatchRead {
                 id: u32::try_from(*i).unwrap_or(0),
                 object: Object::SegmentWire(row.segment),
                 at: 0,
                 into: buf.as_mut_slice(),
                 deadline_ns: deadline,
-            });
+            }); }
         }
-        let mut outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> = blaze_own::Vec::with_capacity_in(reads.len(), alloc);
-        outcomes.resize(reads.len(), BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+        let mut outcomes: Scratch<'_, BatchOutcome> = with alloc = alloc { Scratch::with_capacity(reads.len()) };
+        with alloc = alloc { outcomes.resize(reads.len(), BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 }); }
         let mut now_fn = || now_ns(clock);
         origin.read_batch(reads.as_mut_slice(), &mut now_fn, outcomes.as_mut_slice());
         drop(reads);
@@ -2162,7 +2163,7 @@ fn put_verified_wave<D: Driver>(
     target: TakeTarget<'_>,
     lent: &Lent<D, StoreAlloc>,
     place: &mut PlainPlace<'_, D>,
-    kept: &mut blaze_own::Vec<CasKey, StoreAlloc>,
+    kept: &mut blaze_own::cap::Vec<CasKey>,
     receipt_verify: &mut ReceiptVerifyState,
     taken: &mut Taken,
     plant: TakePlant,
@@ -2188,17 +2189,17 @@ fn put_verified_wave<D: Driver>(
                 }
                 Put::Other => return Err(TakeError::TwoValues { key }),
             }
-            kept.push(CasKey(key));
+            with alloc = alloc { kept.push(CasKey(key)); }
         }
         #[cfg(test)]
         if plant.root_each_segment {
             place.commit().map_err(TakeError::Place)?;
-            let mut so_far: blaze_own::Vec<CasKey, StoreAlloc> = blaze_own::Vec::with_capacity_in(kept.len(), alloc);
-            so_far.extend_from_slice(kept);
-            so_far.sort_unstable();
+            let mut so_far: Scratch<'_, CasKey> = with alloc = alloc { Scratch::with_capacity(kept.len()) };
+            with alloc = alloc { so_far.extend_from_slice(kept.as_slice()); }
+            so_far.as_mut_slice().sort_unstable();
             so_far.dedup();
             if let TakeTarget::Toolchain(toolchain) = target {
-                roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
+                roots::keep_toolchain(lent, toolchain, so_far.as_slice(), &[]).map_err(TakeError::Root)?;
             }
             place.commit().map_err(TakeError::Place)?;
         }
@@ -2224,7 +2225,7 @@ fn drain_wave<D: Driver>(
     target: TakeTarget<'_>,
     lent: &Lent<D, StoreAlloc>,
     place: &mut PlainPlace<'_, D>,
-    kept: &mut blaze_own::Vec<CasKey, StoreAlloc>,
+    kept: &mut blaze_own::cap::Vec<CasKey>,
     receipt_verify: &mut ReceiptVerifyState,
     taken: &mut Taken,
     plant: TakePlant,
@@ -2355,7 +2356,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     let refused = |why: Refused| TakeError::Read(Unfetched::Refused(why));
     let alloc = *lent.alloc();
     let mut place = PlainPlace::new(lent, false);
-    let mut bytes: std::vec::Vec<u8, StoreAlloc> = std::vec::Vec::new_in(alloc);
+    let mut bytes = with alloc = alloc { Scratch::new() };
     let map_existing = |place: &PlainPlace<'_, D>| -> Result<(), TakeError> {
         // Map any existing local segments within `GRACE_NS` before potentially multi-read origin
         // prefix and segment fetches can run past the grace window and trip `LATE_MAP` (rule 54).
@@ -2390,8 +2391,8 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         if map_before_prefix {
             map_existing(&place)?;
         }
-        read_to_end(origin, Object::Prefix, PREFIX_MOST, &mut bytes, clock)?;
-        if bytes.len() < HEAD_LEN || bytes[..HEAD_LEN] != checked[..] {
+        read_to_end(origin, Object::Prefix, PREFIX_MOST, &mut bytes, clock, alloc)?;
+        if bytes.as_slice().get(..HEAD_LEN) != Some(checked.as_slice()) {
             return Err(TakeError::Moved);
         }
         (head, checked)
@@ -2399,14 +2400,14 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         if map_before_prefix {
             map_existing(&place)?;
         }
-        read_to_end(origin, Object::Prefix, PREFIX_MOST, &mut bytes, clock)?;
-        let head_slice = bytes.get(..HEAD_LEN).unwrap_or(bytes.as_slice());
+        read_to_end(origin, Object::Prefix, PREFIX_MOST, &mut bytes, clock, alloc)?;
+        let head_slice = bytes.as_slice().get(..HEAD_LEN).unwrap_or(bytes.as_slice());
         let head = Head::decode(head_slice, Namespace::PUBLIC, &SetCheck { set, keys, seen: floor, ledger }).map_err(refused)?;
         let mut checked = [0u8; HEAD_LEN];
         checked.copy_from_slice(head_slice);
         (head, checked)
     };
-    let prefixed = decode_prefix(&bytes, PREFIX_MOST, Namespace::PUBLIC, &SameHead(&checked), alloc).map_err(refused)?;
+    let prefixed = decode_prefix(bytes.as_slice(), PREFIX_MOST, Namespace::PUBLIC, &SameHead(&checked), alloc).map_err(refused)?;
     let records_named = prefixed.rows.iter().map(|row| u64::from(row.count)).sum::<u64>();
     if records_named > RECORDS_TAKEN_MOST {
         return Err(TakeError::TooLarge { what: "the set's records", len: records_named, most: RECORDS_TAKEN_MOST });
@@ -2423,7 +2424,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     //    `place` concurrently while wave `k+1` verifies. ZERO unverified bytes can ever reach
     //    `place.put_record` (enforced by the proof type `OwnedVerifiedSegment`).
     let records_cap = usize::try_from(records_named).unwrap_or(0);
-    let mut kept: blaze_own::Vec<CasKey, StoreAlloc> = blaze_own::Vec::with_capacity_in(records_cap, alloc);
+    let mut kept: Scratch<'_, CasKey> = with alloc = alloc { Scratch::with_capacity(records_cap) };
     let mut receipt_verify = ReceiptVerifyState::default();
     let kept_alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
 
@@ -2495,16 +2496,16 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                         }
                         Put::Other => return Err(TakeError::TwoValues { key: entry.key }),
                     }
-                    kept.push(CasKey(entry.key));
+                    with alloc = alloc { kept.push(CasKey(entry.key)); }
                 }
                 if plant.root_each_segment {
                     place.commit().map_err(TakeError::Place)?;
-                    let mut so_far: blaze_own::Vec<CasKey, StoreAlloc> = blaze_own::Vec::with_capacity_in(kept.len(), alloc);
-                    so_far.extend_from_slice(&kept);
-                    so_far.sort_unstable();
+                    let mut so_far: Scratch<'_, CasKey> = with alloc = alloc { Scratch::with_capacity(kept.len()) };
+                    with alloc = alloc { so_far.extend_from_slice(kept.as_slice()); }
+                    so_far.as_mut_slice().sort_unstable();
                     so_far.dedup();
                     if let TakeTarget::Toolchain(toolchain) = target {
-                        roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
+                        roots::keep_toolchain(lent, toolchain, so_far.as_slice(), &[]).map_err(TakeError::Root)?;
                     }
                     place.commit().map_err(TakeError::Place)?;
                 }
@@ -2705,11 +2706,11 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     }
     // 3. Pre-adoption semantic check (when applicable), root LAST, then the floor, then the single
     //    atomic commit that makes everything durable.
-    kept.sort_unstable();
+    kept.as_mut_slice().sort_unstable();
     kept.dedup();
     match target {
         TakeTarget::Toolchain(toolchain) => {
-            roots::keep_toolchain(lent, toolchain, &kept, &[]).map_err(TakeError::Root)?;
+            roots::keep_toolchain(lent, toolchain, kept.as_slice(), &[]).map_err(TakeError::Root)?;
         }
         TakeTarget::WorkspaceBase { expected_root, shared } => {
             if let Some(root_key) = expected_root {
@@ -2717,7 +2718,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
             }
             let ws_root = WorkspaceBaseRoot::of(&set);
             let index = lent
-                .index(&kept)
+                .index(kept.as_slice())
                 .map_err(|why| TakeError::RootStore { what: "workspace base index", why })?;
             lent.root_through(ws_root.as_str(), &[index], roots::TOOLCHAIN_LIFE_NS)
                 .map_err(|why| TakeError::RootStore { what: "workspace base root", why })?;
@@ -2743,10 +2744,10 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
             }
             lent.point(TestIndex::TAG, &head_ptr, &state_key)
                 .map_err(|why| TakeError::RootStore { what: "test receipt suite head pointer", why })?;
-            kept.push(head_ptr);
-            kept.sort_unstable();
+            with alloc = alloc { kept.push(head_ptr); }
+            kept.as_mut_slice().sort_unstable();
             kept.dedup();
-            roots::keep_test_suite(lent, &root_id, &kept).map_err(TakeError::Root)?;
+            roots::keep_test_suite(lent, &root_id, kept.as_slice()).map_err(TakeError::Root)?;
         }
     }
     published::keep_floor(&mut place, &set, head.generation, wall).map_err(TakeError::Published)?;
@@ -3028,7 +3029,7 @@ fn read_at<O: Origin + ?Sized>(origin: &mut O, object: Object, at: u64, into: &m
 
 /// `object` whole into `into`, at most `most` bytes (one past it is refused), in reads of at
 /// most [`READ_CHUNK`]: its end is the first read that comes short.
-fn read_to_end<O: Origin + ?Sized>(origin: &mut O, object: Object, most: u64, into: &mut std::vec::Vec<u8, StoreAlloc>, clock: &Clock) -> Result<(), TakeError> {
+fn read_to_end<O: Origin + ?Sized>(origin: &mut O, object: Object, most: u64, into: &mut blaze_own::cap::Vec<u8>, clock: &Clock, alloc: StoreAlloc) -> Result<(), TakeError> {
     into.clear();
     let bound = usize::try_from(most).unwrap_or(usize::MAX).saturating_add(1);
     loop {
@@ -3038,8 +3039,8 @@ fn read_to_end<O: Origin + ?Sized>(origin: &mut O, object: Object, most: u64, in
         if want == 0 {
             return Err(TakeError::TooLarge { what: "the prefix's length", len: at_u64, most });
         }
-        into.resize(at + want, 0);
-        let n = read_at(origin, object, at_u64, &mut into[at..], clock)?;
+        with alloc = alloc { into.resize(at + want, 0); }
+        let n = read_at(origin, object, at_u64, &mut into.as_mut_slice()[at..], clock)?;
         into.truncate(at + n);
         if n < want {
             return Ok(());

@@ -107,19 +107,20 @@ where
     }
 
     let found = matches.get(..count).unwrap_or(&[]);
+    let format_error = |why: core::fmt::Error| picker_err(format_args!("formatting package choices: {why}"), heap);
 
     // Non-TTY: NEVER guess silently (Rule 3). Print copy-paste-ready explicit commands.
     if !is_tty {
         let mut msg = OwnString::new_in(heap.alloc());
-        let _ = writeln!(
+        writeln!(
             msg,
             "`blaze run ~{query}` requires an interactive TTY (Blaze never guesses a remote package silently in non-TTY)."
-        );
-        let _ = writeln!(msg, "Run one of these explicit targets directly:");
+        ).map_err(format_error)?;
+        msg.push_str("Run one of these explicit targets directly:\n");
         for m in found {
-            let _ = write!(msg, "  blaze run {}  # ", m.entry.target);
-            let _ = write_completion_description(m.entry, &mut msg);
-            let _ = writeln!(msg);
+            write!(msg, "  blaze run {}  # ", m.entry.target).map_err(format_error)?;
+            write_completion_description(m.entry, &mut msg).map_err(format_error)?;
+            msg.push('\n');
         }
         return Err(CliError::PackagePicker(msg));
     }
@@ -131,7 +132,7 @@ where
     err.line(cx, format_args!("Select a package for `~{query}`:"))?;
     for (idx, m) in found.iter().enumerate() {
         let mut stars_buf = OwnString::new_in(alloc);
-        let _ = write_stars(m.entry.stars, &mut stars_buf);
+        write_stars(m.entry.stars, &mut stars_buf).map_err(format_error)?;
         let (_, repo) = m.entry.owner_repo();
         let show_alias = !m.entry.alias.is_empty() && !m.entry.alias.eq_ignore_ascii_case(repo);
         if show_alias {
@@ -216,7 +217,7 @@ fn read_stdin_selection_in<'a>(
 
     let stdin = std::io::stdin();
     let mut locked = stdin.lock();
-    let mut buf = std::vec::Vec::new();
+    let mut buf = [0u8; MAX_PROMPT_INPUT_BYTES];
     let mut total = 0usize;
     loop {
         let available = locked
@@ -236,18 +237,20 @@ fn read_stdin_selection_in<'a>(
                 saw_newline = true;
                 break;
             }
-            if total < MAX_PROMPT_INPUT_BYTES {
-                buf.push(b);
-                total += 1;
-            }
+            let slot = buf.get_mut(total).ok_or_else(|| {
+                picker_err(format_args!("selection exceeds {MAX_PROMPT_INPUT_BYTES} bytes"), heap)
+            })?;
+            *slot = b;
+            total += 1;
         }
         locked.consume(consumed);
-        if saw_newline || total >= MAX_PROMPT_INPUT_BYTES {
+        if saw_newline {
             break;
         }
     }
-    let text = core::str::from_utf8(&buf)
-        .map_err(|_| picker_err(format_args!("selection on stdin is not valid UTF-8"), heap))?;
+    let bytes = buf.get(..total).ok_or_else(|| picker_err(format_args!("selection exceeds the input buffer"), heap))?;
+    let text = core::str::from_utf8(bytes)
+        .map_err(|why| picker_err(format_args!("selection on stdin is not valid UTF-8: {why}"), heap))?;
     Ok(Some(OwnString::from_str_in(text, alloc)))
 }
 

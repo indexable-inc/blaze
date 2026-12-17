@@ -304,7 +304,7 @@ fn distance(from: Cursor, to: Cursor) -> Option<u64> {
 /// unit's place `merged` keeps ([`later`]), and none where that side kept none. Where the two
 /// checkout places are equal, either pair is one moment with it: the newer's is taken.
 fn helper_of_kept(older: Stored<'_>, newer: Stored<'_>) -> Option<[u8; crate::journal_sweep::HELPER_PLACE]> {
-    let checkout = |stored: Stored<'_>| stored.units().find(|(at, name, _)| *at == crate::journal_sweep::Where::Checkout as u8 && name.is_empty()).map(|(_, _, cursor)| cursor);
+    let checkout = |stored: Stored<'_>| stored.units().find(|(at, name, _)| *at == crate::journal_sweep::Where::Checkout.byte() && name.is_empty()).map(|(_, _, cursor)| cursor);
     match (checkout(older), checkout(newer)) {
         (_, None) => older.helper_place(),
         (None, Some(_)) => newer.helper_place(),

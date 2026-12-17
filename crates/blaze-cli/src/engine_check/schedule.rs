@@ -1,9 +1,12 @@
 //! The scheduler owns priority and producer completion. The engine alone decides whether a
 //! released row stands, needs revalidation, or must run. All tables here are request-local.
+use bstd::int::{Int as _, idx};
 use blaze_build::compiled_world::{DagBuilder, KahnLptScheduler, NodeId, PriorityMode, ScheduleMode};
 use blaze_drive::view::{UnitView, ViewKey, at_view};
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::mem::Frame;
 
@@ -92,14 +95,14 @@ struct Row {
 
 struct Tasks {
     ids: HashMap<Name, NodeId, Heap>,
-    rows: Vec<Row, Heap>,
+    rows: Guarded<'static, CapVec<Row>>,
     // Each file's scope and impl producers, including shared files. A newly discovered
     // module inherits its unit root's producers without walking the workspace again.
     owners: HashMap<Name, core::ops::Range<usize>, Heap>,
-    producers: Vec<(NodeId, NodeId, usize), Heap>,
+    producers: Guarded<'static, CapVec<(NodeId, NodeId, usize)>>,
     list: CrateList<'static>,
     view_index: Option<UnitViews<'static>>,
-    views: Vec<Option<ViewKey>, Heap>,
+    views: Guarded<'static, CapVec<Option<ViewKey>>>,
 }
 
 // Reuse the maps across the initial file walk. A Frame retains every allocation until
@@ -126,18 +129,18 @@ pub(super) struct Schedule {
     scheduler: KahnLptScheduler<Heap>,
     tasks: Tasks,
     added_body_owners: HashMap<Name, Name, Heap>,
-    claimed: Vec<NodeId, Heap>,
+    claimed: Guarded<'static, CapVec<NodeId>>,
     next: u32,
     selective: bool,
 }
 
 impl Tasks {
     fn record(&mut self, id: NodeId, name: Name, stage: Stage, bytes: u64) -> Result<(), CliError> {
-        if id.0 as usize != self.rows.len() {
+        if idx(id.0) != self.rows.0.len() {
             return Err(CliError::Text { what: "non-contiguous check schedule node" });
         }
         self.ids.insert(name, id);
-        self.rows.push(Row { name, stage, bytes, longest_body: 0, order: None });
+        with alloc = self.rows.1 { self.rows.0.push(Row { name, stage, bytes, longest_body: 0, order: None }); }
         Ok(())
     }
 
@@ -174,16 +177,16 @@ impl Tasks {
                     total = total.checked_add(body).ok_or(CliError::Text { what: "outline body size overflow" })?;
                     spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body));
                 }
-                mean = (total / (view.len() as u64).max(1)).max(1);
+                mean = (total / view.len().widen_to::<u64>().max(1)).max(1);
                 for part in record.parts.iter().filter(|p| matches!(p.name.kind, Kind::Signature | Kind::BodyCheck)) {
                     parts.insert(part.name, part.place);
                 }
                 // The first cfg holder keeps the base name. Only additional holders need
                 // view hashing. Build one collision index only if an extra view is needed.
                 if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
-                    let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, *self.views.allocator()));
-                    for &(_, _, c) in self.producers.get(producers.clone()).ok_or(CliError::Text { what: "invalid view producers" })? {
-                        let slot = self.views.get_mut(c).ok_or(CliError::Text { what: "invalid check schedule view" })?;
+                    let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, self.views.1));
+                    for &(_, _, c) in self.producers.0.get(producers.clone()).ok_or(CliError::Text { what: "invalid view producers" })? {
+                        let slot = self.views.0.get_mut(c).ok_or(CliError::Text { what: "invalid check schedule view" })?;
                         let view = *slot.get_or_insert_with(|| index.view(c));
                         for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
                             parts.insert(at_view(part.name, UnitView::At(view)), part.place);
@@ -194,7 +197,7 @@ impl Tasks {
         }
         for kind in [Kind::Signature, Kind::BodyCheck] {
             deps.clear();
-            let sources = self.producers.get(producers.clone()).ok_or(CliError::Text { what: "invalid task producers" })?;
+            let sources = self.producers.0.get(producers.clone()).ok_or(CliError::Text { what: "invalid task producers" })?;
             deps.extend(sources.iter().map(|&(scope, table, _)| {
                 if kind == Kind::Signature { scope } else { table }
             }));
@@ -218,7 +221,7 @@ impl Tasks {
                     let id = add(bytes, deps, root)?;
                     if kind == Kind::BodyCheck {
                         for dep in deps.iter() {
-                            let row = self.rows.get_mut(dep.0 as usize).ok_or(CliError::Text { what: "invalid schedule dependency" })?;
+                            let row = self.rows.0.get_mut(idx(dep.0)).ok_or(CliError::Text { what: "invalid schedule dependency" })?;
                             row.longest_body = row.longest_body.max(bytes);
                         }
                     }
@@ -253,21 +256,21 @@ impl Schedule {
         let mut roots = Vec::new_in(frame);
         let mut tasks = Tasks {
             ids: HashMap::with_capacity_in(planned.len(), alloc),
-            rows: Vec::with_capacity_in(planned.len(), alloc),
+            rows: with alloc = alloc { guard(CapVec::with_capacity(planned.len()), alloc) },
             owners: HashMap::with_capacity_in(index.file_members_index.len(), alloc),
-            producers: Vec::with_capacity_in(index.file_members_flat.len(), alloc),
+            producers: with alloc = alloc { guard(CapVec::with_capacity(index.file_members_flat.len()), alloc) },
             list: *list,
             view_index: None,
-            views: Vec::from_elem_in(None, index.scope_names.len(), alloc),
+            views: with alloc = alloc { guard(CapVec::from_elem(None, index.scope_names.len()), alloc) },
         };
         let count = index.scope_names.len();
         let mut bytes = Vec::from_elem_in(1u64, count, frame);
         for (fi, &(file, _, _)) in index.file_members_index.iter().enumerate() {
             if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name) {
                 if let Ok(record) = &outlined[at].made {
-                    let size = record.payload_bytes()?.len() as u64;
+                    let size = record.payload_bytes()?.len().widen_to::<u64>();
                     for &owner in index.file_members_at(fi) {
-                        let total = bytes.get_mut(owner as usize).ok_or(CliError::Text { what: "invalid outline owner" })?;
+                        let total = bytes.get_mut(idx(owner)).ok_or(CliError::Text { what: "invalid outline owner" })?;
                         *total = total.checked_add(size).ok_or(CliError::Text { what: "outline payload size overflow" })?;
                     }
                 }
@@ -278,7 +281,7 @@ impl Schedule {
         let mut active = Vec::from_elem_in(false, count, frame);
         for task in planned.iter().filter(|p| p.phase.stage == Stage::Names) {
             if let Ok(at) = index.scope_by_name.binary_search_by_key(&task.name, |&(name, _)| name) {
-                *active.get_mut(index.scope_by_name[at].1 as usize)
+                *active.get_mut(idx(index.scope_by_name[at].1))
                     .ok_or(CliError::Text { what: "invalid active scope index" })? = true;
             }
         }
@@ -308,22 +311,22 @@ impl Schedule {
             // Target toolchain tables additionally read implicit sysroot scopes. For a
             // partial edit, a standing scope can cut the path to another planned producer.
             let closure = index.closure_slice(c);
-            if list.toolchain(c) || !is_active || closure.iter().any(|&dep| active.get(dep as usize) != Some(&true)) {
+            if list.toolchain(c) || !is_active || closure.iter().any(|&dep| active.get(idx(dep)) != Some(&true)) {
                 for &dep in closure {
-                    if dep as usize != c {
-                        let unit = units.get(dep as usize).ok_or(CliError::Text { what: "invalid check schedule closure" })?;
+                    if idx(dep) != c {
+                        let unit = units.get(idx(dep)).ok_or(CliError::Text { what: "invalid check schedule closure" })?;
                         builder.add_edge(unit.0, table).map_err(EngineCheckError::Schedule)?;
                     }
                 }
             }
         }
         for (fi, &(file, _, _)) in index.file_members_index.iter().enumerate() {
-            let start = tasks.producers.len();
+            let start = tasks.producers.0.len();
             for &c in index.file_members_at(fi) {
-                let &(scope, table) = units.get(c as usize).ok_or(CliError::Text { what: "invalid schedule file member" })?;
-                tasks.producers.push((scope, table, c as usize));
+                let &(scope, table) = units.get(idx(c)).ok_or(CliError::Text { what: "invalid schedule file member" })?;
+                with alloc = tasks.producers.1 { tasks.producers.0.push((scope, table, idx(c))); }
             }
-            tasks.owners.insert(file, start..tasks.producers.len());
+            tasks.owners.insert(file, start..tasks.producers.0.len());
         }
         let mut scratch = FileScratch::new(frame);
         for group in crate::adjacent_runs(planned, |a, b| a.file == b.file) {
@@ -346,7 +349,7 @@ impl Schedule {
             scheduler,
             tasks,
             added_body_owners: HashMap::new_in(alloc),
-            claimed: Vec::new_in(alloc),
+            claimed: guard(CapVec::new(), alloc),
             next: 0,
             selective: reachable.is_some(),
         };
@@ -381,13 +384,13 @@ impl Schedule {
         if now.iter().any(|p| p.file != file) {
             return Err(CliError::Text { what: "mixed files in check schedule admission" });
         }
-        let first = self.tasks.rows.len();
+        let first = self.tasks.rows.0.len();
         self.tasks.file(now, outlined, reachable, owner, &mut FileScratch::new(frame), |weight, deps, root| {
             self.scheduler.add_node_with_deps(weight, deps, root).map_err(EngineCheckError::Schedule)
         })?;
         let owner = if self.tasks.owners.contains_key(&file) { Some(file) } else { owner };
         if let Some(owner) = owner {
-            for row in self.tasks.rows.iter().skip(first) {
+            for row in self.tasks.rows.0.iter().skip(first) {
                 if row.stage == Stage::Bodies {
                     self.added_body_owners.insert(row.name, owner);
                 }
@@ -402,9 +405,9 @@ impl Schedule {
 
     fn poll(&mut self) -> Result<(), CliError> {
         while let Some(id) = self.scheduler.poll_ready() {
-            self.tasks.rows.get_mut(id.0 as usize).ok_or(CliError::Text { what: "invalid ready schedule node" })?.order = Some(self.next);
+            self.tasks.rows.0.get_mut(idx(id.0)).ok_or(CliError::Text { what: "invalid ready schedule node" })?.order = Some(self.next);
             self.next = self.next.checked_add(1).ok_or(CliError::Text { what: "schedule order exceeds u32" })?;
-            self.claimed.push(id);
+            with alloc = self.claimed.1 { self.claimed.0.push(id); }
         }
         Ok(())
     }
@@ -416,12 +419,12 @@ impl Schedule {
         let mut kept = 0;
         loop {
             self.poll()?;
-            while read < self.claimed.len() {
-                let id = self.claimed[read];
+            while read < self.claimed.0.len() {
+                let id = self.claimed.0[read];
                 read += 1;
-                let row = self.tasks.rows.get(id.0 as usize).ok_or(CliError::Text { what: "invalid claimed schedule node" })?;
+                let row = self.tasks.rows.0.get(idx(id.0)).ok_or(CliError::Text { what: "invalid claimed schedule node" })?;
                 if unsettled(row.name) {
-                    self.claimed[kept] = id;
+                    self.claimed.0[kept] = id;
                     kept += 1;
                 } else {
                     self.scheduler.complete(id).map_err(EngineCheckError::Schedule)?;
@@ -429,14 +432,14 @@ impl Schedule {
             }
             if self.scheduler.ready_count() == 0 { break; }
         }
-        self.claimed.truncate(kept);
+        self.claimed.0.truncate(kept);
         self.scheduler.check_progress().map_err(EngineCheckError::Schedule)?;
         Ok(())
     }
 
     pub(super) fn preferred(&self) -> Option<Stage> {
-        self.claimed.iter().filter_map(|&id| {
-            let row = self.tasks.rows.get(id.0 as usize)?;
+        self.claimed.0.iter().filter_map(|&id| {
+            let row = self.tasks.rows.0.get(idx(id.0))?;
             (row.stage != Stage::Names).then_some((
                 self.scheduler.is_reachable(id),
                 row.bytes.saturating_add(row.longest_body),
@@ -448,7 +451,7 @@ impl Schedule {
 
     pub(super) fn ready(&self, name: Name) -> bool {
         // Made rows admitted during engine revalidation are absent from the input plan.
-        self.tasks.ids.get(&name).map_or(true, |id| self.tasks.rows.get(id.0 as usize).and_then(|row| row.order).is_some())
+        self.tasks.ids.get(&name).map_or(true, |id| self.tasks.rows.0.get(idx(id.0)).and_then(|row| row.order).is_some())
     }
 
     pub(super) fn reachable(&self, name: Name) -> bool {
@@ -459,7 +462,7 @@ impl Schedule {
         let id = self.tasks.ids.get(&name)?;
         // The pipeline may settle standing names inside its first admit(). Delayed
         // scopes still get the demand bit and retain their measured preparse priority.
-        let priority = self.tasks.rows.get(id.0 as usize)?.order.map_or(0, |order| u32::MAX - order);
+        let priority = self.tasks.rows.0.get(idx(id.0))?.order.map_or(0, |order| u32::MAX - order);
         let reachable = self.selective && self.scheduler.is_reachable(*id);
         Some((u64::from(reachable) << 63) | u64::from(priority))
     }
@@ -565,12 +568,12 @@ pub(crate) struct BodyEmitScheduler<T> {
     through: usize,
     width: usize,
     dirty: bool,
-    jobs: Vec<(bool, usize, core::cmp::Reverse<usize>, T), Heap>,
+    jobs: Guarded<'static, CapVec<(bool, usize, core::cmp::Reverse<usize>, T)>>,
 }
 
 impl<T> BodyEmitScheduler<T> {
     pub(crate) fn new(first: usize, workers: usize, alloc: Heap) -> Self {
-        Self { through: first, width: workers.clamp(1, 16), dirty: false, jobs: Vec::new_in(alloc) }
+        Self { through: first, width: workers.clamp(1, 16), dirty: false, jobs: guard(CapVec::new(), alloc) }
     }
 
     pub(crate) fn try_admit(&mut self, row: usize, limit: usize) -> Result<core::ops::Range<usize>, CliError> {
@@ -579,7 +582,7 @@ impl<T> BodyEmitScheduler<T> {
             return Err(CliError::Text { what: "invalid body emission window" });
         }
         if row == start {
-            if !self.jobs.is_empty() {
+            if !self.jobs.0.is_empty() {
                 return Err(CliError::Text { what: "body emission window still has pending jobs" });
             }
             self.through = limit.min(start.saturating_add(self.width));
@@ -588,10 +591,10 @@ impl<T> BodyEmitScheduler<T> {
     }
 
     pub(crate) fn try_push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) -> Result<(), CliError> {
-        if self.jobs.len() >= self.width || row >= self.through {
+        if self.jobs.0.len() >= self.width || row >= self.through {
             return Err(CliError::Text { what: "job outside body emission window" });
         }
-        self.jobs.push((needs_body, weight, core::cmp::Reverse(row), job));
+        with alloc = self.jobs.1 { self.jobs.0.push((needs_body, weight, core::cmp::Reverse(row), job)); }
         self.dirty = true;
         Ok(())
     }
@@ -608,10 +611,10 @@ impl<T> BodyEmitScheduler<T> {
 
     pub(crate) fn dispatch(&mut self) -> Option<T> {
         if self.dirty {
-            self.jobs.sort_unstable_by_key(|job| (job.0, job.1, job.2));
+            self.jobs.0.sort_unstable_by_key(|job| (job.0, job.1, job.2));
             self.dirty = false;
         }
-        self.jobs.pop().map(|job| job.3)
+        self.jobs.0.pop().map(|job| job.3)
     }
 }
 

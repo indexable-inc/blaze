@@ -1533,13 +1533,17 @@ fn build_image_with_cx(
         }
         pad8(out, start_pos);
 
+        let slab_byte = |slab| match slab {
+            Slab::Area => 0,
+            Slab::Data => 1,
+        };
         // Section 4: statics (48 bytes each)
         for st in static_list {
             out.extend_from_slice(&st.symbol);
             out.extend_from_slice(&st.off.to_le_bytes());
             out.extend_from_slice(&st.len.to_le_bytes());
             out.extend_from_slice(&st.align.to_le_bytes());
-            out.push(st.room as u8);
+            out.push(slab_byte(st.room));
             out.extend_from_slice(&[0u8; 3]);
         }
         pad8(out, start_pos);
@@ -1572,8 +1576,12 @@ fn build_image_with_cx(
         for fix in fixes.iter() {
             out.extend_from_slice(&fix.offset.to_le_bytes());
             out.extend_from_slice(&fix.index.to_le_bytes());
-            out.push(fix.slab as u8);
-            out.push(fix.kind as u8);
+            out.push(slab_byte(fix.slab));
+            out.push(match fix.kind {
+                FixKind::CodeBase => 0,
+                FixKind::DataBase => 1,
+                FixKind::Outside => 2,
+            });
             out.extend_from_slice(&[0u8; 2]);
         }
         pad8(out, start_pos);
@@ -2326,7 +2334,7 @@ fn load_extent<D: Driver>(
     let Some(held) = lent.get(&keys.record).map_err(BootImageError::Cas)? else {
         return Ok(None);
     };
-    if held.tag != ReservedTag::Image.tag() || held.bytes.len() as u64 != extent.len
+    if held.tag != ReservedTag::Image.tag() || bstd::int::Cast::<usize, u64>::widen(held.bytes.len()) != extent.len
         || blaze_launch_rt::bzex::record_id(held.bytes) != extent.id.0
     {
         return Err(BootImageError::DigestMismatch);
@@ -2517,11 +2525,11 @@ fn mapped_record(
     if meta.mode & 0o7777 != boot_mode()?.bits() || meta.look.len != len {
         return Ok(None);
     }
-    if len < HEADER_LEN as u64 || len > MOST_IMAGE_BYTES as u64 {
+    if len < bstd::int::Cast::<usize, u64>::widen(HEADER_LEN) || len > bstd::int::Cast::<usize, u64>::widen(MOST_IMAGE_BYTES) {
         return Err(BootImageError::BadSection { what: "invalid boot extent length" });
     }
     let mapping = dir.map_read(cx, path).map_err(BootImageError::Fs)?;
-    if mapping.bytes().len() as u64 != len {
+    if bstd::int::Cast::<usize, u64>::widen(mapping.bytes().len()) != len {
         return Err(BootImageError::DigestMismatch);
     }
     Ok(Some(mapping))
@@ -2577,7 +2585,7 @@ pub(crate) fn materialize_record(
     bytes: &[u8],
 ) -> Result<(), BootImageError> {
     let path = record_path(record)?;
-    if let Some(mapping) = mapped_record(cx, records_dir, &path, bytes.len() as u64)? {
+    if let Some(mapping) = mapped_record(cx, records_dir, &path, bstd::int::Cast::<usize, u64>::widen(bytes.len()))? {
         // An intact header does not certify the code pages under this name.
         if mapping.bytes() != bytes {
             return Err(BootImageError::DigestMismatch);

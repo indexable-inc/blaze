@@ -59,7 +59,7 @@ use blaze_core::Driver;
 use blaze_hash::cap::Set;
 use blaze_toolchain::ToolchainId;
 
-use crate::guarded::guard;
+use crate::guarded::{Scratch, guard};
 use crate::start_list;
 use crate::store::plain_place::StoreAlloc;
 
@@ -272,19 +272,20 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
     }
     // The index sorts and dedups (blaze-cas `Plain::index`); its cap is the store's refusal.
     let store = |why| RootError::Store { class: Program::WHAT, root, why };
-    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(1 + today.tables.len(), *lent.alloc());
-    indexes.push(lent.index(&keys).map_err(store)?);
+    let alloc = *lent.alloc();
+    let mut indexes = with alloc = alloc { Scratch::with_capacity(1 + today.tables.len()) };
+    with alloc = alloc { indexes.push(lent.index(&keys).map_err(store)?); }
     // Include any beside-index filed alongside a run table (`BZRM` manifest -> `BZRC` shards)
     // so `Liveness::Reached` follows one level into every referenced radix shard.
     for &table in &today.tables {
         let bkey = beside_key(table);
         if lent.tag_of(&bkey).map_err(store)?.map_or(false, |tag| ReservedTag::Index.is(tag)) {
-            indexes.push(bkey);
+            with alloc = alloc { indexes.push(bkey); }
         }
     }
-    indexes.sort_unstable();
+    indexes.as_mut_slice().sort_unstable();
     indexes.dedup();
-    let at = lent.root_through(root.as_str(), &indexes, ROOT_LIFE_NS).map_err(store)?;
+    let at = lent.root_through(root.as_str(), indexes.as_slice(), ROOT_LIFE_NS).map_err(store)?;
     Ok((Rooted::new(at), kept))
 }
 
@@ -299,15 +300,16 @@ pub(crate) fn keep_run_ids_anchor<D: Driver>(
 ) -> Result<Rooted<RunIdsAnchor>, RootError> {
     let root = RootName::run_ids_anchor(&ptr);
     let store = |why| RootError::Store { class: RunIdsAnchor::WHAT, root, why };
-    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::with_capacity_in(2, *lent.alloc());
-    indexes.push(lent.index(&[ptr, anchor, table]).map_err(store)?);
+    let alloc = *lent.alloc();
+    let mut indexes = with alloc = alloc { Scratch::with_capacity(2) };
+    with alloc = alloc { indexes.push(lent.index(&[ptr, anchor, table]).map_err(store)?); }
     let bkey = beside_key(table);
     if lent.tag_of(&bkey).map_err(store)?.map_or(false, |tag| ReservedTag::Index.is(tag)) {
-        indexes.push(bkey);
+        with alloc = alloc { indexes.push(bkey); }
     }
-    indexes.sort_unstable();
+    indexes.as_mut_slice().sort_unstable();
     indexes.dedup();
-    let at = lent.root_through(root.as_str(), &indexes, ROOT_LIFE_NS).map_err(store)?;
+    let at = lent.root_through(root.as_str(), indexes.as_slice(), ROOT_LIFE_NS).map_err(store)?;
     Ok(Rooted::new(at))
 }
 
@@ -472,19 +474,19 @@ pub(crate) fn register_toolchain_targets<D: Driver>(lent: &Lent<D, StoreAlloc>) 
         let Some(root_indexes) = toolchain_keys(lent, root, base, TagReach::Indexes)? else {
             continue;
         };
-        let mut indexes = std::vec::Vec::new_in(*lent.alloc());
-        let mut lists = std::vec::Vec::new_in(*lent.alloc());
+        let alloc = *lent.alloc();
+        let mut indexes = with alloc = alloc { Scratch::new() };
+        let mut lists = with alloc = alloc { Scratch::new() };
         for &raw in root_indexes {
             let index = CasKey(blaze_ids::ContentId(raw));
-            indexes.push(index);
+            with alloc = alloc { indexes.push(index); }
             let Some(keys) = toolchain_keys(lent, root, index, TagReach::IndexKeys)? else {
                 continue;
             };
-            lists.push(keys);
+            with alloc = alloc { lists.push(keys); }
         }
-        let alloc = *lent.alloc();
         let mut missing = guard(Set::new(), alloc);
-        for list in &lists {
+        for list in lists.as_slice() {
             for &raw in *list {
                 let key = CasKey(blaze_ids::ContentId(raw));
                 let target = match toolchain_target(lent, root, key) {
@@ -497,7 +499,7 @@ pub(crate) fn register_toolchain_targets<D: Driver>(lent: &Lent<D, StoreAlloc>) 
                 with alloc = alloc { missing.0.insert(target.0.0) };
             }
         }
-        for list in lists {
+        for &list in lists.as_slice() {
             if missing.0.is_empty() {
                 break;
             }
@@ -507,16 +509,16 @@ pub(crate) fn register_toolchain_targets<D: Driver>(lent: &Lent<D, StoreAlloc>) 
         }
         let life = expires.saturating_sub(lent.wall_ns());
         if !missing.0.is_empty() && life > 0 {
-            let mut targets = std::vec::Vec::with_capacity_in(missing.0.len(), alloc);
-            targets.extend(missing.0.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw))));
-            targets.sort_unstable();
-            let mut added = std::vec::Vec::new_in(*lent.alloc());
-            for chunk in targets.chunks(INDEX_KEYS_MOST) {
+            let mut targets = with alloc = alloc { Scratch::with_capacity(missing.0.len()) };
+            with alloc = alloc { targets.extend_from_iter(missing.0.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw)))); }
+            targets.as_mut_slice().sort_unstable();
+            let mut added = with alloc = alloc { Scratch::new() };
+            for chunk in targets.as_slice().chunks(INDEX_KEYS_MOST) {
                 let idx = lent.index(chunk).map_err(store)?;
-                indexes.push(idx);
-                added.push(idx);
+                with alloc = alloc { indexes.push(idx); }
+                with alloc = alloc { added.push(idx); }
             }
-            let union = IndexedRootUnion { indexes: &indexes, added: &added, expected_base: Some(base) };
+            let union = IndexedRootUnion { indexes: indexes.as_slice(), added: added.as_slice(), expected_base: Some(base) };
             lent.root_through_union(root.as_str(), union, life).map_err(store)?;
             lent.release_lease();
             lent.commit().map_err(store)?;
@@ -549,39 +551,40 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
     }
     let store = |why| RootError::Store { class: Toolchain::WHAT, root, why };
     let missing_record = |key| RootError::MissingIndexRecord { class: Toolchain::WHAT, root, key };
-    let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
+    let alloc = *lent.alloc();
+    let mut indexes = with alloc = alloc { Scratch::new() };
     let expected_base = lent.root_named(root.as_str());
     if let Some(key) = expected_base {
         let held = toolchain_keys(lent, root, key, TagReach::Indexes)?.ok_or_else(|| missing_record(key))?;
-        indexes.extend(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw))));
+        with alloc = alloc { indexes.extend_from_iter(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw)))); }
     }
     // Partition only after deduplication so repeated keys cannot spill into another index.
-    let append_indexes = |keys: &mut std::vec::Vec<CasKey, StoreAlloc>,
-                          out: &mut blaze_own::Vec<CasKey, StoreAlloc>| -> Result<(), RootError> {
-        keys.sort_unstable();
+    let append_indexes = |keys: &mut blaze_own::cap::Vec<CasKey>,
+                          out: &mut blaze_own::cap::Vec<CasKey>| -> Result<(), RootError> {
+        keys.as_mut_slice().sort_unstable();
         keys.dedup();
-        for chunk in keys.chunks(INDEX_KEYS_MOST) {
-            out.push(lent.index(chunk).map_err(store)?);
+        for chunk in keys.as_slice().chunks(INDEX_KEYS_MOST) {
+            with alloc = alloc { out.push(lent.index(chunk).map_err(store)?); }
         }
         Ok(())
     };
-    let mut added = blaze_own::Vec::with_capacity_in(usize::from(!made.is_empty()).saturating_add(beside.len()), *lent.alloc());
+    let mut added = with alloc = alloc { Scratch::with_capacity(usize::from(!made.is_empty()).saturating_add(beside.len())) };
     if !made.is_empty() {
         // A caller may have written only a new pointer to previously committed code.
         // Close this delta before indexing it, including when the pointer was retargeted.
-        let mut keys = std::vec::Vec::with_capacity_in(made.len(), *lent.alloc());
-        keys.extend_from_slice(made);
+        let mut keys = with alloc = alloc { Scratch::with_capacity(made.len()) };
+        with alloc = alloc { keys.extend_from_slice(made); }
         for &key in made {
             if let Some(target) = toolchain_target(lent, root, key)? {
-                keys.push(target);
+                with alloc = alloc { keys.push(target); }
             }
         }
         append_indexes(&mut keys, &mut added)?;
     }
-    added.extend_from_slice(beside);
-    indexes.extend_from_slice(&added);
+    with alloc = alloc { added.extend_from_slice(beside); }
+    with alloc = alloc { indexes.extend_from_slice(added.as_slice()); }
     // An equal index made again (the same keys, the same key) is one index (rule 25).
-    indexes.sort_unstable();
+    indexes.as_mut_slice().sort_unstable();
     indexes.dedup();
     if indexes.is_empty() {
         return Ok(None);
@@ -591,22 +594,22 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
         // A concurrent commit merges only `added` into its refreshed root. Carry the
         // complete replacement there, including full indexes supplied by this command.
         added.clear();
-        let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
-        for &index in &indexes {
+        let mut keys = with alloc = alloc { Scratch::new() };
+        for &index in indexes.as_slice() {
             let held = toolchain_keys(lent, root, index, TagReach::IndexKeys)?.ok_or_else(|| missing_record(index))?;
             if held.len() >= INDEX_KEYS_MOST {
-                added.push(index);
+                with alloc = alloc { added.push(index); }
             } else {
-                keys.extend(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw))));
+                with alloc = alloc { keys.extend_from_iter(held.iter().map(|&raw| CasKey(blaze_ids::ContentId(raw)))); }
             }
         }
         append_indexes(&mut keys, &mut added)?;
     }
-    added.sort_unstable();
+    added.as_mut_slice().sort_unstable();
     added.dedup();
     let candidate = if fold { added.as_slice() } else { indexes.as_slice() };
     let at = lent
-        .root_through_union(root.as_str(), IndexedRootUnion { indexes: candidate, added: &added, expected_base }, TOOLCHAIN_LIFE_NS)
+        .root_through_union(root.as_str(), IndexedRootUnion { indexes: candidate, added: added.as_slice(), expected_base }, TOOLCHAIN_LIFE_NS)
         .map_err(store)?;
     Ok(Some(Rooted::new(at)))
 }

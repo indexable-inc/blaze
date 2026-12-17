@@ -1526,13 +1526,13 @@ pub(crate) fn validate_crate_graph_invariants<'n, C: crate::run_ids::CrateTable<
     }
 
     // 1. Placement & 8-byte `CrateItemKey` prefix uniqueness (O(V log V)).
-    let mut prefixes: blaze_own::Vec<([u8; 8], usize), Alloc<'_>> =
-        blaze_own::Vec::with_capacity_in(n, alloc);
+    use crate::guarded::Scratch;
+    let mut prefixes = with alloc = alloc { Scratch::with_capacity(n) };
     for at in 0..n {
         if let crate::run_ids::Place::Unplaced { why } = crates.place(at) {
             return Err(RunIdsError::Unplaced { krate: crates.name(at), why });
         }
-        prefixes.push((crates.key(at).prefix(), at));
+        with alloc = alloc { prefixes.push((crates.key(at).prefix(), at)); }
     }
     prefixes.sort_unstable_by_key(|&(prefix, _)| prefix);
     if let Some(pair) = prefixes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -1546,16 +1546,17 @@ pub(crate) fn validate_crate_graph_invariants<'n, C: crate::run_ids::CrateTable<
     drop(prefixes);
 
     // 2. Bounds check on every dependency edge + iterative 3-color cycle detection (O(V + E)).
-    let mut state: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::with_capacity_in(n, alloc);
-    state.resize(n, UNSEEN);
-    let mut deps: blaze_own::Vec<usize, Alloc<'_>> = blaze_own::Vec::new_in(alloc);
-    let mut stack: blaze_own::Vec<(usize, bool), Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+    let (mut state, mut deps, mut stack) = with alloc = alloc {
+        let mut state = Scratch::new();
+        state.resize(n, UNSEEN);
+        (state, Scratch::new(), Scratch::new())
+    };
 
     for root in 0..n {
         if state.get(root).copied() == Some(DONE) {
             continue;
         }
-        stack.push((root, false));
+        with alloc = alloc { stack.push((root, false)); }
         while let Some((at, expanded)) = stack.pop() {
             let Some(&at_state) = state.get(at) else {
                 continue;
@@ -1570,9 +1571,9 @@ pub(crate) fn validate_crate_graph_invariants<'n, C: crate::run_ids::CrateTable<
                 if let Some(slot) = state.get_mut(at) {
                     *slot = OPEN;
                 }
-                stack.push((at, true));
+                with alloc = alloc { stack.push((at, true)); }
                 deps.clear();
-                crates.each_dep(at, &mut |dep| deps.push(dep));
+                crates.each_dep(at, &mut |dep| with alloc = alloc { deps.push(dep); });
                 for &dep in deps.iter() {
                     let Some(&dep_state) = state.get(dep) else {
                         return Err(RunIdsError::NoRow { krate: crates.name(at), dep });
@@ -1581,7 +1582,7 @@ pub(crate) fn validate_crate_graph_invariants<'n, C: crate::run_ids::CrateTable<
                         return Err(RunIdsError::Cycle { krate: crates.name(dep) });
                     }
                     if dep_state == UNSEEN {
-                        stack.push((dep, false));
+                        with alloc = alloc { stack.push((dep, false)); }
                     }
                 }
             } else if let Some(slot) = state.get_mut(at) {
@@ -2372,11 +2373,16 @@ pub(crate) fn native_image_for_cached<'r>(
         if !crate::native_image::linked(list, root) {
             return Ok(None);
         }
-        let mut handed: blaze_own::Vec<[u8; 32], &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(closure.len(), frame);
-        handed.extend(closure.iter().map(|c| c.key.0.0));
+        let erased = blaze_own::Erased::new(frame);
+        let scratch = erased.handle();
+        let mut handed = with alloc = scratch {
+            let mut handed = crate::guarded::Scratch::with_capacity(closure.len());
+            handed.extend_from_iter(closure.iter().map(|c| c.key.0.0));
+            handed
+        };
         handed.sort_unstable();
         let order = crate::native_image::closure(list, root, handed.as_slice(), frame);
-        let mut inputs: blaze_own::Vec<MemoCrateInput<'_>, &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(order.len(), frame);
+        let mut inputs = with alloc = scratch { crate::guarded::Scratch::with_capacity(order.len()) };
         let mut any_deferred_c = false;
         let checkout_root = standing.place.served.root_text();
         for &r in order.iter() {
@@ -2423,7 +2429,7 @@ pub(crate) fn native_image_for_cached<'r>(
                 }
                 crate::run_ids::Place::Unplaced { .. } => return Ok(None),
             };
-            inputs.push(MemoCrateInput { key, name: list.name(r), scope_at: scope_in.at, script, pkg });
+            with alloc = scratch { inputs.push(MemoCrateInput { key, name: list.name(r), scope_at: scope_in.at, script, pkg }); }
         }
         let sdk = if any_deferred_c {
             if !standing.target.is_host() {

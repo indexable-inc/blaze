@@ -80,7 +80,7 @@ const NAME_PROBE_BYTES: u64 = 3 * 8 + 22 * (4 + 33);
 /// A cell's search in one dictionary: its filter and 22 steps of an index, a definer and a cell.
 const CELL_PROBE_BYTES: u64 = 3 * 8 + 22 * (4 + 4 + 16);
 /// A row's fixed and cold fields.
-const ROW_BYTES: u64 = (ROW_FIXED_BYTES + ROW_COLD_BYTES) as u64;
+const ROW_BYTES: u64 = len64(ROW_FIXED_BYTES + ROW_COLD_BYTES);
 /// A read, at most: the widest a read list packs one (32 bits).
 const READ_BYTES_MOST: u64 = 4;
 
@@ -194,7 +194,7 @@ pub(crate) struct RowsRoot<'m> {
 impl<'m> RowsRoot<'m> {
     pub(crate) fn open(key: Key, bytes: &'m [u8]) -> Result<Self, RowsUnreadable> {
         if bytes.len() > RootView::MAX_BYTES {
-            let why = AnswerError::Cap { what: "root bytes", cap: RootView::MAX_BYTES as u64 };
+            let why = AnswerError::Cap { what: "root bytes", cap: len64(RootView::MAX_BYTES) };
             return Err(RowsUnreadable::Answer(why.into()));
         }
         let found = root_key(bytes);
@@ -282,8 +282,8 @@ impl Counters {
     }
 }
 
-fn len64(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
+const fn len64(n: usize) -> u64 {
+    bstd::int::Cast::<usize, u64>::widen(n)
 }
 
 fn len32(n: usize) -> u32 {

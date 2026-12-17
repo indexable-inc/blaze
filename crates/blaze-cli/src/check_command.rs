@@ -193,7 +193,11 @@ impl CheckTee {
 impl bstd::out::OutSink for CheckTee {
     fn write_chunk(&self, cx: &Cx, bytes: &[u8]) -> Result<(), &'static str> {
         let mut received = self.received.lock();
-        self.stream.write_all(cx, bytes).map_err(|_| "writing check output failed")?;
+        self.stream.write_all(cx, bytes).map_err(|error| match error.why {
+            bstd::out::OutWhy::Sink(why) => why,
+            bstd::out::OutWhy::Stopped(_) => "writing check output stopped",
+            bstd::out::OutWhy::Host(_) => "the host refused the check output",
+        })?;
         if let Some(output) = received.as_mut() {
             if output.len().saturating_add(bytes.len()) <= 16 << 20 {
                 output.extend_from_slice(bytes);

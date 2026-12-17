@@ -21,6 +21,7 @@ use blaze_ladder::run::make_one::export_lto::{
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
 use blaze_own::{Alloc, Erased, SharedAlloc, Vec};
+use blaze_run::guarded::GuardedVec;
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::mem::Frame;
@@ -140,7 +141,7 @@ pub(super) fn collect_lto_worker_parts<T>(
 ) -> Result<Vec<T, SharedAlloc<'static>>, blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError> {
     use blaze_ladder::run::make_one::export_lto::ExportLtoSimplifyError;
 
-    let mut slots: Vec<Option<T>, SharedAlloc<'static>> = Vec::with_capacity_in(count, out_alloc);
+    let mut slots: GuardedVec<'_, Option<T>> = GuardedVec::with_capacity_in(count, out_alloc.local());
     for _ in 0..count {
         slots.push(None);
     }
@@ -172,8 +173,8 @@ pub(super) fn collect_lto_worker_parts<T>(
         return Err(ExportLtoSimplifyError::Refused { inst: 0, what });
     }
     let mut out = Vec::with_capacity_in(count, out_alloc);
-    for slot in slots {
-        let Some(item) = slot else {
+    for slot in slots.iter_mut() {
+        let Some(item) = slot.take() else {
             return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO worker missed index" });
         };
         out.push(item);
@@ -502,7 +503,7 @@ where
         }
     };
     let dag_view = PublishDagOutputs { slots: outputs };
-    let mut newly_ready: Vec<u32, SharedAlloc<'static>> = Vec::with_capacity_in(16, out_alloc);
+    let mut newly_ready = GuardedVec::with_capacity_in(16, out_alloc.local());
     let mut local_next: Option<u32> = None;
 
     loop {
@@ -764,7 +765,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
             );
         }
 
-        let mut initial_roots: Vec<(u64, u32), SharedAlloc<'static>> = Vec::new_in(out_alloc);
+        let mut initial_roots = GuardedVec::new_in(out_alloc.local());
         for (u, &deg) in deps_count.iter().enumerate() {
             if deg == 0 {
                 let prio = priorities.get(u).copied().unwrap_or(0);
@@ -789,9 +790,10 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         // Sort ascending by `(priority, Reverse(node))` so LIFO bucket push puts the heaviest
         // straggler root at the very top of its LPT bucket.
         initial_roots.sort_unstable_by(|&(pa, a), &(pb, b)| pa.cmp(&pb).then_with(|| b.cmp(&a)));
-        for (prio, u_u32) in initial_roots {
+        for &(prio, u_u32) in initial_roots.iter() {
             state.push_ready(u_u32, prio);
         }
+        drop(initial_roots);
 
         let state_ref = &state;
         let outputs_ref = outputs.as_slice();
@@ -1384,10 +1386,8 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             }
             local
         });
-        let mut local_items: Vec<(blaze_cas::Key, blaze_keyed::kind::Tag, &[u8], u32), SharedAlloc<'static>> =
-            Vec::with_capacity_in(items.len(), shared);
-        let mut public_items: Vec<(blaze_cas::Key, blaze_keyed::kind::Tag, &[u8], u32), SharedAlloc<'static>> =
-            Vec::new_in(shared);
+        let mut local_items = GuardedVec::with_capacity_in(items.len(), shared.local());
+        let mut public_items = GuardedVec::new_in(shared.local());
         let mut idx = 0usize;
         for chunk in crc_chunks {
             for crc in chunk {
@@ -1950,8 +1950,8 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     let lto_inlined = lto_out.total_inlined;
     let lto_hot_symbols = lto_out.hot_symbols;
     let lto_profile_digest = lto_out.profile_digest;
-    let mut extra_roots: Vec<(Option<usize>, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::new_in(heap.shared());
+    let mut extra_roots: GuardedVec<'_, (Option<usize>, ItemKey, Vec<u8, SharedAlloc<'static>>)> =
+        GuardedVec::new_in(heap.alloc());
     let mut publish_toolchain = |row, inlined_bodies: usize, source: ToolchainOpt<'_>| -> Result<(), CliError> {
         // An LTO row carries only a count, not the callee identities needed for BZSI.
         if !publish_plain || inlined_bodies != 0
@@ -2063,7 +2063,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             0
         };
         let mut extra_row_lir_keys = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
-        let mut extra_row_depths = Vec::new_in(heap.shared());
+        let mut extra_row_depths = GuardedVec::new_in(heap.alloc());
         let extra_failures = crate::code_pool::WalkFailureCollector::new_in(heap.shared());
         walk_remaining_parallel(
             cx,

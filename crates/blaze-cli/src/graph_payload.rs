@@ -29,6 +29,7 @@ pub(crate) struct Sections<'b> {
 pub enum PayloadError {
     /// No trailer: what was wrong, by name.
     Form(&'static str),
+    GraphLength { bytes: u64, why: core::num::TryFromIntError },
     /// The list's own check refused it.
     List(ListError),
 }
@@ -37,6 +38,7 @@ impl core::fmt::Display for PayloadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             PayloadError::Form(what) => write!(f, "a `UnitGraph` payload not of this form (graph_payload.rs): {what}"),
+            PayloadError::GraphLength { bytes, why } => write!(f, "a `UnitGraph` graph length of {bytes} exceeds the address space: {why}"),
             PayloadError::List(error) => write!(f, "the `UnitGraph` payload's crate list (graph_payload.rs): {error}"),
         }
     }
@@ -77,7 +79,8 @@ pub(crate) fn sections(payload: &[u8]) -> Result<Sections<'_>, PayloadError> {
         return Err(PayloadError::Form("shorter than its trailer"));
     };
     g.copy_from_slice(g_bytes);
-    let graph = usize::try_from(u64::from_le_bytes(g)).map_err(|_| PayloadError::Form("a graph length past the address space"))?;
+    let bytes = u64::from_le_bytes(g);
+    let graph = usize::try_from(bytes).map_err(|why| PayloadError::GraphLength { bytes, why })?;
     if graph > at {
         return Err(PayloadError::Form("a graph length past the payload"));
     }

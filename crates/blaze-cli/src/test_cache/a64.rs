@@ -69,7 +69,7 @@ fn block_start(view: &RecordView<'_>, call: u64) -> Option<u64> {
         }
         let target = if inst & 0x7e00_0000 == 0x3600_0000 {
             // TBZ/TBNZ encode a signed imm14 in bits 18..5, in words.
-            let delta = i64::from((inst << 13) as i32 >> 18) * 4;
+            let delta = i64::from(i32::from_ne_bytes((inst << 13).to_ne_bytes()) >> 18) * 4;
             Some(pc.wrapping_add_signed(delta))
         } else {
             // BC.cond and B.cond have the same destination field.
@@ -123,7 +123,7 @@ pub(super) fn proves_call(
     if start >= at {
         return None;
     }
-    let mut regs = [None; 32];
+    let mut regs: [Option<u64>; 32] = [None; 32];
     regs[31] = Some(0u64);
     // Only track exact, naturally aligned eight-byte cells relative to unchanged
     // SP. Any other store, SP update or unknown instruction ends this proof.
@@ -155,7 +155,12 @@ pub(super) fn proves_call(
         } else if matches!(op & 0xffff_fc00, 0x9340_7c00 | 0xd340_7c00) {
             // SXTW/UXTW following a baseline cell reload.
             regs[usize::try_from((op >> 5) & 31).ok()?].map(|v| {
-                if op >> 30 == 2 { ((v << 32) as i64 >> 32) as u64 } else { v & 0xffff_ffff }
+                if op >> 30 == 2 {
+                    let signed = i64::from_ne_bytes((v << 32).to_ne_bytes()) >> 32;
+                    u64::from_ne_bytes(signed.to_ne_bytes())
+                } else {
+                    v & 0xffff_ffff
+                }
             })
         } else if matches!(op & 0xffc0_03e0, 0xf900_03e0 | 0xf940_03e0) {
             let cell = cells.get_mut(usize::try_from((op >> 10) & 0xfff).ok()?)?;

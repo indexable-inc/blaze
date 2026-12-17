@@ -78,6 +78,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::time::Duration;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_own::{FrameTexts, Vec};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
@@ -205,7 +206,7 @@ impl fmt::Display for SweepLooks {
             c.listed,
             c.stamped,
             c.proved,
-            self.wall_ns as f64 / 1e6
+            crate::metric(self.wall_ns) / 1e6
         )
     }
 }
@@ -232,7 +233,7 @@ pub(crate) struct HelperRow {
 
 impl fmt::Display for HelperRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "journal helper ({}): asked in {:.2} ms (floor: one socket round trip and its barrier); ", self.by, self.ask_ns as f64 / 1e6)?;
+        write!(f, "journal helper ({}): asked in {:.2} ms (floor: one socket round trip and its barrier); ", self.by, crate::metric(self.ask_ns) / 1e6)?;
         match self.names {
             Some(names) => write!(f, "vouched, {names} name(s); ")?,
             None => f.write_str("did not vouch; ")?,
@@ -350,7 +351,7 @@ impl Replays {
 
 impl fmt::Display for Replays {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ms = |ns: u64| ns as f64 / 1e6;
+        let ms = |ns: u64| crate::metric(ns) / 1e6;
         write!(f, "replays: {} stream(s) in {:.1} ms, the longest {:.1} ms (floor: one stream, its history since the place and one cookie heard)", self.units, ms(self.ns), ms(self.most_ns))?;
         if self.longest != ReplayTimes::default() {
             // What the parts do not sum to is this crate's own time around the call.
@@ -358,7 +359,7 @@ impl fmt::Display for Replays {
         }
         if self.units > 0 {
             match self.place_age_ns {
-                Some(age) => write!(f, "; its place {:.2} s old", age as f64 / 1e9)?,
+                Some(age) => write!(f, "; its place {:.2} s old", crate::metric(age) / 1e9)?,
                 None => f.write_str("; its place's age unknown (no place, or kept with no time)")?,
             }
         }
@@ -412,6 +413,15 @@ impl fmt::Display for SweepCounts {
 pub(crate) enum Where {
     Checkout = 0,
     Home = 1,
+}
+
+impl Where {
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Checkout => 0,
+            Self::Home => 1,
+        }
+    }
 }
 
 /// One replayed folder: its name (relative to the checkout, or `""` for the checkout or the
@@ -549,7 +559,7 @@ impl<'m> Stored<'m> {
     fn read_unit(bytes: &'m [u8], at: &mut usize) -> Option<(u8, &'m str, Cursor)> {
         let start = *at;
         let kind = *bytes.get(start)?;
-        if kind > Where::Home as u8 {
+        if kind > Where::Home.byte() {
             return None;
         }
         let len = usize::from(u16::from_le_bytes([*bytes.get(start + 1)?, *bytes.get(start + 2)?]));
@@ -654,7 +664,7 @@ impl<'m> Stored<'m> {
     }
 
     fn cursor_of(&self, at: Where, name: &str) -> Option<Cursor> {
-        self.units().find(|(kind, it, _)| *kind == at as u8 && *it == name).map(|(_, _, cursor)| cursor)
+        self.units().find(|(kind, it, _)| *kind == at.byte() && *it == name).map(|(_, _, cursor)| cursor)
     }
 
     /// Whether the stored answer kept a usable journal cursor for the checkout root.
@@ -777,7 +787,7 @@ pub(crate) struct CheckoutChanges<'t, 'f> {
     /// The place replayed to: this command's, saved with its answer.
     pub(crate) now: JournalPlace,
     /// The paths named, relative to the checkout, sorted, each once.
-    pub(crate) changed: Vec<&'t str, &'f Frame>,
+    pub(crate) changed: GuardedVec<'f, &'t str>,
     /// A folder of the checkout under which git ignores every untracked name throughout the
     /// window `since..now`: blaze's own (`.blaze`), when its ignore file read
     /// [`sweep::HOME_IGNORE_TEXT`] BEFORE this command's replay. The proof: that read is inside
@@ -1067,9 +1077,9 @@ impl<'t> Taken<'t> {
         let heard = unit.heard.as_ref()?;
         let since = unit.since.and_then(place_of)?;
         let now = unit.cursor.and_then(place_of)?;
-        let mut changed: Vec<&str, &'f Frame> = Vec::with_capacity_in(heard.told(), frame);
-        changed.extend(heard.files());
-        changed.extend(heard.lost().map(|(under, _)| under));
+        let mut changed = GuardedVec::with_capacity_in(heard.told(), blaze_own::Alloc::of(frame));
+        changed.extend_from_iter(heard.files());
+        changed.extend_from_iter(heard.lost().map(|(under, _)| under));
         changed.sort_unstable();
         changed.dedup();
         Some(CheckoutChanges { since, now, changed, ignored_whole: self.blazes_ignored.then_some(sweep::HOME) })
@@ -1113,7 +1123,7 @@ impl<'t> Taken<'t> {
             return None;
         }
         // Each unit's names and lost subtrees, relative to it, as sorted columns.
-        let mut views: Vec<UnitView<'_>, &Frame> = Vec::with_capacity_in(self.units.len(), frame);
+        let mut views = GuardedVec::with_capacity_in(self.units.len(), blaze_own::Alloc::of(frame));
         let mut reach = ServedReach { whole: false, told: false };
         for unit in self.units.iter() {
             let name = self.names.text(unit.name);
@@ -1178,7 +1188,7 @@ impl<'t> Taken<'t> {
 
     /// The places to save in the pointer (the [`Stored`] form): each unit replayed.
     pub(crate) fn encode(&self, out: &mut Vec<u8, &Frame>) {
-        let saved = self.units.iter().filter_map(|unit| unit.cursor.map(|cursor| (unit.at as u8, self.names.text(unit.name), cursor)));
+        let saved = self.units.iter().filter_map(|unit| unit.cursor.map(|cursor| (unit.at.byte(), self.names.text(unit.name), cursor)));
         if !Stored::encode_units(saved, Some(self.taken_wall_ns), out) {
             return;
         }
@@ -1333,9 +1343,9 @@ pub(crate) struct OwnFolders {
 /// One unit's journal as sorted columns, relative to it.
 pub(crate) struct Index<'a> {
     /// The names told and lost subtree roots, sorted.
-    files: Vec<&'a str, &'a Frame>,
+    files: GuardedVec<'a, &'a str>,
     /// Each told name as (its folder, its last part), sorted.
-    children: Vec<(&'a str, &'a str), &'a Frame>,
+    children: GuardedVec<'a, (&'a str, &'a str)>,
 }
 
 impl<'a> Index<'a> {
@@ -1346,7 +1356,8 @@ impl<'a> Index<'a> {
     /// lost: every row of it is looked at ([`judge`] refuses such a unit first; this keeps the
     /// index sound alone).
     pub(crate) fn of(files: impl Iterator<Item = &'a str>, lost: impl Iterator<Item = (&'a str, Lost)>, skip_own: Option<OwnFolders>, plant: JournalPlant, frame: &'a Frame) -> Option<Index<'a>> {
-        let mut index = Index { files: Vec::new_in(frame), children: Vec::new_in(frame) };
+        let scratch = blaze_own::Alloc::of(frame);
+        let mut index = Index { files: GuardedVec::new_in(scratch), children: GuardedVec::new_in(scratch) };
         let kept = |path: &str| skip_own.map_or(true, |folders| !own(path, folders.target_tagged));
         for file in files.filter(|it| kept(it)) {
             index.files.push(file);
@@ -1479,7 +1490,7 @@ fn normalize_rel_inside_checkout<'f>(base: &str, rel: &str, frame: &'f Frame) ->
     if rel.starts_with('/') {
         return None;
     }
-    let mut parts: Vec<&str, &Frame> = Vec::new_in(frame);
+    let mut parts = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     for part in base.split('/').chain(rel.split('/')) {
         match part {
             "" | "." => {}
@@ -1504,7 +1515,7 @@ fn resolve_abs_path<'f>(base_abs: &str, target: &str, frame: &'f Frame) -> Optio
     if !base_abs.starts_with('/') && !target.starts_with('/') {
         return None;
     }
-    let mut parts: Vec<&str, &Frame> = Vec::new_in(frame);
+    let mut parts = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     let source = if target.starts_with('/') { "" } else { base_abs };
     for part in source.split('/').chain(target.split('/')) {
         match part {

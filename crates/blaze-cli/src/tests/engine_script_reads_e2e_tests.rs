@@ -721,7 +721,7 @@ mod parallel {
         let mut phases = [scripts, first, last];
         let accounts = times.finish(&mut phases, core::num::NonZeroU32::MIN);
         let mut text = std::string::String::new();
-        crate::engine_times::write(&phases, &accounts, core::num::NonZeroU32::MIN, &|_, _| false, &mut text);
+        crate::engine_times::write(&phases, &accounts, core::num::NonZeroU32::MIN, &|_, _| false, &mut text).expect("format phase times");
         let wall = |name: &str| {
             text.lines().find(|line| line.trim_start().starts_with(name)).unwrap().split_whitespace().nth(2).unwrap().parse::<f64>().unwrap()
         };

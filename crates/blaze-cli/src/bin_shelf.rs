@@ -27,6 +27,7 @@ type Json<'a> = Value<Alloc<'a>>;
 enum BinShelfIgnore {
     TempCleanup,
     HelpFormat,
+    LauncherUnavailable,
 }
 
 impl bstd::error::Why for BinShelfIgnore {
@@ -34,6 +35,7 @@ impl bstd::error::Why for BinShelfIgnore {
         match self {
             BinShelfIgnore::TempCleanup => "bin-shelf-temp-cleanup: best-effort cleanup of failed temp staging path; original error is returned",
             BinShelfIgnore::HelpFormat => "bin-shelf-help-format: formatting help text into infallible frame string",
+            BinShelfIgnore::LauncherUnavailable => "bin-shelf-launcher-unavailable: a self upgrade can run without the optional sibling launcher",
         }
     }
 }
@@ -183,7 +185,10 @@ fn parse_hash_name(name: &str) -> Option<ShortHash> {
     if !is_snapshot_hash_name(name) {
         return None;
     }
-    name.as_bytes().try_into().ok()
+    match name.as_bytes().get(..SNAPSHOT_HASH_HEX_LEN)?.try_into() {
+        Ok(hash) => Some(hash),
+        Err(_) => None,
+    }
 }
 
 fn read_link_hash(dir: &Path, name: &str) -> Result<Option<ShortHash>, BinShelfError> {
@@ -282,7 +287,7 @@ impl GenerationRecord {
             fact_shim_blake3,
             version: String::from(text("version").ok_or("invalid version")?),
             src_rev: String::from(text("src_rev").ok_or("invalid src_rev")?),
-            store_format: number("store_format").and_then(|n| u32::try_from(n).ok()).ok_or("invalid store_format")?,
+            store_format: u32::try_from(number("store_format").ok_or("invalid store_format")?).map_err(|_| "invalid store_format")?,
             created_at: number("created_at").ok_or("invalid created_at")?,
             verified: flag("verified").ok_or("invalid verified flag")?,
             pinned: flag("pinned").ok_or("invalid pinned flag")?,
@@ -647,8 +652,18 @@ fn activate(
 ) -> Result<(), BinShelfError> {
     let name = hash_str(hash);
     let snapshot = root.snapshot(name);
-    if !fs::symlink_metadata(&snapshot).is_ok_and(|meta| meta.is_dir()) || !snapshot.join(BLAZE_BIN).is_file() {
-        return Err(BinShelfError::MissingSnapshotDir(snapshot));
+    let binary = snapshot.join(BLAZE_BIN);
+    match fs::symlink_metadata(&snapshot) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
+        Err(e) => return Err(io_err("checking activation directory", &snapshot, e)),
+    }
+    match fs::metadata(&binary) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
+        Err(e) => return Err(io_err("checking activation binary", &binary, e)),
     }
     let bins = root.bins_dir();
     if current != Some(hash) {
@@ -895,33 +910,35 @@ fn self_upgrade_build_argv<'a>(
     pgo_profile: Option<&'a str>,
     output: &'a str,
     alloc: Alloc<'a>,
-) -> blaze_own::Vec<&'a str, Alloc<'a>> {
-    let mut words = blaze_own::Vec::with_capacity_in(14, alloc);
-    words.push("blaze");
-    words.push("build");
-    if let Some(d) = dir {
-        words.push(d);
-    }
-    words.push("-p");
-    words.push("blaze-cli");
-    words.push("--bin");
-    words.push("blaze");
-    if hot {
-        words.push("--bundle=hot");
-        words.push("--fast-dev");
-    } else {
-        words.push("--bundle=all");
-        if fast_dev {
-            words.push("--fast-dev");
+) -> crate::guarded::Scratch<'a, &'a str> {
+    with alloc = alloc {
+        let mut words = crate::guarded::Scratch::with_capacity(14);
+        words.push("blaze");
+        words.push("build");
+        if let Some(d) = dir {
+            words.push(d);
         }
+        words.push("-p");
+        words.push("blaze-cli");
+        words.push("--bin");
+        words.push("blaze");
+        if hot {
+            words.push("--bundle=hot");
+            words.push("--fast-dev");
+        } else {
+            words.push("--bundle=all");
+            if fast_dev {
+                words.push("--fast-dev");
+            }
+        }
+        if let Some(pgo) = pgo_profile {
+            words.push("--pgo-profile");
+            words.push(pgo);
+        }
+        words.push("-o");
+        words.push(output);
+        words
     }
-    if let Some(pgo) = pgo_profile {
-        words.push("--pgo-profile");
-        words.push(pgo);
-    }
-    words.push("-o");
-    words.push(output);
-    words
 }
 
 #[expect(clippy::too_many_arguments, reason = "top-level self command entry takes explicit CLI capabilities for self upgrade/promote")]
@@ -946,9 +963,12 @@ pub(crate) fn run_self_command(
 
     let frame = cx.frame();
     let alloc = frame.arena().alloc();
-    let mut argv = blaze_own::Vec::try_with_capacity_in(args.len(), frame)
-        .map_err(|_| CliError::Text { what: "the blaze self arguments exceeded the command frame" })?;
-    argv.extend(args.each());
+    let argv = with alloc = alloc {
+        let mut argv = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        argv.0.try_extend_from_iter(args.each())
+            .map_err(|_| CliError::Text { what: "the blaze self arguments exceeded the command frame" })?;
+        argv
+    };
     let erased = blaze_own::Erased::new(frame);
     let help = |command: &bstd::cli::CommandSpec<'_>, path: &[&str]| -> Result<Status, CliError> {
         let mut buf = blaze_own::String::new_in(frame);
@@ -959,7 +979,7 @@ pub(crate) fn run_self_command(
         out.flush(cx)?;
         Ok(Status::OK)
     };
-    let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), erased.handle())
+    let parsed = match parse_in(&BLAZE_APP, argv.0.as_slice().get(1..).unwrap_or(&[]), erased.handle())
         .map_err(crate::parse_error_to_cli)?
     {
         ParseOutcome::Matched(parsed) => parsed,
@@ -1031,10 +1051,23 @@ pub(crate) fn run_self_command(
                 }
                 return Ok(status);
             }
-            let launcher = host.exe().ok().and_then(|exe| {
-                let sibling = Path::new(&*exe).with_file_name(LAUNCHER_BIN);
-                sibling.is_file().then_some(sibling)
-            });
+            let launcher = match host.exe() {
+                Ok(exe) => {
+                    let sibling = Path::new(&*exe).with_file_name(LAUNCHER_BIN);
+                    match fs::metadata(&sibling) {
+                        Ok(meta) => meta.is_file().then_some(sibling),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        Err(error) => {
+                            bstd::error::ignored(error, BinShelfIgnore::LauncherUnavailable);
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    bstd::error::ignored(error, BinShelfIgnore::LauncherUnavailable);
+                    None
+                }
+            };
             let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
             let src_rev = std::format!("src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}");
             let promoted = promote_generation(&root, PromoteOpts {
@@ -1161,7 +1194,7 @@ pub(crate) fn run_self_command(
                     ("dry_run", Value::Bool(dry_run)),
                     ("retained_hashes", json_hashes(&result.retained_hashes, alloc)?),
                     ("evicted_hashes", json_hashes(&result.evicted_hashes, alloc)?),
-                    ("evicted_generations", json_number(u64::try_from(result.evicted_generations).map_err(|_| CliError::Usage("evicted generation count exceeds u64"))?)),
+                    ("evicted_generations", json_number(bstd::int::Cast::<usize, u64>::widen(result.evicted_generations))),
                 ], alloc))
             } else {
                 let verb = if dry_run { "Would remove" } else { "Removed" };

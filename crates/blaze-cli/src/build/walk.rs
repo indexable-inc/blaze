@@ -24,6 +24,7 @@ use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, p
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED, Maker, RecordsProgram, Typing};
 use blaze_ladder::run::special::{EntryForm, Roots};
 use blaze_own::{Alloc, Erased, LinearGuard, SharedAlloc, String, Vec};
+use blaze_run::guarded::GuardedVec;
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, seal};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
@@ -866,7 +867,7 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     balanced_bodies: &'h mut usize,
     hot_filter: Option<HotFilter<'h>>,
     hot_crate_names: Option<Map<[u8; 8], &'h str, FixedState, Alloc<'static>>>,
-    row_depths: &'h mut Vec<u32, SharedAlloc<'static>>,
+    row_depths: &'h mut GuardedVec<'static, u32>,
     failure_policy: FailurePolicy,
     failures: &'h WalkFailureCollector,
     top_stats: Option<&'h mut CompileTopStats>,
@@ -879,7 +880,7 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
 
 #[inline]
 fn propagate_row_depths(
-    row_depths: &mut Vec<u32, SharedAlloc<'static>>,
+    row_depths: &mut GuardedVec<'static, u32>,
     parent_row: usize,
     new_walk_len: usize,
 ) {
@@ -890,7 +891,7 @@ fn propagate_row_depths(
     }
 }
 
-type RowProfiles = Vec<Option<EmitProfile>, SharedAlloc<'static>>;
+type RowProfiles = GuardedVec<'static, Option<EmitProfile>>;
 type HotFilter<'h> = (&'h super::bundle_hot::HotBundleWalkPolicy<'h>, &'h mut RowProfiles);
 
 pub(super) enum JitWalk<'h> {
@@ -2166,7 +2167,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     fast_dev_bodies: &mut usize,
     balanced_bodies: &mut usize,
     jit: Option<JitWalk<'_>>,
-    row_depths: &mut Vec<u32, SharedAlloc<'static>>,
+    row_depths: &mut GuardedVec<'static, u32>,
     failure_policy: FailurePolicy,
     failures: &WalkFailureCollector,
     top_stats: Option<&mut CompileTopStats>,
@@ -2493,8 +2494,8 @@ pub(super) fn stage_export_walk<D: blaze_core::Driver>(
 ) -> Result<u64, CliError> {
     let ids: &crate::run_ids::RunIds<'_> = &**inputs.ids;
     let mut serial_made_buf = body_ids::EntryBuffer::new(blaze_own::cap::Vec::new(), inputs.heap.alloc());
-    let mut row_profiles = RowProfiles::new_in(inputs.heap.shared());
-    let mut row_depths: Vec<u32, SharedAlloc<'static>> = Vec::new_in(inputs.heap.shared());
+    let mut row_profiles = RowProfiles::new_in(inputs.heap.alloc());
+    let mut row_depths = GuardedVec::new_in(inputs.heap.alloc());
     if inputs.hot_filter.is_some() {
         row_depths.resize(state.walk.len(), 0);
     }

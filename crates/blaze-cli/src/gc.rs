@@ -16,6 +16,7 @@
 use core::fmt;
 
 use blaze_cas::plain::{DEFAULT_MAX_STORE_BYTES, ExclusiveLock, Liveness, MIN_MAX_STORE_BYTES, NoPidCheck, OsPidCheck, PidCheck, Settings, Sliced};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_core::FileName;
 use blaze_keyed::store::StoreError;
 use bstd::args::Args;
@@ -1435,7 +1436,7 @@ fn remove_tree_budgeted(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, dry_run: b
         return summary;
     }
     let frame = cx.frame();
-    let mut stack: blaze_own::Vec<(bstd::mem::String<&bstd::mem::Frame>, bool, usize), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut stack = GuardedVec::new_in(frame.arena().alloc());
     stack.push((bstd::mem::format_in!(frame, "{}", start.as_str()), false, 0));
     while let Some((dir_str, expanded, depth)) = stack.pop() {
         let Ok(dir_path) = Path::new(dir_str.as_str()) else {
@@ -1515,7 +1516,7 @@ fn measure_tree_bytes(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, visit_budget
         return None;
     }
     let frame = cx.frame();
-    let mut stack: blaze_own::Vec<(bstd::mem::String<&bstd::mem::Frame>, usize), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut stack = GuardedVec::new_in(frame.arena().alloc());
     stack.push((bstd::mem::format_in!(frame, "{}", start.as_str()), 0));
     let mut total = 0u64;
     while let Some((dir_str, depth)) = stack.pop() {
@@ -1557,7 +1558,7 @@ fn measure_tree_bytes(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, visit_budget
 fn evict_aux_lru(
     cx: &Cx,
     blaze_dir: &Dir<ReadWrite>,
-    entries: &mut blaze_own::Vec<AuxEntry, &bstd::mem::Frame>,
+    entries: &mut [AuxEntry],
     mut total_bytes: u64,
     cap_bytes: u64,
     ctx: &mut AuxSweepCtx,
@@ -1797,7 +1798,7 @@ fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_root: Option<crate:
 
     // Simulated world fallback (no host symlink path): keep newest `DEFAULT_KEEP_RECENT` 16-hex dirs.
     let frame = cx.frame();
-    let mut snapshots: blaze_own::Vec<(u64, &str, Path), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut snapshots = GuardedVec::new_in(frame.arena().alloc());
     for i in 0..limit {
         if entries.kind(i) != EntryKind::Dir {
             continue;
@@ -2021,9 +2022,10 @@ fn sweep_runs_in(
     };
     let limit = files.len().min(AUX_SWEEP_MOST.min(ctx.limits.max_visits));
     let files = &files[..limit];
-    let mut builds: blaze_own::Vec<(u64, &str, u64), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
-    let mut alive_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(files.len(), frame);
-    let mut telem_stems: blaze_own::Vec<&str, &bstd::mem::Frame> = blaze_own::Vec::with_capacity_in(files.len(), frame);
+    let alloc = frame.arena().alloc();
+    let mut builds = GuardedVec::new_in(alloc);
+    let mut alive_stems = GuardedVec::with_capacity_in(files.len(), alloc);
+    let mut telem_stems = GuardedVec::with_capacity_in(files.len(), alloc);
 
     // Pass 1: sweep dead/orphaned `.telem` + `.meta` pairs and record alive stems.
     for file in files {
@@ -2255,7 +2257,7 @@ fn sweep_run_records(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx)
     }
     let cap_bytes = ctx.limits.caps.run_records;
     let frame = cx.frame();
-    let mut kept: blaze_own::Vec<AuxEntry, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut kept = GuardedVec::new_in(frame.arena().alloc());
     let mut total_bytes = 0u64;
     // Both materializations are reproducible from CAS and share a single eviction budget.
     for dir in [RUN_RECORDS_DIR, "store/extents"] {
@@ -2316,7 +2318,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
     };
     let cap_bytes = ctx.limits.caps.native_work;
     let frame = cx.frame();
-    let mut kept: blaze_own::Vec<AuxEntry, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut kept = GuardedVec::new_in(frame.arena().alloc());
     let mut total_bytes = 0u64;
     let mut visit_budget = ctx.limits.max_visits;
     let cmd_limit = cmds.len().min(64);
@@ -2472,7 +2474,7 @@ fn sweep_expired_dirs_shared_cap(
         return;
     }
     let frame = cx.frame();
-    let mut kept: blaze_own::Vec<AuxEntry, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    let mut kept = GuardedVec::new_in(frame.arena().alloc());
     let mut total_bytes = 0u64;
     let mut visit_budget = ctx.limits.max_visits;
     // Flat content-addressed areas like `v2/build-script/files` and `v2/sources` can hold tens of

@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_core::lock::Lock;
 use blaze_own::{CachePadded, SharedAlloc, String, Vec};
+use crate::guarded::Scratch;
 use blaze_typeck::ItemKey;
 
 /// Hard cap on individually stored failure entries in [`WalkFailureCollector`] (Rule 18).
@@ -164,25 +165,28 @@ impl WalkFailureCollector {
             signature: &'a str,
             is_panic: bool,
             count: usize,
-            items: Vec<(&'a str, ItemKey, [u8; 32]), SharedAlloc<'static>>,
+            items: Scratch<'static, (&'a str, ItemKey, [u8; 32])>,
         }
-        let mut groups: Vec<Group<'_>, SharedAlloc<'static>> = Vec::new_in(self.alloc);
+        let alloc = self.alloc.local();
+        let mut groups = with alloc = alloc { Scratch::new() };
         let mut by_signature = blaze_own::BTreeMap::new_in(self.alloc);
         for entry in entries.iter() {
             let sig = normalize_signature(entry.message.as_str());
             let at = *by_signature.entry((entry.is_panic, sig)).or_insert_with(|| {
                 let at = groups.len();
-                groups.push(Group {
-                    signature: sig,
-                    is_panic: entry.is_panic,
-                    count: 0,
-                    items: Vec::new_in(self.alloc),
-                });
+                with alloc = alloc {
+                    groups.push(Group {
+                        signature: sig,
+                        is_panic: entry.is_panic,
+                        count: 0,
+                        items: Scratch::new(),
+                    });
+                }
                 at
             });
             let group = groups.get_mut(at).ok_or(fmt::Error)?;
             group.count += 1;
-            group.items.push((entry.symbol_name.as_str(), entry.item, entry.symbol));
+            with alloc = alloc { group.items.push((entry.symbol_name.as_str(), entry.item, entry.symbol)); }
         }
         groups.sort_unstable_by(|a, b| {
             b.count
@@ -205,13 +209,13 @@ impl WalkFailureCollector {
         }
         writeln!(out)?;
 
-        for group in &mut groups {
+        for group in groups.iter_mut() {
             let kind = if group.is_panic { "panic" } else { "error" };
             writeln!(out, "  [{}x {kind}] {}", group.count, group.signature)?;
             group.items.sort_unstable_by(|a, b| {
                 a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
             });
-            group.items.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+            group.items.dedup();
             let shown = group.items.len().min(MAX_FUNCTIONS_PER_SIGNATURE);
             for &(name, item, sym) in group.items.get(..shown).unwrap_or(&[]) {
                 if name.is_empty() {

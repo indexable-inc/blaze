@@ -4,6 +4,7 @@
 
 use crate::pgo_sketch::{ContextSketch, FnCallsiteSketch, SketchKey};
 use crate::pgo_store::CallContextKey;
+use bstd::int::Cast;
 
 pub(crate) const RATIO_SCALE: u64 = 1000;
 pub(crate) const DEFAULT_GUARD_LAMBDA_MILLI: u64 = 500;
@@ -13,7 +14,7 @@ const fn harmonic_nano(k: usize) -> u64 {
     let mut sum = 0;
     let mut i = 1;
     while i <= k && i <= 1_000_000_000 {
-        sum += 1 + 999_999_999u64 / i as u64;
+        sum += 1 + 999_999_999u64 / Cast::<usize, u64>::widen(i);
         i += 1;
     }
     sum
@@ -22,7 +23,7 @@ const fn harmonic_nano(k: usize) -> u64 {
 #[cfg(test)]
 pub(crate) const fn harmonic_milli(k: usize) -> u64 {
     let nano = harmonic_nano(k);
-    nano / 1_000_000 + (nano % 1_000_000 != 0) as u64
+    nano / 1_000_000 + if nano % 1_000_000 != 0 { 1 } else { 0 }
 }
 
 /// Returns the configured `(1 + λ) × 2H_k` comparison target in milli-units,
@@ -32,10 +33,11 @@ pub(crate) const fn harmonic_milli(k: usize) -> u64 {
 /// request sequence independent of its random draws. That theorem applies to
 /// the Marking shadow. Switching on decayed windows is a heuristic.
 pub(crate) const fn guard_competitive_ratio_bound_milli(k: usize, lambda_milli: u64) -> u64 {
-    let numerator = 2 * harmonic_nano(k) as u128 * (RATIO_SCALE as u128 + lambda_milli as u128);
-    let denominator = 1_000_000 * RATIO_SCALE as u128;
-    let scaled = numerator / denominator + (numerator % denominator != 0) as u128;
-    if scaled > u64::MAX as u128 { u64::MAX } else { scaled as u64 }
+    let scale = Cast::<u64, u128>::widen(RATIO_SCALE);
+    let numerator = 2 * Cast::<u64, u128>::widen(harmonic_nano(k)) * (scale + Cast::<u64, u128>::widen(lambda_milli));
+    let denominator = 1_000_000 * scale;
+    let scaled = numerator / denominator + if numerator % denominator != 0 { 1 } else { 0 };
+    Cast::<u128, u64>::saturate(scaled)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,14 +81,14 @@ struct Slots<K, const CAP: usize, const BUCKETS: usize> {
 impl<K: SketchKey, const CAP: usize, const BUCKETS: usize> Slots<K, CAP, BUCKETS> {
     fn new() -> Self {
         const {
-            assert!(CAP > 0 && CAP < u16::MAX as usize);
+            assert!(CAP > 0 && CAP < Cast::<u16, usize>::widen(u16::MAX));
             assert!(BUCKETS.is_power_of_two() && BUCKETS >= CAP * 2);
         }
         Self { keys: [K::EMPTY; CAP], buckets: [EMPTY_SLOT; BUCKETS], len: 0 }
     }
 
     fn bucket(key: &K) -> usize {
-        key.fingerprint() as usize & (BUCKETS - 1)
+        bstd::int::idx(key.fingerprint()) & (BUCKETS - 1)
     }
 
     /// Locates a resident key or its first empty probe bucket.
@@ -127,7 +129,7 @@ impl<K: SketchKey, const CAP: usize, const BUCKETS: usize> Slots<K, CAP, BUCKETS
         }
         let bucket = self.probe(&key);
         self.keys[slot] = key;
-        self.buckets[bucket] = slot as u16;
+        self.buckets[bucket] = Cast::<usize, u16>::truncate(slot);
     }
 }
 
@@ -177,10 +179,10 @@ impl<const CAP: usize> Marks<CAP> {
             self.current_epoch = self.current_epoch.wrapping_add(1);
             self.epochs.fill(previous_epoch);
             for i in 0..CAP {
-                self.unmarked_slots[i] = i as u16;
-                self.unmarked_pos[i] = i as u16;
+                self.unmarked_slots[i] = Cast::<usize, u16>::truncate(i);
+                self.unmarked_pos[i] = Cast::<usize, u16>::truncate(i);
             }
-            self.unmarked_len = CAP as u16;
+            self.unmarked_len = Cast::<usize, u16>::truncate(CAP);
         }
         let len = u64::from(self.unmarked_len);
         // Reject the incomplete remainder so every unmarked slot has equal weight.
@@ -188,7 +190,7 @@ impl<const CAP: usize> Marks<CAP> {
         loop {
             let bits = self.next_u64();
             if bits >= cutoff {
-                return usize::from(self.unmarked_slots[(bits % len) as usize]);
+                return usize::from(self.unmarked_slots[Cast::<u64, usize>::truncate(bits % len)]);
             }
         }
     }
@@ -239,16 +241,16 @@ impl<const CAP: usize> HeatOrder<CAP> {
 
     fn swap(&mut self, a: usize, b: usize) {
         self.heap.swap(a, b);
-        self.positions[usize::from(self.heap[a])] = a as u16;
-        self.positions[usize::from(self.heap[b])] = b as u16;
+        self.positions[usize::from(self.heap[a])] = Cast::<usize, u16>::truncate(a);
+        self.positions[usize::from(self.heap[b])] = Cast::<usize, u16>::truncate(b);
     }
 
     fn update(&mut self, slot: usize, heat: u64, old_len: usize, len: usize) {
         let mut pos = usize::from(self.positions[slot]);
         if slot == old_len {
             pos = slot;
-            self.heap[pos] = slot as u16;
-            self.positions[slot] = pos as u16;
+            self.heap[pos] = Cast::<usize, u16>::truncate(slot);
+            self.positions[slot] = Cast::<usize, u16>::truncate(pos);
         } else if self.heats[slot] == heat {
             return;
         }
@@ -342,7 +344,7 @@ impl<K: SketchKey, const CAP: usize, const BUCKETS: usize> GuardCache<K, CAP, BU
         self.robust_misses += u64::from(robust);
         self.advice_misses += u64::from(advice);
         self.cooldown_accesses = self.cooldown_accesses.saturating_sub(1);
-        let grace = (CAP as u64 / 2).max(2);
+        let grace = (Cast::<usize, u64>::widen(CAP) / 2).max(2);
         let robust = u128::from(self.robust_misses);
         let limit = robust + robust * u128::from(self.lambda_milli) / u128::from(RATIO_SCALE);
         match self.mode {

@@ -398,7 +398,15 @@ impl<'a> Lines<'a> {
     pub(crate) fn note(&mut self, name: Name, class: Class, words: &[u8]) {
         let block = self.block(name);
         block.push(NOTE);
-        block.push(class as u8);
+        block.push(match class {
+            Class::Failure => 0,
+            Class::Unchecked => 1,
+            Class::Waited => 2,
+            Class::Head => 3,
+            Class::Told => 4,
+            Class::Borrows => 5,
+            Class::Outside => 6,
+        });
         word(block, len_of(words));
         block.extend_from_slice(words);
     }
@@ -421,7 +429,7 @@ impl<'a> Lines<'a> {
     pub(crate) fn view(&mut self, name: Name, base: Name, at: u32, units: &[ViewUnit<'_>]) {
         let block = self.block(name);
         block.push(VIEW);
-        block.push(base.kind as u8);
+        block.push(base.kind.wire_byte());
         block.extend_from_slice(&base.subject.0);
         word(block, at);
         word(block, u32::try_from(units.len()).unwrap_or(u32::MAX));
@@ -561,7 +569,7 @@ impl<'a> Lines<'a> {
         word(&mut out, u32::try_from(self.blocks.len()).unwrap_or(u32::MAX));
         for (name, block) in self.blocks.iter() {
             let bytes = block.as_slice();
-            out.push(name.kind as u8);
+            out.push(name.kind.wire_byte());
             out.extend_from_slice(&name.subject.0);
             word(&mut out, len_of(bytes));
             out.extend_from_slice(bytes);
@@ -1056,7 +1064,8 @@ impl Tail {
         let held = self.held;
         let floor = held.floor();
         // The ratio in hundredths: no float in a record's words.
-        let ratio = (held.peak as u128).saturating_mul(100).checked_div(floor as u128).unwrap_or(0);
+        use bstd::int::Int as _;
+        let ratio = held.peak.widen_to::<u128>().saturating_mul(100).checked_div(floor.widen_to::<u128>()).unwrap_or(0);
         let mut line = bstd::mem::format_in!(
             frame,
             "tail: peak {} bytes (floor {floor}; ratio {}.{:02}): one file's work {} (its text {}), one line {}; listing {} bytes for {findings} finding(s) (engine_lines.rs `Tail`)",
@@ -1447,9 +1456,13 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
         if one.iter().any(|row| row.1 != base) {
             continue;
         }
-        let mut held: Vec<bool, &'f Frame> = Vec::new_in(frame);
         let unit_count = usize::try_from(view.units).map_err(|_| CliError::Text { what: "oversized view unit count" })?;
-        held.resize(unit_count, false);
+        let erased = blaze_own::Erased::new(frame);
+        let mut held = with alloc = erased.handle() {
+            let mut held = crate::guarded::Scratch::new();
+            held.resize(unit_count, false);
+            held
+        };
         for row in one.iter() {
             let at = usize::try_from(row.2).map_err(|_| CliError::Text { what: "oversized view unit index" })?;
             *held.get_mut(at).ok_or_else(|| CliError::Text { what: "inconsistent view unit count" })? = true;
@@ -1496,13 +1509,20 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
 /// place, cycle by cycle (no second list of the project's findings).
 fn by_file<'f>(prints: &mut [Print<'_>], wanted: &mut [print::Wanted<'f>], runs: &mut Vec<(Option<&'f str>, usize, usize), &Frame>, scratch: &Frame) {
     let n = prints.len();
-    let mut order: Vec<usize, &Frame> = Vec::with_capacity_in(n, scratch);
-    order.extend(0..n);
+    let erased = blaze_own::Erased::new(scratch);
+    let mut order = with alloc = erased.handle() {
+        let mut order = crate::guarded::Scratch::with_capacity(n);
+        order.extend_from_iter(0..n);
+        order
+    };
     // Unique keys: in place, no buffer (the stable sort's is the ambient heap's).
     order.sort_unstable_by_key(|&i| (wanted[i].path, i));
     // Position `k` takes the finding at `order[k]`: each cycle of the permutation by swaps.
-    let mut moved: Vec<bool, &Frame> = Vec::with_capacity_in(n, scratch);
-    moved.resize(n, false);
+    let mut moved = with alloc = erased.handle() {
+        let mut moved = crate::guarded::Scratch::new();
+        moved.resize(n, false);
+        moved
+    };
     for start in 0..n {
         if moved[start] {
             continue;
@@ -1615,10 +1635,10 @@ fn waited_groups_lines<'f>(
         shown.behind.add(group.items);
         print::note_from(cx, shown, frame, out, || {
             let mut h = blaze_ids::Hasher::new("blaze-cli rendered wait group 1");
-            h.update(&[group.cause.kind as u8]).update(&group.cause.subject.0)
+            h.update(&[group.cause.kind.wire_byte()]).update(&group.cause.subject.0)
                 .opt_part(reason.map(str::as_bytes)).update(&group.tasks.to_le_bytes())
-                .update(&group.items.to_le_bytes()).update(&(group.files.len() as u64).to_le_bytes())
-                .update(&(group.crates.len() as u64).to_le_bytes());
+                .update(&group.items.to_le_bytes()).update(&bstd::int::Cast::<usize, u64>::widen(group.files.len()).to_le_bytes())
+                .update(&bstd::int::Cast::<usize, u64>::widen(group.crates.len()).to_le_bytes());
             for name in group.crates.iter().take(crate::not_checked::CRATES_SHOWN) {
                 h.part(name.as_bytes());
             }
@@ -2349,9 +2369,9 @@ fn section_key(presentation: ContentId, path: &str, text: ContentId, findings: C
 /// `unplaced`, `finding`).
 fn findings_digest(prints: &[Print<'_>], wanted: &[print::Wanted<'_>]) -> ContentId {
     let mut h = blaze_ids::Hasher::new(FINDINGS_DOMAIN);
-    h.update(&(prints.len() as u64).to_le_bytes());
+    h.update(&bstd::int::Cast::<usize, u64>::widen(prints.len()).to_le_bytes());
     for (finding, wanted) in prints.iter().zip(wanted.iter()) {
-        h.update(&[finding.name.kind as u8]).update(&finding.name.subject.0).update(&finding.rule.to_le_bytes())
+        h.update(&[finding.name.kind.wire_byte()]).update(&finding.name.subject.0).update(&finding.rule.to_le_bytes())
             .update(&finding.start.to_le_bytes()).update(&finding.end.to_le_bytes());
         match wanted.place {
             print::Place::At(start) => h.update(&[0]).update(&start.to_le_bytes()),
@@ -2511,7 +2531,8 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
                 *at = ids.len();
                 for &(id, _) in ids_of(self.ids, row)? {
                     let (full, _) = id.parts();
-                    let shortest = crate::fix::Id::of_parts(full, crate::fix::SHORT as u8).ok_or_else(|| CliError::Text { what: "a stored id is not of the id alphabet (engine_lines.rs BER2)" })?;
+                    let short = u8::try_from(crate::fix::SHORT).map_err(|_| CliError::Text { what: "short id length exceeds one byte" })?;
+                    let shortest = crate::fix::Id::of_parts(full, short).ok_or_else(|| CliError::Text { what: "a stored id is not of the id alphabet (engine_lines.rs BER2)" })?;
                     ids.push(stand_in(shortest));
                 }
             }

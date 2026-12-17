@@ -22,6 +22,8 @@ use crate::program;
 #[derive(Debug)]
 pub(crate) enum StubError {
     Form(FormError),
+    MessageLength { len: usize, why: core::num::TryFromIntError },
+    CutNote(fmt::Error),
     UnsupportedArch(Arch),
 }
 
@@ -29,6 +31,8 @@ impl fmt::Display for StubError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Form(why) => write!(f, "{why}"),
+            Self::MessageLength { len, why } => write!(f, "unbuilt stub message of {len} bytes: {why}"),
+            Self::CutNote(why) => write!(f, "formatting the unbuilt stub truncation note: {why}"),
             Self::UnsupportedArch(arch) => write!(f, "unbuilt stub is unsupported for target arch {arch:?}"),
         }
     }
@@ -42,7 +46,7 @@ const CUT_NOTE_ROOM: usize = 64;
 
 // The AArch64 stub loads its message length with `movz w2, #len`, a 16-bit immediate: the longest
 // message, its cut note and its closing newline must fit in it.
-const _: () = assert!(MOST_MESSAGE + CUT_NOTE_ROOM + 1 <= u16::MAX as usize, "an unbuilt stub's message length must fit `movz w2`'s 16-bit immediate");
+const _: () = assert!(MOST_MESSAGE + CUT_NOTE_ROOM + 1 < 1 << 16, "an unbuilt stub's message length must fit `movz w2`'s 16-bit immediate");
 
 /// What [`reason`] says of bytes that are not a stub with a UTF-8 message.
 pub(crate) const UNREADABLE: &str = "<unreadable unbuilt stub>";
@@ -60,9 +64,9 @@ pub(crate) fn record<'a>(arch: Arch, message: &str) -> Result<Sealed<'a>, StubEr
 
 fn encode_arm64<'a>(message: &str) -> Result<Sealed<'a>, StubError> using alloc: Alloc<'a> {
     let mut rec = Emitted::new_in(alloc);
-    push_message(&mut rec, message);
+    push_message(&mut rec, message)?;
     let len = u16::try_from(rec.relro.len())
-        .map_err(|_| StubError::Form(FormError::TooLarge { what: "unbuilt stub message" }))?;
+        .map_err(|why| StubError::MessageLength { len: rec.relro.len(), why })?;
     let mov_w2_len = 0x5280_0002u32 | (u32::from(len) << 5);
     let mov_w0_exit = 0x5280_0000u32 | (u32::from(program::NOT_RUN) << 5);
     let insts: [u32; 14] = [
@@ -98,9 +102,9 @@ fn encode_arm64<'a>(message: &str) -> Result<Sealed<'a>, StubError> using alloc:
 fn encode_x86_64<'a>(message: &str) -> Result<Sealed<'a>, StubError> using alloc: Alloc<'a> {
     let mut e = Emitted::new_in(alloc);
     e.is_x86_64 = true;
-    push_message(&mut e, message);
+    push_message(&mut e, message)?;
     let len_u32 = u32::try_from(e.relro.len())
-        .map_err(|_| StubError::Form(FormError::TooLarge { what: "unbuilt stub message" }))?;
+        .map_err(|why| StubError::MessageLength { len: e.relro.len(), why })?;
     let write_idx = e.outside("write");
     let exit_idx = e.outside("_exit");
     // SysV AMD64: push rbp; mov rbp, rsp (16-byte stack align before call);
@@ -140,7 +144,7 @@ pub(crate) fn reason(bytes: &[u8]) -> &str {
 
 /// `message` (cut to [`MOST_MESSAGE`] at a char boundary, with a note saying so) and a closing
 /// newline, onto `relro`.
-fn push_message(record: &mut Emitted<'_>, message: &str) using alloc: Alloc<'_> {
+fn push_message(record: &mut Emitted<'_>, message: &str) -> Result<(), StubError> using alloc: Alloc<'_> {
     let relro = &mut record.relro;
     let mut kept = message.len().min(MOST_MESSAGE);
     while kept > 0 && !message.is_char_boundary(kept) {
@@ -151,12 +155,13 @@ fn push_message(record: &mut Emitted<'_>, message: &str) using alloc: Alloc<'_> 
     if kept < message.len() {
         let mut note: FixedString<CUT_NOTE_ROOM> = FixedString::new();
         // Fits: the note is at most 48 bytes (see `CUT_NOTE_ROOM`).
-        let _ = write!(note, " … (cut at {kept} of {} bytes)", message.len());
+        write!(note, " … (cut at {kept} of {} bytes)", message.len()).map_err(StubError::CutNote)?;
         relro.extend_from_slice(note.as_bytes());
     }
     if relro.last() != Some(&b'\n') {
         relro.push(b'\n');
     }
+    Ok(())
 }
 
 #[cfg(test)]

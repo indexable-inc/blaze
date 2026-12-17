@@ -640,9 +640,9 @@ pub(crate) fn launch_env<'e, A: Allocator>(
 pub(crate) fn status_of(exit: Exit) -> u8 {
     match exit {
         // A process's exit status is its low 8 bits (`_exit`): what the kernel reports.
-        Exit::Exited(status) => (status & 0xff) as u8,
+        Exit::Exited(status) => bstd::int::Cast::<i32, u8>::truncate(status),
         // The shell's form for an end by signal: 128 + its number.
-        Exit::Signaled(signal) => 128u8.saturating_add((signal & 0x7f) as u8),
+        Exit::Signaled(signal) => 128u8.saturating_add(bstd::int::Cast::<i32, u8>::truncate(signal) & 0x7f),
     }
 }
 
@@ -2750,7 +2750,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 How::Done(_) => {}
             }
             for &callee in started.walk.declared(at) {
-                let callee = callee as usize;
+                let callee = bstd::int::idx(callee);
                 if matches!(started.walk.kind(callee), RowKind::Static | RowKind::ThreadLocal)
                     && !told.contains(&started.walk.symbol(callee).0)
                     && !readying.contains(&callee)
@@ -4721,7 +4721,7 @@ fn ready<'a, F: Front>(
         }
         // Done now (stepped here, kept ahead, or served before): its declared rows are read.
         for &callee in started.walk.declared(at) {
-            let callee = callee as usize;
+            let callee = bstd::int::idx(callee);
             if matches!(started.walk.kind(callee), RowKind::Static | RowKind::ThreadLocal)
                 && !told.contains(&started.walk.symbol(callee).0)
                 && !readying.contains(&callee)
@@ -4749,7 +4749,7 @@ fn entry_of<'e>(served: &'e Served<'_>, store: &'e dyn CodeStore, scratch: &'e S
 /// into `told` at once (so a cycle of statics is one batch, each once).
 fn callees(walk: &Walk<'_>, row: usize, declares: &mut Covariant<'_, CapVec<Symbol>>, told: &mut Set<[u8; 32], BuildKeyHasher, Alloc<'_>>, statics: &mut Covariant<'_, CapVec<usize>>) {
     for &callee in walk.declared(row) {
-        let callee = callee as usize;
+        let callee = bstd::int::idx(callee);
         let symbol = walk.symbol(callee).0;
         match walk.kind(callee) {
             RowKind::Instance => with alloc = declares.get().1 { declares.push(Symbol(symbol)) },
@@ -5231,7 +5231,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
                     }
                 }
                 for &callee in started.walk.declared(at) {
-                    let callee = callee as usize;
+                    let callee = bstd::int::idx(callee);
                     if matches!(started.walk.kind(callee), RowKind::Static | RowKind::ThreadLocal)
                         && !told.contains(&started.walk.symbol(callee).0)
                         && !readying.contains(&callee)
@@ -5574,7 +5574,7 @@ impl<'a> DemandReplay<'a> {
 /// pairs not yet told, and the first-answer order the next start list is.
 pub(crate) struct Needs<'a> {
     pub(crate) replay: Option<DemandReplay<'a>>,
-    demand_order: Vec<[u8; 32], Alloc<'a>>,
+    demand_order: Covariant<'a, CapVec<[u8; 32]>>,
     demand_seen: ByHash<[u8; 32], (), Alloc<'a>>,
     /// Each symbol met, by its bytes; at most [`MOST_SLOTS`] (rule 18, checked at each insert).
     met: ByHash<[u8; 32], Met, Alloc<'a>>,
@@ -5650,7 +5650,7 @@ enum Stands<'n> {
 impl<'a> Needs<'a> {
     pub(crate) fn observe_demand(&mut self, symbol: Symbol) {
         if self.demand_order.len() < DEMAND_LIMIT && self.demand_seen.insert(symbol.0, ()).is_none() {
-            self.demand_order.push(symbol.0);
+            with alloc = self.alloc { self.demand_order.push(symbol.0); }
         }
     }
 
@@ -5667,7 +5667,7 @@ impl<'a> Needs<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> Needs<'a> {
         Needs {
             replay: None,
-            demand_order: Vec::new_in(alloc),
+            demand_order: Covariant::new(CapVec::new(), alloc),
             demand_seen: ByHash::new_in(alloc),
             met: ByHash::new_in(alloc),
             slots: Covariant::new(CapVec::new(), alloc),
@@ -5751,7 +5751,7 @@ impl<'a> Needs<'a> {
                 }
                 for static_ in named {
                     if !self.sent.contains(&static_.0) {
-                        let instance = self.slots.as_slice().get(slot.0 as usize).map(|s| s.0);
+                        let instance = self.slots.as_slice().get(bstd::int::idx(slot.0)).map(|s| s.0);
                         let touches_tls = named.iter().any(|it| it.0 == descriptor);
                         return Err(ParentError::StaticUnsent { record: record.0, symbol: static_.0, instance, touches_tls });
                     }
@@ -5828,7 +5828,7 @@ impl<'a> Needs<'a> {
 
     /// O(1) lookup of the [`Symbol`] numbered for `slot`, if declared.
     pub(crate) fn slot_symbol(&self, slot: Slot) -> Option<Symbol> {
-        self.slots.as_slice().get(slot.0 as usize).copied()
+        self.slots.as_slice().get(bstd::int::idx(slot.0)).copied()
     }
 
     /// Resolves `need` (`Needed::Symbol` or `Needed::Slot`) to its [`Symbol`], refusing an
@@ -5838,7 +5838,7 @@ impl<'a> Needs<'a> {
             Needed::Symbol(symbol) => Ok(symbol),
             Needed::Slot(slot) => self
                 .slots
-                .as_slice().get(slot.0 as usize)
+                .as_slice().get(bstd::int::idx(slot.0))
                 .copied()
                 .ok_or_else(|| ParentError::UndeclaredSlot { slot: slot.0 }),
         }
@@ -6003,7 +6003,7 @@ impl<'a> Needs<'a> {
 
     /// `symbol` entered as `met`: a symbol not met before counts against [`MOST_SLOTS`].
     fn enter(&mut self, symbol: Symbol, met: Met) -> Result<(), ParentError> {
-        if !self.met.contains_key(&symbol.0) && self.met.len() >= MOST_SLOTS as usize {
+        if !self.met.contains_key(&symbol.0) && self.met.len() >= bstd::int::idx(MOST_SLOTS) {
             return Err(ParentError::Full);
         }
         self.met.insert(symbol.0, met);

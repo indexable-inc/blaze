@@ -58,6 +58,8 @@ use core::fmt;
 
 use blaze_apple_sdk::{SETTINGS, SYSTEM_VERSION, Sdk, SdkRefused, Unread, XcrunFailed};
 use blaze_ids::ContentId;
+use blaze_build_script::guarded::GuardedVec;
+#[cfg(test)]
 use blaze_own::Vec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use bstd::Cx;
@@ -136,8 +138,20 @@ pub(crate) enum Read {
 }
 
 impl Read {
+    #[blaze::pure]
+    const fn wire_byte(self) -> u8 {
+        match self {
+            Self::SelectLink => 1,
+            Self::XcodeDefault => 2,
+            Self::CommandLineTools => 3,
+            Self::Xcrun => 4,
+            Self::Answer => 5,
+            Self::AnswerParent => 6,
+        }
+    }
+
     fn of(byte: u8) -> Option<Read> {
-        [Read::SelectLink, Read::XcodeDefault, Read::CommandLineTools, Read::Xcrun, Read::Answer, Read::AnswerParent].into_iter().find(|read| *read as u8 == byte)
+        [Read::SelectLink, Read::XcodeDefault, Read::CommandLineTools, Read::Xcrun, Read::Answer, Read::AnswerParent].into_iter().find(|read| read.wire_byte() == byte)
     }
 }
 
@@ -351,7 +365,7 @@ pub(crate) fn resolve_on_in_home<'f, M: Machine, P: Planted<SdkPlant>>(
 /// and bytes. Computed from text before xcrun runs (rule 65). `plant`
 /// [`SdkPlant::ToolchainsUnkeyed`] leaves `TOOLCHAINS` out.
 fn key_of<P: Planted<SdkPlant>>(env: &XcrunEnv<'_>, plant: P, frame: &Frame) -> ContentId {
-    let mut bytes = Vec::new_in(frame);
+    let mut bytes = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     let mut put = |text: &str| {
         bytes.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
         bytes.extend_from_slice(text.as_bytes());
@@ -432,8 +446,8 @@ fn path_absolute(path: Option<&str>) -> bool {
 }
 
 /// One read's bytes appended to `out`: its tag, its length, then `payload`'s.
-fn segment(out: &mut Vec<u8, &Frame>, read: Read, payload: impl FnOnce(&mut Vec<u8, &Frame>)) {
-    out.push(read as u8);
+fn segment(out: &mut GuardedVec<'_, u8>, read: Read, payload: impl FnOnce(&mut GuardedVec<'_, u8>)) {
+    out.push(read.wire_byte());
     let at = out.len();
     out.extend_from_slice(&[0, 0]);
     payload(out);
@@ -442,7 +456,7 @@ fn segment(out: &mut Vec<u8, &Frame>, read: Read, payload: impl FnOnce(&mut Vec<
     out[at..at + 2].copy_from_slice(&len.to_le_bytes());
 }
 
-fn put_stat(out: &mut Vec<u8, &Frame>, stat: Option<Stat>) {
+fn put_stat(out: &mut GuardedVec<'_, u8>, stat: Option<Stat>) {
     match stat {
         None => out.push(0),
         Some(stat) => {
@@ -456,7 +470,7 @@ fn put_stat(out: &mut Vec<u8, &Frame>, stat: Option<Stat>) {
     }
 }
 
-fn put_text(out: &mut Vec<u8, &Frame>, text: Option<&str>) {
+fn put_text(out: &mut GuardedVec<'_, u8>, text: Option<&str>) {
     match text {
         None => out.push(0),
         Some(text) => {
@@ -488,7 +502,7 @@ impl Listed {
 /// The read list appended to `out`, in [`Read`]'s order: the reads of the developer folder and
 /// of xcrun, then, given `answer`, those of the folder it printed. `Err` names the read the
 /// system refused.
-fn reads<M: Machine, P: Planted<SdkPlant>>(machine: &M, env: &XcrunEnv<'_>, answer: Option<&str>, plant: P, out: &mut Vec<u8, &Frame>, frame: &Frame) -> Result<Listed, (Read, Unseen)> {
+fn reads<M: Machine, P: Planted<SdkPlant>>(machine: &M, env: &XcrunEnv<'_>, answer: Option<&str>, plant: P, out: &mut GuardedVec<'_, u8>, frame: &Frame) -> Result<Listed, (Read, Unseen)> {
     let mut listed = Listed { newest: None, answer_there: false };
     let stat = |read: Read, path: &str, follow: bool| machine.stat(path, follow, frame).map_err(|unseen| (read, unseen));
     let link = |read: Read, path: &str| machine.readlink(path, frame).map_err(|unseen| (read, unseen));
@@ -632,7 +646,7 @@ fn recorded<'f, M: Machine, P: Planted<SdkPlant>>(
                     Ok(Some(bytes)) => match decode(bytes, key) {
                         Err(why) => why,
                         Ok((answer, list)) => {
-                            let mut today = Vec::new_in(frame);
+                            let mut today = GuardedVec::new_in(blaze_own::Alloc::of(frame));
                             match reads(machine, env, Some(answer), plant, &mut today, frame) {
                                 Err((read, Unseen { errno })) => Ask::Unseen { read, errno },
                                 Ok(_) => match first_difference(list, &today) {
@@ -661,7 +675,7 @@ fn ask<'f, M: Machine, P: Planted<SdkPlant>>(
     frame: &'f Frame,
 ) -> (Result<&'f str, XcrunFailed<'f>>, SdkHow) {
     let wall_before = machine.wall_ns();
-    let mut before = Vec::new_in(frame);
+    let mut before = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     let pre = reads(machine, env, None, plant, &mut before, frame);
     let printed = match machine.xcrun(cx, env, frame) {
         Ok(printed) => printed,
@@ -696,7 +710,7 @@ fn build_record_bytes<'f, M: Machine, P: Planted<SdkPlant>>(
     if !answer.starts_with('/') {
         return Err(Kept::NotAbsolute);
     }
-    let mut after = Vec::new_in(frame);
+    let mut after = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     let listed = match reads(machine, env, Some(answer), plant, &mut after, frame) {
         Ok(listed) => listed,
         Err((read, Unseen { errno })) => return Err(Kept::Unseen { read, errno }),
@@ -1438,7 +1452,7 @@ fn resolve_nix_link_meta<'f, H: LinuxHostFs>(
 
     let mut lib_dir: Option<&'f str> = None;
     let mut dynamic_linker: Option<&'f str> = None;
-    let mut rpaths: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let mut rpaths: GuardedVec<'_, &'f str> = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     let mut collect_rpaths = |flags: &str| {
         for_each_nix_rpath_in_flags(flags, |dir| {
             if !rpaths.iter().any(|seen| *seen == dir) {
@@ -1625,8 +1639,8 @@ fn realpath_on<'f, H: LinuxHostFs>(host: &H, raw: &str, frame: &'f Frame) -> Res
         return Ok(raw_held);
     }
     let components = raw_held.split('/').count();
-    let mut resolved: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(components, frame);
-    let mut pending: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(components, frame);
+    let mut resolved: GuardedVec<'_, &'f str> = GuardedVec::with_capacity_in(components, blaze_own::Alloc::of(frame));
+    let mut pending: GuardedVec<'_, &'f str> = GuardedVec::with_capacity_in(components, blaze_own::Alloc::of(frame));
     for seg in raw_held.split('/').rev() {
         if !seg.is_empty() {
             pending.push(seg);
@@ -1656,9 +1670,6 @@ fn realpath_on<'f, H: LinuxHostFs>(host: &H, raw: &str, frame: &'f Frame) -> Res
             if target.starts_with('/') {
                 resolved.clear();
             }
-            let extra = target.split('/').count();
-            pending.reserve(extra);
-            resolved.reserve(pending.len() + extra);
             for next in target.split('/').rev() {
                 if !next.is_empty() {
                     pending.push(next);
@@ -1929,7 +1940,7 @@ fn probe_warm_recorded<'f, M: Machine>(
         Ok(decoded) => decoded,
         Err(why) => return WarmProbe::Miss { why, record_key: Some(key) },
     };
-    let mut today = Vec::new_in(frame);
+    let mut today = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     match reads(machine, env, Some(answer), NoPlant, &mut today, frame) {
         Err((read, Unseen { errno })) => WarmProbe::Miss { why: Ask::Unseen { read, errno }, record_key: Some(key) },
         Ok(_) => match first_difference(list, &today) {
@@ -1965,7 +1976,7 @@ fn run_background_probe<M: BgMachine>(
     };
     let adapter = BgAsMachine(machine);
     let wall_before = machine.wall_ns();
-    let mut before = Vec::new_in(&bg_frame);
+    let mut before = GuardedVec::new_in(blaze_own::Alloc::of(&bg_frame));
     let pre = reads(&adapter, env, None, NoPlant, &mut before, &bg_frame);
     let printed = match machine.xcrun_bg(env, &bg_frame) {
         Ok(printed) => printed,

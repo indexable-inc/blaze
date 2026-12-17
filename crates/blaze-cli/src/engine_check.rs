@@ -46,6 +46,9 @@ use blaze_manifest::layout::{Entry, ExtraKind, Layout, Need, Pass};
 use blaze_report::query::{Counts, Outcome, outcome};
 use blaze_unit_graph::record::ScannedKind;
 use blaze_world::crate_list::CrateGraph;
+use bstd::int::{Int as _, idx};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, Scratch, guard};
 use bstd::entry::Status;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::Cx;
@@ -81,6 +84,8 @@ pub enum EngineCheckError {
     Engine(EngineError),
     /// The compiled-world scheduler rejected a node, edge or completion.
     Schedule(blaze_build::compiled_world::SchedulerError),
+    World(blaze_build::compiled_world::WorldFormatError),
+    Shard { what: &'static str, error: blaze_build::compiled_world::ShardError },
     /// The authenticated directory names a row absent from its page.
     MissingIndexedRow { name: Name },
     /// A standing producer must have a payload for the next stage to open.
@@ -332,6 +337,8 @@ impl fmt::Display for EngineCheckError {
             }
             EngineCheckError::Engine(error) => write!(f, "the engine: {error}"),
             EngineCheckError::Schedule(error) => write!(f, "the check schedule: {error}"),
+            EngineCheckError::World(error) => write!(f, "invalid or oversized live compiler columns (engine_check/world.rs): {error}"),
+            EngineCheckError::Shard { what, error } => write!(f, "{what}: {error}"),
             EngineCheckError::MissingIndexedRow { name } => write!(f, "stored answer directory names missing row {name:?}"),
             EngineCheckError::MissingRecord { name } => write!(f, "stored answer row {name:?} has no producer record"),
             EngineCheckError::OutlineCfg { file, what } => write!(f, "{file:?}: cannot plan cfg cuts: {what}"),
@@ -2226,7 +2233,7 @@ pub(crate) enum StartScope<'a> {
 /// Transitive unit closure in a `CrateList` for a scoped check: `allowed[at]` is `true` iff crate
 /// row `at` is reachable from the selected root target(s) via direct dependencies and sysroot.
 pub(crate) struct ScopedUnits {
-    allowed: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
+    allowed: Guarded<'static, CapVec<bool>>,
 }
 
 impl ScopedUnits {
@@ -2235,8 +2242,8 @@ impl ScopedUnits {
             return None;
         }
         let n = list.len();
-        let mut allowed = blaze_own::Vec::from_elem_in(false, n, alloc);
-        let mut stack: blaze_own::Vec<usize, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut allowed = with alloc = alloc { guard(CapVec::from_elem(false, n), alloc) };
+        let mut stack = with alloc = alloc { Scratch::new() };
         match scope {
             CheckScope::Whole => return None,
             CheckScope::Bin { package, root } | CheckScope::Export { package, root } => {
@@ -2245,10 +2252,10 @@ impl ScopedUnits {
                         && list.package(at) == package
                         && list.root(at).strip_prefix("/0/") == Some(root)
                         && !list.test(at)
-                        && !allowed[at]
+                        && !allowed.0[at]
                     {
-                        allowed[at] = true;
-                        stack.push(at);
+                        allowed.0[at] = true;
+                        with alloc = alloc { stack.push(at); }
                     }
                 }
             }
@@ -2268,9 +2275,9 @@ impl ScopedUnits {
                     if !bin_roots.is_empty() && env.test_or_bench {
                         expose_bins_pkgs.insert(list.package(at));
                     }
-                    if !allowed[at] {
-                        allowed[at] = true;
-                        stack.push(at);
+                    if !allowed.0[at] {
+                        allowed.0[at] = true;
+                        with alloc = alloc { stack.push(at); }
                     }
                 }
                 // Selected integration/bench tests expose `CARGO_BIN_EXE_<bin>` for their own
@@ -2283,10 +2290,10 @@ impl ScopedUnits {
                             && !list.test(at)
                             && list.env_facts(at).bin.is_some()
                             && expose_bins_pkgs.contains(list.package(at))
-                            && !allowed[at]
+                            && !allowed.0[at]
                         {
-                            allowed[at] = true;
-                            stack.push(at);
+                            allowed.0[at] = true;
+                            with alloc = alloc { stack.push(at); }
                         }
                     }
                 }
@@ -2296,9 +2303,9 @@ impl ScopedUnits {
             let toolchain = list.toolchain(at);
             let sysroot = list.sysroot().into_iter().flatten().filter(move |&g| !toolchain && g != at);
             for dep in list.deps(at).chain(sysroot) {
-                if let Some(slot) = allowed.get_mut(dep).filter(|slot| !**slot) {
+                if let Some(slot) = allowed.0.get_mut(dep).filter(|slot| !**slot) {
                     *slot = true;
-                    stack.push(dep);
+                    with alloc = alloc { stack.push(dep); }
                 }
             }
         }
@@ -2319,18 +2326,18 @@ impl ScopedUnits {
     ) -> Option<ScopedUnits> {
         let package = match scope {
             CheckScope::Bin { package, .. } => package,
-            CheckScope::Export { .. } => return Some(Self { allowed: blaze_own::Vec::new_in(alloc) }),
+            CheckScope::Export { .. } => return Some(Self { allowed: guard(CapVec::new(), alloc) }),
             CheckScope::Whole | CheckScope::Test { .. } => return None,
         };
         let scoped = scoped?;
         let n = list.len();
-        let mut allowed = blaze_own::Vec::from_elem_in(false, n, alloc);
+        let mut allowed = with alloc = alloc { guard(CapVec::from_elem(false, n), alloc) };
         for at in 0..n {
             if list.member(at)
                 && scoped.allows(at)
                 && list.package(at) == package
             {
-                if let Some(slot) = allowed.get_mut(at) {
+                if let Some(slot) = allowed.0.get_mut(at) {
                     *slot = true;
                 }
             }
@@ -2339,17 +2346,16 @@ impl ScopedUnits {
     }
 
     pub(crate) fn allows(&self, at: usize) -> bool {
-        self.allowed.get(at).copied().unwrap_or(false)
+        self.allowed.0.get(at).copied().unwrap_or(false)
     }
 
     pub(crate) fn allowed_slice(&self) -> &[bool] {
-        self.allowed.as_slice()
+        self.allowed.0.as_slice()
     }
 
     pub(crate) fn from_allowed(allowed: &[bool], alloc: blaze_own::Alloc<'static>) -> ScopedUnits {
-        let mut vec = blaze_own::Vec::with_capacity_in(allowed.len(), alloc);
-        vec.extend_from_slice(allowed);
-        ScopedUnits { allowed: vec }
+        let allowed = with alloc = alloc { guard(CapVec::from_slice(allowed), alloc) };
+        ScopedUnits { allowed }
     }
 }
 
@@ -9002,7 +9008,7 @@ fn checking<'f, 's: 'f>(
             macro_modules = Some(procs.module_loads());
             reflect_patch_stats = procs.reflect_patch_stats();
         }
-        reflect_patch_stats.elided_crates = reflect_patch_stats.elided_crates.max(elided_macros.len() as u64);
+        reflect_patch_stats.elided_crates = reflect_patch_stats.elided_crates.max(elided_macros.len().widen_to::<u64>());
         let finishing = clock.now();
         // The engine's answer: the phase path's finished now, the ready path's by its drive.
         let (mut finished, driver_line) = {
@@ -9494,7 +9500,7 @@ fn checking<'f, 's: 'f>(
                 },
             }
         };
-        crate::engine_times::write(&phase_times, &accounts, workers, &label, &mut text);
+        crate::engine_times::write(&phase_times, &accounts, workers, &label, &mut text).map_err(profile_full)?;
         ledger.write(&mut text);
         // Each stage's tasks, times and memory, by the status's printer (engine_status.rs).
         crate::engine_status::write_status(board, crate::engine_status::Heading::End, board.now(clock), &mut text).map_err(profile_full)?;
@@ -11144,8 +11150,8 @@ fn lookup_sorted_cursor(table: &[(Name, u32)], cursor: &mut usize, name: Name) -
 
 /// Reverse edges for propagating a D161 hold through members sharing an active signature.
 struct ReadersByCrate {
-    offsets: Vec<usize, blaze_own::Alloc<'static>>,
-    readers: Vec<usize, blaze_own::Alloc<'static>>,
+    offsets: Scratch<'static, usize>,
+    readers: Scratch<'static, usize>,
 }
 
 impl ReadersByCrate {
@@ -11154,10 +11160,10 @@ impl ReadersByCrate {
         rows: impl Iterator<Item = &'a [u32]> + Clone,
         alloc: blaze_own::Alloc<'static>,
     ) -> Result<Self, CliError> {
-        let mut offsets = Vec::new_in(alloc);
-        offsets.resize(crates.checked_add(1).ok_or_else(scope_overflow)?, 0usize);
+        let mut offsets = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { offsets.resize(crates.checked_add(1).ok_or_else(scope_overflow)?, 0usize); }
         for &producer in rows.clone().flatten() {
-            let at = producer as usize;
+            let at = idx(producer);
             if at >= crates {
                 return Err(CliError::Text { what: "invalid check schedule producer index" });
             }
@@ -11168,12 +11174,12 @@ impl ReadersByCrate {
             total = total.checked_add(*offset).ok_or_else(scope_overflow)?;
             *offset = total;
         }
-        let mut readers = Vec::new_in(alloc);
-        readers.resize(total, 0usize);
+        let mut readers = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { readers.resize(total, 0usize); }
         // Fill backwards from the exclusive ends, leaving the row starts in place.
         for (reader, row) in rows.enumerate() {
             for &producer in row {
-                let end = offsets.get_mut(producer as usize).ok_or_else(scope_overflow)?;
+                let end = offsets.get_mut(idx(producer)).ok_or_else(scope_overflow)?;
                 *end = end.checked_sub(1).ok_or_else(scope_overflow)?;
                 *readers.get_mut(*end).ok_or_else(scope_overflow)? = reader;
             }
@@ -11192,30 +11198,30 @@ impl ReadersByCrate {
 struct ScopeIndex {
     consumers: ReadersByCrate,
     files: ReadersByCrate,
-    scope_names: blaze_own::Vec<Name, blaze_own::Alloc<'static>>,
-    impl_names: blaze_own::Vec<Name, blaze_own::Alloc<'static>>,
-    checkout_roots: blaze_own::Vec<Option<Name>, blaze_own::Alloc<'static>>,
-    is_member: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
-    is_scoped_member: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
-    scope_by_name: blaze_own::Vec<(Name, u32), blaze_own::Alloc<'static>>,
-    impl_by_name: blaze_own::Vec<(Name, u32), blaze_own::Alloc<'static>>,
-    closure_valid: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
-    closure_off: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
-    closure_crates: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
+    scope_names: Scratch<'static, Name>,
+    impl_names: Scratch<'static, Name>,
+    checkout_roots: Scratch<'static, Option<Name>>,
+    is_member: Scratch<'static, bool>,
+    is_scoped_member: Scratch<'static, bool>,
+    scope_by_name: Scratch<'static, (Name, u32)>,
+    impl_by_name: Scratch<'static, (Name, u32)>,
+    closure_valid: Scratch<'static, bool>,
+    closure_off: Scratch<'static, u32>,
+    closure_crates: Scratch<'static, u32>,
     /// Sorted by `Signature` `Name`; second element is the resolved index into `file_members_index`
     /// (or `u32::MAX` if no scoped member reaches the signature's file).
-    sig_to_file: blaze_own::Vec<(Name, u32), blaze_own::Alloc<'static>>,
+    sig_to_file: Scratch<'static, (Name, u32)>,
     /// Sorted by `BodyCheck` `Name`; second element is the resolved index into `file_members_index`
     /// (or `u32::MAX` if no scoped member reaches the body's file).
-    body_to_file: blaze_own::Vec<(Name, u32), blaze_own::Alloc<'static>>,
-    file_members_index: blaze_own::Vec<(Name, u32, u32), blaze_own::Alloc<'static>>,
-    file_members_flat: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
+    body_to_file: Scratch<'static, (Name, u32)>,
+    file_members_index: Scratch<'static, (Name, u32, u32)>,
+    file_members_flat: Scratch<'static, u32>,
     // Alias groups share one range of slots per physical path. Expanding a
     // range consumes it, even when many names or crates hold the same file.
-    slot_aliases: Vec<(Name, usize), blaze_own::Alloc<'static>>,
-    alias_groups: Vec<Option<core::ops::Range<usize>>, blaze_own::Alloc<'static>>,
-    alias_slots: Vec<Name, blaze_own::Alloc<'static>>,
-    member_held_scanned: Vec<bool, blaze_own::Alloc<'static>>,
+    slot_aliases: Scratch<'static, (Name, usize)>,
+    alias_groups: Scratch<'static, Option<core::ops::Range<usize>>>,
+    alias_slots: Scratch<'static, Name>,
+    member_held_scanned: Scratch<'static, bool>,
     held_files: blaze_hash::HashSet<Name, blaze_own::Alloc<'static>>,
 }
 
@@ -11314,7 +11320,7 @@ impl ScopeIndex {
                 let scope = scopes.get(c, false);
                 if let Ok(checked) = &scope {
                     for dep in checked.crates() {
-                        deps.push(u32::try_from(dep).map_err(|_| scope_overflow())?);
+                        with alloc = alloc { deps.push(u32::try_from(dep).map_err(|_| scope_overflow())?); }
                     }
                 }
                 Ok(ScopeRow {
@@ -11330,124 +11336,131 @@ impl ScopeIndex {
             let Some(first) = group.first() else { continue };
             let physical = Name::file(first.0);
             if group.len() > 1 || first.1 != physical {
-                index.add_aliases(physical, group.iter().map(|row| row.1));
+                index.add_aliases(alloc, physical, group.iter().map(|row| row.1));
             }
         }
         index.slot_aliases.sort_unstable();
         Ok(index)
     }
 
-    fn add_aliases(&mut self, physical: Name, slots: impl Iterator<Item = Name>) {
-        let group = self.alias_groups.len();
-        let start = self.alias_slots.len();
-        self.slot_aliases.push((physical, group));
-        for slot in slots {
-            self.alias_slots.push(slot);
-            if slot != physical {
-                self.slot_aliases.push((slot, group));
+    fn add_aliases(&mut self, alloc: blaze_own::Alloc<'static>, physical: Name, slots: impl Iterator<Item = Name>) {
+        with alloc = alloc {
+            let group = self.alias_groups.len();
+            let start = self.alias_slots.len();
+            self.slot_aliases.push((physical, group));
+            for slot in slots {
+                self.alias_slots.push(slot);
+                if slot != physical {
+                    self.slot_aliases.push((slot, group));
+                }
             }
+            self.alias_groups.push(Some(start..self.alias_slots.len()));
         }
-        self.alias_groups.push(Some(start..self.alias_slots.len()));
     }
 
     fn from_rows(
         crate_count: usize,
-        mut row: impl FnMut(usize, &mut Vec<u32, blaze_own::Alloc<'static>>) -> Result<ScopeRow, CliError>,
+        mut row: impl FnMut(usize, &mut CapVec<u32>) -> Result<ScopeRow, CliError>,
         tasks: impl Iterator<Item = (Name, Name)>,
         pairs: &mut Vec<(Name, u32), &Frame>,
         alloc: blaze_own::Alloc<'static>,
     ) -> Result<Self, CliError> {
-        let mut scope_names = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut impl_names = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut checkout_roots = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut is_member = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut is_scoped_member = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut scope_by_name = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut impl_by_name = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut closure_valid = blaze_own::Vec::with_capacity_in(crate_count, alloc);
-        let mut closure_off = blaze_own::Vec::with_capacity_in(crate_count.checked_add(1).ok_or_else(scope_overflow)?, alloc);
-        let mut closure_crates = blaze_own::Vec::new_in(alloc);
+        with alloc = alloc {
+            let mut scope_names = Scratch::with_capacity(crate_count);
+            let mut impl_names = Scratch::with_capacity(crate_count);
+            let mut checkout_roots = Scratch::with_capacity(crate_count);
+            let mut is_member = Scratch::with_capacity(crate_count);
+            let mut is_scoped_member = Scratch::with_capacity(crate_count);
+            let mut scope_by_name = Scratch::with_capacity(crate_count);
+            let mut impl_by_name = Scratch::with_capacity(crate_count);
+            let mut closure_valid = Scratch::with_capacity(crate_count);
+            let mut closure_off = Scratch::with_capacity(crate_count.checked_add(1).ok_or_else(scope_overflow)?);
+            let mut closure_crates = Scratch::new();
 
-        let index = |n| u32::try_from(n).map_err(|_| scope_overflow());
-        for c in 0..crate_count {
+            let index = |n| u32::try_from(n).map_err(|_| scope_overflow());
+            for c in 0..crate_count {
+                closure_off.push(index(closure_crates.len())?);
+                let one = row(c, &mut closure_crates)?;
+                scope_names.push(one.scope);
+                impl_names.push(one.tables);
+                checkout_roots.push(one.checkout);
+                is_member.push(one.member);
+                is_scoped_member.push(one.scoped);
+                scope_by_name.push((one.scope, index(c)?));
+                impl_by_name.push((one.tables, index(c)?));
+                closure_valid.push(one.valid);
+            }
             closure_off.push(index(closure_crates.len())?);
-            let one = row(c, &mut closure_crates)?;
-            scope_names.push(one.scope);
-            impl_names.push(one.tables);
-            checkout_roots.push(one.checkout);
-            is_member.push(one.member);
-            is_scoped_member.push(one.scoped);
-            scope_by_name.push((one.scope, index(c)?));
-            impl_by_name.push((one.tables, index(c)?));
-            closure_valid.push(one.valid);
-        }
-        closure_off.push(index(closure_crates.len())?);
-        scope_by_name.sort_unstable_by_key(|row| row.0);
-        impl_by_name.sort_unstable_by_key(|row| row.0);
+            scope_by_name.sort_unstable_by_key(|row| row.0);
+            impl_by_name.sort_unstable_by_key(|row| row.0);
 
-        pairs.sort_unstable();
-        pairs.dedup();
-        let mut file_members_index = Vec::new_in(alloc);
-        index(pairs.len())?;
-        let mut file_members_flat = Vec::with_capacity_in(pairs.len(), alloc);
-        for group in crate::adjacent_runs(pairs.as_slice(), |a, b| a.0 == b.0) {
-            let Some(first) = group.first() else { continue };
-            file_members_index.push((first.0, index(file_members_flat.len())?, index(group.len())?));
-            file_members_flat.extend(group.iter().map(|row| row.1));
-        }
-        let mut sig_to_file = Vec::new_in(alloc);
-        let mut body_to_file = Vec::new_in(alloc);
-        for (name, file) in tasks {
-            let into = if name.kind == Kind::Signature {
-                &mut sig_to_file
-            } else if name.kind == Kind::BodyCheck {
-                &mut body_to_file
-            } else {
-                continue;
-            };
-            let slot = match file_members_index.binary_search_by_key(&file, |row| row.0) {
-                Ok(at) => index(at)?,
-                Err(_) => u32::MAX,
-            };
-            into.push((name, slot));
-        }
-        for table in [&mut sig_to_file, &mut body_to_file] {
-            table.sort_unstable_by_key(|row| row.0);
-            table.dedup_by_key(|row| row.0);
-        }
+            pairs.sort_unstable();
+            pairs.dedup();
+            let mut file_members_index = Scratch::new();
+            index(pairs.len())?;
+            let mut file_members_flat = Scratch::with_capacity(pairs.len());
+            for group in crate::adjacent_runs(pairs.as_slice(), |a, b| a.0 == b.0) {
+                let Some(first) = group.first() else { continue };
+                file_members_index.push((first.0, index(file_members_flat.len())?, index(group.len())?));
+                file_members_flat.extend_from_iter(group.iter().map(|row| row.1));
+            }
+            let mut sig_to_file = Scratch::new();
+            let mut body_to_file = Scratch::new();
+            for (name, file) in tasks {
+                let into = if name.kind == Kind::Signature {
+                    &mut sig_to_file
+                } else if name.kind == Kind::BodyCheck {
+                    &mut body_to_file
+                } else {
+                    continue;
+                };
+                let slot = match file_members_index.binary_search_by_key(&file, |row| row.0) {
+                    Ok(at) => index(at)?,
+                    Err(_) => u32::MAX,
+                };
+                into.push((name, slot));
+            }
+            for table in [&mut sig_to_file, &mut body_to_file] {
+                table.sort_unstable_by_key(|row| row.0);
+                let mut previous = None;
+                table.retain_mut(|row| previous.replace(row.0) != Some(row.0));
+            }
 
-        Ok(Self {
-            consumers: ReadersByCrate::new(crate_count, closure_off.windows(2).map(|pair| {
-                &closure_crates[pair[0] as usize..pair[1] as usize]
-            }), alloc)?,
-            files: ReadersByCrate::new(crate_count, file_members_index.iter().map(|&(_, start, len)| {
-                &file_members_flat[start as usize..start as usize + len as usize]
-            }), alloc)?,
-            scope_names,
-            impl_names,
-            checkout_roots,
-            is_member,
-            is_scoped_member,
-            scope_by_name,
-            impl_by_name,
-            closure_valid,
-            closure_off,
-            closure_crates,
-            sig_to_file,
-            body_to_file,
-            file_members_index,
-            file_members_flat,
-            slot_aliases: Vec::new_in(alloc),
-            alias_groups: Vec::new_in(alloc),
-            alias_slots: Vec::new_in(alloc),
-            member_held_scanned: Vec::from_elem_in(false, crate_count, alloc),
-            held_files: blaze_hash::HashSet::new_in(alloc),
-        })
+            let mut member_held_scanned = Scratch::new();
+            member_held_scanned.resize(crate_count, false);
+            Ok(Self {
+                consumers: ReadersByCrate::new(crate_count, closure_off.windows(2).map(|pair| {
+                    &closure_crates[idx(pair[0])..idx(pair[1])]
+                }), alloc)?,
+                files: ReadersByCrate::new(crate_count, file_members_index.iter().map(|&(_, start, len)| {
+                    &file_members_flat[idx(start)..idx(start) + idx(len)]
+                }), alloc)?,
+                scope_names,
+                impl_names,
+                checkout_roots,
+                is_member,
+                is_scoped_member,
+                scope_by_name,
+                impl_by_name,
+                closure_valid,
+                closure_off,
+                closure_crates,
+                sig_to_file,
+                body_to_file,
+                file_members_index,
+                file_members_flat,
+                slot_aliases: Scratch::new(),
+                alias_groups: Scratch::new(),
+                alias_slots: Scratch::new(),
+                member_held_scanned,
+                held_files: blaze_hash::HashSet::new_in(alloc),
+            })
+        }
     }
 
     fn closure_slice(&self, c: usize) -> &[u32] {
-        let from = self.closure_off.get(c).copied().unwrap_or(0) as usize;
-        let to = self.closure_off.get(c + 1).copied().unwrap_or(0) as usize;
+        let from = idx(self.closure_off.get(c).copied().unwrap_or(0));
+        let to = idx(self.closure_off.get(c + 1).copied().unwrap_or(0));
         self.closure_crates.get(from..to).unwrap_or(&[])
     }
 
@@ -11455,8 +11468,8 @@ impl ScopeIndex {
         let Some(&(_, off, len)) = self.file_members_index.get(fi) else {
             return &[];
         };
-        let from = off as usize;
-        let to = from.saturating_add(len as usize);
+        let from = idx(off);
+        let to = from.saturating_add(idx(len));
         self.file_members_flat.get(from..to).unwrap_or(&[])
     }
 
@@ -11480,7 +11493,7 @@ impl ScopeIndex {
         }
         for one in fresh.iter().filter(|one| !one.read.is_empty() || !one.outlined.is_empty()) {
             if let Ok(at) = self.scope_by_name.binary_search_by_key(&one.unit, |&(name, _)| name) {
-                let unit = self.scope_by_name[at].1 as usize;
+                let unit = idx(self.scope_by_name[at].1);
                 blocked[unit] = true;
                 if let Some(root) = self.checkout_roots[unit] {
                     roots.insert(root);
@@ -11499,7 +11512,7 @@ impl ScopeIndex {
             }
             if let Ok(at) = self.file_members_index.binary_search_by_key(&file, |&(name, _, _)| name) {
                 for &owner in self.file_members_at(at) {
-                    blocked[owner as usize] = true;
+                    blocked[idx(owner)] = true;
                 }
             }
             let old = outlined.binary_search_by_key(&file, |one| one.name).ok().map(|at| &outlined[at]);
@@ -11610,7 +11623,7 @@ impl ScopeIndex {
         // Stop probing a file once its first active signature is found.
         let file_has_active_sig = frame.alloc_slice_fill_with(file_count, |_| false);
         for &(sig_name, file_idx) in self.sig_to_file.iter() {
-            let fi = file_idx as usize;
+            let fi = idx(file_idx);
             if fi < file_count && file_held[fi] && !file_has_active_sig[fi] && unsettled(sig_name) {
                 file_has_active_sig[fi] = true;
             }
@@ -11621,7 +11634,7 @@ impl ScopeIndex {
     fn ready_files<'f>(&self, held: &[bool], frame: &'f Frame, ready: impl Fn(usize) -> bool) -> &'f [bool] {
         frame.alloc_slice_fill_with(held.len(), |fi| {
             let reaching = self.file_members_at(fi);
-            held[fi] && !reaching.is_empty() && reaching.iter().all(|&m| ready(m as usize))
+            held[fi] && !reaching.is_empty() && reaching.iter().all(|&m| ready(idx(m)))
         })
     }
 
@@ -11633,7 +11646,7 @@ impl ScopeIndex {
     ) -> HeadsReadiness<'f> {
         let crate_count = self.scope_names.len();
         let crate_names_settled = frame.alloc_slice_fill_with(crate_count, |c| {
-            self.closure_valid[c] && self.closure_slice(c).iter().all(|&dep| scope_unsettled.get(dep as usize) == Some(&false))
+            self.closure_valid[c] && self.closure_slice(c).iter().all(|&dep| scope_unsettled.get(idx(dep)) == Some(&false))
         });
         let (file_held, file_has_active_sig) = self.signature_activity(unsettled, frame);
         let file_count = file_held.len();
@@ -11672,7 +11685,7 @@ impl ScopeIndex {
                 if active && !*tainted {
                     *tainted = true;
                     for &u in self.file_members_at(fi_idx).iter() {
-                        let u_idx = u as usize;
+                        let u_idx = idx(u);
                         let Some((&member, flag)) = self.is_member.get(u_idx).zip(blocked.get_mut(u_idx)) else { return incomplete() };
                         if member && !*flag {
                             *flag = true;
@@ -11729,14 +11742,14 @@ impl ScopeIndex {
                 let Some(c_u32) = lookup_sorted_cursor(&self.impl_by_name, &mut snap.impl_cursor, name) else {
                     return false;
                 };
-                let c = c_u32 as usize;
+                let c = idx(c_u32);
                 snap.crate_names_settled.get(c).copied().unwrap_or(false)
             }
             Kind::Signature => {
                 let Some(fi_u32) = lookup_sorted_cursor(&self.sig_to_file, &mut snap.sig_cursor, name) else {
                     return false;
                 };
-                snap.file_sig_ready.get(fi_u32 as usize).copied().unwrap_or(false)
+                snap.file_sig_ready.get(idx(fi_u32)).copied().unwrap_or(false)
             }
             Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope
             | Kind::Group | Kind::Expansion | Kind::BodyCheck | Kind::Code | Kind::Test
@@ -11763,7 +11776,7 @@ impl ScopeIndex {
                 continue;
             }
             for &m in self.file_members_at(fi).iter() {
-                let m_idx = m as usize;
+                let m_idx = idx(m);
                 if m_idx < crate_count && self.is_member[m_idx] {
                     crate_self_heads_settled[m_idx] = false;
                 }
@@ -11774,7 +11787,7 @@ impl ScopeIndex {
                 && self
                     .closure_slice(c)
                     .iter()
-                    .all(|&u| crate_self_heads_settled.get(u as usize).copied().unwrap_or(false))
+                    .all(|&u| crate_self_heads_settled.get(idx(u)).copied().unwrap_or(false))
         });
         let file_body_ready = self.ready_files(file_held, frame, |m| crate_heads_settled.get(m).copied().unwrap_or(false));
         BodiesReadiness { file_body_ready, body_cursor: 0 }
@@ -11798,7 +11811,7 @@ impl ScopeIndex {
         let Some(fi_u32) = lookup_sorted_cursor(&self.body_to_file, &mut snap.body_cursor, name) else {
             return false;
         };
-        snap.file_body_ready.get(fi_u32 as usize).copied().unwrap_or(false)
+        snap.file_body_ready.get(idx(fi_u32)).copied().unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -11816,7 +11829,7 @@ impl ScopeIndex {
         }
         Self::from_rows(crates.len(), |c, deps| {
             let (scope, tables, member, checkout, closure) = crates[c];
-            deps.extend_from_slice(closure);
+            with alloc = alloc { deps.extend_from_slice(closure); }
             Ok(ScopeRow { scope, tables, checkout: checkout.then_some(scope), member, scoped: member, valid: true })
         }, sigs.iter().chain(bodies).copied(), &mut pairs, alloc).expect("scope index")
     }
@@ -11965,8 +11978,8 @@ fn stop_point(rq: &Drive<'_, '_, '_, '_, '_>) -> Result<(), CliError> {
 fn consumer_slot(upstream: Option<usize>, width: u32, previous: Option<Stage>) -> Option<usize> {
     match upstream {
         None => Some(usize::MAX),
-        Some(runnable) if runnable > 0 && runnable < width as usize
-            && matches!(previous, Some(Stage::Scripts | Stage::Names)) => Some(width as usize - runnable),
+        Some(runnable) if runnable > 0 && runnable < idx(width)
+            && matches!(previous, Some(Stage::Scripts | Stage::Names)) => Some(idx(width) - runnable),
         Some(_) => None,
     }
 }
@@ -12277,7 +12290,7 @@ where
     // The phase's tasks: read to its end, never after.
     let mut entered: SVec<'_, Task> = SVec::new_in(at_phase);
     if mixed.is_none() { entered.extend_from_slice(engine.tasks()); }
-    let mark = board.phase_began(phase.stage, entered.len() as u64, board.now(clock));
+    let mark = board.phase_began(phase.stage, entered.len().widen_to::<u64>(), board.now(clock));
     let began = clock.now();
     rq.times.coordinator(Coordinator::Planning, ns(planning.since_start()), ns(began.since_start()));
     drop(planning_op);
@@ -12324,7 +12337,7 @@ where
     // the phase whole (its pool joined).
     let what = if mixed.is_some() { Coordinator::Filing } else { Coordinator::Phase };
     rq.times.coordinator(what, ns(began.since_start()), ns(clock.now().since_start()));
-    board.phase_ended(mark, if mixed.is_some() { 0 } else { entered.len() as u64 }, board.now(clock));
+    board.phase_ended(mark, if mixed.is_some() { 0 } else { entered.len().widen_to::<u64>() }, board.now(clock));
     // Stopped while the phase ran: its tasks not begun have no result, so no merge. The phase's
     // arena is dropped by the return (engine_phase_mem.rs `PhaseMem`'s drop).
     stop_point(rq)?;
@@ -17665,7 +17678,7 @@ fn wants<'w>(
             return Err(EngineCheckError::NoPath { name: part.name }.into());
         };
         let invalid = EngineCheckError::NoPath { name: part.name };
-        let slot = path_bytes.get(start as usize..end as usize).ok_or(invalid)?;
+        let slot = path_bytes.get(idx(start)..idx(end)).ok_or(invalid)?;
         let slot: &'w [u8] = scratch.alloc_slice_copy(slot);
         let want = Want {
             name: part.name, slot, module, edition, root: root.unwrap_or(part.name), found: 0, external,
@@ -18737,7 +18750,7 @@ fn outline_one_extra<'h>(
                             }) {
                                 Ok(result) => result,
                                 Err(work::Panicked) => (Some(Err(Why::Panicked {
-                                    used: frame.peak() as u64, limit: frame.reserved() as u64,
+                                    used: frame.peak().widen_to::<u64>(), limit: frame.reserved().widen_to::<u64>(),
                                 })), None),
                             },
                         };
@@ -18780,7 +18793,7 @@ fn outline_one_extra<'h>(
             Ok(Ok(made)) => made,
             Ok(Err(Unread::Changed)) => Err(Why::Changed),
             Ok(Err(error)) => return Err(Stopped::Unread(error)),
-            Err(work::Panicked) => Err(Why::Panicked { used: frame.peak() as u64, limit: frame.reserved() as u64 }),
+            Err(work::Panicked) => Err(Why::Panicked { used: frame.peak().widen_to::<u64>(), limit: frame.reserved().widen_to::<u64>() }),
         },
     };
     Ok((Outlined { name: want.name, path, source: edition_source_id, outline_source, edition: want.edition, made }, probed, extra))
@@ -21066,7 +21079,7 @@ mod scope_index_tests {
             alloc,
         );
         let sibling = Name::file(b"src/alias.rs");
-        dag.add_aliases(f_sub_phys, [f_sub_slot, sibling].into_iter());
+        dag.add_aliases(alloc, f_sub_phys, [f_sub_slot, sibling].into_iter());
         dag.slot_aliases.sort_unstable();
 
         let mut unsettled = blaze_hash::HashSet::new_in(alloc);

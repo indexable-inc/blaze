@@ -147,7 +147,12 @@ impl ReadKind {
     }
 
     fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::File => 0,
+            Self::Listing => 1,
+            Self::Stat => 2,
+            Self::Git => 3,
+        }
     }
 }
 
@@ -388,7 +393,7 @@ pub(crate) fn cell_name(kind: ReadKind, path: &str) -> Name {
 /// moves exactly when the answer does (rule 21).
 pub(crate) fn source(kind: ReadKind, path: &str, answer: ContentId) -> ContentId {
     let mut h = blaze_ids::Hasher::new(SOURCE_DOMAIN);
-    h.update(&[kind.byte()]).update(&(path.len() as u64).to_le_bytes()).update(path.as_bytes()).update(&answer.0);
+    h.update(&[kind.byte()]).update(&bstd::int::Cast::<usize, u64>::widen(path.len()).to_le_bytes()).update(path.as_bytes()).update(&answer.0);
     h.finish()
 }
 
@@ -649,7 +654,8 @@ fn listing(cx: &Cx, root: &Dir<ReadWrite>, path: &str, frame: &Frame) -> Result<
             None => return Ok(NONE),
         },
     };
-    let mut entries: blaze_own::Vec<(&str, bool), &Frame> = blaze_own::Vec::with_capacity_in(listed.len(), frame);
+    let erased = blaze_own::Erased::new(frame);
+    let mut entries = with alloc = erased.handle() { Scratch::with_capacity(listed.len()) };
     let mut joined = blaze_own::String::new_in(frame);
     for i in 0..listed.len() {
         let name = listed.name(i);
@@ -668,7 +674,7 @@ fn listing(cx: &Cx, root: &Dir<ReadWrite>, path: &str, frame: &Frame) -> Result<
                 root.stat(cx, &Path::new(joined.as_str())?)?.map_or(false, |meta| meta.dir)
             }
         };
-        entries.push((name, is_dir));
+        with alloc = erased.handle() { entries.push((name, is_dir)); }
     }
     Ok(script_sandbox::listing_answer(entries.iter().map(|(name, is_dir)| (name.as_bytes(), *is_dir))))
 }
@@ -1149,7 +1155,9 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
     /// place moves with every command that answers, so a no-op between two edits does not leave
     /// the next one uncovered.
     pub(crate) fn keep<D: Driver, S: Sharing>(&mut self, cx: &Cx, store: &mut CommandStore<'_, '_, D, S>, answer_root: &str, rows: &Rows<'_>, frame: &Frame) -> Result<(), CliError> {
-        let mut asked: blaze_own::Vec<ContentId, &Frame> = blaze_own::Vec::new_in(frame);
+        let erased = blaze_own::Erased::new(frame);
+        let alloc = erased.handle();
+        let mut asked = with alloc = alloc { Scratch::new() };
         for leaf in rows.of(LeafKind::ScriptGit) {
             let path = rows.path(leaf);
             // A discovery row (no newline) asks no status.
@@ -1168,7 +1176,8 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
                 return Err(CliError::Text { what: "a kept git row's folder is not relative to the granted tree" });
             }
             let work = script_sandbox::status_scope(&self.tree, folder, self.scratch);
-            asked.push(self.status(work, untracked, all)?);
+            let key = self.status(work, untracked, all)?;
+            with alloc = alloc { asked.push(key); }
         }
         asked.sort_unstable();
         asked.dedup();
@@ -1177,11 +1186,11 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             return Ok(());
         };
         let now = journal.now;
-        let mut placed: blaze_own::Vec<(ContentId, ContentId, &git::StatusAnswer<'_>), &Frame> = blaze_own::Vec::new_in(frame);
+        let mut placed = with alloc = alloc { Scratch::new() };
         for key in asked.iter() {
             if let Some((digest, StatusCell::Placed(answer))) = self.status.get(key) {
                 if answer.place == now {
-                    placed.push((*key, *digest, answer));
+                    with alloc = alloc { placed.push((*key, *digest, answer)); }
                 }
             }
         }
@@ -1194,26 +1203,30 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             self.counts.kept = Err(NotKept::TooMany { questions: u32::try_from(placed.len()).unwrap_or(u32::MAX) });
             return Ok(());
         }
-        let mut coverage: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(COVERAGE_HEADER + placed.len() * COVERAGE_ENTRY, frame);
-        coverage.extend_from_slice(COVERAGE_MAGIC);
-        coverage.extend_from_slice(&now.journal);
-        coverage.extend_from_slice(&now.at.to_le_bytes());
-        coverage.extend_from_slice(&u32::try_from(placed.len()).unwrap_or(u32::MAX).to_le_bytes());
-        let mut keys: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(placed.len(), frame);
+        let (mut coverage, mut keys) = with alloc = alloc {
+            let mut coverage = Scratch::with_capacity(COVERAGE_HEADER + placed.len() * COVERAGE_ENTRY);
+            coverage.extend_from_slice(COVERAGE_MAGIC);
+            coverage.extend_from_slice(&now.journal);
+            coverage.extend_from_slice(&now.at.to_le_bytes());
+            coverage.extend_from_slice(&u32::try_from(placed.len()).unwrap_or(u32::MAX).to_le_bytes());
+            (coverage, Scratch::with_capacity(placed.len()))
+        };
         let mut bytes = with alloc = self.scratch { Scratch::new() };
         for (key, digest, answer) in placed.iter() {
-            coverage.extend_from_slice(&key.0);
-            coverage.extend_from_slice(&digest.0);
-            coverage.extend_from_slice(&answer.tree.0);
             let flags = (if answer.untracked { UNTRACKED } else { 0 }) | (if answer.all { ALL } else { 0 }) | (if answer.text_auto { TEXT_AUTO } else { 0 });
-            coverage.push(flags);
+            with alloc = alloc {
+                coverage.extend_from_slice(&key.0);
+                coverage.extend_from_slice(&digest.0);
+                coverage.extend_from_slice(&answer.tree.0);
+                coverage.push(flags);
+            }
             with alloc = self.scratch {
                 bytes.clear();
                 status_answer(GuardedString::from_str(answer.text.as_str())).digest_bytes(&mut bytes);
             }
             let record = status_answer_key(*digest);
             store.put(cx, record, &bytes)?;
-            keys.push(record);
+            with alloc = alloc { keys.push(record); }
         }
         let key = Key(ContentId::of(COVERAGE_DOMAIN, &coverage));
         store.put(cx, key, &coverage)?;

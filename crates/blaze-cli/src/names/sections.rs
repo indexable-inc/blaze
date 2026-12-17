@@ -42,6 +42,7 @@
 //! one read anyway is [`SectionsError::Form`].
 
 use super::Global;
+use bstd::int::Int;
 
 /// The payload's first bytes (imported from `blaze_scope::scope_record::MAGIC`).
 pub(crate) const MAGIC: [u8; 4] = blaze_scope::scope_record::MAGIC;
@@ -206,8 +207,8 @@ pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Vec
     for (i, part) in parts.iter().enumerate() {
         let at = next_section(&payload);
         let slot = PLACES + 16 * i;
-        payload[slot..slot + 8].copy_from_slice(&(at as u64).to_le_bytes());
-        payload[slot + 8..slot + 16].copy_from_slice(&(part.len() as u64).to_le_bytes());
+        payload[slot..slot + 8].copy_from_slice(&(at.widen_to::<u64>()).to_le_bytes());
+        payload[slot + 8..slot + 16].copy_from_slice(&(part.len().widen_to::<u64>()).to_le_bytes());
         payload.resize(at, 0);
         payload.extend_from_slice(part);
     }
@@ -230,12 +231,12 @@ pub(crate) fn sections(payload: &[u8]) -> Result<Sections<'_>, SectionsError> {
     words.copy_from_slice(&head[8..12]);
     let unresolved = u32::from_le_bytes(words);
     let mut parts: [&[u8]; SECTIONS] = [&[]; SECTIONS];
-    let mut end = HEAD as u64;
+    let mut end = HEAD.widen_to::<u64>();
     for (i, section) in Section::ALL.into_iter().enumerate() {
         let at = word(head, PLACES + 16 * i);
         let len = word(head, PLACES + 16 * i + 8);
         let overflow = SectionsError::Short { section, end: u64::MAX, len: payload.len() };
-        let mask = (ALIGN - 1) as u64;
+        let mask = (ALIGN - 1).widen_to::<u64>();
         let want = end.checked_add(mask).ok_or(overflow)? & !mask;
         if at != want {
             return Err(SectionsError::Misplaced { section, at, want });
@@ -248,7 +249,7 @@ pub(crate) fn sections(payload: &[u8]) -> Result<Sections<'_>, SectionsError> {
         parts[i] = bytes;
         end = stop;
     }
-    if end != payload.len() as u64 {
+    if end != payload.len().widen_to::<u64>() {
         return Err(SectionsError::Trailing { end, len: payload.len() });
     }
     let [exports, inner, names, items, tests, expansions, links, cells] = parts;

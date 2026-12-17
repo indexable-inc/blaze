@@ -195,7 +195,7 @@ fn subject_said(f: &mut fmt::Formatter<'_>, subject: &Subject, named: &Named) ->
         }
         write!(f, "{d:#x}")?;
     }
-    match subject.count as usize > subject.shown().len() {
+    match bstd::int::idx(subject.count) > subject.shown().len() {
         true => write!(f, ", .. ({})", subject.count),
         false => Ok(()),
     }

@@ -41,6 +41,7 @@
 //! so its unit's losing the body moves those reads. Which units reach a file is the plan's (each
 //! row's NAME): a `mod` that moves a reach moves the reached file's plan.
 
+use bstd::int::idx;
 use core::fmt;
 
 use blaze_drive::cells::Cell;
@@ -959,7 +960,7 @@ impl Reach {
             let sorted = Self::sorted_found(found, g);
             let mut by_root: Scratch<'static, (Name, u8, u32)> = Scratch::with_capacity(ranked.len());
             for (rank, (_, one)) in ranked.iter().enumerate() {
-                by_root.push((one.root, one.test_atom as u8, u32::try_from(rank).map_err(|_| Unoutlined { file: one.root, root: one.root })?));
+                by_root.push((one.root, match one.test_atom { Tri::No => 0, Tri::Yes => 1, Tri::Unknown => 2 }, u32::try_from(rank).map_err(|_| Unoutlined { file: one.root, root: one.root })?));
             }
             by_root.sort_unstable();
             let mut files: Scratch<'static, (Name, u32)> = Scratch::new();
@@ -967,7 +968,7 @@ impl Reach {
             let cuts = PlanCuts::of(outlined, g);
             for group in crate::adjacent_runs(&by_root, |a, b| (a.0, a.1) == (b.0, b.1)) {
                 let Some(&(root, _, rank)) = group.first() else { break };
-                let unit = |rank: u32| ranked.get(rank as usize).map(|row| row.1).ok_or(Unoutlined { file: root, root });
+                let unit = |rank: u32| ranked.get(idx(rank)).map(|row| row.1).ok_or(Unoutlined { file: root, root });
                 let leader = unit(rank)?;
                 let test = leader.test_atom;
                 // One walk for the group while its units' found files are the same; else one each.
@@ -1119,7 +1120,7 @@ impl Reach {
                 first_difference(mine.map(|one| one.0), walked)
             }
             ReachFiles::Lazy(lazy) => {
-                let Some(kept) = lazy.member_at.get(rank as usize).and_then(|&at| lazy.members.member(at)) else {
+                let Some(kept) = lazy.member_at.get(idx(rank)).and_then(|&at| lazy.members.member(at)) else {
                     return Some(walked.first().copied().unwrap_or(unit));
                 };
                 with alloc = lazy.alloc {
@@ -1286,7 +1287,7 @@ impl Outside {
         let not_held = self.not_held(frame);
         let mut files: Vec<u32, &'f Frame> = Vec::new_in(frame);
         for file in crate::adjacent_runs(&by_file(outlined, frame), |a, b| a.0 == b.0) {
-            let outside = file.iter().all(|one| outlined.get(one.1 as usize).is_some_and(|row| not_held.binary_search(&row.name).is_ok()));
+            let outside = file.iter().all(|one| outlined.get(idx(one.1)).is_some_and(|row| not_held.binary_search(&row.name).is_ok()));
             if let Some(first) = file.first().filter(|_| outside) {
                 files.push(first.1);
             }
@@ -1329,7 +1330,7 @@ impl Outside {
             let mut all_outside = true;
             let mut held = false;
             for &(_, at) in file {
-                let name = outlined[at as usize].name;
+                let name = outlined[idx(at)].name;
                 let entered = entered_files.binary_search(&name).is_ok();
                 let outside = not_held.binary_search(&name).is_ok();
                 any |= entered;
@@ -1343,7 +1344,7 @@ impl Outside {
         decided.sort_unstable_by_key(|one| one.0);
         let parents = core::cell::OnceCell::new();
         for (at, emit) in decided.iter().copied() {
-            let name = note_name(&outlined[at as usize].path);
+            let name = note_name(&outlined[idx(at)].path);
             if emit {
                 let parents = parents.get_or_init(|| parent_paths(outlined, frame));
                 lines.note(name, crate::engine_lines::Class::Outside, std::format!("{}", FileWords { outlined, file: at, parents }).as_bytes());
@@ -1372,9 +1373,9 @@ impl Outside {
         use core::fmt::Write as _;
         let absent = self.bodies.iter().filter(|one| one.2 == OutsideIs::EntryAbsent).count();
         let mut files = self.files(outlined, frame);
-        files.sort_unstable_by_key(|at| outlined[*at as usize].name);
+        files.sort_unstable_by_key(|at| outlined[idx(*at)].name);
         // A file's bodies once: by its first outline (a file named twice has two).
-        let in_files = self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld && files.binary_search_by_key(&one.1, |at| outlined[*at as usize].name).is_ok()).count();
+        let in_files = self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld && files.binary_search_by_key(&one.1, |at| outlined[idx(*at)].name).is_ok()).count();
         writeln!(
             into,
             "bodies: {entered} rows entered; {absent} entries of outlines not in their unit's records (cfg or macro); {} file(s) no unit holds (cfg or macro) ({in_files} bodies); base rows {} checked, {} not; view rows {} checked, {} not; undecided at plan time: {}",
@@ -1386,7 +1387,7 @@ impl Outside {
             self.undecided,
         )?;
         for file in files.iter().take(8) {
-            let one = &outlined[*file as usize];
+            let one = &outlined[idx(*file)];
             let path = reported_path(core::slice::from_ref(one), one.name);
             writeln!(into, "bodies: no unit holds: {path}")?;
         }
@@ -1454,7 +1455,7 @@ struct FileWords<'o, 'h> {
 
 impl fmt::Display for FileWords<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(one) = self.outlined.get(self.file as usize) else { return f.write_str("missing file outline") };
+        let Some(one) = self.outlined.get(idx(self.file)) else { return f.write_str("missing file outline") };
         let path = one.path.as_slice();
         let count = bodies_of(self.outlined, self.file);
         let text = reported_path(core::slice::from_ref(one), one.name);

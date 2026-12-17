@@ -34,6 +34,7 @@ use blaze_lir::portable_pgo::{
 use blaze_own::fixed::FixedString;
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec};
+use blaze_run::guarded::GuardedVec;
 use blaze_text::Writes as _;
 use bstd::Cx;
 use bstd::fs::{Content, Durable, Fs, FsError, FsKind, HomeError, HomeWhy};
@@ -1017,9 +1018,9 @@ pub(crate) fn merge_bpg1_with_blzpgo<'a>(
     let verified = decode_blzpgo(blzpgo_bytes)
         .map_err(|e| PgoStoreError::Portable(portable_pgo_error_label(e)))?;
     let mut weights = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
-    let mut sites = Vec::new_in(alloc);
-    let mut indirects = Vec::new_in(alloc);
-    let mut identities = Vec::new_in(alloc);
+    let mut sites = GuardedVec::new_in(alloc);
+    let mut indirects = GuardedVec::new_in(alloc);
+    let mut identities = GuardedVec::new_in(alloc);
 
     if let Some(bpg1) = existing_bpg1 {
         let prev = PgoSiteTable::decode(bpg1, alloc).map_err(PgoStoreError::Decode)?;
@@ -1199,13 +1200,11 @@ mod tests {
     use blaze_core::sim::{Faults, Sim};
     use crate::store::plain_place::{Facts, config, open};
 
-    macro_rules! must_ok {
-        ($expr:expr, $msg:expr) => {
-            match $expr {
-                Ok(v) => v,
-                Err(_) => panic!("{}", $msg),
-            }
-        };
+    fn must_ok<T, E>(#[blaze::consumes] result: Result<T, E>, message: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(_) => panic!("{message}"),
+        }
     }
 
     #[test]
@@ -1216,7 +1215,7 @@ mod tests {
         let sim = Sim::new(45, Faults::default());
         let mut cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
         cfg.liveness = Liveness::Reached;
-        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+        let lent = must_ok(open(sim, cfg, alloc), "open store");
         let profiled = pgo_ptr_key(ContentId::of("pgo witness test", b"profiled"));
         let control = pgo_ptr_key(ContentId::of("pgo witness test", b"control"));
         let hot = CallContextKey {
@@ -1228,12 +1227,12 @@ mod tests {
         let also_hot = CallContextKey { type_arg_shape_digest: ContentId([5; 32]), ..hot };
         let counts = [([2; 32], 25)];
         let hot_symbols = [[2; 32]];
-        must_ok!(record_jit_pgo_observations(
+        must_ok(record_jit_pgo_observations(
             &lent, &profiled, &counts, &hot_symbols, &[(hot, 800), (cold, 1), (also_hot, 700)], alloc,
         ), "record context weights").expect("profile record");
-        must_ok!(record_jit_pgo_call_counts(&lent, &control, &counts, &hot_symbols, alloc), "record control").expect("control record");
-        let (_, profile) = must_ok!(load_pgo_record(&lent, &profiled), "load profile").expect("profile");
-        let (_, control_profile) = must_ok!(load_pgo_record(&lent, &control), "load control").expect("control profile");
+        must_ok(record_jit_pgo_call_counts(&lent, &control, &counts, &hot_symbols, alloc), "record control").expect("control record");
+        let (_, profile) = must_ok(load_pgo_record(&lent, &profiled), "load profile").expect("profile");
+        let (_, control_profile) = must_ok(load_pgo_record(&lent, &control), "load control").expect("control profile");
         assert_eq!(profile.flat, control_profile.flat);
 
         let planner = WitnessSpecializationPlanner::new(Some(&profile), 400, 1, alloc);
@@ -1261,7 +1260,7 @@ mod tests {
         let sim = Sim::new(44, Faults::default());
         let mut cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
         cfg.liveness = Liveness::Reached;
-        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+        let lent = must_ok(open(sim, cfg, alloc), "open store");
         let ptr = pgo_ptr_key(ContentId::of("pgo context test", b"program"));
         let key = CallContextKey {
             caller_body_digest: ContentId([1; 32]),
@@ -1269,24 +1268,24 @@ mod tests {
             type_arg_shape_digest: ContentId([3; 32]),
         };
         let other_caller = CallContextKey { caller_body_digest: ContentId([4; 32]), ..key };
-        let (_, record) = must_ok!(
+        let (_, record) = must_ok(
             record_jit_pgo_observations(&lent, &ptr, &[([2; 32], 25)], &[], &[(key, 800)], alloc),
             "persist observations"
         ).expect("record");
-        let (_, profile) = must_ok!(load_pgo_record(&lent, &ptr), "load profile").expect("present");
+        let (_, profile) = must_ok(load_pgo_record(&lent, &ptr), "load profile").expect("present");
         assert_eq!(profile.context_weight(key), 800);
         assert_eq!(profile.context_weight(other_caller), 0);
         let flat = PgoSiteTable::decode(profile.flat, alloc).expect("flat profile");
         assert_eq!(flat.body_weight(BodyId([2; 32])), 25);
 
-        let (_, next) = must_ok!(
+        let (_, next) = must_ok(
             record_jit_pgo_call_counts(&lent, &ptr, &[([2; 32], 1)], &[], alloc),
             "decay observations"
         ).expect("record");
         assert_ne!(record, next);
-        let (_, profile) = must_ok!(load_pgo_record(&lent, &ptr), "load decayed").expect("present");
+        let (_, profile) = must_ok(load_pgo_record(&lent, &ptr), "load decayed").expect("present");
         assert_eq!(profile.context_weight(key), 700);
-        let bytes = must_ok!(lent.get(&next), "read record").expect("present").bytes;
+        let bytes = must_ok(lent.get(&next), "read record").expect("present").bytes;
         assert!(verify_pgo_record(next, bytes, alloc).is_ok());
         assert!(PgoRecord::verify(record, bytes).is_err());
         assert!(PgoRecord::verify(next, &bytes[..bytes.len() - 1]).is_err());
@@ -1311,18 +1310,18 @@ mod tests {
         let sim = Sim::new(42, Faults::default());
         let mut cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
         cfg.liveness = Liveness::Reached;
-        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+        let lent = must_ok(open(sim, cfg, alloc), "open store");
 
         let shape = ContentId::of("pgo test shape", b"hello");
         let ptr = pgo_ptr_key(shape);
-        assert!(must_ok!(load_pgo(&lent, &ptr), "empty").is_none());
+        assert!(must_ok(load_pgo(&lent, &ptr), "empty").is_none());
 
         let sym_a = [0xAA; 32];
         let sym_b = [0xBB; 32];
-        let (p1, r1) = must_ok!(record_jit_pgo_call_counts(&lent, &ptr, &[(sym_a, 25)], &[], alloc), "write 1")
+        let (p1, r1) = must_ok(record_jit_pgo_call_counts(&lent, &ptr, &[(sym_a, 25)], &[], alloc), "write 1")
             .expect("some");
         assert_eq!(p1, ptr);
-        let (loaded_r1, bytes1) = must_ok!(load_pgo(&lent, &ptr), "load 1").expect("present");
+        let (loaded_r1, bytes1) = must_ok(load_pgo(&lent, &ptr), "load 1").expect("present");
         assert_eq!(loaded_r1, r1);
         let t1 = PgoSiteTable::decode(bytes1, alloc).expect("decode 1");
         assert_eq!(t1.body_weight(BodyId(sym_a)), 25);
@@ -1330,16 +1329,16 @@ mod tests {
 
         // Second run executes sym_a (25 calls) and sym_b (10 calls):
         // sym_a decays (25 * 7 / 8 = 21) + 25 = 46, sym_b = 10.
-        let (_, r2) = must_ok!(record_jit_pgo_call_counts(&lent, &ptr, &[(sym_a, 25), (sym_b, 10)], &[], alloc), "write 2")
+        let (_, r2) = must_ok(record_jit_pgo_call_counts(&lent, &ptr, &[(sym_a, 25), (sym_b, 10)], &[], alloc), "write 2")
             .expect("some");
         assert_ne!(r2, r1);
-        let (_, bytes2) = must_ok!(load_pgo(&lent, &ptr), "load 2").expect("present");
+        let (_, bytes2) = must_ok(load_pgo(&lent, &ptr), "load 2").expect("present");
         let t2 = PgoSiteTable::decode(bytes2, alloc).expect("decode 2");
         assert!(t2.body_weight(BodyId(sym_a)) > t2.body_weight(BodyId(sym_b)));
         assert_eq!(t2.body_weight(BodyId(sym_b)), 10);
 
         // Zero-call symbols are never recorded.
-        let zero_only = must_ok!(record_jit_pgo_call_counts(&lent, &ptr, &[(sym_b, 0)], &[], alloc), "zero");
+        let zero_only = must_ok(record_jit_pgo_call_counts(&lent, &ptr, &[(sym_b, 0)], &[], alloc), "zero");
         assert!(zero_only.is_none());
 
         // Corrupt BPG1 bytes must be refused cleanly (Rule 3).
@@ -1366,7 +1365,7 @@ mod tests {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+        let lent = must_ok(open(sim, cfg, alloc), "open store");
 
         let shape = ContentId::of("pgo weighted shape", b"weighted");
         let ptr = pgo_ptr_key(shape);
@@ -1375,7 +1374,7 @@ mod tests {
         let hot_sym = [0x22; 32];
 
         // Real call counts rank hotter cold functions strictly above colder ones, and hot_sym >= 400.
-        let (_, rec1) = must_ok!(
+        let (_, rec1) = must_ok(
             record_jit_pgo_call_counts(
                 &lent,
                 &ptr,
@@ -1386,7 +1385,7 @@ mod tests {
             "write weighted"
         )
         .expect("some");
-        let (loaded_rec, bytes1) = must_ok!(load_pgo(&lent, &ptr), "load").expect("present");
+        let (loaded_rec, bytes1) = must_ok(load_pgo(&lent, &ptr), "load").expect("present");
         assert_eq!(loaded_rec, rec1);
 
         let weights = hot_symbols_in(bytes1, alloc).expect("hot_symbols_in");
@@ -1399,8 +1398,8 @@ mod tests {
 
         // Second run executes cold_high (40 calls) only: hot_sym decays 1000 * 7 / 8 = 875 (still >= 400),
         // cold_high decays 40 * 7 / 8 + 40 = 75.
-        let _ = must_ok!(record_jit_pgo_call_counts(&lent, &ptr, &[(cold_high, 40)], &[], alloc), "write 2");
-        let (_, bytes2) = must_ok!(load_pgo(&lent, &ptr), "load 2").expect("present");
+        let _ = must_ok(record_jit_pgo_call_counts(&lent, &ptr, &[(cold_high, 40)], &[], alloc), "write 2");
+        let (_, bytes2) = must_ok(load_pgo(&lent, &ptr), "load 2").expect("present");
         let weights2 = hot_symbols_in(bytes2, alloc).expect("hot_symbols_in 2");
         assert_eq!(weights2.get(&hot_sym).copied(), Some(875));
         assert_eq!(weights2.get(&cold_high).copied(), Some(75));
@@ -1567,7 +1566,7 @@ mod tests {
             assert_eq!(projected.as_slice(), &[(sym_a, 4500), (sym_b, 600)]);
 
             // Merging `.blzpgo` into `BPG1` makes weights directly consumable by JIT + AOT.
-            let bpg1 = must_ok!(
+            let bpg1 = must_ok(
                 merge_bpg1_with_blzpgo(None, merged1, SourceBucketWeights::DEFAULT, alloc),
                 "merge into bpg1"
             );
@@ -1598,11 +1597,11 @@ mod tests {
             alloc,
         );
         cfg.liveness = Liveness::Reached;
-        let lent = must_ok!(open(sim, cfg, alloc), "open store");
+        let lent = must_ok(open(sim, cfg, alloc), "open store");
 
         let shape = ContentId::of("bpg2 test shape", b"branch-entropy");
         let ptr = bpg2_ptr_key(shape);
-        assert!(must_ok!(load_bpg2(&lent, &ptr, alloc), "empty bpg2").is_none());
+        assert!(must_ok(load_bpg2(&lent, &ptr, alloc), "empty bpg2").is_none());
 
         let body_a = [0xA1; 32];
         let br1 = [BranchEntropyEntry {
@@ -1620,17 +1619,17 @@ mod tests {
             total: 1000,
         }];
 
-        let (p1, r1) = must_ok!(save_bpg2(&lent, &ptr, &br1, &val1, alloc), "save bpg2 1")
+        let (p1, r1) = must_ok(save_bpg2(&lent, &ptr, &br1, &val1, alloc), "save bpg2 1")
             .expect("some");
         assert_eq!(p1, ptr);
 
         let (loaded_r1, bytes1_ref) =
-            must_ok!(load_bpg2(&lent, &ptr, alloc), "load bpg2 1").expect("present");
+            must_ok(load_bpg2(&lent, &ptr, alloc), "load bpg2 1").expect("present");
         assert_eq!(loaded_r1, r1);
         let mut bytes1 = Vec::with_capacity_in(bytes1_ref.len(), alloc);
         bytes1.extend_from_slice(bytes1_ref);
         let (_, prof1) =
-            must_ok!(load_bpg2_profile(&lent, &ptr, alloc), "load bpg2 profile 1").expect("some");
+            must_ok(load_bpg2_profile(&lent, &ptr, alloc), "load bpg2 profile 1").expect("some");
         let entry1 = prof1.branch_policy(body_a, 5).expect("branch entry");
         assert_eq!(entry1.taken, 400);
         assert!(entry1.should_if_convert(blaze_bpg2::DEFAULT_IF_CONVERT_PERMILLE));
@@ -1644,11 +1643,11 @@ mod tests {
             not_taken: 100,
             mispredicts: 10,
         }];
-        let (_, r2) = must_ok!(save_bpg2(&lent, &ptr, &br2, &[], alloc), "save bpg2 2")
+        let (_, r2) = must_ok(save_bpg2(&lent, &ptr, &br2, &[], alloc), "save bpg2 2")
             .expect("some");
         assert_ne!(r2, r1);
         let (_, prof2) =
-            must_ok!(load_bpg2_profile(&lent, &ptr, alloc), "load bpg2 profile 2").expect("some");
+            must_ok(load_bpg2_profile(&lent, &ptr, alloc), "load bpg2 profile 2").expect("some");
         assert_eq!(prof2.branch_policy(body_a, 5).map(|e| e.taken), Some(450));
 
         // Corrupt BPG2 bytes (bad magic, bad version, truncated, flipped BLAKE3) fail loudly.
@@ -1683,16 +1682,16 @@ mod tests {
         // Corrupt BPG2 persisted directly in CAS MUST be refused loudly on load_bpg2 (Rule 3).
         let corrupt_key = CasKey(ContentId::of(BPG2_REC_DOMAIN, bad_digest.as_slice()));
         let tag = ReservedTag::Drive.tag();
-        must_ok!(lent.put(&corrupt_key, Namespace::LOCAL, tag, bad_digest.as_slice()), "put corrupt");
-        must_ok!(lent.point(tag, &ptr, &corrupt_key), "point corrupt");
+        must_ok(lent.put(&corrupt_key, Namespace::LOCAL, tag, bad_digest.as_slice()), "put corrupt");
+        must_ok(lent.point(tag, &ptr, &corrupt_key), "point corrupt");
         match load_bpg2(&lent, &ptr, alloc) {
             Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest)) => {}
             Err(error) => panic!("loading corrupt BPG2 returned {error}"),
             Ok(_) => panic!("corrupt BPG2 was accepted from CAS"),
         }
         let wrong_key = CasKey(ContentId::of("other bpg2 record", bytes1.as_slice()));
-        must_ok!(lent.put(&wrong_key, Namespace::LOCAL, tag, bytes1.as_slice()), "put misaddressed");
-        must_ok!(lent.point(tag, &ptr, &wrong_key), "point misaddressed");
+        must_ok(lent.put(&wrong_key, Namespace::LOCAL, tag, bytes1.as_slice()), "put misaddressed");
+        must_ok(lent.point(tag, &ptr, &wrong_key), "point misaddressed");
         assert!(matches!(load_bpg2(&lent, &ptr, alloc), Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))));
         assert!(matches!(load_bpg2_profile(&lent, &ptr, alloc), Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))));
     }
@@ -1755,7 +1754,7 @@ mod tests {
 
             // Merging `.blzpgo` into `BPG1` preserves BodyIdentity so `resolve_bpg1_with_stale`
             // also hits StaleShapeExact after a 1-line edit!
-            let bpg1 = must_ok!(
+            let bpg1 = must_ok(
                 merge_bpg1_with_blzpgo(
                     None,
                     blzpgo_bytes.as_slice(),

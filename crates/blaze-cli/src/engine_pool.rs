@@ -36,6 +36,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use blaze_engine::{Buffer, Pool, Stage, Task};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{SharedAlloc, Vec};
+use bstd::int::Int as _;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::mem::{Frame, TASK_FRAME};
@@ -480,7 +481,7 @@ impl<'a, S: Schedule> Pool<'a> for Workers<'_, S> {
                     let mut stopped = false;
                     for task in &tasks[range] {
                         // Not run once a stop is asked: the driver stops before the merge.
-                        let Some(running) = board.start(Stage::Outlines, || Label::debug(&task.planned.name), cx.frame().used() as u64, board.now(&clock)) else {
+                        let Some(running) = board.start(Stage::Outlines, || Label::debug(&task.planned.name), cx.frame().used().widen_to::<u64>(), board.now(&clock)) else {
                             stopped = true;
                             break;
                         };
@@ -519,7 +520,14 @@ impl<'a, S: Schedule> Pool<'a> for Workers<'_, S> {
         // Each chunk's piece, and each task's time and use where it ran.
         let mut pieces = Vec::new_in(frame);
         pieces.resize(claims.chunks(), Piece::UNCLAIMED);
-        let mut phase = PhaseBalance { tasks: tasks.len() as u64, chunks: claims.chunks() as u64, workers: claimers.min(workers) as u64, wall_ns: wall, first_out_ns: wall, ..PhaseBalance::default() };
+        let mut phase = PhaseBalance {
+            tasks: tasks.len().widen_to::<u64>(),
+            chunks: claims.chunks().widen_to::<u64>(),
+            workers: claimers.min(workers).widen_to::<u64>(),
+            wall_ns: wall,
+            first_out_ns: wall,
+            ..PhaseBalance::default()
+        };
         for (claimer, log) in self.logs.iter().enumerate().take(claimers) {
             let mut at = 0;
             for &(chunk, piece) in log.pieces.iter() {

@@ -840,7 +840,9 @@ fn pre_adopt_crates_parallel<'f>(
         .map_err(|_| CliError::Text { what: "a scratch frame for parallel crate adoption could not be reserved" })?;
 
     // Open cargo's `registry/cache` crates.io folder list once on the coordinator (read-only).
-    let mut cache_folders: Vec<Path, &Frame> = Vec::new_in(&scratch);
+    let erased = blaze_own::Erased::new(&scratch);
+    let alloc = erased.handle();
+    let mut cache_folders = with alloc = alloc { crate::guarded::Scratch::new() };
     let cargo_registry = if let Some(home) = env.cargo_home {
         let reg_path = Path::new("registry")?;
         if let Ok(reg) = env.fs.home(&span, home, &reg_path) {
@@ -849,7 +851,7 @@ fn pre_adopt_crates_parallel<'f>(
             if let Ok(Some(entries)) = reg.entries(&span, &cache_path) {
                 for (name, _) in entries.iter().filter(|(name, _)| blaze_fetch::local::crates_io_folder(name)) {
                     if let Ok(sub) = Path::new(name) {
-                        cache_folders.push(cache_path.join(&sub));
+                        with alloc = alloc { cache_folders.push(cache_path.join(&sub)); }
                     }
                 }
             }
@@ -873,7 +875,7 @@ fn pre_adopt_crates_parallel<'f>(
         target: Option<CrateTarget<'a>>,
         result: PreAdopt,
     }
-    let mut jobs: Vec<Job<'_>, &Frame> = Vec::with_capacity_in(pending.len(), &scratch);
+    let mut jobs = with alloc = alloc { crate::guarded::Scratch::with_capacity(pending.len()) };
     for &fetch in pending.iter() {
         let target = lockfile.unit(fetch)
             .and_then(|unit| match unit {
@@ -887,7 +889,7 @@ fn pre_adopt_crates_parallel<'f>(
                 }),
                 blaze_fetch::plan::Unit::Git { .. } => None,
             });
-        jobs.push(Job { target, result: PreAdopt::Fallback });
+        with alloc = alloc { jobs.push(Job { target, result: PreAdopt::Fallback }); }
     }
     let cargo_ref = cargo_registry.as_ref();
     let folders_slice = cache_folders.as_slice();
@@ -1044,7 +1046,11 @@ pub(crate) fn discover<'f>(
         // A fetch is accepted at most once, across both successes and failures in all waves.
         let mut requested = blaze_hash::HashSet::new_in(alloc);
         let mut level = 0u32;
-        let mut git_dirs: Vec<(blaze_manifest::lock::LockId, &'f str), &'f Frame> = Vec::new_in(frame);
+        let erased_frame = blaze_own::Erased::new(frame);
+        let frame_alloc = erased_frame.handle();
+        let mut git_dirs: crate::guarded::Scratch<'_, (blaze_manifest::lock::LockId, &'f str)> = with alloc = frame_alloc {
+            crate::guarded::Scratch::new()
+        };
         // Stateful multi-wave discovery in one bump scratch frame: `plan::plan(lock)`, every
         // crate's manifest layout, and every git workspace layout (`reth`) run once instead of
         // once per dependency level, with zero global heap churn for transient parse/layout data.
@@ -1100,8 +1106,9 @@ pub(crate) fn discover<'f>(
                             Standing(ContentId),
                             NeedFetch(UnitsCause),
                         }
-                        let mut states: Vec<(Name, Key, WantState), &Frame> = Vec::with_capacity_in(wants.len(), frame);
-                        let mut pending_fetches: Vec<Name, &Frame> = Vec::new_in(frame);
+                        let (mut states, mut pending_fetches) = with alloc = frame_alloc {
+                            (crate::guarded::Scratch::with_capacity(wants.len()), crate::guarded::Scratch::new())
+                        };
                         for want in wants.iter() {
                             let fetch = want.name;
                             if fetch.kind != Kind::Fetch || !requested.insert(fetch) {
@@ -1116,11 +1123,11 @@ pub(crate) fn discover<'f>(
                                 None => Err(UnitsCause::NoAnswer),
                             };
                             match stands {
-                                Ok(out) => states.push((fetch, fetch_key, WantState::Standing(out))),
-                                Err(why) => {
+                                Ok(out) => with alloc = frame_alloc { states.push((fetch, fetch_key, WantState::Standing(out))); },
+                                Err(why) => with alloc = frame_alloc {
                                     pending_fetches.push(fetch);
                                     states.push((fetch, fetch_key, WantState::NeedFetch(why)));
-                                }
+                                },
                             }
                         }
                         let pre_adopted = pre_adopt_crates_parallel(&cx, lockfile, &pending_fetches, env, workers, frame)?;
@@ -1188,7 +1195,7 @@ pub(crate) fn discover<'f>(
                         board.phase_ended(fetch_mark, u64::try_from(wants.len()).unwrap_or(u64::MAX), board.now(&env.clock));
                     };
                     for (id, dir) in session.located_git_dirs() {
-                        git_dirs.push((id, frame.alloc_str(dir)));
+                        with alloc = frame_alloc { git_dirs.push((id, frame.alloc_str(dir))); }
                     }
                     made
                 }

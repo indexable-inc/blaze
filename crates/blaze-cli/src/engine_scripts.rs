@@ -23,6 +23,7 @@ use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, StoredPages as _, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
 use blaze_own::{Arena, BTreeMap, FrameSoa, SharedAlloc, Vec};
+use bstd::int::Int as _;
 use blaze_proc_macro::patches::{build_scripts, is_registered_build_script};
 use blaze_text::PutDisplay as _;
 use blaze_unit_graph::UnitId;
@@ -2360,7 +2361,7 @@ impl<'f> ScriptsStage<'f> {
                 ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap, reservation, clock)) {
                     Ok(result) => result?,
                     Err(work::Panicked) => {
-                        let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
+                        let why = Why::Panicked { used: cx.frame().committed().widen_to::<u64>(), limit: crate::scripts::SCRIPT_FRAME.widen_to::<u64>() };
                         WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
                     }
                 },
@@ -3408,7 +3409,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         };
         self.script_reads.clear();
         while engine.next_phase_in(Stage::Scripts, &mut |name, pending| scripts.producers_ready(name, pending, &mut self.script_reads))?.is_some() {
-            let mark = handles.board.phase_began(Stage::Scripts, engine.tasks().len() as u64, handles.board.now(&handles.env.clock));
+            let mark = handles.board.phase_began(Stage::Scripts, engine.tasks().len().widen_to::<u64>(), handles.board.now(&handles.env.clock));
             scripts.submit(names, engine.tasks(), &mut self.scripts)?;
             handles.board.phase_ended(mark, 0, handles.board.now(&handles.env.clock));
             self.script_reads.clear();
@@ -3482,7 +3483,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 }
                 continue;
             }
-            let mark = handles.board.phase_began(Stage::Names, engine.tasks().len() as u64, handles.board.now(&handles.env.clock));
+            let mark = handles.board.phase_began(Stage::Names, engine.tasks().len().widen_to::<u64>(), handles.board.now(&handles.env.clock));
             let view = engine.view();
             self.names_readiness.settle_admitted(engine.tasks(), names);
             for &task in engine.tasks() {

@@ -17,12 +17,14 @@
 //! [`probe_slot`], [`opened`]); each read or probe becomes a row ([`Rows`]). Stamps come from a [`Stamps`]
 //! strategy (rule 78): [`FromMeta`] in the binary, the simulation's own in the test.
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::{WireError, WireWhy};
 use blaze_ids::ContentId;
 use blaze_own::{BTreeMap, FrameTexts, Vec};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, FsKind, Meta, ReadWrite};
+use bstd::int::idx;
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
@@ -538,6 +540,23 @@ pub(crate) fn record_dep_probes(rows: &mut Rows<'_>, id: ContentId) {
 }
 
 impl LeafKind {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Slot => 0,
+            Self::Manifest => 1,
+            Self::Listing => 2,
+            Self::HomeListing => 3,
+            Self::MacroFiles => 4,
+            Self::MacroFile => 5,
+            Self::MacroFolder => 6,
+            Self::ScriptFile => 7,
+            Self::ScriptListing => 8,
+            Self::ScriptStat => 9,
+            Self::ScriptGit => 10,
+            Self::DepProbes => 11,
+        }
+    }
+
     /// Exactly the observations served by SourceTree::follow_leaf. Native scripts
     /// read a separately projected, writable directory, even on GitHub runs.
     pub(crate) fn in_snapshot(self, path: &str) -> bool {
@@ -691,15 +710,15 @@ impl<'f> Rows<'f> {
 /// The units' source: every manifest and listing row (path, where found, id), in path order.
 /// What the layout read: equal sources, equal layouts.
 pub fn units_source<'r>(rows: impl Iterator<Item = (&'r str, &'r Leaf)>, frame: &Frame) -> ContentId {
-    let mut sorted: Vec<(&str, &Leaf), &Frame> = Vec::new_in(frame);
+    let mut sorted = GuardedVec::new_in(frame.arena().alloc());
     // A build script's read is a cell its script reads, and a post-graph macro closure row is
     // tracked per `MacroModule` task: neither enters the layout's source.
-    sorted.extend(rows.filter(|(_, leaf)| leaf.kind != LeafKind::Slot && !leaf.kind.by_script() && !leaf.post_graph_macro()));
+    sorted.extend_from_iter(rows.filter(|(_, leaf)| leaf.kind != LeafKind::Slot && !leaf.kind.by_script() && !leaf.post_graph_macro()));
     sorted.sort_unstable_by(|a, b| (a.1.kind, a.0).cmp(&(b.1.kind, b.0)));
     let mut h = blaze_ids::Hasher::new(UNITS_SOURCE_DOMAIN);
     for (path, leaf) in sorted.iter() {
         let (flags, id) = leaf.state();
-        h.update(&[leaf.kind as u8, flags]).part(path.as_bytes()).update(&id.0);
+        h.update(&[leaf.kind.tag(), flags]).part(path.as_bytes()).update(&id.0);
     }
     h.finish()
 }
@@ -1517,8 +1536,8 @@ pub struct LookCounts {
 /// module slot: 0 = `x.rs`, 1 = `x/mod.rs`, 2 = `x.bl`, 3 = `x/mod.bl`), [`NO_LOOK`] where none
 /// was asked.
 struct Looked<'f> {
-    at: Vec<[u32; 4], &'f Frame>,
-    looks: Vec<bstd::fs::Look, &'f Frame>,
+    at: GuardedVec<'f, [u32; 4]>,
+    looks: GuardedVec<'f, bstd::fs::Look>,
     counts: LookCounts,
 }
 
@@ -1551,7 +1570,8 @@ fn parent_dir(path: &str) -> &str {
 
 impl<'f> Looked<'f> {
     fn none(frame: &'f Frame) -> Looked<'f> {
-        Looked { at: Vec::new_in(frame), looks: Vec::new_in(frame), counts: LookCounts::default() }
+        let alloc = frame.arena().alloc();
+        Looked { at: GuardedVec::new_in(alloc), looks: GuardedVec::new_in(alloc), counts: LookCounts::default() }
     }
 
     /// Every path of the rows to be looked at (`asked(i)`), sorted and each once, in batches
@@ -1567,9 +1587,10 @@ impl<'f> Looked<'f> {
         frame: &'f Frame,
     ) -> Result<Looked<'f>, CliError> {
         let cx = cx.span("sweep: the rows' paths looked at in one batch a folder (bstd facts_of)");
-        let mut at = Vec::with_capacity_in(last.len(), frame);
+        let alloc = frame.arena().alloc();
+        let mut at = GuardedVec::with_capacity_in(last.len(), alloc);
         // (path, row, which): 0 = slot (`x.rs`), 1 = `x/mod.rs`, 2 = `x.bl`, 3 = `x/mod.bl`.
-        let mut wanted: Vec<(&str, u32, u8), &Frame> = Vec::new_in(frame);
+        let mut wanted: GuardedVec<'_, (&str, u32, u8)> = GuardedVec::new_in(alloc);
         for i in 0..last.len() {
             at.push([NO_LOOK; 4]);
             if !asked(i) {
@@ -1618,7 +1639,7 @@ impl<'f> Looked<'f> {
             }
         }
         wanted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut paths: Vec<Path, &Frame> = Vec::new_in(frame);
+        let mut paths = GuardedVec::new_in(alloc);
         for (text, row, which) in wanted.iter() {
             if paths.last().map_or(true, |last: &Path| last.as_str() != *text) {
                 paths.push(Path::new(text)?);
@@ -1627,7 +1648,7 @@ impl<'f> Looked<'f> {
             if index == NO_LOOK {
                 return Err(CliError::Text { what: "sweep path index collides with the missing look marker" });
             }
-            *at.get_mut(*row as usize).and_then(|slots| slots.get_mut(usize::from(*which)))
+            *at.get_mut(idx(*row)).and_then(|slots| slots.get_mut(usize::from(*which)))
                 .ok_or(CliError::Text { what: "invalid sweep row or path variant" })? = index;
         }
         let mut counts = LookCounts { asked: u32::try_from(paths.len()).unwrap_or(u32::MAX), ..LookCounts::default() };
@@ -1636,17 +1657,17 @@ impl<'f> Looked<'f> {
         }) {
             // Shard by parent directory so every directory's entries stay together for dcache
             // locality and bulk stat batching while independent directories stat concurrently.
-            let mut dir_order: Vec<u32, &Frame> = Vec::with_capacity_in(paths.len(), frame);
+            let mut dir_order = GuardedVec::with_capacity_in(paths.len(), alloc);
             for idx in 0..paths.len() {
                 dir_order.push(u32::try_from(idx).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?);
             }
-            let directory = |idx: u32| paths.get(idx as usize).map(|path| parent_dir(path.as_str()));
+            let directory = |index: u32| paths.get(idx(index)).map(|path| parent_dir(path.as_str()));
             dir_order.sort_unstable_by_key(|&idx| (directory(idx), idx));
             let worker_count = usize::try_from(workers.get()).map_err(|_| CliError::Text { what: "sweep worker count exceeds address space" })?;
             let shards = worker_count.saturating_mul(2);
             let target_shard = (paths.len() / shards + usize::from(paths.len() % shards != 0))
                 .clamp(32, blaze_core::STAMP_MOST);
-            let mut bounds: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
+            let mut bounds = GuardedVec::new_in(alloc);
             let mut shard_start = 0usize;
             let mut cursor = 0usize;
             while let Some(&idx) = dir_order.get(cursor) {
@@ -1687,9 +1708,9 @@ impl<'f> Looked<'f> {
                     listed: u32,
                     stamped: u32,
                 }
-                let mut flat_looks: Vec<Option<bstd::fs::Look>, &Frame> = Vec::with_capacity_in(paths.len(), frame);
+                let mut flat_looks = GuardedVec::with_capacity_in(paths.len(), alloc);
                 flat_looks.resize(paths.len(), None);
-                let mut shards: Vec<DirShard<'_>, &Frame> = Vec::with_capacity_in(bounds.len(), frame);
+                let mut shards = GuardedVec::with_capacity_in(bounds.len(), alloc);
                 let mut rest = flat_looks.as_mut_slice();
                 for &(start, end) in bounds.iter() {
                     let indices = dir_order.get(start..end).ok_or(CliError::Text { what: "invalid sweep shard bounds" })?;
@@ -1712,9 +1733,9 @@ impl<'f> Looked<'f> {
                     |wcx, _base, slice| {
                         let wframe = wcx.frame();
                         for shard in slice.iter_mut() {
-                            let mut batch: Vec<Path, &Frame> = Vec::with_capacity_in(shard.indices.len(), wframe);
+                            let mut batch = GuardedVec::with_capacity_in(shard.indices.len(), wframe.arena().alloc());
                             for &orig in shard.indices.iter() {
-                                batch.push(paths_slice.get(orig as usize).ok_or(ShardFactsError::PathIndex)?.clone());
+                                batch.push(paths_slice.get(idx(orig)).ok_or(ShardFactsError::PathIndex)?.clone());
                             }
                             let facts = root.facts_of(wcx, &batch, wframe).map_err(ShardFactsError::Facts)?;
                             shard.listed = facts.listed();
@@ -1745,22 +1766,23 @@ impl<'f> Looked<'f> {
                     ino: 0,
                     dev: 0,
                 };
-                let mut looks: Vec<bstd::fs::Look, &'f Frame> = Vec::with_capacity_in(paths.len(), frame);
+                drop(shards);
+                let mut looks = GuardedVec::with_capacity_in(paths.len(), alloc);
                 looks.resize(paths.len(), gone);
                 for (&orig, slot) in dir_order.iter().zip(flat_looks.iter()) {
-                    *looks.get_mut(orig as usize).ok_or(CliError::Text { what: "invalid sweep look index" })? =
+                    *looks.get_mut(idx(orig)).ok_or(CliError::Text { what: "invalid sweep look index" })? =
                         (*slot).ok_or(CliError::Text { what: "sweep shard omitted a look" })?;
                 }
                 return Ok(Looked { at, looks, counts });
             }
         }
-        let mut looks = Vec::with_capacity_in(paths.len(), frame);
+        let mut looks = GuardedVec::with_capacity_in(paths.len(), alloc);
         for batch in paths.chunks(blaze_core::STAMP_MOST) {
             let facts = root.facts_of(&cx, batch, frame).map_err(facts_error)?;
             counts.batches = counts.batches.saturating_add(1);
             counts.listed = counts.listed.saturating_add(facts.listed());
             counts.stamped = counts.stamped.saturating_add(facts.stamped());
-            looks.extend(facts.iter());
+            looks.extend_from_iter(facts.iter());
         }
         Ok(Looked { at, looks, counts })
     }
@@ -1768,7 +1790,7 @@ impl<'f> Looked<'f> {
     /// Row `i`'s look of its path (`which` 0) or of a module slot's `x/mod.rs` (1).
     fn look(&self, i: usize, which: usize) -> Option<&bstd::fs::Look> {
         let index = *self.at.get(i)?.get(which)?;
-        (index != NO_LOOK).then(|| self.looks.get(index as usize)).flatten()
+        (index != NO_LOOK).then(|| self.looks.get(idx(index))).flatten()
     }
 
     /// Settled [`Stamp`] extracted directly from row `i`'s batched `Look` (zero extra stat
@@ -2015,7 +2037,7 @@ impl<S: Stamps> Follow<S> {
         };
         // The `MacroFiles` rows, decided after the loop: their files' and folders' rows come
         // after them in the table's (kind, path) order.
-        let mut crates: Vec<usize, &Frame> = Vec::new_in(frame);
+        let mut crates = GuardedVec::new_in(frame.arena().alloc());
         if marked.map_or(false, |marks| marks.len() != last.len()) {
             return Err(CliError::Text { what: "sweep journal marks do not match the leaf table length" });
         }
@@ -2254,14 +2276,16 @@ impl<S: Stamps> Follow<S> {
         // The singleton check is linear. With multiple (possibly nested)
         // crates, index changed paths once instead of rescanning every row
         // for each crate. The table orders folders by path within their kind.
-        let mut changed = Vec::new_in(frame);
-        let mut folders = Vec::new_in(frame);
-        if crates.len() > 1 {
-            let macro_rows = now.rows.iter()
+        let macro_rows = if crates.len() > 1 {
+            now.rows.iter()
                 .filter(|leaf| matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile))
-                .count();
-            changed.reserve(macro_rows);
-            folders.reserve(macro_rows);
+                .count()
+        } else {
+            0
+        };
+        let mut changed = GuardedVec::with_capacity_in(macro_rows, frame.arena().alloc());
+        let mut folders = GuardedVec::with_capacity_in(macro_rows, frame.arena().alloc());
+        if macro_rows != 0 {
             for (i, leaf) in now.rows.iter().enumerate() {
                 if leaf.kind == LeafKind::MacroFolder {
                     folders.push(last.path(i));
@@ -2397,16 +2421,17 @@ impl<'f> Leaves<'f> {
             return Err(refuse(bytes.len(), WireWhy::Short));
         }
         let read = |at| word(bytes, at).ok_or_else(|| refuse(at, WireWhy::Short));
-        let (rows, name_bytes) = (read(4)?, read(8)? as usize);
+        let (rows, name_bytes) = (read(4)?, idx(read(8)?));
+        let count = idx(rows);
         let names = HEADER;
         // Bound both columns before multiplying or adding untrusted counts,
         // including on 32-bit readers.
-        if name_bytes > bytes.len() - names || rows as usize > (bytes.len() - names - name_bytes) / (4 + ROW) {
+        if name_bytes > bytes.len() - names || count > (bytes.len() - names - name_bytes) / (4 + ROW) {
             return Err(refuse(bytes.len(), WireWhy::Short));
         }
         let ends = names + name_bytes;
-        let row_at = ends + 4 * rows as usize;
-        let end = row_at + ROW * rows as usize;
+        let row_at = ends + 4 * count;
+        let end = row_at + ROW * count;
         // A missing or torn optional proof is a full follow. The rows
         // themselves must still be present and well formed.
         let trailer = match read(12)? {
@@ -2422,9 +2447,9 @@ impl<'f> Leaves<'f> {
         let leaves = Leaves { bytes, rows, names: text, ends, row_at };
         let mut start = 0;
         let mut previous = None;
-        for k in 0..rows as usize {
+        for k in 0..count {
             let raw_end = read(ends + 4 * k)?;
-            let end = raw_end as usize;
+            let end = idx(raw_end);
             if end < start || end > name_bytes {
                 return Err(refuse(ends + 4 * k, WireWhy::Count(raw_end)));
             }
@@ -2434,7 +2459,7 @@ impl<'f> Leaves<'f> {
             let Some(&[tag, flags, pad0, pad1, ..]) = bytes.get(at..) else {
                 return Err(refuse(at, WireWhy::Short));
             };
-            if tag > LeafKind::DepProbes as u8 {
+            if tag > LeafKind::DepProbes.tag() {
                 return Err(refuse(at, WireWhy::Tag(tag)));
             }
             // All eight bits are in use across the table, but never on one
@@ -2465,7 +2490,7 @@ impl<'f> Leaves<'f> {
     }
 
     pub fn len(&self) -> usize {
-        self.rows as usize
+        idx(self.rows)
     }
 
     pub(crate) fn has_snapshot(&self) -> bool {
@@ -2486,7 +2511,7 @@ impl<'f> Leaves<'f> {
         if k >= self.len() {
             return "";
         }
-        let end = |i| word(self.bytes, self.ends + 4 * i).map(|offset| offset as usize);
+        let end = |i| word(self.bytes, self.ends + 4 * i).map(idx);
         let start = k.checked_sub(1).and_then(end).unwrap_or(0);
         end(k).and_then(|stop| self.names.get(start..stop)).unwrap_or_default()
     }
@@ -2523,8 +2548,8 @@ impl<'f> Leaves<'f> {
     pub fn bytes_in<'g>(rows: &Rows<'_>, frame: &'g Frame) -> Result<Vec<u8, &'g Frame>, CliError> {
         let too_big = |_| CliError::Text { what: "a leaf table past 4 GiB" };
         u32::try_from(rows.rows.len()).map_err(too_big)?;
-        let mut order: Vec<&Leaf, &Frame> = Vec::with_capacity_in(rows.rows.len(), frame);
-        order.extend(rows.rows.iter().rev());
+        let mut order = GuardedVec::with_capacity_in(rows.rows.len(), frame.arena().alloc());
+        order.extend_from_iter(rows.rows.iter().rev());
         // Stable, from the last pushed: the dedup below keeps a path's newest row.
         order.sort_by(|a, b| {
             (a.kind, rows.path(a)).cmp(&(b.kind, rows.path(b)))
@@ -2577,7 +2602,7 @@ impl<'f> Leaves<'f> {
             bytes.extend_from_slice(&end.to_le_bytes());
         }
         for &leaf in order.iter() {
-            bytes.extend_from_slice(&[leaf.kind as u8, leaf.flags, 0, 0]);
+            bytes.extend_from_slice(&[leaf.kind.tag(), leaf.flags, 0, 0]);
             leaf.stamp.unwrap_or(Stamp { len: 0, mtime_ns: 0, ctime_ns: 0, ino: 0, dev: 0 }).put(&mut bytes);
             bytes.extend_from_slice(&leaf.id.0);
         }

@@ -377,9 +377,10 @@ impl<'n, 'm> Names<'n, 'm, '_> {
         for item in outline.items().iter() {
             let mut chain = blaze_own::String::new_in(self.frame);
             let mut at = Some(item);
-            let mut names: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(self.frame);
+            let erased = blaze_own::Erased::new(self.frame);
+            let mut names = with alloc = erased.handle() { crate::guarded::Scratch::new() };
             while let Some(entry) = at {
-                names.push(entry.name.map_or("_", |range| entry.text(text, range)));
+                with alloc = erased.handle() { names.push(entry.name.map_or("_", |range| entry.text(text, range))); }
                 at = entry.parent.map(|up| outline.item(up));
             }
             for (i, name) in names.iter().rev().enumerate() {

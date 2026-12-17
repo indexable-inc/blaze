@@ -13,6 +13,7 @@ use blaze_export::{
 };
 use blaze_own::{Alloc, SharedAlloc, String, Vec};
 use bstd::Cx;
+use bstd::int::Cast;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
 use bstd::io::bulk::{BulkError, NativeSliceWriter};
 #[cfg(any(target_os = "macos", windows))]
@@ -699,13 +700,13 @@ impl<'a> PosixNativeSliceWriter<'a> {
         #[cfg(target_os = "linux")]
         {
             if let Some(len) = len {
-                NativeSliceWriter::prepare_file(fd.fd(), len as u64).map_err(error)?;
+                NativeSliceWriter::prepare_file(fd.fd(), Cast::<usize, u64>::widen(len)).map_err(error)?;
             }
             // Bound total pinned buffers to 4 MiB. A patch emitter runs sequentially.
             let lanes = len.map_or(1, |len| {
                 let slot = LinuxSliceLane::SLOT_BYTES;
                 (len / slot + usize::from(len % slot != 0))
-                    .min(sink.cx.workers() as usize)
+                    .min(bstd::int::idx(sink.cx.workers()))
                     .clamp(1, 16)
             });
             let mut ring_lanes = Vec::with_capacity_in(lanes, sink.shared);
@@ -718,7 +719,7 @@ impl<'a> PosixNativeSliceWriter<'a> {
                 .map_err(|errno| executable_io(sink.output_path, "duplicate executable descriptor", errno, sink.shared))?;
             let mut writer = NativeSliceWriter::from_owned_fd(duplicate);
             if let Some(len) = len {
-                writer.prepare_output(len as u64).map_err(error)?;
+                writer.prepare_output(Cast::<usize, u64>::widen(len)).map_err(error)?;
             }
             Ok(Self { fd, path: sink.output_path, shared: sink.shared, writer })
         }
@@ -748,8 +749,8 @@ impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
             if bytes.is_empty() {
                 return Ok(());
             }
-            let stripe = offset / LinuxSliceLane::SLOT_BYTES as u64;
-            let lane = stripe.checked_rem(self.lanes.len() as u64).ok_or(OutputIoWorkerError::SliceRange)?;
+            let stripe = offset / Cast::<usize, u64>::widen(LinuxSliceLane::SLOT_BYTES);
+            let lane = stripe.checked_rem(Cast::<usize, u64>::widen(self.lanes.len())).ok_or(OutputIoWorkerError::SliceRange)?;
             let index = usize::try_from(lane).map_err(|_| OutputIoWorkerError::SliceRange)?;
             let mut slot = self.lanes.get(index).ok_or(OutputIoWorkerError::SliceRange)?.lock(self.cx)
                 .map_err(OutputIoWorkerError::WriteRingStopped)?;
@@ -784,7 +785,7 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
 
         let output = self.output_path;
         let shared = self.shared;
-        let stage = executable_stage_path(output, blaze_sys::posix::thread::getpid() as u32, shared);
+        let stage = executable_stage_path(output, u32::from_ne_bytes(blaze_sys::posix::thread::getpid().to_ne_bytes()), shared);
         let mut stage_buf = [0; 4096];
         let mut output_buf = [0; 4096];
         let stage = syscall_path(stage.as_str(), &mut stage_buf, shared)?;
@@ -808,12 +809,14 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
             if result.is_ok() {
                 rename_at(CWD, stage, CWD, final_name)
                     .map_err(|errno| error("publish executable", errno))?;
-                self.stamp = executable_stamp(output, shared)?;
             }
             Ok(result)
         })();
-        if !matches!(&result, Ok(Ok(_))) {
-            let _ = unlink_at(CWD, stage, Unlink::File);
+        if matches!(&result, Ok(Ok(_))) {
+            // Rename consumed the staging name. Never unlink it on a later stat failure.
+            self.stamp = executable_stamp(output, shared)?;
+        } else if let Err(why) = unlink_at(CWD, stage, Unlink::File) {
+            bstd::error::ignored(why, super::error::Ignore::StageCleanup);
         }
         result
     }
@@ -872,7 +875,7 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
         };
         let _backend_span = self.cx.span(writer.backend().name());
         let result = (move || {
-            writer.writer.prepare_output(len as u64).map_err(error)?;
+            writer.writer.prepare_output(Cast::<usize, u64>::widen(len)).map_err(error)?;
             let result = emit(&writer);
             if result.is_ok() {
                 writer.writer.sync_full().map_err(error)?;
@@ -885,7 +888,9 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
             Ok(result)
         })();
         if !matches!(&result, Ok(Ok(_))) {
-            let _ = std::fs::remove_file(stage);
+            if let Err(why) = std::fs::remove_file(stage) {
+                bstd::error::ignored(why, super::error::Ignore::StageCleanup);
+            }
         }
         result
     }
@@ -896,13 +901,13 @@ fn bulk_output_error(path: &str, error: BulkError, shared: SharedAlloc<'static>)
 }
 
 fn executable_stage_path(output: &str, pid: u32, shared: SharedAlloc<'static>) -> String<SharedAlloc<'static>> {
-    use core::fmt::Write as _;
+    use blaze_text::Writes as _;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut stage = String::new_in(shared);
-    let _ = write!(stage, "{output}.blaze-link.{pid}.{seq}");
+    stage.str(output).str(".blaze-link.").int(pid).str(".").int(seq);
     stage
 }
 
@@ -1510,9 +1515,9 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
                 .map_err(|e| box_err(ExportCliError::Export(e), heap))?,
         }
         seal()?;
-        let written = dir.reserve(cx, &path, image_len as u64, |buf| {
+        let written = dir.reserve(cx, &path, Cast::<usize, u64>::widen(image_len), |buf| {
             buf.copy_from_slice(image.as_slice());
-            Ok::<_, core::convert::Infallible>(image_len as u64)
+            Ok::<_, core::convert::Infallible>(Cast::<usize, u64>::widen(image_len))
         })
         .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?;
         match written {
@@ -1570,7 +1575,7 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
             (batch.link_times, batch.patched_atoms, batch.relocated_atoms, batch.rehashed_pages)
         }
     };
-    link_times.aot_in_place_patched_atoms = patched_fns as u64;
+    link_times.aot_in_place_patched_atoms = Cast::<usize, u64>::widen(patched_fns);
     #[cfg(unix)]
     if !simulated {
         link_times.aot_io_backend = posix_slice_backend();
@@ -1637,7 +1642,10 @@ fn executable_io(path: &str, what: &'static str, errno: blaze_sys::Errno, shared
 #[cfg(unix)]
 fn file_stamp(stat: blaze_sys::posix::proc::stat) -> FileStamp {
     FileStamp {
-        dev: stat.st_dev as u64,
+        #[cfg(target_os = "linux")]
+        dev: stat.st_dev,
+        #[cfg(target_os = "macos")]
+        dev: u64::from_ne_bytes(i64::from(stat.st_dev).to_ne_bytes()),
         ino: stat.st_ino,
         len: u64::from_ne_bytes(stat.st_size.to_ne_bytes()),
         mtime: stat.st_mtime,
@@ -1758,17 +1766,20 @@ fn patch_cloned_executable(
             return Err(executable_io(output, "executable changed before rename", blaze_sys::Errno::Stale, shared));
         }
         rename_at(CWD, dst, CWD, src).map_err(|errno| executable_io(output, "publish patched executable", errno, shared))?;
-        // Rename can update ctime, so stamp the executable at its final name.
-        let stamp = executable_stamp(output, shared)?;
-        if stamp.dev != staged_stamp.dev || stamp.ino != staged_stamp.ino {
-            return Err(executable_io(output, "executable changed after rename", blaze_sys::Errno::Stale, shared));
-        }
-        Ok(stamp)
+        Ok(staged_stamp)
     })();
     if result.is_err() {
-        let _ = unlink_at(CWD, dst, Unlink::File);
+        if let Err(why) = unlink_at(CWD, dst, Unlink::File) {
+            bstd::error::ignored(why, super::error::Ignore::StageCleanup);
+        }
     }
-    result
+    let staged_stamp = result?;
+    // Rename consumed the staging name and can update ctime.
+    let stamp = executable_stamp(output, shared)?;
+    if stamp.dev != staged_stamp.dev || stamp.ino != staged_stamp.ino {
+        return Err(executable_io(output, "executable changed after rename", blaze_sys::Errno::Stale, shared));
+    }
+    Ok(stamp)
 }
 
 /// Summary of one `blaze patch` `BZOV01` overlay emission.
@@ -1973,9 +1984,9 @@ pub(super) fn emit_bzov01_overlay_for_program(
             blaze_export::apply_patch_batch_to_slice(image.as_mut_slice(), &batch)
                 .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
             let written = dir
-                .reserve(cx, &path, image.len() as u64, |buf| {
+                .reserve(cx, &path, Cast::<usize, u64>::widen(image.len()), |buf| {
                     buf.copy_from_slice(image.as_slice());
-                    Ok::<_, core::convert::Infallible>(image.len() as u64)
+                    Ok::<_, core::convert::Infallible>(Cast::<usize, u64>::widen(image.len()))
                 })
                 .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?;
             match written {

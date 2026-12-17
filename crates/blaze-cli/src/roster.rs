@@ -34,7 +34,8 @@
     reason = "wave 2: the DRIVER lane's main.rs call writes the entry and the collector (piece 10) reads `live` and `Row::day`; remove with those calls"
 )]
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure};
+use crate::guarded::Scratch;
 use bstd::cx::Cx;
 use bstd::digest::blake3;
 use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, HomeError, HomeWhy, ReadWrite, SizedError};
@@ -114,9 +115,9 @@ pub struct Row {
 /// Every roster entry, sorted by file name (the listing's order: deterministic), with its
 /// path and state.
 pub struct Live<'a> {
-    path_bytes: Vec<u8, Alloc<'a>>,
-    path_ends: Vec<u32, Alloc<'a>>,
-    rows: Vec<Row, Alloc<'a>>,
+    path_bytes: Scratch<'a, u8>,
+    path_ends: Scratch<'a, u32>,
+    rows: Scratch<'a, Row>,
 }
 
 impl<'a> Live<'a> {
@@ -167,7 +168,9 @@ pub enum Form {
     IdLength(u8),
     /// A path length of 0 or past [`PATH_MAX`].
     PathLength(u16),
-    /// The path is not UTF-8, or not absolute.
+    /// Invalid text in the entry name or path.
+    Utf8(core::str::Utf8Error),
+    /// The path is not absolute.
     NotAPath,
     /// Bytes after the path.
     Trailing,
@@ -180,7 +183,9 @@ pub enum RosterError {
     /// The host does not name the running program's file (bstd `Host::exe`).
     NoExe(Missing),
     /// The running program carries no linker build id.
-    NoBuildId,
+    NoBuildId(bstd::host::NoBuildId),
+    /// A length does not fit the binary representation.
+    Length { field: &'static str, len: usize, why: core::num::TryFromIntError },
     /// The running program's path is longer than [`PATH_MAX`] bytes.
     PathTooLong { len: usize },
     /// An entry's bytes are not an entry.
@@ -198,7 +203,7 @@ pub enum RosterError {
     Path(PathError),
     Fs(FsError),
     /// No memory for the listing's rows.
-    OutOfMemory,
+    OutOfMemory(AllocFailure),
 }
 
 impl core::fmt::Display for RosterError {
@@ -210,7 +215,8 @@ impl core::fmt::Display for RosterError {
         f.write_str("the roster (remote-read.md section 3): ")?;
         match self {
             RosterError::NoExe(missing) => write!(f, "this program's own file is not named by the host: {missing}"),
-            RosterError::NoBuildId => f.write_str("this program carries no linker build id, so no entry can say which binary ran"),
+            RosterError::NoBuildId(why) => write!(f, "{why}, so no entry can say which binary ran"),
+            RosterError::Length { field, len, why } => write!(f, "{field} length {len}: {why}"),
             RosterError::PathTooLong { len } => write!(f, "this program's path is {len} bytes, past the entry's {PATH_MAX}"),
             RosterError::Form { entry, why } => write!(f, "entry {} is not an entry ({why:?})", hex(entry)),
             RosterError::NotAnEntry { kind } => write!(f, "a {kind:?} in {ROSTER} whose name is no entry's (16 hex digits)"),
@@ -220,7 +226,7 @@ impl core::fmt::Display for RosterError {
             RosterError::Home { entry, error } => write!(f, "entry {}'s binary folder: {error}", hex(entry)),
             RosterError::Path(error) => write!(f, "{error:?}"),
             RosterError::Fs(error) => write!(f, "{error}"),
-            RosterError::OutOfMemory => f.write_str("no memory for the listing's rows"),
+            RosterError::OutOfMemory(why) => write!(f, "reserving the listing's rows: {why}"),
         }
     }
 }
@@ -237,7 +243,7 @@ impl From<PathError> for RosterError {
 /// `today`. Published whole (unsynced): a reader sees the old entry or the new.
 pub fn write_own(cx: &Cx, home: &Dir<ReadWrite>, host: &Host, today: u32) -> Result<(), RosterError> {
     let exe = host.exe().map_err(RosterError::NoExe)?;
-    let id = host.build_id().map_err(|_| RosterError::NoBuildId)?;
+    let id = host.build_id().map_err(RosterError::NoBuildId)?;
     write_entry(cx, home, &exe, &id, today)
 }
 
@@ -279,10 +285,8 @@ pub(crate) fn live_with<'a>(
     alloc: Alloc<'a>,
     plant: RosterPlant,
 ) -> Result<Live<'a>, RosterError> {
-    let mut out = Live {
-        path_bytes: Vec::new_in(alloc),
-        path_ends: Vec::new_in(alloc),
-        rows: Vec::new_in(alloc),
+    let mut out = with alloc = alloc {
+        Live { path_bytes: Scratch::new(), path_ends: Scratch::new(), rows: Scratch::new() }
     };
     let folder = Path::new(ROSTER)?;
     let Some(entries) = home.entries(cx, &folder).map_err(RosterError::Fs)? else {
@@ -291,7 +295,10 @@ pub(crate) fn live_with<'a>(
     if entries.len() > MAX_ENTRIES {
         return Err(RosterError::TooMany { found: entries.len() });
     }
-    out.rows.try_reserve(entries.len()).map_err(|_| RosterError::OutOfMemory)?;
+    with alloc = alloc {
+        out.rows.try_reserve(entries.len()).map_err(RosterError::OutOfMemory)?;
+        out.path_ends.try_reserve(entries.len()).map_err(RosterError::OutOfMemory)?;
+    }
     let mut held = Bytes::new_in(cx.frame(), "a roster entry");
     let mut head = Bytes::new_in(cx.frame(), "a binary's first 64 KiB");
     for i in 0..entries.len() {
@@ -326,12 +333,13 @@ pub(crate) fn live_with<'a>(
                 },
             }
         };
-        out.path_ends.try_reserve(1).map_err(|_| RosterError::OutOfMemory)?;
-        out.path_bytes.try_reserve(entry.path.len()).map_err(|_| RosterError::OutOfMemory)?;
-        out.path_bytes.extend_from_slice(entry.path.as_bytes());
-        let end = u32::try_from(out.path_bytes.len()).map_err(|_| RosterError::OutOfMemory)?;
-        out.path_ends.push(end);
-        out.rows.push(Row { name, build_id: entry.id, day: entry.day, state });
+        with alloc = alloc {
+            out.path_bytes.try_extend_from_slice(entry.path.as_bytes()).map_err(RosterError::OutOfMemory)?;
+            let len = out.path_bytes.len();
+            let end = u32::try_from(len).map_err(|why| RosterError::Length { field: "combined paths", len, why })?;
+            out.path_ends.push(end);
+            out.rows.push(Row { name, build_id: entry.id, day: entry.day, state });
+        }
     }
     Ok(out)
 }
@@ -374,7 +382,7 @@ fn parse_name(file: &str) -> Option<[u8; 16]> {
 }
 
 fn entry_path(name: &[u8; 16]) -> Result<Path, RosterError> {
-    let name = core::str::from_utf8(name).map_err(|_| RosterError::Form { entry: *name, why: Form::NotAPath })?;
+    let name = core::str::from_utf8(name).map_err(|why| RosterError::Form { entry: *name, why: Form::Utf8(why) })?;
     Ok(Path::new(ROSTER)?.join(&Path::new(name)?))
 }
 
@@ -392,8 +400,8 @@ fn encode(exe: &str, id: &BuildId, day: u32, out: &mut [u8; ENTRY_MAX]) -> Resul
     }
     let id = id.as_bytes();
     // A `BuildId` holds 1 to 32 bytes; a path at most `PATH_MAX` (checked above): both fit.
-    let id_len = u8::try_from(id.len()).map_err(|_| RosterError::NoBuildId)?;
-    let path_len = u16::try_from(path.len()).map_err(|_| RosterError::PathTooLong { len: path.len() })?;
+    let id_len = u8::try_from(id.len()).map_err(|why| RosterError::Length { field: "build id", len: id.len(), why })?;
+    let path_len = u16::try_from(path.len()).map_err(|why| RosterError::Length { field: "path", len: path.len(), why })?;
     out[..4].copy_from_slice(MAGIC);
     out[4] = VERSION;
     out[5] = id_len;
@@ -426,7 +434,7 @@ fn decode(bytes: &[u8]) -> Result<Entry<'_>, Form> {
     let id_end = HEAD + usize::from(id_len);
     let end = id_end + usize::from(path_len);
     let id = BuildId::of(bytes.get(HEAD..id_end).ok_or(Form::Cut)?).ok_or(Form::IdLength(id_len))?;
-    let path = core::str::from_utf8(bytes.get(id_end..end).ok_or(Form::Cut)?).map_err(|_| Form::NotAPath)?;
+    let path = core::str::from_utf8(bytes.get(id_end..end).ok_or(Form::Cut)?).map_err(Form::Utf8)?;
     if !path.starts_with('/') {
         return Err(Form::NotAPath);
     }

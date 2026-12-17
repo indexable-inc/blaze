@@ -144,7 +144,7 @@ pub(crate) fn is_signature_entry(outline: &Outline<'_>, item: &Item) -> bool {
 /// its block's. `None`: the entry is inside a body (an item of a body, an impl in a body, a
 /// macro call in one), or no head ([`uncovered_why`] says which).
 pub(crate) fn covering_entry(outline: &Outline<'_>, at: ItemIndex) -> Option<ItemIndex> {
-    let item = outline.items().get(at.0 as usize)?;
+    let item = outline.items().get(bstd::int::idx(at.0))?;
     if is_signature_entry(outline, item) {
         return Some(at);
     }
@@ -155,7 +155,7 @@ pub(crate) fn covering_entry(outline: &Outline<'_>, at: ItemIndex) -> Option<Ite
 
 /// Why no entry covers a head written at entry `at` ([`covering_entry`] is `None`).
 pub(crate) fn uncovered_why(outline: &Outline<'_>, at: ItemIndex) -> &'static str {
-    let Some(item) = outline.items().get(at.0 as usize) else {
+    let Some(item) = outline.items().get(bstd::int::idx(at.0)) else {
         return "a head's entry is not in its file as it is now (signature.rs `covering_entry`)";
     };
     let mut parent = item.parent;
@@ -224,7 +224,7 @@ fn hash_count(h: &mut Hasher, count: usize) {
         Ok(n) => { h.update(&n.to_le_bytes()); }
         Err(_) => {
             let prefix = core::mem::replace(h, Hasher::new("blaze-cli wide signature count 1"));
-            h.id(&prefix.finish()).update(&(count as u64).to_le_bytes());
+            h.id(&prefix.finish()).update(&(bstd::int::Cast::<usize, u64>::widen(count)).to_le_bytes());
         }
     }
 }
@@ -327,13 +327,13 @@ pub(crate) fn stored_signature(file: blaze_surface::FileItemsView<'_>, at: ItemI
 
 fn head_source_parts<'a>(item: &Item, children: impl Iterator<Item = (&'a str, Item)>, parents: impl Iterator<Item = Item>) -> ContentId {
     let mut h = Hasher::new(SOURCE_DOMAIN);
-    h.update(&[item.kind() as u8]).update(&head_bytes(item).0);
+    h.update(&[item.kind().byte()]).update(&head_bytes(item).0);
     if matches!(item.kind(), ItemKind::Trait | ItemKind::Impl) {
         let trait_ = item.kind() == ItemKind::Trait;
         let mut count = 0usize;
         for (name, member) in children {
             count += 1;
-            h.update(&[member.kind() as u8]);
+            h.update(&[member.kind().byte()]);
             hash_count(&mut h, name.len());
             h.update(name.as_bytes()).update(&member.disambiguator.to_le_bytes());
             // An impl's fn is its own `Signature`; a trait's fn and every other member are part
@@ -351,7 +351,7 @@ fn head_source_parts<'a>(item: &Item, children: impl Iterator<Item = (&'a str, I
     // Each enclosing impl's or trait's signature: an impl's generics and self type are its fn's.
     for up in parents {
         if matches!(up.kind(), ItemKind::Impl | ItemKind::Trait) {
-            h.update(&[up.kind() as u8]).update(&up.signature_hash.0);
+            h.update(&[up.kind().byte()]).update(&up.signature_hash.0);
         }
     }
     h.finish()
@@ -414,7 +414,7 @@ pub(crate) fn unencoded(outline: &Outline<'_>, at: ItemIndex, text: &str, editio
             } else {
                 continue;
             };
-            h.update(&[0xff, member.kind() as u8]);
+            h.update(&[0xff, member.kind().byte()]);
             tokens(&mut h, piece, edition);
         }
     }

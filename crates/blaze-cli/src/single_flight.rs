@@ -55,7 +55,11 @@ impl FlightKey {
     fn handoff_digest(self, payload: &[u8]) -> [u8; 32] {
         let mut hash = blaze_blake3::Hasher::new();
         hash.update(HANDOFF_MAGIC);
-        hash.update(&[self.kind as u8]);
+        hash.update(&[match self.kind {
+            FlightKind::CodeKey => 0,
+            FlightKind::ScriptKey => 1,
+            FlightKind::ProcMacroKey => 2,
+        }]);
         hash.update(&self.digest);
         hash.update(payload);
         hash.finalize()
@@ -304,10 +308,13 @@ impl OsSingleFlight {
             .and_then(|()| file.write_all(payload));
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&temp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(temp);
-        }
-        published
+        published.map_err(|publish| match std::fs::remove_file(&temp) {
+            Ok(()) => publish,
+            Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => publish,
+            Err(cleanup) => io::Error::new(publish.kind(), format!(
+                "publishing handoff failed ({publish}); removing {} also failed ({cleanup})", temp.display()
+            )),
+        })
     }
 
     pub(crate) fn load_handoff_bytes(
@@ -320,7 +327,8 @@ impl OsSingleFlight {
         {
             use blaze_sys::posix::io::OpenFlags;
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits() as i32);
+            let bits = (OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits();
+            options.custom_flags(i32::from_ne_bytes(bits.to_ne_bytes()));
         }
         let mut file = match options.open(self.handoff_path(key)) {
             Ok(file) => file,
@@ -432,7 +440,7 @@ impl<P: FnMut() -> Option<T>, T> FlightBackend for OsBackend<P, T> {
     }
 
     fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        bstd::int::Cast::<u128, u64>::saturate(self.started.elapsed().as_millis())
     }
 
     fn sleep_step(&mut self, ms: u64) {
@@ -525,7 +533,7 @@ fn try_lock(path: &Path) -> io::Result<Option<LockFile>> {
     match lock_file_range(Handle::from_raw(file.as_raw_handle()), 0, 1, true, true) {
         Ok(()) => Ok(Some(file)),
         Err(error) if error.code() == ERROR_LOCK_VIOLATION => Ok(None),
-        Err(error) => Err(io::Error::from_raw_os_error(error.code() as i32)),
+        Err(error) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(error.code().to_ne_bytes()))),
     }
 }
 

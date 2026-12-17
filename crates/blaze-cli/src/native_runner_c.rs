@@ -982,7 +982,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         let mut encoded = Scratch::new();
         built.encode(&mut encoded);
         let mut body = Scratch::with_capacity(1 + encoded.len());
-        body.push(ran as u8);
+        body.push(ran.wire_byte());
         body.extend_from_slice(&encoded);
         c_tasks_built::encode_built(&body, &mut encoded);
         (encoded, body)
@@ -1264,7 +1264,7 @@ fn package_digest(list: &CrateList<'_>, r: usize, files: [u8; 32]) -> ContentId 
     let shown = list.shown_from(r);
     let dir = shown.strip_prefix('/').and_then(|rest| rest.split_once('/')).map_or("", |(_, dir)| dir.trim_end_matches('/'));
     let mut digest = Hasher::new("blaze-cli c tasks laid package 1");
-    digest.update(&files).update(&(dir.len() as u64).to_le_bytes()).update(dir.as_bytes());
+    digest.update(&files).update(&(bstd::int::Cast::<usize, u64>::widen(dir.len())).to_le_bytes()).update(dir.as_bytes());
     digest.finish()
 }
 

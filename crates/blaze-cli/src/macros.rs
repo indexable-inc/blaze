@@ -293,7 +293,7 @@ pub(crate) fn plan_elision(
     let mut bytes = bstd::mem::Bytes::new_in(frame, "reflect patch consumer source");
     compute_elided_proc_macros(mode, names.graph(), lock, |at, unit, check_source| {
         let Some(Some(krate)) = world.crate_of_unit.get(at) else { return false };
-        let Some(krate) = world.crates.get(*krate as usize) else { return false };
+        let Some(krate) = world.crates.get(blaze_own::Int::widen_to::<usize>(*krate)) else { return false };
         if unit.for_host || world.corrections.iter().any(|correction| {
             correction.package == unit.name.as_str() && correction.version == unit.version.as_str()
         }) {

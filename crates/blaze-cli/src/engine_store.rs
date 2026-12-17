@@ -13,6 +13,7 @@ use blaze_drive::{Finding, Key, Name, Part, PathOf, Tool};
 use blaze_engine::{STAGES, Stage, Tools};
 use blaze_ids::ContentId;
 use bstd::cx::Cx;
+use bstd::int::Int as _;
 
 use crate::CliError;
 use crate::store::{CommandStore, Store};
@@ -44,11 +45,11 @@ const RECORD_FORM: &str = "blaze-cli engine record key 2";
 /// request reads the record of a row that stands by it.
 pub(crate) fn record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], payload: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new(RECORD_FORM);
-    h.update(&key.0.0).update(&out.0).update(&(reads.len() as u64).to_le_bytes());
+    h.update(&key.0.0).update(&out.0).update(&reads.len().widen_to::<u64>().to_le_bytes());
     for (read, digest) in reads.iter() {
-        h.update(&[read.kind as u8]).update(&read.subject.0).update(&digest.0);
+        h.update(&[read.kind.wire_byte()]).update(&read.subject.0).update(&digest.0);
     }
-    h.update(&(payload.len() as u64).to_le_bytes()).update(payload);
+    h.update(&payload.len().widen_to::<u64>().to_le_bytes()).update(payload);
     Key(h.finish())
 }
 
@@ -57,13 +58,13 @@ pub(crate) fn record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], 
 /// Covers every `Part` so two records with different sidecar keys never collide under one key (rule 21).
 pub(crate) fn listed_record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], parts: &[Part], payload: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new("blaze-cli engine listed record key 1");
-    h.update(&key.0.0).update(&out.0).update(&(reads.len() as u64).to_le_bytes());
+    h.update(&key.0.0).update(&out.0).update(&reads.len().widen_to::<u64>().to_le_bytes());
     for (read, digest) in reads.iter() {
-        h.update(&[read.kind as u8]).update(&read.subject.0).update(&digest.0);
+        h.update(&[read.kind.wire_byte()]).update(&read.subject.0).update(&digest.0);
     }
-    h.update(&(parts.len() as u64).to_le_bytes());
+    h.update(&parts.len().widen_to::<u64>().to_le_bytes());
     for part in parts.iter() {
-        h.update(&[part.name.kind as u8]).update(&part.name.subject.0);
+        h.update(&[part.name.kind.wire_byte()]).update(&part.name.subject.0);
         match part.locate {
             blaze_drive::Locate::Source(id) => {
                 h.update(&[0]).update(&id.0);
@@ -77,7 +78,7 @@ pub(crate) fn listed_record_key(key: Key, out: ContentId, reads: &[(Name, Conten
         }
         h.update(&part.place.to_le_bytes());
     }
-    h.update(&(payload.len() as u64).to_le_bytes()).update(payload);
+    h.update(&payload.len().widen_to::<u64>().to_le_bytes()).update(payload);
     Key(h.finish())
 }
 
@@ -464,7 +465,7 @@ impl Ledger {
         #[cfg(test)]
         {
             let mut h = blaze_ids::Hasher::new(PUTS_DIGEST);
-            h.update(&key.0.0).update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
+            h.update(&key.0.0).update(&bytes.len().widen_to::<u64>().to_le_bytes()).update(bytes);
             self.fold_digest(h.finish());
         }
         #[cfg(not(test))]
@@ -473,7 +474,7 @@ impl Ledger {
             let copies = &mut self.extra_copies[stage.index()];
             copies.0 += 1;
             // Slice lengths fit in isize, leaving room for alignment in u64.
-            let padded = ((bytes.len() as u64).max(1) + 15) & !15;
+            let padded = (bytes.len().widen_to::<u64>().max(1) + 15) & !15;
             copies.1 += padded;
         }
     }
@@ -505,7 +506,7 @@ impl Ledger {
     /// with the payload).
     pub(crate) fn extras_named(&mut self, stage: Stage, calls: u32, written: u32, held: usize) {
         self.extras[stage.index()].same += u64::from(calls.saturating_sub(written));
-        self.results[stage.index()] += held as u64;
+        self.results[stage.index()] += held.widen_to::<u64>();
     }
 
     /// A record of `stage` put under `key`, its bytes the concatenation of `parts`, its payload
@@ -514,15 +515,16 @@ impl Ledger {
         let len: usize = parts.iter().map(|part| part.len()).sum();
         let line = &mut self.lines[stage.index()];
         line.puts += 1;
-        line.bytes += len as u64;
+        let len = len.widen_to::<u64>();
+        line.bytes += len;
         // The meter (D169): one put and its bytes, on the thread that put it.
         blaze_meter::add(blaze_meter::Count::StorePuts, 1);
-        blaze_meter::add(blaze_meter::Count::StorePutBytes, len as u64);
-        self.results[stage.index()] += payload as u64;
+        blaze_meter::add(blaze_meter::Count::StorePutBytes, len);
+        self.results[stage.index()] += payload.widen_to::<u64>();
         #[cfg(test)]
         {
             let mut h = blaze_ids::Hasher::new(PUTS_DIGEST);
-            h.update(&key.0.0).update(&(len as u64).to_le_bytes());
+            h.update(&key.0.0).update(&len.to_le_bytes());
             for part in parts {
                 h.update(part);
             }
@@ -535,7 +537,7 @@ impl Ledger {
     /// `payload` bytes of a result of `stage` freed after its put.
     pub(crate) fn released(&mut self, stage: Stage, payload: usize) {
         let held = &mut self.results[stage.index()];
-        *held = held.saturating_sub(payload as u64);
+        *held = held.saturating_sub(payload.widen_to::<u64>());
     }
 
     /// A phase of `stage` merged and put: the store's copies since the last merge are this
