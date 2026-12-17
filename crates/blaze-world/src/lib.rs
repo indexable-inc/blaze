@@ -91,7 +91,7 @@ pub use toolchain::{Needs, Toolchain, ToolchainCrate};
 const _: () = assert!(usize::BITS >= u32::BITS && usize::BITS <= u64::BITS);
 
 fn index(n: u32) -> usize {
-    n as usize
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 fn manifest_error<'w>(

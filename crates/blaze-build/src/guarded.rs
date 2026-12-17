@@ -16,6 +16,14 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>)))
 }
 
+/// Release a scratch vector with its original allocator on every exit.
+pub(crate) fn scratch<'a, T>(
+    #[blaze::consumes] value: Vec<T>,
+    alloc: Alloc<'a>,
+) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a> {
+    LinearGuard::new(value, move |v| v.drop_with(alloc))
+}
+
 pub(crate) fn format_into(out: &mut String, args: fmt::Arguments<'_>) using alloc: Alloc<'_> {
     struct Writer<'s, 'a>(&'s mut String, Alloc<'a>);
 

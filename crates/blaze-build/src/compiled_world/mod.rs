@@ -130,14 +130,14 @@ impl<A: core::alloc::Allocator + Copy> ShardSet<A> {
         let shards = self.shards();
         let mut next = 0;
         for &id in &plan.dirty_shards {
-            let index = id.0 as usize;
+            let index = crate::u32_to_usize(id.0);
             if index < next || index >= shards.len() {
                 return Err(EnqueueError::InvalidShard(id));
             }
             next = index + 1;
         }
         for &id in &plan.dirty_shards {
-            let shard = shards.get(id.0 as usize).ok_or(EnqueueError::InvalidShard(id))?;
+            let shard = shards.get(crate::u32_to_usize(id.0)).ok_or(EnqueueError::InvalidShard(id))?;
             enqueue(id, shard.as_bytes()).map_err(EnqueueError::Sink)?;
         }
         Ok(())

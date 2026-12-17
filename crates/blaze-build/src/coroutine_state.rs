@@ -24,6 +24,8 @@ use core::alloc::Allocator;
 
 use blaze_lir::Ty;
 use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::scratch as scratch_vec;
 use blaze_typeck::borrow_air::identity::Identity;
 
 use crate::{BuildError, StateShape};
@@ -47,18 +49,18 @@ pub struct LaidState {
     pub niche: crate::StateNiche,
 }
 
-const REST_WORD_COUNT: u8 = 4;
+const REST_WORD_COUNT: u32 = 4;
 
 /// Number of 64-bit words in a partial-move field-flags bitset (`rest` / `Held::Moved`).
 /// Shared between `lay_state` and `walk/moves.rs` so coroutine state reservations and stack slots
 /// always agree in size.
-pub const REST_WORDS: usize = REST_WORD_COUNT as usize;
+pub const REST_WORDS: usize = blaze_own::blaze_int::idx(REST_WORD_COUNT);
 
 /// Byte size of one partial-move field-flags bitset (`REST_WORDS * 8` = 32 bytes, 8-byte aligned).
 pub const REST_BYTES: u32 = REST_BITS / 8;
 
 /// Total bit capacity of one partial-move field-flags bitset (`REST_WORDS * 64` = 256 bits).
-pub const REST_BITS: u32 = REST_WORD_COUNT as u32 * 64;
+pub const REST_BITS: u32 = REST_WORD_COUNT * 64;
 
 /// [`lay_state`]'s answer: the state, per saved local (the recipe's order) its field's offset,
 /// its drop flag's offset (`None`: its type needs no drop), and its [`REST_BYTES`]-byte
@@ -188,15 +190,14 @@ pub fn lay_state_with_upvar_flags<A: Allocator + Copy>(
     if !matches!(u32::try_from(upvar_flags), Ok(n) if env.0 < u64::from(u32::MAX - n)) {
         return Err(BuildError::UnsupportedSig { what: "a coroutine state past 4 GiB" });
     }
-    let mut needs_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
-    needs_rest.resize(saved.len(), false);
-    let mut upvar_has_flag: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
-    let mut upvar_has_rest: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
+    let needs_rest = with alloc = scratch { scratch_vec(CapVec::from_elem(false, saved.len()), scratch) };
+    let mut upvar_has_flag = scratch_vec(CapVec::<bool>::new(), scratch);
+    let mut upvar_has_rest = scratch_vec(CapVec::<bool>::new(), scratch);
     let too_many = |_| BuildError::UnsupportedSig { what: "a coroutine upvar table too large to allocate" };
-    upvar_has_flag.try_reserve_exact(upvar_flags).map_err(too_many)?;
-    upvar_has_rest.try_reserve_exact(upvar_flags).map_err(too_many)?;
-    upvar_has_flag.resize(upvar_flags, true);
-    upvar_has_rest.resize(upvar_flags, false);
+    with alloc = scratch { upvar_has_flag.try_reserve_exact(upvar_flags) }.map_err(too_many)?;
+    with alloc = scratch { upvar_has_rest.try_reserve_exact(upvar_flags) }.map_err(too_many)?;
+    with alloc = scratch { upvar_has_flag.resize(upvar_flags, true); }
+    with alloc = scratch { upvar_has_rest.resize(upvar_flags, false); }
     lay_state_with_flags(env, saved, needs_flag, &needs_rest, &upvar_has_flag, &upvar_has_rest, points, scratch, alloc)
 }
 
@@ -274,8 +275,8 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     let mut field: Vec<u32, A> = Vec::with_capacity_in(saved.len(), alloc);
     field.resize(saved.len(), 0);
     let missing = || BuildError::Malformed { what: "a missing saved coroutine field" };
-    let mut order: Vec<usize, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
-    order.extend(0..saved.len());
+    let mut order = with alloc = scratch { scratch_vec(CapVec::with_capacity(saved.len()), scratch) };
+    with alloc = scratch { order.extend_from_iter(0..saved.len()); }
     if let Some(matrix) = conflicts {
         // Greedy falling-size, falling-align, rising-index placement: each field at the lowest
         // aligned offset >= `start` overlapping no conflicting already-placed field.
@@ -286,9 +287,8 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
         };
         let n = saved.len();
         order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved.get(i).copied()), i));
-        let mut placed: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
-        placed.resize(n, false);
-        let mut taken: Vec<(u64, u64), Alloc<'_>> = Vec::with_capacity_in(n, scratch);
+        let mut placed = with alloc = scratch { scratch_vec(CapVec::from_elem(false, n), scratch) };
+        let mut taken = with alloc = scratch { scratch_vec(CapVec::with_capacity(n), scratch) };
         let mut max_end = start;
         for &idx in order.iter() {
             let &(size, align) = saved.get(idx).ok_or_else(missing)?;
@@ -304,7 +304,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
                     if conflict(idx, j)? || conflict(j, idx)? {
                         let off = u64::from(offset);
                         let end = off.checked_add(other_size).ok_or_else(too_big)?;
-                        taken.push((off, end));
+                        with alloc = scratch { taken.push((off, end)); }
                     }
                 }
                 taken.sort_unstable();

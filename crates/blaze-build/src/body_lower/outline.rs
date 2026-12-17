@@ -78,7 +78,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let region = self
             .outline_plan
             .regions
-            .get(region_index as usize)
+            .get(blaze_own::blaze_int::idx(region_index))
             .ok_or_else(|| malformed("an outlined call outside its plan"))?;
         let target = MonoOutlineTarget {
             owner: self.body.owner,
@@ -86,10 +86,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             region_key: region.key,
             caps: self.using_caps,
         };
-        let mark = self.expr_scratch.operands.len();
+        let mark = self.expr_scratch.0.operands.len();
         for live in &region.live_ins {
             let place = self.binding(live.pat)?;
-            self.expr_scratch.operands.push(if live.is_copy { Operand::Copy(place) } else { Operand::Move(place) });
+            self.expr_scratch.0.operands.push(if live.is_copy { Operand::Copy(place) } else { Operand::Move(place) });
         }
         let instance = mono_outline_instance(target, self.subst.ground)?;
         let callee = self.direct_callee(instance.item, instance.args, false)?;
@@ -98,7 +98,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             return self.emit_call_ranges(callee, args, Range { start: args.end, end: args.end }, dest, expr);
         }
         let span = self.span(expr);
-        let unwind = self.unwind(self.live.len(), span)?;
+        let unwind = self.unwind(self.work.0.live.len(), span)?;
         self.emit(
             StmtKind::CallPoly {
                 callee,

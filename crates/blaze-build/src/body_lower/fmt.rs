@@ -8,7 +8,7 @@ use blaze_typeck::typed_body::{
     AggregateKind, AirTy, AssertKind, BinOp, CastKind, ConstKind, Operand, PlaceId, Proj, Range,
     Value,
 };
-use blaze_own::{Alloc, Vec, cap::Vec as CapVec};
+use blaze_own::{Alloc, blaze_int::{Cast, idx}, cap::Vec as CapVec};
 use blaze_typeck::{
     AdjustKind, AdtKind, ExprId, FmtTrait, FmtUse, List, Mutbl, Name, PNode, PTy, UintTy,
 };
@@ -19,7 +19,7 @@ use super::super::{Abi, BuildError, FmtPiece, list_range};
 /// A literal piece's longest length in the one-byte form.
 const SHORT_MAX: usize = 0x7F;
 /// The longest literal piece; a longer one is split at char boundaries.
-const PIECE_MAX: usize = u16::MAX as usize;
+const PIECE_MAX: usize = Cast::<u16, usize>::widen(u16::MAX);
 /// The byte of a placeholder with default options formatting the next argument.
 const PLAIN_PLACEHOLDER: u8 = 0xC0;
 
@@ -79,7 +79,7 @@ const ALIGN_RIGHT: u32 = 1 << 29;
 const ALIGN_CENTER: u32 = 2 << 29;
 const ALIGN_UNKNOWN: u32 = 3 << 29;
 /// `FormattingOptions::new()`'s flags: fill `' '`, alignment not set.
-const DEFAULT_FLAGS: u32 = ' ' as u32 | ALIGN_UNKNOWN;
+const DEFAULT_FLAGS: u32 = Cast::<u8, u32>::widen(b' ') | ALIGN_UNKNOWN;
 
 /// A placeholder's options as `fmt::write` reads them: the flags word (with its width-set and
 /// precision-set bits), the width and the precision.
@@ -136,7 +136,7 @@ fn parse_spec(spec: &str) -> Result<Options, SpecError> {
     let mut chars = rest.chars();
     let (first, second) = (chars.next(), chars.next());
     if let (Some(fill), Some(align)) = (first, second.and_then(align_of)) {
-        flags = (flags & !(FILL_BITS | ALIGN_BITS)) | fill as u32 | align;
+        flags = (flags & !(FILL_BITS | ALIGN_BITS)) | u32::from(fill) | align;
         rest = chars.as_str();
     } else if let Some(align) = first.and_then(align_of) {
         flags = (flags & !ALIGN_BITS) | align;
@@ -252,8 +252,8 @@ using alloc: Alloc<'_> {
 }
 
 /// How many of `o`'s width and precision are read from an argument.
-const fn counts_of(o: Options) -> usize {
-    matches!(o.width, Some(Count::Arg)) as usize + matches!(o.precision, Some(Count::Arg)) as usize
+fn counts_of(o: Options) -> usize {
+    usize::from(matches!(o.width, Some(Count::Arg))) + usize::from(matches!(o.precision, Some(Count::Arg)))
 }
 
 struct ArgumentRef<'a> {
@@ -289,7 +289,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         };
 
         // Argument expressions are evaluated once, left to right, before any constructor.
-        let mut refs = Vec::new_in(self.backing);
+        let mut refs = super::super::scratch(CapVec::new(), alloc);
         for &arg in args {
             let adjusts = self.adjustments(arg);
             let dual = matches!(
@@ -308,7 +308,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let Some(template) = template else {
             // The effect world has checked uses and adjustments. Keep the template's
             // expression identity and argument provenance until native lowering has its bytes.
-            let mark = self.expr_scratch.operands.len();
+            let mark = self.expr_scratch.0.operands.len();
             for &use_ in uses {
                 let (reference, pointee) = self.format_argument_ref(&refs, use_)?;
                 if use_.trait_ == FmtTrait::Count {
@@ -319,7 +319,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                     let fits = self.test_value(expr, BinOp::Le, Operand::Copy(count), max)?;
                     self.assert(expr, fits, true, AssertKind::User, &[])?;
                 }
-                self.expr_scratch.operands.push(reference);
+                self.expr_scratch.0.operands.push(reference);
             }
             let args = self.commit_operands(mark)?;
             return self.assign(dest, Value::FormatArgs { template: expr.0, args }, self.span(expr));
@@ -394,7 +394,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         refs: &[ArgumentRef<'_>],
         use_: FmtUse,
     ) -> Result<(Operand, PTy), BuildError> using alloc: Alloc<'a> {
-        let arg = refs.get(use_.arg as usize).ok_or(malformed("a format use past its arguments"))?;
+        let arg = refs.get(idx(use_.arg)).ok_or(malformed("a format use past its arguments"))?;
         let value = if let (true, Some(adjusts)) = (use_.trait_ == FmtTrait::Count, &arg.dual_adjustments) {
             self.apply_adjustments(arg.expr, arg.value, adjusts.suffix(1))?
         } else {

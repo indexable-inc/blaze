@@ -121,7 +121,7 @@ pub(crate) mod tests;
 mod niche_table;
 
 /// The target's pointer size in bytes.
-pub const PTR_BYTES: u64 = DEFAULT_PTR_BYTES as u64;
+pub const PTR_BYTES: u64 = Prim::Ptr.size();
 const DEFAULT_PTR_BYTES: u8 = 8;
 /// Address bits left after removing an AArch64 enum tag.
 pub const TBI_ADDR_MASK: u64 = 0x00ff_ffff_ffff_ffff;
@@ -149,7 +149,7 @@ const MAX_TAIL_DEPTH: usize = 1024;
 /// The most types one interior-mutability decision visits (rule 18).
 const MAX_INTERIOR_MUT_TYPES: usize = 1 << 16;
 /// The largest size a layout may have: `isize::MAX` on a 64-bit target.
-pub const MAX_SIZE: u64 = i64::MAX as u64;
+pub const MAX_SIZE: u64 = u64::MAX >> 1;
 
 /// The `repr` attributes of an ADT, as the world reads them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -187,7 +187,10 @@ impl ReprAttrs {
         }
         let Some(p) = prev else { return Ok(0) };
         if self.unsigned128() {
-            (p as u128).checked_add(1).map(|bits| bits as i128).ok_or("a discriminant past u128")
+            u128::from_le_bytes(p.to_le_bytes())
+                .checked_add(1)
+                .map(|bits| i128::from_le_bytes(bits.to_le_bytes()))
+                .ok_or("a discriminant past u128")
         } else {
             p.checked_add(1).ok_or("a discriminant past i128")
         }
@@ -394,7 +397,7 @@ pub fn closure_facts(
     scratch: Alloc<'_>,
 ) -> Result<(crate::FnTrait, PTy, PTy), BuildError> {
     let full = |_| BuildError::Malformed { what: "a closure's facts table is full" };
-    let row = ordinal as usize;
+    let row = crate::u32_to_usize(ordinal);
     let rows = &checked.closures;
     let (Some(&e), Some(&kind), Some(&sig)) = (
         rows.column::<0>().get(row),
@@ -424,7 +427,7 @@ pub fn closure_facts(
         let Ok(node) = from.node(arg) else {
             return Err(malformed);
         };
-        if !matches!(node, PNode::Param(i) | PNode::ConstParam(i) if i as usize == index) {
+        if !matches!(node, PNode::Param(i) | PNode::ConstParam(i) if crate::u32_to_usize(i) == index) {
             return Err(malformed);
         }
         params.push(out.intern(node).map_err(full)?);
@@ -540,7 +543,7 @@ impl Prim {
     }
 
     pub const fn size(self) -> u64 {
-        self.bytes() as u64
+        u64::from_le_bytes([self.bytes(), 0, 0, 0, 0, 0, 0, 0])
     }
 
     /// log2 of the alignment: the size on this target, `i128` and `f128` included.
@@ -551,7 +554,7 @@ impl Prim {
     }
 
     pub const fn bits(self) -> u32 {
-        (self.bytes() as u32) * 8
+        u32::from_le_bytes([self.bytes(), 0, 0, 0]) * 8
     }
 }
 
@@ -563,10 +566,10 @@ pub const fn mask(bits: u32) -> u128 {
 /// The value of the low `bits` bits of `v` read as a two's-complement signed number.
 pub const fn sign_extend(v: u128, bits: u32) -> i128 {
     if bits >= 128 {
-        v as i128
+        i128::from_le_bytes(v.to_le_bytes())
     } else {
         let shift = 128 - bits;
-        ((v << shift) as i128) >> shift
+        i128::from_le_bytes((v << shift).to_le_bytes()) >> shift
     }
 }
 
@@ -1547,7 +1550,7 @@ fn int_valid_range(i: IntTy, ptr_bytes: u8) -> Option<WrappingRange> {
     let storage_bits = u32::from(i.storage_bits(ptr_bytes * 8));
     let m = mask(storage_bits);
     let max = (1u128 << (width - 1)) - 1;
-    let min = ((-(1i128 << (width - 1))) as u128) & m;
+    let min = !max & m;
     Some(WrappingRange { start: min, end: max })
 }
 
@@ -1577,10 +1580,10 @@ fn fit_int(min: i128, max: i128) -> Prim {
 fn fits(repr: IntRepr, ptr_bits: u8, v: i128) -> bool {
     match repr {
         IntRepr::Signed(i) => {
-            let max = mask(u32::from(i.bit_width(ptr_bits)) - 1) as i128;
+            let max = i128::from_le_bytes(mask(u32::from(i.bit_width(ptr_bits)) - 1).to_le_bytes());
             v >= !max && v <= max
         }
-        IntRepr::Unsigned(u) => (v as u128) <= mask(u32::from(u.bit_width(ptr_bits))),
+        IntRepr::Unsigned(u) => u128::from_le_bytes(v.to_le_bytes()) <= mask(u32::from(u.bit_width(ptr_bits))),
     }
 }
 
@@ -1719,7 +1722,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     pub fn discriminant(&self, id: LayoutId, v: u32) -> Option<i128> {
         let (first, len) = self.try_get(id)?.discrs;
         if v >= len { return None; }
-        self.discrs.get(first.checked_add(v)? as usize).copied()
+        self.discrs.get(crate::u32_to_usize(first.checked_add(v)?)).copied()
     }
 
     /// What to store to make variant `v`; `None` when nothing is stored (one variant, or the
@@ -1729,7 +1732,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let Variants::Multiple { tag, tag_offset, encoding, count, .. } = l.variants else { return None };
         let m = mask(tag.prim.bits());
         let value = match encoding {
-            TagEncoding::Direct => (self.discriminant(id, v)? as u128) & m,
+            TagEncoding::Direct => u128::from_le_bytes(self.discriminant(id, v)?.to_le_bytes()) & m,
             TagEncoding::Niche { untagged, first, last, start } => {
                 if v == untagged || v < first || v > last {
                     return None;
@@ -1773,7 +1776,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                         let value = if matches!(tag.prim, Prim::Int { signed: true, .. }) {
                             sign_extend(bits, tag.prim.bits())
                         } else {
-                            (bits & m) as i128
+                            i128::from_le_bytes((bits & m).to_le_bytes())
                         };
                         (0..count).find(|&v| self.discriminant(id, v) == Some(value))
                     }
@@ -1824,7 +1827,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         }
         let tail_at = match l.fields {
             Fields::Struct { len: 0, .. } => 0,
-            Fields::Struct { first, len } => *self.offsets.get((first + len - 1) as usize)?,
+            Fields::Struct { first, len } => *self.offsets.get(crate::u32_to_usize(first + len - 1))?,
             Fields::Primitive | Fields::Union { .. } | Fields::Array { .. } => return None,
         };
         Some(DynPrefix { tail_at, align: l.align })
@@ -1851,7 +1854,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// How many levels `dyn_chain` gives for row `id` (0 when it does not end in `dyn`), for
     /// `univariant`'s depth check before a new level is recorded.
     fn dyn_depth(&self, id: LayoutId) -> usize {
-        self.dyn_chain(id).map_or(0, |c| c.depth as usize)
+        self.dyn_chain(id).map_or(0, |c| usize::from(c.depth))
     }
 
     fn done(&self, t: PTy) -> Option<LayoutId> {
@@ -2146,7 +2149,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 let args = with alloc = cx.scratch {
                     guard(CapVec::from_slice(args), cx.scratch)
                 };
-                if adt.generics as usize != args.0.len() {
+                if crate::u32_to_usize(adt.generics) != args.0.len() {
                     return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
                 }
                 for (i, f) in adt.fields.iter().enumerate() {
@@ -2542,7 +2545,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     let fields = crate::checked_lookup::list(adt.fields, variant.fields)
                         .ok_or(Refusal::Malformed("a struct's fields past their column"))?;
                     let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
-                    if args.len() != adt.generics as usize {
+                    if args.len() != crate::u32_to_usize(adt.generics) {
                         return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
                     }
                     let Some(last) = fields.last() else { return Ok(PointeeLayout::Sized) };
@@ -2599,7 +2602,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             Order::Decreasing => prefix.sort_by_key(|&(_, id)| core::cmp::Reverse(field_align(self.get(id)))),
             Order::Increasing => prefix.sort_by_key(|&(_, id)| field_align(self.get(id))),
         }
-        self.offsets.resize((first + len) as usize, 0);
+        self.offsets.resize(crate::u32_to_usize(first + len), 0);
         let mut at = start;
         let mut align = min_align;
         let mut niche = None;
@@ -2630,7 +2633,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             let a = field_align(&l);
             let off = align_up(at, a)?;
-            *self.offsets.get_mut((first + i) as usize).ok_or(Refusal::Malformed("a field offset past its column"))? = off;
+            *self.offsets.get_mut(crate::u32_to_usize(first + i)).ok_or(Refusal::Malformed("a field offset past its column"))? = off;
             at = off.checked_add(l.size).filter(|&s| s <= MAX_SIZE).ok_or(Refusal::TooLarge)?;
             align = align.max(a);
             uninhabited |= l.uninhabited;
@@ -2666,7 +2669,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let mut big = place.iter().filter(|&&(_, id)| !self.get(id).is_zst());
         if let (Some(&(only, id)), None) = (big.next(), big.next()) {
             let l = self.get(id);
-            let offset = self.offsets.get((first + only) as usize).ok_or(Refusal::Malformed("a field offset past its column"))?;
+            let offset = self.offsets.get(crate::u32_to_usize(first + only)).ok_or(Refusal::Malformed("a field offset past its column"))?;
             if *offset == 0 && l.size == size && l.tail == Tail::Sized {
                 scalar = l.scalar;
                 pair = l.pair;
@@ -2783,7 +2786,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// carrying arbitrary bit-width integer fields (`u1`..`u127` / `i1`..`i127`).
     fn bit_packed_struct(&mut self, parts: &[PTy], attrs: ReprAttrs, cx: &LayoutCx<'_, '_>) -> Result<Uni, Refusal> {
         let (first, len) = column_span(self.offsets.len(), parts.len())?;
-        self.offsets.resize((first + len) as usize, 0);
+        self.offsets.resize(crate::u32_to_usize(first + len), 0);
         let ptr_bits = self.ptr_bytes * 8;
         let view = cx.ground.view();
         let mut bit_cursor: u32 = 0;
@@ -2796,7 +2799,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             uninhabited |= l.uninhabited;
             let slot = first + u32::try_from(i).map_err(|_| Refusal::TooLarge)?;
-            let offset = self.offsets.get_mut(slot as usize).ok_or(Refusal::Malformed("a bit-packed field offset past its column"))?;
+            let offset = self.offsets.get_mut(crate::u32_to_usize(slot)).ok_or(Refusal::Malformed("a bit-packed field offset past its column"))?;
             match view.node(p).map_err(|_| Refusal::Malformed("a field type past the ground table"))? {
                 PNode::Bool => {
                     *offset = u64::from(bit_cursor / 8);
@@ -2873,7 +2876,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
         }
         let (first, len) = column_span(self.offsets.len(), fields.len())?;
-        self.offsets.resize((first + len) as usize, 0);
+        self.offsets.resize(crate::u32_to_usize(first + len), 0);
         // A wrapper of a struct ending in a trait object is one more level of it (`dyn_chain`).
         if inner.map_or(false, |l| l.tail == Tail::Dyn && !matches!(l.fields, Fields::Struct { len: 0, .. })) {
             let &last = fields.last().ok_or(Refusal::Malformed("a transparent dyn wrapper without a field"))?;
@@ -2994,7 +2997,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 IntRepr::Unsigned(u) => uint_prim_for(u, self.ptr_bytes),
             };
             let valid = if attrs.unsigned128() {
-                ds.iter().copied().map(|d| d as u128).fold(
+                ds.iter().copied().map(|d| u128::from_le_bytes(d.to_le_bytes())).fold(
                     WrappingRange { start: u128::MAX, end: 0 },
                     |r, d| WrappingRange { start: r.start.min(d), end: r.end.max(d) },
                 )
@@ -3009,7 +3012,10 @@ impl<A: Allocator + Clone> Layouts<A> {
                     });
                 }
                 let m = mask(prim.bits());
-                WrappingRange { start: min as u128 & m, end: max as u128 & m }
+                WrappingRange {
+                    start: u128::from_le_bytes(min.to_le_bytes()) & m,
+                    end: u128::from_le_bytes(max.to_le_bytes()) & m,
+                }
             };
             let tag = Scalar { prim, valid };
             let tag_size = prim.size();
@@ -3089,7 +3095,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let mut necessary: Vec<i128, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
         for (v, p) in probes.iter().enumerate() {
             if !p.uninhabited {
-                let slot = (discr_first as usize).checked_add(v).ok_or(Refusal::TooLarge)?;
+                let slot = crate::u32_to_usize(discr_first).checked_add(v).ok_or(Refusal::TooLarge)?;
                 necessary.push(*self.discrs.get(slot).ok_or(Refusal::Malformed("a discriminant past its column"))?);
             }
         }
@@ -3112,7 +3118,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 if l.is_zst() && l.align == 0 {
                     continue;
                 }
-                let slot = (u.first as usize).checked_add(i).ok_or(Refusal::TooLarge)?;
+                let slot = crate::u32_to_usize(u.first).checked_add(i).ok_or(Refusal::TooLarge)?;
                 let off = *self.offsets.get(slot).ok_or(Refusal::Malformed("a field offset past its column"))?;
                 if lowest.map_or(true, |(o, _)| off < o) {
                     lowest = Some((off, l.align));
@@ -3131,7 +3137,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         // the tag's width (`WrappingRange::smallest_range_containing`).
         let tag_bits = tag_prim.bits();
         let mut values: Vec<u128, Alloc<'_>> = Vec::with_capacity_in(necessary.len(), scratch);
-        values.extend(necessary.iter().map(|&d| (d as u128) & mask(tag_bits)));
+        values.extend(necessary.iter().map(|&d| u128::from_le_bytes(d.to_le_bytes()) & mask(tag_bits)));
         let tag = Scalar { prim: tag_prim, valid: smallest_range(&mut values, tag_bits) };
         let tagged = self.tagged(t, n, tag, 0, tag_prim.size(), attrs, Order::Increasing, fields_of, discrs, scratch)?;
         #[cfg(test)]
@@ -3160,7 +3166,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 layouts.variant_rows.push(id);
             }
             let start = u128::from(probes.first().ok_or(Refusal::Malformed("a TBI enum without variants"))?.is_tbi_ptr());
-            let end = ((n as u128) << TBI_TAG_SHIFT) - 1;
+            let end = (u128::from(count) << TBI_TAG_SHIFT) - 1;
             let tag = Scalar { prim: TBI_WORD, valid: WrappingRange { start, end } };
             layouts.push(Layout {
                 ty: t,
@@ -3199,7 +3205,8 @@ impl<A: Allocator + Clone> Layouts<A> {
         let (first_v, _) = tagged_variants.next().ok_or(Refusal::Malformed("an enum of two present variants with none to tag"))?;
         let last_v = tagged_variants.next_back().map_or(first_v, |(v, _)| v);
         let Some(niche) = largest_probe.niche else { return tbi_or_tagged(self) };
-        let Some((start, reserved)) = niche.reserve((last_v - first_v + 1) as u128) else { return tbi_or_tagged(self) };
+        let needed = u128::try_from(last_v - first_v + 1).map_err(|_| Refusal::TooLarge)?;
+        let Some((start, reserved)) = niche.reserve(needed) else { return tbi_or_tagged(self) };
         let size = align_up(largest_probe.size, align)?;
         // Every other variant fits before the niche (it ends at or before the niche's offset) or
         // after it (from the niche's end rounded up to its own alignment), or there is no niche
@@ -3231,7 +3238,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let mut variant_ids: Vec<LayoutId, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
         for (v, (probe, &delta)) in probes.iter().zip(shift.iter()).enumerate() {
             let u = self.univariant(fields_of(v)?, Order::Decreasing, attrs, 0, 0, false, scratch)?;
-            let slots = u.first as usize..(u.first + u.len) as usize;
+            let slots = crate::u32_to_usize(u.first)..crate::u32_to_usize(u.first + u.len);
             for off in self.offsets.get_mut(slots).ok_or(Refusal::Malformed("variant offsets past their column"))? {
                 *off += delta;
             }

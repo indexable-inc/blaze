@@ -68,7 +68,8 @@ pub enum Role {
 }
 
 impl Role {
-    const fn byte(self) -> u8 {
+    /// Stable role tag shared by the manifest and world keys.
+    pub const fn byte(self) -> u8 {
         match self {
             Role::Core => 1,
             Role::Alloc => 2,

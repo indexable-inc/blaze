@@ -1,7 +1,7 @@
 use core::alloc::Allocator;
 
 use blaze_typeck::typed_body::{AirTy, BlockKind, CalleeId, Local, Operand, PlaceId, Proj};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
 
@@ -32,8 +32,8 @@ using alloc: Alloc<'a> {
 
         let closure = self.check_type(self.raw_ty(expr)?)?;
         let closure_pty = self.ground_row(closure)?;
-        let mut stored = Vec::new_in(self.backing);
-        let mut referents = Vec::new_in(self.backing);
+        let mut stored = super::scratch(Vec::new(), alloc);
+        let mut referents = super::scratch(Vec::new(), alloc);
         for field in self.checked.env_fields_by::<blaze_typeck::Places>(expr) {
             let ty =
                 field.place_ty(self.checked).ok_or(malformed("a closure's captured place type"))?;
@@ -72,7 +72,7 @@ using alloc: Alloc<'a> {
         let PNode::FnPtr(sig_items, _) = self.node(sig)? else {
             return Err(malformed("a closure's checked signature is not a function pointer"));
         };
-        let mut param_tys = Vec::with_capacity_in(pats.len(), self.backing);
+        let mut param_tys = super::scratch(Vec::with_capacity(pats.len()), alloc);
         {
             let list = self
                 .subst
@@ -109,13 +109,13 @@ using alloc: Alloc<'a> {
             if capture.is_whole() {
                 // Explicit reads, implicit using arguments and nested closure construction
                 // all look up this same PatId. Never overwrite an earlier environment field.
-                if self.bindings.get(capture.base.ix()).copied().flatten().is_some() {
+                if self.work.0.bindings.get(capture.base.ix()).copied().flatten().is_some() {
                     return Err(malformed("a duplicate whole binding in a closure environment"));
                 }
                 self.bind(capture.base, referent)?;
             }
-            self.capture_fields.push(capture);
-            self.captures.push(CapturePlace { field, referent });
+            self.work.0.capture_fields.push(capture);
+            self.work.0.captures.push(CapturePlace { field, referent });
         }
         for (i, &pat) in pats.iter().enumerate() {
             let src = self.root_place(Local(ix(i + 2)?))?;
@@ -168,7 +168,7 @@ using alloc: Alloc<'a> {
         adjusted: u32,
         field: Option<Step>,
     ) -> Result<Option<PlaceId>, BuildError> {
-        if self.capture_fields.is_empty() {
+        if self.work.0.capture_fields.is_empty() {
             return Ok(None);
         }
         let Some(path) = use_path(self.body, self.checked, expr, adjusted).map_err(|_| {
@@ -183,8 +183,8 @@ using alloc: Alloc<'a> {
             })?,
             None => path,
         };
-        let capture = |index: usize| self.captures.get(index).ok_or(malformed("an AIR closure capture index"));
-        Ok(match cover(self.checked, &self.capture_fields, &path) {
+        let capture = |index: usize| self.work.0.captures.get(index).ok_or(malformed("an AIR closure capture index"));
+        Ok(match cover(self.checked, &self.work.0.capture_fields, &path) {
             Cover::Exact(index) => Some(capture(index)?.referent),
             Cover::RefOf(index) => Some(capture(index)?.field),
             Cover::Under { .. } | Cover::Above | Cover::NotCaptured => None,

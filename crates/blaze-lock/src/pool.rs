@@ -125,7 +125,7 @@ pub(crate) fn alloc_contention(value: crate::Contention) -> *mut crate::Contenti
                 let base = map_pages(SLAB_BYTES);
                 // Padding is the distance to the next aligned address modulo
                 // align, hence strictly less than one stride even at usize::MAX.
-                let padding = (base as usize).wrapping_neg() & (align_of::<Slot>() - 1);
+                let padding = base.addr().wrapping_neg() & (align_of::<Slot>() - 1);
                 let count = (SLAB_BYTES - padding) / STRIDE;
                 let start = base.wrapping_add(padding).cast::<Slot>();
                 pool.cur = start;
@@ -263,7 +263,7 @@ impl<T> PageVec<T> {
         // Initially at least 64 rows, then doubling the mapping at least doubles capacity.
         let new_cap = new_bytes / elem;
         let raw = map_pages(new_bytes);
-        if raw as usize % align_of::<T>() != 0 {
+        if raw.addr() % align_of::<T>() != 0 {
             crate::fatal(format_args!(
                 "blaze-lock: page mapping of {new_bytes} bytes lacks {}-byte alignment", align_of::<T>()
             ));

@@ -170,7 +170,7 @@ pub fn read_back<A: Allocator + Clone>(
     words.try_reserve_exact(word_count).map_err(|_| too_large())?;
     words.resize(word_count, 0);
     let buf = blaze_own::pod::as_bytes_slice_mut(words.as_mut_slice()).get_mut(..end).ok_or_else(too_large)?;
-    let base = buf.as_ptr() as u64;
+    let base = blaze_own::blaze_int::Cast::<usize, u64>::widen(buf.as_ptr().expose_provenance());
     for (a, &start) in record.allocs.iter().zip(at.iter()) {
         let placed = buf.get_mut(host_size(start)?..).and_then(|rest| rest.get_mut(..a.bytes.len())).ok_or_else(too_large)?;
         placed.copy_from_slice(&a.bytes);

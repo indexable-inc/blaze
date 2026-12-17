@@ -16,7 +16,7 @@
 use core::{alloc::Allocator, cell::Cell, fmt};
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap::Vec as CapVec};
 
 use super::Mode;
 
@@ -201,8 +201,13 @@ pub fn analyze_in<A: Allocator + Clone>(
     let mut by_thread: Map<u64, Option<(Cell<Visit<'_>>, &WaitRow)>, FixedState, A> =
         Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
             .map_err(|_| refused)?;
-    let mut path: Vec<&(Cell<Visit<'_>>, &WaitRow), A> =
-        Vec::try_with_capacity_in(n, alloc.clone()).map_err(|_| refused)?;
+    let scratch = Erased::new(&alloc);
+    let mut path = LinearGuard::new(
+        with alloc = scratch.handle() {
+            CapVec::<&(Cell<Visit<'_>>, &WaitRow)>::try_with_capacity(n)
+        }.map_err(|_| refused)?,
+        |v| v.drop_with(scratch.handle()),
+    );
     for row in waits {
         match by_thread.get_mut(&row.thread) {
             Some(slot) => *slot = None,
@@ -225,7 +230,7 @@ pub fn analyze_in<A: Allocator + Clone>(
                 Visit::Walking(start) => {
                     // Only this walk has Walking entries. Each recorded the length
                     // immediately before pushing its row, and the path only grows.
-                    let members = path.iter().skip(start).map(|entry| entry.1);
+                    let members = path.as_slice().iter().skip(start).map(|entry| entry.1);
                     if members.clone().all(|member| member.deadline_ns.is_none())
                         && members.clone().any(old)
                     {
@@ -248,7 +253,7 @@ pub fn analyze_in<A: Allocator + Clone>(
                 }
                 Visit::Fresh(holder) => {
                     current.0.set(Visit::Walking(path.len()));
-                    path.push(current);
+                    with alloc = scratch.handle() { path.try_push(current) }.map_err(|_| refused)?;
                     match by_thread.get(&holder) {
                         Some(Some(next)) if next.1.holder.is_some() => current = next,
                         Some(_) | None => break Some((current.1, holder)),
@@ -256,7 +261,7 @@ pub fn analyze_in<A: Allocator + Clone>(
                 }
             }
         };
-        for entry in path.iter() {
+        for entry in path.as_slice() {
             entry.0.set(Visit::Finished(direct));
         }
     }

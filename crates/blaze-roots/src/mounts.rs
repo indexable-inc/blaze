@@ -100,9 +100,9 @@ impl<'g> Mounts<'g> {
         }
         if path.first() != Some(&b'/') {
             let cwd = self.cwd.ok_or(Unmounted::NoCwd)?;
-            push_segments(cwd, out).map_err(Unmounted::Path)?;
+            push_segments(cwd, out, Vec::truncate).map_err(Unmounted::Path)?;
         }
-        push_segments(path, out).map_err(Unmounted::Path)?;
+        push_segments(path, out, Vec::truncate).map_err(Unmounted::Path)?;
         let mut best: Option<(usize, RootId)> = None;
         for mount in self.mounts {
             let inner = mount.spelling.strip_prefix(b"/").ok_or(Unmounted::Outside)?;

@@ -3,7 +3,7 @@ use core::alloc::Allocator;
 use blaze_typeck::typed_body::{
     AirTy, Callee, ConstKind, ItemId, PortableTy, Range, RefEntry, ref_kind,
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck::infer::assoc_def;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, UintTy};
 
@@ -134,10 +134,10 @@ using alloc: Alloc<'a> {
             PNode::ConstParam(index) => PortableTy::ConstParam(index),
             PNode::ConstValue { ty, bits } => {
                 let ty = self.convert_type(ty, depth)?;
-                let id = if self.pending_types.is_empty() {
+                let id = if self.work.0.pending_types.is_empty() {
                     self.air.0.tys.push_const(ty, bits)
                 } else {
-                    self.pending_types.push(PendingType::Const { ty, ground });
+                    self.work.0.pending_types.push(PendingType::Const { ty, ground });
                     AirTy(ix(self.ground_types.len())?)
                 };
                 self.ground_types.push(ground);
@@ -172,10 +172,10 @@ using alloc: Alloc<'a> {
                 });
             }
         };
-        let air = if self.pending_types.is_empty() && type_items(&mut ty).is_none() {
+        let air = if self.work.0.pending_types.is_empty() && type_items(&mut ty).is_none() {
             self.air.0.tys.push(ty)
         } else {
-            self.pending_types.push(PendingType::Node(ty));
+            self.work.0.pending_types.push(PendingType::Node(ty));
             AirTy(ix(self.ground_types.len())?)
         };
         self.ground_types.push(ground);
@@ -187,15 +187,15 @@ using alloc: Alloc<'a> {
 using alloc: Alloc<'a> {
         // Recursive conversions can append their own lists before this range starts.
         // Read one ground handle at a time so no borrow crosses the conversion.
-        let mark = self.type_children.len();
+        let mark = self.work.0.type_children.len();
         for index in 0..self.ground_list(list)?.len() {
             let ty = *self.ground_list(list)?.get(index).ok_or(malformed("a ground AIR type list element"))?;
             let child = self.convert_type(ty, depth)?;
-            self.type_children.push(child);
+            self.work.0.type_children.push(child);
         }
-        let children = self.type_children.get(mark..).ok_or(malformed("a nested AIR type list"))?;
+        let children = self.work.0.type_children.get(mark..).ok_or(malformed("a nested AIR type list"))?;
         let range = self.air.0.tys.push_list(children);
-        self.type_children.truncate(mark);
+        self.work.0.type_children.truncate(mark);
         Ok(range)
     }
 
@@ -239,7 +239,7 @@ using alloc: Alloc<'a> {
         }
         // Append in discovery order so both type handles and const payload indices
         // agree with the already encoded prefix and the final type lists.
-        for pending in &self.pending_types {
+        for pending in self.work.0.pending_types.iter() {
             match pending {
                 PendingType::Node(ty) => {
                     self.air.0.tys.push(*ty);
@@ -255,9 +255,9 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    fn canonicalize_refs(&mut self) -> Result<(), BuildError> {
+    fn canonicalize_refs(&mut self) -> Result<(), BuildError> using alloc: Alloc<'a> {
         self.air.0.refs.sort_unstable_by_key(|row| row.fingerprint().0);
-        let mut remap = Vec::new_in(self.backing);
+        let mut remap = super::scratch(Vec::new(), alloc);
         remap.resize(self.refs.len(), ItemId(0));
         for (now, row) in self.air.0.refs.iter().enumerate() {
             let key = ItemKey(row.fingerprint().0);
@@ -272,7 +272,7 @@ using alloc: Alloc<'a> {
         }
         self.ref_slots.clear();
         let item = |id: ItemId| remap.get(id.index()).copied().ok_or(malformed("an unmapped AIR item"));
-        for pending in &mut self.pending_types {
+        for pending in self.work.0.pending_types.iter_mut() {
             if let PendingType::Node(ty) = pending {
                 if let Some((id, member)) = type_items(ty) {
                     *id = item(*id)?;
@@ -304,7 +304,7 @@ using alloc: Alloc<'a> {
             };
         }
         for reference in self.air.0.lir.refs.iter_mut() {
-            if reference.kind == blaze_lir::func::RefKind::Static as u32 {
+            if blaze_lir::func::RefKind::from_word(reference.kind) == Some(blaze_lir::func::RefKind::Static) {
                 reference.place = item(ItemId(reference.place))?.0;
             }
         }

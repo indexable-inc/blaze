@@ -7,6 +7,7 @@ use core::fmt;
 use blaze_own::{CachePadded, Heap4};
 
 use super::NodeId;
+use crate::u32_to_usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PriorityMode {
@@ -90,7 +91,7 @@ impl Node {
 }
 
 fn edge_range(offsets: &[usize], id: NodeId) -> Result<core::ops::Range<usize>, SchedulerError> {
-    let Some(&[start, end, ..]) = offsets.get(id.0 as usize..) else {
+    let Some(&[start, end, ..]) = offsets.get(u32_to_usize(id.0)..) else {
         return Err(SchedulerError::UnknownNode(id));
     };
     Ok(start..end)
@@ -124,10 +125,10 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         if self.limit_exceeded {
             return Err(SchedulerError::NodeLimit);
         }
-        if from.0 as usize >= self.nodes.len() {
+        if u32_to_usize(from.0) >= self.nodes.len() {
             return Err(SchedulerError::UnknownNode(from));
         }
-        let child = self.nodes.get_mut(to.0 as usize).ok_or(SchedulerError::UnknownNode(to))?;
+        let child = self.nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
         self.edges.push((from, to));
         child.remaining += 1;
         Ok(())
@@ -164,7 +165,7 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         }
         if let ScheduleMode::ReachableFirst { roots } = schedule {
             for &root in roots {
-                let node = nodes.get_mut(root.0 as usize).ok_or(SchedulerError::UnknownNode(root))?;
+                let node = nodes.get_mut(u32_to_usize(root.0)).ok_or(SchedulerError::UnknownNode(root))?;
                 node.reachable = true;
             }
             work.reserve(n);
@@ -180,7 +181,7 @@ impl<A: Allocator + Copy> DagBuilder<A> {
             starts.push(end);
             prerequisites.resize(edges.len(), NodeId(0));
             for &(from, to) in &edges {
-                let cursor = starts.get_mut(to.0 as usize).ok_or(SchedulerError::UnknownNode(to))?;
+                let cursor = starts.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
                 *cursor = cursor.checked_sub(1).ok_or(SchedulerError::UnknownNode(to))?;
                 *prerequisites.get_mut(*cursor).ok_or(SchedulerError::UnknownNode(to))? = from;
             }
@@ -188,7 +189,7 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         let mut offsets = Vec::with_capacity_in(n + 1, alloc);
         offsets.resize(n + 1, 0usize);
         for &(from, _) in &edges {
-            *offsets.get_mut(from.0 as usize).ok_or(SchedulerError::UnknownNode(from))? += 1;
+            *offsets.get_mut(u32_to_usize(from.0)).ok_or(SchedulerError::UnknownNode(from))? += 1;
         }
         // Inclusive ends become CSR starts as each adjacency list fills backwards.
         let mut end = 0;
@@ -199,7 +200,7 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         let mut targets = Vec::with_capacity_in(edges.len(), alloc);
         targets.resize(edges.len(), NodeId(0));
         for &(from, to) in &edges {
-            let cursor = offsets.get_mut(from.0 as usize).ok_or(SchedulerError::UnknownNode(from))?;
+            let cursor = offsets.get_mut(u32_to_usize(from.0)).ok_or(SchedulerError::UnknownNode(from))?;
             *cursor = cursor.checked_sub(1).ok_or(SchedulerError::UnknownNode(from))?;
             *targets.get_mut(*cursor).ok_or(SchedulerError::UnknownNode(from))? = to;
         }
@@ -219,7 +220,7 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         while let Some(&id) = ready.get(next) {
             let children = targets.get(edge_range(&offsets, id)?).ok_or(SchedulerError::UnknownNode(id))?;
             for &to in children {
-                let child = nodes.get_mut(to.0 as usize).ok_or(SchedulerError::UnknownNode(to))?;
+                let child = nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
                 child.remaining = child.remaining.checked_sub(1).ok_or(SchedulerError::UnknownNode(to))?;
                 if child.remaining == 0 {
                     ready.push(to);
@@ -235,12 +236,12 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         // prerequisite closure in one pass, even for overlapping roots.
         let mut reachable_remaining = 0;
         for (rank, &id) in ready.iter().enumerate().rev() {
-            let i = id.0 as usize;
+            let i = u32_to_usize(id.0);
             let mut longest = 0;
             let mut reachable = all || nodes.get(i).ok_or(SchedulerError::UnknownNode(id))?.reachable;
             let children = targets.get(edge_range(&offsets, id)?).ok_or(SchedulerError::UnknownNode(id))?;
             for &to in children {
-                let child = nodes.get_mut(to.0 as usize).ok_or(SchedulerError::UnknownNode(to))?;
+                let child = nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
                 child.remaining += 1;
                 longest = longest.max(child.priority);
                 reachable |= child.reachable;
@@ -322,11 +323,11 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         deps: &[NodeId],
         reachable: bool,
     ) -> Result<NodeId, SchedulerError> {
-        if self.nodes.len() >= u32::MAX as usize {
+        if self.nodes.len() >= u32_to_usize(u32::MAX) {
             return Err(SchedulerError::NodeLimit);
         }
         for &dep in deps {
-            if dep.0 as usize >= self.nodes.len() {
+            if u32_to_usize(dep.0) >= self.nodes.len() {
                 return Err(SchedulerError::UnknownNode(dep));
             }
         }
@@ -339,7 +340,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         }
         let mut node = Node::new(weight_ns);
         for &dep in deps {
-            let parent = self.nodes.get_mut(dep.0 as usize).ok_or(SchedulerError::UnknownNode(dep))?;
+            let parent = self.nodes.get_mut(u32_to_usize(dep.0)).ok_or(SchedulerError::UnknownNode(dep))?;
             // This sink is the most recent target on every list it has joined.
             if parent.state == State::Complete
                 || (parent.head != 0 && self.extra.get(parent.head - 1).ok_or(SchedulerError::UnknownNode(dep))?.0 == id)
@@ -381,14 +382,14 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         let mut tail = weight_ns;
         loop {
             for &id in parents {
-                let node = self.nodes.get(id.0 as usize).ok_or(SchedulerError::UnknownNode(id))?;
+                let node = self.nodes.get(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
                 if node.state == State::Complete {
                     continue;
                 }
-                let path = self.paths.get_mut(id.0 as usize).ok_or(SchedulerError::UnknownNode(id))?;
+                let path = self.paths.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
                 let Some(candidate) = path.weight_ns.checked_add(tail) else {
                     while let Some(touched) = self.work.pop() {
-                        self.paths.get_mut(touched.0 as usize)
+                        self.paths.get_mut(u32_to_usize(touched.0))
                             .ok_or(SchedulerError::UnknownNode(touched))?.staged = 0;
                     }
                     return Err(SchedulerError::CriticalPathOverflow(id));
@@ -402,7 +403,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
                 }
             }
             let Some(Reverse((_, id))) = queue.pop() else { break };
-            let i = id.0 as usize;
+            let i = u32_to_usize(id.0);
             tail = self.paths.get(i).ok_or(SchedulerError::UnknownNode(id))?.staged;
             parents = if self.nodes.get(i).ok_or(SchedulerError::UnknownNode(id))?.remaining == 0 {
                 &[]
@@ -412,12 +413,12 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
             };
         }
         while let Some(id) = self.work.pop() {
-            let node = self.nodes.get_mut(id.0 as usize).ok_or(SchedulerError::UnknownNode(id))?;
+            let node = self.nodes.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
             node.priority = core::mem::take(
-                &mut self.paths.get_mut(id.0 as usize).ok_or(SchedulerError::UnknownNode(id))?.staged,
+                &mut self.paths.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?.staged,
             );
             if node.state == State::Pending && node.remaining == 0 {
-                let index = node.heap_index as usize;
+                let index = u32_to_usize(node.heap_index);
                 self.sift_up(index).ok_or(SchedulerError::NodeLimit)?;
             }
         }
@@ -426,7 +427,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
 
     /// Membership persists after completion. Unknown IDs are outside the closure.
     pub fn is_reachable(&self, node: NodeId) -> bool {
-        match self.nodes.get(node.0 as usize) {
+        match self.nodes.get(u32_to_usize(node.0)) {
             Some(entry) => entry.reachable,
             None => false,
         }
@@ -438,7 +439,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     fn promote(&mut self, id: NodeId) -> Result<(), SchedulerError> {
-        let node = self.nodes.get_mut(id.0 as usize).ok_or(SchedulerError::UnknownNode(id))?;
+        let node = self.nodes.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
         if node.reachable || node.state == State::Complete {
             return Ok(());
         }
@@ -447,7 +448,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         if node.remaining != 0 {
             self.work.push(id);
         } else if node.state == State::Pending {
-            let index = node.heap_index as usize;
+            let index = u32_to_usize(node.heap_index);
             self.sift_up(index).ok_or(SchedulerError::NodeLimit)?;
         }
         Ok(())
@@ -475,8 +476,8 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     fn higher(&self, a: usize, b: usize) -> Option<bool> {
         let left = self.dispatch.ready.get(a)?.0;
         let right = self.dispatch.ready.get(b)?.0;
-        let x = self.nodes.get(left as usize)?;
-        let y = self.nodes.get(right as usize)?;
+        let x = self.nodes.get(u32_to_usize(left))?;
+        let y = self.nodes.get(u32_to_usize(right))?;
         if x.reachable != y.reachable {
             return Some(x.reachable);
         }
@@ -488,8 +489,8 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         let left = *ready.get(a)?;
         let right = *ready.get(b)?;
         let (Ok(i), Ok(j)) = (u32::try_from(a), u32::try_from(b)) else { return None };
-        self.nodes.get_mut(right.0 as usize)?.heap_index = i;
-        self.nodes.get_mut(left.0 as usize)?.heap_index = j;
+        self.nodes.get_mut(u32_to_usize(right.0))?.heap_index = i;
+        self.nodes.get_mut(u32_to_usize(left.0))?.heap_index = j;
         ready.swap(a, b);
         Some(())
     }
@@ -511,7 +512,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
 
     fn wake(&mut self, id: NodeId) -> Result<(), SchedulerError> {
         let child = self.dispatch.ready.len();
-        let node = self.nodes.get_mut(id.0 as usize).ok_or(SchedulerError::UnknownNode(id))?;
+        let node = self.nodes.get_mut(u32_to_usize(id.0)).ok_or(SchedulerError::UnknownNode(id))?;
         node.heap_index = u32::try_from(child).map_err(|_| SchedulerError::NodeLimit)?;
         self.dispatch.ready.push(id);
         self.sift_up(child).ok_or(SchedulerError::NodeLimit)
@@ -535,16 +536,16 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         }
         let id = self.dispatch.ready.swap_remove(0);
         if let Some(&first) = self.dispatch.ready.first() {
-            self.nodes.get_mut(first.0 as usize)?.heap_index = 0;
+            self.nodes.get_mut(u32_to_usize(first.0))?.heap_index = 0;
             self.sift_down(0)?;
         }
-        self.nodes.get_mut(id.0 as usize)?.state = State::InFlight;
+        self.nodes.get_mut(u32_to_usize(id.0))?.state = State::InFlight;
         self.dispatch.in_flight += 1;
         Some(id)
     }
 
     pub fn complete(&mut self, node: NodeId) -> Result<WakeReport, SchedulerError> {
-        let i = node.0 as usize;
+        let i = u32_to_usize(node.0);
         let entry = self.nodes.get_mut(i).ok_or(SchedulerError::UnknownNode(node))?;
         if entry.state != State::InFlight {
             return Err(SchedulerError::NotInFlight(node));
@@ -570,7 +571,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     fn release_edge(&mut self, to: NodeId) -> Result<(), SchedulerError> {
-        let child = self.nodes.get_mut(to.0 as usize).ok_or(SchedulerError::UnknownNode(to))?;
+        let child = self.nodes.get_mut(u32_to_usize(to.0)).ok_or(SchedulerError::UnknownNode(to))?;
         child.remaining = child.remaining.checked_sub(1).ok_or(SchedulerError::UnknownNode(to))?;
         if child.remaining == 0 {
             self.wake(to)?;

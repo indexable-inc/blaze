@@ -13,6 +13,7 @@ use super::{
     WorldItemId, WorldOpaqueId, WorldResult, key_hash, open_frame, seal_frame, split_field,
 };
 use WorldFormatError::{Invalid, Overflow};
+use crate::u32_to_usize;
 
 const TAG: [u8; 8] = *b"BZWRLD01";
 const EMPTY: u32 = u32::MAX;
@@ -186,13 +187,13 @@ impl<'a, T: Wire> TableView<'a, T> {
     }
 
     pub fn get(&self, i: u32) -> Option<T> {
-        let start = (i as usize).checked_mul(T::WIDTH)?;
+        let start = u32_to_usize(i).checked_mul(T::WIDTH)?;
         T::read(self.bytes.get(start..start.checked_add(T::WIDTH)?)?)
     }
 
     fn slice(&self, start: u32, len: u32) -> Option<Self> {
-        let end = (start.checked_add(len)? as usize).checked_mul(T::WIDTH)?;
-        let start = (start as usize).checked_mul(T::WIDTH)?;
+        let end = u32_to_usize(start.checked_add(len)?).checked_mul(T::WIDTH)?;
+        let start = u32_to_usize(start).checked_mul(T::WIDTH)?;
         Some(Self::new(self.bytes.get(start..end)?))
     }
 }
@@ -258,7 +259,7 @@ fn write_index(out: &mut [u8], slots: u32, outlines: TableView<'_, OutlineRow>) 
         let key = ItemKey(outlines.at(id)?.item_key);
         let mut slot = key_hash(key) & mask;
         loop {
-            let pos = slot as usize * 4;
+            let pos = u32_to_usize(slot) * 4;
             let cell = out.get_mut(pos..pos + 4).ok_or(Invalid("item index"))?;
             let current = WorldItemId::read(cell).ok_or(Invalid("item index"))?.0;
             if current == EMPTY {
@@ -284,7 +285,7 @@ impl<'a> Directory<'a> {
         let (count, rest) = split_field::<4>(self.counts).ok_or(Invalid("world directory"))?;
         self.counts = rest;
         let rows = u32::from_le_bytes(*count);
-        let len = (rows as usize).checked_mul(width).ok_or(Overflow(name))?;
+        let len = u32_to_usize(rows).checked_mul(width).ok_or(Overflow(name))?;
         if len > self.data.len() {
             return Err(Invalid(name));
         }
@@ -618,7 +619,7 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
     }
 
     fn payload(&self, off: u32, len: u32) -> Option<&'a [u8]> {
-        self.payload.get(off as usize..off.checked_add(len)? as usize)
+        self.payload.get(u32_to_usize(off)..u32_to_usize(off.checked_add(len)?))
     }
 
     pub fn head_bytes(&self, id: WorldItemId) -> Option<&'a [u8]> {

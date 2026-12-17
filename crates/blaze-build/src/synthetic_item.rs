@@ -1,5 +1,6 @@
 //! Crate-less item keys carried by instance names. Their values are part of the name encoding.
 
+use blaze_own::blaze_int::Cast;
 use blaze_typeck::ItemKey;
 
 macro_rules! fixed_keys {
@@ -37,13 +38,13 @@ const WITNESS_BYVAL_PREFIX: u128 = 0xB1A2_E000_5754_4256_0000_0000_0000_0000;
 /// The foreign type marker for an erased by-value witness parameter.
 #[inline]
 pub const fn witness_byval_foreign_key(param_index: u32) -> ItemKey {
-    ItemKey(WITNESS_BYVAL_PREFIX | param_index as u128)
+    ItemKey(WITNESS_BYVAL_PREFIX | Cast::<u32, u128>::widen(param_index))
 }
 
 /// Decodes the parameter index from a by-value witness marker.
 #[inline]
 pub const fn witness_byval_param_index(key: ItemKey) -> Option<u32> {
-    if key.0 & !(u32::MAX as u128) == WITNESS_BYVAL_PREFIX {
+    if key.0 & !Cast::<u32, u128>::widen(u32::MAX) == WITNESS_BYVAL_PREFIX {
         let [a, b, c, d, ..] = key.0.to_le_bytes();
         Some(u32::from_le_bytes([a, b, c, d]))
     } else {

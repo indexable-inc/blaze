@@ -174,10 +174,11 @@ pub trait DataRead {
             if alloc.align > MOST_ALIGN {
                 return Err(DataError::Align { alloc: a });
             }
+            let len = blaze_own::blaze_int::Cast::<usize, u64>::widen(alloc.bytes.len());
             let mut next = 0u64;
             for (r, reloc) in alloc.relocs.iter().enumerate() {
                 let at = u64::from(reloc.offset);
-                if at < next || at + 8 > alloc.bytes.len() as u64 {
+                if at < next || at + 8 > len {
                     let reloc = u32::try_from(r).map_err(|_| DataError::TooLarge)?;
                     return Err(DataError::Reloc { alloc: a, reloc });
                 }

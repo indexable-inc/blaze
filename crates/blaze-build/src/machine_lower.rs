@@ -76,8 +76,8 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     if view.blocks.is_empty() {
         return Err(invalid_entry());
     }
-    let mut args = Vec::new_in(backing);
-    let mut arg_types = Vec::new_in(backing);
+    let mut args = crate::guarded::scratch(blaze_own::cap::Vec::new(), alloc);
+    let mut arg_types = crate::guarded::scratch(blaze_own::cap::Vec::new(), alloc);
     for row in view.locals.get(1..).ok_or_else(invalid_entry)? {
         if !matches!(row.kind, LocalKind::Param(_)) {
             break;
