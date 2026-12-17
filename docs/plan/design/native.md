@@ -15,7 +15,8 @@ task". What exists in the tree today:
 | COFF objects, Windows import libraries and relocations (`VerifiedCoff`, `VerifiedCoffLib`, `apply_relocation`) | `crates/blaze-coff/src/lib.rs`, re-exported as `blaze_native::coff` |
 | Symbol resolution with lld's rules (archive members pulled on demand, weak vs strong, common, duplicates refused) | `crates/blaze-native/src/resolve.rs` |
 | Layout: regions, GOT, stubs, veneers, every pc-relative relocation applied, the rest left as fixups | `crates/blaze-native/src/layout.rs` (`lay`) into `image.rs` (`Image`) |
-| Unwind rows, the BNL2 descriptor, install names | `crates/blaze-native/src/{unwind,descriptor,libraries}.rs` |
+| Unwind rows, the BNL2 descriptor, library resolution | `crates/blaze-unwind/src/lib.rs`, `crates/blaze-native/src/descriptor.rs`, `crates/blaze-native/src/libraries.rs` |
+| macOS install names from TAPI stubs | `crates/blaze-tbd/src/lib.rs`, re-exported as `blaze_native::tbd` |
 | The image written as a dylib or .so | `crates/blaze-export/src/native_{dylib,so,merge}.rs` |
 | `dlopen` of that file in the launcher | `crates/blaze-launch-rt/src/native_lib.rs` |
 | **The load plan and its binding (this doc's new piece)** | not in the tree |

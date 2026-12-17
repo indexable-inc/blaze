@@ -9,7 +9,7 @@ built: [crates/blaze-zir, crates/blaze-air, crates/blaze-cli/src/source_tree.rs]
 
 ## Today
 
-- The original scalar demo and its runner have been removed. The compiler builds typed bodies in `blaze_typeck::typed_body` and lowers them to LIR in `blaze_build::lower_lir`.
+- The original scalar demo and its runner have been removed. `crates/blaze-air` defines the typed bodies that `blaze_typeck` re-exports as `typed_body` and `blaze_build::lower_lir` lowers to LIR.
 - Built: `crates/blaze-cli/src/source_tree.rs` tracks local file and item deltas in memory. Integration with the IDE and REPL remains planned.
 
 ## Original proposal
