@@ -4,8 +4,8 @@
 //! that id, in an allocator its caller names. bstd re-exports the four (`bstd::map::{Content,
 //! ContentMap, Mismatch, content_of}`).
 //!
-//! - Two unequal values with one content ID stop the process naming the type
-//!   ([`ContentMap::insert`]): they would alias in every table keyed by the id.
+//! - [`ContentMap::insert`] rejects unequal values with one ID as a collision,
+//!   preserving the original value.
 //! - A value that comes with an id from outside is stored only when the id is its own
 //!   ([`ContentMap::insert_claimed`]).
 //! - Determinism: the map's order never reaches an output; what it prints is sorted by id.
@@ -35,14 +35,14 @@ mod content_map;
 
 use blaze_ids::{ContentId, Domain, Hasher};
 
-pub use crate::content_map::{ContentMap, Mismatch};
+pub use crate::content_map::{ContentInsertError, ContentMap, Mismatch};
 
 /// A value stored by content: its id is computed from what it feeds.
 ///
 /// [`Consed::hash_content`] must feed everything [`Eq`] compares, and nothing it ignores:
 /// equal values feed equal bytes, unequal values different bytes. A part that is itself stored
-/// by content is fed by its content ID, never by an index or an address. A value that breaks
-/// this is found when its twin is inserted, and the process stops naming its type.
+/// by content is fed by its content ID, never by an index or an address. Inserting an unequal
+/// twin with the same ID returns [`ContentInsertError::Collision`].
 pub trait Consed: Eq + Send + Sync + Sized {
     /// The domain of the type's content IDs, naming it and the version of its content
     /// (`"blaze v2 <what> <n>"`): declared once as a `static`.

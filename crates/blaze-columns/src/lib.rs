@@ -266,6 +266,11 @@ pub struct Texts<A: Allocator> {
 }
 
 impl<A: Allocator + Clone> Texts<A> {
+    fn blank(rows: usize, alloc: A) -> Result<Self, AllocFailure> {
+        let offsets = filled(0u32, offset_count(rows)?, alloc.clone())?;
+        Ok(Texts { offsets, text: String::new_in(alloc) })
+    }
+
     pub fn new_in(alloc: A) -> Texts<A> {
         Texts::with_capacity_in(0, 0, alloc)
     }
@@ -307,6 +312,15 @@ impl<A: Allocator + Clone> Texts<A> {
     }
 }
 
+fn offset_failure(error: AllocFailure) -> ColumnError {
+    ColumnError::Offsets {
+        why: match error {
+            AllocFailure::CapacityOverflow { .. } => "exceed the maximum offset buffer size",
+            AllocFailure::Refused { .. } => "could not grow because the allocator refused the offset buffer",
+        },
+    }
+}
+
 impl<A: Allocator> Texts<A> {
     /// Adds `value`, or refuses past `u32::MAX` bytes or if either buffer cannot grow.
     pub fn try_push(&mut self, value: &str) -> Result<(), ColumnError> {
@@ -314,12 +328,7 @@ impl<A: Allocator> Texts<A> {
             .ok_or(ColumnError::TextTooLarge { bytes: usize::MAX })?;
         let end = u32::try_from(bytes).map_err(|_| ColumnError::TextTooLarge { bytes })?;
         // Reserve the offset first so a failed append leaves both lengths intact.
-        self.offsets.try_reserve(1).map_err(|error| ColumnError::Offsets {
-            why: match error {
-                AllocFailure::CapacityOverflow { .. } => "exceed the maximum offset buffer size",
-                AllocFailure::Refused { .. } => "could not grow because the allocator refused the offset buffer",
-            },
-        })?;
+        self.offsets.try_reserve(1).map_err(offset_failure)?;
         self.text.try_push_str(value).map_err(|error| ColumnError::Offsets {
             why: match error {
                 AllocFailure::CapacityOverflow { .. } => "require a text buffer larger than the allocation limit",
@@ -613,49 +622,22 @@ impl<A: Allocator + Clone> Column<A> {
     }
 
     /// `value`, `rows` times.
-    pub fn repeat<T: Native>(value: T, rows: usize, alloc: A) -> Column<A> {
-        assert!(Layout::array::<T>(rows).is_ok(), "column length exceeds addressable storage");
-        Column { values: T::wrap(Vec::from_elem_in(value, rows, alloc)), valid: None, offsets: None }
+    pub fn repeat<T: Native>(value: T, rows: usize, alloc: A) -> Result<Column<A>, AllocFailure> {
+        Ok(Column { values: T::wrap(filled(value, rows, alloc)?), valid: None, offsets: None })
     }
 
     /// `rows` nulls of `ty`.
-    pub fn nulls(ty: Type, rows: usize, alloc: A) -> Column<A> {
-        // Check the largest buffer before allocating even the validity bitmap.
-        let slots = rows.saturating_add(1);
-        let fits = match ty {
-            Type::List(_) | Type::One(Scalar::Text) => Layout::array::<u32>(slots).is_ok(),
-            Type::One(Scalar::Dict | Scalar::I32 | Scalar::U32) => Layout::array::<u32>(rows).is_ok(),
-            Type::One(Scalar::Bool) => Layout::array::<bool>(rows).is_ok(),
-            Type::One(Scalar::U16) => Layout::array::<u16>(rows).is_ok(),
-            Type::One(Scalar::I64 | Scalar::U64 | Scalar::F64) => Layout::array::<u64>(rows).is_ok(),
-        };
-        assert!(fits, "null column length exceeds addressable storage");
-        let valid = (rows != 0).then(|| Vec::from_elem_in(false, rows, alloc.clone()));
-        let values = match ty {
+    pub fn nulls(ty: Type, rows: usize, alloc: A) -> Result<Column<A>, AllocFailure> {
+        // Allocate the widest buffer first so oversized requests fail before the bitmap.
+        let (values, offsets) = match ty {
             Type::List(scalar) => {
-                let offsets = Vec::from_elem_in(0u32, slots, alloc.clone());
-                let values = empty(scalar, alloc);
-                return Column { values, valid, offsets: Some(offsets) };
+                let offsets = filled(0u32, offset_count(rows)?, alloc.clone())?;
+                (empty(scalar, alloc.clone())?, Some(offsets))
             }
-            Type::One(Scalar::Text) => {
-                let mut texts = Texts::with_capacity_in(rows, 0, alloc);
-                for _ in 0..rows {
-                    texts.push("");
-                }
-                Values::Text(texts)
-            }
-            Type::One(Scalar::Dict) => {
-                Values::Dict { keys: Vec::from_elem_in(0, rows, alloc.clone()), values: Texts::new_in(alloc) }
-            }
-            Type::One(Scalar::Bool) => Values::Bool(Vec::from_elem_in(false, rows, alloc)),
-            Type::One(Scalar::I32) => Values::I32(Vec::from_elem_in(0, rows, alloc)),
-            Type::One(Scalar::I64) => Values::I64(Vec::from_elem_in(0, rows, alloc)),
-            Type::One(Scalar::U16) => Values::U16(Vec::from_elem_in(0, rows, alloc)),
-            Type::One(Scalar::U32) => Values::U32(Vec::from_elem_in(0, rows, alloc)),
-            Type::One(Scalar::U64) => Values::U64(Vec::from_elem_in(0, rows, alloc)),
-            Type::One(Scalar::F64) => Values::F64(Vec::from_elem_in(0.0, rows, alloc)),
+            Type::One(scalar) => (blank_values(scalar, rows, alloc.clone())?, None),
         };
-        Column { values, valid, offsets: None }
+        let valid = if rows == 0 { None } else { Some(filled(false, rows, alloc)?) };
+        Ok(Column { values, valid, offsets })
     }
 
     /// A text column of `texts`, none null, its bytes allocated once at their size.
@@ -681,23 +663,28 @@ impl<A: Allocator + Clone> Column<A> {
     }
 
     /// A text column of the texts an iterator gives, none null.
-    pub fn texts_of<'s>(texts: impl IntoIterator<Item = &'s str>, alloc: A) -> Column<A> {
-        let mut out = Texts::new_in(alloc);
+    pub fn texts_of<'s>(texts: impl IntoIterator<Item = &'s str>, alloc: A) -> Result<Column<A>, ColumnError> {
+        let mut out = Texts::blank(0, alloc).map_err(offset_failure)?;
         for text in texts {
-            out.push(text);
+            out.try_push(text)?;
         }
-        Column { values: Values::Text(out), valid: None, offsets: None }
+        Ok(Column { values: Values::Text(out), valid: None, offsets: None })
     }
 
     /// A text column of the texts an iterator gives, null where `None`.
-    pub fn opt_texts_of<'s>(texts: impl IntoIterator<Item = Option<&'s str>>, alloc: A) -> Column<A> {
-        let mut out = Texts::new_in(alloc.clone());
+    pub fn opt_texts_of<'s>(texts: impl IntoIterator<Item = Option<&'s str>>, alloc: A) -> Result<Column<A>, ColumnError> {
+        let mut out = Texts::blank(0, alloc.clone()).map_err(offset_failure)?;
         let mut valid = Vec::new_in(alloc);
         for text in texts {
-            valid.push(text.is_some());
-            out.push(text.unwrap_or(""));
+            out.try_push(text.unwrap_or(""))?;
+            valid.try_push(text.is_some()).map_err(|error| ColumnError::Offsets {
+                why: match error.why {
+                    AllocFailure::CapacityOverflow { .. } => "exceed the maximum validity buffer size",
+                    AllocFailure::Refused { .. } => "lack a validity buffer because the allocator refused it",
+                },
+            })?;
         }
-        Column::with_validity(Values::Text(out), valid)
+        Ok(Column::with_validity(Values::Text(out), valid))
     }
 
     /// A dictionary column: each row a key into `values`, null where `keys` is `None`.
@@ -763,19 +750,34 @@ impl<A: Allocator + Clone> Column<A> {
     }
 }
 
-/// No values of `scalar`.
-pub fn empty<A: Allocator + Clone>(scalar: Scalar, alloc: A) -> Values<A> {
-    match scalar {
-        Scalar::Bool => Values::Bool(Vec::new_in(alloc)),
-        Scalar::I32 => Values::I32(Vec::new_in(alloc)),
-        Scalar::I64 => Values::I64(Vec::new_in(alloc)),
-        Scalar::U16 => Values::U16(Vec::new_in(alloc)),
-        Scalar::U32 => Values::U32(Vec::new_in(alloc)),
-        Scalar::U64 => Values::U64(Vec::new_in(alloc)),
-        Scalar::F64 => Values::F64(Vec::new_in(alloc)),
-        Scalar::Text => Values::Text(Texts::new_in(alloc)),
-        Scalar::Dict => Values::Dict { keys: Vec::new_in(alloc.clone()), values: Texts::new_in(alloc) },
-    }
+fn offset_count(rows: usize) -> Result<usize, AllocFailure> {
+    rows.checked_add(1).ok_or(AllocFailure::CapacityOverflow { what: "column offsets", len: rows, additional: 1 })
+}
+
+fn filled<T: Native, A: Allocator>(value: T, rows: usize, alloc: A) -> Result<Vec<T, A>, AllocFailure> {
+    let mut values = Vec::try_with_capacity_in(rows, alloc)?;
+    // The full length is reserved and Native is sealed to primitive types.
+    values.resize(rows, value);
+    Ok(values)
+}
+
+fn blank_values<A: Allocator + Clone>(scalar: Scalar, rows: usize, alloc: A) -> Result<Values<A>, AllocFailure> {
+    Ok(match scalar {
+        Scalar::Bool => Values::Bool(filled(false, rows, alloc)?),
+        Scalar::I32 => Values::I32(filled(0, rows, alloc)?),
+        Scalar::I64 => Values::I64(filled(0, rows, alloc)?),
+        Scalar::U16 => Values::U16(filled(0, rows, alloc)?),
+        Scalar::U32 => Values::U32(filled(0, rows, alloc)?),
+        Scalar::U64 => Values::U64(filled(0, rows, alloc)?),
+        Scalar::F64 => Values::F64(filled(0.0, rows, alloc)?),
+        Scalar::Text => Values::Text(Texts::blank(rows, alloc)?),
+        Scalar::Dict => Values::Dict { keys: filled(0, rows, alloc.clone())?, values: Texts::blank(0, alloc)? },
+    })
+}
+
+/// No values of `scalar`. Text and dictionary columns still need an initial offset.
+pub fn empty<A: Allocator + Clone>(scalar: Scalar, alloc: A) -> Result<Values<A>, AllocFailure> {
+    blank_values(scalar, 0, alloc)
 }
 
 impl<A: Allocator> Column<A> {
@@ -1184,11 +1186,9 @@ impl<A: Allocator> Batch<A> {
         self.columns.as_slice()
     }
 
-    /// Requires `at < self.num_columns()`. Use `fields().get(at)` for untrusted indices.
-    #[track_caller]
-    pub fn field(&self, at: usize) -> &Field<A> {
-        assert!(at < self.fields.len(), "batch field {at} out of bounds");
-        &self.fields[at]
+    /// The field at `at`, or `None` past the last column.
+    pub fn field(&self, at: usize) -> Option<&Field<A>> {
+        self.fields.get(at)
     }
 
     /// Requires `at < self.num_columns()`. Use `columns().get(at)` for untrusted indices.

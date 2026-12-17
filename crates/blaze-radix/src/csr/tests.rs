@@ -14,7 +14,7 @@ where
     I: IntoIterator<Item = (u32, T)>,
     I::IntoIter: Clone,
 {
-    Csr::build_in(rows, pairs, Global, Global)
+    Csr::build_in(rows, pairs, Global, Global).expect("valid row pairs")
 }
 
 /// [`Csr::graph_in`] on the test's heap.
@@ -23,7 +23,7 @@ where
     I: IntoIterator<Item = (u32, u32)>,
     I::IntoIter: Clone,
 {
-    Csr::graph_in(nodes, edges, Global, Global)
+    Csr::graph_in(nodes, edges, Global, Global).expect("valid graph edges")
 }
 
 /// The spec: `blaze-link`'s `Csr::build` (`native.rs`) as it was before it moved here, the
@@ -121,7 +121,11 @@ fn no_rows_and_no_pairs() {
     assert_eq!(blank.starts(), &[0, 0, 0, 0]);
     assert_eq!(blank.row(2), &[] as &[u8]);
     let (starts, items) = blank.into_parts();
-    assert_eq!(Csr::from_parts(starts, items).rows(), 3);
+    let restored = Csr::from_parts(starts, items).expect("valid empty rows");
+    assert_eq!(restored.rows(), 3);
+    assert_eq!(restored.range(2), Some(0..0));
+    assert_eq!(restored.range(3), None);
+    assert_eq!(restored.range(usize::MAX), None);
 }
 
 #[test]
@@ -134,21 +138,30 @@ fn items_that_are_not_copy_are_placed_once() {
 }
 
 #[test]
-#[should_panic(expected = "is not below its 2 rows")]
-fn a_row_past_the_rows_is_a_bug() {
-    build(2, [(0, ()), (2, ())]);
+fn rejects_invalid_rows_and_edge_endpoints() {
+    assert!(matches!(
+        Csr::build_in(2, [(0, ()), (2, ())], Global, Global),
+        Err(CsrError::InvalidRow { row: 2, rows: 2 })
+    ));
+    for edge in [(0, 2), (2, 0)] {
+        assert!(matches!(
+            Csr::graph_in(2, [edge], Global, Global),
+            Err(CsrError::InvalidRow { row: 2, rows: 2 })
+        ));
+    }
 }
 
 #[test]
-#[should_panic(expected = "not a prefix sum")]
 fn parts_that_are_not_a_csr_are_refused() {
-    Csr::from_parts(vec![0, 2, 1], vec![1u8]);
+    for starts in [vec![0, 2, 1], vec![1, 1], vec![0, 0]] {
+        assert!(matches!(Csr::from_parts(starts, vec![1u8]), Err(CsrError::InvalidParts)));
+    }
 }
 
 /// Pairs whose second walk moves one pair to another row: each would leave a place
-/// unwritten, and each stops with a panic instead.
+/// unwritten, so reject the incomplete result.
 #[test]
-fn a_second_walk_with_other_rows_panics() {
+fn a_second_walk_with_other_rows_is_refused() {
     for (first, second) in [(0u32, 1u32), (1, 0), (2, 0)] {
         let walks = Cell::new(0usize);
         let pairs = (0..6u32).map(|at| {
@@ -158,8 +171,8 @@ fn a_second_walk_with_other_rows_panics() {
             let row = if at == 3 { if walks.get() == 1 { first } else { second } } else { at % 3 };
             (row, at)
         });
-        let caught = catch_unwind(AssertUnwindSafe(|| build(3, pairs)));
-        assert!(caught.is_err(), "{first} then {second}");
+        let result = Csr::build_in(3, pairs, Global, Global);
+        assert!(matches!(result, Err(CsrError::ChangedRows)), "{first} then {second}");
     }
     let walks = Cell::new(0usize);
     let shorter = (0..6u32)
@@ -170,7 +183,10 @@ fn a_second_walk_with_other_rows_panics() {
         })
         .take_while(|&at| walks.get() == 1 || at < 5)
         .map(|at| (at % 2, at));
-    assert!(catch_unwind(AssertUnwindSafe(|| build(2, shorter))).is_err());
+    assert!(matches!(
+        Csr::build_in(2, shorter, Global, Global),
+        Err(CsrError::ChangedRows)
+    ));
 }
 
 #[test]
@@ -211,10 +227,15 @@ fn failed_count_preserves_the_previous_rows() {
 }
 
 #[test]
-#[should_panic(expected = "CSR row count overflow")]
 fn rejects_overflowing_boundary_count_before_allocating() {
-    let mut csr = Csr::<(), Global>::new_in(Global);
-    csr.rebuild(usize::MAX, std::iter::empty(), &mut Vec::new());
+    assert!(matches!(
+        Csr::<(), Global>::build_in(usize::MAX, std::iter::empty(), Global, Global),
+        Err(CsrError::RowCountOverflow)
+    ));
+    assert!(matches!(
+        Csr::<(), Global>::build_in(usize::MAX - 1, std::iter::empty(), Global, Global),
+        Err(CsrError::Reserve(_))
+    ));
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -265,7 +286,7 @@ fn a_warm_rebuild_allocates_nothing() {
         pairs.iter().map(|&(s, t)| (s, t % 500)),
         &mut by_target,
         &mut cursors,
-    );
+    ).expect("valid graph edges");
     blaze_alloc_count::assert_at_most(0, "a warm CSR rebuild", || {
         for round in 0..20u32 {
             csr.rebuild(
@@ -278,7 +299,7 @@ fn a_warm_rebuild_allocates_nothing() {
                 pairs.iter().map(|&(s, t)| (s, (t + round) % 500)),
                 &mut by_target,
                 &mut cursors,
-            );
+            ).expect("valid graph edges");
         }
     });
     assert_eq!(csr.len(), pairs.len());
@@ -318,7 +339,7 @@ fn build_in_puts_the_cursors_in_the_scratch() {
         (0..2_000u32).map(|at| (at.wrapping_mul(2_654_435_761) % 300, at)).collect();
     let asked = Cell::new(0);
     let csr = blaze_alloc_count::assert_at_most(2, "a CSR built with scratch cursors", || {
-        Csr::build_in(300, pairs.iter().copied(), Global, Scratch(&asked))
+        Csr::build_in(300, pairs.iter().copied(), Global, Scratch(&asked)).expect("valid row pairs")
     });
     assert_eq!(asked.get(), 1);
     assert_eq!(csr, build(300, pairs.iter().copied()));
@@ -342,7 +363,7 @@ fn a_csr_in_an_allocator_is_the_global_one() {
             pairs.iter().map(|&(s, t)| (s, t % 300)),
             &mut by_target,
             &mut cursors,
-        );
+        ).expect("valid graph edges");
         graph.dedup_rows();
         (csr, graph)
     });
@@ -352,5 +373,6 @@ fn a_csr_in_an_allocator_is_the_global_one() {
     global.dedup_rows();
     assert_eq!(graph, global);
     let (starts, items) = csr.into_parts();
-    assert_eq!(Csr::from_parts(starts, items), build(300, pairs.iter().copied()));
+    let restored = Csr::from_parts(starts, items).expect("parts from a valid CSR");
+    assert_eq!(restored, build(300, pairs.iter().copied()));
 }

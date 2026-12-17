@@ -72,8 +72,8 @@ mod threads {
     }
 
     #[test]
-    fn array_queue_hands_every_value_over_once() {
-        let queue = Arc::new(ArrayQueue::new_in(64, heap().shared()));
+    fn array_queue_hands_every_value_over_once() -> Result<(), blaze_own::AllocFailure> {
+        let queue = Arc::new(ArrayQueue::try_new_in(64, heap().shared())?);
         let theirs = Arc::clone(&queue);
         hands_over_once(
             move |value| {
@@ -84,6 +84,7 @@ mod threads {
             },
             move || theirs.pop(),
         );
+        Ok(())
     }
 
     #[test]
@@ -106,8 +107,8 @@ mod threads {
     /// A full ring hands the value back, its length counts what it holds, and a drop drops
     /// what is left.
     #[test]
-    fn array_queue_refuses_when_full_and_drops_what_is_left() {
-        let queue = ArrayQueue::new_in(3, heap().shared());
+    fn array_queue_refuses_when_full_and_drops_what_is_left() -> Result<(), blaze_own::AllocFailure> {
+        let queue = ArrayQueue::try_new_in(3, heap().shared())?;
         for at in 0..3 {
             assert_eq!(queue.push(Arc::new(at)), Ok(()));
         }
@@ -121,6 +122,7 @@ mod threads {
         assert_eq!(queue.push(Arc::clone(&kept)), Ok(()));
         drop(queue);
         assert_eq!(Arc::strong_count(&kept), 1, "the drop dropped the value left in it");
+        Ok(())
     }
 
     #[cfg(panic = "unwind")]
@@ -147,7 +149,9 @@ mod threads {
 
     #[cfg(panic = "unwind")]
     #[test]
-    fn a_panicking_drop_leaves_no_values_in_a_wrapped_ring_or_later_blocks() {
+    fn a_panicking_drop_leaves_no_values_in_a_wrapped_ring_or_later_blocks()
+        -> Result<(), blaze_own::AllocFailure>
+    {
         use core::cell::Cell;
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -162,7 +166,7 @@ mod threads {
         }
 
         let order = Cell::new(0);
-        let ring = ArrayQueue::new_in(3, heap().shared());
+        let ring = ArrayQueue::try_new_in(3, heap().shared())?;
         for i in 1..=3 {
             assert!(ring.push(Item(&order, i)).is_ok());
         }
@@ -178,6 +182,7 @@ mod threads {
         }
         assert!(catch_unwind(AssertUnwindSafe(|| drop(segments))).is_err());
         assert_eq!(order.get(), 12345);
+        Ok(())
     }
 
     /// Its length across blocks, and a drop drops what is left in every block.
@@ -212,7 +217,7 @@ mod checked {
     /// value races with its write.
     fn ring_hands_over(plant: QueuePlant) {
         model(move || {
-            let queue = Arc::new(ArrayQueue::new_in(1, heap().shared()));
+            let queue = Arc::new(ArrayQueue::try_new_in(1, heap().shared()).expect("model ring"));
             let producers: Vec<_> = (1..3u32)
                 .map(|value| {
                     let queue = queue.clone();

@@ -68,7 +68,6 @@ use std::{
     ffi::{OsStr, OsString},
     fmt,
     fs::File,
-    io::Read as _,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     time::Duration,
@@ -86,6 +85,8 @@ use blaze_toolchain::{ToolchainId, ToolchainView};
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
+#[path = "thirdparty/file_chunks.rs"]
+mod file_chunks;
 
 const SCRIPT: &str = "smoke";
 /// The quote's first line; the number is its format's version, raised on any change to it.
@@ -108,9 +109,6 @@ const WARM: Duration = Duration::from_secs(60);
 const GIT: Duration = Duration::from_secs(60);
 /// How many of the last lines of a failed step's output, and of `serve.log`, are printed.
 const TAIL: usize = 40;
-/// The bytes read at a time when hashing a file: the binary is hundreds of MiB, streamed
-/// through one fixed buffer on the stack.
-const HASH_CHUNK: usize = 64 * 1024;
 
 /// One step of a project's smoke, in [`STEPS`]' order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -873,19 +871,11 @@ fn git_bytes(root: &Path, argv: &[&str]) -> Result<Vec<u8>, String> {
 
 /// The sha256 of the file at `path`, streamed through a fixed buffer.
 fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; HASH_CHUNK];
-    // Bounded: the file's length, a chunk a turn, to its end.
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| format!("{}: {e}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        let chunk = buffer.get(..read)
-            .ok_or_else(|| format!("{}: read reported {read} bytes for a {HASH_CHUNK}-byte buffer", path.display()))?;
+    file_chunks::visit(path, |chunk| {
         hasher.update(chunk);
-    }
+        Ok(())
+    })?;
     Ok(hasher.finish())
 }
 

@@ -20,6 +20,9 @@ use blaze_script::{
     input::{self, Fields, Input, InputError},
 };
 
+#[path = "thirdparty/file_chunks.rs"]
+mod file_chunks;
+
 const SCRIPT: &str = "bootstrap_fixpoint";
 const FACT_SHIM: &str = "blaze-fact-shim";
 const SHIM_REFUSAL: &str = "started outside blaze's native runner";
@@ -165,23 +168,15 @@ fn read_artifact(path: &Path) -> Result<Artifact, String> {
     if !path_result(path, fs::metadata(path))?.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    let mut file = path_result(path, File::open(path))?;
     let mut bytes = Vec::new();
     let mut hash = Hasher::new();
-    let mut chunk = [0; 64 * 1024];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => path_result(path, result)?,
-        };
-        if n == 0 {
-            return Ok(Artifact { hash: hash.finalize(), bytes });
-        }
-        let data = chunk.get(..n).ok_or_else(|| format!("{}: invalid read size {n}", path.display()))?;
-        bytes.try_reserve(n).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    file_chunks::visit(path, |data| {
+        bytes.try_reserve(data.len()).map_err(|error| format!("reading {}: {error}", path.display()))?;
         hash.update(data);
         bytes.extend_from_slice(data);
-    }
+        Ok(())
+    })?;
+    Ok(Artifact { hash: hash.finalize(), bytes })
 }
 
 fn compare_binaries(left: &Path, a: &Artifact, right: &Path, b: &Artifact, alloc: Alloc<'_>) -> Result<(), String> {

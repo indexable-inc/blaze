@@ -16,6 +16,17 @@ use super::Count;
 #[cfg(test)]
 mod tests;
 
+/// Failure while validating or building compressed sparse rows.
+#[derive(Debug)]
+pub enum CsrError {
+    InvalidParts,
+    RowCountOverflow,
+    InvalidRow { row: u32, rows: usize },
+    ItemCountOverflow,
+    ChangedRows,
+    Reserve(std::collections::TryReserveError),
+}
+
 /// Lists of items by row, in compressed sparse row form, both columns in `A` (a query's frame,
 /// say). `A` has no default: each use names where the columns live.
 pub struct Csr<T, A: Allocator> {
@@ -56,43 +67,44 @@ impl<T, A: Allocator + Clone> Csr<T, A> {
 impl<T, A: Allocator + Clone> Csr<T, A> {
     /// The lists of `rows` rows from `(row, item)` pairs, each row's items in the order of their
     /// pairs, both columns in `alloc` and the walk's cursors in `scratch` (a query's frame,
-    /// say). Allocates the two columns exactly. Invalid rows, unrepresentable counts,
-    /// allocation failure or inconsistent walks panic.
-    pub fn build_in<I, S>(rows: usize, pairs: I, alloc: A, scratch: S) -> Csr<T, A>
+    /// say). Allocates the two columns exactly.
+    pub fn build_in<I, S>(rows: usize, pairs: I, alloc: A, scratch: S) -> Result<Self, CsrError>
     where
         I: IntoIterator<Item = (u32, T)>,
         I::IntoIter: Clone,
         S: Allocator,
     {
         let mut csr = Csr::new_in(alloc);
-        csr.rebuild(rows, pairs, &mut Vec::new_in(scratch));
-        csr
+        group_into(rows, pairs, &mut csr.starts, &mut csr.items, &mut Vec::new_in(scratch))?;
+        Ok(csr)
     }
 }
 
 impl<T, A: Allocator> Csr<T, A> {
     /// [`Csr::build_in`] in place, its columns and `cursors` (left unspecified, in any allocator)
-    /// reused: no allocation once they have the room. See [`group_into`] for failure behavior.
+    /// reused: no allocation once they have the room. Panics on [`group_into`] errors.
     pub fn rebuild<I, B>(&mut self, rows: usize, pairs: I, cursors: &mut Vec<u32, B>)
     where
         I: IntoIterator<Item = (u32, T)>,
         I::IntoIter: Clone,
         B: Allocator,
     {
-        group_into(rows, pairs, &mut self.starts, &mut self.items, cursors);
+        if let Err(error) = group_into(rows, pairs, &mut self.starts, &mut self.items, cursors) {
+            panic!("CSR rebuild failed: {error:?}");
+        }
     }
 
-    /// From columns of the form [`Csr::into_parts`] gives. Panics on invalid columns.
-    pub fn from_parts(starts: Vec<u32, A>, items: Vec<T, A>) -> Csr<T, A> {
+    /// From columns of the form [`Csr::into_parts`] gives. Rejects invalid prefix sums.
+    pub fn from_parts(starts: Vec<u32, A>, items: Vec<T, A>) -> Result<Self, CsrError> {
         let csr = Csr { starts, items };
         let end = csr.starts.last().copied().unwrap_or(0);
         if csr.starts.first().is_some_and(|&it| it != 0)
             || csr.starts.iter().zip(csr.starts.iter().skip(1)).any(|(a, b)| a > b)
             || usize::try_from(end) != Ok(csr.items.len())
         {
-            panic!("CSR starts that are not a prefix sum over {} items", csr.items.len());
+            return Err(CsrError::InvalidParts);
         }
-        csr
+        Ok(csr)
     }
 
     pub fn rows(&self) -> usize {
@@ -133,18 +145,12 @@ impl<T, A: Allocator> Csr<T, A> {
     /// Row `row`'s items, `None` past the rows.
     #[inline]
     pub fn get(&self, row: usize) -> Option<&[T]> {
-        self.items.get(self.row_range(row)?)
+        self.items.get(self.range(row)?)
     }
 
-    /// Where row `row`'s items are in [`Csr::items`], panicking past the rows.
+    /// Where row `row`'s items are in [`Csr::items`], or `None` past the rows.
     #[inline]
-    pub fn range(&self, row: usize) -> core::ops::Range<usize> {
-        let Some(range) = self.row_range(row) else { panic!("invalid CSR row {row}") };
-        range
-    }
-
-    #[inline]
-    fn row_range(&self, row: usize) -> Option<core::ops::Range<usize>> {
+    pub fn range(&self, row: usize) -> Option<core::ops::Range<usize>> {
         let [start, end, ..] = self.starts.get(row..)? else { return None };
         // Monotone boundaries end at items.len(), so both fit usize.
         Some(start.get()..end.get())
@@ -217,7 +223,7 @@ impl<A: Allocator + Clone> Csr<u32, A> {
     /// sources by target and the walks' cursors in `scratch`: row `s` holds the targets of `s`
     /// ascending, repeats kept, which is the order a sort of the edges by `(source, target)`
     /// gives. Two counting passes, by target and then stably by source, with no comparison.
-    pub fn graph_in<I, S>(nodes: usize, edges: I, alloc: A, scratch: S) -> Csr<u32, A>
+    pub fn graph_in<I, S>(nodes: usize, edges: I, alloc: A, scratch: S) -> Result<Self, CsrError>
     where
         I: IntoIterator<Item = (u32, u32)>,
         I::IntoIter: Clone,
@@ -225,8 +231,8 @@ impl<A: Allocator + Clone> Csr<u32, A> {
     {
         let mut graph = Csr::new_in(alloc);
         let mut cursors = Vec::new_in(scratch.clone());
-        graph.rebuild_graph(nodes, edges, &mut Csr::new_in(scratch), &mut cursors);
-        graph
+        graph.rebuild_graph(nodes, edges, &mut Csr::new_in(scratch), &mut cursors)?;
+        Ok(graph)
     }
 }
 
@@ -239,20 +245,23 @@ impl<A: Allocator> Csr<u32, A> {
         edges: I,
         by_target: &mut Csr<u32, S>,
         cursors: &mut Vec<u32, B>,
-    ) where
+    ) -> Result<(), CsrError>
+    where
         I: IntoIterator<Item = (u32, u32)>,
         I::IntoIter: Clone,
     {
-        by_target.rebuild(
+        group_into(
             nodes,
             edges.into_iter().map(|(source, target)| (target, source)),
+            &mut by_target.starts,
+            &mut by_target.items,
             cursors,
-        );
+        )?;
         let by_target = &*by_target;
         let sources = targets(nodes).flat_map(move |target| {
             by_target.row(target.get()).iter().map(move |&source| (source, target))
         });
-        self.rebuild(nodes, sources, cursors);
+        group_into(nodes, sources, &mut self.starts, &mut self.items, cursors)
     }
 }
 
@@ -264,40 +273,36 @@ fn targets(nodes: usize) -> impl Iterator<Item = u32> + Clone {
 /// The counting sort under [`Csr::rebuild`], into bare columns: `starts` gets `rows + 1`
 /// entries, `items` the items in row order, `cursors` is scratch; each in any allocator (a
 /// query's frame, say). Invalid rows, count overflow or allocation failure leave the
-/// previous columns intact and panic. An inconsistent second walk clears both columns and panics.
+/// previous columns intact. An inconsistent second walk clears both columns.
 pub fn group_into<T, I, S, V, B>(
     rows: usize,
     pairs: I,
     starts: &mut Vec<u32, S>,
     items: &mut Vec<T, V>,
     cursors: &mut Vec<u32, B>,
-) where
+) -> Result<(), CsrError>
+where
     S: Allocator,
     V: Allocator,
     B: Allocator,
     I: IntoIterator<Item = (u32, T)>,
     I::IntoIter: Clone,
 {
-    let Some(boundaries) = rows.checked_add(1) else { panic!("CSR row count overflow") };
+    let boundaries = rows.checked_add(1).ok_or(CsrError::RowCountOverflow)?;
     let pairs = pairs.into_iter();
     cursors.clear();
-    starts.reserve_exact(boundaries.saturating_sub(starts.len()));
-    cursors.reserve_exact(rows);
+    starts.try_reserve_exact(boundaries.saturating_sub(starts.len())).map_err(CsrError::Reserve)?;
+    cursors.try_reserve_exact(rows).map_err(CsrError::Reserve)?;
     cursors.resize(rows, 0);
     let mut total = 0u32;
     for (row, _) in pairs.clone() {
-        let Ok(at) = usize::try_from(row) else { panic!("CSR row {row} exceeds usize") };
-        let Some(count) = cursors.get_mut(at) else {
-            panic!("a CSR pair's row {row} is not below its {rows} rows");
-        };
-        let Some(next) = total.checked_add(1) else {
-            panic!("a CSR can hold at most 2^32 - 1 items");
-        };
-        total = next;
+        let at = usize::try_from(row).map_err(|_| CsrError::InvalidRow { row, rows })?;
+        let count = cursors.get_mut(at).ok_or(CsrError::InvalidRow { row, rows })?;
+        total = total.checked_add(1).ok_or(CsrError::ItemCountOverflow)?;
         *count += 1;
     }
-    let Ok(total) = usize::try_from(total) else { panic!("CSR item count exceeds usize") };
-    items.reserve_exact(total.saturating_sub(items.len()));
+    let total = usize::try_from(total).map_err(|_| CsrError::ItemCountOverflow)?;
+    items.try_reserve_exact(total.saturating_sub(items.len())).map_err(CsrError::Reserve)?;
     starts.clear();
     items.clear();
     let mut offset = 0u32;
@@ -311,26 +316,27 @@ pub fn group_into<T, I, S, V, B>(
     let room = pending.items.spare_capacity_mut();
     let mut placed = 0usize;
     for (row, item) in pairs {
-        let Ok(row) = usize::try_from(row) else { changed() };
-        let Some(cursor) = pending.cursors.get_mut(row) else { changed() };
+        let row = usize::try_from(row).map_err(|_| CsrError::ChangedRows)?;
+        let cursor = pending.cursors.get_mut(row).ok_or(CsrError::ChangedRows)?;
         let at = *cursor;
         // The cursor lookup proves row < rows and starts has rows + 1 entries.
         if at >= pending.starts[row + 1] {
-            changed();
+            return Err(CsrError::ChangedRows);
         }
-        let Some(slot) = room.get_mut(at.get()) else { changed() };
+        let slot = room.get_mut(at.get()).ok_or(CsrError::ChangedRows)?;
         slot.write(item);
         *cursor = at + 1;
         placed += 1;
     }
     if placed != total {
-        changed();
+        return Err(CsrError::ChangedRows);
     }
     // SAFETY: every write was at a row's cursor, below that row's end, and each cursor only
     // moved up from its row's start, so the writes were at distinct places of `0..total`;
     // `placed == total` of them means every place holds an initialised item.
     unsafe { pending.items.set_len(total) };
     core::mem::forget(pending);
+    Ok(())
 }
 
 /// Until the length is published, each row owns just its initialised prefix.
@@ -357,10 +363,4 @@ impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
             self.starts.clear();
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn changed() -> ! {
-    panic!("a CSR's pairs gave other rows in their second walk than in their first");
 }

@@ -141,6 +141,8 @@
     "H241 reviewed workspace signatures and found no API drift.",
     "H278 source review, 13 files. No workspace API mismatch. Removed 18 raw pointer addr calls and two calls to the local address helper.",
     "H317 source-only sign-off across all six rules. Infallible allocation limits, invalid held IDs, stale hashes and internal invariant failures retain fail-fast contracts. Const index conversions are range guarded and declared-symbol array positions are bounded by the generated enum.",
-    "H368 source review. Restored .addr() for identity hashes, address calculations and alignment checks. Two production casts remain for the generated Declared ordinal in const code and the wide pointer that preserves slice length on Stage-0."
+    "H368 source review. Restored .addr() for identity hashes, address calculations and alignment checks. Two production casts remain for the generated Declared ordinal in const code and the wide pointer that preserves slice length on Stage-0.",
+    "H407 source review. Symbol::intern_concat returns None for oversized joins or failed scratch reservation. Symbol::intern_hashed and find_hashed reject oversized names and stale hashes on compiled misses with None before accessing the overlay. The parser mentions intern_hashed only in documentation. Symbol::from_held_id is private so public raw IDs go through from_id. KnownNames::new returns Option and accepts all 65535 representable member positions. Updated local cases for stale hashes, oversized joins and the sentinel boundary.",
+    "H407 found no stored blaze-own containers. blaze-fmt uses Symbol::intern and InternedSlice::from_header_and_slice, so their signatures and the shared arena exhaustion contract remain unchanged."
   ]
 }

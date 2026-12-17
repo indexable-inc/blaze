@@ -29,13 +29,35 @@ fn offsets_inside_a_character_are_refused() {
 #[test]
 fn a_column_with_no_null_keeps_no_validity() {
     for ty in [Type::One(Scalar::U32), Type::List(Scalar::U32)] {
-        assert_eq!(Column::nulls(ty, 0, TestHeap).validity(), None);
+        assert_eq!(Column::nulls(ty, 0, TestHeap).unwrap().validity(), None);
     }
     let column = Column::options([Some(1u32), Some(2)], TestHeap);
     assert_eq!(column.validity(), None);
     let column = Column::options([Some(1u32), None], TestHeap);
     assert_eq!(column.validity(), Some(&[true, false][..]));
     assert_eq!((column.int(0), column.int(1), column.null_count()), (Some(1), None, 1));
+}
+
+#[test]
+fn column_lengths_fail_before_allocating_unaddressable_buffers() {
+    use blaze_own::AllocFailure;
+
+    assert!(matches!(Column::repeat(1u64, usize::MAX, TestHeap), Err(AllocFailure::CapacityOverflow { .. })));
+    for ty in [Type::One(Scalar::Text), Type::List(Scalar::Text), Type::One(Scalar::U64)] {
+        assert!(matches!(Column::nulls(ty, usize::MAX, TestHeap), Err(AllocFailure::CapacityOverflow { .. })));
+        let column = Column::nulls(ty, 2, TestHeap).unwrap();
+        assert_eq!((column.ty(), column.len(), column.null_count()), (ty, 2, 2));
+    }
+    let repeated = Column::repeat(7u64, 2, TestHeap).unwrap();
+    assert_eq!(repeated.int(1), Some(7));
+}
+
+#[test]
+fn text_iterators_keep_empty_and_null_rows_distinct() {
+    let plain = Column::texts_of(["é", ""], TestHeap).unwrap();
+    assert_eq!((plain.text(0), plain.text(1)), (Some("é"), Some("")));
+    let optional = Column::opt_texts_of([Some(""), None], TestHeap).unwrap();
+    assert_eq!((optional.text(0), optional.text(1)), (Some(""), None));
 }
 
 #[test]
@@ -73,6 +95,8 @@ fn a_batch_checks_its_columns_against_its_fields() {
     )
     .unwrap();
     assert_eq!((ok.num_rows(), ok.index_of("b")), (2, Some(1)));
+    assert_eq!(ok.field(1).map(|field| field.name()), Some("b"));
+    assert!(ok.field(2).is_none());
     let rows = Batch::try_new(
         fields(),
         Vec::from_iter_in([Column::values([1u32], TestHeap), Column::opt_texts(&[Some("x"), None], TestHeap)], TestHeap),
@@ -108,7 +132,7 @@ fn point_reads_preserve_nulls_empty_strings_and_dictionary_order() {
         }
     }
     // Every key is a placeholder. Even key zero would be out of bounds.
-    let nulls = Column::nulls(Type::One(Scalar::Dict), 1, TestHeap);
+    let nulls = Column::nulls(Type::One(Scalar::Dict), 1, TestHeap).unwrap();
     assert_eq!(nulls.strs().unwrap().get(0), None);
     assert_eq!(nulls.buffer().strs().unwrap().get(0), None);
     let raw = Values::Dict {

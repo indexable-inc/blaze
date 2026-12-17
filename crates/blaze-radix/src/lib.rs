@@ -16,9 +16,9 @@
 //! `(key, index)` pairs, then one swap per misplaced item), the caller's with
 //! [`sort_copy_by_key_in`]. A serial sort keeps its counters on the stack.
 //!
-//! Failure to reserve scatter scratch panics before moving any items in that plan.
-//! If a key changes between reads or workers catch a job panic, an incomplete scatter
-//! is discarded and the sort panics with the items still a permutation.
+//! Worker methods, [`sort`] and [`sort_pairs`] report reservation and incomplete pass errors.
+//! The three ambient key projection functions panic on these errors. A failed pass leaves
+//! the items a permutation. Panics escaping worker or key callbacks still unwind.
 //!
 //! Grouping by a key below a known bound (a node, a row, a shard) is [`csr`]'s counting sort
 //! into compressed sparse rows, the same sort with one digit as wide as the bound.
@@ -37,7 +37,7 @@
 )]
 
 // Not yet `#![no_std]`: the scratch of `sort`, `sort_pairs`, `sort_by_key` and the parallel
-// counters are `Vec`s on the global heap (`Vec::new()`, `vec!`, `collect`), the public scratch
+// counters are `Vec`s on the global heap (`Vec::new()`, `try_reserve_exact`), the public scratch
 // is a `Vec<T>` (`sort_copy_by_key_in`), a parallel pass catches a job's panic to free its
 // buffers first (`catch_unwind`, std's), and the deprecated `set_ambient` keeps its `OnceLock`.
 // Each goes as one port with this crate's thirteen users (wave-1124-sansio, W1 group a's
@@ -53,6 +53,15 @@ pub mod csr;
 mod tests;
 
 pub use csr::Csr;
+
+/// Failure to allocate temporary storage or complete a radix pass.
+#[derive(Debug)]
+pub enum RadixError {
+    Reserve(std::collections::TryReserveError),
+    IncompleteSurvey,
+    IncompleteCount,
+    IncompleteScatter,
+}
 
 /// Up to this many elements, an insertion sort.
 pub const SMALL: usize = 64;
@@ -226,19 +235,21 @@ pub fn on(workers: &dyn Workers) -> Radix<'_> {
 /// `radix::on(workers).sort(..)` or `Radix::SERIAL.sort(..)`. The free sorts go with their last
 /// callers (blaze-v2-proof, blaze-core's uring, blaze-manifest,
 /// syntax-tree, blaze-ids, blaze-graph, syntax; listed in wave-1124-sansio, W1 group a's report).
-pub fn sort<K: Key>(keys: &mut [K]) {
-    Radix::AMBIENT.sort(keys);
+pub fn sort<K: Key>(keys: &mut [K]) -> Result<(), RadixError> {
+    Radix::AMBIENT.sort(keys)
 }
 
 /// Sorts `pairs` by key, stably: pairs of one key keep their order. Deprecated as [`sort`] is.
-pub fn sort_pairs<K: Key>(pairs: &mut [(K, u32)]) {
-    Radix::AMBIENT.sort_pairs(pairs);
+pub fn sort_pairs<K: Key>(pairs: &mut [(K, u32)]) -> Result<(), RadixError> {
+    Radix::AMBIENT.sort_pairs(pairs)
 }
 
 /// Sorts `items` by `key` stably, calling `key` once per item (as `slice::sort_by_cached_key`).
 /// Deprecated as [`sort`] is.
 pub fn sort_by_key<T, K: Key>(items: &mut [T], key: impl FnMut(&T) -> K) {
-    Radix::AMBIENT.sort_by_key(items, key);
+    if let Err(error) = Radix::AMBIENT.sort_by_key(items, key) {
+        panic!("ambient radix sort failed: {error:?}");
+    }
 }
 
 /// Sorts `items` by `key` stably, calling `key` once per item and pass: for small `Copy` items
@@ -247,7 +258,9 @@ pub fn sort_copy_by_key<T: Copy + Send + Sync, K: Key>(
     items: &mut [T],
     key: impl Fn(&T) -> K + Sync,
 ) {
-    Radix::AMBIENT.sort_copy_by_key(items, key);
+    if let Err(error) = Radix::AMBIENT.sort_copy_by_key(items, key) {
+        panic!("ambient radix sort failed: {error:?}");
+    }
 }
 
 /// [`sort_copy_by_key`] in the caller's `scratch`, whose contents after are unspecified: below
@@ -259,35 +272,41 @@ pub fn sort_copy_by_key_in<T: Copy + Send + Sync, K: Key>(
     key: impl Fn(&T) -> K + Sync,
     scratch: &mut Vec<T>,
 ) {
-    Radix::AMBIENT.sort_copy_by_key_in(items, key, scratch);
+    if let Err(error) = Radix::AMBIENT.sort_copy_by_key_in(items, key, scratch) {
+        panic!("ambient radix sort failed: {error:?}");
+    }
 }
 
 impl Radix<'_> {
-    pub fn sort<K: Key>(self, keys: &mut [K]) {
-        self.run(keys, &|it: &K| *it, &mut Vec::new());
+    pub fn sort<K: Key>(self, keys: &mut [K]) -> Result<(), RadixError> {
+        self.run(keys, &|it: &K| *it, &mut Vec::new())
     }
 
-    pub fn sort_pairs<K: Key>(self, pairs: &mut [(K, u32)]) {
-        self.run(pairs, &|it: &(K, u32)| it.0, &mut Vec::new());
+    pub fn sort_pairs<K: Key>(self, pairs: &mut [(K, u32)]) -> Result<(), RadixError> {
+        self.run(pairs, &|it: &(K, u32)| it.0, &mut Vec::new())
     }
 
     /// Cache exactly one key per item.
-    pub fn sort_by_key<T, K: Key>(self, items: &mut [T], mut key: impl FnMut(&T) -> K) {
+    pub fn sort_by_key<T, K: Key>(
+        self,
+        items: &mut [T],
+        mut key: impl FnMut(&T) -> K,
+    ) -> Result<(), RadixError> {
         let n = items.len();
         if n < 2 || core::mem::size_of::<T>() == 0 {
             for item in items.iter() {
                 let _ = key(item);
             }
-            return;
+            return Ok(());
         }
         if n <= SMALL && core::mem::size_of::<(K, u32)>() <= 32 {
             small_cached(items, key);
-            return;
+            return Ok(());
         }
         if u32::try_from(n - 1).is_ok() {
-            self.cached::<_, _, u32>(items, key);
+            self.cached::<_, _, u32>(items, key)
         } else {
-            self.cached::<_, _, usize>(items, key);
+            self.cached::<_, _, usize>(items, key)
         }
     }
 
@@ -295,26 +314,25 @@ impl Radix<'_> {
         self,
         items: &mut [T],
         mut key: impl FnMut(&T) -> K,
-    ) {
+    ) -> Result<(), RadixError> {
         // Pairs may be wider than the input. Validate their entire allocation
         // before calling a stateful key, which cannot be replayed on failure.
         let mut pairs = Vec::<(K, I)>::new();
-        if let Err(error) = pairs.try_reserve_exact(items.len()) {
-            panic!("cannot reserve {} cached radix keys: {error}", items.len());
-        }
+        pairs.try_reserve_exact(items.len()).map_err(RadixError::Reserve)?;
         for (at, item) in items.iter().enumerate() {
             pairs.push((key(item), I::of(at)));
         }
-        self.run(&mut pairs, &|it: &(K, I)| it.0, &mut Vec::new());
+        self.run(&mut pairs, &|it: &(K, I)| it.0, &mut Vec::new())?;
         permute(items, &mut pairs);
+        Ok(())
     }
 
     pub fn sort_copy_by_key<T: Copy + Send + Sync, K: Key>(
         self,
         items: &mut [T],
         key: impl Fn(&T) -> K + Sync,
-    ) {
-        self.run(items, &key, &mut Vec::new());
+    ) -> Result<(), RadixError> {
+        self.run(items, &key, &mut Vec::new())
     }
 
     /// [`Radix::sort_copy_by_key`] in the caller's `scratch`, as [`sort_copy_by_key_in`].
@@ -323,8 +341,8 @@ impl Radix<'_> {
         items: &mut [T],
         key: impl Fn(&T) -> K + Sync,
         scratch: &mut Vec<T>,
-    ) {
-        self.run(items, &key, scratch);
+    ) -> Result<(), RadixError> {
+        self.run(items, &key, scratch)
     }
 
     fn run<E: Copy + Send + Sync, K: Key>(
@@ -332,33 +350,33 @@ impl Radix<'_> {
         items: &mut [E],
         key: &(impl Fn(&E) -> K + Sync),
         scratch: &mut Vec<E>,
-    ) {
+    ) -> Result<(), RadixError> {
         let n = items.len();
         if core::mem::size_of::<E>() == 0 {
-            return;
+            return Ok(());
         }
         if n <= SMALL {
             insertion(items, key);
-            return;
+            return Ok(());
         }
         // Custom keys can exceed the fixed plan. Stable byte sorts compose
         // least significant first, reusing the same scratch and workers.
         if K::BITS > u128::BITS {
-            let Some(all) = survey(items, key) else { return };
+            let Some(all) = survey(items, key) else { return Ok(()) };
             if all.sorted {
-                return;
+                return Ok(());
             }
             let diff = all.and.xor(all.or);
             let mut shift = 0;
             while shift < K::BITS {
                 if diff.digit(shift, 255) != 0 {
-                    self.run_plan(items, &|item| key(item).digit(shift, 255), scratch);
+                    self.run_plan(items, &|item| key(item).digit(shift, 255), scratch)?;
                 }
                 shift = next_shift(shift, 8);
             }
-            return;
+            return Ok(());
         }
-        self.run_plan(items, key, scratch);
+        self.run_plan(items, key, scratch)
     }
 
     fn run_plan<E: Copy + Send + Sync, K: Key>(
@@ -366,14 +384,13 @@ impl Radix<'_> {
         items: &mut [E],
         key: &(impl Fn(&E) -> K + Sync),
         scratch: &mut Vec<E>,
-    ) {
+    ) -> Result<(), RadixError> {
         if items.len() >= PARALLEL {
-            let mut done = false;
+            let mut outcome = None;
             // dyn: see `Radix::workers`.
             let mut go = |workers: &dyn Workers| {
-                if workers.threads() > 1 {
-                    parallel(items, key, workers, &mut *scratch);
-                    done = true;
+                if workers.threads() > 1 && outcome.is_none() {
+                    outcome = Some(parallel(items, key, workers, &mut *scratch));
                 }
             };
             match self.workers {
@@ -384,11 +401,11 @@ impl Radix<'_> {
                     }
                 }
             }
-            if done {
-                return;
+            if let Some(result) = outcome {
+                return result;
             }
         }
-        serial(items, key, scratch);
+        serial(items, key, scratch)
     }
 }
 
@@ -577,34 +594,44 @@ impl Count for usize {
     }
 }
 
-fn serial<E: Copy, K: Key>(items: &mut [E], key: &impl Fn(&E) -> K, scratch: &mut Vec<E>) {
+fn counters(len: usize) -> Result<Vec<usize>, RadixError> {
+    let mut counts = Vec::new();
+    counts.try_reserve_exact(len).map_err(RadixError::Reserve)?;
+    counts.resize(len, 0);
+    Ok(counts)
+}
+
+fn serial<E: Copy, K: Key>(
+    items: &mut [E],
+    key: &impl Fn(&E) -> K,
+    scratch: &mut Vec<E>,
+) -> Result<(), RadixError> {
     let n = items.len();
-    let Some(all) = survey(items, key) else { return };
+    let Some(all) = survey(items, key) else { return Ok(()) };
     if all.sorted {
-        return;
+        return Ok(());
     }
     let diff = all.and.xor(all.or);
     if u32::try_from(n).is_err() {
         let plan = plan(diff, n, usize::MAX);
         if plan.len == 0 {
-            return;
+            return Ok(());
         }
         // alloc: past 2^32 items a `u32` counter overflows; this is one allocation per sort of
         // that size, beside its 2^32-item scratch.
-        let mut counters = vec![0usize; (plan.len + 1) * plan.buckets()];
-        passes(items, key, &plan, &mut counters, scratch);
-        return;
+        let mut counters = counters((plan.len + 1) * plan.buckets())?;
+        return passes(items, key, &plan, &mut counters, scratch);
     }
     let plan = plan(diff, n, STACK_COUNTERS);
     if plan.len == 0 {
-        return;
+        return Ok(());
     }
     let used = (plan.len + 1) * plan.buckets();
     // Keep short, narrow sorts from having to clear the full wide counter array.
     if used <= 5 * 256 {
-        passes(items, key, &plan, &mut [0u32; 5 * 256], scratch);
+        passes(items, key, &plan, &mut [0u32; 5 * 256], scratch)
     } else {
-        passes(items, key, &plan, &mut [0u32; STACK_COUNTERS], scratch);
+        passes(items, key, &plan, &mut [0u32; STACK_COUNTERS], scratch)
     }
 }
 
@@ -617,7 +644,7 @@ fn passes<E: Copy, K: Key, C: Count>(
     plan: &Plan,
     counters: &mut [C],
     scratch: &mut Vec<E>,
-) {
+) -> Result<(), RadixError> {
     let buckets = plan.buckets();
     // plan() admits only plans that fit, including one row of ends.
     let (counts, ends) = counters.split_at_mut(plan.len * buckets);
@@ -632,9 +659,7 @@ fn passes<E: Copy, K: Key, C: Count>(
         }
     }
     scratch.clear();
-    if let Err(error) = scratch.try_reserve_exact(items.len()) {
-        panic!("cannot reserve serial radix scratch: {error}");
-    }
+    scratch.try_reserve_exact(items.len()).map_err(RadixError::Reserve)?;
     scratch.extend_from_slice(items);
     let (mut src, mut dst) = (&mut *items, scratch.as_mut_slice());
     for (pass, (starts, &shift)) in counts.chunks_exact_mut(buckets).zip(plan.shifts()).enumerate()
@@ -667,13 +692,14 @@ fn passes<E: Copy, K: Key, C: Count>(
             if let Err(panic) = scattered {
                 resume_unwind(panic);
             }
-            panic!("incomplete radix scatter");
+            return Err(RadixError::IncompleteScatter);
         }
         core::mem::swap(&mut src, &mut dst);
     }
     if plan.len % 2 == 1 {
         items.copy_from_slice(scratch);
     }
+    Ok(())
 }
 
 /// A buffer jobs write disjoint parts of at once.
@@ -723,13 +749,15 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     // dyn: see `Radix::workers`; `run` once per pass.
     workers: &dyn Workers,
     scratch: &mut Vec<E>,
-) {
+) -> Result<(), RadixError> {
     let n = items.len();
     let jobs = workers.threads().min(n / MIN_CHUNK).clamp(1, MAX_JOBS);
     let chunk = n / jobs + usize::from(n % jobs != 0);
     let range = move |job: usize| chunk_range(n, chunk, job);
 
-    let surveys: Vec<_> = (0..jobs).map(|_| OnceLock::new()).collect();
+    let mut surveys = Vec::new();
+    surveys.try_reserve_exact(jobs).map_err(RadixError::Reserve)?;
+    surveys.resize_with(jobs, OnceLock::new);
     // Workers guarantees job < jobs, and chunk_range clamps both ends to n.
     workers.run(jobs, &|job| {
         if let Some(it) = survey(&items[range(job)], key) {
@@ -739,24 +767,24 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     });
     // Each chunk is nonempty: rounding up costs fewer than MAX_JOBS
     // elements of the last chunk, which has at least MIN_CHUNK before rounding.
-    assert!(surveys.iter().all(|it| it.get().is_some()), "incomplete radix survey");
+    if surveys.iter().any(|it| it.get().is_none()) {
+        return Err(RadixError::IncompleteSurvey);
+    }
     let Some(all) = surveys.into_iter().map(OnceLock::into_inner).fold(None, merge) else {
-        return;
+        return Err(RadixError::IncompleteSurvey);
     };
     if all.sorted {
-        return;
+        return Ok(());
     }
     let plan = plan(all.and.xor(all.or), n, usize::MAX);
     if plan.len == 0 {
-        return;
+        return Ok(());
     }
     let buckets = plan.buckets();
-    let mut starts = vec![0usize; jobs * buckets];
-    let mut ends = vec![0usize; jobs * buckets];
+    let mut starts = counters(jobs * buckets)?;
+    let mut ends = counters(jobs * buckets)?;
     scratch.clear();
-    if let Err(error) = scratch.try_reserve_exact(n) {
-        panic!("cannot reserve parallel radix scratch: {error}");
-    }
+    scratch.try_reserve_exact(n).map_err(RadixError::Reserve)?;
     for (pass, &shift) in plan.shifts().iter().enumerate() {
         let (src, to) = if pass % 2 == 0 {
             (&*items, scratch.as_mut_ptr())
@@ -792,7 +820,9 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
         }
         // A pool can join a panicked job without resuming its panic. Require
         // both complete counts and complete writes before publishing scratch.
-        assert_eq!(sum, n, "incomplete radix count");
+        if sum != n {
+            return Err(RadixError::IncompleteCount);
+        }
         let scattered = catch_unwind(AssertUnwindSafe(|| {
             {
                 let rows = Parts::new(&mut starts);
@@ -829,7 +859,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
             if let Err(panic) = scattered {
                 resume_unwind(panic);
             }
-            panic!("incomplete radix scatter");
+            return Err(RadixError::IncompleteScatter);
         }
         if pass == 0 {
             // SAFETY: the first pass wrote every element of `scratch`'s first `n` (it was
@@ -856,4 +886,5 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
             resume_unwind(panic);
         }
     }
+    Ok(())
 }

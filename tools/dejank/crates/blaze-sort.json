@@ -117,6 +117,7 @@
     "H241 found no workspace API drift in allocation, hashing, byte search, RNG or simulation calls.",
     "H278 source review, 9 files. Allocator, hash, byte search, RNG and simulation APIs match. No Stage-0 changes needed.",
     "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed key widths, SIMD lanes, deterministic ordering and scratch bounds.",
-    "H368 source review. Replaced both SIMD lane macros with functions and migrated six scratch buffers to cap::BrandedVec."
+    "H368 source review. Replaced both SIMD lane macros with functions and migrated six scratch buffers to cap::BrandedVec.",
+    "H407 source audit. Scratch uses cap::BrandedVec under LinearGuard and allocation errors already propagate through the public _in APIs. The internal MSD depth assertion covers at most eight u64 digits or sixteen u128 digits, bounded by varying. No stored blaze-own allocator containers or public signature changes. blaze-std re-exports the sort and search APIs."
   ]
 }

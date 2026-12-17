@@ -76,6 +76,7 @@
     "H241 reviewed all four source files against workspace APIs without compiling or running tests. No signature changes were needed.",
     "H278 source review, 4 files. Text ranges, paths, lock re-exports and simulation APIs match. No Stage-0 changes needed.",
     "H317 source-only sign-off for all six safe-by-default rules across four production files. Test assertions, invalid fixtures and failed snapshot updates still fail the calling test by design. Public signatures are unchanged.",
-    "H368 source review. Retained the exported assertion and snapshot macros. The invalid-range diff still returns both inputs when stderr is unavailable."
+    "H368 source review. Retained the exported assertion and snapshot macros. The invalid-range diff still returns both inputs when stderr is unavailable.",
+    "H407 source review. repo_root and ExpectFile::data return io::Result, expect::locate returns a diagnostic and Patchwork::patch returns PatchError before mutation. Patchwork::as_str replaces mutable public text access to protect edit offsets. Updated snapshot paths, assertions and tests, including rejection of overlapping and split UTF-8 edits. No external callers of the changed APIs or stored blaze-own containers found. syntax uses extract_range and project_root. parser, syntax, rustc_lexer and blaze-fmt use the assertion interfaces, which retain test failure semantics."
   ]
 }

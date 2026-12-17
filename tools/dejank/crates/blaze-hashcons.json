@@ -55,6 +55,7 @@
     "H241 matched MapOpts, Entry, content hashing and allocator APIs against origin/main. Static review found no listed Stage-0 traps.",
     "H278 source review, 2 files. Entry, allocator and content ID interfaces match. No Stage-0 changes needed. The placement issue remains open.",
     "H317 source-only sign-off across all six rules. No fixes needed. Debug sorts by content ID using fallible scratch sized to live entries. The documented collision assertion protects the Consed equality contract.",
-    "H368 source review. ContentMap debug sorting uses cap::BrandedVec with an explicit allocator context for Rust 2024 compatibility. It reserves once in the map allocator and guards teardown. Allocation failures include the cause."
+    "H368 source review. ContentMap debug sorting uses cap::BrandedVec with an explicit allocator context for Rust 2024 compatibility. It reserves once in the map allocator and guards teardown. Allocation failures include the cause.",
+    "H407 source review. No legacy blaze-own containers remain. Debug scratch already uses cap::BrandedVec and LinearGuard. blaze-std re-exports ContentMap and Mismatch but no external code calls the changed methods. ContentMap::with_capacity_in now returns AllocFailure on failure. insert and insert_claimed return ContentInsertError for collisions and failed growth, with Mismatch preserved for invalid claims. Updated local callers and added coverage for refusal, capacity overflow and preservation of the original value on collision."
   ]
 }

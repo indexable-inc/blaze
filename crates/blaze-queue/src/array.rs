@@ -86,32 +86,22 @@ impl<T> ArrayQueue<T, Global> {
     /// A ring of `cap` slots from the global heap.
     ///
     /// Deprecated: the global heap is an ambient allocator (D170 C1). Use
-    /// [`ArrayQueue::new_in`] with the caller's allocator. Kept for this wave's callers alone
+    /// [`ArrayQueue::try_new_in`] with the caller's allocator. Kept for this wave's callers alone
     /// (blaze-core cgroup.rs and chan.rs).
     ///
     /// # Panics
     ///
     /// When `cap` is 0, or the heap refuses the ring.
     pub fn new(cap: usize) -> ArrayQueue<T, Global> {
-        ArrayQueue::new_in(cap, Global)
-    }
-}
-
-impl<T, A: Allocator> ArrayQueue<T, A> {
-    /// A ring of `cap` slots, allocated now in `alloc`, zeroed and untouched (the module's doc).
-    ///
-    /// # Panics
-    ///
-    /// When `cap` is 0, or `alloc` refuses the ring (blaze-own's rule for a method without
-    /// `try_`: a panic that fails one job); [`ArrayQueue::try_new_in`] returns the refusal.
-    pub fn new_in(cap: usize, alloc: A) -> ArrayQueue<T, A> {
-        match ArrayQueue::try_new_in(cap, alloc) {
+        match ArrayQueue::try_new_in(cap, Global) {
             Ok(queue) => queue,
             Err(failure) => panic!("blaze_queue: {failure}"),
         }
     }
+}
 
-    /// [`ArrayQueue::new_in`], with a refusal of the ring's memory returned.
+impl<T, A: Allocator> ArrayQueue<T, A> {
+    /// A ring of `cap` slots, returning any layout overflow or allocation refusal.
     ///
     /// # Panics
     ///
@@ -416,13 +406,13 @@ impl<T, A: Allocator> fmt::Debug for IntoIter<T, A> {
 
 #[cfg(all(test, not(blaze_check)))]
 #[test]
-fn ring_reuses_slots_across_counter_rollover() {
-    let queue = ArrayQueue::new_in(3, blaze_own::testing::heap().shared());
+fn ring_reuses_slots_across_counter_rollover() -> Result<(), AllocFailure> {
+    let queue = ArrayQueue::try_new_in(3, blaze_own::testing::heap().shared())?;
     let lap = 0usize.wrapping_sub(queue.one_lap);
     queue.head.index.store(lap, Ordering::Relaxed);
     queue.tail.index.store(lap, Ordering::Relaxed);
-    for i in 0..queue.cap {
-        queue.buffer[i].set_turn(i, lap + i, Ordering::Relaxed);
+    for (i, slot) in queue.buffer.iter().enumerate() {
+        slot.set_turn(i, lap + i, Ordering::Relaxed);
     }
     for i in 0..3 {
         assert_eq!(queue.push(i), Ok(()));
@@ -436,4 +426,5 @@ fn ring_reuses_slots_across_counter_rollover() {
         assert_eq!(queue.pop(), Some(i));
     }
     assert!(queue.is_empty());
+    Ok(())
 }

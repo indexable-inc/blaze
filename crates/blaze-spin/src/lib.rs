@@ -174,25 +174,28 @@ impl SpinWait {
         }
     }
 
-    /// Waits until `done`, as [`SpinWait::until`] does, until `until` on the caller's clock
-    /// `now`: for a test or a tool waiting on another thread's progress, which may take longer
-    /// than a step. Past `until` it panics naming `what`.
+    /// Polls `done` before reading the caller's clock. If the deadline expires while
+    /// still waiting, returns the clock reading that reached or passed it.
     pub fn within_on(
-        what: &str,
         until: Duration,
         mut now: impl FnMut() -> Duration,
         mut done: impl FnMut() -> bool,
-    ) {
+    ) -> Result<(), Duration> {
         let mut spin = SpinWait::new();
         while !done() {
-            assert!(now() < until, "timed out at {until:?} on the caller's clock waiting for {what}");
+            let observed = now();
+            if observed >= until {
+                return Err(observed);
+            }
             if !spin.spin() {
                 yield_thread();
             }
         }
+        Ok(())
     }
 
     /// Waits until `done` for at most `long` of the system's monotonic clock.
+    /// Panics on timeout or clock failure.
     ///
     /// Deprecated: reads the clock itself (rule 75); use [`SpinWait::within_on`] with the
     /// caller's clock. Goes with its last caller (blaze-core's uring and kqueue tests,
@@ -200,7 +203,9 @@ impl SpinWait {
     #[cfg(any(unix, windows))]
     pub fn within(what: &str, long: Duration, done: impl FnMut() -> bool) {
         let start = monotonic();
-        SpinWait::within_on(what, long, || monotonic().saturating_sub(start), done);
+        if let Err(elapsed) = SpinWait::within_on(long, || monotonic().saturating_sub(start), done) {
+            panic!("timed out after {elapsed:?} (limit {long:?}) waiting for {what}");
+        }
     }
 }
 
@@ -248,5 +253,15 @@ fn ready_waits_stop_at_the_first_success() {
         true
     });
     assert_eq!(probes, 1);
-    SpinWait::within_on("ready", Duration::ZERO, || panic!("ready wait read the clock"), || true);
+    let ready = SpinWait::within_on(Duration::ZERO, || panic!("ready wait read the clock"), || true);
+    assert_eq!(ready, Ok(()));
+}
+
+#[cfg(test)]
+#[test]
+fn deadline_returns_the_expired_clock_reading() {
+    let deadline = Duration::from_nanos(1);
+    for observed in [deadline, Duration::from_nanos(2)] {
+        assert_eq!(SpinWait::within_on(deadline, || observed, || false), Err(observed));
+    }
 }

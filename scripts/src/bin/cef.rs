@@ -9,6 +9,8 @@
 
 #[path = "thirdparty/checkout.rs"]
 mod checkout;
+#[path = "thirdparty/file_chunks.rs"]
+mod file_chunks;
 
 const DOC: &str = r#"cef: package harness's macOS apps and fetch the pinned CEF.
 
@@ -33,7 +35,7 @@ When unset it looks under <root>/crates/harness/mcp, as the harness daemon does.
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Read as _, Write as _},
+    io::Write as _,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -247,21 +249,13 @@ fn sha1_hex(data: &[u8]) -> String {
 }
 
 fn hash_file_sha1_sha256(path: &Path) -> Result<(String, String), String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut sha1 = Sha1::new();
     let mut sha256 = blaze_sha256::Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("reading {}: {e}", path.display())),
-        };
-        let chunk = buf.get(..n).ok_or_else(|| format!("reading {}: invalid byte count {n}", path.display()))?;
+    file_chunks::visit(path, |chunk| {
         sha1.update(chunk).map_err(|why| format!("hashing {}: {why}", path.display()))?;
         sha256.update(chunk);
-    }
+        Ok(())
+    })?;
     Ok((
         blaze_hex::Hex(&sha1.finish().map_err(|why| format!("hashing {}: {why}", path.display()))?).to_string(),
         blaze_hex::Hex(&sha256.finish()).to_string(),

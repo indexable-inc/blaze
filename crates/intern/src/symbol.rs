@@ -27,8 +27,8 @@ impl Text {
 
 /// # Invariant
 ///
-/// `id` is nonzero. A held ID supplied by the caller may be unknown, so text and key
-/// lookups must check for a compiled-in or published record before reading it.
+/// `id` names a compiled-in text or a published record. Callers with raw IDs must
+/// validate them through [`Symbol::from_id`].
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Symbol {
     id: NonZeroU32,
@@ -144,23 +144,25 @@ impl Symbol {
     /// of `s`. Any other is looked up in the table, which places values by SipHash under keys
     /// of its own, never by `name_hash`: that hash is fixed and inverts step by step, so a source
     /// could pick thousands of names with one (`crate::table`'s doc).
+    /// Returns `None` for oversized names or a lookup miss with a stale hash.
     #[inline]
-    pub fn intern_hashed(s: &str, hash: u64) -> Self {
-        if !crate::typed::fits_record(s.len()) {
-            crate::space::capacity_exhausted("symbol exceeds the record length limit");
-        }
-        Self::intern_at(s, Self::compiled_hashed(s, hash))
+    pub fn intern_hashed(s: &str, hash: u64) -> Option<Self> {
+        Some(Self::intern_at(s, Self::compiled_hashed(s, hash)?))
     }
 
+    /// Outer None rejects invalid input. Some(None) permits an overlay lookup.
     #[inline]
-    fn compiled_hashed(s: &str, hash: u64) -> Option<usize> {
+    fn compiled_hashed(s: &str, hash: u64) -> Option<Option<usize>> {
+        if !crate::typed::fits_record(s.len()) {
+            return None;
+        }
         let index = symbols::COMPILED.index_by_name_hash(hash, s.as_bytes());
         // Hits already compared the bytes. A false miss would give a compiled-in
         // name a second ID in the overlay, breaking pointer-free symbol equality.
-        if index.is_none() {
-            assert_eq!(hash, blaze_phf::name_hash(s.as_bytes()), "{s:?}: a hash not its name_hash");
+        if index.is_none() && hash != blaze_phf::name_hash(s.as_bytes()) {
+            return None;
         }
-        index
+        Some(index)
     }
 
     #[inline]
@@ -184,10 +186,7 @@ impl Symbol {
     /// [`Symbol::intern_hashed`].
     #[inline]
     pub fn find_hashed(s: &str, hash: u64) -> Option<Symbol> {
-        if !crate::typed::fits_record(s.len()) {
-            return None;
-        }
-        Self::find_at(s, Self::compiled_hashed(s, hash))
+        Self::find_at(s, Self::compiled_hashed(s, hash)?)
     }
 
     #[inline]
@@ -212,11 +211,9 @@ impl Symbol {
         known.then_some(Symbol { id })
     }
 
-    /// The symbol of an ID [`Symbol::id`] gave in this process, with no lookup: for columns of
-    /// IDs that were symbols when written (`tt`'s token trees). Zero is rejected immediately.
-    /// Other unknown IDs panic when read. Use [`Self::from_id`] to validate stored IDs.
+    /// Only the private text table supplies these already published IDs.
     #[inline]
-    pub fn from_held_id(id: u32) -> Symbol {
+    fn from_held_id(id: u32) -> Symbol {
         let Some(id) = NonZeroU32::new(id) else { panic!("a symbol ID is never zero") };
         Symbol { id }
     }
@@ -300,9 +297,11 @@ impl KnownNames {
     const NONE: u16 = u16::MAX;
 
     /// The set whose member `i` is `members[i]`. A symbol named twice is the first member
-    /// that names it.
-    pub const fn new(members: &[symbols::Declared]) -> KnownNames {
-        assert!(members.len() < 65_535, "fewer than 65535 members");
+    /// that names it. Returns `None` if a position would reach the absent sentinel.
+    pub const fn new(members: &[symbols::Declared]) -> Option<KnownNames> {
+        if members.len() > 65_535 {
+            return None;
+        }
         let mut by_declared = [KnownNames::NONE; symbols::DECLARED];
         // Declared is dense from zero and generated together with DECLARED.
         // The length guard keeps every position below the sentinel.
@@ -312,7 +311,7 @@ impl KnownNames {
             by_declared[last.ordinal()] = u16::from_le_bytes([lo, hi]);
             remaining = prefix;
         }
-        KnownNames { by_declared }
+        Some(KnownNames { by_declared })
     }
 
     /// The index in the set of `symbol`, if it is a member.
@@ -362,8 +361,6 @@ mod tests {
             assert_eq!(Symbol::intern(s), Symbol::intern(&s.to_owned()));
             assert_eq!(Symbol::find(s), Some(Symbol::intern(s)));
             assert_eq!(Symbol::from_id(Symbol::intern(s).id()), Some(Symbol::intern(s)));
-            assert_eq!(Symbol::from_held_id(Symbol::intern(s).id()), Symbol::intern(s));
-            assert_eq!(Symbol::from_held_id(Symbol::intern(s).id()).as_str(), s);
         }
         let long = "y".repeat(1 << 20);
         assert_eq!(Symbol::intern(&long).as_str(), long);
@@ -458,8 +455,8 @@ mod tests {
             .map(|text| blaze_phf::name_hash(text.str.as_bytes()))
             .find(|&hash| symbols::COMPILED.index_by_name_hash(hash, b"self").is_none())
             .expect("a hash that misses self");
-        assert!(std::panic::catch_unwind(|| Symbol::find_hashed("self", stale)).is_err());
-        assert!(std::panic::catch_unwind(|| Symbol::intern_hashed("self", stale)).is_err());
+        assert_eq!(Symbol::find_hashed("self", stale), None);
+        assert_eq!(Symbol::intern_hashed("self", stale), None);
         assert_eq!(text::find("self"), None);
         assert_eq!(Symbol::intern("self"), sym::self_);
     }
@@ -472,7 +469,7 @@ mod tests {
         names.extend(["", "x_", "ünïcödé", "a much longer name than one word"].map(String::from));
         for name in &names {
             let hash = blaze_phf::name_hash(name.as_bytes());
-            assert_eq!(Symbol::intern_hashed(name, hash), Symbol::intern(name), "{name:?}");
+            assert_eq!(Symbol::intern_hashed(name, hash), Some(Symbol::intern(name)), "{name:?}");
             assert_eq!(Symbol::find_hashed(name, hash), Symbol::find(name), "{name:?}");
             assert_eq!(Symbol::find_hashed(name, hash), Some(Symbol::intern(name)), "{name:?}");
         }
@@ -488,15 +485,22 @@ mod tests {
     #[test]
     fn known_names() {
         use crate::sym::Declared;
-        static SET: KnownNames = KnownNames::new(&[Declared::fn_, Declared::self_, Declared::fn_]);
-        assert_eq!(SET.get(&sym::fn_), Some(0));
-        assert_eq!(SET.get(&Symbol::intern("fn")), Some(0));
-        assert_eq!(SET.get(&sym::self_), Some(1));
-        assert_eq!(SET.get(&sym::Self_), None);
-        assert_eq!(SET.get(&Symbol::intern("a runtime name")), None);
-        assert_eq!(SET.get(&sym::Integer::get(0)), None);
-        assert_eq!(SET.get_declared(Declared::self_), Some(1));
-        assert_eq!(SET.get_declared(Declared::crate_), None);
+        static SET: Option<KnownNames> =
+            KnownNames::new(&[Declared::fn_, Declared::self_, Declared::fn_]);
+        let set = SET.as_ref().expect("three members fit");
+        assert_eq!(set.get(&sym::fn_), Some(0));
+        assert_eq!(set.get(&Symbol::intern("fn")), Some(0));
+        assert_eq!(set.get(&sym::self_), Some(1));
+        assert_eq!(set.get(&sym::Self_), None);
+        assert_eq!(set.get(&Symbol::intern("a runtime name")), None);
+        assert_eq!(set.get(&sym::Integer::get(0)), None);
+        assert_eq!(set.get_declared(Declared::self_), Some(1));
+        assert_eq!(set.get_declared(Declared::crate_), None);
+        let mut members = vec![Declared::fn_; 65_534];
+        members.push(Declared::self_);
+        assert_eq!(KnownNames::new(&members).and_then(|s| s.get(&sym::self_)), Some(65_534));
+        members.push(Declared::crate_);
+        assert!(KnownNames::new(&members).is_none());
     }
 
     #[test]
