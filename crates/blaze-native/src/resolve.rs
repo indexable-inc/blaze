@@ -546,8 +546,8 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 return Ok(());
             }
             backings.sort_unstable();
-            for run in backings.chunk_by(|a, b| a == b) {
-                let backing = run[0];
+            backings.dedup();
+            for &backing in backings.iter() {
                 let state = name_state(&mut self.names, backing)?;
                 state.member_ref = true;
                 state.strong_ref = true;
@@ -587,6 +587,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
             }
         }
         active_stubs.sort_unstable();
+        active_stubs.dedup();
         let Plan { names, words, imports, objects, dropped, .. } = self.plan;
         let mut sections = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut indexed = false;
@@ -657,8 +658,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
         // Mirror pulling the full `libc_nonshared.a` archive member: record every non-overridden
         // alias of each active stub (or preserve an unreferenced Rust override so `layout::lay`
         // does not export the stub under that alias).
-        for run in active_stubs.chunk_by(|a, b| a == b) {
-            let stub = run[0];
+        for &stub in active_stubs.iter() {
             for &alias in stub.export_names() {
                 if self.names.contains_key(&alias) {
                     continue;

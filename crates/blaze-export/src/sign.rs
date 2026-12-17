@@ -9,6 +9,8 @@
 //! No special slots: a linker's signature has no Info.plist, requirements or entitlements
 //! (to verify by the run test: macOS starts the file with exactly this directory).
 
+#![forbid(unsafe_code)]
+
 use core::ops::Range;
 
 pub use self::adapter::{sign, sign_par};
@@ -65,7 +67,8 @@ pub fn len(identifier: &str, code_limit: u64) -> u64 {
     // the fixed header and alignment padding the result fits in u64.
     let pages = code_limit / PAGE as u64 + u64::from(code_limit % PAGE as u64 != 0);
     let header = (BLOB_HEADER + DIRECTORY_HEADER + 1) as u64;
-    (header + identifier.len() as u64 + pages * HASH as u64).next_multiple_of(ALIGNMENT as u64)
+    let mask = ALIGNMENT as u64 - 1;
+    (header + identifier.len() as u64 + pages * HASH as u64 + mask) & !mask
 }
 
 fn hash_page_with_overlay(
@@ -161,9 +164,9 @@ mod adapter {
     use super::{HASH, PAGE, hash_page_with_overlay, len, page_count, page_digest, signature_header};
     use blaze_own::{Alloc, cap::Vec};
 
-    use crate::ExportError;
-    use crate::layout::PatchSpan;
-    use crate::par::{BulkSliceWriter, EmitError, ExportRunner, SequentialExportRunner, for_each_job, usize_to_u64};
+    use super::super::error::ExportError;
+    use super::super::layout::PatchSpan;
+    use super::super::par::{BulkSliceWriter, EmitError, ExportRunner, SequentialExportRunner, for_each_job, usize_to_u64};
 
     /// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.
     /// `text_len` is `__TEXT`'s file size (it starts at offset 0); `main` marks an executable.
@@ -304,18 +307,18 @@ mod adapter {
 #[cfg(test)]
 mod tests {
     use super::{BLOB_HEADER, DIRECTORY_HEADER, HASH, PAGE, refresh_page, signature_header, write_signature_into};
-    use crate::par::SequentialExportRunner;
+    use super::super::par::SequentialExportRunner;
 
     #[test]
     fn writer_rejects_embedded_nul_before_storage_access() {
-        use crate::par::{EmitError, MemSliceSink, SliceOutputSink};
+        use super::super::par::{EmitError, MemSliceSink, SliceOutputSink};
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut bytes = blaze_own::cap::Vec::new();
             let mut sink = MemSliceSink::new(&mut bytes, alloc);
             sink.write_slices(0, |writer| {
                 let result = super::write_signature_via_writer(writer, 0, "x\0y", 0, true, &SequentialExportRunner);
-                assert!(matches!(result, Err(EmitError::Export(crate::ExportError::InvalidExportName { .. }))));
+                assert!(matches!(result, Err(EmitError::Export(super::super::error::ExportError::InvalidExportName { .. }))));
                 Ok(())
             }).unwrap().unwrap();
             bytes.free();
@@ -327,7 +330,7 @@ mod tests {
         const LIMIT: usize = PAGE + 16;
         let mut image = [0xa5; LIMIT + 176];
         // Three chunks split both 32-byte hashes across workers.
-        let runner = crate::tests::ThreadExportRunner::new_forced(3);
+        let runner = super::super::tests::ThreadExportRunner::new_forced(3);
         write_signature_into(&mut image, LIMIT, "id", PAGE as u64, true, &runner).unwrap();
         let (code, blob) = image.split_at_mut(LIMIT);
         let hashes = super::hash_offset(blob, LIMIT, PAGE as u64, true).unwrap();

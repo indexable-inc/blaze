@@ -882,7 +882,7 @@ pub trait ExportRunner {
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
         if splits.first() != Some(&0) || splits.last() != Some(&buf.len())
-            || !splits.is_sorted() || results.len() < splits.len() - 1
+            || splits.windows(2).any(|w| w[0] > w[1]) || results.len() < splits.len() - 1
         {
             return Err(RunnerError {
                 scope: "export", task: "invalid slice partition", kind: crate::RunnerErrorKind::Failed,

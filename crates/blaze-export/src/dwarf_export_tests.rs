@@ -4,7 +4,7 @@ use blaze_own::{Alloc, cap::Vec};
 use crate::tests::guard_bytes;
 use blaze_tier::record::{Emitted, RecordBytes, encoded, read, seal, seal_x86_64};
 
-use super::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow, decode_debug_line};
+use crate::dwarf::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow, decode_debug_line};
 use crate::bytes::{get16, get32, get64};
 use crate::check;
 use crate::{Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records,
@@ -117,7 +117,7 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
         assert_eq!(image.as_slice(), parallel.as_slice());
 
         if platform == Platform::MacosArm64 {
-            let line_offset = line_bytes.as_ptr().addr() - image.as_ptr().addr();
+            let line_offset = line_bytes.as_ptr() as usize - image.as_ptr() as usize;
             parallel[line_offset] ^= 1;
             assert!(matches!(check::macho(&parallel), Err(check::CheckError::PageHash { .. })));
         } else {

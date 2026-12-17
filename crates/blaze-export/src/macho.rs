@@ -6,7 +6,7 @@
 //! fixups' `<mach-o/fixup-chains.h>`'s (`dyld_chained_fixups_header`,
 //! `dyld_chained_starts_in_image`, `dyld_chained_starts_in_segment`, `dyld_chained_import`,
 //! `dyld_chained_ptr_64_rebase`, `dyld_chained_ptr_64_bind`), the symbols' `<mach-o/nlist.h>`'s
-//! (`nlist_64`), the signature's [`crate::sign`].
+//! (`nlist_64`), the signature's [`sign`].
 //!
 //! The file, in order:
 //!
@@ -25,34 +25,36 @@
 //! with a minimum macOS of 12.0 is bound by every dyld that runs arm64 executables of that
 //! minimum; that each `dyld_chained_starts_in_segment` may sit 8-aligned.
 
+#![forbid(unsafe_code)]
+
 use blaze_code::record::Symbol;
 use blaze_hash::cap::Map;
 use blaze_ids::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{String, Vec as CapVec};
 
-use crate::bytes::{self, eq_name16, rd_u32, rd_u64};
-use crate::commands::{self, Command, Commands, CommandsError, Header, Section, Segment, segment_size};
-use crate::eh_out::EhSections;
-use crate::error::{ExportError, aligned, u64_of, up, usize_of};
-use crate::input::DEFAULT_PRODUCER;
-pub use crate::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
-use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, dedup_by};
-use crate::macho_format::{
+use super::bytes::{self, eq_name16, rd_u32, rd_u64};
+use super::commands::{self, Command, Commands, CommandsError, Header, Section, Segment, segment_size};
+use super::eh_out::EhSections;
+use super::error::{ExportError, RunnerError, aligned, u64_of, up, usize_of};
+use super::input::{DEFAULT_PRODUCER, Platform};
+pub use super::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
+use super::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, dedup_by};
+use super::macho_format::{
     DYLIB_VERSION, EXPORT_KIND_REGULAR, FLAT_LOOKUP, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB,
     MH_DYLDLINK, MH_DYLIB, MH_NO_REEXPORTED_DYLIBS, MH_TWOLEVEL, N_SECT_EXT, TrieError,
     encode_export_trie,
 };
 #[cfg(feature = "native")]
-use crate::native_merge::{self, Merged, NATIVE_DATA, NATIVE_TEXT, Sect};
+use super::native_merge::{self, Merged, NATIVE_DATA, NATIVE_TEXT, Sect};
 #[cfg(not(feature = "native"))]
-use crate::input::NoNative as Merged;
-use crate::par::{
+use super::input::NoNative as Merged;
+use super::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, SequentialExportRunner, VecImageSink,
     resize_zero, usize_to_u64,
 };
-use crate::plant::{self, Plant};
-use crate::sign;
+use super::plant::{self, Plant};
+use super::{sign, synthetic};
 
 /// `__TEXT`'s address in an unslid image: past `__PAGEZERO`'s 4 GiB, as ld64 places it.
 pub const BASE: u64 = 0x1_0000_0000;
@@ -419,7 +421,7 @@ pub(crate) struct ChainTooLarge {
 
 enum ChainError {
     Format(ChainTooLarge),
-    Runner { what: &'static str, error: crate::RunnerError },
+    Runner { what: &'static str, error: RunnerError },
     Incomplete { what: &'static str },
 }
 
@@ -722,7 +724,7 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
 /// `VERBATIM` (`\x01`) with no leading `_`, otherwise prepends `_`.
 fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
     match name.as_bytes().split_first() {
-        Some((&crate::synthetic::VERBATIM, rest)) => (b"", rest),
+        Some((&synthetic::VERBATIM, rest)) => (b"", rest),
         Some(_) | None => (b"_", name.as_bytes()),
     }
 }
@@ -746,14 +748,14 @@ fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_>>, is_dyl
     usize::try_from(import)
         .ok()
         .and_then(|idx| laid.imports.get(idx))
-        .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::MacosArm64, is_dylib, imp.name))
+        .and_then(|imp| laid.resolve_synthetic(Platform::MacosArm64, is_dylib, imp.name))
 }
 
 /// Strips a single leading `_` (or `VERBATIM` `\x01` + `_`) from a Mach-O symbol name so C and
 /// Rust import names can be matched uniformly against known pure-C dylib symbol namespaces.
 #[cfg(feature = "native")]
 fn strip_macho_sym_prefix(name: &[u8]) -> &[u8] {
-    let name = name.strip_prefix(&[crate::synthetic::VERBATIM]).unwrap_or(name);
+    let name = name.strip_prefix(&[synthetic::VERBATIM]).unwrap_or(name);
     name.strip_prefix(b"_").unwrap_or(name)
 }
 
@@ -2472,12 +2474,12 @@ mod par_tests {
         Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded,
         read as read_v2, seal,
     };
-    use crate::input::{
+    use super::super::input::{
         Data, DataPlace, DataWord, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier,
     };
-    use crate::tests::ThreadExportRunner;
+    use super::super::tests::ThreadExportRunner;
     use blaze_own::FixedString;
-    use crate::{ElfLinkMode, check, export::export_records_par_vec};
+    use super::super::{check, export::export_records_par_vec, input::ElfLinkMode};
 
     struct MachoTestDeclares;
     impl Declares for MachoTestDeclares {
@@ -2702,8 +2704,8 @@ mod par_tests {
     }
 
     fn assert_macho_delta_matches_rebuild() using alloc: Alloc<'_> {
-        use crate::eh_out::{eh_room, eh_sections};
-        use crate::layout::{Member, lay_out};
+        use super::super::eh_out::{eh_room, eh_sections};
+        use super::super::layout::{Member, lay_out};
 
         fn make_fn_record(imm: u16, extra_nops: usize, call_target: Option<Symbol>) -> CapVec<u8> using alloc: Alloc<'_> {
             let mut r = Emitted::new_in(alloc);

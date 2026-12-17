@@ -123,6 +123,8 @@ pub use input::{
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod dwarf_export_tests;
+#[cfg(test)]
 mod inplace_patch_tests;
 #[cfg(test)]
 mod optimized_tests;

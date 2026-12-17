@@ -20,6 +20,8 @@
 //!
 //! Members come out in archive order, which is the order resolution walks them.
 
+#![forbid(unsafe_code)]
+
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 /// The most members one archive may hold (the largest tempo links, rocksdb's, has a few

@@ -19,6 +19,8 @@
 //! unversioned reference binds to glibc's default version of the name; a one-bucket SysV hash
 //! with every chain empty is a valid table for an executable that exports nothing.
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "native")]
 use blaze_code::record::Symbol;
 #[cfg(feature = "native")]
@@ -28,20 +30,20 @@ use blaze_native::image::{Image, Region};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{String, Vec};
 
-use crate::bytes;
-use crate::eh_out::EhSections;
-use crate::error::{ExportError, aligned, u64_of, up, usize_of};
-use crate::input::{DEFAULT_PRODUCER, ElfLinkMode, Platform};
-use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
+use super::{bytes, start};
+use super::eh_out::EhSections;
+use super::error::{ExportError, aligned, u64_of, up, usize_of};
+use super::input::{DEFAULT_PRODUCER, ElfLinkMode, Platform};
+use super::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
 #[cfg(feature = "native")]
-use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
+use super::native_merge::{ElfRelaKind, MergeError, MergedElf};
 #[cfg(not(feature = "native"))]
-use crate::input::NoNative as MergedElf;
-use crate::par::{
+use super::input::NoNative as MergedElf;
+use super::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, SequentialExportRunner, VecImageSink,
     resize_zero, usize_to_u64,
 };
-use crate::plant::{self, Plant};
+use super::plant::{self, Plant};
 
 /// Linux AArch64 maximum page alignment (64 KiB).
 pub const PAGE: u64 = 0x1_0000;
@@ -437,7 +439,7 @@ pub(crate) fn tls_root_offset_for(arch: ElfArch, natives: Option<&Image<'_>>) ->
 pub(crate) fn tls_root_offset_without_native(arch: ElfArch) -> u64 {
     match arch {
         ElfArch::Aarch64 => TLS_ROOT_ALIGN,
-        ElfArch::X86_64 => 0u64.wrapping_sub(TLS_ROOT_MEMSZ.next_multiple_of(TLS_ROOT_ALIGN)),
+        ElfArch::X86_64 => 0u64.wrapping_sub(TLS_ROOT_MEMSZ) & !(TLS_ROOT_ALIGN - 1),
     }
 }
 
@@ -1606,10 +1608,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         if is_static_pie {
             // Patch the emitted startup stub before hashing or capturing the image.
             let desc_offset = match arch {
-                ElfArch::Aarch64 => crate::start::STATIC_PIE_DESC_OFF_A64,
-                ElfArch::X86_64 => crate::start::STATIC_PIE_DESC_OFF_X64,
+                ElfArch::Aarch64 => start::STATIC_PIE_DESC_OFF_A64,
+                ElfArch::X86_64 => start::STATIC_PIE_DESC_OFF_X64,
             };
-            const DESC_LEN: usize = crate::start::STATIC_PIE_DESC_MAGIC.len() * 8;
+            const DESC_LEN: usize = start::STATIC_PIE_DESC_MAGIC.len() * 8;
             let too_large = ExportError::TooLarge { what: "static-PIE _start descriptor", len: laid.entry };
             let desc_at = laid.entry.checked_add(usize_to_u64(desc_offset)).ok_or(too_large)?;
             let desc_end = desc_at.checked_add(usize_to_u64(DESC_LEN)).ok_or(too_large)?;
@@ -1622,7 +1624,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             }
             let mut slot = [0; DESC_LEN];
             out.read(desc_at, &mut slot)?;
-            for (i, &magic) in crate::start::STATIC_PIE_DESC_MAGIC.iter().enumerate() {
+            for (i, &magic) in start::STATIC_PIE_DESC_MAGIC.iter().enumerate() {
                 let got = bytes::get64(&slot, i * 8);
                 if got != magic {
                     return Err(ExportError::Remeasured {

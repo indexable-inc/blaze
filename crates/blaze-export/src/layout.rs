@@ -3648,7 +3648,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         };
         // Data::outside need not be sorted. Preserve first-name wins for duplicate keys.
         let mut names = LinearGuard::new(CapVec::<(usize, (Symbol, &str))>::new(), move |v| v.drop_with(alloc));
-        if !datum.words.is_empty() && !datum.outside.is_sorted_by_key(|&(sym, _)| sym) {
+        if !datum.words.is_empty() && datum.outside.windows(2).any(|w| w[0].0 > w[1].0) {
             names.try_extend_from_iter(datum.outside.iter().copied().enumerate())
                 .map_err(|cause| ExportError::Allocation { what: "outside names", cause })?;
             names.sort_unstable_by_key(|&(i, (sym, _))| (sym, i));
@@ -4673,8 +4673,9 @@ fn mark_interior_incoming(laid: &Laid<'_, '_>, members: &[Member<'_>], paired: &
     // Compact layouts can interleave folded aliases with distinct homes. Only a unique
     // slot can be patched, so marking one alias is sufficient for a shared address.
     // The mark is serialized, so always select the greatest symbol at that address.
-    if !paired.is_sorted_by_key(|(entry, _)| (entry.at, entry.symbol)) {
-        paired.sort_unstable_by_key(|(entry, _)| (entry.at, entry.symbol));
+    let key = |(entry, _): &(SlotEntry, SlotMeta)| (entry.at, entry.symbol);
+    if paired.windows(2).any(|w| key(&w[0]) > key(&w[1])) {
+        paired.sort_unstable_by_key(key);
     }
     for fixup in laid.fixups.iter() {
         if let FixTo::Rebase { target } = fixup.to {
