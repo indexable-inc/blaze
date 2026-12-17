@@ -1,8 +1,8 @@
 {
   "crate": "blaze-vim",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3894,
+  "wave": 2,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3894,
@@ -28,17 +28,7 @@
       ]
     }
   ],
-  "open": [
-    {
-      "severity": "P2",
-      "summary": "Quote text-object resolution retains a 32-pair limit and very large repeated pastes remain allocator-bounded",
-      "files": [
-        "crates/blaze-vim/src/objects.rs",
-        "crates/blaze-vim/src/engine.rs"
-      ],
-      "blocked_by": null
-    }
-  ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -46,6 +36,7 @@
   },
   "conclusions": [
     "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, UTF-8 byte-offset invariants, and Stage-0 compatibility (#3894).",
-    "Added regression tests for multiplied counts, Unicode EOF deletion with undo/redo, counted J, and empty-line yank/paste (#3894)."
+    "Added regression tests for multiplied counts, Unicode EOF deletion with undo/redo, counted J, and empty-line yank/paste (#3894).",
+    "H202 static audit closed a stale P2. crates/blaze-vim/src/objects.rs scans quote pairs iteratively without a 32-pair limit. crates/blaze-vim/src/engine.rs already rejects repeated pastes above 8 MiB before allocation and blocks nested dot replay."
   ]
 }

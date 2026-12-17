@@ -1,8 +1,8 @@
 {
   "crate": "blaze-site",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3894,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3894,
@@ -28,15 +28,38 @@
         "crates/blaze-site/src/layout.rs",
         "crates/blaze-site/src/model.rs"
       ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P1",
+      "summary": "Migrate the site and Open Graph renderer to the lifetime-based ECS API",
+      "mechanism": "Use World<'a> and ReactiveGraph<'a> with guarded construction, linear world replacement and DropWith cleanup. Replace obsolete macros with typed queries and SceneBuilder in the renderer and tests.",
+      "files": [
+        "crates/blaze-site/src/html.rs",
+        "crates/blaze-site/src/model.rs",
+        "crates/blaze-site/src/og.rs",
+        "crates/blaze-site/src/site.rs",
+        "crates/blaze-site/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P2",
+      "summary": "Propagate Open Graph shaping allocation errors",
+      "mechanism": "Retain the first failure from typed query callbacks and propagate it to the renderer. Select the first three features in stable sibling order before shaping.",
+      "files": [
+        "crates/blaze-site/src/og.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Quadratic search/selection sorting, incomplete Unicode lowercase expansion, and discarded OG allocation errors remain",
+      "summary": "Search and selection sorting remain quadratic. Unicode lowercase expansion remains incomplete.",
       "files": [
-        "crates/blaze-site/src/site.rs",
-        "crates/blaze-site/src/og.rs"
+        "crates/blaze-site/src/site.rs"
       ],
       "blocked_by": null
     }
@@ -50,7 +73,8 @@
   },
   "conclusions": [
     "H111 source review. The four crate-local src/href.rs files implement an identical URL policy. Page decoding checks complete JSON and finite model numbers. Reload mounts the next world before replacing handles and clears stale interaction targets.",
-    "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, public APIs, and Stage-0 compatibility (#3894).",
-    "Termination, cycle rejection, index bounds, and URL scheme filtering verified by static diff review (#3894)."
+    "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894).",
+    "Termination, cycle rejection, index bounds, and URL scheme filtering verified by static diff review (#3894).",
+    "H202 static review only. BlazeSite now separates ECS lifetimes from the allocator type of owned page data. Compilation and test execution remain unverified."
   ]
 }

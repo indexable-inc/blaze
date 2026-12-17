@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{Entity, World};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, Vec as OwnVec};
 
 use crate::components::{
     ChildOrder, ComputedRect, Hidden, IntrinsicSize, LabelText, ScrollOffset, SubText,
@@ -63,26 +63,28 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
     /// Run two-pass layout rooted at `root` inside `viewport`, populating GPU clips in `draw`,
     /// writing [`ComputedRect`] components back into `world`, and returning the number of visited
     /// layout nodes.
-    pub fn compute(
+    pub fn compute<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         root: Entity,
         viewport: Rect,
         draw: &mut DrawList<A>,
-    ) -> Result<u32, UiError> {
+    ) -> Result<u32, UiError>
+    using alloc: Alloc<'a> {
         self.compute_with_clip(world, root, viewport, 0, draw)
     }
 
     /// Run localized two-pass layout on the subtree rooted at layout-boundary `root` inside
     /// `bounds` inheriting `root_clip_id`. Leaves all outside entities untouched!
-    pub fn compute_with_clip(
+    pub fn compute_with_clip<'a>(
         &mut self,
-        world: &mut World<A>,
+        world: &mut World<'a>,
         root: Entity,
         bounds: Rect,
         root_clip_id: u32,
         draw: &mut DrawList<A>,
-    ) -> Result<u32, UiError> {
+    ) -> Result<u32, UiError>
+    using alloc: Alloc<'a> {
         self.nodes.clear();
         self.paint_order.clear();
 
@@ -498,10 +500,11 @@ pub const fn is_layout_boundary(style: LayoutStyle) -> bool {
 
 /// Flex widths are allocated by the parent, but their intrinsic widths still
 /// propagate through other flex containers into an auto-sized ancestor.
-pub(crate) fn text_affects_layout<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+pub(crate) fn text_affects_layout<'a>(
+    world: &World<'a>,
     mut entity: Entity,
-) -> Result<bool, UiError> {
+) -> Result<bool, UiError>
+using alloc: Alloc<'a> {
     let mut remaining = world.live_count();
     loop {
         remaining = remaining.checked_sub(1).ok_or(UiError::CapacityExceeded)?;
@@ -520,10 +523,11 @@ pub(crate) fn text_affects_layout<A: Allocator + Copy + 'static>(
     }
 }
 
-fn get_layout_style<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+fn get_layout_style<'a>(
+    world: &World<'a>,
     entity: Entity,
-) -> Result<LayoutStyle, UiError> {
+) -> Result<LayoutStyle, UiError>
+using alloc: Alloc<'a> {
     let style = world.get_inherited::<LayoutStyle>(entity)?.copied().unwrap_or_default();
     if !style.is_valid() {
         return Err(UiError::InvalidEntity(entity));
@@ -531,11 +535,12 @@ fn get_layout_style<A: Allocator + Copy + 'static>(
     Ok(style)
 }
 
-fn measure_leaf_intrinsic<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+fn measure_leaf_intrinsic<'a, A: Allocator + Copy + 'static>(
+    world: &World<'a>,
     entity: Entity,
     draw: &DrawList<A>,
-) -> Result<Vec2, UiError> {
+) -> Result<Vec2, UiError>
+using alloc: Alloc<'a> {
     let paint = world.get_inherited::<PaintStyle>(entity)?;
     if paint.is_some_and(|p| !p.is_finite()) {
         return Err(UiError::InvalidEntity(entity));

@@ -32,6 +32,7 @@ pub use crate::dom::{
     TextAlign, parse_html,
 };
 pub use crate::entities::decode_entities;
+pub use crate::href::safe_href;
 pub use crate::render::{
     InlineStyle, RenderBlock, RenderSpan, RenderTable, render_document, render_html,
 };

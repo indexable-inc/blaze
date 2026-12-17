@@ -1240,7 +1240,7 @@ pub fn kernel_overlap_add_istft_exec(
                 let c = cosf(angle);
                 let s = sinf(angle);
                 for block in spectrum.chunks_exact_mut(2 * half) {
-                    let (left, right) = block.split_at_mut_checked(half).ok_or(TtsError::InvalidVocoderConfig)?;
+                    let (left, right) = block.split_at_mut(half);
                     let a = left.get_mut(j).ok_or(TtsError::InvalidVocoderConfig)?;
                     let b = right.get_mut(j).ok_or(TtsError::InvalidVocoderConfig)?;
                     let [ar, ai] = *a;

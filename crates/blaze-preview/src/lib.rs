@@ -610,7 +610,7 @@ fn preview_data_value(
             });
             for item in items.iter().take(limits.max_rows) {
                 let DataValue::Map(m) = item else { return None };
-                let mut row = LinearGuard::new(Vec::<String>::with_capacity(headers.len()), |v| {
+                let mut row = LinearGuard::new(Vec::<String>::with_capacity(headers.len().min(256)), |v| {
                     v.drop_with_alloc_elems(alloc);
                 });
                 for h in headers.iter() {

@@ -11,7 +11,7 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{Entity, Relation, World};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 
 use crate::error::UiError;
 use crate::shaders::{GlyphInst, RectInst};
@@ -336,9 +336,10 @@ impl<A: Allocator + Copy> CanvasBatch<A> {
 }
 
 /// Register all canonical `blaze-ui` components, relations, and tags in `world`.
-pub fn register_ui_schema<A: Allocator + Copy + 'static>(
-    world: &mut World<A>,
-) -> Result<(), UiError> {
+pub fn register_ui_schema<'a, A: Allocator + Copy + 'static>(
+    world: &mut World<'a>,
+) -> Result<(), UiError>
+using alloc: Alloc<'a> {
     let _ = world.register_copy::<LayoutStyle>()?;
     let _ = world.register_copy::<PaintStyle>()?;
     let _ = world.register_copy::<ChildOrder>()?;

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-term-api",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3914,
@@ -27,6 +27,7 @@
     "notes": "Clean live terminal protocol/registry crate consumed by blaze-shell and tested alongside blaze-vt."
   },
   "conclusions": [
-    "All 4 source files audited and cleared of P0/P1 framing, protocol-ambiguity, persistence, and quadratic-cliff defects (#3914)."
+    "All 4 source files audited and cleared of P0/P1 framing, protocol-ambiguity, persistence, and quadratic-cliff defects (#3914).",
+    "H202 static audit simplified the final base64 quartet split in crates/blaze-term-api/src/registry.rs for Stage-0 using the existing nonempty and alignment checks. JSON input retains the 4 MiB message limit and 128-level depth limit."
   ]
 }

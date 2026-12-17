@@ -168,9 +168,9 @@ impl<'s> Literal<'s> {
         let mut remaining = Some(&mut *out);
         self.walk(|c| {
             remaining = remaining.take().and_then(|tail| {
-                let (dst, rest) = tail.split_at_mut_checked(c.len_utf8())?;
-                c.encode_utf8(dst);
-                Some(rest)
+                let len = c.len_utf8();
+                c.encode_utf8(tail.get_mut(..len)?);
+                tail.get_mut(len..)
             });
         })?;
         if !matches!(remaining, Some(rest) if rest.is_empty()) {

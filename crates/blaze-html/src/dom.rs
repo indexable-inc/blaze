@@ -658,7 +658,7 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                 let attr_start = u32::try_from(doc.attrs.len()).unwrap_or(u32::MAX);
                 let mut attr_count: u32 = 0;
                 for raw_attr in attrs.iter() {
-                    let mut lname = String::with_capacity(raw_attr.name.len());
+                    let mut lname = String::with_capacity(raw_attr.name.len().min(4096));
                     for ch in raw_attr.name.chars() {
                         lname.push(ch.to_ascii_lowercase());
                     }
@@ -667,7 +667,7 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                     attr_count = attr_count.saturating_add(1);
                 }
                 attrs.drop_with(alloc);
-                let mut tag_name = String::with_capacity(name.len());
+                let mut tag_name = String::with_capacity(name.len().min(4096));
                 for ch in name.chars() {
                     tag_name.push(ch.to_ascii_lowercase());
                 }

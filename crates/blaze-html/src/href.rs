@@ -2,7 +2,9 @@
 
 /// Accept local references and explicit web, email and phone links. Reject ambiguous
 /// whitespace, controls and backslashes before a browser can normalize them.
-pub(crate) fn safe_href(href: &str) -> &str {
+/// Returns the original reference when accepted, or `#` otherwise.
+#[must_use]
+pub fn safe_href(href: &str) -> &str {
     if href.starts_with("//") || href.trim() != href
         || href.chars().any(|ch| ch.is_control() || ch == '\\')
     {

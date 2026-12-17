@@ -61,7 +61,8 @@ pub fn export<'a>(
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk::<4>()?))
+    let Ok(word) = bytes.get(at..)?.get(..4)?.try_into() else { return None };
+    Some(u32::from_le_bytes(word))
 }
 
 /// Takes a portable form back into `bdd`, whose variables are `space`'s.
@@ -73,7 +74,8 @@ pub fn import<'a>(
 ) -> Result<Cond, ImportError> {
     let len = bytes.len();
     let bad_len = ImportError::Length { len };
-    let (header, data) = bytes.split_at_checked(HEADER).ok_or(bad_len)?;
+    let header = bytes.get(..HEADER).ok_or(bad_len)?;
+    let data = bytes.get(HEADER..).ok_or(bad_len)?;
     let records = data.chunks_exact(ROW);
     let rows = records.len();
     let root = u32_at(header, 0).ok_or(bad_len)?;
@@ -93,7 +95,7 @@ pub fn import<'a>(
     );
     with alloc = alloc { made.push((Cond::TRUE, u16::MAX)) };
     for (i, record) in (1..=rows32).zip(records) {
-        let key = u64::from_le_bytes(*record.first_chunk::<8>().ok_or(bad_len)?);
+        let key = u64::from_le_bytes(record.get(..8).ok_or(bad_len)?.try_into().map_err(|_| bad_len)?);
         let (low, high) = (u32_at(record, 8).ok_or(bad_len)?, u32_at(record, 12).ok_or(bad_len)?);
         for r in [low, high] {
             if r >> 1 >= i {

@@ -8,7 +8,7 @@
 
 use blaze_html::{
     ColorScheme, HtmlLimits, InlineStyle, RenderBlock, RenderSpan, RenderTable, TextAlign,
-    decode_entities, render_html,
+    decode_entities, render_html, safe_href,
 };
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
@@ -166,7 +166,7 @@ pub fn parse_html_document(
     max_blocks: usize,
 ) -> Vec<MdBlock> using alloc: Alloc<'_> {
     let raw = render_html(src, scheme, HtmlLimits::SHIPPED, max_blocks);
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len().min(256));
     lower_html_blocks(raw, &mut out, max_blocks);
     out
 }
@@ -311,7 +311,7 @@ pub fn parse_markdown_with_scheme(
 
         // 5. GFM Pipe Table (`| H1 | H2 |` followed by `|---|---:|`)
         if let Some((header_cells, aligns)) = table_header(trimmed, raw_lines.get(idx.saturating_add(1)).copied()) {
-            let mut headers = Vec::with_capacity(header_cells.len());
+            let mut headers = Vec::with_capacity(header_cells.len().min(256));
             for cell in header_cells.iter() {
                 headers.push(parse_pipe_cell(cell));
             }
@@ -324,7 +324,7 @@ pub fn parse_markdown_with_scheme(
                     break;
                 }
                 let raw_cells = split_pipe_row(row_line);
-                let mut cells = Vec::with_capacity(raw_cells.len());
+                let mut cells = Vec::with_capacity(raw_cells.len().min(256));
                 for cell in raw_cells.iter() {
                     cells.push(parse_pipe_cell(cell));
                 }
@@ -339,7 +339,7 @@ pub fn parse_markdown_with_scheme(
         // 6. Standalone Markdown image (`![alt](src)`)
         if let Some((alt, img_src)) = parse_standalone_md_image(trimmed) {
             blocks.push(MdBlock::Image {
-                src: String::from_str(img_src),
+                src: String::from_str(safe_href(img_src)),
                 alt: String::from_str(alt),
                 width: None,
                 height: None,
@@ -542,7 +542,7 @@ fn match_br_tag(text: &str, at: usize) -> Option<usize> {
 }
 
 fn strip_html_comments(src: &str) -> String using alloc: Alloc<'_> {
-    let mut out = String::with_capacity(src.len());
+    let mut out = String::with_capacity(src.len().min(4096));
     let mut rest = src;
     while let Some(pos) = rest.find("<!--") {
         if let Some(before) = rest.get(..pos) {
@@ -639,7 +639,7 @@ fn lower_style(s: InlineStyle) -> MdStyle {
 // The vector drain visits elements in reverse. Restore document order after
 // moving each owned field into the new representation.
 fn lower_spans(#[blaze::consumes] raw: Vec<RenderSpan>) -> Vec<MdSpan> using alloc: Alloc<'_> {
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len().min(256));
     raw.drop_with_fn(alloc, |sp| {
         let RenderSpan { text, style, href } = sp;
         out.push(MdSpan { text, style: lower_style(style), href });
@@ -651,7 +651,7 @@ fn lower_spans(#[blaze::consumes] raw: Vec<RenderSpan>) -> Vec<MdSpan> using all
 fn lower_cells(#[blaze::consumes] cells: Vec<Vec<RenderSpan>>) -> Vec<Vec<MdSpan>>
 using alloc: Alloc<'_>
 {
-    let mut out = Vec::with_capacity(cells.len());
+    let mut out = Vec::with_capacity(cells.len().min(256));
     cells.drop_with_fn(alloc, |cell| out.push(lower_spans(cell)));
     reverse_owners(out.as_mut_slice());
     out
@@ -659,7 +659,7 @@ using alloc: Alloc<'_>
 
 fn lower_table(#[blaze::consumes] raw: RenderTable) -> MdTable using alloc: Alloc<'_> {
     let RenderTable { headers, alignments, rows: raw_rows } = raw;
-    let mut rows = Vec::with_capacity(raw_rows.len());
+    let mut rows = Vec::with_capacity(raw_rows.len().min(256));
     raw_rows.drop_with_fn(alloc, |row| rows.push(lower_cells(row)));
     reverse_owners(rows.as_mut_slice());
     MdTable { headers: lower_cells(headers), alignments, rows }
@@ -846,7 +846,7 @@ fn parse_pipe_cell(cell: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
         return parse_inline(cell);
     }
     // Decode interior pipes before parsing styles, including inline code.
-    let mut decoded = String::with_capacity(cell.len());
+    let mut decoded = String::with_capacity(cell.len().min(4096));
     let mut rest = cell;
     while let Some((before, after)) = rest.split_once('|') {
         let prefix = before.trim_end_matches('\\');
@@ -877,7 +877,7 @@ fn table_header<'s>(
     if cells.is_empty() {
         return None;
     }
-    let mut aligns = LinearGuard::new(Vec::with_capacity(cells.len()), |v| v.drop_with(alloc));
+    let mut aligns = LinearGuard::new(Vec::with_capacity(cells.len().min(256)), |v| v.drop_with(alloc));
     for &c in cells.iter() {
         if c.is_empty() {
             return None;
@@ -913,6 +913,8 @@ fn push_md_span(
     if text.is_empty() {
         return;
     }
+    // Both Markdown destinations and decoded inline HTML attributes arrive here.
+    let href = href.filter(|url| safe_href(url) == *url);
     if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
         if last.style == style && last.href.as_deref() == href {
             last.text.push_str(text);

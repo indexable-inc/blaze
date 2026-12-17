@@ -108,12 +108,12 @@ impl<'s> NameParts<'s> {
     fn cmp(&self, name: &[u8]) -> Ordering {
         let mut rest = name;
         for part in self.parts {
-            let Some((prefix, tail)) = rest.split_at_checked(part.len()) else {
+            let (Some(prefix), Some(tail)) = (rest.get(..part.len()), rest.get(part.len()..)) else {
                 return part.cmp(rest);
             };
             match part.cmp(prefix) {
                 Ordering::Equal => {}
-                other => return other,
+                order @ (Ordering::Less | Ordering::Greater) => return order,
             }
             rest = tail;
         }

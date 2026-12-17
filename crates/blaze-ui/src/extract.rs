@@ -8,7 +8,7 @@ use core::alloc::Allocator;
 use core::fmt::Write as _;
 
 use blaze_ecs::{Entity, World};
-use blaze_own::String as OwnString;
+use blaze_own::{Alloc, String as OwnString};
 
 use crate::components::{
     Active, BadgeTone, CanvasBatch, ComputedRect, Disabled, Focused, GpuSlot, Hovered, LabelText,
@@ -22,14 +22,15 @@ use crate::style::PaintStyle;
 use crate::types::{Rect, Rgba, Theme};
 
 /// Render dock leaf frames, headers, tabs, splitters, and active drag-to-dock overlays.
-pub fn extract_dock_chrome<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+pub fn extract_dock_chrome<'a, A: Allocator + Copy + 'static>(
+    world: &World<'a>,
     dock: &DockWorkspace<A>,
     theme: &Theme,
     pointer_x: f32,
     pointer_y: f32,
     draw: &mut DrawList<A>,
-) -> Result<(), UiError> {
+) -> Result<(), UiError>
+using alloc: Alloc<'a> {
     draw.set_overlay(false);
 
     // 1. Draw each dock leaf chrome (background, crisp 1px border, header bar, tabs, expand icon).
@@ -138,15 +139,16 @@ pub fn extract_dock_chrome<A: Allocator + Copy + 'static>(
 
 /// Extract every entity in `paint_order` into `draw` AND record retained [`GpuSlot`] ranges on
 /// each entity so subsequent sparse updates can patch GPU buffers in-place in $O(\Delta)$.
-pub fn extract_entities<A: Allocator + Copy + 'static>(
-    world: &mut World<A>,
+pub fn extract_entities<'a, A: Allocator + Copy + 'static>(
+    world: &mut World<'a>,
     paint_order: &[Entity],
     theme: &Theme,
     time: f32,
     extract_epoch: u64,
     draw: &mut DrawList<A>,
-) -> Result<u32, UiError> {
-    let mut num_buf = OwnString::new_in(world.alloc());
+) -> Result<u32, UiError>
+using alloc: Alloc<'a> {
+    let mut num_buf = OwnString::new_in(*draw.rects.allocator());
     let mut visited: u32 = 0;
 
     for &entity in paint_order {
@@ -196,15 +198,16 @@ pub fn extract_entities<A: Allocator + Copy + 'static>(
 /// Re-extract a SINGLE dirty entity into `scratch` and patch its retained [`GpuSlot`] in-place
 /// inside `draw`. Returns `Ok(true)` if patched in-place ($O(1)$) or currently unmounted/hidden,
 /// or `Ok(false)` if the entity overflowed its reserved slack (triggering a full extract fallback).
-pub fn patch_entity_gpu<A: Allocator + Copy + 'static>(
-    world: &mut World<A>,
+pub fn patch_entity_gpu<'a, A: Allocator + Copy + 'static>(
+    world: &mut World<'a>,
     entity: Entity,
     theme: &Theme,
     time: f32,
     extract_epoch: u64,
     scratch: &mut DrawList<A>,
     draw: &mut DrawList<A>,
-) -> Result<bool, UiError> {
+) -> Result<bool, UiError>
+using alloc: Alloc<'a> {
     if !world.is_alive(entity) {
         return Ok(true);
     }
@@ -224,7 +227,7 @@ pub fn patch_entity_gpu<A: Allocator + Copy + 'static>(
 
     scratch.advance_ratio = draw.advance_ratio;
     scratch.begin_frame(draw.viewport.size[0], draw.viewport.size[1], draw.viewport.dpr, time)?;
-    let mut num_buf = OwnString::new_in(world.alloc());
+    let mut num_buf = OwnString::new_in(*draw.rects.allocator());
     if !cr.rect.is_empty() {
         // Retained clip IDs refer to the live frame. Lend its table in O(1)
         // and restore both buffers before propagating an extraction error.
@@ -265,15 +268,16 @@ const fn entity_slack(kind: WidgetKind) -> (u32, u32) {
     }
 }
 
-fn extract_single_entity<A: Allocator + Copy + 'static>(
-    world: &World<A>,
+fn extract_single_entity<'a, A: Allocator + Copy + 'static>(
+    world: &World<'a>,
     entity: Entity,
     cr: ComputedRect,
     theme: &Theme,
     time: f32,
     num_buf: &mut OwnString<A>,
     draw: &mut DrawList<A>,
-) -> Result<(), UiError> {
+) -> Result<(), UiError>
+using alloc: Alloc<'a> {
     draw.set_overlay(cr.layer > 0);
     draw.push_clip_id(cr.clip_id)?;
 

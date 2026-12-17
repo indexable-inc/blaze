@@ -1,8 +1,8 @@
 {
   "crate": "blaze-preview",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3914,
@@ -16,6 +16,28 @@
         "crates/blaze-preview/src/markdown.rs",
         "crates/blaze-preview/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P2",
+      "summary": "Bound initial allocations for Markdown and table previews",
+      "mechanism": "Cap initial vector reservations at 256 elements and string reservations at 4096 bytes. Grow incrementally as input is decoded.",
+      "files": [
+        "crates/blaze-preview/src/lib.rs",
+        "crates/blaze-preview/src/markdown.rs"
+      ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P1",
+      "summary": "Apply the HTML URL policy to Markdown previews",
+      "mechanism": "Use blaze_html::safe_href for Markdown links, decoded inline HTML links and image sources. Keep labels when removing rejected links and use # for rejected image sources. Add regression assertions for both paths.",
+      "files": [
+        "crates/blaze-preview/src/markdown.rs",
+        "crates/blaze-preview/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -25,6 +47,7 @@
     "notes": "Clean live file-preview crate consumed by blaze-shell."
   },
   "conclusions": [
-    "All 4 source files audited and cleared of P0/P1 defects; Stage-0 let-chains and finite-enum wildcards removed (#3914)."
+    "All 4 source files audited and cleared of P0/P1 defects; Stage-0 let-chains and finite-enum wildcards removed (#3914).",
+    "H202 static review only. Markdown processing is iterative. Standalone and embedded HTML use HtmlLimits::SHIPPED. Added URL policy assertions without running them."
   ]
 }

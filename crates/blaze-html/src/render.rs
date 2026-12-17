@@ -709,7 +709,7 @@ fn append_collapsed_text(
 ) using alloc: Alloc<'_> {
     // A single ancestor's URL can otherwise be compared and cloned for every styled run.
     let href = href.filter(|url| url.len() <= 8 * 1024 && crate::href::safe_href(url) == *url);
-    let mut buf = String::with_capacity(raw.len());
+    let mut buf = String::with_capacity(raw.len().min(4096));
     let mut prev_ws = spans
         .last()
         .is_some_and(|s| s.text.as_str().ends_with(' '));

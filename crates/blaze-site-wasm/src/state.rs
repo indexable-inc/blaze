@@ -452,6 +452,7 @@ fn push_html_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) -> Result<(), Allo
             '<' => out.try_push_str("&lt;")?,
             '>' => out.try_push_str("&gt;")?,
             '"' => out.try_push_str("&quot;")?,
+            '\'' => out.try_push_str("&#39;")?,
             c => out.try_push(c)?,
         }
     }
@@ -567,4 +568,13 @@ fn fmt_ms_u32<'a>(out: &mut OwnString<Alloc<'a>>, rounded: u32) {
     } else {
         let _ = write!(out, "{rounded} ms");
     }
+}
+
+#[test]
+fn search_html_escapes_both_quotes() {
+    let inline = blaze_own::Inline::<512>::new();
+    let heap = blaze_own::Erased::new(&inline);
+    let mut out = OwnString::new_in(heap.handle());
+    assert!(push_html_esc(&mut out, "α'\"β").is_ok());
+    assert_eq!(out.as_str(), "α&#39;&quot;β");
 }

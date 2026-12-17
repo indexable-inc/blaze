@@ -83,6 +83,22 @@ fn previews_markdown_as_rendered_blocks_with_inline_formatting() {
 }
 
 #[test]
+fn preview_links_keep_labels_and_apply_html_url_policy() {
+    let md = "[local](/docs) [blocked](data:text/plain,x) <a href='file&#58;notes'>notes</a>\n\n![icon](file:icon)";
+    let doc = preview("README.md", md.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
+        panic!("expected markdown doc");
+    };
+    let MdBlock::Paragraph { spans, .. } = &blocks[0] else { panic!("expected paragraph") };
+    assert!(spans.iter().any(|s| s.text.as_str() == "local" && s.href.as_deref() == Some("/docs")));
+    for label in ["blocked", "notes"] {
+        assert!(spans.iter().any(|s| s.text.as_str() == label && s.href.is_none()));
+    }
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Image { src, alt, .. }
+        if src.as_str() == "#" && alt.as_str() == "icon")));
+}
+
+#[test]
 fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
     let md = r##"
 <p align="center">

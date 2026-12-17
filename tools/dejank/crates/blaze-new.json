@@ -1,8 +1,8 @@
 {
   "crate": "blaze-new",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3914,
@@ -34,6 +34,7 @@
     "notes": "Confirmed orphan crate with no workspace command currently invoking it."
   },
   "conclusions": [
-    "Full audit of src/lib.rs cleared all P0/P1 path-safety, manifest-corruption, and template-generation defects (#3914)."
+    "Full audit of src/lib.rs cleared all P0/P1 path-safety, manifest-corruption, and template-generation defects (#3914).",
+    "H202 static audit of crates/blaze-new/src/lib.rs removed the workspace member count pass and proportional scratch allocation. Member validation now computes the stable insertion index in one pass. Only the P2 integration question remains open."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ui",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3949,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3894,
@@ -56,19 +56,29 @@
         "crates/blaze-ui/src/virtual_list.rs",
         "crates/blaze-ui/src/workbench.rs"
       ]
+    },
+    {
+      "pr": 4055,
+      "lane": "H202",
+      "severity": "P1",
+      "summary": "Align UI ownership and borrowing with World<'a> and ReactiveGraph<'a>",
+      "mechanism": "Separate the ECS lifetime from the allocator type of owned components. Use World::new() and ReactiveGraph::new(), pass allocator grants to ECS operations and release owned ECS state with DropWith.",
+      "files": [
+        "crates/blaze-ui/src/components.rs",
+        "crates/blaze-ui/src/dock.rs",
+        "crates/blaze-ui/src/extract.rs",
+        "crates/blaze-ui/src/input.rs",
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/style.rs",
+        "crates/blaze-ui/src/tests.rs",
+        "crates/blaze-ui/src/ui.rs",
+        "crates/blaze-ui/src/view.rs",
+        "crates/blaze-ui/src/virtual_list.rs",
+        "crates/blaze-ui/src/workbench.rs"
+      ]
     }
   ],
   "open": [
-    {
-      "severity": "P1",
-      "summary": "Pre-existing ECS integration mismatch: blaze-ui exposes World<A> and ReactiveGraph<A> while current blaze-ecs declares lifetime-parameterized types",
-      "files": [
-        "crates/blaze-ui/src/ui.rs",
-        "crates/blaze-ui/src/workbench.rs",
-        "crates/blaze-ui/src/lib.rs"
-      ],
-      "blocked_by": "Coordinated blaze-ecs World<'a>/ReactiveGraph<'a> migration with out-of-scope consumer crates/blaze-site/src/{site,og}.rs (blaze-shell does not block it)."
-    },
     {
       "severity": "P2",
       "summary": "Verify BZG1 section ordering against production font assets once an encoder/fixture is checked in",
@@ -88,6 +98,6 @@
   "conclusions": [
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894, #3949).",
     "Layout, style, virtual-list, GPU patch, and BZG1 structure P2s were fixed in H77 (#3949; source-only review pending runtime execution); production BZG1 asset ordering remains unverified.",
-    "Remains dirty solely due to the pre-existing cross-crate blaze-ecs World<A> vs World<'a> type signature mismatch blocked on crates/blaze-site (#3894, #3949)."
+    "H202 static review only. The site caller migrated alongside the UI. Repository-wide caller review found only shader API use in blaze-shell. Compilation and test execution remain unverified."
   ]
 }

@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World};
 use blaze_json::{Event, Limits, Reader, Str};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 use blaze_ui::ChildOrder;
 
 use crate::error::SiteError;
@@ -216,7 +216,7 @@ pub struct SiteMeta<A: Allocator + Copy> {
     pub domain: OwnString<A>,
 }
 
-/// Semantic ECS marker tags identifying page roles for declarative `ecs_query!` access.
+/// Semantic ECS marker tags identifying page roles for typed queries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SiteWordmark;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -415,8 +415,9 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
     /// Mount this page's blocks, items, links, command parts, copy button, and find bar into a
     /// relational `blaze_ecs::World` (`ChildOf` + `OrderedChildren` + `EcsWords<A>` +
     /// Flecs 4.2 `DontFragment` interaction tags + `SiteMeta<A>` singleton).
-    pub fn mount_into_ecs(&self, world: &mut World<A>, alloc: A) -> Result<SiteEcsHandles<A>, SiteError> {
-        self.validate_items(alloc)?;
+    pub fn mount_into_ecs<'a>(&self, world: &mut World<'a>, storage: A) -> Result<SiteEcsHandles<A>, SiteError>
+    using alloc: Alloc<'a> {
+        self.validate_items(storage)?;
         let _ = world.register_copy::<SiteNodeKind>()?;
         let _ = world.register_copy::<ChildOrder>()?;
         world.mark_tag_dont_fragment::<SiteHovered>()?;
@@ -445,27 +446,27 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
             match block {
                 Block::Bar { name, backed, .. } => {
                     let wm = world.spawn()?;
-                    world.set(wm, copy_words_in(name.as_slice(), alloc)?)?;
+                    world.set(wm, copy_words_in(name.as_slice(), storage)?)?;
                     world.add_tag_typed::<SiteWordmark>(wm)?;
                     world.relate::<ChildOf>(wm, b_ent)?;
 
                     if !backed.is_empty() {
                         let bk = world.spawn()?;
-                        world.set(bk, copy_words_in(backed.as_slice(), alloc)?)?;
+                        world.set(bk, copy_words_in(backed.as_slice(), storage)?)?;
                         world.add_tag_typed::<SiteBacked>(bk)?;
                         world.relate::<ChildOf>(bk, b_ent)?;
                     }
                 }
                 Block::Title { words } => {
-                    world.set(b_ent, copy_words_in(words.as_slice(), alloc)?)?;
+                    world.set(b_ent, copy_words_in(words.as_slice(), storage)?)?;
                     world.add_tag_typed::<SiteHeroTitle>(b_ent)?;
                 }
                 Block::Label { words } => {
-                    world.set(b_ent, copy_words_in(words.as_slice(), alloc)?)?;
+                    world.set(b_ent, copy_words_in(words.as_slice(), storage)?)?;
                 }
                 Block::Command { words, copy, button, .. } => {
-                    world.set(b_ent, copy_words_in(words.as_slice(), alloc)?)?;
-                    world.set(b_ent, SiteCopyText(OwnString::try_from_str_in(copy.as_str(), alloc)?))?;
+                    world.set(b_ent, copy_words_in(words.as_slice(), storage)?)?;
+                    world.set(b_ent, SiteCopyText(OwnString::try_from_str_in(copy.as_str(), storage)?))?;
                     if !first_cmd_tagged {
                         first_cmd_tagged = true;
                         world.add_tag_typed::<SiteInstallCmd>(b_ent)?;
@@ -474,7 +475,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                             domain_str = Some(dom);
                         }
                         if !button.is_empty() {
-                            world.set(copy_button, copy_words_in(button.as_slice(), alloc)?)?;
+                            world.set(copy_button, copy_words_in(button.as_slice(), storage)?)?;
                             world.add_tag_typed::<SiteCopyLabel>(copy_button)?;
                         }
                     }
@@ -487,7 +488,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                         world.add_tag_typed::<SiteFeatureList>(b_ent)?;
                     }
                     // Iterative walk over nested items in exact document order (push in reverse onto LIFO stack).
-                    let mut stack: OwnVec<(usize, Entity, u32), A> = OwnVec::new_in(alloc);
+                    let mut stack: OwnVec<(usize, Entity, u32), A> = OwnVec::new_in(storage);
                     let mut ri = items.len();
                     while ri > 0 {
                         ri -= 1;
@@ -503,7 +504,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                         world.set_copy(it_ent, ChildOrder(sibling_ord))?;
                         world.relate::<ChildOf>(it_ent, parent_ent)?;
                         if let Some(node) = self.items_arena.get(item_idx) {
-                            world.set(it_ent, copy_words_in(node.words.as_slice(), alloc)?)?;
+                            world.set(it_ent, copy_words_in(node.words.as_slice(), storage)?)?;
                             if is_primary_list && parent_ent == b_ent {
                                 world.add_tag_typed::<SiteFeatureItem>(it_ent)?;
                             }
@@ -520,16 +521,16 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                     }
                 }
                 Block::Sign { closing, .. } => {
-                    world.set(b_ent, copy_words_in(closing.as_slice(), alloc)?)?;
+                    world.set(b_ent, copy_words_in(closing.as_slice(), storage)?)?;
                 }
                 Block::Notes { .. } | Block::Footer { .. } => {}
             }
         }
 
-        let dom_owned = OwnString::try_from_str_in(domain_str.unwrap_or(""), alloc)?;
+        let dom_owned = OwnString::try_from_str_in(domain_str.unwrap_or(""), storage)?;
         let _ = world.set_singleton(SiteMeta { domain: dom_owned })?;
 
-        let mut link_entities = OwnVec::try_with_capacity_in(self.links.len(), alloc)?;
+        let mut link_entities = OwnVec::try_with_capacity_in(self.links.len(), storage)?;
         for i in 0..self.links.len() {
             let e = world.spawn()?;
             world.set_copy(e, SiteNodeKind::Link(u32::try_from(i).unwrap_or(0)))?;
@@ -537,7 +538,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
             link_entities.try_push(e).map_err(|r| SiteError::Alloc(r.why))?;
         }
 
-        let mut part_entities = OwnVec::new_in(alloc);
+        let mut part_entities = OwnVec::new_in(storage);
         for block in self.blocks.as_slice() {
             if let Block::Command { parts, .. } = block {
                 for i in 0..parts.len() {

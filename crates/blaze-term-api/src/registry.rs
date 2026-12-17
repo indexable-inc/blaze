@@ -503,11 +503,9 @@ pub(crate) fn validate_standard_base64(
         });
     }
 
-    let (prefix, tail) = bytes.split_last_chunk::<4>().ok_or_else(|| ApiError::InvalidBase64 {
-        field,
-        reason: String::from_str("missing base64 quartet"),
-    })?;
-    let prefix_len = prefix.len();
+    // A nonempty multiple of four always has a final quartet.
+    let prefix_len = bytes.len() - 4;
+    let (prefix, tail) = bytes.split_at(prefix_len);
     let mut scratch = [0u8; 48];
     let mut offset = 0usize;
     for chunk in prefix.chunks(64) {

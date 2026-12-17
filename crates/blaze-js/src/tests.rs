@@ -36,6 +36,11 @@ fn release_partial_output_on_limit_errors() {
         assert!(matches!(err, JsEmitError::NodeLimitExceeded { .. }));
 
         opts.limits = JsCompileLimits::DEFAULT;
+        opts.limits.max_depth = 2;
+        let err = expect_error(R2_CAS_WORKER_SRC, opts, "syntax tree depth limit");
+        assert!(matches!(err, JsEmitError::DepthExceeded { depth: 2, limit: 2 }));
+
+        opts.limits = JsCompileLimits::DEFAULT;
         opts.limits.max_output_bytes = 8;
         let err = expect_error(R2_CAS_WORKER_SRC, opts, "JS limit");
         assert!(matches!(err, JsEmitError::OutputLimitExceeded { .. }));

@@ -36,6 +36,8 @@ impl<'a> CssSheet<'a> {
             match ch {
                 '\'' => self.buf.push_str("\\'"),
                 '\\' => self.buf.push_str("\\\\"),
+                '<' => self.buf.push_str("\\3c "),
+                '>' => self.buf.push_str("\\3e "),
                 '\n' => self.buf.push_str("\\a "),
                 '\r' => self.buf.push_str("\\d "),
                 '\u{c}' => self.buf.push_str("\\c "),
@@ -186,4 +188,13 @@ pub fn emit_explore_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
 /// Generate `dist/graph/graph.css` (`/graph`).
 pub fn emit_graph_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     docs::emit_graph_css(alloc)
+}
+
+#[test]
+fn css_string_terminates_hex_escapes_before_digits() {
+    let inline = blaze_own::Inline::<512>::new();
+    let heap = blaze_own::Erased::new(&inline);
+    let mut sheet = CssSheet::new_in(0, heap.handle());
+    sheet.string_content("</style>9<a");
+    assert_eq!(sheet.buf.as_str(), r"\3c /style\3e 9\3c a");
 }
