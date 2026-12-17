@@ -2,6 +2,11 @@
 //! `[target.'cfg(target_vendor = "apple")']` tables both carry `--cfg=tokio_unstable`, and tokio
 //! exports `runtime::RngSeed` only under that cfg.
 
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::{format, vec};
+
 use super::{CfgSpecError, Chosen, FlagsFrom, RustflagsConfig, RustflagsEnv, RustflagsError, Unit, cfg_spec, choose, target_variable};
 
 const TRIPLE: &str = "aarch64-apple-darwin";

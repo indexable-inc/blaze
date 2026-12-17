@@ -9,10 +9,10 @@
 //! Exempt by name: blaze-proc-macro's module_lock_tests.rs, which keeps the old reader as the
 //! control of its byte-equality test.
 //!
-//! Prints `no_crate_reads_a_lock_by_text: N files scanned, 0 uses`.
 //! Control: the same scan over a planted line finds it.
 
-use std::string::{String, ToString};
+use alloc::format;
+use alloc::string::{String, ToString};
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
@@ -80,10 +80,9 @@ fn no_crate_reads_a_lock_by_text() -> std::io::Result<()> {
         assert!(files > 1000, "the scan saw the workspace's crates: {files} files under {}", crates.display());
         assert!(saw_reader, "the scan saw the module key's reader");
         assert!(found.is_empty(), "only the shared reader may read Cargo.lock: {:?}", found.as_slice());
-        let line = std::format!("    for entry in lock.{banned}.skip(1) {{");
-        uses("planted.rs", &std::format!("fn f(lock: &str) {{\n{line}\n    }}\n}}\n"), &banned, &mut found);
+        let line = format!("    for entry in lock.{banned}.skip(1) {{");
+        uses("planted.rs", &format!("fn f(lock: &str) {{\n{line}\n    }}\n}}\n"), &banned, &mut found);
         assert_eq!(found.as_slice(), [("planted.rs".to_string(), 2)], "the scan finds a planted split");
-        std::println!("no_crate_reads_a_lock_by_text: {files} files scanned, 0 uses");
     }
     Ok(())
 }

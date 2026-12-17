@@ -1,7 +1,12 @@
 //! The audit's tests, on fixtures written here: no network, no database fetched.
 
-use std::alloc::Global;
-use std::collections::BTreeMap;
+use alloc::alloc::Global;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use blaze_fetch::{Algo, Digest};
 use blaze_semver::{Limits, Op};
@@ -169,7 +174,7 @@ fn the_oracle_catches_a_caret_that_keeps_only_the_major() {
     'search: for minor in 0..=MOST_PART {
         for patch in 0..=MOST_PART {
             let c = Cmp { op: "^", parts: vec![0, minor, patch] };
-            let parsed = req(std::slice::from_ref(&c));
+            let parsed = req(core::slice::from_ref(&c));
             for v in [(0, minor + 1, 0), (0, minor, patch + 1), (0, 0, patch)] {
                 let version = Version::new(v.0, v.1, v.2);
                 let planted = parsed.comparators.iter().all(|it| planted_admits(it, &version));

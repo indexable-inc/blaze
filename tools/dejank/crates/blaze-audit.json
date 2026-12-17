@@ -1,5 +1,6 @@
 {
   "crate": "blaze-audit",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4193,
@@ -102,6 +103,17 @@
         "crates/blaze-audit/src/tests.rs",
         "crates/blaze-audit/src/tree.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H440",
+      "severity": "P2",
+      "summary": "Remove the audit tests’ Rust std dependency.",
+      "mechanism": "Use core::slice and explicit alloc imports. Keep alloc::alloc::Global for the concrete semver types consumed by version and yanked.",
+      "files": [
+        "crates/blaze-audit/src/lib.rs",
+        "crates/blaze-audit/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -121,6 +133,7 @@
     "H329 static six-rule review after #4162. Replaced five unreachable paths with explicit serialization diagnostics or a conservative empty semver interval. Removed registry indexing and input-sized reservations without changing report order. No remaining direct production panic sites found. No builds or tests ran.",
     "H341 static review. Advisory, battery and report text lists now share one builder that collects directly into the allocator-owning Vec required by blaze_data::Value::List. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran.",
     "H358 static review of 14 source files after #4193. Zero allow attributes, discarded map_err causes, ignored formatting results, macro_rules definitions or legacy vector names. No production as casts, unwrap/expect calls or unchecked indexing found. Public signatures unchanged. No external tests directory. No compilation or tests ran.",
-    "H398 static review. Workspace searches found no external blaze-audit callers or integration tests. Public parsers, pin updates, source checks and audits now take allocation capabilities where needed. The index callback fills a caller-owned buffer. Ordinary vectors remain in test fixtures. No direct bootstrap compilation reference was found. No builds or tests ran."
+    "H398 static review. Workspace searches found no external blaze-audit callers or integration tests. Public parsers, pin updates, source checks and audits now take allocation capabilities where needed. The index callback fills a caller-owned buffer. Ordinary vectors remain in test fixtures. No direct bootstrap compilation reference was found. No builds or tests ran.",
+    "H440 static review. Library and tests use no_std. No Rust std references, unsafe code, numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found. Battery tests already import their alloc types and macros."
   ]
 }

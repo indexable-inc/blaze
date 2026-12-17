@@ -6,9 +6,6 @@
 //! description from the manifest of your package" (cargo sets it `""` when unstated); "The
 //! `[workspace.package]` table ... keys can be inherited by members with `key.workspace =
 //! true`" (the cargo book, "Workspaces").
-//!
-//! Expected (`cargo test -p blaze-manifest --lib -- layout::meta_tests`): 5 passed, printing
-//! "a: authors `A <a@x>:B`, description ``; b inherits `W <w@x>`, readme `../../README.md`".
 
 use blaze_mem::{Root, RootOpts};
 
@@ -91,7 +88,6 @@ fn metadata_is_the_manifest_s_joined_empty_or_inherited() {
     let pairs = a.pairs();
     assert_eq!(pairs[0], ("CARGO_PKG_AUTHORS", "A <a@x>:B"));
     assert_eq!(pairs[1], ("CARGO_PKG_DESCRIPTION", ""));
-    println!("a: authors `{}`, description `{}`; b inherits `{}`, readme `{}`", a.authors, a.description, b.authors, b.readme);
 }
 
 /// A key inherited from a root that does not offer it is refused by name, never `""`.

@@ -684,6 +684,9 @@ fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<L
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+    use alloc::{format, vec};
 
     use super::{Checksum, GitReference, Lock, LockFormat, LockRefused, LockSource, MOST_LOCK_BYTES};
 
@@ -691,7 +694,7 @@ mod tests {
 
     fn read_git(source: &str) -> Result<Lock<'static>, LockRefused<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
-        let text = std::format!("version = 4\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = 'git+{source}'");
+        let text = format!("version = 4\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = 'git+{source}'");
         Lock::read(text.as_bytes(), alloc)
     }
 
@@ -700,15 +703,15 @@ mod tests {
         for n in [40, 64] {
             let oid = "af".repeat(n / 2);
             let upper = oid.to_ascii_uppercase();
-            let lock = read_git(&std::format!("https://host/repo?rev={upper}#{oid}")).unwrap();
+            let lock = read_git(&format!("https://host/repo?rev={upper}#{oid}")).unwrap();
             assert!(matches!(&lock.packages[0].source, LockSource::Git { reference: GitReference::Rev(rev), commit, .. }
                 if rev.as_str() == oid.as_str() && commit.as_str() == oid.as_str()));
-            for bad in [upper, std::format!("{}g", &oid[1..]), std::format!("{}é", &oid[2..])] {
-                assert!(read_git(&std::format!("https://host/repo#{bad}")).is_err());
+            for bad in [upper, format!("{}g", &oid[1..]), format!("{}é", &oid[2..])] {
+                assert!(read_git(&format!("https://host/repo#{bad}")).is_err());
             }
         }
         for n in [0, 7, 39, 41, 63, 65] {
-            assert!(read_git(&std::format!("https://host/repo#{}", "a".repeat(n))).is_err());
+            assert!(read_git(&format!("https://host/repo#{}", "a".repeat(n))).is_err());
         }
         assert!(read_git("https://host/repo").is_err());
     }
@@ -724,16 +727,16 @@ mod tests {
             "file://ho%20st/repo", "https://ho%73t/repo",
             "https://%2F/repo", "https://%00/repo", "https://%20/repo", "https://[u]@host/repo",
         ] {
-            assert!(read_git(&std::format!("{bad}#{OID}")).is_err(), "{bad}");
+            assert!(read_git(&format!("{bad}#{OID}")).is_err(), "{bad}");
         }
         for url in ["file:///repo", "file://host/repo", "ssh://git@host:22/repo", "https://[::1]/repo", "ssh://a%40b@host/a%20b"] {
-            assert!(read_git(&std::format!("{url}#{OID}")).is_ok());
+            assert!(read_git(&format!("{url}#{OID}")).is_ok());
         }
         for spelling in ["file:/tmp/repo", "file:///tmp/repo", "FILE:/tmp/repo", "File:///tmp/repo"] {
-            let source = std::format!("{spelling}?branch=main#{OID}");
+            let source = format!("{spelling}?branch=main#{OID}");
             let lock = read_git(&source).unwrap();
             let package = &lock.packages[0];
-            assert_eq!(package.source_text.as_str(), std::format!("git+{source}"));
+            assert_eq!(package.source_text.as_str(), format!("git+{source}"));
             assert!(matches!(&package.source, LockSource::Git { url, .. } if url.as_str() == "file:///tmp/repo"));
         }
     }
@@ -757,15 +760,15 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let raw = "topic%2Fone%2Btwo%26three+%C3%A9";
         for (format, expected) in [(3, raw), (4, "topic/one+two&three é")] {
-            let base = std::format!("git+https://host/repo?branch={raw}");
-            let text = std::format!("version = {format}\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = '{base}#{OID}'");
+            let base = format!("git+https://host/repo?branch={raw}");
+            let text = format!("version = {format}\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = '{base}#{OID}'");
             let lock = Lock::read(text.as_bytes(), alloc).unwrap();
-            let id = lock.entry(&std::format!("lib 1.0.0 ({base})")).unwrap();
+            let id = lock.entry(&format!("lib 1.0.0 ({base})")).unwrap();
             assert!(matches!(&lock.package(id).source, LockSource::Git { reference: GitReference::Branch(branch), .. }
                 if branch.as_str() == expected));
         }
         for invalid in ["%", "%fg", "%ff"] {
-            let source = std::format!("git+https://host/repo?tag={invalid}#{OID}");
+            let source = format!("git+https://host/repo?tag={invalid}#{OID}");
             assert!(super::source_of(&source, LockFormat(Some(4)), alloc).is_none());
         }
     }
@@ -824,7 +827,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
         assert_eq!(lock.packages.len(), 5);
         let app = &lock.packages[0];
         assert_eq!(app.source, LockSource::Path);
-        let names = app.deps.iter().map(|id| lock.get_package(*id).map(|p| std::format!("{} {}", p.name, p.version)));
+        let names = app.deps.iter().map(|id| lock.get_package(*id).map(|p| format!("{} {}", p.name, p.version)));
         assert!(names.eq(["rand 0.7.3", "rand 0.8.5", "serde 1.0.200", "tool 0.3.0"].map(|name| Some(name.to_owned()))));
         assert!(lock.packages[1].source.is_crates_io());
         assert!(matches!(&lock.packages[1].checksum, Checksum::Sha256(sum) if sum.len() == 64));
@@ -846,7 +849,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
         use core::fmt::Write;
 
         const N: usize = 1024;
-        let mut text = std::string::String::from("version = 4\n[[package]]\nname = 'app'\nversion = '1.0.0'\ndependencies = [\n");
+        let mut text = String::from("version = 4\n[[package]]\nname = 'app'\nversion = '1.0.0'\ndependencies = [\n");
         for i in 0..N {
             writeln!(text, "'lib 1.0.{i}', 'lib 2.0.0 (git+https://git/{i})',").unwrap();
         }
@@ -864,8 +867,8 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
         assert_eq!(lock.entry("lib 2.0.0 (git+https://git/0#ff)"), None);
         for i in 0..N {
             let at = 2 * (N - i);
-            assert_eq!(lock.entry(&std::format!("lib 1.0.{i}")).map(|id| id.index()), Some(at - 1));
-            assert_eq!(lock.entry(&std::format!("lib 2.0.0 (git+https://git/{i}#{OID})")).map(|id| id.index()), Some(at));
+            assert_eq!(lock.entry(&format!("lib 1.0.{i}")).map(|id| id.index()), Some(at - 1));
+            assert_eq!(lock.entry(&format!("lib 2.0.0 (git+https://git/{i}#{OID})")).map(|id| id.index()), Some(at));
         }
     }
 
@@ -873,7 +876,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     fn only_git_commits_can_be_omitted_and_ambiguous_commits_never_win() {
         use core::fmt::Write;
 
-        let mut text = std::string::String::new();
+        let mut text = String::new();
         for source in ["git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "registry+https://host/index#c", "git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
             writeln!(text, "[[package]]\nname = 'lib'\nversion = '1.0.0-rc+01'\nsource = '{source}'").unwrap();
         }
@@ -893,7 +896,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     #[test]
     fn legacy_metadata_fills_only_the_selected_package() {
         for header in LEGACY {
-            let text = std::format!(r#"{header}
+            let text = format!(r#"{header}
 {RAND_073}
 {RAND_085}
 [metadata]
@@ -911,10 +914,10 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     fn legacy_metadata_refuses_an_ambiguous_entry() {
         let alloc = blaze_own::testing::heap().alloc();
         for header in LEGACY {
-            let packages = std::format!("{header}\n{RAND_073}\n{RAND_085}");
+            let packages = format!("{header}\n{RAND_073}\n{RAND_085}");
             let lock = Lock::read(packages.as_bytes(), alloc).unwrap();
             assert_eq!(lock.entry("rand"), None);
-            let text = std::format!("{packages}\n[metadata]\n\"checksum rand\" = 'abc'");
+            let text = format!("{packages}\n[metadata]\n\"checksum rand\" = 'abc'");
             let why = "matches more than one package in `[metadata]` checksum";
             assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(10, "rand", why, "rand", alloc)));
         }
@@ -924,7 +927,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     fn legacy_metadata_cannot_replace_an_inline_checksum() {
         let alloc = blaze_own::testing::heap().alloc();
         for header in LEGACY {
-            let text = std::format!("{header}\n{RAND_073}\nchecksum = '{SUM}'\n[metadata]\n\"checksum rand 0.7.3\" = 'def'");
+            let text = format!("{header}\n{RAND_073}\nchecksum = '{SUM}'\n[metadata]\n\"checksum rand 0.7.3\" = 'def'");
             let why = "has a `[metadata]` checksum that overrides an existing checksum";
             assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(8, "rand", why, "rand 0.7.3", alloc)));
         }
@@ -934,10 +937,10 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
     fn modern_locks_refuse_metadata_checksums_on_the_entry_line() {
         let alloc = blaze_own::testing::heap().alloc();
         for version in [3, 4] {
-            let valid = std::format!("checksum = '{SUM}'");
+            let valid = format!("checksum = '{SUM}'");
             for inline in ["", valid.as_str()] {
                 for sum in ["def", "<none>"] {
-                    let text = std::format!("version = {version}\n{RAND_073}\n{inline}\n[metadata]\nother = 'ok'\n\"checksum rand\" = '{sum}'");
+                    let text = format!("version = {version}\n{RAND_073}\n{inline}\n[metadata]\nother = 'ok'\n\"checksum rand\" = '{sum}'");
                     let why = "has a `[metadata]` checksum entry in a v3+ lock";
                     assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(9, "rand", why, "rand", alloc)));
                 }
@@ -959,7 +962,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc12
 
     #[test]
     fn a_lock_past_the_bound_is_refused_before_decoding() {
-        let text = std::vec![b' '; MOST_LOCK_BYTES + 1];
+        let text = vec![b' '; MOST_LOCK_BYTES + 1];
         assert!(matches!(Lock::read(&text, blaze_own::testing::heap().alloc()), Err(LockRefused::TooBig { .. })));
     }
 }
