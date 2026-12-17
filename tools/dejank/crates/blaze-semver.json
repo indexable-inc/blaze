@@ -51,6 +51,7 @@
     "Cross-crate seam audit with blaze-url confirmed no direct dependency or conversion mismatch (#3947, H92).",
     "Wave-3 H188 audit eliminated quadratic identifier scans and wildcards and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. SemVer parses UTF-8 strings with ASCII identifiers. Stage-0 and workspace signature review found no changes needed.",
-    "H260 source review covered version grammar, precedence and requirement matching. No builds or tests ran."
+    "H260 source review covered version grammar, precedence and requirement matching. No builds or tests ran.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

@@ -2,8 +2,8 @@
 //! handling, implicit tag closing, attribute queries, alignment extraction, and dark/light
 //! `<picture>` source selection.
 
-use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::cap::{BrandedVecIdx, String, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::entities::decode_entities;
 use crate::tokenizer::{Token, Tokenizer};
@@ -600,6 +600,14 @@ impl Document {
 
 /// Parse an HTML5 document or fragment into an arena [`Document`] using `alloc`.
 pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<'_> {
+    BrandedAlloc::scope(alloc, |cx| parse_html_scoped(src, limits, cx))
+}
+
+fn parse_html_scoped(
+    src: &str,
+    limits: HtmlLimits,
+    cx: &BrandedAlloc<'_, Alloc<'_>>,
+) -> Document using alloc: Alloc<'_> {
     let mut nodes = Vec::new();
     if limits.max_nodes == 0 {
         return Document { nodes, attrs: Vec::new(), truncated: true };
@@ -612,8 +620,8 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
         kind: NodeKind::Document,
     });
     let mut doc = Document { nodes, attrs: Vec::new(), truncated: false };
-    let mut open: Vec<(NodeId, Tag)> = Vec::new();
-    open.push((NodeId::ROOT, Tag::Html));
+    let mut open = LinearGuard::new(BrandedVecIdx::<(NodeId, Tag), usize>::new(), |v| v.free(cx));
+    open.push(cx, (NodeId::ROOT, Tag::Html));
 
     let mut tok = Tokenizer::new(src);
     while let Some(token) = tok.next_token(limits.max_attrs_per_tag) {
@@ -678,7 +686,7 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                     NodeKind::Element { tag, tag_name, attr_start, attr_len: attr_count },
                 ) {
                     if opens {
-                        open.push((new_id, tag));
+                        open.push(cx, (new_id, tag));
                     }
                 }
             }
@@ -715,11 +723,11 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
         }
     }
 
-    open.drop_with(alloc);
+    drop(open);
     doc
 }
 
-fn apply_implicit_closes(open: &mut Vec<(NodeId, Tag)>, incoming: Tag) {
+fn apply_implicit_closes(open: &mut BrandedVecIdx<'_, (NodeId, Tag), usize>, incoming: Tag) {
     if incoming.closes_p() && matches!(open.last(), Some(&(_, Tag::P))) {
         let _ = open.pop();
     }

@@ -564,8 +564,18 @@ const TEMP_STORE_MEMORY_CODE: i64 = 2;
 /// 1 MiB file-growth chunk size via `SQLITE_FCNTL_CHUNK_SIZE`, reducing APFS extent fragmentation.
 const CHUNK_SIZE_BYTES: c_int = 1 << 20;
 const CHUNK_SIZE_LABEL: &str = "SQLITE_FCNTL_CHUNK_SIZE = 1048576";
+
+const fn sqlite_cstr(bytes: &'static [u8]) -> &'static CStr {
+    match CStr::from_bytes_with_nul(bytes) {
+        Ok(text) => text,
+        Err(_) => panic!("invalid SQLite C string literal"),
+    }
+}
+
 /// The `main` schema name as a C string for `sqlite3_file_control` and `sqlite3_db_filename`.
-const MAIN_SCHEMA_C: &CStr = c"main";
+const MAIN_SCHEMA_C: &CStr = sqlite_cstr(b"main\0");
+const MEMORY_PATH_C: &CStr = sqlite_cstr(b":memory:\0");
+const UNKNOWN_RESULT_CODE_C: &CStr = sqlite_cstr(b"unknown result code\0");
 /// Display name for an in-memory database.
 const MEMORY_PATH: &str = ":memory:";
 
@@ -616,7 +626,7 @@ const DECIMAL_RADIX: usize = 10;
 impl Connection {
     /// A new, empty database in memory.
     pub fn open_memory() -> Result<Connection, Error> {
-        Connection::open_named(c":memory:", MEMORY_PATH, Target::Memory)
+        Connection::open_named(MEMORY_PATH_C, MEMORY_PATH, Target::Memory)
     }
 
     /// The database file at `path` (UTF-8, as blaze's paths are), read-write, created if absent,
@@ -655,7 +665,7 @@ impl Connection {
         };
         let flags = mode_flags | ffi::SQLITE_OPEN_NOMUTEX | ffi::SQLITE_OPEN_EXRESCODE;
         // SAFETY: `name` is a `CStr`, NUL-terminated (the `# Invariants` of [`CStr`]); upheld by
-        // `CString::new` in `nul_terminated` and by the `c""` literal.
+        // `CString::new` in `nul_terminated` and by the const validation of `MEMORY_PATH_C`.
         // It outlives the call, `db` is a valid place for the handle, and a null VFS name is
         // SQLite's default VFS.
         let code = unsafe { ffi::sqlite3_open_v2(name.as_ptr(), &mut db, flags, ptr::null()) };
@@ -1839,7 +1849,7 @@ fn code_text(code: c_int) -> &'static CStr {
     // table of NUL-terminated names, valid for the program's life, as [`c_text`] asks with
     // `'static`; upheld by `ffi::sqlite3_errstr`.
     let text = unsafe { c_text::<'static>(ffi::sqlite3_errstr(code)) };
-    text.unwrap_or(c"unknown result code")
+    text.unwrap_or(UNKNOWN_RESULT_CODE_C)
 }
 
 /// `name` is `?k`: a `?` and `k` in decimal, without leading zeros.

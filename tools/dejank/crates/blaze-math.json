@@ -70,6 +70,7 @@
     {
       "lane": "H260",
       "summary": "Static review covered Stage-0 syntax, signed zero, NaNs, subnormals, overflow and rounding. No builds or tests run."
-    }
+    },
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

@@ -70,6 +70,13 @@
         "crates/blaze-state/src/reload.rs",
         "crates/blaze-state/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H288",
+      "summary": "Replace inspect_err with explicit iterative cleanup on schema hash failure.",
+      "files": [
+        "crates/blaze-state/src/schema.rs"
+      ]
     }
   ],
   "open": [],
@@ -83,6 +90,7 @@
     "Schema-hash construction, field identity, reflection metadata, digest and provenance validation, migration narrowing, unknown-field preservation, strict nested restore decoding, and patch ownership/epoch checks verified across (blaze-state, blaze-data) (#3909, #3935).",
     "Wave-3 H188 audit bounded schema/migration depth, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found no dependency signature mismatches. Canonical CBOR snapshots validate UTF-8, order keys deterministically, normalize NaNs and preserve infinities, signed zero and i64::MIN.",
-    "H260 static review only. Added coverage for both mismatches leaving the current generation running. No builds or tests ran."
+    "H260 static review only. Added coverage for both mismatches leaving the current generation running. No builds or tests ran.",
+    "H288 static Stage-0 sweep found no remaining listed traps."
   ]
 }

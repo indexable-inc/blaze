@@ -1,6 +1,5 @@
-use blaze_own::cap::String;
 use blaze_own::testing::heap;
-use blaze_own::{DropWith, LinearGuard};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedStringIdx};
 
 use crate::{
     ColorScheme, HtmlLimits, RenderBlock, TextAlign, decode_entities, parse_html, render_html,
@@ -199,7 +198,6 @@ fn sim_fuzz_never_panics_and_respects_bounds() {
     check(Config::cases(120), |t| {
         let h = heap();
         let a = h.alloc();
-        let mut s = LinearGuard::new(String::new(), |s| s.drop_with(a));
         let tokens = [
             "<p align=\"center\">",
             "</p>",
@@ -222,19 +220,23 @@ fn sim_fuzz_never_panics_and_respects_bounds() {
             "</unclosed>",
         ];
         let count = usize::try_from(t.int_in(1..=48, "count")).unwrap_or(1);
-        for _ in 0..count {
-            let idx = usize::try_from(t.below(u64::try_from(tokens.len()).expect("token count fits u64"), "tok")).unwrap_or(0);
-            if let Some(piece) = tokens.get(idx) {
-                with alloc = a { s.push_str(piece); }
+        BrandedAlloc::scope(a, |cx| {
+            let s = UnmanagedStringIdx::<usize>::from_str_in(cx, "");
+            let mut s = LinearGuard::new(s, |s| s.free(cx));
+            for _ in 0..count {
+                let idx = usize::try_from(t.below(u64::try_from(tokens.len()).expect("token count fits u64"), "tok")).unwrap_or(0);
+                if let Some(piece) = tokens.get(idx) {
+                    s.push_str(cx, piece);
+                }
             }
-        }
-        let limits = HtmlLimits { max_nodes: 256, max_depth: 32, max_attrs_per_tag: 16 };
-        let doc = with alloc = a { parse_html(s.as_str(), limits) };
-        let doc = LinearGuard::new(doc, |doc| doc.drop_with(a));
-        assert!(doc.nodes.len() <= limits.max_nodes);
-        let blocks = with alloc = a { render_html(s.as_str(), ColorScheme::Dark, limits, 32) };
-        let blocks = LinearGuard::new(blocks, |blocks| blocks.drop_with_alloc_elems(a));
-        assert!(blocks.len() <= 32);
+            let limits = HtmlLimits { max_nodes: 256, max_depth: 32, max_attrs_per_tag: 16 };
+            let doc = with alloc = a { parse_html(s.as_str(), limits) };
+            let doc = LinearGuard::new(doc, |doc| doc.drop_with(a));
+            assert!(doc.nodes.len() <= limits.max_nodes);
+            let blocks = with alloc = a { render_html(s.as_str(), ColorScheme::Dark, limits, 32) };
+            let blocks = LinearGuard::new(blocks, |blocks| blocks.drop_with_alloc_elems(a));
+            assert!(blocks.len() <= 32);
+        });
         Ok::<(), blaze_sim::Broke>(())
     });
 }

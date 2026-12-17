@@ -32,6 +32,7 @@
     {
       "lane": "H260",
       "summary": "Static audit found no listed Stage-0 calls or flag masking defects. Added coverage of strict conversion, truncation and residual iteration for every u8 pattern. Tests not run."
-    }
+    },
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

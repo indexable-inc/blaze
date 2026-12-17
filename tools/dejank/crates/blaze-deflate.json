@@ -51,6 +51,7 @@
     "Miri-grade unsafe/SIMD audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), portable core::simd match_len/adler_run tail/alignment/bounds guards, scalar equivalence, and overlapping LZ77 match-copy paths with zero findings.",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
     "Wave 4 H234 static audit. Checked input boundaries and Adler-32 tail processing are preserved. Workspace signatures match.",
-    "H260 static review found no further defects in gzip CRC32 and modulo ISIZE, zlib Adler32, whole-stream and prefix boundaries, stored LEN/NLEN and alignment, dynamic trees or truncation checks. No builds or tests run."
+    "H260 static review found no further defects in gzip CRC32 and modulo ISIZE, zlib Adler32, whole-stream and prefix boundaries, stored LEN/NLEN and alignment, dynamic trees or truncation checks. No builds or tests run.",
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

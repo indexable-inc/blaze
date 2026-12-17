@@ -51,6 +51,17 @@
         "crates/blaze-html/src/href.rs",
         "crates/blaze-html/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H288",
+      "severity": "P0",
+      "summary": "Bind private HTML scratch storage to its allocator with #4103",
+      "mechanism": "BrandedAlloc::scope ties cap::BrandedVecIdx growth and release to one allocator in parse_html (open), render_document (work, href_stack, list_stack), collect_pre_code (stack), collect_inline_spans (stack, href_stack) and collect_table (stack, tr_ids). LinearGuard frees all nine scratch vectors on normal exit or unwind. The fuzz input s uses UnmanagedStringIdx over the same branded vector type. No cap::Box sites required BrandedBox.",
+      "files": [
+        "crates/blaze-html/src/dom.rs",
+        "crates/blaze-html/src/render.rs",
+        "crates/blaze-html/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -73,6 +84,8 @@
     "Tokenizer advancement, UTF-8 char-boundary safety, and numeric entity scalar validation verified clean (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894).",
     "H202 static review only. Tokenization and rendering are iterative. The default DOM depth limit remains 128. Markdown preview now reuses the HTML URL policy.",
-    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H288 retains cap::Vec for Token::StartTag.attrs (blaze-shell), Document.nodes and Document.attrs, and the outputs consumed by blaze-preview. These include render_html/render_document blocks, RenderBlock spans (cur_spans/taken), Details.summary, and RenderTable headers, rows, cells, cell spans and alignments (cell_aligns). Discard paths and test guards consume the same public buffers. The scoped brand cannot escape and has no safe zero-copy conversion to cap::Vec.",
+    "H288 Stage-0 source sweep clean across src/**. No compilation or tests ran."
   ]
 }

@@ -582,12 +582,15 @@ impl<A: Allocator + Copy> SchemaDesc<A> {
         mut fields: OwnVec<FieldDesc<A>, A>,
         alloc: A,
     ) -> Result<Self, StateError> {
-        let hash = compute_struct_schema_hash(name.as_str(), version, fields.as_slice(), alloc)
-            .inspect_err(|_| {
+        let hash = match compute_struct_schema_hash(name.as_str(), version, fields.as_slice(), alloc) {
+            Ok(hash) => hash,
+            Err(err) => {
                 for field in fields.as_mut_slice() {
                     field.ty.clear_iteratively();
                 }
-            })?;
+                return Err(err);
+            }
+        };
         Ok(Self { name, version, fields, hash })
     }
 

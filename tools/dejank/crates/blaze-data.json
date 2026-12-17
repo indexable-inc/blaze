@@ -63,6 +63,13 @@
         "crates/blaze-data/src/lossy_tests.rs",
         "crates/blaze-data/src/path.rs"
       ]
+    },
+    {
+      "lane": "H288",
+      "summary": "Replace unbranded drop_with_alloc_inner with into_inner and explicit vector teardown in the cap::Box ToValue test.",
+      "files": [
+        "crates/blaze-data/src/frame_types_tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -76,6 +83,7 @@
     "Strict decoding, nested cursor validation, lossy child unknown-field rejection, bounded JSONPath queues, iterative Value clone, and non-allocating drop are verified by construction (#3909, #3935).",
     "Wave-3 H188 audit bounded traversal depth, pre-allocations, and O(N^2) map/pointer loops and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found no Stage-0 or workspace signature mismatches. Text is UTF-8, Int preserves i64::MIN and u64::MAX, f64 values retain their bits, and maps expose deterministic insertion and sorted orders.",
-    "H260 static review only. Added a regression for a present version field at the cursor depth limit. No builds or tests ran."
+    "H260 static review only. Added a regression for a present version field at the cursor depth limit. No builds or tests ran.",
+    "H288 static Stage-0 sweep found no remaining listed traps."
   ]
 }

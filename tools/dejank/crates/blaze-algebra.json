@@ -95,6 +95,7 @@
     {
       "lane": "H260",
       "summary": "Static review found no listed Stage-0 incompatibilities. Reviewed NaN normalization, signed zeros, subnormal powers and division. Added inline rational cancellation, overflow and zero-divisor cases. No builds or tests run."
-    }
+    },
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }

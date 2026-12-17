@@ -20,6 +20,7 @@
     {
       "lane": "H260",
       "summary": "Static review found no listed Stage-0 incompatibilities or capacity arithmetic defects. Added an inline case for zero-sized values at capacities zero and one, including full rejection and iterator exhaustion. No tests run."
-    }
+    },
+    "H288 static Stage-0 sweep found no listed traps."
   ]
 }
