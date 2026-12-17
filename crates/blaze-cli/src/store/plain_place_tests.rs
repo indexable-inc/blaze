@@ -190,7 +190,7 @@ fn active_form_reopens_a_delta_chain_and_is_excluded_from_cleanup() {
 /// byte; a read list that differs names its first differing read. Prints
 /// `plain place: a refused put names CrateScope(020202020202): payload at byte 2, reads at UnitGraph(050505050505)`.
 #[test]
-fn a_refused_put_names_its_record_and_where_the_two_differ() {
+fn a_refused_put_names_its_record_and_where_the_two_differ() -> Result<(), blaze_drive::record::EncodeError> {
     use crate::store::{Clash, Form};
     use blaze_drive::record::write_plain;
     use blaze_keyed::store::{Holder, TwoValues};
@@ -202,22 +202,27 @@ fn a_refused_put_names_its_record_and_where_the_two_differ() {
     let graph = Name::new(Kind::UnitGraph, ContentId([5; 32]));
     let held = write_plain(name, ContentId([6; 32]), ContentId([7; 32]), &[], &[1, 2, 3, 4], alloc);
     let other = write_plain(name, ContentId([6; 32]), ContentId([7; 32]), &[], &[1, 2, 9, 4], alloc);
+    let held = held.try_as_slice()?;
+    let other = other.try_as_slice()?;
     let lent = process(Sim::new(3, Faults::default()), 1, u64::MAX);
     let mut place = PlainPlace::new(&lent, false);
-    place.put(key(1), false, &held).expect("the first put");
-    place.put(key(1), false, &held).expect("equal bytes under a held key are left as they are");
-    let refused = match place.put(key(1), false, &other) {
+    for step in ["first put", "equal bytes under a held key"] {
+        if let Err(error) = place.put(key(1), false, held) {
+            panic!("{step}: {error}");
+        }
+    }
+    let refused = match place.put(key(1), false, other) {
         Err(PlaceError::Lent(refused @ LentError::TwoValues { two: TwoValues { held: Holder::ThisProcess, differs_at: Some(_), .. }, .. })) => refused,
         put => panic!("other bytes under an own key were not refused with both sides: {put:?}"),
     };
     let kept = place.get(key(1)).expect("a get").map(|held| held.bytes);
-    let clash = Clash::of(kept, &other);
+    let clash = Clash::of(kept, other);
     assert_eq!((clash.name, clash.held, clash.put, clash.field, clash.payload_at), (Some(name), Form::Whole, Form::Whole, "payload", Some(2)), "{clash}");
     let shown = clash.to_string();
     assert!(shown.starts_with(&std::format!("{name}")) && shown.contains("first differing in payload at payload byte 2"), "{shown}");
     // The command's printed line: the record by kind, subject and crate, both sizes, which side
     // is held, the first differing byte of the whole record, the rule and what to run.
-    let mut labelled = Clash::of(kept, &other);
+    let mut labelled = Clash::of(kept, other);
     labelled.label = Some({
         let mut label = blaze_own::String::new_in(Global);
         label.push_str("crate hello_world");
@@ -228,9 +233,9 @@ fn a_refused_put_names_its_record_and_where_the_two_differ() {
         label.push_str("crate hello_world");
         clash.label = Some(label);
     };
-    let at = blaze_cas::plain::first_difference(&held, &other).expect("the two records differ");
+    let Some(at) = blaze_cas::plain::first_difference(held, other) else { panic!("the two records must differ") };
     let says = |refused: LentError, kept: Option<&[u8]>, side: &str, go_on: &str| {
-        let mut clash = Clash::of(kept, &other);
+        let mut clash = Clash::of(kept, other);
         labelled(&mut clash);
         let failure = crate::store::StoreFailure::TwoValues { key: key(1), lent: refused, clash };
         let line = failure.to_string();
@@ -253,7 +258,7 @@ fn a_refused_put_names_its_record_and_where_the_two_differ() {
     after_answer(&test_cx(), &lent, 0).expect("the commit after the answer");
     let lent = process(back(lent), 2, u64::MAX);
     let mut place = PlainPlace::new(&lent, false);
-    let refused = match place.put(key(1), false, &other) {
+    let refused = match place.put(key(1), false, other) {
         Err(PlaceError::Lent(refused @ LentError::TwoValues { two: TwoValues { held: Holder::Committed, differs_at: Some(_), .. }, .. })) => refused,
         put => panic!("other bytes under a committed key were not refused with both sides: {put:?}"),
     };
@@ -263,9 +268,10 @@ fn a_refused_put_names_its_record_and_where_the_two_differ() {
     // Two reads lists under one key: the first read apart is named.
     let a = write_plain(name, ContentId([6; 32]), ContentId([7; 32]), &[(graph, ContentId([8; 32]))], &[], alloc);
     let b = write_plain(name, ContentId([6; 32]), ContentId([7; 32]), &[], &[], alloc);
-    let reads = Clash::of(Some(&a[..]), &b);
+    let reads = Clash::of(Some(a.try_as_slice()?), b.try_as_slice()?);
     assert_eq!((reads.field, reads.names), ("reads", Some((Some(graph), None))), "{reads}");
     println!("plain place: a refused put names {name}: payload at byte 2, reads at {graph}");
+    Ok(())
 }
 
 /// A crash at any point of a run of commands (the simulation's crash tears unsynced writes):

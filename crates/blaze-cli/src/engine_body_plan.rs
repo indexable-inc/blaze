@@ -1872,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn d189_parts_and_solve_body_scope_from_records() {
+    fn d189_parts_and_solve_body_scope_from_records() -> Result<(), blaze_drive::record::EncodeError> {
         use blaze_drive::record::{Listed, Stored, open, write_listed_head, write_plain_head};
         use blaze_drive::{Key, Locate, Part};
         use blaze_scope::graph::Sysroot;
@@ -1926,7 +1926,9 @@ mod tests {
 
         // Plain record without parts yields None.
         let plain = write_plain_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], 0, alloc);
-        let Stored::Whole(plain_whole) = open(&plain).unwrap_or_else(|e| panic!("open plain: {e:?}")) else { panic!("expected whole") };
+        let Ok(Stored::Whole(plain_whole)) = open(plain.try_as_slice()?) else {
+            panic!("expected a whole plain record");
+        };
         assert!(d189_parts_of(task, &plain_whole).is_none());
 
         // Listed record carries all three D189 part keys and held_count.
@@ -1937,7 +1939,9 @@ mod tests {
         ];
         let listed = Listed { parts: &parts, paths: &[], findings: &[] };
         let head = write_listed_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], &listed, 0, alloc);
-        let Stored::Whole(whole) = open(&head).unwrap_or_else(|e| panic!("open listed: {e:?}")) else { panic!("expected whole") };
+        let Ok(Stored::Whole(whole)) = open(head.try_as_slice()?) else {
+            panic!("expected a whole listed record");
+        };
         let parsed = d189_parts_of(task, &whole).unwrap_or_else(|| panic!("d189_parts_of extracts D189 parts"));
         assert_eq!(parsed.held_bodies, Key(hb_key));
         assert_eq!(parsed.held_count, held_count);
@@ -1984,6 +1988,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("absent returns Ok(None): {e:?}"))
                 .is_none()
         );
+        Ok(())
     }
 
     /// Causal regression test (rule 23) for `Unoutlined` in `ready_pre_heads` on incremental

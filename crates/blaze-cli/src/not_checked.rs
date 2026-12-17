@@ -54,9 +54,7 @@ pub(crate) fn lines(
 ) -> Result<(), CliError> {
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
-    let groups = by_cause(failures, alloc).map_err(|_| CliError::Text {
-        what: "the failed tasks wait on each other in a ring: no cause can be named (blaze-drive not_run.rs, rule 3)",
-    })?;
+    let groups = by_cause(failures, alloc).map_err(CliError::NotRun)?;
     let groups = blaze_own::LinearGuard::new(groups, move |groups| groups.drop_with_alloc_elems(alloc));
     for group in groups.iter() {
         let mut words = bstd::mem::String::new_in(frame);

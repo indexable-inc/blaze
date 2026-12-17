@@ -3175,6 +3175,7 @@ const _: () = {
 
 enum WorkerError {
     Engine(EngineCheckError),
+    RecordEncode(blaze_drive::record::EncodeError),
     Pool(bstd::task::TaskError),
     Finding(&'static str),
     /// A file the crate's names found could not be read to be outlined ([`Job::run`]): the
@@ -3197,6 +3198,7 @@ impl From<WorkerError> for CliError {
     fn from(error: WorkerError) -> Self {
         match error {
             WorkerError::Engine(error) => error.into(),
+            WorkerError::RecordEncode(error) => CliError::RecordEncode(error),
             WorkerError::Pool(error) => CliError::Pool(error),
             WorkerError::Finding(what) => CliError::Text { what },
             WorkerError::Unread(error) => error.into(),
@@ -3848,18 +3850,19 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
     } else {
         blaze_drive::record::write_plain_head(name, task.planned.source, record.out, &record.reads, payload.len(), scratch)
     };
+    let header = header.try_as_slice().map_err(WorkerError::RecordEncode)?;
     let key = if has_listed {
         let mut h = blaze_ids::Hasher::new("blaze-cli engine listed crate scope key 1");
         h.update(&task.key.0.0)
             .update(&u64::try_from(header.len()).unwrap_or(u64::MAX).to_le_bytes())
-            .update(&header)
+            .update(header)
             .update(&u64::try_from(payload.len()).unwrap_or(u64::MAX).to_le_bytes())
             .update(payload);
         Key(h.finish())
     } else {
         crate::engine_store::record_key(task.key, record.out, &record.reads, payload)
     };
-    let head = SVec::from_slice_in(&header, heap);
+    let head = SVec::from_slice_in(header, heap);
     let split = if ok && record.out != work::failed_out() && usable_exports(parts.exports) {
         Some(global::split_names_api(parts.exports, key, bump).map_err(WorkerError::Finding)?)
     } else {
@@ -5785,7 +5788,8 @@ mod proc_macro_reads_tests {
         // Listed CrateScope drive record preserves D189 part keys for engine_body_plan::d189_parts_of.
         let listed = blaze_drive::record::Listed { parts: &rec.parts, paths: &[], findings: &[] };
         let head = blaze_drive::record::write_listed_head(task, ContentId::of("src", b"1"), rec.out, &rec.reads, &listed, 0, alloc);
-        let opened = blaze_drive::record::open(&head).expect("open listed CrateScope record");
+        let Ok(head) = head.try_as_slice() else { panic!("encode listed CrateScope record") };
+        let Ok(opened) = blaze_drive::record::open(head) else { panic!("open listed CrateScope record") };
         let blaze_drive::record::Stored::Whole(whole) = opened else { panic!("expected whole drive record") };
         let parsed = crate::engine_body_plan::d189_parts_of(task, &whole).expect("d189_parts_of");
         assert_eq!(parsed.held_bodies, Key(sidecar.held_bodies_key));

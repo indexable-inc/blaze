@@ -50,6 +50,10 @@ impl bstd::error::Why for CheckedRefusal {
     fn id(self) -> &'static str { "engine_answer_gc_checked_refusal" }
 }
 
+fn encode_failure(error: blaze_drive::record::EncodeError) -> Broke {
+    Broke::Harness(format!("encode GC fixture: {error}"))
+}
+
 struct Records {
     tasks: [(Name, Key); 3],
     expansion: Key,
@@ -76,15 +80,17 @@ impl Records {
         cx: &Cx,
         store: &mut CommandStore<'_, '_, bstd::io::LentDriver>,
         alloc: SharedAlloc<'_>,
-    ) {
+    ) -> Result<(), Broke> {
         let [(scope, names), (signature, head), (body, checked)] = self.tasks;
         store.put(cx, self.expansion, b"expanded source").expect("put expansion");
         let scope_record = super::reach_shard_tests::test_scope_record(scope, &[self.expansion], alloc);
         store.put(cx, names, &scope_record).expect("put names");
         for (name, key, payload) in [(signature, head, test_head_payload(alloc)), (body, checked, test_run_facts(alloc))] {
             let bytes = blaze_drive::record::write_plain(name, name.subject, key.0, &[], &payload, alloc.into());
-            store.put(cx, key, &bytes).expect("put task payload");
+            let bytes = bytes.try_as_slice().map_err(encode_failure)?;
+            store.put(cx, key, bytes).map_err(|error| Broke::Harness(format!("put task payload: {error}")))?;
         }
+        Ok(())
     }
 
     fn kept<'a>(&self, serial: Gen, tools: &Tools, alloc: SharedAlloc<'a>) -> Kept<'a> {
@@ -205,13 +211,14 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         OMIT_PAGE_PAYLOAD.set(previous);
         saved
     };
-    let put = |lent: &CommandLent, records: &Records, padding| {
+    let put = |lent: &CommandLent, records: &Records, padding| -> Result<(), Broke> {
         let mut store = CommandStore::new(&cx, lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("payload writer");
-        records.put(&cx, &mut store, alloc);
+        records.put(&cx, &mut store, alloc)?;
         if padding {
             let junk = [0xA5; 64 << 10];
             store.put(&cx, blaze_drive::key::content_key(&junk), &junk).expect("dead segment padding");
         }
+        Ok(())
     };
 
     let stable = Records::new(1);
@@ -223,7 +230,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let (stable_root, old_root) = {
         let writer = open(1);
         writer.release_lease();
-        put(&writer, &stable, false);
+        put(&writer, &stable, false)?;
         let mut missing_head = Records::new(1);
         let head_key = blaze_drive::key::content_key(b"missing signature during save");
         missing_head.tasks[1].1 = head_key;
@@ -242,7 +249,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let a = save(&writer, "stable", &stable_kept, omit).expect("save stable");
         let other_writer = open(6);
         other_writer.release_lease();
-        put(&other_writer, &old, true);
+        put(&other_writer, &old, true)?;
         let b = save(&other_writer, "old", &old_kept, None).expect("stage old while stable is staged");
         let first = writer.commit().expect("commit stable segment");
         let second = other_writer.commit().expect("commit old against the newer manifest");
@@ -261,7 +268,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     {
         let writer = open(2);
         writer.release_lease();
-        put(&writer, &cut, false);
+        put(&writer, &cut, false)?;
         writer.commit().expect("commit replacement payload segment");
         let cut_at = if tape.coin("stage answer roots before the cut") {
             save(&writer, "stable", &cut_kept, None).expect("stage replacement");
@@ -292,8 +299,9 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut heads_store = CommandStore::new(&cx, &heads_lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("Heads writer");
     let head_payload = test_head_payload(alloc);
     let signature_bytes = blaze_drive::record::write_plain(signature, signature.subject, head.0, &[], &head_payload, alloc.into());
+    let signature_bytes = signature_bytes.try_as_slice().map_err(encode_failure)?;
     if plant == Plant::DeduplicateCurrentHead {
-        heads_store.put(&cx, head, &signature_bytes).expect("put using older equal record");
+        heads_store.put(&cx, head, signature_bytes).map_err(|error| Broke::Harness(format!("put using older equal record: {error}")))?;
     } else {
         let mut puts = [crate::engine_store::Put {
             key: head,
@@ -377,10 +385,11 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
     // Restore both facts-bearing records so the missing scope is the only possible refusal.
     let mut store = CommandStore::new(&cx, &reader, false, 0, None, clock.clone(), &err, erased.handle()).expect("retry writer");
-    store.put(&cx, head, &signature_bytes).expect("rebuild signature");
+    store.put(&cx, head, signature_bytes).map_err(|error| Broke::Harness(format!("rebuild signature: {error}")))?;
     let check = old.tasks[2].0;
     let body_bytes = blaze_drive::record::write_plain(check, check.subject, body.0, &[], &test_run_facts(alloc), alloc.into());
-    store.put(&cx, body, &body_bytes).expect("rebuild body");
+    let body_bytes = body_bytes.try_as_slice().map_err(encode_failure)?;
+    store.put(&cx, body, body_bytes).map_err(|error| Broke::Harness(format!("rebuild body: {error}")))?;
     drop(store);
     let before = reader.uncommitted_bytes();
     let missing = save(&reader, "old", &old_kept, None).expect_err("evicted names payload bars publication");
@@ -397,7 +406,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     bstd::error::ignored(missing, CheckedRefusal);
     tape.reach(GcPoint::CarriedScopeSaveSkipped);
 
-    put(&reader, &old, false);
+    put(&reader, &old, false)?;
     let rebuilt = save(&reader, "old", &old_kept, None).expect("fresh save after dropping the old base");
     reader.commit().expect("commit rebuilt answer");
     let after = open(5);
@@ -517,7 +526,8 @@ fn unit_graph_gc_history(tape: &Tape, plant: UnitGraphPlant) -> Result<(), Broke
         writer.release_lease();
         let mut store = CommandStore::new(&cx, &writer, false, 0, None, clock.clone(), &err, erased.handle()).expect("writer");
         let bytes_a = blaze_drive::record::write_plain(graph_name, graph_name.subject, graph_a_key.0, &[], &[], alloc.into());
-        store.put(&cx, graph_a_key, &bytes_a).expect("put unit graph a");
+        let bytes_a = bytes_a.try_as_slice().map_err(encode_failure)?;
+        store.put(&cx, graph_a_key, bytes_a).map_err(|error| Broke::Harness(format!("put unit graph a: {error}")))?;
         let padding = [0x5Au8; 48 << 10];
         store.put(&cx, blaze_drive::key::content_key(&padding), &padding).expect("put dead padding");
         drop(store);
@@ -599,7 +609,8 @@ fn unit_graph_gc_history(tape: &Tape, plant: UnitGraphPlant) -> Result<(), Broke
         writer_b.release_lease();
         let mut store = CommandStore::new(&cx, &writer_b, false, 0, None, clock.clone(), &err, erased.handle()).expect("writer b");
         let bytes_b = blaze_drive::record::write_plain(graph_name, graph_name.subject, graph_b_key.0, &[], &[], alloc.into());
-        store.put(&cx, graph_b_key, &bytes_b).expect("put unit graph b");
+        let bytes_b = bytes_b.try_as_slice().map_err(encode_failure)?;
+        store.put(&cx, graph_b_key, bytes_b).map_err(|error| Broke::Harness(format!("put unit graph b: {error}")))?;
         let pad_b = [0xA5u8; 48 << 10];
         store.put(&cx, blaze_drive::key::content_key(&pad_b), &pad_b).expect("put evictable padding");
         drop(store);

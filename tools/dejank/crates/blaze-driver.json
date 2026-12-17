@@ -19,6 +19,16 @@
         "crates/blaze-driver/src/single_file.rs",
         "crates/blaze-driver/src/world_hooks.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H564d",
+      "severity": "P2",
+      "summary": "Share declared capability extraction with the type checker.",
+      "mechanism": "Delegate declared_caps to blaze_typeck::effect_row::const_using_caps with ConstUsingCaps::EMPTY after resolving the item row.",
+      "files": [
+        "crates/blaze-driver/src/world_hooks.rs"
+      ]
     }
   ],
   "open": [],
@@ -28,6 +38,7 @@
     "notes": "Policy and source transforms have no dependency on CLI, ladder or host IO."
   },
   "conclusions": [
-    "H554 verification was static only. Driver unit tests and ladder E2E tests were not executed."
+    "H554 verification was static only. Driver unit tests and ladder E2E tests were not executed.",
+    "H564d removed the duplicate capability mapping in declared_caps. Static review confirmed that blaze_typeck::effect_row::const_using_caps accepts the same EffectSet."
   ]
 }

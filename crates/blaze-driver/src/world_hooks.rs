@@ -66,17 +66,7 @@ pub fn declared_caps(effects: ItemRow) -> ConstUsingCaps {
         ItemRow::Trusted { bound, .. } => bound,
         ItemRow::Unmarked | ItemRow::Malformed(_) => return ConstUsingCaps::EMPTY,
     };
-    let mut caps = ConstUsingCaps::EMPTY;
-    for (bit, cap) in [
-        (EffectSet::ALLOC, ConstUsingCaps::ALLOC),
-        (EffectSet::FS, ConstUsingCaps::FS),
-        (EffectSet::NET, ConstUsingCaps::NET),
-    ] {
-        if row.contains(bit) {
-            caps = caps.union(cap);
-        }
-    }
-    caps
+    blaze_typeck::effect_row::const_using_caps(row, ConstUsingCaps::EMPTY)
 }
 
 /// Persisted names are stable hashes, with no source text required for lookup.

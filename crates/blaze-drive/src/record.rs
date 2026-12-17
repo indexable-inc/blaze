@@ -17,8 +17,8 @@
 //!
 //! BDR4 stores every count and byte length in a u32, including a separately
 //! supplied payload length. Use [`Encoded::try_as_slice`] before publication.
-//! The CLI also publishes records by dereferencing them directly. That
-//! infallible path must stop on refusal before any bytes reach the store.
+//! Only the HC12 test fixtures in blaze-cli's `engine_answer.rs` and
+//! `store/published.rs` still use `Deref` in the CLI. It panics on refusal.
 
 use blaze_id::ContentId;
 use blaze_own::{Alloc, DropWith, cap::Vec, replace_linear};
@@ -118,6 +118,17 @@ pub enum EncodeError {
     Size,
     Alignment,
     Alloc(blaze_own::AllocFailure),
+}
+
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Count(len) => write!(f, "BDR4 count or length {len} exceeds the u32 limit"),
+            Self::Size => f.write_str("BDR4 record size overflow"),
+            Self::Alignment => f.write_str("BDR4 record alignment cannot be zero"),
+            Self::Alloc(error) => write!(f, "cannot allocate BDR4 record: {error}"),
+        }
+    }
 }
 
 /// A record or split header that releases its buffer before the allocator can reset.
@@ -686,39 +697,36 @@ impl<'a> Iterator for Findings<'a> {
 
 #[cfg(test)]
 mod head_tests {
-    #[cfg(target_pointer_width = "64")]
-    use super::EncodeError;
     use super::{
-        CELL_BYTES, Cell, CellRead, ContentId, DATA_FILE, Finding, Listed, Locate, MAGIC,
+        CELL_BYTES, Cell, CellRead, ContentId, DATA_FILE, EncodeError, Finding, Listed, Locate, MAGIC,
         NAME_BYTES, Name, Part, PathOf, Stored, Whole, WireWhy, open, open_parts,
         write_listed_head, write_plain, write_plain_head, write_shape, write_whole,
     };
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    #[should_panic(expected = "cannot publish a refused BDR4 record")]
     fn oversized_head_cannot_be_published_as_bytes() {
         let heap = blaze_own::testing::heap();
         let zero = ContentId([0; 32]);
         let name = Name::units();
         let head = write_plain_head(name, zero, zero, &[], usize::MAX, heap.alloc());
         assert_eq!(head.try_as_slice(), Err(EncodeError::Count(usize::MAX)));
-        let _bytes: &[u8] = &head;
     }
 
     #[test]
-    fn file_part_requires_zero_padding_after_edition() {
+    fn file_part_requires_zero_padding_after_edition() -> Result<(), EncodeError> {
         let heap = blaze_own::testing::heap();
         let name = Name::units();
         let part = Part { name, locate: Locate::File { edition: DATA_FILE }, place: 0 };
         let listed = Listed { parts: &[part], paths: &[], findings: &[] };
         let zero = ContentId([0; 32]);
         let head = write_listed_head(name, zero, zero, &[], &listed, 0, heap.alloc());
-        let Ok(Stored::Whole(record)) = open(&head) else { panic!("expected whole record") };
+        let head = head.try_as_slice()?;
+        let Ok(Stored::Whole(record)) = open(head) else { panic!("expected whole record") };
         assert!(record.parts().eq([part]));
         let mut bytes = [0u8; 256];
         let bytes = &mut bytes[..head.len()];
-        bytes.copy_from_slice(head.as_slice());
+        bytes.copy_from_slice(head);
         // The empty lists and payload length after this file part are all zero.
         let Some(edition) = bytes.iter().rposition(|&byte| byte == DATA_FILE) else {
             panic!("missing file edition");
@@ -726,10 +734,11 @@ mod head_tests {
         bytes[edition + 31] = 1;
         assert!(matches!(open(bytes), Err(err) if err.why == WireWhy::Pad));
         assert!(matches!(open_parts(bytes, &[]), Err(err) if err.why == WireWhy::Pad));
+        Ok(())
     }
 
     #[test]
-    fn shape_names_and_cell_keys_must_increase_strictly() {
+    fn shape_names_and_cell_keys_must_increase_strictly() -> Result<(), EncodeError> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let name = Name::units();
@@ -737,7 +746,7 @@ mod head_tests {
         let b = (Name::unit_graph(), ContentId([2; 32]));
         for reads in [[a, a], [b, a]] {
             let bytes = with alloc = alloc { write_shape(name, &reads, &[]) };
-            assert!(matches!(open(&bytes), Err(err) if err.why == WireWhy::Unsorted));
+            assert!(matches!(open(bytes.try_as_slice()?), Err(err) if err.why == WireWhy::Unsorted));
         }
         let first = CellRead { name, cell: Cell([1; CELL_BYTES]), saw: a.1 };
         let second = CellRead { cell: Cell([2; CELL_BYTES]), ..first };
@@ -749,18 +758,21 @@ mod head_tests {
                 paths: &[], findings: &[], payload: &[], split: None,
             };
             let head = with alloc = alloc { write_whole(&whole, 0) };
+            let shape = shape.try_as_slice()?;
+            let head = head.try_as_slice()?;
             if cells == [first, second] {
-                assert!(matches!(open(&shape), Ok(Stored::Shape(view)) if view.names().eq([a.0, b.0])));
-                assert!(matches!(open(&head), Ok(Stored::Whole(view)) if view.cells().eq(cells) && view.reads().eq([b, a])));
+                assert!(matches!(open(shape), Ok(Stored::Shape(view)) if view.names().eq([a.0, b.0])));
+                assert!(matches!(open(head), Ok(Stored::Whole(view)) if view.cells().eq(cells) && view.reads().eq([b, a])));
             } else {
-                assert!(matches!(open(&shape), Err(err) if err.why == WireWhy::Unsorted));
-                assert!(matches!(open_parts(&head, &[]), Err(err) if err.why == WireWhy::Unsorted));
+                assert!(matches!(open(shape), Err(err) if err.why == WireWhy::Unsorted));
+                assert!(matches!(open_parts(head, &[]), Err(err) if err.why == WireWhy::Unsorted));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn a_path_must_name_its_file_and_finding_ranges_must_be_ordered() {
+    fn a_path_must_name_its_file_and_finding_ranges_must_be_ordered() -> Result<(), EncodeError> {
         let heap = blaze_own::testing::heap();
         let name = Name::file(b"a.rs");
         let part = Part { name, locate: Locate::File { edition: 3 }, place: 0 };
@@ -774,17 +786,20 @@ mod head_tests {
         ] {
             let listed = Listed { parts: &[part], paths: &[row], findings: &[span] };
             let head = write_listed_head(name, zero, zero, &[], &listed, 0, heap.alloc());
-            assert_eq!(open(&head).err().map(|err| err.why), error);
-            assert_eq!(open_parts(&head, &[]).err().map(|err| err.why), error);
+            let head = head.try_as_slice()?;
+            assert_eq!(open(head).err().map(|err| err.why), error);
+            assert_eq!(open_parts(head, &[]).err().map(|err| err.why), error);
         }
+        Ok(())
     }
 
     #[test]
-    fn whole_and_split_records_reject_every_torn_prefix_and_extra_bytes() {
+    fn whole_and_split_records_reject_every_torn_prefix_and_extra_bytes() -> Result<(), EncodeError> {
         let heap = blaze_own::testing::heap();
         let zero = ContentId([0; 32]);
         let payload = b"payload";
         let bytes = write_plain(Name::units(), zero, zero, &[], payload, heap.alloc());
+        let bytes = bytes.try_as_slice()?;
         let (head, body) = bytes.split_at(bytes.len() - payload.len());
         for cut in 0..bytes.len() {
             assert!(open(&bytes[..cut]).is_err());
@@ -794,10 +809,10 @@ mod head_tests {
                 assert!(open_parts(head, &body[..cut - head.len()]).is_err());
             }
         }
-        let mut extended = alloc::vec::Vec::from(bytes.as_slice());
+        let mut extended = alloc::vec::Vec::from(bytes);
         extended.push(0);
         assert!(matches!(open(&extended), Err(err) if err.why == WireWhy::Trailing));
-        assert!(matches!(open_parts(&bytes, body), Err(err) if err.why == WireWhy::Trailing));
+        assert!(matches!(open_parts(bytes, body), Err(err) if err.why == WireWhy::Trailing));
         extended[0] ^= 1;
         assert!(matches!(open(&extended), Err(err) if err.why == WireWhy::Magic));
 
@@ -810,27 +825,29 @@ mod head_tests {
         assert!(matches!(open_parts(&corrupt, body), Err(err) if err.why == WireWhy::Kind(0)));
         corrupt[MAGIC.len()] = 0;
         assert!(matches!(open_parts(&corrupt, body), Err(err) if err.why == WireWhy::Tag(0)));
+        Ok(())
     }
 
     #[test]
-    fn shape_retains_read_names_and_cell_keys() {
+    fn shape_retains_read_names_and_cell_keys() -> Result<(), EncodeError> {
         let alloc = blaze_own::testing::heap().alloc();
         let name = Name::units();
         let reads = [(name, ContentId([3; 32]))];
         let cell = Cell([5; CELL_BYTES]);
         let cells = [CellRead::new(name, cell, crate::cells::Seen::Absent)];
         let bytes = with alloc = alloc { write_shape(name, &reads, &cells) };
-        let Stored::Shape(shape) = crate::ok(open(bytes.as_slice())) else { panic!("expected shape") };
+        let Stored::Shape(shape) = crate::ok(open(bytes.try_as_slice()?)) else { panic!("expected shape") };
         assert_eq!(shape.name, name);
         assert!(shape.names().eq([name]));
         assert!(shape.cells().eq([(name, cell)]));
+        Ok(())
     }
 
     /// [`write_plain_head`] and the payload are [`write_plain`]'s bytes, for payloads of each
     /// length around the alignment; [`open_parts`] over the two reads what [`open`] reads of the
     /// whole. CONTROL: a payload of another length than the head says is refused.
     #[test]
-    fn a_plain_record_is_its_head_then_its_payload() {
+    fn a_plain_record_is_its_head_then_its_payload() -> Result<(), EncodeError> {
         let heap = blaze_own::testing::heap();
         let reads = [(Name::units(), ContentId([3; 32]))];
         let bytes: [u8; 101] = core::array::from_fn(|at| crate::ok(u8::try_from(at)));
@@ -838,11 +855,14 @@ mod head_tests {
             let payload = &bytes[..len];
             let whole = write_plain(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, payload, heap.alloc());
             let head = write_plain_head(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, len, heap.alloc());
-            assert_eq!(whole.split_at(head.len()), (head.as_slice(), payload), "a payload of {len} bytes: head then payload is the record");
-            let (Ok(Stored::Whole(a)), Ok(Stored::Whole(b))) = (open(&whole), open_parts(&head, payload)) else { panic!("both open as whole records ({len} bytes)") };
+            let whole = whole.try_as_slice()?;
+            let head = head.try_as_slice()?;
+            assert_eq!(whole.split_at(head.len()), (head, payload), "a payload of {len} bytes: head then payload is the record");
+            let (Ok(Stored::Whole(a)), Ok(Stored::Whole(b))) = (open(whole), open_parts(head, payload)) else { panic!("both open as whole records ({len} bytes)") };
             assert_eq!((a.name, a.out, a.payload), (b.name, b.out, b.payload), "{len} bytes");
             assert!(a.reads().eq(b.reads()));
-            assert!(open_parts(&head, &bytes[..=len]).is_err(), "control: a payload one byte longer than the head says is refused");
+            assert!(open_parts(head, &bytes[..=len]).is_err(), "control: a payload one byte longer than the head says is refused");
         }
+        Ok(())
     }
 }

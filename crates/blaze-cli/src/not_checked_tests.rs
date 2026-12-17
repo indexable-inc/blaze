@@ -1,10 +1,12 @@
 //! The not-checked lines without a names step: causes by the drive's name, tasks counted.
 
+use blaze_drive::not_run::NotRunError;
 use blaze_drive::{Kind, Name, TaskFailure, Why};
 use blaze_ids::ContentId;
 
 use super::lines;
 use crate::work::Failures;
+use crate::CliError;
 
 fn said(failures: &[TaskFailure], failed: &Failures<'_>) -> std::vec::Vec<std::string::String> {
     let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a test frame");
@@ -15,6 +17,32 @@ fn said(failures: &[TaskFailure], failed: &Failures<'_>) -> std::vec::Vec<std::s
     })
     .expect("lines");
     out
+}
+
+#[test]
+fn grouping_refusal_is_distinct_from_a_wait_cycle() {
+    let task = Name::new(Kind::CrateScope, ContentId([1; 32]));
+    let failures = [TaskFailure { name: task, why: Why::Waited { on: task } }];
+    let failed = Failures::new_in(blaze_own::testing::heap().alloc());
+    let diagnose = |bytes| {
+        let Ok(frame) = bstd::mem::Frame::with_reserve(bytes, bstd::mem::Tag::Other) else {
+            panic!("cannot reserve a test frame");
+        };
+        let Err(error) = lines(&failures, &failed, None, &frame, &mut |_| panic!("unexpected line")) else {
+            panic!("a wait cycle has no root cause");
+        };
+        error
+    };
+    let cycle = diagnose(1 << 16);
+    assert!(matches!(&cycle, CliError::NotRun(NotRunError::Cycle { at }) if *at == task));
+    assert!(format!("{cycle}").contains(&format!("ring through {task}")));
+
+    // The first fallible edge insertion exceeds the bound before the walk can see the cycle.
+    let refused = diagnose(0);
+    assert!(matches!(&refused, CliError::NotRun(NotRunError::Alloc(blaze_own::AllocFailure::Refused { .. }))));
+    let message = format!("{refused}");
+    assert!(message.contains("grouping waited tasks: the allocator refused"));
+    assert!(!message.contains("ring through"));
 }
 
 /// The summary line counts every item not checked: those behind failures beside those for the

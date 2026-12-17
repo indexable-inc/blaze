@@ -389,9 +389,22 @@ pub(crate) fn pack_file_items_head<'a>(
     surface: ContentId,
     file_items_len: usize,
     head_alloc: Alloc<'a>,
-) -> impl core::ops::Deref<Target = [u8]> + 'a {
+) -> blaze_drive::record::Encoded<'a> {
     let name = Name::new(blaze_drive::Kind::FileItems, key.0);
     blaze_drive::record::write_plain_head(name, text_digest, surface, &[], file_items_len, head_alloc)
+}
+
+/// The scope loader accepts a file number and a static finding for local failures.
+pub(crate) fn pack_head_refusal(file: u32, error: blaze_drive::record::EncodeError) -> ItemsRecordError {
+    use blaze_drive::record::EncodeError;
+    let what = match error {
+        EncodeError::Count(_) => "pack FileItems record length exceeds u32",
+        EncodeError::Size => "pack FileItems record size overflow",
+        EncodeError::Alignment => "pack FileItems record alignment cannot be zero",
+        EncodeError::Alloc(blaze_own::AllocFailure::CapacityOverflow { .. }) => "pack FileItems header exceeds allocation capacity",
+        EncodeError::Alloc(blaze_own::AllocFailure::Refused { .. }) => "could not allocate pack FileItems header",
+    };
+    ItemsRecordError::FileItemsUnavailable { file, what, why: OpenRefusal::Found }
 }
 
 /// One FileItemsRoot schema and one immutable slice for this cell's entire life.
@@ -1066,7 +1079,8 @@ impl SharedPackOutlines {
                 return stale(surface, &encoded).map(SlotBuild::Uncached);
             }
             let head = pack_file_items_head(key, digest, surface, encoded.len(), alloc);
-            let owned = OwnedPackRecord::from_record(file, &head, &encoded, self.heap.shared())?;
+            let head = head.try_as_slice().map_err(|error| pack_head_refusal(file, error))?;
+            let owned = OwnedPackRecord::from_record(file, head, &encoded, self.heap.shared())?;
             owned.file_items(file)?;
             let record = blaze_own::Arc::new_in(owned, self.heap.shared());
             Ok(self.publish(owner, CachedPackFileItems::Owned {
@@ -3108,8 +3122,9 @@ pub(crate) mod tests {
         for (key, payload) in keys.iter().zip(payloads.iter()) {
             let name = scope_name(*key);
             let head = blaze_drive::record::write_plain_head(name, ContentId::of("blaze-cli engine records test", b"source"), ContentId::of("blaze-cli engine records test", b"out"), &[], payload.len(), g);
+            let Ok(head) = head.try_as_slice() else { panic!("encode record head") };
             let mut whole = std::vec::Vec::new();
-            whole.extend_from_slice(&head);
+            whole.extend_from_slice(head);
             whole.extend_from_slice(payload);
             let laid: &'static [u8] = blaze_scope::resolve::aligned(&whole, blaze_own::testing::bump());
             let record = Aligned16::new(laid).unwrap_or_else(|e| panic!("the laid record: {e}"));
@@ -3328,9 +3343,10 @@ pub(crate) mod tests {
         let surface = outline.surface();
         let encode = |k| {
             let head = pack_file_items_head(k, digest, surface, raw.len(), alloc);
+            let Ok(head) = head.try_as_slice() else { panic!("encode record head") };
             assert_eq!(head.len() % blaze_drive::record::PAYLOAD_ALIGN, 0, "record head must be 16-aligned");
             let mut buf = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + raw.len(), shared.local());
-            buf.extend_from_slice(&head);
+            buf.extend_from_slice(head);
             buf.extend_from_slice(&raw);
             buf
         };
@@ -3357,12 +3373,13 @@ pub(crate) mod tests {
             .open(0, digest, surface).expect("repeat zero-copy open");
         assert_eq!(snapshot.pack_validations(), 1);
         let head = pack_file_items_head(k2021, digest, surface, raw.len(), alloc);
-        let owned = OwnedPackRecord::from_record(0, &head, &raw, shared).expect("pack record");
+        let Ok(head) = head.try_as_slice() else { panic!("encode record head") };
+        let Ok(owned) = OwnedPackRecord::from_record(0, head, &raw, shared) else { panic!("pack record") };
         for _ in 0..3 {
             assert_eq!(owned.file_items(0).expect("owned pack").file(), digest);
         }
         assert_eq!(owned.check.validations(), 1);
-        let truncated = OwnedPackRecord::from_record(0, &head, &raw[..blaze_format::HEADER_LEN], shared).expect("pack record");
+        let Ok(truncated) = OwnedPackRecord::from_record(0, head, &raw[..blaze_format::HEADER_LEN], shared) else { panic!("pack record") };
         assert!(matches!(truncated.file_items(0), Err(ItemsRecordError::FileItemsRead { .. })));
         assert_eq!(truncated.check.validations(), 1);
 
@@ -3426,8 +3443,9 @@ pub(crate) mod tests {
 
         let encode_with_surface = |key: Key, surface: ContentId| {
             let head = pack_file_items_head(key, digest, surface, raw.len(), alloc);
+            let Ok(head) = head.try_as_slice() else { panic!("encode record head") };
             let mut buf = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + raw.len(), shared.local());
-            buf.extend_from_slice(&head);
+            buf.extend_from_slice(head);
             buf.extend_from_slice(&raw);
             buf
         };
@@ -3674,8 +3692,9 @@ pub(crate) mod tests {
                 payload.len(),
                 g,
             );
+            let Ok(head) = head.try_as_slice() else { panic!("encode record head") };
             let mut whole = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + payload.len(), g);
-            whole.extend_from_slice(&head);
+            whole.extend_from_slice(head);
             whole.extend_from_slice(payload);
             blaze_scope::resolve::aligned(&whole, bump)
         };
@@ -3728,8 +3747,9 @@ pub(crate) mod tests {
 
         let make_record = |surface: ContentId| {
             let head = pack_file_items_head(cas_key, digest, surface, raw.len(), alloc);
+            let Ok(head) = head.try_as_slice() else { panic!("encode record head") };
             let mut buf = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + raw.len(), alloc);
-            buf.extend_from_slice(&head);
+            buf.extend_from_slice(head);
             buf.extend_from_slice(&raw);
             buf
         };
@@ -4649,8 +4669,9 @@ pub(crate) mod tests {
             let out = ContentId::of("front_load advance_snapshot test out", &krate.0.0);
             let payload = &payloads[idx][..];
             let head = blaze_drive::record::write_plain_head(name, ContentId([0; 32]), out, &[], payload.len(), alloc);
+            let Ok(head) = head.try_as_slice() else { panic!("encode record head") };
             let mut full = blaze_run::guarded::GuardedVec::with_capacity_in(head.len() + payload.len(), alloc);
-            full.extend_from_slice(&head);
+            full.extend_from_slice(head);
             full.extend_from_slice(payload);
             let key = Key(ContentId::of("front_load advance_snapshot test key", &full));
             store.put(&cx, key, &full).expect("put CrateScope record");

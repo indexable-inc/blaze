@@ -102,7 +102,8 @@ impl<'f> Builder<'f> {
             };
             if name.kind == Kind::ImplBucket {
                 // The shelf lends a whole, aligned drive record even during construction.
-                let bytes = blaze_drive::record::write_plain(name, task.planned.source, one.out, &one.reads, &one.payload, self.heap.alloc());
+                let encoded = blaze_drive::record::write_plain(name, task.planned.source, one.out, &one.reads, &one.payload, self.heap.alloc());
+                let bytes = encoded.try_as_slice().map_err(CliError::RecordEncode)?;
                 let capacity = bytes.len().checked_add(15).filter(|&n| isize::try_from(n).is_ok())
                     .ok_or(CliError::Text { what: "aligned implementation bucket exceeds the address space" })?;
                 let mut buffer = Vec::<u8, _>::with_capacity_in(capacity, frame);
@@ -111,7 +112,7 @@ impl<'f> Builder<'f> {
                     return Err(CliError::Text { what: "cannot align implementation bucket" });
                 }
                 buffer.resize(pad, 0u8);
-                buffer.extend_from_slice(&bytes);
+                buffer.extend_from_slice(bytes);
                 let live: &'f [u8] = &buffer.into_bump_slice()[pad..];
                 store.live_record(key, live)?;
                 self.buckets.insert(key, live);

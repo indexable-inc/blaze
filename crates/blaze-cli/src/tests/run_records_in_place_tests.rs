@@ -123,7 +123,8 @@ fn stored() -> std::vec::Vec<Stored> {
         let made = ContentId::of("blaze-cli run records in place test out", c.name.as_bytes());
         let head = blaze_drive::record::write_plain_head(name, source, made, &[], payload.len(), g);
         let mut whole = std::vec::Vec::new();
-        whole.extend_from_slice(&head);
+        let Ok(head) = head.try_as_slice() else { panic!("encode crate scope header") };
+        whole.extend_from_slice(head);
         whole.extend_from_slice(&payload);
         let at = Key(ContentId::of("blaze-cli run records in place test key", c.name.as_bytes()));
         out.push(Stored { key: c.key, input: Input { name, at, out: made }, whole, names: names_bytes, items: items_bytes, expansions: expansions_bytes, extras });

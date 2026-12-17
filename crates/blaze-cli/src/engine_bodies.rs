@@ -6041,7 +6041,8 @@ impl DependencyFiles {
                 return Ok(ColdDepOutline::Uncached(blaze_scope::items_record::CurrentFile { view, text, surface }));
             }
             let head = crate::front_load::pack_file_items_head(cas_key, digest, surface, raw.len(), scratch.alloc());
-            let record = crate::front_load::OwnedPackRecord::from_record(index, &head, &raw, self.heap.shared())?;
+            let head = head.try_as_slice().map_err(|error| crate::front_load::pack_head_refusal(index, error))?;
+            let record = crate::front_load::OwnedPackRecord::from_record(index, head, &raw, self.heap.shared())?;
             record.file_items(index)?;
             Ok(ColdDepOutline::Publish(CachedDepFile {
                 world_at, index, edition: ed, text_len: text.len(), text_digest: digest,
@@ -14067,8 +14068,9 @@ mod worker_frame_caps_tests {
         assert_ne!(real_surface, bogus_surface);
         let raw = real_outline.to_file_items(stale_text, stale_digest, alloc).unwrap_or_else(|e| panic!("to_file_items: {e:?}"));
         let head = crate::front_load::pack_file_items_head(stale_key, stale_digest, bogus_surface, raw.len(), alloc);
+        let Ok(head) = head.try_as_slice() else { panic!("encode pack record head") };
         let mut stale_rec = Vec::with_capacity_in(head.len() + raw.len(), alloc);
-        stale_rec.extend_from_slice(&head);
+        stale_rec.extend_from_slice(head);
         stale_rec.extend_from_slice(&raw);
         store.put(&cx, stale_key, &stale_rec).unwrap_or_else(|e| panic!("put stale pack FileItems: {e:?}"));
         let stale_snap = store.commit_for_body_reads().unwrap_or_else(|e| panic!("stale committed snapshot: {e:?}"));
@@ -14310,8 +14312,9 @@ mod worker_frame_caps_tests {
             let outline = blaze_zir::file_items::outline(f.text, ed, alloc);
             let raw = outline.to_file_items(f.text, f.digest, alloc).unwrap_or_else(|e| panic!("conflict to_file_items: {e:?}"));
             let head = crate::front_load::pack_file_items_head(f.key, f.digest, bogus_surface, raw.len(), alloc);
+            let Ok(head) = head.try_as_slice() else { panic!("encode pack record head") };
             let mut rec = Vec::with_capacity_in(head.len() + raw.len(), alloc);
-            rec.extend_from_slice(&head);
+            rec.extend_from_slice(head);
             rec.extend_from_slice(&raw);
             rec
         };

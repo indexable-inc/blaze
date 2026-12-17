@@ -2054,7 +2054,7 @@ mod tests {
     /// `BodyCheck` (`Bodies`), and `BMD1` (`Units`), while the planted legacy `(task_name, task_out)`
     /// key MUST trigger `TwoValues` on the exact same store.
     #[test]
-    fn bsd1_and_bmd1_prevent_two_values_across_target_switches_and_edits() {
+    fn bsd1_and_bmd1_prevent_two_values_across_target_switches_and_edits() -> Result<(), blaze_drive::record::EncodeError> {
         use blaze_cas::plain::Settings;
         use bstd::io::{Io, Limits, SimWorld};
         use bstd::mem::TASK_FRAME;
@@ -2141,7 +2141,7 @@ mod tests {
                 sig_payload,
             );
             ok_must(
-                store.put_parts(&cx, rec_key, &[head.as_slice(), sig_payload]),
+                store.put_parts(&cx, rec_key, &[head.try_as_slice()?, sig_payload]),
                 "put listed Signature BDR4 without TwoValues"
             );
             head_record_keys.push((rec_key, k));
@@ -2210,7 +2210,7 @@ mod tests {
                 heap.alloc(),
             );
             ok_must(
-                store.put_parts(&cx, rec_key, &[head.as_slice(), brf2.as_slice()]),
+                store.put_parts(&cx, rec_key, &[head.try_as_slice()?, brf2.as_slice()]),
                 "put BRF2 Form 5 without TwoValues"
             );
             body_rec_keys.push(rec_key);
@@ -2289,5 +2289,6 @@ mod tests {
                 "Rule-23 control: legacy (task_name, task_out) key MUST refuse TwoValues when 184 B collides with committed 40 B, got: {other:?}"
             ),
         }
+        Ok(())
     }
 }

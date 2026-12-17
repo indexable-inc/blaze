@@ -3890,7 +3890,7 @@ mod shared_command_probes_dst {
     }
 
     #[test]
-    fn pinned_standing_seeds_checked_probe_snapshot_from_leaf_or_stored_record() {
+    fn pinned_standing_seeds_checked_probe_snapshot_from_leaf_or_stored_record() -> Result<(), crate::CliError> {
         use blaze_drive::{Kind, Name, Tool};
         use blaze_engine::{Cause, Gen, Phase, Row, Stage, Tools, pages};
         use blaze_proc_macro::probe_clang::{CProbeStore, CScriptProbes, MemCProbeStore};
@@ -3925,7 +3925,7 @@ mod shared_command_probes_dst {
         let pm_subj = crate::macros::subject_of("sqlx-macros", "0.9.0");
         let pm_name = Name::new(Kind::MacroModule, pm_subj);
         let pm_src = ContentId([0x55; 32]);
-        let pm_rec_bytes = blaze_drive::record::write_plain(
+        let pm_record = blaze_drive::record::write_plain(
             pm_name,
             pm_src,
             ContentId([0x88; 32]),
@@ -3933,8 +3933,9 @@ mod shared_command_probes_dst {
             hex_a.as_str().as_bytes(),
             erased.handle(),
         );
-        let pm_rec_key = blaze_drive::key::content_key(&pm_rec_bytes);
-        crate::store::Store::put(&mut store, &cx, pm_rec_key, &pm_rec_bytes).expect("put pm rec");
+        let pm_rec_bytes = pm_record.try_as_slice().map_err(crate::CliError::RecordEncode)?;
+        let pm_rec_key = blaze_drive::key::content_key(pm_rec_bytes);
+        crate::store::Store::put(&mut store, &cx, pm_rec_key, pm_rec_bytes)?;
 
         let mut kept = pages::Kept::new_in(alloc);
         kept.answer.serial = Gen(1);
@@ -4064,6 +4065,7 @@ mod shared_command_probes_dst {
             .dep_probe_identity_hex(&cx)
             .expect("pinned start snapshot from leaf");
         assert_eq!(got_leaf, hex_b, "pinned launch must restore pointer DepProbes leaf tag");
+        Ok(())
     }
 
     #[test]
@@ -4240,7 +4242,7 @@ mod shared_command_probes_dst {
     }
 
     #[test]
-    fn pinned_standing_propagates_missing_and_malformed_macro_module_records() {
+    fn pinned_standing_propagates_missing_and_malformed_macro_module_records() -> Result<(), crate::CliError> {
         use blaze_drive::{Key, Kind, Name, Tool};
         use blaze_engine::{Cause, Gen, Phase, Row, Stage, Tools, pages};
 
@@ -4354,7 +4356,7 @@ mod shared_command_probes_dst {
         }
 
         // 3. Non-empty malformed probe payload -> MUST return Err(PinnedProbe).
-        let bad_payload_bytes = blaze_drive::record::write_plain(
+        let bad_payload_record = blaze_drive::record::write_plain(
             pm_name,
             ContentId([0x55; 32]),
             ContentId([0x88; 32]),
@@ -4362,8 +4364,9 @@ mod shared_command_probes_dst {
             b"not-64-hex-bytes",
             erased.handle(),
         );
-        let bad_payload_key = blaze_drive::key::content_key(&bad_payload_bytes);
-        crate::store::Store::put(&mut store, &cx, bad_payload_key, &bad_payload_bytes).expect("put bad payload");
+        let bad_payload_bytes = bad_payload_record.try_as_slice().map_err(crate::CliError::RecordEncode)?;
+        let bad_payload_key = blaze_drive::key::content_key(bad_payload_bytes);
+        crate::store::Store::put(&mut store, &cx, bad_payload_key, bad_payload_bytes)?;
         let (cert_bad, root_bad) = build_pinned(&mut store, pm_name, Some(bad_payload_key));
         let snap3 = store.snapshot_in(alloc).expect("snap3");
         let stored3 = crate::engine_answer::Stored::new(&root_bad, &snap3, &headers, pages::Check::Store, alloc);
@@ -4387,7 +4390,7 @@ mod shared_command_probes_dst {
         }
 
         // 4. Legitimate empty payload (probe-free MacroModule) -> Ok(None).
-        let empty_payload_bytes = blaze_drive::record::write_plain(
+        let empty_payload_record = blaze_drive::record::write_plain(
             pm_name,
             ContentId([0x55; 32]),
             ContentId([0x88; 32]),
@@ -4395,8 +4398,9 @@ mod shared_command_probes_dst {
             &[],
             erased.handle(),
         );
-        let empty_payload_key = blaze_drive::key::content_key(&empty_payload_bytes);
-        crate::store::Store::put(&mut store, &cx, empty_payload_key, &empty_payload_bytes).expect("put empty payload");
+        let empty_payload_bytes = empty_payload_record.try_as_slice().map_err(crate::CliError::RecordEncode)?;
+        let empty_payload_key = blaze_drive::key::content_key(empty_payload_bytes);
+        crate::store::Store::put(&mut store, &cx, empty_payload_key, empty_payload_bytes)?;
         let (cert_empty, root_empty) = build_pinned(&mut store, pm_name, Some(empty_payload_key));
         let snap4 = store.snapshot_in(alloc).expect("snap4");
         let stored4 = crate::engine_answer::Stored::new(&root_empty, &snap4, &headers, pages::Check::Store, alloc);
@@ -4413,6 +4417,7 @@ mod shared_command_probes_dst {
         )
         .expect("empty payload on non-probe MacroModule is valid");
         assert_eq!(res_empty, None);
+        Ok(())
     }
 
     #[test]

@@ -798,22 +798,41 @@
         "crates/blaze-cli/src/units.rs",
         "crates/blaze-cli/src/work.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H564d",
+      "severity": "P1",
+      "summary": "Check record encoding, preserve task grouping errors and close the H417 edition forwarding finding.",
+      "mechanism": "Use Encoded::try_as_slice before consuming record bytes in production and test callers outside HC12. Route failures through CliError::RecordEncode or the scope loader's file-specific diagnostic. CliError::NotRun preserves allocation failures and wait cycles.",
+      "files": [
+        "crates/blaze-cli/src/build/tests.rs",
+        "crates/blaze-cli/src/engine_answer_rows.rs",
+        "crates/blaze-cli/src/engine_bodies.rs",
+        "crates/blaze-cli/src/engine_body_plan.rs",
+        "crates/blaze-cli/src/engine_check/groups.rs",
+        "crates/blaze-cli/src/engine_check/world.rs",
+        "crates/blaze-cli/src/engine_names.rs",
+        "crates/blaze-cli/src/engine_native.rs",
+        "crates/blaze-cli/src/engine_phase_mem.rs",
+        "crates/blaze-cli/src/engine_store.rs",
+        "crates/blaze-cli/src/front_load.rs",
+        "crates/blaze-cli/src/main.rs",
+        "crates/blaze-cli/src/not_checked.rs",
+        "crates/blaze-cli/src/not_checked_tests.rs",
+        "crates/blaze-cli/src/scripts.rs",
+        "crates/blaze-cli/src/store/plain_place_tests.rs",
+        "crates/blaze-cli/src/store/sharing_tests.rs",
+        "crates/blaze-cli/src/tests/engine_answer_columns_tests.rs",
+        "crates/blaze-cli/src/tests/engine_answer_gc_tests.rs",
+        "crates/blaze-cli/src/tests/engine_answer_rows_tests.rs",
+        "crates/blaze-cli/src/tests/run_records_in_place_tests.rs",
+        "crates/blaze-cli/src/units.rs",
+        "crates/blaze-cli/src/unused_deps.rs"
+      ]
     }
   ],
   "open": [
-    {
-      "lane": "H417",
-      "severity": "P1",
-      "summary": "Forward the caller's Blaze edition at production ExpandCx hosts. The CLI defines zero implementations. Its proc callbacks receive syntax Edition only, and HostWhy cannot report the edition-specific diagnostic.",
-      "files": [
-        "crates/blaze-cli/src/names/scope.rs",
-        "crates/blaze-cli/src/job_texts.rs",
-        "crates/blaze-cli/src/native_module_compile.rs",
-        "crates/blaze-cli/src/probe_checker.rs",
-        "crates/blaze-cli/src/proc_runner.rs"
-      ],
-      "blocked_by": "blaze-scope resolve.rs Host and ParHost, refused.rs Watched. blaze-ladder front2/body_host.rs BodyHost. blaze-zir body/by_name.rs BodyCx. blaze-build-script cx.rs ScriptCx. blaze-bootstrap lower.rs TypeHost and scope.rs BodyHost. These inherit None. Ladder front2/body.rs NoHost has no caller context. blaze-proc-macro hook.rs ProcCx already delegates."
-    },
     {
       "severity": "P1",
       "summary": "Enable CompletionProtocol::CompletionV1 live in test_drive.rs (flip WRAPPED_ENTRIES and read full fd-4 frames on Linux) once guest test entries emit __blaze_test_return_v1/__blaze_test_panic_v1",
@@ -856,6 +875,7 @@
     "H526 split host services, PGO, store operations, source handling and command parsing into five libraries and removed legacy formatting macros and glob imports outside HC12. Four shims remained pending stage graph updates. Static review only.",
     "H530 retired the four H526 shims and synchronized CLI and bootstrap stage inputs. The CLI now uses eight no_std libraries for daemon framing, fault reports, compiler inputs, lint planning, LAN peers, prebuilt resolution, engine records and test reachability. Static review only.",
     "H530 deferred scripts/layouts.txt path updates for engine_listing_record, engine_member_rows, engine_members_record, graph_payload, sections, prebuilt, daemon-wire, git_replay and test-cone to a follow-up by the scripts/ owners, as in #4381 and #4389.",
-    "H544 eliminated the sole remaining repo-wide bstd::packed_flags! caller (own_process.rs, macro-free 1 B SymbolTierFlags) and the last 4 repo-wide bstd::test::text! callers (build/tests.rs); 0 non-HC12 bstd::path! callers remain (sole remaining blaze-cli caller is in HC12-excluded pkg_selector.rs). Burned 730 test unwraps across own_process.rs (366->0), build/tests.rs (306->0), and 18 targeted non-HC12 files (58->0), replaced 63 finite-enum wildcard arms (55 _ => + 8 other =>), and verified 0 prod unwraps, 0 prod numeric as casts, and 0 prod globs. HC12 files untouched; WRAPPED_ENTRIES = false unchanged; static review only."
+    "H544 eliminated the sole remaining repo-wide bstd::packed_flags! caller (own_process.rs, macro-free 1 B SymbolTierFlags) and the last 4 repo-wide bstd::test::text! callers (build/tests.rs); 0 non-HC12 bstd::path! callers remain (sole remaining blaze-cli caller is in HC12-excluded pkg_selector.rs). Burned 730 test unwraps across own_process.rs (366->0), build/tests.rs (306->0), and 18 targeted non-HC12 files (58->0), replaced 63 finite-enum wildcard arms (55 underscore patterns and 8 named catch-alls), and verified 0 prod unwraps, 0 prod numeric as casts, and 0 prod globs. HC12 files untouched; WRAPPED_ENTRIES = false unchanged; static review only.",
+    "H564d migrated every non-HC12 CLI caller to Encoded::try_as_slice and added CliError::RecordEncode and CliError::NotRun. Static review closed H417. The CLI defines no ExpandCx implementations and forwards CrateInput::implicit and NamesSource::blaze_edition. Verified blaze_edition on blaze-scope Host, ParHost and Watched, blaze-ladder BodyHost and NoHost, blaze-zir BodyCx, blaze-build-script ScriptCx, blaze-bootstrap TypeHost and BodyHost, and blaze-proc-macro ProcCx. No builds or tests ran."
   ]
 }

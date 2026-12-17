@@ -338,6 +338,10 @@ pub enum CliError {
     /// The one store under the home refused (store.rs `StoreFailure`: no `HOME`, the open, a
     /// put, the commit).
     Store(store::StoreFailure),
+    /// A drive record could not be encoded for publication.
+    RecordEncode(blaze_drive::record::EncodeError),
+    /// Grouping waited tasks to report what was not checked failed.
+    NotRun(blaze_drive::not_run::NotRunError),
     /// The running binary carries no linker id, the tool identity every key starts from.
     BuildId(bstd::host::NoBuildId),
     /// The pool could not run or join a batch's tasks (its frame not made, or a wait that
@@ -474,6 +478,8 @@ impl fmt::Display for CliError {
             CliError::RemoteCheckout(error) => write!(f, "{error}"),
             CliError::Remote(error) => write!(f, "{error}"),
             CliError::Store(failure) => write!(f, "{failure}"),
+            CliError::RecordEncode(error) => fmt::Display::fmt(error, f),
+            CliError::NotRun(error) => fmt::Display::fmt(error, f),
             CliError::BuildId(error) => write!(f, "{error}: blaze keys every record by its own code and will not run without that id"),
             CliError::Pool(error) => write!(f, "{error}"),
             CliError::EngineCheck(error) => write!(f, "check: {error}"),
@@ -2123,6 +2129,8 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::RemoteCheckout(_)
         | CliError::Remote(_)
         | CliError::Store(_)
+        | CliError::RecordEncode(_)
+        | CliError::NotRun(_)
         | CliError::BuildId(_)
         | CliError::Pool(_)
         | CliError::CpuSlots(_)
