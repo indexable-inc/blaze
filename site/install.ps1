@@ -769,6 +769,8 @@ try {
     if (-not ($ExeFiles | Where-Object { $_.Name -ieq 'blaze.exe' })) {
         Fail 'staged release is missing required binary blaze.exe.'
     }
+    # Keep installation and verbose output independent of filesystem order and culture.
+    [Array]::Sort([string[]]@($ExeFiles | ForEach-Object { $_.Name }), $ExeFiles, [StringComparer]::Ordinal)
 
     if (-not $Promoted) {
         # Stage a content-addressed immutable release directory under %BLAZE_HOME%\releases\<id>.
@@ -967,7 +969,7 @@ try {
         }
         $ProcEntries = @($env:Path -split ';' | Where-Object { $_ -ne '' })
         if (@($ProcEntries | Where-Object { $_.TrimEnd('\') -ieq $NormalizedBin }).Count -eq 0) {
-            $env:Path = "$BinDir;$env:Path"
+            $env:Path = if ($env:Path) { "$BinDir;$env:Path" } else { $BinDir }
         }
     }
 

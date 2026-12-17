@@ -31,5 +31,13 @@ blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/bl
 blaze run -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm
 ```
 
-CI (`.github/workflows/site.yaml`) runs this build on every PR and deploys `site/dist` via
-Cloudflare Workers static assets (`site/wrangler.jsonc`) on pushes to `main`.
+The generator copies `site/static/_headers` to `site/dist/_headers`. Verify the copy after building
+from the repository root.
+
+```sh
+cmp site/static/_headers site/dist/_headers
+```
+
+The [site workflow](../.github/workflows/site.yaml) builds pull requests and pushes to `main`
+that match its path filters. It also supports manual runs. Pushes and manual runs on `main`
+deploy the verified `site/dist` artifact to Cloudflare Workers using `site/wrangler.jsonc`.
