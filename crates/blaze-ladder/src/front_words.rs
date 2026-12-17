@@ -71,10 +71,10 @@ pub fn int_value(text: &str) -> Option<u128> {
 /// cannot have a sign, a type suffix or character literal syntax.
 fn unsigned_digits(text: &str) -> Option<u128> {
     let (radix, digits) = match text.get(..2) {
-        Some("0x") => (16, &text[2..]),
-        Some("0o") => (8, &text[2..]),
-        Some("0b") => (2, &text[2..]),
-        _ => (10, text),
+        Some("0x") => (16, text.get(2..)?),
+        Some("0o") => (8, text.get(2..)?),
+        Some("0b") => (2, text.get(2..)?),
+        Some(_) | None => (10, text),
     };
     if radix == 10 && !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
@@ -325,7 +325,10 @@ pub(crate) fn detail_name(d: ItemDetail) -> &'static str {
         ItemDetail::MacroDef => "a `macro` definition",
         ItemDetail::MacroCall { .. } => "a macro call in item position",
         ItemDetail::Impl => "an impl",
-        _ => "this item",
+        ItemDetail::Fn { .. } | ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Trait
+        | ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternBlock { .. }
+        | ItemDetail::Variant { .. } | ItemDetail::Field { .. } | ItemDetail::Error
+        | ItemDetail::Unhandled { .. } => "this item",
     }
 }
 

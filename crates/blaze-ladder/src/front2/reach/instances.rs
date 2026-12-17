@@ -135,13 +135,15 @@ impl Coerced {
         let alloc = Alloc::global();
         let mut pairs = guard(CapVec::new(), alloc);
         let pairs = &mut pairs.0;
-        for i in 0..kinds.len() {
-            if !matches!(kinds[i], tc::AdjustKind::Unsize) {
+        let mut previous = None;
+        for ((&expr, &ty), kind) in exprs.iter().zip(tys).zip(kinds) {
+            let prior = previous.replace((expr, ty));
+            if !matches!(kind, tc::AdjustKind::Unsize) {
                 continue;
             }
-            let source = match i > 0 && exprs[i - 1] == exprs[i] {
-                true => Some(tys[i - 1]),
-                false => c.expr_ty.get(exprs[i].0 as usize).copied(),
+            let source = match prior {
+                Some((last, source)) if last == expr => Some(source),
+                Some(_) | None => c.expr_ty.get(expr.0 as usize).copied(),
             };
             let Some(source) = source else {
                 self.open_all = true;
@@ -149,7 +151,7 @@ impl Coerced {
             };
             pairs.clear();
             with alloc = alloc {
-                pairs.push((source, tys[i]));
+                pairs.push((source, ty));
             }
             let mut steps = 0;
             while let Some((from, to)) = pairs.pop() {
@@ -187,14 +189,21 @@ impl Coerced {
                                 pairs.extend_from_iter(xs.iter().copied().zip(ys.iter().copied()));
                             }
                         }
-                        _ => {
+                        (Ok(_), Ok(_)) | (Err(_), _) | (Ok(_), Err(_)) => {
                             self.open_all = true;
                             break;
                         }
                     },
                     // No `dyn` below: a slice's unsizing (`[T; N]` to `[T]`), or a part the two
                     // sides share.
-                    _ => {}
+                    (_, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                        | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                        | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                        | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                        | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                        | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                        | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::ExTrait(..)
+                        | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_)) => {}
                 }
             }
         }
@@ -263,7 +272,7 @@ impl Instances {
         let how = match decided {
             Some(Reached::AtInstance) => AT_INSTANCE,
             Some(Reached::AtObject) => AT_OBJECT,
-            _ => return,
+            Some(Reached::Checked | Reached::NoBody | Reached::Ctor | Reached::Failed { .. }) | None => return,
         };
         match (*self.decided).get_mut(&k) {
             Some(h) => *h |= how,
@@ -289,8 +298,8 @@ impl Instances {
         let alloc = Alloc::global();
         let add = |tys: tc::PTys<'_>, shapes: &mut Set<Shape>| {
             with alloc = alloc {
-                for i in 0..tys.len() {
-                    if let Some(s) = shape_of(tys, PTy(i as u32)) {
+                for i in (0..=u32::MAX).take(tys.len()) {
+                    if let Some(s) = shape_of(tys, PTy(i)) {
                         shapes.insert(s);
                     }
                 }
@@ -307,7 +316,7 @@ impl Instances {
                 self.coerced.read(first);
             }
         }
-        for (_, c) in &census.bodies[self.bodies_read..] {
+        for (_, c) in census.bodies.iter().skip(self.bodies_read) {
             add(c.types.view(), &mut self.shapes);
             self.coerced.read(c);
         }
@@ -356,10 +365,10 @@ impl Instances {
                         shapes.extend_from_slice(met_sorted.0.as_slice());
                     } else {
                         let met = &self.shapes;
-                        let filed = (*self.by_trait).get(&m.trait_).map_or(&[][..], |v| v.as_slice());
+                        let filed: &[Shape] = (*self.by_trait).get(&m.trait_).map_or(&[], |v| v.as_slice());
                         let lowered = match (*self.at_param).get(&m.trait_) {
                             Some(AtParam::Lowered(v)) => v.as_slice(),
-                            _ => &[],
+                            Some(AtParam::Gap) | None => &[],
                         };
                         shapes.extend_from_iter(filed.iter().chain(self.unread_shapes.iter()).chain(lowered.iter()).copied().filter(|s| met.contains(s)));
                     }
@@ -444,7 +453,7 @@ impl Instances {
                         }
                     }
                 }
-                note_edges(&mut census.edges, source, &queue[mark..], &[]);
+                note_edges(&mut census.edges, source, queue.get(mark..).unwrap_or(&[]), &[]);
             }
         }
         queue.len() > before
@@ -458,7 +467,7 @@ impl Instances {
             let how = match outcome {
                 Reached::AtInstance => AT_INSTANCE,
                 Reached::AtObject => AT_OBJECT,
-                _ => continue,
+                Reached::Checked | Reached::NoBody | Reached::Ctor | Reached::Failed { .. } => continue,
             };
             if let Some(Origin::Member { container, kind: MemberKind::Fn, name }) = r.keys.origin(*k) {
                 with alloc = alloc {
@@ -515,7 +524,7 @@ impl Instances {
             for m in fns {
                 match out.last_mut() {
                     Some(last) if last.f == m.f => last.how |= m.how,
-                    _ => out.push(m),
+                    Some(_) | None => out.push(m),
                 }
             }
             out

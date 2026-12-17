@@ -60,14 +60,17 @@ pub fn member<'n, S: NamesSource<'n>>(
                 },
                 None => unread = Some(Unread::TypedReceiver),
             },
-            _ => written.extend(p.ty.map(|t| (t, false))),
+            (0, lf::SelfKind::No) | (1.., lf::SelfKind::No | lf::SelfKind::Value | lf::SelfKind::Ref(_) | lf::SelfKind::Typed) => {
+                written.extend(p.ty.map(|t| (t, false)));
+            }
         }
     }
     let mut f = FnFacts {
         receiver,
         own_non_lifetime_params: 0,
         where_self_sized: false,
-        is_async: v.head[head::FLAGS] & blaze_zir::body::machine::sig::ASYNC != 0,
+        is_async: *v.head.get(head::FLAGS).ok_or(lf::BadRow { column: "head flags", tag: 0 })?
+            & blaze_zir::body::machine::sig::ASYNC != 0,
         opaque_return: false,
         self_outside_receiver: false,
     };
@@ -181,11 +184,10 @@ pub enum Member {
 /// One `dyn` bound: its trait path and last segment (`None` for a lifetime, which the checker
 /// erases: typeck.md "Trait objects" (f)).
 pub(super) fn dyn_bound(v: &ZirBodyView<'_>, b: lf::Bound, r: Range) -> Result<Option<(PathIdx, lf::Segment)>, Why> {
-    let lf::Bound::Trait { ty, binder, mods } = b else {
-        return match b {
-            lf::Bound::Lifetime(_) => Ok(None),
-            _ => Err(Why::Unsupported("`use<..>` in a trait object type", r)),
-        };
+    let (ty, binder, mods) = match b {
+        lf::Bound::Trait { ty, binder, mods } => (ty, binder, mods),
+        lf::Bound::Lifetime(_) => return Ok(None),
+        lf::Bound::Use(_) => return Err(Why::Unsupported("`use<..>` in a trait object type", r)),
     };
     lifetimes_only(v, binder, r)?;
     if mods.maybe || mods.negative || mods.asyncness || mods.konst || mods.maybe_const {
@@ -215,7 +217,10 @@ pub(super) fn dyn_arg_types_into(v: &ZirBodyView<'_>, s: &lf::Segment, r: Range,
             lf::GenericArg::Type(t) => out(t),
             lf::GenericArg::Lifetime(_) if !s.parenthesized => {}
             lf::GenericArg::AssocType { args, ty, .. } if !s.parenthesized && args.len == 0 => out(ty),
-            _ => return Err(Why::Unsupported("this generic argument in a trait object type", r)),
+            lf::GenericArg::Lifetime(_) | lf::GenericArg::Const(_) | lf::GenericArg::AssocType { .. }
+            | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => {
+                return Err(Why::Unsupported("this generic argument in a trait object type", r));
+            }
         }
     }
     if s.parenthesized {
@@ -397,7 +402,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         inputs.push(ty);
                         at += 1;
                     }
-                    _ => return Err(Why::Program("a parenthesized argument that is no type".into(), r)),
+                    lf::GenericArg::Lifetime(_) | lf::GenericArg::Const(_) | lf::GenericArg::AssocType { .. }
+                    | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => {
+                        return Err(Why::Program("a parenthesized argument that is no type".into(), r));
+                    }
                 }
             }
             let l = intern_list(tys, &inputs)?;
@@ -428,7 +436,9 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     lf::GenericArg::AssocBound { .. } => {
                         return Err(Why::Unsupported("an associated type bound in a trait object (`dyn Tr<Assoc: Bound>`)", r));
                     }
-                    _ => return Err(Why::Unsupported("this generic argument in a trait object type", r)),
+                    lf::GenericArg::AssocType { .. } | lf::GenericArg::AssocConst { .. } => {
+                        return Err(Why::Unsupported("this generic argument in a trait object type", r));
+                    }
                 }
             }
         }
@@ -652,7 +662,8 @@ fn after_self(tys: &mut PortableTys<'_>, args: List, erased: PTy, r: Range) -> R
 pub(super) fn is_self(v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<bool, Why> {
     let lf::TypeRef::Path(p) = v.ty(t)? else { return Ok(false) };
     let segs = v.segments(v.path(p)?)?;
-    Ok(segs.len() == 1 && lf::Segment::decode(segs[0])?.kind == lf::SegKind::SelfTy)
+    let [only] = segs else { return Ok(false) };
+    Ok(lf::Segment::decode(*only)?.kind == lf::SegKind::SelfTy)
 }
 
 /// Structural equality of two `PTy`s in `tys` after replacing any `Param(SHADOW_BASE + k)`

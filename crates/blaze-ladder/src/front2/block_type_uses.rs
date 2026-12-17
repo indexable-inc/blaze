@@ -82,7 +82,7 @@ pub(super) fn glob_nearer(locals: &Locals<'_>, owner: ItemKey, scope: u32, named
     for _ in 0..MAX_STEPS {
         let (b, here) = match (locals.body(body), at) {
             (Some(b), Some(here)) => (b, here),
-            _ => match locals.head(body) {
+            (None, _) | (Some(_), None) => match locals.head(body) {
                 Some(h) => {
                     body = h.enclosing;
                     at = Some(h.scope);
@@ -162,7 +162,7 @@ pub fn through_use<'n, S: NamesSource<'n>>(
     };
     // The import's segments stand for the written first one: a resolution that stops inside
     // them names no item by the binding.
-    let lead = (row.path.len() as u32).saturating_sub(1);
+    let lead = u32::try_from(row.path.len().saturating_sub(1)).map_err(|_| Why::Unsupported(NAMED_TYPE_TARGET, r))?;
     let consumed = target.consumed.checked_sub(lead).filter(|c| *c > 0).ok_or(Why::Unsupported(NAMED_TYPE_TARGET, r))?;
     Ok(Some(Target { consumed, ..target }))
 }

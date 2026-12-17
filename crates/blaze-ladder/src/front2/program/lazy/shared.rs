@@ -181,13 +181,14 @@ macro_rules! front_counters {
 
             #[inline]
             fn row(&self, shard: usize) -> &ShardCounterRow {
-                &self.rows[shard & (SHARDS - 1)]
+                let [first, ..] = &self.rows;
+                self.rows.get(shard & (SHARDS - 1)).unwrap_or(first)
             }
 
             fn snapshot(&self) -> SharedLazyFrontStats {
                 let mut out = SharedLazyFrontStats::default();
                 for row in &self.rows {
-                    $(out.$field += row.$field.load(Ordering::Relaxed);)+
+                    $(out.$field = out.$field.saturating_add(row.$field.load(Ordering::Relaxed));)+
                 }
                 out
             }
@@ -682,7 +683,7 @@ impl SharedMemberIndex {
                 Some(first) => {
                     let same = first.container == container
                         && first.kind == kind
-                        && self.name_of(first) == name;
+                        && self.name_of(first) == Some(name);
                     if !same {
                         self.rows.insert(key, None);
                     }
@@ -699,7 +700,8 @@ impl SharedMemberIndex {
     }
 
     pub(super) fn get(&self, key: ItemKey) -> Option<Option<(LibKey, MemberKind, &str)>> {
-        self.rows.get(&key).map(|opt| opt.map(|row| (row.container, row.kind, self.name_of(row))))
+        let row = *self.rows.get(&key)?;
+        Some(row.and_then(|row| Some((row.container, row.kind, self.name_of(row)?))))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -717,15 +719,16 @@ impl SharedMemberIndex {
     }
 
     #[inline]
-    fn name_of(&self, row: SharedMemberRow) -> &str {
-        &self.names.as_str()[row.name_start..row.name_end]
+    fn name_of(&self, row: SharedMemberRow) -> Option<&str> {
+        self.names.as_str().get(row.name_start..row.name_end)
     }
 }
 
 /// Returns `true` iff checker key `key` is a body-local item (`LibKey::INNER` set in byte 8).
 #[inline]
 pub fn is_body_local(key: ItemKey) -> bool {
-    key.0.to_be_bytes()[8] & LibKey::INNER != 0
+    let [_, _, _, _, _, _, _, _, flags, ..] = key.0.to_be_bytes();
+    flags & LibKey::INNER != 0
 }
 
 #[inline]
@@ -733,21 +736,22 @@ fn shard_of_want(key: &[u8; WANT_BYTES]) -> usize {
     // Bytes 0 is tag, bytes 1..9 are crate prefix, bytes 9..33 are item hash, bytes 33..49 are
     // member key hash. Mix high-entropy hash bytes so items in the same crate spread across all
     // 64 shards uniformly.
-    (usize::from(key[0]) ^ usize::from(key[9]) ^ (usize::from(key[10]) << 1) ^ usize::from(key[33]) ^ (usize::from(key[34]) << 2))
-        & (SHARDS - 1)
+    let byte = |at: usize| usize::from(key.get(at).copied().unwrap_or(0));
+    (byte(0) ^ byte(9) ^ (byte(10) << 1) ^ byte(33) ^ (byte(34) << 2)) & (SHARDS - 1)
 }
 
 #[inline]
 fn shard_of_lib_key(key: LibKey) -> usize {
     // Bytes 0..8 are crate prefix; bytes 8..32 are item hash.
-    (usize::from(key.0.0[8]) ^ (usize::from(key.0.0[9]) << 1) ^ (usize::from(key.0.0[10]) << 2)) & (SHARDS - 1)
+    let [_, _, _, _, _, _, _, _, a, b, c, ..] = key.0.0;
+    (usize::from(a) ^ (usize::from(b) << 1) ^ (usize::from(c) << 2)) & (SHARDS - 1)
 }
 
 #[inline]
 fn shard_of_item_key(key: ItemKey) -> usize {
     // High 64 bits are crate prefix; low 64 bits are item hash.
-    let lo = key.0 as u64;
-    ((lo as usize) ^ ((lo >> 8) as usize) ^ ((lo >> 16) as usize)) & (SHARDS - 1)
+    let [a, b, c, ..] = key.0.to_le_bytes();
+    usize::from(a ^ b ^ c) & (SHARDS - 1)
 }
 
 #[inline]
@@ -763,7 +767,8 @@ fn shard_of_poly_code(key: &SharedPolyCodeKey) -> usize {
 
 #[inline]
 fn shard_of_crate_key(key: CrateItemKey) -> usize {
-    (usize::from(key.0.0[0]) ^ (usize::from(key.0.0[1]) << 1) ^ (usize::from(key.0.0[2]) << 2)) & (SHARDS - 1)
+    let [a, b, c, ..] = key.0.0;
+    (usize::from(a) ^ (usize::from(b) << 1) ^ (usize::from(c) << 2)) & (SHARDS - 1)
 }
 
 #[inline]
@@ -778,7 +783,8 @@ fn shard_of_bytes(bytes: &[u8]) -> usize {
 
 #[inline]
 fn shard_of_verified_text(key: &VerifiedTextKey) -> usize {
-    (shard_of_item_key(key.0) ^ usize::from(key.2[0]) ^ (usize::from(key.2[1]) << 1)) & (SHARDS - 1)
+    let [a, b, ..] = key.2;
+    (shard_of_item_key(key.0) ^ usize::from(a) ^ (usize::from(b) << 1)) & (SHARDS - 1)
 }
 
 #[inline]
@@ -912,7 +918,7 @@ impl SharedKeyOrigin {
             Self::Item(lib) => *lib,
             Self::Member { container, .. } => *container,
         };
-        lib.0.0[8] & LibKey::INNER != 0
+        lib.is_inner()
     }
 
     /// Verifies that `key` is the exact checker [`ItemKey`] derived from this origin.
@@ -1121,7 +1127,8 @@ impl SharedLazyFront {
 
     /// Records a verified reuse; `saved_item` distinguishes a new instance from a repeat.
     pub fn record_poly_dedup_hit(&self, saved_item: bool) {
-        let row = self.counters.row(current_thread_id() as usize);
+        let [low, ..] = current_thread_id().to_le_bytes();
+        let row = self.counters.row(usize::from(low));
         row.poly_dedup_hits.fetch_add(1, Ordering::Relaxed);
         if saved_item {
             row.poly_dedup_saved_items.fetch_add(1, Ordering::Relaxed);

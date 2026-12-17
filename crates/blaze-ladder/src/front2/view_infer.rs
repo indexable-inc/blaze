@@ -27,54 +27,44 @@ const MAX_INFER_METHODS: usize = 32;
 /// Fast syntactic check that an item's text has private visibility (no leading `pub` after
 /// attributes, comments, and whitespace).
 fn is_private_item_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Skip ASCII whitespace.
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        // Skip line comments (`//...`).
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Skip block comments (`/* ... */`, nested).
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1u32;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte.is_ascii_whitespace() {
+            rest = tail;
+        } else if let Some(comment) = rest.strip_prefix(b"//") {
+            rest = comment.splitn(2, |&b| b == b'\n').nth(1).unwrap_or(&[]);
+        } else if let Some(comment) = rest.strip_prefix(b"/*") {
+            rest = comment;
+            let mut depth = 1usize;
+            while depth > 0 {
+                if let Some(after) = rest.strip_prefix(b"/*") {
                     depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    rest = after;
+                } else if let Some(after) = rest.strip_prefix(b"*/") {
                     depth -= 1;
-                    i += 2;
+                    rest = after;
+                } else if let Some((_, after)) = rest.split_first() {
+                    rest = after;
                 } else {
-                    i += 1;
+                    return true;
                 }
             }
-            continue;
-        }
-        // Skip outer attributes (`#[...]`).
-        if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'[' {
-            i += 2;
-            let mut depth = 1u32;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
+        } else if let Some(attribute) = rest.strip_prefix(b"#[") {
+            rest = attribute;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let Some((&b, after)) = rest.split_first() else { return true };
+                match b {
                     b'[' => depth += 1,
                     b']' => depth -= 1,
                     _ => {}
                 }
-                i += 1;
+                rest = after;
             }
-            continue;
+        } else {
+            break;
         }
-        break;
     }
-    let rest = &bytes[i..];
     if rest.starts_with(b"pub") {
         let next = rest.get(3).copied();
         if next.map_or(true, |b| b.is_ascii_whitespace() || b == b'(') {
@@ -183,8 +173,8 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let mut summaries = guard(Vec::<NodeSummary<'_>>::new(), alloc);
 
     let mut cursor = 0usize;
-    while cursor < work.0.len() && summaries.0.len() < MAX_INFER_METHODS {
-        let (method_key, struct_adt, mutbl) = work.0[cursor];
+    while summaries.0.len() < MAX_INFER_METHODS {
+        let Some(&(method_key, struct_adt, mutbl)) = work.0.get(cursor) else { break };
         cursor += 1;
         if summaries.0.iter().any(|s| s.key == method_key) {
             continue;
@@ -296,16 +286,17 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
 
     for _round in 0..=n.saturating_mul(2).max(1) {
         let mut changed = false;
-        for i in 0..n {
-            if views[i].is_whole() {
+        for (i, summary) in summaries.iter().enumerate() {
+            let Some(&current) = views.get(i) else { break };
+            if current.is_whole() {
                 continue;
             }
-            let mut next = views[i];
-            for &(callee_k, param_idx) in summaries[i].callee_uses.iter() {
+            let mut next = current;
+            for &(callee_k, param_idx) in summary.callee_uses.iter() {
                 // Case A: another inferred private helper in this SCC/worklist (param 0).
                 if param_idx == 0 {
-                    if let Some(j) = summaries.iter().position(|s| s.key == callee_k) {
-                        next = next.union(&views[j]);
+                    if let Some((_, callee_view)) = summaries.iter().zip(views.iter()).find(|(s, _)| s.key == callee_k) {
+                        next = next.union(callee_view);
                         continue;
                     }
                 }
@@ -317,15 +308,16 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
                     }
                 }
                 // Case C: unknown / public / un-viewed callee -> conservatively whole receiver.
-                let whole = if summaries[i].mutbl == Mutbl::Mut {
+                let whole = if summary.mutbl == Mutbl::Mut {
                     FieldView::WHOLE_MUT
                 } else {
                     FieldView::WHOLE_SHARED
                 };
                 next = next.union(&whole);
             }
-            if next != views[i] {
-                views[i] = next;
+            if next != current {
+                let Some(slot) = views.get_mut(i) else { break };
+                *slot = next;
                 changed = true;
             }
         }
@@ -335,9 +327,8 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     }
 
     // 4. Emit inferred non-whole views for all requested root callees.
-    for &(root_k, _, _) in &work.0[..root_count] {
-        if let Some(i) = summaries.iter().position(|s| s.key == root_k) {
-            let v = views[i];
+    for &(root_k, _, _) in work.0.iter().take(root_count) {
+        if let Some((_, &v)) = summaries.iter().zip(views.iter()).find(|(s, _)| s.key == root_k) {
             if !v.is_whole() {
                 with alloc = out.get().1 { out.push((root_k.0, 0, v)) };
             }

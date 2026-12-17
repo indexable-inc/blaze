@@ -388,7 +388,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
 
     /// The text reads for this body task. The engine places these on the defining files.
     pub fn take_const_texts(&mut self) -> Result<Covariant<'static, Vec<super::tables::recorder::TableRead>>, super::tables::recorder::ReadsFull> {
-        let reads = self.store.maps.const_text_reads.take().expect("the body task enabled constant definition reads");
+        // Without a recorder no reads can be certified. Report zero capacity to refuse the task.
+        let reads = self.store.maps.const_text_reads.take()
+            .ok_or(super::tables::recorder::ReadsFull { most: 0 })?;
         reads.distinct().map(|(keys, _)| keys)
     }
 
@@ -2194,9 +2196,9 @@ fn unseen_no_body_summary(row: blaze_effects::EffectSet) -> blaze_effects::Summa
         cause: blaze_effects::Cause::Unseen(blaze_effects::Unseen::NoBody),
     };
     let mut witness = [None; blaze_effects::EFFECT_BITS];
-    for (i, (_, one)) in blaze_effects::EffectSet::WORDS.iter().enumerate() {
+    for (slot, (_, one)) in witness.iter_mut().zip(blaze_effects::EffectSet::WORDS.iter()) {
         if row.contains(*one) {
-            witness[i] = Some(wit);
+            *slot = Some(wit);
         }
     }
     blaze_effects::Summary {
@@ -2268,16 +2270,17 @@ impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
 fn parse_effect_float<'a>(text: &str, ty: blaze_typeck::PTy, tys: blaze_typeck::PTys<'_>, alloc: Alloc<'a>) -> Option<u128> {
     let raw = text.trim();
     let stripped = raw.strip_suffix("f32").or_else(|| raw.strip_suffix("f64")).unwrap_or(raw);
-    let mut clean = guard(with alloc = alloc { String::with_capacity(stripped.len()) }, alloc);
+    let mut clean = guard(with alloc = alloc { String::with_capacity(stripped.len().min(128)) }, alloc);
     for c in stripped.chars() {
         if c != '_' {
             with alloc = alloc { clean.0.push(c); }
         }
     }
-    match tys.get(ty).copied()? {
-        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F32) => clean.0.parse::<f32>().ok().map(|v| u128::from(v.to_bits())),
-        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F64) => clean.0.parse::<f64>().ok().map(|v| u128::from(v.to_bits())),
-        _ => None,
+    let PNode::Float(float) = tys.get(ty).copied()? else { return None };
+    match float {
+        blaze_typeck::FloatTy::F32 => clean.0.parse::<f32>().ok().map(|v| u128::from(v.to_bits())),
+        blaze_typeck::FloatTy::F64 => clean.0.parse::<f64>().ok().map(|v| u128::from(v.to_bits())),
+        blaze_typeck::FloatTy::F16 | blaze_typeck::FloatTy::F128 => None,
     }
 }
 
@@ -2329,7 +2332,7 @@ struct EffectLowerFacts<'a, 'r, 'n, S> {
 
 fn literal<K: Ord, V: Copy>(rows: &[(K, V)], key: K) -> Option<V> {
     let index = rows.binary_search_by(|row| row.0.cmp(&key)).ok()?;
-    Some(rows[index].1)
+    Some(rows.get(index)?.1)
 }
 
 impl<'n, S: NamesSource<'n>> blaze_build::layout::LayoutFacts for EffectLowerFacts<'_, '_, 'n, S> {
@@ -2454,19 +2457,19 @@ impl<'n, S: NamesSource<'n>> blaze_build::Adts for EffectLowerFacts<'_, '_, 'n, 
     fn str_pat(&self, _: Ck, pat: PatId) -> Option<&[u8]> { literal(self.string_pats, pat) }
 
     fn deref_fn(&self, mutbl: blaze_typeck::Mutbl) -> Option<Ck> {
-        self.deref[usize::from(mutbl == blaze_typeck::Mutbl::Mut)]
+        *self.deref.get(usize::from(mutbl == blaze_typeck::Mutbl::Mut))?
     }
 
     fn index_fn(&self, mutbl: blaze_typeck::Mutbl) -> Option<Ck> {
-        self.index[usize::from(mutbl == blaze_typeck::Mutbl::Mut)]
+        *self.index.get(usize::from(mutbl == blaze_typeck::Mutbl::Mut))?
     }
 
     fn fn_trait_method(&self, which: blaze_build::FnTrait) -> Option<Ck> {
-        self.fn_traits[match which {
+        *self.fn_traits.get(match which {
             blaze_build::FnTrait::Fn => 0,
             blaze_build::FnTrait::FnMut => 1,
             blaze_build::FnTrait::FnOnce => 2,
-        }]
+        })?
     }
 
     fn drop_impl(&self, ty: PTy, ground: &mut blaze_typeck::PortableTys<'_>) -> Result<Option<Ck>, blaze_build::BuildError> {
@@ -2550,7 +2553,9 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     let mut owned_strs = Covariant::new(Vec::new(), alloc);
     for (e, x) in t.exprs.iter().enumerate() {
         let blaze_typeck::Expr::Lit(lit) = x else { continue };
-        let id = t.source_expr(ExprId(e as u32));
+        let id = t.source_expr(ExprId(u32::try_from(e).map_err(|_| blaze_build::BuildError::Malformed {
+            what: "an effect AIR expression index",
+        })?));
         let Some(text) = lview.expr_range(id).ok().and_then(|rg| lview.text_at(rg).ok()) else { continue };
         match lit {
             blaze_typeck::Lit::Int(_) => {
@@ -2582,7 +2587,9 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     let mut owned_str_pats = Covariant::new(Vec::new(), alloc);
     for (p, x) in t.pats.iter().enumerate() {
         let (blaze_typeck::Pat::Lit(lit) | blaze_typeck::Pat::NegLit(lit)) = x else { continue };
-        let id = t.source_pat(PatId(p as u32));
+        let id = t.source_pat(PatId(u32::try_from(p).map_err(|_| blaze_build::BuildError::Malformed {
+            what: "an effect AIR pattern index",
+        })?));
         let Some(text) = lview.pat_range(id).ok().and_then(|rg| lview.text_at(rg).ok()) else { continue };
         match lit {
             blaze_typeck::Lit::Int(_) | blaze_typeck::Lit::Char => {
@@ -2662,7 +2669,8 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             Some(expr) => {
                 let position = done.closures.column::<0>().iter().position(|&id| id == expr)
                     .ok_or(blaze_build::BuildError::Malformed { what: "the effect AIR closure ordinal" })?;
-                let (which, _, _) = closures[position];
+                let &(which, _, _) = closures.as_slice().get(position)
+                    .ok_or(blaze_build::BuildError::Malformed { what: "the effect AIR closure facts" })?;
                 blaze_build::lower_closure_to_air(&view, done, expr, which, &mut subst, &facts, output)
             }
         }?;
@@ -2682,9 +2690,15 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         let mut drops = Covariant::new(Vec::new(), output);
         for row in view.statements {
             if let StmtKind::DropWith { place, ctx, .. } = row.kind {
-                let place = view.places[place.index()].ty;
-                let context = view.locals[ctx.index()].ty;
-                let args = ground.intern_list(&[air.ground_types[place.index()], air.ground_types[context.index()]])
+                let place = view.places.get(place.index())
+                    .ok_or(blaze_build::BuildError::Malformed { what: "effect AIR drop place" })?.ty;
+                let context = view.locals.get(ctx.index())
+                    .ok_or(blaze_build::BuildError::Malformed { what: "effect AIR drop context" })?.ty;
+                let place_ty = air.ground_types.get(place.index())
+                    .ok_or(blaze_build::BuildError::Malformed { what: "effect AIR drop place type" })?;
+                let context_ty = air.ground_types.get(context.index())
+                    .ok_or(blaze_build::BuildError::Malformed { what: "effect AIR drop context type" })?;
+                let args = ground.intern_list(&[*place_ty, *context_ty])
                     .map_err(|_| blaze_build::BuildError::Malformed { what: "effect AIR contextual drop arguments" })?;
                 with alloc = output { drops.push(((place, context), args)); }
             }
@@ -2789,7 +2803,10 @@ fn store_ty_depth(tys: blaze_typeck::PTys<'_>, ty: blaze_typeck::PTy, depth: usi
         | PNode::Alias { args: l, .. }
         | PNode::Opaque(_, l)
         | PNode::Dynamic(l) => max_list(l),
-        _ => depth,
+        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+        | PNode::Str | PNode::Never | PNode::Future(..) | PNode::Param(_) | PNode::Infer
+        | PNode::Error | PNode::ConstParam(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+        | PNode::ExAuto(_) | PNode::Foreign(_) => depth,
     }
 }
 
@@ -2816,7 +2833,10 @@ fn store_ty_shape(tys: blaze_typeck::PTys<'_>, mut ty: blaze_typeck::PTy) -> Opt
             PNode::Closure { .. } => return Some(Shape::Closure),
             PNode::Opaque(k, _) => return Some(Shape::Opaque(k)),
             PNode::Foreign(k) => return Some(Shape::Foreign(k)),
-            _ => return None,
+            PNode::Record(..) | PNode::Union(_) | PNode::FnPtr(..) | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. } | PNode::Infer
+            | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) => return None,
         }
     }
     None
@@ -2893,9 +2913,9 @@ fn is_pure_try_or_from_residual<'n, S: NamesSource<'n>>(
                 };
                 self_args.get(1).is_some() && self_args.get(1) == res_args.get(1)
             }
-            _ => false,
+            Some(_) | None => false,
         },
-        _ => false,
+        (Some(_), _) | (None, _) => false,
     }
 }
 
@@ -2903,10 +2923,13 @@ fn effect_trait_member<'a, 'n, S: NamesSource<'n>>(
     r: &'a Records<'_, 'n, S>,
     callee: Ck,
 ) -> Option<(Ck, &'a str)> {
-    match r.keys.origin(callee) {
-        Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, name })
-            if super::heads::is_trait_container(r.names, r.keys, r.store, *container) => Some((*container, name)),
-        _ => None,
+    let super::keys::Origin::Member { container, kind: MemberKind::Fn, name } = r.keys.origin(callee)? else {
+        return None;
+    };
+    if super::heads::is_trait_container(r.names, r.keys, r.store, *container) {
+        Some((*container, name))
+    } else {
+        None
     }
 }
 
@@ -3410,7 +3433,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             effect_scratch_error(diagnostics, err, alloc);
                             return;
                         }
-                        _ => {
+                        None => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
                                 text: Covariant::new(String::from_str("effect check closure body unavailable or failed verification"), alloc),

@@ -84,7 +84,7 @@ fn attr_leaf(path: &str) -> &str {
     let trimmed = path.trim();
     match trimmed.split_once("::") {
         Some((tool, rest)) if tool.trim() == "blaze" => rest.trim(),
-        _ => trimmed,
+        Some(_) | None => trimmed,
     }
 }
 

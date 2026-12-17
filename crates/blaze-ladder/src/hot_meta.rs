@@ -1,7 +1,7 @@
 //! Hot-reload compiled-body metadata (`CompiledHotMeta`) pairing each compiled function's stable
 //! [`Symbol`] with its deterministic [`FnSigHash`], checked body digest, and code length.
 //!
-//! Persisted alongside compiled entries in a fixed 84-byte little-endian binary frame
+//! Persisted alongside compiled entries in a fixed 92-byte little-endian binary frame
 //! (`MAGIC = *b"bzhot01\0"`) so the incremental builder and slot launcher can compare
 //! `old.sig_hash == new.sig_hash` in `O(1)` without re-parsing LIR or machine code.
 
@@ -139,24 +139,18 @@ impl CompiledHotMeta {
 
     /// Decodes a canonical [`CompiledHotMeta`] from `bytes`, refusing bad magic or length loudly.
     pub fn decode(bytes: &[u8]) -> Result<Self, HotMetaDecodeError> {
+        let bad_length = HotMetaDecodeError::BadLength { got: bytes.len(), expected: HOT_META_ENCODED_LEN };
         if bytes.len() != HOT_META_ENCODED_LEN {
-            return Err(HotMetaDecodeError::BadLength {
-                got: bytes.len(),
-                expected: HOT_META_ENCODED_LEN,
-            });
+            return Err(bad_length);
         }
-        let mut magic = [0u8; 8];
-        magic.copy_from_slice(&bytes[0..8]);
+        let (&magic, rest) = bytes.split_first_chunk::<8>().ok_or(bad_length)?;
         if magic != HOT_META_MAGIC {
             return Err(HotMetaDecodeError::BadMagic(magic));
         }
-        let mut sym = [0u8; 32];
-        sym.copy_from_slice(&bytes[8..40]);
-        let mut sig = [0u8; 16];
-        sig.copy_from_slice(&bytes[40..56]);
-        let mut body = [0u8; 32];
-        body.copy_from_slice(&bytes[56..88]);
-        let code_len = u32::from_le_bytes([bytes[88], bytes[89], bytes[90], bytes[91]]);
+        let (&sym, rest) = rest.split_first_chunk::<32>().ok_or(bad_length)?;
+        let (&sig, rest) = rest.split_first_chunk::<16>().ok_or(bad_length)?;
+        let (&body, rest) = rest.split_first_chunk::<32>().ok_or(bad_length)?;
+        let code_len = u32::from_le_bytes(rest.try_into().map_err(|_| bad_length)?);
         Ok(Self {
             symbol: Symbol(sym),
             sig_hash: FnSigHash::from_le_bytes(sig),

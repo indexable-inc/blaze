@@ -72,10 +72,8 @@ pub(crate) fn language_clone<P: FrontEnd>(program: &P, called: Instance, ground:
 /// The single argument of `called` (a `Clone` method's `Self`), `Ok(None)` when it has another
 /// count; `Err` when its list is not in the ground table.
 fn only_arg(called: Instance, ground: &PortableTys<'_>) -> Result<Option<PTy>, BuildError> {
-    Ok(match ground.view().list(called.args).map_err(past_ground)? {
-        &[me] => Some(me),
-        _ => None,
-    })
+    let &[me] = ground.view().list(called.args).map_err(past_ground)? else { return Ok(None) };
+    Ok(Some(me))
 }
 
 /// Builtin `Clone::clone` for types that can never have a user-written `impl Clone` (checked
@@ -235,14 +233,13 @@ pub(crate) fn language_from<P: FrontEnd>(program: &P, called: Instance, ground: 
     }
     let PNode::Union(dst_l) = view.node(dst).map_err(past_ground)? else { return Ok(None) };
     let dst_members = view.list(dst_l).map_err(past_ground)?;
-    let ok = match view.node(src).map_err(past_ground)? {
-        PNode::Union(src_l) => {
-            let src_members = view.list(src_l).map_err(past_ground)?;
-            !src_members.is_empty()
-                && src_members.len() < dst_members.len()
-                && src_members.iter().all(|sm| dst_members.iter().any(|dm| dm == sm))
-        }
-        _ => dst_members.iter().any(|&dm| dm == src),
+    let ok = if let PNode::Union(src_l) = view.node(src).map_err(past_ground)? {
+        let src_members = view.list(src_l).map_err(past_ground)?;
+        !src_members.is_empty()
+            && src_members.len() < dst_members.len()
+            && src_members.iter().all(|sm| dst_members.iter().any(|dm| dm == sm))
+    } else {
+        dst_members.contains(&src)
     };
     Ok(ok.then_some(LanguageFrom { from }))
 }

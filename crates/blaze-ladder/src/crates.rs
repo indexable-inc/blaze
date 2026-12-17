@@ -172,7 +172,16 @@ impl Toolchain {
     /// core, alloc and std for `triple` (e.g., `"aarch64-apple-darwin"`).
     pub fn open_target(shelf: &mut DirShelf, id: ToolchainId, triple: &str) -> Result<Toolchain, CratesError> {
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(CratesError::Toolchain)?;
-        let view = ToolchainView::open(manifest.as_ref(), id).expect("open_manifest checked it");
+        let at_shelf = shelf.at();
+        let refused = |why| CratesError::Toolchain(ToolchainError {
+            toolchain: id,
+            what: blaze_toolchain::shelf::What::Manifest,
+            digest: id.0,
+            shelf: at_shelf,
+            why: blaze_toolchain::shelf::Why::Record(why),
+        });
+        let bad_unit = || refused(blaze_toolchain::record::RecordRefused::Form { why: "unit index outside target" });
+        let view = ToolchainView::open(manifest.as_ref(), id).map_err(refused)?;
         let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or(CratesError::NoTarget)?;
         let all: Vec<_> = view.units(triple).ok_or(CratesError::NoTarget)?.collect();
         // The closure of bstd, core, alloc, Rust's std and proc_macro over dependencies, by a work
@@ -186,14 +195,16 @@ impl Toolchain {
             sys.proc_macro.0 as usize,
         ];
         while let Some(u) = todo.pop() {
-            if keep[u] {
+            let seen = keep.get_mut(u).ok_or_else(bad_unit)?;
+            if *seen {
                 continue;
             }
-            keep[u] = true;
+            *seen = true;
             // A proc macro is a crate of the graph (its macros are what its dependents' paths
             // name), but what it is built from is the host's: not followed.
-            if all[u].kind != UnitKind::ProcMacro {
-                todo.extend(all[u].deps().map(|(_, d)| d as usize));
+            let row = all.get(u).ok_or_else(bad_unit)?;
+            if row.kind != UnitKind::ProcMacro {
+                todo.extend(row.deps().map(|(_, d)| d as usize));
             }
         }
         let mut cfg: Vec<(String, Option<String>)> = view
@@ -205,9 +216,9 @@ impl Toolchain {
         cfg.dedup();
         let mut at = vec![usize::MAX; all.len()];
         let mut units = Vec::new();
-        for (u, row) in all.iter().enumerate() {
+        for (u, ((row, keep_unit), slot)) in all.iter().zip(keep).zip(&mut at).enumerate() {
             let proc_macro = row.kind == UnitKind::ProcMacro;
-            if !keep[u] || !(proc_macro || (row.kind == UnitKind::Lib && !row.for_host)) {
+            if !keep_unit || !(proc_macro || (row.kind == UnitKind::Lib && !row.for_host)) {
                 continue;
             }
             let krate = view.krate(row.krate);
@@ -220,7 +231,7 @@ impl Toolchain {
             } else {
                 format!("{base}{}/{}", krate.dir, row.root)
             };
-            at[u] = units.len();
+            *slot = units.len();
             units.push(Unit {
                 name: krate.lib.into(),
                 edition,
@@ -239,9 +250,9 @@ impl Toolchain {
         // unit, a proc macro) is refused by name, never an index past the kept ones.
         for unit in &mut units {
             for dep in &mut unit.deps {
-                let kept = at[dep.1];
+                let kept = *at.get(dep.1).ok_or_else(bad_unit)?;
                 if kept == usize::MAX {
-                    let row = &all[dep.1];
+                    let row = all.get(dep.1).ok_or_else(bad_unit)?;
                     return Err(CratesError::DependencyNotKept {
                         krate: unit.name.clone(),
                         dep: dep.0.clone(),
@@ -362,6 +373,7 @@ impl Toolchain {
 /// The inputs of one `resolve_crates` call: the program's crate first, then the units.
 pub struct Inputs<'t> {
     pub texts: Texts<'t>,
+    program_cfg: Shared<'t, (&'t str, Option<&'t str>)>,
     features: Shared<'t, Vec<&'t str>>,
     /// Each unit's cfg: the target's atoms and a `feature` atom per feature on.
     cfgs: Shared<'t, Vec<(&'t str, Option<&'t str>)>>,
@@ -385,13 +397,13 @@ impl<'t> Inputs<'t> {
                 .map(CrateId)
         };
         let sysroot = Sysroot { core: role(Role::Core), alloc: role(Role::Alloc), std: role(Role::Std), proc_macro: role(Role::ProcMacro), bstd: role(Role::Bstd) };
-        let mut features = vec![Vec::new()];
-        let mut deps = vec![Vec::new()];
+        let mut features: Vec<Vec<&str>> = Vec::new();
+        let mut deps = Vec::new();
         for u in &tc.units {
             features.push(u.features.iter().map(String::as_str).collect());
             deps.push(u.deps.iter().map(|(n, d)| (n.as_str(), d + 1)).collect());
         }
-        let mut cfgs: Vec<Vec<(&str, Option<&str>)>> = features
+        let cfgs: Vec<Vec<(&str, Option<&str>)>> = features
             .iter()
             .map(|fs| {
                 let target = tc.cfg.iter().map(|(n, v)| (n.as_str(), v.as_deref()));
@@ -400,9 +412,9 @@ impl<'t> Inputs<'t> {
             .collect();
         // The program crate's `cfg(panic)` is its inputs' strategy; the toolchain's crates keep
         // the strategy their records were cut under (the target list's), as Rust does with std.
-        crate::panic_strategy::derive_cfg(&mut cfgs[0], user.panic);
         Ok(Inputs {
             texts: Texts { user: user.files, packs: Shared::Owned(packs), arena: &tc.arena },
+            program_cfg: Shared::Owned(tc.program_cfg(user.panic)),
             features: Shared::Owned(features),
             cfgs: Shared::Owned(cfgs),
             deps: Shared::Owned(deps),
@@ -426,11 +438,12 @@ impl<'t> Inputs<'t> {
             root: self.user.root,
             shown_from: self.user.dir,
             features: &[],
-            deps: &self.deps[0],
-            cfg: &self.cfgs[0],
+            deps: &[],
+            cfg: &self.program_cfg,
             script: None,
         });
-        for (i, u) in self.tc.units.iter().enumerate() {
+        let metadata = self.features.iter().zip(self.deps.iter()).zip(self.cfgs.iter());
+        for (u, ((features, deps), cfg)) in self.tc.units.iter().zip(metadata) {
             out.push(CrateInput {
                 name: &u.name,
                 key: u.key,
@@ -438,9 +451,9 @@ impl<'t> Inputs<'t> {
                 implicit: u.implicit,
                 root: &u.root,
                 shown_from: &u.shown_from,
-                features: &self.features[i + 1],
-                deps: &self.deps[i + 1],
-                cfg: &self.cfgs[i + 1],
+                features,
+                deps,
+                cfg,
                 script: None,
             });
         }

@@ -151,8 +151,8 @@ fn chain_parts(text: &str) -> impl Iterator<Item = &str> {
     core::iter::from_fn(move || {
         let text = rest.take()?;
         if let Some((at, len)) = LINKS.iter().filter_map(|m| text.find(m).map(|at| (at, m.len()))).min() {
-            rest = Some(&text[at + len..]);
-            Some(&text[..at])
+            rest = text.get(at + len..);
+            text.get(..at)
         } else {
             Some(text)
         }
@@ -177,28 +177,28 @@ fn marked_parts(text: &str, start: usize, end: usize) -> Option<(usize, [&str; 5
     if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
         return None;
     }
-    let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
-    let line_end = text[start..].find('\n').map_or(text.len(), |at| start + at);
+    let line_start = text.get(..start)?.rfind('\n').map_or(0, |at| at + 1);
+    let line_end = text.get(start..)?.find('\n').map_or(text.len(), |at| start + at);
     let end = end.min(line_end);
-    let number = 1 + text[..start].matches('\n').count();
-    Some((number, [text[line_start..start].trim_start(), "[[", &text[start..end], "]]", &text[end..line_end]]))
+    let number = 1 + text.get(..start)?.matches('\n').count();
+    Some((number, [text.get(line_start..start)?.trim_start(), "[[", text.get(start..end)?, "]]", text.get(end..line_end)?]))
 }
 
 /// The path written in a refused header's why: what follows "the header's path as written: `"
 /// (header_written.rs `WRITTEN`) up to its closing back-quote.
 pub fn written_path(why: &str) -> Option<&str> {
     let at = why.find(crate::front2::header_written::WRITTEN)? + crate::front2::header_written::WRITTEN.len();
-    let rest = why[at..].strip_prefix('`')?;
-    Some(&rest[..rest.rfind('`')?])
+    let rest = why.get(at..)?.strip_prefix('`')?;
+    rest.get(..rest.rfind('`')?)
 }
 
 /// The failing segment of a `PathError`'s `Debug` text (`.., at: 2, ..`).
 pub fn failed_segment(why: &str) -> Option<usize> {
     let at = why.find("PathError {")?;
-    let rest = &why[at..];
-    let n = &rest[rest.find(" at: ")? + 5..];
+    let rest = why.get(at..)?;
+    let n = rest.split_once(" at: ")?.1;
     let digits = n.find(|c: char| !c.is_ascii_digit()).unwrap_or(n.len());
-    n[..digits].parse().ok()
+    n.get(..digits)?.parse().ok()
 }
 
 /// The segments of a written path, each without its generic arguments (`a::B<T>` is `a`, `B`).
@@ -212,8 +212,8 @@ fn each_plain_segment<'t>(written: &'t str, mut each: impl FnMut(&'t str)) {
     let mut cut: Option<usize> = None;
     let b = written.as_bytes();
     let mut i = 0;
-    while i < b.len() {
-        match b[i] {
+    while let Some(&byte) = b.get(i) {
+        match byte {
             b'<' => {
                 if depth == 0 && cut.is_none() {
                     cut = Some(i);
@@ -222,7 +222,7 @@ fn each_plain_segment<'t>(written: &'t str, mut each: impl FnMut(&'t str)) {
             }
             b'>' => depth = depth.saturating_sub(1),
             b':' if depth == 0 && b.get(i + 1) == Some(&b':') => {
-                let seg = written[start..cut.unwrap_or(i)].trim();
+                let Some(seg) = written.get(start..cut.unwrap_or(i)).map(str::trim) else { return };
                 if !seg.is_empty() {
                     each(seg);
                 }
@@ -235,7 +235,7 @@ fn each_plain_segment<'t>(written: &'t str, mut each: impl FnMut(&'t str)) {
         }
         i += 1;
     }
-    let seg = written[start..cut.unwrap_or(b.len())].trim();
+    let Some(seg) = written.get(start..cut.unwrap_or(b.len())).map(str::trim) else { return };
     if !seg.is_empty() {
         each(seg);
     }
@@ -269,9 +269,9 @@ fn key_parts(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     core::iter::from_fn(move || {
         let at = rest.find("ItemKey(")?;
-        let end = at + rest[at..].find(')')? + 1;
-        let token = &rest[at..end];
-        rest = &rest[end..];
+        let end = at + rest.get(at..)?.find(')')? + 1;
+        let token = rest.get(at..end)?;
+        rest = rest.get(end..)?;
         Some(token)
     })
 }
@@ -281,14 +281,14 @@ pub fn declares_named(input: &str, name: &str) -> bool {
     const KEYWORDS: [&str; 9] = ["struct ", "enum ", "union ", "trait ", "type ", "fn ", "mod ", "const ", "static "];
     KEYWORDS.iter().any(|k| {
         let mut rest = input;
-        while let Some(at) = rest.find(k) {
-            let after = rest[at + k.len()..].trim_start();
+        while let Some((_, tail)) = rest.split_once(*k) {
+            rest = tail;
+            let after = rest.trim_start();
             if let Some(tail) = after.strip_prefix(name) {
                 if !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
                     return true;
                 }
             }
-            rest = &rest[at + k.len()..];
         }
         false
     })
@@ -326,10 +326,13 @@ pub fn why_of<'n, 'a>(names: &'n Names<'n>, row: &LeftOut, alloc: Alloc<'a>) -> 
                 }
                 return block;
             }
-            _ => {}
+            TyWhy::Need(_) | TyWhy::Program(..) | TyWhy::Resolve(..) | TyWhy::NoCheckerType(..)
+            | TyWhy::AssocNotFound(..) | TyWhy::AssocAmbiguous(..) | TyWhy::TwoPrincipals(..)
+            | TyWhy::TypeMacro(..) | TyWhy::PatternType(..) | TyWhy::ConstPath(..)
+            | TyWhy::NeedConst(..) | TyWhy::Regions(_) => {}
         }
     }
-    if row.whole.contains("ConstPath(") || row.whole.contains("Nested {") || row.whole.contains(LINKS[0]) {
+    if row.whole.contains("ConstPath(") || row.whole.contains("Nested {") || LINKS.first().is_some_and(|m| row.whole.contains(*m)) {
         with alloc = alloc {
             const_chain(names, &row.whole, &mut block);
         }
@@ -351,14 +354,14 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
     let at = failed_segment(why);
     let segments = segments.as_slice();
     let name = at.and_then(|i| segments.get(i).copied()).or(segments.last().copied()).unwrap_or(written);
-    block.line(format_args!("the impl {} names `{written}`; it stops at segment {} `{name}`", ItemShown::of_lib(names, impl_), at.map_or(-1, |i| i as i64)));
+    block.line(format_args!("the impl {} names `{written}`; it stops at segment {} `{name}`", ItemShown::of_lib(names, impl_), at.map_or(-1, |i| i as i128)));
     let Some(krate) = names.crate_of(impl_) else {
         block.line(format_args!("not recorded: the crate of impl {impl_:x}"));
         return;
     };
     let c = names.krate(krate);
     // The module the path was read in: the PathError's, which the gap holds as text only.
-    let module_token = why.find("PathError { module: ").and_then(|at| key_parts(&why[at..]).next());
+    let module_token = why.find("PathError { module: ").and_then(|at| key_parts(why.get(at..)?).next());
     let mut module = None;
     if let Some(token) = module_token {
         let mut shown = Covariant::new(String::new(), alloc);
@@ -502,7 +505,9 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
                 ScopeError::Refused { name: n, why, .. } => {
                     block.line(format_args!("module `{path}`: refused call `{n}`: {}", why.text()));
                 }
-                _ => {}
+                ScopeError::ExternCrate { .. } | ScopeError::RestrictedNotAncestor { .. }
+                | ScopeError::Duplicate { .. } | ScopeError::WiderReexport { .. } | ScopeError::Ambiguous { .. }
+                | ScopeError::Inconsistent { .. } | ScopeError::RecursionLimit { .. } => {}
             }
         }
     }
@@ -517,7 +522,7 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
             }
             found += 1;
             let attrs = item_attrs(&c.cfg, &f.outline, item, f.text, alloc);
-            let line_no = 1 + f.text[..(item.range.start as usize).min(f.text.len())].matches('\n').count();
+            let line_no = 1 + f.text.bytes().take(item.range.start as usize).filter(|&b| b == b'\n').count();
             let mut cfgs = Covariant::new(String::new(), alloc);
             for a in f.outline.attrs(item) {
                 if matches!(a.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
@@ -536,11 +541,11 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
 
 /// Case (c): a member whose head was refused, from body.rs `refused_head`'s words.
 fn member_head<'n>(names: &'n Names<'n>, container: LibKey, said: &str, block: &mut WhyBlock<'_>) using alloc: Alloc<'_> {
-    let Some(token) = said.find("member ").and_then(|at| key_parts(&said[at..]).next()) else {
+    let Some(token) = said.find("member ").and_then(|at| key_parts(said.get(at..)?).next()) else {
         block.line(format_args!("not recorded: the member's key (the refusal reads: {said})"));
         return;
     };
-    let inner = said.find("Unsupported(").map_or(said, |at| &said[at..]);
+    let inner = said.find("Unsupported(").and_then(|at| said.get(at..)).unwrap_or(said);
     block.line(format_args!("member {token} of {}: {inner}", ItemShown::of_lib(names, container)));
     let Some(range) = last_range(inner) else {
         block.line(format_args!("not recorded: the refused range (no `Range {{ start, end }}` in the refusal)"));
@@ -578,7 +583,7 @@ fn refused_range<'n>(names: &'n Names<'n>, owner: LibKey, written_by: Option<Opt
         Some(by) => by,
         None => match names.place(owner).map(|p| p.at) {
             Some(At::Expansion(call)) => Some(call),
-            _ => None,
+            Some(At::File(_)) | None => None,
         },
     };
     if let Some(call) = by {
@@ -737,7 +742,7 @@ fn place_line(names: &Names<'_>, key: LibKey, out: &mut String) using alloc: All
         At::File(file) => match c.files.get(file as usize) {
             Some(f) => {
                 let start = f.outline.items().get(place.item.at()).map_or(0, |it| it.range.start as usize).min(f.text.len());
-                let _ = write!(TextWriter(out, alloc), "{}:{}", f.shown, 1 + f.text[..start].matches('\n').count());
+                let _ = write!(TextWriter(out, alloc), "{}:{}", f.shown, 1 + f.text.bytes().take(start).filter(|&b| b == b'\n').count());
             }
             None => {
                 let _ = write!(TextWriter(out, alloc), "(file {file} of crate {})", c.name);
@@ -792,7 +797,7 @@ fn path_text<'a>(kind: PathKind, segments: &[&str]) -> Covariant<'a, String> usi
             }
         }
         PathKind::Abs => out.push_str("::"),
-        _ => {
+        PathKind::DollarCrate(_) => {
             let _ = write!(TextWriter(&mut out, alloc), "{kind:?}::");
         }
     }
@@ -820,7 +825,7 @@ fn expand_notes<'c, 'a>(c: &'c CrateNames<'_>) -> Covariant<'a, Vec<(LibKey, &'c
 /// The notes of `call` in a list [`expand_notes`] made.
 fn notes_of<'l, 'c>(notes: &'l [(LibKey, &'c ExpandNote<'c>)], call: LibKey) -> impl Iterator<Item = &'c ExpandNote<'c>> + 'l {
     let start = notes.partition_point(|(k, _)| *k < call);
-    notes[start..].iter().take_while(move |(k, _)| *k == call).map(|(_, n)| *n)
+    notes.iter().skip(start).take_while(move |(k, _)| *k == call).map(|(_, n)| *n)
 }
 
 /// The library key each token (`ItemKey(..)`, a key's `Debug`, library or checker) names, by
@@ -857,14 +862,14 @@ fn keys_by_shown<'t, 'a>(names: &Names<'_>, tokens: &[&'t str]) -> Covariant<'a,
 /// The last `Range { start: A, end: B }` of a refusal's text.
 fn last_range(text: &str) -> Option<(usize, usize)> {
     let at = text.rfind("Range { start: ")?;
-    let rest = &text[at + "Range { start: ".len()..];
+    let rest = text.get(at + "Range { start: ".len()..)?;
     let comma = rest.find(',')?;
-    let start = rest[..comma].trim().parse().ok()?;
-    let rest = &rest[comma..];
+    let start = rest.get(..comma)?.trim().parse().ok()?;
+    let rest = rest.get(comma..)?;
     let end_at = rest.find("end: ")? + 5;
-    let rest = &rest[end_at..];
+    let rest = rest.get(end_at..)?;
     let close = rest.find(|c: char| !c.is_ascii_digit())?;
-    Some((start, rest[..close].parse().ok()?))
+    Some((start, rest.get(..close)?.parse().ok()?))
 }
 
 #[cfg(test)]

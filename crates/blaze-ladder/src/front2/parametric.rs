@@ -96,7 +96,8 @@ impl<'a> ParametricAttr<'a> {
         let summary = self.lower(names, key, &head)?;
         store.fns.insert(key, head);
         if let Some(summary) = summary {
-            store.parametric.insert(store.fns[&key].parametric_row(), summary);
+            let filed = store.fns.get(&key).ok_or(Why::Unsupported("missing fn head after filing parametric summary", Range::new(0, 0)))?;
+            store.parametric.insert(filed.parametric_row(), summary);
         }
         Ok(())
     }
@@ -104,8 +105,10 @@ impl<'a> ParametricAttr<'a> {
     fn lower<'n>(
         self, names: impl NamesSource<'n>, key: ItemKey, head: &FnHead<'_>,
     ) -> Result<Option<ParametricHead>, Why> {
-        let consts = &head.consts[..];
-        let arity = (head.parent + head.own) as usize - consts.len();
+        let consts = head.consts.as_slice();
+        let arity = head.parent.checked_add(head.own)
+            .and_then(|n| (n as usize).checked_sub(consts.len()))
+            .ok_or(Why::Unsupported("inconsistent fn generic parameter counts", Range::new(0, 0)))?;
         if arity == 0 && self == Self::Unmarked {
             return Ok(None);
         }
@@ -252,20 +255,20 @@ impl<'n> Store<'n> {
         if !checked.diags.is_empty() || body.exprs.len() != checked.expr_ty.len() {
             return Err(missing);
         }
-        let caller = &self.fns[&body.owner];
+        let caller = self.fns.get(&body.owner).ok_or(missing)?;
         let mut proof = check_parametric_body(head.decl, remaining)?;
         let tys = checked.types.view();
         let calls = &checked.callees;
         for (row, &item) in calls.column::<1>().iter().enumerate() {
-            let expr = calls.column::<0>()[row];
+            let expr = *calls.column::<0>().get(row).ok_or(missing)?;
             let span = *body.expr_ranges.get(expr.ix()).ok_or(missing)?;
-            let args = tys.list(calls.column::<2>()[row]).map_err(ParametricViolation::InvalidArgument)?;
+            let args = tys.list(*calls.column::<2>().get(row).ok_or(missing)?).map_err(ParametricViolation::InvalidArgument)?;
             let target = self.fns.get(&item);
             let consts = if let Some(f) = target {
-                if args.len() != (f.parent + f.own) as usize {
+                if args.len() != f.parent.checked_add(f.own).ok_or(missing)? as usize {
                     return Err(missing);
                 }
-                &f.consts[..]
+                f.consts.as_slice()
             } else {
                 &[]
             };

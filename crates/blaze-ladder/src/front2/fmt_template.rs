@@ -95,16 +95,16 @@ pub(crate) fn placeholder_traits(body: &Body<'_>) -> FixedVec<blaze_typeck::FmtT
     for x in view.exprs.iter() {
         let blaze_typeck::Expr::FormatArgs { uses, .. } = *x else { continue };
         let (start, len) = (uses.start as usize, uses.len as usize);
-        let Some(list) = view.fmt_uses.get(start..start + len) else { continue };
+        let Some(list) = view.fmt_uses.get(start..start.saturating_add(len)) else { continue };
         for u in list {
-            if let Some(slot) = ALL.iter().position(|&t| t == u.trait_) {
-                seen[slot] = true;
+            if let Some(slot) = ALL.iter().position(|&t| t == u.trait_).and_then(|i| seen.get_mut(i)) {
+                *slot = true;
             }
         }
     }
     let mut out = FixedVec::new();
     // Each of the `FMT_TRAITS` traits at most once: the capacity is never passed.
-    out.try_extend(ALL.iter().zip(seen).filter(|(_, s)| *s).map(|(&t, _)| t)).expect("each formatting trait at most once, FMT_TRAITS in all");
+    let _ = out.try_extend(ALL.iter().zip(seen).filter(|(_, s)| *s).map(|(&t, _)| t));
     out
 }
 
@@ -166,7 +166,7 @@ pub(crate) fn argument_new_answered(index: &super::index::Index<'_>, buckets: Op
     let adt = super::keys::checker_of(index.lang("format_argument")?);
     match argument_fns(buckets, blaze_typeck::Shape::Adt(adt), blaze_typeck::Name::of(argument_new_name(t))) {
         (Some(f), 1) => Some(f),
-        _ => None,
+        (None, _) | (Some(_), 0 | 2..) => None,
     }
 }
 
@@ -196,9 +196,13 @@ pub(crate) fn templates(body: &Body<'_>, alloc: Alloc<'static>) -> Result<Vec<(E
     let typed = body.typeck.view(blaze_typeck::PTys::EMPTY);
     for (e, x) in typed.exprs.iter().enumerate() {
         let blaze_typeck::Expr::FormatArgs { .. } = x else { continue };
-        let id = typed.source_expr(ExprId(e as u32));
+        let expr = ExprId(u32::try_from(e).map_err(|_| TemplateUnread {
+            expr: ExprId(u32::MAX),
+            what: "format expression index exceeds the expression ID space",
+        })?);
+        let id = typed.source_expr(expr);
         if let Some(t) = template(&view, id, alloc).map_err(|error| TemplateUnread {
-            expr: ExprId(e as u32),
+            expr,
             what: error.what,
         })? {
             out.push((id, t));
@@ -294,7 +298,7 @@ fn is_raw(whole: &str, source: &str) -> Option<bool> {
         return None;
     }
     let before = whole.get(..q)?.trim_end_matches('#');
-    let raw = before.ends_with('r') && !before[..before.len() - 1].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+    let raw = before.strip_suffix('r').is_some_and(|prefix| !prefix.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
     Some(raw)
 }
 
@@ -310,7 +314,7 @@ fn push_text(src: &str, raw: bool, out: &mut Vec<u8, Alloc<'_>>, scratch: Alloc<
     while let Some(c) = rest.chars().next() {
         let doubled = (c == '{' && rest.starts_with("{{")) || (c == '}' && rest.starts_with("}}"));
         braces.push(c);
-        rest = &rest[if doubled { 2 } else { c.len_utf8() }..];
+        rest = rest.get(if doubled { 2 } else { c.len_utf8() }..)?;
     }
     if raw {
         let mut ok = true;

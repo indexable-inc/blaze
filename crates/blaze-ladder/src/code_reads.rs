@@ -74,6 +74,7 @@ use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{Adt, ExprId, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, PTys, PatId, PortableTys, ResolveError};
 
+use crate::body_ids::slice_range;
 use crate::code_records::{EntryView, ReadRows};
 use crate::guarded::{Covariant, guard};
 use crate::symbols::{SymbolError, decode_instance, encode_instance_into};
@@ -422,14 +423,20 @@ impl<'a> ReadLog<'a> {
     /// `build_laid`, once for its three functions), and each part's make takes its rows into
     /// its own read list.
     pub fn absorb(&self, other: &ReadLog<'_>) {
+        // The sealed list already includes these rows. Borrowing the same
+        // buffer for reading and appending would conflict.
+        if core::ptr::eq(&self.stopped, &other.stopped) {
+            return;
+        }
         if let Some(error) = other.stopped.get() {
             self.stop(error);
         }
         let other_buf = other.buf.borrow();
         for a in other_buf.asked.iter() {
-            let start = a.args_start as usize;
-            let end = start + a.args_len as usize;
-            self.ask(a.kind, a.item, a.extra, &other_buf.args[start..end], Ok(a.answer));
+            let Some(args) = slice_range(other_buf.args.as_slice(), (a.args_start, a.args_len)) else {
+                return self.stop(ReadsError::Malformed { kind: a.kind, item: a.item });
+            };
+            self.ask(a.kind, a.item, a.extra, args, Ok(a.answer));
         }
     }
 
@@ -441,7 +448,7 @@ impl<'a> ReadLog<'a> {
         let buf = self.buf.borrow();
         match buf.asked.as_slice() {
             [one] => Ok(one.answer),
-            _ => Err(ReadsError::TwoAnswers { kind, item }),
+            [] | [_, _, ..] => Err(ReadsError::TwoAnswers { kind, item }),
         }
     }
 
@@ -459,9 +466,9 @@ impl<'a> ReadLog<'a> {
             guard(CapVec::with_capacity(buf.asked.len()), scratch)
         };
         for a in buf.asked.iter() {
-            let start = a.args_start as usize;
-            let end = start + a.args_len as usize;
-            let list = ground.intern_list(&buf.args[start..end]).map_err(|_| ReadsError::Full { kind: a.kind, item: a.item })?;
+            let args = slice_range(buf.args.as_slice(), (a.args_start, a.args_len))
+                .ok_or(ReadsError::Malformed { kind: a.kind, item: a.item })?;
+            let list = ground.intern_list(args).map_err(|_| ReadsError::Full { kind: a.kind, item: a.item })?;
             let question_start = bytes.len();
             with alloc = scratch {
                 bytes.push(a.kind as u8);
@@ -473,24 +480,20 @@ impl<'a> ReadLog<'a> {
                 rows.0.push((q_start, q_len, a.answer, a.kind, a.item));
             }
         }
-        rows.0.sort_unstable_by(|x, y| {
-            let bx = &bytes[x.0 as usize..x.0 as usize + x.1 as usize];
-            let by = &bytes[y.0 as usize..y.0 as usize + y.1 as usize];
-            bx.cmp(by)
-        });
+        let question = |start, len| slice_range(bytes.as_slice(), (start, len));
+        rows.0.sort_unstable_by(|x, y| question(x.0, x.1).cmp(&question(y.0, y.1)));
         let mut out = with alloc = scratch {
             Covariant::new(CapVec::with_capacity(rows.0.len()), scratch)
         };
+        let mut previous: Option<(&[u8], ContentId)> = None;
         for &(q_start, q_len, answer, kind, item) in rows.0.iter() {
-            let q = &bytes[q_start as usize..q_start as usize + q_len as usize];
-            let previous = out.last().copied().filter(|&(ls, ll, _)| {
-                &bytes[ls as usize..ls as usize + ll as usize] == q
-            });
-            if let Some((_, _, was)) = previous {
+            let q = question(q_start, q_len).ok_or(ReadsError::Question)?;
+            if let Some((_, was)) = previous.filter(|&(last, _)| last == q) {
                 if was != answer {
                     return Err(ReadsError::TwoAnswers { kind, item });
                 }
             } else {
+                previous = Some((q, answer));
                 with alloc = scratch {
                     out.push((q_start, q_len, answer));
                 }
@@ -526,7 +529,12 @@ impl<'a> ReadList<'a> {
 
     /// Each row, in order.
     pub fn rows(&self) -> impl Iterator<Item = (&[u8], ContentId)> {
-        self.rows.iter().map(|&(start, len, answer)| (&self.bytes[start as usize..start as usize + len as usize], answer))
+        self.rows.iter().map(|&(start, len, answer)| {
+            // Seal checked each immutable range. Keep a broken row visible to
+            // question_head as a truncated question instead of dropping it.
+            let question = slice_range(self.bytes.as_slice(), (start, len)).unwrap_or(&[]);
+            (question, answer)
+        })
     }
 }
 
@@ -741,7 +749,8 @@ fn term_nodes<'a>(out: &mut impl TermOut, root: PTy, types: PTys<'a>, children: 
     seen.0.insert(root, None);
     frames.0.push((root, children, 0usize));
     while let Some(&(t, children, first_id)) = frames.0.last() {
-        if let Some(child) = children.get(ordinals.0.len() - first_id) {
+        let child_ids = ordinals.0.as_slice().get(first_id..).ok_or(Stop::Malformed)?;
+        if let Some(child) = children.get(child_ids.len()) {
             match seen.0.get(&child).copied() {
                 Some(Some(id)) => ordinals.0.push(id),
                 Some(None) => return Err(Stop::Malformed), // edge to an active ancestor
@@ -763,7 +772,7 @@ fn term_nodes<'a>(out: &mut impl TermOut, root: PTy, types: PTys<'a>, children: 
         // fixed-size keys. Zero denotes the empty sequence. Only the definition
         // ordinals, never these internal sequence numbers, reach the stream.
         let mut sequence = 0usize;
-        for &id in &ordinals.0[first_id..] {
+        for &id in child_ids {
             sequence = sequences.0.insert_full((sequence, id)).0 + 1;
         }
         let shape = blaze_typeck::node_shape(types.node(t).map_err(|_| Stop::Malformed)?);
@@ -774,7 +783,7 @@ fn term_nodes<'a>(out: &mut impl TermOut, root: PTy, types: PTys<'a>, children: 
                 return Err(Stop::TooLarge);
             }
             term_head(out, shape);
-            for &child in &ordinals.0[first_id..] {
+            for &child in child_ids {
                 out.node(child);
             }
         }
@@ -1590,7 +1599,7 @@ fn question_head(bytes: &[u8]) -> Result<(ReadKind, u64, &[u8]), ReadsError> {
     let kind = ReadKind::of(byte).ok_or(ReadsError::Kind { byte })?;
     let extra = rest.get(..8).ok_or(ReadsError::Question)?;
     let scalar = u64::from_le_bytes(extra.try_into().map_err(|_| ReadsError::Question)?);
-    Ok((kind, scalar, &rest[8..]))
+    Ok((kind, scalar, rest.get(8..).ok_or(ReadsError::Question)?))
 }
 
 /// What one verification did ([`verify_today`]).

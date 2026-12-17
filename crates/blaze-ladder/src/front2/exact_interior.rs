@@ -64,7 +64,7 @@ impl<'a> Exacts<'a> {
     /// Block `block`'s interior; `None` when `block` is no async block of the body.
     pub fn of(&self, block: tc::ExprId) -> Option<&BlockInterior<'a>> {
         let index = self.blocks.binary_search_by_key(&block.0, |(id, _)| id.0).ok()?;
-        Some(&self.blocks[index].1)
+        Some(&self.blocks.as_slice().get(index)?.1)
     }
 }
 

@@ -451,7 +451,9 @@ impl ClauseBinder {
                         names.push(h);
                         outer_at.push(at);
                     }
-                    _ => return Err(RegionsRefusal::Unsupported { what: "a type or const in a `for<..>` binder (non-lifetime binders)", at: Range::new(0, 0) }),
+                    lf::GenericParam::Type { .. } | lf::GenericParam::Const { .. } => {
+                        return Err(RegionsRefusal::Unsupported { what: "a type or const in a `for<..>` binder (non-lifetime binders)", at: Range::new(0, 0) });
+                    }
                 }
             }
         }
@@ -719,7 +721,8 @@ impl Written for Laid {
         if was != Some(made) {
             return Err(RegionsRefusal::Walk(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, Range::new(0, 0))));
         }
-        let s = self.slots.get(start as usize..(start + len) as usize).ok_or(not_laid)?;
+        let end = start.checked_add(len).ok_or(not_laid)?;
+        let s = self.slots.get(start as usize..end as usize).ok_or(not_laid)?;
         out.extend_from_slice(s);
         Ok(())
     }
@@ -905,7 +908,7 @@ fn written(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, mode: Elide, t: lf::Type
     }
     let base = out.len();
     let mut deepest: Option<u32> = None;
-    for (i, &s) in raw.iter().enumerate() {
+    for &s in raw.iter() {
         let r = match s {
             Slot::Static => Region::Static,
             Slot::Named { name, at } => st.binder.find(name).or_else(|| cx.scope.find(name)).ok_or(RegionsRefusal::Undeclared { at })?,
@@ -914,7 +917,7 @@ fn written(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, mode: Elide, t: lf::Type
             // output keep their own rules.
             Slot::Elided(at) => match (mode, cx.scope.elided) {
                 (Elide::Clause, Some(e)) => e.map_err(RegionsRefusal::Walk)?,
-                _ => elided(st, mode, at)?,
+                (Elide::Clause, None) | (Elide::Field | Elide::FreshLate | Elide::FreshParam | Elide::Output(_), _) => elided(st, mode, at)?,
             },
             Slot::Inner(Region::Late { binder, var }) => {
                 deepest = Some(deepest.map_or(binder, |d| d.max(binder)));
@@ -922,8 +925,7 @@ fn written(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, mode: Elide, t: lf::Type
                 Region::Late { binder, var }
             }
             Slot::Inner(r) => r,
-            Slot::SameAs(j) if (j as usize) < i => out[base + j as usize],
-            Slot::SameAs(_) => return Err(RegionError::Length { ty: made, want: n, got }.into()),
+            Slot::SameAs(j) => *out.get(base..).and_then(|prior| prior.get(j as usize)).ok_or(RegionError::Length { ty: made, want: n, got })?,
         };
         out.push(r);
     }
@@ -999,7 +1001,7 @@ fn self_col(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, nth: u32, on: On, self_
             };
             let same = owner == parent.trait_ && tys.region_list(oargs)? == tys.region_list(parent.args)?;
             if same {
-                out.extend_from_slice(&parent.slots[..parent.own]);
+                out.extend_from_slice(parent.slots.get(..parent.own).ok_or(RegionsRefusal::Unaligned { nth })?);
             }
             for &n in read(cx.v.rows(gat), "an associated type bound's arguments")? {
                 if let lf::GenericArg::Lifetime(l) = read(lf::GenericArg::decode(n), "a generic argument")? {
@@ -1007,7 +1009,7 @@ fn self_col(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, nth: u32, on: On, self_
                 }
             }
             if same {
-                out.extend_from_slice(&parent.slots[parent.own..]);
+                out.extend_from_slice(parent.slots.get(parent.own..).ok_or(RegionsRefusal::Unaligned { nth })?);
             } else {
                 for &a in tys.region_list(oargs)? {
                     made(cx, tys, a, nth, out)?;
@@ -1095,7 +1097,7 @@ fn trait_clause(
                     }
                     k += 1;
                 }
-                _ => {}
+                lf::GenericArg::Lifetime(_) | lf::GenericArg::AssocType { .. } | lf::GenericArg::AssocBound { .. } | lf::GenericArg::AssocConst { .. } => {}
             }
         }
     }
@@ -1104,7 +1106,7 @@ fn trait_clause(
     // regions; any other is refused by name.
     for &d in list.get(1 + k..).ok_or(RegionsRefusal::Unaligned { nth })? {
         if d == self_ty {
-            let copy: Vec<Region, Mem> = Vec::from_slice_in(&out[own..self_end], cx.alloc);
+            let copy: Vec<Region, Mem> = Vec::from_slice_in(out.get(own..self_end).ok_or(RegionsRefusal::Unaligned { nth })?, cx.alloc);
             out.extend_from_slice(&copy);
         } else {
             made(cx, view, d, nth, &mut out)?;
@@ -1272,7 +1274,9 @@ pub fn fill_clauses(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &Preds, c
                 self_col(cx, view, &mut st, nth, on, ty, &parts, &mut out)?;
                 Some((lay(cx, &view, ty, &out)?, st.binder.vars))
             }
-            _ => return Err(RegionsRefusal::Unaligned { nth }),
+            (PClause::Trait { .. }, Src::Binding { .. } | Src::TypeOutlives { .. } | Src::RegionOutlives { .. })
+            | (PClause::Projection { .. }, Src::Trait { .. } | Src::TypeOutlives { .. } | Src::RegionOutlives { .. })
+            | (PClause::TypeOutlives { .. }, Src::Trait { .. } | Src::Binding { .. } | Src::RegionOutlives { .. }) => return Err(RegionsRefusal::Unaligned { nth }),
         };
         if let Some((col, binders)) = laid {
             head.clauses.push(ClauseRegions { nth, binders, col });
@@ -1327,7 +1331,7 @@ pub fn trait_inherited(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, self_clause: 
     let mut head = HeadRegions::new_in(LifetimeParams::new_in(count, cx.alloc), cx.alloc);
     let PClause::Trait { trait_, args } = self_clause else { return Err(RegionsRefusal::Unaligned { nth: 0 }) };
     let node_ty = intern(tys, PNode::ExTrait(trait_, args))?;
-    let mut own: Vec<Region, Mem> = Vec::with_capacity_in(count as usize, cx.alloc);
+    let mut own: Vec<Region, Mem> = Vec::new_in(cx.alloc);
     for i in 0..count {
         own.push(Region::Param(i));
     }
@@ -1482,7 +1486,7 @@ fn header_trait(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, st: &mut St, tr: Tra
                     }
                     k += 1;
                 }
-                _ => {}
+                lf::GenericArg::Lifetime(_) | lf::GenericArg::AssocType { .. } | lf::GenericArg::AssocBound { .. } | lf::GenericArg::AssocConst { .. } => {}
             }
         }
     }
@@ -1567,10 +1571,12 @@ impl Capture {
 pub fn captures(v: &ZirBodyView<'_>, scope: &Scope, alloc: Mem, bounds: Option<lf::TypeId>, rule: Capture, count: u32, output_elided: Option<Region>, out: &mut Vec<Region, Mem>) -> Result<(), RegionsRefusal> {
     let start = out.len();
     let list = match bounds {
-        Some(t) => match read(v.ty(t), "an opaque type")? {
-            lf::TypeRef::Impl(l) => Some(l),
-            _ => return Err(RegionsRefusal::Unsupported { what: "an opaque type that is no `impl Trait`", at: type_site(v, t)? }),
-        },
+        Some(t) => {
+            let lf::TypeRef::Impl(l) = read(v.ty(t), "an opaque type")? else {
+                return Err(RegionsRefusal::Unsupported { what: "an opaque type that is no `impl Trait`", at: type_site(v, t)? });
+            };
+            Some(l)
+        }
         None => None,
     };
     let none = ClauseBinder::none(alloc);
@@ -1611,16 +1617,10 @@ pub fn captures(v: &ZirBodyView<'_>, scope: &Scope, alloc: Mem, bounds: Option<l
     }
     // One slot per captured lifetime, in `Param` order (the order a `use<..>` lists them in is
     // no input of what is captured).
-    out[start..].sort_unstable();
-    let mut w = start;
-    for r in start..out.len() {
-        if w == start || out[w - 1] != out[r] {
-            out[w] = out[r];
-            w += 1;
-        }
-    }
-    out.truncate(w);
-    for &r in &out[start..] {
+    let missing = RegionsRefusal::Text { what: "the opaque type's capture list" };
+    out.get_mut(start..).ok_or(missing)?.sort_unstable();
+    out.dedup_range(start..);
+    for &r in out.get(start..).ok_or(missing)? {
         if let Region::Param(index) = r {
             if index >= count {
                 return Err(RegionError::LifetimePast { index, count }.into());

@@ -97,7 +97,9 @@ impl fmt::Display for FactDefinition {
 impl FactDefinition {
     pub fn of<'n>(names: &'n super::source::Records<'n>, key: ItemKey, owner: Option<(ItemKey, u32)>, alloc: Alloc<'_>) -> Self {
         let mut prefix = [0; 32];
-        prefix[..16].copy_from_slice(&key.0.to_be_bytes());
+        for (dst, src) in prefix.iter_mut().zip(key.0.to_be_bytes().iter()) {
+            *dst = *src;
+        }
         let krate = names.crate_of(LibKey(blaze_id::ContentId(prefix)));
         let mut unresolved_in = None;
         let site = krate.ok_or(DefinitionLost::NoCrate).and_then(|krate| {
@@ -209,7 +211,10 @@ impl<'n> DefinitionSearch<'n, '_> {
                     self.put(site)?;
                 }
                 ItemKind::Function | ItemKind::TypeAlias => self.candidate(decl)?,
-                _ => {}
+                ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TraitAlias
+                | ItemKind::Const | ItemKind::Static | ItemKind::Module | ItemKind::Use
+                | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall | ItemKind::ExternBlock
+                | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Error | ItemKind::Unhandled => {}
             }
         }
         self.take()
@@ -224,17 +229,12 @@ impl<'n> DefinitionSearch<'n, '_> {
     }
 
     fn members(&mut self, container: LibKey, only: Option<LibKey>) -> Result<(), DefinitionLost> {
-        use super::keys::{MemberKind, checker_of, member_key_of};
+        use super::keys::{checker_of, member_key_of, member_kind};
         let mut result = Ok(());
         self.names.each_member(container, &mut |m| {
             if result.is_err() || only.is_some_and(|lib| m.key != lib) { return; }
             let Some(name) = m.name else { return };
-            let kind = match m.kind {
-                ItemKind::Function => MemberKind::Fn,
-                ItemKind::TypeAlias => MemberKind::Type,
-                ItemKind::Const => MemberKind::Const,
-                _ => return,
-            };
+            let Some(kind) = member_kind(m.kind) else { return };
             let checker = member_key_of(checker_of(container), kind, name);
             let decl = Declaration { container, lib: m.key, checker, kind: m.kind, member: Some(m) };
             result = if self.owner.is_none() && (checker == self.key || only == Some(m.key)) {
@@ -295,14 +295,15 @@ impl<'n> DefinitionSearch<'n, '_> {
         }
         let lowered = self.lower(decl, text)?;
         let view = lowered.view();
-        let first = u32::from(!alias && view.head[head::FLAGS] & sig::ASYNC != 0);
         let missing = |what| DefinitionLost::Missing { item: decl.lib, what };
+        let first = u32::from(!alias && *view.head.get(head::FLAGS).ok_or_else(|| missing("signature flags"))? & sig::ASYNC != 0);
         if first == 1 && has_key(0) {
             let end = match view.head_opt(head::FN_TEXT_PREFIX) {
                 Some(n) => text.get(..n as usize).ok_or_else(|| missing("the async signature's prefix"))?,
                 None => text,
             };
-            return self.show(decl, "async fn", Some(0), Range::new(0, end.len() as u32), end).map(Some);
+            let len = u32::try_from(end.len()).map_err(|_| missing("a representable async signature length"))?;
+            return self.show(decl, "async fn", Some(0), Range::new(0, len), end).map(Some);
         }
         let Some(root) = view.head_opt(head::TY).map(TypeId) else { return Ok(None) };
         let mut ids = std::vec::Vec::new_in(self.alloc);
@@ -346,7 +347,8 @@ impl<'n> DefinitionSearch<'n, '_> {
 
     fn show_item(&self, decl: Declaration<'n>, kind: &'static str) -> Result<DefinitionSite, DefinitionLost> {
         let text = self.text(decl)?;
-        self.show(decl, kind, None, Range::new(0, text.len() as u32), text)
+        let len = u32::try_from(text.len()).map_err(|_| DefinitionLost::Missing { item: decl.lib, what: "a representable item length" })?;
+        self.show(decl, kind, None, Range::new(0, len), text)
     }
 
     fn show(&self, decl: Declaration<'n>, kind: &'static str, opaque: Option<u32>, range: Range, snippet: &str) -> Result<DefinitionSite, DefinitionLost> {
@@ -380,7 +382,7 @@ impl<'n> DefinitionSearch<'n, '_> {
                 let before = file_text.get(..position as usize).ok_or_else(|| missing("a UTF-8 source position"))?;
                 let line = 1 + before.bytes().filter(|&b| b == b'\n').count();
                 let col = 1 + before.rsplit('\n').next().map_or(0, |s| s.chars().count());
-                write!(words, " at {file_name}:{line}:{col}").expect("writing a string");
+                write!(words, " at {file_name}:{line}:{col}").map_err(|_| missing("the formatted definition"))?;
             }
             blaze_scope::resolve::At::Expansion(call) => {
                 let placed = match decl.member {
@@ -390,14 +392,17 @@ impl<'n> DefinitionSearch<'n, '_> {
                 match placed {
                     super::expansion_origin::Filed::Unmapped(why) => {
                         unmapped = Some(why);
-                        write!(words, " in expansion {call:x}").expect("writing a string");
+                        write!(words, " in expansion {call:x}").map_err(|_| missing("the formatted definition"))?;
                     }
-                    _ => write!(words, " (expansion {call:x}, {placed})").expect("writing a string"),
+                    super::expansion_origin::Filed::Own | super::expansion_origin::Filed::Text { .. }
+                    | super::expansion_origin::Filed::Call { .. } => write!(words, " (expansion {call:x}, {placed})").map_err(|_| missing("the formatted definition"))?,
                 }
             }
         }
         let end = snippet.char_indices().nth(60).map_or(snippet.len(), |(at, _)| at);
-        write!(words, ", bytes {}..{} in the {kind}, `{}`", range.start, range.end, &snippet[..end]).expect("writing a string");
+        let snippet = snippet.get(..end).ok_or_else(|| missing("a UTF-8 snippet boundary"))?;
+        write!(words, ", bytes {}..{} in the {kind}, `{snippet}`", range.start, range.end)
+            .map_err(|_| missing("the formatted definition"))?;
         Ok(DefinitionSite { words, kind, opaque, unmapped })
     }
 }
@@ -508,7 +513,7 @@ impl fmt::Display for ItemShown {
         match &self.path {
             Some(p) => {
                 write!(f, "{p} (key ")?;
-                self.key[TAIL].iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+                self.key.get(TAIL).ok_or(fmt::Error)?.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
                 write!(f, ")")
             }
             None => {
@@ -670,7 +675,7 @@ pub(crate) fn shown_segments<'a, 'n, S: NamesSource<'n>>(
 /// `]` in it is neither a comment nor an attribute's end. A loop over bytes that cuts only at
 /// ASCII bytes, so every slice is on a char boundary.
 pub(crate) fn impl_shown(header: &str) -> String {
-    let mut out = String::with_capacity(header.len() + 2);
+    let mut out = String::with_capacity(header.len().min(4096) + 2);
     write_impl_shown(header, &mut out);
     out
 }
@@ -686,15 +691,14 @@ pub(crate) fn write_impl_shown(header: &str, out: &mut dyn fmt::Write) {
     let mut gap = false;
     // No token is copied yet: an attribute here is an outer one, left out.
     let mut lead = true;
-    while at < bytes.len() {
-        let c = bytes[at];
+    while let Some(&c) = bytes.get(at) {
         if c.is_ascii_whitespace() {
             at += 1;
             gap = true;
             continue;
         }
         if c == b'/' && bytes.get(at + 1) == Some(&b'/') {
-            while at < bytes.len() && bytes[at] != b'\n' {
+            while bytes.get(at).is_some_and(|&b| b != b'\n') {
                 at += 1;
             }
             gap = true;
@@ -722,11 +726,12 @@ pub(crate) fn write_impl_shown(header: &str, out: &mut dyn fmt::Write) {
             at = string_end(bytes, at);
         } else {
             at += 1;
-            while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'/' && bytes[at] != b'"' {
+            while bytes.get(at).is_some_and(|&b| !b.is_ascii_whitespace() && b != b'/' && b != b'"') {
                 at += 1;
             }
         }
-        let _ = out.write_str(&header[start..at]);
+        let Some(token) = header.get(start..at) else { return };
+        let _ = out.write_str(token);
     }
     let _ = out.write_char('>');
 }
@@ -735,8 +740,9 @@ pub(crate) fn write_impl_shown(header: &str, out: &mut dyn fmt::Write) {
 /// text's end when it is not closed.
 fn string_end(bytes: &[u8], at: usize) -> usize {
     let mut i = at + 1;
-    while i < bytes.len() && bytes[i] != b'"' {
-        i += if bytes[i] == b'\\' { 2 } else { 1 };
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' { break; }
+        i += if b == b'\\' { 2 } else { 1 };
     }
     (i + 1).min(bytes.len())
 }
@@ -746,8 +752,9 @@ fn string_end(bytes: &[u8], at: usize) -> usize {
 fn block_comment_end(bytes: &[u8], at: usize) -> usize {
     let mut i = at + 2;
     let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
-        match (bytes[i], bytes.get(i + 1)) {
+    while depth > 0 {
+        let Some(&b) = bytes.get(i) else { break };
+        match (b, bytes.get(i + 1)) {
             (b'/', Some(b'*')) => {
                 depth += 1;
                 i += 2;
@@ -756,7 +763,7 @@ fn block_comment_end(bytes: &[u8], at: usize) -> usize {
                 depth -= 1;
                 i += 2;
             }
-            _ => i += 1,
+            (_, Some(_) | None) => i += 1,
         }
     }
     i
@@ -768,7 +775,7 @@ fn block_comment_end(bytes: &[u8], at: usize) -> usize {
 fn attribute_end(bytes: &[u8], at: usize) -> Option<usize> {
     let mut i = at + 1;
     let skip_space = |mut i: usize| {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
         i
@@ -786,7 +793,7 @@ fn attribute_end(bytes: &[u8], at: usize) -> Option<usize> {
             i = next_i;
             continue;
         }
-        match bytes[i] {
+        match *bytes.get(i)? {
             b'[' => depth += 1,
             b']' => {
                 depth -= 1;
@@ -890,35 +897,35 @@ fn check_error_class(path: &dyn Fn(ItemKey) -> String, e: &blaze_typeck::CheckEr
         E::Limit(l) => format!("a bound of the checker passed ({l:?})"),
         E::Malformed(blaze_typeck::Malformed::CoroutineFactsMissing { reader, at, owner, ordinal }) => {
             let mut text = path(*reader);
-            fmt::Write::write_fmt(&mut text, format_args!(
+            let _ = fmt::Write::write_fmt(&mut text, format_args!(
                 " at item bytes {}..{} needs the checked output and stored types of coroutine #{ordinal} of {}: the auto trait of another fn's future needs its witness record",
                 at.start, at.end, path(*owner)
-            )).expect("writing to a String is infallible");
+            ));
             text
         }
         E::Malformed(blaze_typeck::Malformed::BodyTypeInRecord(blaze_typeck::Question::Coroutine(owner, ordinal))) => {
             let mut text = path(*owner);
-            fmt::Write::write_fmt(&mut text, format_args!(
+            let _ = fmt::Write::write_fmt(&mut text, format_args!(
                 ", coroutine #{ordinal}: the importer cannot reconstruct its output and stored types from the defining body's record"
-            )).expect("writing to a String is infallible");
+            ));
             text
         }
         E::Malformed(blaze_typeck::Malformed::FutureIdentity { owner, block, at }) => {
             let mut text = path(*owner);
-            fmt::Write::write_fmt(&mut text, format_args!(
+            let _ = fmt::Write::write_fmt(&mut text, format_args!(
                 " at item bytes {}..{} has no coroutine ordinal for future expression {}", at.start, at.end, block.0
-            )).expect("writing to a String is infallible");
+            ));
             text
         }
         E::Malformed(blaze_typeck::Malformed::NestedFutureIdentity { owner, ordinal, block, reader }) => {
             let mut text = path(*owner);
-            fmt::Write::write_fmt(&mut text, format_args!(
+            let _ = fmt::Write::write_fmt(&mut text, format_args!(
                 ", coroutine #{ordinal}: nested future expression {} needs its owner-qualified coroutine ordinal", block.0
-            )).expect("writing to a String is infallible");
+            ));
             if let Some((item, range)) = reader {
-                fmt::Write::write_fmt(&mut text, format_args!(
+                let _ = fmt::Write::write_fmt(&mut text, format_args!(
                     " at item bytes {}..{} of {}", range.start, range.end, path(*item)
-                )).expect("writing to a String is infallible");
+                ));
             }
             text
         }
@@ -956,18 +963,16 @@ fn check_error_class(path: &dyn Fn(ItemKey) -> String, e: &blaze_typeck::CheckEr
         E::ImplTraitArity { trait_, .. } => format!("an impl header of {} has the wrong number of trait arguments", path(*trait_)),
         E::OpaqueHiddenUnknown { opaque, trait_ } => {
             let mut text = path(*trait_);
-            fmt::Write::write_fmt(&mut text, format_args!(" requires the defining body's hidden type for opaque {:032x}", opaque.0))
-                .expect("writing to a String is infallible");
+            let _ = fmt::Write::write_fmt(&mut text, format_args!(" requires the defining body's hidden type for opaque {:032x}", opaque.0));
             text
         }
         E::OpaqueAutoUndecided { opaque, trait_, at, constituent } => {
             let mut text = path(*trait_);
-            fmt::Write::write_fmt(&mut text, format_args!(
+            let _ = fmt::Write::write_fmt(&mut text, format_args!(
                 " remains undecided for the supplied hidden type of opaque {:032x} at item bytes {}..{}", opaque.0, at.start, at.end
-            )).expect("writing to a String is infallible");
+            ));
             if let Some((part, needed)) = constituent {
-                fmt::Write::write_fmt(&mut text, format_args!("; the stored type from {} requires {}", path(*part), path(*needed)))
-                    .expect("writing to a String is infallible");
+                let _ = fmt::Write::write_fmt(&mut text, format_args!("; the stored type from {} requires {}", path(*part), path(*needed)));
             }
             text
         }
@@ -983,7 +988,7 @@ fn debug_class(d: &str, depth: usize) -> String {
     let mut rest = d;
     for _ in 0..depth {
         let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
-        let name = &rest[..end];
+        let Some(name) = rest.get(..end) else { break };
         if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
             break;
         }
@@ -991,7 +996,7 @@ fn debug_class(d: &str, depth: usize) -> String {
             out.push(' ');
         }
         out.push_str(name);
-        match rest[end..].strip_prefix('(') {
+        match rest.get(end..).and_then(|tail| tail.strip_prefix('(')) {
             Some(inner) => rest = inner,
             None => break,
         }

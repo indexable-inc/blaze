@@ -189,7 +189,7 @@ impl<'a> OwnedRecorder<'a> {
             let slots = self.slots.borrow();
             let Some(slot) = slots.as_slice().get(at as usize) else {
                 *self.sort_buf.borrow_mut() = sorted;
-                return Ok(());
+                return Err(OwnedError::Unowned);
             };
             if slot.full {
                 *self.sort_buf.borrow_mut() = sorted;
@@ -223,7 +223,7 @@ impl<'a> OwnedRecorder<'a> {
             let slots = self.slots.borrow();
             let Some(slot) = slots.as_slice().get(at as usize) else {
                 *self.bloom_buf.borrow_mut() = buf;
-                return Ok(());
+                return Err(OwnedError::Unowned);
             };
             if slot.full {
                 *self.bloom_buf.borrow_mut() = buf;
@@ -255,7 +255,10 @@ impl<'a> OwnedRecorder<'a> {
             self.broken.set(Some(OwnedError::Owners { most: MOST_OWNERS }));
             return None;
         }
-        let at = u32::try_from(slots.len()).ok()?;
+        let Ok(at) = u32::try_from(slots.len()) else {
+            self.broken.set(Some(OwnedError::Owners { most: MOST_OWNERS }));
+            return None;
+        };
         with alloc = self.alloc {
             slots.push(Slot { reads: Covariant::new(Vec::new(), alloc), mod_blooms: Covariant::new(Vec::new(), alloc), full: false });
             self.by_owner.borrow_mut().insert(key, at);
@@ -278,7 +281,10 @@ impl ReadOwners for OwnedRecorder<'_> {
         let Some(owner) = self.by_owner.borrow().get().0.get(&want_bytes(cell)).copied() else { return };
         self.last.set(None);
         let mut slots = self.slots.borrow_mut();
-        let slot = &mut slots[owner as usize];
+        let Some(slot) = slots.as_mut_slice().get_mut(owner as usize) else {
+            self.broken.set(Some(OwnedError::Unowned));
+            return;
+        };
         let mut seen = self.seen.borrow_mut();
         for &read in slot.reads.iter() {
             seen.remove(&(owner, read));
@@ -330,7 +336,10 @@ impl OwnedRecorder<'_> {
             return;
         }
         let mut slots = self.slots.borrow_mut();
-        let slot = &mut slots[owner as usize];
+        let Some(slot) = slots.as_mut_slice().get_mut(owner as usize) else {
+            self.broken.set(Some(OwnedError::Unowned));
+            return;
+        };
         if !repeated {
             self.last.set(Some(one));
             let mut seen = self.seen.borrow_mut();
@@ -347,7 +356,10 @@ impl OwnedRecorder<'_> {
         // mask when replayed without its spelling, even after another owner's turn.
         if let Some((module, bits)) = bloom {
             match slot.mod_blooms.binary_search_by_key(&module, |&(m, _)| m) {
-                Ok(at) => slot.mod_blooms[at].1 |= bits,
+                Ok(at) => match slot.mod_blooms.as_mut_slice().get_mut(at) {
+                    Some(entry) => entry.1 |= bits,
+                    None => self.broken.set(Some(OwnedError::Unowned)),
+                },
                 Err(at) => slot.mod_blooms.insert_shift(at, (module, bits)),
             }
         }
@@ -358,7 +370,32 @@ impl ReadSink for OwnedRecorder<'_> {
     fn read(&self, read: TableRead) {
         let bloom = match read {
             TableRead::Names(NameCell::Module { module } | NameCell::Binding { module, .. }) => Some((module, u128::MAX)),
-            _ => None,
+            TableRead::Signature { .. }
+            | TableRead::Text { .. }
+            | TableRead::File { .. }
+            | TableRead::Head { .. }
+            | TableRead::Impls { .. }
+            | TableRead::Names(
+                NameCell::Textual { .. }
+                | NameCell::Item { .. }
+                | NameCell::Expansion { .. }
+                | NameCell::Members { .. }
+                | NameCell::Variants { .. }
+                | NameCell::MemberOf { .. }
+                | NameCell::VariantOf { .. }
+                | NameCell::Beginning { .. }
+                | NameCell::Root { .. }
+                | NameCell::Lang { .. }
+                | NameCell::Incoherent { .. }
+                | NameCell::InternalSymbols { .. }
+                | NameCell::Links { .. }
+                | NameCell::Exports { .. }
+                | NameCell::ImplRows { .. }
+                | NameCell::Files { .. }
+                | NameCell::Extensions { .. }
+                | NameCell::CfgAtoms { .. }
+                | NameCell::Whole { .. },
+            ) => None,
         };
         with alloc = self.alloc {
             self.record_read::<MOST_READS>(read, bloom);

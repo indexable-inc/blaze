@@ -279,7 +279,8 @@ fn attr_keeps(
     };
     for m in metas.iter() {
         let (start, end) = (m.start as usize, m.end as usize);
-        let named = list.get(start).is_some_and(|t| matches!(t.kind, TokenKind::Ident { .. }));
+        let span = list.get(start..end).ok_or(Refused::CfgForm)?;
+        let named = span.first().is_some_and(|t| matches!(t.kind, TokenKind::Ident { .. }));
         if !named || tokens.text_at(start) != "cfg" {
             if kind == AttrKind::Cfg || (named && tokens.text_at(start) == "cfg_attr") {
                 return Err(Refused::CfgForm);
@@ -289,18 +290,20 @@ fn attr_keeps(
             if let Some(found) = wasm_import.as_deref_mut() {
                 let mut meta = Covariant::new(String::new(), alloc);
                 with alloc = alloc {
-                    for i in start..end {
-                        if i > start && !blaze_expand::glued_in_text(list[i - 1].kind, list[i].kind) {
+                    let mut prev = None;
+                    for token in span {
+                        if prev.is_some_and(|kind| !blaze_expand::glued_in_text(kind, token.kind)) {
                             meta.push(' ');
                         }
-                        blaze_expand::write_token(&tokens, &list[i], &mut meta);
+                        blaze_expand::write_token(&tokens, token, &mut meta);
+                        prev = Some(token.kind);
                     }
                 }
                 *found |= wasm_import_attr(meta.as_str());
             }
             continue;
         }
-        if end < start + 3 || !matches!(list[start + 1].kind, TokenKind::Open(Delim::Paren)) || tokens.close_of(start + 1) != Some(end - 1) {
+        if span.len() < 3 || !matches!(span.get(1).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren))) || tokens.close_of(start + 1) != Some(end - 1) {
             return Err(Refused::CfgForm);
         }
         if !blaze_expand::cfg_predicate_at_with_version(&tokens, start + 2..end - 1, cfg_version, alloc, &mut atom).map_err(predicate)? {

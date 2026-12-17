@@ -236,12 +236,14 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, 
                 let is_trait = kind == ItemKind::Trait;
                 names.each_member(key, &mut |m| {
                     with alloc = alloc { members.push(m.key); }
-                    let member = match (m.kind, m.name) {
-                        (ItemKind::Function, Some(name)) => (MemberKind::Fn, name),
-                        (ItemKind::Const, Some(name)) if initializers => (MemberKind::Const, name),
-                        _ => return,
+                    let Some(name) = m.name else { return };
+                    let kind = if m.kind == ItemKind::Function {
+                        MemberKind::Fn
+                    } else if initializers && m.kind == ItemKind::Const {
+                        MemberKind::Const
+                    } else {
+                        return;
                     };
-                    let (kind, name) = member;
                     // A trait's fn declared with no default body (`fn f(&self);`, `async fn
                     // g(&self) -> R;`) is no body, as a free fn's declaration above: the
                     // Reference, "Traits": "If the trait function defines a body, this
@@ -254,28 +256,23 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, 
                     let at = file.and_then(|file| start_in(file, m.text).map(|start| BodyAt { file, start }));
                     let entry = match (at, m.written_by) {
                         (Some(at), None) => Some((at.file, m.item)),
-                        _ => None,
+                        (None, _) | (Some(_), Some(_)) => None,
                     };
                     with alloc = alloc {
                         out.push(Listed { body: BodyRef::Member { container: key, is_trait, kind, name }, at, entry });
                     }
                 });
             }
-            _ => {}
+            ItemKind::Function | ItemKind::Const | ItemKind::Static | ItemKind::Struct
+            | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias | ItemKind::Module
+            | ItemKind::MacroRules | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant
+            | ItemKind::Field | ItemKind::Macro2 | ItemKind::TraitAlias | ItemKind::ExternBlock
+            | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => {}
         }
     }
     if !members.is_empty() {
         members.sort_unstable();
-        let mut kept = 0;
-        for read in 0..out.len() {
-            if !matches!(out[read].body, BodyRef::Free(k) if members.binary_search(&k).is_ok()) {
-                if kept != read {
-                    out[kept] = out[read];
-                }
-                kept += 1;
-            }
-        }
-        out.truncate(kept);
+        out.retain_mut(|row| !matches!(row.body, BodyRef::Free(k) if members.binary_search(&k).is_ok()));
     }
     out.sort_unstable_by(|a, b| a.body.cmp(&b.body));
     out
@@ -382,14 +379,10 @@ pub fn index_by_chain<'n, S: BodySource<'n>>(names: S, listed: &[Listed<'n>], ch
     }
     placed.sort_unstable();
     let mut rows = Covariant::new(Vec::new(), alloc);
-    let mut from = 0;
-    while from < placed.len() {
-        let file = placed[from].0;
-        let mut to = from;
-        while to < placed.len() && placed[to].0 == file {
-            to += 1;
-        }
-        let run = &placed[from..to];
+    let mut remaining = placed.as_slice();
+    while let Some(&(file, entry, body)) = remaining.first() {
+        let count = remaining.iter().take_while(|row| row.0 == file).count();
+        let run = remaining.get(..count).ok_or(ChainError::NoEntry { file, entry, body })?;
         let mut refused: Option<ChainError<'n>> = None;
         let outlined = names.with_outline(file, alloc, &mut |text, outline| {
             let result = with alloc = alloc {
@@ -400,12 +393,12 @@ pub fn index_by_chain<'n, S: BodySource<'n>>(names: S, listed: &[Listed<'n>], ch
             }
         });
         if !outlined {
-            return Err(ChainError::NoFile { file, body: run[0].2 });
+            return Err(ChainError::NoFile { file, body });
         }
         if let Some(error) = refused {
             return Err(error);
         }
-        from = to;
+        remaining = remaining.get(count..).ok_or(ChainError::NoEntry { file, entry, body })?;
     }
     by_chain_of(rows, unplaced, alloc)
 }
@@ -428,7 +421,7 @@ pub fn index_outlined_by_chain<'n>(
     for l in listed {
         match l.entry {
             Some((at, entry)) if at == file => with alloc = alloc { placed.push((entry.0, l.body)) },
-            _ => return Err(ChainError::NoEntry { file, entry: u32::MAX, body: l.body }),
+            None | Some(_) => return Err(ChainError::NoEntry { file, entry: u32::MAX, body: l.body }),
         }
     }
     placed.sort_unstable();
@@ -457,7 +450,7 @@ pub fn index_view_by_chain<'n>(
     for l in listed {
         match l.entry {
             Some((at, entry)) if at == file => with alloc = alloc { placed.push((entry.0, l.body)) },
-            _ => return Err(ChainError::NoEntry { file, entry: u32::MAX, body: l.body }),
+            None | Some(_) => return Err(ChainError::NoEntry { file, entry: u32::MAX, body: l.body }),
         }
     }
     placed.sort_unstable();
@@ -519,8 +512,10 @@ fn chain_rows<'n>(
 fn by_chain_of<'n>(mut rows: Covariant<'n, Vec<(u32, ContentId, u32, BodyRef<'n>)>>, unplaced: u32, alloc: Alloc<'n>) -> Result<ByChain<'n>, ChainError<'n>> {
     rows.sort_unstable_by(|a, b| (a.0, &a.1.0, a.3, a.2).cmp(&(b.0, &b.1.0, b.3, b.2)));
     for pair in rows.windows(2) {
-        if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 && (pair[0].2 != pair[1].2 || pair[0].3 == pair[1].3) {
-            return Err(ChainError::Collision { file: pair[0].0, chain: pair[0].1, first: pair[0].3, second: pair[1].3 });
+        if let [first, second] = pair {
+            if first.0 == second.0 && first.1 == second.1 && (first.2 != second.2 || first.3 == second.3) {
+                return Err(ChainError::Collision { file: first.0, chain: first.1, first: first.3, second: second.3 });
+            }
         }
     }
     let mut kept = with alloc = alloc { Covariant::new(Vec::with_capacity(rows.len()), alloc) };

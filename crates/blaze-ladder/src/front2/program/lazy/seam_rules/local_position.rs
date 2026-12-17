@@ -60,7 +60,7 @@ fn find(
             let name = item.name.map(|r| item.text(part, r)).unwrap_or("_");
             let ordinal = ranks.entry((tag, name)).or_insert(0u32);
             let mut key = blaze_scope::task::key_of(krate, parent, tag, name, *ordinal);
-            key.0.0[8] |= LibKey::INNER;
+            *key.0.0.get_mut(8).ok_or(PositionGap::NoItem)? |= LibKey::INNER;
             *ordinal = ordinal.checked_add(1).ok_or(PositionGap::NoItem)?;
             match seek {
                 Find::Declaration(byte) if byte == at => return Ok(Some((key, at))),
@@ -134,7 +134,7 @@ pub(super) fn first_token(text: &str, byte: u32) -> Option<u32> {
                             }
                         }
                         (Some(_), Some(_)) => i += 1,
-                        _ => return None,
+                        (None, _) | (Some(_), None) => return None,
                     }
                 }
                 at += i;
@@ -181,7 +181,7 @@ fn collect_all<'n>(
             outline_frame.reset();
             let ordinal = ranks.entry((tag, name)).or_insert(0u32);
             let mut key = blaze_scope::task::key_of(krate, parent, tag, name, *ordinal);
-            key.0.0[8] |= LibKey::INNER;
+            *key.0.0.get_mut(8).ok_or(PositionGap::NoItem)? |= LibKey::INNER;
             *ordinal = ordinal.checked_add(1).ok_or(PositionGap::NoItem)?;
             let id = checker_of(key);
             out.entry(id).and_modify(|slot| *slot = None).or_insert(Some((top, at)));

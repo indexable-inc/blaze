@@ -144,7 +144,8 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
                         lf::GenericArg::AssocBound { args, .. } if !lifetime_args(v, args)? => {
                             return Err(Why::Unsupported("an associated type bound on a trait alias (`Alias<Name<T>: Bound>`)", r));
                         }
-                        _ => {}
+                        lf::GenericArg::Type(..) | lf::GenericArg::Lifetime(..) | lf::GenericArg::Const(..) | lf::GenericArg::AssocType { .. }
+                        | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => {}
                     }
                 }
                 key

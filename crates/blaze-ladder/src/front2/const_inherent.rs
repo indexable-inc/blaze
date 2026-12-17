@@ -194,18 +194,20 @@ impl Table {
 pub fn need_key(adt: ItemKey, module: LibKey, impl_trait: Option<LibKey>, name: &str) -> LibKey {
     let base = anon_const_key(adt, name).0.to_be_bytes();
     let mut buf = [0u8; 16 + 32 + 1 + 32];
-    buf[..16].copy_from_slice(&base);
-    buf[16..48].copy_from_slice(&module.0.0);
-    if let Some(tr) = impl_trait {
-        buf[48] = 1;
-        buf[49..81].copy_from_slice(&tr.0.0);
+    let trait_bytes = impl_trait.map_or([0; 32], |tr| tr.0.0);
+    let key = base.iter().chain(module.0.0.iter()).copied()
+        .chain(core::iter::once(u8::from(impl_trait.is_some())))
+        .chain(trait_bytes.iter().copied());
+    for (dst, byte) in buf.iter_mut().zip(key) {
+        *dst = byte;
     }
     let first = ContentId::of("blaze-ladder front2 inherent constant need 2a", &buf);
     let rest = ContentId::of("blaze-ladder front2 inherent constant need 2b", &buf);
     let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&base[..8]);
-    bytes[8..16].copy_from_slice(&first.0[..8]);
-    bytes[16..].copy_from_slice(&rest.0[..16]);
+    let digest = base.iter().take(8).chain(first.0.iter().take(8)).chain(rest.0.iter());
+    for (dst, src) in bytes.iter_mut().zip(digest) {
+        *dst = *src;
+    }
     blaze_id::ItemKey(ContentId(bytes))
 }
 
@@ -215,7 +217,12 @@ pub fn ground_self_adt(tys: PTys<'_>, env: &Env<'_>) -> Option<ItemKey> {
     let SelfTy::Ty(t, _) = env.self_ else { return None };
     match tys.get(t).copied()? {
         PNode::Adt(k, args) if args.len == 0 => Some(k),
-        _ => None,
+        PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..)
+        | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+        | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+        | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+        | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+        | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => None,
     }
 }
 
@@ -305,7 +312,7 @@ fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]
         while kind(segment).is_some_and(K::is_any_identifier) {
             let word = text.get(lexed.text_range(segment))?;
             if n < MOST_SEGS {
-                segs[n] = word.strip_prefix("r#").unwrap_or(word);
+                *segs.get_mut(n)? = word.strip_prefix("r#").unwrap_or(word);
             }
             n += 1;
             i = significant(segment + 1);
@@ -364,7 +371,7 @@ fn leaf_type<H: Heads + ?Sized>(heads: &H, resolve: &dyn Fn(bool, &[&str]) -> Re
     match heads.adt_generics(found.key) {
         // `W::N` with `W<T>`: not a ground type as written.
         Some((n, _)) if n != 0 => None,
-        _ => Some((checker_of(found.key), Some(found.key))),
+        Some(_) | None => Some((checker_of(found.key), Some(found.key))),
     }
 }
 
@@ -406,8 +413,8 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
     let mut copied = 0usize;
     let mut first_need: Option<LibKey> = None;
     let mut any = false;
-    for c in found[..count].iter().flatten() {
-        let (prefix, name) = (&c.segs[..c.n - 1], c.segs[c.n - 1]);
+    for c in found.get(..count).ok_or(Stop::Full)?.iter().flatten() {
+        let (&name, prefix) = c.segs.get(..c.n).and_then(|s| s.split_last()).ok_or(Stop::Full)?;
         let Some((adt, lib)) = leaf_type(heads, resolve, self_adt, prefix) else { continue };
         let leaf_trait = if prefix == ["Self"] { impl_trait } else { None };
         let need = need_key(adt, module, leaf_trait, name);
@@ -610,11 +617,10 @@ fn find<'n, S: NamesSource<'n>>(
         },
         None => (traits.len(), None),
     };
-    let (before, after) = traits.split_at(at);
     let self_node = PNode::Adt(e.adt, tc::List::EMPTY);
     let mut matched: Option<(ItemKey, PNode)> = None;
     let mut non_prim_match = false;
-    for tr_lib in before.iter().copied().chain(extra).chain(after.iter().copied()) {
+    for tr_lib in traits.iter().take(at).copied().chain(extra).chain(traits.iter().skip(at).copied()) {
         if !super::member_names::may_declare(r.names, tr_lib, e.name) {
             continue;
         }

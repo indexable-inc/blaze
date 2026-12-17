@@ -236,7 +236,7 @@ fn use_ns_gap(row: &super::locals::Row<'_>, error: &crate::resolve::ResolveError
     use blaze_scope::names::Why;
     let form = match error {
         crate::resolve::ResolveError::Path(e) if matches!(e.why, Why::NotRead { .. } | Why::Unbounded | Why::Refused { .. }) => USE_NS_UNREAD,
-        _ => USE_NS_REFUSED,
+        crate::resolve::ResolveError::Path(_) | crate::resolve::ResolveError::NoText { .. } => USE_NS_REFUSED,
     };
     super::locals::LocalGap { item: row.key, form, range: row.range }
 }
@@ -359,7 +359,7 @@ fn written_raw<'n, S: super::source::NamesSource<'n>>(
     use super::locals::{LocalKind, LocalNs};
     use super::types::Why;
 
-    let Some(&first) = segments.first() else { return Ok(None) };
+    let Some((&first, tail)) = segments.split_first() else { return Ok(None) };
     // A path of no block scope is a signature's. A LOCAL item's signature (a fn, const or
     // static declared in a body, its head or its body lowered) stands in the block it is
     // declared in (the Reference, "Statements", "Item declarations": "Declaring an item within
@@ -405,11 +405,11 @@ fn written_raw<'n, S: super::source::NamesSource<'n>>(
             return super::item_site::resolve_written(resolver, marks, hit.at, view, path, absolute, segments, ns, at).map(Some);
         }
         let mut through = hit.path;
-        let prefix = through.len() as u32;
-        with alloc = through.get().1 { through.extend_from_slice(&segments[1..]) };
+        let prefix = u32::try_from(through.len()).map_err(|_| Why::Unsupported(super::glob_uses::TYPE_THROUGH_GLOB, at))?;
+        with alloc = through.get().1 { through.extend_from_slice(tail) };
         let target = resolver.path_with(hit.at, hit.dollar, hit.abs, &through, ns).map_err(|e| Why::Resolve(e, at))?;
         let rest = target.consumed.checked_sub(prefix).ok_or(Why::Unsupported(super::glob_uses::TYPE_THROUGH_GLOB, at))?;
-        return Ok(Some(crate::resolve::Target { consumed: 1 + rest, ..target }));
+        return Ok(Some(crate::resolve::Target { consumed: rest.checked_add(1).ok_or(Why::Unsupported(super::glob_uses::TYPE_THROUGH_GLOB, at))?, ..target }));
     }
     let Some(row) = row else { return Ok(None) };
     if row.kind == LocalKind::Use {
@@ -633,7 +633,7 @@ pub(super) fn expanded<'a, E: ExpansionTexts + ?Sized>(
     let written = call.filter(|_| blocks.ordinals.iter().any(Option::is_some));
     let modules: Covariant<'a, Vec<Option<LibKey>>> = if let Some(k) = written {
         let block_count = blocks.nested.blocks.len();
-        let mut modules = Covariant::new(with alloc = alloc { Vec::with_capacity(block_count) }, alloc);
+        let mut modules = Covariant::new(with alloc = alloc { Vec::with_capacity(block_count.min(4096)) }, alloc);
         with alloc = alloc { modules.resize(block_count, None) };
         for (b, block) in blocks.nested.blocks.iter().enumerate() {
             let Some(ordinal) = blocks.ordinals.get(b).copied().flatten() else { continue };
@@ -724,7 +724,7 @@ pub fn build<'a>(
     // Each needed expansion in order: a writer's index is below its calls' (the ZirBodyView's rule),
     // so its key and modules are made first.
     let made_len = max_needed.map_or(0, |last| last.saturating_add(1));
-    let mut made = Covariant::new(with alloc = alloc { Vec::with_capacity(made_len) }, alloc);
+    let mut made = Covariant::new(with alloc = alloc { Vec::with_capacity(made_len.min(4096)) }, alloc);
     for j in 0..made_len {
         if !needed.as_slice().get(j).copied().unwrap_or(false) {
             with alloc = alloc { made.push(None) };
@@ -735,8 +735,8 @@ pub fn build<'a>(
         with alloc = alloc { made.push(Some(one)) };
     }
     let mut table = ScopeTable {
-        scopes: Covariant::new(with alloc = alloc { Vec::with_capacity(scopes) }, alloc),
-        hand_blocks: Covariant::new(with alloc = alloc { Vec::with_capacity(scopes) }, alloc),
+        scopes: Covariant::new(with alloc = alloc { Vec::with_capacity(scopes.min(4096)) }, alloc),
+        hand_blocks: Covariant::new(with alloc = alloc { Vec::with_capacity(scopes.min(4096)) }, alloc),
     };
     for s in 0..scopes {
         let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_zir::body::BadRow { column: "scopes", tag: u16::MAX })))?;

@@ -271,8 +271,8 @@ fn has_extern_word(text: &str) -> bool {
     let mut from = 0usize;
     while let Some(i) = text.get(from..).and_then(|rest| rest.find("extern")) {
         let (start, end) = (from + i, from + i + "extern".len());
-        let before = start == 0 || !ident(bytes[start - 1]);
-        let after = end >= bytes.len() || !ident(bytes[end]);
+        let before = !bytes.get(..start).and_then(|s| s.last()).copied().is_some_and(ident);
+        let after = !bytes.get(end).copied().is_some_and(ident);
         if before && after {
             return true;
         }
@@ -330,7 +330,7 @@ where
     // The calls whose expansion was walked, sorted: each is walked once.
     let mut walked = Covariant::new(Vec::new(), alloc);
     for (n, file) in c.files.iter().enumerate() {
-        let at = At::File(n as u32);
+        let at = At::File(u32::try_from(n).map_err(|_| gather.attr_err(ItemIndex(0), "file index exceeds u32"))?);
         gather.text(TextOf::File(file.shown), file.text, &file.outline, &|item| entry_of(c, &by_place, &inputs, at, &file.outline, item))?;
         gather.met.reverse();
         with alloc = alloc { expand_met(c, &by_place, &inputs, &mut gather, &mut walked) }?;
@@ -396,7 +396,7 @@ where
         gather.top_foreign = false;
         walk?;
         // The calls this text wrote, first written popped first.
-        gather.met[base..].reverse();
+        gather.met.as_mut_slice().get_mut(base..).ok_or(LinksError::ForeignCall { krate: gather.krate, call })?.reverse();
     }
     Ok(())
 }
@@ -789,51 +789,54 @@ impl<'a, 'c> Gather<'a, 'c> {
         }
         let items = outline.items();
         let mut at = 0usize;
-        while at < items.len() {
-            let item = items[at];
-            let index = ItemIndex(at as u32);
+        while let Some(&item) = items.get(at) {
+            let index = ItemIndex(u32::try_from(at).map_err(|_| self.attr_err(ItemIndex(u32::MAX), "outline index exceeds u32"))?);
             let item_text = cut(text, item.range).ok_or(self.attr_err(index, "an outline entry outside its text"))?;
             let in_block = match item.parent {
-                Some(p) => matches!(outline.item(p).detail, ItemDetail::ExternBlock { .. }),
+                Some(p) => matches!(items.get(p.at()).ok_or(self.attr_err(index, "parent outside the outline"))?.detail, ItemDetail::ExternBlock { .. }),
                 None => self.top_foreign,
             };
             let entry = key_of(index);
-            let off = match item.detail {
-                // The call's expansion holds what it declares, walked as its own text.
-                _ if entry == Entry::Input => true,
-                ItemDetail::MacroCall { .. } => self.call(text, outline, &item, index, in_block, entry)?,
-                // A block that declares no symbol an image imports (`extern "llvm-intrinsic"`):
-                // passed over with its entries and its `#[link]`s, as a `cfg`-off block is. Core's
-                // SVE predicates write their `link_name` as `concat!(..)` inside a body a macro
-                // wrote; read as a symbol, that refused core's whole table (2026-11-21, t82).
-                ItemDetail::ExternBlock { abi: Some(abi) } if declares_no_symbol(item.text(text, abi)) => true,
-                ItemDetail::ExternBlock { .. } => self.extern_block(item_text, index)?,
-                _ if in_block => self.foreign_entry(text, outline, &item, item_text, index, entry.key())?,
-                ItemDetail::Fn { .. } | ItemDetail::Static { .. } => {
-                    let off = self.exported(text, outline, &item, item_text, index, entry.key())?;
-                    if !off {
-                        self.body_blocks(text, outline, item_text, index, entry.key())?;
+            // The call's expansion holds what it declares, walked as its own text.
+            let off = if entry == Entry::Input {
+                true
+            } else if in_block && !matches!(item.detail, ItemDetail::MacroCall { .. } | ItemDetail::ExternBlock { .. }) {
+                self.foreign_entry(text, outline, &item, item_text, index, entry.key())?
+            } else {
+                match item.detail {
+                    ItemDetail::MacroCall { .. } => self.call(text, outline, &item, index, in_block, entry)?,
+                    // A block that declares no symbol an image imports (`extern "llvm-intrinsic"`):
+                    // passed over with its entries and its `#[link]`s, as a `cfg`-off block is. Core's
+                    // SVE predicates write their `link_name` as `concat!(..)` inside a body a macro
+                    // wrote; read as a symbol, that refused core's whole table (2026-11-21, t82).
+                    ItemDetail::ExternBlock { abi: Some(abi) } if declares_no_symbol(item.text(text, abi)) => true,
+                    ItemDetail::ExternBlock { .. } => self.extern_block(item_text, index)?,
+                    ItemDetail::Fn { .. } | ItemDetail::Static { .. } => {
+                        let off = self.exported(text, outline, &item, item_text, index, entry.key())?;
+                        if !off {
+                            self.body_blocks(text, outline, item_text, index, entry.key())?;
+                        }
+                        off
                     }
-                    off
-                }
-                ItemDetail::Const { .. } => {
-                    // Lowered only when its attributes can turn it off.
-                    let sig = cut(item_text, item.signature).ok_or(self.attr_err(index, "a signature outside its entry"))?;
-                    let off = sig.contains("cfg") && self.is_cfg_out(item_text, index)?;
-                    if !off {
-                        self.body_blocks(text, outline, item_text, index, entry.key())?;
+                    ItemDetail::Const { .. } => {
+                        // Lowered only when its attributes can turn it off.
+                        let sig = cut(item_text, item.signature).ok_or(self.attr_err(index, "a signature outside its entry"))?;
+                        let off = sig.contains("cfg") && self.is_cfg_out(item_text, index)?;
+                        if !off {
+                            self.body_blocks(text, outline, item_text, index, entry.key())?;
+                        }
+                        off
                     }
-                    off
+                    ItemDetail::Mod { .. } | ItemDetail::Impl | ItemDetail::Trait => {
+                        // A container is lowered only when its attributes can turn it off.
+                        let sig = cut(item_text, item.signature).ok_or(self.attr_err(index, "a signature outside its entry"))?;
+                        sig.contains("cfg") && self.is_cfg_out(item_text, index)?
+                    }
+                    ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::TraitAlias
+                    | ItemDetail::TypeAlias | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+                    | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::Variant { .. }
+                    | ItemDetail::Field { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. } => false,
                 }
-                ItemDetail::Mod { .. } | ItemDetail::Impl | ItemDetail::Trait => {
-                    // A container is lowered only when its attributes can turn it off.
-                    let sig = cut(item_text, item.signature).ok_or(self.attr_err(index, "a signature outside its entry"))?;
-                    sig.contains("cfg") && self.is_cfg_out(item_text, index)?
-                }
-                ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::TraitAlias
-                | ItemDetail::TypeAlias | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
-                | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::Variant { .. }
-                | ItemDetail::Field { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. } => false,
             };
             at = if off { item.end.at().max(at + 1) } else { at + 1 };
         }
@@ -847,8 +850,10 @@ impl<'a, 'c> Gather<'a, 'c> {
         self.out.foreign.sort_unstable();
         crate::guarded::dedup_sorted(&mut self.out.foreign);
         self.out.exports.sort_unstable_by(|a, b| a.name.cmp(b.name).then(a.item.cmp(&b.item)));
-        if let Some(pair) = self.out.exports.windows(2).find(|pair| pair[0].name == pair[1].name) {
-            return Err(LinksError::TwoExports { krate: self.krate, first: pair[0], second: pair[1] });
+        for (&first, &second) in self.out.exports.iter().zip(self.out.exports.iter().skip(1)) {
+            if first.name == second.name {
+                return Err(LinksError::TwoExports { krate: self.krate, first, second });
+            }
         }
         self.out.inits.sort_unstable_by(|a, b| {
             a.priority
@@ -1152,11 +1157,8 @@ impl<'a, 'c> Gather<'a, 'c> {
         let mut in_str = false;
         let mut escaped = false;
         let mut start = 0usize;
-        let bytes = inner.as_bytes();
-        let mut i = 0usize;
-        while i <= bytes.len() {
-            let end = i == bytes.len();
-            let b = if end { b',' } else { bytes[i] };
+        for (i, b) in inner.bytes().chain(core::iter::once(b',')).enumerate() {
+            let end = i == inner.len();
             if in_str && !end {
                 if escaped {
                     escaped = false;
@@ -1165,7 +1167,6 @@ impl<'a, 'c> Gather<'a, 'c> {
                 } else if b == b'"' {
                     in_str = false;
                 }
-                i += 1;
                 continue;
             }
             match b {
@@ -1178,7 +1179,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                     if end && in_str {
                         return Err(self.attr_err(at, "an unclosed string in `#[link(..)]`"));
                     }
-                    let entry = inner[start..i].trim();
+                    let entry = inner.get(start..i).ok_or(self.attr_err(at, "invalid byte range in `#[link(..)]`"))?.trim();
                     if !entry.is_empty() {
                         with alloc = alloc { out.try_push(entry) }.map_err(|_| LinksError::Alloc)?;
                     }
@@ -1186,7 +1187,6 @@ impl<'a, 'c> Gather<'a, 'c> {
                 }
                 _ => {}
             }
-            i += 1;
         }
         if depth != 0 || in_str {
             return Err(self.attr_err(at, "an unbalanced group or unclosed string in `#[link(..)]`"));
@@ -1206,10 +1206,12 @@ impl<'a, 'c> Gather<'a, 'c> {
         for text in list.split(',') {
             let text = text.trim();
             let unknown = LinksError::UnknownModifier { krate: self.krate, text };
-            let (on, name) = match text.as_bytes().first() {
-                Some(b'+') => (true, &text[1..]),
-                Some(b'-') => (false, &text[1..]),
-                _ => return Err(unknown),
+            let (on, name) = if let Some(name) = text.strip_prefix('+') {
+                (true, name)
+            } else if let Some(name) = text.strip_prefix('-') {
+                (false, name)
+            } else {
+                return Err(unknown);
             };
             let slot = match name {
                 "whole-archive" => 0,
@@ -1218,10 +1220,11 @@ impl<'a, 'c> Gather<'a, 'c> {
                 "as-needed" => 3,
                 _ => return Err(unknown),
             };
-            if seen[slot] {
+            let was_seen = seen.get_mut(slot).ok_or(unknown)?;
+            if *was_seen {
                 return Err(self.attr_err(at, "a modifier named twice in one `modifiers` (Reference: modifiers-multiple)"));
             }
-            seen[slot] = true;
+            *was_seen = true;
             // Reference, modifiers-whole-archive.allowed-kinds and modifiers-bundle.allowed-kinds:
             // "This modifier is only compatible with the static linking kind."
             if (slot == 0 || slot == 1) && kind != LinkKind::Static {

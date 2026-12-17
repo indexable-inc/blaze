@@ -139,7 +139,7 @@ pub trait KeptBodies {
 /// (byte 8, `LibKey::INNER`; front2 nested_exports.rs sets it), which a checker key keeps in its
 /// first 16 bytes (front2 keys.rs `checker_of`).
 pub fn is_local(key: ItemKey) -> bool {
-    key.0.to_be_bytes()[8] & blaze_id::ItemKey::INNER != 0
+    super::shared::is_body_local(key)
 }
 
 /// One body's columns, read before the lowering by [`KeptBodies::source`], handed to
@@ -248,9 +248,9 @@ unsafe impl Send for Frozen {}
 unsafe impl Sync for Frozen {}
 
 /// One command slot per non-local body. A staged byte record is decoded on
-/// first use. A live check needs bytes only if a byte consumer later asks.
+/// first use. Encode live checks before publication so errors reach the producer.
 pub(super) struct Slot {
-    bytes: OnceLock<SharedBytes>,
+    bytes: SharedBytes,
     checked: Decoded,
 }
 
@@ -302,13 +302,14 @@ impl Slot {
         if let Some(Ok(body)) = self.checked.0.get() {
             let types = body.0.expr_ty.as_slice();
             core::hint::black_box((types.first().copied(), types.get(32).copied()));
-        } else if let Some(bytes) = self.bytes.get() {
+        } else {
+            let bytes = &self.bytes;
             core::hint::black_box((bytes.first().copied(), bytes.get(128).copied()));
         }
     }
 
     pub(super) fn staged(bytes: SharedBytes) -> Self {
-        Self { bytes: OnceLock::from(bytes), checked: Decoded::default() }
+        Self { bytes, checked: Decoded::default() }
     }
 
     pub(super) fn live(body: &Checked<'_>, shared: SharedAlloc<'static>) -> Result<Self, CheckedRecordError> {
@@ -322,22 +323,19 @@ impl Slot {
         copy.findings.clear();
         copy.inferred_output = None;
         copy.suspends = false;
+        let bytes = checked_record::encode(&copy, shared.local())?;
         Ok(Self {
-            bytes: OnceLock::new(),
+            bytes: Arc::new_in(blaze_own::Vec::from_slice_in(&bytes, shared), shared),
             checked: Decoded(OnceLock::from(Ok(Frozen(blaze_own::Box::new_in(copy, shared))))),
         })
     }
 
-    pub(super) fn bytes(&self, shared: SharedAlloc<'static>) -> SharedBytes {
-        self.bytes.get_or_init(|| {
-            let body = self.checked.0.get().expect("live typed slot").as_ref().expect("clean check");
-            let bytes = checked_record::encode(&body.0, shared.local()).expect("encoding live checked body");
-            Arc::new_in(blaze_own::Vec::from_slice_in(&bytes, shared), shared)
-        }).clone()
+    pub(super) fn bytes(&self, _shared: SharedAlloc<'static>) -> SharedBytes {
+        self.bytes.clone()
     }
 
     fn copy(&self, shared: SharedAlloc<'static>, alloc: Alloc<'static>) -> Result<Checked<'static>, CheckedRecordError> {
-        self.checked.copy(|| self.bytes.get().expect("staged typed slot").as_slice(), shared, alloc)
+        self.checked.copy(|| self.bytes.as_slice(), shared, alloc)
     }
 }
 
@@ -453,7 +451,9 @@ impl<'n, S: PositionSource<'n>, K: KeptBodies> Typing<LazyProgram<'n, S>> for Ti
                 true
             };
             if let Some(kind) = kind {
-                self.counts.checked[kind.index()] += 1;
+                if let Some(count) = self.counts.checked.get_mut(kind.index()) {
+                    *count += 1;
+                }
                 if persist {
                     self.kept.keep_checked(key, kind, body);
                 }

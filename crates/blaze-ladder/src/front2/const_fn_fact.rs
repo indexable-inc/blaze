@@ -63,9 +63,12 @@ pub fn fn_fact<'n, S: NamesSource<'n>>(names: S, keys: &Keys, index: &Index<'n>,
         return f.const_call(names, index);
     }
     if let Some(local) = store.locals.head(item) {
+        use super::locals::LocalKind;
         return match local.kind {
-            super::locals::LocalKind::Fn => FnKind::Missing(Fact::Signature),
-            _ => FnKind::Missing(Fact::NotAFn),
+            LocalKind::Fn => FnKind::Missing(Fact::Signature),
+            LocalKind::Const | LocalKind::Static | LocalKind::Struct | LocalKind::Enum | LocalKind::Union | LocalKind::Trait
+            | LocalKind::TypeAlias | LocalKind::Impl | LocalKind::Use | LocalKind::Mod | LocalKind::ExternBlock
+            | LocalKind::ExternCrate | LocalKind::MacroRules | LocalKind::MacroDef | LocalKind::Other => FnKind::Missing(Fact::NotAFn),
         };
     }
     match keys.library_in(names, item) {
@@ -110,7 +113,7 @@ fn member_fact<'n, S: NamesSource<'n>>(
     }
     match keys.library_in(names, container) {
         Some(trait_) if matches!(names.detail_of(trait_), Some(ItemDetail::Trait)) => FnKind::Missing(Fact::TraitMembers),
-        _ => FnKind::Missing(Fact::Container),
+        Some(_) | None => FnKind::Missing(Fact::Container),
     }
 }
 
@@ -126,15 +129,17 @@ pub(super) fn answer<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, made: &
         Fact::Signature => super::heads::member_fn_want(r.names, &*r.keys, callee),
         Fact::TraitMembers => match r.keys.origin(callee) {
             Some(Origin::Member { container, .. }) => r.keys.library_in(r.names, *container).map(Want::Members),
-            _ => None,
+            Some(Origin::Item(_)) | None => None,
         },
-        _ => None,
+        Fact::Text | Fact::Crate | Fact::Head | Fact::IntrinsicName | Fact::SignatureRefused | Fact::Container | Fact::NotAFn
+        | Fact::Origin => None,
     };
     let Some(want) = want else {
         // The store's own words for a signature it refused (its `fn_gaps` row).
         let why = match fact {
             Fact::SignatureRefused => r.store.fn_gaps.get(&callee).map(|w| format!("{w:?}").into_boxed_str()),
-            _ => None,
+            Fact::Text | Fact::Crate | Fact::Head | Fact::IntrinsicName | Fact::Signature | Fact::TraitMembers | Fact::Container | Fact::NotAFn
+            | Fact::Origin => None,
         };
         return Err(ConstFail::FnFact { callee, shown: shown(r, callee), fact, made: None, why });
     };

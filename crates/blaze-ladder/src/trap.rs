@@ -201,7 +201,7 @@ pub struct Walk {
 
 impl Walk {
     pub fn returns(&self) -> &[usize] {
-        &self.returns[..self.count]
+        self.returns.split_at(self.count.min(self.returns.len())).0
     }
 
     pub fn end(&self) -> WalkEnd {
@@ -227,7 +227,7 @@ pub fn walk(fp: usize, stack: Bounds, code: Bounds, read: &mut impl FnMut(usize)
         }
         let top = match fp.checked_add(16) {
             Some(top) if fp >= stack.lo && top <= stack.hi => top,
-            _ => {
+            Some(_) | None => {
                 out.end = WalkEnd::Outside { fp };
                 return out;
             }
@@ -246,11 +246,11 @@ pub fn walk(fp: usize, stack: Bounds, code: Bounds, read: &mut impl FnMut(usize)
             out.end = WalkEnd::Entered;
             return out;
         }
-        if out.count == MOST_CALLERS {
+        let Some(slot) = out.returns.get_mut(out.count) else {
             out.end = WalkEnd::Cap;
             return out;
-        }
-        out.returns[out.count] = back;
+        };
+        *slot = back;
         out.count += 1;
         above = top;
         fp = next;
@@ -276,7 +276,7 @@ pub struct Callers {
 
 impl Callers {
     pub fn frames(&self) -> &[Located] {
-        &self.frames[..self.count]
+        self.frames.split_at(self.count.min(self.frames.len())).0
     }
 
     pub fn end(&self) -> WalkEnd {
@@ -287,7 +287,9 @@ impl Callers {
     pub fn new(located: &[Located], end: WalkEnd) -> Callers {
         let mut frames = [Located::NoBody { area_offset: 0 }; MOST_CALLERS];
         let count = located.len().min(MOST_CALLERS);
-        frames[..count].copy_from_slice(&located[..count]);
+        for (frame, &location) in frames.iter_mut().zip(located) {
+            *frame = location;
+        }
         Callers { frames, count, end }
     }
 }
@@ -351,13 +353,24 @@ pub struct Watch {
 /// it is disarmed or dropped.
 pub struct Armed<'w> {
     watch: &'w Watch,
-    index: usize,
+    slot: &'static WatchSlot,
 }
 
-static THREADS: [AtomicUsize; MOST_RUNS] = [const { AtomicUsize::new(0) }; MOST_RUNS];
-static WATCHES: [AtomicPtr<Watch>; MOST_RUNS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MOST_RUNS];
-static CODE_LO: [AtomicUsize; MOST_RUNS] = [const { AtomicUsize::new(0) }; MOST_RUNS];
-static CODE_HI: [AtomicUsize; MOST_RUNS] = [const { AtomicUsize::new(0) }; MOST_RUNS];
+struct WatchSlot {
+    thread: AtomicUsize,
+    watch: AtomicPtr<Watch>,
+    lo: AtomicUsize,
+    hi: AtomicUsize,
+}
+
+static WATCHES: [WatchSlot; MOST_RUNS] = [const {
+    WatchSlot {
+        thread: AtomicUsize::new(0),
+        watch: AtomicPtr::new(core::ptr::null_mut()),
+        lo: AtomicUsize::new(0),
+        hi: AtomicUsize::new(0),
+    }
+}; MOST_RUNS];
 
 impl Watch {
     /// A watch for a run on THIS thread of the code at `code`, leaving through `jump` (stub.rs
@@ -394,13 +407,13 @@ impl Watch {
         // SAFETY: `pthread_self` has no precondition.
         let me = thread_token();
         let mine = (self as *const Watch).cast_mut();
-        for index in 0..MOST_RUNS {
-            if WATCHES[index].compare_exchange(core::ptr::null_mut(), mine, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                CODE_LO[index].store(self.code.lo, Ordering::Release);
-                CODE_HI[index].store(self.code.hi, Ordering::Release);
+        for slot in &WATCHES {
+            if slot.watch.compare_exchange(core::ptr::null_mut(), mine, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                slot.lo.store(self.code.lo, Ordering::Release);
+                slot.hi.store(self.code.hi, Ordering::Release);
                 // Last: the handler finds the watch by its thread.
-                THREADS[index].store(me, Ordering::Release);
-                return Ok(Armed { watch: self, index });
+                slot.thread.store(me, Ordering::Release);
+                return Ok(Armed { watch: self, slot });
             }
         }
         Err(TrapError::TooManyRuns { most: MOST_RUNS })
@@ -440,11 +453,11 @@ impl Armed<'_> {
 
 impl Drop for Armed<'_> {
     fn drop(&mut self) {
-        THREADS[self.index].store(0, Ordering::Release);
-        CODE_HI[self.index].store(0, Ordering::Release);
-        CODE_LO[self.index].store(0, Ordering::Release);
+        self.slot.thread.store(0, Ordering::Release);
+        self.slot.hi.store(0, Ordering::Release);
+        self.slot.lo.store(0, Ordering::Release);
         // Last: the entry is free for another run.
-        WATCHES[self.index].store(core::ptr::null_mut(), Ordering::Release);
+        self.slot.watch.store(core::ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -470,7 +483,7 @@ pub fn locate(driver: &blaze_launch_rt::Driver, caught: &Caught) -> Result<(Trap
         *frame = match at(back, FrameKind::Return) {
             // The call is the instruction before the return address.
             Located::Body { slot, offset } => Located::Body { slot, offset: offset.saturating_sub(4) },
-            no => no,
+            no @ Located::NoBody { .. } => no,
         };
     }
     let callers = Callers { frames, count: returns.len(), end: caught.walk.end() };
@@ -676,7 +689,8 @@ fn thread_token() -> usize {
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::posix::thread::thread_id() as usize
+        // Linux gettid always returns a positive pid_t (i32), which fits a native word.
+        blaze_sys::linux::sample::gettid() as usize
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -704,7 +718,8 @@ unsafe fn regs(context: *mut c_void) -> Regs {
 unsafe fn regs(context: *mut c_void) -> Regs {
     // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
     let mc = unsafe { &(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext };
-    Regs { pc: mc.pc as usize, fp: mc.regs[29] as usize, sp: mc.sp as usize }
+    let [.., fp, _] = &mc.regs;
+    Regs { pc: mc.pc as usize, fp: *fp as usize, sp: mc.sp as usize }
 }
 
 /// Makes the interrupted thread resume at `pc` with `x0` and `x1` set, when the handler returns.
@@ -716,8 +731,9 @@ unsafe fn regs(context: *mut c_void) -> Regs {
 unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     // SAFETY: the caller's contract; sigreturn loads the thread state from this context.
     let ss = unsafe { &mut (*(*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext).__ss };
-    ss.__x[0] = x0 as u64;
-    ss.__x[1] = x1 as u64;
+    let [arg0, arg1, ..] = &mut ss.__x;
+    *arg0 = x0 as u64;
+    *arg1 = x1 as u64;
     ss.__pc = pc as u64;
 }
 
@@ -728,8 +744,9 @@ unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
 unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     // SAFETY: the caller's contract; rt_sigreturn loads the registers from this context.
     let mc = unsafe { &mut (*context.cast::<blaze_sys::posix::signal::ucontext_t>()).uc_mcontext };
-    mc.regs[0] = x0 as u64;
-    mc.regs[1] = x1 as u64;
+    let [arg0, arg1, ..] = &mut mc.regs;
+    *arg0 = x0 as u64;
+    *arg1 = x1 as u64;
     mc.pc = pc as u64;
 }
 
@@ -740,11 +757,11 @@ extern "C" fn on_trap(_signal: c_int, _info: *mut blaze_sys::posix::signal::sigi
     let regs = unsafe { regs(context) };
     // SAFETY: `pthread_self` reads the thread register (module doc).
     let me = thread_token();
-    for index in 0..MOST_RUNS {
-        if THREADS[index].load(Ordering::Acquire) != me {
+    for slot in &WATCHES {
+        if slot.thread.load(Ordering::Acquire) != me {
             continue;
         }
-        let watch = WATCHES[index].load(Ordering::Acquire);
+        let watch = slot.watch.load(Ordering::Acquire);
         if watch.is_null() {
             break;
         }
@@ -767,8 +784,8 @@ extern "C" fn on_trap(_signal: c_int, _info: *mut blaze_sys::posix::signal::sigi
         break;
     }
     // Another thread of some run's program: it cannot be returned to its runner.
-    for index in 0..MOST_RUNS {
-        let (lo, hi) = (CODE_LO[index].load(Ordering::Acquire), CODE_HI[index].load(Ordering::Acquire));
+    for slot in &WATCHES {
+        let (lo, hi) = (slot.lo.load(Ordering::Acquire), slot.hi.load(Ordering::Acquire));
         if lo == 0 || regs.pc < lo || hi.saturating_sub(regs.pc) < 4 || regs.pc % 4 != 0 {
             continue;
         }
@@ -821,16 +838,18 @@ fn say_other_thread(code: TrapCode, area_offset: u64) {
 /// `value` in lowercase hexadecimal, no prefix, in `out`'s tail.
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 fn hex(value: u64, out: &mut [u8; 16]) -> &[u8] {
-    let mut at = out.len();
     let mut rest = value;
-    loop {
-        at -= 1;
-        out[at] = b"0123456789abcdef"[(rest & 0xf) as usize];
+    let mut start = 0;
+    for (at, byte) in out.iter_mut().enumerate().rev() {
+        let digit = (rest & 0xf) as u8;
+        *byte = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
         rest >>= 4;
         if rest == 0 {
-            return &out[at..];
+            start = at;
+            break;
         }
     }
+    out.split_at(start).1
 }
 
 #[cfg(test)]

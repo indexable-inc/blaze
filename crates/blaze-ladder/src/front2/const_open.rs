@@ -81,7 +81,15 @@ pub(super) fn needed_first(e: &ConstFail) -> Option<LibKey> {
         ConstFail::Body { error: BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }, .. } => Some(*c),
         ConstFail::Body { error: BodyError::Head { error, .. }, .. } => error.need_const(),
         ConstFail::Body { error: BodyError::Const { item, error }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*item),
-        _ => None,
+        ConstFail::RequiredBody { .. } | ConstFail::Body { .. } | ConstFail::Spelling { .. } | ConstFail::Check { .. }
+        | ConstFail::Diag { .. } | ConstFail::Literal { .. } | ConstFail::MissingRecord { .. } | ConstFail::UnknownIntrinsic { .. }
+        | ConstFail::Eval(..) | ConstFail::Steps { .. } | ConstFail::Nested { .. } | ConstFail::NotUsize { .. }
+        | ConstFail::TooManyLengths { .. } | ConstFail::AdtRow { .. } | ConstFail::TraitConstNoSelf { .. }
+        | ConstFail::NoImplConst { .. } | ConstFail::NoTraitConst { .. } | ConstFail::QPathType { .. }
+        | ConstFail::QPathCycle { .. } | ConstFail::QPathDepth { .. } | ConstFail::QPathKey { .. }
+        | ConstFail::NotConstBlock { .. } | ConstFail::NotPromoted { .. } | ConstFail::Projection { .. }
+        | ConstFail::SelectConst { .. } | ConstFail::NotConstFn { .. } | ConstFail::UnstableConstFn { .. }
+        | ConstFail::FnFact { .. } | ConstFail::Cycle { .. } => None,
     }
 }
 
@@ -119,7 +127,11 @@ pub(super) fn ground_self_in(tys: PTys<'_>, self_: SelfTy, params: &[(Name, u32)
     match node {
         PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str => Some((t, node)),
         PNode::Adt(_, args) if args.len == 0 => Some((t, node)),
-        _ => None,
+        PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+        | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+        | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+        | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+        | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => None,
     }
 }
 
@@ -258,7 +270,9 @@ pub(super) fn local_const_in_scope<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
                 Err(Why::Unsupported(super::block_type_uses::NAMED_TYPE_TARGET, range))
             }
         },
-        _ => Err(Why::Unsupported(
+        LocalKind::Fn | LocalKind::Static | LocalKind::Struct | LocalKind::Enum | LocalKind::Union | LocalKind::Trait
+        | LocalKind::TypeAlias | LocalKind::Impl | LocalKind::Mod | LocalKind::ExternBlock | LocalKind::ExternCrate
+        | LocalKind::MacroRules | LocalKind::MacroDef | LocalKind::Other => Err(Why::Unsupported(
             if repeat {
                 "an array repeat length naming an item of the body that is not a constant"
             } else {
@@ -312,7 +326,16 @@ pub(super) fn local_const<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
             }
             lf::Expr::Paren(inner) => at = inner,
             lf::Expr::Block { stmts, tail: Some(tail), .. } if stmts.len == 0 => at = tail,
-            _ => return Ok(None),
+            lf::Expr::Missing | lf::Expr::Lit(..) | lf::Expr::Local { .. } | lf::Expr::Block { .. } | lf::Expr::If { .. }
+            | lf::Expr::Let { .. } | lf::Expr::Match { .. } | lf::Expr::Loop { .. } | lf::Expr::Break { .. }
+            | lf::Expr::Continue { .. } | lf::Expr::Return { .. } | lf::Expr::Become { .. } | lf::Expr::Yield { .. }
+            | lf::Expr::Call { .. } | lf::Expr::MethodCall { .. } | lf::Expr::Field { .. } | lf::Expr::TupleField { .. }
+            | lf::Expr::Unary { .. } | lf::Expr::Binary { .. } | lf::Expr::Assign { .. } | lf::Expr::AssignOp { .. }
+            | lf::Expr::Ref { .. } | lf::Expr::OutRef { .. } | lf::Expr::Cast { .. } | lf::Expr::Tuple { .. }
+            | lf::Expr::Array { .. } | lf::Expr::Repeat { .. } | lf::Expr::Struct { .. } | lf::Expr::Index { .. }
+            | lf::Expr::ReflectedField { .. } | lf::Expr::Closure { .. } | lf::Expr::FormatArgs { .. } | lf::Expr::MacroCall { .. }
+            | lf::Expr::Asm { .. } | lf::Expr::OffsetOf { .. } | lf::Expr::Underscore | lf::Expr::Await(..) | lf::Expr::Do(..)
+            | lf::Expr::Defer(..) | lf::Expr::Record { .. } | lf::Expr::InlineFor { .. } | lf::Expr::InferredVariant { .. } => return Ok(None),
         }
     }
     let Some((owner, scope)) = locals.scope_or_declared(owner, scope.map(|s| s.0)) else { return Ok(None) };
@@ -387,7 +410,9 @@ pub(super) fn local_arg<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
             let bits = const_item_bits(heads, row.key, name, range)?;
             Ok(Some(LocalArg::Const(bits, heads.const_ty(row.key))))
         }
-        _ => Err(Why::Unsupported("a const argument naming an item of the body that is not a constant", range)),
+        LocalKind::Fn | LocalKind::Static | LocalKind::Struct | LocalKind::Enum | LocalKind::Union | LocalKind::Trait
+        | LocalKind::TypeAlias | LocalKind::Impl | LocalKind::Use | LocalKind::Mod | LocalKind::ExternBlock
+        | LocalKind::ExternCrate | LocalKind::MacroRules | LocalKind::MacroDef | LocalKind::Other => Err(Why::Unsupported("a const argument naming an item of the body that is not a constant", range)),
     }
 }
 

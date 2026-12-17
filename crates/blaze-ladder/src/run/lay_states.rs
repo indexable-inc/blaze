@@ -56,11 +56,13 @@ pub(super) enum Lay<'a> {
 /// Returns the unchecked defining/owner fn when a coroutine lay or build hits an unchecked
 /// opaque definer, closure owner, or coroutine owner so the caller can `core.ensure` it and retry.
 fn unchecked_owner_in(error: &BuildError) -> Option<ItemKey> {
-    match *error {
-        BuildError::OpaqueOwnerUnchecked { owner, .. }
+    if let BuildError::OpaqueOwnerUnchecked { owner, .. }
         | BuildError::ClosureOwnerUnchecked { owner, .. }
-        | BuildError::CoroutineOwnerUnchecked { owner, .. } => Some(owner),
-        _ => None,
+        | BuildError::CoroutineOwnerUnchecked { owner, .. } = *error
+    {
+        Some(owner)
+    } else {
+        None
     }
 }
 
@@ -334,12 +336,17 @@ fn build_states<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             pos..pos + 1
         }
     };
-    let targets = &all[selected.clone()];
+    let targets = all.as_slice().get(selected.clone())
+        .ok_or_else(|| refuse(program.function(asking).named(), "coroutine selection outside the ordered states"))?;
+    let selected_laid = laid.as_slice().get(selected)
+        .ok_or_else(|| refuse(program.function(asking).named(), "coroutine selection outside the laid states"))?;
     let before = stash.len();
-    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, targets, &laid[selected], pull_plain, kept, alloc);
+    let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, targets, selected_laid, pull_plain, kept, alloc);
     if !matches!(out, Ok(Lay::Done)) {
         // The stashed prefix still needs its recorded shapes, even on an unchecked owner.
-        forget_laid(bodies, &targets[stash.len() - before..], ground.view());
+        let remaining = stash.len().checked_sub(before).and_then(|built| targets.get(built..))
+            .ok_or_else(|| refuse(program.function(asking).named(), "coroutine stash growth outside the selected states"))?;
+        forget_laid(bodies, remaining, ground.view());
     }
     out
 }
@@ -376,14 +383,14 @@ pub(super) fn relay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         Ordered::Laid { all, .. } => all,
         Ordered::Unchecked(owner) => return Ok(Relaid::Unchecked(owner)),
     };
-    let mut laid = with alloc = alloc { Covariant::new(CapVec::with_capacity(roots.len()), alloc) };
+    let mut laid = with alloc = alloc { Covariant::new(CapVec::with_capacity(roots.len().min(MOST_HELD)), alloc) };
     for &c in roots {
-        let digest = match program.fn_index(c.owner) {
-            Some(ci) if bodies.checked.get(ci).and_then(Option::as_ref).is_some() => {
+        let digest = match checked_owner(program, bodies, c) {
+            Some(ci) => {
                 let adts = CachedFront { front: FrontAdts(program, ci, &[], langs, bodies), cache: query_cache };
-                lay_one(program, bodies, &adts, ci, c, &mut *ground, layouts, alloc).map(|(state, names)| laid_answer(&state, &names[..]))
+                lay_one(program, bodies, &adts, ci, c, &mut *ground, layouts, alloc).map(|(state, names)| laid_answer(&state, &names))
             }
-            _ => Err(not_answered()),
+            None => Err(not_answered()),
         };
         match digest {
             Ok(d) => with alloc = alloc { laid.push((c, d)); },
@@ -566,8 +573,10 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     // 2. LAY.
     let mut laid_all = with alloc = alloc { Covariant::new(CapVec::with_capacity(all.len()), alloc) };
     for (n, &c) in all.iter().enumerate() {
+        let recorded = all.as_slice().get(..n)
+            .ok_or_else(|| refuse(asking_name(), "coroutine prefix outside the ordered states"))?;
         let Some(ci) = owner_of(c) else {
-            forget_laid(bodies, &all[..n], ground.view());
+            forget_laid(bodies, recorded, ground.view());
             return Ok(Ordered::Unchecked(unchecked.get().unwrap_or(c.owner)));
         };
         let function = program.function(ci);
@@ -579,7 +588,7 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 laid
             }
             Err(error) => {
-                forget_laid(bodies, &all[..n], ground.view());
+                forget_laid(bodies, recorded, ground.view());
                 if let Some(owner) = unchecked_owner_in(&error) {
                     return Ok(Ordered::Unchecked(owner));
                 }
@@ -670,7 +679,7 @@ fn build_laid<'a, P: FrontEnd>(
         };
         let exec = published_exec(program, ci, done)?;
         // The flow's saved locals by identity (async-P8-4): what the build names its slots by.
-        let names = StateNames::new(&rows[..], laid.region).map_err(at_owner)?;
+        let names = StateNames::new(rows, laid.region).map_err(at_owner)?;
         let plan = StatePlan { laid: *laid, names, plant: StatePlant::None };
         // Every question of the coroutine's build logged (F20), apart: its three parts' makes
         // each take these rows (BuiltParts::reads).
@@ -686,19 +695,21 @@ fn build_laid<'a, P: FrontEnd>(
                 if let Some(owner) = unchecked_owner_in(&error) {
                     return Ok(Lay::Unchecked(owner));
                 }
-                let range = match error {
-                    BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
-                        body.expr_ranges.get(expr.0 as usize).copied()
-                    }
-                    BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
-                    _ => None,
+                let range = if let BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. }
+                    | BuildError::Become { expr, .. } = error
+                {
+                    body.expr_ranges.get(expr.ix()).copied()
+                } else if let BuildError::UnsupportedPat { pat, .. } = error {
+                    body.pat_ranges.get(pat.ix()).copied()
+                } else {
+                    None
                 };
                 return Err(build_error(program, function.named(), error, range));
             }
         };
         let mut kept = Vec::with_capacity_in(args.len(), Global);
         kept.extend_from_slice(&args);
-        let laid = laid_answer(laid, &rows[..]);
+        let laid = laid_answer(laid, rows);
         stash.push(BuiltParts { owner: c.owner, ordinal: c.ordinal, args: kept, parts: [Some(built.poll), Some(built.resume), Some(built.drop)], laid, reads });
     }
     Ok(Lay::Done)
@@ -768,7 +779,14 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         blaze_build::layout::Refusal::NoCoroutine { owner, ordinal } => BuildError::CoroutineOwnerUnchecked { owner, ordinal },
         blaze_build::layout::Refusal::Ground(error) | blaze_build::layout::Refusal::FieldGround { error, .. } => error,
         blaze_build::layout::Refusal::Missing(m) => BuildError::MissingRecord { item: m.item },
-        _ => BuildError::UnsupportedSig { what: "the layout of an upvar or saved local of a coroutine state was refused" },
+        blaze_build::layout::Refusal::Unsupported(_)
+        | blaze_build::layout::Refusal::Malformed(_)
+        | blaze_build::layout::Refusal::Recursive
+        | blaze_build::layout::Refusal::TooLarge
+        | blaze_build::layout::Refusal::UnsizeTailsPast { .. }
+        | blaze_build::layout::Refusal::NoSize(_) => BuildError::UnsupportedSig {
+            what: "the layout of an upvar or saved local of a coroutine state was refused",
+        },
     };
     let mut sizes = with alloc = alloc { Covariant::new(CapVec::with_capacity(types.len()), alloc) };
     for &t in types.iter() {
@@ -791,7 +809,11 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 blaze_build::drop_facts::NeedsDropError::NoClosure { owner, ordinal } => BuildError::ClosureOwnerUnchecked { owner, ordinal },
                 blaze_build::drop_facts::NeedsDropError::Ask(error) | blaze_build::drop_facts::NeedsDropError::Ground(error) => error,
                 blaze_build::drop_facts::NeedsDropError::Malformed { what } => BuildError::Malformed { what },
-                _ => BuildError::UnsupportedSig { what: "whether a saved local of a coroutine state needs drop was not answered" },
+                blaze_build::drop_facts::NeedsDropError::NotGround { .. }
+                | blaze_build::drop_facts::NeedsDropError::ArrayLength { .. }
+                | blaze_build::drop_facts::NeedsDropError::TooManyTypes { .. } => BuildError::UnsupportedSig {
+                    what: "whether a saved local of a coroutine state needs drop was not answered",
+                },
             })?;
         with alloc = alloc { flags.push(needs); }
     }
@@ -810,7 +832,8 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         let t_bits = may_partial_move_temps(&view, alloc);
         let (_, block) = coroutines_in(&exec).find(|x| x.0 == c.ordinal)
             .ok_or(BuildError::Malformed { what: "a coroutine ordinal outside its projected owner" })?;
-        let Ok(PNode::Tuple(env_list)) = ground.view().node(types[0]) else {
+        let &env_ty = types.first().ok_or(BuildError::Malformed { what: "a coroutine state with no environment type" })?;
+        let Ok(PNode::Tuple(env_list)) = ground.view().node(env_ty) else {
             return Err(BuildError::Malformed { what: "a coroutine environment without its upvar tuple" });
         };
         let env_slice = ground.view().list(env_list)
@@ -829,7 +852,11 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                         blaze_build::drop_facts::NeedsDropError::NoClosure { owner, ordinal } => BuildError::ClosureOwnerUnchecked { owner, ordinal },
                         blaze_build::drop_facts::NeedsDropError::Ask(error) | blaze_build::drop_facts::NeedsDropError::Ground(error) => error,
                         blaze_build::drop_facts::NeedsDropError::Malformed { what } => BuildError::Malformed { what },
-                        _ => BuildError::UnsupportedSig { what: "whether an upvar of a coroutine state needs drop was not answered" },
+                        blaze_build::drop_facts::NeedsDropError::NotGround { .. }
+                        | blaze_build::drop_facts::NeedsDropError::ArrayLength { .. }
+                        | blaze_build::drop_facts::NeedsDropError::TooManyTypes { .. } => BuildError::UnsupportedSig {
+                            what: "whether an upvar of a coroutine state needs drop was not answered",
+                        },
                     })?;
                 let needs_rest = p_bits.get(f.base.ix()).copied().unwrap_or(false);
                 if needs || needs_rest {
@@ -865,7 +892,7 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         let want = match s.identity {
             blaze_typeck::borrow_air::identity::Identity::Binding(p) => partial.as_deref().and_then(|bits| bits.get(p.ix()).copied()).unwrap_or(false),
             blaze_typeck::borrow_air::identity::Identity::Temp(e, _) => needs_flag && temp_partial.as_deref().and_then(|bits| bits.get(e.ix()).copied()).unwrap_or(false),
-            _ => false,
+            blaze_typeck::borrow_air::identity::Identity::Return | blaze_typeck::borrow_air::identity::Identity::Arg(_) => false,
         };
         with alloc = alloc { needs_rest.push(want); }
     }

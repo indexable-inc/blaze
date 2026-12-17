@@ -35,14 +35,18 @@ pub fn share_opts_same_scope() -> ShareOpts {
 /// Whether `d` (first 16 bytes of a `blaze_id::ItemKey`, big-endian) carries [`blaze_id::ItemKey::INNER`],
 /// marking an item declared inside a body (front2 locals.rs).
 fn is_inner_def(d: Def) -> bool {
-    d.0.to_be_bytes()[8] & blaze_id::ItemKey::INNER != 0
+    let [_, _, _, _, _, _, _, _, flags, ..] = d.0.to_be_bytes();
+    flags & blaze_id::ItemKey::INNER != 0
 }
 
 fn shape_is_body_local(shape: Shape) -> bool {
     match shape {
         Shape::Closure(_) | Shape::Coroutine(_) => true,
         Shape::Adt(d) | Shape::Foreign(d) | Shape::FnDef(d) | Shape::Dynamic(d) => is_inner_def(d),
-        _ => false,
+        Shape::Pat | Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Uint(_) | Shape::Float(_)
+        | Shape::Str | Shape::Never | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_)
+        | Shape::Ref(_) | Shape::OutRef | Shape::Ptr(_) | Shape::Array | Shape::Slice
+        | Shape::FnPtr(_) | Shape::AnyInt | Shape::AnyFloat | Shape::Blanket => false,
     }
 }
 

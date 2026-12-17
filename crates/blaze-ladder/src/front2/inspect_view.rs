@@ -266,7 +266,7 @@ pub fn collect_import_hints<A: Allocator + Copy>(
                     expand_use_tree(tree_text, &mut expanded.0, scratch);
                     for entry in expanded.0.iter() {
                         if !entry.path.is_empty() {
-                            let mut segs = OwnVec::with_capacity_in(entry.path.len(), alloc);
+                            let mut segs = OwnVec::with_capacity_in(entry.path.len().min(4096), alloc);
                             for &seg in entry.path.iter() {
                                 segs.push(OwnString::from_str_in(seg, alloc));
                             }
@@ -274,7 +274,12 @@ pub fn collect_import_hints<A: Allocator + Copy>(
                         }
                     }
                 }
-                _ => {}
+                ItemDetail::Use { tree: None } | ItemDetail::Fn { .. } | ItemDetail::Struct
+                | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait | ItemDetail::TraitAlias
+                | ItemDetail::Impl | ItemDetail::Const { .. } | ItemDetail::Static { .. } | ItemDetail::TypeAlias
+                | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. } => {}
             }
         }
     }
@@ -466,7 +471,7 @@ pub fn inspect_file_view<A: Allocator + Copy>(
 pub fn render_llm_view<A: Allocator + Copy>(view: &FileView<A>, alloc: A) -> OwnString<A> {
     let source = view.source.as_str();
     let lines = LineIndex::new(source, alloc);
-    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2).max(1024), alloc);
+    let mut out = OwnString::with_capacity_in(source.len().saturating_mul(2).clamp(1024, 65536), alloc);
 
     // 1. Compact file & slice header.
     let _ = writeln!(
@@ -871,7 +876,10 @@ fn collect_file_items<'src, 'mem, A: Allocator + Copy>(
             let short_name = match kind {
                 ItemKind::Impl => short_impl_target_type(sig.as_str()),
                 ItemKind::ExternBlock => "extern",
-                _ => match item.name {
+                ItemKind::Function | ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait
+                | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::Module | ItemKind::MacroRules
+                | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+                | ItemKind::TraitAlias | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => match item.name {
                     Some(nr) => item.text(source, nr).trim(),
                     None => continue,
                 },
@@ -883,7 +891,7 @@ fn collect_file_items<'src, 'mem, A: Allocator + Copy>(
             );
             let qualified = with alloc = scratch {
                 if let Some(cont) = frame.container.as_ref().filter(|cont| !cont.is_empty() && kind != ItemKind::Impl) {
-                    let mut q = Covariant::new(String::with_capacity(cont.len() + 2 + short_name.len()), alloc);
+                    let mut q = Covariant::new(String::with_capacity(cont.len().saturating_add(short_name.len()).min(4096) + 2), alloc);
                     q.push_str(cont.as_str());
                     q.push_str("::");
                     q.push_str(short_name);
@@ -1014,17 +1022,17 @@ fn resolve_slice_docs<A: Allocator + Copy>(
 
     for (idx, def) in defs.iter().enumerate() {
         let q = def.qualified_name.as_str();
-        match by_qualified.0.get(q).copied() {
-            Some(prev) if !should_prefer_def(def, &defs[prev]) => {}
-            _ => {
+        match by_qualified.0.get(q).and_then(|&idx| defs.get(idx)) {
+            Some(prev) if !should_prefer_def(def, prev) => {}
+            Some(_) | None => {
                 with alloc = scratch { by_qualified.0.insert(q, idx) };
             }
         }
         if !def.is_method && def.kind != "variant" {
             let s = def.short_name.as_str();
-            match by_short.0.get(s).copied() {
-                Some(prev) if !should_prefer_def(def, &defs[prev]) => {}
-                _ => {
+            match by_short.0.get(s).and_then(|&idx| defs.get(idx)) {
+                Some(prev) if !should_prefer_def(def, prev) => {}
+                Some(_) | None => {
                     with alloc = scratch { by_short.0.insert(s, idx) };
                 }
             }
@@ -1036,7 +1044,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                 }
                 Some(Some(prev)) => {
                     // Two methods with the same name: prefer local if only one is local, else mark ambiguous.
-                    let prev_def = &defs[prev];
+                    let Some(prev_def) = defs.get(prev) else { return };
                     if def.is_local && !prev_def.is_local {
                         with alloc = scratch { method_by_name.0.insert(m, Some(idx)) };
                     } else if !def.is_local && prev_def.is_local {
@@ -1088,11 +1096,11 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     let mut segs = guard(Vec::new(), scratch);
     while i < slice_end && steps < MAX_SCAN_STEPS {
         steps += 1;
-        let b = bytes[i];
+        let Some(&b) = bytes.get(i) else { return };
         // Line comment `// ...`
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < slice_end && bytes[i] != b'\n' {
+            while i < slice_end && bytes.get(i).is_some_and(|&b| b != b'\n') {
                 i += 1;
             }
             prev_was_dot = false;
@@ -1140,7 +1148,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
             segs.0.clear();
             loop {
                 let s_start = i;
-                while i < slice_end && is_ident_cont(bytes[i]) {
+                while i < slice_end && bytes.get(i).copied().is_some_and(is_ident_cont) {
                     i += 1;
                 }
                 with alloc = scratch { segs.0.push((s_start, i)) };
@@ -1174,7 +1182,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                     )
                 };
                 if let Some(def_idx) = resolved {
-                    let def = &defs[def_idx];
+                    let Some(def) = defs.get(def_idx) else { return };
                     // Never show `@doc` for a symbol inside its own definition span in the same file.
                     let is_self_def = def.defined_file == target_path
                         && tok_start >= def.def_byte_start
@@ -1279,7 +1287,7 @@ fn resolve_token_path(
 fn qualified_index(by_qualified: &Map<&str, usize>, parent: &str, name: &str) -> Option<usize>
 using alloc: Alloc<'_>
 {
-    let mut pair = guard(String::with_capacity(parent.len() + 2 + name.len()), alloc);
+    let mut pair = guard(String::with_capacity(parent.len().saturating_add(name.len()).min(4096) + 2), alloc);
     pair.0.push_str(parent);
     pair.0.push_str("::");
     pair.0.push_str(name);
@@ -1311,7 +1319,7 @@ fn display_kind(kind: ItemKind, is_member: bool) -> &'static str {
         ItemKind::Variant => "variant",
         ItemKind::Field => "field",
         ItemKind::ExternBlock => "extern",
-        _ => "item",
+        ItemKind::Use | ItemKind::ExternCrate | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => "item",
     }
 }
 
@@ -1438,8 +1446,8 @@ fn append_cleaned_doc_attr(
         return;
     }
     // `#[doc = "..."]` / `#![doc = "..."]`
-    if let Some(eq) = raw.find('=') {
-        let rhs = raw[eq + 1..].trim().trim_end_matches(']').trim();
+    if let Some((_, rhs)) = raw.split_once('=') {
+        let rhs = rhs.trim().trim_end_matches(']').trim();
         let unquoted = unquote_basic_str(rhs);
         for line in unquoted.lines() {
             push_doc_line(line.trim_end(), out, chars, max_chars, truncated);
@@ -1480,13 +1488,7 @@ fn push_doc_line(
 
 /// Extracts a concise single-line summary from a cleaned doc comment.
 fn first_summary_line(doc: &str, max_chars: usize) -> &str {
-    // Take text up to first blank line or first heading/fence.
-    let first_para_end = doc
-        .find("\n\n")
-        .or_else(|| doc.find("\n```"))
-        .or_else(|| doc.find("\n#"))
-        .unwrap_or(doc.len());
-    let first_line = doc[..first_para_end].lines().next().unwrap_or("").trim();
+    let first_line = doc.lines().next().unwrap_or("").trim();
     if first_line.chars().count() <= max_chars {
         return first_line;
     }
@@ -1536,16 +1538,17 @@ fn expand_use_tree<'src, 'mem>(
         // Check for a top-level `{ ... }` group.
         if let Some(open) = find_top_level_byte(s, b'{') {
             if let Some(close) = find_matching_brace_rel(s, open) {
-                let head = s[..open].trim().trim_end_matches("::").trim();
+                let Some(head) = s.get(..open) else { return };
+                let head = head.trim().trim_end_matches("::").trim();
                 let mut base = with alloc = scratch {
-                    let mut base = guard(Vec::with_capacity(entry.prefix.len() + 4), alloc);
+                    let mut base = guard(Vec::with_capacity(entry.prefix.len().min(4096) + 4), alloc);
                     base.0.extend_from_slice(entry.prefix.as_slice());
                     base
                 };
                 with alloc = scratch {
                     base.0.extend_from_iter(head.split("::").map(|seg| seg.trim()).filter(|p| !p.is_empty()));
                 }
-                let inner = &s[open + 1..close];
+                let Some(inner) = s.get(open + 1..close) else { return };
                 // The entry's start is already relative to the whole tree.
                 let inner_base_off = entry.rest_start + (rest.len() - trimmed.len()) + open + 1;
                 let mut part_start = 0usize;
@@ -1658,10 +1661,10 @@ fn unquote_basic_str(raw: &str) -> &str {
     if let Some(rest) = raw.strip_prefix('r') {
         let hashes = rest.bytes().take_while(|&b| b == b'#').count();
         if rest.as_bytes().get(hashes) == Some(&b'"') {
-            let after_open = &rest[hashes + 1..];
+            let Some(after_open) = rest.get(hashes + 1..) else { return raw };
             if let Some(end_quote) = after_open.len().checked_sub(hashes + 1) {
                 if after_open.as_bytes().get(end_quote) == Some(&b'"') {
-                    return &after_open[..end_quote];
+                    return after_open.get(..end_quote).unwrap_or(raw);
                 }
             }
         }
@@ -1709,7 +1712,7 @@ fn is_ident_cont(b: u8) -> bool {
 }
 
 fn skip_spaces(bytes: &[u8], mut i: usize, end: usize) -> Option<usize> {
-    while i < end && bytes[i].is_ascii_whitespace() {
+    while i < end && bytes.get(i)?.is_ascii_whitespace() {
         i += 1;
     }
     (i < end).then_some(i)
@@ -1718,10 +1721,10 @@ fn skip_spaces(bytes: &[u8], mut i: usize, end: usize) -> Option<usize> {
 fn skip_block_comment(bytes: &[u8], mut i: usize, end: usize) -> usize {
     let mut depth = 0u32;
     while i + 1 < end {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if bytes.get(i..i + 2) == Some(b"/*") {
             depth = depth.saturating_add(1);
             i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+        } else if bytes.get(i..i + 2) == Some(b"*/") {
             depth = depth.saturating_sub(1);
             i += 2;
             if depth == 0 {
@@ -1737,11 +1740,12 @@ fn skip_block_comment(bytes: &[u8], mut i: usize, end: usize) -> usize {
 fn skip_quoted(bytes: &[u8], mut i: usize, end: usize, quote: u8) -> usize {
     i += 1;
     while i < end {
-        if bytes[i] == b'\\' {
+        let Some(&b) = bytes.get(i) else { return end };
+        if b == b'\\' {
             i = (i + 2).min(end);
             continue;
         }
-        if bytes[i] == quote {
+        if b == quote {
             return i + 1;
         }
         i += 1;
@@ -1759,7 +1763,7 @@ fn try_skip_raw_string(bytes: &[u8], start: usize, end: usize) -> Option<usize> 
     }
     i += 1;
     let mut hashes = 0usize;
-    while i < end && bytes[i] == b'#' {
+    while i < end && *bytes.get(i)? == b'#' {
         hashes += 1;
         i += 1;
     }
@@ -1768,7 +1772,7 @@ fn try_skip_raw_string(bytes: &[u8], start: usize, end: usize) -> Option<usize> 
     }
     i += 1;
     while i < end {
-        if bytes[i] == b'"' {
+        if *bytes.get(i)? == b'"' {
             let mut matched = 0usize;
             while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
                 matched += 1;
@@ -1792,7 +1796,7 @@ fn skip_char_or_lifetime(bytes: &[u8], start: usize, end: usize) -> usize {
     }
     // Lifetime `'ident`
     let mut i = start + 1;
-    while i < end && is_ident_cont(bytes[i]) {
+    while i < end && bytes.get(i).copied().is_some_and(is_ident_cont) {
         i += 1;
     }
     i

@@ -164,16 +164,11 @@ fn in_core_kind<'n, S: super::source::NamesSource<'n>>(resolver: crate::resolve:
     let module = resolver.names.home_of(sized).ok_or("core's `Sized` is in no module the names library knows")?;
     let mut texts: [&str; 4] = ["crate"; 4];
     let n = path.len() + 1;
-    if n > texts.len() {
-        return Err("its path in core is longer than three segments");
-    }
-    texts[1..n].copy_from_slice(path);
-    let found = resolver.path(module, false, &texts[..n], ns).map_err(|_| "its path in core does not resolve")?;
+    let too_long = "its path in core is longer than three segments";
+    texts.get_mut(1..n).ok_or(too_long)?.copy_from_slice(path);
+    let found = resolver.path(module, false, texts.get(..n).ok_or(too_long)?, ns).map_err(|_| "its path in core does not resolve")?;
     if found.consumed as usize != n || found.kind != kind {
-        return Err(match kind {
-            Kind::Trait => "its path in core names no trait",
-            _ => "its path in core names no function",
-        });
+        return Err(if kind == Kind::Trait { "its path in core names no trait" } else { "its path in core names no function" });
     }
     Ok(Some(found.key))
 }

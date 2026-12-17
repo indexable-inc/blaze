@@ -95,7 +95,7 @@ pub(super) fn table_one<'n>(
         };
         let bound = lazy::seam_rules::bound_decl_row(names, store, key, panic_entry, alloc_shim, export_bound, path)?;
         let (body, checked, kind, symbol, lits) = match (body, bound) {
-            (Some((body, checked)), _) => {
+            (Some((body, checked)), Some(_) | None) => {
                 let lits = literals(&body, path, alloc)?;
                 (Some(body), Some(checked), FnKind::Free, Box::<str>::from(""), lits)
             }
@@ -164,7 +164,33 @@ pub(super) fn class(refusal: &Front2Refusal) -> Box<str> {
         Front2Refusal::Literal { what, .. } => format!("a literal front2 does not read: {what}").into_boxed_str(),
         Front2Refusal::Attrs { why, .. } => format!("its attributes do not read: {why}").into_boxed_str(),
         Front2Refusal::NoRowPath(no) => format!("no row path: {}", no.why).into_boxed_str(),
-        other => format!("{other}").into_boxed_str(),
+        Front2Refusal::Front(..)
+        | Front2Refusal::MissingModule { .. }
+        | Front2Refusal::AmbiguousModule { .. }
+        | Front2Refusal::NoMain
+        | Front2Refusal::MainTakenBy { .. }
+        | Front2Refusal::MainNotWritten { .. }
+        | Front2Refusal::Lower(..)
+        | Front2Refusal::Spell(..)
+        | Front2Refusal::Check(..)
+        | Front2Refusal::Asked { .. }
+        | Front2Refusal::Unchecked { .. }
+        | Front2Refusal::Const { .. }
+        | Front2Refusal::Static { .. }
+        | Front2Refusal::Capped { .. }
+        | Front2Refusal::Linkage { .. }
+        | Front2Refusal::Unlisted { .. }
+        | Front2Refusal::Unplaced { .. }
+        | Front2Refusal::TwoEntries { .. }
+        | Front2Refusal::AdtRow { .. }
+        | Front2Refusal::ObjectTrait { .. }
+        | Front2Refusal::Lang { .. }
+        | Front2Refusal::OwnLeftOut { .. }
+        | Front2Refusal::NoLangStart { .. }
+        | Front2Refusal::Start { .. }
+        | Front2Refusal::NoHostedStart
+        | Front2Refusal::StartFact { .. }
+        | Front2Refusal::Lazy(..) => format!("{refusal}").into_boxed_str(),
     }
 }
 

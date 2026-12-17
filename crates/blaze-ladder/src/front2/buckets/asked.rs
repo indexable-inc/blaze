@@ -161,9 +161,7 @@ fn first8(id: ContentId) -> u64 {
 }
 
 fn first16(id: ContentId) -> u128 {
-    let mut first = [0u8; 16];
-    first.copy_from_slice(&id.0[..16]);
-    u128::from_be_bytes(first)
+    id.fingerprint().0.swap_bytes()
 }
 
 fn push_prim_head(
@@ -269,8 +267,8 @@ impl BucketIndex {
             } else {
                 match names.incoherent_crates() {
                     Some((crates, digest)) => {
-                        for krate in 0..self.crate_state.len() {
-                            self.crate_state[krate].incoherent = crates.contains(&krate);
+                        for (krate, state) in self.crate_state.iter_mut().enumerate() {
+                            state.incoherent = crates.contains(&krate);
                         }
                         let answer = first8(digest);
                         self.indexed.incoherent = Some(answer);
@@ -314,7 +312,7 @@ impl BucketIndex {
         let mut filed = 0usize;
         for krate in 0..self.lazy_filed.len() {
             // A crate filed whole (`Buckets::admit`, before this was called) holds every impl.
-            if self.lazy_filed[krate] || !(self.admits(all, krate) || self.admits(bare, krate) || self.admits(blanket, krate)) {
+            if *self.lazy_filed.as_slice().get(krate).ok_or(TablesReadError::NoCrateKey { krate })? || !(self.admits(all, krate) || self.admits(bare, krate) || self.admits(blanket, krate)) {
                 continue;
             }
             // A proc-macro unit the program reaches answers none of its questions; the
@@ -407,7 +405,9 @@ impl BucketIndex {
             Covariant::new(CapVec::with_capacity(rows.len()), alloc)
         };
         for (row, why) in rows.iter() {
-            self.indexed.not_filed[*why as usize] += 1;
+            if let Some(count) = self.indexed.not_filed.get_mut(*why as usize) {
+                *count = count.saturating_add(1);
+            }
             with alloc = self.indexed.alloc { plain.push(*row); }
         }
         let mut aliases = self.alias_shapes.take();
@@ -499,8 +499,8 @@ impl BucketIndex {
     /// them: (class, count), in [`NotFiled`]'s order.
     pub fn not_filed(&self) -> [(&'static str, u32); NOT_FILED.len()] {
         let mut out = [("", 0u32); NOT_FILED.len()];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = (NOT_FILED[i], self.indexed.not_filed[i]);
+        for (slot, pair) in out.iter_mut().zip(NOT_FILED.into_iter().zip(self.indexed.not_filed)) {
+            *slot = pair;
         }
         out
     }

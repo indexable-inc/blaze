@@ -107,7 +107,7 @@ pub fn cap_of(items: usize) -> usize {
 pub(crate) fn key_crate(r: &Records<'_, '_>, k: ItemKey) -> Option<usize> {
     let lib = match r.keys.origin(k) {
         Some(Origin::Member { container, .. }) => r.keys.library_in(r.names, *container)?,
-        _ => r.keys.library_in(r.names, k)?,
+        Some(Origin::Item(_)) | None => r.keys.library_in(r.names, k)?,
     };
     r.names.crate_of(lib)
 }
@@ -125,7 +125,7 @@ pub(crate) fn by_crate(r: &Records<'_, '_>, fns: &[(ItemKey, Reached)]) -> Vec<(
     for &c in crates.0.iter() {
         match out.last_mut() {
             Some((last, n)) if *last == c => *n += 1,
-            _ => out.push((c, 1)),
+            Some(_) | None => out.push((c, 1)),
         }
     }
     out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -160,15 +160,18 @@ pub(crate) fn capped_report(r: &Records<'_, '_>, census: &Census<'_>) -> String 
     keys.sort_unstable();
     let mut repeats = guard(CapVec::new(), alloc);
     let repeats = &mut repeats.0;
-    let mut i = 0;
-    while i < keys.len() {
-        let j = keys[i..].iter().position(|k| *k != keys[i]).map_or(keys.len(), |n| i + n);
-        if j - i > 1 {
+    let mut keys = keys.iter().copied().peekable();
+    while let Some(key) = keys.next() {
+        let mut count = 1usize;
+        while keys.peek() == Some(&key) {
+            let _ = keys.next();
+            count += 1;
+        }
+        if count > 1 {
             with alloc = alloc {
-                repeats.push((j - i, keys[i]));
+                repeats.push((count, key));
             }
         }
-        i = j;
     }
     repeats.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let _ = writeln!(out, "TABLED MORE THAN ONCE: {} keys", repeats.len());
@@ -310,7 +313,7 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
                         None
                     }
                     Some(lib) if matches!(world.resolver().detail(lib), Some(ItemDetail::Fn { .. })) => Some(tc::Def::Fn(checker_of(lib))),
-                    _ => None,
+                    Some(_) | None => None,
                 },
                 None => {
                     names.clear();
@@ -319,14 +322,18 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
                     with alloc = alloc {
                         names.extend_from_iter(segs.iter().map(|s| s.name));
                     }
-                    match world.path(bp.scope, tc::PathIdx(at as u32), names.as_slice()) {
+                    let Ok(path) = u32::try_from(at) else {
+                        by_type += 1;
+                        continue;
+                    };
+                    match world.path(bp.scope, tc::PathIdx(path), names.as_slice()) {
                         Ok(Ok(p)) if p.consumed as usize == names.len() => Some(p.def),
                         // `Type::f`: the fn is found on the type's impls, by its type.
                         Ok(Ok(_)) => {
                             by_type += 1;
                             None
                         }
-                        _ => None,
+                        Ok(Err(_)) | Err(_) => None,
                     }
                 }
             };
@@ -355,8 +362,7 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
 
 /// The class of a cause: its `Debug` form up to the first field.
 fn class_of(debug: &str) -> Box<str> {
-    let end = debug.find(['(', ' ', '{']).unwrap_or(debug.len());
-    Box::from(&debug[..end])
+    Box::from(debug.split(['(', ' ', '{']).next().unwrap_or(debug))
 }
 
 fn body_failed(e: &BodyError) -> Reached {
@@ -395,7 +401,9 @@ pub fn lower_class(e: &BodyError) -> String {
             HeadError::Item(_, why) => format!(": Item {}", class_chain(&format!("{why:?}"), 3)),
             other => format!(": {}", class_of(&format!("{other:?}"))),
         },
-        _ => String::new(),
+        BodyError::NoText(_) | BodyError::Cfg(_) | BodyError::Generics { .. } | BodyError::Record { .. }
+        | BodyError::Rounds { .. } | BodyError::Table { .. } | BodyError::PatternName { .. } | BodyError::Traits { .. }
+        | BodyError::NoHead(_) | BodyError::NoBody(_) | BodyError::Const { .. } | BodyError::Made { .. } => String::new(),
     };
     format!("{}{cause}", class_of(&d))
 }
@@ -412,10 +420,13 @@ pub fn lower_refusal(e: &BodyError) -> String {
             // the variable, the message): "`env!` failed" alone does not say which (rule 19).
             Some(super::body::BodyFinding::Macro { path, why, cause, .. }) if cause.starts_with("Failed(Diagnostic") => format!("{class}, the call of `{path}!`: {why}"),
             Some(super::body::BodyFinding::Macro { path, .. }) => format!("{class}, the call of `{path}!`"),
-            _ => class,
+            Some(super::body::BodyFinding::Unhandled { .. } | super::body::BodyFinding::Diag { .. } | super::body::BodyFinding::CfgOut) | None => class,
         },
         BodyError::Calls { .. } => format!("{class} (errors of the program, not a refusal)"),
-        _ => class,
+        BodyError::NoText(_) | BodyError::Cfg(_) | BodyError::Generics { .. } | BodyError::Record { .. }
+        | BodyError::Rounds { .. } | BodyError::Table { .. } | BodyError::PatternName { .. } | BodyError::Traits { .. }
+        | BodyError::NoHead(_) | BodyError::NoBody(_) | BodyError::Const { .. } | BodyError::Made { .. }
+        | BodyError::Convert { .. } | BodyError::Head { .. } => class,
     }
 }
 
@@ -433,7 +444,8 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
         CheckFail::Resolve { owner, item, error, args } => {
             let at = match error {
                 tc::ResolveError::NotGround { item: stopped } => format!(" (stopped at `{}`)", fn_shown(r, *stopped)),
-                _ => String::new(),
+                tc::ResolveError::Missing(_) | tc::ResolveError::NoImpl { .. }
+                | tc::ResolveError::Overlap { .. } | tc::ResolveError::Check(_) => String::new(),
             };
             let shown = format!("in `{}`, the call of `{}` at [{args}]: {error}{at}", fn_shown(r, *owner), fn_shown(r, *item));
             (format!("check: {}", class_of(&format!("{e:?}"))), shown)
@@ -451,11 +463,13 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
                     let chain = class_chain(&format!("{why:?}"), 3);
                     let path = match why.as_ref() {
                         Why::Resolve(_, at) => r.names.item_text(*lib).and_then(|t| t.text.get(at.start as usize..at.end as usize)),
-                        _ => None,
+                        Why::Need(_) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..)
+                        | Why::NoCheckerType(..) | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..)
+                        | Why::TypeMacro(..) | Why::PatternType(..) | Why::ConstPath(..) | Why::NeedConst(..) | Why::Regions(_) => None,
                     };
                     match path {
                         Some(path) => {
-                            let cut = path.char_indices().nth(80).map_or(path, |(i, _)| &path[..i]);
+                            let cut = path.char_indices().nth(80).and_then(|(i, _)| path.get(..i)).unwrap_or(path);
                             format!("check: Head: Item: {chain}: `{cut}`")
                         }
                         None => format!("check: Head: Item: {chain}"),
@@ -478,7 +492,7 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
                         }
                         words.push_str(word);
                     }
-                    let cut = words.char_indices().nth(60).map_or(&*words, |(i, _)| &words[..i]);
+                    let cut = words.char_indices().nth(60).and_then(|(i, _)| words.get(..i)).unwrap_or(&words);
                     format!("check: Diags: {} {cut}", code.code())
                 }
                 None => String::from("check: Diags"),
@@ -505,7 +519,10 @@ fn diags_failed(r: &Records<'_, '_>, k: ItemKey, e: &CheckFail) -> Reached {
     let Reached::Failed { detail, .. } = &mut out else { return out };
     let diags: &[(_, _, _)] = match e {
         CheckFail::Diags { diags, .. } => diags,
-        _ => &[],
+        CheckFail::Gap { .. } | CheckFail::NothingToFill { .. } | CheckFail::Head { .. } | CheckFail::Buckets { .. }
+        | CheckFail::Tables { .. } | CheckFail::ImplQuestion { .. } | CheckFail::Check { .. } | CheckFail::Rounds { .. }
+        | CheckFail::Const { .. } | CheckFail::Resolve { .. } | CheckFail::ReadsDiffer { .. } | CheckFail::InlineFor { .. }
+        | CheckFail::Frame { .. } => &[],
     };
     let name = fn_shown(r, k);
     let text = match r.keys.library_in(r.names, k) {
@@ -516,7 +533,7 @@ fn diags_failed(r: &Records<'_, '_>, k: ItemKey, e: &CheckFail) -> Reached {
     let mut d = format!("{name} (`{first}`): {detail}");
     for (_, at, _) in diags {
         let covered = text.and_then(|t| t.get(at.start as usize..at.end as usize)).unwrap_or("?");
-        let cut = covered.char_indices().nth(240).map_or(covered, |(i, _)| &covered[..i]);
+        let cut = covered.char_indices().nth(240).and_then(|(i, _)| covered.get(..i)).unwrap_or(covered);
         d.push_str(&format!("\n    text {}..{}: {cut}", at.start, at.end));
     }
     *detail = d.into_boxed_str();
@@ -528,8 +545,14 @@ fn diags_failed(r: &Records<'_, '_>, k: ItemKey, e: &CheckFail) -> Reached {
 /// failed selection, kept under the callee's key).
 fn queue_targets(r: &mut Records<'_, '_>, scope: &BodyScope<'_>, owner: ItemKey, c: &mut Checked<'_>, queue: &mut Vec<(ItemKey, Option<Reached>), Global>) {
     for i in 0..c.callees.len() {
-        let item = c.callees.column::<1>()[i];
-        let args = c.callees.column::<2>()[i];
+        let Some((&item, &args)) = c.callees.column::<1>().get(i).zip(c.callees.column::<2>().get(i)) else {
+            queue.push((owner, Some(Reached::Failed {
+                class: Box::from("incomplete callee table"),
+                detail: format!("missing item or arguments for call {i}").into_boxed_str(),
+                refusal: None,
+            })));
+            break;
+        };
         // A builtin `clone` at a closure of this body: its captures' `Copy` asked here, where
         // records are made (check.rs `reach_capture_copy`).
         let target = callee_target(r, scope, owner, item, args, &mut c.types).and_then(|t| match t {
@@ -609,7 +632,7 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
                 queue_by_name(r, body, s.scope, &mut queue, &mut census.not_followed);
             }
         }
-        note_edges(&mut census.edges, s.owner, &queue[queue_mark..], &census.fns[fns_mark..]);
+        note_edges(&mut census.edges, s.owner, queue.get(queue_mark..).unwrap_or_default(), census.fns.get(fns_mark..).unwrap_or_default());
     }
     let mut instances = Instances::default();
     // The fn read last, with the queue's and the census's lengths when its reading began: what
@@ -620,7 +643,7 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
     loop {
     while let Some((k, decided)) = {
         if let Some((from, q, f)) = reading.take() {
-            note_edges(&mut census.edges, from, &queue[q.min(queue.len())..], &census.fns[f.min(census.fns.len())..]);
+            note_edges(&mut census.edges, from, queue.get(q..).unwrap_or_default(), census.fns.get(f..).unwrap_or_default());
         }
         queue.pop()
     } {
@@ -771,7 +794,7 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
     }
     // The last fn read before the list ran dry (or the cap stopped it).
     if let Some((from, q, f)) = reading.take() {
-        note_edges(&mut census.edges, from, &queue[q.min(queue.len())..], &census.fns[f.min(census.fns.len())..]);
+        note_edges(&mut census.edges, from, queue.get(q..).unwrap_or_default(), census.fns.get(f..).unwrap_or_default());
     }
     // What a reached static's or constant's initializer names is reached too
     // (reach/initializers.rs): its fns are walked before the instances' round.

@@ -173,9 +173,9 @@ impl BlockModules for BodyBlocks<'_> {
         for _ in 0..=expansions.len() {
             let one = read.made.0.get(e as usize).and_then(|m| m.as_ref()).ok_or("an expansion of the chain was not read")?;
             let nested = &one.blocks.nested;
-            let pos = at + blaze_scope::expanded_blocks::WRAP_OPEN;
+            let pos = at.checked_add(blaze_scope::expanded_blocks::WRAP_OPEN).ok_or("an expansion position exceeds u32")?;
             // The innermost block holding the call: the last in text order of those holding it.
-            let mut b = nested.blocks.iter().rposition(|blk| blk.open < pos && pos < blk.close).map(|b| b as u32);
+            let mut b = nested.blocks.iter().rposition(|blk| blk.open < pos && pos < blk.close).map(u32::try_from).transpose().map_err(|_| "an expansion block index exceeds u32")?;
             // Block 0 stands for the calling block (expanded_blocks.rs `wrapped`), whose names
             // are the writer's, read after this loop.
             while let Some(i) = b.filter(|i| *i != 0) {
@@ -211,12 +211,19 @@ impl<'a> BodyBlocks<'a> {
     fn read_chain(&self, read: &mut ReadExpansions<'a>, expansions: blaze_zir::body::Expansions<'_>, e: u32) -> Result<(), &'static str> {
         let place = |j: u32| -> Option<(u32, u32)> { Some((*expansions.starts.get(j as usize)?, u32::try_from(expansions.text(j)?.len()).ok()?)) };
         // An entry read from another lowering's expansions: read all again.
-        let stale = read.at.0.iter().enumerate().any(|(j, p)| p.is_some() && *p != place(j as u32));
+        let mut stale = false;
+        for (j, p) in read.at.0.iter().enumerate() {
+            let j = u32::try_from(j).map_err(|_| "an expansion index exceeds u32")?;
+            if p.is_some() && *p != place(j) {
+                stale = true;
+                break;
+            }
+        }
         if stale {
             read.made.0.clear();
             read.at.0.clear();
         }
-        let wanted = e as usize + 1;
+        let wanted = (e as usize).checked_add(1).ok_or("an expansion index exceeds the address space")?;
         let additional = wanted.saturating_sub(read.made.0.len());
         if additional != 0 {
             with alloc = self.alloc {
@@ -244,8 +251,10 @@ impl<'a> BodyBlocks<'a> {
         }
         for &j in chain.0.iter().rev() {
             let one = super::scope_table::expanded(self.krate, &self.nested, Some(self.hand.as_ref()), &expansions, j, read.made.0.as_slice(), self.alloc).map_err(|r| r.form())?;
-            read.made.0[j as usize] = Some(one);
-            read.at.0[j as usize] = place(j);
+            let made = read.made.0.as_mut_slice().get_mut(j as usize).ok_or("missing expansion block slot")?;
+            let at = read.at.0.as_mut_slice().get_mut(j as usize).ok_or("missing expansion position slot")?;
+            *made = Some(one);
+            *at = place(j);
         }
         Ok(())
     }
@@ -302,27 +311,27 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
         let site = blaze_zir::body::mark_site::site_of(at.mark, first, absolute, self.module).map_err(NoMacro::Site)?;
         let local_inner_krate = match (kind, site.dollar_crate) {
             (ProcKind::FnLike, None) => blaze_zir::body::mark_site::local_inner_crate(at.mark, first, segments.0.len(), absolute),
-            _ => None,
+            (ProcKind::FnLike, Some(_)) | (ProcKind::Attr | ProcKind::Derive, _) => None,
         };
-        let (written_kind, rest) = match (first, site.dollar_crate, local_inner_krate) {
-            _ if absolute => (PathKind::Abs, 0),
-            (_, Some(krate), _) => (PathKind::DollarCrate(krate), 1),
-            (_, None, Some(krate)) => (PathKind::DollarCrate(krate), 0),
-            (first, None, None) => match first {
-            "crate" => (PathKind::Crate, 1),
-            "self" => (PathKind::SelfMod, 1),
-            "super" => {
-                let supers = segments.0.iter().take_while(|s| **s == "super").count();
-                (PathKind::Super(u8::try_from(supers).map_err(|_| NoMacro::NotAPath)?), supers)
-            }
-            _ => (PathKind::Plain, 0),
+        let (written_kind, rest) = match (absolute, site.dollar_crate, local_inner_krate) {
+            (true, _, _) => (PathKind::Abs, 0),
+            (false, Some(krate), _) => (PathKind::DollarCrate(krate), 1),
+            (false, None, Some(krate)) => (PathKind::DollarCrate(krate), 0),
+            (false, None, None) => match first {
+                "crate" => (PathKind::Crate, 1),
+                "self" => (PathKind::SelfMod, 1),
+                "super" => {
+                    let supers = segments.0.iter().take_while(|s| **s == "super").count();
+                    (PathKind::Super(u8::try_from(supers).map_err(|_| NoMacro::NotAPath)?), supers)
+                }
+                _ => (PathKind::Plain, 0),
             },
         };
-        for seg in &mut segments.0[rest..] {
+        for seg in segments.0.as_mut_slice().iter_mut().skip(rest) {
             *seg = seg.strip_prefix("r#").unwrap_or(seg);
         }
         let segments = segments.0.as_slice();
-        let written = Written { kind: written_kind, segments: &segments[rest..] };
+        let written = Written { kind: written_kind, segments: segments.get(rest..).ok_or(NoMacro::NotAPath)? };
         let shape = match kind {
             ProcKind::FnLike => CallShape::FnLike,
             ProcKind::Attr => CallShape::Attr,
@@ -343,10 +352,10 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
         let at_call = site.dollar_crate.is_none()
             && local_inner_krate.is_none()
             && !matches!(at.mark, Some(m) if m.transparency == blaze_expand::Transparency::Opaque);
-        let module = match (at.block, at.written) {
-            (Some(block), _) if at_call => block,
-            (None, Some(call)) if at_call => self.blocks.and_then(|b| b.hand_module(call)).unwrap_or(site.module),
-            _ => site.module,
+        let module = match (at_call, at.block, at.written) {
+            (true, Some(block), _) => block,
+            (true, None, Some(call)) => self.blocks.and_then(|b| b.hand_module(call)).unwrap_or(site.module),
+            (true, None, None) | (false, _, _) => site.module,
         };
         // Block walks already cross their parent's textual mark. A call made
         // directly in the enclosing module needs the body's own mark instead.

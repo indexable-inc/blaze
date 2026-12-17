@@ -164,7 +164,8 @@ pub fn detail_from(kind: ItemKind, body_holds_items: bool) -> Option<ItemDetail>
         ItemKind::Static => ItemDetail::Static { body_holds_items },
         ItemKind::TypeAlias => ItemDetail::TypeAlias,
         ItemKind::Macro2 => ItemDetail::MacroDef,
-        _ => return None,
+        ItemKind::Module | ItemKind::MacroRules | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant
+        | ItemKind::Field | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => return None,
     })
 }
 
@@ -798,12 +799,15 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
 
     fn variants(self, owner: ItemKey) -> Option<VariantRows<'n>> {
         let c: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(Names::crate_of(self, owner)?);
-        c.tables.enums.get(&owner).map(|vs| VariantRows::Solved(&vs[..]))
+        c.tables.enums.get(&owner).map(|vs| VariantRows::Solved(vs.as_slice()))
     }
 
     fn variant_of(self, variant: ItemKey) -> Option<(ItemKey, u32)> {
         let c = Names::crate_of(self, variant)?;
-        self.krate(c).tables.enums.iter().find_map(|(e, vs)| vs.iter().position(|v| v.key == variant).map(|i| (*e, i as u32)))
+        self.krate(c).tables.enums.iter().filter_map(|(e, vs)| {
+            let index = vs.iter().position(|v| v.key == variant)?;
+            Some((*e, u32::try_from(index).ok()?))
+        }).min()
     }
 
     fn has_text(self, key: ItemKey) -> bool {
@@ -855,18 +859,26 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         let c = self.crates().get(krate).ok_or(PositionGap::NoItem)?;
         let holds = |detail| matches!(detail, ItemDetail::Fn { body_holds_items: true }
             | ItemDetail::Const { body_holds_items: true } | ItemDetail::Static { body_holds_items: true });
-        for (lib, _, place) in self.items(krate) {
-            let (_, outline) = self.outline_at(krate, place.at).ok_or(PositionGap::NoItem)?;
-            if holds(outline.item(place.item).detail) {
-                visit(lib)?;
+        // Neither the texts nor the members table has a stable traversal order.
+        blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            let alloc = scratch.handle();
+            let mut keys = Covariant::new(Vec::new(), alloc);
+            for (lib, _, place) in self.items(krate) {
+                let (_, outline) = self.outline_at(krate, place.at).ok_or(PositionGap::NoItem)?;
+                if holds(outline.item(place.item).detail) {
+                    with alloc = alloc { keys.push(lib) };
+                }
             }
-        }
-        for members in c.tables.members.values() {
-            for member in members.iter().filter(|m| holds(m.detail)) {
-                visit(member.key)?;
+            for members in c.tables.members.values() {
+                with alloc = alloc { keys.extend_from_iter(members.iter().filter(|m| holds(m.detail)).map(|m| m.key)) };
             }
-        }
-        Ok(())
+            keys.sort_unstable();
+            for &key in keys.iter() {
+                visit(key)?;
+            }
+            Ok(())
+        })
     }
 
     fn expansion_text(self, krate: usize, call: ItemKey) -> Option<&'n str> {
@@ -971,7 +983,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             return None;
         }
         let c = Names::crate_of(self, member)?;
-        self.krate(c).tables.members.iter().find_map(|(owner, ms)| ms.iter().find(|m| m.key == member).and_then(|m| m.name.map(|n| (*owner, n))))
+        self.krate(c).tables.members.iter().filter_map(|(owner, ms)| ms.iter().find(|m| m.key == member).and_then(|m| m.name.map(|n| (*owner, n)))).min()
     }
 
     fn each_impl(self, krate: usize, each: &mut dyn FnMut(ImplAt<'n>)) {
@@ -1228,7 +1240,9 @@ impl<'n> Log<'n> {
         } else {
             // Keep the first changed file even if secondary errors filled the log.
             if error.stale_file().is_some() && !errors.iter().any(|e| e.stale_file().is_some()) {
-                errors[MOST_ERRORS - 1] = error;
+                if let Some(last) = errors.as_mut_slice().last_mut() {
+                    *last = error;
+                }
             }
             self.dropped.set(self.dropped.get().saturating_add(1));
         }
@@ -1379,7 +1393,7 @@ impl<'n> Records<'n> {
                     }
                 }
             };
-            let expected = self.keys[krate];
+            let expected = *self.keys.get(krate)?;
             if proof.key() != expected {
                 self.log.put(SourceError::NamesOwner { krate, name: self.log.name(krate), expected, found: proof.key() });
                 return None;
@@ -1442,7 +1456,7 @@ impl<'n, 's> World<&'s str> for Records<'n> {
 
     fn root(&self, krate: CrateItemKey) -> Option<CrateRootView<'_>> {
         let index = self.items.crate_of(ItemKey(krate.0))?;
-        if self.keys[index] != krate {
+        if *self.keys.get(index)? != krate {
             return None;
         }
         Some(self.names_of(index)?.crate_root())
@@ -1700,7 +1714,7 @@ impl<A: core::alloc::Allocator + Copy> PositionLines<A> {
             return Err(PastText);
         }
         let line = self.lines.starts.partition_point(|&start| start <= byte);
-        let start = self.lines.starts[line - 1];
+        let start = *self.lines.starts.get(line.checked_sub(1).ok_or(PastText)?).ok_or(PastText)?;
         let extra = |at| self.continuation.partition_point(|&i| i < at);
         let column = byte - start - (extra(byte) - extra(start)) + 1;
         Ok((u32::try_from(line).map_err(|_| PastText)?, u32::try_from(column).map_err(|_| PastText)?))
@@ -2040,7 +2054,10 @@ impl<'n> Records<'n> {
                     Ok(None) => {}
                 }
                 let errors = self.log.errors();
-                core::fmt::Display::fmt(&errors[self.index], f)
+                match errors.as_slice().get(self.index) {
+                    Some(error) => core::fmt::Display::fmt(error, f),
+                    None => write!(f, "missing source error at index {}", self.index),
+                }
             }
         }
         // The loader and later lookups may append even while the caller holds
@@ -2052,7 +2069,7 @@ impl<'n> Records<'n> {
                 return None;
             }
             let index = errors.iter().position(|error| error.stale_file().is_some()).unwrap_or(0);
-            (index, errors[index].stale_file())
+            (index, errors.as_slice().get(index)?.stale_file())
         };
         let path = stale.map(|(krate, file)| {
             let missing = || ItemsRecordError::Short { what: "a file row", at: file as usize };
@@ -2265,7 +2282,7 @@ impl<'n> Records<'n> {
     /// filed: not kept, so each asker meets it and files it again (shared-memo.md).
     fn find_beginning(&'n self, first: [u8; 16]) -> Result<Option<ItemKey>, Voided> {
         let mut whole = [0u8; 32];
-        whole[..16].copy_from_slice(&first);
+        whole.get_mut(..first.len()).ok_or(Voided)?.copy_from_slice(&first);
         let Some(krate) = self.items.crate_of(ItemKey(blaze_id::ContentId(whole))) else {
             return Ok(None);
         };
@@ -2414,9 +2431,7 @@ pub const MOST_OUTLINES: usize = 4096;
 
 /// A library key's first 16 bytes: what `keys::checker_of` keeps of it.
 fn first_16(key: ItemKey) -> [u8; 16] {
-    let mut first = [0u8; 16];
-    first.copy_from_slice(&key.0.0[..16]);
-    first
+    key.0.fingerprint().0.to_le_bytes()
 }
 
 /// [`Records::find_beginning`] could not answer: its error is filed in the log by the asker
@@ -2992,7 +3007,10 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             // Only a fn or a static can be a foreign item: its items row's `foreign` field
             // (`Records::block_abi`), which needs no text read.
             ItemKind::Function | ItemKind::Static => self.block_abi(key),
-            _ => Some(None),
+            ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::TraitAlias
+            | ItemKind::Impl | ItemKind::Const | ItemKind::TypeAlias | ItemKind::Macro2
+            | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use | ItemKind::ExternCrate | ItemKind::Variant
+            | ItemKind::Field | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled => Some(None),
         }
     }
 

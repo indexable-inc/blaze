@@ -127,7 +127,7 @@ impl Declares for DeclaredNames<'_> {
             return None;
         }
         let first = self.rows.partition_point(|r| r.symbol < target.symbol);
-        let row = self.rows[first..].iter().take_while(|r| r.symbol == target.symbol).find(|r| r.kind.space() == target.space)?;
+        let row = self.rows.as_slice().get(first..)?.iter().take_while(|r| r.symbol == target.symbol).find(|r| r.kind.space() == target.space)?;
         let name = self.text.as_slice().get(row.at as usize..row.at as usize + row.len as usize)?;
         Some(Declare { kind: row.kind, item: row.item, name })
     }

@@ -139,7 +139,11 @@ impl<'a> AsyncInteriors<'a> {
             if !matches!(x, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. }) {
                 continue;
             }
-            let block = tc::ExprId(i as u32);
+            let Ok(index) = u32::try_from(i) else {
+                self.table = Some(tc::CheckError::Unported("the async block's expression index exceeds u32"));
+                return;
+            };
+            let block = tc::ExprId(index);
             match lower_async_witness(view, done, block, facts, alloc) {
                 Ok(w) => self.keep(&w, done, block, alloc),
                 Err(refusal) => with alloc = self.refused.get().1 {
@@ -227,13 +231,13 @@ fn storage_tuple<'a>(
         }
         types.0.push(ty);
     }
-    for l in w.args() + 1..w.locals() {
+    for l in w.args().checked_add(1).ok_or(invalid)?..w.locals() {
         let source = if saved.is_saved(blaze_flow::Local(l)) {
             match w.identity().get(l as usize).ok_or(invalid)? {
                 Identity::Binding(p) => Storage::Binding(*p),
                 Identity::Temp(e, Role::Awaitee) => Storage::Awaitee(*e),
-                Identity::Temp(e, _) => Storage::Temporary(*e),
-                _ => return Err(invalid),
+                Identity::Temp(e, Role::Value | Role::Borrow | Role::Pin | Role::Result) => Storage::Temporary(*e),
+                Identity::Return | Identity::Arg(_) => return Err(invalid),
             }
         } else {
             continue;
@@ -317,9 +321,9 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
 ) -> Decision<'a> {
     let done = exec.checked();
     let written = exec.body();
-    if done.stalled.is_empty() {
+    let Some(row) = done.stalled.first() else {
         return Decision::Nothing;
-    }
+    };
     let owner = body.typeck.owner;
     let check = |error: tc::CheckError| Decision::Refused(Refused::Check(CheckFail::Check { owner, error }));
     let gap = |at| check(tc::CheckError::FutureWitness { reason: tc::INTERIOR_GAP, at });
@@ -328,14 +332,17 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     }
     // No block was lowered. Use its own range for a direct future obligation.
     let Some(out) = &interiors.out else {
-        let row = done.stalled[0];
-        let at = match done.types.view().node(row.ty) {
-            Ok(tc::PNode::Future(block, _, _)) => match written.expr_ranges.get(block.ix()) {
-                Some(&at) => at,
-                None => return check(tc::CheckError::Malformed(tc::Malformed::Expr(block))),
-            },
-            Ok(_) => row.diag.at,
+        let node = match done.types.view().node(row.ty) {
+            Ok(node) => node,
             Err(why) => return check(why),
+        };
+        let at = if let tc::PNode::Future(block, _, _) = node {
+            let Some(&at) = written.expr_ranges.get(block.ix()) else {
+                return check(tc::CheckError::Malformed(tc::Malformed::Expr(block)));
+            };
+            at
+        } else {
+            row.diag.at
         };
         return check(tc::CheckError::FutureWitness { reason: "no lowered async block supplied its captures and saved locals", at });
     };

@@ -171,7 +171,9 @@ struct SightRow {
 /// The first 16 bytes of a crate's key, big-endian: [`BucketRead::krate`]'s form.
 fn crate_id(key: blaze_id::CrateItemKey) -> u128 {
     let mut first = [0u8; 16];
-    first.copy_from_slice(&key.0.0[..16]);
+    for (byte, src) in first.iter_mut().zip(key.0.0.iter()) {
+        *byte = *src;
+    }
     u128::from_be_bytes(first)
 }
 
@@ -719,7 +721,7 @@ fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name,
             if segs.first()?.kind == lf::SegKind::Anchor {
                 return None;
             }
-            if !abs && texts.len() == 1 && params.iter().any(|(n, _)| *n == Name::of(texts[0])) {
+            if !abs && matches!(&*texts, [one] if params.iter().any(|(n, _)| *n == Name::of(*one))) {
                 return None;
             }
             match (crate::resolve::Paths { names }).path(module, abs, &texts, Ns::Type) {
@@ -759,7 +761,10 @@ fn file<'n, S: NamesSource<'n>>(names: S, key: LibKey, module: LibKey, alloc: bl
         if super::heads::param_names(v, 0, &mut params, super::heads::Consts::Skip).is_err() {
             return (Filed::Unread(Unread::Generics, None), None);
         }
-        let self_ty = lf::TypeId(v.head[head::SELF_TY]);
+        let (Some(&self_ty), Some(&flags)) = (v.head.get(head::SELF_TY), v.head.get(head::FLAGS)) else {
+            return (Filed::Unread(Unread::Unlowered, None), None);
+        };
+        let self_ty = lf::TypeId(self_ty);
         let Ok(self_shape) = written_shape(names, module, &params, v, self_ty, alloc) else { return (Filed::NoCheckerType, None) };
         let path_self = self_shape.is_none() && is_named_path(&params, v, self_ty);
         let Some(t) = v.head_opt(head::TRAIT) else { return (Filed::Inherent(self_shape), path_self.then_some(PathSelf::Inherent)) };
@@ -774,7 +779,7 @@ fn file<'n, S: NamesSource<'n>>(names: S, key: LibKey, module: LibKey, alloc: bl
         // def-site `Tr` of a `macro` name the macro's trait, not a path of the impl's module. Read
         // at the module, such an impl was filed unread: a candidate of EVERY trait question at its
         // shape, so each question made its whole head, associated types' values included
-        // (primefield's `type ByteSize = U<{ <$name as ..>::PARAMS.modulus()..div_ceil(8) }>`),
+        // (primefield's `ByteSize` rounds the modulus bit count up to whole bytes),
         // and a constant's own evaluation that asked any trait of the type met that head needing
         // the constant itself (`ConstFail::Nested`, tempo census r20: 1,402 fns of p256).
         let marks = match super::item_site::item_marks(names, key, it.text) {
@@ -782,11 +787,11 @@ fn file<'n, S: NamesSource<'n>>(names: S, key: LibKey, module: LibKey, alloc: bl
             Err(lost) => return (Filed::Unread(Unread::Site { path, why: format!("{lost}").into_boxed_str() }, self_shape), None),
         };
         match super::item_site::resolve_written(&crate::resolve::Paths { names }, marks, module, v, p, abs, &texts, Ns::Type, at) {
-            Ok(f) if f.kind == Kind::Trait && f.consumed as usize == texts.len() && v.head[head::FLAGS] & sig::NEGATIVE != 0 => (Filed::Negative(checker_of(f.key), self_shape), None),
+            Ok(f) if f.kind == Kind::Trait && f.consumed as usize == texts.len() && flags & sig::NEGATIVE != 0 => (Filed::Negative(checker_of(f.key), self_shape), None),
             Ok(f) if f.kind == Kind::Trait && f.consumed as usize == texts.len() => {
                 (Filed::Trait(checker_of(f.key), self_shape, bare), path_self.then(|| PathSelf::Trait { of: names.crate_of(f.key), bare }))
             }
-            Ok(f) => (Filed::Unread(Unread::NotATrait { path, kind: f.kind, consumed: f.consumed, written: texts.len() as u32 }, self_shape), None),
+            Ok(f) => (Filed::Unread(Unread::NotATrait { path, kind: f.kind, consumed: f.consumed, written: u32::try_from(texts.len()).unwrap_or(u32::MAX) }, self_shape), None),
             Err(super::types::Why::Resolve(why, _)) => (Filed::Unread(Unread::Resolve { path, why }, self_shape), None),
             Err(other) => (Filed::Unread(Unread::Site { path, why: format!("{other:?}").into_boxed_str() }, self_shape), None),
         }
@@ -820,7 +825,7 @@ fn is_named_path(params: &[(Name, u32)], v: &ZirBodyView<'_>, t: lf::TypeId) -> 
     if segs.first().map_or(true, |s| s.kind == lf::SegKind::Anchor) {
         return false;
     }
-    abs || texts.len() != 1 || !params.iter().any(|(n, _)| *n == Name::of(texts[0]))
+    abs || !matches!(&*texts, [one] if params.iter().any(|(n, _)| *n == Name::of(*one)))
 }
 
 /// An impl whose self type is written as a path that its filing read to no constructor (the
@@ -872,7 +877,7 @@ fn written_trait<'n, S: NamesSource<'n>>(names: S, at: &super::index::ImplAt<'n>
 fn bare_text(trait_text: &str) -> bool {
     let t = trait_text.trim();
     let Some(open) = t.find(['<', '(']) else { return true };
-    let Some(inside) = t[open..].strip_prefix('<').and_then(|rest| rest.trim_end().strip_suffix('>')) else { return false };
+    let Some(inside) = t.get(open..).and_then(|s| s.strip_prefix('<')).and_then(|rest| rest.trim_end().strip_suffix('>')) else { return false };
     if inside.contains(['<', '(', '[', '{']) {
         return false;
     }
@@ -2325,17 +2330,20 @@ impl BucketIndex {
             Local::In(_) | Local::Any | Local::Nowhere => 0..self.lazy_filed.len(),
         };
         for krate in range {
-            if self.lazy_filed[krate] {
+            if self.lazy_filed.as_slice().get(krate) != Some(&false) {
                 continue;
             }
             if [all, bare, blanket].contains(&Home::Incoherent) {
                 // Not answered (no record: the source filed it): the wide side.
-                self.crate_state[krate].incoherent = names.may_write_incoherent(krate).unwrap_or(true);
+                if let Some(state) = self.crate_state.as_mut_slice().get_mut(krate) {
+                    state.incoherent = names.may_write_incoherent(krate).unwrap_or(true);
+                }
             }
             if !(self.admits(all, krate) || self.admits(bare, krate) || self.admits(blanket, krate)) {
                 continue;
             }
-            self.lazy_filed[krate] = true;
+            let Some(slot) = self.lazy_filed.as_mut_slice().get_mut(krate) else { break };
+            *slot = true;
             filed += 1;
             // A proc-macro unit the program reaches answers none of its questions; the
             // program's own crate (0) does, a proc macro's too (linked.rs `links_unit`).
@@ -2355,7 +2363,7 @@ impl BucketIndex {
                 names.each_impl(krate, &mut |at| with alloc = self.alloc { impls.push(at) });
                 // By key: the order impls are filed in is a function of the records.
                 impls.sort_by_key(|at| at.key);
-                self.filed_from_text += impls.len() as u32;
+                self.filed_from_text = self.filed_from_text.saturating_add(u32::try_from(impls.len()).unwrap_or(u32::MAX));
                 self.file_all(names, &impls);
             }
         }
@@ -2570,7 +2578,7 @@ impl BucketIndex {
         if home.all == Home::Scoped {
             return out;
         }
-        let filed = self.negative.get().0.get(&trait_).map_or(&[][..], |v| v.as_slice());
+        let filed = self.negative.get().0.get(&trait_).map_or(&[] as &[_], |v| v.as_slice());
         out.extend(filed.iter().filter(|(_, at)| fits(*at, shape)).map(|(k, _)| *k));
         self.keep_home(&mut out, home);
         out.sort_unstable();
@@ -2628,7 +2636,7 @@ impl BucketIndex {
     /// the buckets, so no borrow of it leaves the index).
     fn failed_why(&self, k: LibKey) -> Option<(LibKey, Box<str>)> {
         let at = self.failed.binary_search_by_key(&k, |f| f.0).ok()?;
-        Some((k, self.failed[at].1.clone()))
+        Some((k, self.failed.get(at)?.1.clone()))
     }
 }
 

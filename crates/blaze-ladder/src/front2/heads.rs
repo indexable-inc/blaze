@@ -99,7 +99,7 @@ impl blaze_zir::body::Cfg for ParserCfg<'_> {
             if atoms.binary_search(&key).is_ok_and(|i| atoms.get(i) == Some(&key)) {
                 return CfgAnswer::Yes;
             }
-            if *self.sorted.get_or_insert_with(|| atoms.windows(2).all(|pair| pair[0] <= pair[1])) {
+            if *self.sorted.get_or_insert_with(|| atoms.iter().zip(atoms.iter().skip(1)).all(|(a, b)| a <= b)) {
                 return CfgAnswer::No;
             }
         }
@@ -765,7 +765,7 @@ impl ConstProofs {
         with alloc = self.rows.get().1 {
             self.rows.push(inputs);
             self.by_key.insert(key, at);
-            for &derived in &self.filled[start..] {
+            for &derived in self.filled.iter().skip(start) {
                 self.by_key.insert(derived, at);
             }
             self.filled.truncate(start);
@@ -782,8 +782,10 @@ impl Maps {
 
     pub(super) fn finish_capture(&mut self, capture: Option<ConstCapture>) -> Option<ConstInputs> {
         let outer = capture?.0;
-        let inner = core::mem::replace(&mut self.const_text_reads, outer).expect("the captured constant's recorder");
-        let inputs = inner.distinct().map(|(reads, _)| reads);
+        let inputs = match core::mem::replace(&mut self.const_text_reads, outer) {
+            Some(inner) => inner.distinct().map(|(reads, _)| reads),
+            None => Err(ReadsFull { most: 0 }),
+        };
         self.read_inputs(Some(&inputs));
         Some(inputs)
     }
@@ -817,7 +819,10 @@ impl Maps {
     fn replay_const(&self, key: LibKey) {
         if let (Some(reads), Some(proofs)) = (&self.const_text_reads, &self.const_proofs) {
             if let Some(&at) = proofs.by_key.get().0.get(&key) {
-                reads.replay(proofs.rows[at].as_deref().map(CapVec::as_slice).map_err(|e| *e));
+                match proofs.rows.get().0.get(at) {
+                    Some(row) => reads.replay(row.as_deref().map(CapVec::as_slice).map_err(|e| *e)),
+                    None => reads.replay(Err(ReadsFull { most: 0 })),
+                }
             }
         }
     }
@@ -889,16 +894,16 @@ impl Heads for Maps {
         Some(&self.inherents)
     }
     fn adt_generics(&self, adt: LibKey) -> Option<(u32, &[Option<PTy>])> {
-        self.generics.get(&adt).map(|(g, d)| (*g, &d[..]))
+        self.generics.get(&adt).map(|(g, d)| (*g, d.as_slice()))
     }
     fn trait_head(&self, trait_: LibKey) -> Option<(u32, &[Option<PTy>])> {
-        self.traits.get(&trait_).map(|t| (t.generics, &t.defaults[..]))
+        self.traits.get(&trait_).map(|t| (t.generics, t.defaults.as_slice()))
     }
     fn alias(&self, alias: LibKey) -> Option<Option<(u32, PTy)>> {
         self.aliases.get(&alias).copied()
     }
     fn alias_defaults(&self, alias: LibKey) -> &[Option<PTy>] {
-        self.alias_defaults.get(&alias).map_or(&[], |d| &d[..])
+        self.alias_defaults.get(&alias).map_or(&[], |d| d.as_slice())
     }
     fn alias_slots(&self, alias: LibKey) -> Option<&AliasRegions> {
         self.alias_slots.get(&alias)
@@ -910,13 +915,13 @@ impl Heads for Maps {
         self.trait_aliases.get(&alias)
     }
     fn trait_supers(&self, trait_: LibKey) -> Option<&[(LibKey, List)]> {
-        self.supers.get(&trait_).map(|s| &s[..])
+        self.supers.get(&trait_).map(|s| s.as_slice())
     }
     fn trait_super_projs(&self, trait_: LibKey) -> Option<&[super::types::SuperProj]> {
-        self.super_projs.get(&trait_).map(|s| &s[..])
+        self.super_projs.get(&trait_).map(|s| s.as_slice())
     }
     fn trait_super_proj_regions(&self, sub_trait: ItemKey, sup_trait: ItemKey, name: Name) -> Option<&[Region]> {
-        self.super_proj_regions.get(&(sub_trait, sup_trait, name)).map(|s| &s[..])
+        self.super_proj_regions.get(&(sub_trait, sup_trait, name)).map(|s| s.as_slice())
     }
     fn trait_members_made(&self, trait_: LibKey) -> bool {
         self.trait_members_made.contains_key(&trait_)
@@ -928,7 +933,7 @@ impl Heads for Maps {
         self.assoc_generics.get(&(trait_, name)).copied()
     }
     fn assoc_const_params(&self, trait_: LibKey, name: Name) -> Option<&[(u32, PTy)]> {
-        self.assoc_consts.get(&(trait_, name)).map(|c| &c[..])
+        self.assoc_consts.get(&(trait_, name)).map(|c| c.as_slice())
     }
     fn trait_auto(&self, trait_: LibKey) -> Option<bool> {
         self.traits.get(&trait_).map(|t| t.flags.has(tc::TraitFlags::AUTO))
@@ -937,7 +942,7 @@ impl Heads for Maps {
         self.traits.get(&trait_).map(|t| t.flags.has(tc::TraitFlags::SELF_STATIC))
     }
     fn trait_self_outlives_params(&self, trait_: LibKey) -> Option<&[u32]> {
-        self.traits.get(&trait_).map(|t| &t.self_outlives_params[..])
+        self.traits.get(&trait_).map(|t| t.self_outlives_params.as_slice())
     }
     fn trait_super_lifetimes(&self, trait_: LibKey) -> Option<&SuperLifetimes> {
         self.super_lifetimes.get(&trait_)
@@ -946,7 +951,7 @@ impl Heads for Maps {
         checker_of(key)
     }
     fn const_params(&self, item: LibKey) -> Option<&[(u32, PTy)]> {
-        self.const_params.get(&item).map(|c| &c[..])
+        self.const_params.get(&item).map(|c| c.as_slice())
     }
 }
 
@@ -1103,6 +1108,15 @@ pub(crate) fn field_default_text(ty_text: &str, value_text: &str, site: Option<s
     }
 }
 
+fn head_offset(base: u32, index: usize) -> Result<u32, Why> {
+    let overflow = || Why::Unsupported("a head offset exceeding u32", Range::new(0, 0));
+    base.checked_add(u32::try_from(index).map_err(|_| overflow())?).ok_or_else(overflow)
+}
+
+fn head_word(v: &ZirBodyView<'_>, word: usize) -> Result<u32, Why> {
+    v.head.get(word).copied().ok_or(Why::Unsupported("missing ZIR head word", Range::new(0, 0)))
+}
+
 /// An ADT head's own syntax errors (its lowering's `Syntax` findings) refuse it at their place
 /// (rule 3: a head is never made from text that does not parse). The parser takes `= value`
 /// only after a NAMED field (RFC 3681), so a tuple field's `u8 = 1` is a syntax error whose
@@ -1118,10 +1132,10 @@ fn adt_syntax(v: &ZirBodyView<'_>) -> Result<(), Why> {
     let from = text.get(..at).and_then(|t| t.rfind(['(', ','])).map_or(0, |i| i + 1);
     let to = text.get(at..).and_then(|t| t.find([',', ')'])).map_or(text.len(), |i| at + i);
     if let Some(eq) = text.get(from..to).and_then(|piece| piece.find('=')) {
-        let start = (from + eq) as u32;
+        let start = head_offset(0, from + eq)?;
         return Err(Why::Program(
             Box::from("a tuple struct's or tuple variant's field may not have a default value (RFC 3681: only a named field has one)"),
-            Range::new(start, to as u32),
+            Range::new(start, head_offset(0, to)?),
         ));
     }
     let near = text.get(from..to).unwrap_or("");
@@ -1199,7 +1213,7 @@ impl Marked {
     pub(super) fn unstable_under(&self, parent: &Marked) -> Option<Unstable> {
         match (self, parent) {
             (Marked::Unstable(u), _) | (Marked::Unmarked, Marked::Unstable(u)) => Some(u.clone()),
-            _ => None,
+            (Marked::Stable, _) | (Marked::Unmarked, Marked::Stable | Marked::Unmarked) => None,
         }
     }
 }
@@ -1247,15 +1261,15 @@ impl Unstable {
                 }
                 break;
             };
-            match lexed.kind(t) {
-                K::R_PAREN if parens => {
-                    if next().is_some() {
-                        return Err(bad("tokens after its `)`"));
-                    }
-                    break;
+            let kind = lexed.kind(t);
+            if parens && kind == K::R_PAREN {
+                if next().is_some() {
+                    return Err(bad("tokens after its `)`"));
                 }
-                K::IDENT => {}
-                _ => return Err(bad("a meta item that is not a name")),
+                break;
+            }
+            if kind != K::IDENT {
+                return Err(bad("a meta item that is not a name"));
             }
             if lexed.error(t).is_some() {
                 return Err(bad("a token that does not lex"));
@@ -1289,7 +1303,7 @@ impl Unstable {
                 Some(c) if lexed.kind(c) == K::COMMA => tok = next(),
                 Some(c) if parens && lexed.kind(c) == K::R_PAREN => {}
                 None if !parens => {}
-                _ => return Err(bad("meta items not separated by commas")),
+                Some(_) | None => return Err(bad("meta items not separated by commas")),
             }
         }
         let feature = feature.ok_or_else(|| bad("no `feature` (rustc E0546)"))?;
@@ -1496,7 +1510,7 @@ pub(crate) fn valid_range_of(path: &str, args: &str, kind: tc::AdtKind, out: &mu
     let slot = match which {
         Some("start") => &mut out.start,
         Some("end") => &mut out.end,
-        _ => return Err("a `rustc_layout_scalar_valid_range_*` attribute other than `_start` and `_end`"),
+        Some(_) | None => return Err("a `rustc_layout_scalar_valid_range_*` attribute other than `_start` and `_end`"),
     };
     if slot.is_some() {
         return Err("a `rustc_layout_scalar_valid_range_*` bound written twice");
@@ -1592,17 +1606,15 @@ pub fn discr_ty(repr: blaze_build::layout::ReprAttrs) -> tc::DiscrRepr {
 /// language's error (E0081), as is one past the type's range.
 fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'a>, env: &Env<'_>, v: &ZirBodyView<'_>, repr: blaze_build::layout::ReprAttrs, written: &[(Option<lf::ConstIdx>, Range)]) -> Result<blaze_own::Vec<i128, Alloc<'a>>, Why> {
     let mut out: blaze_own::Vec<i128, Alloc<'a>> = blaze_own::Vec::with_capacity_in(written.len(), tys.alloc());
-    if written.is_empty() {
-        return Ok(out);
-    }
+    let Some(&(_, first_site)) = written.first() else { return Ok(out) };
     let (node, signed) = match discr_ty(repr) {
         tc::DiscrRepr::Int(i) => (PNode::Int(i), true),
         tc::DiscrRepr::Uint(u) => (PNode::Uint(u), false),
-        tc::DiscrRepr::Unread => return Err(Why::Program("an enum with no discriminant type".into(), written[0].1)),
+        tc::DiscrRepr::Unread => return Err(Why::Program("an enum with no discriminant type".into(), first_site)),
     };
     let ty = intern(tys, node)?;
     let Some(&(shown, _)) = super::types::PRIMS.iter().find(|(_, n)| *n == node) else {
-        return Err(Why::Program("a discriminant type with no name".into(), written[0].1));
+        return Err(Why::Program("a discriminant type with no name".into(), first_site));
     };
     let bits: u32 = match shown {
         "i8" | "u8" => 8,
@@ -1760,7 +1772,7 @@ impl FnQualifiers {
     pub(super) fn note_lifetimes(mut self, text: &str) -> Self {
         let text = super::head_text::after_outer_trivia(text);
         let head = text.split('{').next().unwrap_or(text).as_bytes();
-        if (0..head.len()).any(|i| head[i] == b'\'' && head.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && head.get(i + 2) != Some(&b'\'')) {
+        if head.iter().enumerate().any(|(i, &byte)| byte == b'\'' && head.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && head.get(i + 2) != Some(&b'\'')) {
             self.0 |= Self::WRITES_LIFETIMES;
         }
         self
@@ -1808,7 +1820,7 @@ impl FnQualifiers {
     }
 
     fn of(v: &ZirBodyView<'_>) -> Result<Self, Why> {
-        let mut qualifiers = Self::of_flags(v.head[head::FLAGS]).note_lifetimes(v.item());
+        let mut qualifiers = Self::of_flags(head_word(v, head::FLAGS)?).note_lifetimes(v.item());
         for &row in v.rows(v.list(head::ATTRS))? {
             qualifiers.attribute(v.text_at(v.attr(row)?.path)?.trim());
         }
@@ -2050,7 +2062,7 @@ impl FnHead<'_> {
     pub fn sig_meta(&self) -> blaze_build::FnSigMeta<'_> {
         blaze_build::FnSigMeta {
             fn_mode: self.qualifiers.fn_mode(),
-            c_variadic: self.c_variadic.then_some(self.inputs.len() as u32),
+            c_variadic: self.c_variadic.then(|| u32::try_from(self.inputs.len()).unwrap_or(u32::MAX)),
             legacy_const_generics: &self.legacy_const_generics,
         }
     }
@@ -2134,8 +2146,11 @@ impl Ctors {
     fn publish(&self, key: ItemKey, sig: CtorSig) {
         let owner = sig.adt;
         if self.signatures.insert(key, sig).is_none() {
-            let count = self.counts.insert_absent(owner, core::cell::Cell::new(0)).expect("filed constructor count");
-            count.set(count.get() + 1);
+            if let Some(count) = self.counts.get(&owner) {
+                count.set(count.get() + 1);
+            } else {
+                self.counts.insert(owner, core::cell::Cell::new(1));
+            }
         }
     }
 
@@ -2261,10 +2276,10 @@ impl MemberVis {
                 return Ok(MemberVis::InPath);
             }
         }
-        if depth > usize::from(MOST_VIS_DEPTH) {
+        let Ok(depth) = u8::try_from(depth) else { return Ok(MemberVis::InPath) };
+        if depth > MOST_VIS_DEPTH {
             return Ok(MemberVis::InPath);
         }
-        let depth = depth as u8;
         Ok(if expected == lf::SegKind::Super {
             if depth == 1 { MemberVis::Super } else { MemberVis::Up { up: depth } }
         } else if depth == 0 {
@@ -2407,7 +2422,7 @@ pub enum AssocRegionsFailed {
 type AssocLayout = Result<super::head_record::FiledRegions, RegionGap>;
 
 fn identity_regions(count: u32, alloc: Alloc<'static>) -> blaze_own::Vec<Region, Alloc<'static>> {
-    let mut ident = blaze_own::Vec::with_capacity_in(count as usize, alloc);
+    let mut ident = blaze_own::Vec::with_capacity_in(count.min(4096) as usize, alloc);
     ident.extend((0..count).map(Region::Param));
     ident
 }
@@ -2421,7 +2436,7 @@ fn assoc_layout<'n, S: NamesSource<'n>>(
     let arity = HeadsArity { heads: b.heads, opaques: &[], names: b.resolver.names };
     let count = preds.scope.params();
     let ident = identity_regions(count, alloc);
-    let made = [(alias, &ident[..])];
+    let made = [(alias, ident.as_slice())];
     let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &preds.scope, made: &made, alloc };
     let head = hreg::clause_regions(&cx, tys, preds, count, None).map_err(RegionGap::Clauses);
     Ok(head.and_then(|h| super::head_record::FiledRegions::new(h, &arity, tys.view(), alloc).map_err(RegionGap::Record)))
@@ -2458,10 +2473,12 @@ impl RegionGap {
     /// signature's own rule refused is the output's; any other check across the parts is the
     /// signature's as a whole.
     fn placed(sink: &RegionSink<'_>, why: RegionRefusal) -> RegionGap {
-        let part = match (sink.refused(), why) {
-            (Some(first), _) if first == why => sink.refused_part(),
-            (_, RegionRefusal::NotLaid { why: NotLaidWhy::ElidedOutput | NotLaidWhy::OpaqueElided, .. }) => SigPart::Output,
-            _ => SigPart::Whole,
+        let part = if sink.refused() == Some(why) {
+            sink.refused_part()
+        } else if matches!(why, RegionRefusal::NotLaid { why: NotLaidWhy::ElidedOutput | NotLaidWhy::OpaqueElided, .. }) {
+            SigPart::Output
+        } else {
+            SigPart::Whole
         };
         RegionGap::Laid(why, part)
     }
@@ -2598,8 +2615,9 @@ pub(super) fn extract_elaborated_param_bounds<A: core::alloc::Allocator>(
         }
         for _ in 0..64 {
             let Some(item) = work.0.pop() else { break };
-            let param = out[item.row].param;
-            let Some(filed) = regions_store.made(out[item.row].trait_) else { continue };
+            let Some(entry) = out.get(item.row) else { continue };
+            let param = entry.param;
+            let Some(filed) = regions_store.made(entry.trait_) else { continue };
             let tr_arity = filed.arity();
             'supertrait: for sc in filed.regions().clauses.iter() {
                 let Some((0, sup, list)) = param_trait(tys, sc) else { continue };
@@ -2607,8 +2625,8 @@ pub(super) fn extract_elaborated_param_bounds<A: core::alloc::Allocator>(
                 let Ok(mut off) = usize::try_from(n) else { continue };
                 let col = sc.col.as_slice();
                 let Some(head) = col.get(..off) else { continue };
-                let parent = &out[item.row].regions;
-                let own = &parent[..item.args.0[0]];
+                let Some(parent) = out.get(item.row).map(|e| &e.regions) else { continue };
+                let Some(own) = item.args.0.first().and_then(|&end| parent.get(..end)) else { continue };
                 let mut flat = blaze_own::Vec::with_capacity_in(col.len(), alloc);
                 if map_bound_regions(head, own, &mut flat).is_none() {
                     continue;
@@ -2623,7 +2641,11 @@ pub(super) fn extract_elaborated_param_bounds<A: core::alloc::Allocator>(
                                 valid = false;
                                 return Ok(());
                             };
-                            flat.extend_from_slice(&parent[start..end]);
+                            if let Some(run) = parent.get(start..end) {
+                                flat.extend_from_slice(run);
+                            } else {
+                                valid = false;
+                            }
                         } else {
                             let Some(end) = usize::try_from(count).ok().and_then(|n| off.checked_add(n)) else {
                                 valid = false;
@@ -2653,7 +2675,7 @@ impl ContainerRegions {
     pub fn of_header(v: &ZirBodyView<'_>, self_regions: Option<Vec<Region, Alloc<'static>>>, alloc: Alloc<'static>) -> Result<ContainerRegions, Why> {
         let mut names = Vec::new_in(alloc);
         lifetime_names(v, &mut names)?;
-        let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
+        let count = head_offset(0, names.len())?;
         Ok(ContainerRegions { names, count, self_regions, self_binders: 0, trait_regions: None, param_bounds: blaze_own::Vec::new_in(alloc) })
     }
 
@@ -2674,7 +2696,7 @@ impl ContainerRegions {
 
     /// The container param a lifetime written by name is, if the container declares it.
     pub fn named(&self, n: Name) -> Option<Region> {
-        self.names.iter().position(|&x| x == n).map(|i| Region::Param(i as u32))
+        (0..self.count).zip(self.names.iter()).find_map(|(i, &name)| (name == n).then_some(Region::Param(i)))
     }
 }
 
@@ -2692,8 +2714,8 @@ fn impl_container(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, alloc: Alloc<'stat
         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::Stack, Range::new(0, 0))));
     };
     let mut elided = guard(Map::<u32, u32>::new(), alloc);
-    let mut regions = Vec::with_capacity_in(f.len as usize, alloc);
-    let declared = c.names.len() as u32;
+    let mut regions = Vec::with_capacity_in(sink.slots_of(f).len(), alloc);
+    let declared = c.count;
     for s in sink.slots_of(f) {
         let r = match s.kind {
             SlotKind::Static | SlotKind::ObjectDefault(_) => Region::Static,
@@ -2702,8 +2724,8 @@ fn impl_container(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, alloc: Alloc<'stat
                 None => return Ok(Err(RegionRefusal::Undeclared { at })),
             },
             SlotKind::Elided(id) => with alloc = alloc {
-                let next = elided.0.len() as u32;
-                Region::Param(declared + *elided.0.entry(id).or_insert(next))
+                let next = head_offset(0, elided.0.len())?;
+                Region::Param(declared.checked_add(*elided.0.entry(id).or_insert(next)).ok_or(Why::Unsupported("too many impl lifetimes", Range::new(0, 0)))?)
             },
             SlotKind::Given(r) => r,
             SlotKind::Late { binder, var } => Region::Late { binder, var },
@@ -2713,7 +2735,7 @@ fn impl_container(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, alloc: Alloc<'stat
         };
         regions.push(r);
     }
-    c.count = declared + elided.0.len() as u32;
+    c.count = head_offset(declared, elided.0.len())?;
     c.self_regions = Some(regions);
     c.self_binders = f.binders;
     Ok(Ok(c))
@@ -2780,8 +2802,8 @@ fn alias_slots<'n, H: Heads, S: NamesSource<'n>>(b: &Builder<'_, H, S>, tys: &mu
     let Ok(lifetimes) = u32::try_from(names.len()) else { return Ok(None) };
     let mut indices = guard(Map::new(), alloc);
     with alloc = alloc {
-        for (i, &name) in names.iter().enumerate() {
-            indices.0.entry(name).or_insert(i as u32);
+        for (i, &name) in (0..lifetimes).zip(names.iter()) {
+            indices.0.entry(name).or_insert(i);
         }
     }
     let laid = sink.slots_of(*f);
@@ -3148,7 +3170,7 @@ impl FnSig<'_> {
             SlotKind::Named(nm, at) => match self.container.and_then(|c| c.named(nm)) {
                 Some(r) => r,
                 None => match self.own.iter().position(|&(x, _)| x == nm) {
-                    Some(i) => n.own(i as u32)?,
+                    Some(i) => n.own(u32::try_from(i).unwrap_or(u32::MAX))?,
                     None => return Err(RegionRefusal::Undeclared { at }),
                 },
             },
@@ -3170,7 +3192,7 @@ impl FnSig<'_> {
         let frags = sink.frags();
         let receiver = match (self.receiver, frags.first()) {
             (true, Some(&f)) => sink.slots_of(f).first().map(|s| s.kind),
-            _ => None,
+            (false, _) | (true, None) => None,
         };
         match receiver {
             Some(k) => Used::One(k),
@@ -3282,14 +3304,13 @@ fn fn_regions(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, sig: &FnSig<'_>, alloc
             return Ok(Err(why));
         }
         let frags = sink.frags();
-        if frags.len() != sig.inputs_laid + 1 {
+        let Some((&last, inputs)) = frags.split_last().filter(|(_, inputs)| inputs.len() == sig.inputs_laid) else {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::Stack, sig.whole)));
-        }
+        };
         let n = sig.numbering;
         let count = soft_fn_region!(n.count());
-        let inputs = &frags[..sig.inputs_laid];
         let slots = input_slots(sink, inputs);
-        let output = sink.slots_of(frags[sig.inputs_laid]);
+        let output = sink.slots_of(last);
         // E0106 must precede soft input refusals. All elided output slots share one rule.
         let mut elision = None;
         if sig.item_fn {
@@ -3309,7 +3330,7 @@ fn fn_regions(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, sig: &FnSig<'_>, alloc
                 | SlotKind::Given(_) | SlotKind::ObjectDefault(_) => kind,
             })
         };
-        let output_len = if sig.is_async { count as usize } else { output.len() };
+        let output_len = if sig.is_async { count.min(4096) as usize } else { output.len() };
         let mut sig_slots = guard(CapVec::with_capacity(slots.len() + output_len), alloc);
         let mut used = guard(blaze_hash::cap::Set::new(), alloc);
         let mut shift = 1u32;
@@ -3341,9 +3362,9 @@ fn fn_regions(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, sig: &FnSig<'_>, alloc
         }
         let mut params = LifetimeParams::new_in(count, alloc);
         let bounded = bounded_lifetimes(v, sig.own)?;
-        for (i, &(nm, _)) in sig.own.iter().enumerate() {
-            if used.0.get(&nm).is_some() && !bounded.0[i] {
-                soft_fn_region!(params.set_late(n.container + i as u32));
+        for (i, (&(nm, _), &bound)) in sig.own.iter().zip(bounded.0.iter()).enumerate() {
+            if used.0.get(&nm).is_some() && !bound {
+                soft_fn_region!(params.set_late(head_offset(n.container, i)?));
             }
         }
         for j in 0..n.elided {
@@ -3374,8 +3395,8 @@ using alloc: Alloc<'a>
         ends.0.push(prefix);
     }
     let mark = |nm: Name, out: &mut CapVec<bool>| {
-        if let Some(&i) = names.0.get(&nm) {
-            out[i] = true;
+        if let Some(flag) = names.0.get(&nm).and_then(|&i| out.get_mut(i)) {
+            *flag = true;
         }
     };
     // Match every declared spelling in one pass over the bound. A quote
@@ -3392,7 +3413,7 @@ using alloc: Alloc<'a>
         for b in text.bytes() {
             if let Some(i) = prefix {
                 if !(b.is_ascii_alphanumeric() || b == b'_') {
-                    mentioned.0[i] = true;
+                    if let Some(flag) = mentioned.0.get_mut(i) { *flag = true; }
                 }
                 prefix = edges.0.get(&(i, b)).copied();
             }
@@ -3401,7 +3422,7 @@ using alloc: Alloc<'a>
             }
         }
         if let Some(i) = prefix {
-            mentioned.0[i] = true;
+            if let Some(flag) = mentioned.0.get_mut(i) { *flag = true; }
         }
     };
     let generics = v.list(head::GENERICS);
@@ -3415,7 +3436,7 @@ using alloc: Alloc<'a>
                     }
                 }
             }
-            lf::GenericParam::Type { .. } | lf::GenericParam::Const { .. } => by_text(v.text_at(v.row_range(generics.start + k as u32)?)?),
+            lf::GenericParam::Type { .. } | lf::GenericParam::Const { .. } => by_text(v.text_at(v.row_range(head_offset(generics.start, k)?)?)?),
         }
     }
     let wheres = v.list(head::WHERE);
@@ -3429,12 +3450,12 @@ using alloc: Alloc<'a>
                     }
                 }
             }
-            lf::WherePred::Type { .. } | lf::WherePred::ForFields { .. } => by_text(v.text_at(v.row_range(wheres.start + k as u32)?)?),
+            lf::WherePred::Type { .. } | lf::WherePred::ForFields { .. } => by_text(v.text_at(v.row_range(head_offset(wheres.start, k)?)?)?),
             lf::WherePred::Const { .. } => {}
         }
     }
-    for (i, &end) in ends.0.iter().enumerate() {
-        out.0[i] |= mentioned.0[end];
+    for (bound, &end) in out.0.iter_mut().zip(ends.0.iter()) {
+        *bound |= *mentioned.0.get(end).ok_or(Why::Unsupported("invalid lifetime prefix", Range::new(0, 0)))?;
     }
     Ok(out)
 }
@@ -3600,6 +3621,8 @@ pub struct Store<'n> {
     pub(super) freeze_consts: Option<Box<super::consts::Consts<'n>, Alloc<'static>>>,
     pub(super) method_views: super::borrows::LocalMethodViews,
     pub tys: PortableTys<'static>,
+    /// Retained across resets because clearing columns cannot change their storage kind.
+    stable_tys_error: Option<Box<tc::CheckError>>,
     /// Per-body scratch allocator (`BODY_SCRATCH` during stretch reuse; equal to `tys.alloc()`
     /// otherwise). Persistent head rows always allocate in `tys.alloc()`; per-body temporary
     /// worklists, lowerings, and checker arenas allocate in `work_alloc()`.
@@ -3950,7 +3973,7 @@ pub(super) fn anon_params(v: &ZirBodyView<'_>, base: u32, out: &mut blaze_own::V
         while let Some(t) = todo.0.pop() {
             kids.0.clear();
             if let lf::TypeRef::Impl(bounds) = v.ty(t)? {
-                out.push((t, base + out.len() as u32));
+                out.push((t, head_offset(base, out.len())?));
                 for &b in v.rows(bounds)? {
                     if let lf::Bound::Trait { ty, .. } = lf::Bound::decode(b)? {
                         // The path's type arguments, then its bindings' types; an associated type
@@ -4010,7 +4033,7 @@ pub(super) fn param_names<E: Extend<(Name, u32)>>(v: &ZirBodyView<'_>, base: u32
 /// A fn's written ABI: none is Rust's, a bare `extern` is C's; any other than "C", "C-unwind",
 /// "system", "system-unwind" and "Rust" is refused.
 fn abi_of(v: &ZirBodyView<'_>, whole: Range) -> Result<tc::Abi, Why> {
-    if v.head[head::ABI] == u32::MAX {
+    if head_word(v, head::ABI)? == u32::MAX {
         return Ok(tc::Abi::Rust);
     }
     let Some(r) = v.abi() else { return Ok(tc::Abi::C) };
@@ -4036,7 +4059,7 @@ fn param_node(consts: &[(u32, PTy)], cursor: &mut usize, i: u32) -> PNode {
 /// `Param(from)..Param(to)` as one list, a const parameter's as `ConstParam`.
 fn params(tys: &mut PortableTys<'_>, from: u32, to: u32, consts: &[(u32, PTy)]) -> Result<List, Why> {
     with alloc = tys.alloc() {
-        let mut l = guard(CapVec::with_capacity((to - from) as usize), alloc);
+        let mut l = guard(CapVec::with_capacity(to.saturating_sub(from).min(4096) as usize), alloc);
         let mut cursor = 0;
         for i in from..to {
             let n = param_node(consts, &mut cursor, i);
@@ -4085,7 +4108,7 @@ pub(super) fn own_generics<'n, S: NamesSource<'n>, P: Extend<(Name, u32)>, C: Ex
                 // is read (types.rs `const_term`), never here.
                 let scratch = tys.alloc();
                 if let Err(no) = super::const_param_ty::admits(tys, t, scratch) {
-                    let r = v.site(v.row_range(list.start + k as u32)?)?;
+                    let r = v.site(v.row_range(head_offset(list.start, k)?)?)?;
                     return Err(Why::Unsupported(no.text(), r));
                 }
                 consts.extend(core::iter::once((i, t)));
@@ -4439,14 +4462,17 @@ impl<'n> Store<'n> {
     /// `alloc` is the check's allocator, handed down from the program's entry: the tables are
     /// in it, and `tys.alloc()` gives it to everything the store keeps for the check.
     pub fn new(sized: Option<LibKey>, frame: &'n blaze_mem::Frame, alloc: Alloc<'static>) -> Store<'n> {
+        let (tys, stable_tys_error) = match super::rows::stable_tys(alloc) {
+            Ok(tys) => (tys, None),
+            // Keep an empty allocation owner for cleanup. Head creation and import
+            // must report the original refusal before using the table.
+            Err(error) => (PortableTys::new_in(alloc), Some(Box::new(error))),
+        };
         Store {
             method_views: super::borrows::LocalMethodViews::new(alloc),
             freeze_consts: None,
-            tys: match super::rows::stable_tys(alloc) {
-                Ok(tys) => tys,
-                // `new_stable` refuses only columns that already hold rows; these are new.
-                Err(error) => panic!("the heads store's type table over fresh columns was refused: {error:?}"),
-            },
+            tys,
+            stable_tys_error,
             work: alloc,
             maps: Maps::new_in(alloc),
             where_const_answers: Rows::new_in(alloc),
@@ -4537,6 +4563,7 @@ impl<'n> Store<'n> {
         let Store {
             freeze_consts,
             method_views,
+            stable_tys_error: _,
             tys, work, maps, where_const_answers, where_const_pending, where_const_owners,
             adts, variant_non_exhaustive, auto_copy_pub, hot_state, adt_declarations, field_defaults,
             impls, provisional_impls, provisional_used, active_consts, fns, parametric,
@@ -4954,7 +4981,7 @@ impl<'n> Store<'n> {
                 let Some(module) = names.home_of(lib) else { return Ok(false) };
                 let Some(adt) = self.adts.get(&ck) else { return Ok(false) };
                 let Some(p) = self.preds.get(&ck) else { return Ok(false) };
-                own_consts = self.maps.const_params.get(&lib).map_or(&[][..], |cs| cs.as_slice());
+                own_consts = self.maps.const_params.get(&lib).map_or(&[] as &[(u32, PTy)], |cs| cs.as_slice());
                 own_bounds = &[];
                 own_assoc = &[];
                 clauses = &p.clauses;
@@ -4973,7 +5000,7 @@ impl<'n> Store<'n> {
                 let Some(module) = names.home_of(lib) else { return Ok(false) };
                 let Some(tr) = self.maps.traits.get(&lib) else { return Ok(false) };
                 let Some(p) = self.preds.get(&ck) else { return Ok(false) };
-                own_consts = self.maps.const_params.get(&lib).map_or(&[][..], |cs| cs.as_slice());
+                own_consts = self.maps.const_params.get(&lib).map_or(&[] as &[(u32, PTy)], |cs| cs.as_slice());
                 own_bounds = &[];
                 own_assoc = &[];
                 clauses = &p.clauses;
@@ -5524,6 +5551,18 @@ impl<'n> Store<'n> {
         Ok(FreeBodyHead { head, module, marks })
     }
 
+    fn require_stable_tys(&self, want: Want) -> Result<(), HeadError> {
+        if let Some(error) = &self.stable_tys_error {
+            let why = Why::UnsupportedIn(
+                "initializing the heads store's stable type columns",
+                format!("{error:?}").into_boxed_str(),
+                Range::new(0, 0),
+            );
+            return Err(HeadError::item(want.key(), why));
+        }
+        Ok(())
+    }
+
     /// Makes `want` and every head it needs, by a work list.
     pub fn ensure<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, want: Want) -> Result<(), HeadError> {
         self.ensure_noting(names, keys, want, &mut |_| {})
@@ -5533,6 +5572,7 @@ impl<'n> Store<'n> {
     /// need, at the moment it is met, before it is made). Over a store that held nothing, that
     /// is every head `want`'s making read beside its own (front2/tables/head.rs `freeze`).
     pub fn ensure_noting<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, want: Want, noted: &mut dyn FnMut(Want)) -> Result<(), HeadError> {
+        self.require_stable_tys(want)?;
         let Some(seeds) = self.seeds.filter(|_| self.seed_on_ensure) else {
             return self.ensure_seeded(names, keys, want, noted, &mut |_, _, _| Ok(Seeded::Lower));
         };
@@ -5570,6 +5610,7 @@ impl<'n> Store<'n> {
         noted: &mut dyn FnMut(Want),
         seed: &mut dyn FnMut(&mut Store<'n>, &mut Keys, Want) -> Result<Seeded, SeedFailed>,
     ) -> Result<(), HeadError> {
+        self.require_stable_tys(want)?;
         let work = self.work_alloc();
         let mut stack = guard(CapVec::new(), work);
         with alloc = work { stack.0.push(HeadFrame::new(want)); }
@@ -5587,6 +5628,7 @@ impl<'n> Store<'n> {
         seed: &mut dyn FnMut(&mut Store<'n>, &mut Keys, Want) -> Result<Seeded, SeedFailed>,
     ) -> Result<(), HeadError> {
         let Some(want) = stack.first().map(|frame| frame.want) else { return Ok(()) };
+        self.require_stable_tys(want)?;
         let _cost = super::tables::cost::Cost::enter_want(self.cost, want);
         // The want made by the step before: asked again at once, it was made and its lookup
         // still fails (no progress), which is named, never looped until `MOST_STEPS`.
@@ -5808,7 +5850,8 @@ impl<'n> Store<'n> {
                     .map_err(|what| HeadError::item(key, Why::Program(what.into(), Range::new(0, 0))))?;
                 for variant in row.variants.iter() {
                     if variant.ctor == tc::CtorKind::Tuple {
-                        let fields = &row.fields[variant.fields.range()];
+                        let fields = row.fields.get(variant.fields.range())
+                            .ok_or_else(|| HeadError::item(key, Why::Unsupported("invalid tuple field range", Range::new(0, 0))))?;
                         let mut inputs = blaze_own::Vec::with_capacity_in(fields.len(), self.tys.alloc());
                         inputs.extend(fields.iter().map(|f| f.ty));
                         self.ctors.publish(variant.key, CtorSig { adt: ck, generics: row.generics, inputs, output: self_ty });
@@ -5833,7 +5876,7 @@ impl<'n> Store<'n> {
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::item(key, why))?;
                 let made = self.fn_head(names, keys, key, key, ck, None, member_fn::FnParent::new(&env, 0, 0, &[], self.tys.alloc()), &[], &v, text, detail, marks, false, None, false);
                 if made.is_ok() && matches!(detail, ItemDetail::Static { .. }) {
-                    let m = if v.head[head::FLAGS] & sig::MUT != 0 { tc::Mutbl::Mut } else { tc::Mutbl::Not };
+                    let m = if v.head.get(head::FLAGS).is_some_and(|&f| f & sig::MUT != 0) { tc::Mutbl::Mut } else { tc::Mutbl::Not };
                     self.statics.insert(ck, m);
                 }
                 made
@@ -5943,6 +5986,7 @@ impl<'n> Store<'n> {
     /// Through `&self`: every table it files into is [`Rows`], so a head imported while a
     /// body's check holds answers from this store moves none of them.
     pub fn file_heads<I: IntoIterator<Item = (HeadAt, Head<'n>)>>(&self, want: Want, heads: I) -> Result<(), HeadError> {
+        self.require_stable_tys(want)?;
         for (at, head) in heads {
             self.file_one_head(want, at, head)?;
         }
@@ -5965,7 +6009,7 @@ impl<'n> Store<'n> {
             Head::Ctor { key, sig, regions } => {
                 self.validate_variant_owner(key, sig.adt).map_err(|what| HeadError::filed(want, at, what))?;
                 if let Some(prior) = self.ctors.get(&key) {
-                    if prior.adt != sig.adt || prior.generics != sig.generics || prior.inputs[..] != sig.inputs[..] || prior.output != sig.output {
+                    if prior.adt != sig.adt || prior.generics != sig.generics || prior.inputs.as_slice() != sig.inputs.as_slice() || prior.output != sig.output {
                         return Err(HeadError::filed(want, at, "conflicting signatures for a constructor key"));
                     }
                 }
@@ -5974,7 +6018,8 @@ impl<'n> Store<'n> {
                         .ok_or_else(|| HeadError::filed(want, at, "constructor key is not a tuple variant of its owner"))?;
                     let consts = self.maps.const_params.get(&lib)
                         .ok_or_else(|| HeadError::filed(want, at, "missing const parameters for a constructor's ADT"))?;
-                    self.validate_ctor(&sig, row, &row.variants[index], consts).map_err(|what| HeadError::filed(want, at, what))?;
+                    let variant = row.variants.get(index).ok_or_else(|| HeadError::filed(want, at, "missing tuple variant"))?;
+                    self.validate_ctor(&sig, row, variant, consts).map_err(|what| HeadError::filed(want, at, what))?;
                 }
                 self.file_head_regions(key, regions);
                 self.ctors.publish(key, sig);
@@ -6124,7 +6169,7 @@ impl<'n> Store<'n> {
         if sig.generics != row.generics {
             return Err("constructor generics disagree with its ADT");
         }
-        let fields = &row.fields[variant.fields.range()];
+        let fields = row.fields.get(variant.fields.range()).ok_or("invalid tuple field range")?;
         if sig.inputs.len() != fields.len() || !sig.inputs.iter().copied().eq(fields.iter().map(|field| field.ty)) {
             return Err("constructor inputs disagree with its variant fields");
         }
@@ -6399,6 +6444,9 @@ impl<'n> Store<'n> {
         // Its declared lifetimes' names in declaration order.
         let (mut names, mut seen) = with alloc = alloc {
             let count = life.lifetimes as usize;
+            if count != life.names.len() {
+                return Err("a container's lifetime names disagree with its declared count");
+            }
             (guard(CapVec::from_elem(Name(0), count), alloc), guard(CapVec::from_elem(false, count), alloc))
         };
         for &(hash, i) in life.names.iter() {
@@ -6407,7 +6455,7 @@ impl<'n> Store<'n> {
                 return Err("a container's lifetime index named twice");
             }
             *slot = true;
-            names.0[i as usize] = Name(hash);
+            *names.0.get_mut(i as usize).ok_or("missing lifetime name slot")? = Name(hash);
         }
         if seen.0.iter().any(|s| !s) {
             return Err("a container's declared lifetime with no name");
@@ -6547,7 +6595,7 @@ impl<'n> Store<'n> {
                     Some(records) => records.trait_header_len(key, scan),
                     None => scan(),
                 }?;
-                Some((key, &it.text[..len]))
+                Some((key, it.text.get(..len)?))
             }
             ItemDetail::TraitAlias => blaze_zir::nested::has_writing_block(it.text).then_some((key, it.text)),
             ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => blaze_zir::nested::adt_has_writing_block(it.text).then_some((key, it.text)),
@@ -6740,7 +6788,7 @@ impl<'n> Store<'n> {
 
     fn trait_head<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(), Why> {
         let whole = Range::new(0, 0);
-        let written = v.head[head::FLAGS];
+        let written = head_word(v, head::FLAGS)?;
         if written & sig::TRAIT_ALIAS != 0 {
             return Err(Why::Unsupported("a trait alias", whole));
         }
@@ -6799,7 +6847,7 @@ impl<'n> Store<'n> {
         let mut self_outlives_params = blaze_own::Vec::new_in(self.tys.alloc());
         for (index, name) in container.names.iter().enumerate() {
             if outlives.0.remove(name) {
-                self_outlives_params.push(index as u32);
+                self_outlives_params.push(head_offset(0, index)?);
             }
         }
         self.container_regions.insert(checker_of(key), container);
@@ -7195,7 +7243,12 @@ impl<'n> Store<'n> {
             let members = match &own {
                 Ok(h) => {
                     let own_clauses = u32::try_from(preds.clauses.len()).map_err(|_| RegionGap::Clauses(RegionsRefusal::Unaligned { nth: u32::MAX }));
-                    own_clauses.and_then(|n| hreg::trait_inherited(&cx, &mut self.tys, inherited[0], h, n, &inherited[1 + preds.clauses.len()..]).map_err(RegionGap::Clauses))
+                    own_clauses.and_then(|n| {
+                        let unaligned = || RegionGap::Clauses(RegionsRefusal::Unaligned { nth: n });
+                        let (&first, rest) = inherited.split_first().ok_or_else(unaligned)?;
+                        let extra = rest.get(preds.clauses.len()..).ok_or_else(unaligned)?;
+                        hreg::trait_inherited(&cx, &mut self.tys, first, h, n, extra).map_err(RegionGap::Clauses)
+                    })
                 }
                 Err(why) => Err(RegionGap::Clauses(*why)),
             };
@@ -7366,7 +7419,7 @@ impl<'n> Store<'n> {
                         assoc.push(tc::AssocTyDef { name: Name::of(m.name), item, default });
                     }
                     PendingMember::Const(mk) => {
-                        let at = Range::new(0, m.text.len() as u32);
+                        let at = Range::new(0, head_offset(0, m.text.len())?);
                         let t = mv.head_opt(head::TY).ok_or(Why::Unsupported("an associated constant with no type", at))?;
                         consts.push((Name::of(m.name), mk));
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
@@ -7452,7 +7505,7 @@ impl<'n> Store<'n> {
             if !is_blaze_attr(v.text_at(attr.path)?.trim(), "covariant") {
                 continue;
             }
-            let site = v.site(v.row_range(attrs.start + i as u32)?)?;
+            let site = v.site(v.row_range(head_offset(attrs.start, i)?)?)?;
             let malformed = || Why::Program("expected #[blaze::covariant(T)] or #[blaze::covariant('a, T)] on a struct or enum".into(), site);
             if attr.meta != lf::AttrMeta::Tokens || root.kind == tc::AdtKind::Union {
                 return Err(malformed());
@@ -7473,6 +7526,7 @@ impl<'n> Store<'n> {
                 requested.0.push((param, slot, site));
             }
         }
+        let Some(&(_, _, first_site)) = requested.0.first() else { return Ok(None) };
         let ck = checker_of(key);
         let reader = self.regions.reader(alloc);
         let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
@@ -7495,10 +7549,10 @@ impl<'n> Store<'n> {
                 let PNode::Adt(child, args) = node.node else { continue };
                 if (args.len == 0 && node.own == 0) || !seen.0.insert(child) { continue; }
                 let child_lib = keys.library_in(names, child).ok_or_else(|| Why::Program(
-                    format!("cannot check covariance of `{name}`: missing ADT key {child:?}").into_boxed_str(), requested.0[0].2,
+                    format!("cannot check covariance of `{name}`: missing ADT key {child:?}").into_boxed_str(), first_site,
                 ))?;
                 if seen.0.len() > MOST_ADTS {
-                    return Err(Why::Program("covariance dependency limit exceeded".into(), requested.0[0].2));
+                    return Err(Why::Program("covariance dependency limit exceeded".into(), first_site));
                 }
                 let nested = super::tables::view::BodyHeadFacts::new(self, names).adt(child).or_else(|| parents.iter()
                     .find(|f| f.want == Want::Adt(child_lib))
@@ -7522,13 +7576,13 @@ impl<'n> Store<'n> {
                     .find(|(_, var)| var.fields.range().contains(&index)).ok_or_else(|| Why::Program("missing covariance witness variant".into(), site))?;
                 let fields = v.list(head::FIELDS);
                 let (prefix, rows) = if root.kind == tc::AdtKind::Enum {
-                    let var = lf::Variant::decode(v.rows(fields)?[vi])?;
+                    let var = lf::Variant::decode(*v.rows(fields)?.get(vi).ok_or(Why::Unsupported("missing covariance variant", site))?)?;
                     (format!("{}::", v.name_text(var.name)?), var.fields)
                 } else {
                     (self::alloc::string::String::new(), fields)
                 };
                 let j = index - variant.fields.start as usize;
-                let field = lf::Field::decode(v.rows(rows)?[j])?;
+                let field = lf::Field::decode(*v.rows(rows)?.get(j).ok_or(Why::Unsupported("missing covariance field", site))?)?;
                 let label = match field.name {
                     Some(n) => format!("{}", v.name_text(n)?),
                     None => format!("{j}"),
@@ -7586,7 +7640,7 @@ impl<'n> Store<'n> {
             }
             for (i, &n) in v.rows(v.list(head::FIELDS))?.iter().enumerate() {
                 let var = lf::Variant::decode(n)?;
-                let r = v.site(v.row_range(v.list(head::FIELDS).start + i as u32)?)?;
+                let r = v.site(v.row_range(head_offset(v.list(head::FIELDS).start, i)?)?)?;
                 written.push((var.discriminant, r));
                 let name = v.name_text(var.name)?;
                 let name = name.strip_prefix("r#").unwrap_or(name);
@@ -7604,7 +7658,7 @@ impl<'n> Store<'n> {
                 }
             }
         } else {
-            let ctor = match v.head[head::SHAPE] {
+            let ctor = match head_word(v, head::SHAPE)? {
                 0 => tc::CtorKind::Braces,
                 1 => tc::CtorKind::Tuple,
                 _ => tc::CtorKind::Unit,
@@ -7626,16 +7680,16 @@ impl<'n> Store<'n> {
         // Each field where it is written and what it made: the fields' columns (D148).
         let mut field_at = guard(CapVec::new(), alloc);
         for (vi, &(vk, name, ctor, is_cold, rows)) in shapes.0.iter().enumerate() {
-            let start = fields.len() as u32;
+            let start = head_offset(0, fields.len())?;
             for (j, &n) in v.rows(rows)?.iter().enumerate() {
                 let f = lf::Field::decode(n)?;
                 let ty = b.ty(&mut self.tys, &env, v, f.ty)?;
                 with alloc = alloc {
-                    field_at.0.push(hreg::FieldAt { variant: vi as u32, field: j as u32, written: f.ty, ty });
+                    field_at.0.push(hreg::FieldAt { variant: head_offset(0, vi)?, field: head_offset(0, j)?, written: f.ty, ty });
                 }
                 let fname = match f.name {
                     Some(n) => Name(v.name(n)?),
-                    None => Name::of_index(j as u32),
+                    None => Name::of_index(head_offset(0, j)?),
                 };
                 fields.push(tc::Field { name: fname, ty });
                 field_vis.push(if kind == tc::AdtKind::Enum { MemberVis::Public } else { MemberVis::of_in(v, f.vis)? });
@@ -7680,7 +7734,7 @@ impl<'n> Store<'n> {
                     default_heads.0.push((dk, text, ty));
                 }
             }
-            variants.push(tc::Variant { key: vk, name, ctor, is_cold, fields: List { start, len: fields.len() as u32 - start } });
+            variants.push(tc::Variant { key: vk, name, ctor, is_cold, fields: List { start, len: head_offset(0, fields.len())? - start } });
         }
         let scope = Scope::item(v, None, 0, alloc).map_err(Why::Regions)?;
         let mut preds = Preds::new_in(scope.clone_in(alloc));
@@ -7712,17 +7766,16 @@ impl<'n> Store<'n> {
                     if var.ctor != tc::CtorKind::Tuple {
                         continue;
                     }
-                    let fslice = &fields[var.fields.range()];
+                    let fslice = fields.get(var.fields.range()).ok_or(Why::Unsupported("invalid field range", Range::new(0, 0)))?;
                     let mut io = with alloc = alloc {
                         guard(CapVec::with_capacity(fslice.len() + 1), alloc)
                     };
                     let mut sig_slots = guard(CapVec::new(), alloc);
                     // adt_regions emits one column per field in the same flat order.
-                    let columns = &h.fields[var.fields.range()];
+                    let columns = h.fields.get(var.fields.range()).ok_or(Why::Unsupported("invalid field region range", Range::new(0, 0)))?;
                     with alloc = alloc {
-                        for (fi, f) in fslice.iter().enumerate() {
-                            let (variant, field, col) = &columns[fi];
-                            debug_assert_eq!((*variant, *field), (vi as u32, fi as u32));
+                        for (fi, (f, (variant, field, col))) in fslice.iter().zip(columns.iter()).enumerate() {
+                            debug_assert_eq!((*variant, *field), (head_offset(0, vi)?, head_offset(0, fi)?));
                             io.0.push(f.ty);
                             sig_slots.0.extend_from_slice(col.as_slice());
                         }
@@ -7815,7 +7868,7 @@ impl<'n> Store<'n> {
             let a = v.attr(n)?;
             let path = v.text_at(a.path)?.trim();
             if path == "repr" {
-                let r = v.site(v.row_range(attrs.start + i as u32)?)?;
+                let r = v.site(v.row_range(head_offset(attrs.start, i)?)?)?;
                 if a.meta != lf::AttrMeta::Tokens {
                     return Err(Why::Unsupported("this `repr`", r));
                 }
@@ -7828,7 +7881,7 @@ impl<'n> Store<'n> {
                 repr.hide_niche = true;
             }
             if path.starts_with("rustc_layout_scalar_valid_range") {
-                let r = v.site(v.row_range(attrs.start + i as u32)?)?;
+                let r = v.site(v.row_range(head_offset(attrs.start, i)?)?)?;
                 valid_range_of(path, v.text_at(a.args)?, kind, &mut valid).map_err(|what| Why::Unsupported(what, r))?;
             }
             let attr = blaze_attr(path);
@@ -7855,7 +7908,7 @@ impl<'n> Store<'n> {
             non_exhaustive |= path == "non_exhaustive";
             hot_state |= is_hot_state_attr(path);
             if is_no_auto_attr(path) {
-                let r = v.site(v.row_range(attrs.start + i as u32)?)?;
+                let r = v.site(v.row_range(head_offset(attrs.start, i)?)?)?;
                 no_auto_mask |= parse_no_auto_args(v.text_at(a.args)?)
                     .map_err(|what| Why::Program(Box::from(what), r))?;
             }
@@ -7981,7 +8034,7 @@ impl<'n> Store<'n> {
 
     fn impl_<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(), Why> {
         let whole = Range::new(0, 0);
-        let mut polarity = if v.head[head::FLAGS] & sig::NEGATIVE != 0 { tc::ImplPolarity::Negative } else { tc::ImplPolarity::Positive };
+        let mut polarity = if head_word(v, head::FLAGS)? & sig::NEGATIVE != 0 { tc::ImplPolarity::Negative } else { tc::ImplPolarity::Positive };
         for &n in v.rows(v.list(head::ATTRS))? {
             if v.text_at(v.attr(n)?.path)?.trim() == "rustc_reservation_impl" {
                 polarity = tc::ImplPolarity::Reservation;
@@ -8007,7 +8060,7 @@ impl<'n> Store<'n> {
         // Its region slots in the same walk (D148): the container group its members' fns
         // number first ([`ContainerRegions`]).
         let mut sink = RegionSink::new_in(alloc);
-        let self_ty = b.ty_regions(&mut self.tys, &env, v, lf::TypeId(v.head[head::SELF_TY]), &mut sink).map_err(|why| match why {
+        let self_ty = b.ty_regions(&mut self.tys, &env, v, lf::TypeId(head_word(v, head::SELF_TY)?), &mut sink).map_err(|why| match why {
             Why::Unsupported(super::types::SELF_HERE, r) => Why::Unsupported("an impl's self type naming `Self`", r),
             other => other,
         })?;
@@ -8076,7 +8129,7 @@ impl<'n> Store<'n> {
         // Self::Value; }`, `.. where Self::Value: Clone`), so the `type X = ..;` values below
         // and the header's own where clauses are walked after it and given it, as its members
         // are. The header's own walk lays that column, so it is given `Self`'s regions alone.
-        let self_written = lf::TypeId(v.head[head::SELF_TY]);
+        let self_written = lf::TypeId(head_word(v, head::SELF_TY)?);
         let trait_path = v.head_opt(head::TRAIT).map(lf::TypeId);
         let self_given = match &container {
             Ok(c) => c.self_regions.as_deref(),
@@ -8091,7 +8144,7 @@ impl<'n> Store<'n> {
             let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
             let trait_ref = match (trait_path, written) {
                 (Some(path), Some((tk, args))) => Some(hreg::TraitRef { path, trait_: checker_of(tk), args }),
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             };
             header_read.and_then(|()| hreg::impl_header_regions(&cx, &mut self.tys, hreg::ImplAt { self_written, self_ty, trait_ref }))
         };
@@ -8105,7 +8158,7 @@ impl<'n> Store<'n> {
                     col.extend_from_slice(t.as_slice());
                     Some(col)
                 }
-                _ => None,
+                Some(_) | None => None,
             },
             Err(_) => None,
         };
@@ -8471,7 +8524,7 @@ impl<'n> Store<'n> {
 
     #[expect(clippy::too_many_arguments, reason = "one lowered constant and its impl's frame")]
     fn impl_const_view<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, key: LibKey, member_lib: LibKey, member_detail: ItemDetail, ck: ItemKey, mk: ItemKey, text: &'n str, written_by: Option<LibKey>, env: &Env<'_>, (scope, clauses): (&Scope, &[PClause]), bounds: &[ParamBound], generics: u32, cv: &ZirBodyView<'_>) -> Result<(), Why> {
-        let at = Range::new(0, text.len() as u32);
+        let at = Range::new(0, head_offset(0, text.len())?);
         let t = cv.head_opt(head::TY).ok_or(Why::Unsupported("an associated constant with no type", at))?;
         let marks = super::item_site::member_marks(names, key, written_by, text).map_err(MarksLost::why)?;
         let owner = Self::head_owner_member(member_lib, member_detail, text);
@@ -8690,7 +8743,7 @@ impl<'n> Store<'n> {
                         };
                         let base_tag = self.tys.view().record_defaults_tag(base_ty);
                         let base_rk = base_schema.scoped_defaults_key(base_tag);
-                        let base_defaults = self.field_defaults.get(&base_rk).map(|ds| &ds[..]);
+                        let base_defaults = self.field_defaults.get(&base_rk).map(|ds| ds.as_slice());
                         for (idx, &bnm) in base_names.iter().enumerate() {
                             let Some(btext) = self.maps.record_field_name(bnm) else {
                                 spread_ok = false;
@@ -8810,7 +8863,7 @@ impl<'n> Store<'n> {
         // ones; it has no name, so it is in `anon`, never in `ps`.
         let mut anon_at = blaze_own::Vec::new_in(alloc);
         anon_params(v, parent + declared, &mut anon_at, alloc)?;
-        let own = declared + anon_at.len() as u32;
+        let own = head_offset(declared, anon_at.len())?;
         let anon = with alloc = alloc {
             let mut anon = guard(CapVec::with_capacity(anon_at.len()), alloc);
             for &(t, i) in &anon_at {
@@ -8826,7 +8879,7 @@ impl<'n> Store<'n> {
         // too ("Capturing", 2024 edition: "all in-scope generic parameters"; in earlier
         // editions all type and const parameters and only the named lifetimes: lifetimes are
         // erased here, so both editions give the same list): its args are their identity.
-        let flags = v.head[head::FLAGS];
+        let flags = head_word(v, head::FLAGS)?;
         let is_async = flags & sig::ASYNC != 0;
         let ident = params(&mut self.tys, 0, parent + own, &cs)?;
         // The return type as the Reference reads it, after macro expansion: one that writes a
@@ -8861,7 +8914,7 @@ impl<'n> Store<'n> {
         let opaques = with alloc = alloc {
             let mut opaques = guard(CapVec::with_capacity(rets.len()), alloc);
             for (j, &t) in rets.iter().enumerate() {
-                let k = super::keys::opaque_key(key, first + j as u32);
+                let k = super::keys::opaque_key(key, head_offset(first, j)?);
                 opaques.0.push((t, intern(&mut self.tys, PNode::Opaque(k, ident))?));
             }
             opaques
@@ -8965,8 +9018,8 @@ impl<'n> Store<'n> {
             if prm.variadic {
                 continue;
             }
-            let r = v.site(v.row_range(list.start + k as u32)?)?;
-            sink.set_part(SigPart::Input(inputs.len() as u32));
+            let r = v.site(v.row_range(head_offset(list.start, k)?)?)?;
+            sink.set_part(SigPart::Input(head_offset(0, inputs.len())?));
             if has_body {
                 if prm.self_kind == lf::SelfKind::No && !prm.is_using && prm.pat.is_none() {
                     return Err(Why::Unsupported("a parameter of a function with a body has no pattern", r));
@@ -9048,14 +9101,14 @@ impl<'n> Store<'n> {
                 using_params.push(tc::UsingParam {
                     name,
                     mutbl: if prm.using_mut { tc::Mutbl::Mut } else { tc::Mutbl::Not },
-                    param_index: input_ix as u32,
+                    param_index: head_offset(0, input_ix)?,
                 });
             }
             if let Some(tid) = prm.ty {
                 let mut regs = [Name(0); 8];
                 let n = blaze_typeck::zir::collect_type_regions(v, tid, &mut regs)?;
-                for &reg in &regs[..n] {
-                    param_regions.push((input_ix as u32, reg));
+                for &reg in regs.get(..n).ok_or(Why::Unsupported("too many type regions", Range::new(0, 0)))? {
+                    param_regions.push((head_offset(0, input_ix)?, reg));
                 }
             }
             inputs.push(ty);
@@ -9080,18 +9133,18 @@ impl<'n> Store<'n> {
             for f in sink.frags() {
                 for s in sink.slots_of(*f) {
                     if let SlotKind::Elided(id) = s.kind {
-                        let ordinal = ids.0.len() as u32;
+                        let ordinal = head_offset(0, ids.0.len())?;
                         ids.0.entry(id).or_insert(ordinal);
                     }
                 }
             }
             ids
         };
-        let numbering = Numbering { container: container_regions.map_or(0, |c| c.count), own: own_names.0.len() as u32, elided: elided_ids.0.len() as u32 };
+        let numbering = Numbering { container: container_regions.map_or(0, |c| c.count), own: head_offset(0, own_names.0.len())?, elided: head_offset(0, elided_ids.0.len())? };
         // Every fragment so far is an input's; the next one is the return type's.
         let inputs_laid = sink.frags().len();
         let text_prefix = v.fn_text_prefix(detail)?;
-        let whole = Range::new(0, text_prefix.unwrap_or(text.len() as u32));
+        let whole = Range::new(0, text_prefix.unwrap_or(head_offset(0, text.len())?));
         // The fn's lifetimes by name (D148): its container's, then its own, numbered after the
         // container's group (`Numbering`'s first two groups; its elided ones have no name).
         let container_scope = match container {
@@ -9158,7 +9211,7 @@ impl<'n> Store<'n> {
         let rule = if edition_2024 || in_trait { hreg::Capture::All } else { hreg::Capture::Named };
         let mut captures = guard(CapVec::new(), alloc);
         let mut captured: blaze_own::Vec<Region, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-        let mut written_start = 0;
+        let mut written_start = 0usize;
         if let Some(n) = in_scope {
             if is_async {
                 with alloc = alloc {
@@ -9177,7 +9230,7 @@ impl<'n> Store<'n> {
                     let result = hreg::captures(&rv, scope, alloc, Some(t), rule, n, *elided, &mut captured);
                     if let (Ok(()), Ok(len)) = (result, u32::try_from(captured.len() - lo)) {
                         with alloc = alloc {
-                            captures.0.push((super::keys::opaque_key(key, first + j as u32), len));
+                            captures.0.push((super::keys::opaque_key(key, head_offset(first, j)?), len));
                         }
                     } else {
                         captured.truncate(lo);
@@ -9205,7 +9258,7 @@ impl<'n> Store<'n> {
         if let Some(t) = ret {
             let mut regs = [Name(0); 8];
             let n = blaze_typeck::zir::collect_type_regions(&rv, t, &mut regs)?;
-            return_regions.extend_from_slice(&regs[..n]);
+            return_regions.extend_from_slice(regs.get(..n).ok_or(Why::Unsupported("too many type regions", Range::new(0, 0)))?);
         }
         // Filed with the bounds' misses once the predicates are made (below); none is kept for
         // a head refused between here and there.
@@ -9224,13 +9277,13 @@ impl<'n> Store<'n> {
             // Successful runs are in written order. A refused opaque has no run to advance.
             let mut next = first as usize;
             for (j, &(t, me)) in opaques.0.iter().enumerate() {
-                let k = super::keys::opaque_key(key, first + j as u32);
+                let k = super::keys::opaque_key(key, head_offset(first, j)?);
                 let mut op = Preds::new_in(scope.clone_in(alloc));
                 rb.impl_bounds(&mut self.tys, &ret_env, &rv, &[(t, me)], self.sized, &mut op)?;
                 let filed = if let Some((count, &(_, len))) = in_scope.zip(all_captures.counts.get(next).filter(|&&(item, _)| item == k))
                 {
-                    let end = written_start + len as usize;
-                    let run = &captured[written_start..end];
+                    let end = written_start.checked_add(len as usize).ok_or(Why::Unsupported("capture range overflow", whole))?;
+                    let run = captured.get(written_start..end).ok_or(Why::Unsupported("invalid capture range", whole))?;
                     written_start = end;
                     next += 1;
                     opaque_filed(&rb, &mut self.tys, &self.maps, &ret_env, &rv, (&op, me), (count, run, all_captures, Some((t, rule, *elided))), (self_laid, scope), alloc)?
@@ -9239,7 +9292,7 @@ impl<'n> Store<'n> {
                 };
                 file_regions(self, k, filed);
                 self.preds.insert(k, op);
-                self.opaques.insert(k, (key, first + j as u32));
+                self.opaques.insert(k, (key, head_offset(first, j)?));
             }
         }
         // An `async fn f(..) -> T` is `fn f(..) -> impl Future<Output = T>` (the Reference,
@@ -9265,7 +9318,7 @@ impl<'n> Store<'n> {
                 op.push(PClause::Trait { trait_: checker_of(s), args }, hreg::Src::Derived);
             }
             let filed = if let Some(count) = in_scope {
-                let run = &captured[..count as usize];
+                let run = captured.get(..count as usize).ok_or(Why::Unsupported("invalid capture range", whole))?;
                 opaque_filed(&rb, &mut self.tys, &self.maps, &ret_env, &rv, (&op, me), (count, run, all_captures, None), (self_laid, &fn_scope), alloc)?
             } else {
                 Err(RegionGap::Laid(RegionRefusal::not_laid(NotLaidWhy::AsyncCount, whole), SigPart::Output))
@@ -9412,7 +9465,7 @@ impl<'n> Store<'n> {
                 parametric.read(mark_args, site)?;
             }
             if path == "rustc_legacy_const_generics" {
-                let r = v.site(v.row_range(attrs.start + i as u32)?)?;
+                let r = v.site(v.row_range(head_offset(attrs.start, i)?)?)?;
                 legacy_positions(v.text_at(a.args)?, r, &mut legacy_const_generics)?;
             } else if path == CONST_UNSTABLE_ATTR {
                 const_unstable = Some(Unstable::of_args(v.text_at(a.args)?)?);
@@ -9500,7 +9553,7 @@ impl<'n> Store<'n> {
                         let captures = in_scope.and_then(|count| usize::try_from(count).ok().map(|len| (count, len)));
                         if let (Some((op_k, ex_tr, ex_pr)), Some((count, cap_len))) = (async_clause_nodes, captures) {
                             // The implicit future is always opaque zero and captures every parameter.
-                            let cap_regs = &captured[..cap_len];
+                            let cap_regs = captured.get(..cap_len).ok_or(Why::Unsupported("invalid capture range", whole))?;
                             let mut op_hr = HeadRegions::new_in(LifetimeParams::new_in(count, alloc), alloc);
                             op_hr.opaque_captures = Some(count);
                             if let Ok(tr_col) = RegionCol::lay(&view, ex_tr, &arity, cap_regs, alloc) {
@@ -9666,7 +9719,7 @@ impl<'n> Store<'n> {
                 let fld = lf::Field::decode(row)?;
                 let nm = match fld.name {
                     Some(n) => Name::of(av.name_text(n)?),
-                    None => Name::of_index(idx as u32),
+                    None => Name::of_index(head_offset(0, idx)?),
                 };
                 add_field(nm);
             }
@@ -9690,11 +9743,12 @@ impl<'n> Store<'n> {
                 view_misses.push(miss(format!("unknown field `{ftext}` in view type `.{{...}}`").into_boxed_str()));
                 continue;
             };
-            if pos >= usize::from(tc::FieldSet::MAX_FIELDS) {
+            let pos = u16::try_from(pos).unwrap_or(tc::FieldSet::MAX_FIELDS);
+            if pos >= tc::FieldSet::MAX_FIELDS {
                 view_misses.push(miss(format!("field `{ftext}` exceeds the 256-field view type limit").into_boxed_str()));
                 continue;
             }
-            let bit = tc::FieldSet::singleton(pos as u16);
+            let bit = tc::FieldSet::singleton(pos);
             if !seen.is_disjoint(&bit) {
                 view_misses.push(miss(format!("duplicate field `{ftext}` in view type `.{{...}}`").into_boxed_str()));
                 continue;
@@ -9717,7 +9771,7 @@ impl<'n> Store<'n> {
         }
 
         let view = if clause.exclude {
-            let n_fields = field_count.min(usize::from(tc::FieldSet::MAX_FIELDS)) as u16;
+            let n_fields = u16::try_from(field_count).unwrap_or(tc::FieldSet::MAX_FIELDS).min(tc::FieldSet::MAX_FIELDS);
             // In a complement, only explicit `mut` entries contribute writable overrides.
             tc::FieldView::from_complement(n_fields, excluded, outer_mut, writable)
         } else {

@@ -217,10 +217,12 @@ impl Vtables<'_> {
 
     /// Writes `value` into table `n`'s word at byte `offset`.
     fn store(&mut self, n: usize, offset: u32, word: VtableWord, value: u64) -> Result<(), PlaceError> {
-        // Both passes enumerate the same u32-bounded slice checked in write.
-        let start = word.checked_offset(offset, self.images[n].bytes.len())
-            .ok_or(PlaceError::VtableWord { table: n as u32, offset })?;
-        let base = self.at[n] as *mut u8;
+        let table = u32::try_from(n).map_err(|_| PlaceError::LayoutOverflow)?;
+        let image = self.images.get(n).ok_or(PlaceError::NoVtable { table })?;
+        let start = word.checked_offset(offset, image.bytes.len())
+            .ok_or(PlaceError::VtableWord { table, offset })?;
+        let &address = self.at.as_slice().get(n).ok_or(PlaceError::NoVtable { table })?;
+        let base = address as *mut u8;
         // SAFETY: `write` owns one live u64-aligned allocation per image.
         // checked_offset bounds a whole aligned u64 inside this image, and
         // both placement passes finish before any placed code runs.
@@ -714,10 +716,10 @@ pub unsafe fn place(
     let binds = with alloc = alloc {
         let mut binds = guard(CapVec::with_capacity(bodies.len()), alloc);
         // The slots conversion and alignment pass above bound both fields.
-        for (n, body) in bodies.iter().enumerate() {
+        for (n, body) in (0..slots).zip(bodies) {
             let RecordId(id) = record_id(&body.code);
             binds.0.push(wire::Bind {
-                slot: Slot(n as u32),
+                slot: Slot(n),
                 record: RecordId(id),
                 code: CodeId(id),
                 tier: Tier::Zero,
@@ -792,19 +794,22 @@ impl Placed {
         }
         let at = match self.shared.target(Slot(slot)) {
             Some(at) if at != 0 => at,
-            _ => return Err(PlaceError::NoEntry { slot }),
+            Some(_) | None => return Err(PlaceError::NoEntry { slot }),
         };
-        let me = self.shared.birth().begin();
         // The entry's words, in `x0` and `x1` (stub.rs `enter`): the host's table for a hosted
         // entry; `argc` and `argv` for a C `main` (`argc` zero-extended: never negative,
         // crate::argv invariant 4); zero where the entry takes nothing (it reads neither).
         let (first, second) = match entry {
             Entry::Unit | Entry::I32 => (0, 0),
             Entry::Hosted(table) => (table.as_ptr() as usize, 0),
-            Entry::Main(args) => (args.argc as u32 as usize, args.argv.as_ptr() as usize),
+            Entry::Main(args) => (
+                usize::try_from(args.argc).map_err(|_| PlaceError::LayoutOverflow)?,
+                args.argv.as_ptr() as usize,
+            ),
             // Refused at the top of this function.
             Entry::CMainShim => return Err(PlaceError::ShimInProcess),
         };
+        let me = self.shared.birth().begin();
         // A trap in the placed code on this thread ends the run at stub.rs `leave` (crate::trap's
         // handler resumes there), caught by this watch, armed for the run only.
         let watch = crate::trap::Watch::new(self.code.start..self.code.end, self.stops.jump()).map_err(PlaceError::Trap)?;
@@ -830,15 +835,13 @@ impl Placed {
             return Ok(Ended::Trap { code, slot, offset, callers });
         }
         if left.stopped != 0 {
-            return Ok(Ended::Stub(left.value as u32));
+            return Ok(Ended::Stub(u32::try_from(left.value).map_err(|_| PlaceError::LayoutOverflow)?));
         }
         Ok(Ended::Status(match entry {
             // `fn()`: nothing is returned.
             Entry::Unit => 0,
             // An `i32` in `w0`: its low 8 bits, as the C runtime's `exit` takes it.
-            Entry::I32 | Entry::Hosted(_) | Entry::Main(_) => left.value as u8,
-            // Never called here (refused at the top); a C `main`'s `i32` would be read the same.
-            Entry::CMainShim => left.value as u8,
+            Entry::I32 | Entry::Hosted(_) | Entry::Main(_) | Entry::CMainShim => (left.value & 0xff) as u8,
         }))
     }
 }

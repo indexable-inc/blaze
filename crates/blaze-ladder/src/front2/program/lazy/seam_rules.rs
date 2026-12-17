@@ -697,7 +697,8 @@ impl<'n> Anchor<'n> {
                     let word = match kind(j) {
                         Some(TokenKind::Ident { .. }) => tokens.text_at(j),
                         Some(TokenKind::Punct { char: ':', .. }) => ":",
-                        _ => break,
+                        Some(TokenKind::Punct { .. } | TokenKind::Literal { .. }
+                            | TokenKind::Open(_) | TokenKind::Close(_)) | None => break,
                     };
                     rest = rest.trim_start().strip_prefix(word)?;
                     j += 1;
@@ -712,7 +713,8 @@ impl<'n> Anchor<'n> {
                     match kind(j) {
                         Some(TokenKind::Ident { .. })
                         | Some(TokenKind::Punct { char: ':', .. }) => j += 1,
-                        _ => break,
+                        Some(TokenKind::Punct { .. } | TokenKind::Literal { .. }
+                            | TokenKind::Open(_) | TokenKind::Close(_)) | None => break,
                     }
                 }
                 (j > i).then_some(j)
@@ -746,7 +748,9 @@ impl<'n> Anchor<'n> {
                 while i < end && !punct(i, ',') {
                     i = match kind(i) {
                         Some(TokenKind::Open(_)) => tokens.close_of(i).ok_or(PositionGap::NoItem)? + 1,
-                        _ => i + 1,
+                        Some(TokenKind::Ident { .. } | TokenKind::Punct { .. }
+                            | TokenKind::Literal { .. } | TokenKind::Close(_)) => i + 1,
+                        None => return Err(PositionGap::NoItem),
                     };
                 }
                 Ok(i)
@@ -1036,7 +1040,7 @@ impl<'n> Start<'n> {
             Self::Byte(at) => Self::CallItem(at, lib),
             Self::Copied(at, body) => Self::CopiedCall(at, body),
             Self::Entry(i, text) => Self::MemberInvocation(i, text),
-            other => other,
+            Self::Invocation(_) | Self::CallItem(..) | Self::CopiedCall(..) | Self::MemberInvocation(..) => self,
         }
     }
 }
@@ -1105,7 +1109,7 @@ fn body_anchor<'n, S: NamesSource<'n>>(
                     keys.source_member(names, owner, text).ok_or(SiteGap::NoMemberRow { owner })?;
                 Anchor::Member { container, row }
             }
-            _ => {
+            Some(crate::front2::keys::Origin::Item(_)) | None => {
                 let lib = keys.library_in(names, owner).ok_or(SiteGap::NoLibrary { owner })?;
                 Anchor::from_lib(names, lib).ok_or(SiteGap::NoAnchor { item: owner })?
             }
@@ -1282,7 +1286,7 @@ fn position_of_source_key<'n, S: PositionSource<'n>>(
     if let Some(lib) = names.member_beginning(krate, item)? {
         return position(lib);
     }
-    if first[8] & LibKey::INNER == 0 {
+    if *first.get(8).ok_or(PositionGap::NoItem)? & LibKey::INNER == 0 {
         return Err(PositionGap::NoItem);
     }
     local_position::in_source(names, krate, item, site, alloc)
@@ -1388,7 +1392,7 @@ fn line_and_column(text: &str, start: u32, site: u32) -> Result<(u32, u32), Posi
     let before = text.get(..byte).ok_or(PositionGap::PastText)?;
     let line_start = before.rfind('\n').map_or(0, |n| n + 1);
     let lines = before.bytes().filter(|&b| b == b'\n').count();
-    let chars = before[line_start..].chars().count();
+    let chars = before.get(line_start..).ok_or(PositionGap::PastText)?.chars().count();
     let line = u32::try_from(lines + 1).map_err(|_| PositionGap::PastText)?;
     let col = u32::try_from(chars + 1).map_err(|_| PositionGap::PastText)?;
     Ok((line, col))

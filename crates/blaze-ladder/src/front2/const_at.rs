@@ -168,7 +168,10 @@ impl<A: Allocator + Copy> Needs<A> {
 
     /// Each need and its arguments.
     pub fn iter(&self) -> impl Iterator<Item = (ConstNeed, &[PTy])> + '_ {
-        self.rows.iter().map(|&(need, start, len)| (need, &self.args[start as usize..(start + len) as usize]))
+        self.rows.iter().filter_map(|&(need, start, len)| {
+            let args = self.args.get(start as usize..)?.get(..len as usize)?;
+            Some((need, args))
+        })
     }
 
     /// Files `need` at `args` unless it is filed already. Public for the code record's read
@@ -235,7 +238,7 @@ pub fn needs_of<A: Allocator + Copy>(
     let mut grounded: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     for (&e, &list) in done.const_args.column::<0>().iter().zip(done.const_args.column::<1>().iter()) {
         let at = def_exprs.binary_search(&e).map_err(|_| malformed("a constant path's arguments with no definition for the path"))?;
-        let &Def::Const(item) = &defs[at] else {
+        let Some(&Def::Const(item)) = defs.get(at) else {
             return Err(malformed("a constant path's arguments whose path names no constant"));
         };
         grounded.clear();
@@ -251,7 +254,7 @@ pub fn needs_of<A: Allocator + Copy>(
     let pdefs = done.pat_defs.column::<1>();
     for (&p, &list) in done.pat_const_args.column::<0>().iter().zip(done.pat_const_args.column::<1>().iter()) {
         let at = pat_defs.binary_search(&p).map_err(|_| malformed("a constant pattern's arguments with no definition for the pattern"))?;
-        let &Def::Const(item) = &pdefs[at] else {
+        let Some(&Def::Const(item)) = pdefs.get(at) else {
             return Err(malformed("a constant pattern's arguments whose path names no constant"));
         };
         grounded.clear();
@@ -277,7 +280,12 @@ pub fn needs_of<A: Allocator + Copy>(
                 PNode::Record(..) => {
                     grounded.clear();
                 }
-                _ => return Err(malformed("a struct expression with defaults of a type that is not an ADT or record")),
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..)
+                | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..)
+                | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => return Err(malformed("a struct expression with defaults of a type that is not an ADT or record")),
             }
             last = Some(e);
         }
@@ -342,7 +350,7 @@ impl<A: Allocator + Copy> ConstTable<A> {
 
     /// The value of `need` at `args`, if pulled.
     pub fn get(&self, need: ConstNeed, args: &[PTy]) -> Option<&DataRecord<Global>> {
-        self.rows.get(&need)?.iter().find(|(a, _)| a[..] == *args).map(|(_, record)| record)
+        self.rows.get(&need)?.iter().find(|(a, _)| a.as_slice() == args).map(|(_, record)| record)
     }
 
     fn insert(&mut self, need: ConstNeed, args: &[PTy], record: DataRecord<Global>) {
@@ -420,7 +428,9 @@ fn in_body_key(domain: &'static str, owner: ItemKey, at: ExprId, owner_text: &st
     h.update(owner_text.as_bytes());
     let id = h.finish();
     let mut low = [0u8; 16];
-    low.copy_from_slice(&id.0[..16]);
+    for (dst, src) in low.iter_mut().zip(id.0.iter()) {
+        *dst = *src;
+    }
     ItemKey(u128::from_le_bytes(low))
 }
 

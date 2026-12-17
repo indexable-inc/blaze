@@ -98,17 +98,16 @@ fn is_lazy_need(err: &BuildError) -> bool {
         )
 }
 
-/// Fast local check on an ADT's type table: returns `true` only if `ty` (within `types`,
-/// without touching `facts` or the trait solver) directly mentions an `Opaque`, `Coroutine`,
-/// or `Future` node. Used so `Walk::Syntactic` behind `&T`/`*mut T` still catches non-generic
+/// Fast local check on an ADT's type table: returns `true` if `ty` directly mentions an
+/// `Opaque`, `Coroutine`, or `Future` node, or the local stack fills.
+/// Used so `Walk::Syntactic` behind `&T`/`*mut T` still catches non-generic
 /// TAIT coroutine fields without expanding arbitrary `Provider`/`ArcInner`/`BTreeNode` structs.
 fn adt_field_mentions_opaque_or_coro(types: blaze_typeck::PTys<'_>, ty: PTy) -> bool {
-    let mut stack = [PTy(0); 32];
+    let mut stack = [ty; 32];
     let mut len = 1usize;
-    stack[0] = ty;
     while len > 0 {
         len -= 1;
-        let cur = stack[len];
+        let Some(&cur) = stack.get(len) else { return true };
         let Ok(node) = types.node(cur) else { continue };
         match node {
             PNode::Opaque(..) | PNode::Coroutine { .. } | PNode::Future(..) => return true,
@@ -123,20 +122,22 @@ fn adt_field_mentions_opaque_or_coro(types: blaze_typeck::PTys<'_>, ty: PTy) -> 
             | PNode::ExTrait(_, l) => {
                 if let Ok(elems) = types.list(l) {
                     for &e in elems {
-                        if len < stack.len() {
-                            stack[len] = e;
-                            len += 1;
-                        }
+                        // On overflow, let the full walk decide instead of dropping a field.
+                        let Some(slot) = stack.get_mut(len) else { return true };
+                        *slot = e;
+                        len += 1;
                     }
                 }
             }
             PNode::Array(inner, _) | PNode::Pat(inner, _) | PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) => {
-                if len < stack.len() {
-                    stack[len] = inner;
-                    len += 1;
-                }
+                let Some(slot) = stack.get_mut(len) else { return true };
+                *slot = inner;
+                len += 1;
             }
-            _ => {}
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::OutRef(_) | PNode::Param(_) | PNode::Alias { .. }
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {}
         }
     }
     false
@@ -289,7 +290,14 @@ fn collect_coroutines<'a>(
                                 continue;
                             }
                         }
-                        _ => {}
+                        Ok(
+                            PNode::Ref(..) | PNode::Ptr(..) | PNode::Slice(_) | PNode::OutRef(_)
+                            | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Array(..)
+                            | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                            | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. },
+                        ) | Err(_) => {}
                     }
                     match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
                         Ok(g) => todo.push((g, mode)),
@@ -417,7 +425,7 @@ pub(crate) fn layout_order<'a>(
                     // The cycle, item by item: from the first frame that is `child` to the top,
                     // then `child` again.
                     let mut cycle: Vec<CoroutineOf, Alloc<'a>> = Vec::with_capacity_in(stack.len() - at + 1, alloc);
-                    cycle.extend(stack[at..].iter().map(|f| f.of));
+                    cycle.extend(stack.iter().skip(at).map(|f| f.of));
                     cycle.push(child);
                     return Err(OrderError::HoldsItself(cycle));
                 }

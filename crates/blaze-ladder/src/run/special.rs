@@ -289,7 +289,8 @@ impl<'a> Roots<'a> {
     /// Root instance `i` with its symbol.
     pub fn root(&self, i: usize) -> RootRow<'_> {
         let (tabled, name) = self.rows.row(i);
-        RootRow { tabled, name, symbol: self.symbols[i] }
+        let symbol = self.symbols.as_slice().get(i).copied().unwrap_or_else(|| fn_symbol_of_name(name));
+        RootRow { tabled, name, symbol }
     }
 
     /// The shim's callees, when the entry is the shim.
@@ -449,8 +450,9 @@ impl<'a> RootTable<'a> {
 /// The shim's symbol: one shim a pair of callees.
 pub fn shim_symbol(lang_start: Symbol, main: Symbol) -> Symbol {
     let mut both = [0u8; 64];
-    both[..32].copy_from_slice(&lang_start.0);
-    both[32..].copy_from_slice(&main.0);
+    for (dst, byte) in both.iter_mut().zip(lang_start.0.iter().chain(main.0.iter())) {
+        *dst = *byte;
+    }
     Symbol(ContentId::of(SHIM_SYMBOL_DOMAIN, &both).0)
 }
 
@@ -510,7 +512,7 @@ pub fn special_of<'r>(symbol: &Symbol, roots: &'r Roots<'_>) -> Option<Special<'
     }
     match roots.shim() {
         Some(shim) if *symbol == roots.entry => Some(Special::Shim(shim)),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 

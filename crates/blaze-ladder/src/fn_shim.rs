@@ -68,10 +68,13 @@ pub(crate) fn fn_shim_of(adts: &dyn Adts, called: Instance, ground: &PortableTys
     let Some(which) = METHODS.into_iter().find(|&w| adts.fn_trait_method(w) == Some(called.item)) else { return Ok(None) };
     let view = ground.view();
     let &[callee, tuple] = view.list(called.args).map_err(past_ground)? else { return Ok(None) };
-    let item = match view.node(callee).map_err(past_ground)? {
-        PNode::FnDef(item, args) => Some((item, args)),
-        PNode::FnPtr(..) => None,
-        _ => return Ok(None),
+    let node = view.node(callee).map_err(past_ground)?;
+    let item = if let PNode::FnDef(item, args) = node {
+        Some((item, args))
+    } else if let PNode::FnPtr(..) = node {
+        None
+    } else {
+        return Ok(None);
     };
     Ok(Some(FnShim { which, callee, tuple, item }))
 }
@@ -125,12 +128,16 @@ pub(crate) fn untabled_owner<P: FrontEnd>(program: &P, adts: &dyn Adts, called: 
     let fn_owner = if METHODS.into_iter().any(|w| adts.fn_trait_method(w) == Some(called.item)) {
         match view.list(called.args).map_err(past_ground)?.first() {
             None => None,
-            Some(&first) => match view.node(first).map_err(past_ground)? {
-                PNode::FnDef(item, args) => Some(Instance { item, args }),
-                PNode::FnPtr(..) => Some(Instance { item: called.item, args: List::EMPTY }),
-                PNode::Closure { owner, args, .. } => Some(Instance { item: owner, args }),
-                _ => None,
-            },
+            Some(&first) => {
+                let node = view.node(first).map_err(past_ground)?;
+                if let PNode::FnDef(item, args) | PNode::Closure { owner: item, args, .. } = node {
+                    Some(Instance { item, args })
+                } else if let PNode::FnPtr(..) = node {
+                    Some(Instance { item: called.item, args: List::EMPTY })
+                } else {
+                    None
+                }
+            }
         }
         .filter(|owner| program.fn_index(owner.item).is_none())
     } else {
@@ -161,7 +168,12 @@ pub(crate) fn builtin_shape(adts: &dyn Adts, called: Instance, ground: &Portable
         PNode::Closure { .. } => "a closure whose owner fn no row tables",
         PNode::Coroutine { .. } | PNode::Future(..) => "an async block (a coroutine)",
         PNode::Dynamic(_) => "a trait object",
-        _ => return Ok(None),
+        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+        | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+        | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+        | PNode::Pat(..) | PNode::Adt(..) | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..)
+        | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+        | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => return Ok(None),
     }))
 }
 

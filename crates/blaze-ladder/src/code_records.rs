@@ -148,7 +148,7 @@ pub struct CodeKey(pub ContentId);
 impl fmt::Display for CodeKey {
     /// The first 12 hex digits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&blaze_hex::Hex(&self.0.0[..6]), f)
+        fmt::Display::fmt(&blaze_hex::Hex(self.0.0.get(..6).ok_or(fmt::Error)?), f)
     }
 }
 
@@ -474,19 +474,18 @@ pub struct InstanceNames<'n> {
 
 impl<'n> InstanceNames<'n> {
     fn name_with(&self, of: Outside, foreign: impl FnOnce(ItemKey) -> Option<ForeignStatic<'n>>) -> Option<Named<'n>> {
-        let at = |place: u32| place as usize;
         match of {
-            Outside::Func(place) => self.funcs.get(at(place)).map(|callee| match *callee {
+            Outside::Func(place) => self.funcs.get(usize::try_from(place).ok()?).map(|callee| match *callee {
                 Callee::Symbol(symbol) => Named::Symbol(symbol),
                 Callee::C(name) => Named::C(name),
             }),
-            Outside::Static(place) => self.statics.get(at(place)).map(|&s| match foreign(s) {
+            Outside::Static(place) => self.statics.get(usize::try_from(place).ok()?).map(|&s| match foreign(s) {
                 Some(cs) if cs.weak => Named::WeakC(cs.name),
                 Some(cs) => Named::C(cs.name),
                 None => Named::Symbol(static_symbol(s)),
             }),
-            Outside::Vtable(place) => self.vtables.get(at(place)).map(|&s| Named::Symbol(s)),
-            Outside::Tls(place) => self.tls.get(at(place)).map(|&s| Named::Symbol(tls_symbol(s))),
+            Outside::Vtable(place) => self.vtables.get(usize::try_from(place).ok()?).map(|&s| Named::Symbol(s)),
+            Outside::Tls(place) => self.tls.get(usize::try_from(place).ok()?).map(|&s| Named::Symbol(tls_symbol(s))),
             Outside::TlsDesc => Some(Named::Symbol(tls_desc_symbol())),
             Outside::TlsGetter => Some(Named::Symbol(tls_getter_symbol())),
         }
@@ -549,7 +548,7 @@ impl<'n> Routed<'n> {
 impl Names for IndexedNames<'_, '_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         let names = self.routed.names;
-        names.name_with(of, |key| self.foreign.0.get(&key).map(|&at| names.c_statics[at]))
+        names.name_with(of, |key| names.c_statics.get(*self.foreign.0.get(&key)?).copied())
     }
 
     fn routines(&self) -> blaze_tier::RoutinePlaces {
@@ -902,9 +901,10 @@ fn collect_direct_call_clobbers<'a>(
                 continue;
             }
             let Ok(pos) = callee_clobbers.binary_search_by_key(&rec.place, |&(p, _)| p) else { continue };
+            let Some(&(_, clobbers)) = callee_clobbers.get(pos) else { continue };
             let Ok(inst_u32) = u32::try_from(inst) else { continue };
             with alloc = alloc {
-                inst_call_clobbers.push((inst_u32, callee_clobbers[pos].1));
+                inst_call_clobbers.push((inst_u32, clobbers));
             }
         }
     }
@@ -1086,7 +1086,9 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     let record_start = out.len();
     encode(&sealed, &mut out);
     let record_len = len(out.len() - record_start, "entry's record")?;
-    out[record_len_at..record_start].copy_from_slice(&record_len.to_le_bytes());
+    out.as_mut_slice().get_mut(record_len_at..record_start)
+        .ok_or(CodeRecordError::Entry(EntryError::Truncated { what: "record's length" }))?
+        .copy_from_slice(&record_len.to_le_bytes());
     out.extend_from_slice(&len(declared.len(), "entry's declared instances")?.to_le_bytes());
     for d in declared.iter() {
         out.extend_from_slice(&d.tabled.0.to_le_bytes());
@@ -1477,18 +1479,21 @@ fn each_key(block: &[u8], mut each: impl FnMut(ItemKey)) {
 
 impl<'b> Cursor<'b> {
     fn take(&mut self, n: usize, what: &'static str) -> Result<&'b [u8], EntryError> {
-        let end = self.at.checked_add(n).filter(|&end| end <= self.bytes.len()).ok_or(EntryError::Truncated { what })?;
-        let out = &self.bytes[self.at..end];
+        let end = self.at.checked_add(n).ok_or(EntryError::Truncated { what })?;
+        let out = self.bytes.get(self.at..end).ok_or(EntryError::Truncated { what })?;
         self.at = end;
         Ok(out)
     }
     fn u32(&mut self, what: &'static str) -> Result<u32, EntryError> {
         let b = self.take(4, what)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(b.try_into().map_err(|_| EntryError::Truncated { what })?))
+    }
+    fn size(&mut self, what: &'static str) -> Result<usize, EntryError> {
+        usize::try_from(self.u32(what)?).map_err(|_| EntryError::Truncated { what })
     }
     fn declared(&mut self) -> Result<Declared<'b>, EntryError> {
         let key = key_of(self.take(16, "declared instance's fn")?);
-        let len = self.u32("declared instance's name length")? as usize;
+        let len = self.size("declared instance's name length")?;
         let name = self.take(len, "declared instance's name")?;
         Ok(Declared { tabled: ItemKey(key), name })
     }
@@ -1499,12 +1504,13 @@ impl<'b> Cursor<'b> {
         for _ in 0..count {
             self.declared()?;
         }
-        Ok((&self.bytes[start..self.at], count))
+        let block = self.bytes.get(start..self.at).ok_or(EntryError::Truncated { what: "declared instances" })?;
+        Ok((block, count))
     }
     /// The declared statics' block ([`put_statics`]): the count, then the keys, checked
     /// ascending and each once; their bytes.
     fn statics_block(&mut self) -> Result<&'b [u8], EntryError> {
-        let count = self.u32("count of declared statics")? as usize;
+        let count = self.size("count of declared statics")?;
         let keys = self.take(count.checked_mul(16).ok_or(EntryError::Truncated { what: "declared statics" })?, "declared statics")?;
         let mut last: Option<u128> = None;
         for key in keys.chunks_exact(16) {
@@ -1520,12 +1526,12 @@ impl<'b> Cursor<'b> {
     fn vtable(&mut self) -> Result<(Symbol, blaze_code::datum::DatumView<'b>), EntryError> {
         let mut symbol = [0u8; 32];
         symbol.copy_from_slice(self.take(32, "vtable's symbol")?);
-        let len = self.u32("vtable's datum length")? as usize;
+        let len = self.size("vtable's datum length")?;
         let datum = blaze_code::datum::DatumView::read(self.take(len, "vtable's datum")?).map_err(EntryError::VtableDatum)?;
         Ok((Symbol(symbol), datum))
     }
     fn read_row(&mut self) -> Result<(&'b [u8], ContentId), EntryError> {
-        let len = self.u32("read-list question's length")? as usize;
+        let len = self.size("read-list question's length")?;
         let question = self.take(len, "read-list question")?;
         let mut answer = [0u8; 32];
         answer.copy_from_slice(self.take(32, "read-list answer")?);
@@ -1554,7 +1560,7 @@ impl<'b> EntryView<'b> {
             return Err(EntryError::Form { found: form });
         }
         let insts = c.u32("instructions' length")?;
-        let len = c.u32("record's length")? as usize;
+        let len = c.size("record's length")?;
         let nested = c.take(len, "record")?;
         let record = match proof {
             Some(verified) if core::ptr::eq(verified.bytes(), nested) => blaze_tier::record::read_preverified(verified),
@@ -1580,7 +1586,7 @@ impl<'b> EntryView<'b> {
             }
             last_vtable = Some(symbol.0);
         }
-        let vtables = &bytes[vtables_start..c.at];
+        let vtables = bytes.get(vtables_start..c.at).ok_or(EntryError::Truncated { what: "vtables" })?;
         let reads_count = c.u32("count of read-list rows")?;
         let reads_start = c.at;
         let mut last: Option<&[u8]> = None;
@@ -1594,7 +1600,8 @@ impl<'b> EntryView<'b> {
         if c.at != bytes.len() {
             return Err(EntryError::Trailing);
         }
-        Ok(EntryView { insts, record, declared, count, statics, thread_locals, vtables, vtables_count, reads: &bytes[reads_start..], reads_count })
+        let reads = bytes.get(reads_start..).ok_or(EntryError::Truncated { what: "read list" })?;
+        Ok(EntryView { insts, record, declared, count, statics, thread_locals, vtables, vtables_count, reads, reads_count })
     }
 
     /// Each vtable the entry carries: its symbol and its datum, ascending by symbol.
@@ -1767,13 +1774,19 @@ impl<'a> MemoryStore<'a> {
 
 impl CodeStore for MemoryStore<'_> {
     fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, StoreError> {
-        Ok(self.rows.binary_search_by(|row| row.0.cmp(&key)).ok().map(|at| &self.rows[at].1[..]))
+        match self.rows.binary_search_by(|row| row.0.cmp(&key)) {
+            Ok(at) => {
+                let row = self.rows.as_slice().get(at).ok_or(StoreError::Failed { key, what: "invalid entry index" })?;
+                Ok(Some(row.1.as_slice()))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     /// The class says nothing to a store kept in memory: everything it holds goes at its drop.
     fn put(&mut self, _class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
         match self.rows.binary_search_by(|row| row.0.cmp(&key)) {
-            Ok(at) if self.rows[at].1[..] == *bytes => Ok(()),
+            Ok(at) if self.rows.as_slice().get(at).is_some_and(|row| row.1.as_slice() == bytes) => Ok(()),
             Ok(_) => Err(StoreError::TwoValues { key }),
             Err(at) => {
                 let alloc = self.rows.get().1;
@@ -1787,15 +1800,24 @@ impl CodeStore for MemoryStore<'_> {
     }
 
     fn pointed(&self, key: CodeKey) -> Result<Option<CodeKey>, StoreError> {
-        Ok(self.pointers.binary_search_by(|row| row.0.cmp(&key)).ok().map(|at| self.pointers[at].1))
+        match self.pointers.binary_search_by(|row| row.0.cmp(&key)) {
+            Ok(at) => {
+                let row = self.pointers.as_slice().get(at).ok_or(StoreError::Failed { key, what: "invalid pointer index" })?;
+                Ok(Some(row.1))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     fn point(&mut self, _class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
         match self.pointers.binary_search_by(|row| row.0.cmp(&key)) {
-            Ok(at) if self.pointers[at].1 == content => {}
             Ok(at) => {
-                self.pointers[at].1 = content;
-                self.puts += 1;
+                let row = self.pointers.as_mut_slice().get_mut(at)
+                    .ok_or(StoreError::Failed { key, what: "invalid pointer index" })?;
+                if row.1 != content {
+                    row.1 = content;
+                    self.puts += 1;
+                }
             }
             Err(at) => {
                 with alloc = self.pointers.get().1 {

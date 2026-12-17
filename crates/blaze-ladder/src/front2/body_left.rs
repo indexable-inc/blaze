@@ -68,7 +68,7 @@ pub fn file_body_left_reads(sources: &dyn BodySources, krate: usize, body: Optio
         let (from, at) = match body {
             Some(b) => match c.at {
                 Some(range) if range.start < b.len => (b.from, b.start + range.start),
-                _ => (b.from, b.start),
+                Some(_) | None => (b.from, b.start),
             },
             None => ("", 0),
         };
@@ -105,12 +105,12 @@ pub fn file_body_left_includes<'p>(
         let (from, at) = match body {
             Some(b) => match c.at {
                 Some(range) if range.start < b.len => (b.from, b.start + range.start),
-                _ => (b.from, b.start),
+                Some(_) | None => (b.from, b.start),
             },
             None => ("", 0),
         };
         let span = c.reads.start.min(list.len())..c.reads.end.min(list.len());
-        for read in &list[span] {
+        for read in list.get(span).unwrap_or_default() {
             match read.kind {
                 ReadKind::IncludeStr | ReadKind::IncludeBytes => {}
                 ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath | ReadKind::ProcMacro | ReadKind::CrateFeature => continue,

@@ -78,7 +78,9 @@ const ROW_DOMAIN: &str = "blaze-ladder kept read-list row 1";
 fn question_print(bytes: &[u8]) -> u64 {
     let id = Hasher::new(ROW_DOMAIN).update(bytes).finish();
     let mut first = [0u8; 8];
-    first.copy_from_slice(&id.0[..8]);
+    for (dst, src) in first.iter_mut().zip(id.0.iter()) {
+        *dst = *src;
+    }
     u64::from_le_bytes(first)
 }
 
@@ -101,8 +103,8 @@ struct KeptRow {
 struct FiledReads {
     digest: ReadsDigest,
     count: u32,
-    /// Its rows in `Digests::rows` (start, count), if the list had at most [`MOST_KEPT_ROWS`].
-    kept: Option<(u32, u32)>,
+    /// Its rows in `Digests::rows` (start, end), if the list had at most [`MOST_KEPT_ROWS`].
+    kept: Option<(usize, usize)>,
 }
 
 /// Where two checks of one body read differently ([`CheckFail::ReadsDiffer`]): the rows of
@@ -212,11 +214,11 @@ impl Digests {
             return Err(CheckFail::ReadsDiffer { owner, diff: Box::new(self.diff(had, list, scratch)) });
         }
         let filed = if count <= MOST_KEPT_ROWS {
-            let start = self.rows.len() as u32;
+            let start = self.rows.len();
             let digest = digest_rows(list, scratch, Some(&mut self.rows));
-            FiledReads { digest, count: count as u32, kept: Some((start, count as u32)) }
+            FiledReads { digest, count: u32::try_from(count).unwrap_or(u32::MAX), kept: Some((start, self.rows.len())) }
         } else {
-            FiledReads { digest: ReadsDigest::of(list, scratch), count: count as u32, kept: None }
+            FiledReads { digest: ReadsDigest::of(list, scratch), count: u32::try_from(count).unwrap_or(u32::MAX), kept: None }
         };
         with alloc = self.by_owner.get().1 { self.by_owner.insert(owner, filed); }
         Ok(())
@@ -225,22 +227,22 @@ impl Digests {
     /// How `list` differs from the first check's rows `had`.
     fn diff(&self, had: FiledReads, list: &ReadList<'_>, scratch: Alloc<'_>) -> ReadsDiff {
         let questions = list.questions();
-        let mut diff = ReadsDiff { first_rows: had.count, second_rows: questions.len() as u32, first_kept: had.kept.is_some(), second_only: Vec::new_in(Global), second_differ: 0, first_only: 0, shown: Vec::new_in(Global) };
-        let Some((start, len)) = had.kept else { return diff };
-        let first = &self.rows[start as usize..(start + len) as usize];
+        let mut diff = ReadsDiff { first_rows: had.count, second_rows: u32::try_from(questions.len()).unwrap_or(u32::MAX), first_kept: false, second_only: Vec::new_in(Global), second_differ: 0, first_only: 0, shown: Vec::new_in(Global) };
+        let Some(first) = had.kept.and_then(|(start, end)| self.rows.as_slice().get(start..end)) else { return diff };
+        diff.first_kept = true;
         let mut now = Covariant::new(with alloc = scratch { CapVec::with_capacity(questions.len()) }, scratch);
         let _ = digest_rows(list, scratch, Some(&mut now));
-        for (at, row) in now.iter().enumerate() {
+        for (&question, row) in questions.iter().zip(now.iter()) {
             let then = first.iter().find(|r| r.question == row.question);
             if then.is_some_and(|t| t.answer == row.answer) {
                 continue;
             }
-            diff.second_differ += 1;
+            diff.second_differ = diff.second_differ.saturating_add(1);
             if diff.second_only.len() < MOST_DIFF_ROWS {
-                diff.second_only.push((questions[at], row.answer, then.map(|t| t.answer)));
+                diff.second_only.push((question, row.answer, then.map(|t| t.answer)));
             }
         }
-        diff.first_only = first.iter().filter(|t| !now.iter().any(|r| r.question == t.question)).count() as u32;
+        diff.first_only = u32::try_from(first.iter().filter(|t| !now.iter().any(|r| r.question == t.question)).count()).unwrap_or(u32::MAX);
         diff
     }
 
@@ -324,7 +326,15 @@ fn provisional_pending_assoc_cycle(
             tc::Expr::Cast { ty, .. } | tc::Expr::OffsetOf { ty, .. } => work.push(ty),
             tc::Expr::Repeat { len, .. } => work.push(len),
             tc::Expr::Closure { ret: Some(ty), .. } => work.push(ty),
-            _ => {}
+            tc::Expr::Closure { ret: None, .. }
+            | tc::Expr::Missing | tc::Expr::Lit(..) | tc::Expr::Local(..) | tc::Expr::Path(..) | tc::Expr::Paren(..) | tc::Expr::Block { .. }
+            | tc::Expr::If { .. } | tc::Expr::Let { .. } | tc::Expr::Match { .. } | tc::Expr::Loop { .. } | tc::Expr::Break { .. }
+            | tc::Expr::Continue { .. } | tc::Expr::Return { .. } | tc::Expr::Become { .. } | tc::Expr::Call { .. } | tc::Expr::MethodCall { .. }
+            | tc::Expr::Field { .. } | tc::Expr::TupleField { .. } | tc::Expr::Unary { .. } | tc::Expr::Binary { .. } | tc::Expr::Assign { .. }
+            | tc::Expr::AssignOp { .. } | tc::Expr::Ref { .. } | tc::Expr::Tuple { .. } | tc::Expr::Array { .. } | tc::Expr::Struct { .. }
+            | tc::Expr::Record { .. } | tc::Expr::Index { .. } | tc::Expr::FormatArgs { .. } | tc::Expr::Await(..) | tc::Expr::Do(..)
+            | tc::Expr::Defer(..) | tc::Expr::AsyncBlock { .. } | tc::Expr::Underscore | tc::Expr::RawRef { .. } | tc::Expr::OutRef { .. }
+            | tc::Expr::ConstBlock { .. } | tc::Expr::Asm { .. } => {}
         }
     }
     for s in body.typeck.stmts.iter() {

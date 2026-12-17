@@ -16,9 +16,9 @@ pub(crate) fn class_chain(debug: &str, depth: usize) -> Box<str> {
     let mut names = 0;
     loop {
         let start = end;
-        if end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+        if bytes.get(end).is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_') {
             end += 1;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            while bytes.get(end).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_') {
                 end += 1;
             }
         }
@@ -32,27 +32,26 @@ pub(crate) fn class_chain(debug: &str, depth: usize) -> Box<str> {
         // The `(` opening the next level.
         end += 1;
     }
-    let chain = &debug[..end];
-    let text = match (chain.ends_with('('), bytes.get(end)) {
-        (true, Some(b'"')) => {
-            // The string field's text, up to its closing quote (an escaped `\"` is inside it).
-            let rest = &debug[end + 1..];
+    // Only ASCII bytes advanced the cursor, so it is on a character boundary.
+    let mut chain: String = debug.chars().take(end).collect();
+    if chain.ends_with('(') {
+        if let Some(rest) = debug.get(end..).and_then(|tail| tail.strip_prefix('"')) {
+            chain.push('"');
             let mut escaped = false;
-            let close = rest.char_indices().find(|&(_, c)| {
-                let closes = c == '"' && !escaped;
+            for c in rest.chars().take(CHAIN_TEXT_CHARS) {
+                if c == '"' && !escaped {
+                    break;
+                }
                 escaped = c == '\\' && !escaped;
-                closes
-            });
-            let inner = &rest[..close.map_or(rest.len(), |(i, _)| i)];
-            Some(inner.char_indices().nth(CHAIN_TEXT_CHARS).map_or(inner, |(i, _)| &inner[..i]))
+                chain.push(c);
+            }
+            chain.push('"');
+        } else {
+            // A non-name field (a number, a tuple) ends the chain at its name.
+            chain.pop();
         }
-        _ => None,
-    };
-    match text {
-        Some(text) => format!("{chain}\"{text}\"").into_boxed_str(),
-        // A chain cut before a field that is no name (a number, a tuple) ends at its name.
-        None => Box::from(chain.trim_end_matches('(')),
     }
+    chain.into_boxed_str()
 }
 
 #[cfg(test)]

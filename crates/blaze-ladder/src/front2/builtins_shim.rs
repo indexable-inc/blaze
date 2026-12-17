@@ -99,15 +99,13 @@ impl Builtins {
     pub const NOT_LOOKED_UP: Builtins = Builtins { found: [Found::NotLookedUp; COUNT], libs: [None; COUNT] };
 
     pub fn found(&self, r: SoftFloat) -> Found {
-        self.found[r as usize]
+        self.found.get(r as usize).copied().unwrap_or(Found::Unanswered)
     }
 
     /// Routine `r`'s exported fn by its library key, when [`Self::found`] is a key.
     pub fn lib(&self, r: SoftFloat) -> Option<blaze_id::ItemKey> {
-        match self.found[r as usize] {
-            Found::Key(_) => self.libs[r as usize],
-            _ => None,
-        }
+        let Found::Key(_) = self.found(r) else { return None };
+        self.libs.get(r as usize).copied().flatten()
     }
 
     /// Each routine's exported fn given (a test's stand-in for [`find`]).
@@ -195,10 +193,13 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
     let mut out = all(Found::Missing);
     for &(r, key) in named.0.iter() {
         let at = r as usize;
+        let (Some(found), Some(lib)) = (out.found.get_mut(at), out.libs.get_mut(at)) else {
+            return all(Found::Unanswered);
+        };
         let exported = match no_mangle(names, krate, key, atoms, edition, alloc) {
             Ok(exported) => exported,
             Err(why) => {
-                out.found[at] = why;
+                *found = why;
                 continue;
             }
         };
@@ -206,8 +207,8 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
             continue;
         }
         let k = checker_of(key);
-        out.libs[at] = Some(key);
-        out.found[at] = match out.found[at] {
+        *lib = Some(key);
+        *found = match *found {
             Found::Missing => Found::Key(k),
             Found::Key(have) if have == k => Found::Key(k),
             Found::Key(_) | Found::Twice => Found::Twice,
@@ -270,8 +271,15 @@ impl Bound {
             let (Ok(start), Ok(len)) = (u32::try_from(at), u32::try_from(bound.text.len() - at)) else {
                 return Err(SymbolError::NotGround { what: "a soft-float routine's instance name past 4 GiB" });
             };
-            bound.spans[r as usize] = (start, len);
-            bound.symbols[r as usize] = Some(fn_symbol_of_name(&bound.text[at..]));
+            let (Some(span), Some(symbol), Some(name)) = (
+                bound.spans.get_mut(r as usize),
+                bound.symbols.get_mut(r as usize),
+                bound.text.as_slice().get(at..),
+            ) else {
+                return Err(SymbolError::NotGround { what: "invalid soft-float routine index or name span" });
+            };
+            *span = (start, len);
+            *symbol = Some(fn_symbol_of_name(name));
         }
         Ok(bound)
     }

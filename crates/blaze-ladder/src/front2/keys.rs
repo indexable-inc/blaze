@@ -9,7 +9,6 @@
 
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
 
@@ -90,7 +89,9 @@ pub struct Keys {
 pub fn checker_of(key: LibKey) -> ItemKey {
     let b = key.0.0;
     let mut first = [0u8; 16];
-    first.copy_from_slice(&b[..16]);
+    for (dst, src) in first.iter_mut().zip(b.iter()) {
+        *dst = *src;
+    }
     ItemKey(u128::from_be_bytes(first))
 }
 
@@ -183,12 +184,7 @@ impl Keys {
         let mut kind = None;
         names.each_member(owner, &mut |m| {
             if m.key == lib {
-                kind = match m.kind {
-                    blaze_surface::ItemKind::Function => Some(MemberKind::Fn),
-                    blaze_surface::ItemKind::Const => Some(MemberKind::Const),
-                    blaze_surface::ItemKind::TypeAlias => Some(MemberKind::Type),
-                    _ => None,
-                };
+                kind = member_kind(m.kind);
             }
         });
         match kind {
@@ -240,12 +236,7 @@ pub fn asked_key<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey) -
     let mut kind = None;
     names.each_member(owner, &mut |m| {
         if m.key == lib {
-            kind = match m.kind {
-                blaze_surface::ItemKind::Function => Some(MemberKind::Fn),
-                blaze_surface::ItemKind::Const => Some(MemberKind::Const),
-                blaze_surface::ItemKind::TypeAlias => Some(MemberKind::Type),
-                _ => None,
-            };
+            kind = member_kind(m.kind);
         }
     });
     match kind {
@@ -268,8 +259,10 @@ fn member_key(container: ItemKey, kind: MemberKind, name: &str) -> ItemKey {
     let id = blaze_ids::Hasher::new("blaze-ladder front2 member key 1").update(&container.0.to_be_bytes()).update(&[kind as u8]).update(name.as_bytes()).finish();
     // The container's crate prefix, then 64 bits of the member's hash.
     let mut first = [0u8; 16];
-    first[..8].copy_from_slice(&container.0.to_be_bytes()[..8]);
-    first[8..].copy_from_slice(&id.0[..8]);
+    let owner = container.0.to_be_bytes();
+    for (dst, src) in first.iter_mut().zip(owner.iter().take(8).chain(id.0.iter())) {
+        *dst = *src;
+    }
     ItemKey(u128::from_be_bytes(first))
 }
 
@@ -278,13 +271,15 @@ fn member_key(container: ItemKey, kind: MemberKind, name: &str) -> ItemKey {
 /// `heads.rs` `fn_head`): a function of the fn's key and the index alone, so it does not
 /// depend on the order heads are built in. The fn's crate prefix is kept.
 pub fn opaque_key(fn_: ItemKey, index: u32) -> ItemKey {
-    let mut bytes = [0u8; 20];
-    bytes[..16].copy_from_slice(&fn_.0.to_be_bytes());
-    bytes[16..].copy_from_slice(&index.to_be_bytes());
-    let id = ContentId::of("blaze-ladder front2 opaque key 1", &bytes);
+    let id = blaze_ids::Hasher::new("blaze-ladder front2 opaque key 1")
+        .update(&fn_.0.to_be_bytes())
+        .update(&index.to_be_bytes())
+        .finish();
     let mut first = [0u8; 16];
-    first[..8].copy_from_slice(&fn_.0.to_be_bytes()[..8]);
-    first[8..].copy_from_slice(&id.0[..8]);
+    let owner = fn_.0.to_be_bytes();
+    for (dst, src) in first.iter_mut().zip(owner.iter().take(8).chain(id.0.iter())) {
+        *dst = *src;
+    }
     ItemKey(u128::from_be_bytes(first))
 }
 
@@ -359,7 +354,7 @@ impl Keys {
         let kind = match kind {
             MemberKind::Fn => blaze_surface::ItemKind::Function,
             MemberKind::Const => blaze_surface::ItemKind::Const,
-            _ => return None,
+            MemberKind::Type | MemberKind::Ctor | MemberKind::Anon => return None,
         };
         let owner = self.library_in(names, *container)?;
         let mut first = None;

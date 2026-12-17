@@ -59,7 +59,7 @@ impl<'n, S: NamesSource<'n>> EffectNames<'n> for SurfaceNames<'n, '_, S> {
         // `self::name` in `module`: a `$crate::a::b!` path is read in its module's own scope,
         // never in a prelude.
         let segments = [name];
-        let written = Written { kind: PathKind::SelfMod, segments: &segments[..] };
+        let written = Written { kind: PathKind::SelfMod, segments: &segments };
         match ns {
             Namespace::Macros => self.names.macro_at(module, written).ok().map(|at| self.keep(at)),
             Namespace::Types | Namespace::Values => self.names.walk(module, ns, written).ok().and_then(|r| r.whole(1)).map(|d| d.key),

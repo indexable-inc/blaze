@@ -142,7 +142,7 @@ impl AotTierPolicy {
         match self {
             Self::OptAll => Self::OptAll,
             Self::PgoGated { without_pgo: NoPgoBehavior::OptAll, .. } if !has_pgo => Self::OptAll,
-            other => other,
+            Self::PgoGated { .. } => self,
         }
     }
 }
@@ -193,7 +193,7 @@ pub fn pgo_cumulative_hot_cutoff(
     // ceil(total * num / den), without multiplying the entire total.
     let num = u128::from(PGO_HOT_COVERAGE_NUM);
     let den = u128::from(PGO_HOT_COVERAGE_DEN);
-    let target = total / den * num + (total % den * num).div_ceil(den);
+    let target = total / den * num + (total % den * num + den - 1) / den;
     let mut accumulated = 0u128;
     for &weight in weights.0.iter() {
         accumulated += u128::from(weight);
@@ -534,9 +534,12 @@ impl InMemoryLirSlab {
         built: BuiltLir<SharedAlloc<'static>>,
         declared: Vec<DeclaredRow, SharedAlloc<'static>>,
     ) {
-        self.ensure_rows(row.saturating_add(1));
-        self.size_hints[row] = u32::try_from(built_lir_size_hint(&built)).unwrap_or(u32::MAX).max(1);
-        *self.slots[row].get_mut() = Some(InMemoryBuiltLir { built, declared });
+        let Some(count) = row.checked_add(1) else { return };
+        self.ensure_rows(count);
+        if let (Some(hint), Some(slot)) = (self.size_hints.get_mut(row), self.slots.get_mut(row)) {
+            *hint = u32::try_from(built_lir_size_hint(&built)).unwrap_or(u32::MAX).max(1);
+            *slot.get_mut() = Some(InMemoryBuiltLir { built, declared });
+        }
     }
 
     /// Returns `true` iff walk `row` was populated in this slab (O(1), lock-free).
@@ -853,14 +856,14 @@ fn scalar_float_op(verified: blaze_lir::Verified<'_>, at: usize, machine: Machin
         return None;
     }
     let id = view.operands(at).intrinsic();
-    let name = core::str::from_utf8(view.intrinsic_name(id)).expect("verified intrinsic name");
+    let Ok(name) = core::str::from_utf8(view.intrinsic_name(id)) else { return None };
     // rint and nearbyint read the rounding mode. Nearest cannot express that.
     if !blaze_lir::op::is_pure_target_intrinsic(name) {
         return None;
     }
     let call = float::named(name)?;
     let ty = call.shape.elem();
-    let sig = view.sig(SigId(view.intrinsics[id.index()].sig));
+    let sig = view.sig(SigId(view.intrinsics.get(id.index())?.sig));
     if call.shape.lanes().is_some()
         || sig.bits & SigRec::VARIADIC != 0
         || sig.params.len() != call.func.arity()
@@ -904,27 +907,33 @@ pub fn prepare_built_lir_in_place<A: Allocator>(
     let mut extra = Vec::with_capacity_in(view.extra.len(), scratch);
     let mut copied = 0;
     let mut removed = 0u32;
+    let invalid_extra = VerifyError {
+        at: blaze_lir::verify::At::Func,
+        rule: "invalid extra operand range during scalar intrinsic lowering",
+    };
     for at in first..view.len() {
         if !matches!(view.op(at).info().layout, Layout::Extra(_)) {
             continue;
         }
-        data[at] -= removed;
+        let word = data.get_mut(at).ok_or(invalid_extra)?;
+        let original = *word;
+        *word = original.checked_sub(removed).ok_or(invalid_extra)?;
         if let Some(op) = scalar_float_op(verified, at, machine) {
             // Verified extra is contiguous. Remove [intrinsic, argc], leaving
             // binary and ternary operands in place. Unary ops store their value in data.
-            let start = usize::try_from(view.data[at]).expect("verified extra offset");
-            extra.extend_from_slice(&view.extra[copied..start]);
-            copied = start + 2;
-            removed += 2;
+            let start = usize::try_from(original).map_err(|_| invalid_extra)?;
+            extra.extend_from_slice(view.extra.get(copied..start).ok_or(invalid_extra)?);
+            copied = start.checked_add(2).ok_or(invalid_extra)?;
+            removed = removed.checked_add(2).ok_or(invalid_extra)?;
             if matches!(op.info().layout, Layout::Data(_)) {
-                data[at] = view.extra[copied];
+                *word = *view.extra.get(copied).ok_or(invalid_extra)?;
                 copied += 1;
-                removed += 1;
+                removed = removed.checked_add(1).ok_or(invalid_extra)?;
             }
-            ops[at] = op.to_byte();
+            *ops.get_mut(at).ok_or(invalid_extra)? = op.to_byte();
         }
     }
-    extra.extend_from_slice(&view.extra[copied..]);
+    extra.extend_from_slice(view.extra.get(copied..).ok_or(invalid_extra)?);
     verify_in(blaze_lir::View { ops: &ops, data: &data, extra: &extra, ..view }, scratch)?;
     built.func.ops.as_mut_slice().copy_from_slice(&ops);
     built.func.data.as_mut_slice().copy_from_slice(&data);
@@ -1073,6 +1082,30 @@ pub fn encode_built_lir_with_declared_into<'d, A: Allocator, B: Allocator>(
     scratch: Alloc<'_>,
     out: &mut Vec<u8, B>,
 ) -> Option<()> {
+    encode_built_lir_sections(built, declared_len, scratch, out, |bytes| {
+        codec::put_declared(bytes, declared_len, declared_row)
+    })
+}
+
+pub(super) fn encode_built_lir_checked_into<'d, A: Allocator, B: Allocator>(
+    built: &BuiltLir<A>,
+    declared_len: usize,
+    declared_row: impl FnMut(usize) -> Option<(ItemKey, &'d [u8])>,
+    scratch: Alloc<'_>,
+    out: &mut Vec<u8, B>,
+) -> Option<()> {
+    encode_built_lir_sections(built, declared_len, scratch, out, |bytes| {
+        codec::put_declared_checked(bytes, declared_len, declared_row)
+    })
+}
+
+fn encode_built_lir_sections<A: Allocator, B: Allocator>(
+    built: &BuiltLir<A>,
+    declared_len: usize,
+    scratch: Alloc<'_>,
+    out: &mut Vec<u8, B>,
+    write_declared: impl FnOnce(&mut Vec<u8, B>) -> Option<()>,
+) -> Option<()> {
     out.clear();
     let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
     let est = blaze_lir::persist::section_header_len(BUILT_LIR_SECTIONS)
@@ -1140,7 +1173,7 @@ pub fn encode_built_lir_with_declared_into<'d, A: Allocator, B: Allocator>(
 
     // Section 9: declared rows.
     w.start_section(out, SEC_DECLARED)?;
-    codec::put_declared(out, declared_len, declared_row)?;
+    write_declared(out)?;
     w.end_section(out, SEC_DECLARED)?;
 
     w.finish(out);
@@ -1153,13 +1186,9 @@ pub fn encode_built_lir(
     alloc: SharedAlloc<'static>,
 ) -> Option<Vec<u8, SharedAlloc<'static>>> {
     let mut out: Vec<u8, SharedAlloc<'static>> = Vec::new_in(alloc);
-    encode_built_lir_with_declared_into(
-        built,
-        declared.len(),
-        |i| (declared[i].0, declared[i].1.as_slice()),
-        alloc.local(),
-        &mut out,
-    )?;
+    encode_built_lir_sections(built, declared.len(), alloc.local(), &mut out, |bytes| {
+        codec::put_declared_rows(bytes, declared)
+    })?;
     Some(out)
 }
 

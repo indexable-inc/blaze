@@ -128,14 +128,14 @@ pub(crate) fn field_name<'n, S: NamesSource<'n>>(
                 let mut n = field;
                 let mut pos = buf.len();
                 loop {
-                    pos -= 1;
-                    buf[pos] = b'0' + (n % 10) as u8;
+                    pos = pos.checked_sub(1)?;
+                    *buf.get_mut(pos)? = b'0' + u8::try_from(n % 10).ok()?;
                     n /= 10;
                     if n == 0 {
                         break;
                     }
                 }
-                let s = core::str::from_utf8(&buf[pos..]).ok()?;
+                let s = core::str::from_utf8(buf.get(pos..)?).ok()?;
                 out(s);
             }
         }
@@ -558,7 +558,14 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                         seq.push(Piece::Path(item));
                         first = false;
                     }
-                    _ => return false,
+                    PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+                    | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                    | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+                    | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                    | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                    | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                    | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+                    | PNode::Foreign(..) => return false,
                 }
             }
         }
@@ -599,7 +606,15 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                 }
                 None => out.push_str("_"),
             },
-            _ => out.push_str("_"),
+            None | Some(
+                PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..)
+                | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+                | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+                | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(..) | PNode::Foreign(..)
+            ) => out.push_str("_"),
         },
         PNode::Foreign(item) => seq.push(Piece::Path(item)),
         PNode::Pat(base, _) => seq.push(Piece::Ty(base)),

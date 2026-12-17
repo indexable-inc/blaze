@@ -73,5 +73,5 @@ pub fn sort(rows: &mut Vec<RecipeRow, Global>) {
 /// block or was not checked.
 pub fn find(rows: &[RecipeRow], owner: tc::ItemKey, ordinal: u32) -> Option<Result<&StateRecipe<Global>, Refusal>> {
     let at = rows.binary_search_by_key(&(owner, ordinal), |r| (r.0, r.1)).ok()?;
-    Some(rows[at].2.as_ref().map_err(|e| *e))
+    Some(rows.get(at)?.2.as_ref().map_err(|e| *e))
 }

@@ -224,16 +224,21 @@ pub(crate) fn dedup_sorted_by<T: Copy>(values: &mut Vec<T>, same: impl FnMut(&T,
 
 /// Compact sorted rows in place so encoders can write a count without rescanning the runs.
 pub(crate) fn unique_prefix_by<T: Copy>(values: &mut [T], mut same: impl FnMut(&T, &T) -> bool) -> &[T] {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        if kept == 0 || !same(&values[read], &values[kept - 1]) {
+    let Some(&first) = values.first() else { return values };
+    let mut last = first;
+    let mut kept = 1;
+    for read in 1..values.len() {
+        let Some(&value) = values.get(read) else { break };
+        if !same(&value, &last) {
             if kept != read {
-                values[kept] = values[read];
+                let Some(slot) = values.get_mut(kept) else { break };
+                *slot = value;
             }
+            last = value;
             kept += 1;
         }
     }
-    &values[..kept]
+    values.get(..kept).unwrap_or(values)
 }
 
 /// Borrows a capability vector for visitors whose output is typed as `Extend`.

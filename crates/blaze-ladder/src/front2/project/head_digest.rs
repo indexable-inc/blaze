@@ -335,7 +335,7 @@ fn register_owner<'n, N: NamesSource<'n>>(names: N, keys: &Keys, key: ItemKey, o
             }
             Some(found.ok_or_else(invalid)?)
         }
-        _ => return Err(invalid()),
+        (Want::Head(_) | Want::Fn(_) | Want::Adt(_) | Want::Impl(_) | Want::Members(_) | Want::MemberFn(..), _) => return Err(invalid()),
     };
     keys.item(lib).map_err(clash)?;
     if let Some((kind, name)) = member {
@@ -389,11 +389,15 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
 ) -> Result<Covariant<'a, Vec<(HeadAt, blaze_own::Box<Head<'n>, Alloc<'static>>)>>, FreezeError> {
     let want = frozen.want();
     let entries = frozen.heads();
-    let mut heads = with alloc = out { Covariant::new(Vec::with_capacity(entries.size_hint().0), out) };
+    let mut heads = Covariant::new(Vec::new(), out);
     let mut origins = Covariant::new(Vec::new(), out);
     for entry in entries {
         let rec = |error| FreezeError::failed(FreezeFailure::Record { want, at: entry.at, error });
-        let text = match entry.at { HeadAt::Fn(_) => text_of(entry.at), _ => None };
+        let text = match entry.at {
+            HeadAt::Fn(_) => text_of(entry.at),
+            HeadAt::Adt(_) | HeadAt::Ctor(_) | HeadAt::Trait(_) | HeadAt::Impl(_)
+            | HeadAt::Alias(_) | HeadAt::TraitAlias(_) | HeadAt::Opaque(_) => None,
+        };
         let head = head_record::decode_with_origins_boxed_inline_verified(
             entry.record,
             text,
@@ -421,7 +425,9 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
             }
             (HeadAt::Opaque(_), _) | (_, Head::Opaque { .. }) =>
                 return Err(rec(HeadRecordError::Shape { what: "the opaque row disagrees with its frozen directory entry" })),
-            _ => {}
+            (_, Head::Fn { .. } | Head::Adt { .. } | Head::Ctor { .. } | Head::Trait { .. }
+                | Head::Impl { .. } | Head::Alias { .. } | Head::AliasRefused { .. }
+                | Head::FnRefused { .. } | Head::TraitAlias { .. }) => {}
         }
         with alloc = out { heads.push((entry.at, head)); }
     }
@@ -459,7 +465,7 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
             return Err(FreezeError::failed(FreezeFailure::Record { want, at: HeadAt::Opaque(key), error: HeadRecordError::MissingOpaqueRow { key, origin: Box::new(origin) } }));
         }
     }
-    let mut remaining = &origins[..];
+    let mut remaining = &*origins;
     while let Some(&(key, origin, _)) = remaining.first() {
         let len = remaining.iter().take_while(|entry| entry.0 == key).count();
         let (group, rest) = remaining.split_at(len);

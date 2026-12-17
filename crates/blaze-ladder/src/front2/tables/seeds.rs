@@ -274,20 +274,17 @@ impl<'a> FrozenTable<'a> {
             }
         }
         cells.sort_unstable_by_key(|head| want_bytes(head.view().want()));
-        for two in cells.windows(2) {
-            let (a, b) = (two[0].view(), two[1].view());
+        for (left, right) in cells.iter().zip(cells.iter().skip(1)) {
+            let (a, b) = (left.view(), right.view());
             if a.want() == b.want() && a.bytes() != b.bytes() {
                 return Err(TableError::Twice { cell: a.want() });
             }
         }
-        let mut kept = 0;
-        for read in 0..cells.len() {
-            if kept == 0 || cells[kept - 1].view().want() != cells[read].view().want() {
-                cells.swap(kept, read);
-                kept += 1;
-            }
-        }
-        cells.truncate(kept);
+        let mut previous = None;
+        cells.retain_mut(|cell| {
+            let want = cell.view().want();
+            previous.replace(want) != Some(want)
+        });
         Ok(FrozenTable { cells })
     }
 
@@ -319,7 +316,7 @@ impl<'a> FrozenTable<'a> {
     fn frozen(&self, cell: Want) -> Option<FrozenHead<'_>> {
         let key = want_bytes(cell);
         let at = self.cells.binary_search_by_key(&key, |head| want_bytes(head.view().want())).ok()?;
-        Some(self.cells[at].view())
+        Some(self.cells.as_slice().get(at)?.view())
     }
 }
 

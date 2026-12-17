@@ -148,15 +148,15 @@ fn is_adj_reachable(
     let mut sp = 0usize;
     for &next_u32 in csr_row(adj_offsets, adj, from_node) {
         if let Ok(next) = usize::try_from(next_u32) {
-            if next != from_node && sp < stack.len() {
-                stack[sp] = (next, max_hops - 1);
+            if let Some(slot) = stack.get_mut(sp).filter(|_| next != from_node) {
+                *slot = (next, max_hops - 1);
                 sp += 1;
             }
         }
     }
     while sp > 0 {
         sp -= 1;
-        let (cur, rem) = stack[sp];
+        let Some(&(cur, rem)) = stack.get(sp) else { return false };
         if has_adj_edge(adj_offsets, adj, cur, to_node) {
             return true;
         }
@@ -165,8 +165,11 @@ fn is_adj_reachable(
         }
         for &next_u32 in csr_row(adj_offsets, adj, cur) {
             if let Ok(next) = usize::try_from(next_u32) {
-                if next != cur && next != from_node && sp < stack.len() {
-                    stack[sp] = (next, rem - 1);
+                if next == cur || next == from_node {
+                    continue;
+                }
+                if let Some(slot) = stack.get_mut(sp) {
+                    *slot = (next, rem - 1);
                     sp += 1;
                 }
             }
@@ -1245,9 +1248,9 @@ fn hash_lto_member(
             while sites.get(end).is_some_and(|s| s.caller == bid) {
                 end += 1;
             }
-            (bw, &sites[start..end], pgo.indirect_sites_for(bid))
+            (bw, sites.get(start..end).unwrap_or_default(), pgo.indirect_sites_for(bid))
         }
-        None => (0u64, &[][..], &[][..]),
+        None => (0u64, [].as_slice(), [].as_slice()),
     };
     h.update(&bw.to_le_bytes());
     h.update(&u64::try_from(sites_slice.len()).unwrap_or(u64::MAX).to_le_bytes());
@@ -1273,16 +1276,10 @@ fn hash_lto_callees<T: Copy>(
     hash_token: impl Fn(&mut blaze_ids::Hasher, T),
 ) {
     callees.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
-    let mut kept = 0usize;
-    for read in 0..callees.len() {
-        let entry = callees[read];
-        if kept == 0 || callees[kept - 1].0 != entry.0 {
-            callees[kept] = entry;
-            kept += 1;
-        }
-    }
-    h.update(&u64::try_from(kept).unwrap_or(u64::MAX).to_le_bytes());
-    for &(sym, token) in &callees[..kept] {
+    let mut previous = None;
+    let distinct = callees.iter().filter(move |entry| previous.replace(entry.0) != Some(entry.0));
+    h.update(&u64::try_from(distinct.clone().count()).unwrap_or(u64::MAX).to_le_bytes());
+    for &(sym, token) in distinct {
         h.update(&sym.0);
         hash_token(h, token);
     }
@@ -1542,7 +1539,7 @@ fn classify_batch_emit_profiles<'a, R: LtoRunner>(
                     let pgo_w = persisted_pgo.map(|pgo| pgo.body_weight(BodyId(orig.symbol.0)));
                     classify_body_emit_profile(mb.func.view(), effective_policy, pgo_w, zero_heat, effective_hot_threshold)
                 }
-                _ => EmitProfile::Fast,
+                (None, None) | (None, Some(_)) | (Some(_), None) => EmitProfile::Fast,
             };
             with alloc = alloc {
                 batch_profiles.0.push(profile);
@@ -2304,18 +2301,15 @@ fn collect_post_lto_func_deps(
         }
     };
     for inst in 0..view.len() {
-        match view.op(inst) {
-            Op::Call | Op::Invoke | Op::TailCall => {
-                if let Some(id) = session::call_ref(&view, inst) {
-                    push_ref(id);
-                }
+        let op = view.op(inst);
+        if matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
+            if let Some(id) = session::call_ref(&view, inst) {
+                push_ref(id);
             }
-            Op::FuncAddr => {
-                if let Some(&ref_word) = view.data.get(inst) {
-                    push_ref(RefId(ref_word));
-                }
+        } else if op == Op::FuncAddr {
+            if let Some(&ref_word) = view.data.get(inst) {
+                push_ref(RefId(ref_word));
             }
-            _ => {}
         }
     }
     for reloc in view.data_relocs {
@@ -2811,21 +2805,12 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                             *slot = Some(csym);
                             mlen += 1;
                         } else {
-                            mlen = 3;
                             break;
                         }
                     }
-                    if mlen == 1 {
-                        if let Some(c1) = matched[0] {
-                            guarded_syms.0.push((inst_u32, sig_id, c1, None));
-                            continue;
-                        }
-                    }
-                    if mlen == 2 {
-                        if let (Some(c1), Some(c2)) = (matched[0], matched[1]) {
-                            guarded_syms.0.push((inst_u32, sig_id, c1, Some(c2)));
-                            continue;
-                        }
+                    if let [Some(c1), second, None] = matched {
+                        guarded_syms.0.push((inst_u32, sig_id, c1, second));
+                        continue;
                     }
                 }
 
@@ -2890,7 +2875,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                         if lookup_sig_fp(csym).is_some_and(|cfp| cfp != call_sig_fp) {
                             continue;
                         }
-                        if !defunc_cand_syms.0[cand_start..].contains(&csym) {
+                        if !defunc_cand_syms.0.iter().skip(cand_start).any(|&sym| sym == csym) {
                             if defunc_cand_syms.0.len().saturating_sub(cand_start) >= MAX_BATCH_DEFUNC_TARGETS {
                                 overflowed = true;
                                 break;
@@ -2950,7 +2935,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                                 &(*tabled, name_copy.as_slice()),
                                 shared,
                             ) {
-                                if !ref_pool.0[p_start..].contains(&r) {
+                                if !ref_pool.0.iter().skip(p_start).any(|&id| id == r) {
                                     ref_pool.0.push(r);
                                 }
                             } else {
@@ -2972,7 +2957,11 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                                 DefuncSite::from_callee_set(
                                     inst_u32,
                                     sig_id,
-                                    &ref_pool.0[p_start..p_start + p_len],
+                                    ref_pool.0.get(p_start..p_start + p_len).ok_or(ExportLtoError::BadRef {
+                                        symbol: orig.symbol.0,
+                                        what: "defunctionalization callee range",
+                                        ref_id: inst_u32,
+                                    })?,
                                 )
                                 .with_default_policy(ClosedDefault::ColdIndirectFallback),
                             );
@@ -3274,33 +3263,30 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
         }
 
         for inst in 0..view.len() {
-            match view.op(inst) {
-                Op::Call | Op::Invoke | Op::TailCall => {
-                    if let Some(id) = session::call_ref(&view, inst) {
-                        if let Some(c_bidx) = resolve_batch_callee(b_idx, id) {
-                            if let Some(row) = direct_callees.0.get_mut(b_idx) {
-                                with alloc = alloc {
-                                    row.push(c_bidx);
-                                }
+            let op = view.op(inst);
+            if matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
+                if let Some(id) = session::call_ref(&view, inst) {
+                    if let Some(c_bidx) = resolve_batch_callee(b_idx, id) {
+                        if let Some(row) = direct_callees.0.get_mut(b_idx) {
+                            with alloc = alloc {
+                                row.push(c_bidx);
                             }
-                            if let Some(callers) = intra_callers.0.get_mut(c_bidx) {
-                                with alloc = alloc {
-                                    callers.push(b_idx);
-                                }
+                        }
+                        if let Some(callers) = intra_callers.0.get_mut(c_bidx) {
+                            with alloc = alloc {
+                                callers.push(b_idx);
                             }
                         }
                     }
                 }
-                Op::FuncAddr => {
-                    if let Some(&rw) = view.data.get(inst) {
-                        if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(rw)) {
-                            if let Some(slot) = address_taken.0.get_mut(t_bidx) {
-                                *slot = true;
-                            }
+            } else if op == Op::FuncAddr {
+                if let Some(&rw) = view.data.get(inst) {
+                    if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(rw)) {
+                        if let Some(slot) = address_taken.0.get_mut(t_bidx) {
+                            *slot = true;
                         }
                     }
                 }
-                _ => {}
             }
         }
         for reloc in view.data_relocs {
@@ -3361,14 +3347,16 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
     let mut by_place = guard(CapMap::new(), alloc);
     let mut eligible = |b_idx: usize, view: blaze_lir::View<'_>, role: InternalFastRole| {
         let Some(roles) = eligibility.0.get_mut(b_idx) else { return false };
+        let first_check = *roles == [None; 2];
+        let [caller, callee] = roles;
         let slot = match role {
-            InternalFastRole::Caller => 0,
-            InternalFastRole::Callee => 1,
+            InternalFastRole::Caller => caller,
+            InternalFastRole::Callee => callee,
         };
-        if let Some(result) = roles[slot] {
+        if let Some(result) = *slot {
             return result;
         }
-        if *roles == [None; 2] {
+        if first_check {
             with alloc = alloc {
                 for (at, rec) in view.refs.iter().enumerate() {
                     if let Some(kind) = RefKind::from_word(rec.kind) {
@@ -3386,7 +3374,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
             frontier,
         };
         let result = can_use_internal_fast_a64(view, &names, machine, role);
-        roles[slot] = Some(result);
+        *slot = Some(result);
         result
     };
     for b_idx in 0..bn {
@@ -4055,7 +4043,7 @@ impl<'a> VtableData<'a> {
 fn c_abi_clobbers(machine: Machine) -> CallClobbers {
     match machine.arch {
         Arch::X86_64 => CallClobbers::C_ABI_X64,
-        _ => CallClobbers::C_ABI_ARM64,
+        Arch::Arm64 | Arch::Nvptx64 | Arch::Amdgpu => CallClobbers::C_ABI_ARM64,
     }
 }
 
@@ -4618,7 +4606,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             SimplifyError::Verify(error) => {
                 ParLtoErr::Verify { symbol: orig.symbol.0, error }
             }
-            _ => ParLtoErr::BadRef {
+            SimplifyError::Build(_) | SimplifyError::Refused { .. } => ParLtoErr::BadRef {
                 symbol: orig.symbol.0,
                 what: "escape heap-to-stack promotion",
                 ref_id: 0,
@@ -5194,8 +5182,9 @@ where
                 // The synchronous handoff is take-only. Move private generic
                 // rows once into the borrowable slab so hashing and emission
                 // see the same immutable input without a second decode.
-                MissedLirSource::SyncInMemory if nodes.flags()[u].has(NodeFlags::GENERIC)
-                    && !nodes.flags()[u].has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN) =>
+                MissedLirSource::SyncInMemory if nodes.flags().get(u).is_some_and(|flags| {
+                    flags.has(NodeFlags::GENERIC) && !flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN)
+                }) =>
                 {
                     with alloc = alloc { fallback_nodes.0.push((u, true)); }
                 }
@@ -5267,7 +5256,9 @@ where
             // Direct in-memory handoff from `ExportLtoCache` bypasses `BLZLIR03` decode completely.
             let handoff = if from_sync {
                 Some(sync_reader.and_then(|reader| reader.take_in_memory_lir(row))
-                    .ok_or(ExportLtoError::MissingBuiltLir { symbol: nodes.symbols()[u].0 })?)
+                    .ok_or_else(|| ExportLtoError::MissingBuiltLir {
+                        symbol: nodes.symbols().get(u).map_or([0; 32], |s| s.0),
+                    })?)
             } else {
                 cache.take_in_memory_lir(row)
             };
@@ -5886,7 +5877,8 @@ impl SccCompleted {
                 SccMemberOutcome::Emitted(e) if e.symbol.0 == *sym => {
                     return e.inline_body.as_ref();
                 }
-                _ => {}
+                SccMemberOutcome::Skipped { .. } | SccMemberOutcome::ForceDeadStripped { .. }
+                | SccMemberOutcome::Deferred(_) | SccMemberOutcome::Emitted(_) => {}
             }
         }
         None
@@ -5905,7 +5897,8 @@ impl SccCompleted {
                 SccMemberOutcome::Emitted(e) if e.node_idx == node_idx => {
                     return Some((e.clobbers, e.escape_mask));
                 }
-                _ => {}
+                SccMemberOutcome::Skipped { .. } | SccMemberOutcome::ForceDeadStripped { .. }
+                | SccMemberOutcome::Deferred(_) | SccMemberOutcome::Emitted(_) => {}
             }
         }
         None
@@ -5953,7 +5946,9 @@ fn into_dag_scc_err(err: ExportLtoError) -> DagSccErr {
         ExportLtoError::CorruptBuiltLir { key, error } => DagSccErr::CorruptBuiltLir { key, error },
         ExportLtoError::DecodeRecord { symbol, what } => DagSccErr::DecodeRecord { symbol, what },
         ExportLtoError::MissingBuiltLir { symbol } => DagSccErr::MissingBuiltLir { symbol },
-        _ => DagSccErr::DecodeRecord {
+        ExportLtoError::NotRunnable { .. } | ExportLtoError::BuildLir { .. }
+        | ExportLtoError::PgoRecord(_) | ExportLtoError::CorruptCache { .. }
+        | ExportLtoError::CacheRecordGone { .. } | ExportLtoError::MissingDeclared { .. } => DagSccErr::DecodeRecord {
             symbol: [0u8; 32],
             what: "unexpected coordinator-only LTO error in DAG worker",
         },
@@ -6175,7 +6170,15 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         guard(CapVec::with_capacity(missed_nodes.len()), alloc)
     };
     for &u in missed_nodes {
-        let flags = nodes.flags()[u];
+        let (Some(&flags), Some(&scc), Some(&symbol), Some(&source), Some(&row)) = (
+            nodes.flags().get(u), nodes.sccs().get(u), nodes.symbols().get(u),
+            sources.get(u), eligible_rows.get(u),
+        ) else {
+            return Err(ExportLtoError::DecodeRecord {
+                symbol: nodes.symbols().get(u).map_or([0; 32], |s| s.0),
+                what: "missing node data during pre-emit deduplication",
+            });
+        };
         let generic = flags.has(NodeFlags::GENERIC);
         if generic {
             // Count refusals provisionally. Only a successful digest in pass
@@ -6198,13 +6201,12 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             // General transitive ICF requires Full's SCC depths.
             continue;
         }
-        if sccs.component(u32_idx(nodes.sccs()[u])).len() != 1
-            || node_has_pgo_data(nodes.symbols()[u], persisted_pgo)
-            || matches!(sources[u], MissedLirSource::SyncInMemory | MissedLirSource::None)
+        if sccs.component(u32_idx(scc)).len() != 1
+            || node_has_pgo_data(symbol, persisted_pgo)
+            || matches!(source, MissedLirSource::SyncInMemory | MissedLirSource::None)
         {
             continue;
         }
-        let row = eligible_rows[u];
         let instance = generic.then(|| (walk.tabled(row), walk.name(row)));
         with alloc = alloc {
             eligible.0.push((u, instance));
@@ -6222,7 +6224,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
 
     // Fold direct matches first. Only surviving non-leaves can gain matches from those aliases.
     for rehash in [false, true] {
-        if eligible.0.is_empty() || (eligible.0.len() == 1 && eligible.0[0].1.is_none()) {
+        if matches!(eligible.0.as_slice(), [] | [(_, None)]) {
             break;
         }
         let mut remaining = guard(CapVec::new(), alloc);
@@ -6232,7 +6234,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             }
             for &(u, instance) in eligible.0.iter() {
                 // A post-lower quotient always retains exact callee identities.
-                if instance.is_none() && rep_of.0[u].is_none() && depth(u).copied().unwrap_or(0) > 0 {
+                if instance.is_none() && matches!(rep_of.0.get(u), Some(None)) && depth(u).copied().unwrap_or(0) > 0 {
                     with alloc = alloc {
                         remaining.0.push((u, instance));
                     }
@@ -6355,7 +6357,11 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             if instance.is_some() {
                 shapes.canonical_shapes -= 1;
             } else if !rehash {
-                pass1_aliases.insert(node_symbols[u].0, rep_sym);
+                let symbol = node_symbols.get(u).ok_or(ExportLtoError::DecodeRecord {
+                    symbol: rep_sym.0,
+                    what: "missing alias symbol during pre-emit deduplication",
+                })?;
+                pass1_aliases.insert(symbol.0, rep_sym);
             }
             folded_count = folded_count.saturating_add(1);
         }
@@ -6901,7 +6907,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     let bn = scc_origins.len();
     if scc_profiles.0.len() != bn || mod_bodies.len() != bn {
         return Err(DagSccErr::DecodeRecord {
-            symbol: scc_origins[0].symbol.0,
+            symbol: scc_origins.first().map_or([0; 32], |origin| origin.symbol.0),
             what: "SCC profiles, origins and module bodies differ in length",
         });
     }
@@ -6982,7 +6988,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         );
         let reg_budget = match machine.arch {
             Arch::X86_64 => RegBudget::X86_64,
-            _ => RegBudget::AARCH64,
+            Arch::Arm64 | Arch::Nvptx64 | Arch::Amdgpu => RegBudget::AARCH64,
         };
         let optimize_hot = |bodies, node_rows: &[usize],
                             cold_batch_funcs: &[Option<blaze_lir::Func<SharedAlloc<'static>>>],
@@ -7044,11 +7050,13 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             let mut cold_indices = with alloc = scratch {
                 guard(CapVec::<usize>::with_capacity(bn.saturating_sub(hot_count)), alloc)
             };
-            for (b_idx, mb) in mod_bodies.into_iter().enumerate() {
-                if scc_profiles.0[b_idx] != EmitProfile::Fast {
+            for (b_idx, ((mb, &profile), origin)) in mod_bodies.into_iter()
+                .zip(scc_profiles.0.iter()).zip(scc_origins.iter()).enumerate()
+            {
+                if profile != EmitProfile::Fast {
                     hot_mod_bodies.push(mb);
                     with alloc = scratch {
-                        hot_rows.0.push(scc_origins[b_idx].row);
+                        hot_rows.0.push(origin.row);
                     }
                     cold_batch_funcs.push(None);
                 } else {
@@ -7480,9 +7488,12 @@ struct ThinNodeSummary {
 
 fn encode_thin_summary(summary: ThinNodeSummary) -> [u8; 41] {
     let mut out = [0u8; 41];
-    out[..8].copy_from_slice(LTO_THIN_SUMMARY_MAGIC);
-    out[8] = u8::from(summary.is_inline_candidate);
-    out[9..41].copy_from_slice(&summary.summary_hash);
+    let bytes = LTO_THIN_SUMMARY_MAGIC.iter().copied()
+        .chain(core::iter::once(u8::from(summary.is_inline_candidate)))
+        .chain(summary.summary_hash);
+    for (slot, byte) in out.iter_mut().zip(bytes) {
+        *slot = byte;
+    }
     out
 }
 
@@ -8537,7 +8548,10 @@ where
                     guard(CapVec::<(usize, usize)>::with_capacity(missed_nodes.0.len()), alloc)
                 };
                 for (pos, &u) in missed_nodes.0.iter().enumerate() {
-                    if plan.rep_of.0[u].is_some() {
+                    if plan.rep_of.0.get(u).ok_or(ExportLtoError::DecodeRecord {
+                        symbol: nodes.symbols().get(u).map_or([0; 32], |s| s.0),
+                        what: "missing ThinLTO representative slot",
+                    })?.is_some() {
                         continue;
                     }
                     let est = eligible_rows
@@ -8794,7 +8808,7 @@ where
                         {
                             u32::from(COLD_LEAF_INLINE_POLICY.max_depth)
                         }
-                        _ => u32::from(opts.policy.max_depth),
+                        AotTierPolicy::OptAll | AotTierPolicy::PgoGated { .. } => u32::from(opts.policy.max_depth),
                     };
                     ensure_frontier_inline_bodies(
                         cached_callee_seeds.0.as_slice(),

@@ -68,7 +68,11 @@ fn need_of(store_need: impl Fn(LibKey) -> Want, e: &BodyError) -> Option<Result<
             Some(Err(BodyError::Head { item: *item, error: HeadError::Cycle(ks) }))
         }
         BodyError::Generics { item, why: Why::Need(k) } => Some(Ok((*item, Needed::Head(store_need(*k))))),
-        _ => None,
+        BodyError::NoText(_) | BodyError::Cfg(_) | BodyError::Generics { .. }
+        | BodyError::Record { .. } | BodyError::Lowered { .. } | BodyError::Calls { .. }
+        | BodyError::Convert { .. } | BodyError::Rounds { .. } | BodyError::Table { .. }
+        | BodyError::PatternName { .. } | BodyError::Traits { .. } | BodyError::NoHead(_)
+        | BodyError::NoBody(_) | BodyError::Const { .. } | BodyError::Made { .. } => None,
     }
 }
 

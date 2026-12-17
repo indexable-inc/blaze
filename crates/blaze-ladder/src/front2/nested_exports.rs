@@ -92,7 +92,8 @@ pub(super) fn body_key(crate_key: CrateItemKey, item: LibKey, owner: ItemKey) ->
 /// [`LibKey::INNER`] set. THE derivation of locals.rs `Locals::keep`.
 pub(super) fn local_key(crate_key: CrateItemKey, body: LibKey, tag: &str, name: &str, ordinal: u32) -> LibKey {
     let mut key = blaze_scope::task::key_of(crate_key, body, tag, name, ordinal);
-    key.0.0[8] |= LibKey::INNER;
+    let [_, _, _, _, _, _, _, _, flags, ..] = &mut key.0.0;
+    *flags |= LibKey::INNER;
     key
 }
 
@@ -343,9 +344,9 @@ fn walk_in<'a, 'c>(
     // A queue over the growing list: each text pushed is a strict part of the one it is in,
     // so the walk ends.
     let mut next = 0usize;
-    while next < w.out.bodies.len() {
-        let at = next as u32;
-        match w.out.bodies[next].form {
+    while let Some(body) = w.out.bodies.as_slice().get(next) {
+        let at = u32::try_from(next).map_err(|_| NestedRefusal::Alloc)?;
+        match body.form {
             Form::Body => w.body(at)?,
             Form::Items => w.items(at)?,
         }
@@ -355,6 +356,13 @@ fn walk_in<'a, 'c>(
 }
 
 impl<'a> Walk<'a> {
+    fn encloser(&self, i: u32, alloc: Alloc<'a>) -> Result<Encloser<'a>, NestedRefusal<'a>> {
+        self.bodies.as_slice().get(i as usize).copied().ok_or_else(|| NestedRefusal::Attr {
+            path: Covariant::new(String::new(), alloc),
+            why: "an encloser outside the walk's body list",
+        })
+    }
+
     /// The indices of the enclosers from the top to `within`, outermost first.
     fn line(&self, within: u32, alloc: Alloc<'a>) -> Result<Covariant<'a, CapVec<u32>>, NestedRefusal<'a>> {
         let mut line = Covariant::new(CapVec::new(), alloc);
@@ -363,7 +371,7 @@ impl<'a> Walk<'a> {
         for _ in 0..self.bodies.len() {
             let Some(here) = at else { break };
             with alloc = alloc { line.try_push(here) }.map_err(|_| NestedRefusal::Alloc)?;
-            at = self.bodies.as_slice().get(here as usize).and_then(|b| b.parent);
+            at = self.encloser(here, alloc)?.parent;
         }
         line.reverse();
         Ok(line)
@@ -377,7 +385,8 @@ impl<'a> Walk<'a> {
             if n > 0 {
                 with alloc = alloc { out.try_push_str("::") }.map_err(|_| NestedRefusal::Alloc)?;
             }
-            with alloc = alloc { out.try_push_str(self.bodies[i as usize].name) }.map_err(|_| NestedRefusal::Alloc)?;
+            let name = self.encloser(i, alloc)?.name;
+            with alloc = alloc { out.try_push_str(name) }.map_err(|_| NestedRefusal::Alloc)?;
         }
         if !last.is_empty() {
             with alloc = alloc { out.try_push_str("::") }.map_err(|_| NestedRefusal::Alloc)?;
@@ -397,7 +406,7 @@ impl<'a> Walk<'a> {
     pub fn chain_to(&self, within: u32, alloc: Alloc<'a>) -> Result<Result<Covariant<'a, CapVec<LibKey>>, Unkeyed>, NestedRefusal<'a>> {
         let mut keys: Covariant<'a, CapVec<LibKey>> = Covariant::new(CapVec::new(), alloc);
         for &i in self.line(within, alloc)?.iter() {
-            match self.bodies[i as usize].key {
+            match self.encloser(i, alloc)?.key {
                 Ok(k) => with alloc = alloc { keys.try_push(k) }.map_err(|_| NestedRefusal::Alloc)?,
                 Err(u) => return Ok(Err(u)),
             }
@@ -481,7 +490,7 @@ impl<'a, 'c> Walker<'a, 'c> {
 
     /// One fn's, const's or static's body: the items of its blocks in row order.
     fn body(&mut self, at: u32) -> Result<(), NestedRefusal<'a>> {
-        let b = self.out.bodies[at as usize];
+        let b = self.out.encloser(at, self.alloc)?;
         let alloc = self.alloc;
         let nested = with alloc = alloc { scan(b.text) };
         if nested.end == NestedEnd::Unbalanced {
@@ -494,7 +503,7 @@ impl<'a, 'c> Walker<'a, 'c> {
         // library's (a local item's own body is scanned when it is lowered).
         let written = match (at, self.library) {
             (0, Some((crate_key, lib))) => Some(blaze_scope::blocks::block_modules(crate_key, lib, &nested, alloc)),
-            _ => None,
+            (_, Some(_)) | (_, None) => None,
         };
         // The key every local item of this body is derived under.
         let top_body = if at == 0 { self.top_body } else { None };
@@ -508,12 +517,10 @@ impl<'a, 'c> Walker<'a, 'c> {
         // then by text.
         let mut order = Covariant::new(CapVec::<u32>::new(), alloc);
         for i in 0..nested.items.len() {
-            with alloc = alloc { order.try_push(i as u32) }.map_err(|_| NestedRefusal::Alloc)?;
+            let index = u32::try_from(i).map_err(|_| NestedRefusal::Alloc)?;
+            with alloc = alloc { order.try_push(index) }.map_err(|_| NestedRefusal::Alloc)?;
         }
-        order.sort_unstable_by_key(|&i| {
-            let it = nested.items[i as usize];
-            (it.block, it.range.start)
-        });
+        order.sort_unstable_by_key(|&i| nested.items.as_slice().get(i as usize).map(|it| (it.block, it.range.start)));
         // One counter per local key prefix, shared by Rust items and foreign declarations.
         let mut counts = Covariant::new(blaze_hash::cap::Map::new(), alloc);
         let mut next_ordinal = |kind: LocalKind, name: &'a str| -> Result<u32, NestedRefusal<'a>> {
@@ -525,16 +532,19 @@ impl<'a, 'c> Walker<'a, 'c> {
         };
         let first_call = nested.calls.iter().filter(|c| !c.expr).map(|c| (c.block, c.range.start)).min();
         for &i in order.iter() {
-            let item = nested.items[i as usize];
+            let item = nested.items.as_slice().get(i as usize)
+                .ok_or_else(|| self.refuse(at, "", Bad::Attr("an item outside the nested item list")))?;
             let after_call = first_call.is_some_and(|call| call < (item.block, item.range.start));
             let Some(item_text) = cut(b.text, item.range) else { return Err(self.refuse(at, "", Bad::Attr("a block item outside its body"))) };
             let in_written = written.as_ref().is_some_and(|w| w.get(item.block as usize).copied().flatten().is_some());
             match item.kind {
                 NestedKind::Fn | NestedKind::Static | NestedKind::Const => {
-                    let kind = match item.kind {
-                        NestedKind::Fn => LocalKind::Fn,
-                        NestedKind::Static => LocalKind::Static,
-                        _ => LocalKind::Const,
+                    let (kind, form) = if item.kind == NestedKind::Fn {
+                        (LocalKind::Fn, Some(ExportForm::Fn))
+                    } else if item.kind == NestedKind::Static {
+                        (LocalKind::Static, Some(ExportForm::Static))
+                    } else {
+                        (LocalKind::Const, None)
                     };
                     let outline = self.outline(item_text);
                     let Some(entry) = outline.items().first() else { return Err(self.refuse(at, "", Bad::Attr("a block item the outline does not read"))) };
@@ -565,11 +575,6 @@ impl<'a, 'c> Walker<'a, 'c> {
                         Ok(_) if after_call => Err(Unkeyed::AfterCall),
                         Ok((crate_key, body)) => Ok(local_key(crate_key, body, kind.tag(), name, ordinal)),
                         Err(u) => Err(u),
-                    };
-                    let form = match kind {
-                        LocalKind::Fn => Some(ExportForm::Fn),
-                        LocalKind::Static => Some(ExportForm::Static),
-                        _ => None,
                     };
                     if let (Some(symbol), Some(form), false) = (symbol, form, in_written) {
                         with alloc = alloc { self.out.exports.try_push(NestedExport { symbol, form, name, text: item_text, key, within: at }) }.map_err(|_| NestedRefusal::Alloc)?;
@@ -624,14 +629,12 @@ impl<'a, 'c> Walker<'a, 'c> {
                 // In `walk_every` too, only for exports: a member of a container written in a
                 // block is keyed by its container, not derived here ([`Unkeyed::InContainer`]).
                 NestedKind::Mod | NestedKind::Impl | NestedKind::Trait if !in_written && mentions(item_text) => {
-                    let name = match item.kind {
-                        NestedKind::Impl => "impl",
-                        NestedKind::Trait => "trait",
-                        _ => "mod",
-                    };
+                    let name = if item.kind == NestedKind::Impl { "impl" } else if item.kind == NestedKind::Trait { "trait" } else { "mod" };
                     with alloc = alloc { self.out.bodies.try_push(Encloser { name, parent: Some(at), key: Err(Unkeyed::InContainer), text: item_text, form: Form::Items }) }.map_err(|_| NestedRefusal::Alloc)?;
                 }
-                _ => {}
+                NestedKind::Mod | NestedKind::Impl | NestedKind::Trait | NestedKind::Use | NestedKind::ExternCrate
+                | NestedKind::Struct | NestedKind::Enum | NestedKind::Union | NestedKind::TypeAlias
+                | NestedKind::MacroRules | NestedKind::Macro => {}
             }
         }
         Ok(())
@@ -641,13 +644,12 @@ impl<'a, 'c> Walker<'a, 'c> {
     /// `cfg` is off passed over with everything written inside it, an `extern` block's entries
     /// never exports.
     fn items(&mut self, at: u32) -> Result<(), NestedRefusal<'a>> {
-        let b = self.out.bodies[at as usize];
+        let b = self.out.encloser(at, self.alloc)?;
         let alloc = self.alloc;
         let outline = self.outline(b.text);
         let items = outline.items();
         let mut i = 0usize;
-        while i < items.len() {
-            let entry = &items[i];
+        while let Some(entry) = items.get(i) {
             let Some(item_text) = cut(b.text, entry.range) else { return Err(self.refuse(at, "", Bad::Attr("an outline entry outside its text"))) };
             let name: &'a str = entry.name.and_then(|r| cut(item_text, r)).unwrap_or("_");
             let skip = match entry.detail {
@@ -655,10 +657,12 @@ impl<'a, 'c> Walker<'a, 'c> {
                 ItemDetail::Fn { .. } | ItemDetail::Static { .. } | ItemDetail::Const { .. } => match self.read(item_text, entry) {
                     Ok(Read::Off) => true,
                     Ok(Read::On { symbol }) => {
-                        let form = match entry.detail {
-                            ItemDetail::Fn { .. } => Some(ExportForm::Fn),
-                            ItemDetail::Static { .. } => Some(ExportForm::Static),
-                            _ => None,
+                        let form = if matches!(entry.detail, ItemDetail::Fn { .. }) {
+                            Some(ExportForm::Fn)
+                        } else if matches!(entry.detail, ItemDetail::Static { .. }) {
+                            Some(ExportForm::Static)
+                        } else {
+                            None
                         };
                         if let (Some(symbol), Some(form)) = (symbol, form) {
                             with alloc = alloc { self.out.exports.try_push(NestedExport { symbol, form, name, text: item_text, key: Err(Unkeyed::InContainer), within: at }) }.map_err(|_| NestedRefusal::Alloc)?;
@@ -685,7 +689,10 @@ impl<'a, 'c> Walker<'a, 'c> {
                         false
                     }
                 }
-                _ => false,
+                ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::TraitAlias | ItemDetail::TypeAlias
+                | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+                | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+                | ItemDetail::Error | ItemDetail::Unhandled { .. } => false,
             };
             i = if skip { entry.end.at().max(i + 1) } else { i + 1 };
         }
@@ -744,7 +751,7 @@ pub(super) fn nested_entries<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(
             let rank = match (e.form, e.symbol) {
                 (ExportForm::Fn, HOSTED_START) => 0,
                 (ExportForm::Fn, "main") => 1,
-                _ => continue,
+                (ExportForm::Fn | ExportForm::Static, _) => continue,
             };
             let path = walked.path(e.within, e.name, alloc).map_err(|r| rule_refusal(top, r))?;
             let lib = e.key.map_err(|u| Front2Refusal::Attrs { function: Box::from(path.as_str()), why: Box::from(u.words()) })?;

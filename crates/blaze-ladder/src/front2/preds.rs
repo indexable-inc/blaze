@@ -125,7 +125,9 @@ impl Preds {
             match s {
                 Src::Binding { of, .. } => down(of),
                 Src::Trait { on: On::Nested { of, .. }, .. } | Src::TypeOutlives { on: On::Nested { of, .. }, .. } => down(of),
-                _ => {}
+                Src::Trait { on: On::Written(_) | On::Made, .. }
+                | Src::TypeOutlives { on: On::Written(_) | On::Made, .. }
+                | Src::RegionOutlives { .. } | Src::Derived | Src::Inherited { .. } => {}
             }
         }
     }
@@ -230,7 +232,8 @@ pub(super) fn segment_args<'t>(tys: &mut PortableTys<'t>, v: &ZirBodyView<'_>, s
         for &n in v.rows(seg.args)? {
             match lf::GenericArg::decode(n)? {
                 lf::GenericArg::Type(t) => inputs.push(make(tys, t)?),
-                _ => return Err(Why::Program("a parenthesized argument that is no type".into(), r)),
+                lf::GenericArg::Lifetime(_) | lf::GenericArg::Const(_) | lf::GenericArg::AssocType { .. }
+                | lf::GenericArg::AssocConst { .. } | lf::GenericArg::AssocBound { .. } => return Err(Why::Program("a parenthesized argument that is no type".into(), r)),
             }
         }
         let l = intern_list(tys, &inputs)?;
@@ -290,12 +293,11 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         let mut todo: OwnVec<(lf::Bound, PTy, On, Binders), Mem> = OwnVec::new_in(out.alloc());
         let first = self.one_bound(tys, env, v, b, (self_ty, on, binders), sized, out, &mut todo)?;
         let mut i = 0;
-        while i < todo.len() {
+        while let Some(&(nb, nty, non, nbinders)) = todo.get(i) {
             if i == MOST_NESTED {
                 let lf::Bound::Trait { ty, .. } = b else { break };
                 return Err(Why::Unsupported("associated type bounds nested past 256", place(v, v.type_range(ty))?));
             }
-            let (nb, nty, non, nbinders) = todo[i];
             if self.one_bound(tys, env, v, nb, (nty, non, nbinders), sized, out, &mut todo)? == Sizing::Relaxed {
                 let lf::Bound::Trait { ty, .. } = nb else { break };
                 return Err(Why::Program("`?Sized` on an associated type bound (`?` relaxes a type parameter's or an associated type's implied `Sized` only where it is declared)".into(), place(v, v.type_range(ty))?));
@@ -509,7 +511,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         match self.heads.trait_supers(s).ok_or(Why::Need(s))? {
             [] => Ok(None),
             [(meta, _)] => Ok(Some(*meta)),
-            _ => Err(Why::Unsupported("`?Sized` where the `sized` lang trait has more than one supertrait (the sized hierarchy puts one, `MetaSized`, above it)", Range::new(0, 0))),
+            [_, _, ..] => Err(Why::Unsupported("`?Sized` where the `sized` lang trait has more than one supertrait (the sized hierarchy puts one, `MetaSized`, above it)", Range::new(0, 0))),
         }
     }
 
@@ -845,7 +847,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                     let lf::Bound::Trait { ty, .. } = b else { return Err(Why::Program("`?` on a lifetime bound".into(), Range::new(0, 0))) };
                     return Err(Why::Unsupported("`?Sized` on a trait's `Self`", place(v, v.type_range(ty))?));
                 }
-                for &c in &out.clauses[from..] {
+                for &c in out.clauses.iter().skip(from) {
                     implied(c);
                 }
             }
@@ -865,7 +867,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                         let from = out.clauses.len();
                         let s = self.bound(tys, env, v, lf::Bound::decode(b)?, (me, On::Written(ty), Binders::outer(binder)), sized, out)?;
                         if on_self {
-                            for &c in &out.clauses[from..] {
+                            for &c in out.clauses.iter().skip(from) {
                                 implied(c);
                             }
                         }
@@ -894,18 +896,25 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         relax.sort_unstable();
         relax.dedup();
         if !relax.is_empty() {
-            let meta = self.implied_size(false, true, sized)?;
-            for &at in relax.iter() {
-                if dropped.binary_search(&at).is_ok() {
-                    continue;
+            if let Some(m) = self.implied_size(false, true, sized)? {
+                for &at in relax.iter() {
+                    if dropped.binary_search(&at).is_ok() {
+                        continue;
+                    }
+                    let clause = out.clauses.get_mut(at).ok_or(Why::Unsupported("missing implied sizedness clause", Range::new(0, 0)))?;
+                    let PClause::Trait { trait_, .. } = clause else {
+                        return Err(Why::Program("an own parameter's implied `Sized` is no trait clause".into(), Range::new(0, 0)));
+                    };
+                    *trait_ = self.heads.checker(m);
                 }
-                match (meta, &mut out.clauses[at]) {
-                    (Some(m), PClause::Trait { trait_, .. }) => *trait_ = self.heads.checker(m),
-                    (None, _) => dropped.push(at),
-                    (Some(_), _) => return Err(Why::Program("an own parameter's implied `Sized` is no trait clause".into(), Range::new(0, 0))),
+            } else {
+                // Merge before deduplicating: appending during binary search breaks its sorted input.
+                for &at in relax.iter() {
+                    dropped.push(at);
                 }
+                dropped.sort_unstable();
+                dropped.dedup();
             }
-            dropped.sort_unstable();
         }
         for &at in dropped.iter().rev() {
             out.remove_clause(at);
@@ -954,15 +963,14 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
         let container_ty = self.ty(tys, env, v, container)?;
         let sr = place(v, v.type_range(subject))?;
         let param_text = v.name_text(param)?;
-        let ok_subject = match v.ty(subject)? {
-            lf::TypeRef::Path(p) => {
-                let (abs, texts, segs, _) = path_texts_of(v, p, false)?;
-                !abs
-                    && texts.len() == 1
-                    && texts.first().copied() == Some(param_text)
-                    && segs.first().is_some_and(|s| s.kind == lf::SegKind::Ident && !s.has_args && !s.parenthesized)
-            }
-            _ => false,
+        let ok_subject = if let lf::TypeRef::Path(p) = v.ty(subject)? {
+            let (abs, texts, segs, _) = path_texts_of(v, p, false)?;
+            !abs
+                && texts.len() == 1
+                && texts.first().copied() == Some(param_text)
+                && segs.first().is_some_and(|s| s.kind == lf::SegKind::Ident && !s.has_args && !s.parenthesized)
+        } else {
+            false
         };
         if !ok_subject {
             return Err(Why::Unsupported("a `for<F in fields(..)>` bound whose subject is not the bound field parameter", sr));

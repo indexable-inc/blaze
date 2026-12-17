@@ -23,7 +23,6 @@ use blaze_hash::cap::Set;
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::body_macros::Prepares;
-use blaze_scope::crate_roots::TextMarks;
 use blaze_surface::Range;
 use blaze_typeck::zir::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
@@ -99,7 +98,7 @@ impl<'a> CrateBodyScopes<'a> {
             let bump = blaze_own::Bump::of(arena);
             let alloc = bump.alloc();
             with alloc = alloc {
-                let mut records = Covariant::new(CapVec::with_capacity(count.saturating_sub(1)), alloc);
+                let mut records = Covariant::new(CapVec::with_capacity(count.saturating_sub(1).min(4096)), alloc);
                 for index in 1..count {
                     records.push((index, blaze_scope::scope_record::DepRecord::open(proof(index)?)));
                 }
@@ -325,7 +324,8 @@ impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
             Kind::Static => Ok(V::Static),
             Kind::Struct if super::source::NamesSource::is_ctor(self.names, target.key) => self.shape(target.key, 0, V::UnitStruct),
             Kind::Variant { adt, index } => self.shape(adt, index, V::UnitVariant),
-            _ => Ok(V::Nothing),
+            Kind::Module | Kind::Fn | Kind::Struct | Kind::Enum | Kind::Union | Kind::Trait | Kind::TraitAlias | Kind::TypeAlias
+            | Kind::Macro | Kind::Builtin(..) | Kind::WideInt { .. } | Kind::Other(..) => Ok(V::Nothing),
         };
         answer.unwrap_or_else(|fail| {
             self.failed = Some(fail);
@@ -455,7 +455,8 @@ impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_
                             }
                         }
                     }
-                    _ => {}
+                    LocalKind::Enum | LocalKind::Union | LocalKind::Trait | LocalKind::TypeAlias | LocalKind::Impl | LocalKind::Mod
+                    | LocalKind::ExternBlock | LocalKind::ExternCrate | LocalKind::MacroRules | LocalKind::MacroDef | LocalKind::Other => {}
                 },
                 Found::None => {}
             }
@@ -650,7 +651,7 @@ trait LegacyPositions {
 
 impl LegacyPositions for super::rows::Rows<ItemKey, FnHead<'_>, Alloc<'static>> {
     fn legacy_positions(&self, item: ItemKey) -> Option<&[u32]> {
-        self.get(&item).map(|head| &head.legacy_const_generics[..])
+        self.get(&item).map(|head| head.legacy_const_generics.as_slice())
     }
 }
 
@@ -703,7 +704,8 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                                 break 'bare None;
                             };
                             let name = view.name_text(n)?;
-                            TypeMiss::of(names, name, *e, Range::new(0, name.len() as u32), tys.alloc()).map(|miss| TypeMiss { at: *r, ..miss })
+                            let Ok(len) = u32::try_from(name.len()) else { break 'bare None };
+                            TypeMiss::of(names, name, *e, Range::new(0, len), tys.alloc()).map(|miss| TypeMiss { at: *r, ..miss })
                         }
                     } else {
                         TypeMiss::of(names, self.text, *e, *r, tys.alloc())
@@ -867,7 +869,15 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 // scope is the one from which the synthetic member inherits names.
                 let scope = match view.expr(len)? {
                     lf::Expr::Block { scope, .. } => view.scope(scope)?.parent,
-                    _ => scope_within(view, at)?,
+                    lf::Expr::Missing | lf::Expr::Lit(..) | lf::Expr::Local { .. } | lf::Expr::Path(..) | lf::Expr::Paren(..) | lf::Expr::If { .. }
+                    | lf::Expr::Let { .. } | lf::Expr::Match { .. } | lf::Expr::Loop { .. } | lf::Expr::Break { .. } | lf::Expr::Continue { .. }
+                    | lf::Expr::Return { .. } | lf::Expr::Become { .. } | lf::Expr::Yield { .. } | lf::Expr::Call { .. } | lf::Expr::MethodCall { .. }
+                    | lf::Expr::Field { .. } | lf::Expr::TupleField { .. } | lf::Expr::Unary { .. } | lf::Expr::Binary { .. } | lf::Expr::Assign { .. }
+                    | lf::Expr::AssignOp { .. } | lf::Expr::Ref { .. } | lf::Expr::OutRef { .. } | lf::Expr::Cast { .. } | lf::Expr::Tuple { .. }
+                    | lf::Expr::Array { .. } | lf::Expr::Repeat { .. } | lf::Expr::Struct { .. } | lf::Expr::Index { .. } | lf::Expr::ReflectedField { .. }
+                    | lf::Expr::Closure { .. } | lf::Expr::FormatArgs { .. } | lf::Expr::MacroCall { .. } | lf::Expr::Asm { .. }
+                    | lf::Expr::OffsetOf { .. } | lf::Expr::Underscore | lf::Expr::Await(..) | lf::Expr::Do(..) | lf::Expr::Defer(..)
+                    | lf::Expr::Record { .. } | lf::Expr::InlineFor { .. } | lf::Expr::InferredVariant { .. } => scope_within(view, at)?,
                 };
                 let local = match scope {
                     Some(scope) => {
@@ -1043,7 +1053,7 @@ fn written_region_kinds<'a>(
     let group = |kind| match kind {
         SlotKind::Elided(id) => Some((false, id)),
         SlotKind::Late { binder: 0, var } | SlotKind::Given(Region::Late { binder: 0, var }) => Some((true, var)),
-        _ => None,
+        SlotKind::Static | SlotKind::Named(..) | SlotKind::Late { .. } | SlotKind::Bound(_) | SlotKind::Given(_) | SlotKind::ObjectDefault(_) => None,
     };
     let mut counts = Covariant::new(Map::new(), alloc);
     if !whole_record && slots.len() > 1 {
@@ -1161,14 +1171,16 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                     WrittenPeel::Explicit(peel) => {
                         for i in 0..peel.len() {
                             let Ok(node) = tys.node(root) else { return false };
-                            match (peel.layer(i), node) {
+                            match peel.layer(i) {
                                 // `&'r T`: its one slot, then `T`'s.
-                                (Some(LetLayer::Ref), blaze_typeck::PNode::Ref(_, inner)) => {
+                                Some(LetLayer::Ref) => {
+                                    let blaze_typeck::PNode::Ref(_, inner) = node else { return false };
                                     cursor += 1;
                                     root = inner;
                                 }
                                 // `Box<T, A>`: its own lifetimes (none), then `T`'s slots first.
-                                (Some(LetLayer::Box), blaze_typeck::PNode::Adt(k, l)) => {
+                                Some(LetLayer::Box) => {
+                                    let blaze_typeck::PNode::Adt(k, l) = node else { return false };
                                     let Some(nl) = super::types::declared_lifetimes(
                                         self.builder.heads,
                                         self.builder.resolver.names,
@@ -1183,7 +1195,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                                     cursor += nl;
                                     root = first;
                                 }
-                                _ => return false,
+                                None => return false,
                             }
                         }
                     }
@@ -1214,7 +1226,15 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                                     let Some(&first) = args.first() else { return false };
                                     root = first;
                                 }
-                                _ => break,
+                                blaze_typeck::PNode::Bool | blaze_typeck::PNode::Char | blaze_typeck::PNode::Int(..) | blaze_typeck::PNode::Uint(..)
+                                | blaze_typeck::PNode::Float(..) | blaze_typeck::PNode::Str | blaze_typeck::PNode::Never | blaze_typeck::PNode::Tuple(..)
+                                | blaze_typeck::PNode::Record(..) | blaze_typeck::PNode::Union(..) | blaze_typeck::PNode::OutRef(..) | blaze_typeck::PNode::Ptr(..)
+                                | blaze_typeck::PNode::Array(..) | blaze_typeck::PNode::Slice(..) | blaze_typeck::PNode::Pat(..) | blaze_typeck::PNode::FnDef(..)
+                                | blaze_typeck::PNode::FnPtr(..) | blaze_typeck::PNode::Closure { .. } | blaze_typeck::PNode::Future(..) | blaze_typeck::PNode::Coroutine { .. }
+                                | blaze_typeck::PNode::Param(..) | blaze_typeck::PNode::Alias { .. } | blaze_typeck::PNode::Opaque(..) | blaze_typeck::PNode::Infer
+                                | blaze_typeck::PNode::Error | blaze_typeck::PNode::ConstValue { .. } | blaze_typeck::PNode::ConstParam(..)
+                                | blaze_typeck::PNode::Dynamic(..) | blaze_typeck::PNode::ExTrait(..) | blaze_typeck::PNode::ExProj { .. }
+                                | blaze_typeck::PNode::ExAuto(..) | blaze_typeck::PNode::Foreign(..) => break,
                             }
                         }
                     }
@@ -1306,7 +1326,15 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                                     }
                                 }
                                 blaze_typeck::PNode::ExAuto(_) => {}
-                                _ => return false,
+                                blaze_typeck::PNode::Bool | blaze_typeck::PNode::Char | blaze_typeck::PNode::Int(..) | blaze_typeck::PNode::Uint(..)
+                                | blaze_typeck::PNode::Float(..) | blaze_typeck::PNode::Str | blaze_typeck::PNode::Never | blaze_typeck::PNode::Tuple(..)
+                                | blaze_typeck::PNode::Record(..) | blaze_typeck::PNode::Union(..) | blaze_typeck::PNode::Ref(..) | blaze_typeck::PNode::OutRef(..)
+                                | blaze_typeck::PNode::Ptr(..) | blaze_typeck::PNode::Array(..) | blaze_typeck::PNode::Slice(..) | blaze_typeck::PNode::Pat(..)
+                                | blaze_typeck::PNode::Adt(..) | blaze_typeck::PNode::FnDef(..) | blaze_typeck::PNode::FnPtr(..) | blaze_typeck::PNode::Closure { .. }
+                                | blaze_typeck::PNode::Future(..) | blaze_typeck::PNode::Coroutine { .. } | blaze_typeck::PNode::Param(..)
+                                | blaze_typeck::PNode::Alias { .. } | blaze_typeck::PNode::Opaque(..) | blaze_typeck::PNode::Infer | blaze_typeck::PNode::Error
+                                | blaze_typeck::PNode::ConstValue { .. } | blaze_typeck::PNode::ConstParam(..) | blaze_typeck::PNode::Dynamic(..)
+                                | blaze_typeck::PNode::ExProj { .. } | blaze_typeck::PNode::Foreign(..) => return false,
                             }
                         }
                         if inputs.is_none() {
@@ -1319,7 +1347,15 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                             sp += 1;
                         }
                     }
-                    _ => return false,
+                    Ok(blaze_typeck::PNode::Bool | blaze_typeck::PNode::Char | blaze_typeck::PNode::Int(..) | blaze_typeck::PNode::Uint(..)
+                    | blaze_typeck::PNode::Float(..) | blaze_typeck::PNode::Str | blaze_typeck::PNode::Never | blaze_typeck::PNode::Tuple(..)
+                    | blaze_typeck::PNode::Record(..) | blaze_typeck::PNode::Union(..) | blaze_typeck::PNode::Ref(..) | blaze_typeck::PNode::OutRef(..)
+                    | blaze_typeck::PNode::Ptr(..) | blaze_typeck::PNode::Array(..) | blaze_typeck::PNode::Slice(..) | blaze_typeck::PNode::Pat(..)
+                    | blaze_typeck::PNode::Adt(..) | blaze_typeck::PNode::FnDef(..) | blaze_typeck::PNode::Closure { .. } | blaze_typeck::PNode::Future(..)
+                    | blaze_typeck::PNode::Coroutine { .. } | blaze_typeck::PNode::Param(..) | blaze_typeck::PNode::Alias { .. }
+                    | blaze_typeck::PNode::Opaque(..) | blaze_typeck::PNode::Infer | blaze_typeck::PNode::Error | blaze_typeck::PNode::ConstValue { .. }
+                    | blaze_typeck::PNode::ConstParam(..) | blaze_typeck::PNode::ExTrait(..) | blaze_typeck::PNode::ExProj { .. }
+                    | blaze_typeck::PNode::ExAuto(..) | blaze_typeck::PNode::Foreign(..)) | Err(_) => return false,
                 }
                 end
             }
@@ -1466,7 +1502,10 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 | blaze_typeck::PNode::ConstValue { .. }
                 | blaze_typeck::PNode::ConstParam(_)
                 | blaze_typeck::PNode::Error => {}
-                _ => return false,
+                blaze_typeck::PNode::Record(..) | blaze_typeck::PNode::Union(..) | blaze_typeck::PNode::OutRef(..) | blaze_typeck::PNode::FnDef(..)
+                | blaze_typeck::PNode::Closure { .. } | blaze_typeck::PNode::Future(..) | blaze_typeck::PNode::Coroutine { .. }
+                | blaze_typeck::PNode::Opaque(..) | blaze_typeck::PNode::ExTrait(..) | blaze_typeck::PNode::ExProj { .. } | blaze_typeck::PNode::ExAuto(..)
+                | blaze_typeck::PNode::Foreign(..) => return false,
             }
         }
         // The walk consumed exactly the root's slots (a let's layers' slots before them, and
@@ -1484,7 +1523,9 @@ fn const_gap(why: &Why, written: &str) -> Option<ConstGapWhy> {
     match why {
         Why::Unsupported(what, _) if *what == "a constant expression over a generic parameter" => Some(ConstGapWhy::OverGeneric),
         Why::ConstPath(text, _) => blaze_typeck::zir::GapText::quote(written, text).map(ConstGapWhy::AnonInBody),
-        _ => None,
+        Why::Need(..) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..) | Why::Resolve(..) | Why::NoCheckerType(..)
+        | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..) | Why::TypeMacro(..) | Why::PatternType(..)
+        | Why::NeedConst(..) | Why::Regions(..) => None,
     }
 }
 
@@ -1531,7 +1572,9 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let Some(why) = &self.failed else { return Err(refused) };
         let text = match why {
             Why::ConstPath(..) => view.text_at(written)?,
-            _ => "",
+            Why::Need(..) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..) | Why::Resolve(..) | Why::NoCheckerType(..)
+            | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..) | Why::TypeMacro(..) | Why::PatternType(..)
+            | Why::NeedConst(..) | Why::Regions(..) => "",
         };
         let Some(gap) = const_gap(why, text) else { return Err(refused) };
         if let Some(at) = at {
@@ -1642,10 +1685,10 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             }
             with alloc = self.mark_alloc { segments.push(word); }
         }
-        let first = segments[0];
+        let Some((&first, rest)) = segments.as_slice().split_first() else { return Ok(None) };
         let offset = blaze_scope::expansion_origins::offset_in(source, first)
             .ok_or(Why::Unsupported("the first segment of an enum constant is outside the argument text", range))?;
-        let mark = marks.binary_search_by_key(&offset, |m| m.0).ok().map(|i| marks[i].1);
+        let mark = marks.binary_search_by_key(&offset, |m| m.0).ok().and_then(|i| marks.get(i)).map(|m| m.1);
         let site = super::item_site::marked_site(self.builder.resolver.names, mark, first, abs, self.env.module, range)?;
         let mut module = site.module;
         let mut dollar = site.dollar_crate;
@@ -1657,7 +1700,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             ).map_err(|gap| Why::Unsupported(gap.form, range))?;
             if let Some(hit) = hit {
                 let mut path = hit.path;
-                with alloc = self.mark_alloc { path.extend_from_slice(&segments[1..]); }
+                with alloc = self.mark_alloc { path.extend_from_slice(rest); }
                 through = Some(path);
                 module = hit.at;
                 absolute = hit.abs;
@@ -1671,7 +1714,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let found = self.builder.resolver.path_with(module, dollar, absolute, segments, crate::resolve::Ns::Value);
         Ok(match found {
             Ok(crate::resolve::Target { consumed, kind: crate::resolve::Kind::Variant { adt, index }, .. }) if consumed as usize == segments.len() => Some((adt, index)),
-            _ => None,
+            Ok(_) | Err(_) => None,
         })
     }
 
@@ -1722,8 +1765,10 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             return Some(Err(Why::Unsupported("an anonymous constant with marked tokens whose enclosing block is missing", range)));
         };
         // Keep braces belonging to the expression: its block may declare its own items.
-        let leading = (source.len() - source.trim_start().len()) as u32;
-        let marks = trim_marks(marks, leading, text.len() as u32);
+        let (Ok(leading), Ok(len)) = (u32::try_from(source.len() - source.trim_start().len()), u32::try_from(text.len())) else {
+            return Some(Err(Why::Unsupported("an anonymous constant past the source offset limit", range)));
+        };
+        let marks = trim_marks(marks, leading, len);
         // `Self` where it is a ground type (`Self::BITS` in `impl DecodeValue for u128`) is no
         // parameter: the constant is filed with it in scope. A generic parameter, or a `Self`
         // that is not ground, leaves the expression with no value here.
@@ -1758,22 +1803,23 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     fn legacy_callee(&self, view: &ZirBodyView<'_>, path: blaze_typeck::PathIdx) -> Result<Option<LibKey>, Why> {
         use crate::resolve::{Kind, Ns};
         let Ok((abs, texts, segs, range)) = super::types::path_texts_of(view, path, false) else { return Ok(None) };
-        if texts.is_empty() || segs.iter().any(|s| !matches!(s.kind, lf::SegKind::Ident | lf::SegKind::Crate | lf::SegKind::DollarCrate | lf::SegKind::SelfMod | lf::SegKind::Super)) {
+        let Some(&first) = texts.first() else { return Ok(None) };
+        if segs.iter().any(|s| !matches!(s.kind, lf::SegKind::Ident | lf::SegKind::Crate | lf::SegKind::DollarCrate | lf::SegKind::SelfMod | lf::SegKind::Super)) {
             return Ok(None);
         }
-        if self.env.params.iter().any(|(n, _)| *n == Name::of(texts[0])) {
+        if self.env.params.iter().any(|(n, _)| *n == Name::of(first)) {
             return Ok(None);
         }
         if self.locals.head(self.owner).is_some() {
             return Ok(None);
         }
         if let Some(b) = self.locals.body(self.owner) {
-            if b.rows.iter().any(|r| r.name == texts[0] || r.name == super::glob_uses::GLOB) {
+            if b.rows.iter().any(|r| r.name == first || r.name == super::glob_uses::GLOB) {
                 return Ok(None);
             }
         }
-        let site = super::item_site::written_site(&self.builder.resolver, self.builder.marks, self.env.module, view, path, abs, texts[0], range)?;
-        let Ok(found) = self.builder.resolver.path_with(site.module, site.dollar_crate, abs, &texts[..], Ns::Value) else { return Ok(None) };
+        let site = super::item_site::written_site(&self.builder.resolver, self.builder.marks, self.env.module, view, path, abs, first, range)?;
+        let Ok(found) = self.builder.resolver.path_with(site.module, site.dollar_crate, abs, texts.as_slice(), Ns::Value) else { return Ok(None) };
         if found.consumed as usize != texts.len() || !matches!(found.kind, Kind::Fn) {
             return Ok(None);
         }
@@ -1847,7 +1893,8 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let index = match found.kind {
             Kind::Trait => at.index + 1,
             Kind::Fn | Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias => at.index,
-            _ => return Ok(None),
+            Kind::Module | Kind::Const | Kind::Static | Kind::TraitAlias | Kind::Variant { .. } | Kind::Macro | Kind::Builtin(..)
+            | Kind::WideInt { .. } | Kind::Other(..) => return Ok(None),
         };
         let Some(consts) = super::types::Heads::const_params(self.builder.heads, found.key) else { return Err(Why::Need(found.key)) };
         // No const parameter at that place: the checker's to report (E0747), with its own
@@ -1877,7 +1924,10 @@ fn gat_segment(view: &ZirBodyView<'_>, at: ArgAt) -> Result<Option<(blaze_typeck
 /// expression names nothing).
 fn scope_within(view: &ZirBodyView<'_>, at: blaze_zir::body::BodyRange) -> Result<Option<lf::ScopeId>, Refused> {
     for p in 0..view.paths.len() {
-        let p = blaze_typeck::PathIdx(p as u32);
+        let Ok(index) = u32::try_from(p) else {
+            return Err(Refused::Form { what: "a body past the path index limit", range: view.site(at)? });
+        };
+        let p = blaze_typeck::PathIdx(index);
         let r = view.path_range(p)?;
         if at.cover(r) == Some(at) {
             if let Some(scope) = view.path(p)?.scope {
@@ -1928,9 +1978,9 @@ pub(super) fn trim_marks(
     len: u32,
 ) -> &[(u32, blaze_zir::body::mark_site::TextMark)] {
     let first = marks.partition_point(|&(start, _)| start < leading);
-    let tail = &marks[first..];
+    let tail = marks.get(first..).unwrap_or_default();
     let keep = tail.partition_point(|&(start, _)| start - leading < len);
-    &tail[..keep]
+    tail.get(..keep).unwrap_or_default()
 }
 
 fn copy_slice<T: Copy>(src: &[T], alloc: Alloc<'static>) -> blaze_own::Vec<T, Alloc<'static>> {
@@ -2087,7 +2137,13 @@ fn complete_member<'n, S: NamesSource<'n>>(names: S, keys: &mut Keys, store: &mu
                 let parent_want = match names.detail_of(lib) {
                     Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
                     Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
-                    _ => None,
+                    Some(blaze_surface::ItemDetail::Fn { .. } | blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum
+                    | blaze_surface::ItemDetail::Union | blaze_surface::ItemDetail::TraitAlias | blaze_surface::ItemDetail::Const { .. }
+                    | blaze_surface::ItemDetail::Static { .. } | blaze_surface::ItemDetail::TypeAlias | blaze_surface::ItemDetail::Mod { .. }
+                    | blaze_surface::ItemDetail::Use { .. } | blaze_surface::ItemDetail::ExternCrate { .. } | blaze_surface::ItemDetail::ExternBlock { .. }
+                    | blaze_surface::ItemDetail::MacroRules { .. } | blaze_surface::ItemDetail::MacroDef | blaze_surface::ItemDetail::MacroCall { .. }
+                    | blaze_surface::ItemDetail::Variant { .. } | blaze_surface::ItemDetail::Field { .. } | blaze_surface::ItemDetail::Error
+                    | blaze_surface::ItemDetail::Unhandled { .. }) | None => None,
                 };
                 if let Some(parent_want) = parent_want {
                     store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
@@ -2231,7 +2287,7 @@ fn body_at<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, at:
             let lib = if key == owner {
                 match keys.library_in(names, owner) {
                     Some(lib) if lib == item => item,
-                    _ => super::locals::library_item_or_member(names, keys, item, owner, text)?,
+                    Some(_) | None => super::locals::library_item_or_member(names, keys, item, owner, text)?,
                 }
             } else {
                 match keys.library_in(names, key) {
@@ -2297,7 +2353,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                     && store.locals.head(*container).is_none()
                     && store.fns.get(&owner).is_some_and(|h| !h.text_inline && core::ptr::eq(h.text, text))
             }
-            _ => false,
+            Some(Origin::Member { kind: MemberKind::Type | MemberKind::Ctor | MemberKind::Anon, .. }) | None => false,
         }
     });
     // The crate's host, the one item-level expansion answers from (census 13, brief 13): env,
@@ -2614,7 +2670,13 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         let region_needs = region_needs.order.as_slice();
         let want_of = |store: &Store<'n>, k: LibKey| match (Paths { names }).detail(k) {
             Some(blaze_surface::ItemDetail::Fn { .. }) => Want::Fn(k),
-            _ => store.need(k),
+            Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union | blaze_surface::ItemDetail::Trait
+            | blaze_surface::ItemDetail::TraitAlias | blaze_surface::ItemDetail::Impl | blaze_surface::ItemDetail::Const { .. }
+            | blaze_surface::ItemDetail::Static { .. } | blaze_surface::ItemDetail::TypeAlias | blaze_surface::ItemDetail::Mod { .. }
+            | blaze_surface::ItemDetail::Use { .. } | blaze_surface::ItemDetail::ExternCrate { .. } | blaze_surface::ItemDetail::ExternBlock { .. }
+            | blaze_surface::ItemDetail::MacroRules { .. } | blaze_surface::ItemDetail::MacroDef | blaze_surface::ItemDetail::MacroCall { .. }
+            | blaze_surface::ItemDetail::Variant { .. } | blaze_surface::ItemDetail::Field { .. } | blaze_surface::ItemDetail::Error
+            | blaze_surface::ItemDetail::Unhandled { .. }) | None => store.need(k),
         };
         let mut ensure_batch = |store: &mut Store<'n>, extra: Option<LibKey>, last: &mut LibKey| -> Result<bool, BodyError> {
             let mut any_new = false;

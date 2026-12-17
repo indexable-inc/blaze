@@ -83,7 +83,7 @@ pub(super) fn primitive_bits(text: &str, ty: tc::PNode) -> Option<u128> {
     let Some((at, _)) = text.bytes().enumerate().skip(1).find(|&(_, b)| b"+-*/%<>&|^".contains(&b)) else {
         return integer_operand(text, ty);
     };
-    let (left, rest) = text.split_at(at);
+    let (left, rest) = (text.get(..at)?, text.get(at..)?);
     let (op, len) = match rest.as_bytes() {
         [b'<', b'<', ..] => (BinOp::Shl, 2),
         [b'>', b'>', ..] => (BinOp::Shr, 2),
@@ -97,7 +97,7 @@ pub(super) fn primitive_bits(text: &str, ty: tc::PNode) -> Option<u128> {
         [b'^', ..] => (BinOp::BitXor, 1),
         _ => return None,
     };
-    let right = ungroup(&rest[len..]);
+    let right = ungroup(rest.get(len..)?);
     let rhs = if matches!(op, BinOp::Shl | BinOp::Shr) {
         integer_suffix(right).unwrap_or(PNode::Int(tc::IntTy::I32))
     } else {
@@ -192,7 +192,7 @@ fn integer_operand(text: &str, ty: tc::PNode) -> Option<u128> {
     let (bits, signed) = int_info(ty)?;
     let neg = text.starts_with('-');
     let invert = text.starts_with('!');
-    let literal = if neg || invert { ungroup(&text[1..]) } else { text };
+    let literal = if neg || invert { ungroup(text.get(1..)?) } else { text };
     if !literal.as_bytes().first()?.is_ascii_digit() || integer_suffix(literal).is_some_and(|suffix| suffix != ty) {
         return None;
     }
@@ -353,7 +353,12 @@ impl ConstFail {
             Self::Body { error, .. } => body_infra_head_error(error),
             Self::Check { error, .. } => check_infra_head_error(error),
             Self::Spelling { why, .. } => why_infra_head_error(why),
-            _ => None,
+            Self::Diag { .. } | Self::Literal { .. } | Self::MissingRecord { .. } | Self::UnknownIntrinsic { .. } | Self::Eval(..)
+            | Self::Steps { .. } | Self::Nested { .. } | Self::NotUsize { .. } | Self::TooManyLengths { .. } | Self::AdtRow { .. }
+            | Self::TraitConstNoSelf { .. } | Self::NoImplConst { .. } | Self::NoTraitConst { .. } | Self::QPathType { .. }
+            | Self::QPathCycle { .. } | Self::QPathDepth { .. } | Self::QPathKey { .. } | Self::NotConstBlock { .. }
+            | Self::NotPromoted { .. } | Self::Projection { .. } | Self::SelectConst { .. } | Self::NotConstFn { .. }
+            | Self::UnstableConstFn { .. } | Self::FnFact { .. } | Self::Cycle { .. } => None,
         }
     }
 
@@ -474,14 +479,16 @@ pub(super) fn head_infra_error(error: &super::heads::HeadError) -> Option<super:
         HeadError::Cfg(k) => Some(HeadError::Cfg(*k)),
         HeadError::Filed { location, what } => Some(HeadError::filed(location.0, location.1, what)),
         HeadError::Item(_, why) => why_infra_head_error(why),
-        _ => None,
+        HeadError::NotAHead(..) | HeadError::Cycle(..) | HeadError::NeedMade { .. } | HeadError::Key(..) | HeadError::Seed { .. } => None,
     }
 }
 
 pub(super) fn why_infra_head_error(why: &Why) -> Option<super::heads::HeadError> {
     match why {
         Why::Resolve(crate::resolve::ResolveError::NoText { key }, _) => Some(super::heads::HeadError::NoText(*key)),
-        _ => None,
+        Why::Need(..) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..) | Why::Resolve(..) | Why::NoCheckerType(..)
+        | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..) | Why::TypeMacro(..) | Why::PatternType(..)
+        | Why::ConstPath(..) | Why::NeedConst(..) | Why::Regions(..) => None,
     }
 }
 
@@ -495,7 +502,9 @@ pub(super) fn body_infra_head_error(error: &BodyError) -> Option<super::heads::H
         BodyError::Convert { why: Some(why), .. } => why_infra_head_error(why),
         BodyError::PatternName { error: crate::resolve::ResolveError::NoText { key }, .. } => Some(HeadError::NoText(*key)),
         BodyError::Const { error, .. } => error.infra_head_error(),
-        _ => None,
+        BodyError::Lowered { .. } | BodyError::Calls { .. } | BodyError::Convert { .. } | BodyError::Rounds { .. }
+        | BodyError::Table { .. } | BodyError::PatternName { .. } | BodyError::Traits { .. } | BodyError::NoHead(..)
+        | BodyError::NoBody(..) | BodyError::Made { .. } => None,
     }
 }
 
@@ -503,7 +512,9 @@ pub(super) fn check_infra_head_error(error: &CheckFail) -> Option<super::heads::
     match error {
         CheckFail::Head { error, .. } => head_infra_error(error),
         CheckFail::Const { error, .. } => error.infra_head_error(),
-        _ => None,
+        CheckFail::Gap { .. } | CheckFail::NothingToFill { .. } | CheckFail::Buckets { .. } | CheckFail::Tables { .. }
+        | CheckFail::ImplQuestion { .. } | CheckFail::Check { .. } | CheckFail::Diags { .. } | CheckFail::Rounds { .. }
+        | CheckFail::Resolve { .. } | CheckFail::ReadsDiffer { .. } | CheckFail::InlineFor { .. } | CheckFail::Frame { .. } => None,
     }
 }
 
@@ -568,7 +579,7 @@ impl<'n> LitTable<'n> {
         let typed = body.view(tc::PTys::EMPTY);
         for (i, e) in body.exprs.iter().enumerate() {
             if let tc::Expr::Lit(_) = e {
-                let id = ExprId(i as u32);
+                let id = ExprId(u32::try_from(i).map_err(|_| ConstFail::Literal { item })?);
                 let r = put(&mut t.text, view.expr_range(typed.source_expr(id)).map_err(|_| ConstFail::Literal { item })?)?;
                 t.exprs.0.push(id);
                 t.exprs.1.push(r);
@@ -576,7 +587,7 @@ impl<'n> LitTable<'n> {
         }
         for (i, p) in body.pats.iter().enumerate() {
             if let tc::Pat::Lit(_) | tc::Pat::NegLit(_) = p {
-                let id = PatId(i as u32);
+                let id = PatId(u32::try_from(i).map_err(|_| ConstFail::Literal { item })?);
                 let r = put(&mut t.text, view.pat_range(typed.source_pat(id)).map_err(|_| ConstFail::Literal { item })?)?;
                 t.pats.0.push(id);
                 t.pats.1.push(r);
@@ -1137,7 +1148,7 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
         if let Some(pre) = self.prechecked {
             if pre.owner == owner {
                 if let Some(pl) = self.tables.and_then(|t| t.prechecked_lits.get(&owner)) {
-                    let tys = body_types(&pre.body.tys, self.store);
+                    let tys = pre.body.tys.view(&self.store.tys).map_err(|_| Missing)?;
                     let mut view = pre.body.typeck.view(tys);
                     if let Some(root) = root_override {
                         view.root = root;
@@ -1151,7 +1162,7 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
         }
         let &idx = self.tables.and_then(|t| t.body_by_key.get(&owner)).ok_or(Missing)?;
         let b = self.bodies.get(idx).ok_or(Missing)?;
-        let tys = body_types(&b.tys, self.store);
+        let tys = b.tys.view(&self.store.tys).map_err(|_| Missing)?;
         let mut view = b.typeck.view(tys);
         // A const block's or promoted borrow's body: its owner's, evaluated from the root (const_at.rs).
         if let Some(root) = root_override {
@@ -1953,7 +1964,17 @@ impl<'n> Consts<'n> {
                 Err(e) => match e.refusal {
                     Refusal::NotConstFn { item: callee } => Some((callee, None)),
                     Refusal::FnFact { item: callee, fact } => Some((callee, Some(fact))),
-                    _ => None,
+                    Refusal::Overflow { .. } | Refusal::DivByZero | Refusal::RemByZero | Refusal::ShiftTooFar { .. } | Refusal::IndexOutOfBounds { .. }
+                    | Refusal::Uninit { .. } | Refusal::OutOfBounds { .. } | Refusal::Misaligned { .. } | Refusal::Dangling
+                    | Refusal::PointerAsInt | Refusal::IntAsPointer | Refusal::PartialPointer { .. } | Refusal::PointerCompare
+                    | Refusal::WriteToImmutable | Refusal::MutableStatic { .. } | Refusal::UnstableConstFn { .. }
+                    | Refusal::UnknownIntrinsic { .. } | Refusal::InvalidBool { .. } | Refusal::InvalidChar { .. }
+                    | Refusal::InvalidTag { .. } | Refusal::InvalidRange { .. } | Refusal::TransmuteSize { .. }
+                    | Refusal::Unreachable | Refusal::NonzeroOnZero { .. } | Refusal::Panic { .. }
+                    | Refusal::DiscriminantOverflow { .. } | Refusal::StepLimit { .. } | Refusal::MemoryLimit { .. }
+                    | Refusal::CallDepth { .. } | Refusal::Cycle { .. } | Refusal::Unsupported { .. } | Refusal::Malformed { .. }
+                    | Refusal::Literal(..) | Refusal::Missing { .. } | Refusal::NeedsDrop { .. } | Refusal::Projection { .. }
+                    | Refusal::FieldGround { .. } | Refusal::NoSize { .. } => None,
                 },
                 Ok(_) => None,
             };
@@ -1966,9 +1987,12 @@ impl<'n> Consts<'n> {
                     settle.done();
                     Ok(())
                 }
-                Ok(Answer::Need(m)) => settle.need(m).map_err(|e: ConstError<'_>| match &e.refusal {
-                    Refusal::Cycle { chain } => cycle_of(&*r, chain),
-                    _ => ConstFail::Eval(format!("{e}").into_boxed_str()),
+                Ok(Answer::Need(m)) => settle.need(m).map_err(|e: ConstError<'_>| {
+                    if let Refusal::Cycle { chain } = &e.refusal {
+                        cycle_of(&*r, chain)
+                    } else {
+                        ConstFail::Eval(format!("{e}").into_boxed_str())
+                    }
                 }),
                 Err(e) => {
                     // The layout met an ADT whose row the store has not made (`size_of::<S>()`:
@@ -1977,35 +2001,37 @@ impl<'n> Consts<'n> {
                     // (`settle.next()` gives it again; a refusal caches no layout). Each ADT
                     // is made at most once (`adt_row` refuses one already made), and every
                     // round counts against `MOST_STEPS`.
-                    let no_adt = match e.refusal {
-                        Refusal::Missing { what: "ADT definition", item: adt } => Some(adt),
-                        _ => None,
+                    let no_adt = if let Refusal::Missing { what: "ADT definition", item } = e.refusal {
+                        Some(item)
+                    } else {
+                        None
                     };
                     // A layout or `needs_drop` met an opaque type whose defining fn has not been
                     // checked here yet (e.g. `std::backtrace::Backtrace`'s `LazyResolve` under
                     // `SizedTypeProperties::LAYOUT`): check that fn's body once (recording its
                     // hidden type and any closures in `self.bodies`/`self.closures`) and retry.
-                    let no_opaque_owner = match e.refusal {
-                        Refusal::Missing { what: "opaque defining body" | "closure facts" | "coroutine facts", item: owner } => Some(owner),
-                        _ => None,
+                    let no_opaque_owner = if let Refusal::Missing {
+                        what: "opaque defining body" | "closure facts" | "coroutine facts", item,
+                    } = e.refusal {
+                        Some(item)
+                    } else {
+                        None
                     };
                     // `<T as Trait>::NAME` reached at a ground `T` that the solver selected no
                     // definition for (const_select.rs, kept in `selected` by `resolve`): the
                     // step's refusal is that one, by name. A selection that asked for records
                     // (the impls of (trait, `T`), a header) noted them with the projections'
                     // and is answered below: made, and the same need evaluated again.
-                    let no_impl = match e.refusal {
-                        Refusal::Missing { what: "impl for an associated item", .. } => selected,
-                        _ => None,
+                    let no_impl = if matches!(e.refusal, Refusal::Missing { what: "impl for an associated item", .. }) {
+                        selected
+                    } else {
+                        None
                     };
                     // A call of a `#[rustc_intrinsic]` fn the table does not hold (`free_fn_kind`
                     // answered `UnknownIntrinsic`): named by the item's written name, the same
                     // read `free_fn_kind` made, in this evaluation and every later one that runs
                     // the kept code.
-                    let unknown = match e.refusal {
-                        Refusal::UnknownIntrinsic { item } => Some(item),
-                        _ => None,
-                    };
+                    let unknown = if let Refusal::UnknownIntrinsic { item } = e.refusal { Some(item) } else { None };
                     if let Refusal::UnstableConstFn { item: callee, .. } = e.refusal {
                         let feat = r
                             .store
@@ -2095,7 +2121,7 @@ impl<'n> Consts<'n> {
         let alloc = r.store.work_alloc();
         if let Some(pre) = prechecked.filter(|p| p.owner == owner) {
             first_diag(owner, pre.checked)?;
-            let tv = pre.body.typeck.view(body_types(&pre.body.tys, r.store));
+            let tv = pre.body.typeck.view(body_types(&pre.body.tys, r.store)?);
             let exec = tc::CheckedExecBody::from_published(&tv, pre.checked)
                 .ok_or_else(|| ConstFail::Eval("unprojected prechecked constant owner".into()))?;
             let has_lits = self.index.as_ref().is_some_and(|ix| ix.prechecked_lits.contains_key(&owner));
@@ -2209,7 +2235,7 @@ impl<'n> Consts<'n> {
         if !checked.closures.is_empty() {
             let alloc = r.store.work_alloc();
             let generics = r.store.fns.get(&item).map_or(0, |h| h.parent + h.own);
-            let tys = body_types(&lowered.tys, r.store);
+            let tys = body_types(&lowered.tys, r.store)?;
             let view = lowered.typeck.view(tys);
             let exec = tc::CheckedExecBody::from_published(&view, &checked)
                 .ok_or_else(|| ConstFail::Eval("unprojected constant owner".into()))?;
@@ -2219,10 +2245,8 @@ impl<'n> Consts<'n> {
     }
 }
 
-fn body_types<'a>(tys: &'a tc::OwnTys<'_>, store: &'a Store<'_>) -> tc::PTys<'a> {
-    // `store.tys` is a table of its own and only grows, so the body's base is in it whole
-    // (`OwnTys::view` refuses only a shorter base or an overlay): an invariant, not a gap.
-    tys.view(&store.tys).expect("a body's types over the records' table it was lowered over")
+fn body_types<'a>(tys: &'a tc::OwnTys<'_>, store: &'a Store<'_>) -> Result<tc::PTys<'a>, ConstFail> {
+    tys.view(&store.tys).map_err(|e| ConstFail::Eval(format!("constant body type table: {e:?}").into_boxed_str()))
 }
 
 fn first_diag(item: ItemKey, checked: &Checked<'_>) -> Result<(), ConstFail> {
@@ -2368,7 +2392,7 @@ pub fn int_of(record: &ConstRecord<Alloc<'_>>) -> Option<u128> {
         return None;
     }
     // The evaluator zeroes unwritten bytes. Only the mask distinguishes them from real zeros.
-    let words = record.init_masks[0].as_slice();
+    let words = record.init_masks.first()?.as_slice();
     if root.bytes.is_empty() {
         return words.is_empty().then_some(0);
     }

@@ -135,14 +135,15 @@ pub fn witness_specialization_context(name: &[u8]) -> Option<CallContextKey> {
 pub fn witness_call_context(name: &[u8]) -> Option<(CallContextKey, bool)> {
     let start = name.len().checked_sub(WITNESS_SPECIALIZATION_LEN)?;
     let shape = name.get(16..start)?;
-    let (suffix, specialized) = match name[start..].strip_prefix(WITNESS_SPECIALIZATION_TAG) {
+    let tail = name.get(start..)?;
+    let (suffix, specialized) = match tail.strip_prefix(WITNESS_SPECIALIZATION_TAG) {
         Some(suffix) => (suffix, true),
-        None => (name[start..].strip_prefix(WITNESS_OBSERVATION_TAG)?, false),
+        None => (tail.strip_prefix(WITNESS_OBSERVATION_TAG)?, false),
     };
     let context = CallContextKey {
-        caller_body_digest: ContentId(suffix[..32].try_into().ok()?),
-        callee_body_digest: ContentId(suffix[32..64].try_into().ok()?),
-        type_arg_shape_digest: ContentId(suffix[64..].try_into().ok()?),
+        caller_body_digest: ContentId(suffix.get(..32)?.try_into().ok()?),
+        callee_body_digest: ContentId(suffix.get(32..64)?.try_into().ok()?),
+        type_arg_shape_digest: ContentId(suffix.get(64..)?.try_into().ok()?),
     };
     (context.type_arg_shape_digest == witness_type_arg_shape_digest(shape)).then_some((context, specialized))
 }
@@ -153,7 +154,7 @@ pub(crate) fn witness_type_arg_shape_digest(shape: &[u8]) -> ContentId {
 
 pub(crate) fn instance_without_context(name: &[u8]) -> &[u8] {
     if witness_call_context(name).is_some() {
-        &name[..name.len() - WITNESS_SPECIALIZATION_LEN]
+        name.get(..name.len().saturating_sub(WITNESS_SPECIALIZATION_LEN)).unwrap_or(name)
     } else {
         name
     }
@@ -243,12 +244,13 @@ using alloc: Alloc<'_> {
     for &t in top {
         refs.0.push(forest.node_of(t, ground, out, base)?);
     }
-    let count = forest.spans.len() as u32;
+    let count = u32::try_from(forest.spans.len()).map_err(|_| SymbolError::TableFull)?;
     let bytes = overhead + (out.len() - base);
     if bytes > NAME_MOST_BYTES {
         return Err(SymbolError::TooLarge { nodes: count, bytes });
     }
-    out.as_mut_slice()[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    out.as_mut_slice().get_mut(count_at..base).ok_or(SymbolError::Truncated { at: count_at })?
+        .copy_from_slice(&count.to_le_bytes());
     for r in refs.0.iter() {
         out.extend_from_slice(&r.to_le_bytes());
     }
@@ -297,37 +299,45 @@ fn slot_of(hash: u64, len: usize) -> usize {
 /// The row of `slots` whose hash is `hash` and that `is` accepts, or the empty slot it would
 /// take. `slots` is not empty and at most half full, so the probe ends.
 fn probe(slots: &[u32], hash: u64, mut is: impl FnMut(usize) -> bool) -> Result<usize, usize> {
-    let mask = slots.len() - 1;
+    let Some(mask) = slots.len().checked_sub(1) else { return Err(0) };
     let mut at = slot_of(hash, slots.len());
-    loop {
-        match slots[at] {
-            0 => return Err(at),
-            n if is(n as usize - 1) => return Ok(n as usize - 1),
-            _ => at = (at + 1) & mask,
+    while let Some(&n) = slots.get(at) {
+        if n == 0 {
+            return Err(at);
         }
+        let row = n as usize - 1;
+        if is(row) {
+            return Ok(row);
+        }
+        at = (at + 1) & mask;
     }
+    Err(at)
 }
 
 /// `slots` made long enough (16 at first, doubled) for `rows + 1` rows at most half full, every
 /// row filed again by `hash_of` when it grows.
-fn room(slots: &mut CapVec<u32>, rows: usize, hash_of: impl Fn(usize) -> u64) using alloc: Alloc<'_> {
-    if (rows + 1) * 2 <= slots.len() {
-        return;
+fn room(slots: &mut CapVec<u32>, rows: usize, hash_of: impl Fn(usize) -> Option<u64>) -> Result<(), SymbolError>
+using alloc: Alloc<'_> {
+    let needed = rows.checked_add(1).and_then(|n| n.checked_mul(2)).ok_or(SymbolError::TableFull)?;
+    if needed <= slots.len() {
+        return Ok(());
     }
-    let mut len = slots.len().max(16);
-    while (rows + 1) * 2 > len {
-        len *= 2;
-    }
+    let len = needed.max(16).checked_next_power_of_two().ok_or(SymbolError::TableFull)?;
     slots.clear();
     slots.resize(len, 0);
     let mask = len - 1;
     for row in 0..rows {
-        let mut at = slot_of(hash_of(row), len);
-        while slots[at] != 0 {
+        let mut at = slot_of(hash_of(row).ok_or(SymbolError::TableFull)?, len);
+        loop {
+            let slot = slots.as_mut_slice().get_mut(at).ok_or(SymbolError::TableFull)?;
+            if *slot == 0 {
+                *slot = u32::try_from(row + 1).map_err(|_| SymbolError::TableFull)?;
+                break;
+            }
             at = (at + 1) & mask;
         }
-        slots[at] = row as u32 + 1;
     }
+    Ok(())
 }
 
 impl<'s> Forest<'s> {
@@ -350,16 +360,19 @@ impl<'s> Forest<'s> {
             return None;
         }
         let memo = &self.memo;
-        probe(&self.by_ty, ty_hash(t), |row| memo[row].0 == t).ok().map(|row| memo[row].1)
+        let row = probe(&self.by_ty, ty_hash(t), |row| memo.get(row).is_some_and(|m| m.0 == t)).ok()?;
+        Some(memo.get(row)?.1)
     }
 
-    fn memo_put(&mut self, t: PTy, node: u32) using alloc: Alloc<'_> {
+    fn memo_put(&mut self, t: PTy, node: u32) -> Result<(), SymbolError> using alloc: Alloc<'_> {
         let Forest { memo, by_ty, .. } = self;
-        room(by_ty, memo.len(), |row| ty_hash(memo[row].0));
-        if let Err(at) = probe(by_ty, ty_hash(t), |row| memo[row].0 == t) {
-            by_ty[at] = memo.len() as u32 + 1;
+        room(by_ty, memo.len(), |row| Some(ty_hash(memo.get(row)?.0)))?;
+        if let Err(at) = probe(by_ty, ty_hash(t), |row| memo.get(row).is_some_and(|m| m.0 == t)) {
+            *by_ty.as_mut_slice().get_mut(at).ok_or(SymbolError::TableFull)? =
+                u32::try_from(memo.len() + 1).map_err(|_| SymbolError::TableFull)?;
             memo.push((t, node));
         }
+        Ok(())
     }
 
     /// The node of `t`: written once, after its children (post-order, children in order), or
@@ -373,9 +386,10 @@ impl<'s> Forest<'s> {
         self.open(t, ground)?;
         let mut last = 0;
         while let Some(&f) = self.frames.last() {
-            let have = self.done.len() - f.done_at as usize;
+            let have = self.done.len().checked_sub(f.done_at as usize).ok_or(SymbolError::TableFull)?;
             if have < f.kids_len as usize {
-                let child = self.kids[f.kids_at as usize + have];
+                let at = (f.kids_at as usize).checked_add(have).ok_or(SymbolError::TableFull)?;
+                let child = *self.kids.get(at).ok_or(SymbolError::TableFull)?;
                 match self.memo_get(child) {
                     Some(node) => self.done.push(node),
                     None => self.open(child, ground)?,
@@ -386,12 +400,11 @@ impl<'s> Forest<'s> {
             self.node.clear();
             head(f.node, &mut self.node)?;
             self.node.extend_from_slice(&f.kids_len.to_le_bytes());
-            for i in f.done_at as usize..self.done.len() {
-                let r = self.done[i];
+            for &r in self.done.as_slice().get(f.done_at as usize..).ok_or(SymbolError::TableFull)? {
                 self.node.extend_from_slice(&r.to_le_bytes());
             }
             let node = self.write(out, base)?;
-            self.memo_put(f.ty, node);
+            self.memo_put(f.ty, node)?;
             self.kids.truncate(f.kids_at as usize);
             self.done.truncate(f.done_at as usize);
             self.frames.pop();
@@ -425,29 +438,32 @@ impl<'s> Forest<'s> {
     fn write(&mut self, out: &mut CapVec<u8>, base: usize) -> Result<u32, SymbolError> using alloc: Alloc<'_> {
         let Forest { spans, by_bytes, node, .. } = self;
         let found = {
-            let written = &out.as_slice()[base..];
+            let written = out.as_slice().get(base..).ok_or(SymbolError::Truncated { at: base })?;
             let rows: &[(u32, u32)] = spans.as_slice();
             let at = move |row: usize| {
-                let (start, len) = rows[row];
-                &written[start as usize..(start + len) as usize]
+                let &(start, len) = rows.get(row)?;
+                written.get(start as usize..start.checked_add(len)? as usize)
             };
             // FNV-1a: fixed and seedless, it decides only where a node is looked for, never
             // what is written.
-            room(by_bytes, rows.len(), |row| blaze_hash::fnv1a_64(at(row)));
-            probe(by_bytes, blaze_hash::fnv1a_64(node.as_slice()), |row| at(row) == node.as_slice())
+            room(by_bytes, rows.len(), |row| Some(blaze_hash::fnv1a_64(at(row)?)))?;
+            probe(by_bytes, blaze_hash::fnv1a_64(node.as_slice()), |row| at(row) == Some(node.as_slice()))
         };
         match found {
-            Ok(row) => Ok(row as u32),
+            Ok(row) => u32::try_from(row).map_err(|_| SymbolError::TableFull),
             Err(slot) => {
-                let row = spans.len();
+                let row = u32::try_from(spans.len()).map_err(|_| SymbolError::TableFull)?;
                 let start = out.len() - base;
-                if row as u32 >= NAME_MOST_NODES || start + node.len() > NAME_MOST_BYTES {
-                    return Err(SymbolError::TooLarge { nodes: row as u32 + 1, bytes: start + node.len() });
+                let bytes = start.saturating_add(node.len());
+                if row >= NAME_MOST_NODES || bytes > NAME_MOST_BYTES {
+                    return Err(SymbolError::TooLarge { nodes: row.saturating_add(1), bytes });
                 }
+                let start = u32::try_from(start).map_err(|_| SymbolError::TableFull)?;
+                let len = u32::try_from(node.len()).map_err(|_| SymbolError::TableFull)?;
+                *by_bytes.as_mut_slice().get_mut(slot).ok_or(SymbolError::TableFull)? = row + 1;
                 out.extend_from_slice(node.as_slice());
-                spans.push((start as u32, node.len() as u32));
-                by_bytes[slot] = row as u32 + 1;
-                Ok(row as u32)
+                spans.push((start, len));
+                Ok(row)
             }
         }
     }
@@ -540,14 +556,15 @@ struct Reader<'b> {
 
 impl Reader<'_> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], SymbolError> {
-        let end = self.at.checked_add(N).filter(|&end| end <= self.bytes.len()).ok_or(SymbolError::Truncated { at: self.at })?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(&self.bytes[self.at..end]);
+        let truncated = SymbolError::Truncated { at: self.at };
+        let end = self.at.checked_add(N).ok_or(truncated)?;
+        let out = self.bytes.get(self.at..end).ok_or(truncated)?.try_into().map_err(|_| truncated)?;
         self.at = end;
         Ok(out)
     }
     fn u8(&mut self) -> Result<u8, SymbolError> {
-        Ok(self.take::<1>()?[0])
+        let [byte] = self.take::<1>()?;
+        Ok(byte)
     }
     fn u32(&mut self) -> Result<u32, SymbolError> {
         Ok(u32::from_le_bytes(self.take()?))
@@ -604,12 +621,16 @@ pub fn decode_instance(name: &[u8], ground: &mut PortableTys<'_>, scratch: Alloc
 /// arguments.
 fn decode_forest(r: &mut Reader<'_>, ground: &mut PortableTys<'_>) -> Result<List, SymbolError>
 using alloc: Alloc<'_> {
+    let bytes = r.left();
     let top = r.count(REF)? as usize;
     if top == 0 {
         return ground.intern_list(&[]).map_err(|_| SymbolError::TableFull);
     }
-    let count = r.count(LEAST_NODE)? as usize;
-    let mut nodes = guard(CapVec::with_capacity(count), alloc);
+    let count = r.count(LEAST_NODE)?;
+    if bytes > NAME_MOST_BYTES || count > NAME_MOST_NODES {
+        return Err(SymbolError::TooLarge { nodes: count, bytes });
+    }
+    let mut nodes = guard(CapVec::with_capacity(count as usize), alloc);
     let mut kids = guard(CapVec::new(), alloc);
     for _ in 0..count {
         let at = r.at;
@@ -651,66 +672,60 @@ using alloc: Alloc<'_> {
 
 /// The node `o` with its children `kids`, interned.
 fn intern_node(o: Open, kids: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, SymbolError> {
-    let got = kids.len() as u32;
-    let exactly = |n: u32| if got == n { Ok(()) } else { Err(SymbolError::Children { tag: o.tag, got }) };
-    let at_least = |n: u32| if got >= n { Ok(()) } else { Err(SymbolError::Children { tag: o.tag, got }) };
+    let got = u32::try_from(kids.len()).map_err(|_| SymbolError::TableFull)?;
+    let children = SymbolError::Children { tag: o.tag, got };
+    let exactly = |n: u32| if got == n { Ok(()) } else { Err(children) };
+    let one = || {
+        let [child] = kids else { return Err(children) };
+        Ok(*child)
+    };
     let byte = |what: &'static str| SymbolError::BadByte { what };
-    let index = o.wide as usize;
-    let mutbl = || MUTBLS.get(index).copied().ok_or(byte("mutability"));
+    let index = || usize::try_from(o.wide).map_err(|_| byte("scalar index"));
+    let mutbl = || MUTBLS.get(index()?).copied().ok_or(byte("mutability"));
     let node = match o.tag {
         0 => exactly(0).map(|()| PNode::Bool)?,
         1 => exactly(0).map(|()| PNode::Char)?,
         2 => {
             exactly(0)?;
-            PNode::Int(INTS.get(index).copied().ok_or(byte("signed integer type"))?)
+            PNode::Int(INTS.get(index()?).copied().ok_or(byte("signed integer type"))?)
         }
         3 => {
             exactly(0)?;
-            PNode::Uint(UINTS.get(index).copied().ok_or(byte("unsigned integer type"))?)
+            PNode::Uint(UINTS.get(index()?).copied().ok_or(byte("unsigned integer type"))?)
         }
         4 => {
             exactly(0)?;
-            PNode::Float(FLOATS.get(index).copied().ok_or(byte("float type"))?)
+            PNode::Float(FLOATS.get(index()?).copied().ok_or(byte("float type"))?)
         }
         5 => exactly(0).map(|()| PNode::Str)?,
         6 => exactly(0).map(|()| PNode::Never)?,
         7 => PNode::Tuple(list(ground, kids)?),
         8 => {
-            exactly(1)?;
-            PNode::Ref(mutbl()?, kids[0])
+            let ty = one()?;
+            PNode::Ref(mutbl()?, ty)
         }
-        27 => {
-            exactly(1)?;
-            PNode::OutRef(kids[0])
-        }
+        27 => PNode::OutRef(one()?),
         9 => {
-            exactly(1)?;
-            PNode::Ptr(mutbl()?, kids[0])
+            let ty = one()?;
+            PNode::Ptr(mutbl()?, ty)
         }
         10 => {
-            exactly(2)?;
-            PNode::Array(kids[0], kids[1])
+            let [ty, len] = kids else { return Err(children) };
+            PNode::Array(*ty, *len)
         }
-        11 => {
-            exactly(1)?;
-            PNode::Slice(kids[0])
-        }
+        11 => PNode::Slice(one()?),
         12 => PNode::Adt(ItemKey(o.wide), list(ground, kids)?),
         13 => PNode::FnDef(ItemKey(o.wide), list(ground, kids)?),
-        14 => {
-            exactly(1)?;
-            PNode::ConstValue { ty: kids[0], bits: o.wide }
-        }
+        14 => PNode::ConstValue { ty: one()?, bits: o.wide },
         15 => {
-            at_least(1)?;
-            PNode::Pat(kids[0], list(ground, &kids[1..])?)
+            let (&ty, rest) = kids.split_first().ok_or(children)?;
+            PNode::Pat(ty, list(ground, rest)?)
         }
         16 => PNode::Dynamic(list(ground, kids)?),
         17 => PNode::ExTrait(ItemKey(o.wide), list(ground, kids)?),
         18 => {
-            at_least(1)?;
-            let (args, term) = kids.split_at(kids.len() - 1);
-            PNode::ExProj { trait_: ItemKey(o.wide), name: Name(o.name), args: list(ground, args)?, term: term[0] }
+            let (&term, args) = kids.split_last().ok_or(children)?;
+            PNode::ExProj { trait_: ItemKey(o.wide), name: Name(o.name), args: list(ground, args)?, term }
         }
         19 => exactly(0).map(|()| PNode::ExAuto(ItemKey(o.wide)))?,
         20 => PNode::Closure { owner: ItemKey(o.wide), ordinal: o.ordinal, args: list(ground, kids)? },
@@ -774,11 +789,10 @@ using alloc: Alloc<'_> {
     let args = ground.list(table.args).map_err(|_| SymbolError::NotGround { what: "a vtable's argument list past the ground table" })?;
     encode_forest(args, ground, out)?;
     if let Some(mask) = table.slot_mask {
-        let mut suffix = [0u8; 10];
-        suffix[0] = 0xFF;
-        suffix[1] = blaze_build::vtable::WITNESS_HEADER_WORDS as u8;
-        suffix[2..].copy_from_slice(&mask.to_le_bytes());
-        out.extend_from_slice(&suffix);
+        let words = u8::try_from(blaze_build::vtable::WITNESS_HEADER_WORDS)
+            .map_err(|_| SymbolError::BadByte { what: "witness header size" })?;
+        out.extend_from_slice(&[0xFF, words]);
+        out.extend_from_slice(&mask.to_le_bytes());
     }
     Ok(())
 }

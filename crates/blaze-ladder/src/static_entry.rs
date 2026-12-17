@@ -203,8 +203,9 @@ where
     if !kind.thread_local {
         return Err(StaticRecordError::NotThreadLocal);
     }
-    if let Some(n) = value.allocs.iter().skip(1).position(|a| a.mutable) {
-        return Err(StaticRecordError::SharedMutable { alloc: n as u32 + 1 });
+    if let Some((n, _)) = value.allocs.iter().enumerate().skip(1).find(|(_, a)| a.mutable) {
+        let alloc = u32::try_from(n).map_err(|_| StaticRecordError::TooLarge { what: "allocation index" })?;
+        return Err(StaticRecordError::SharedMutable { alloc });
     }
     datum_entry(value, Place::ReadOnly, true, &mut fn_target, &mut vtable_target, &mut foreign_static, extra_declared, vtables, alloc)
 }
@@ -237,7 +238,8 @@ where
         let at = 1u64.checked_shl(u32::from(a.align))
             .and_then(|boundary| blaze_mem::align::checked_align_up_u64(end, boundary))
             .ok_or_else(|| too_large("value"))?;
-        with alloc = alloc { starts.0.push(at) };
+        let start = u32::try_from(at).map_err(|_| too_large("value"))?;
+        with alloc = alloc { starts.0.push(start) };
         end = at.checked_add(a.bytes.len() as u64).ok_or_else(|| too_large("value"))?;
         align = align.max(a.align);
     }
@@ -245,9 +247,10 @@ where
     let len = usize::try_from(len).map_err(|_| too_large("value"))?;
     let mut d = Datum::new_in(place, align, alloc);
     with alloc = alloc { d.bytes.resize(len, 0); }
-    for (n, a) in value.allocs.iter().enumerate() {
-        let at = starts.0[n] as usize;
-        d.bytes[at..at + a.bytes.len()].copy_from_slice(&a.bytes);
+    for (a, &start) in value.allocs.iter().zip(starts.0.iter()) {
+        let at = start as usize;
+        let end = at.checked_add(a.bytes.len()).ok_or_else(|| too_large("value"))?;
+        d.bytes.as_mut_slice().get_mut(at..end).ok_or_else(|| too_large("value"))?.copy_from_slice(&a.bytes);
     }
     let mut statics = guard(CapVec::new(), alloc);
     let mut declared = with alloc = alloc {
@@ -255,27 +258,29 @@ where
         rows.0.extend_from_iter(extra_declared.iter().map(|row| (row.tabled, DeclaredName::Borrowed(row.name))));
         rows
     };
-    for (n, a) in value.allocs.iter().enumerate() {
+    for (n, (a, &start)) in value.allocs.iter().zip(starts.0.iter()).enumerate() {
+        let alloc_idx = u32::try_from(n).map_err(|_| too_large("allocation index"))?;
         for (r, reloc) in a.relocs.iter().enumerate() {
-            let refused = StaticRecordError::Reloc { alloc: n as u32, reloc: r as u32 };
+            let reloc_idx = u32::try_from(r).map_err(|_| too_large("relocation index"))?;
+            let refused = StaticRecordError::Reloc { alloc: alloc_idx, reloc: reloc_idx };
             let off = reloc.offset as usize;
             if off.checked_add(8).map_or(true, |e| e > a.bytes.len()) {
                 return Err(refused);
             }
-            let at = starts.0[n] as usize + off;
+            let at = start.checked_add(reloc.offset).ok_or(refused)?;
+            let end = at.checked_add(8).ok_or(refused)?;
+            let bytes = d.bytes.as_mut_slice().get_mut(at as usize..end as usize).ok_or(refused)?;
             let mut word = [0u8; 8];
-            word.copy_from_slice(&d.bytes[at..at + 8]);
+            word.copy_from_slice(bytes);
             let addend = i64::from_le_bytes(word);
-            d.bytes[at..at + 8].fill(0);
-            // `at` is under the datum's length, which fits a u32.
-            let at = at as u32;
+            bytes.fill(0);
             let (target, addend) = match reloc.target {
                 DataTarget::Local(0) if template => {
-                    return Err(StaticRecordError::SelfPointer { alloc: n as u32, at: reloc.offset });
+                    return Err(StaticRecordError::SelfPointer { alloc: alloc_idx, at: reloc.offset });
                 }
                 DataTarget::Local(m) => {
                     let start = *starts.0.get(m as usize).ok_or(refused)?;
-                    (OWN_DATUM, addend.checked_add(start as i64).ok_or(refused)?)
+                    (OWN_DATUM, addend.checked_add(i64::from(start)).ok_or(refused)?)
                 }
                 DataTarget::Static(k) => {
                     if let Some((cname, weak)) = foreign_static(k) {
@@ -287,7 +292,6 @@ where
                     }
                 }
                 DataTarget::Fn(key) => {
-                    let alloc_idx = u32::try_from(n).unwrap_or(u32::MAX);
                     match fn_target(key)
                         .map_err(|error| StaticRecordError::FnName { alloc: alloc_idx, at: reloc.offset, error })?
                         .ok_or(StaticRecordError::Fn { alloc: alloc_idx, at: reloc.offset })?
@@ -304,7 +308,6 @@ where
                     }
                 }
                 DataTarget::Vtable(key) => {
-                    let alloc_idx = u32::try_from(n).unwrap_or(u32::MAX);
                     let symbol = vtable_target(key)
                         .map_err(|error| StaticRecordError::VtableName { alloc: alloc_idx, at: reloc.offset, error })?
                         .ok_or(StaticRecordError::Vtable { alloc: alloc_idx, at: reloc.offset })?;
@@ -323,7 +326,7 @@ where
     let datum_start = out.len();
     sealed.encode(&mut out);
     let datum_len = u32::try_from(out.len() - datum_start).map_err(|_| too_large("datum"))?;
-    out[datum_len_at..datum_start].copy_from_slice(&datum_len.to_le_bytes());
+    out.as_mut_slice().get_mut(datum_len_at..datum_start).ok_or_else(|| too_large("datum"))?.copy_from_slice(&datum_len.to_le_bytes());
     declared.0.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
     declared.0.dedup_with(drop);
     out.extend_from_slice(&u32::try_from(declared.0.len()).map_err(|_| too_large("declared instances"))?.to_le_bytes());
@@ -491,7 +494,7 @@ pub fn each_vtable_datum<'e, E>(entry: &'e [u8], mut each: impl FnMut(Symbol, &'
 pub fn entry_record(entry: &[u8]) -> Result<&[u8], EntryError> {
     match entry.get(..8) {
         Some(magic) if magic == STATIC_ENTRY_MAGIC => Ok(StaticEntryView::read(entry)?.datum.encoded()),
-        _ => Ok(super::EntryView::read(entry)?.record.bytes()),
+        Some(_) | None => Ok(super::EntryView::read(entry)?.record.bytes()),
     }
 }
 

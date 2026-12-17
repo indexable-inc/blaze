@@ -39,7 +39,7 @@ pub fn parse_int_literal(raw: &str) -> Option<i64> {
             break;
         }
     }
-    let digits = &bytes[..end];
+    let digits = bytes.get(..end)?;
     if digits.is_empty() {
         return None;
     }

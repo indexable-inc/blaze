@@ -502,6 +502,7 @@ impl NicheShape {
     pub const fn from_niche(n: Niche) -> NicheShape {
         NicheShape {
             offset: n.offset,
+            // Prim::Int stores a u8 width. All other primitives are at most 16 bytes.
             scalar_bytes: n.scalar.prim.size() as u8,
             valid_start: n.scalar.valid.start,
             valid_end: n.scalar.valid.end,
@@ -1077,29 +1078,32 @@ pub fn analyze_adt_graph<'a>(
 ) -> Result<AdtGraphSummary<'a>, PolyError> {
     with alloc = alloc {
         let mut keys = Covariant::new(CapVec::with_capacity(adts.len()), alloc);
-        let mut total_params: usize = 0;
+        let mut total_params: u32 = 0;
         for a in adts {
             if a.param_count > MAX_GENERIC_PARAMS {
                 return Err(PolyError::TooManyParams { count: a.param_count });
             }
-            total_params += a.param_count as usize;
+            total_params = total_params.checked_add(a.param_count).ok_or(PolyError::TableFull)?;
         }
-        let mut uses = Covariant::new(CapVec::with_capacity(total_params), alloc);
+        let total_params = total_params as usize;
+        let mut uses = Covariant::new(
+            CapVec::try_with_capacity(total_params).map_err(|_| PolyError::TableFull)?,
+            alloc,
+        );
         uses.resize(total_params, AdtParamUse::Unused);
 
         // Build deterministic index sorted by ItemKey so lookups are O(log N) and order-independent.
         let mut sorted_order = Covariant::new(CapVec::with_capacity(adts.len()), alloc);
-        for (idx, a) in adts.iter().enumerate() {
-            sorted_order.push((a.key, idx));
+        for a in adts {
+            sorted_order.push((a.key, a));
         }
         sorted_order.sort_unstable_by_key(|row| row.0);
 
         let mut offset: u32 = 0;
-        for &(key, orig_idx) in sorted_order.iter() {
-            let a = &adts[orig_idx];
+        for &(key, a) in sorted_order.iter() {
             keys.push((key, offset, a.param_count, a.has_drop_impl));
             if external_facts.non_null() == Some(key) && a.param_count > 0 {
-                uses[offset as usize] = AdtParamUse::OpaquePtr;
+                *uses.get_mut(offset as usize).ok_or(PolyError::TableFull)? = AdtParamUse::OpaquePtr;
             }
             offset += a.param_count;
         }
@@ -1109,16 +1113,15 @@ pub fn analyze_adt_graph<'a>(
 
         for _iter in 0..MAX_FIXED_POINT_ITERS {
             let mut changed = false;
-            for (pos, &(key, orig_idx)) in sorted_order.iter().enumerate() {
+            for (pos, &(key, a)) in sorted_order.iter().enumerate() {
                 if external_facts.phantom_data() == Some(key) || external_facts.non_null() == Some(key) {
                     continue;
                 }
-                let a = &adts[orig_idx];
-                let (_, start, len, mut has_drop) = keys[pos];
+                let (_, start, len, mut has_drop) = *keys.as_slice().get(pos).ok_or(PolyError::TableFull)?;
                 let start = start as usize;
                 let len = len as usize;
                 scratch_out.clear();
-                scratch_out.extend_from_slice(&uses[start..start + len]);
+                scratch_out.extend_from_slice(uses.as_slice().get(start..start + len).ok_or(PolyError::TableFull)?);
                 let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice() };
                 for &field_ty in a.field_tys {
                     let target = UsageTarget::Fields {
@@ -1126,12 +1129,14 @@ pub fn analyze_adt_graph<'a>(
                     };
                     walk_usage(field_ty, WalkCtx::ByValue, a.tys, external_facts, target, &mut stack)?;
                 }
-                if has_drop && !keys[pos].3 {
-                    keys[pos].3 = true;
+                let row = keys.get_mut(pos).ok_or(PolyError::TableFull)?;
+                if has_drop && !row.3 {
+                    row.3 = true;
                     changed = true;
                 }
-                for i in 0..len {
-                    if uses[start + i].join_assign(scratch_out[i]) {
+                let slots = uses.as_mut_slice().get_mut(start..start + len).ok_or(PolyError::TableFull)?;
+                for (slot, &next) in slots.iter_mut().zip(scratch_out.iter()) {
+                    if slot.join_assign(next) {
                         changed = true;
                     }
                 }
@@ -1152,8 +1157,8 @@ struct AdtGraphView<'a> {
 impl<'a> AdtGraphView<'a> {
     fn get(&self, adt: ItemKey) -> Option<(&'a [AdtParamUse], bool)> {
         let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
-        let (_, start, len, has_drop) = self.keys[idx];
-        Some((&self.uses[start as usize..(start + len) as usize], has_drop))
+        let (_, start, len, has_drop) = *self.keys.get(idx)?;
+        Some((self.uses.get(start as usize..start.checked_add(len)? as usize)?, has_drop))
     }
 }
 
@@ -1224,7 +1229,8 @@ fn walk_usage(
                 match &mut target {
                     UsageTarget::Fields { out, .. } => {
                         let Some(slot) = out.get_mut(index as usize) else {
-                            return Err(PolyError::ParamOutOfRange { index, param_count: out.len() as u32 });
+                            let param_count = u32::try_from(out.len()).map_err(|_| PolyError::TableFull)?;
+                            return Err(PolyError::ParamOutOfRange { index, param_count });
                         };
                         if !constant || ctx != WalkCtx::Phantom {
                             slot.join_assign(if constant { AdtParamUse::Concrete } else { ctx.to_adt_use() });
@@ -1235,7 +1241,8 @@ fn walk_usage(
                             continue;
                         }
                         let Some(slot) = out.get_mut(index as usize) else {
-                            return Err(PolyError::ParamOutOfRange { index, param_count: out.len() as u32 });
+                            let param_count = u32::try_from(out.len()).map_err(|_| PolyError::TableFull)?;
+                            return Err(PolyError::ParamOutOfRange { index, param_count });
                         };
                         *slot |= if constant { ParamUse::CONST_PARAM } else { ctx.to_param_use(*layout, *concrete) };
                     }
@@ -1598,12 +1605,12 @@ pub struct FnAnalysis<'a> {
 }
 
 impl<'a> FnAnalysis<'a> {
-    /// Generic arguments passed on `edge`.
+    /// Generic arguments passed on `edge`, empty for an invalid range.
     #[inline]
     pub fn edge_arg_slice(&self, edge: &CallEdge) -> &[PTy] {
         let start = edge.args_start as usize;
-        let end = start + edge.args_len as usize;
-        &self.edge_args[start..end]
+        let end = start.saturating_add(edge.args_len as usize);
+        self.edge_args.as_slice().get(start..end).unwrap_or_default()
     }
 }
 
@@ -1672,19 +1679,21 @@ pub struct PropagatedUsage<'a> {
 }
 
 impl<'a> PropagatedUsage<'a> {
-    /// Final [`ParamUse`] slice for function `fn_idx` (same index as `analyses[fn_idx]`).
+    /// Final [`ParamUse`] slice for function `fn_idx` (same index as the input analyses).
+    /// Returns an empty slice for an unknown function index.
     #[inline]
     pub fn get_index(&self, fn_idx: usize) -> &[ParamUse] {
-        let (start, len) = self.by_order[fn_idx];
-        &self.usage[start as usize..(start + len) as usize]
+        self.by_order.as_slice().get(fn_idx).and_then(|&(start, len)| {
+            self.usage.as_slice().get(start as usize..start.checked_add(len)? as usize)
+        }).unwrap_or_default()
     }
 
     /// Final [`ParamUse`] slice for function `item` in `O(log N)`.
     #[inline]
     pub fn get(&self, item: ItemKey) -> Option<&[ParamUse]> {
         let pos = self.index.binary_search_by_key(&item, |row| row.0).ok()?;
-        let (_, start, len) = self.index[pos];
-        Some(&self.usage[start as usize..(start + len) as usize])
+        let (_, start, len) = *self.index.as_slice().get(pos)?;
+        self.usage.as_slice().get(start as usize..start.checked_add(len)? as usize)
     }
 }
 
@@ -1705,18 +1714,22 @@ pub fn propagate_call_graph<'a, 't>(
     facts: &dyn AnalysisFacts,
     alloc: Alloc<'a>,
 ) -> Result<PropagatedUsage<'a>, PolyError> {
-    let mut total_params: usize = 0;
+    let mut total_params: u32 = 0;
     for a in analyses {
-        total_params += a.local_use.len();
+        let len = u32::try_from(a.local_use.len()).map_err(|_| PolyError::TableFull)?;
+        total_params = total_params.checked_add(len).ok_or(PolyError::TableFull)?;
     }
     with alloc = alloc {
-        let mut usage = Covariant::new(CapVec::with_capacity(total_params), alloc);
+        let mut usage = Covariant::new(
+            CapVec::try_with_capacity(total_params as usize).map_err(|_| PolyError::TableFull)?,
+            alloc,
+        );
         let mut by_order = Covariant::new(CapVec::with_capacity(analyses.len()), alloc);
         let mut index = Covariant::new(CapVec::with_capacity(analyses.len()), alloc);
 
         for a in analyses {
-            let start = usage.len() as u32;
-            let len = a.local_use.len() as u32;
+            let start = u32::try_from(usage.len()).map_err(|_| PolyError::TableFull)?;
+            let len = u32::try_from(a.local_use.len()).map_err(|_| PolyError::TableFull)?;
             usage.extend_from_slice(a.local_use.as_slice());
             by_order.push((start, len));
             index.push((a.item, start, len));
@@ -1732,27 +1745,30 @@ pub fn propagate_call_graph<'a, 't>(
                 if caller.call_edges.is_empty() {
                     continue;
                 }
-                let (c_start, c_len) = by_order[caller_idx];
+                let (c_start, c_len) = *by_order.as_slice().get(caller_idx).ok_or(PolyError::TableFull)?;
                 let c_start = c_start as usize;
                 let c_len = c_len as usize;
                 next_caller.clear();
-                next_caller.extend_from_slice(&usage[c_start..c_start + c_len]);
+                next_caller.extend_from_slice(usage.as_slice().get(c_start..c_start + c_len).ok_or(PolyError::TableFull)?);
                 let caller_tys = tys_of(caller_idx);
 
                 for edge in caller.call_edges.iter() {
                     let edge_args = caller.edge_arg_slice(edge);
+                    if edge_args.len() != edge.args_len as usize {
+                        return Err(PolyError::ArgCountMismatch { expected: edge.args_len as usize, got: edge_args.len() });
+                    }
                     let callee_slice = index
                         .binary_search_by_key(&edge.callee, |row| row.0)
                         .ok()
-                        .map(|pos| {
-                            let (_, s, l) = index[pos];
-                            &usage[s as usize..(s + l) as usize]
+                        .and_then(|pos| {
+                            let (_, s, l) = *index.as_slice().get(pos)?;
+                            usage.as_slice().get(s as usize..s.checked_add(l)? as usize)
                         });
 
                     // Missing and arity-mismatched callees both force every argument concrete.
                     let known = callee_slice.filter(|uses| uses.len() == edge_args.len());
                     for (i, &arg) in edge_args.iter().enumerate() {
-                        let flags = known.map_or(ParamUse::UNANALYZED_CALLEE, |uses| uses[i]);
+                        let flags = known.and_then(|uses| uses.get(i)).copied().unwrap_or(ParamUse::UNANALYZED_CALLEE);
                         let unknown = ParamUse::UNANALYZED_CALLEE;
                         let (ctx, layout, concrete) = match flags.level() {
                             CanonLevel::Unused => continue,
@@ -1773,8 +1789,9 @@ pub fn propagate_call_graph<'a, 't>(
                     }
                 }
 
-                for i in 0..c_len {
-                    if usage[c_start + i].join_assign(next_caller[i]) {
+                let slots = usage.as_mut_slice().get_mut(c_start..c_start + c_len).ok_or(PolyError::TableFull)?;
+                for (slot, &next) in slots.iter_mut().zip(next_caller.iter()) {
+                    if slot.join_assign(next) {
                         changed = true;
                     }
                 }
@@ -1828,7 +1845,8 @@ fn encode_canonical_args_in(
     out: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     use blaze_format::WriteBuffer;
-    out.extend_from_slice(&(canon.len() as u32).to_le_bytes());
+    let count = u32::try_from(canon.len()).map_err(|_| PolyError::TableFull)?;
+    out.extend_from_slice(&count.to_le_bytes());
 
     // Collect concrete PTys in argument order to share one forest across all concrete args.
     let mut concrete_tys = Covariant::new(CapVec::<PTy>::new(), alloc);
@@ -1855,7 +1873,7 @@ fn encode_canonical_args_in(
             }
             CanonTy::Concrete(pty) => {
                 out.extend_from_slice(&[3]);
-                let idx = concrete_tys.len() as u32;
+                let idx = u32::try_from(concrete_tys.len()).map_err(|_| PolyError::TableFull)?;
                 out.extend_from_slice(&idx.to_le_bytes());
                 concrete_tys.push(pty);
             }
@@ -1927,7 +1945,8 @@ pub fn witness_fn_symbol(
             encode_ground_forest(arg_slice, ground, &mut bytes)?;
         }
         h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
-        h.update(&(bounds.len() as u32).to_le_bytes());
+        let count = u32::try_from(bounds.len()).map_err(|_| PolyError::TableFull)?;
+        h.update(&count.to_le_bytes());
         for b in bounds {
             h.update(&b.param_index.to_le_bytes());
             h.update(&b.principal.0.to_le_bytes());
@@ -1948,7 +1967,11 @@ pub fn witness_fn_symbol(
 pub fn usage_digest(item: ItemKey, usage: &[ParamUse]) -> ContentId {
     let mut h = Hasher::new("blaze-ladder poly-canon param-use 1");
     h.update(&item.0.to_le_bytes());
-    h.update(&(usage.len() as u32).to_le_bytes());
+    // Preserve existing digests for representable counts, including u32::MAX.
+    match u32::try_from(usage.len()) {
+        Ok(count) => h.update(&count.to_le_bytes()),
+        Err(_) => h.update(&(usage.len() as u64).to_le_bytes()),
+    };
     for &u in usage {
         h.update(&u.bits().to_le_bytes());
     }
@@ -2185,7 +2208,10 @@ fn canonicalize_instance_key_planted<'a>(
         encode_canonical_instance_in(item, out_canon.as_slice(), ground.view(), &mut bytes)?;
         let symbol = canonical_symbol_of_bytes(bytes.as_slice());
         let args_at = item.0.to_le_bytes().len();
-        let shape_key = PolyShapeKey::from_encoded_args(&bytes[args_at..]);
+        let args = bytes.as_slice().get(args_at..).ok_or(PolyError::NotGround {
+            what: "canonical instance shorter than its item prefix",
+        })?;
+        let shape_key = PolyShapeKey::from_encoded_args(args);
         (symbol, shape_key)
     };
     Ok(CanonicalInstance {
@@ -2393,7 +2419,8 @@ pub fn poly_body_text_digest(
     h.update(&sig.own_count.to_le_bytes());
     h.update(&sig.declared_count.to_le_bytes());
     h.update(&[sig.fn_mode as u8, u8::from(sig.self_param), sig.header.bits(), u8::from(sig.c_variadic)]);
-    h.update(&(sig.legacy_const_generics.len() as u32).to_le_bytes());
+    let count = u32::try_from(sig.legacy_const_generics.len()).map_err(|_| PolyError::TableFull)?;
+    h.update(&count.to_le_bytes());
     for &pos in sig.legacy_const_generics {
         h.update(&pos.to_le_bytes());
     }
@@ -2473,7 +2500,7 @@ fn witness_tokens<'t>(
         }
     }
     let mut pos = 0;
-    while pos + 1 < toks.len() && toks[pos].0 == "#" && toks[pos + 1].0 == "[" {
+    while matches!(toks.as_slice().get(pos..), Some([("#", _), ("[", _), ..])) {
         pos = skip_balanced_delim(toks.as_slice(), pos + 1, "[", "]")? + 1;
     }
     Some(pos)
@@ -2615,7 +2642,8 @@ fn witness_text_usage<'a>(
 
     // 1. Walk resolved `FnSig` inputs and output strictly without reading any worker-loaded ADTs.
     let mut walk = WitnessWalk::new(None, phantom_data, scratch, alloc);
-    let mut input_kinds = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let input_capacity = sig.inputs.len().min(MAX_WITNESS_FREE_TOKENS);
+    let mut input_kinds = Covariant::new(with alloc = scratch { CapVec::with_capacity(input_capacity) }, scratch);
     for &in_ty in sig.inputs {
         let node = sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))?;
         let kind = if let Some((param, is_raw)) = thin_param(sig.types, node, param_count)? {
@@ -2647,7 +2675,7 @@ fn witness_text_usage<'a>(
     // callee's generic type parameter with `T` via return-type inference without naming `T`.
     with alloc = scratch { walk.visit(sig.output, sig.types, false, &mut usage) }?;
 
-    if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+    if !usage.iter().skip(parent_count).any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(usage);
     }
 
@@ -2673,14 +2701,14 @@ fn witness_text_usage<'a>(
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     }
-    for (idx, param) in own_params.iter().enumerate() {
+    for (slot, param) in usage.iter_mut().skip(parent_count).zip(own_params) {
         if param.name.is_none() {
-            usage[parent_count + idx] |= ParamUse::CONST_PARAM;
+            *slot |= ParamUse::CONST_PARAM;
         } else if !trivial_generic(param, gen_span, toks, None, None) {
-            usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
+            *slot |= ParamUse::TRAIT_DISPATCH;
         }
     }
-    if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+    if !usage.iter().skip(parent_count).any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(usage);
     }
 
@@ -2688,11 +2716,12 @@ fn witness_text_usage<'a>(
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     };
-    for (k, &in_kind) in input_kinds.iter().enumerate() {
-        if matches!(param_pats[k], WitnessParamPat::Complex) {
+    for (&in_kind, &pat) in input_kinds.iter().zip(param_pats) {
+        if matches!(pat, WitnessParamPat::Complex) {
             match in_kind {
                 SigInputKind::ThinPtr { param, .. } | SigInputKind::Phantom { param } => {
-                    usage[param] |= ParamUse::UNANALYZED_CALLEE;
+                    let slot = usage.get_mut(param).ok_or(PolyError::TableFull)?;
+                    *slot |= ParamUse::UNANALYZED_CALLEE;
                 }
                 SigInputKind::Other => {}
             }
@@ -2703,15 +2732,15 @@ fn witness_text_usage<'a>(
     // associated-type projections, or coercion/drop obligations (`I: IntoIterator<Item = P>`,
     // `F: FnOnce() -> C`, `U: Into<T>`, `T: Drop`), so keep it Concrete.
     if let Some(where_toks) = witness_where(header_after_params) {
-        for (idx, param) in own_params.iter().enumerate() {
+        for (slot, param) in usage.iter_mut().skip(parent_count).zip(own_params) {
             let Some(t_name) = param.name else {
                 continue;
             };
             if !where_clause_trivial_for_param(where_toks, t_name) {
-                usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
+                *slot |= ParamUse::TRAIT_DISPATCH;
             }
         }
-        if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+        if !usage.iter().skip(parent_count).any(|u| u.level() != CanonLevel::Concrete) {
             return Ok(usage);
         }
     }
@@ -2723,18 +2752,18 @@ fn witness_text_usage<'a>(
 
     // 5a. First pass: verify every type parameter identifier `T_name` in `body` (before checking
     // value-param cast chains so a disqualified `U` is already `Concrete`).
-    for p in parent_count..param_count {
-        let level = usage[p].level();
+    for ((p, slot), param) in usage.iter_mut().enumerate().skip(parent_count).zip(own_params) {
+        let level = slot.level();
         if level == CanonLevel::Concrete {
             continue;
         }
-        let Some(t_name) = own_params[p - parent_count].name else {
-            usage[p] |= ParamUse::CONST_PARAM;
+        let Some(t_name) = param.name else {
+            *slot |= ParamUse::CONST_PARAM;
             continue;
         };
         // Reject if any value parameter shadows `t_name`.
         if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name)) {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            *slot |= ParamUse::UNANALYZED_CALLEE;
             continue;
         }
         let mut ok = true;
@@ -2763,7 +2792,7 @@ fn witness_text_usage<'a>(
                         && output_thin_ptr == Some((p, true)))
                         || is_let_discard_prefix(body, j)
                 }
-                _ => false,
+                Some(_) => false,
             };
             if !valid_after {
                 ok = false;
@@ -2771,20 +2800,18 @@ fn witness_text_usage<'a>(
             }
         }
         if !ok {
-            if let Some(slot) = usage.get_mut(p) {
-                *slot |= ParamUse::UNANALYZED_CALLEE;
-            }
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
     // 5b. Second pass: verify every value parameter bound to each remaining candidate `p`.
     for p in parent_count..param_count {
-        let level = usage[p].level();
+        let level = usage.as_slice().get(p).ok_or(PolyError::TableFull)?.level();
         if level == CanonLevel::Concrete {
             continue;
         }
         let mut ok = true;
-        for (k, &in_kind) in input_kinds.iter().enumerate() {
+        for (&in_kind, &pat) in input_kinds.iter().zip(param_pats) {
             let (bound_p, is_phantom, is_raw) = match in_kind {
                 SigInputKind::ThinPtr { param, is_raw } => (param, false, is_raw),
                 SigInputKind::Phantom { param } => (param, true, false),
@@ -2793,7 +2820,7 @@ fn witness_text_usage<'a>(
             if bound_p != p {
                 continue;
             }
-            let pname = match param_pats[k] {
+            let pname = match pat {
                 WitnessParamPat::Wildcard => continue,
                 WitnessParamPat::Ident(n) => n,
                 WitnessParamPat::Complex => {
@@ -2806,18 +2833,16 @@ fn witness_text_usage<'a>(
                     continue;
                 }
                 // Field access (`x.p`) or path segment (`foo::p`) is not the variable `pname`.
-                if idx > 0
-                    && (body[idx - 1].0 == "."
-                        || (idx >= 2 && body[idx - 2].0 == ":" && body[idx - 1].0 == ":"))
+                let prev = idx.checked_sub(1).and_then(|i| body.get(i)).map(|t| t.0);
+                if prev == Some(".")
+                    || (prev == Some(":") && idx.checked_sub(2).and_then(|i| body.get(i)).map(|t| t.0) == Some(":"))
                 {
                     continue;
                 }
-                if idx > 0
-                    && matches!(
-                        body[idx - 1].0,
-                        "*" | "&" | "mut" | "ref" | "!" | "-" | "let" | "const" | "static" | "fn" | "as"
-                    )
-                {
+                if matches!(
+                    prev,
+                    Some("*" | "&" | "mut" | "ref" | "!" | "-" | "let" | "const" | "static" | "fn" | "as")
+                ) {
                     ok = false;
                     break;
                 }
@@ -2992,7 +3017,8 @@ pub fn analyze_witness_free_plan<'a>(
     let lexed = LexedStr::new(Edition::Edition2024, text);
     let mut tokens = Covariant::new(CapVec::new(), scratch);
     let mut params = Covariant::new(with alloc = scratch { CapVec::with_capacity(own_count) }, scratch);
-    let mut patterns = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let input_capacity = sig.inputs.len().min(MAX_WITNESS_FREE_TOKENS);
+    let mut patterns = Covariant::new(with alloc = scratch { CapVec::with_capacity(input_capacity) }, scratch);
     let Some(syntax) = (with alloc = scratch {
         witness_syntax(&lexed, sig.inputs.len(), &mut tokens, &mut params, &mut patterns)
     }) else {
@@ -3150,7 +3176,7 @@ fn path_last_ident<'t>(toks: &[(&'t str, parser::SyntaxKind)]) -> Option<&'t str
         return None;
     }
     let mut i = 0usize;
-    if toks.len() >= 2 && toks[0].0 == ":" && toks[1].0 == ":" {
+    if matches!(toks, [(":", _), (":", _), ..]) {
         i = 2;
     }
     let mut last: Option<&'t str> = None;
@@ -3218,10 +3244,10 @@ fn strip_leading_ub_precondition<'t>(
         Some("(") => ("(", ")"),
         Some("{") => ("{", "}"),
         Some("[") => ("[", "]"),
-        _ => return None,
+        Some(_) | None => return None,
     };
     let close = skip_balanced_delim(toks, open, open_ch, close_ch)?;
-    if !facts.verified_std_call(&toks[..=close]) {
+    if !facts.verified_std_call(toks.get(..=close)?) {
         return None;
     }
     // Soundness guard: precondition must never inspect TypeId / type_name / variant_count.
@@ -3274,8 +3300,7 @@ fn is_param_pty(tys: PTys<'_>, ty: PTy, param: u32) -> bool {
 }
 
 fn is_param_cast(tokens: WitnessTokens<'_>, j: usize) -> bool {
-    j >= 3 && tokens[j - 3].0 == "as" && tokens[j - 2].0 == "*"
-        && matches!(tokens[j - 1].0, "const" | "mut")
+    matches!(tokens.get(..j), Some([.., ("as", _), ("*", _), ("const" | "mut", _)]))
         && !matches!(tokens.get(j + 1).map(|(t, _)| *t), Some(":" | "<"))
 }
 
@@ -3372,7 +3397,7 @@ fn where_clause_trivial_for_param(where_toks: &[(&str, parser::SyntaxKind)], t_n
             Some(")") => paren = paren.saturating_sub(1),
             Some("[") => bracket += 1,
             Some("]") => bracket = bracket.saturating_sub(1),
-            _ => {}
+            Some(_) | None => {}
         }
         i += 1;
     }
@@ -3416,16 +3441,16 @@ fn match_special_witness_free_plan<'a>(
 
     let fn_where = witness_where(header_after_params);
     let trivial_parent = parent_params.len() == 1
-        && trivial_generic(&parent_params[0], impl_gen_span, impl_toks, impl_where_toks, fn_where);
+        && parent_params.first().is_some_and(|p| trivial_generic(p, impl_gen_span, impl_toks, impl_where_toks, fn_where));
     let trivial_own = own_params.len() == 1
-        && trivial_generic(&own_params[0], gen_span, toks, None, fn_where);
+        && own_params.first().is_some_and(|p| trivial_generic(p, gen_span, toks, None, fn_where));
 
     // Case 0: `impl<T> *const/*mut T` trivial identity casts (`{ self as _ }`, `{ self as usize }`).
     if is_impl_method
         && parent_count == 1
         && own_count <= 1
         && sig.inputs.len() == 1
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
     {
         if parent_params.is_empty() || trivial_parent {
             let is_cast_out = (own_count == 0 && is_ptr_to_param(tys, sig.output, 0))
@@ -3458,9 +3483,9 @@ fn match_special_witness_free_plan<'a>(
         && own_count == 0
         && trivial_parent
         && sig.inputs.len() == 1
-        && is_ref_to_slice_param(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_ref_to_slice_param(tys, ty, 0))
     {
-        if let Some(t_name) = parent_params[0].name {
+        if let Some(t_name) = parent_params.first().and_then(|p| p.name) {
             // `pub const fn len(&self) -> usize { ptr::metadata(self) }`
             if is_usize_pty(tys, sig.output) {
                 if let Some(("metadata", args)) = match_simple_call(inner) {
@@ -3489,10 +3514,10 @@ fn match_special_witness_free_plan<'a>(
     // Case 1: `core::ptr::drop_in_place<T: PointeeSized>(to_drop: *mut T) { unsafe { drop_glue(&mut *to_drop) } }`.
     if own_count == 1
         && sig.inputs.len() == 1
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
     {
-        if let WitnessParamPat::Ident(p0) = param_pats[0] {
+        if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
             if let Some(("drop_glue", args)) = match_simple_call(inner) {
                 if tokens_are(args, &["&", "mut", "*", p0]) {
                     return Ok(Some(WitnessFreePlan::DropInPlaceWrapper));
@@ -3504,10 +3529,10 @@ fn match_special_witness_free_plan<'a>(
     // Case 2: `core::ptr::metadata<T: PointeeSized>(ptr: *const T) -> <T as Pointee>::Metadata { ptr_metadata(ptr) }`.
     if own_count == 1
         && sig.inputs.len() == 1
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
         && matches!(tys.node(sig.output), Ok(PNode::Alias { .. }))
     {
-        if let WitnessParamPat::Ident(p0) = param_pats[0] {
+        if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
             if let Some(("ptr_metadata", args)) = match_simple_call(inner) {
                 if tokens_are(args, &[p0]) {
                     return Ok(Some(WitnessFreePlan::PtrMetadata));
@@ -3519,15 +3544,15 @@ fn match_special_witness_free_plan<'a>(
     // Case 3: `core::ptr::from_raw_parts(_mut)<T: PointeeSized>(data: *const impl Thin, meta: <T as Pointee>::Metadata) -> *const/*mut T`.
     if (own_count == 1 || own_count == 2)
         && sig.inputs.len() == 2
-        && matches!(tys.node(sig.inputs[1]), Ok(PNode::Alias { .. }))
+        && sig.inputs.get(1).is_some_and(|&ty| matches!(tys.node(ty), Ok(PNode::Alias { .. })))
         && is_ptr_to_param(tys, sig.output, 0)
     {
-        if let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1]) {
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
             if let Some(("aggregate_raw_ptr", args)) = match_simple_call(inner) {
                 if tokens_are(args, &[p0, ",", p1]) {
-                    let u_param = if own_count == 2 && is_ptr_to_param(tys, sig.inputs[0], 1) {
+                    let u_param = if own_count == 2 && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 1)) {
                         Some(1)
-                    } else if own_count == 1 && matches!(tys.node(sig.inputs[0]), Ok(PNode::Ptr(_, inner_ty)) if is_unit_pty(tys, inner_ty)) {
+                    } else if own_count == 1 && sig.inputs.first().is_some_and(|&ty| matches!(tys.node(ty), Ok(PNode::Ptr(_, inner_ty)) if is_unit_pty(tys, inner_ty))) {
                         None
                     } else {
                         return Ok(None);
@@ -3542,11 +3567,11 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
-        && is_usize_pty(tys, sig.inputs[1])
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_usize_pty(tys, ty))
         && is_ptr_to_slice_param(tys, sig.output, 0)
     {
-        if let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1]) {
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
             if let Some((callee_tok, args)) = match_simple_call(inner) {
                 if super::witness_spellings::classify_witness_callee(callee_tok)
                         == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
@@ -3562,16 +3587,16 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_ptr_to_param(tys, sig.inputs[0], 0)
-        && is_usize_pty(tys, sig.inputs[1])
+        && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_usize_pty(tys, ty))
         && is_ref_to_slice_param(tys, sig.output, 0)
     {
-        if let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1]) {
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
             let tail = strip_leading_ub_precondition(facts, inner).unwrap_or(inner);
-            let deref_call = if tail.len() >= 3 && tail[0].0 == "&" && tail[1].0 == "*" {
-                tail.get(2..).map(|rest| (false, rest))
-            } else if tail.len() >= 4 && tail[0].0 == "&" && tail[1].0 == "mut" && tail[2].0 == "*" {
-                tail.get(3..).map(|rest| (true, rest))
+            let deref_call = if let [("&", _), ("*", _), rest @ ..] = tail {
+                Some((false, rest))
+            } else if let [("&", _), ("mut", _), ("*", _), rest @ ..] = tail {
+                Some((true, rest))
             } else {
                 None
             };
@@ -3602,7 +3627,7 @@ fn match_special_witness_free_plan<'a>(
                 if super::witness_spellings::classify_witness_callee(callee_tok)
                         == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
                     && args.len() >= 5
-                    && !args.iter().any(|(t, _)| Some(*t) == own_params[0].name)
+                    && !args.iter().any(|(t, _)| Some(*t) == own_params.first().and_then(|p| p.name))
                 {
                     return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
                 }
@@ -3610,22 +3635,18 @@ fn match_special_witness_free_plan<'a>(
         }
         // `without_provenance(_mut)<T>(addr: usize) -> *const/*mut T { unsafe { mem::transmute(addr) } }`
         if sig.inputs.len() == 1
-            && is_usize_pty(tys, sig.inputs[0])
+            && sig.inputs.first().is_some_and(|&ty| is_usize_pty(tys, ty))
         {
-            if let WitnessParamPat::Ident(p0) = param_pats[0] {
+            if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
                 if let Some(("transmute", args)) = match_simple_call(inner) {
                     if tokens_are(args, &[p0]) {
                         return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
                     }
                 }
                 // `with_exposed_provenance(_mut)<T>(addr: usize) -> *const/*mut T { addr as *const T }`
-                if let Some(t_name) = own_params[0].name {
-                    if inner.len() == 5
-                        && inner[0].0 == p0
-                        && inner[1].0 == "as"
-                        && inner[2].0 == "*"
-                        && matches!(inner[3].0, "const" | "mut")
-                        && inner[4].0 == t_name
+                if let Some(t_name) = own_params.first().and_then(|p| p.name) {
+                    if matches!(inner, [(addr, _), ("as", _), ("*", _), ("const" | "mut", _), (ty, _)]
+                        if *addr == p0 && *ty == t_name)
                     {
                         return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
                     }
@@ -3638,7 +3659,7 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && own_params.len() == 1
         && sig.inputs.len() == 1
-        && is_param_pty(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_param_pty(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
         && inner.is_empty()
     {
@@ -3649,12 +3670,12 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 1
-        && is_param_pty(tys, sig.inputs[0], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_param_pty(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
     {
-        if let WitnessParamPat::Ident(p0) = param_pats[0] {
+        if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
             if tokens_are(inner, &["let", "_", "=", "ManuallyDrop", ":", ":", "new", "(", p0, ")"])
-                && facts.verified_std_call(&inner[3..])
+                && inner.get(3..).is_some_and(|call| facts.verified_std_call(call))
             {
                 return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::DROP_GLUE], false)));
             }
@@ -3663,7 +3684,7 @@ fn match_special_witness_free_plan<'a>(
 
     // Case 9: `core::mem::size_of<T>() -> usize`, `align_of<T>() -> usize`, `needs_drop<T: ?Sized>() -> bool`.
     if own_count == 1 && trivial_own && sig.inputs.is_empty() {
-        let Some(t_name) = own_params[0].name else { return Ok(None) };
+        let Some(t_name) = own_params.first().and_then(|p| p.name) else { return Ok(None) };
         if is_usize_pty(tys, sig.output) {
             // Unresolved associated constants such as SizedTypeProperties::SIZE cannot prove layout use.
             if is_zero_arg_intrinsic_of_param(facts, inner, &["size_of", "align_of"], t_name) {
@@ -3671,12 +3692,11 @@ fn match_special_witness_free_plan<'a>(
             }
         }
         if matches!(tys.node(sig.output), Ok(PNode::Bool)) {
-            let nd_body = if inner.len() >= 3
-                && inner[0].0 == "const"
-                && inner[1].0 == "{"
-                && skip_balanced_delim(inner, 1, "{", "}") == Some(inner.len() - 1)
-            {
-                &inner[2..inner.len() - 1]
+            let nd_body = if let [("const", _), ("{", _), block @ .., ("}", _)] = inner {
+                if skip_balanced_delim(inner, 1, "{", "}") != Some(inner.len() - 1) {
+                    return Ok(None);
+                }
+                block
             } else {
                 inner
             };
@@ -3690,11 +3710,11 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_mut_ref_to_param(tys, sig.inputs[0], 0)
-        && is_mut_ref_to_param(tys, sig.inputs[1], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_mut_ref_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_mut_ref_to_param(tys, ty, 0))
         && is_unit_pty(tys, sig.output)
     {
-        if let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1]) {
+        if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
             if let Some(("typed_swap_nonoverlapping", args)) = match_simple_call(inner) {
                 if tokens_are(args, &[p0, ",", p1]) {
                     return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
@@ -3707,21 +3727,19 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
         && sig.inputs.len() == 2
-        && is_mut_ref_to_param(tys, sig.inputs[0], 0)
-        && is_param_pty(tys, sig.inputs[1], 0)
+        && sig.inputs.first().is_some_and(|&ty| is_mut_ref_to_param(tys, ty, 0))
+        && sig.inputs.get(1).is_some_and(|&ty| is_param_pty(tys, ty, 0))
         && is_param_pty(tys, sig.output, 0)
     {
-        if let (WitnessParamPat::Ident(dest), WitnessParamPat::Ident(src)) = (param_pats[0], param_pats[1]) {
-            if inner.len() >= 10
-                && inner[0].0 == "let"
-                && inner[2].0 == "="
-            {
+        if let &[WitnessParamPat::Ident(dest), WitnessParamPat::Ident(src), ..] = param_pats {
+            if let [("let", _), (binding, _), ("=", _), ..] = inner {
+                if inner.len() < 10 { return Ok(None); }
                 let matches_replace = || {
                     let mut stmts = inner.splitn(3, |(t, _)| *t == ";");
                     let Some(("read_via_copy", r_args)) = match_simple_call(stmts.next()?.get(3..)?) else { return None };
                     let Some(("write_via_move", w_args)) = match_simple_call(stmts.next()?) else { return None };
                     let &[(tail_ident, _)] = stmts.next()? else { return None };
-                    Some(tokens_are(r_args, &[dest]) && tokens_are(w_args, &[dest, ",", src]) && tail_ident == inner[1].0)
+                    Some(tokens_are(r_args, &[dest]) && tokens_are(w_args, &[dest, ",", src]) && tail_ident == *binding)
                 };
                 if matches_replace() == Some(true) {
                     return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
@@ -3738,10 +3756,10 @@ fn match_special_witness_free_plan<'a>(
         let tail = strip_leading_ub_precondition(facts, inner).unwrap_or(inner);
         let tail = strip_unsafe_and_semi(tail);
         if sig.inputs.len() == 1
-            && is_ptr_to_param(tys, sig.inputs[0], 0)
+            && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
             && is_param_pty(tys, sig.output, 0)
         {
-            if let WitnessParamPat::Ident(p0) = param_pats[0] {
+            if let Some(&WitnessParamPat::Ident(p0)) = param_pats.first() {
                 if let Some(("read_via_copy", args)) = match_simple_call(tail) {
                     if tokens_are(args, &[p0]) {
                         return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
@@ -3750,11 +3768,11 @@ fn match_special_witness_free_plan<'a>(
             }
         }
         if sig.inputs.len() == 2
-            && is_ptr_to_param(tys, sig.inputs[0], 0)
-            && is_param_pty(tys, sig.inputs[1], 0)
+            && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+            && sig.inputs.get(1).is_some_and(|&ty| is_param_pty(tys, ty, 0))
             && is_unit_pty(tys, sig.output)
         {
-            if let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1]) {
+            if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), ..] = param_pats {
                 if let Some(("write_via_move", args)) = match_simple_call(tail) {
                     if tokens_are(args, &[p0, ",", p1]) {
                         return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
@@ -3763,23 +3781,19 @@ fn match_special_witness_free_plan<'a>(
             }
         }
         if sig.inputs.len() == 3
-            && is_ptr_to_param(tys, sig.inputs[0], 0)
-            && is_usize_pty(tys, sig.inputs[2])
+            && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, 0))
+            && sig.inputs.get(2).is_some_and(|&ty| is_usize_pty(tys, ty))
             && is_unit_pty(tys, sig.output)
         {
-            if let (
-                    WitnessParamPat::Ident(p0),
-                    WitnessParamPat::Ident(p1),
-                    WitnessParamPat::Ident(p2),
-                ) = (param_pats[0], param_pats[1], param_pats[2])
+            if let &[WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1), WitnessParamPat::Ident(p2), ..] = param_pats
             {
                 if let Some((callee_tok, args)) = match_simple_call(tail) {
                     if ((super::witness_spellings::classify_witness_callee(callee_tok)
                             == Some(super::witness_spellings::WitnessCalleeSpelling::CopyPtr)
-                            && is_ptr_to_param(tys, sig.inputs[1], 0))
+                            && sig.inputs.get(1).is_some_and(|&ty| is_ptr_to_param(tys, ty, 0)))
                             || (super::witness_spellings::classify_witness_callee(callee_tok)
                                 == Some(super::witness_spellings::WitnessCalleeSpelling::WriteBytes)
-                                && matches!(tys.node(sig.inputs[1]), Ok(PNode::Uint(UintTy::U8)))))
+                                && sig.inputs.get(1).is_some_and(|&ty| matches!(tys.node(ty), Ok(PNode::Uint(UintTy::U8))))))
                         && tokens_are(args, &[p0, ",", p1, ",", p2])
                     {
                         return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
@@ -3808,7 +3822,7 @@ fn is_zero_arg_intrinsic_of_param(
     let Some(ident) = path_last_ident(prefix) else {
         return false;
     };
-    let path = if prefix.first().map(|t| t.0) == Some(":") { &prefix[2..] } else { prefix };
+    let path = if let [(":", _), (":", _), rest @ ..] = prefix { rest } else { prefix };
     allowed_names.contains(&ident)
         && (tokens_are(path, &["core", ":", ":", "mem", ":", ":", ident])
             || tokens_are(path, &["core", ":", ":", "intrinsics", ":", ":", ident])
@@ -3849,7 +3863,7 @@ fn analyze_witness_free_pure_layout<'a>(
         return Ok(None);
     }
 
-    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
+    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count.min(4096)) }, alloc);
     for i in 0..param_count {
         with alloc = alloc { usage.push(if i < parent_count { ParamUse::UNANALYZED_CALLEE } else { ParamUse::NONE }) }
     }
@@ -3869,15 +3883,15 @@ fn analyze_witness_free_pure_layout<'a>(
             names.entry(token).or_insert(LayoutName { input: None, first_use: None });
         }
         next_use.resize(inner.len(), None);
-        for (idx, &(token, _)) in inner.iter().enumerate().rev() {
+        for (idx, (link, &(token, _))) in next_use.iter_mut().zip(inner.iter()).enumerate().rev() {
             if let Some(entry) = names.get_mut(&token) {
-                next_use[idx] = entry.first_use.replace(idx);
+                *link = entry.first_use.replace(idx);
             }
         }
     }
     let names = &names.get().0;
     let where_toks = witness_where(header_after_params);
-    for (slot, param) in usage[parent_count..].iter_mut().zip(own_params.iter()) {
+    for (slot, param) in usage.iter_mut().skip(parent_count).zip(own_params.iter()) {
         let Some(name) = param.name else {
             *slot |= ParamUse::CONST_PARAM;
             continue;
@@ -3892,7 +3906,7 @@ fn analyze_witness_free_pure_layout<'a>(
     // Walk signature inputs and output to see how each own param appears (direct `Param(p)`,
     // `*const/*mut Param(p)`, or tuple of direct `Param(p)`s). Any other appearance stays Concrete.
     let tys = sig.types;
-    let mut input_param = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let mut input_param = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len().min(4096)) }, scratch);
     let mut mark_layout = |ty: PTy, node: PNode, allow_ptr: bool| -> Result<Option<(usize, bool)>, PolyError> {
         let raw = allow_ptr && matches!(node, PNode::Ptr(..));
         let target = if let (true, PNode::Ptr(_, inner)) = (allow_ptr, node) {
@@ -3929,14 +3943,15 @@ fn analyze_witness_free_pure_layout<'a>(
     // Inputs already identify their owning generic. Visit only that input's occurrences.
     for (k, &ip) in input_param.iter().enumerate() {
         let Some((p, is_raw_ptr)) = ip else { continue };
-        if usage[p].level() != CanonLevel::LayoutOnly {
+        let Some(slot) = usage.get_mut(p) else { return Ok(None) };
+        if slot.level() != CanonLevel::LayoutOnly {
             continue;
         }
         let pname = match param_pats.get(k).copied() {
             Some(WitnessParamPat::Wildcard) => continue,
             Some(WitnessParamPat::Ident(n)) => n,
             Some(WitnessParamPat::Complex) | None => {
-                usage[p] |= ParamUse::UNANALYZED_CALLEE;
+                *slot |= ParamUse::UNANALYZED_CALLEE;
                 continue;
             }
         };
@@ -3945,7 +3960,8 @@ fn analyze_witness_free_pure_layout<'a>(
         let mut saw_any = false;
         let mut at = names.get(&pname).and_then(|entry| entry.first_use);
         while let Some(idx) = at {
-            at = next_use[idx];
+            let Some(&next) = next_use.as_slice().get(idx) else { return Ok(None) };
+            at = next;
             let prev1 = idx.checked_sub(1).and_then(|j| inner.get(j)).map(|(t, _)| *t);
             let prev2 = idx.checked_sub(2).and_then(|j| inner.get(j)).map(|(t, _)| *t);
             if prev1 == Some(".") || (prev2 == Some(":") && prev1 == Some(":")) {
@@ -3968,9 +3984,9 @@ fn analyze_witness_free_pure_layout<'a>(
                 if sig.inputs.len() == 2
                     && k == 1
                     && is_unit_pty(tys, sig.output)
-                    && is_ptr_to_param(tys, sig.inputs[0], p_u32)
+                    && sig.inputs.first().is_some_and(|&ty| is_ptr_to_param(tys, ty, p_u32))
                 {
-                    if let WitnessParamPat::Ident(dst_name) = param_pats[0] {
+                    if let Some(&WitnessParamPat::Ident(dst_name)) = param_pats.first() {
                         if tokens_are(inner, &["*", dst_name, "=", pname]) {
                             continue;
                         }
@@ -3989,9 +4005,9 @@ fn analyze_witness_free_pure_layout<'a>(
                 if sig.inputs.len() == 2
                     && k == 0
                     && is_unit_pty(tys, sig.output)
-                    && is_param_pty(tys, sig.inputs[1], p_u32)
+                    && sig.inputs.get(1).is_some_and(|&ty| is_param_pty(tys, ty, p_u32))
                 {
-                    if let WitnessParamPat::Ident(src_name) = param_pats[1] {
+                    if let Some(&WitnessParamPat::Ident(src_name)) = param_pats.get(1) {
                         if tokens_are(inner, &["*", pname, "=", src_name]) {
                             continue;
                         }
@@ -4002,7 +4018,7 @@ fn analyze_witness_free_pure_layout<'a>(
             break;
         }
         if !ok || (!saw_any && is_raw_ptr) {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -4061,7 +4077,7 @@ fn parse_impl_header_params<'t>(
         }
         match t {
             "<" if paren == 0 && bracket == 0 => angle += 1,
-            ">" if paren == 0 && bracket == 0 && (i == 0 || !matches!(slice[i - 1].0, "-" | "=")) => {
+            ">" if paren == 0 && bracket == 0 && !matches!(i.checked_sub(1).and_then(|j| slice.get(j)), Some(("-" | "=", _))) => {
                 angle = angle.saturating_sub(1);
             }
             "(" => paren += 1,
@@ -4077,37 +4093,14 @@ fn parse_impl_header_params<'t>(
 
 /// Matches `self as *(const|mut) ([T] | _) as *(const|mut) (T | _)` for `[T]::as_ptr(_mut)`.
 fn is_slice_self_as_ptr(inner: &[(&str, parser::SyntaxKind)], t_name: &str) -> bool {
-    // Form A: `self as *const [T] as *const T` (11 tokens) or `as *mut`
-    if inner.len() == 11
-        && inner[0].0 == "self"
-        && inner[1].0 == "as"
-        && inner[2].0 == "*"
-        && matches!(inner[3].0, "const" | "mut")
-        && inner[4].0 == "["
-        && (inner[5].0 == t_name || inner[5].0 == "_")
-        && inner[6].0 == "]"
-        && inner[7].0 == "as"
-        && inner[8].0 == "*"
-        && matches!(inner[9].0, "const" | "mut")
-        && (inner[10].0 == t_name || inner[10].0 == "_")
-    {
-        return true;
-    }
-    // Form B: `self as *const _ as *const T` (9 tokens)
-    if inner.len() == 9
-        && inner[0].0 == "self"
-        && inner[1].0 == "as"
-        && inner[2].0 == "*"
-        && matches!(inner[3].0, "const" | "mut")
-        && inner[4].0 == "_"
-        && inner[5].0 == "as"
-        && inner[6].0 == "*"
-        && matches!(inner[7].0, "const" | "mut")
-        && (inner[8].0 == t_name || inner[8].0 == "_")
-    {
-        return true;
-    }
-    false
+    let [("self", _), ("as", _), ("*", _), ("const" | "mut", _), slice @ ..,
+        ("as", _), ("*", _), ("const" | "mut", _), (elem, _)] = inner else {
+        return false;
+    };
+    (*elem == t_name || *elem == "_")
+        && (tokens_are(slice, &["_"])
+            || tokens_are(slice, &["[", t_name, "]"])
+            || tokens_are(slice, &["[", "_", "]"]))
 }
 
 enum BodyFormMatch {
@@ -4160,8 +4153,8 @@ fn analyze_witness_free_impl_and_adts<'a>(
 
     // 2. Collect generic parameter names `0..param_count` and validate header bounds.
     let fn_where = witness_where(header_after_params);
-    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
-    let mut param_names = Covariant::new(with alloc = scratch { CapVec::with_capacity(param_count) }, scratch);
+    let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count.min(4096)) }, alloc);
+    let mut param_names = Covariant::new(with alloc = scratch { CapVec::with_capacity(param_count.min(4096)) }, scratch);
     let mut by_name = Covariant::new(blaze_hash::cap::Map::new(), scratch);
     for p in 0..param_count {
         let (param, span, toks, impl_where) = if p < parent_count {
@@ -4187,7 +4180,8 @@ fn analyze_witness_free_impl_and_adts<'a>(
         };
         // Each duplicate marks both itself and the preceding occurrence.
         if let Some(prev) = (with alloc = scratch { by_name.insert(name, p) }) {
-            usage[prev] |= ParamUse::UNANALYZED_CALLEE;
+            let Some(slot) = usage.get_mut(prev) else { return Ok(None) };
+            *slot |= ParamUse::UNANALYZED_CALLEE;
             flag |= ParamUse::UNANALYZED_CALLEE;
         }
         with alloc = alloc { usage.push(flag) }
@@ -4195,7 +4189,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
 
     // 3. ADT-aware signature walk over `sig.inputs` (`check_drop = true`) and `sig.output` (`false`).
     let mut walk = WitnessWalk::new(Some(facts), None, scratch, alloc);
-    let mut input_adts = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let mut input_adts = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len().min(4096)) }, scratch);
     for (k, &in_ty) in sig.inputs.iter().enumerate() {
         let node = sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))?;
         let (target, mutable) = if let PNode::Ref(mutbl, inner) = node {
@@ -4261,13 +4255,14 @@ fn analyze_witness_free_impl_and_adts<'a>(
     // Duplicate names and unnamed parameters are already concrete. Look up each token once.
     for (j, &(tok, _)) in inner.iter().enumerate() {
         let Some(&p) = by_name.get().0.get(&tok) else { continue };
-        let level = usage[p].level();
+        let Some(slot) = usage.get_mut(p) else { return Ok(None) };
+        let level = slot.level();
         if level == CanonLevel::Concrete {
             continue;
         }
         let ok = match form {
             BodyFormMatch::TransmutePtr(tp) if tp == p => {
-                j >= 2 && inner[j - 2].0 == "*" && matches!(inner[j - 1].0, "mut" | "const")
+                matches!(inner.get(..j), Some([.., ("*", _), ("mut" | "const", _)]))
                     && inner.get(j + 1).map(|(t, _)| *t) == Some(">")
             }
             BodyFormMatch::VecLenAssume { param_idx } if param_idx == p => {
@@ -4278,7 +4273,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
             }
         };
         if !ok {
-            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -4292,8 +4287,9 @@ fn analyze_witness_free_impl_and_adts<'a>(
 fn thin_param(tys: PTys<'_>, node: PNode, count: usize) -> Result<Option<(usize, bool)>, PolyError> {
     if let PNode::Ref(_, inner) | PNode::Ptr(_, inner) = node {
         if let PNode::Param(p) = tys.node(inner).map_err(|_| PolyError::Ty(inner))? {
-            if (p as usize) < count {
-                return Ok(Some((p as usize, matches!(node, PNode::Ptr(..)))));
+            let index = blaze_own::blaze_int::idx(p);
+            if index < count {
+                return Ok(Some((index, matches!(node, PNode::Ptr(..)))));
             }
         }
     }
@@ -4413,7 +4409,7 @@ impl<'f, 's, 'a> WitnessWalk<'f, 's, 'a> {
                             WalkCtx::Concrete
                         }
                     } else if input && ctx == WalkCtx::ByValue && self.phantom_data == Some(k)
-                        && args.len() == 1 && matches!(tys.node(args[0]), Ok(PNode::Param(_)))
+                        && matches!(args, &[arg] if matches!(tys.node(arg), Ok(PNode::Param(_))))
                     {
                         WalkCtx::Phantom
                     } else {
@@ -4586,7 +4582,7 @@ fn match_nonnull_transmute_as_ptr(
     let p_idx = blaze_own::blaze_int::idx(out_p);
     let t_name = (*param_names.get(p_idx)?)?;
     // Input must be an `OpaquePtr` ADT (like `NonNull<T>`).
-    let PNode::Adt(adt_k, args_l) = sig.types.node(sig.inputs[0]).ok()? else {
+    let PNode::Adt(adt_k, args_l) = sig.types.node(*sig.inputs.first()?).ok()? else {
         return None;
     };
     let is_opaque_adt = facts.non_null() == Some(adt_k)
@@ -4607,42 +4603,28 @@ fn match_nonnull_transmute_as_ptr(
     if !is_opaque_adt {
         return None;
     }
-    let WitnessParamPat::Ident(p0) = param_pats[0] else {
+    let &WitnessParamPat::Ident(p0) = param_pats.first()? else {
         return None;
     };
     // Check trailing `(p0)`.
-    if inner.len() < 4
-        || inner[inner.len() - 3].0 != "("
-        || inner[inner.len() - 2].0 != p0
-        || inner[inner.len() - 1].0 != ")"
-    {
+    let [callee @ .., ("(", _), (arg, _), (")", _)] = inner else {
+        return None;
+    };
+    if *arg != p0 || !facts.verified_std_call(inner) {
         return None;
     }
-    if !facts.verified_std_call(inner) {
-        return None;
-    }
-    let callee = &inner[..inner.len() - 3];
     // Either `<path>::transmute` or `<path>::transmute::<Self, *(mut|const) T>`.
     if let Some(turbo) = callee.iter().position(|(t, _)| *t == "<") {
-        if turbo < 3 || callee[turbo - 1].0 != ":" || callee[turbo - 2].0 != ":" {
+        let [path @ .., (":", _), (":", _)] = callee.get(..turbo)? else {
+            return None;
+        };
+        if path_last_ident(path) != Some("transmute") {
             return None;
         }
-        if path_last_ident(&callee[..turbo - 2]) != Some("transmute") {
+        let [("<", _), ("Self", _), (",", _), ("*", _), ("mut" | "const", _), (ty, _), (">", _)] = callee.get(turbo..)? else {
             return None;
-        }
-        let gen_args = &callee[turbo..];
-        if gen_args.len() == 7
-            && gen_args[0].0 == "<"
-            && gen_args[1].0 == "Self"
-            && gen_args[2].0 == ","
-            && gen_args[3].0 == "*"
-            && matches!(gen_args[4].0, "mut" | "const")
-            && gen_args[5].0 == t_name
-            && gen_args[6].0 == ">"
-        {
-            return Some(p_idx);
-        }
-        None
+        };
+        (*ty == t_name).then_some(p_idx)
     } else if path_last_ident(callee) == Some("transmute") {
         Some(p_idx)
     } else {
@@ -4662,43 +4644,29 @@ fn match_vec_len_assume_body(
     if sig.inputs.len() != 1 || !is_usize_pty(sig.types, sig.output) {
         return None;
     }
-    let WitnessParamPat::Ident(p0) = param_pats[0] else {
+    let &WitnessParamPat::Ident(p0) = param_pats.first()? else {
         return None;
     };
     // `let id = p0 . field ;`
-    if inner.len() < 12
-        || inner[0].0 != "let"
-        || inner[1].1 != parser::SyntaxKind::IDENT
-        || inner[2].0 != "="
-        || inner[3].0 != p0
-        || inner[4].0 != "."
-        || !is_field_step(inner[5])
-        || inner[6].0 != ";"
-    {
+    let [("let", _), (var_id, parser::SyntaxKind::IDENT), ("=", _), (base, _), (".", _), field,
+        (";", _), mid @ .., (tail, _)] = inner else {
         return None;
-    }
-    let var_id = inner[1].0;
-    if inner.last().map(|(t, _)| *t) != Some(var_id) {
+    };
+    if inner.len() < 12 || *base != p0 || !is_field_step(*field) || tail != var_id {
         return None;
     }
     // Middle statement: `unsafe { <path>::assume(var_id <= T::MAX_SLICE_LEN) } ;`
-    let mid = inner.get(7..inner.len() - 1)?;
     let mid = strip_unsafe_and_semi(mid);
     let ("assume", args) = match_verified_std_call(facts, mid)? else {
         return None;
     };
-    if args.len() == 7
-        && args[0].0 == var_id
-        && args[1].0 == "<"
-        && args[2].0 == "="
-        && args[4].0 == ":"
-        && args[5].0 == ":"
-        && args[6].0 == "MAX_SLICE_LEN"
-    {
-        let t_tok = args[3].0;
-        return param_names.iter().position(|pn| *pn == Some(t_tok));
+    let [(id, _), ("<", _), ("=", _), (t_tok, _), (":", _), (":", _), ("MAX_SLICE_LEN", _)] = args else {
+        return None;
+    };
+    if id != var_id {
+        return None;
     }
-    None
+    param_names.iter().position(|pn| *pn == Some(*t_tok))
 }
 
 /// Matches pure struct/tuple constructors: `Self(a, PhantomData)` or `ManuallyDrop { value }`.
@@ -4714,7 +4682,7 @@ fn is_pure_ctor_expr(
     let (open_ch, close_ch) = match last {
         Some(")") => ("(", ")"),
         Some("}") => ("{", "}"),
-        _ => return false,
+        Some(_) | None => return false,
     };
     let Some(open_idx) = inner.iter().position(|(t, _)| *t == open_ch) else {
         return false;
@@ -4723,8 +4691,8 @@ fn is_pure_ctor_expr(
         return false;
     }
     // Constructor head must be `Self` or a plain path (no turbofish).
-    let head = &inner[..open_idx];
-    let head_ok = (head.len() == 1 && head[0].0 == "Self")
+    let Some(head) = inner.get(..open_idx) else { return false };
+    let head_ok = tokens_are(head, &["Self"])
         || path_last_ident(head).is_some_and(|id| {
             id.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
         });
@@ -4735,18 +4703,13 @@ fn is_pure_ctor_expr(
         return false;
     };
     let is_ctor_atom = |expr: &[(&str, parser::SyntaxKind)]| -> bool {
-        if expr.is_empty() {
-            return false;
-        }
-        // Parameter ident (`value`, `raw`, `ptr`)
-        if expr.len() == 1 && find_param_index(expr[0].0, param_pats).is_some() {
-            return true;
-        }
-        // Literal (`0`, `true`, `false`)
-        if expr.len() == 1
-            && (expr[0].1 == parser::SyntaxKind::INT_NUMBER || matches!(expr[0].0, "true" | "false"))
-        {
-            return true;
+        if let &[(name, kind)] = expr {
+            if find_param_index(name, param_pats).is_some()
+                || kind == parser::SyntaxKind::INT_NUMBER
+                || matches!(name, "true" | "false")
+            {
+                return true;
+            }
         }
         // `PhantomData` / `core::marker::PhantomData`
         if path_last_ident(expr) == Some("PhantomData") {
@@ -4757,50 +4720,29 @@ fn is_pure_ctor_expr(
             return true;
         }
         // `<param> as *(const|mut) (T | _)`
-        if expr.len() == 5
-            && find_param_index(expr[0].0, param_pats).is_some()
-            && expr[1].0 == "as"
-            && expr[2].0 == "*"
-            && matches!(expr[3].0, "const" | "mut")
-            && (expr[4].0 == "_" || param_names.iter().any(|pn| *pn == Some(expr[4].0)))
-        {
-            return true;
-        }
-        false
+        matches!(expr, [(p, _), ("as", _), ("*", _), ("const" | "mut", _), (ty, _)]
+            if find_param_index(p, param_pats).is_some()
+                && (*ty == "_" || param_names.iter().any(|pn| *pn == Some(*ty))))
     };
 
     // Split top-level comma-separated items inside `(...)` or `{...}`.
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= body_inside.len() {
-        let at_end = i == body_inside.len();
-        let is_comma = !at_end && body_inside[i].0 == ",";
-        if at_end || is_comma {
-            let item = &body_inside[start..i];
-            if !item.is_empty() {
-                if open_ch == "{" {
-                    // Shorthand `field` (must be param ident) or `field: expr`.
-                    if item.len() == 1 {
-                        if find_param_index(item[0].0, param_pats).is_none() {
-                            return false;
-                        }
-                    } else if item.len() >= 3
-                        && item[0].1 == parser::SyntaxKind::IDENT
-                        && item[1].0 == ":"
-                    {
-                        if !is_ctor_atom(&item[2..]) {
-                            return false;
-                        }
-                    } else {
-                        return false;
-                    }
-                } else if !is_ctor_atom(item) {
+    for item in body_inside.split(|(t, _)| *t == ",").filter(|item| !item.is_empty()) {
+        if open_ch == "{" {
+            // Shorthand `field` (must be param ident) or `field: expr`.
+            if let [(field, _)] = item {
+                if find_param_index(field, param_pats).is_none() {
                     return false;
                 }
+            } else if let [(_, parser::SyntaxKind::IDENT), (":", _), expr @ ..] = item {
+                if expr.is_empty() || !is_ctor_atom(expr) {
+                    return false;
+                }
+            } else {
+                return false;
             }
-            start = i + 1;
+        } else if !is_ctor_atom(item) {
+            return false;
         }
-        i += 1;
     }
     true
 }
@@ -4819,29 +4761,20 @@ fn is_whitelisted_matches_macro(
     } else {
         inner
     };
-    if slice.len() < 6
-        || slice[0].0 != "matches"
-        || slice[1].0 != "!"
-        || slice[2].0 != "("
-        || slice.last().map(|(t, _)| *t) != Some(")")
-        || skip_balanced_delim(slice, 2, "(", ")") != Some(slice.len() - 1)
-    {
+    let [("matches", _), ("!", _), ("(", _), args @ .., (")", _)] = slice else {
+        return false;
+    };
+    if slice.len() < 6 || skip_balanced_delim(slice, 2, "(", ")") != Some(slice.len() - 1) {
         return false;
     }
-    let Some(args) = slice.get(3..slice.len() - 1) else {
+    let mut parts = args.splitn(2, |(t, _)| *t == ",");
+    let (Some(scrut), Some(pat)) = (parts.next(), parts.next()) else {
         return false;
     };
-    let Some(comma) = args.iter().position(|(t, _)| *t == ",") else {
+    let ([(p, _)] | [("*", _), (p, _)]) = scrut else {
         return false;
     };
-    let scrut = &args[..comma];
-    let pat = &args[comma + 1..];
-    let scrut_ok = match scrut {
-        [(p, _)] => find_param_index(p, param_pats).is_some(),
-        [("*", _), (p, _)] => find_param_index(p, param_pats).is_some(),
-        _ => false,
-    };
-    if !scrut_ok {
+    if find_param_index(p, param_pats).is_none() {
         return false;
     }
     let mut bound: [&str; 4] = [""; 4];
@@ -4859,16 +4792,19 @@ fn parse_simple_enum_pat<'t>(
     if pat.is_empty() {
         return false;
     }
-    if pat.len() == 1 && pat[0].0 == "_" {
+    if tokens_are(pat, &["_"]) {
         return true;
     }
     // Split optional payload `(...)` or `{ .. }` from variant path.
     let (head, payload) = if let Some(open) = pat.iter().position(|(t, _)| matches!(*t, "(" | "{")) {
-        let close_ch = if pat[open].0 == "(" { ")" } else { "}" };
-        if skip_balanced_delim(pat, open, pat[open].0, close_ch) != Some(pat.len() - 1) {
+        let Some(&(delim, _)) = pat.get(open) else { return false };
+        let close_ch = if delim == "(" { ")" } else { "}" };
+        if skip_balanced_delim(pat, open, delim, close_ch) != Some(pat.len() - 1) {
             return false;
         }
-        (&pat[..open], Some((pat[open].0, &pat[open + 1..pat.len() - 1])))
+        let Some(head) = pat.get(..open) else { return false };
+        let Some(inside) = pat.get(open + 1..pat.len() - 1) else { return false };
+        (head, Some((delim, inside)))
     } else {
         (pat, None)
     };
@@ -4882,33 +4818,20 @@ fn parse_simple_enum_pat<'t>(
         return true;
     };
     if delim == "{" {
-        return inside.len() == 2 && inside[0].0 == "." && inside[1].0 == ".";
+        return tokens_are(inside, &[".", "."]);
     }
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= inside.len() {
-        let at_end = i == inside.len();
-        let is_comma = !at_end && inside[i].0 == ",";
-        if at_end || is_comma {
-            let elem = &inside[start..i];
-            if !elem.is_empty() {
-                match elem {
-                    [("_", _)] | [(".", _), (".", _)] => {}
-                    [(id, parser::SyntaxKind::IDENT)]
-                    | [("ref", _), (id, parser::SyntaxKind::IDENT)]
-                    | [("ref", _), ("mut", _), (id, parser::SyntaxKind::IDENT)] => {
-                        if *bound_len >= bound.len() {
-                            return false;
-                        }
-                        bound[*bound_len] = id;
-                        *bound_len += 1;
-                    }
-                    _ => return false,
-                }
-            }
-            start = i + 1;
+    for elem in inside.split(|(t, _)| *t == ",") {
+        if matches!(elem, [] | [("_", _)] | [(".", _), (".", _)]) {
+            continue;
         }
-        i += 1;
+        let ([(id, parser::SyntaxKind::IDENT)]
+            | [("ref", _), (id, parser::SyntaxKind::IDENT)]
+            | [("ref", _), ("mut", _), (id, parser::SyntaxKind::IDENT)]) = elem else {
+            return false;
+        };
+        let Some(slot) = bound.get_mut(*bound_len) else { return false };
+        *slot = *id;
+        *bound_len += 1;
     }
     true
 }
@@ -4918,7 +4841,7 @@ fn is_pure_enum_match_expr(
     inner: &[(&str, parser::SyntaxKind)],
     param_pats: &[WitnessParamPat<'_>],
 ) -> bool {
-    if inner.len() < 6 || inner[0].0 != "match" || inner.last().map(|(t, _)| *t) != Some("}") {
+    if inner.len() < 6 || inner.first().map(|t| t.0) != Some("match") || inner.last().map(|(t, _)| *t) != Some("}") {
         return false;
     }
     let (brace_idx, scrut_ok) = if inner.get(1).map(|(t, _)| *t) == Some("*")
@@ -4949,8 +4872,8 @@ fn is_pure_enum_match_expr(
         let mut arrow = None;
         let mut depth = 0usize;
         let mut k = pos;
-        while k < arms_toks.len() {
-            match arms_toks[k].0 {
+        while let Some(&(token, _)) = arms_toks.get(k) {
+            match token {
                 "(" | "{" | "[" => depth += 1,
                 ")" | "}" | "]" => depth = depth.saturating_sub(1),
                 "=" if depth == 0 && arms_toks.get(k + 1).map(|(t, _)| *t) == Some(">") => {
@@ -4965,7 +4888,7 @@ fn is_pure_enum_match_expr(
         let Some(arrow_idx) = arrow else {
             return false;
         };
-        let pat = &arms_toks[pos..arrow_idx];
+        let Some(pat) = arms_toks.get(pos..arrow_idx) else { return false };
         let mut bound: [&str; 4] = [""; 4];
         let mut bound_len = 0usize;
         if !parse_simple_enum_pat(pat, &mut bound, &mut bound_len) {
@@ -4975,8 +4898,8 @@ fn is_pure_enum_match_expr(
         let rhs_start = arrow_idx + 2;
         let mut rhs_end = rhs_start;
         depth = 0;
-        while rhs_end < arms_toks.len() {
-            match arms_toks[rhs_end].0 {
+        while let Some(&(token, _)) = arms_toks.get(rhs_end) {
+            match token {
                 "(" | "{" | "[" => depth += 1,
                 ")" | "}" | "]" => depth = depth.saturating_sub(1),
                 "," if depth == 0 => break,
@@ -4984,12 +4907,13 @@ fn is_pure_enum_match_expr(
             }
             rhs_end += 1;
         }
-        let rhs = &arms_toks[rhs_start..rhs_end];
-        if !is_pure_match_arm_rhs(rhs, &bound[..bound_len], param_pats) {
+        let Some(rhs) = arms_toks.get(rhs_start..rhs_end) else { return false };
+        let Some(bindings) = bound.get(..bound_len) else { return false };
+        if !is_pure_match_arm_rhs(rhs, bindings, param_pats) {
             return false;
         }
         arm_count += 1;
-        pos = if rhs_end < arms_toks.len() && arms_toks[rhs_end].0 == "," {
+        pos = if arms_toks.get(rhs_end).is_some_and(|t| t.0 == ",") {
             rhs_end + 1
         } else {
             rhs_end
@@ -5010,8 +4934,7 @@ fn is_pure_match_arm_rhs(
         bound.contains(&tok) || find_param_index(tok, param_pats).is_some()
     };
     // Bool / int literal or bound/param identifier.
-    if rhs.len() == 1 {
-        let (t, kind) = rhs[0];
+    if let &[(t, kind)] = rhs {
         if matches!(t, "true" | "false")
             || kind == parser::SyntaxKind::INT_NUMBER
             || is_val_ident(t)
@@ -5027,7 +4950,7 @@ fn is_pure_match_arm_rhs(
     if let Some(open) = rhs.iter().position(|(t, _)| *t == "(") {
         if open > 0
             && skip_balanced_delim(rhs, open, "(", ")") == Some(rhs.len() - 1)
-            && path_last_ident(&rhs[..open]).is_some_and(|id| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
+            && rhs.get(..open).and_then(path_last_ident).is_some_and(|id| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
         {
             if let Some([(arg_tok, _)]) = rhs.get(open + 1..rhs.len() - 1) {
                 if is_val_ident(arg_tok) {
@@ -5058,8 +4981,7 @@ fn is_pure_primitive_field_cmp(
         return false;
     };
     if inner.get(1).map(|(t, _)| *t) != Some(".")
-        || !inner.get(2).copied().is_some_and(is_field_step)
-        || !facts.adt_field_is_primitive(adt_k, inner[2].0)
+        || !inner.get(2).copied().is_some_and(|field| is_field_step(field) && facts.adt_field_is_primitive(adt_k, field.0))
     {
         return false;
     }
@@ -5067,7 +4989,7 @@ fn is_pure_primitive_field_cmp(
     let op_and_lit = match inner.get(3..) {
         Some([("<" | ">", _), (_, parser::SyntaxKind::INT_NUMBER)]) => true,
         Some([("=" | "!" | "<" | ">", _), ("=", _), (_, parser::SyntaxKind::INT_NUMBER)]) => true,
-        _ => false,
+        Some(_) | None => false,
     };
     op_and_lit
 }
@@ -5079,18 +5001,18 @@ fn match_pure_field_setter(
     input_adts: &[Option<(ItemKey, bool, bool)>],
     sig: &blaze_typeck::FnSig<'_>,
 ) -> Option<usize> {
-    if !is_unit_pty(sig.types, sig.output) || inner.len() != 5 {
+    let [(dst, _), (".", _), field, ("=", _), (val, _)] = inner else {
+        return None;
+    };
+    if !is_unit_pty(sig.types, sig.output) || !is_field_step(*field) {
         return None;
     }
-    let dst_k = find_param_index(inner[0].0, param_pats)?;
+    let dst_k = find_param_index(dst, param_pats)?;
     let (_, is_mut_ref, has_drop) = input_adts.get(dst_k).copied().flatten()?;
     if !is_mut_ref || has_drop {
         return None;
     }
-    if inner[1].0 != "." || !is_field_step(inner[2]) || inner[3].0 != "=" {
-        return None;
-    }
-    find_param_index(inner[4].0, param_pats)
+    find_param_index(val, param_pats)
 }
 
 /// Matches trivial direct move / copy / discard / empty bodies on ADT/impl params.
@@ -5103,37 +5025,18 @@ fn is_pure_direct_move_or_empty(
         return is_unit_pty(sig.types, sig.output);
     }
     // `let _ = <param>`
-    if inner.len() == 4
-        && inner[0].0 == "let"
-        && inner[1].0 == "_"
-        && inner[2].0 == "="
-        && find_param_index(inner[3].0, param_pats).is_some()
-        && is_unit_pty(sig.types, sig.output)
-    {
-        return true;
+    if let [("let", _), ("_", _), ("=", _), (p, _)] = inner {
+        return find_param_index(p, param_pats).is_some() && is_unit_pty(sig.types, sig.output);
     }
     // `<param>` or `return <param>`
-    if inner.len() == 1 {
-        if let Some(k) = find_param_index(inner[0].0, param_pats) {
-            if sig.inputs.get(k) == Some(&sig.output) {
-                return true;
-            }
-        }
-    }
-    if inner.len() == 2
-        && inner[0].0 == "return"
-    {
-        if let Some(k) = find_param_index(inner[1].0, param_pats) {
-            if sig.inputs.get(k) == Some(&sig.output) {
-                return true;
-            }
+    if let [(p, _)] | [("return", _), (p, _)] = inner {
+        if let Some(k) = find_param_index(p, param_pats) {
+            return sig.inputs.get(k) == Some(&sig.output);
         }
     }
     // `*<param>` (e.g. `fn get_copy(&self) -> Self { *self }`)
-    if inner.len() == 2
-        && inner[0].0 == "*"
-    {
-        if let Some(k) = find_param_index(inner[1].0, param_pats) {
+    if let [("*", _), (p, _)] = inner {
+        if let Some(k) = find_param_index(p, param_pats) {
             if let Some(&in_ty) = sig.inputs.get(k) {
                 if matches!(sig.types.node(in_ty), Ok(PNode::Ref(_, target) | PNode::Ptr(_, target)) if target == sig.output) {
                     return true;
@@ -5160,7 +5063,7 @@ fn is_direct_tuple_return(
     let Ok(out_elems) = sig.types.list(out_list) else {
         return false;
     };
-    if out_elems.is_empty() || inner.len() < 3 || inner[0].0 != "(" || inner.last().map(|(t, _)| *t) != Some(")") {
+    if out_elems.is_empty() || inner.len() < 3 || inner.first().map(|(t, _)| *t) != Some("(") || inner.last().map(|(t, _)| *t) != Some(")") {
         return false;
     }
     let Some(inside) = inner.get(1..inner.len() - 1) else {
@@ -5255,8 +5158,8 @@ fn find_matching_open_brace(toks: &[(&str, parser::SyntaxKind)], close_idx: usiz
         return None;
     }
     let mut depth: usize = 0;
-    for i in (0..=close_idx).rev() {
-        match toks[i].0 {
+    for (i, &(tok, _)) in toks.get(..=close_idx)?.iter().enumerate().rev() {
+        match tok {
             "}" => depth += 1,
             "{" => {
                 depth = depth.checked_sub(1)?;
@@ -5283,14 +5186,14 @@ fn is_trivial_inline_bounds(suffix: &[(&str, parser::SyntaxKind)]) -> bool {
     if suffix.is_empty() {
         return true;
     }
-    if suffix[0].0 != ":" {
+    if suffix.first().map(|t| t.0) != Some(":") {
         return false;
     }
     let mut i = 1usize;
     let mut saw_bound = false;
     while i < suffix.len() {
         if saw_bound {
-            if suffix[i].0 != "+" {
+            if suffix.get(i).map(|t| t.0) != Some("+") {
                 return false;
             }
             i += 1;
@@ -5298,10 +5201,11 @@ fn is_trivial_inline_bounds(suffix: &[(&str, parser::SyntaxKind)]) -> bool {
                 return true;
             }
         }
-        if suffix[i].1 == SyntaxKind::LIFETIME_IDENT {
+        let Some(&(tok, kind)) = suffix.get(i) else { return false };
+        if kind == SyntaxKind::LIFETIME_IDENT {
             i += 1;
             saw_bound = true;
-        } else if suffix[i].0 == "?" && suffix.get(i + 1).map(|(t, _)| *t) == Some("Sized") {
+        } else if tok == "?" && suffix.get(i + 1).map(|(t, _)| *t) == Some("Sized") {
             i += 2;
             saw_bound = true;
         } else {
@@ -5356,18 +5260,18 @@ fn parse_own_generic_names<'t>(
     let mut at_param_start = true;
     let mut open_last_param: Option<usize> = None;
     let mut i = open_angle + 1;
-    while i < toks.len() {
-        let (t, kind) = toks[i];
+    while let Some(&(t, kind)) = toks.get(i) {
+        let follows_operator = matches!(toks.get(i - 1)?.0, "-" | "=");
         if angle_depth == 1 && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
-            if t == ">" && !matches!(toks[i - 1].0, "-" | "=") {
+            if t == ">" && !follows_operator {
                 if let Some(idx) = open_last_param.take() {
-                    out[idx].suffix_end = i;
+                    out.get_mut(idx)?.suffix_end = i;
                 }
                 return Some(i);
             }
             if t == "," {
                 if let Some(idx) = open_last_param.take() {
-                    out[idx].suffix_end = i;
+                    out.get_mut(idx)?.suffix_end = i;
                 }
                 at_param_start = true;
                 i += 1;
@@ -5407,12 +5311,12 @@ fn parse_own_generic_names<'t>(
             "}" => brace_depth = brace_depth.checked_sub(1)?,
             "<" if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => angle_depth += 1,
             ">" if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0
-                && !matches!(toks[i - 1].0, "-" | "=") =>
+                && !follows_operator =>
             {
                 angle_depth = angle_depth.checked_sub(1)?;
                 if angle_depth == 0 {
                     if let Some(idx) = open_last_param.take() {
-                        out[idx].suffix_end = i;
+                        out.get_mut(idx)?.suffix_end = i;
                     }
                     return Some(i);
                 }
@@ -5448,9 +5352,9 @@ fn extract_param_patterns<'t>(
             && bracket == 0
             && brace == 0
             && angle == 0
-            && params[i].0 == ",";
+            && params.get(i).map(|t| t.0) == Some(",");
         if at_end || is_comma {
-            let slice = &params[start..i];
+            let Some(slice) = params.get(start..i) else { return false };
             if !slice.is_empty() {
                 out.push(classify_param_slice(slice));
             }
@@ -5458,7 +5362,7 @@ fn extract_param_patterns<'t>(
             i += 1;
             continue;
         }
-        let t = params[i].0;
+        let Some(&(t, _)) = params.get(i) else { return false };
         match t {
             "(" => paren += 1,
             ")" => {
@@ -5476,7 +5380,7 @@ fn extract_param_patterns<'t>(
                 brace = next;
             }
             "<" if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
-            ">" if paren == 0 && bracket == 0 && brace == 0 && (i == 0 || !matches!(params[i - 1].0, "-" | "=")) => {
+            ">" if paren == 0 && bracket == 0 && brace == 0 && (i == 0 || !matches!(params.get(i - 1).map(|t| t.0), Some("-" | "="))) => {
                 angle = angle.saturating_sub(1);
             }
             _ => {}
@@ -5488,7 +5392,7 @@ fn extract_param_patterns<'t>(
 
 fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessParamPat<'t> {
     let mut k = 0usize;
-    while k + 1 < slice.len() && slice[k].0 == "#" && slice[k + 1].0 == "[" {
+    while matches!(slice.get(k..), Some([("#", _), ("[", _), ..])) {
         let Some(end) = skip_balanced_delim(slice, k + 1, "[", "]") else {
             return WitnessParamPat::Complex;
         };
@@ -5496,16 +5400,15 @@ fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessP
     }
     // Recognize shorthand `self` receivers: `self`, `mut self`, `&self`, `&mut self`, `&'a self`, `&'a mut self`.
     if let Some(rest) = slice.get(k..) {
-        match rest {
+        if matches!(rest,
             [("self", _)]
             | [("mut", _), ("self", _)]
             | [("&", _), ("self", _)]
-            | [("&", _), ("mut", _), ("self", _)] => return WitnessParamPat::Ident("self"),
-            [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("self", _)]
-            | [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("mut", _), ("self", _)] => {
-                return WitnessParamPat::Ident("self");
-            }
-            _ => {}
+            | [("&", _), ("mut", _), ("self", _)]
+            | [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("self", _)]
+            | [("&", _), (_, parser::SyntaxKind::LIFETIME_IDENT), ("mut", _), ("self", _)]
+        ) {
+            return WitnessParamPat::Ident("self");
         }
     }
     if slice.get(k).map(|(t, _)| *t) == Some("mut") {
@@ -5527,47 +5430,32 @@ fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessP
 }
 
 fn is_let_discard_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool {
-    idx >= 3
-        && body[idx - 3].0 == "let"
-        && body[idx - 2].0 == "_"
-        && body[idx - 1].0 == "="
+    matches!(body.get(..=idx), Some([.., ("let", _), ("_", _), ("=", _), _]))
         && matches!(body.get(idx + 1).map(|(t, _)| *t), None | Some(";"))
 }
 
 fn is_let_discard_prefix(body: &[(&str, parser::SyntaxKind)], end_idx: usize) -> bool {
     use parser::SyntaxKind;
 
-    if end_idx >= body.len() {
-        return false;
-    }
     // Walk backwards over a strict cast chain `<path> (as (* (const | mut))? <path>)*`
     // and require it to begin immediately after a statement-leading `let _ =`.
-    let mut k = end_idx;
+    let Some(mut prefix) = body.get(..=end_idx) else { return false };
     loop {
-        if body[k].1 != SyntaxKind::IDENT {
-            return false;
+        let [path_prefix @ .., (_, SyntaxKind::IDENT)] = prefix else { return false };
+        let mut rest = path_prefix;
+        while let [path @ .., (_, SyntaxKind::IDENT), (":", _), (":", _)] = rest {
+            rest = path;
         }
-        while k >= 3
-            && body[k - 1].0 == ":"
-            && body[k - 2].0 == ":"
-            && body[k - 3].1 == SyntaxKind::IDENT
-        {
-            k -= 3;
+        if let [path @ .., (":", _), (":", _)] = rest {
+            rest = path;
         }
-        if k >= 2 && body[k - 1].0 == ":" && body[k - 2].0 == ":" {
-            k -= 2;
+        if let [before @ .., ("let", _), ("_", _), ("=", _)] = rest {
+            return matches!(before.last().map(|t| t.0), None | Some(";" | "{" | "}"));
         }
-        if k >= 3 && body[k - 3].0 == "let" && body[k - 2].0 == "_" && body[k - 1].0 == "=" {
-            return k == 3 || matches!(body[k - 4].0, ";" | "{" | "}");
-        }
-        if k >= 4
-            && body[k - 3].0 == "as"
-            && body[k - 2].0 == "*"
-            && matches!(body[k - 1].0, "const" | "mut")
-        {
-            k -= 4;
-        } else if k >= 2 && body[k - 1].0 == "as" {
-            k -= 2;
+        if let [before @ .., ("as", _), ("*", _), ("const" | "mut", _)] = rest {
+            prefix = before;
+        } else if let [before @ .., ("as", _)] = rest {
+            prefix = before;
         } else {
             return false;
         }
@@ -5581,8 +5469,7 @@ fn is_direct_return_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool
     }
     // 2. `{ return p }` or `{ return p ; }`.
     if idx == 1
-        && body[0].0 == "return"
-        && (body.len() == 2 || (body.len() == 3 && body[2].0 == ";"))
+        && matches!(body, [("return", _), _] | [("return", _), _, (";", _)])
     {
         return true;
     }
@@ -5595,11 +5482,7 @@ fn is_direct_return_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool
         // Confirm top-level `if <cond> { x } else { y }` spans the entire body cleanly.
         let then_open = body.iter().position(|(t, _)| *t == "{");
         if let Some(to) = then_open {
-            if to + 7 == body.len()
-                && body[to + 2].0 == "}"
-                && body[to + 3].0 == "else"
-                && body[to + 4].0 == "{"
-                && body[to + 6].0 == "}"
+            if matches!(body.get(to..), Some([("{", _), _, ("}", _), ("else", _), ("{", _), _, ("}", _)]))
                 && (idx == to + 1 || idx == to + 5)
             {
                 return true;
@@ -5678,7 +5561,8 @@ fn is_safe_ptr_cast_chain(
         let Some(qp) = found_param else {
             return false;
         };
-        if usage[qp].level() == CanonLevel::Concrete {
+        let Some(param_use) = usage.get(qp) else { return false };
+        if param_use.level() == CanonLevel::Concrete {
             return false;
         }
         if matches!(body.get(pos + 5).map(|(t, _)| *t), Some(":" | "<")) {
@@ -5705,7 +5589,7 @@ fn is_safe_ptr_cast_chain(
                 && output_thin_ptr == Some((qp, true)))
                 || is_let_discard_prefix(body, pos)
         }
-        _ => false,
+        Some(_) => false,
     }
 }
 
@@ -5719,6 +5603,9 @@ fn encode_sig_types_structural(
     tys: PTys<'_>,
     out: &mut CapVec<u8>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
+    if inputs.len() >= MAX_TYPE_WALK_NODES {
+        return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+    }
     let roots_len = u32::try_from(inputs.len() + 1).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
     out.extend_from_slice(&roots_len.to_le_bytes());
     let mut stack = Covariant::new(CapVec::with_capacity(inputs.len() + 1), alloc);
@@ -5883,8 +5770,8 @@ pub fn analyze_checked_body<'a>(
         {
             let items = checked.callees.column::<1>();
             let arg_lists = checked.callees.column::<2>();
-            for row in 0..checked.callees.len() {
-                cx.visit_callee_item(items[row], arg_lists[row])?;
+            for (&item, &args) in items.iter().zip(arg_lists.iter()) {
+                cx.visit_callee_item(item, args)?;
             }
         }
         cx.pack_edges()?;
@@ -5914,13 +5801,14 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         let mut seen = Covariant::new(blaze_hash::cap::Set::new(), alloc);
         let mut unique = 0;
         for i in 0..self.call_edges.len() {
-            let mut edge = self.call_edges[i];
+            let mut edge = *self.call_edges.as_slice().get(i).ok_or(PolyError::TableFull)?;
             let list = List { start: edge.args_start, len: edge.args_len };
             let args = self.tys.list(list).map_err(|_| PolyError::TyList(list))?;
             if self.call_edges.len() == 1 || seen.insert((edge.callee, edge.is_drop_edge, args)) {
-                edge.args_start = self.edge_args.len() as u32;
+                edge.args_start = u32::try_from(self.edge_args.len()).map_err(|_| PolyError::TableFull)?;
+                edge.args_start.checked_add(edge.args_len).ok_or(PolyError::TableFull)?;
                 self.edge_args.extend_from_slice(args);
-                self.call_edges[unique] = edge;
+                *self.call_edges.get_mut(unique).ok_or(PolyError::TableFull)? = edge;
                 unique += 1;
             }
         }
@@ -5941,7 +5829,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
             self.walk_value(ty)?;
         }
         for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-            if witness_callees.is_some_and(|callees| callees[idx])
+            if witness_callees.and_then(|callees| callees.get(idx)) == Some(&true)
                 && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..)))
             {
                 continue;
@@ -6092,22 +5980,23 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         let tys = checked.adjusts.column::<2>();
         let mut row = 0;
         while row < checked.adjusts.len() {
-            let e = exprs[row];
-            let flag = match kinds[row] {
+            let &e = exprs.get(row).ok_or(PolyError::TableFull)?;
+            let &dst_ty = tys.get(row).ok_or(PolyError::TableFull)?;
+            let flag = match kinds.get(row).ok_or(PolyError::TableFull)? {
                 AdjustKind::Unsize => ParamUse::UNSIZED_META,
                 AdjustKind::Deref { overloaded: Some(_) } => ParamUse::TRAIT_DISPATCH,
                 AdjustKind::ReifyFnPointer | AdjustKind::ClosureFnPointer => ParamUse::UNANALYZED_CALLEE,
                 AdjustKind::Deref { overloaded: None } => {
                     let start = row;
                     row += 1;
-                    while row < checked.adjusts.len() && exprs[row] == e
-                        && matches!(kinds[row], AdjustKind::Deref { overloaded: None })
+                    while row < checked.adjusts.len() && exprs.get(row) == Some(&e)
+                        && matches!(kinds.get(row), Some(AdjustKind::Deref { overloaded: None }))
                     {
                         row += 1;
                     }
-                    let borrowed = row < checked.adjusts.len() && exprs[row] == e
-                        && matches!(kinds[row], AdjustKind::Borrow { .. });
-                    for &dst in &tys[start..row] {
+                    let borrowed = row < checked.adjusts.len() && exprs.get(row) == Some(&e)
+                        && matches!(kinds.get(row), Some(AdjustKind::Borrow { .. }));
+                    for &dst in tys.get(start..row).ok_or(PolyError::TableFull)? {
                         if borrowed {
                             self.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
                         } else {
@@ -6124,7 +6013,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 | AdjustKind::UnionWiden
                 | AdjustKind::RecordProject
                 | AdjustKind::UniformityWiden => {
-                    self.walk_ty(tys[row], WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    self.walk_ty(dst_ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     row += 1;
                     continue;
                 }
@@ -6132,7 +6021,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
             if let Some(&src) = checked.expr_ty.get(e.ix()) {
                 self.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
             }
-            self.walk_ty(tys[row], WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
+            self.walk_ty(dst_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
             row += 1;
         }
 
@@ -6158,7 +6047,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
 
     fn mark_param(&mut self, index: u32, flag: ParamUse) -> Result<(), PolyError> {
         let Some(slot) = self.local_use.get_mut(index as usize) else {
-            return Err(PolyError::ParamOutOfRange { index, param_count: self.local_use.len() as u32 });
+            return Err(PolyError::ParamOutOfRange { index, param_count: u32::try_from(self.local_use.len()).map_err(|_| PolyError::TableFull)? });
         };
         *slot |= flag;
         Ok(())
@@ -6445,11 +6334,13 @@ pub struct WitnessPlan<'a> {
 
 impl WitnessPlan<'_> {
     /// Returns the ground trait arguments after `Self` (in `checked.types`) for `bound`.
+    /// A spec outside this plan's argument storage yields an empty slice.
     #[inline]
     pub fn bound_args(&self, bound: WitnessBoundSpec) -> &[PTy] {
         let start = bound.args_start as usize;
-        let end = start + bound.args_len as usize;
-        &self.bound_arg_tys[start..end]
+        self.bound_arg_tys.as_slice().get(start..)
+            .and_then(|args| args.get(..bound.args_len as usize))
+            .unwrap_or_default()
     }
 }
 
@@ -6651,8 +6542,8 @@ fn mark_compound_embedded_params(
                             }
                             if payloads_ok {
                                 for (i, &arg) in args.iter().enumerate() {
-                                    let payload = WitnessEnumPayload::Parameter(i as u32);
-                                    if payloads[0] == payload || payloads[1] == payload {
+                                    let index = u32::try_from(i).map_err(|_| PolyError::TyList(l))?;
+                                    if payloads.contains(&WitnessEnumPayload::Parameter(index)) {
                                         let param = if let Ok(PNode::Param(p)) = tys.node(arg) { local_use.get_mut(p as usize) } else { None };
                                         if let Some(slot) = param {
                                             slot.join_assign(ParamUse::WITNESS_REF | ParamUse::BY_VALUE);
@@ -6833,7 +6724,7 @@ pub fn analyze_witness_plan<'a>(
             mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
         }
         for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-            if direct_call_callees[idx] && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+            if direct_call_callees.as_slice().get(idx) == Some(&true) && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
                 continue;
             }
             mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
@@ -6873,7 +6764,7 @@ pub fn analyze_witness_plan<'a>(
                     // Typeck writeback sorts adjustments by expression.
                     let first = adj_exprs.partition_point(|id| *id < e);
                     let end = adj_exprs.partition_point(|id| *id <= e);
-                    for &adj_ty in &adj_tys[first..end] {
+                    for &adj_ty in adj_tys.get(first..end).ok_or(PolyError::TableFull)? {
                         cx.walk_ty(adj_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
                     Ok(())
@@ -6956,17 +6847,17 @@ pub fn analyze_witness_plan<'a>(
                 let items = checked_tys
                     .list(arg_list)
                     .map_err(|_| PolyError::TyList(arg_list))?;
-                if items.is_empty() {
+                let Some((&receiver, tail)) = items.split_first() else {
                     walk_call_boundary(cx, call_expr, overloaded_call, false)?;
                     return Ok(());
-                }
+                };
                 if let Some(trait_key) = facts.trait_of_method(callee_item) {
                     let mut witness_ok = false;
                     if facts.trait_method_direct_witness_ok(callee_item) {
-                        if let Ok(PNode::Param(p)) = checked_tys.node(items[0]) {
-                            if (p as usize) < param_count as usize {
+                        if let Ok(PNode::Param(p)) = checked_tys.node(receiver) {
+                            if p < param_count {
                                 let mut tail_ground = true;
-                                for &tail_ty in items.iter().skip(1) {
+                                for &tail_ty in tail {
                                     if !is_strictly_ground_ty(checked_tys, tail_ty, &mut ground_stack)? {
                                         tail_ground = false;
                                         break;
@@ -6980,19 +6871,20 @@ pub fn analyze_witness_plan<'a>(
                                                 if seen_traits.insert(trait_key) {
                                                     consulted_traits.push(trait_key);
                                                 }
-                                                let tail = &items[1..];
                                                 let key = (p, trait_key, tail);
                                                 if let Some(&index) = bound_index.get().0.get(&key) {
-                                                    raw_bounds[index].slot_mask |= slot_bit;
+                                                    raw_bounds.get_mut(index).ok_or(PolyError::TyList(arg_list))?.slot_mask |= slot_bit;
                                                 } else {
                                                     let _ = bound_index.insert(key, raw_bounds.len());
-                                                    let start = bound_arg_tys.len() as u32;
+                                                    let start = u32::try_from(bound_arg_tys.len()).map_err(|_| PolyError::TableFull)?;
+                                                    let args_len = u32::try_from(tail.len()).map_err(|_| PolyError::TyList(arg_list))?;
+                                                    start.checked_add(args_len).ok_or(PolyError::TableFull)?;
                                                     bound_arg_tys.extend_from_slice(tail);
                                                     raw_bounds.push(WitnessBoundSpec {
                                                         param_index: p,
                                                         trait_: trait_key,
                                                         args_start: start,
-                                                        args_len: tail.len() as u32,
+                                                        args_len,
                                                         slot_mask: slot_bit,
                                                     });
                                                 }
@@ -7056,22 +6948,23 @@ pub fn analyze_witness_plan<'a>(
     with alloc = alloc { has_bound.resize(levels.len(), false) }
     let mut kept = 0;
     for read in 0..bounds.len() {
-        let bound = bounds[read];
+        let bound = *bounds.as_slice().get(read).ok_or(PolyError::TableFull)?;
         let p = bound.param_index as usize;
-        if matches!(levels[p], CanonLevel::WitnessRef | CanonLevel::WitnessByVal) {
-            has_bound[p] = true;
+        let invalid = PolyError::ParamOutOfRange { index: bound.param_index, param_count };
+        if matches!(levels.as_slice().get(p).ok_or(invalid)?, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) {
+            *has_bound.get_mut(p).ok_or(invalid)? = true;
             if kept != read {
-                bounds[kept] = bound;
+                *bounds.get_mut(kept).ok_or(PolyError::TableFull)? = bound;
             }
             kept += 1;
         }
     }
     bounds.truncate(kept);
-    for (param_index, &level) in levels.iter().enumerate() {
-        if level == CanonLevel::WitnessByVal && !has_bound[param_index] {
+    for (param_index, (&level, &bound)) in levels.iter().zip(has_bound.iter()).enumerate() {
+        if level == CanonLevel::WitnessByVal && !bound {
             with alloc = alloc {
                 bounds.push(WitnessBoundSpec {
-                    param_index: param_index as u32,
+                    param_index: u32::try_from(param_index).map_err(|_| PolyError::TableFull)?,
                     trait_: blaze_build::vtable::WITNESS_LAYOUT_PRINCIPAL,
                     args_start: 0,
                     args_len: 0,
@@ -7115,7 +7008,8 @@ impl CanonStats {
         if self.unique_canonical == 0 {
             100
         } else {
-            (self.total_instances * 100) / self.unique_canonical
+            let ratio = (self.total_instances as u128 * 100) / self.unique_canonical as u128;
+            if ratio > usize::MAX as u128 { usize::MAX } else { ratio as usize }
         }
     }
 }
@@ -7148,13 +7042,13 @@ impl<'a> CanonTable<'a> {
     ) -> Result<(Symbol, bool), PolyError> {
         let canon = canonicalize_args(usage, args, scratch)?;
         let sym = canonical_fn_symbol(item, canon.as_slice(), ground, scratch)?;
-        self.stats.total_instances += 1;
-        self.stats.collapsed_params += canon.canonicalized_count();
-        let is_new = with alloc = self.alloc { self.insert_symbol(sym) };
+        let is_new = with alloc = self.alloc { self.insert_symbol(sym)? };
+        self.stats.total_instances = self.stats.total_instances.saturating_add(1);
+        self.stats.collapsed_params = self.stats.collapsed_params.saturating_add(canon.canonicalized_count());
         if is_new {
             self.stats.unique_canonical += 1;
         } else {
-            self.stats.deduplicated_instances += 1;
+            self.stats.deduplicated_instances = self.stats.deduplicated_instances.saturating_add(1);
         }
         Ok((sym, is_new))
     }
@@ -7169,41 +7063,47 @@ impl<'a> CanonTable<'a> {
         self.symbols.len()
     }
 
-    fn insert_symbol(&mut self, sym: Symbol) -> bool using alloc: Alloc<'_> {
-        if (self.symbols.len() + 1) * 2 > self.slots.len() {
-            let new_len = (self.slots.len() * 2).max(16);
+    fn insert_symbol(&mut self, sym: Symbol) -> Result<bool, PolyError> using alloc: Alloc<'_> {
+        if self.symbols.len() >= self.slots.len() / 2 {
+            let new_len = self.slots.len().checked_mul(2).ok_or(PolyError::TableFull)?.max(16);
             self.slots.clear();
             self.slots.resize(new_len, 0);
             let mask = new_len - 1;
             for (row, s) in self.symbols.iter().enumerate() {
                 let mut at = sym_slot(*s, mask);
-                while self.slots[at] != 0 {
+                loop {
+                    let slot = self.slots.get_mut(at).ok_or(PolyError::TableFull)?;
+                    if *slot == 0 {
+                        *slot = u32::try_from(row + 1).map_err(|_| PolyError::TableFull)?;
+                        break;
+                    }
                     at = (at + 1) & mask;
                 }
-                self.slots[at] = row as u32 + 1;
             }
         }
         let mask = self.slots.len() - 1;
         let mut at = sym_slot(sym, mask);
         loop {
-            match self.slots[at] {
-                0 => {
-                    let row = self.symbols.len() as u32;
-                    self.symbols.push(sym);
-                    self.slots[at] = row + 1;
-                    return true;
-                }
-                n if self.symbols[n as usize - 1] == sym => return false,
-                _ => at = (at + 1) & mask,
+            let slot = self.slots.get_mut(at).ok_or(PolyError::TableFull)?;
+            if *slot == 0 {
+                let link = u32::try_from(self.symbols.len() + 1).map_err(|_| PolyError::TableFull)?;
+                self.symbols.push(sym);
+                *slot = link;
+                return Ok(true);
             }
+            if self.symbols.as_slice().get(*slot as usize - 1).ok_or(PolyError::TableFull)? == &sym {
+                return Ok(false);
+            }
+            at = (at + 1) & mask;
         }
     }
 }
 
 #[inline]
 fn sym_slot(s: Symbol, mask: usize) -> usize {
-    let h = u64::from_le_bytes([s.0[0], s.0[1], s.0[2], s.0[3], s.0[4], s.0[5], s.0[6], s.0[7]]);
-    (h as usize) & mask
+    let [a, b, c, d, e, f, g, h, ..] = s.0;
+    // Only the low bits selected by the table mask are part of the slot.
+    (u64::from_le_bytes([a, b, c, d, e, f, g, h]) as usize) & mask
 }
 
 // ---------------------------------------------------------------------------
@@ -7225,7 +7125,10 @@ fn encode_ground_forest(
     out: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     use blaze_format::WriteBuffer;
-    out.extend_from_slice(&(top.len() as u32).to_le_bytes());
+    let top_len = u32::try_from(top.len()).map_err(|_| PolyError::ForestTooLarge {
+        nodes: 0, bytes: top.len().saturating_mul(4),
+    })?;
+    out.extend_from_slice(&top_len.to_le_bytes());
     let count_at = out.len();
     out.extend_from_slice(&0u32.to_le_bytes());
     let base = out.len();
@@ -7238,7 +7141,7 @@ fn encode_ground_forest(
     let mut frames = Covariant::new(CapVec::new(), alloc);
     let mut kids = Covariant::new(CapVec::new(), alloc);
     // Each completed subtree leaves one ID. Completed roots stay below the active frames.
-    let mut done = Covariant::new(CapVec::<u32>::with_capacity(top.len()), alloc);
+    let mut done = Covariant::new(CapVec::<u32>::with_capacity(top.len().min(MAX_GENERIC_PARAMS as usize)), alloc);
 
     for &root in top {
         if let Some(&existing) = memo.get().0.get(&root) {
@@ -7247,9 +7150,10 @@ fn encode_ground_forest(
         }
         open_forest_node(root, ground, &mut node_buf, &mut frames, &mut kids, &done)?;
         while let Some(&f) = frames.last() {
-            let have = done.len() - f.done_at as usize;
+            let have = done.len().checked_sub(f.done_at as usize).ok_or(PolyError::Ty(f.ty))?;
             if have < f.kids_len as usize {
-                let child = kids[f.kids_at as usize + have];
+                let at = (f.kids_at as usize).checked_add(have).ok_or(PolyError::Ty(f.ty))?;
+                let child = *kids.as_slice().get(at).ok_or(PolyError::Ty(f.ty))?;
                 match memo.get().0.get(&child) {
                     Some(&id) => done.push(id),
                     None => open_forest_node(child, ground, &mut node_buf, &mut frames, &mut kids, &done)?,
@@ -7257,10 +7161,11 @@ fn encode_ground_forest(
                 continue;
             }
             node_buf.extend_from_slice(&f.kids_len.to_le_bytes());
-            for i in f.done_at as usize..done.len() {
-                node_buf.extend_from_slice(&done[i].to_le_bytes());
+            for id in done.as_slice().get(f.done_at as usize..).ok_or(PolyError::Ty(f.ty))? {
+                node_buf.extend_from_slice(&id.to_le_bytes());
             }
-            let id = write_forest_node(&mut spans, &mut by_bytes, &node_buf[f.head_at..], out, base)?;
+            let bytes = node_buf.as_slice().get(f.head_at..).ok_or(PolyError::Ty(f.ty))?;
+            let id = write_forest_node(&mut spans, &mut by_bytes, bytes, out, base)?;
             memo.insert(f.ty, id);
             node_buf.truncate(f.head_at);
             kids.truncate(f.kids_at as usize);
@@ -7270,8 +7175,8 @@ fn encode_ground_forest(
         }
     }
 
-    let count = spans.len() as u32;
-    out[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    let count = u32::try_from(spans.len()).map_err(|_| PolyError::TableFull)?;
+    out.as_mut_slice().get_mut(count_at..base).ok_or(PolyError::TableFull)?.copy_from_slice(&count.to_le_bytes());
     for &r in done.iter() {
         out.extend_from_slice(&r.to_le_bytes());
     }
@@ -7295,9 +7200,9 @@ fn open_forest_node(
     frames.push(ForestFrame {
         ty,
         head_at,
-        kids_at: kids_at as u32,
-        kids_len: kids_len as u32,
-        done_at: done.len() as u32,
+        kids_at: u32::try_from(kids_at).map_err(|_| PolyError::TableFull)?,
+        kids_len: u32::try_from(kids_len).map_err(|_| PolyError::TableFull)?,
+        done_at: u32::try_from(done.len()).map_err(|_| PolyError::TableFull)?,
     });
     Ok(())
 }
@@ -7413,21 +7318,24 @@ fn write_forest_node(
     let head = by_bytes.entry(blaze_hash::fnv1a_64(node_bytes)).or_insert(0);
     let mut link = *head;
     while link != 0 {
-        let (start, len, next) = spans[link as usize - 1];
-        let at = base + start as usize;
-        if &out[at..at + len as usize] == node_bytes {
+        let &(start, len, next) = spans.as_slice().get(link as usize - 1).ok_or(PolyError::TableFull)?;
+        let at = base.checked_add(start as usize).ok_or(PolyError::TableFull)?;
+        let end = at.checked_add(len as usize).ok_or(PolyError::TableFull)?;
+        if out.as_slice().get(at..end).ok_or(PolyError::TableFull)? == node_bytes {
             return Ok(link - 1);
         }
         link = next;
     }
-    let row = spans.len() as u32;
-    let start = out.len() - base;
-    let bytes = start + node_bytes.len();
+    let row = u32::try_from(spans.len()).map_err(|_| PolyError::TableFull)?;
+    let start = out.len().checked_sub(base).ok_or(PolyError::TableFull)?;
+    let bytes = start.saturating_add(node_bytes.len());
     if row >= NAME_MOST_NODES || bytes > NAME_MOST_BYTES {
-        return Err(PolyError::ForestTooLarge { nodes: row + 1, bytes });
+        return Err(PolyError::ForestTooLarge { nodes: row.saturating_add(1), bytes });
     }
+    let start = u32::try_from(start).map_err(|_| PolyError::TableFull)?;
+    let len = u32::try_from(node_bytes.len()).map_err(|_| PolyError::TableFull)?;
     out.extend_from_slice(node_bytes);
-    spans.push((start as u32, node_bytes.len() as u32, *head));
+    spans.push((start, len, *head));
     *head = row + 1;
     Ok(row)
 }

@@ -90,7 +90,7 @@ impl Default for AssocWhere {
 impl AssocWhere {
     /// The clauses, in writing order.
     pub fn outlives(&self) -> &[Outlives] {
-        &self.clauses[..self.len as usize]
+        self.clauses.get(..usize::from(self.len)).unwrap_or_default()
     }
 
     /// Whether no clause is kept.
@@ -102,9 +102,10 @@ impl AssocWhere {
     /// from a head record (head_record.rs, form 9).
     pub fn of(kept: &[Outlives]) -> AssocWhere {
         let mut w = AssocWhere::default();
-        let n = kept.len().min(MOST_OUTLIVES);
-        w.clauses[..n].copy_from_slice(&kept[..n]);
-        w.len = n as u8;
+        for (slot, &clause) in w.clauses.iter_mut().zip(kept) {
+            *slot = clause;
+            w.len += 1;
+        }
         w
     }
 
@@ -127,8 +128,9 @@ pub(super) fn member_where(v: &ZirBodyView<'_>, name: &str) -> Result<AssocWhere
     let _ = name;
     let mut kept = AssocWhere::default();
     let list = v.list(head::WHERE);
-    for (k, &row) in v.rows(list)?.iter().enumerate() {
-        let at = v.site(v.row_range(list.start + k as u32)?)?;
+    for (k, &row) in (0..list.len).zip(v.rows(list)?.iter()) {
+        let index = list.start.checked_add(k).ok_or(lf::BadRow { column: "where predicate", tag: 0 })?;
+        let at = v.site(v.row_range(index)?)?;
         let (subject, bounds) = match lf::WherePred::decode(row)? {
             lf::WherePred::Type { ty, bounds, .. } => {
                 let text = v.text_at(v.type_range(ty)?)?.trim();

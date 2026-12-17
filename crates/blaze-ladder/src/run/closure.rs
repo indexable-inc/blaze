@@ -87,9 +87,9 @@ impl<'a, J> AffinityScheduler<'a, J> {
     /// the same home worker so warm owner caches are reused).
     #[inline]
     pub fn home_of(&self, tabled: ItemKey) -> usize {
-        let b = tabled.0.to_le_bytes();
-        let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = tabled.0.to_le_bytes();
+        let lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+        let hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
         let mixed = (lo ^ hi).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
         let workers = u64::try_from(self.active_workers).unwrap_or(1).max(1);
         usize::try_from(mixed % workers).unwrap_or(0)
@@ -124,8 +124,9 @@ impl<'a, J> AffinityScheduler<'a, J> {
     /// `home` has capacity or an idle/underloaded peer can immediately steal work.
     pub fn enqueue(&mut self, tabled: ItemKey, job: J) -> Option<(usize, J)> {
         let home = self.home_of(tabled);
-        if self.worker_in_flight[home] == 0 {
-            self.worker_in_flight[home] = 1;
+        let load = self.worker_in_flight.as_mut_slice().get_mut(home)?;
+        if *load == 0 {
+            *load = 1;
             self.in_flight += 1;
             return Some((home, job));
         }
@@ -133,7 +134,7 @@ impl<'a, J> AffinityScheduler<'a, J> {
         // while any peer is completely idle.
         if self.allow_steal {
             if let Some(idle) = self.least_loaded_below(1) {
-                self.worker_in_flight[idle] = 1;
+                *self.worker_in_flight.as_mut_slice().get_mut(idle)? = 1;
                 self.in_flight += 1;
                 self.steals = self.steals.saturating_add(1);
                 return Some((idle, job));
@@ -144,15 +145,15 @@ impl<'a, J> AffinityScheduler<'a, J> {
         } else {
             self.per_worker_cap
         };
-        if self.worker_in_flight[home] < target_cap {
-            self.worker_in_flight[home] += 1;
+        let load = self.worker_in_flight.as_mut_slice().get_mut(home)?;
+        if *load < target_cap {
+            *load += 1;
             self.in_flight += 1;
             return Some((home, job));
         }
         let alloc = self.worker_queues.get().1;
-        with alloc = alloc {
-            self.worker_queues[home].push_back((tabled, job));
-        }
+        let queue = self.worker_queues.as_mut_slice().get_mut(home)?;
+        with alloc = alloc { queue.push_back((tabled, job)); }
         self.queued += 1;
         if self.allow_steal {
             if let Some(thief) = self.least_loaded_below(self.steal_low_water) {
@@ -173,22 +174,24 @@ impl<'a, J> AffinityScheduler<'a, J> {
     }
 
     /// Pops the next job to dispatch to `worker`: own deque LIFO first, then FIFO front-steal from
-    /// the deepest non-empty peer queue when `worker_in_flight[worker] < steal_low_water`.
+    /// the deepest non-empty peer queue when the worker's load is below `steal_low_water`.
     pub fn next_dispatch_for(&mut self, worker: usize) -> Option<J> {
-        if worker >= self.active_workers || self.worker_in_flight[worker] >= self.per_worker_cap {
+        let load = self.worker_in_flight.as_mut_slice().get_mut(worker)?;
+        if *load >= self.per_worker_cap {
             return None;
         }
-        if let Some((_, job)) = self.worker_queues[worker].pop_back() {
+        if let Some((_, job)) = self.worker_queues.as_mut_slice().get_mut(worker)?.pop_back() {
             self.queued -= 1;
-            self.worker_in_flight[worker] += 1;
+            *load += 1;
             self.in_flight += 1;
             return Some(job);
         }
-        if self.allow_steal && self.worker_in_flight[worker] < self.steal_low_water && self.queued > 0 {
+        if self.allow_steal && *load < self.steal_low_water && self.queued > 0 {
             let victim = self.deepest_queue()?;
-            let (_, job) = self.worker_queues[victim].pop_front()?;
+            let load = self.worker_in_flight.as_mut_slice().get_mut(worker)?;
+            let (_, job) = self.worker_queues.as_mut_slice().get_mut(victim)?.pop_front()?;
             self.queued -= 1;
-            self.worker_in_flight[worker] += 1;
+            *load += 1;
             self.in_flight += 1;
             self.steals = self.steals.saturating_add(1);
             return Some(job);
@@ -209,14 +212,9 @@ impl<'a, J> AffinityScheduler<'a, J> {
                 }
             }
         }
-        for w in 0..self.active_workers {
-            if !self.worker_queues[w].is_empty() && self.worker_in_flight[w] < self.per_worker_cap {
-                if let Some(job) = self.next_dispatch_for(w) {
-                    return Some((w, job));
-                }
-            }
-        }
-        None
+        let worker = self.worker_queues.iter().zip(self.worker_in_flight.iter())
+            .position(|(queue, &load)| !queue.is_empty() && load < self.per_worker_cap)?;
+        self.next_dispatch_for(worker).map(|job| (worker, job))
     }
 
     fn least_loaded_below(&self, limit: usize) -> Option<usize> {
@@ -437,7 +435,10 @@ impl<K> SharedTyping<K> {
                 };
                 let made = run_check(ctx, key)?;
                 if let Some((_, ref checked)) = made {
-                    self.counts.checked[kind.index()] += 1;
+                    let count = self.counts.checked.get_mut(kind.index()).ok_or(RunError::OneBody {
+                        key, why: "checked body kind outside the typing counters",
+                    })?;
+                    *count += 1;
                     let mut should_persist = true;
                     if shareable {
                         if let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc) {

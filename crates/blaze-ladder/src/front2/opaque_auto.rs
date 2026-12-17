@@ -321,7 +321,7 @@ impl<'a> HiddenTable<'a> {
         let mut blocks = Covariant::new(CapVec::new(), alloc);
         roots.extend_from_iter(done.hidden.iter().map(|&(_, t)| t));
         for i in 0..body.exprs.len() {
-            let e = tc::ExprId(i as u32);
+            let e = tc::ExprId(u32::try_from(i).map_err(|_| HiddenFail::Copy { owner, why: "too many expressions in the defining body" })?);
             if let Some((at, output, interior)) = done.coroutine_at(body, e).map_err(HiddenFail::Coroutine)? {
                 let source = match done.coroutine_witness(e) {
                     Some(tc::CoroutineWitness::Complete) => InteriorRoots::Checked,
@@ -347,19 +347,22 @@ impl<'a> HiddenTable<'a> {
             }
         }
         let copied = copy_reached(from, &roots, &mut self.tys, body, head).map_err(|why| HiddenFail::Copy { owner, why })?;
+        let missing = || HiddenFail::Copy { owner, why: "a root missing from the copied hidden types" };
         let mut hidden = Covariant::new(CapVec::with_capacity(done.hidden.len()), alloc);
         for (i, &(k, _)) in done.hidden.iter().enumerate() {
-            hidden.push((k, copied[i]));
+            hidden.push((k, *copied.as_slice().get(i).ok_or_else(missing)?));
         }
         let mut coroutines = Covariant::new(CapVec::with_capacity(blocks.len()), alloc);
         for &(at, first, source) in blocks.iter() {
+            let (&output, rest) = copied.as_slice().get(first..).and_then(|tail| tail.split_first()).ok_or_else(missing)?;
+            let single = || rest.first().copied().ok_or_else(missing);
             let interior = match source {
-                InteriorRoots::Superset => FiledInterior::Superset(copied[first + 1]),
-                InteriorRoots::CapturesUnknown => FiledInterior::CapturesUnknown(copied[first + 1]),
-                InteriorRoots::Checked => FiledInterior::Exact(copied[first + 1]),
-                InteriorRoots::Flow(parts) => FiledInterior::Exact(self.exact_tuple(owner, parts, &copied[first + 1..first + 1 + parts.len()])?),
+                InteriorRoots::Superset => FiledInterior::Superset(single()?),
+                InteriorRoots::CapturesUnknown => FiledInterior::CapturesUnknown(single()?),
+                InteriorRoots::Checked => FiledInterior::Exact(single()?),
+                InteriorRoots::Flow(parts) => FiledInterior::Exact(self.exact_tuple(owner, parts, rest.get(..parts.len()).ok_or_else(missing)?)?),
             };
-            coroutines.push((at, copied[first], interior));
+            coroutines.push((at, output, interior));
         }
         // A later flow result may complete an earlier check. Its owner, output and opaque
         // definitions still belong to the same snapshot. An exact witness never regresses.
@@ -378,12 +381,11 @@ impl<'a> HiddenTable<'a> {
                     FiledInterior::Superset(_) => 1,
                     FiledInterior::Exact(_) => 2,
                 };
-                match (previous, *next) {
-                    _ if previous == *next => {}
-                    (FiledInterior::Exact(_), FiledInterior::Exact(_)) => return Err(changed),
-                    _ if rank(previous) > rank(*next) => *next = previous,
-                    _ if rank(previous) < rank(*next) => {}
-                    _ => return Err(changed),
+                match rank(previous).cmp(&rank(*next)) {
+                    core::cmp::Ordering::Greater => *next = previous,
+                    core::cmp::Ordering::Less => {}
+                    core::cmp::Ordering::Equal if previous == *next => {}
+                    core::cmp::Ordering::Equal => return Err(changed),
                 }
             }
         }
@@ -416,7 +418,7 @@ impl<'a> HiddenTable<'a> {
             }
             ordered.sort_unstable();
             dedup_sorted(ordered);
-            if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            if ordered.iter().zip(ordered.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
                 return Err(HiddenFail::Copy { owner, why: "distinct coroutine interior types have one content digest" });
             }
             elems.clear();
@@ -777,10 +779,14 @@ fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: It
             BodyError::Convert { why: Some(super::types::Why::NeedConst(key, _)), .. }
             | BodyError::Generics { why: super::types::Why::NeedConst(key, _), .. },
         ) => return Err(HiddenFail::NeedConst { key }),
-        Err(BodyError::Head { error, .. }) if error.need_const().is_some() => {
-            return Err(HiddenFail::NeedConst { key: error.need_const().expect("matched a missing constant") });
+        Err(e) => {
+            if let BodyError::Head { error, .. } = &e {
+                if let Some(key) = error.need_const() {
+                    return Err(HiddenFail::NeedConst { key });
+                }
+            }
+            return Ok(Err(format!("its body was not lowered: {e}").into_boxed_str()));
         }
-        Err(e) => return Ok(Err(format!("its body was not lowered: {e}").into_boxed_str())),
     };
     let view = lowered.lowered.view();
     let spell = match Spelling::of(&view) {
@@ -835,12 +841,11 @@ fn copy_reached<'a>(
     let work = &mut work.0;
     while let Some(t) = work.pop() {
         let at = t.0 as usize;
-        match seen.get(at) {
-            None => return Err(PAST),
-            Some(true) => continue,
-            Some(false) => {}
+        let visited = seen.get_mut_at(at).ok_or(PAST)?;
+        if *visited {
+            continue;
         }
-        seen[at] = true;
+        *visited = true;
         let node = from.node(t).map_err(|_| PAST)?;
         // A nested future becomes a coroutine carrying `owner_args`, never its own output/interior.
         if !matches!(node, PNode::Future(..)) {
@@ -852,8 +857,8 @@ fn copy_reached<'a>(
     let mapped = &mut mapped.0;
     let mut kids = guard(CapVec::new(), alloc);
     let kids = &mut kids.0;
-    let generics = head.parent + head.own;
-    let mut params = guard(CapVec::with_capacity(generics as usize), alloc);
+    let generics = head.parent.checked_add(head.own).ok_or(FULL)?;
+    let mut params = guard(CapVec::with_capacity((generics as usize).min(4096)), alloc);
     let params = &mut params.0;
     for i in 0..generics {
         let is_const = head.consts.iter().any(|&(index, _)| index == i);
@@ -861,11 +866,11 @@ fn copy_reached<'a>(
         params.push(out.intern(param).map_err(|_| FULL)?);
     }
     let owner_args = out.intern_list(&params).map_err(|_| FULL)?;
-    for i in 0..n {
-        if !seen[i] {
+    for (i, &visited) in seen.iter().enumerate() {
+        if !visited {
             continue;
         }
-        let node = from.node(PTy(i as u32)).map_err(|_| PAST)?;
+        let node = from.node(PTy(u32::try_from(i).map_err(|_| PAST)?)).map_err(|_| PAST)?;
         let m = |c: PTy, mapped: &[Option<PTy>]| -> Result<PTy, &'static str> {
             mapped.get(c.0 as usize).copied().flatten().ok_or("a type whose child is after it in its record's table")
         };
@@ -916,7 +921,7 @@ fn copy_reached<'a>(
             PNode::ExTrait(k, a) => PNode::ExTrait(k, l(a, &mapped, out)?),
             PNode::ExProj { trait_, name, args, term } => PNode::ExProj { trait_, name, args: l(args, &mapped, out)?, term: m(term, &mapped)? },
         };
-        mapped[i] = Some(out.intern(copied).map_err(|_| FULL)?);
+        *mapped.get_mut_at(i).ok_or(PAST)? = Some(out.intern(copied).map_err(|_| FULL)?);
     }
     let mut got = Covariant::new(CapVec::with_capacity(roots.len()), alloc);
     for &t in roots {

@@ -85,7 +85,8 @@ pub fn self_form(v: PTys<'_>, args: List) -> &'static str {
         PNode::Alias { .. } => "a projection",
         PNode::Opaque(..) => "an opaque type",
         PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer => "a parameter",
-        _ => "another form",
+        PNode::OutRef(_) | PNode::Error | PNode::ConstValue { .. } | PNode::ExTrait(..)
+        | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => "another form",
     }
 }
 
@@ -96,16 +97,12 @@ pub fn self_form(v: PTys<'_>, args: List) -> &'static str {
 /// class "NoImpl at an ADT", nothing to tell its causes apart).
 pub fn self_shown<P: crate::seam::FrontEnd>(program: &P, v: PTys<'_>, args: List) -> Box<str> {
     let form = self_form(v, args);
-    let adt = v.list(args).ok().and_then(|l| l.first().copied()).and_then(|t| match v.node(t) {
-        Ok(PNode::Adt(key, _)) => Some(key),
-        _ => None,
-    });
-    match adt {
-        Some(key) => match program.item_named(key) {
-            Some(path) => format!("{form} `{path}`").into_boxed_str(),
-            None => format!("{form} {:#x}", key.0).into_boxed_str(),
-        },
-        None => Box::from(form),
+    let Ok(list) = v.list(args) else { return Box::from(form) };
+    let Some(&first) = list.first() else { return Box::from(form) };
+    let Ok(PNode::Adt(key, _)) = v.node(first) else { return Box::from(form) };
+    match program.item_named(key) {
+        Some(path) => format!("{form} `{path}`").into_boxed_str(),
+        None => format!("{form} {:#x}", key.0).into_boxed_str(),
     }
 }
 
@@ -244,8 +241,12 @@ pub fn args_shown(v: PTys<'_>, args: List, name: &dyn Fn(ItemKey) -> Option<Box<
             }
             // Every other form (an integer or float type, a pointer to a fn, a `dyn`, a
             // pattern type, a projection, a constant) by the table's own words for it.
-            other => {
-                let _ = write!(out, "{other:?}");
+            PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::OutRef(_) | PNode::Pat(..)
+            | PNode::FnPtr(..) | PNode::Future(..) | PNode::Param(_) | PNode::Alias { .. }
+            | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+            | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+            | PNode::ExAuto(_) | PNode::Foreign(_) => {
+                let _ = write!(out, "{node:?}");
             }
         }
     }

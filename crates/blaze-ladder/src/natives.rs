@@ -394,10 +394,12 @@ fn parse_link_lib<'a>(package: &'a str, line: &'a str) -> Result<Request<'a>, Na
             _ => return Err(bad("the kind is not `static`, `dylib` or `framework` (Reference, items.extern.attributes.link)")),
         };
         for text in mods.into_iter().flat_map(|mods| mods.split(',')) {
-            let (on, modifier) = match (text.strip_prefix('+'), text.strip_prefix('-')) {
-                (Some(modifier), _) => (true, modifier),
-                (_, Some(modifier)) => (false, modifier),
-                _ => return Err(NativeError::UnknownModifier { package, text }),
+            let (on, modifier) = if let Some(modifier) = text.strip_prefix('+') {
+                (true, modifier)
+            } else if let Some(modifier) = text.strip_prefix('-') {
+                (false, modifier)
+            } else {
+                return Err(NativeError::UnknownModifier { package, text });
             };
             match modifier {
                 "whole-archive" => request.whole = on,

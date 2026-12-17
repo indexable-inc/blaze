@@ -448,17 +448,17 @@ pub(crate) trait EffectProvider {
     fn format_inst(&self, inst: EffectInst, out: &mut dyn Write) {
         match inst {
             EffectInst::Item { key: k, .. } => {
-                write!(out, "item#{:x}", k.0).expect("write effect item");
+                let _ = write!(out, "item#{:x}", k.0);
             }
             EffectInst::Closure { owner, ordinal, .. } => {
-                write!(out, "item#{:x}::{{closure#{ordinal}}}", owner.0).expect("write effect closure");
+                let _ = write!(out, "item#{:x}::{{closure#{ordinal}}}", owner.0);
             }
         }
     }
 
     /// Formats a human-readable name for item `key` (such as a `static`) into `out`.
     fn format_item(&self, key: ItemKey, out: &mut dyn Write) {
-        write!(out, "item#{:x}", key.0).expect("write effect item");
+        let _ = write!(out, "item#{:x}", key.0);
     }
 
     /// The refusal that prevented this body's effect scan, if the driver attempted it.
@@ -710,16 +710,13 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                     return Ok(Answer::Have(true));
                 }
                 let list = self.list_in(sp, args)?;
-                if list.len() > MAX_ADT_ENV_ARGS {
-                    return Ok(Answer::Have(false));
-                }
                 let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
-                for i in 0..list.len() {
-                    if let Some(&a) = list.get(i) {
-                        child_env[i] = (sp, a);
-                    }
+                let Some(child) = child_env.get_mut(..list.len()) else {
+                    return Ok(Answer::Have(false));
+                };
+                for (slot, &arg) in child.iter_mut().zip(list) {
+                    *slot = (sp, arg);
                 }
-                let child = &child_env[..list.len()];
                 for f in fields {
                     match self.is_pointer_free(TySpace::Store, f.ty, child, depth + 1)? {
                         Answer::Have(true) => {}
@@ -788,16 +785,13 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                     return Ok(Answer::Have(false));
                 }
                 let list = self.list_in(sp, args)?;
-                if list.len() > MAX_ADT_ENV_ARGS {
-                    return Ok(Answer::Have(true));
-                }
                 let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
-                for i in 0..list.len() {
-                    if let Some(&a) = list.get(i) {
-                        child_env[i] = (sp, a);
-                    }
+                let Some(child) = child_env.get_mut(..list.len()) else {
+                    return Ok(Answer::Have(true));
+                };
+                for (slot, &arg) in child.iter_mut().zip(list) {
+                    *slot = (sp, arg);
                 }
-                let child = &child_env[..list.len()];
                 for f in fields {
                     match self.ty_has_unsafe_cell(TySpace::Store, f.ty, child, depth + 1)? {
                         Answer::Have(false) => {}
@@ -882,7 +876,14 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 PNode::ConstValue { ty: ty1, bits: b1 },
                 PNode::ConstValue { ty: ty2, bits: b2 },
             ) => Ok(b1 == b2 && self.tys_equal(sp1, ty1, sp2, ty2, depth + 1)?),
-            _ => Ok(false),
+            (PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+             | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+             | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..)
+             | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+             | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+             | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+             | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+             | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..), _) => Ok(false),
         }
     }
 
@@ -913,20 +914,16 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
             Answer::Have(None) => return Ok(Answer::Have(false)),
             Answer::Need(need) => return Ok(Answer::Need(need)),
         };
-        if fields.len() != 1 {
-            return Ok(Answer::Have(false));
-        }
+        let [field] = fields else { return Ok(Answer::Have(false)) };
         let list = self.list_in(adt_sp, args)?;
-        if list.len() > MAX_ADT_ENV_ARGS {
-            return Ok(Answer::Have(false));
-        }
         let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
-        for i in 0..list.len() {
-            if let Some(&a) = list.get(i) {
-                child_env[i] = (adt_sp, a);
-            }
+        let Some(child) = child_env.get_mut(..list.len()) else {
+            return Ok(Answer::Have(false));
+        };
+        for (slot, &arg) in child.iter_mut().zip(list) {
+            *slot = (adt_sp, arg);
         }
-        let (fs, ft, _) = self.resolve_in(TySpace::Store, fields[0].ty, &child_env[..list.len()])?;
+        let (fs, ft, _) = self.resolve_in(TySpace::Store, field.ty, child)?;
         Ok(Answer::Have(self.tys_equal(fs, ft, other_sp, other_ty, 0)?))
     }
 
@@ -1136,7 +1133,10 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                 | T::U8 | T::U16 | T::U32 | T::U64 | T::U128 | T::Usize
                 | T::BitInt { .. }
                 | T::F16 | T::F32 | T::F64 | T::F128 => Shape::Scalar,
-                _ => Shape::Other,
+                T::Tuple(_) | T::Adt { .. } | T::FnPtr { .. } | T::Closure { .. } | T::Coroutine { .. }
+                | T::Future { .. } | T::DynTrait(_) | T::Param(_) | T::Opaque { .. } | T::Alias { .. }
+                | T::ExTrait { .. } | T::ExProjection { .. } | T::ExAuto(_) | T::Record { .. }
+                | T::Union(_) | T::Capability(_) | T::Secret(_) => Shape::Other,
             };
             return Ok(Answer::Have(shape));
         }
@@ -1213,7 +1213,15 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                                     ItemRow::Unmarked => break,
                                 }
                             }
-                            _ => break,
+                            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+                            | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                            | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..)
+                            | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                            | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                            | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                            | PNode::ExAuto(..) | PNode::Foreign(..) => break,
                         }
                     }
                 }
@@ -1308,7 +1316,14 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
             PNode::Uint(blaze_typeck::UintTy::U64 | blaze_typeck::UintTy::Usize) => Some((false, 64)),
             PNode::Uint(blaze_typeck::UintTy::U128) => Some((false, 128)),
             PNode::Uint(blaze_typeck::UintTy::Bits(w)) => Some((false, u32::from(w.get()))),
-            _ => None,
+            PNode::Bool | PNode::Char | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..)
+            | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+            | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..)
+            | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+            | PNode::Foreign(..) => None,
         }
     }
 
@@ -1318,10 +1333,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
 
     fn const_param_scalar(&self, index: u32) -> Option<u128> {
         let ty = *self.type_args.get(usize::try_from(index).ok()?)?;
-        match self.store_tys.get(ty).copied()? {
-            PNode::ConstValue { bits, .. } => Some(bits),
-            _ => None,
-        }
+        let PNode::ConstValue { bits, .. } = self.store_tys.get(ty).copied()? else { return None };
+        Some(bits)
     }
 
     fn type_size(&self, ty: AirTy) -> Option<u64> {
@@ -1339,7 +1352,14 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
             PNode::Int(blaze_typeck::IntTy::I128) | PNode::Uint(blaze_typeck::UintTy::U128) => Some(16),
             PNode::Int(blaze_typeck::IntTy::Bits(w)) => Some(u64::from(blaze_typeck::IntTy::Bits(w).storage_bytes(64))),
             PNode::Uint(blaze_typeck::UintTy::Bits(w)) => Some(u64::from(blaze_typeck::UintTy::Bits(w).storage_bytes(64))),
-            _ => None,
+            PNode::Float(blaze_typeck::FloatTy::F16 | blaze_typeck::FloatTy::F128)
+            | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+            | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+            | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+            | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+            | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+            | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+            | PNode::ExAuto(..) | PNode::Foreign(..) => None,
         }
     }
 }
@@ -1490,7 +1510,7 @@ where
     }
 
     let count = arg_violations.len() + usize::from(declared_violation.is_some());
-    let mut findings = Covariant::new(CapVec::with_capacity(count), alloc);
+    let mut findings = Covariant::new(CapVec::with_capacity(count.min(4096)), alloc);
     if let Some((declared, violation)) = declared_violation {
         findings.push(format_declared_finding(root, declared, violation, solver, provider));
     }
@@ -1638,7 +1658,7 @@ fn format_declared_finding<'a, P: EffectProvider>(
             msg.push_str("` never occurs (stale mark)");
         }
         other => {
-            write!(msg, "{other}").expect("write effect violation");
+            let _ = write!(msg, "{other}");
         }
     }
     format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
@@ -1661,11 +1681,11 @@ fn format_arg_finding<'a, P: EffectProvider>(
     let mut msg = Covariant::new(String::new(), alloc);
     msg.push('`');
     provider.format_inst(owner, &mut msg);
-    write!(
+    let _ = write!(
         msg,
         "` @{}..{}: argument #{} violates parameter bound `",
         violation.arg.at.lo, violation.arg.at.hi, violation.arg.arg
-    ).expect("write effect parameter bound");
+    );
     format_effect_words(violation.arg.bound, &mut msg);
     msg.push_str("` with disallowed `");
     format_effect_words(violation.extra, &mut msg);
@@ -1684,7 +1704,7 @@ fn format_arg_finding<'a, P: EffectProvider>(
             msg.push(')');
         }
         Target::Unseen(why) => {
-            write!(msg, " ({why})").expect("write unseen effect argument");
+            let _ = write!(msg, " ({why})");
         }
     }
     format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
@@ -1739,11 +1759,11 @@ fn format_chain<'a, P: EffectProvider>(
             out.push_str(" -> ");
         }
         provider.format_inst(step.body, out);
-        write!(out, " @{}..{} (", step.witness.at.lo, step.witness.at.hi).expect("write witness span");
+        let _ = write!(out, " @{}..{} (", step.witness.at.lo, step.witness.at.hi);
         format_cause(step.witness.cause, provider, out);
         if matches!(step.witness.cause, Cause::Unseen(Unseen::NoBody)) {
             if let Some(refusal) = provider.body_refusal(step.body) {
-                write!(out, ": {refusal}").expect("write effect refusal");
+                let _ = write!(out, ": {refusal}");
             }
         }
         out.push(')');
@@ -1758,12 +1778,12 @@ fn format_cause<P: EffectProvider>(cause: Cause<EffectInst>, provider: &P, out: 
             provider.format_inst(callee, out);
             out.push('`');
             if let Some(param) = via {
-                write!(out, " (via param #{param})").expect("write witness parameter");
+                let _ = write!(out, " (via param #{param})");
             }
         }
         Cause::Row(from) => format_row_from(from, out),
         Cause::Unseen(why) => {
-            write!(out, "{why}").expect("write unseen witness");
+            let _ = write!(out, "{why}");
         }
         Cause::Recursion { callee } => {
             out.push_str("recursive call to `");
