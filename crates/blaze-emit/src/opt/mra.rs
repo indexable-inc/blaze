@@ -2854,8 +2854,8 @@ blaze_own::soa! {
 }
 
 /// Push reaching definitions to successors or live uses to predecessors. Seed `send` with
-/// local generators and `received` with zero. Each edge contributes even killed bits to the
-/// receiver's boundary mask, but only newly surviving bits can trigger another push.
+/// local generators and `received` with any entry definitions. Each edge contributes even
+/// killed bits to the receiver's boundary mask, but only newly surviving bits trigger a push.
 fn propagate_phys(
     func: &MFunc<'_>,
     phase: LivenessPhase,
@@ -3063,7 +3063,13 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         let b = to_idx(blk.0);
         block_ord_pos[b] = u32_of(ord_pos).ok_or(MRaError::FunctionTooLarge)?;
         let lin_s = u32_of(lin_to_orig.len()).ok_or(MRaError::FunctionTooLarge)?;
+        // Incoming arguments reach uses in the entry block and, unless killed
+        // by a call here, successors even when no instruction writes them.
         let mut phys_gen = 0u64;
+        if ord_pos == 0 {
+            phys_gen = func.entry_live_phys & ALL_CALL_ARG_PHYS_MASK;
+            phys_reach_in[b] = phys_gen;
+        }
         let mut kill = 0u64;
         let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
         if orig_s > orig_e || to_idx(orig_e) > func.ops.len() {
@@ -3145,9 +3151,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // instructions in reverse DFS order, so one compact stack suffices.
     let mut implicit_uses: Vec<u64, Alloc<'a>> =
         Vec::with_capacity_in(call_sites.len() + n_returns, alloc);
-    // A declared GPR result may pass through from entry without a physical definition.
-    // MFunc has no FP result mask, so only infer FP results from reaching definitions.
-    let ret_gpr_live = u64::from(func.ret_live_gprs) & 0xff;
+    // Declared results can pass through from entry. Also retain reaching FP
+    // definitions for producers that omit the FP result mask.
+    let ret_live = func.ret_live_phys();
 
     // Prune liveness to upward-exposed (cross-block) `VReg`s and compute per-block `PReg` use/def
     // masks in one pass. A `VReg` never upward-exposed in any block is strictly block-local and
@@ -3239,7 +3245,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 reach &= !clob;
                 defs |= clob | (1u64 << 30); // Calls write LR.
             } else if matches!(*op, MOp::Ret) {
-                let returns = ret_gpr_live | (reach & RET_FP_PHYS_MASK);
+                let returns = ret_live | (reach & RET_FP_PHYS_MASK);
                 implicit_uses.push(returns);
                 op_pu |= returns;
             }
@@ -4045,12 +4051,7 @@ pub(super) mod tests {
             .and_then(|size| super::align_up(size, 16))
             .expect("test frame fits u32");
 
-        let mut wrapped = MFunc::new(MFuncOpts {
-            os: func.os,
-            is_ssa: false,
-            ret_live_gprs: func.ret_live_gprs,
-            alloc,
-        });
+        let mut wrapped = MFunc::with_rebuild_capacity(func, false, 0, 0, alloc);
         for &align in func.block_align16.iter() {
             wrapped.new_block(align);
         }
@@ -4241,6 +4242,96 @@ pub(super) mod tests {
     #[test]
     fn incoming_x0_survives_a_local_store_until_return() {
         check_return_passthrough(|f, opts| allocate_mfunc(f, opts, test_alloc()).unwrap());
+    }
+
+    pub(in crate::opt) fn check_fp_return_passthrough(
+        mut allocate: impl FnMut(&mut MFunc<'static>, MRaOpts<'static>) -> super::MRaOut,
+    ) {
+        use crate::opt::mfunc::{AddrMode, MemSize};
+
+        let mut f = new_ssa(Os::MacOs);
+        f.ret_live_gprs = VOID_RET_LIVE_GPRS;
+        f.ret_live_fps = 1;
+        let block = f.new_block(false);
+        f.begin_block(block);
+        // V0 follows the thirteen V16..V28 scratch registers in allocation order.
+        let values = [(); 14].map(|()| MReg::V(f.alloc_vreg(VRegClass::Fp64)));
+        for (off, &dst) in (0..).step_by(8).zip(values.iter()) {
+            let addr = AddrMode::BaseOff { base: MReg::gpr(0), off };
+            f.push_inst(MOp::Ldr { dst, addr, size: MemSize::D64, signed: false }, MInstFlags::MEM_READ);
+        }
+        for (off, src) in (0..).step_by(8).zip(values) {
+            let addr = AddrMode::BaseOff { base: MReg::gpr(1), off };
+            f.push_inst(MOp::Str { src, addr, size: MemSize::D64 }, MInstFlags::MEM_WRITE);
+        }
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(block);
+        f.rebuild_cfg(test_alloc());
+        allocate(&mut f, MRaOpts { verify_ir: true, ..MRaOpts::default() });
+        for op in f.ops.iter() {
+            let (_, defs) = super::explicit_phys_masks(op, &f.copy_pairs);
+            assert_eq!(defs & (1u64 << 32), 0, "incoming V0 overwritten by {op:?}");
+        }
+    }
+
+    #[test]
+    fn incoming_v0_survives_fourteen_live_fp_values() {
+        check_fp_return_passthrough(|f, opts| allocate_mfunc(f, opts, test_alloc()).unwrap());
+    }
+
+    pub(in crate::opt) fn check_call_passthrough(
+        mut allocate: impl FnMut(&mut MFunc<'static>, MRaOpts<'_>) -> super::MRaOut,
+    ) {
+        use crate::opt::mfunc::{AddrMode, MemSize};
+
+        for split in [false, true] {
+            let mut f = new_ssa(Os::MacOs);
+            f.ret_live_gprs = VOID_RET_LIVE_GPRS;
+            f.entry_live_phys = 1;
+            let entry = f.new_block(false);
+            f.begin_block(entry);
+            let tmp = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+            f.push_inst(MOp::MovImm { dst: tmp, imm: 17, wide: true }, MInstFlags::NONE);
+            let addr = AddrMode::BaseOff { base: MReg::gpr(1), off: 0 };
+            f.push_inst(MOp::Str { src: tmp, addr, size: MemSize::X64 }, MInstFlags::MEM_WRITE);
+            let exit = if split {
+                let target = f.new_block(false);
+                f.push_inst(MOp::B { target }, MInstFlags::TERMINATOR);
+                f.end_block(entry);
+                f.begin_block(target);
+                target
+            } else {
+                entry
+            };
+            let call = f.push_inst(MOp::Bl, MInstFlags::CALL);
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(exit);
+            f.rebuild_cfg(test_alloc());
+            let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
+            let opts = MRaOpts {
+                scratch_gpr_order: Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+                call_clobbers: &calls,
+                verify_ir: true,
+                ..MRaOpts::default()
+            };
+            allocate(&mut f, opts);
+            let bl = f.ops.iter().position(|op| matches!(op, MOp::Bl)).expect("missing call");
+            let mut x0 = 42;
+            for op in f.ops.iter().take(bl) {
+                if let MOp::MovImm { dst: MReg::P(PReg::Gpr(0)), imm, .. } = *op {
+                    x0 = imm;
+                } else {
+                    let (_, defs) = super::explicit_phys_masks(op, &f.copy_pairs);
+                    assert_eq!(defs & 1, 0, "unexpected X0 write before BL by {op:?}");
+                }
+            }
+            assert_eq!(x0, 42, "wrong argument at BL, split={split}");
+        }
+    }
+
+    #[test]
+    fn incoming_x0_survives_a_local_store_until_call() {
+        check_call_passthrough(|f, opts| allocate_mfunc(f, opts, test_alloc()).unwrap());
     }
 
     #[test]
@@ -7852,12 +7943,7 @@ pub(super) mod tests {
         // Live execution proof on Apple Silicon hardware with a real `> 0xa000`-byte frame!
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let mut framed = MFunc::new(MFuncOpts {
-                os: Os::MacOs,
-                is_ssa: false,
-                ret_live_gprs: func.ret_live_gprs,
-                alloc,
-            });
+            let mut framed = MFunc::with_rebuild_capacity(&func, false, 0, 0, alloc);
             let fb = framed.new_block(false);
             framed.begin_block(fb);
             // The manual frame below has 4 KiB for spills and saves only X19..X28.

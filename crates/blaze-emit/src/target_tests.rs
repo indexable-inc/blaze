@@ -6,9 +6,7 @@
 //!
 //! `isb_and_hint_encode_and_run` prints "isb #15 encodes as 0xd5033fdf" and "hint #1 encodes
 //! as 0xd503203f". Without pass/target.rs the emitter returns `EmitError::Unsupported` "a target
-//! intrinsic" and every test here fails.
-
-#![cfg(target_arch = "aarch64")]
+//! intrinsic" for these operations.
 
 use std::alloc::Global;
 
@@ -18,10 +16,7 @@ use blaze_lir::{
     func::{BlockKind, Conv, Func},
 };
 
-use crate::{
-    EmitError, Isa, Os,
-    tests::{emitted_for, run},
-};
+use crate::{Arch, Code, EmitError, Isa, Os, emit, tests::emitted_for};
 
 /// `f(x) = { <name>(imm); x }`.
 fn calling(name: &str, imm: u128) -> Func<Global> {
@@ -39,14 +34,30 @@ fn calling(name: &str, imm: u128) -> Func<Global> {
     b.finish_checked().expect("a hand-built function builds")
 }
 
+#[cfg(target_arch = "aarch64")]
 fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
 }
 
-const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs };
+const ISA: Isa = Isa { arch: Arch::Arm64, lse: true, os: Os::MacOs };
 
 #[test]
+fn public_emit_refuses_non_arm64_targets() {
+    let func = crate::tests::one(&[Ty::I64], Ty::I64, |_, args| args[0]);
+    for arch in [Arch::X86_64, Arch::Nvptx64, Arch::Amdgpu] {
+        let verified = blaze_lir::verify(func.view()).expect("valid identity function");
+        let mut code = Code::new_in(Global);
+        let result = emit(verified, &[], Isa { arch, ..ISA }, &mut code);
+        assert!(matches!(result, Err(EmitError::Record { .. })), "{arch:?}: {result:?}");
+        assert!(code.bytes.is_empty());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
 fn isb_and_hint_encode_and_run() {
+    use crate::tests::run;
+
     for (name, imm, want, text) in [
         ("llvm.aarch64.isb", 15u128, 0xd503_3fdfu32, "isb #15"),
         ("llvm.aarch64.hint", 1, 0xd503_203f, "hint #1"),

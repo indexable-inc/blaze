@@ -849,6 +849,7 @@ pub(crate) fn emit_reaching<A: Allocator>(
     out.fixups.clear();
     out.relocs.clear();
     out.positions.clear();
+    record::check_arch(isa.arch)?;
     // The pass takes legalized LIR in both forms (record.rs `emit_record_up_to` does the same
     // with the caller's routines): a function holding a vector, `f16` or `f128` value is made
     // scalar on a copy first, in the caller's `scratch` (where the pass keeps its own rows too).

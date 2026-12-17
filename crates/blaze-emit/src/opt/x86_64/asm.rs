@@ -283,17 +283,24 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
     if block.outputs == 0 && ty_at(view.tys, inst) != Ty::NONE {
         return Err("an `asm` with a result and no output operand");
     }
-    for p in block.placed.iter_mut().flatten() {
-        let Some(class) = p.class else { continue };
-        let pool: &[XReg] = match class {
-            Class::Reg | Class::Byte => &REG_POOL,
-            Class::Abcd => &ABCD_POOL,
-        };
-        let reg = pool.iter().copied().find(|&r| (in_used | out_used) & (1 << r) == 0);
-        let reg = reg.ok_or("an x86-64 `asm!` block of more class operands than the class has free registers")?;
-        in_used |= 1 << reg;
-        out_used |= 1 << reg;
-        p.reg = reg;
+    // ABCD_POOL is a subset of REG_POOL. Give it first pick without moving operands.
+    let mut used = in_used | out_used;
+    for abcd in [true, false] {
+        let pool: &[XReg] = if abcd { &ABCD_POOL } else { &REG_POOL };
+        for p in block.placed.iter_mut().flatten() {
+            let constrained = match p.class {
+                Some(Class::Abcd) => true,
+                Some(Class::Reg | Class::Byte) => false,
+                None => continue,
+            };
+            if constrained != abcd {
+                continue;
+            }
+            let reg = pool.iter().copied().find(|&r| used & (1 << r) == 0);
+            let reg = reg.ok_or("an x86-64 `asm!` block of more class operands than the class has free registers")?;
+            used |= 1 << reg;
+            p.reg = reg;
+        }
     }
     Ok(block)
 }
@@ -652,6 +659,27 @@ mod tests {
                 }), "{text} missing {name}");
             }
         }
+    }
+
+    #[test]
+    fn general_input_leaves_all_three_abcd_registers_available() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let operands = ["reg", "reg_abcd", "reg_abcd", "reg_abcd"].map(|reg| AsmOperand {
+            kind: AsmOperandKind::In, reg, reg_kind: RegKind::Class, aux: 0,
+        });
+        let id = b.asm_block(&[AsmPiece::Text("nop")], &operands, 0, "");
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let inputs = [1, 2, 3, 4].map(|v| b.iconst(Ty::I32, v));
+        let inst = b.asm(id, Ty::NONE, &inputs);
+        b.ret(&[]);
+        let func = b.finish_verified().expect("asm LIR verifies");
+        let block = super::place(&func.view(), inst.index(), false).expect("all four inputs fit");
+        let regs = block.placed.iter().flatten().map(|p| p.reg);
+        assert!(regs.eq([super::RSI, super::RAX, super::RCX, super::RDX]));
     }
 
     #[test]

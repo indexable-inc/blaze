@@ -95,10 +95,11 @@ impl PairAccess {
 
 /// Classify effects even when an instruction has no memory flags. New opcodes
 /// must explicitly opt into motion here.
-fn can_cross(op: MOp, store: bool) -> bool {
+fn can_cross(op: MOp) -> bool {
     use MOp::*;
     match op {
-        Ldr { .. } | Ldp { .. } => !store,
+        // Even a plain read can fault before the load we would hoist.
+        Ldr { .. } | Ldp { .. } => false,
         Str { .. } | Stp { .. } | Ldar { .. } | Stlr { .. } | LseRmw { .. } | LseCas { .. }
         | Ldxr { .. } | Stxr { .. } | Prfm { .. } | RawWord { .. } | ParallelCopy { .. }
         | Bl | Blr { .. } | BExt | B { .. } | Br { .. } | BCond { .. } | Cbz { .. }
@@ -212,8 +213,8 @@ pub(super) fn pair_accesses(func: &mut MFunc<'_>, stats: &mut MOptStats) {
                     stats.pairs_formed = stats.pairs_formed.saturating_add(1);
                     break;
                 }
-                if !can_cross(op, first.store) || flags.contains(MInstFlags::MEM_WRITE)
-                    || (first.store && flags.contains(MInstFlags::MEM_READ))
+                if !can_cross(op) || flags.contains(MInstFlags::MEM_WRITE)
+                    || flags.contains(MInstFlags::MEM_READ)
                 {
                     break;
                 }
@@ -399,10 +400,31 @@ mod tests {
         for op in [mov(TMP, B), mov(B, TMP), mov(BASE, TMP)] {
             assert_eq!(pairs(&[load(A, 0), op, load(B, 8)]), 0);
         }
-        assert_eq!(pairs(&[load(A, 0), load(TMP, 32), load(B, 8)]), 1);
+        assert_eq!(pairs(&[load(A, 0), load(TMP, 32), load(B, 8)]), 0);
         assert_eq!(pairs(&[store(A, 0), mov(A, TMP), store(B, 8)]), 0);
         assert_eq!(pairs(&[store(A, 0), mov(B, TMP), store(B, 8)]), 1);
         assert_eq!(pairs(&[store(A, 0), load(TMP, 32), store(B, 8)]), 0);
+    }
+
+    #[test]
+    fn preserves_fault_order_across_an_unrelated_load() {
+        let ldr = |dst, base, off| MOp::Ldr {
+            dst: MReg::gpr(dst),
+            addr: AddrMode::BaseOff { base: MReg::gpr(base), off },
+            size: MemSize::X64,
+            signed: false,
+        };
+        let ldp = MOp::Ldp {
+            dst0: MReg::gpr(1), dst1: MReg::gpr(5), base: MReg::gpr(4), off: 0,
+            size: MemSize::X64, post_idx: false, pre_idx: false,
+        };
+        for middle in [ldr(1, 4, 0), ldp] {
+            let ops = [ldr(0, 3, 0), middle, ldr(2, 3, 8)];
+            assert_eq!(pairs(&ops), 0);
+            let mut func = block(&ops);
+            func.flags[1] = MInstFlags::NONE;
+            assert_eq!(run(&mut func), 0);
+        }
     }
 
     #[test]

@@ -1469,9 +1469,19 @@ pub struct MFunc<'a> {
     pub is_ssa: bool,
     /// Bitmask of GPRs live-out at `ret`.
     pub ret_live_gprs: u32,
+    /// Bitmask of FP/vector registers live-out at `ret`, including passthrough results.
+    pub ret_live_fps: u32,
+    /// Incoming physical arguments forwarded implicitly to calls (X0..X8 in bits 0..8,
+    /// V0..V7 in bits 32..39). Explicit entry and call copies need no declaration.
+    pub entry_live_phys: u64,
 }
 
 impl<'a> MFunc<'a> {
+    /// Declared ABI result registers, excluding callee-saved live-outs.
+    pub(super) fn ret_live_phys(&self) -> u64 {
+        (u64::from(self.ret_live_gprs) | (u64::from(self.ret_live_fps) << 32)) & a64_abi::RET_VAL_PHYS_MASK
+    }
+
     /// Creates an empty [`MFunc`] backed by `opts.alloc`.
     pub fn new(opts: MFuncOpts<'a>) -> Self {
         Self::with_capacity(opts, 0, 0, 0)
@@ -1513,11 +1523,13 @@ impl<'a> MFunc<'a> {
             os: opts.os,
             is_ssa: opts.is_ssa,
             ret_live_gprs: opts.ret_live_gprs,
+            ret_live_fps: 0,
+            entry_live_phys: 0,
         }
     }
 
     /// Creates a pre-sized rebuild target matching `src` plus `extra_insts` / `extra_blocks`,
-    /// preserving `os` and `ret_live_gprs` so rebuilding passes (`insert_prologue_epilogue`,
+    /// preserving the OS and ABI masks so rebuilding passes (`insert_prologue_epilogue`,
     /// `lower_sfi_mfunc`, `edge_csel`, `shrink_wrap`, `direct_isel`) never leak via interleaved
     /// multi-`Vec` geometric doubling on a bump `Frame`.
     pub(super) fn with_rebuild_capacity(
@@ -1527,7 +1539,7 @@ impl<'a> MFunc<'a> {
         extra_blocks: usize,
         alloc: Alloc<'a>,
     ) -> Self {
-        Self::with_full_capacity(
+        let mut rebuilt = Self::with_full_capacity(
             MFuncOpts {
                 os: src.os,
                 is_ssa,
@@ -1539,7 +1551,10 @@ impl<'a> MFunc<'a> {
             src.notes.len(),
             src.vreg_class.len(),
             src.copy_pairs.len(),
-        )
+        );
+        rebuilt.ret_live_fps = src.ret_live_fps;
+        rebuilt.entry_live_phys = src.entry_live_phys;
+        rebuilt
     }
 
     /// Copies instruction `idx` from `src` into `self` with its flags, virtual-flag links, and
@@ -5630,6 +5645,9 @@ mod tests {
             33,
             33,
         );
+        assert_eq!((src.ret_live_fps, src.entry_live_phys), (0, 0));
+        src.ret_live_fps = 3;
+        src.entry_live_phys = 1 | (1u64 << 33);
         for b in 0..33u32 {
             let blk = src.new_block(b == 0);
             src.begin_block(blk);
@@ -5667,6 +5685,8 @@ mod tests {
             ret_live_gprs: src.ret_live_gprs,
             alloc: leak_alloc,
         });
+        leaked.ret_live_fps = src.ret_live_fps;
+        leaked.entry_live_phys = src.entry_live_phys;
         for &note in src.notes.iter() {
             leaked.notes.push(note);
         }
@@ -5686,6 +5706,8 @@ mod tests {
         let clean_arena = TestArena::new(TestArenaOpts { chunk: 1 << 20 });
         let clean_alloc = clean_arena.arena().alloc();
         let mut rebuilt = MFunc::with_rebuild_capacity(&src, false, 0, 0, clean_alloc);
+        assert_eq!(rebuilt.ret_live_fps, src.ret_live_fps);
+        assert_eq!(rebuilt.entry_live_phys, src.entry_live_phys);
         let init_caps = (
             rebuilt.ops.capacity(),
             rebuilt.flags.capacity(),

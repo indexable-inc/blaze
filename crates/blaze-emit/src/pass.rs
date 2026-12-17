@@ -458,6 +458,7 @@ pub(crate) fn run<A: Allocator>(
     reach: Reach,
     scratch: blaze_own::Alloc<'_>,
 ) -> Result<(), EmitError> {
+    crate::record::check_arch(isa.arch)?;
     if view.head.ptr_bits != 64 {
         return Err(EmitError::Signature { why: "a target whose pointers are not 64 bits" });
     }
@@ -698,10 +699,15 @@ pub(crate) fn run<A: Allocator>(
 }
 
 fn check_return_widths(rets: &[ParamRec]) -> Result<(), &'static str> {
-    if rets.len() > 1 {
-        let mut widths = rets.iter().filter_map(|ret| FloatWidth::of(Ty(ret.ty)));
-        if let Some(first) = widths.next() {
-            if widths.any(|width| width != first) {
+    // After check_sig, None denotes an integer or pointer. A float aggregate
+    // must occupy only the V registers and have a single element width.
+    let mut widths = rets.iter().map(|ret| FloatWidth::of(Ty(ret.ty)));
+    if let Some(first) = widths.next() {
+        for width in widths {
+            if width.is_some() != first.is_some() {
+                return Err("an integer return mixed with a non-integer return");
+            }
+            if width != first {
                 return Err("a floating-point return with mixed widths");
             }
         }
@@ -1398,9 +1404,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::Popcnt if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Popcnt),
             Op::Bswap if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Bswap),
             Op::Bitrev if Self::is_wide(view.ty(first(view))) => return self.wide_bits(inst, BitOp::Bitrev),
-            // Unspecified bits: the value's cell is left as it is. No code, and correct
-            // whatever the type is: any bits are a valid `uninit`.
-            Op::Uninit => {}
+            // Choose zero for unspecified bits so reused cells also have zero padding.
+            Op::Uninit => {
+                for word in 0..self.words_of(value) {
+                    let off = self.value_word_at(inst, word);
+                    self.st_sp(ZR, off);
+                }
+            }
             Op::Iconst => {
                 let width = self.result_width(inst, op)?;
                 let word = o.imm();
@@ -2405,6 +2415,59 @@ const fn mask(width: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    fn assert_zeroed_before_load(view: super::View<'_>, inst: usize, reg: super::Reg, bytes: &[u8]) {
+        use super::{SP, Size, ZR, enc, frame};
+
+        let cells = frame::layout_cells(view, blaze_own::testing::heap().alloc()).unwrap();
+        let slot = cells.cell_at[inst] / 8;
+        let mut words = bytes.chunks_exact(4);
+        assert!(words.any(|word| word == enc::str(Size::X, ZR, SP, slot).to_le_bytes()));
+        assert!(words.any(|word| word == enc::ldr(Size::X, reg, SP, slot).to_le_bytes()));
+    }
+
+    #[test]
+    fn uninit_byte_is_zero_padded_before_zext() {
+        use super::{Flags, Op, Ty, X9};
+
+        let func = crate::tests::one(&[], Ty::I64, |b, _| {
+            let raw = b.uninit(Ty::I8);
+            b.convert(Op::Zext, Flags::NONE, Ty::I64, raw)
+        });
+        let code = crate::tests::emitted(func.view(), &[]).unwrap();
+        assert_zeroed_before_load(func.view(), 0, X9, &code.bytes);
+    }
+
+    #[test]
+    fn half_freeze_clears_padding_before_bitcast_and_zext() {
+        use super::{Flags, Op, Ty, X9, enc};
+
+        let func = crate::tests::one(&[], Ty::I64, |b, _| {
+            let raw = b.uninit(Ty::F16);
+            let frozen = b.unary(Op::Freeze, Flags::NONE, raw);
+            let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I16, frozen);
+            b.convert(Op::Zext, Flags::NONE, Ty::I64, bits)
+        });
+        let code = crate::tests::emitted(func.view(), &[]).unwrap();
+        assert_zeroed_before_load(func.view(), 0, X9, &code.bytes);
+        assert!(code.bytes.chunks_exact(4).any(|word| word == enc::zext(X9, X9, 16).to_le_bytes()));
+    }
+
+    #[test]
+    fn inline_memset_replicates_a_zero_padded_uninit_byte() {
+        use super::{Flags, Op, Ty, X10, X11, enc};
+        use blaze_lir::builder::MemAttrs;
+
+        let func = crate::tests::one(&[Ty::PTR], Ty::PTR, |b, args| {
+            let byte = b.uninit(Ty::I8);
+            let len = b.iconst(Ty::I64, 2);
+            b.bulk(Op::Memset, Flags::NONE, args[0], byte, len, MemAttrs::default());
+            args[0]
+        });
+        let code = crate::tests::emitted(func.view(), &[]).unwrap();
+        assert_zeroed_before_load(func.view(), 1, X10, &code.bytes);
+        assert!(code.bytes.chunks_exact(4).any(|word| word == enc::mul(enc::X13, X10, X11).to_le_bytes()));
+    }
+
     #[test]
     fn freeze_clears_padding_before_zero_extension() {
         use super::{Flags, Op, Ty, X9, enc};
@@ -2560,20 +2623,29 @@ mod tests {
 
     #[test]
     fn mixed_float_definition_is_refused_at_return() {
+        assert_refused_return(super::Ty::F32, super::Ty::F64);
+    }
+
+    #[test]
+    fn mixed_integer_float_definition_is_refused_at_return() {
+        for ty in [super::Ty::I64, super::Ty::I128, super::Ty::PTR] {
+            assert_refused_return(ty, super::Ty::F64);
+            assert_refused_return(super::Ty::F64, ty);
+        }
+    }
+
+    fn assert_refused_return(first: super::Ty, second: super::Ty) {
         let alloc = blaze_own::testing::heap().alloc();
         let mut b = blaze_lir::Builder::<blaze_own::Alloc<'static>, blaze_lir::Full>::new_in(64, alloc);
-        let params = [
-            blaze_lir::builder::Param::of(super::Ty::F32),
-            blaze_lir::builder::Param::of(super::Ty::F64),
-        ];
+        let params = [first, second].map(blaze_lir::builder::Param::of);
         let sig = b.sig(super::Conv::C, blaze_lir::builder::Variadic::No, &params, &params);
         b.set_signature(sig);
         let entry = b.create_block(blaze_lir::func::BlockKind::Normal);
         b.begin(entry);
-        let a = b.param(super::Ty::F32);
-        let b64 = b.param(super::Ty::F64);
-        b.ret(&[a, b64]);
-        let func = b.finish_checked().expect("mixed-width LIR returns");
+        let a = b.param(first);
+        let other = b.param(second);
+        b.ret(&[a, other]);
+        let func = b.finish_checked().expect("mixed LIR returns");
         assert!(matches!(
             crate::tests::emitted(func.view(), &[]),
             Err(super::EmitError::Unsupported { inst: 2, op: super::Op::Return, .. })

@@ -729,7 +729,15 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
         let (a, b) = two_ops(rest)?;
         let dst = gpr_32_64(a)?;
         if let Some(imm) = parse_int(b) {
-            let imm32 = i32::try_from(imm).map_err(|_| "an x86-64 `asm!` ALU immediate outside i32 range")?;
+            // Only a 64-bit destination sign-extends the imm32 field.
+            let imm32 = if dst.bits == 32 {
+                u32::try_from(imm)
+                    .map(|v| v.cast_signed())
+                    .or_else(|_| i32::try_from(imm))
+                    .map_err(|_| "an x86-64 `asm!` ALU immediate outside signed or unsigned 32-bit range")?
+            } else {
+                i32::try_from(imm).map_err(|_| "an x86-64 `asm!` ALU immediate outside i32 range")?
+            };
             x64::alu_ri(st.code, dst.bits == 64, ri_ext, dst.reg, imm32);
             return Ok(());
         }
@@ -839,6 +847,17 @@ mod tests {
         assert_eq!(bytes("syscall\nmov rdx, rbp\nmov r8, rsp").unwrap().as_slice(), &[0x0f, 0x05, 0x48, 0x89, 0xea, 0x49, 0x89, 0xe0]);
         assert_eq!(bytes("rdtsc").unwrap().as_slice(), &[0x0f, 0x31]);
         assert_eq!(bytes("mov rax, qword ptr fs:[0]").unwrap().as_slice(), &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn alu_immediate_range_depends_on_destination_width() {
+        let mask = &[0x81, 0xe0, 0x00, 0x00, 0x00, 0x80];
+        assert_eq!(bytes("and eax, 0x80000000").unwrap().as_slice(), mask);
+        assert_eq!(bytes("and eax, -2147483648").unwrap().as_slice(), mask);
+        assert_eq!(bytes("and eax, 0xffffffff").unwrap().as_slice(), &[0x83, 0xe0, 0xff]);
+        assert!(bytes("and eax, 0x100000000").is_err());
+        assert!(bytes("and eax, -2147483649").is_err());
+        assert_eq!(bytes("and rax, 0x80000000").err(), Some("an x86-64 `asm!` ALU immediate outside i32 range"));
     }
 
     #[test]
