@@ -22,7 +22,8 @@ use crate::thrift::varint;
 /// The fewest bits that hold every value up to `max`.
 pub(crate) const fn bit_width(max: u32) -> u8 {
     // At most 32: it fits.
-    (u32::BITS - max.leading_zeros()).to_le_bytes()[0]
+    let [width, ..] = (u32::BITS - max.leading_zeros()).to_le_bytes();
+    width
 }
 
 /// The most groups of eight one bit-packed run is written with.
@@ -37,13 +38,23 @@ pub(crate) fn groups_of_eight(n: usize) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refused;
 
-/// `n` values (value `i` is `value(i)`, each below `1 << width`) in the hybrid, appended to
-/// `out`.
+#[cfg(test)]
 pub(crate) fn encode<A: Allocator>(
     out: &mut Vec<u8, A>,
     n: usize,
     width: u8,
     value: impl Fn(usize) -> u32,
+) -> Result<(), Refused> {
+    try_encode(out, n, width, |i| Some(value(i)))
+}
+
+/// `n` values (value `i` is `value(i)`, each below `1 << width`) in the hybrid, appended to
+/// `out`.
+pub(crate) fn try_encode<A: Allocator>(
+    out: &mut Vec<u8, A>,
+    n: usize,
+    width: u8,
+    value: impl Fn(usize) -> Option<u32>,
 ) -> Result<(), Refused> {
     if width > 32 || i32::try_from(n).is_err() {
         return Err(Refused);
@@ -55,11 +66,12 @@ pub(crate) fn encode<A: Allocator>(
         }
         return Ok(());
     }
+    let value = |i| value(i).ok_or(Refused);
     let (mut at, mut packed) = (0, 0);
     while at < n {
-        let first = value(at);
+        let first = value(at)?;
         let mut run = 1;
-        while at + run < n && value(at + run) == first {
+        while at + run < n && value(at + run)? == first {
             run += 1;
         }
         // A repeated run may start only where the packed values before it fill whole groups:
@@ -67,7 +79,7 @@ pub(crate) fn encode<A: Allocator>(
         let fill = (8 - (at - packed) % 8) % 8;
         if run >= fill + 8 {
             pack(out, packed, at + fill, width, &value)?;
-            repeat(out, first, run - fill, width);
+            repeat(out, first, run - fill, width)?;
             packed = at + run;
         }
         at += run;
@@ -75,9 +87,10 @@ pub(crate) fn encode<A: Allocator>(
     pack(out, packed, n, width, &value)
 }
 
-fn repeat<A: Allocator>(out: &mut Vec<u8, A>, value: u32, count: usize, width: u8) {
+fn repeat<A: Allocator>(out: &mut Vec<u8, A>, value: u32, count: usize, width: u8) -> Result<(), Refused> {
     varint(out, count.widen_to::<u64>() << 1);
-    out.extend_from_slice(&value.to_le_bytes()[..groups_of_eight(usize::from(width))]);
+    out.extend_from_slice(value.to_le_bytes().get(..groups_of_eight(usize::from(width))).ok_or(Refused)?);
+    Ok(())
 }
 
 /// Values `from..to` as bit-packed runs, the last group filled with zeros.
@@ -86,7 +99,7 @@ fn pack<A: Allocator>(
     from: usize,
     to: usize,
     width: u8,
-    value: &impl Fn(usize) -> u32,
+    value: &impl Fn(usize) -> Result<u32, Refused>,
 ) -> Result<(), Refused> {
     let mut start = from;
     while start < to {
@@ -94,9 +107,31 @@ fn pack<A: Allocator>(
         let groups = groups_of_eight(len);
         varint(out, (groups.widen_to::<u64>() << 1) | 1);
         // `groups * 8 * width` bits are whole bytes: the fill packs as zeros.
-        bits::pack(groups * 8, width, out, |j| if j < len { u64::from(value(start + j)) } else { 0 })
-            .map_err(|_| Refused)?;
+        pack_values(groups * 8, width, out, |j| if j < len { value(start + j).map(u64::from) } else { Ok(0) })?;
         start += len;
+    }
+    Ok(())
+}
+
+/// The bit kernel takes an infallible callback. Discard the whole run if a value is missing.
+pub(crate) fn pack_values<A: Allocator>(
+    count: usize,
+    width: u8,
+    out: &mut Vec<u8, A>,
+    value: impl Fn(usize) -> Result<u64, Refused>,
+) -> Result<(), Refused> {
+    let start = out.len();
+    let error = core::cell::Cell::new(None);
+    bits::pack(count, width, out, |i| match value(i) {
+        Ok(v) => v,
+        Err(err) => {
+            error.set(Some(err));
+            0
+        }
+    }).map_err(|_| Refused)?;
+    if let Some(err) = error.get() {
+        out.truncate(start);
+        return Err(err);
     }
     Ok(())
 }

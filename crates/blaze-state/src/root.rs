@@ -693,8 +693,9 @@ fn diff_pointer<'a, A: Allocator + Copy>(
             Step::Root => {}
             Step::Key(key) => {
                 path.try_push('/')?;
-                // Each escaped byte expands to at most two bytes.
-                path.try_reserve(key.len().saturating_mul(2))?;
+                // Preflight exactly what the infallible fmt writer will append.
+                let escapes = key.bytes().filter(|&b| b == b'~' || b == b'/').count();
+                path.try_reserve(key.len() + escapes)?;
                 pointer::escape_token_into(key, &mut path).map_err(|_| StateError::Shape {
                     path: TextHead::of(path.as_str()),
                     shape: Shape::Invalid { ty: "pointer" },

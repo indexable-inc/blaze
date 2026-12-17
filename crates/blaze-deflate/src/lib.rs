@@ -99,8 +99,14 @@ pub fn gzip<A: Allocator + Clone, B: Allocator>(
     g.finish(out)
 }
 
+/// Stream byte counters saturate at u64::MAX on wider pointer targets.
+fn byte_count(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
 fn whole(format: Format, len: usize, stream: u64) -> Result<(), Error> {
-    let extra = len as u64 - stream;
+    let len = u64::try_from(len).map_err(|_| Error::new(format, stream, Why::Truncated))?;
+    let extra = len.checked_sub(stream).ok_or(Error::new(format, stream, Why::Truncated))?;
     match extra {
         0 => Ok(()),
         _ => Err(Error::new(format, stream, Why::AfterEnd { extra })),
@@ -115,7 +121,7 @@ pub fn inflate<A: Allocator + Clone, B: Allocator>(
     out: &mut Vec<u8, B>,
 ) -> Result<(), Error> {
     let stream = inflate_prefix(input, limits, alloc, out)?;
-    whole(Format::Deflate, input.len(), stream as u64)
+    whole(Format::Deflate, input.len(), byte_count(stream))
 }
 
 /// The raw DEFLATE stream at the start of `input`, inflated into `out`; returns its length.
@@ -128,7 +134,7 @@ pub fn inflate_prefix<A: Allocator + Clone, B: Allocator>(
     let mut i = Inflate::new_in(limits, alloc);
     let fed = i.feed(input, out)?;
     i.finish()?;
-    Ok(fed.consumed - i.tail().len())
+    fed.consumed.checked_sub(i.tail().len()).ok_or(Error::new(Format::Deflate, 0, Why::Truncated))
 }
 
 /// The zlib stream that is all of `input`, inflated into `out`.
@@ -139,7 +145,7 @@ pub fn unzlib<A: Allocator + Clone, B: Allocator>(
     out: &mut Vec<u8, B>,
 ) -> Result<(), Error> {
     let stream = unzlib_prefix(input, limits, alloc, out)?;
-    whole(Format::Zlib, input.len(), stream as u64)
+    whole(Format::Zlib, input.len(), byte_count(stream))
 }
 
 /// The zlib stream at the start of `input`, inflated into `out`; returns its length.
@@ -152,7 +158,7 @@ pub fn unzlib_prefix<A: Allocator + Clone, B: Allocator>(
     let mut z = ZlibDecoder::new_in(limits, alloc);
     z.feed(input, out)?;
     z.finish()?;
-    Ok(z.stream_len() as usize)
+    usize::try_from(z.stream_len()).map_err(|_| Error::new(Format::Zlib, z.stream_len(), Why::Truncated))
 }
 
 /// The gzip member that is all of `input`, inflated into `out`.

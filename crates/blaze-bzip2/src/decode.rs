@@ -56,7 +56,7 @@ pub(crate) const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
 /// A stream's end: the BCD digits of the square root of pi.
 pub(crate) const END_MAGIC: u64 = 0x1772_4538_5090;
 /// The most selectors kept: one per 50 symbols of the largest block, and one spare.
-pub(crate) const MAX_SELECTORS: usize = 18_002;
+pub(crate) const MAX_SELECTORS: u16 = 18_002;
 /// The most Huffman tables a block has.
 pub(crate) const MAX_TABLES: usize = 6;
 /// Symbols per selector.
@@ -469,7 +469,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     if !self.fill(input, at, 18) {
                         return Ok(Status::NeedsInput);
                     }
-                    let tables = self.take(3).to_le_bytes()[0];
+                    let [tables, ..] = self.take(3).to_le_bytes();
                     if !(2..=6).contains(&tables) {
                         return Err(Why::Tables { tables });
                     }
@@ -504,7 +504,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     let bad = Why::Selector { selector: index, tables: self.tables };
                     let moved = self.selector_mtf.get_mut(..=usize::from(mtf)).ok_or(bad)?;
                     moved.rotate_right(1);
-                    if usize::from(index) < MAX_SELECTORS {
+                    if index < MAX_SELECTORS {
                         let slot = self.selectors.get_mut(usize::from(index)).ok_or(bad)?;
                         *slot = *moved.first().ok_or(bad)?;
                     }
@@ -519,7 +519,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                     }
                     let mark = self.table_bits.get_mut(usize::from(table)).ok_or(Why::BadCode { table })?;
                     *mark = self.bit;
-                    let length = self.take(5).to_le_bytes()[0];
+                    let [length, ..] = self.take(5).to_le_bytes();
                     if !(1..=MAX_LEN).contains(&length) {
                         return Err(Why::CodeLength { table, symbol: 0, length });
                     }
@@ -638,9 +638,10 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             self.tt.try_reserve_exact(need - self.tt.len()).map_err(Why::Alloc)?;
             self.tt.resize(need, 0);
         }
-        if self.selectors.len() < MAX_SELECTORS {
-            self.selectors.try_reserve_exact(MAX_SELECTORS - self.selectors.len()).map_err(Why::Alloc)?;
-            self.selectors.resize(MAX_SELECTORS, 0);
+        let selectors = usize::from(MAX_SELECTORS);
+        if self.selectors.len() < selectors {
+            self.selectors.try_reserve_exact(selectors - self.selectors.len()).map_err(Why::Alloc)?;
+            self.selectors.resize(selectors, 0);
         }
         if self.huffman.len() < MAX_TABLES {
             self.huffman.try_reserve_exact(MAX_TABLES - self.huffman.len()).map_err(Why::Alloc)?;
@@ -674,7 +675,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         loop {
             self.mark = self.bit;
             if self.group_left == 0 {
-                let kept = self.selectors_sent.min(MAX_SELECTORS as u16);
+                let kept = self.selectors_sent.min(MAX_SELECTORS);
                 let short = Why::SelectorsShort { group: u32::from(self.group), selectors: kept };
                 if self.group >= kept {
                     return Err(short);
@@ -718,7 +719,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                 continue;
             }
             if self.run > 0 {
-                self.append(self.mtf[0], self.run)?;
+                let front = *self.mtf.first().ok_or(Why::BadCode { table })?;
+                self.append(front, self.run)?;
                 self.run = 0;
                 self.run_weight = 1;
             }
@@ -743,7 +745,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         if u16::from(front) >= self.in_use {
             return Err(bad);
         }
-        let byte = self.seq_to_byte[usize::from(front)];
+        let byte = *self.seq_to_byte.get(usize::from(front)).ok_or(bad)?;
         let over = Why::BlockOver { most: self.block_max, run };
         let end = self.nblock.checked_add(run).ok_or(over)?;
         if end > self.block_max {
@@ -754,7 +756,7 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         let slots = self.tt.get_mut(start..stop).ok_or(Why::OutputOver { most: self.limits.most_out })?;
         slots.fill(u32::from(byte));
         // Each count is at most the total, bounded above by block_max.
-        self.counts[usize::from(byte)] += run;
+        *self.counts.get_mut(usize::from(byte)).ok_or(bad)? += run;
         self.nblock = end;
         Ok(())
     }
@@ -778,8 +780,8 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         for i in 0..len {
             let bad = Why::Link { pos: i, len };
             let index = usize::try_from(i).map_err(|_| bad)?;
-            let byte = self.tt.get(index).ok_or(bad)?.to_le_bytes()[0];
-            let slot = &mut next[usize::from(byte)];
+            let [byte, ..] = self.tt.get(index).ok_or(bad)?.to_le_bytes();
+            let slot = next.get_mut(usize::from(byte)).ok_or(bad)?;
             let pos = *slot;
             *slot += 1;
             if pos >= len {
@@ -832,12 +834,13 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             }
             let index = usize::try_from(self.t_pos).map_err(|_| bad)?;
             let entry = *self.tt.get(index).ok_or(bad)?;
-            let byte = entry.to_le_bytes()[0];
+            let [byte, ..] = entry.to_le_bytes();
             self.t_pos = entry >> 8;
             self.left -= 1;
             if self.same == 4 {
                 self.copies = byte;
-                self.copy_byte = self.last.to_le_bytes()[0];
+                let [last, ..] = self.last.to_le_bytes();
+                self.copy_byte = last;
                 self.same = 0;
                 self.last = NO_BYTE;
                 continue;

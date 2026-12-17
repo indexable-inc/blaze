@@ -132,29 +132,35 @@ impl core::error::Error for HostPortError {}
 
 /// Four decimal octets, alone or occupying the final two IPv6 groups.
 #[blaze::pure]
-const fn ipv4_tail(bytes: &[u8], mut at: usize, end: usize) -> bool {
+const fn ipv4_tail(mut bytes: &[u8]) -> bool {
     let mut octets = 0;
-    while at < end {
-        let start = at;
+    while !bytes.is_empty() {
+        let leading_zero = matches!(bytes, [b'0', ..]);
+        let mut digits = 0;
         let mut value = 0u16;
-        while at < end && bytes[at].is_ascii_digit() {
-            value = value * 10 + (bytes[at] - b'0') as u16;
-            if value > 255 || (at > start && bytes[start] == b'0') {
+        while let [digit, rest @ ..] = bytes {
+            if !digit.is_ascii_digit() {
+                break;
+            }
+            value = value * 10 + u16::from_le_bytes([*digit - b'0', 0]);
+            if value > 255 || (digits > 0 && leading_zero) {
                 return false;
             }
-            at += 1;
+            bytes = rest;
+            digits += 1;
         }
-        if at == start {
+        if digits == 0 {
             return false;
         }
         octets += 1;
-        if at == end {
+        if bytes.is_empty() {
             return octets == 4;
         }
-        if bytes[at] != b'.' || octets == 4 {
+        let [b'.', rest @ ..] = bytes else { return false };
+        if octets == 4 {
             return false;
         }
-        at += 1;
+        bytes = rest;
     }
     false
 }
@@ -162,49 +168,49 @@ const fn ipv4_tail(bytes: &[u8], mut at: usize, end: usize) -> bool {
 /// Count explicit 16-bit groups. A single `::` must supply at least one missing group.
 #[blaze::pure]
 const fn bracketed_ipv6(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' {
-        return false;
-    }
-    let end = bytes.len() - 1;
-    let mut at = 1;
+    let [b'[', inner @ .., b']'] = bytes else { return false };
+    let mut bytes = inner;
     let mut compressed = false;
-    if bytes[at] == b':' {
-        if bytes[at + 1] != b':' {
-            return false;
-        }
+    if let [b':', b':', rest @ ..] = bytes {
         compressed = true;
-        at += 2;
+        bytes = rest;
     }
     let mut groups = 0;
-    while at < end {
-        let start = at;
-        while at < end && bytes[at].is_ascii_hexdigit() {
-            at += 1;
+    while !bytes.is_empty() {
+        let group = bytes;
+        while let [digit, rest @ ..] = bytes {
+            if !digit.is_ascii_hexdigit() {
+                break;
+            }
+            bytes = rest;
         }
-        if at == start || at - start > 4 {
+        let digits = group.len() - bytes.len();
+        if digits == 0 || digits > 4 {
             return false;
         }
-        if at < end && bytes[at] == b'.' {
-            if !ipv4_tail(bytes, start, end) {
+        if matches!(bytes, [b'.', ..]) {
+            if !ipv4_tail(group) {
                 return false;
             }
             groups += 2;
             break;
         }
         groups += 1;
-        if at == end {
+        if bytes.is_empty() {
             break;
         }
-        if bytes[at] != b':' || at + 1 == end {
+        let [b':', rest @ ..] = bytes else { return false };
+        if rest.is_empty() {
             return false;
         }
-        at += 1;
-        if bytes[at] == b':' {
+        if let [b':', tail @ ..] = rest {
             if compressed {
                 return false;
             }
             compressed = true;
-            at += 1;
+            bytes = tail;
+        } else {
+            bytes = rest;
         }
     }
     if compressed { groups < 8 } else { groups == 8 }
@@ -212,16 +218,18 @@ const fn bracketed_ipv6(bytes: &[u8]) -> bool {
 
 /// WHATWG treats a numeric last label as IPv4, including a bare `0x` prefix.
 #[blaze::pure]
-const fn numeric_label(bytes: &[u8], start: usize) -> bool {
-    let hex = bytes.len() - start >= 2 && bytes[start] == b'0'
-        && (bytes[start + 1] == b'x' || bytes[start + 1] == b'X');
-    let mut i = if hex { start + 2 } else { start };
-    while i < bytes.len() {
-        let digit = if hex { bytes[i].is_ascii_hexdigit() } else { bytes[i].is_ascii_digit() };
+const fn numeric_label(bytes: &[u8]) -> bool {
+    let (hex, mut digits) = if let [b'0', b'x' | b'X', rest @ ..] = bytes {
+        (true, rest)
+    } else {
+        (false, bytes)
+    };
+    while let [byte, rest @ ..] = digits {
+        let digit = if hex { byte.is_ascii_hexdigit() } else { byte.is_ascii_digit() };
         if !digit {
             return false;
         }
-        i += 1;
+        digits = rest;
     }
     true
 }
@@ -239,29 +247,36 @@ pub const fn refused_host(host: &str) -> Option<HostPortWhy> {
     if bytes.len() > HOST_MOST {
         return Some(HostPortWhy::HostTooLong);
     }
-    if bytes[0] == b'[' {
+    if matches!(bytes, [b'[', ..]) {
         if !bracketed_ipv6(bytes) {
             return Some(HostPortWhy::BadBrackets);
         }
         return None;
     }
-    // Each `.`-separated label, from `start` to the dot (or the end) at `at`.
-    let (mut start, mut at) = (0, 0);
-    while at <= bytes.len() {
-        if at == bytes.len() || bytes[at] == b'.' {
-            let len = at - start;
-            if len == 0 || len > 63 || bytes[start] == b'-' || bytes[at - 1] == b'-' {
-                return Some(HostPortWhy::BadLabel);
+    let mut label = bytes;
+    loop {
+        let mut tail = label;
+        let mut ends_in_dash = false;
+        while let [byte, rest @ ..] = tail {
+            if *byte == b'.' {
+                break;
             }
-            // Never pass a legacy shorthand, octal or hexadecimal address to DNS.
-            if at == bytes.len() && numeric_label(bytes, start) && !ipv4_tail(bytes, 0, at) {
-                return Some(HostPortWhy::BadLabel);
+            ends_in_dash = *byte == b'-';
+            if !(byte.is_ascii_alphanumeric() || ends_in_dash) {
+                return Some(HostPortWhy::BadByte);
             }
-            start = at + 1;
-        } else if !(bytes[at].is_ascii_alphanumeric() || bytes[at] == b'-') {
-            return Some(HostPortWhy::BadByte);
+            tail = rest;
         }
-        at += 1;
+        let len = label.len() - tail.len();
+        if len == 0 || len > 63 || matches!(label, [b'-', ..]) || ends_in_dash {
+            return Some(HostPortWhy::BadLabel);
+        }
+        let [_, rest @ ..] = tail else { break };
+        label = rest;
+    }
+    // Never pass a legacy shorthand, octal or hexadecimal address to DNS.
+    if numeric_label(label) && !ipv4_tail(bytes) {
+        return Some(HostPortWhy::BadLabel);
     }
     None
 }
@@ -269,42 +284,45 @@ pub const fn refused_host(host: &str) -> Option<HostPortWhy> {
 /// Where `raw` (`host:port`) splits: the index of the `:` before the port, or why there is
 /// none. The port is after the last `:`, so `[::1]:443` splits after its `]`.
 const fn split(raw: &str) -> Result<usize, HostPortWhy> {
-    let bytes = raw.as_bytes();
-    let mut at = bytes.len();
-    while at > 0 {
-        at -= 1;
-        match bytes[at] {
+    let mut bytes = raw.as_bytes();
+    let bracketed = matches!(bytes, [b'[', ..]);
+    while let [prefix @ .., last] = bytes {
+        match *last {
             b':' => {
                 // A `:` inside brackets is the address's, not the port's.
-                if bytes[0] == b'[' && (at == 0 || bytes[at - 1] != b']') {
+                if bracketed && !matches!(prefix, [.., b']']) {
                     return Err(HostPortWhy::NoPort);
                 }
-                return Ok(at);
+                return Ok(prefix.len());
             }
             b']' => return Err(HostPortWhy::NoPort),
-            _ => {}
+            _ => bytes = prefix,
         }
     }
     Err(HostPortWhy::NoPort)
 }
 
 /// The port `digits` spell, from 1 to 65535.
-const fn port_of(digits: &[u8]) -> Result<u16, HostPortWhy> {
+const fn port_of(mut digits: &[u8]) -> Result<u16, HostPortWhy> {
     if digits.is_empty() || digits.len() > 5 {
         return Err(HostPortWhy::BadPort);
     }
-    let (mut port, mut at) = (0u32, 0);
-    while at < digits.len() {
-        if !digits[at].is_ascii_digit() {
+    let mut port = 0u16;
+    while let [digit, rest @ ..] = digits {
+        if !digit.is_ascii_digit() {
             return Err(HostPortWhy::BadPort);
         }
-        port = port * 10 + (digits[at] - b'0') as u32;
-        at += 1;
+        let value = u16::from_le_bytes([*digit - b'0', 0]);
+        if port > (u16::MAX - value) / 10 {
+            return Err(HostPortWhy::BadPort);
+        }
+        port = port * 10 + value;
+        digits = rest;
     }
-    if port == 0 || port > u16::MAX as u32 {
+    if port == 0 {
         return Err(HostPortWhy::BadPort);
     }
-    Ok(port as u16)
+    Ok(port)
 }
 
 /// Check the parts once for both literal and runtime parsing.
@@ -346,14 +364,16 @@ pub const fn refused(raw: &str) -> Option<HostPortWhy> {
     }
 }
 
-/// [`refused`], as a compile-time panic: what bstd's `host!` evaluates in a `const`.
+/// Compile-time assertion for bstd's `host!`. Use [`refused`] for runtime input.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn check_literal(raw: &str) {
-    if let Some(why) = refused(raw) {
-        panic!("{}", why.says());
-    }
+    let refusal = refused(raw);
+    assert!(refusal.is_none(), "{}", match refusal {
+        Some(why) => why.says(),
+        None => "",
+    });
 }
 
 impl HostPort {

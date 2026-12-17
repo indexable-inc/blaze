@@ -583,7 +583,7 @@ fn truncate_sample_value<A: Allocator + Copy>(
                     finished = Some(Value::Text(OwnString::try_from_str_in(s.as_str(), alloc)?));
                 }
                 Value::Bytes(b) => {
-                    let mut copy = OwnVec::try_with_capacity_in(b.len(), alloc)?;
+                    let mut copy = OwnVec::new_in(alloc);
                     copy.try_extend_from_slice(b.as_slice())?;
                     finished = Some(Value::Bytes(copy));
                 }

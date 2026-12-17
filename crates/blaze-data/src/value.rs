@@ -62,11 +62,20 @@ impl Int {
     /// The number as a float when the float is exactly it (`|n| <= 2^53`, or a power of two's
     /// multiple that lands exactly), else `None`.
     pub fn as_f64_exact(self) -> Option<f64> {
-        #[expect(blaze::as_cast, reason = "rounded on purpose, then checked to be exact")]
-        let f = self.as_i128() as f64;
-        #[expect(blaze::as_cast, reason = "the float is finite and within i128, checked back")]
-        let back = f as i128;
-        (back == self.as_i128()).then_some(f)
+        let magnitude = match self.0 {
+            Repr::NonNegative(n) => n,
+            Repr::Negative(n) => n.unsigned_abs(),
+        };
+        // Only the bits from the highest to the lowest set bit need a significand.
+        let width = u64::BITS - magnitude.leading_zeros();
+        if width.saturating_sub(magnitude.trailing_zeros()) > f64::MANTISSA_DIGITS {
+            return None;
+        }
+        let [a, b, c, d, e, f, g, h] = magnitude.to_le_bytes();
+        let lo = u32::from_le_bytes([a, b, c, d]);
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        let exact = f64::from(hi) * 4_294_967_296.0 + f64::from(lo);
+        Some(if self.is_negative() { -exact } else { exact })
     }
 }
 

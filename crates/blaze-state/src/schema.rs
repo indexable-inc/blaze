@@ -10,6 +10,7 @@
 
 use core::alloc::Allocator;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use blaze_data::{Cursor, Int, Kind, Map, Shape, Value};
 use blaze_format_core::{Part, SCHEMA_DOMAIN, SchemaHash, schema_of};
@@ -38,8 +39,8 @@ impl FieldId {
     /// Deterministically derive a [`FieldId`] from `name` at compile time using BLAKE3.
     #[inline]
     pub const fn const_from_name(name: &str) -> Self {
-        let digest = schema_of(&[Part::Str(FIELD_ID_DOMAIN), Part::Str(name)]).0.0;
-        Self(u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]))
+        let [a, b, c, d, ..] = schema_of(&[Part::Str(FIELD_ID_DOMAIN), Part::Str(name)]).0.0;
+        Self(u32::from_le_bytes([a, b, c, d]))
     }
 
     /// Deterministically derive a [`FieldId`] from `name` (identical to [`Self::const_from_name`]).
@@ -126,13 +127,13 @@ pub enum TypeDesc<A: Allocator> {
 impl<A: Allocator> TypeDesc<A> {
     // Every non-leaf owns storage. Borrow its allocator for the traversal stack,
     // keeping equality and diagnostics available even when A cannot be cloned.
-    fn walk_allocator(&self) -> Option<&A> {
+    fn walk_allocator(&self) -> ControlFlow<PrimTy, &A> {
         match self {
-            Self::Prim(_) => None,
-            Self::Option(b) | Self::List(b) | Self::Map { value: b, .. } => Some(OwnBox::allocator(b)),
-            Self::Struct(s) => Some(s.fields.allocator()),
-            Self::Enum(e) => Some(e.variants.allocator()),
-            Self::EcsWorld { components } => Some(components.allocator()),
+            Self::Prim(p) => ControlFlow::Break(*p),
+            Self::Option(b) | Self::List(b) | Self::Map { value: b, .. } => ControlFlow::Continue(OwnBox::allocator(b)),
+            Self::Struct(s) => ControlFlow::Continue(s.fields.allocator()),
+            Self::Enum(e) => ControlFlow::Continue(e.variants.allocator()),
+            Self::EcsWorld { components } => ControlFlow::Continue(components.allocator()),
         }
     }
 }
@@ -141,7 +142,7 @@ impl<A: Allocator + Clone> TypeDesc<A> {
     // Build one level at a time. Only take references into a destination vector
     // after all its entries are in place, so the queued slots never move.
     fn clone_fields(fields: &OwnVec<FieldDesc<A>, A>) -> OwnVec<FieldDesc<A>, A> {
-        let mut out = OwnVec::with_capacity_in(fields.len(), fields.allocator().clone());
+        let mut out = OwnVec::with_capacity_in(fields.len().min(64), fields.allocator().clone());
         for field in fields.as_slice() {
             out.push(FieldDesc {
                 id: field.id,
@@ -163,16 +164,36 @@ impl<A: Allocator + Clone> TypeDesc<A> {
         }
     }
 
-    fn clone_level(&self) -> Self {
+    fn clone_level<'s, 'd>(&'s self, dst: &'d mut Self, slots: &mut CloneSlots<'s, 'd, A>) {
         let slot = |b: &OwnBox<Self, A>| {
             OwnBox::new_in(Self::Prim(PrimTy::Bool), OwnBox::allocator(b).clone())
         };
         match self {
-            Self::Prim(p) => Self::Prim(*p),
-            Self::Option(b) => Self::Option(slot(b)),
-            Self::List(b) => Self::List(slot(b)),
-            Self::Map { key, value } => Self::Map { key: *key, value: slot(value) },
-            Self::Struct(s) => Self::Struct(Self::clone_schema(s)),
+            Self::Prim(p) => *dst = Self::Prim(*p),
+            Self::Option(b) => {
+                *dst = Self::Option(slot(b));
+                if let Self::Option(target) = dst {
+                    slots.push((b.as_ref(), target.as_mut()));
+                }
+            }
+            Self::List(b) => {
+                *dst = Self::List(slot(b));
+                if let Self::List(target) = dst {
+                    slots.push((b.as_ref(), target.as_mut()));
+                }
+            }
+            Self::Map { key, value } => {
+                *dst = Self::Map { key: *key, value: slot(value) };
+                if let Self::Map { value: target, .. } = dst {
+                    slots.push((value.as_ref(), target.as_mut()));
+                }
+            }
+            Self::Struct(s) => {
+                *dst = Self::Struct(Self::clone_schema(s));
+                if let Self::Struct(target) = dst {
+                    queue_fields(s.fields.as_slice(), target.fields.as_mut_slice(), slots);
+                }
+            }
             Self::Enum(e) => {
                 let mut variants = OwnVec::new_in(e.variants.allocator().clone());
                 for v in e.variants.as_slice() {
@@ -182,14 +203,24 @@ impl<A: Allocator + Clone> TypeDesc<A> {
                         fields: Self::clone_fields(&v.fields),
                     });
                 }
-                Self::Enum(EnumDesc { name: e.name.clone(), variants })
+                *dst = Self::Enum(EnumDesc { name: e.name.clone(), variants });
+                if let Self::Enum(target) = dst {
+                    for (x, y) in e.variants.as_slice().iter().zip(target.variants.as_mut_slice()) {
+                        queue_fields(x.fields.as_slice(), y.fields.as_mut_slice(), slots);
+                    }
+                }
             }
             Self::EcsWorld { components } => {
                 let mut copied = OwnVec::new_in(components.allocator().clone());
                 for c in components.as_slice() {
                     copied.push(Self::clone_schema(c));
                 }
-                Self::EcsWorld { components: copied }
+                *dst = Self::EcsWorld { components: copied };
+                if let Self::EcsWorld { components: target } = dst {
+                    for (x, y) in components.as_slice().iter().zip(target.as_mut_slice()) {
+                        queue_fields(x.fields.as_slice(), y.fields.as_mut_slice(), slots);
+                    }
+                }
             }
         }
     }
@@ -209,37 +240,15 @@ fn queue_fields<'s, 'd, A: Allocator>(
 
 impl<A: Allocator + Clone> Clone for TypeDesc<A> {
     fn clone(&self) -> Self {
-        let Some(alloc) = self.walk_allocator() else { return self.clone_level() };
+        let alloc = match self.walk_allocator() {
+            ControlFlow::Break(p) => return Self::Prim(p),
+            ControlFlow::Continue(alloc) => alloc,
+        };
         let mut out = Self::Prim(PrimTy::Bool);
         let mut slots = OwnVec::new_in(alloc);
         slots.push((self, &mut out));
         while let Some((src, dst)) = slots.pop() {
-            *dst = src.clone_level();
-            match (src, dst) {
-                (Self::Prim(_), Self::Prim(_)) => {}
-                (Self::Option(a), Self::Option(b))
-                | (Self::List(a), Self::List(b))
-                | (Self::Map { value: a, .. }, Self::Map { value: b, .. }) => {
-                    slots.push((a.as_ref(), b.as_mut()));
-                }
-                (Self::Struct(a), Self::Struct(b)) => {
-                    queue_fields(a.fields.as_slice(), b.fields.as_mut_slice(), &mut slots);
-                }
-                (Self::Enum(a), Self::Enum(b)) => {
-                    for (x, y) in a.variants.as_slice().iter().zip(b.variants.as_mut_slice()) {
-                        queue_fields(x.fields.as_slice(), y.fields.as_mut_slice(), &mut slots);
-                    }
-                }
-                (Self::EcsWorld { components: a }, Self::EcsWorld { components: b }) => {
-                    for (x, y) in a.as_slice().iter().zip(b.as_mut_slice()) {
-                        queue_fields(x.fields.as_slice(), y.fields.as_mut_slice(), &mut slots);
-                    }
-                }
-                (Self::Prim(_) | Self::Option(_) | Self::List(_) | Self::Map { .. }
-                | Self::Struct(_) | Self::Enum(_) | Self::EcsWorld { .. }, _) => {
-                    unreachable!("clone_level preserves the descriptor variant")
-                }
-            }
+            src.clone_level(dst, &mut slots);
         }
         drop(slots);
         out
@@ -275,8 +284,9 @@ fn compare_schema<'a, A: Allocator>(
 
 impl<A: Allocator> TypeDesc<A> {
     fn equal_within(&self, other: &Self, limit: usize) -> bool {
-        let Some(alloc) = self.walk_allocator() else {
-            return matches!((self, other), (Self::Prim(a), Self::Prim(b)) if a == b);
+        let alloc = match self.walk_allocator() {
+            ControlFlow::Break(p) => return matches!(other, Self::Prim(q) if p == *q),
+            ControlFlow::Continue(alloc) => alloc,
         };
         let mut pairs = OwnVec::new_in(alloc);
         pairs.push((self, other, 0usize));
@@ -659,7 +669,7 @@ impl<A: Allocator + Copy> SchemaDesc<A> {
             return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
         }
         let mut steps = 0;
-        let mut out_fields = OwnVec::try_with_capacity_in(fields.len(), alloc)?;
+        let mut out_fields = OwnVec::try_with_capacity_in(fields.len().min(64), alloc)?;
         for rf in fields {
             tick_walk(&mut steps)?;
             compute_type_hash(&rf.ty, &mut steps, alloc)?;
@@ -703,7 +713,7 @@ fn validate_scope<'a, A: Allocator, K: Copy + Ord>(
     if entries.len() > remaining {
         return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
     }
-    let mut keys = OwnVec::try_with_capacity_in(entries.len(), alloc)?;
+    let mut keys = OwnVec::try_with_capacity_in(entries.len().min(64), alloc)?;
     for (name, id) in entries {
         if name.is_empty() || name.contains('.') || matches!(name, "*" | "?") || name.ends_with("[*]") {
             return Err(StateError::migration_failed(name, "ambiguous schema path segment"));
@@ -1062,7 +1072,7 @@ fn schema_to_value_bounded<A: Allocator + Copy>(
     if schema.fields.len() > MAX_SCHEMA_WALK - *steps {
         return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
     }
-    let mut field_list = OwnVec::try_with_capacity_in(schema.fields.len(), alloc)?;
+    let mut field_list = OwnVec::try_with_capacity_in(schema.fields.len().min(64), alloc)?;
     for f in schema.fields.as_slice() {
         let mut fm = Map::new_in(alloc);
         let _ = fm.insert(
@@ -1255,7 +1265,7 @@ impl<const N: usize> StateFieldType for StateBytes<N> {
 
 impl<const N: usize> StateValueCodec for StateBytes<N> {
     fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
-        let mut out = OwnVec::try_with_capacity_in(self.bytes.len(), alloc)?;
+        let mut out = OwnVec::new_in(alloc);
         out.try_extend_from_slice(self.bytes.as_slice())?;
         Ok(Value::Bytes(out))
     }
@@ -1329,6 +1339,32 @@ impl StateValueCodec for isize {
     }
 }
 
+// Preserve the sign and high payload bits of NaNs, quieting signaling NaNs.
+// For finite inputs, widening the candidate checks every discarded bit.
+fn exact_f32(value: f64) -> Option<f32> {
+    let bits = value.to_bits();
+    let [a, b, c, d, e, ..] = bits.to_be_bytes();
+    let top = u32::from_be_bytes([a, b, c, d]);
+    let sign = top & 0x8000_0000;
+    let exponent = (top >> 20) & 0x7ff;
+    // The first word contains 20 fraction bits. Binary32 needs three more.
+    let high = ((top & 0x000f_ffff) << 3) | u32::from(e >> 5);
+    let magnitude = match exponent {
+        0x7ff => {
+            let quiet = if value.is_nan() { 1 << 22 } else { 0 };
+            return Some(f32::from_bits(sign | 0x7f80_0000 | quiet | high));
+        }
+        // Normal binary32 exponents -126..=127, rebiasing from 1023 to 127.
+        897..=1150 => ((exponent - 896) << 23) | high,
+        // Subnormals are integer multiples of 2^-149, with no implicit bit.
+        874..=896 => ((1u32 << 23) | high).checked_shr(897 - exponent)?,
+        0 if value == 0.0 => 0,
+        _ => return None,
+    };
+    let candidate = f32::from_bits(sign | magnitude);
+    (f64::from(candidate).to_bits() == bits).then_some(candidate)
+}
+
 impl StateValueCodec for f32 {
     fn encode_state_value<A: Allocator + Copy>(&self, _alloc: A) -> Result<Value<A>, StateError> {
         Ok(Value::Float(f64::from(*self)))
@@ -1347,16 +1383,7 @@ impl StateValueCodec for f32 {
             | Value::List(_)
             | Value::Map(_) => return Err(cursor.expected(Kind::Float).into()),
         };
-        #[expect(blaze::as_cast, reason = "checked round-trip narrowing f64 -> f32")]
-        let narrowed = f as f32;
-        if f.is_nan() && narrowed.is_nan() {
-            return Ok(narrowed);
-        }
-        if f64::from(narrowed).to_bits() == f.to_bits() {
-            Ok(narrowed)
-        } else {
-            Err(StateError::from_shape(&cursor.error(Shape::OutOfRange { ty: "f32" })))
-        }
+        exact_f32(f).ok_or_else(|| StateError::from_shape(&cursor.error(Shape::OutOfRange { ty: "f32" })))
     }
 }
 
@@ -1524,7 +1551,7 @@ impl<T: StateFieldType, const N: usize> StateFieldType for FixedVec<T, N> {
 
 impl<T: StateValueCodec, const N: usize> StateValueCodec for FixedVec<T, N> {
     fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
-        let mut out = OwnVec::try_with_capacity_in(self.len(), alloc)?;
+        let mut out = OwnVec::try_with_capacity_in(self.len().min(64), alloc)?;
         for item in self.as_slice() {
             let encoded = item.encode_state_value(alloc)?;
             out.try_push(encoded).map_err(|r| StateError::Alloc(r.why))?;

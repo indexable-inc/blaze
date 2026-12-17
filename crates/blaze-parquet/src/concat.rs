@@ -83,7 +83,7 @@ fn recode<A: Allocator + Copy>(
     let (mut data, mut dictionary) = (None, None);
     let mut uncompressed = 0i64;
     while at < raw.len() {
-        let (mut header, header_len, _) = meta::read_page_header(&raw[at..], name)?;
+        let (mut header, header_len, _) = meta::read_page_header(raw.get(at..).ok_or_else(|| corrupt("invalid page offset"))?, name)?;
         if !matches!(header.ty, meta::page::DATA_PAGE | meta::page::DICTIONARY_PAGE) {
             return Err(ParquetError::Unsupported {
                 column: crate::column_name(name),
@@ -173,9 +173,10 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
                 let absolute = handed.checked_add(at).ok_or_else(|| too_large("output offset overflow"))?;
                 i64::try_from(absolute).map_err(|_| too_large("output past i64::MAX"))
             };
-            let input = &self.inputs[input_at];
+            let input = self.inputs.get(input_at).ok_or_else(|| failed("reading an input", ParquetError::SchemaDiffers))?;
             if group_at == 0 {
-                if input.meta.schema.as_slice() != self.inputs[0].meta.schema.as_slice() {
+                let first = self.inputs.first().ok_or_else(|| failed("reading the first input", ParquetError::SchemaDiffers))?;
+                if input.meta.schema.as_slice() != first.meta.schema.as_slice() {
                     return Err(failed("checking the schema of the input", ParquetError::SchemaDiffers));
                 }
                 self.rows = self.rows.checked_add(input.meta.num_rows).ok_or_else(|| too_large("row count overflow"))?;
@@ -184,7 +185,8 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
                 self.at = (input_at + 1, 0);
                 continue;
             }
-            let group = &input.meta.row_groups[group_at];
+            let group = input.meta.row_groups.get(group_at)
+                .ok_or_else(|| failed("reading a row group", ParquetError::SchemaDiffers))?;
             let bytes = input.bytes.as_ref().get(..input.data_end).ok_or_else(|| {
                 failed("reading an input", ParquetError::Corrupt { column: crate::column_name(""), what: "input shortened after open" })
             })?;
@@ -277,9 +279,9 @@ impl<B: AsRef<[u8]>, A: Allocator + Copy> Concat<B, A> {
 
     fn footer(&mut self) -> Result<(), Failed> {
         let failed = |doing, error| Failed { input: None, doing, error };
-        let first = &self.inputs[0].meta;
+        let first = &self.inputs.first().ok_or_else(|| failed("reading the first input", ParquetError::SchemaDiffers))?.meta;
         let alloc = self.alloc;
-        let mut key_value = Vec::with_capacity_in(first.key_value.len() + 1, alloc);
+        let mut key_value = Vec::with_capacity_in(first.key_value.len().min(1024) + 1, alloc);
         for kv in first.key_value.iter().filter(|it| it.key.as_str() != self.rows_key) {
             key_value.push(kv.clone_in(alloc));
         }

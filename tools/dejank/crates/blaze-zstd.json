@@ -57,6 +57,7 @@
     "Miri-grade unsafe/SIMD audit (H119): upgraded crate root from #![deny(unsafe_code)] to #![forbid(unsafe_code)] (0 unsafe blocks), removed Stage-0-incompatible while-let chain in fse.rs, and restored per-frame dictionary history across skippable and concatenated frames in decode.rs.",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
     "Wave 4 H234 static audit. Frame reads, Huffman stream lengths, chunk tails and FSE signedness were reviewed against workspace definitions.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit found no safe-by-default issues requiring source changes."
   ]
 }

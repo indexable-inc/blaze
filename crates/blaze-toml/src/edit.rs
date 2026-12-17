@@ -109,7 +109,7 @@ fn comma_after(bytes: &[u8], mut at: usize) -> Option<usize> {
     loop {
         match bytes.get(at)? {
             b' ' | b'\t' | b'\n' | b'\r' => at += 1,
-            b'#' => at += bytes[at..].iter().position(|&b| b == b'\n')?,
+            b'#' => at += bytes.get(at..)?.iter().position(|&b| b == b'\n')?,
             b',' => return Some(at),
             _ => return None,
         }
@@ -197,13 +197,15 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 // An empty one becomes `{ k = v }`; one holding only comments keeps them intact
                 // by inserting the new entry before the closing `}`.
                 let last = low(table.payload());
-                let bare = last == 0 && self.doc.text()[span.start + 1..span.end - 1].trim().is_empty();
+                let invalid = || EditError::<B> { at: span.start, what: EditWhat::NotEditable { origin: Origin::Inline } };
+                let close = span.end.checked_sub(1).ok_or_else(invalid)?;
+                let bare = last == 0 && self.doc.text().get(span.start + 1..close).ok_or_else(invalid)?.trim().is_empty();
                 let (at, end, lead, tail) = match last {
                     0 if bare => (span.start, span.end, "{ ", " }"),
                     0 => {
                         let bytes = self.doc.text().as_bytes();
-                        let mut before_close = span.end - 1;
-                        while before_close > span.start + 1 && blank(bytes[before_close - 1]) {
+                        let mut before_close = close;
+                        while before_close > span.start + 1 && bytes.get(before_close - 1).copied().is_some_and(blank) {
                             before_close -= 1;
                         }
                         // Claim the closing delimiter so a second first entry overlaps.
@@ -219,7 +221,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
                 text.push_str(tail);
                 if last == 0 && !bare {
-                    text.push_str(&self.doc.text()[at..end]);
+                    text.push_str(self.doc.text().get(at..end).ok_or_else(invalid)?);
                 }
                 self.splice_entry(at, end, text, Some((written_key, None)));
             }
@@ -253,21 +255,23 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let item = self.text_of(value, span.start)?;
         let source = self.doc.text();
         let bytes = source.as_bytes();
+        let invalid = || EditError::<B> { at: span.start, what: EditWhat::NotEditable { origin: Origin::Value } };
         let Some(last) = len.checked_sub(1).and_then(|i| array.at(i)) else {
             let mut text = String::new_in(self.alloc.clone());
-            if source[span.start + 1..span.end - 1].trim().is_empty() {
+            let close = span.end.checked_sub(1).ok_or_else(invalid)?;
+            if source.get(span.start + 1..close).ok_or_else(invalid)?.trim().is_empty() {
                 text.push('[');
                 text.push_str(item.as_str());
                 text.push(']');
                 self.splice(span.start, span.end, text);
             } else {
-                let mut before_close = span.end - 1;
-                while before_close > span.start + 1 && blank(bytes[before_close - 1]) {
+                let mut before_close = close;
+                while before_close > span.start + 1 && bytes.get(before_close - 1).copied().is_some_and(blank) {
                     before_close -= 1;
                 }
                 text.push_str(item.as_str());
                 text.push('\n');
-                text.push_str(&source[before_close..span.end]);
+                text.push_str(source.get(before_close..span.end).ok_or_else(invalid)?);
                 self.splice(before_close, span.end, text);
             }
             return Ok(());
@@ -275,8 +279,8 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         // The layout, from the element `index` names or else the last: its line's indent when
         // it starts its line.
         let model = array.at(index).unwrap_or(last).span().start;
-        let line_start = line_start(bytes, model);
-        let indent = &source[line_start..model];
+        let line_start = line_start(bytes, model).ok_or_else(invalid)?;
+        let indent = source.get(line_start..model).ok_or_else(invalid)?;
         let multi = line_start > span.start && indent.bytes().all(blank);
         let mut text = String::new_in(self.alloc.clone());
         if index < len {
@@ -292,7 +296,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             return Ok(());
         }
         let end = last.span().end;
-        match comma_after(&bytes[..span.end], end) {
+        match comma_after(bytes.get(..span.end).ok_or_else(invalid)?, end) {
             Some(comma) => {
                 match multi {
                     true => {
@@ -355,10 +359,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 true => self.remove_inline_entry(item, parent),
                 false => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Dotted } }),
             },
-            Origin::Header | Origin::Dotted | Origin::Implicit => {
-                self.remove_lines(item);
-                Ok(())
-            }
+            Origin::Header | Origin::Dotted | Origin::Implicit => self.remove_lines(item),
         }
     }
 
@@ -370,10 +371,11 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let bytes = self.doc.text().as_bytes();
         let start = item.key_span().start;
         let end = item.span().end;
+        let invalid = || EditError::<B> { at: start, what: EditWhat::NotEditable { origin: Origin::Inline } };
         let mut text = String::new_in(self.alloc.clone());
         if let Some(comma) = comma_after(bytes, end) {
             // TOML 1.1 also allows comments before the separator.
-            let gap = &self.doc.text()[end..comma];
+            let gap = self.doc.text().get(end..comma).ok_or_else(invalid)?;
             if gap.contains('#') {
                 text.push_str(gap);
             }
@@ -387,7 +389,6 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             let before = widen(high(table.payload()));
             // The last written, with no comma after: the comma before it goes, and what
             // stood between the two (a comment, a newline) stays, less the entry's indent.
-            let invalid = || EditError::<B> { at: start, what: EditWhat::NotEditable { origin: Origin::Inline } };
             let comma = comma_after(bytes.get(..start).ok_or_else(invalid)?, before).ok_or_else(invalid)?;
             let kept = self.doc.text().get(comma + 1..start).ok_or_else(invalid)?.trim_end_matches([' ', '\t']);
             text.push_str(kept);
@@ -396,7 +397,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             // The only one: `{}` in the table's place, unless a comment stands in it too.
             let span = table.span();
             let source = self.doc.text();
-            let alone = source[span.start + 1..start].trim().is_empty() && source[end..span.end - 1].trim().is_empty();
+            let close = span.end.checked_sub(1).ok_or_else(invalid)?;
+            let alone = source.get(span.start + 1..start).ok_or_else(invalid)?.trim().is_empty()
+                && source.get(end..close).ok_or_else(invalid)?.trim().is_empty();
             match alone {
                 true => {
                     text.push_str("{}");
@@ -405,7 +408,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 false => {
                     // Keep the comment but claim the close so an insertion at `end`
                     // cannot add a comma after the removed entry.
-                    text.push_str(&source[end..span.end]);
+                    text.push_str(source.get(end..span.end).ok_or_else(invalid)?);
                     self.splice(start, span.end, text);
                 }
             }
@@ -416,31 +419,33 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     /// The section of every header table at or under `item` and the line of every key/value
     /// at or under it, walked by the node columns without recursion; a line inside a removed
     /// section goes with the section.
-    fn remove_lines(&mut self, item: Item<'_, '_, 'id>) {
+    fn remove_lines(&mut self, item: Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
         let nodes = &self.doc.nodes;
         let bytes = self.doc.text().as_bytes();
+        let invalid = || EditError::<B> { at: item.span().start, what: EditWhat::NotEditable { origin: item.origin() } };
         let top = item.id;
         let mut at = top;
         let mut ranges = Vec::new_in(self.alloc.clone());
         loop {
-            let i = widen(at);
-            let (kind, origin) = (nodes.kinds()[i], nodes.origins()[i]);
-            let span = nodes.spans()[i].range();
+            let row = nodes.get(widen(at)).ok_or_else(invalid)?;
+            let (kind, origin) = (*row.kind, *row.origin);
+            let span = row.span.range();
             match origin {
                 Origin::Header if kind == Kind::Table => {
-                    ranges.push((line_start(bytes, span.start), widen(low(nodes.payloads()[i]))));
+                    ranges.push((line_start(bytes, span.start).ok_or_else(invalid)?, widen(low(*row.payload))));
                 }
                 // A key/value starts its line (TOML puts each on its own line), after blanks;
                 // its key's first part is where the line's text starts.
                 Origin::Value | Origin::Inline => {
-                    ranges.push((line_start(bytes, nodes.key_spans()[i].range().start), line_end(bytes, span.end)));
+                    let start = line_start(bytes, row.key_span.range().start).ok_or_else(invalid)?;
+                    ranges.push((start, line_end(bytes, span.end)));
                 }
                 Origin::Header | Origin::Implicit | Origin::Dotted => {}
             }
             // Headers and key/values sit under tables and arrays of tables made by headers or
             // keys, never under a value or an inline table.
             let into = matches!(kind, Kind::Table | Kind::Array) && !matches!(origin, Origin::Value | Origin::Inline);
-            let first = nodes.first_children()[i];
+            let first = *row.first_child;
             if into && first != NONE {
                 at = first;
                 continue;
@@ -457,14 +462,15 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                         self.splice(*start, *end, String::new_in(self.alloc.clone()));
                         done = *end;
                     }
-                    return;
+                    return Ok(());
                 }
-                let next = nodes.next_siblings()[widen(at)];
+                let row = nodes.get(widen(at)).ok_or_else(invalid)?;
+                let next = *row.next_sibling;
                 if next != NONE {
                     at = next;
                     break;
                 }
-                at = nodes.parents()[widen(at)];
+                at = *row.parent;
             }
         }
     }
@@ -488,7 +494,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 if header.is_some_and(|at| previous.contains(&at)) {
                     return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: previous.start } });
                 }
-                keys.push((splice.at, &splice.text.as_str()[range.clone()]));
+                let key = splice.text.as_str().get(range.clone())
+                    .ok_or(EditError { at: splice.at, what: EditWhat::Overlap { at: done } })?;
+                keys.push((splice.at, key));
             }
             if splice.at < splice.end {
                 previous = splice.at..splice.end;
@@ -497,43 +505,46 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         }
         keys.sort_unstable();
         for pair in keys.as_slice().windows(2) {
-            if pair[0] == pair[1] {
-                let at = pair[0].0;
-                return Err(EditError { at, what: EditWhat::Overlap { at } });
+            if let [left, right] = pair {
+                if left == right {
+                    let at = left.0;
+                    return Err(EditError { at, what: EditWhat::Overlap { at } });
+                }
             }
         }
         let mut out = String::new_in(self.alloc.clone());
         done = 0;
         for splice in self.splices.iter() {
-            out.push_str(&source[done..splice.at]);
+            let gap = source.get(done..splice.at).ok_or(EditError { at: splice.at, what: EditWhat::Overlap { at: done } })?;
+            out.push_str(gap);
             out.push_str(splice.text.as_str());
             done = splice.end;
         }
-        out.push_str(&source[done..]);
+        out.push_str(source.get(done..).ok_or(EditError { at: done, what: EditWhat::Overlap { at: done } })?);
         Ok(out)
     }
 }
 
 /// The start of the line `at` is on.
-fn line_start(bytes: &[u8], at: usize) -> usize {
-    bytes[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+fn line_start(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(bytes.get(..at)?.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1))
 }
 
 /// Past the rest of the line from `from`: blanks, a comment, and the newline.
 fn line_end(bytes: &[u8], from: usize) -> usize {
     let mut i = from;
-    while i < bytes.len() && blank(bytes[i]) {
+    while bytes.get(i).copied().is_some_and(blank) {
         i += 1;
     }
-    if i < bytes.len() && bytes[i] == b'#' {
-        while i < bytes.len() && bytes[i] != b'\n' {
+    if bytes.get(i) == Some(&b'#') {
+        while bytes.get(i).is_some_and(|&b| b != b'\n') {
             i += 1;
         }
     }
-    if i < bytes.len() && bytes[i] == b'\r' {
+    if bytes.get(i) == Some(&b'\r') {
         i += 1;
     }
-    if i < bytes.len() && bytes[i] == b'\n' {
+    if bytes.get(i) == Some(&b'\n') {
         i += 1;
     }
     i

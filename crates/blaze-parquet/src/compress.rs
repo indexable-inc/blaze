@@ -93,7 +93,10 @@ pub(crate) fn decompress<A: Allocator + Copy>(
             out.try_reserve_exact(size)
                 .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "an LZ4 page allocation refused" })?;
             out.resize(end, 0);
-            if let Err(lz4::Corrupt(what)) = lz4::decompress(body, &mut out[start..]) {
+            let page = out.get_mut(start..).ok_or_else(|| ParquetError::Corrupt {
+                column: column_name(name), what: "invalid LZ4 output offset",
+            })?;
+            if let Err(lz4::Corrupt(what)) = lz4::decompress(body, page) {
                 out.truncate(start);
                 return Err(ParquetError::Corrupt { column: column_name(name), what });
             }

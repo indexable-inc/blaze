@@ -171,8 +171,8 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         let mut tokens = OwnVec::new_in(alloc.clone());
         let mut meta = false;
         let mut at = 0;
-        while at < chars.len() {
-            match chars[at] {
+        while let Some(&ch) = chars.get(at) {
+            match ch {
                 '?' => {
                     meta = true;
                     tokens.push(Token::AnyChar);
@@ -181,7 +181,7 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                 '*' => {
                     meta = true;
                     let first = at;
-                    while at < chars.len() && chars[at] == '*' {
+                    while chars.get(at) == Some(&'*') {
                         at += 1;
                     }
                     match at - first {
@@ -189,10 +189,10 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                         2 => {
                             // `**` is a whole component: after a separator or at the start, and
                             // before a separator (taken with it) or at the end.
-                            if !(first == 0 || is_separator(chars[first - 1])) {
+                            if first != 0 && !chars.get(first - 1).copied().is_some_and(is_separator) {
                                 return Err(PatternError { pos: first - 1, refusal: Refusal::RecursiveWildcards });
                             }
-                            if at < chars.len() && is_separator(chars[at]) {
+                            if chars.get(at).copied().is_some_and(is_separator) {
                                 at += 1;
                             } else if at != chars.len() {
                                 return Err(PatternError { pos: at, refusal: Refusal::RecursiveWildcards });
@@ -209,15 +209,12 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                     meta = true;
                     // The class's first character may be `]`, so the closing one is looked for
                     // from the one after it.
-                    let negated = at + 1 < chars.len() && chars[at + 1] == '!';
-                    let (from, least) = if negated { (at + 2, at + 4) } else { (at + 1, at + 3) };
-                    let close = (least <= chars.len())
-                        .then(|| chars[from + 1..].iter().position(|it| *it == ']'))
-                        .flatten();
-                    let Some(close) = close.map(|it| from + 1 + it) else {
-                        return Err(PatternError { pos: at, refusal: Refusal::InvalidRange });
-                    };
-                    let classes = Class::parse(&chars[from..close], alloc.clone());
+                    let negated = chars.get(at + 1) == Some(&'!');
+                    let from = at + 1 + usize::from(negated);
+                    let invalid = PatternError { pos: at, refusal: Refusal::InvalidRange };
+                    let tail = chars.get(from + 1..).ok_or(invalid)?;
+                    let close = from + 1 + tail.iter().position(|it| *it == ']').ok_or(invalid)?;
+                    let classes = Class::parse(chars.get(from..close).ok_or(invalid)?, alloc.clone());
                     tokens.push(if negated { Token::AnyExcept(classes) } else { Token::AnyWithin(classes) });
                     at = close + 1;
                 }
@@ -280,37 +277,36 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         if rest.is_empty() {
             return free_end || middle.is_empty();
         }
-        // At UTF-8 boundaries row[p] says whether the processed tokens match
-        // middle[p..]. Fold stars right to left and fixed tokens left to right
-        // so each update still reads its predecessor's value.
-        let n = middle.len();
+        // One cell per character boundary, including the empty suffix.
+        // Scan backwards, keeping the previous value of the next cell.
         let mut row = OwnVec::new_in(self.tokens.allocator().clone());
-        row.resize(n + 1, free_end);
-        row[n] = true;
+        row.resize(middle.chars().count() + 1, free_end);
+        let Some(end) = row.last_mut() else { return false };
+        *end = true;
         for token in rest.iter().rev() {
             match token {
                 Token::AnySequence | Token::AnyRecursiveSequence => {
-                    let mut any = !anchored && row[n];
-                    let mut next = n;
-                    for (p, c) in middle.char_indices().rev() {
-                        let matched = row[next];
-                        row[next] |= any;
+                    let Some((first, tail)) = row.as_mut_slice().split_first_mut() else { return false };
+                    let mut any = !anchored && tail.last().copied().unwrap_or(*first);
+                    for (cell, c) in tail.iter_mut().rev().zip(middle.chars().rev()) {
+                        let matched = *cell;
+                        *cell |= any;
                         if matches!(token, Token::AnySequence) || is_separator(c) {
                             any |= matched;
                         }
-                        next = p;
                     }
-                    row[0] |= any;
+                    *first |= any;
                 }
                 Token::Char(_) | Token::AnyChar | Token::AnyWithin(_) | Token::AnyExcept(_) => {
-                    for (p, c) in middle.char_indices() {
-                        row[p] = row[p + c.len_utf8()] && token.takes(c);
+                    let Some((last, head)) = row.as_mut_slice().split_last_mut() else { return false };
+                    let mut next = core::mem::replace(last, false);
+                    for (cell, c) in head.iter_mut().rev().zip(middle.chars().rev()) {
+                        next = core::mem::replace(cell, next && token.takes(c));
                     }
-                    row[n] = false;
                 }
             }
         }
-        row[0]
+        row.first() == Some(&true)
     }
 
     /// Whether its first token is a literal `.`, so that it may match `.` and `..`.
@@ -377,21 +373,14 @@ enum Todo<A: Allocator> {
 /// - `"C:/w/m"` -> `("C:/", "w/m")`
 /// - `"crates/*"` -> `(".", "crates/*")`
 fn split_root(pattern: &str) -> (&str, &str, bool) {
-    let bytes = pattern.as_bytes();
-    // Optional drive prefix (`X:/` or `X:\`).
-    let mut prefix = 0;
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        prefix = 2;
-    }
-    let mut sep_end = prefix;
-    while sep_end < bytes.len() && (bytes[sep_end] == b'/' || bytes[sep_end] == b'\\') {
-        sep_end += 1;
-    }
-    if sep_end > 0 {
-        let scope_end = if sep_end > prefix { prefix + 1 } else { prefix };
-        (&pattern[..scope_end], &pattern[sep_end..], true)
-    } else {
-        (".", pattern, false)
+    // A drive prefix and at most one following separator form the scope.
+    let drive = matches!(pattern.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    let prefix = if drive { 2 } else { 0 };
+    let Some(rest) = pattern.get(prefix..) else { return (".", pattern, false) };
+    let end = prefix + usize::from(rest.starts_with(is_separator));
+    match pattern.get(..end) {
+        Some(scope) if !scope.is_empty() => (scope, rest.trim_start_matches(is_separator), true),
+        Some(_) | None => (".", pattern, false),
     }
 }
 
@@ -481,8 +470,7 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
                 if !require_dir || dir {
                     out.push(Ok(path.text.clone()));
                 }
-            } else {
-                let part = &parts[at];
+            } else if let Some(part) = parts.get(at) {
                 let parent = if path.text.as_str() == "." { Prefix { len: 0, id: 0 } } else { path.prefix() };
                 if !part.meta {
                     let s = part.as_str();
@@ -530,7 +518,7 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
             Todo::Match { parent, name, dir: listed_dir, at } => {
                 path.descend(parent, name.as_str());
                 let dir = listed_dir || tree.is_dir(path.text.as_str());
-                if parts[at].recursive() {
+                if parts.get(at).is_some_and(Pattern::recursive) {
                     // Schedule the deeper walk first so the zero-depth match
                     // runs before it. A final ** emits only directories.
                     let matches_next = parts.get(at + 1).is_some_and(|part| part.matches(name.as_str()));
@@ -544,7 +532,7 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
                     } else if matches_next {
                         step = Some((at + 2, dir));
                     }
-                } else if parts[at].matches(name.as_str()) {
+                } else if parts.get(at).is_some_and(|part| part.matches(name.as_str())) {
                     step = Some((at + 1, dir));
                 }
             }

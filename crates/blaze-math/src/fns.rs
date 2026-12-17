@@ -234,34 +234,22 @@ pub(crate) fn rem_pio2<R: Real>(x: R) -> (R::Bits, R, R) {
     (R::select_bits(large, int_bits(nl), n), R::select(large, yl0, y0), R::select(large, yl1, y1))
 }
 
-/// 2^k for an integer `k` in -1022..=1023, exactly.
-#[inline]
-fn pow2i(k: i32) -> f64 {
-    f64::from_bits(((k + 1023) as u64) << 52)
-}
-
 /// `p << by` on a 256-bit number (four words, least significant first), `by < 256`.
 fn shl256(p: [u64; 4], by: u32) -> [u64; 4] {
-    let (words, bits) = ((by / 64) as usize, by % 64);
+    let (words, bits) = (usize::try_from(by / 64).unwrap_or(4), by % 64);
     let mut out = [0u64; 4];
-    for i in words..4 {
-        let lo = p[i - words];
-        let below = if bits == 0 || i - words == 0 { 0 } else { p[i - words - 1] >> (64 - bits) };
-        out[i] = (lo << bits) | below;
+    let mut below = 0;
+    for (dst, lo) in out.iter_mut().skip(words).zip(p) {
+        *dst = (lo << bits) | below;
+        below = if bits == 0 { 0 } else { lo >> (64 - bits) };
     }
     out
 }
 
-/// `p >> by` on a 256-bit number (four words, least significant first), `by < 256`.
-fn shr256(p: [u64; 4], by: u32) -> [u64; 4] {
-    let (words, bits) = ((by / 64) as usize, by % 64);
-    let mut out = [0u64; 4];
-    for i in 0..4 - words {
-        let hi = p[i + words];
-        let above = if bits == 0 || i + words + 1 >= 4 { 0 } else { p[i + words + 1] << (64 - bits) };
-        out[i] = (hi >> bits) | above;
-    }
-    out
+/// Exact high and low 32-bit digits in base 2^32.
+fn digits(x: u64) -> (f64, f64) {
+    let [a, b, c, d, e, f, g, h] = x.to_le_bytes();
+    (f64::from(u32::from_le_bytes([e, f, g, h])), f64::from(u32::from_le_bytes([a, b, c, d])))
 }
 
 /// The Payne-Hanek reduction of one finite `x` with `|x| >=` [`TRIG_MEDIUM_BELOW`] (see the
@@ -275,32 +263,35 @@ pub(crate) fn rem_pio2_large(x: f64) -> (f64, f64, f64) {
     let b = ax.to_bits();
     // `|x| = m 2^s`: a normal number here (|x| >= 2^20), so the hidden bit is set.
     let m = (b & 0x000f_ffff_ffff_ffff) | (1 << 52);
-    let s = ((b >> 52) as i32) - 1075;
+    let [.., lo, hi] = b.to_le_bytes();
+    let exponent = u16::from_le_bytes([lo, hi]) >> 4; // s + 1075
     // The window's first bit has weight 2^-jlo; bits of larger weight only add multiples of 8.
-    let jlo = if s - 2 > 1 { s - 2 } else { 1 };
-    let start = (jlo - 1) as usize; // 0-based from the table's first bit
-    let (wi, sh) = (start / 64, (start % 64) as u32);
+    let start = exponent.saturating_sub(1078); // jlo - 1 = max(0, s - 3)
+    let (wi, sh) = (usize::from(start / 64), start % 64);
+    // The table is a finite binary fraction with zero bits beyond its last word.
+    let limb = |k: usize| TWO_OVER_PI.get(wi + k).copied().unwrap_or(0);
     let word = |k: usize| -> u64 {
-        let hi = TWO_OVER_PI[wi + k] << sh;
-        let lo = if sh == 0 { 0 } else { TWO_OVER_PI[wi + k + 1] >> (64 - sh) };
+        let hi = limb(k) << sh;
+        let lo = if sh == 0 { 0 } else { limb(k + 1) >> (64 - sh) };
         hi | lo
     };
     // The 192-bit window, least significant word first.
-    let win = [word(2), word(1), word(0)];
-    let mut p = [0u64; 4];
-    let mut carry: u128 = 0;
-    for k in 0..3 {
-        let t = u128::from(m) * u128::from(win[k]) + carry;
-        p[k] = t as u64;
-        carry = t >> 64;
-    }
-    p[3] = carry as u64;
+    let mut carry = 0u64;
+    let [p0, p1, p2] = [word(2), word(1), word(0)].map(|w| {
+        let t = u128::from(m) * u128::from(w) + u128::from(carry);
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = t.to_le_bytes();
+        carry = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
+        u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    });
     // `x 2/pi = p 2^-q (mod 8)`: `q` in 189..=224.
-    let q = ((jlo - 1) + 192 - s) as u32;
-    let mut n = shr256(p, q)[0] & 7;
+    let q = 189 + u32::from(1078u16.saturating_sub(exponent));
+    let top = (u128::from(carry) << 64) | u128::from(p2);
+    let [low, ..] = (top >> (q - 128)).to_le_bytes();
+    let mut n = low & 7;
     // The fraction as a 256-bit fixed point `g / 2^256`, rounded to nearest: `[-1/2, 1/2]`.
-    let mut g = shl256(p, 256 - q);
-    let neg = g[3] >> 63 == 1;
+    let mut g = shl256([p0, p1, p2, carry], 256 - q);
+    let [.., high] = g;
+    let neg = high >> 63 == 1;
     if neg {
         // `g := 2^256 - g`, the fraction's magnitude below the next integer.
         let mut c = 1u64;
@@ -311,29 +302,29 @@ pub(crate) fn rem_pio2_large(x: f64) -> (f64, f64, f64) {
         }
         n = (n + 1) & 7;
     }
-    let lz = if g[3] != 0 {
-        g[3].leading_zeros()
-    } else if g[2] != 0 {
-        64 + g[2].leading_zeros()
-    } else if g[1] != 0 {
-        128 + g[1].leading_zeros()
-    } else if g[0] != 0 {
-        192 + g[0].leading_zeros()
-    } else {
+    let mut lz = 0;
+    for w in g.iter().rev() {
+        lz += w.leading_zeros();
+        if *w != 0 {
+            break;
+        }
+    }
+    if lz == 256 {
         // Never for a double (2/pi is irrational and the window's error is far below its least
         // fraction); an exact zero is still the right answer for a zero fraction.
-        return (n as f64, 0.0, 0.0);
-    };
-    let h = shl256(g, lz);
-    let (a, bl) = (h[3], h[2]);
-    // `a 2^64 + bl` to a double-double: `a` rounded, and the rounding's remainder (|rem| <= 2^10)
-    // joined to `bl` exactly in an i128 before its own rounding.
-    let a_hi = a as f64;
-    let rem = i128::from(a) - (a_hi as i128);
-    let rest = ((rem << 64) + i128::from(bl)) as f64;
-    let lz = lz as i32;
-    let f_hi = a_hi * pow2i(-64 - lz);
-    let f_lo = rest * pow2i(-128 - lz);
+        return (f64::from(n), 0.0, 0.0);
+    }
+    let [.., bl, a] = shl256(g, lz);
+    // Round a once, then append bl to its exact remainder. |rem| <= 2^10, so
+    // rem * 2^32 + b1 is exact and only the final addition of b0 rounds.
+    const BASE: f64 = 4_294_967_296.0;
+    let (a1, a0) = digits(a);
+    let (b1, b0) = digits(bl);
+    let (a_hi, rem) = two_sum(a1 * BASE, a0);
+    let rest = (rem * BASE + b1) * BASE + b0;
+    let lz = f64::from(lz);
+    let f_hi = a_hi * pow2(-64.0 - lz);
+    let f_lo = rest * pow2(-128.0 - lz);
     // `(f_hi + f_lo) * pi/2`: the high product exactly by fused multiply-add.
     let ph = f_hi * PIO2_HI;
     let pe = f_hi.fma(PIO2_HI, -ph);
@@ -347,7 +338,7 @@ pub(crate) fn rem_pio2_large(x: f64) -> (f64, f64, f64) {
         (y0, y1) = (-y0, -y1);
         n = n.wrapping_neg() & 7;
     }
-    (n as f64, y0, y1)
+    (f64::from(n), y0, y1)
 }
 
 /// sin on `[-pi/4, pi/4]` of `x + y` (`|y| < ulp(x)/2`): a degree-13 odd minimax polynomial.
@@ -451,21 +442,25 @@ pub fn atan<R: Real>(x: R) -> R {
     let in0 = a.lt(R::splat(0.6875));
     let in1 = a.lt(R::splat(1.1875));
     let in2 = a.lt(R::splat(2.4375));
-    let pick = |v: [R; 4]| R::select(in0, v[0], R::select(in1, v[1], R::select(in2, v[2], v[3])));
+    let pick = |[a, b, c, d]: [R; 4]| R::select(in0, a, R::select(in1, b, R::select(in2, c, d)));
     let tiny = a.lt(R::splat(0.4375));
     let t = R::select(tiny, x, pick([t0, t1, t2, t3]));
-    let hi = pick([R::splat(ATANHI[0]), R::splat(ATANHI[1]), R::splat(ATANHI[2]), R::splat(ATANHI[3])]);
-    let lo = pick([R::splat(ATANLO[0]), R::splat(ATANLO[1]), R::splat(ATANLO[2]), R::splat(ATANLO[3])]);
+    let highs = ATANHI.map(R::splat);
+    let lows = ATANLO.map(R::splat);
+    let hi = pick(highs);
+    let lo = pick(lows);
     let z = t * t;
     let w = z * z;
-    let c = |i: usize| R::splat(AT[i]);
-    let s1 = z * (c(0) + w * (c(2) + w * (c(4) + w * (c(6) + w * (c(8) + w * c(10))))));
-    let s2 = w * (c(1) + w * (c(3) + w * (c(5) + w * (c(7) + w * c(9)))));
+    let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10] = AT.map(R::splat);
+    let s1 = z * (c0 + w * (c2 + w * (c4 + w * (c6 + w * (c8 + w * c10)))));
+    let s2 = w * (c1 + w * (c3 + w * (c5 + w * (c7 + w * c9))));
     let near0 = t - t * (s1 + s2);
     let far = (hi - ((t * (s1 + s2) - lo) - t)).copysign(x);
     let huge = R::splat(7.378_697_629_483_820_646_4e19).le(a); // 2^66
     let r = R::select(tiny, near0, far);
-    let r = R::select(huge, (R::splat(ATANHI[3]) + R::splat(ATANLO[3])).copysign(x), r);
+    let [.., half_pi_hi] = highs;
+    let [.., half_pi_lo] = lows;
+    let r = R::select(huge, (half_pi_hi + half_pi_lo).copysign(x), r);
     // `x = -0`: `t - t * 0` is `-0 - -0 = +0`; musl returns `x` itself below 2^-27.
     let r = R::select(x.eq(R::splat(0.0)), x, r);
     R::select(x.is_nan(), R::splat(QUIET_NAN), r)
@@ -534,10 +529,10 @@ const QS: [f64; 4] =
 /// fdlibm's rational approximation of `(asin(sqrt z) - sqrt z) / z^(3/2)`.
 #[inline]
 fn asin_r<R: Real>(z: R) -> R {
-    let p = |i: usize| R::splat(PS[i]);
-    let q = |i: usize| R::splat(QS[i]);
-    let num = z * (p(0) + z * (p(1) + z * (p(2) + z * (p(3) + z * (p(4) + z * p(5))))));
-    let den = R::splat(1.0) + z * (q(0) + z * (q(1) + z * (q(2) + z * q(3))));
+    let [p0, p1, p2, p3, p4, p5] = PS.map(R::splat);
+    let [q0, q1, q2, q3] = QS.map(R::splat);
+    let num = z * (p0 + z * (p1 + z * (p2 + z * (p3 + z * (p4 + z * p5)))));
+    let den = R::splat(1.0) + z * (q0 + z * (q1 + z * (q2 + z * q3)));
     num / den
 }
 
@@ -682,9 +677,9 @@ fn log_parts<R: Real>(x: R) -> (R, R, R, R, R) {
     let s = f / (R::splat(2.0) + f);
     let z = s * s;
     let w = z * z;
-    let l = |i: usize| R::splat(LG[i]);
-    let t1 = w * (l(1) + w * (l(3) + w * l(5)));
-    let t2 = z * (l(0) + w * (l(2) + w * (l(4) + w * l(6))));
+    let [l0, l1, l2, l3, l4, l5, l6] = LG.map(R::splat);
+    let t1 = w * (l1 + w * (l3 + w * l5));
+    let t2 = z * (l0 + w * (l2 + w * (l4 + w * l6)));
     (k, f, s, hfsq, t2 + t1)
 }
 
@@ -852,9 +847,9 @@ pub fn cbrt<R: Real>(x: R) -> R {
     let third = R::bits_shr(R::bits_mul(h, R::bits(0xaaaa_aaab)), 33);
     let guess = R::bits_add(third, R::select_bits(sub, R::bits(B2), R::bits(B1)));
     let mut t = R::from_bits(sign | R::bits_shl(guess, 32));
-    let c = |i: usize| R::splat(CP[i]);
+    let [c0, c1, c2, c3, c4] = CP.map(R::splat);
     let r = (t * t) * (t / x);
-    t = t * ((c(0) + r * (c(1) + r * c(2))) + ((r * r * r) * (c(3) + r * c(4))));
+    t = t * ((c0 + r * (c1 + r * c2)) + ((r * r * r) * (c3 + r * c4)));
     let tb = R::bits_add(t.to_bits(), R::bits(0x8000_0000)) & R::bits(0xffff_ffff_c000_0000);
     t = R::from_bits(tb);
     let s = t * t;

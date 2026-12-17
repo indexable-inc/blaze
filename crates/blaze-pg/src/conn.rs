@@ -595,7 +595,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn new(config: Config<'_>, nonce: [u8; NONCE_BYTES], alloc: A) -> Connection<A> {
-        let mut password = Vec::with_capacity_in(config.password.len(), alloc);
+        let mut password = Vec::new_in(alloc);
         password.extend_from_slice(config.password.as_bytes());
         let mut connection = Connection {
             alloc,
@@ -924,12 +924,13 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         }
         // next_event indexes only validated rows and must not grow either buffer.
         self.row_offsets.clear();
-        self.row_offsets.reserve(columns.len());
-        let mut types = Vec::with_capacity_in(params.len(), self.alloc);
+        let width = usize::from(column_count);
+        self.row_offsets.reserve(width);
+        let mut types = Vec::with_capacity_in(usize::from(param_count), self.alloc);
         types.extend_from_slice(params);
-        let mut storages = Vec::with_capacity_in(columns.len(), self.alloc);
-        let mut names = Vec::with_capacity_in(names_len, self.alloc);
-        let mut name_ends = Vec::with_capacity_in(columns.len(), self.alloc);
+        let mut storages = Vec::with_capacity_in(width, self.alloc);
+        let mut names = Vec::with_capacity_in(names_len.min(SHRINK_ABOVE), self.alloc);
+        let mut name_ends = Vec::with_capacity_in(width, self.alloc);
         for (name, storage) in columns {
             storages.push(*storage);
             names.extend_from_slice(name.as_bytes());
@@ -947,14 +948,19 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         };
         let key = match self.vacant.pop() {
             Some(key) => {
-                self.statements[key] = Some(held);
+                let Some(slot @ None) = self.statements.get_mut(key) else {
+                    self.outbox.truncate(mark);
+                    return Err(Refused::StatementExists { statement });
+                };
+                *slot = Some(held);
                 key
             }
             None => {
+                let key = self.statements.len();
                 self.statements.push(Some(held));
                 // A new slot is created only when the free list is empty.
                 self.vacant.reserve(self.statements.len());
-                self.statements.len() - 1
+                key
             }
         };
         self.live.insert(statement, key);
@@ -1075,8 +1081,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             }
             if let Round::Close(_) = front.round {
                 let key = front.key;
-                self.statements[key] = None;
-                self.vacant.push(key);
+                if self.statements.get_mut(key).and_then(Option::take).is_some() {
+                    self.vacant.push(key);
+                }
             }
             self.rounds.pop_front();
             self.answering = self.answering.saturating_sub(1);
@@ -1790,7 +1797,10 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                     | Stored::Closed(..)),
             } => Event::PrepareFailed { statement, error: self.error(key, error) },
             Kind::Row { id, key, body } => {
-                let storages = self.statement(key).map_or(&[][..], |s| &s.storages[..]);
+                let storages: &[Storage] = match self.statement(key) {
+                    Some(held) => &held.storages,
+                    None => &[],
+                };
                 let columns = Columns { body: self.span(body), storages, offsets: &self.row_offsets };
                 Event::Row { id, columns }
             }
@@ -1827,8 +1837,10 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     }
 
     fn error(&self, key: usize, error: Stored) -> Error<'_> {
-        let name =
-            |index: u16| Text(self.statement(key).map_or(&[][..], |s| s.name(usize::from(index))));
+        let name = |index: u16| match self.statement(key) {
+            Some(held) => Text(held.name(usize::from(index))),
+            None => Text(&[]),
+        };
         match error {
             Stored::Server(fields) => Error::Server(self.server_error(fields)),
             Stored::ParamCount { expected, got } => Error::ParamCount { expected, got },

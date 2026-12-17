@@ -678,7 +678,8 @@ impl<S: Allocator> PikeVmScratch<S> {
         num_groups: usize,
         alloc: S,
     ) -> Result<Vec<Option<Match>, S>, RegexError> {
-        let mut groups = Vec::try_with_capacity_in(num_groups, alloc).map_err(RegexError::alloc)?;
+        let mut groups = Vec::try_with_capacity_in(num_groups.min(crate::INITIAL_ITEMS), alloc)
+            .map_err(RegexError::alloc)?;
         for g in 0..num_groups {
             let base = g.checked_mul(2);
             let entry = match (
@@ -1097,7 +1098,8 @@ fn plan_nodes<A: Allocator>(
 ) -> Result<Vec<NodePlan, A>, RegexError> {
     let invalid = RegexError::new(0, RegexErrorKind::InvalidQuantifier);
     let mut plan: Vec<NodePlan, A> =
-        Vec::try_with_capacity_in(ast.nodes.len(), alloc).map_err(RegexError::alloc)?;
+        Vec::try_with_capacity_in(ast.nodes.len().min(crate::INITIAL_ITEMS), alloc)
+            .map_err(RegexError::alloc)?;
     for index in 0..ast.nodes.len() {
         let node = *ast.nodes.get(index).ok_or(invalid)?;
         let child = |id: NodeId| {
@@ -1299,7 +1301,8 @@ fn try_fill_vec<T: Copy, A: Allocator>(
     value: T,
     alloc: A,
 ) -> Result<Vec<T, A>, RegexError> {
-    let mut out = Vec::try_with_capacity_in(len, alloc).map_err(RegexError::alloc)?;
+    let mut out = Vec::try_with_capacity_in(len.min(crate::INITIAL_ITEMS), alloc)
+        .map_err(RegexError::alloc)?;
     for _ in 0..len {
         out.try_push(value).map_err(|r| RegexError::alloc(r.why))?;
     }

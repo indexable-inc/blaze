@@ -57,6 +57,16 @@
         "crates/blaze-url/src/url.rs",
         "crates/blaze-url/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check host and target accesses and cap query reservations.",
+      "mechanism": "Walk byte slices by pattern, bound decimal accumulation in u16 and check stored target ranges.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
     }
   ],
   "open": [],
@@ -71,6 +81,7 @@
     "Wave-3 H188 audit hardened URL allocation bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. Authority splits respect UTF-8 boundaries. Percent escapes are validated and preserved as written. Workspace signatures match.",
     "H260 static review found no listed Stage-0 incompatibilities. Raw targets preserve dot segments and validated escapes. Opaque schemes remain subject to caller policy. Added inline regressions without running builds or tests.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. check_literal still panics on invalid input to enforce host! literal validation."
   ]
 }

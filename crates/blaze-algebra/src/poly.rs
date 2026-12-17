@@ -82,6 +82,48 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
+/// Round a magnitude once to binary64, keeping all 75 discarded bits for ties.
+fn rounded_magnitude(n: u128) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let zeros = n.leading_zeros();
+    let normalized = n << zeros;
+    let [a, b, c, d, e, f, g, h, ..] = normalized.to_be_bytes();
+    let significand = u64::from_be_bytes([a, b, c, d, e, f, g, h]) >> 11;
+    let half = 1_u128 << 74;
+    let tail = normalized & (2 * half - 1);
+    let up = tail > half || (tail == half && significand & 1 != 0);
+    // The implicit leading one adds one to the exponent. A carry from rounding
+    // adds another, including when u128::MAX rounds up to 2^128.
+    let exponent = 1023 + 127 - zeros;
+    f64::from_bits((u64::from(exponent - 1) << 52) + significand + u64::from(up))
+}
+
+/// Recover an integral binary64 value, including the asymmetric i64 minimum.
+fn exact_i64(x: f64) -> Option<i64> {
+    if x == 0.0 {
+        return Some(0);
+    }
+    let bits = x.abs().to_bits();
+    let exponent = (bits >> 52).checked_sub(1023)?;
+    if exponent > 63 {
+        return None;
+    }
+    // Align the implicit one at bit 63, then shift it to its integer position.
+    let aligned = (bits << 11) | (1_u64 << 63);
+    let shift = 63 - exponent;
+    let magnitude = aligned >> shift;
+    if magnitude << shift != aligned {
+        return None;
+    }
+    match i64::try_from(magnitude) {
+        Ok(value) => Some(if x < 0.0 { -value } else { value }),
+        Err(_) if x < 0.0 && magnitude == i64::MIN.unsigned_abs() => Some(i64::MIN),
+        Err(_) => None,
+    }
+}
+
 /// Exact reduced rational number `num / den` (`den > 0`, `gcd(|num|, den) == 1`, zero is `0 / 1`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rat {
@@ -121,7 +163,9 @@ impl Rat {
 
     #[inline]
     pub const fn from_i64(n: i64) -> Self {
-        Self { num: n as i128, den: 1 }
+        let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+        let s = if n < 0 { 0xff } else { 0 };
+        Self { num: i128::from_le_bytes([a, b, c, d, e, f, g, h, s, s, s, s, s, s, s, s]), den: 1 }
     }
 
     #[inline]
@@ -151,7 +195,8 @@ impl Rat {
 
     #[inline]
     pub fn to_f64(self) -> f64 {
-        (self.num as f64) / (self.den as f64)
+        let magnitude = rounded_magnitude(self.num.unsigned_abs()) / rounded_magnitude(self.den);
+        if self.num < 0 { -magnitude } else { magnitude }
     }
 
     /// Convert a finite `f64` to an exact `Rat` if it is an integer or a small-denominator
@@ -160,15 +205,8 @@ impl Rat {
         if !x.is_finite() {
             return None;
         }
-        if x == 0.0 {
-            return Some(Self::ZERO);
-        }
-        // Fast path: exact integer within i64 range.
-        let trunc = blaze_math::trunc(x);
-        // Above 2^53 the representable values are still exact integers.
-        // The upper bound is exclusive because i64::MAX rounds up to 2^63.
-        if trunc == x && x >= -9_223_372_036_854_775_808.0 && x < 9_223_372_036_854_775_808.0 {
-            return Some(Self::from_i64(trunc as i64));
+        if let Some(integer) = exact_i64(x) {
+            return Some(Self::from_i64(integer));
         }
         // Bounded continued-fraction expansion (up to 16 convergents, den <= 1_000_000)
         // verified by exact bit-level `to_f64() == x` check (so 0.5 -> 1/2, 0.25 -> 1/4, 1/3 -> 1/3).
@@ -187,7 +225,7 @@ impl Rat {
             if a_f > 1_000_000.0 {
                 break;
             }
-            let a = a_f as i128;
+            let a = i128::from(exact_i64(a_f)?);
             let h2 = a.checked_mul(h1)?.checked_add(h0)?;
             let k2 = u128::from_ne_bytes(a.to_ne_bytes()).checked_mul(k1)?.checked_add(k0)?;
             if k2 > 1_000_000 {
@@ -851,10 +889,10 @@ pub fn expr_to_poly<A: Allocator + Copy>(
     let n = g.root_len(root)?;
     let alloc = g.alloc();
     let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<Option<Option<Poly<A>>>>();
-    let mut cache: OwnVec<Option<Option<Poly<A>>>, A> = OwnVec::try_with_capacity_in(n, alloc)
+    let mut cache: OwnVec<Option<Option<Poly<A>>>, A> = OwnVec::try_with_capacity_in(n.min(crate::INITIAL_CAPACITY), alloc)
         .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for _ in 0..n {
-        cache.push(None);
+        cache.try_push(None).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     }
     let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(alloc);
     stack.push((root, false));

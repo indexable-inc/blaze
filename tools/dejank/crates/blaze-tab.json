@@ -57,6 +57,15 @@
       "files": [
         "crates/blaze-tab/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Check column access and bound table and number reservations.",
+      "mechanism": "Grow header slots per distinct name, cap cell and numeric buffers, and use checked positions and string ranges when writing.",
+      "files": [
+        "crates/blaze-tab/src/read.rs",
+        "crates/blaze-tab/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -71,6 +80,7 @@
     "Wave-3 H188 audit eliminated quadratic column lookups and duplicate header allocations and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. UTF-8 and surrogate checks, canonical NaN, signed infinities, negative zero, i64::MIN and deterministic map order match the TAB contract. Workspace signatures match.",
     "H260 source-only audit found no listed Stage-0 incompatibilities or production changes needed for table boundaries, arity, escaping or ordering. No builds or tests run.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit. Checked sparse row ordering, numeric scratch space and UTF-8 escaping."
   ]
 }

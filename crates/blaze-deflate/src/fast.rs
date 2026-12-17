@@ -37,22 +37,27 @@ pub(crate) const LIT_ENOUGH: usize = 2342;
 pub(crate) const DIST_ENOUGH: usize = 402;
 
 /// The entry of literal/length symbol `symbol`, without its code length.
-const fn lit_entry(symbol: usize) -> u32 {
-    match symbol {
-        0..256 => LITERAL | ((symbol as u32) << 16),
-        256 => END,
-        257..286 => {
-            VALUE | ((LEN_BASE[symbol - 257] as u32) << 16) | ((LEN_EXTRA[symbol - 257] as u32) << 8)
-        }
-        _ => 0,
+fn lit_entry(symbol: usize) -> u32 {
+    if let Ok(byte) = u8::try_from(symbol) {
+        return LITERAL | (u32::from(byte) << 16);
     }
+    if symbol == 256 {
+        return END;
+    }
+    let code = symbol - 257;
+    value_entry(LEN_BASE.get(code), LEN_EXTRA.get(code))
 }
 
 /// The entry of distance symbol `symbol`, without its code length.
-const fn dist_entry(symbol: usize) -> u32 {
-    match symbol {
-        0..30 => VALUE | ((DIST_BASE[symbol] as u32) << 16) | ((DIST_EXTRA[symbol] as u32) << 8),
-        _ => 0,
+fn dist_entry(symbol: usize) -> u32 {
+    value_entry(DIST_BASE.get(symbol), DIST_EXTRA.get(symbol))
+}
+
+fn value_entry(base: Option<&u16>, extra: Option<&u8>) -> u32 {
+    match (base, extra) {
+        (Some(&base), Some(&extra)) => VALUE | (u32::from(base) << 16) | (u32::from(extra) << 8),
+        // Reserved codes have no base or extra bits.
+        (None, _) | (_, None) => 0,
     }
 }
 
@@ -67,39 +72,41 @@ pub(crate) fn build_dist(lens: &[u8], table: &mut [u32; DIST_ENOUGH]) -> Result<
 }
 
 fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tree: Tree) -> Result<(), Why> {
+    let bad = Why::BadCode(tree);
     let size = 1usize << main;
     let mut counts = [0u32; 16];
     for &len in lens {
-        *counts.get_mut(usize::from(len)).ok_or(Why::BadCode(tree))? += 1;
+        if len != 0 {
+            *counts.get_mut(usize::from(len)).ok_or(bad)? += 1;
+        }
     }
-    counts[0] = 0;
     let mut next = [0u32; 16];
     let mut code = 0u32;
-    for len in 1..16 {
-        code = (code + counts[len - 1]) << 1;
-        next[len] = code;
+    for (slot, count) in next.iter_mut().skip(1).zip(counts) {
+        code = (code + count) << 1;
+        *slot = code;
     }
     // Each long code's prefix gets a subtable as deep as its longest code under that prefix.
     let mut deepest = [0u8; 1 << LIT_BITS];
     let mut probe = next;
     for &len in lens {
         if u32::from(len) > main {
-            let rev = reverse(probe[usize::from(len)], u32::from(len)) as usize;
-            probe[usize::from(len)] += 1;
-            let slot = &mut deepest[rev & (size - 1)];
+            let code = probe.get_mut(usize::from(len)).ok_or(bad)?;
+            let rev = usize::try_from(reverse(*code, u32::from(len))).map_err(|_| bad)?;
+            *code += 1;
+            let slot = deepest.get_mut(rev & (size - 1)).ok_or(bad)?;
             *slot = (*slot).max(len);
-        } else if len != 0 {
-            probe[usize::from(len)] += 1;
         }
     }
-    table[..size].fill(0);
+    table.get_mut(..size).ok_or(bad)?.fill(0);
     let mut free = size;
-    for (prefix, &depth) in deepest[..size].iter().enumerate() {
+    for (prefix, &depth) in deepest.get(..size).ok_or(bad)?.iter().enumerate() {
         if depth != 0 {
             let bits = u32::from(depth) - main;
             let end = free + (1 << bits);
-            table.get_mut(free..end).ok_or(Why::BadCode(tree))?.fill(0);
-            table[prefix] = SUB | ((free as u32) << 16) | (bits << 8);
+            table.get_mut(free..end).ok_or(bad)?.fill(0);
+            let start = u16::try_from(free).map_err(|_| bad)?;
+            *table.get_mut(prefix).ok_or(bad)? = SUB | (u32::from(start) << 16) | (bits << 8);
             free = end;
         }
     }
@@ -107,9 +114,10 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tre
         if len == 0 {
             continue;
         }
+        let code = next.get_mut(usize::from(len)).ok_or(bad)?;
         let len = u32::from(len);
-        let rev = reverse(next[len as usize], len) as usize;
-        next[len as usize] += 1;
+        let rev = usize::try_from(reverse(*code, len)).map_err(|_| bad)?;
+        *code += 1;
         let e = match entry(symbol) {
             0 => 0,
             e => e | len,
@@ -117,16 +125,16 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tre
         if len <= main {
             let mut i = rev;
             while i < size {
-                table[i] = e;
+                *table.get_mut(i).ok_or(bad)? = e;
                 i += 1 << len;
             }
         } else {
-            let pointer = table[rev & (size - 1)];
-            let start = (pointer >> 16) as usize;
+            let pointer = *table.get(rev & (size - 1)).ok_or(bad)?;
+            let start = usize::try_from(pointer >> 16).map_err(|_| bad)?;
             let bits = (pointer >> 8) & 15;
             let mut i = rev >> main;
             while i < 1 << bits {
-                table[start + i] = e;
+                *table.get_mut(start + i).ok_or(bad)? = e;
                 i += 1 << (len - main);
             }
         }

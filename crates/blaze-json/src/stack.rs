@@ -29,22 +29,24 @@ impl<S: Allocator> Stack<S> {
     }
 
     /// Pushes; the caller has checked the depth against its limit.
-    pub(crate) fn push(&mut self, map: bool) {
+    pub(crate) fn push(&mut self, map: bool) -> Option<()> {
+        let next = self.depth.checked_add(1)?;
         let (word, bit) = (self.depth / 64, self.depth % 64);
         let slot = match word.checked_sub(WORDS) {
-            None => &mut self.inline[word],
+            None => self.inline.get_mut(word)?,
             Some(spilled) => {
                 if spilled == self.spill.len() {
                     self.spill.push(0);
                 }
-                &mut self.spill[spilled]
+                self.spill.get_mut(spilled)?
             }
         };
         match map {
             true => *slot |= 1 << bit,
             false => *slot &= !(1 << bit),
         }
-        self.depth += 1;
+        self.depth = next;
+        Some(())
     }
 
     pub(crate) fn pop(&mut self) {
@@ -56,8 +58,8 @@ impl<S: Allocator> Stack<S> {
         let i = self.depth.checked_sub(1)?;
         let (word, bit) = (i / 64, i % 64);
         let bits = match word.checked_sub(WORDS) {
-            None => self.inline[word],
-            Some(spilled) => self.spill[spilled],
+            None => *self.inline.get(word)?,
+            Some(spilled) => *self.spill.as_slice().get(spilled)?,
         };
         Some(bits & (1 << bit) != 0)
     }

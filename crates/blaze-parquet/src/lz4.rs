@@ -26,10 +26,9 @@ pub const fn bound(n: usize) -> usize {
     n.saturating_add(n / 255).saturating_add(16)
 }
 
-fn read4(bytes: &[u8], at: usize) -> u32 {
-    let mut word = [0; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(word)
+fn read4(bytes: &[u8], at: usize) -> Option<u32> {
+    let &[a, b, c, d, ..] = bytes.get(at..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 fn hash(word: u32) -> usize {
@@ -67,27 +66,31 @@ pub fn compress<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) {
     let n = input.len();
     out.reserve(bound(n));
     let mut anchor = 0;
+    let mut pending = input;
     if n > MATCH_ROOM {
         let mut table = [0u32; 1 << HASH_BITS];
         let end = n - LAST_LITERALS;
         let mut i = 0;
         while i + MATCH_ROOM <= n {
-            let word = read4(input, i);
-            let slot = &mut table[hash(word)];
+            let Some(word) = read4(input, i) else { break };
+            let Some(slot) = table.get_mut(hash(word)) else { break };
             let mut from = slot.widen_to::<usize>();
             // Below 4 GiB: a page is below 2 GiB.
             *slot = i.truncate_to::<u32>();
-            if from < i && i - from <= MOST_OFFSET && read4(input, from) == word {
+            if from < i && i - from <= MOST_OFFSET && read4(input, from) == Some(word) {
                 let mut len = 4;
-                while i + len < end && input[from + len] == input[i + len] {
+                while i + len < end && input.get(from + len) == input.get(i + len) {
                     len += 1;
                 }
-                while i > anchor && from > 0 && input[i - 1] == input[from - 1] {
+                while i > anchor && from > 0 && input.get(i - 1) == input.get(from - 1) {
                     i -= 1;
                     from -= 1;
                     len += 1;
                 }
-                sequence(out, &input[anchor..i], Some((i - from, len)));
+                let Some(literals) = pending.get(..i - anchor) else { break };
+                let Some(rest) = input.get(i + len..) else { break };
+                sequence(out, literals, Some((i - from, len)));
+                pending = rest;
                 i += len;
                 anchor = i;
             } else {
@@ -96,7 +99,7 @@ pub fn compress<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) {
             }
         }
     }
-    sequence(out, &input[anchor..], None);
+    sequence(out, pending, None);
 }
 
 /// Why an LZ4 block could not be read.

@@ -95,7 +95,7 @@ impl<A: Allocator> Bits<A> {
         // Bounded: at most seven bytes a call.
         while self.n >= 8 {
             self.n -= 8;
-            let byte = (self.acc >> self.n).to_le_bytes()[0];
+            let [byte, ..] = (self.acc >> self.n).to_le_bytes();
             self.out.try_extend_from_slice(&[byte])?;
         }
         Ok(())
@@ -126,8 +126,8 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn index(x: u64, n: usize) -> usize {
-    usize::try_from(x % u64::try_from(n.max(1)).unwrap_or(1)).unwrap_or(0)
+fn capacity(what: &'static str, len: usize) -> AllocFailure {
+    AllocFailure::CapacityOverflow { what, len, additional: 1 }
 }
 
 /// `data` as one bzip2 stream with `opts`, in `alloc`.
@@ -140,7 +140,8 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
         bits.put(u64::from(byte), 8)?;
     }
     bits.put(u64::from(level_byte), 8)?;
-    let cap = usize::try_from(u32::from(level) * LEVEL_BYTES - 19).unwrap_or(usize::MAX);
+    let cap = usize::try_from(u32::from(level) * LEVEL_BYTES - 19)
+        .map_err(|_| capacity("bzip2 block", usize::MAX))?;
     let mut block = Vec::try_with_capacity_in(cap.min(data.len()), alloc.clone())?;
     let mut stream_crc = 0u32;
     let mut first = true;
@@ -148,14 +149,14 @@ pub fn encode_in<A: Allocator + Clone>(data: &[u8], opts: EncodeOpts, alloc: A) 
     let mut crc = Crc32Msb::new();
     let mut last_was_run = false;
     // Bounded: each pass takes at least one byte of `data`.
-    while at < data.len() {
-        let byte = data.get(at).copied().unwrap_or(0);
+    while let Some(&byte) = data.get(at) {
         let mut run = 1usize;
         while run < 259 && data.get(at + run) == Some(&byte) {
             run += 1;
         }
         // A run of 4..=259 takes a count byte of 0..=255.
-        let (four, one) = ([byte, byte, byte, byte, run.saturating_sub(4) as u8], [byte]);
+        let count = u8::try_from(run.saturating_sub(4)).map_err(|_| capacity("bzip2 run", run))?;
+        let (four, one) = ([byte, byte, byte, byte, count], [byte]);
         let chunk: &[u8] = if run >= 4 { &four } else { &one };
         let taken = if run >= 4 { run } else { 1 };
         if block.len() + chunk.len() > cap {
@@ -196,27 +197,32 @@ fn bwt<A: Allocator + Clone>(s: &[u8], alloc: A) -> Result<(Vec<u8, A>, u32), Al
         rank.try_extend_from_slice(&[u32::from(byte)])?;
     }
     let mut next = filled(n, 0u32, alloc.clone())?;
-    let at = |i: u32| usize::try_from(i).unwrap_or(0);
+    let overflow = capacity("bzip2 rotation", n);
     let mut k = 1usize;
     // Bounded: k doubles until it covers the block, at most 21 rounds.
     while n > 1 {
-        let key = |i: u32, rank: &[u32]| -> u64 {
-            let second = (at(i) + k) % n;
-            (u64::from(rank.get(at(i)).copied().unwrap_or(0)) << 32) | u64::from(rank.get(second).copied().unwrap_or(0))
+        // A missing rank sorts first and is refused when assigning the new ranks.
+        let key = |i: u32| -> Option<u64> {
+            let Ok(i) = usize::try_from(i) else { return None };
+            let second = (i + k) % n;
+            Some((u64::from(*rank.get(i)?) << 32) | u64::from(*rank.get(second)?))
         };
-        rows.sort_unstable_by_key(|&i| key(i, &rank));
+        rows.sort_unstable_by_key(|&i| key(i));
         let mut r = 0u32;
-        for j in 0..n {
-            let row = rows.get(j).copied().unwrap_or(0);
-            if j > 0 && key(row, &rank) != key(rows.get(j - 1).copied().unwrap_or(0), &rank) {
-                r += 1;
+        let mut previous = None;
+        for &row in rows.iter() {
+            let current = key(row).ok_or(overflow)?;
+            if let Some(prev) = previous {
+                if current != prev {
+                    r += 1;
+                }
             }
-            if let Some(slot) = next.get_mut(at(row)) {
-                *slot = r;
-            }
+            previous = Some(current);
+            let i = usize::try_from(row).map_err(|_| overflow)?;
+            *next.get_mut(i).ok_or(overflow)? = r;
         }
         core::mem::swap(&mut rank, &mut next);
-        if usize::try_from(r).unwrap_or(0) + 1 == n || 2 * k >= n {
+        if usize::try_from(r).map_err(|_| overflow)? + 1 == n || 2 * k >= n {
             break;
         }
         k *= 2;
@@ -227,85 +233,76 @@ fn bwt<A: Allocator + Clone>(s: &[u8], alloc: A) -> Result<(Vec<u8, A>, u32), Al
         if row == 0 {
             orig = j;
         }
-        let before = (at(row) + n - 1) % n;
-        last.try_extend_from_slice(&[s.get(before).copied().unwrap_or(0)])?;
+        let before = (usize::try_from(row).map_err(|_| overflow)? + n - 1) % n;
+        last.try_extend_from_slice(&[*s.get(before).ok_or(overflow)?])?;
     }
     Ok((last, orig))
 }
 
 /// Huffman lengths (at most 20) for `freq`, every symbol given a code.
-fn lengths(freq: &[u32], lens: &mut [u8]) {
+fn lengths(freq: &[u32], lens: &mut [u8]) -> Result<(), AllocFailure> {
     let n = freq.len();
     let mut weight = [0u64; 2 * 258];
-    let mut parent = [usize::MAX; 2 * 258];
-    let mut alive = [false; 2 * 258];
-    for (i, &f) in freq.iter().enumerate().take(258) {
-        weight[i] = u64::from(f.max(1));
+    let overflow = capacity("bzip2 Huffman tree", n);
+    for (w, &f) in weight.iter_mut().zip(freq) {
+        *w = u64::from(f.max(1));
     }
-    // Bounded: at most 20 halvings bring every weight to 1 or 2, whose tree is at most 9 deep.
+    // At most 20 halvings bring every weight to 1 or 2, whose tree is at most 9 deep.
     for _ in 0..32 {
-        for i in 0..n {
-            alive[i] = true;
-            parent[i] = usize::MAX;
-        }
-        let mut nodes = n;
-        // Bounded: each pass joins two nodes into one, `n - 1` passes.
-        loop {
-            let mut a = usize::MAX;
-            let mut b = usize::MAX;
-            for i in 0..nodes {
-                if !alive[i] {
-                    continue;
-                }
-                if a == usize::MAX || weight[i] < weight[a] {
-                    b = a;
-                    a = i;
-                } else if b == usize::MAX || weight[i] < weight[b] {
-                    b = i;
+        let mut parent = [usize::MAX; 2 * 258];
+        // Each join retires two roots and adds one, leaving a single root after n - 1 joins.
+        for node in n..n + n.saturating_sub(1) {
+            let mut a = (u64::MAX, usize::MAX);
+            let mut b = a;
+            for (i, (&w, &p)) in weight.iter().zip(&parent).take(node).enumerate() {
+                if p == usize::MAX {
+                    if w < a.0 {
+                        b = a;
+                        a = (w, i);
+                    } else if w < b.0 {
+                        b = (w, i);
+                    }
                 }
             }
-            if b == usize::MAX {
-                break;
-            }
-            weight[nodes] = weight[a] + weight[b];
-            alive[nodes] = true;
-            parent[nodes] = usize::MAX;
-            alive[a] = false;
-            alive[b] = false;
-            parent[a] = nodes;
-            parent[b] = nodes;
-            nodes += 1;
+            *parent.get_mut(a.1).ok_or(overflow)? = node;
+            *parent.get_mut(b.1).ok_or(overflow)? = node;
+            *weight.get_mut(node).ok_or(overflow)? = a.0 + b.0;
         }
         let mut deepest = 0u8;
-        for i in 0..n {
+        for (i, len) in lens.iter_mut().enumerate() {
             let mut depth = 0u8;
             let mut at = i;
-            while parent[at] != usize::MAX {
-                at = parent[at];
+            loop {
+                let p = *parent.get(at).ok_or(overflow)?;
+                if p == usize::MAX {
+                    break;
+                }
+                at = p;
                 depth += 1;
             }
-            lens[i] = depth;
+            *len = depth;
             deepest = deepest.max(depth);
         }
         if deepest <= MAX_LEN {
-            return;
+            return Ok(());
         }
         for w in weight.iter_mut().take(n) {
             *w = 1 + *w / 2;
         }
     }
+    Err(overflow)
 }
 
 /// Canonical codes of `lens`: by length, then symbol, as the decoder assigns them. Returns the
 /// code after the last one of the longest length: for an incomplete code, a pattern of that
 /// length that is no code (nor a code's prefix, nor prefixed by one).
 fn codes(lens: &[u8], codes: &mut [u32]) -> u32 {
-    let longest = lens.iter().copied().max().unwrap_or(1);
+    let longest = lens.iter().copied().fold(0, u8::max);
     let mut code = 0u32;
     for len in 1..=longest {
-        for (i, &l) in lens.iter().enumerate() {
+        for (slot, &l) in codes.iter_mut().zip(lens) {
             if l == len {
-                codes[i] = code;
+                *slot = code;
                 code += 1;
             }
         }
@@ -329,22 +326,23 @@ fn write_block<A: Allocator + Clone>(
     let fault = if first { opts.fault } else { Fault::None };
     let block = if fault == Fault::RunWithoutCount && ends_in_run {
         // Drop the count of the last run.
-        &block[..block.len() - 1]
+        block.split_last().ok_or(capacity("bzip2 run count", block.len()))?.1
     } else {
         block
     };
     let (last, orig) = bwt(block, alloc.clone())?;
 
     // The map and the move-to-front code with RUNA/RUNB runs.
+    let alphabet_overflow = capacity("bzip2 alphabet", 256);
     let mut used = [false; 256];
     for &byte in last.iter() {
-        used[usize::from(byte)] = true;
+        *used.get_mut(usize::from(byte)).ok_or(alphabet_overflow)? = true;
     }
     let mut seq_of = [0u16; 256];
     let mut in_use = 0u16;
-    for (byte, &u) in used.iter().enumerate() {
+    for (seq, &u) in seq_of.iter_mut().zip(&used) {
         if u {
-            seq_of[byte] = in_use;
+            *seq = in_use;
             in_use += 1;
         }
     }
@@ -366,17 +364,16 @@ fn write_block<A: Allocator + Clone>(
         Ok(())
     };
     for &byte in last.iter() {
-        let seq = seq_of[usize::from(byte)];
-        let pos = mtf.iter().position(|&s| s == seq).unwrap_or(0);
+        let seq = *seq_of.get(usize::from(byte)).ok_or(alphabet_overflow)?;
+        let pos = mtf.iter().position(|&s| s == seq).ok_or(alphabet_overflow)?;
         if pos == 0 {
             zeros += 1;
             continue;
         }
         runs(&mut zeros, &mut symbols)?;
-        if let Some(moved) = mtf.get_mut(..=pos) {
-            moved.rotate_right(1);
-        }
-        symbols.try_extend_from_slice(&[u16::try_from(pos + 1).unwrap_or(0)])?;
+        mtf.get_mut(..=pos).ok_or(alphabet_overflow)?.rotate_right(1);
+        let symbol = u16::try_from(pos + 1).map_err(|_| alphabet_overflow)?;
+        symbols.try_extend_from_slice(&[symbol])?;
     }
     runs(&mut zeros, &mut symbols)?;
     if fault == Fault::RunPastBlock {
@@ -388,42 +385,45 @@ fn write_block<A: Allocator + Clone>(
     symbols.try_extend_from_slice(&[end])?;
 
     // Selectors, one per group of 50, drawn from the seed; the tables from their groups' counts.
-    let tables = usize::from(opts.tables.clamp(2, 6));
+    let table_count = opts.tables.clamp(2, 6);
+    let tables = usize::from(table_count);
+    let table_overflow = capacity("bzip2 Huffman tables", tables);
     let group_size = usize::from(GROUP);
-    let groups = symbols.len() / group_size + usize::from(symbols.len() % group_size != 0);
+    let groups = symbols.chunks(group_size).len();
+    let selector_overflow = capacity("bzip2 selectors", groups);
     let mut selectors: Vec<u8, A> = Vec::try_with_capacity_in(groups, alloc.clone())?;
-    for g in 0..groups {
-        let draw = mix(opts.seed ^ u64::try_from(g).unwrap_or(0));
-        let mut table = u8::try_from(index(draw, tables)).unwrap_or(0);
-        if g == 0 && matches!(fault, Fault::Oversubscribed | Fault::BadCode) {
-            table = 0;
-        } else if g == 0 && fault == Fault::IncompleteTable {
-            table = (tables - 1) as u8;
-        }
-        selectors.try_extend_from_slice(&[table])?;
-    }
     let mut freq = [[0u32; 258]; 6];
-    for (g, piece) in symbols.chunks(group_size).enumerate() {
-        let t = usize::from(selectors.get(g).copied().unwrap_or(0));
+    for (g, piece) in (0u64..).zip(symbols.chunks(group_size)) {
+        let table = if g == 0 && matches!(fault, Fault::Oversubscribed | Fault::BadCode) {
+            0
+        } else if g == 0 && fault == Fault::IncompleteTable {
+            table_count - 1
+        } else {
+            u8::try_from(mix(opts.seed ^ g) % u64::from(table_count)).map_err(|_| table_overflow)?
+        };
+        selectors.try_extend_from_slice(&[table])?;
+        let counts = freq.get_mut(usize::from(table)).ok_or(table_overflow)?;
         for &s in piece {
-            freq[t][usize::from(s)] += 1;
+            *counts.get_mut(usize::from(s)).ok_or(alphabet_overflow)? += 1;
         }
     }
     let mut lens = [[0u8; 258]; 6];
     let mut code = [[0u32; 258]; 6];
     let mut unused = [0u32; 6];
-    for t in 0..tables {
-        lengths(&freq[t][..alpha], &mut lens[t][..alpha]);
+    let outputs = lens.iter_mut().zip(&mut code).zip(&mut unused);
+    for (t, (counts, ((lengths_out, codes_out), after))) in freq.iter().zip(outputs).take(tables).enumerate() {
+        let counts = counts.get(..alpha).ok_or(alphabet_overflow)?;
+        let lengths_out = lengths_out.get_mut(..alpha).ok_or(alphabet_overflow)?;
+        let codes_out = codes_out.get_mut(..alpha).ok_or(alphabet_overflow)?;
+        lengths(counts, lengths_out)?;
         let incomplete = (fault == Fault::BadCode && t == 0) || (fault == Fault::IncompleteTable && t == tables - 1);
         if incomplete {
-            if let Some(l) = lens[t][..alpha].iter_mut().find(|l| **l < MAX_LEN) {
-                *l += 1;
-            }
+            *lengths_out.iter_mut().find(|l| **l < MAX_LEN).ok_or(table_overflow)? += 1;
         }
         if fault == Fault::Oversubscribed && t == 0 {
-            lens[t][..alpha].fill(1);
+            lengths_out.fill(1);
         }
-        unused[t] = codes(&lens[t][..alpha], &mut code[t][..alpha]);
+        *after = codes(lengths_out, codes_out);
     }
 
     // The header.
@@ -432,36 +432,33 @@ fn write_block<A: Allocator + Clone>(
     let stored_crc = if fault == Fault::BlockCrc { block_crc ^ 0x8000_0000 } else { block_crc };
     bits.put(u64::from(stored_crc), 32)?;
     bits.put(u64::from(fault == Fault::Randomised), 1)?;
-    let orig = if fault == Fault::OrigPtr { u32::try_from(last.len()).unwrap_or(u32::MAX) } else { orig };
+    let orig = if fault == Fault::OrigPtr {
+        u32::try_from(last.len()).map_err(|_| capacity("bzip2 original pointer", last.len()))?
+    } else {
+        orig
+    };
     bits.put(u64::from(orig), 24)?;
-    let mut ranges = 0u64;
-    for r in 0..16 {
-        if used[r * 16..r * 16 + 16].iter().any(|&u| u) {
-            ranges |= 1 << (15 - r);
-        }
-    }
     if fault == Fault::NoSymbols {
         bits.put(0, 16)?;
         return Ok(());
     }
+    let mut ranges = 0u64;
+    let mut words = [0u64; 16];
+    for (word, range) in words.iter_mut().zip(used.chunks_exact(16)) {
+        *word = range.iter().fold(0u64, |acc, &present| (acc << 1) | u64::from(present));
+        ranges = (ranges << 1) | u64::from(*word != 0);
+    }
     bits.put(ranges, 16)?;
-    for r in 0..16 {
-        if ranges & (1 << (15 - r)) == 0 {
-            continue;
+    for word in words {
+        if word != 0 {
+            bits.put(word, 16)?;
         }
-        let mut word = 0u64;
-        for low in 0..16 {
-            if used[r * 16 + low] {
-                word |= 1 << (15 - low);
-            }
-        }
-        bits.put(word, 16)?;
     }
     if let Fault::Tables(n) = fault {
         bits.put(u64::from(n), 3)?;
         return Ok(());
     }
-    bits.put(tables as u64, 3)?;
+    bits.put(u64::from(table_count), 3)?;
     let sent_selectors = if fault == Fault::NoSelectors {
         0
     } else if fault == Fault::SelectorsShort {
@@ -471,37 +468,37 @@ fn write_block<A: Allocator + Clone>(
     } else {
         groups
     };
-    bits.put(u64::try_from(sent_selectors).unwrap_or(0), 15)?;
+    bits.put(u64::try_from(sent_selectors).map_err(|_| selector_overflow)?, 15)?;
     if sent_selectors == 0 {
         return Ok(());
     }
     let mut order: [u8; 6] = [0, 1, 2, 3, 4, 5];
-    for i in 0..sent_selectors {
-        // Selectors past the groups repeat table 0.
-        let table = selectors.get(i).copied().unwrap_or(0);
-        let pos = order.iter().position(|&t| t == table).unwrap_or(0);
+    // Selectors past the groups repeat table 0.
+    let sent = selectors.iter().copied().chain(core::iter::repeat(0)).take(sent_selectors);
+    for (i, table) in sent.enumerate() {
+        let pos = order.iter().position(|&t| t == table).ok_or(table_overflow)?;
         let ones = if i == 0 && fault == Fault::SelectorIndex { tables } else { pos };
         for _ in 0..ones {
             bits.put(1, 1)?;
         }
         bits.put(0, 1)?;
-        if let Some(moved) = order.get_mut(..=pos) {
-            moved.rotate_right(1);
-        }
+        order.get_mut(..=pos).ok_or(table_overflow)?.rotate_right(1);
     }
-    for t in 0..tables {
-        let mut start = lens[t][0];
+    for (t, row) in lens.iter().take(tables).enumerate() {
+        let row = row.get(..alpha).ok_or(alphabet_overflow)?;
+        let initial = *row.first().ok_or(alphabet_overflow)?;
+        let mut start = initial;
         if t == 0 {
             if let Fault::StartLength(v) = fault {
                 start = v;
             }
         }
         bits.put(u64::from(start), 5)?;
-        if start != lens[t][0] {
+        if start != initial {
             return Ok(());
         }
         let mut curr = start;
-        for &len in &lens[t][..alpha] {
+        for &len in row {
             while curr < len {
                 bits.put(0b10, 2)?;
                 curr += 1;
@@ -515,18 +512,22 @@ fn write_block<A: Allocator + Clone>(
     }
 
     // The symbols.
-    for (g, piece) in symbols.chunks(group_size).enumerate() {
-        let t = usize::from(selectors.get(g).copied().unwrap_or(0));
+    for (g, (&table, piece)) in selectors.iter().zip(symbols.chunks(group_size)).enumerate() {
+        let t = usize::from(table);
+        let lengths = lens.get(t).ok_or(table_overflow)?;
+        let codes = code.get(t).ok_or(table_overflow)?;
         for (k, &s) in piece.iter().enumerate() {
             if g == 0 && k == 0 && fault == Fault::BadCode {
                 // The first unused code of the longest length.
-                let longest = lens[t][..alpha].iter().copied().max().unwrap_or(1);
-                bits.put(u64::from(unused[t]), u32::from(longest))?;
+                let longest = lengths.iter().copied().max().ok_or(alphabet_overflow)?;
+                bits.put(u64::from(*unused.get(t).ok_or(table_overflow)?), u32::from(longest))?;
                 bits.put(0, 20)?;
                 return Ok(());
             }
             let s = usize::from(s);
-            bits.put(u64::from(code[t][s]), u32::from(lens[t][s]))?;
+            let value = *codes.get(s).ok_or(alphabet_overflow)?;
+            let len = *lengths.get(s).ok_or(alphabet_overflow)?;
+            bits.put(u64::from(value), u32::from(len))?;
         }
     }
     Ok(())

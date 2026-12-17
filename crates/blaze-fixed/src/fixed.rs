@@ -13,7 +13,7 @@ use core::{
     ptr, slice,
 };
 
-/// A value [`FixedVec`] had no room for, handed back with its capacity.
+/// A value [`FixedVec`] could not insert, handed back with its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full<T> {
     pub value: T,
@@ -24,7 +24,7 @@ impl<T> fmt::Display for Full<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "a fixed vector of `{}` is full at {} values",
+            "cannot insert `{}` into a fixed vector of capacity {} because it is full or the index exceeds its length",
             core::any::type_name::<T>(),
             self.cap
         )
@@ -84,16 +84,18 @@ impl<T, const N: usize> FixedVec<T, N> {
     #[inline]
     #[expect(unsafe_code, reason = "only the initialized prefix can be viewed as T")]
     pub fn as_slice(&self) -> &[T] {
+        let prefix = self.slots.get(..self.len).unwrap_or_default();
         // SAFETY: the first `len` slots hold initialized values.
-        unsafe { self.slots[..self.len].assume_init_ref() }
+        unsafe { prefix.assume_init_ref() }
     }
 
     /// Mutably borrows the initialized prefix as a slice.
     #[inline]
     #[expect(unsafe_code, reason = "only the initialized prefix can be viewed as T")]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
+        let prefix = self.slots.get_mut(..self.len).unwrap_or_default();
         // SAFETY: the first `len` slots hold initialized values.
-        unsafe { self.slots[..self.len].assume_init_mut() }
+        unsafe { prefix.assume_init_mut() }
     }
 
     /// Appends `value` at the back, or hands it back in [`Full`] when all `N` slots are used.
@@ -133,20 +135,20 @@ impl<T, const N: usize> FixedVec<T, N> {
     }
 
     /// Inserts `value` at `index`, moving values from `index..len` one slot back; hands `value`
-    /// back in [`Full`] when full.
-    ///
-    /// # Panics
-    ///
-    /// When `index > len`.
+    /// back in [`Full`] when full or when `index > len`.
     #[track_caller]
     pub fn insert_shift(&mut self, index: usize, value: T) -> Result<(), Full<T>> {
-        assert!(
-            index <= self.len,
-            "blaze_fixed::FixedVec::insert_shift: index {index} is out of bounds of the length {}",
-            self.len
-        );
-        self.push(value)?;
-        self.as_mut_slice()[index..].rotate_right(1);
+        // Include the spare slot at len. A missing or empty range rejects
+        // the insertion before modifying any initialized slot.
+        let Some(tail) = self.slots.get_mut(index..=self.len) else {
+            return Err(Full { value, cap: N });
+        };
+        let Some(last) = tail.last_mut() else {
+            return Err(Full { value, cap: N });
+        };
+        last.write(value);
+        tail.rotate_right(1);
+        self.len += 1;
         Ok(())
     }
 
@@ -167,7 +169,13 @@ impl<T, const N: usize> FixedVec<T, N> {
     /// When `index >= len`.
     #[track_caller]
     pub fn remove_swap(&mut self, index: usize) -> T {
-        self.remove_at(index, "remove_swap", |tail| tail.swap(0, tail.len() - 1))
+        self.remove_at(index, "remove_swap", |tail| {
+            if let Some((first, rest)) = tail.split_first_mut() {
+                if let Some(last) = rest.last_mut() {
+                    core::mem::swap(first, last);
+                }
+            }
+        })
     }
 
     #[track_caller]
@@ -191,10 +199,11 @@ impl<T, const N: usize> FixedVec<T, N> {
         if new_len >= self.len {
             return;
         }
-        let tail = &mut self.slots[new_len..self.len];
-        self.len = new_len;
-        // SAFETY: the tail held values the length no longer counts, dropped once.
-        unsafe { tail.assume_init_drop() };
+        if let Some(tail) = self.slots.get_mut(new_len..self.len) {
+            self.len = new_len;
+            // SAFETY: the tail held values the length no longer counts, dropped once.
+            unsafe { tail.assume_init_drop() };
+        }
     }
 
     /// Drops all stored values and resets `len` to `0`.
@@ -219,21 +228,22 @@ impl<T, const N: usize> FixedVec<T, N> {
                 let unseen = self.slots.len() - self.read;
                 if unseen != 0 && self.write < self.read {
                     // On unwind move all holes past the unseen suffix in one rotation.
-                    self.slots[self.write..].rotate_left(self.read - self.write);
+                    if let Some(tail) = self.slots.get_mut(self.write..) {
+                        tail.rotate_left(self.read - self.write);
+                    }
                 }
                 *self.len = self.write + unseen;
             }
         }
-        let total = self.len;
+        let Some(slots) = self.slots.get_mut(..self.len) else { return };
         // The guard owns the initialized slots until it restores the length.
         self.len = 0;
-        let slots = &mut self.slots[..total];
         let mut at = Compact { slots, len: &mut self.len, read: 0, write: 0 };
-        while at.read < total {
-            let slot = &mut at.slots[at.read];
+        while let Some(slot) = at.slots.get_mut(at.read) {
             // SAFETY: the unseen suffix starts with this live, exclusively borrowed slot.
             if keep(unsafe { slot.assume_init_mut() }) {
-                if at.read != at.write {
+                // get_mut proved read < slots.len(), and write never passes read.
+                if at.write < at.read {
                     at.slots.swap(at.read, at.write);
                 }
                 at.write += 1;
@@ -380,8 +390,9 @@ impl<T, const N: usize> FusedIterator for IntoIter<T, N> {}
 impl<T, const N: usize> Drop for IntoIter<T, N> {
     #[expect(unsafe_code, reason = "only unyielded slots in left still own values")]
     fn drop(&mut self) {
-        let left = &mut self.slots[self.left.clone()];
-        // SAFETY: the slots in `left` hold values, dropped once.
-        unsafe { left.assume_init_drop() };
+        if let Some(left) = self.slots.get_mut(self.left.clone()) {
+            // SAFETY: the slots in `left` hold values, dropped once.
+            unsafe { left.assume_init_drop() };
+        }
     }
 }

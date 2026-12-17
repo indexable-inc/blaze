@@ -56,6 +56,9 @@ mod tests;
 use nfa::{Nfa, PikeVmScratch};
 pub use parse::{NamedCapture, ParseOptions};
 
+// Bound speculative reservations only. Fallible pushes grow larger buffers as needed.
+const INITIAL_ITEMS: usize = 4096;
+
 /// Explicit compile-time and default execution limits for [`Regex`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RegexLimits {
@@ -545,7 +548,8 @@ impl<A: Allocator> Regex<A> {
         let slots = if uses_captures { self.nfa.num_slots() } else { 2 };
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), slots, alloc)?;
-        let mut out = String::try_with_capacity_in(text.len(), alloc).map_err(RegexError::alloc)?;
+        let mut out = String::try_with_capacity_in(text.len().min(INITIAL_ITEMS), alloc)
+            .map_err(RegexError::alloc)?;
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
         let mut last_copied = 0usize;

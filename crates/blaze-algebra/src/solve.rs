@@ -641,7 +641,8 @@ pub fn eval_newton<A: Allocator + Copy>(
     }
     let df = diff(g, f, var)?;
     let df = simplify_poly_expr(g, df)?;
-    let mut cur_env: OwnVec<f64, A> = OwnVec::with_capacity_in(env.len(), g.alloc());
+    let mut cur_env: OwnVec<f64, A> =
+        OwnVec::with_capacity_in(env.len().min(crate::INITIAL_CAPACITY), g.alloc());
     for &v in env {
         cur_env.push(v);
     }

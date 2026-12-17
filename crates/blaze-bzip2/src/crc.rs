@@ -16,19 +16,24 @@ const TABLE: [u32; 256] = table();
 
 const fn table() -> [u32; 256] {
     let mut table = [0u32; 256];
-    let (mut index, mut byte) = (0usize, 0u32);
-    while index < 256 {
-        let mut c = byte << 24;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 };
-            k += 1;
-        }
-        table[index] = c;
-        index += 1;
+    let mut slots: &mut [u32] = &mut table;
+    let mut byte = 0u32;
+    while let [slot, rest @ ..] = slots {
+        *slot = contribution(byte);
+        slots = rest;
         byte += 1;
     }
     table
+}
+
+const fn contribution(byte: u32) -> u32 {
+    let mut c = byte << 24;
+    let mut k = 0;
+    while k < 8 {
+        c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 };
+        k += 1;
+    }
+    c
 }
 
 /// A running CRC-32/BZIP2.
@@ -47,10 +52,11 @@ impl Crc32Msb {
     /// One byte added.
     #[inline]
     pub fn byte(&mut self, byte: u8) {
-        let top = (self.state >> 24) ^ u32::from(byte);
-        // `top` is below 256: a byte of the register xor a byte.
-        let index = usize::from(top.to_le_bytes()[0]);
-        self.state = (self.state << 8) ^ TABLE[index];
+        let [top, ..] = self.state.to_be_bytes();
+        let key = top ^ byte;
+        // All 256 contributions are cached, so the direct calculation folds away.
+        let change = TABLE.get(usize::from(key)).copied().unwrap_or_else(|| contribution(u32::from(key)));
+        self.state = (self.state << 8) ^ change;
     }
 
     /// `bytes` added, one at a time.

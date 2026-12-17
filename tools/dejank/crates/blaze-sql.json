@@ -71,6 +71,16 @@
         "crates/blaze-sql/src/query.rs",
         "crates/blaze-sql/src/render.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Check lexer span conversions and inference lookups. Cap initial parameter allocations during rendering.",
+      "files": [
+        "crates/blaze-sql/src/ast.rs",
+        "crates/blaze-sql/src/infer.rs",
+        "crates/blaze-sql/src/lex.rs",
+        "crates/blaze-sql/src/render.rs"
+      ]
     }
   ],
   "open": [],
@@ -85,6 +95,7 @@
     "Wave-3 H188 audit bounded recursion depth, pre-allocation, and O(N^2) scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. SQL takes UTF-8 str input, rejects non-finite literals, preserves unary minus for -0.0 and i64::MIN, and emits DDL in schema order.",
     "H260 static review only. Added dialect rendering coverage for 0/0, remainder by zero and i64::MIN / -1. PostgreSQL retains NULLIF for zero divisors. Transaction control stays outside the grammar. No builds or tests ran.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit of all six rules. SQL span overflow reports TextTooLong and parameter numbering still follows input order. No builds or tests ran."
   ]
 }

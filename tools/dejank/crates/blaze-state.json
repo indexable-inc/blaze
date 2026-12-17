@@ -77,6 +77,20 @@
       "files": [
         "crates/blaze-state/src/schema.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Check layout and migration ranges through rollback, remove the descriptor clone panic, preserve digest prefixes and exact float decoding without casts, and bound initial schema and diff reservations.",
+      "files": [
+        "crates/blaze-state/src/diff.rs",
+        "crates/blaze-state/src/layout.rs",
+        "crates/blaze-state/src/layout/raw_enum.rs",
+        "crates/blaze-state/src/lib.rs",
+        "crates/blaze-state/src/migrate.rs",
+        "crates/blaze-state/src/patch.rs",
+        "crates/blaze-state/src/root.rs",
+        "crates/blaze-state/src/schema.rs"
+      ]
     }
   ],
   "open": [],
@@ -91,6 +105,7 @@
     "Wave-3 H188 audit bounded schema/migration depth, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found no dependency signature mismatches. Canonical CBOR snapshots validate UTF-8, order keys deterministically, normalize NaNs and preserve infinities, signed zero and i64::MIN.",
     "H260 static review only. Added coverage for both mismatches leaving the current generation running. No builds or tests ran.",
-    "H288 static Stage-0 sweep found no remaining listed traps."
+    "H288 static Stage-0 sweep found no remaining listed traps.",
+    "H330 Static review covered all six rules. Public signatures and Stage-0 compatibility were reviewed without compilation."
   ]
 }

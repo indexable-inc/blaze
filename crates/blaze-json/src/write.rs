@@ -199,10 +199,12 @@ fn newline<B: Allocator>(out: &mut String<B>, style: Style, depth: usize) {
         out.push('\n');
         const SPACES: &str = "                                ";
         let mut remaining = depth.saturating_mul(usize::from(indent));
-        while remaining > 0 {
-            let chunk = remaining.min(SPACES.len());
-            out.push_str(&SPACES[..chunk]);
-            remaining -= chunk;
+        while remaining >= SPACES.len() {
+            out.push_str(SPACES);
+            remaining -= SPACES.len();
+        }
+        if let Some(tail) = SPACES.get(..remaining) {
+            out.push_str(tail);
         }
     }
 }
@@ -254,28 +256,32 @@ fn escape<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
 }
 
 fn escape_content<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
-    let bytes = text.as_bytes();
-    let mut run = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let short = match b {
-            b'"' if quote == Quote::Escaped => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0x08 => "\\b",
-            0x0C => "\\f",
-            0x00..=0x1F => "",
-            _ => continue,
+    for run in text.split_inclusive(|ch: char| {
+        ch <= '\u{1f}' || ch == '\\' || (ch == '"' && quote == Quote::Escaped)
+    }) {
+        let mut chars = run.chars();
+        let Some(ch) = chars.next_back() else { continue };
+        let b = u32::from(ch);
+        let short = match ch {
+            '"' if quote == Quote::Escaped => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            '\u{8}' => "\\b",
+            '\u{c}' => "\\f",
+            '\0'..='\u{1f}' => "",
+            _ => {
+                out.push_str(run);
+                continue;
+            }
         };
-        out.push_str(&text[run..i]);
+        out.push_str(chars.as_str());
         match short.is_empty() {
             true => blaze_own::format_into!(out, "\\u{b:04x}"),
             false => out.push_str(short),
         }
-        run = i + 1;
     }
-    out.push_str(&text[run..]);
 }
 
 /// A misuse of the [`Writer`], or what JSON cannot say: the event's index and what.
@@ -382,7 +388,7 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
             Event::StartList | Event::StartMap => {
                 self.before(false)?;
                 let map = matches!(event, Event::StartMap);
-                self.stack.push(map);
+                self.stack.push(map).ok_or_else(|| self.refuse(StreamWhat::Unbalanced))?;
                 self.out.push(if map { '{' } else { '[' });
                 self.due = Due::First;
             }

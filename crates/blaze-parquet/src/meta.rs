@@ -524,7 +524,7 @@ fn owned<A: Allocator>(text: &str, alloc: A) -> String<A> {
 fn read_unit(input: &mut In<'_>) -> Result<TimeUnit, ParquetError> {
     let mut unit = None;
     input.strukt(|input, id, ty| {
-        input.expect(ty, STRUCT, "a time unit's arm is not a struct")?;
+        input.require_type(ty, STRUCT, "a time unit's arm is not a struct")?;
         unit = Some(match id {
             1 => TimeUnit::Millis,
             2 => TimeUnit::Micros,
@@ -540,7 +540,7 @@ fn read_unit(input: &mut In<'_>) -> Result<TimeUnit, ParquetError> {
 fn read_logical(input: &mut In<'_>) -> Result<Option<Logical>, ParquetError> {
     let mut out = None;
     input.strukt(|input, id, ty| {
-        input.expect(ty, STRUCT, "a logical type's arm is not a struct")?;
+        input.require_type(ty, STRUCT, "a logical type's arm is not a struct")?;
         let logical = match id {
             5 => {
                 let (mut scale, mut precision) = (0, 0);
@@ -560,7 +560,7 @@ fn read_logical(input: &mut In<'_>) -> Result<Option<Logical>, ParquetError> {
                     match field {
                         1 => utc = input.bool_of(ty)?,
                         2 => {
-                            input.expect(ty, STRUCT, "a time's unit is not a struct")?;
+                            input.require_type(ty, STRUCT, "a time's unit is not a struct")?;
                             unit = read_unit(input)?;
                         }
                         _ => return Ok(false),
@@ -574,7 +574,7 @@ fn read_logical(input: &mut In<'_>) -> Result<Option<Logical>, ParquetError> {
                 input.strukt(|input, field, ty| {
                     match field {
                         1 => {
-                            input.expect(ty, BYTE, "an integer's width is not a byte")?;
+                            input.require_type(ty, BYTE, "an integer's width is not a byte")?;
                             bits = input.i8()?;
                         }
                         2 => signed = input.bool_of(ty)?,
@@ -610,12 +610,12 @@ fn read_logical(input: &mut In<'_>) -> Result<Option<Logical>, ParquetError> {
 
 /// Reads an optional i32 field of a known id: refused when of another type.
 fn i32_field(input: &mut In<'_>, ty: u8, what: &'static str) -> Result<i32, ParquetError> {
-    input.expect(ty, I32, what)?;
+    input.require_type(ty, I32, what)?;
     input.i32()
 }
 
 fn i64_field(input: &mut In<'_>, ty: u8, what: &'static str) -> Result<i64, ParquetError> {
-    input.expect(ty, I64, what)?;
+    input.require_type(ty, I64, what)?;
     input.i64()
 }
 
@@ -639,7 +639,7 @@ fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Res
             2 => it.type_length = Some(i32_field(input, ty, "a schema element's length is not an i32")?),
             3 => it.repetition = Some(i32_field(input, ty, "a schema element's repetition is not an i32")?),
             4 => {
-                input.expect(ty, BINARY, "a schema element's name is not a string")?;
+                input.require_type(ty, BINARY, "a schema element's name is not a string")?;
                 it.name = owned(input.string()?, alloc);
                 named = true;
             }
@@ -649,7 +649,7 @@ fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Res
             8 => it.precision = Some(i32_field(input, ty, "a schema element's precision is not an i32")?),
             9 => it.field_id = Some(i32_field(input, ty, "a schema element's field id is not an i32")?),
             10 => {
-                input.expect(ty, STRUCT, "a schema element's logical type is not a struct")?;
+                input.require_type(ty, STRUCT, "a schema element's logical type is not a struct")?;
                 it.logical = read_logical(input)?;
             }
             _ => return Ok(false),
@@ -666,7 +666,7 @@ fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Res
 }
 
 fn read_bytes<A: Allocator + Copy>(input: &mut In<'_>, ty: u8, alloc: A) -> Result<Vec<u8, A>, ParquetError> {
-    input.expect(ty, BINARY, "a statistic is not binary")?;
+    input.require_type(ty, BINARY, "a statistic is not binary")?;
     Ok(Vec::from_slice_in(input.binary()?, alloc))
 }
 
@@ -705,14 +705,14 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
         match id {
             1 => it.ty = i32_field(input, ty, "a column's type is not an i32")?,
             2 => {
-                input.expect(ty, LIST, "a column's encodings are not a list")?;
+                input.require_type(ty, LIST, "a column's encodings are not a list")?;
                 input.list(I32, "a column's encodings are not i32s", |input| {
                     it.encodings.push(input.i32()?);
                     Ok(())
                 })?;
             }
             3 => {
-                input.expect(ty, LIST, "a column's path is not a list")?;
+                input.require_type(ty, LIST, "a column's path is not a list")?;
                 input.list(BINARY, "a column's path is not strings", |input| {
                     it.path.push(owned(input.string()?, alloc));
                     Ok(())
@@ -729,7 +729,7 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
                     Some(i64_field(input, ty, "a column's dictionary page offset is not an i64")?);
             }
             12 => {
-                input.expect(ty, STRUCT, "a column's statistics are not a struct")?;
+                input.require_type(ty, STRUCT, "a column's statistics are not a struct")?;
                 it.statistics = Some(read_statistics(input, alloc)?);
             }
             _ => return Ok(false),
@@ -757,18 +757,18 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
     input.strukt(|input, id, ty| {
         match id {
             1 => {
-                input.expect(ty, LIST, "a row group's columns are not a list")?;
+                input.require_type(ty, LIST, "a row group's columns are not a list")?;
                 input.list(STRUCT, "a row group's columns are not structs", |input| {
                     let mut chunk = ColumnChunk { file_path: None, file_offset: -1, meta: None };
                     input.strukt(|input, id, ty| {
                         match id {
                             1 => {
-                                input.expect(ty, BINARY, "a column chunk's path is not a string")?;
+                                input.require_type(ty, BINARY, "a column chunk's path is not a string")?;
                                 chunk.file_path = Some(owned(input.string()?, alloc));
                             }
                             2 => chunk.file_offset = i64_field(input, ty, "a column chunk's offset is not an i64")?,
                             3 => {
-                                input.expect(ty, STRUCT, "a column chunk's metadata is not a struct")?;
+                                input.require_type(ty, STRUCT, "a column chunk's metadata is not a struct")?;
                                 chunk.meta = Some(read_column_meta(input, alloc)?);
                             }
                             _ => return Ok(false),
@@ -787,7 +787,7 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
             5 => it.file_offset = Some(i64_field(input, ty, "a row group's offset is not an i64")?),
             6 => it.total_compressed_size = Some(i64_field(input, ty, "a row group's size is not an i64")?),
             7 => {
-                input.expect(ty, I16, "a row group's ordinal is not an i16")?;
+                input.require_type(ty, I16, "a row group's ordinal is not an i16")?;
                 it.ordinal = Some(input.i16()?);
             }
             _ => return Ok(false),
@@ -819,7 +819,7 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
         match id {
             1 => it.version = i32_field(input, ty, "the footer's version is not an i32")?,
             2 => {
-                input.expect(ty, LIST, "the footer's schema is not a list")?;
+                input.require_type(ty, LIST, "the footer's schema is not a list")?;
                 input.list(STRUCT, "the footer's schema is not structs", |input| {
                     let element = read_schema_element(input, alloc)?;
                     it.schema.push(element);
@@ -828,7 +828,7 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
             }
             3 => it.num_rows = i64_field(input, ty, "the footer's rows are not an i64")?,
             4 => {
-                input.expect(ty, LIST, "the footer's row groups are not a list")?;
+                input.require_type(ty, LIST, "the footer's row groups are not a list")?;
                 input.list(STRUCT, "the footer's row groups are not structs", |input| {
                     let group = read_row_group(input, alloc)?;
                     it.row_groups.push(group);
@@ -836,17 +836,17 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
                 })?;
             }
             5 => {
-                input.expect(ty, LIST, "the footer's key-value metadata is not a list")?;
+                input.require_type(ty, LIST, "the footer's key-value metadata is not a list")?;
                 input.list(STRUCT, "the footer's key-value metadata is not structs", |input| {
                     let mut kv = KeyValue { key: String::new_in(alloc), value: None };
                     input.strukt(|input, id, ty| {
                         match id {
                             1 => {
-                                input.expect(ty, BINARY, "a key is not a string")?;
+                                input.require_type(ty, BINARY, "a key is not a string")?;
                                 kv.key = owned(input.string()?, alloc);
                             }
                             2 => {
-                                input.expect(ty, BINARY, "a value is not a string")?;
+                                input.require_type(ty, BINARY, "a value is not a string")?;
                                 kv.value = Some(owned(input.string()?, alloc));
                             }
                             _ => return Ok(false),
@@ -858,11 +858,11 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
                 })?;
             }
             6 => {
-                input.expect(ty, BINARY, "the footer's writer is not a string")?;
+                input.require_type(ty, BINARY, "the footer's writer is not a string")?;
                 it.created_by = Some(owned(input.string()?, alloc));
             }
             7 => {
-                input.expect(ty, LIST, "the footer's column orders are not a list")?;
+                input.require_type(ty, LIST, "the footer's column orders are not a list")?;
                 input.list(STRUCT, "the footer's column orders are not structs", |input| {
                     input.skip(STRUCT)?;
                     it.column_orders += 1;
@@ -884,27 +884,30 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
 }
 
 /// IEEE CRC-32 over the stored page body, including any uncompressed V2 levels.
-fn page_crc32(body: &[u8]) -> u32 {
+fn page_crc32(body: &[u8]) -> Option<u32> {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
-        let mut i = 0usize;
-        while i < table.len() {
-            let mut crc = u32::from_le_bytes([i.to_le_bytes()[0], 0, 0, 0]);
+        let mut i = 0u32;
+        let mut rest: &mut [u32] = &mut table;
+        while let Some((slot, next)) = rest.split_first_mut() {
+            let mut crc = i;
             let mut bit = 0;
             while bit < 8 {
                 crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
                 bit += 1;
             }
-            table[i] = crc;
+            *slot = crc;
+            rest = next;
             i += 1;
         }
         table
     };
     let mut crc = u32::MAX;
     for &byte in body {
-        crc = (crc >> 8) ^ TABLE[usize::from(crc.to_le_bytes()[0] ^ byte)];
+        let [low, ..] = crc.to_le_bytes();
+        crc = (crc >> 8) ^ *TABLE.get(usize::from(low ^ byte))?;
     }
-    !crc
+    Some(!crc)
 }
 
 /// A page header, its encoded length and V2 row and null counts, if present.
@@ -934,7 +937,7 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
                 checksum = Some(u32::from_ne_bytes(signed.to_ne_bytes()));
             }
             5 | 8 => {
-                input.expect(ty, STRUCT, "a data page header is not a struct")?;
+                input.require_type(ty, STRUCT, "a data page header is not a struct")?;
                 let v2 = id == 8;
                 if kind.is_some() {
                     return Err(ParquetError::Thrift { what: "multiple page subheaders", at: input.read() });
@@ -989,7 +992,7 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
                 it.data = Some(data);
             }
             7 => {
-                input.expect(ty, STRUCT, "a dictionary page header is not a struct")?;
+                input.require_type(ty, STRUCT, "a dictionary page header is not a struct")?;
                 if kind.is_some() {
                     return Err(ParquetError::Thrift { what: "multiple page subheaders", at: input.read() });
                 }
@@ -1024,7 +1027,7 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
         let size = u32::from_ne_bytes(it.compressed_page_size.to_ne_bytes()).widen_to::<usize>();
         let stored = bytes.get(input.read()..).and_then(|tail| tail.get(..size))
             .ok_or(ParquetError::Truncated { what: "a checksummed page", at: input.read() })?;
-        if page_crc32(stored) != expected {
+        if page_crc32(stored) != Some(expected) {
             return Err(ParquetError::Corrupt { column: crate::column_name(column), what: "page CRC32 mismatch" });
         }
     }

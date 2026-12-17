@@ -64,6 +64,15 @@
         "crates/blaze-pg/src/scram.rs",
         "crates/blaze-pg/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Check statement slot access, remove scratch buffer indexing and tag casts, and bound initial metadata reservations.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/error.rs"
+      ]
     }
   ],
   "open": [],
@@ -78,6 +87,7 @@
     "Wave-3 H188 audit hardened wire pre-allocation, bounded event buffering, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static review found matching workspace signatures, bit-preserving binary float and i64 codecs, and ordered parameter and column traversal.",
     "H260 static review only. The caller retains control of explicit rollback after a transaction error. No builds or tests ran.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit of all six rules. PostgreSQL encoding preserves binary widths and column order. No builds or tests ran."
   ]
 }

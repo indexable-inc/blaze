@@ -37,6 +37,23 @@
         "crates/blaze-deflate/src/deflate.rs",
         "crates/blaze-deflate/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check buffer and table access across DEFLATE, gzip and zlib.",
+      "mechanism": "Use bounded slices and checked table lookups and make integer width conversions explicit.",
+      "files": [
+        "crates/blaze-deflate/src/checksum.rs",
+        "crates/blaze-deflate/src/deflate.rs",
+        "crates/blaze-deflate/src/fast.rs",
+        "crates/blaze-deflate/src/gzip.rs",
+        "crates/blaze-deflate/src/inflate.rs",
+        "crates/blaze-deflate/src/lib.rs",
+        "crates/blaze-deflate/src/simd.rs",
+        "crates/blaze-deflate/src/tables.rs",
+        "crates/blaze-deflate/src/zlib.rs"
+      ]
     }
   ],
   "open": [],
@@ -52,6 +69,7 @@
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
     "Wave 4 H234 static audit. Checked input boundaries and Adler-32 tail processing are preserved. Workspace signatures match.",
     "H260 static review found no further defects in gzip CRC32 and modulo ISIZE, zlib Adler32, whole-stream and prefix boundaries, stored LEN/NLEN and alignment, dynamic trees or truncation checks. No builds or tests run.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit covered slice bounds, table access and integer conversions."
   ]
 }

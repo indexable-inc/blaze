@@ -79,9 +79,9 @@ impl RawEnumLayout {
             8 | 16 => (i64::MIN, i64::MAX, i64::MAX),
             _ => return Err(crate::StateError::invalid_phase("invalid raw enum tag width").into()),
         };
-        if specs.is_empty() {
+        let Some(first) = specs.first() else {
             return Err(crate::StateError::invalid_phase("raw enum has no variants").into());
-        }
+        };
         let Some(disc_end) = discriminant_offset.checked_add(discriminant_size) else {
             return Err(HotReloadRefused::LayoutSizeOverflow {
                 type_name: TextHead::of(name),
@@ -102,25 +102,27 @@ impl RawEnumLayout {
         } else {
             max_unsigned
         };
-        // Validate uniqueness on scratch indices, retaining declaration order in the hash.
-        let mut indices = [0usize; MAX_LAYOUT_VARIANTS];
-        let order = &mut indices[..specs.len()];
-        for (i, slot) in order.iter_mut().enumerate() {
-            *slot = i;
+        // Sort scratch references, retaining declaration order in the hash.
+        let mut scratch = [first; MAX_LAYOUT_VARIANTS];
+        let order = scratch.get_mut(..specs.len()).ok_or_else(|| {
+            HotReloadRefused::bound_exceeded("enum variants", MAX_LAYOUT_VARIANTS)
+        })?;
+        for (slot, spec) in order.iter_mut().zip(specs) {
+            *slot = spec;
         }
-        order.sort_unstable_by_key(|&i| specs[i].name);
-        for pair in order.windows(2) {
-            let variant = specs[pair[0]].name;
-            if variant == specs[pair[1]].name {
+        order.sort_unstable_by_key(|v| v.name);
+        for (left, right) in order.iter().zip(order.iter().skip(1)) {
+            let variant = left.name;
+            if variant == right.name {
                 return Err(HotReloadRefused::DuplicateFieldName {
                     type_name: TextHead::of(name),
                     field_name: TextHead::of(variant),
                 });
             }
         }
-        order.sort_unstable_by_key(|&i| specs[i].discriminant);
-        for pair in order.windows(2) {
-            if specs[pair[0]].discriminant == specs[pair[1]].discriminant {
+        order.sort_unstable_by_key(|v| v.discriminant);
+        for (left, right) in order.iter().zip(order.iter().skip(1)) {
+            if left.discriminant == right.discriminant {
                 return Err(crate::StateError::invalid_phase("duplicate raw enum tag").into());
             }
         }
@@ -136,8 +138,7 @@ impl RawEnumLayout {
                     struct_size: size,
                 });
             }
-            validate_layout_fields(v.name, size, align, v.fields.len(), |i| {
-                let f = &v.fields[i];
+            validate_layout_fields(v.name, size, align, v.fields, |f| {
                 (f.name, f.offset, f.size, f.align)
             })?;
             for field in v.fields {

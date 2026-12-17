@@ -248,10 +248,10 @@ macro_rules! impls {
     )*) => {
         $(
             impl Int for $s {}
-            $( widen! { $s => $w } )*
+            $( widen! { $s $sign => $w } )*
             $(
                 #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
-                widen! { $s => $p }
+                widen! { $s $sign => $p }
             )*
             $( narrow! { $s $sign => $n } )*
             $( truncate! { $s => $t } )*
@@ -259,13 +259,29 @@ macro_rules! impls {
     };
 }
 
+// Copy the low bytes in significance order, extending with the source sign
+// byte when needed. Both lengths are constants fixed by integer types.
+#[inline(always)]
+const fn resize_le<const N: usize>(mut src: &[u8], extension: u8) -> [u8; N] {
+    let mut bytes = [extension; N];
+    let mut dst: &mut [u8] = &mut bytes;
+    while let (Some((byte, rest)), Some((slot, tail))) = (src.split_first(), dst.split_first_mut()) {
+        *slot = *byte;
+        src = rest;
+        dst = tail;
+    }
+    bytes
+}
+
 macro_rules! widen {
-    ($s:ident => $t:ident) => {
+    (@extension unsigned, $x:ident) => { 0 };
+    (@extension signed, $x:ident) => { if $x < 0 { u8::MAX } else { 0 } };
+    ($s:ident $sign:ident => $t:ident) => {
         impl Cast<$s, $t> {
             /// The same value: every value of the source fits.
             #[inline(always)]
             pub const fn widen(x: $s) -> $t {
-                x as $t
+                <$t>::from_le_bytes(resize_le(&x.to_le_bytes(), widen!(@extension $sign, x)))
             }
         }
 
@@ -285,7 +301,11 @@ macro_rules! narrow {
     // Every nonnegative signed integer fits in u128.
     (@signed_fits $wide:ident => u128) => { $wide >= 0 };
     (@signed_fits $wide:ident => $t:ident) => {
-        if $wide < 0 { $wide >= <$t>::MIN as i128 } else { $wide as u128 <= <$t>::MAX as u128 }
+        {
+            let min = <$t>::MIN;
+            let max = <$t>::MAX;
+            $wide >= narrow!(@wide $t => i128, min) && $wide <= narrow!(@wide $t => i128, max)
+        }
     };
     ($s:ident unsigned => $t:ident) => {
         impl Cast<$s, $t> {
@@ -293,7 +313,12 @@ macro_rules! narrow {
             #[inline(always)]
             const fn try_cast(x: $s) -> Result<$t, u128> {
                 let wide = narrow!(@wide $s => u128, x);
-                if wide <= <$t>::MAX as u128 { Ok(x as $t) } else { Err(wide) }
+                let max = u128::from_le_bytes(resize_le(&<$t>::MAX.to_le_bytes(), 0));
+                if wide <= max {
+                    Ok(<$t>::from_le_bytes(resize_le(&wide.to_le_bytes(), 0)))
+                } else {
+                    Err(wide)
+                }
             }
 
             /// The same value, or a [`Narrowed`] naming it.
@@ -323,7 +348,11 @@ macro_rules! narrow {
             const fn try_cast(x: $s) -> Result<$t, i128> {
                 let wide = narrow!(@wide $s => i128, x);
                 let fits = narrow!(@signed_fits wide => $t);
-                if fits { Ok(x as $t) } else { Err(wide) }
+                if fits {
+                    Ok(<$t>::from_le_bytes(resize_le(&wide.to_le_bytes(), 0)))
+                } else {
+                    Err(wide)
+                }
             }
 
             /// The same value, or a [`Narrowed`] naming it.
@@ -389,7 +418,7 @@ macro_rules! truncate {
             /// The low bits of the source, on purpose.
             #[inline(always)]
             pub const fn truncate(x: $s) -> $t {
-                x as $t
+                <$t>::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
             }
         }
 

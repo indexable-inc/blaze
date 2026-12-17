@@ -33,6 +33,17 @@ pub(crate) struct MapBuilder<A: Allocator> {
     keys: BTreeMap<String<A>, usize, A>,
 }
 
+pub(crate) enum MapBuildError {
+    Alloc(AllocFailure),
+    InvalidIndex { index: usize, len: usize },
+}
+
+impl From<AllocFailure> for MapBuildError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
+}
+
 impl<A: Allocator + Clone> MapBuilder<A> {
     pub(crate) fn new(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
         Ok(Self {
@@ -49,14 +60,16 @@ impl<A: Allocator + Clone> MapBuilder<A> {
         }
     }
 
-    /// Callers discard the entire builder after an allocation failure.
-    pub(crate) fn try_insert(&mut self, key: String<A>, value: Value<A>) -> Result<(), AllocFailure> {
+    /// Callers discard the entire builder after a failure.
+    pub(crate) fn try_insert(&mut self, key: String<A>, value: Value<A>) -> Result<(), MapBuildError> {
         if self.map.len() < INITIAL_ITEMS {
             drop(self.map.try_insert(key, value)?);
             return Ok(());
         }
         if let Some(index) = self.position(key.as_str()) {
-            self.map.entries[index].1 = value;
+            let len = self.map.len();
+            let entry = self.map.entries.get_mut(index).ok_or(MapBuildError::InvalidIndex { index, len })?;
+            entry.1 = value;
             return Ok(());
         }
         let alloc = self.map.allocator().clone();
@@ -68,13 +81,16 @@ impl<A: Allocator + Clone> MapBuilder<A> {
             self.map.order.clear();
         }
         let _ = self.keys.try_insert(key, self.map.len()).map_err(|r| r.why)?;
-        self.map.entries.try_push((String::new_in(alloc), value)).map_err(|r| r.why)
+        self.map.entries.try_push((String::new_in(alloc), value)).map_err(|r| r.why)?;
+        Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<Map<A>, AllocFailure> {
+    pub(crate) fn finish(mut self) -> Result<Map<A>, MapBuildError> {
         self.map.order.try_reserve(self.keys.len())?;
+        let len = self.map.len();
         for (key, index) in self.keys {
-            self.map.entries[index].0 = key;
+            let entry = self.map.entries.get_mut(index).ok_or(MapBuildError::InvalidIndex { index, len })?;
+            entry.0 = key;
             self.map.order.push(index);
         }
         Ok(self.map)
@@ -133,9 +149,16 @@ impl<A: Allocator> Map<A> {
         self.entries.is_empty()
     }
 
-    /// `Ok(slot in order)` for a present key, `Err(slot to insert at)` for a missing one.
-    fn find(&self, key: &str) -> Result<usize, usize> {
-        self.order.binary_search_by(|&i| self.entries[i].0.as_str().cmp(key))
+    /// A hit carries both the sorted slot and the insertion index.
+    fn find(&self, key: &str) -> Result<(usize, usize), usize> {
+        self.find_by(|k| k.cmp(key))
+    }
+
+    fn find_by(&self, mut cmp: impl FnMut(&str) -> core::cmp::Ordering) -> Result<(usize, usize), usize> {
+        let slot = self.order.binary_search_by(|&i| {
+            self.entry_at(i).map_or(core::cmp::Ordering::Less, |(key, _)| cmp(key))
+        })?;
+        self.order.get(slot).map(|&index| (slot, index)).ok_or(slot)
     }
 
     pub fn get(&self, key: &str) -> Option<&Value<A>> {
@@ -148,9 +171,9 @@ impl<A: Allocator> Map<A> {
     }
 
     #[cfg(not(blaze_stage0_rustc))]
-    pub(crate) fn get_mut_by(&mut self, mut cmp: impl FnMut(&str) -> core::cmp::Ordering) -> Option<&mut Value<A>> {
-        let slot = self.order.binary_search_by(|&i| cmp(self.entries[i].0.as_str())).ok()?;
-        self.entries.get_mut(self.order[slot]).map(|(_, value)| value)
+    pub(crate) fn get_mut_by(&mut self, cmp: impl FnMut(&str) -> core::cmp::Ordering) -> Option<&mut Value<A>> {
+        let (_, index) = self.find_by(cmp).ok()?;
+        self.entries.get_mut(index).map(|(_, value)| value)
     }
 
     #[cfg(not(blaze_stage0_rustc))]
@@ -164,7 +187,7 @@ impl<A: Allocator> Map<A> {
 
     /// The insertion index of `key`'s entry.
     pub fn position(&self, key: &str) -> Option<usize> {
-        self.order.get(self.find(key).ok()?).copied()
+        self.find(key).ok().map(|(_, index)| index)
     }
 
     /// `key` set to `value`: a new key goes last in insertion order; a present one keeps its
@@ -180,7 +203,7 @@ impl<A: Allocator> Map<A> {
         value: Value<A>,
     ) -> Result<Option<Value<A>>, AllocFailure> {
         match self.find(key.as_str()) {
-            Ok(slot) => Ok(Some(mem::replace(&mut self.entries[self.order[slot]].1, value))),
+            Ok((_, index)) => Ok(self.entries.get_mut(index).map(|(_, old)| mem::replace(old, value))),
             Err(slot) => {
                 self.entries.try_reserve(1)?;
                 self.order.try_reserve(1)?;
@@ -211,7 +234,7 @@ impl<A: Allocator> Map<A> {
             self.order.push(index);
         }
         let entries = &self.entries;
-        self.order.sort_unstable_by_key(|&i| entries[i].0.as_str());
+        self.order.sort_unstable_by_key(|&i| entries.get(i).map(|(key, _)| key.as_str()));
     }
 
     /// [`Map::insert`] with a control's plant: [`DataPlant::DuplicateOnHit`] adds a present key
@@ -223,11 +246,10 @@ impl<A: Allocator> Map<A> {
         plant: impl Planted<DataPlant>,
     ) -> Option<Value<A>> {
         match self.find(key.as_str()) {
-            Ok(slot) if !plant.has(DataPlant::DuplicateOnHit) => {
-                let index = self.order[slot];
-                Some(mem::replace(&mut self.entries[index].1, value))
+            Ok((_, index)) if !plant.has(DataPlant::DuplicateOnHit) => {
+                Some(mem::replace(&mut self.entries.get_mut(index)?.1, value))
             }
-            Ok(slot) | Err(slot) => {
+            Ok((slot, _)) | Err(slot) => {
                 self.insert_at(slot, key, value);
                 None
             }
@@ -237,7 +259,7 @@ impl<A: Allocator> Map<A> {
     /// `key` set to `value` only if it is not there: the readers' duplicate check.
     pub fn insert_new(&mut self, key: String<A>, value: Value<A>) -> Result<(), Taken<A>> {
         match self.find(key.as_str()) {
-            Ok(slot) => Err(Taken { key, value, first: self.order[slot] }),
+            Ok((_, first)) => Err(Taken { key, value, first }),
             Err(slot) => {
                 self.insert_at(slot, key, value);
                 Ok(())
@@ -247,7 +269,7 @@ impl<A: Allocator> Map<A> {
 
     /// The entry under `key` taken out; later entries move up one place in insertion order.
     pub fn remove(&mut self, key: &str) -> Option<Value<A>> {
-        let slot = self.find(key).ok()?;
+        let (slot, _) = self.find(key).ok()?;
         let index = self.order.remove_shift(slot);
         for i in self.order.iter_mut() {
             if *i > index {
@@ -269,10 +291,7 @@ impl<A: Allocator> Map<A> {
 
     /// Entries sorted by key bytes (code-point order).
     pub fn sorted(&self) -> impl ExactSizeIterator<Item = (&str, &Value<A>)> + '_ {
-        self.order.iter().map(|&i| {
-            let (k, v) = &self.entries[i];
-            (k.as_str(), v)
-        })
+        Sorted { map: self, indices: self.order.iter() }
     }
 
     /// The entry at `index` in insertion order.
@@ -321,6 +340,26 @@ impl<A: Allocator> Map<A> {
         }
     }
 }
+
+/// The private order column contains one valid index per entry.
+struct Sorted<'a, A: Allocator> {
+    map: &'a Map<A>,
+    indices: core::slice::Iter<'a, usize>,
+}
+
+impl<'a, A: Allocator> Iterator for Sorted<'a, A> {
+    type Item = (&'a str, &'a Value<A>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.map.entry_at(*self.indices.next()?)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+}
+
+impl<A: Allocator> ExactSizeIterator for Sorted<'_, A> {}
 
 /// A prefix in insertion order. Only a complete copy can use the source's sorted index.
 pub(crate) struct MapCopy<'v, A: Allocator, B: Allocator> {

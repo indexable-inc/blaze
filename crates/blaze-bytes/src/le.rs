@@ -13,12 +13,14 @@ macro_rules! at {
         #[doc = concat!("The little-endian `", stringify!($int), "` at `at`, or `None` when fewer than ", stringify!($len), " bytes start there.")]
         #[inline]
         pub const fn $get(bytes: &[u8], at: usize) -> Option<$int> {
+            // Keep the public const API on Stage-0 without split_at_checked or first_chunk.
             if at > bytes.len() || bytes.len() - at < $len {
                 return None;
             }
             let mut word = [0; $len];
             let mut i = 0;
             while i < $len {
+                // i < $len <= bytes.len() - at bounds both indices and the addition.
                 word[i] = bytes[at + i];
                 i += 1;
             }
@@ -29,10 +31,14 @@ macro_rules! at {
         #[inline]
         #[track_caller]
         pub fn $int(bytes: &[u8], at: usize) -> $int {
-            match $get(bytes, at) {
-                Some(it) => it,
-                None => panic!(concat!("a ", stringify!($len), "-byte read at {} of {} bytes"), at, bytes.len()),
-            }
+            let word = $get(bytes, at);
+            assert!(
+                word.is_some(),
+                concat!("a ", stringify!($len), "-byte read at {} of {} bytes"),
+                at,
+                bytes.len(),
+            );
+            word.unwrap_or_default()
         }
     )*};
 }

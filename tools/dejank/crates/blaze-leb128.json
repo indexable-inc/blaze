@@ -33,6 +33,15 @@
         "crates/blaze-leb128/src/lib.rs",
         "crates/blaze-leb128/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Remove narrowing casts and unchecked LEB128 indexing.",
+      "mechanism": "Use lossless widening, byte patterns, explicit sign extension and checked slices.",
+      "files": [
+        "crates/blaze-leb128/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -47,6 +56,7 @@
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
     "H234 static review confirmed workspace signatures, i64::MIN encoding and decoding, padded forms and terminal-byte overflow handling.",
     "H260 static review confirmed shortest-form readers reject redundant groups before advancing the cursor. Ordinary readers intentionally accept bounded padding for relocations.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. Signed payloads retain their bit patterns. Const casts widen 32-bit inputs or convert byte counts of at most ten to usize."
   ]
 }

@@ -76,13 +76,17 @@ use libsqlite3_sys as ffi;
 mod heap {
     use std::alloc::Global;
 
-    /// An empty list with room for `capacity` items.
+    /// Limit speculative allocation even when SQLite or the caller supplies a large count.
+    const INITIAL_ITEMS: usize = 256;
+    const INITIAL_TEXT_BYTES: usize = 4096;
+
+    /// An empty list that grows with the items copied into it.
     #[expect(
         blaze::hot_alloc,
         reason = "the driver's one list constructor: its callers hand it no allocator, and what it holds lives until the caller drops it"
     )]
     pub(crate) fn list<T>(capacity: usize) -> Vec<T, Global> {
-        Vec::with_capacity_in(capacity, Global)
+        Vec::with_capacity_in(capacity.min(INITIAL_ITEMS), Global)
     }
 
     /// `value` behind a pointer, for an error that holds an error.
@@ -100,7 +104,7 @@ mod heap {
         reason = "the driver's one text constructor: its callers hand it no allocator, and what it holds lives until the caller drops it"
     )]
     pub(crate) fn copy_text(text: &str) -> String {
-        let mut copy = String::with_capacity(text.len());
+        let mut copy = String::with_capacity(text.len().min(INITIAL_TEXT_BYTES));
         copy.push_str(text);
         copy
     }
@@ -469,9 +473,6 @@ pub struct Statement<'c> {
     state: State,
 }
 
-/// Shapes can exceed their source descriptors in size. Grow with the copies.
-const INITIAL_SHAPES: usize = 256;
-
 /// A parameter or a result column: its name and what it admits.
 struct Shape {
     name: Text,
@@ -565,17 +566,14 @@ const TEMP_STORE_MEMORY_CODE: i64 = 2;
 const CHUNK_SIZE_BYTES: c_int = 1 << 20;
 const CHUNK_SIZE_LABEL: &str = "SQLITE_FCNTL_CHUNK_SIZE = 1048576";
 
-const fn sqlite_cstr(bytes: &'static [u8]) -> &'static CStr {
-    match CStr::from_bytes_with_nul(bytes) {
-        Ok(text) => text,
-        Err(_) => panic!("invalid SQLite C string literal"),
-    }
-}
-
 /// The `main` schema name as a C string for `sqlite3_file_control` and `sqlite3_db_filename`.
-const MAIN_SCHEMA_C: &CStr = sqlite_cstr(b"main\0");
-const MEMORY_PATH_C: &CStr = sqlite_cstr(b":memory:\0");
-const UNKNOWN_RESULT_CODE_C: &CStr = sqlite_cstr(b"unknown result code\0");
+// SAFETY: the literal has exactly one NUL, at the end.
+const MAIN_SCHEMA_C: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b"main\0") };
+// SAFETY: the literal has exactly one NUL, at the end.
+const MEMORY_PATH_C: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b":memory:\0") };
+// SAFETY: the literal has exactly one NUL, at the end.
+const UNKNOWN_RESULT_CODE_C: &CStr =
+    unsafe { CStr::from_bytes_with_nul_unchecked(b"unknown result code\0") };
 /// Display name for an in-memory database.
 const MEMORY_PATH: &str = ":memory:";
 
@@ -665,7 +663,7 @@ impl Connection {
         };
         let flags = mode_flags | ffi::SQLITE_OPEN_NOMUTEX | ffi::SQLITE_OPEN_EXRESCODE;
         // SAFETY: `name` is a `CStr`, NUL-terminated (the `# Invariants` of [`CStr`]); upheld by
-        // `CString::new` in `nul_terminated` and by the const validation of `MEMORY_PATH_C`.
+        // `CString::new` in `nul_terminated` and by the literal in `MEMORY_PATH_C`.
         // It outlives the call, `db` is a valid place for the handle, and a null VFS name is
         // SQLite's default VFS.
         let code = unsafe { ffi::sqlite3_open_v2(name.as_ptr(), &mut db, flags, ptr::null()) };
@@ -1058,7 +1056,7 @@ impl Connection {
             |difference| Error::Prepare(PrepareError { statement: raw.text.copy(), difference });
 
         let description = checked.description();
-        let mut params = heap::list(description.params.len().min(INITIAL_SHAPES));
+        let mut params = heap::list(description.params.len());
         for param in description.params.iter() {
             params.push(Shape {
                 name: Text::of(param.name),
@@ -1069,7 +1067,7 @@ impl Connection {
             Returns::Rows(rows) => rows,
             Returns::Count => &[],
         };
-        let mut columns = heap::list(rows.len().min(INITIAL_SHAPES));
+        let mut columns = heap::list(rows.len());
         for column in rows.iter() {
             columns.push(Shape {
                 name: Text::of(column.name),

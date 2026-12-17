@@ -118,12 +118,13 @@ pub(crate) fn with_long_components(text: &str, compare: impl FnOnce(&[Long]) -> 
     for word in text.split('.') {
         let end = start + word.len();
         if word.len() > start {
-            entries[count] = Long { start, end, digits: significant(word).map(str::len) };
+            let Some(entry) = entries.get_mut(count) else { return false };
+            *entry = Long { start, end, digits: significant(word).map(str::len) };
             count += 1;
         }
         start = end + 1;
     }
-    compare(&entries[..count])
+    entries.get(..count).is_some_and(compare)
 }
 
 /// Numeric identifiers sort by value then spelling length, before alphanumeric ones.
@@ -145,16 +146,17 @@ fn cmp_dotted(a: &str, b: &str, plant: impl Planted<SemverPlant>, mut long: &[Lo
     let as_text = plant.has(SemverPlant::NumbersAsText);
     let mut start = 0;
     for y in b.split('.') {
-        if start >= a.len() {
+        let Some(tail) = a.get(start..).filter(|s| !s.is_empty()) else {
             return Ordering::Less;
-        }
+        };
         let (x, digits) = match long.split_first() {
             Some((entry, rest)) if entry.start == start => {
                 long = rest;
-                (&a[start..entry.end], entry.digits.map(|len| &a[entry.end - len..entry.end]))
+                let Some(word) = a.get(start..entry.end) else { return Ordering::Less };
+                let digits = entry.digits.and_then(|len| word.get(word.len().checked_sub(len)?..));
+                (word, digits)
             }
             Some(_) | None => {
-                let tail = &a[start..];
                 let word = tail.split_once('.').map_or(tail, |(word, _)| word);
                 (word, significant(word))
             }

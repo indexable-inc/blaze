@@ -287,7 +287,7 @@ impl<'a> Parts<'a> {
         let invalid = IpcError::Corrupt { field: Some(field), what: "text that is not UTF-8" };
         // A null slot may span arbitrary bytes. Discard them before constructing UTF-8.
         let compact = valid.filter(|bits| {
-            offsets.windows(2).zip(bits.iter()).any(|(pair, &live)| !live && pair[0] != pair[1])
+            offsets.windows(2).zip(bits.iter()).any(|(pair, &live)| !live && pair.first() != pair.last())
         });
         if let Some(bits) = compact {
             let mut out = String::new_in(alloc.clone());
@@ -678,14 +678,14 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
     }
     // Validate in physical order without changing footer order for decoding.
     // Stable passes from low to high bytes take at most one pass per offset byte.
-    if ranges.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+    if ranges.windows(2).any(|pair| matches!(pair, [a, b] if a.0 > b.0)) {
         let mut scratch = ranges.clone();
         let mut upper = start;
         for byte in 0..core::mem::size_of::<usize>() {
-            let digit = |offset: usize| usize::from(offset.to_le_bytes()[byte]);
+            let digit = |offset: usize| offset.to_le_bytes().get(byte).copied().map(usize::from).ok_or(bad);
             let mut next = [0usize; 256];
             for &(offset, _) in ranges.iter() {
-                next[digit(offset)] += 1;
+                *next.get_mut(digit(offset)?).ok_or(bad)? += 1;
             }
             let mut base = 0;
             for count in &mut next {
@@ -694,8 +694,8 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
                 base += len;
             }
             for &range in ranges.iter() {
-                let index = &mut next[digit(range.0)];
-                scratch[*index] = range;
+                let index = next.get_mut(digit(range.0)?).ok_or(bad)?;
+                *scratch.get_mut(*index).ok_or(bad)? = range;
                 *index += 1;
             }
             core::mem::swap(&mut ranges, &mut scratch);

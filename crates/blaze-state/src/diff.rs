@@ -1219,7 +1219,7 @@ fn diff_field_list<'a, A: Allocator + Copy>(
         return Ok(());
     }
 
-    let mut v1_matched: OwnVec<bool, A> = OwnVec::try_with_capacity_in(v1_fields.len(), alloc)?;
+    let mut v1_matched: OwnVec<bool, A> = OwnVec::try_with_capacity_in(v1_fields.len().min(256), alloc)?;
     for _ in 0..v1_fields.len() {
         v1_matched.try_push(false).map_err(|r| StateError::Alloc(r.why))?;
     }
@@ -1356,13 +1356,13 @@ fn diff_field_list<'a, A: Allocator + Copy>(
     }
 
     if !added_required.is_empty() && !unmatched_removed.is_empty() {
-        let mut removed_names = OwnVec::try_with_capacity_in(unmatched_removed.len(), alloc)?;
+        let mut removed_names = OwnVec::try_with_capacity_in(unmatched_removed.len().min(256), alloc)?;
         for f1 in unmatched_removed.as_slice() {
             removed_names
                 .try_push(OwnString::try_from_str_in(f1.name.as_str(), alloc)?)
                 .map_err(|r| StateError::Alloc(r.why))?;
         }
-        let mut added_names = OwnVec::try_with_capacity_in(added_required.len(), alloc)?;
+        let mut added_names = OwnVec::try_with_capacity_in(added_required.len().min(256), alloc)?;
         for f2 in added_required.as_slice() {
             added_names
                 .try_push(OwnString::try_from_str_in(f2.name.as_str(), alloc)?)

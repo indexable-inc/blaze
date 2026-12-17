@@ -14,6 +14,15 @@
         "crates/blaze-int/src/tests.rs",
         "crates/blaze-int/src/time.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P2",
+      "summary": "Remove integer as casts while preserving const conversions.",
+      "mechanism": "Resize little-endian byte arrays with explicit sign extension, target range checks and intentional low-byte truncation.",
+      "files": [
+        "crates/blaze-int/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +42,7 @@
       "lane": "H260",
       "summary": "Static review found no listed Stage-0 incompatibilities or defects in signed minimum handling, narrowing, saturation, masked indices or time arithmetic. No source changes or test runs."
     },
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 Static review covered widening, narrowing, saturation and truncation. Two panic sites are required by narrow_or_stop_names_the_value_and_both_types. Int::narrow_or_stop calls Narrowed::stop for a formatted String naming the value and both types. The const fn Cast::narrow_or_stop uses a literal &str naming both types because it cannot format the value."
   ]
 }

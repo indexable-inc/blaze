@@ -24,7 +24,7 @@ use core::fmt;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, Erased, Provide, String, Vec};
 
-use crate::{Map, Value, map::MapBuilder};
+use crate::{Map, Value, map::{INITIAL_ITEMS, MapBuildError, MapBuilder}};
 
 const REMOVE_ESCAPED_STACK_CAP: usize = 4096;
 
@@ -88,6 +88,15 @@ impl From<AllocFailure> for PointerError {
     #[inline]
     fn from(err: AllocFailure) -> Self {
         Self::Alloc(err)
+    }
+}
+
+impl From<MapBuildError> for PointerError {
+    fn from(error: MapBuildError) -> Self {
+        match error {
+            MapBuildError::Alloc(error) => Self::Alloc(error),
+            MapBuildError::InvalidIndex { index, len } => Self::IndexOutOfBounds { index, len },
+        }
     }
 }
 
@@ -575,7 +584,7 @@ fn unescape_token_to_string<A: Allocator + Copy>(
     if !raw_token.contains('~') {
         return Ok(String::try_from_str_in(raw_token, alloc)?);
     }
-    let mut bytes = Vec::try_with_capacity_in(raw_token.len(), alloc)?;
+    let mut bytes = Vec::try_with_capacity_in(raw_token.len().min(INITIAL_ITEMS), alloc)?;
     let mut iter = UnescapedBytes::new(raw_token, plant_wrong_order);
     while let Some(b) = iter.next_byte() {
         bytes
@@ -608,7 +617,7 @@ fn merge_frame<A: Allocator + Copy>(
 ) -> Result<MergeFrame<A>, PointerError> {
     let mut target_map = MapBuilder::new(target.len(), alloc)?;
     // Keep the patch keys in place for lookup until the partition is complete.
-    let mut pending = Vec::try_with_capacity_in(patch.len(), alloc)?;
+    let mut pending = Vec::try_with_capacity_in(patch.len().min(INITIAL_ITEMS), alloc)?;
     for (_, value) in patch.values_mut() {
         let patch_val = core::mem::replace(value, Value::Null);
         pending.try_push((String::new_in(alloc), patch_val, Value::Null))

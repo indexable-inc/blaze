@@ -296,8 +296,11 @@ pub fn write_into<'a, A: Allocator>(
                         // Charge comparisons to present keys. Looking up every absent
                         // header in every row can rescan long common prefixes.
                         for (key, value) in map.iter() {
-                            let index = cols.positions[key];
-                            cols.cells[index].1 = Some(value);
+                            if let Some(&index) = cols.positions.get(key) {
+                                if let Some((_, cell)) = cols.cells.get_mut(index) {
+                                    *cell = Some(value);
+                                }
+                            }
                         }
                         match options.style {
                             Style::Compact => {
@@ -411,16 +414,17 @@ fn detect_table<'v, 'a, A: Allocator>(
     if copied_keys > Limits::copied_key_budget(min_bytes) {
         return None;
     }
-    *tables = TableSizes { copied_keys, min_bytes };
-
-    let mut cells = Vec::with_capacity_in(col_count, alloc);
-    cells.resize_with(col_count, || ("", None));
+    let mut cells = Vec::with_capacity_in(col_count.min(256), alloc);
+    for _ in 0..col_count {
+        cells.push(("", None));
+    }
     for (sorted, (&name, position)) in positions.iter_mut().enumerate() {
         if options.keys == KeyOrder::Sorted {
             *position = sorted;
         }
-        cells[*position].0 = name;
+        cells.get_mut(*position)?.0 = name;
     }
+    *tables = TableSizes { copied_keys, min_bytes };
     Some(Columns { positions, cells })
 }
 
@@ -470,10 +474,12 @@ fn write_indent(out: &mut String<Alloc<'_>>, indent: u8, depth: usize) {
     out.push('\n');
     const SPACES: &str = "                                ";
     let mut spaces = depth.saturating_mul(usize::from(indent));
-    while spaces > 0 {
-        let count = spaces.min(SPACES.len());
-        out.push_str(&SPACES[..count]);
-        spaces -= count;
+    while spaces >= SPACES.len() {
+        out.push_str(SPACES);
+        spaces -= SPACES.len();
+    }
+    if let Some(tail) = SPACES.get(..spaces) {
+        out.push_str(tail);
     }
 }
 
@@ -531,13 +537,17 @@ fn write_quoted(text: &str, out: &mut String<Alloc<'_>>) {
         };
         // Each run starts at zero or just after an escaped ASCII byte.
         // The match above stops only at ASCII, so both ends are scalar boundaries.
-        out.push_str(&text[run..i]);
+        if let Some(prefix) = text.get(run..i) {
+            out.push_str(prefix);
+        }
         match short.is_empty() {
             true => blaze_own::format_into!(out, "\\u{{{b:x}}}"),
             false => out.push_str(short),
         }
         run = i + 1;
     }
-    out.push_str(&text[run..]);
+    if let Some(tail) = text.get(run..) {
+        out.push_str(tail);
+    }
     out.push('"');
 }

@@ -39,6 +39,18 @@
         "crates/blaze-bzip2/src/testing.rs",
         "crates/blaze-bzip2/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check bzip2 buffer and table access and integer conversions.",
+      "mechanism": "Use checked lookups for CRC and Huffman tables, bound decoder access and check conversions in fixture generation.",
+      "files": [
+        "crates/blaze-bzip2/src/crc.rs",
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/huffman.rs",
+        "crates/blaze-bzip2/src/testing.rs"
+      ]
     }
   ],
   "open": [],
@@ -52,6 +64,7 @@
     "Wave-3 H188 audit hardened reused block buffer output budgets and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. The decoder handles arbitrary bytes without text or numeric serialization. Stage-0 and workspace signature review found no changes needed.",
     "H260 static review found existing block and combined CRC checks, end magic, trailing stream handling, randomized block refusal and original pointer bounds intact. No decoder changes or local test runs.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit covered decoder, CRC, Huffman and fixture access and conversions."
   ]
 }

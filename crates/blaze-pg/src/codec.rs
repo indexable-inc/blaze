@@ -270,17 +270,15 @@ fn body<'v>(
 ) -> Result<Option<&'v [u8]>, EncodeError> {
     Ok(Some(match *value {
         ValueRef::Null => return Ok(None),
-        ValueRef::Boolean(it) => {
-            scratch[0] = u8::from(it);
-            &scratch[..1]
-        }
+        ValueRef::Boolean(false) => &[0],
+        ValueRef::Boolean(true) => &[1],
         ValueRef::Integer(it) => {
             *scratch = it.to_be_bytes();
-            &scratch[..]
+            scratch.as_slice()
         }
         ValueRef::Real(it) => {
             *scratch = it.to_bits().to_be_bytes();
-            &scratch[..]
+            scratch.as_slice()
         }
         ValueRef::Text(it) => {
             if let Some(at) = it.bytes().position(|b| b == 0) {

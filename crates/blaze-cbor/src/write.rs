@@ -19,31 +19,40 @@ pub(crate) const NAN_HALF: u16 = 0x7e00;
 /// A head of `major` and `n` in its shortest form, for a sink that is not a blaze-own `Vec`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Head {
-    bytes: [u8; 9],
-    len: usize,
+    bytes: HeadBytes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeadBytes {
+    Inline([u8; 1]),
+    Byte([u8; 2]),
+    Short([u8; 3]),
+    Word([u8; 5]),
+    Long([u8; 9]),
 }
 
 impl Head {
     pub fn new(major: u8, n: u64) -> Head {
         let major = major << 5;
-        let be = n.to_be_bytes();
-        let mut bytes = [0u8; 9];
-        let (info, len) = match n {
-            0..=23 => (be[7], 1),
-            24..=0xff => (24, 2),
-            0x100..=0xffff => (25, 3),
-            0x1_0000..=0xffff_ffff => (26, 5),
-            _ => (27, 9),
+        let [a, b, c, d, e, f, g, h] = n.to_be_bytes();
+        let bytes = match n {
+            0..=23 => HeadBytes::Inline([major | h]),
+            24..=0xff => HeadBytes::Byte([major | 24, h]),
+            0x100..=0xffff => HeadBytes::Short([major | 25, g, h]),
+            0x1_0000..=0xffff_ffff => HeadBytes::Word([major | 26, e, f, g, h]),
+            _ => HeadBytes::Long([major | 27, a, b, c, d, e, f, g, h]),
         };
-        bytes[0] = major | info;
-        if len > 1 {
-            bytes[1..len].copy_from_slice(&be[9 - len..]);
-        }
-        Head { bytes, len }
+        Head { bytes }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        match &self.bytes {
+            HeadBytes::Inline(bytes) => bytes,
+            HeadBytes::Byte(bytes) => bytes,
+            HeadBytes::Short(bytes) => bytes,
+            HeadBytes::Word(bytes) => bytes,
+            HeadBytes::Long(bytes) => bytes,
+        }
     }
 }
 
@@ -135,44 +144,49 @@ pub fn float<A: Allocator>(out: &mut Vec<u8, A>, x: f64) {
 
 /// `x` as a single if that is exact.
 pub(crate) fn to_single(x: f64) -> Option<f32> {
-    // Rounds to nearest (the one float narrowing core has); exact when it comes back with the
-    // same bits.
-    let single = x as f32;
-    (f64::from(single).to_bits() == x.to_bits()).then_some(single)
+    exact_bits(x, 23, 127, 0x8000_0000).map(f32::from_bits)
 }
 
-/// `x` (not NaN) as a half's bits if that is exact.
+/// `x` as a half's bits if that is exact.
 pub(crate) fn to_half(x: f64) -> Option<u16> {
+    let bits = exact_bits(x, 10, 15, 0x8000)?;
+    let Ok(half) = u16::try_from(bits) else { return None };
+    Some(half)
+}
+
+/// Rebase a double into binary16 or binary32 without rounding. NaNs have
+/// their own canonical encoding and never enter the numeric path.
+fn exact_bits(x: f64, fraction: u32, bias: i64, sign_bit: u32) -> Option<u32> {
+    let sign = if x.is_sign_negative() { sign_bit } else { 0 };
     let bits = x.to_bits();
-    let sign = if bits >> 63 == 1 { 0x8000u16 } else { 0 };
     let exp = (bits >> 52) & 0x7ff;
     let mantissa = bits & ((1 << 52) - 1);
     if exp == 0x7ff {
-        return Some(sign | 0x7c00);
+        return (mantissa == 0).then_some(sign | (sign_bit - (1 << fraction)));
     }
     if exp == 0 {
-        // Zero, or a double's subnormal, far below a half's least.
+        // A double subnormal is smaller than either format's least value.
         return (mantissa == 0).then_some(sign);
     }
-    let e = i64::from_ne_bytes(exp.to_ne_bytes()) - 1023;
-    if (-14..=15).contains(&e) {
-        if mantissa & ((1 << 42) - 1) != 0 {
-            return None;
-        }
-        let Ok(biased) = u16::try_from(e + 15) else { return None };
-        let Ok(top) = u16::try_from(mantissa >> 42) else { return None };
-        return Some(sign | (biased << 10) | top);
+    // The 11-bit exponent has a clear sign bit. Keep Stage-0's native-byte conversion.
+    let biased = i64::from_ne_bytes(exp.to_ne_bytes()) - 1023 + bias;
+    if biased > 2 * bias {
+        return None;
     }
-    if (-24..-14).contains(&e) {
-        let full = (1u64 << 52) | mantissa;
-        let Ok(shift) = u32::try_from(28 - e) else { return None };
-        if full.trailing_zeros() < shift {
-            return None;
-        }
-        let Ok(m) = u16::try_from(full.checked_shr(shift)?) else { return None };
-        return Some(sign | m);
+    // Subnormals store the leading one explicitly at exponent 1 - bias.
+    let (exponent, significand, extra) = if biased < 1 {
+        let Ok(extra) = u32::try_from(1 - biased) else { return None };
+        (0, (1u64 << 52) | mantissa, extra)
+    } else {
+        let Ok(exponent) = u32::try_from(biased) else { return None };
+        (exponent, mantissa, 0)
+    };
+    let shift = 52 - fraction + extra;
+    if significand.trailing_zeros() < shift {
+        return None;
     }
-    None
+    let Ok(field) = u32::try_from(significand.checked_shr(shift)?) else { return None };
+    Some(sign | (exponent << fraction) | field)
 }
 
 /// A half's bits as the double it is.

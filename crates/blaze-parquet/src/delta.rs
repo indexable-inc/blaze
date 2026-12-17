@@ -32,38 +32,40 @@ pub(crate) const MINI: usize = BLOCK / MINIS;
 
 /// `n` integers (value `i` is `value(i)`) as DELTA_BINARY_PACKED, appended to `out`; `narrow`
 /// takes the deltas of INT32s.
-pub(crate) fn encode<A: Allocator>(out: &mut Vec<u8, A>, n: usize, narrow: bool, value: impl Fn(usize) -> i64) -> Result<(), Refused> {
+pub(crate) fn encode<A: Allocator, V: Into<Option<i64>>>(out: &mut Vec<u8, A>, n: usize, narrow: bool, value: impl Fn(usize) -> V) -> Result<(), Refused> {
     if i32::try_from(n).is_err() {
         return Err(Refused);
     }
-    let delta = |i: usize| -> i64 {
-        if narrow {
-            i64::from(value(i).truncate_to::<i32>().wrapping_sub(value(i - 1).truncate_to::<i32>()))
+    let value = |i| value(i).into().ok_or(Refused);
+    let delta = |i: usize| -> Result<i64, Refused> {
+        let (cur, prev) = (value(i)?, value(i.checked_sub(1).ok_or(Refused)?)?);
+        Ok(if narrow {
+            i64::from(cur.truncate_to::<i32>().wrapping_sub(prev.truncate_to::<i32>()))
         } else {
-            value(i).wrapping_sub(value(i - 1))
-        }
+            cur.wrapping_sub(prev)
+        })
     };
     varint(out, BLOCK.widen_to::<u64>());
     varint(out, MINIS.widen_to::<u64>());
     varint(out, n.widen_to::<u64>());
-    varint(out, zigzag(if n == 0 { 0 } else { value(0) }));
+    varint(out, zigzag(if n == 0 { 0 } else { value(0)? }));
     let mut start = 1;
     while start < n {
         let end = (start + BLOCK).min(n);
-        let least = (start..end).map(delta).min().unwrap_or(0);
+        let least = (start..end).try_fold(i64::MAX, |min, i| delta(i).map(|d| min.min(d)))?;
         // The delta past the least, as the miniblock packs it.
-        let packed = |i: usize| -> u64 {
-            if narrow {
-                u32::from_ne_bytes(delta(i).truncate_to::<i32>().wrapping_sub(least.truncate_to::<i32>()).to_ne_bytes()).into()
+        let packed = |i: usize| -> Result<u64, Refused> {
+            Ok(if narrow {
+                u32::from_ne_bytes(delta(i)?.truncate_to::<i32>().wrapping_sub(least.truncate_to::<i32>()).to_ne_bytes()).into()
             } else {
-                u64::from_ne_bytes(delta(i).wrapping_sub(least).to_ne_bytes())
-            }
+                u64::from_ne_bytes(delta(i)?.wrapping_sub(least).to_ne_bytes())
+            })
         };
         varint(out, zigzag(least));
         let mut widths = [0u8; MINIS];
         for (m, width) in widths.iter_mut().enumerate() {
             let from = start + m * MINI;
-            let max = (from..(from + MINI).min(end)).map(packed).max().unwrap_or(0);
+            let max = (from..(from + MINI).min(end)).try_fold(0u64, |max, i| packed(i).map(|p| max.max(p)))?;
             *width = bits::width_of(max);
         }
         out.extend_from_slice(&widths);
@@ -74,7 +76,7 @@ pub(crate) fn encode<A: Allocator>(out: &mut Vec<u8, A>, n: usize, narrow: bool,
                 break;
             }
             // A miniblock is packed whole: past the last delta, zeros.
-            bits::pack(MINI, width, out, |j| if from + j < end { packed(from + j) } else { 0 }).map_err(|_| Refused)?;
+            levels::pack_values(MINI, width, out, |j| if from + j < end { packed(from + j) } else { Ok(0) })?;
         }
         start = end;
     }
@@ -172,10 +174,10 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
 }
 
 /// `n` texts (text `i` is `text(i)`) as DELTA_LENGTH_BYTE_ARRAY.
-pub(crate) fn encode_lengths<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> &'t [u8]) -> Result<(), Refused> {
-    encode(out, n, true, |i| i64::from_ne_bytes(text(i).len().widen_to::<u64>().to_ne_bytes()))?;
+pub(crate) fn encode_lengths<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> Option<&'t [u8]>) -> Result<(), Refused> {
+    encode(out, n, true, |i| text(i).map(|v| i64::from_ne_bytes(v.len().widen_to::<u64>().to_ne_bytes())))?;
     for i in 0..n {
-        out.extend_from_slice(text(i));
+        out.extend_from_slice(text(i).ok_or(Refused)?);
     }
     Ok(())
 }
@@ -186,18 +188,18 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// `n` texts as DELTA_BYTE_ARRAY.
-pub(crate) fn encode_prefixed<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> &'t [u8]) -> Result<(), Refused> {
-    let prefix = |i: usize| if i == 0 { 0 } else { shared(text(i - 1), text(i)) };
-    encode(out, n, true, |i| i64::from_ne_bytes(prefix(i).widen_to::<u64>().to_ne_bytes()))?;
-    encode_lengths(out, n, |i| &text(i)[prefix(i)..])
+pub(crate) fn encode_prefixed<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> Option<&'t [u8]>) -> Result<(), Refused> {
+    let prefix = |i: usize| if i == 0 { Some(0) } else { Some(shared(text(i - 1)?, text(i)?)) };
+    encode(out, n, true, |i| prefix(i).map(|n| i64::from_ne_bytes(n.widen_to::<u64>().to_ne_bytes())))?;
+    encode_lengths(out, n, |i| text(i)?.get(prefix(i)?..))
 }
 
 /// The bytes DELTA_BYTE_ARRAY would take for `n` texts, without writing them: the suffixes,
 /// and about a byte a text for the two delta-packed lengths.
-pub(crate) fn prefixed_size<'t>(n: usize, text: impl Fn(usize) -> &'t [u8]) -> usize {
-    (0..n).fold(n, |size, i| {
-        let current = text(i);
-        let prefix = if i == 0 { 0 } else { shared(text(i - 1), current) };
-        size.saturating_add(current.len() - prefix)
+pub(crate) fn prefixed_size<'t>(n: usize, text: impl Fn(usize) -> Option<&'t [u8]>) -> Result<usize, Refused> {
+    (0..n).try_fold(n, |size, i| {
+        let current = text(i).ok_or(Refused)?;
+        let prefix = if i == 0 { 0 } else { shared(text(i - 1).ok_or(Refused)?, current) };
+        Ok(size.saturating_add(current.len() - prefix))
     })
 }

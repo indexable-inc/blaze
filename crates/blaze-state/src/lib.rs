@@ -725,8 +725,8 @@ pub mod __private {
 
     /// Lossless `u32 -> u64` widening usable in `const` contexts without `as` in macro expansions.
     #[inline]
-    #[expect(blaze::as_cast, reason = "lossless widening u32 -> u64 in const context")]
     pub const fn u32_to_u64(v: u32) -> u64 {
-        v as u64
+        let [a, b, c, d] = v.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
     }
 }

@@ -139,15 +139,35 @@ const fn canonical_f64(v: f64) -> f64 {
 
 /// Lossless `u32 -> usize` index conversion (saturating to `usize::MAX` on 16-bit targets).
 #[inline]
-pub(crate) fn u32_to_usize(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
+pub(crate) const fn u32_to_usize(v: u32) -> usize {
+    let [a, b, c, d] = v.to_le_bytes();
+    #[cfg(target_pointer_width = "16")]
+    return if c == 0 && d == 0 { usize::from_le_bytes([a, b]) } else { usize::MAX };
+    #[cfg(target_pointer_width = "32")]
+    return usize::from_le_bytes([a, b, c, d]);
+    #[cfg(target_pointer_width = "64")]
+    return usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
 }
 
-/// Arena IDs must never alias a previously inserted node.
+/// All arenas reserve u32::MAX for failed insertions. Const graphs cannot use TryFrom.
 #[inline]
-pub(crate) fn usize_to_u32(v: usize) -> u32 {
-    u32::try_from(v).expect("algebra arena exhausted its u32 ID space")
+pub(crate) const fn usize_to_u32(v: usize) -> u32 {
+    #[cfg(target_pointer_width = "16")]
+    {
+        let [a, b] = v.to_le_bytes();
+        u32::from_le_bytes([a, b, 0, 0])
+    }
+    #[cfg(not(target_pointer_width = "16"))]
+    {
+        if v >= u32_to_usize(u32::MAX) {
+            return u32::MAX;
+        }
+        let [a, b, c, d, ..] = v.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
+    }
 }
+
+const INITIAL_CAPACITY: usize = 4096;
 
 /// One operation node in a hash-consed [`ExprGraph`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -207,7 +227,7 @@ impl Op {
                 if larger.0 > c.0 { larger } else { c }
             }
         };
-        if expr.0 as u64 >= node_count as u64 {
+        if u32_to_usize(expr.0) >= node_count {
             return Err(AlgebraError::InvalidExpr { expr, node_count });
         }
         Ok(())
@@ -254,11 +274,15 @@ fn filled_table<T: Copy, A: Allocator + Copy>(
     value: T,
     alloc: A,
 ) -> Result<OwnVec<T, A>, AlgebraError> {
-    let mut table = OwnVec::try_with_capacity_in(len, alloc)
-        .map_err(|_| AlgebraError::SaturationBoundHit {
-            limit: usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<T>().max(1),
-        })?;
-    table.resize(len, value);
+    let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<T>().max(1);
+    if len > limit {
+        return Err(AlgebraError::SaturationBoundHit { limit });
+    }
+    let mut table = OwnVec::try_with_capacity_in(len.min(INITIAL_CAPACITY), alloc)
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    for _ in 0..len {
+        table.try_push(value).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    }
     Ok(table)
 }
 
@@ -331,6 +355,9 @@ impl<A: Allocator + Copy> ExprGraph<A> {
             Some(idx) => VarId(usize_to_u32(idx)),
             None => {
                 let next = VarId(usize_to_u32(self.var_names.len()));
+                if next.0 == u32::MAX {
+                    return (next, ExprId(u32::MAX));
+                }
                 self.var_names.insert(OwnString::from_str_in(name, self.alloc));
                 next
             }
@@ -341,14 +368,19 @@ impl<A: Allocator + Copy> ExprGraph<A> {
 
     /// Intern an [`Op`] into the hash-consed DAG in O(1) amortized time with immediate algebraic
     /// normalization (constant folding, identity elimination, and canonical commutative ordering).
-    /// Panics if an operand does not already exist in the DAG or the ID space is exhausted.
+    /// Invalid operands or exhausted IDs yield `ExprId(u32::MAX)`, rejected by [`Self::node`].
     pub fn intern(&mut self, op: Op) -> ExprId {
-        op.validate_children(self.nodes.len()).expect("invalid algebra DAG operand");
+        if op.validate_children(self.nodes.len()).is_err() {
+            return ExprId(u32::MAX);
+        }
         let normalized = self.normalize_op(op);
         if let Some(&existing) = self.intern_map.get(&normalized) {
             return existing;
         }
         let id = ExprId(usize_to_u32(self.nodes.len()));
+        if id.0 == u32::MAX {
+            return id;
+        }
         self.nodes.push(normalized);
         self.intern_map.insert(normalized, id);
         id
@@ -892,7 +924,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     /// True if `var` occurs anywhere inside the DAG rooted at `root`.
     pub fn contains_var(&self, root: ExprId, var: VarId) -> bool {
         let Ok(n) = self.root_len(root) else { return false };
-        let mut seen: OwnVec<bool, A> = OwnVec::with_capacity_in(n, self.alloc);
+        let mut seen: OwnVec<bool, A> = OwnVec::with_capacity_in(n.min(INITIAL_CAPACITY), self.alloc);
         for _ in 0..n {
             seen.push(false);
         }
@@ -951,14 +983,26 @@ impl<A: Allocator + Copy> SymScope<A> {
         Self { graph: RefCell::new(ExprGraph::new_in(alloc)) }
     }
 
+    // Reentry from a caller-supplied allocator cannot borrow the same graph twice.
+    // Return the same invalid handle used for other failed insertions.
+    fn record(&self, op: impl FnOnce(&mut ExprGraph<A>) -> ExprId) -> Sym<'_, A> {
+        let id = match self.graph.try_borrow_mut() {
+            Ok(mut graph) => op(&mut graph),
+            Err(_) => ExprId(u32::MAX),
+        };
+        Sym { scope: self, id }
+    }
+
     pub fn var(&self, name: &str) -> (VarId, Sym<'_, A>) {
-        let (vid, eid) = self.graph.borrow_mut().var(name);
+        let (vid, eid) = match self.graph.try_borrow_mut() {
+            Ok(mut graph) => graph.var(name),
+            Err(_) => (VarId(u32::MAX), ExprId(u32::MAX)),
+        };
         (vid, Sym { scope: self, id: eid })
     }
 
     pub fn lit(&self, v: f64) -> Sym<'_, A> {
-        let eid = self.graph.borrow_mut().lit(v);
-        Sym { scope: self, id: eid }
+        self.record(|g| g.lit(v))
     }
 
     pub fn into_graph(self) -> ExprGraph<A> {
@@ -967,6 +1011,7 @@ impl<A: Allocator + Copy> SymScope<A> {
 }
 
 /// Copyable symbolic expression handle tied to a [`SymScope`].
+/// Combining different scopes yields an invalid expression, even for matching node numbers.
 pub struct Sym<'g, A: Allocator + Copy> {
     scope: &'g SymScope<A>,
     id: ExprId,
@@ -982,8 +1027,7 @@ impl<'g, A: Allocator + Copy> Copy for Sym<'g, A> {}
 
 impl<'g, A: Allocator + Copy> Sym<'g, A> {
     fn operand(self, other: Self) -> ExprId {
-        assert!(core::ptr::eq(self.scope, other.scope), "mixed algebra expression scopes");
-        other.id
+        if core::ptr::eq(self.scope, other.scope) { other.id } else { ExprId(u32::MAX) }
     }
 
     #[inline]
@@ -992,124 +1036,104 @@ impl<'g, A: Allocator + Copy> Sym<'g, A> {
     }
 
     pub fn sin(self) -> Self {
-        let id = self.scope.graph.borrow_mut().sin(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.sin(self.id))
     }
 
     pub fn cos(self) -> Self {
-        let id = self.scope.graph.borrow_mut().cos(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.cos(self.id))
     }
 
     pub fn tan(self) -> Self {
-        let id = self.scope.graph.borrow_mut().tan(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.tan(self.id))
     }
 
     pub fn exp(self) -> Self {
-        let id = self.scope.graph.borrow_mut().exp(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.exp(self.id))
     }
 
     pub fn ln(self) -> Self {
-        let id = self.scope.graph.borrow_mut().ln(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.ln(self.id))
     }
 
     pub fn sqrt(self) -> Self {
-        let id = self.scope.graph.borrow_mut().sqrt(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.sqrt(self.id))
     }
 
     pub fn tanh(self) -> Self {
-        let id = self.scope.graph.borrow_mut().tanh(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.tanh(self.id))
     }
 
     pub fn abs(self) -> Self {
-        let id = self.scope.graph.borrow_mut().abs(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.abs(self.id))
     }
 
     pub fn pow(self, exp: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().pow(self.id, self.operand(exp));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.pow(self.id, self.operand(exp)))
     }
 
     pub fn powf(self, exp: f64) -> Self {
-        let mut g = self.scope.graph.borrow_mut();
-        let e = g.lit(exp);
-        let id = g.pow(self.id, e);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| {
+            let e = g.lit(exp);
+            g.pow(self.id, e)
+        })
     }
 
     pub fn select(self, then_val: Self, else_val: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().select(self.id, self.operand(then_val), self.operand(else_val));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.select(self.id, self.operand(then_val), self.operand(else_val)))
     }
 
     pub fn relu(self) -> Self {
-        let id = self.scope.graph.borrow_mut().relu(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.relu(self.id))
     }
 
     pub fn max(self, other: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().max_expr(self.id, self.operand(other));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.max_expr(self.id, self.operand(other)))
     }
 
     pub fn min(self, other: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().min_expr(self.id, self.operand(other));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.min_expr(self.id, self.operand(other)))
     }
 
     pub fn clamp(self, lo: Self, hi: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().clamp_expr(self.id, self.operand(lo), self.operand(hi));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.clamp_expr(self.id, self.operand(lo), self.operand(hi)))
     }
 
     pub fn mul_add(self, b: Self, c: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().fma(self.id, self.operand(b), self.operand(c));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.fma(self.id, self.operand(b), self.operand(c)))
     }
 }
 
 impl<'g, A: Allocator + Copy> Neg for Sym<'g, A> {
     type Output = Self;
     fn neg(self) -> Self {
-        let id = self.scope.graph.borrow_mut().neg(self.id);
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.neg(self.id))
     }
 }
 
 impl<'g, A: Allocator + Copy> Add for Sym<'g, A> {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().add(self.id, self.operand(rhs));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.add(self.id, self.operand(rhs)))
     }
 }
 
 impl<'g, A: Allocator + Copy> Sub for Sym<'g, A> {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().sub(self.id, self.operand(rhs));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.sub(self.id, self.operand(rhs)))
     }
 }
 
 impl<'g, A: Allocator + Copy> Mul for Sym<'g, A> {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().mul(self.id, self.operand(rhs));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.mul(self.id, self.operand(rhs)))
     }
 }
 
 impl<'g, A: Allocator + Copy> Div for Sym<'g, A> {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().div(self.id, self.operand(rhs));
-        Self { scope: self.scope, id }
+        self.scope.record(|g| g.div(self.id, self.operand(rhs)))
     }
 }
