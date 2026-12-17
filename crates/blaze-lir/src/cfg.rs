@@ -379,6 +379,8 @@ struct DomNode {
     ancestor: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<DomNode>() == 12);
+
 impl DomNode {
     fn discovered(block: u32, rank: usize) -> Self {
         Self { semi: usize_u32(rank), label: block, ancestor: NONE }

@@ -953,6 +953,9 @@ const _: () = {
     assert!(core::mem::size_of::<MReg>() == 8);
     assert!(core::mem::size_of::<Option<MReg>>() == 8);
     assert!(core::mem::size_of::<AddrMode>() == 20);
+    #[cfg(target_pointer_width = "64")]
+    assert!(core::mem::size_of::<MOp>() == 40);
+    #[cfg(not(target_pointer_width = "64"))]
     assert!(core::mem::size_of::<MOp>() <= 40);
 };
 
@@ -1040,14 +1043,17 @@ pub enum EncodingSize {
 }
 
 struct InstFacts {
+    size: EncodingSize,
+    branch_target: Option<MBlock>,
+    max_fp_uses: u32,
     writes_flags: bool,
     reads_flags: bool,
     is_unconditional_terminator: bool,
     is_conditional_branch: bool,
-    branch_target: Option<MBlock>,
-    max_fp_uses: usize,
-    size: EncodingSize,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<InstFacts>() == 40);
 
 impl MOp {
     #[inline]
@@ -1143,7 +1149,7 @@ impl MOp {
                 facts.writes_flags = writes_flags;
                 facts.reads_flags = reads_flags;
                 facts.is_unconditional_terminator = enc::is_unconditional_terminator(word);
-                facts.max_fp_uses = idx(uses_fp.count_ones());
+                facts.max_fp_uses = uses_fp.count_ones();
             }
             Self::Mov { .. }
             | Self::MovSp { .. }
@@ -1325,7 +1331,7 @@ impl MOp {
     /// all variants so any new FP/NEON instruction must declare its scratch demand here).
     #[inline]
     pub const fn max_fp_uses(&self) -> usize {
-        self.facts().max_fp_uses
+        idx(self.facts().max_fp_uses)
     }
 }
 
@@ -1432,7 +1438,6 @@ impl Drop for MFuncMetadata<'_> {
 /// A parallel copy must fit a `u16` pair count and a `u32` end offset.
 pub struct MFunc<'a> {
     metadata: MFuncMetadata<'a>,
-    build_error: Option<MVerifyError>,
     /// Typed machine operations (index = [`MInst`]).
     pub ops: cap::Vec<MOp>,
     /// Per-instruction attribute flags (parallel to `ops`).
@@ -1459,18 +1464,23 @@ pub struct MFunc<'a> {
     pub block_succs_data: cap::Vec<MBlock>,
     /// `(dst, src)` register pairs referenced by [`MOp::ParallelCopy`].
     pub copy_pairs: cap::Vec<(MReg, MReg)>,
-    /// Target operating system (controls platform-reserved registers such as `X18` on macOS).
-    pub os: Os,
-    /// `true` prior to register allocation (`VReg` and `ParallelCopy` allowed); `false` post-RA.
-    pub is_ssa: bool,
+    /// Incoming physical arguments forwarded implicitly to calls (X0..X8 in bits 0..8,
+    /// V0..V7 in bits 32..39). Explicit entry and call copies need no declaration.
+    pub entry_live_phys: u64,
     /// Bitmask of GPRs live-out at `ret`.
     pub ret_live_gprs: u32,
     /// Bitmask of FP/vector registers live-out at `ret`, including passthrough results.
     pub ret_live_fps: u32,
-    /// Incoming physical arguments forwarded implicitly to calls (X0..X8 in bits 0..8,
-    /// V0..V7 in bits 32..39). Explicit entry and call copies need no declaration.
-    pub entry_live_phys: u64,
+    /// Target operating system (controls platform-reserved registers such as `X18` on macOS).
+    pub os: Os,
+    /// `true` prior to register allocation (`VReg` and `ParallelCopy` allowed); `false` post-RA.
+    pub is_ssa: bool,
+    /// BuilderLimit is the only error latched before structural verification.
+    build_limit_exceeded: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<MFunc<'static>>() == 392);
 
 impl Drop for MFunc<'_> {
     fn drop(&mut self) {
@@ -1510,15 +1520,16 @@ impl<'a> MFunc<'a> {
     }
 
     pub(crate) fn check_build(&self) -> Result<(), MVerifyError> {
-        match self.build_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        if self.build_limit_exceeded {
+            Err(MVerifyError::BuilderLimit)
+        } else {
+            Ok(())
         }
     }
 
     /// Copy shared tables before appending the source's instructions.
     pub fn copy_metadata_from(&mut self, src: &MFunc<'_>) {
-        self.build_error = self.build_error.or(src.build_error);
+        self.build_limit_exceeded |= src.build_limit_exceeded;
         with alloc = self.metadata.alloc {
             self.metadata.notes.extend_from_slice(src.notes());
             self.metadata.vreg_class.extend_from_slice(src.vreg_class());
@@ -1529,7 +1540,7 @@ impl<'a> MFunc<'a> {
     /// Append an existing note, preserving its chain link during a rebuild.
     pub fn push_note(&mut self, note: MNote) {
         if self.notes().len() >= idx(NO_NOTE) {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             return;
         }
         with alloc = self.metadata.alloc { self.metadata.notes.push(note); }
@@ -1581,7 +1592,7 @@ impl<'a> MFunc<'a> {
                 notes: cap::Vec::new(),
                 vreg_class: cap::Vec::new(),
             },
-            build_error: None,
+            build_limit_exceeded: false,
             os: opts.os,
             is_ssa: opts.is_ssa,
             ret_live_gprs: opts.ret_live_gprs,
@@ -1628,7 +1639,7 @@ impl<'a> MFunc<'a> {
             src.vreg_class().len(),
             src.copy_pairs.len(),
         );
-        rebuilt.build_error = src.build_error;
+        rebuilt.build_limit_exceeded = src.build_limit_exceeded;
         rebuilt.ret_live_fps = src.ret_live_fps;
         rebuilt.entry_live_phys = src.entry_live_phys;
         rebuilt
@@ -1662,7 +1673,7 @@ impl<'a> MFunc<'a> {
     #[inline]
     pub fn alloc_vreg(&mut self, class: VRegClass) -> VReg {
         let Some(id) = u32_of(self.vreg_class().len()).filter(|&id| id != u32::MAX) else {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             return VReg(u32::MAX);
         };
         with alloc = self.metadata.alloc { self.metadata.vreg_class.push(class); }
@@ -1673,7 +1684,7 @@ impl<'a> MFunc<'a> {
     #[inline]
     pub fn new_block(&mut self, align16: bool) -> MBlock {
         let Some(id) = u32_of(self.block_insts.len()).filter(|&id| id != u32::MAX) else {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             return MBlock(u32::MAX);
         };
         with alloc = self.allocator() {
@@ -1687,7 +1698,7 @@ impl<'a> MFunc<'a> {
     #[inline]
     pub fn begin_block(&mut self, block: MBlock) {
         let Some(cur) = u32_of(self.ops.len()) else {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             return;
         };
         if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
@@ -1700,7 +1711,7 @@ impl<'a> MFunc<'a> {
     #[inline]
     pub fn end_block(&mut self, block: MBlock) {
         let Some(cur) = u32_of(self.ops.len()) else {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             return;
         };
         if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
@@ -1712,7 +1723,7 @@ impl<'a> MFunc<'a> {
     #[inline]
     pub fn push_inst(&mut self, op: MOp, flags: MInstFlags) -> MInst {
         self.try_push_inst(op, flags).unwrap_or_else(|| {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             MInst(u32::MAX)
         })
     }
@@ -1754,7 +1765,7 @@ impl<'a> MFunc<'a> {
         };
         let next = *head;
         let Some(idx) = u32_of(self.metadata.notes.len()).filter(|&idx| idx != NO_NOTE) else {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             return;
         };
         with alloc = self.metadata.alloc { self.metadata.notes.push(MNote { kind, next }); }
@@ -1764,7 +1775,7 @@ impl<'a> MFunc<'a> {
     /// Appends a [`MOp::ParallelCopy`] instruction with `pairs` copied into `copy_pairs`.
     pub fn push_parallel_copy(&mut self, pairs: &[(MReg, MReg)], flags: MInstFlags) -> MInst {
         self.try_push_parallel_copy(pairs, flags).unwrap_or_else(|| {
-            self.build_error = Some(MVerifyError::BuilderLimit);
+            self.build_limit_exceeded = true;
             MInst(u32::MAX)
         })
     }

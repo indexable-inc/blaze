@@ -307,8 +307,11 @@ const COLUMNS: &[(u16, usize)] = &[
 #[derive(Clone, Copy, Debug)]
 pub struct FlatSectionDir<'a> {
     bytes: &'a [u8],
-    entries: &'a [[u8; ENTRY]],
+    header_end: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<FlatSectionDir<'static>>() == 24);
 
 fn length_overflow(_: core::num::TryFromIntError) -> ZeroCopyError {
     LengthOverflow
@@ -340,8 +343,9 @@ impl<'a> FlatSectionDir<'a> {
         }
         let count = rest.first_chunk().ok_or(Truncated)?;
         let count = usize::try_from(u32::from_le_bytes(*count)).map_err(length_overflow)?;
-        let mut next = end_of(HEADER, count, ENTRY)?;
-        let entries = bytes.get(HEADER..next).ok_or(Truncated)?.as_chunks::<ENTRY>().0;
+        let header_end = end_of(HEADER, count, ENTRY)?;
+        let entries = bytes.get(HEADER..header_end).ok_or(Truncated)?.as_chunks::<ENTRY>().0;
+        let mut next = header_end;
         for record in entries {
             let (offset, len, width, tag) = entry(record)?;
             if !offset.is_multiple_of(ALIGN) {
@@ -362,14 +366,16 @@ impl<'a> FlatSectionDir<'a> {
         if next != bytes.len() {
             return Err(TrailingBytes);
         }
-        Ok(Self { bytes, entries })
+        Ok(Self { bytes, header_end })
     }
 
-    pub fn len(&self) -> usize { self.entries.len() }
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize { (self.header_end - HEADER) / ENTRY }
+    pub fn is_empty(&self) -> bool { self.header_end == HEADER }
 
     pub fn section<T: FlatPod>(&self, index: usize) -> Result<ZeroCopySlice<'a, T>, ZeroCopyError> {
-        let (offset, len, width, tag) = entry(self.entries.get(index).ok_or(SectionCount)?)?;
+        let directory = self.bytes.get(HEADER..self.header_end).ok_or(Truncated)?;
+        let entries = directory.as_chunks::<ENTRY>().0;
+        let (offset, len, width, tag) = entry(entries.get(index).ok_or(SectionCount)?)?;
         if width != T::SIZE || tag != T::TAG {
             return Err(ColumnType);
         }
@@ -381,10 +387,14 @@ impl<'a> FlatSectionDir<'a> {
 /// writer at the same section. Only finish exposes the completed image.
 pub struct FlatSectionWriter<'a> {
     bytes: &'a mut [u8],
-    index: usize,
-    header_end: usize,
     next: usize,
+    // Track sections in the same domain as the checked header count.
+    index: u32,
+    count: u32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<FlatSectionWriter<'static>>() == 32);
 
 impl<'a> FlatSectionWriter<'a> {
     pub fn new(bytes: &'a mut [u8], magic: [u8; 8], count: usize) -> Result<Self, ZeroCopyError> {
@@ -397,11 +407,11 @@ impl<'a> FlatSectionWriter<'a> {
         bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
         bytes[10..12].copy_from_slice(&ENDIAN.to_le_bytes());
         bytes[12..16].copy_from_slice(&n.to_le_bytes());
-        Ok(Self { bytes, index: HEADER, header_end, next: header_end })
+        Ok(Self { bytes, next: header_end, index: 0, count: n })
     }
 
     pub fn push<T: FlatPod>(&mut self, column: &[T]) -> Result<(), ZeroCopyError> {
-        if self.index == self.header_end {
+        if self.index == self.count {
             return Err(SectionCount);
         }
         let count = u32::try_from(column.len()).map_err(length_overflow)?;
@@ -412,7 +422,9 @@ impl<'a> FlatSectionWriter<'a> {
         if next > self.bytes.len() {
             return Err(Truncated);
         }
-        let row = &mut self.bytes[self.index..self.index + ENTRY];
+        let index = usize::try_from(self.index).map_err(length_overflow)?;
+        let directory = self.bytes.get_mut(HEADER..).ok_or(Truncated)?;
+        let row = directory.as_chunks_mut::<ENTRY>().0.get_mut(index).ok_or(Truncated)?;
         row[..8].copy_from_slice(&offset.to_le_bytes());
         row[8..12].copy_from_slice(&count.to_le_bytes());
         row[12..14].copy_from_slice(&width.to_le_bytes());
@@ -421,13 +433,13 @@ impl<'a> FlatSectionWriter<'a> {
             chunk.copy_from_slice(value.encode_le().as_ref());
         }
         self.bytes[end..next].fill(0);
-        self.index += ENTRY;
+        self.index += 1;
         self.next = next;
         Ok(())
     }
 
     pub fn finish(self) -> Result<&'a [u8], ZeroCopyError> {
-        if self.index != self.header_end {
+        if self.index != self.count {
             return Err(SectionCount);
         }
         Ok(&self.bytes[..self.next])
@@ -544,6 +556,10 @@ mod tests {
     fn directory_validates_unrequested_columns() {
         let mut bytes = [0; 81];
         image(&mut bytes);
+        let dir = must_ok(FlatSectionDir::from_bytes(&bytes[..80], MAGIC), "directory");
+        assert_eq!(dir.len(), 2);
+        assert_eq!(dir.section::<u32>(2).err(), Some(SectionCount));
+        assert_eq!(dir.section::<u32>(usize::MAX).err(), Some(SectionCount));
         assert_eq!(FlatSectionDir::from_bytes(&bytes, MAGIC).err(), Some(TrailingBytes));
         let mut bad = bytes;
         bad[46] = 0xff;

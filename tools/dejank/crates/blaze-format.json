@@ -6,6 +6,17 @@
   "last_pr": 3906,
   "fixed": [
     {
+      "lane": "H529",
+      "severity": "P2",
+      "summary": "Shrink the byte reader and both flat section cursors by eight bytes each on 64-bit targets.",
+      "mechanism": "Reader carries a byte offset in place of its suffix slice and rolls back a single offset. FlatSectionDir derives the entry slice from a validated end offset. FlatSectionWriter tracks section index and count as two u32 values. Pin all three layouts and cover nonzero rollback and directory bounds.",
+      "files": [
+        "crates/blaze-format/src/cursor.rs",
+        "crates/blaze-format/src/cursor/tests.rs",
+        "crates/blaze-format/src/zero_copy.rs"
+      ]
+    },
+    {
       "pr": 3884,
       "lane": "H20",
       "severity": "P1",
@@ -101,6 +112,7 @@
     "notes": "Thin facade over blaze-format-core plus BZWC01 wire_codec, zero_copy, and cursor modules; Wave-2 and cross-crate tuple audit complete."
   },
   "conclusions": [
+    "H529 static audit on 64-bit targets: Reader and FlatSectionDir each go from 32 to 24 bytes, FlatSectionWriter from 40 to 32. Public signatures and serialized layouts are unchanged. No builds or tests ran.",
     "BZWC01 wire_codec enforces pre-allocation bounds, verifies BLAKE3 digests once, and propagates aligned-copy allocation failures cleanly via WireCodecError::Alloc (#3884, #3906).",
     "Cross-crate tuple audit across (blaze-cas, blaze-format-core, blaze-format) confirmed consistent BLAZEV2\\0/BZWC01/BLPS magics, 16-byte alignment, ZST slice invariants, and domain-separated digests with zero remaining P0/P1 issues (#3906)."
   ]

@@ -213,7 +213,7 @@ impl fmt::Display for BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering};
 
     /// hir-ty's `binary_code`, as it was.
     fn infer_code(op: BinaryOp) -> u32 {

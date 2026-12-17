@@ -2359,13 +2359,17 @@ struct Location {
     row: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<Location>() == 8);
+
 impl Location {
-    fn entry(self, maps: &[Verified]) -> Result<Entry, StoreError> {
-        let run = maps.get(self.map.widen_to::<usize>()).ok_or(StoreError::Other { what: "missing merge mapping" })?.run();
+    /// Read the entry and its run bound from the same verified mapping.
+    fn entry_and_count(self, maps: &[Verified]) -> Result<(Entry, u32), StoreError> {
+        let mapped = maps.get(self.map.widen_to::<usize>()).ok_or(StoreError::Other { what: "missing merge mapping" })?;
+        let run = mapped.run();
         let entry = self.row.widen_to::<usize>().checked_mul(ENTRY)
             .and_then(|at| run.get(at..)).and_then(|tail| tail.get(..ENTRY))
             .ok_or(StoreError::Other { what: "missing merge entry" })?;
-        Ok(Entry::read(entry))
+        Ok((Entry::read(entry), mapped.seg().count))
     }
 }
 /// One input of a streamed copy: a cursor over its proved, mapped sorted run, read in place.
@@ -2374,15 +2378,16 @@ struct Cursor {
     /// The index into `Plain::maps`, which only grows (a mapping is never dropped while the
     /// store lives), so it names the same proved file for the whole copy.
     map: u32,
-    /// The next entry, of `count`.
+    /// The next entry. The verified mapping owns the run count.
     next: u32,
-    count: u32,
     /// Younger than [`WINDOW`]: a pruning slice keeps all of it.
     young: bool,
     /// Covered by a live lease under [`Liveness::Reached`]: a tiered merge keeps every record
     /// from this segment intact so active leases never block tier compaction.
     leased: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<Cursor>() == 12);
 
 /// Keep-priority tiers for root eviction (lower value = kept longer).
 const KEEP_TIER_PROTECTED: u8 = 0;
@@ -2525,7 +2530,8 @@ impl<A: Allocator + Clone> Merge<A> {
     /// Start the one walk of the input runs.
     fn start(&mut self, maps: &[Verified]) -> Result<(), StoreError> {
         for (i, cursor) in self.cursors.iter().enumerate() {
-            if cursor.count > 0 {
+            let mapped = maps.get(cursor.map.widen_to::<usize>()).ok_or(StoreError::Other { what: "missing merge mapping" })?;
+            if mapped.seg().count > 0 {
                 self.heap.push(u32::from_usize(i).ok_or(StoreError::Other { what: "too many merge cursors" })?);
             }
         }
@@ -2544,9 +2550,9 @@ impl<A: Allocator + Clone> Merge<A> {
             let cursor = *slot;
             let location = Location { map: cursor.map, row: cursor.next };
             // A proved segment's entry: read, not checked (decision 18).
-            let entry = location.entry(maps)?;
+            let (entry, count) = location.entry_and_count(maps)?;
             slot.next = cursor.next.checked_add(1).ok_or(StoreError::Other { what: "merge row overflow" })?;
-            if slot.next == cursor.count {
+            if slot.next == count {
                 self.heap.swap_remove(0);
             }
             self.sift_down(maps, 0)?;
@@ -2828,7 +2834,7 @@ impl<A: Allocator + Clone> Stream<A> {
                 None => {
                     let location = *self.locations.get(self.picked).ok_or(StoreError::Other { what: "missing merge location" })?;
                     self.picked += 1;
-                    let entry = location.entry(&store.maps)?;
+                    let (entry, _) = location.entry_and_count(&store.maps)?;
                     let out = copied_len(&self.extents, self.picked - 1, entry)?;
                     (Pick { map: location.map, len: entry.len.min(out), out, from: entry.at }, 0)
                 }
@@ -2875,7 +2881,7 @@ impl<A: Allocator + Clone> Stream<A> {
         let mut bytes = Vec::with_capacity_in(capacity, Global);
         for row in self.indexed..self.indexed + fit {
             let location = *self.locations.get(row.widen_to::<usize>()).ok_or(StoreError::Other { what: "missing merge index location" })?;
-            let entry = location.entry(&store.maps)?;
+            let (entry, _) = location.entry_and_count(&store.maps)?;
             let len = copied_len(&self.extents, row.widen_to::<usize>(), entry)?;
             let crc = if len > entry.len {
                 const ZEROS: [u8; EXTENT_ENVELOPE_HEAD_LEN + HEADER] = [0; EXTENT_ENVELOPE_HEAD_LEN + HEADER];
@@ -10935,7 +10941,7 @@ impl<A: Allocator + Clone> Plain<A> {
             })?;
             let leased = self.cfg.liveness == Liveness::Reached && leased_since.is_some_and(|since| seg.generation >= since);
             let young = protect_young && seg.generation.saturating_add(WINDOW) > current;
-            cursors.push(Cursor { map: map_idx, next: 0, count: seg.count, young, leased });
+            cursors.push(Cursor { map: map_idx, next: 0, young, leased });
         }
         let heap = Vec::with_capacity_in(cursors.len(), self.alloc.clone());
         let mut merge = Merge { keep, namespace, cursors, heap, last: None, dropped: 0 };

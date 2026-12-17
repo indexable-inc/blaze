@@ -266,9 +266,11 @@ using alloc: Alloc<'a> {
 #[derive(Clone, Copy)]
 struct ActiveCell {
     hi: u32,
-    class: CellClass,
-    slot: u32,
+    /// The class and assigned slot are stable until the scan finishes.
+    value: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<ActiveCell>() == 8);
 
 #[inline]
 fn heap_push(heap: &mut cap::Vec<ActiveCell>, item: ActiveCell) using alloc: Alloc<'_> {
@@ -527,12 +529,15 @@ pub(crate) fn layout_cells<'a>(
             }
             with alloc = scratch {
                 let Some(done) = heap_pop(&mut active.0) else { break };
-                match done.class {
-                    CellClass::W8 => free_w8.0.push(done.slot),
-                    CellClass::W16 => free_w16.0.push(done.slot),
-                    CellClass::W24 => free_w24.0.push(done.slot),
-                    CellClass::W32 => free_w32.0.push(done.slot),
-                    CellClass::W64 => free_w64.0.push(done.slot),
+                let v = idx(done.value);
+                let bounds = EmitError::Record { why: "active cell outside the value table" };
+                let slot = *assigned.as_slice().get(v).ok_or(bounds)?;
+                match *class.as_slice().get(v).ok_or(bounds)? {
+                    CellClass::W8 => free_w8.0.push(slot),
+                    CellClass::W16 => free_w16.0.push(slot),
+                    CellClass::W24 => free_w24.0.push(slot),
+                    CellClass::W32 => free_w32.0.push(slot),
+                    CellClass::W64 => free_w64.0.push(slot),
                     CellClass::None => {}
                 }
             }
@@ -540,7 +545,8 @@ pub(crate) fn layout_cells<'a>(
 
         let mut cur = get_u32(bucket_head.as_slice(), pos);
         while cur != NONE {
-            let v = idx(cur);
+            let value = cur;
+            let v = idx(value);
             cur = get_u32(bucket_next.as_slice(), v);
             let c = class.as_slice().get(v).copied().unwrap_or(CellClass::None);
             let slot = match c {
@@ -573,7 +579,7 @@ pub(crate) fn layout_cells<'a>(
             };
             set_u32(assigned.as_mut_slice(), v, slot);
             with alloc = scratch {
-                heap_push(&mut active.0, ActiveCell { hi: get_u32(hi.as_slice(), v), class: c, slot });
+                heap_push(&mut active.0, ActiveCell { hi: get_u32(hi.as_slice(), v), value });
             }
         }
     }

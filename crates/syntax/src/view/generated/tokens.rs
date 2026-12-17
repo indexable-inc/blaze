@@ -1,7 +1,10 @@
 //! Typed token views and their corresponding syntax kinds.
 
 use crate::{
-    SyntaxKind::{self, *},
+    SyntaxKind::{
+        self, BYTE, BYTE_STRING, CHAR, COMMENT, C_STRING, FLOAT_NUMBER, IDENT, INT_NUMBER, STRING,
+        WHITESPACE,
+    },
     view::{AstToken, Token},
 };
 

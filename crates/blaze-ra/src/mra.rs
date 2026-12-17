@@ -575,12 +575,12 @@ pub(super) enum RegBank {
 #[derive(Clone, Copy)]
 pub(super) struct RegPools {
     gpr_scratch: [u8; 16],
-    gpr_scratch_len: usize,
+    gpr_scratch_len: u8,
     gpr_callee: [u8; 12],
-    gpr_callee_len: usize,
-    fp_scratch: [u8; 21],
-    fp_callee: [u8; 8],
+    gpr_callee_len: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<RegPools>() == 30);
 
 impl RegPools {
     fn new(
@@ -594,7 +594,7 @@ impl RegPools {
             reserved |= 1u32 << u32::from(r);
         }
         let mut gpr_scratch = [0u8; 16];
-        let mut len = 0usize;
+        let mut len = 0u8;
         let mut seen: u32 = 0;
 
         if let Some(order) = opts.scratch_gpr_order {
@@ -602,7 +602,7 @@ impl RegPools {
                 if r <= 15 {
                     let bit = 1u32 << u32::from(r);
                     if (seen & bit) == 0 && (reserved & bit) == 0 {
-                        slice_set(&mut gpr_scratch, len, r);
+                        slice_set(&mut gpr_scratch, usize::from(len), r);
                         len += 1;
                         seen |= bit;
                     }
@@ -612,27 +612,27 @@ impl RegPools {
         for &r in &DEFAULT_GPR_SCRATCH {
             let bit = 1u32 << u32::from(r);
             if (seen & bit) == 0 && (reserved & bit) == 0 && len < 16 {
-                slice_set(&mut gpr_scratch, len, r);
+                slice_set(&mut gpr_scratch, usize::from(len), r);
                 len += 1;
                 seen |= bit;
             }
         }
 
         let mut gpr_callee = [0u8; 12];
-        let mut gpr_callee_len = 0usize;
+        let mut gpr_callee_len = 0u8;
         for &r in &CALLEE_SAVED_GPRS {
             if (reserved & (1u32 << u32::from(r))) == 0 {
-                slice_set(&mut gpr_callee, gpr_callee_len, r);
+                slice_set(&mut gpr_callee, usize::from(gpr_callee_len), r);
                 gpr_callee_len += 1;
             }
         }
         if opts.allow_x29_leaf && !has_calls {
             if !explicitly_uses_fp && (reserved & (1u32 << 29)) == 0 {
-                slice_set(&mut gpr_callee, gpr_callee_len, 29);
+                slice_set(&mut gpr_callee, usize::from(gpr_callee_len), 29);
                 gpr_callee_len += 1;
             }
             if !explicitly_uses_lr && (reserved & (1u32 << 30)) == 0 {
-                slice_set(&mut gpr_callee, gpr_callee_len, 30);
+                slice_set(&mut gpr_callee, usize::from(gpr_callee_len), 30);
                 gpr_callee_len += 1;
             }
         }
@@ -642,24 +642,22 @@ impl RegPools {
             gpr_scratch_len: len,
             gpr_callee,
             gpr_callee_len,
-            fp_scratch: FP_SCRATCH_POOL,
-            fp_callee: CALLEE_SAVED_FPS,
         }
     }
 
     #[inline]
     pub(super) fn scratch_slice(&self, bank: RegBank) -> &[u8] {
         match bank {
-            RegBank::Gpr => subslice(&self.gpr_scratch, 0, self.gpr_scratch_len),
-            RegBank::Fp => &self.fp_scratch,
+            RegBank::Gpr => subslice(&self.gpr_scratch, 0, usize::from(self.gpr_scratch_len)),
+            RegBank::Fp => &FP_SCRATCH_POOL,
         }
     }
 
     #[inline]
     pub(super) fn callee_slice(&self, bank: RegBank) -> &[u8] {
         match bank {
-            RegBank::Gpr => subslice(&self.gpr_callee, 0, self.gpr_callee_len),
-            RegBank::Fp => &self.fp_callee,
+            RegBank::Gpr => subslice(&self.gpr_callee, 0, usize::from(self.gpr_callee_len)),
+            RegBank::Fp => &CALLEE_SAVED_FPS,
         }
     }
 }
@@ -877,10 +875,13 @@ const fn class_spill_size(class: VRegClass) -> MemSize {
 
 #[derive(Clone, Copy)]
 struct CallSite {
-    def_pt: u32,
     clobbers: CallClobbers,
+    def_pt: u32,
     cold: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<CallSite>() == 16);
 
 /// A local restore cannot reach an exceptional successor. Only ordinary returning calls
 /// qualify, and a malformed note chain must never be mistaken for an ordinary call.

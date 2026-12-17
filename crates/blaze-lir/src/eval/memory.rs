@@ -73,15 +73,17 @@ pub(super) fn put_pointer(bytes: &mut [Byte], slot: u32, offset: i64) {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Alloc {
     pub(super) id: u32,
-    /// Its first byte in `Memory::bytes`.
-    pub(super) start: usize,
+    /// First byte in `Memory::bytes`. The backing store is capped at 256 MiB.
+    pub(super) start: u32,
     pub(super) size: u32,
+    /// What it is: a datum is never dead and no frame's return closes it.
+    pub(super) kind: Kind,
     /// The log2 of its alignment.
     pub(super) align: u8,
     pub(super) live: bool,
-    /// What it is: a datum is never dead and no frame's return closes it.
-    pub(super) kind: Kind,
 }
+
+const _: () = assert!(core::mem::size_of::<Alloc>() == 24);
 
 /// The slots of every frame of a run, the innermost frame's last, and the data and functions
 /// the run placed (eval/data.rs), whose bytes come first.
@@ -198,12 +200,12 @@ impl<'s, A: Allocator + Clone> Memory<'s, A> {
             return None;
         }
         let base = self.fresh_ids(count)?;
-        let mut start = self.bytes.len();
+        let Ok(mut start) = u32::try_from(self.bytes.len()) else { return None };
         for (id, slot) in (base..self.next).zip(view.slots.iter()) {
             self.allocs.push(Alloc { id, start, size: slot.size, align: slot.align, live: true, kind: Kind::Stack });
-            start += crate::index(slot.size);
+            start += slot.size;
         }
-        self.bytes.resize(start, Byte::Uninit);
+        self.bytes.resize(crate::index(start), Byte::Uninit);
         Some(base)
     }
 
@@ -211,14 +213,14 @@ impl<'s, A: Allocator + Clone> Memory<'s, A> {
     /// uninitialized, returning its run-wide slot id (automatically closed on frame return or
     /// matching `Op::StackRestore`).
     pub(super) fn dyn_alloc(&mut self, size: u32, align: u8) -> Option<u32> {
-        let start = self.bytes.len();
-        let end = start.checked_add(crate::index(size))?;
+        let Ok(start) = u32::try_from(self.bytes.len()) else { return None };
+        let end = start.checked_add(size)?;
         if self.reserve_bytes(crate::index(size)).is_none() || self.allocs.try_reserve(1).is_err() {
             return None;
         }
         let id = self.fresh_ids(1)?;
         self.allocs.push(Alloc { id, start, size, align, live: true, kind: Kind::Stack });
-        self.bytes.resize(end, Byte::Uninit);
+        self.bytes.resize(crate::index(end), Byte::Uninit);
         Some(id)
     }
 
@@ -228,7 +230,7 @@ impl<'s, A: Allocator + Clone> Memory<'s, A> {
         self.saved_stacks.truncate(kept);
         let first = self.allocs.partition_point(|it| it.id < base);
         if let Some(alloc) = self.allocs.get(first) {
-            self.bytes.truncate(alloc.start);
+            self.bytes.truncate(crate::index(alloc.start));
         }
         self.allocs.truncate(first);
     }
@@ -288,7 +290,7 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
             return Err(self.refuse(inst, "a missing frame allocation"));
         };
         alloc.live = live;
-        let (start, size) = (alloc.start, crate::index(alloc.size));
+        let (start, size) = (crate::index(alloc.start), crate::index(alloc.size));
         let Some(bytes) = self.memory.bytes.get_mut(start..).and_then(|tail| tail.get_mut(..size)) else {
             return Err(self.refuse(inst, "a slot beyond the backing store"));
         };
@@ -367,7 +369,7 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
         let Ok(size) = usize::try_from(size) else {
             return Err(self.refuse(inst, "a size beyond host address space"));
         };
-        let first = alloc.start.checked_add(offset)
+        let first = crate::index(alloc.start).checked_add(offset)
             .ok_or_else(|| self.refuse(inst, "an access offset beyond host address space"))?;
         let end = first.checked_add(size)
             .filter(|&end| end <= self.memory.bytes.len())

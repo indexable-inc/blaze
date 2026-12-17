@@ -5,7 +5,7 @@ pub(crate) mod nodes;
 pub(crate) mod tokens;
 
 use crate::{
-    SyntaxKind::{self, *},
+    SyntaxKind::{self, EXPR_STMT, LET_STMT},
     view::{AstNode, Node},
 };
 

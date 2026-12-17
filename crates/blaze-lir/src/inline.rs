@@ -415,14 +415,15 @@ const MAX_MULTI_RET: usize = 8;
 /// Decoded call or invoke site operands from a body's `extra` column.
 #[derive(Clone, Copy)]
 struct CallSite<'v> {
+    args: &'v [u32],
+    /// Adjacent normal and unwind targets in `extra`, present together only for an invoke.
+    invoke: Option<&'v [u32; 2]>,
     reference: RefId,
     sig: SigId,
-    args: &'v [u32],
-    /// For `Op::Invoke`, its normal continuation block in the caller; `None` for `Op::Call`.
-    invoke_normal: Option<u32>,
-    /// For `Op::Invoke`, its unwind landing block in the caller; `None` for `Op::Call`.
-    invoke_unwind: Option<u32>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<CallSite<'static>>() == 32);
 
 /// Extracts callee ref, signature, arguments, and optional `Op::Invoke` normal/unwind blocks.
 fn call_site(view: View<'_>, at: usize) -> Option<CallSite<'_>> {
@@ -435,37 +436,39 @@ fn call_site(view: View<'_>, at: usize) -> Option<CallSite<'_>> {
     let words = view.extra.get(start..)?;
     let reference = RefId(*words.first()?);
     let sig = SigId(*words.get(1)?);
-    let (invoke_normal, invoke_unwind, argc) = if op == Op::Invoke {
-        (Some(*words.get(2)?), Some(*words.get(3)?), 4usize)
+    let rest = words.get(2..)?;
+    let (invoke, rest) = if op == Op::Invoke {
+        let Ok(targets) = <&[u32; 2]>::try_from(rest.get(..2)?) else { return None };
+        (Some(targets), rest.get(2..)?)
     } else {
-        (None, None, 2usize)
+        (None, rest)
     };
-    let count = usize::try_from(*words.get(argc)?).ok()?;
-    let first = argc + 1;
-    let args = words.get(first..first.checked_add(count)?)?;
-    Some(CallSite { reference, sig, args, invoke_normal, invoke_unwind })
+    let (&count, args) = rest.split_first()?;
+    let args = args.get(..index(count))?;
+    Some(CallSite { args, invoke, reference, sig })
 }
 
 /// One body in the inlining tree: the root (node 0) or an instance spliced at `site` of
 /// `parent`.
 #[derive(Clone, Copy)]
 struct Node<'v> {
-    id: BodyId,
     view: View<'v>,
-    parent: u32,
     site: usize,
+    /// Enclosing call-site weight inherited from the call site that spliced this node.
+    site_weight: u64,
+    parent: u32,
+    id: BodyId,
     depth: u8,
     /// Enclosing loop depth inherited from the call site that spliced this node.
     loop_depth: u8,
-    /// Enclosing call-site weight inherited from the call site that spliced this node.
-    site_weight: u64,
-    /// Whether the parent's site instruction is `Op::Invoke` (rather than `Op::Call`).
-    is_invoke: bool,
     /// For `Op::Invoke`, the `BlockKind` of the parent's unwind landing block.
     invoke_unwind_kind: Option<BlockKind>,
     /// Whether the parent's call site lies inside a cleanup/terminate path of the parent.
     in_cleanup: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Node<'static>>() == 632);
 
 #[inline]
 fn new_map<K, V, A: Allocator + Copy>(alloc: &A) -> Map<K, V, FixedState, A> {
@@ -1045,7 +1048,6 @@ fn plan_trivial<'a, 'v, A: Allocator + Copy>(
         depth: 0,
         loop_depth: 0,
         site_weight: 0,
-        is_invoke: false,
         invoke_unwind_kind: None,
         in_cleanup: false,
     });
@@ -1108,7 +1110,6 @@ fn plan_trivial<'a, 'v, A: Allocator + Copy>(
                 depth,
                 loop_depth: 0,
                 site_weight: 0,
-                is_invoke: false,
                 invoke_unwind_kind: None,
                 in_cleanup,
             });
@@ -1311,24 +1312,26 @@ impl<'a, T: Ord> MaxHeap<'a, T> {
 
 /// One candidate call site in [`plan_guided`]'s priority worklist.
 struct SiteCandidate<'v> {
-    always: bool,
-    eliminate: bool,
-    score: u64,
-    /// Position of the enclosing top-level call site in root (layout-order tie-breaker).
-    root_site: usize,
-    depth: u8,
-    loop_depth: u8,
-    run: u32,
-    site_weight: u64,
-    is_invoke: bool,
-    invoke_unwind_kind: Option<BlockKind>,
-    in_cleanup: bool,
-    parent: u32,
-    site: usize,
-    callee_id: BodyId,
     callee_view: View<'v>,
     callee_summary: FnSummary,
+    score: u64,
+    site_weight: u64,
+    /// Position of the enclosing top-level call site in root (layout-order tie-breaker).
+    root_site: u32,
+    site: u32,
+    parent: u32,
+    run: u32,
+    callee_id: BodyId,
+    always: bool,
+    eliminate: bool,
+    depth: u8,
+    loop_depth: u8,
+    invoke_unwind_kind: Option<BlockKind>,
+    in_cleanup: bool,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<SiteCandidate<'static>>() == 720);
 
 impl PartialEq for SiteCandidate<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -1364,7 +1367,7 @@ impl Ord for SiteCandidate<'_> {
 fn enqueue_sites<'v, A: Allocator + Copy>(
     nodes: &[Node<'v>],
     n: u32,
-    root_site_for_node: usize,
+    root_site_for_node: u32,
     bodies: &'v dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
@@ -1396,7 +1399,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
     for b in 0..blocks {
         let block = Block(row(b, "inline loop blocks")?);
         let block_kind = view.block_kind(block);
-        let in_cleanup = (!caller.is_invoke && caller.in_cleanup) || cleanup.get(b).copied().unwrap_or(false);
+        let in_cleanup = (caller.invoke_unwind_kind.is_none() && caller.in_cleanup) || cleanup.get(b).copied().unwrap_or(false);
         let BlockLoop { depth: loop_depth, run } = *loops.get(b).ok_or_else(|| InlineError::Refused {
             inst: view.terminator(block), what: "missing inline loop metadata",
         })?;
@@ -1404,8 +1407,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
             let Some(cs) = call_site(view, at) else {
                 continue;
             };
-            let is_invoke = cs.invoke_normal.is_some();
-            let invoke_unwind_kind = cs.invoke_unwind.map(|u| view.block_kind(Block(u)));
+            let invoke_unwind_kind = cs.invoke.map(|&[_, unwind]| view.block_kind(Block(unwind)));
             let Some((id, callee)) = bodies.callee(caller.id, cs.reference) else {
                 continue;
             };
@@ -1418,7 +1420,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
             }
             // Bodies::callee identifies the body this direct edge runs. A symbol
             // name, an indirect profile or an unresolved external is insufficient.
-            let eliminate = !is_invoke && empty_return(callee).is_some();
+            let eliminate = invoke_unwind_kind.is_none() && empty_return(callee).is_some();
             if !eliminate && !policy.admits_body(callee) {
                 continue;
             }
@@ -1542,7 +1544,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 .saturating_mul(spec_pct)
                 / base_cost.max(1);
 
-            let root_site = if n == 0 { at } else { root_site_for_node };
+            let root_site = if n == 0 { at_u32 } else { root_site_for_node };
             heap.push(SiteCandidate {
                 always,
                 eliminate,
@@ -1552,11 +1554,10 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 loop_depth,
                 run,
                 site_weight,
-                is_invoke,
                 invoke_unwind_kind,
                 in_cleanup,
                 parent: n,
-                site: at,
+                site: at_u32,
                 callee_id: id,
                 callee_view: callee,
                 callee_summary: summary,
@@ -1601,7 +1602,6 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
         depth: 0,
         loop_depth: 0,
         site_weight: 0,
-        is_invoke: false,
         invoke_unwind_kind: None,
         in_cleanup: false,
     });
@@ -1634,7 +1634,8 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
         // copies. A residual call under an inherited unwind can split a block.
         let sig = body.sig(SigId(body.head.sig));
         let copies = sig.params.iter().filter(|p| p.kind == ParamKind::Byval.to_byte()).count();
-        let invoke = usize::from(cand.is_invoke);
+        let is_invoke = cand.invoke_unwind_kind.is_some();
+        let invoke = usize::from(is_invoke);
         let added = if cand.eliminate {
             // A literal replaces the call in place, and void removes it entirely.
             0
@@ -1649,12 +1650,12 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
         }
         // Only a surviving unwind target can turn a plain call into an
         // invoke. A plain call on a cleanup path stops inheritance.
-        let mut inherited = cand.is_invoke;
+        let mut inherited = is_invoke;
         let mut parent = cand.parent;
         if !cand.in_cleanup {
             while !inherited && parent != 0 {
                 let ancestor = raw_nodes.get(index(parent)).ok_or_else(invalid)?;
-                inherited = ancestor.is_invoke;
+                inherited = ancestor.invoke_unwind_kind.is_some();
                 if ancestor.in_cleanup {
                     break;
                 }
@@ -1695,20 +1696,20 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
         remaining -= charge;
         insts += added;
         blocks += added_blocks;
+        let site = index(cand.site);
         raw_nodes.push(Node {
             id: cand.callee_id,
             view: cand.callee_view,
             parent: cand.parent,
-            site: cand.site,
+            site,
             depth: cand.depth,
             loop_depth: cand.loop_depth,
             site_weight: cand.site_weight,
-            is_invoke: cand.is_invoke,
             invoke_unwind_kind: cand.invoke_unwind_kind,
             in_cleanup: cand.in_cleanup,
         });
         raw_summaries.push(Some(cand.callee_summary));
-        let _previous = raw_children.insert((cand.parent, cand.site), child);
+        let _previous = raw_children.insert((cand.parent, site), child);
         if cand.eliminate {
             continue;
         }
@@ -1739,7 +1740,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
     // - a plain cleanup call cannot acquire a handler or resume through a spliced child.
     let needs_eh_prune = raw_nodes.iter().skip(1).any(|node| {
         matches!(node.invoke_unwind_kind, Some(BlockKind::Catch | BlockKind::Terminate))
-            || (!node.is_invoke && node.in_cleanup)
+            || (node.invoke_unwind_kind.is_none() && node.in_cleanup)
     });
     let mut alive = guard_filled(raw_nodes.len(), true, grant);
     if (!policy.allow_external_refs || needs_eh_prune) && raw_nodes.len() > 1 {
@@ -1769,7 +1770,7 @@ fn plan_guided<'a, 'v, A: Allocator + Copy>(
                 {
                     keep = false;
                 }
-                if !node.is_invoke && node.in_cleanup && (eh.has_resume || eh.has_inner_eh) {
+                if node.invoke_unwind_kind.is_none() && node.in_cleanup && (eh.has_resume || eh.has_inner_eh) {
                     keep = false;
                 }
             }
@@ -2917,8 +2918,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 self.frames.get_mut(child_idx).ok_or(missing(node.site, "missing child frame"))?.cont_params = cont_params;
             }
         }
-        if node.is_invoke {
-            let Some(normal) = call_site(view, node.site).and_then(|cs| cs.invoke_normal) else {
+        if node.invoke_unwind_kind.is_some() {
+            let Some(&[normal, _]) = call_site(view, node.site).and_then(|cs| cs.invoke) else {
                 return Err(InlineError::Refused { inst: node.site, what: "an invoke without a normal target" });
             };
             let start = row(self.out.extra.len(), "extra")?;
@@ -2967,12 +2968,12 @@ fn emit<A: Allocator + Copy>(
     for node in nodes.iter().skip(1) {
         let p = node.parent;
         let Ok(p_idx) = usize::try_from(p) else { return Err(too_large("parent frame")) };
-        let ut = if node.is_invoke {
+        let ut = if node.invoke_unwind_kind.is_some() {
             let parent_view = nodes.get(p_idx).map(|n| n.view);
             parent_view
                 .and_then(|pv| call_site(pv, node.site))
-                .and_then(|cs| cs.invoke_unwind)
-                .map(|blk| UnwindTarget { frame: p, block: blk })
+                .and_then(|cs| cs.invoke)
+                .map(|&[_, block]| UnwindTarget { frame: p, block })
         } else if node.in_cleanup {
             None
         } else {

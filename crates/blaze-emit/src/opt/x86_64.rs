@@ -762,9 +762,10 @@ struct JumpTablePatch {
     entry_at: usize,
     table_base: usize,
     target_block: u32,
-    /// When `Some(off)`, patch directly to an inline stub byte offset instead of a block start.
-    target_off: Option<usize>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<JumpTablePatch>() == 24);
 
 #[inline]
 pub(crate) fn cc_of(c: IntCond) -> Cc {
@@ -4639,7 +4640,7 @@ fn emit_x64_body<'a>(
         patch_x64_delta(code.as_mut_slice(), p.disp_at, p.disp_at + 4, target_off)?;
     }
     for jp in jt_patches.as_slice() {
-        let target_off = jp.target_off.unwrap_or_else(|| at_usize(block_byte_off, to_idx(jp.target_block)));
+        let target_off = at_usize(block_byte_off, to_idx(jp.target_block));
         patch_x64_delta(code.as_mut_slice(), jp.entry_at, jp.table_base, target_off)?;
     }
 
@@ -9174,13 +9175,16 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         for slot in 0..span {
                             let entry_at = code.len();
                             code.0.extend_from_slice(&0i32.to_le_bytes());
-                            let target_off = if at_bool(is_default_slot.as_slice(), slot) { default_stub_off } else { None };
-                            jt_patches.push(JumpTablePatch {
-                                entry_at,
-                                table_base,
-                                target_block: at_u32(targets.as_slice(), slot),
-                                target_off,
-                            });
+                            // Inline stubs already have a final offset. Only block starts need fixups.
+                            if let Some(stub) = default_stub_off.filter(|_| at_bool(is_default_slot.as_slice(), slot)) {
+                                patch_x64_delta(code.as_mut_slice(), entry_at, table_base, stub)?;
+                            } else {
+                                jt_patches.push(JumpTablePatch {
+                                    entry_at,
+                                    table_base,
+                                    target_block: at_u32(targets.as_slice(), slot),
+                                });
+                            }
                         }
                     } else {
                         // Sparse switch: linear compare-and-branch chain.

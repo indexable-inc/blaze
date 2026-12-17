@@ -23,7 +23,10 @@ use syntax_tree::{FlatTree, Language, Splice, Text};
 
 use crate::{
     AstNode, SyntaxError,
-    SyntaxKind::{self, *},
+    SyntaxKind::{
+        self, BLOCK_EXPR, BYTE_STRING, COMMENT, C_STRING, FN, IDENT, INT_NUMBER, MATCH_ARM_LIST,
+        RECORD_EXPR_FIELD_LIST, SOURCE_FILE, STRING, WHITESPACE,
+    },
     SyntaxTreeBuilder, TextRange, TextSize, ast,
     parsing::{build_node, lexer_errors, reparse_node},
     syntax_node::RustLanguage,
@@ -110,10 +113,10 @@ pub(crate) fn incremental_reparse(
         return None;
     }
     let Ok(end) = TextSize::of(&**tree.source()) else { return None };
-    let edit = Edit::new(
-        tree, delete, insert, new_source, 0, edition, extensions, verification, outline.is_some(),
-        TextRange::up_to(end),
-    );
+    let group = Group::default().following((delete, insert))?;
+    let edit = group.edit(
+        tree, new_source, TextRange::up_to(end), edition, extensions, verification, outline.is_some(),
+    )?;
     let mut remaining = 4 * (reparse_bytes(tree.source())? + reparse_bytes(new_source)?);
     let mut unit = edit.unit(&mut remaining)?;
     let merged = merge_errors(errors, core::slice::from_mut(&mut unit))?;
@@ -142,31 +145,27 @@ pub(crate) fn reparse_all(
         return None;
     }
     // raw::spliced has already established ordered, disjoint edits on character
-    // boundaries. Both texts fit TextSize, hence every group delta fits i64.
+    // boundaries. Both texts fit TextSize.
     if TextSize::try_from(new_source.len()).is_err()
         || !local_lexing(tree.text(), new_source)
     {
         return None;
     }
     let Ok(end) = TextSize::of(&**tree.source()) else { return None };
-    let grown = |&(delete, insert): &(TextRange, &str)| {
-        let Ok(added) = TextSize::of(insert) else { return None };
-        Some(i64::from(u32::from(added)) - i64::from(u32::from(delete.len())))
-    };
     // alloc: one of each an edit, once a call
     let (mut units, mut groups): (Vec<Unit>, Vec<Group>) = (Vec::new(), Vec::new());
-    let (mut next, mut shift) = (0, 0);
+    let mut next = 0;
     // Overlapping lexical windows can grow by just one edit per attempt.
     // Switch to one full parse before repeated scans become quadratic.
     let mut remaining = 4 * (reparse_bytes(tree.source())? + reparse_bytes(new_source)?);
     while let Some(first) = edits.get(next) {
-        let mut group = Group { delete: first.0, shift, grown: grown(first)? };
+        let mut group = groups.last().copied().unwrap_or_default().following(*first)?;
         next += 1;
         let unit = loop {
             // Touching edits necessarily read one another. In particular, many
             // insertions at one offset must not re-lex every prefix in turn.
             while let Some(edit) = edits.get(next).filter(|it| it.0.start() == group.delete.end()) {
-                group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit)? });
+                group = group.joined(group.following(*edit)?);
                 next += 1;
             }
             let after = groups.last().map_or(TextSize::new(0), |it: &Group| it.delete.end());
@@ -178,7 +177,7 @@ pub(crate) fn reparse_all(
             let unit = attempt.unit(&mut remaining);
             let reach = attempt.reach.get();
             remaining = remaining.checked_sub(
-                u64::from(u32::from(reach.len())) + reparse_bytes(attempt.insert)?,
+                u64::from(u32::from(reach.len())) + u64::from(u32::from(group.insert.len())),
             )?;
             if units.last().map_or(false, |it: &Unit| it.reach.end() >= reach.start()) {
                 units.pop();
@@ -187,7 +186,7 @@ pub(crate) fn reparse_all(
             }
             let previous = next;
             while let Some(edit) = edits.get(next).filter(|it| it.0.start() <= reach.end()) {
-                group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit)? });
+                group = group.joined(group.following(*edit)?);
                 next += 1;
             }
             if previous != next {
@@ -195,7 +194,6 @@ pub(crate) fn reparse_all(
             }
             break unit?;
         };
-        shift = group.shift + group.grown;
         units.push(unit);
         groups.push(group);
     }
@@ -206,21 +204,26 @@ pub(crate) fn reparse_all(
     Some((tree, merged))
 }
 
-/// Edits of [`reparse_all`] parsed again as one: the old text `delete` from the first's start
-/// to the last's end, how many bytes longer the text before it is in the new, and how many
-/// longer it is itself.
-#[derive(Clone, Copy)]
+/// Corresponding spans of the old and new text, including unchanged gaps between edits.
+#[derive(Clone, Copy, Default)]
 struct Group {
     delete: TextRange,
-    shift: i64,
-    grown: i64,
+    insert: TextRange,
 }
 
+const _: () = assert!(core::mem::size_of::<Group>() == 16);
+
 impl Group {
-    /// This group and the one just after it, as one.
+    /// The bytes between consecutive edits are identical in both texts.
+    fn following(self, (delete, insert): (TextRange, &str)) -> Option<Group> {
+        let gap = delete.start().checked_sub(self.delete.end())?;
+        let start = self.insert.end().checked_add(gap)?;
+        let Ok(len) = TextSize::of(insert) else { return None };
+        Some(Group { delete, insert: TextRange::checked_at(start, len)? })
+    }
+
     fn joined(self, after: Group) -> Group {
-        let delete = self.delete.cover(after.delete);
-        Group { delete, shift: self.shift, grown: self.grown + after.grown }
+        Group { delete: self.delete.cover(after.delete), insert: self.insert.cover(after.insert) }
     }
 
     /// The group's edit, `bounds` the old text around it that holds no other edit.
@@ -234,24 +237,19 @@ impl Group {
         verification: VerificationEnabled,
         outline: bool,
     ) -> Option<Edit<'a>> {
-        let start = i64::from(u32::from(self.delete.start())) + self.shift;
-        let end = i64::from(u32::from(self.delete.end())) + self.shift + self.grown;
-        let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
-            return None;
-        };
-        let insert = new_source.get(start..end)?;
-        Some(Edit::new(
+        self.insert.checked_slice(new_source)?;
+        Some(Edit {
             tree,
-            self.delete,
-            insert,
             new_source,
-            self.shift,
+            delete: self.delete,
+            insert: self.insert,
+            bounds,
+            reach: Cell::new(self.delete),
             edition,
             extensions,
             verification,
             outline,
-            bounds,
-        ))
+        })
     }
 }
 
@@ -331,53 +329,23 @@ pub(crate) fn edit_between(old: &str, new: &str) -> (TextRange, usize) {
 
 struct Edit<'a> {
     tree: &'a FlatTree,
-    delete: TextRange,
-    insert: &'a str,
     new_source: &'a Text,
-    /// How many bytes longer the text before `delete` is in `new_source`: the other edits'
-    /// made with it.
-    shift: i64,
+    delete: TextRange,
+    insert: TextRange,
     /// The old text holding no other edit made with it: the new text of an element outside
     /// it is not known from this edit alone.
     bounds: TextRange,
+    /// The old text the checks have read so far.
+    reach: Cell<TextRange>,
     edition: Edition,
     /// The syntax extensions the tree was parsed under, which each part parsed again is too.
     extensions: Extensions,
     verification: VerificationEnabled,
     outline: bool,
-    /// The old text the checks have read so far.
-    reach: Cell<TextRange>,
 }
 
-impl<'a> Edit<'a> {
-    fn new(
-        tree: &'a FlatTree,
-        delete: TextRange,
-        insert: &'a str,
-        new_source: &'a Text,
-        shift: i64,
-        edition: Edition,
-        extensions: Extensions,
-        verification: VerificationEnabled,
-        outline: bool,
-        bounds: TextRange,
-    ) -> Edit<'a> {
-        let reach = Cell::new(delete);
-        Edit {
-            tree,
-            delete,
-            insert,
-            new_source,
-            shift,
-            bounds,
-            edition,
-            extensions,
-            verification,
-            outline,
-            reach,
-        }
-    }
-}
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Edit<'_>>() == 56);
 
 impl Edit<'_> {
     fn kind(&self, at: u32) -> SyntaxKind {
@@ -418,12 +386,10 @@ impl Edit<'_> {
         if !range.contains_range(self.delete) {
             return None;
         }
-        let shifted = i64::from(u32::from(range.start())) + self.shift;
-        let Ok(start) = u32::try_from(shifted) else { return None };
-        let Ok(inserted) = TextSize::try_from(self.insert.len()) else { return None };
-        let start = TextSize::new(start);
-        let len = range.len().checked_sub(self.delete.len())?.checked_add(inserted)?;
-        let end = start.checked_add(len)?;
+        let prefix = self.delete.start().checked_sub(range.start())?;
+        let suffix = range.end().checked_sub(self.delete.end())?;
+        let start = self.insert.start().checked_sub(prefix)?;
+        let end = self.insert.end().checked_add(suffix)?;
         self.new_source.get(usize::from(start)..usize::from(end))?;
         Some(TextRange::new(start, end))
     }
@@ -511,7 +477,8 @@ impl Edit<'_> {
             }
             // A broken delimiter may reject every enclosing block. Charge
             // each candidate, including repeated scans of inserted bytes.
-            let cost = u64::from(u32::from(tree.range(at).len())) + reparse_bytes(self.insert)?;
+            let cost = u64::from(u32::from(tree.range(at).len()))
+                + u64::from(u32::from(self.insert.len()));
             *remaining = (*remaining).checked_sub(cost)?;
             if body {
                 // An eager body may be inside Parser::in_full (e.g. a contract).
@@ -907,11 +874,12 @@ mod tests {
     use core::ops::Range;
 
     use blaze_ids::rng::SplitMix64;
-    use parser::Edition;
+    use parser::{Edition, Extensions, VerificationEnabled};
+    use syntax_tree::Text;
     use test_utils::{assert_eq_text, extract_range};
 
-    use super::*;
-    use crate::{Parse, SourceFile, Tree, tests::rust_files_under};
+    use super::{edit_between, incremental_reparse};
+    use crate::{AstNode, Parse, SourceFile, TextRange, TextSize, Tree, tests::rust_files_under};
 
     fn do_check(before: &str, replace_with: &str, reparsed_len: u32) {
         let (range, before) = extract_range(before);

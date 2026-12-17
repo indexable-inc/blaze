@@ -100,13 +100,11 @@ enum PreTerm {
 #[derive(Clone, Copy, Debug)]
 struct SecPtrIv {
     /// Position of this secondary lockstep pointer IV in `header`'s block parameter list.
-    param_pos: usize,
+    param_pos: u32,
     /// The `header` block param instruction index (`Ty::PTR`).
     param_inst: u32,
     /// Initial pointer value passed from `preheader`.
     init_val: u32,
-    /// Step instruction `PtrAdd(param_inst, 1 << step_shift)` in the body.
-    step_inst: u32,
     /// `log2(step_bytes)` (`0, 1, 2, 3`).
     step_shift: u32,
 }
@@ -139,19 +137,23 @@ enum ReductionInput {
 #[derive(Clone, Copy, Debug)]
 struct ReductionSpec {
     /// Position of this accumulator in `header`'s block parameter list.
-    param_pos: usize,
-    /// Scalar accumulator type (usually `elem_ty`, or wider `I64`/`I32` for `CountCond`).
-    acc_ty: Ty,
-    /// Initial value passed from `preheader`.
-    init_val: u32,
-    /// Associative combine op (`Add`, `Xor`, `Or`, `And`, `Smin`, `Smax`, `Umin`, `Umax`, `Fadd`).
-    op: Op,
-    /// Flags on the reduction op (e.g. `Flags::REASSOC` for `Fadd` / `Fma`).
-    flags: Flags,
+    param_pos: u32,
     /// The instruction computing `acc_next` in the loop body.
     update_inst: u32,
     /// Element expression(s) fed into the reduction update.
     input: ReductionInput,
+    /// Scalar accumulator type (usually `elem_ty`, or wider `I64`/`I32` for `CountCond`).
+    acc_ty: Ty,
+    /// Associative combine op (`Add`, `Xor`, `Or`, `And`, `Smin`, `Smax`, `Umin`, `Umax`, `Fadd`).
+    op: Op,
+    /// Flags on the reduction op (e.g. `Flags::REASSOC` for `Fadd` / `Fma`).
+    flags: Flags,
+}
+
+impl ReductionSpec {
+    fn initial(&self, pre_args: &[u32]) -> u32 {
+        at(pre_args, to_idx(self.param_pos))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,12 +167,6 @@ struct UnitStrideMem {
     row_idx_off: Option<u32>,
     /// Constant byte offset added to `base + (row_off + i) * mem_elem_bytes`.
     const_off: i32,
-    /// Stored value (for `Op::Store` only; `NONE` for `Op::Load`).
-    store_val: u32,
-    /// Original memory attributes index in `view.mems`.
-    mem_attr: u32,
-    /// Scalar element type of this memory access (`<= elem_ty` width).
-    mem_ty: Ty,
     /// `log2(mem_elem_bytes)` (`0, 1, 2, 3`).
     mem_shift: u32,
     /// Vector type `<lanes x mem_ty>` loaded or stored per vector step.
@@ -178,6 +174,17 @@ struct UnitStrideMem {
     /// `true` when the in-loop `Op::PtrAdd` producing this access carries `Flags::INBOUNDS`.
     inner_inbounds: bool,
 }
+
+impl UnitStrideMem {
+    fn stored_value(&self, view: &View<'_>) -> u32 {
+        at(view.extra, to_idx(at(view.data, to_idx(self.inst))))
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<SecPtrIv>() == 16);
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<ReductionSpec>() == 24);
+const _: () = assert!(core::mem::size_of::<UnitStrideMem>() == 28);
 
 struct VecLoopPlan<'a> {
     /// Alias facts used when accepting this plan, reused for runtime guard emission.
@@ -1669,10 +1676,9 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
                     .filter(|&step| iv_starts_zero_plan && p_ty == Ty::PTR && (allow_mixed || step == cand_shift))
                 {
                     sec_ptr_ivs.push(SecPtrIv {
-                        param_pos: pos,
+                        param_pos: to_u32(pos),
                         param_inst: p_inst,
                         init_val: at(pre_args, pos),
-                        step_inst: back_v,
                         step_shift,
                     });
                     continue;
@@ -1709,9 +1715,8 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
                     }
                     set_at(&mut is_reduction_update, bi, true);
                     reductions.push(ReductionSpec {
-                        param_pos: pos,
+                        param_pos: to_u32(pos),
                         acc_ty: p_ty,
-                        init_val: at(pre_args, pos),
                         op: Op::Add,
                         flags: Flags::NONE,
                         update_inst: back_v,
@@ -1738,9 +1743,8 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
                     }
                     set_at(&mut is_reduction_update, bi, true);
                     reductions.push(ReductionSpec {
-                        param_pos: pos,
+                        param_pos: to_u32(pos),
                         acc_ty: p_ty,
-                        init_val: at(pre_args, pos),
                         op: Op::Add,
                         flags: Flags::NONE,
                         update_inst: back_v,
@@ -1812,9 +1816,8 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
                 }
                 set_at(&mut is_reduction_update, bi, true);
                 reductions.push(ReductionSpec {
-                    param_pos: pos,
+                    param_pos: to_u32(pos),
                     acc_ty: p_ty,
-                    init_val: at(pre_args, pos),
                     op: red_op,
                     // Scalar prefixes can all be finite while lane sums overflow to
                     // opposite infinities and their combination produces NaN.
@@ -1906,9 +1909,6 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
                     base,
                     row_idx_off,
                     const_off,
-                    store_val: NONE,
-                    mem_attr: at(view.attrs, inst),
-                    mem_ty,
                     mem_shift,
                     mem_vec_ty,
                     inner_inbounds,
@@ -1957,9 +1957,6 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
                     base,
                     row_idx_off,
                     const_off,
-                    store_val: sv,
-                    mem_attr: at(view.attrs, inst),
-                    mem_ty,
                     mem_shift,
                     mem_vec_ty,
                     inner_inbounds,
@@ -2014,7 +2011,7 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
             .any(|r| matches!(r.input, ReductionInput::Popcnt { .. }));
         if has_popcnt
             && (!stores.is_empty()
-                || loads.iter().any(|l| l.mem_ty != elem_ty)
+                || loads.iter().any(|l| Ty(at(view.tys, to_idx(l.inst))) != elem_ty)
                 || reductions.iter().any(|r| !matches!(r.input, ReductionInput::Popcnt { .. })))
         {
             continue;
@@ -2046,13 +2043,14 @@ fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
             continue;
         }
         for st in stores.iter() {
-            stack.push(st.store_val);
+            stack.push(st.stored_value(view));
         }
         let mut inv_scalars: GuardedVec<'_, u32> = scratch_vec(0, scratch);
         let mut seen_inv_scalars = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         for iv in sec_ptr_ivs.iter() {
             set_at(&mut secondary, to_idx(iv.param_inst), true);
-            set_at(&mut secondary, to_idx(iv.step_inst), true);
+            let step = at(view.extra, back_args_start + to_idx(iv.param_pos));
+            set_at(&mut secondary, to_idx(step), true);
         }
         while let Some(v) = stack.pop() {
             let vi = to_idx(v);
@@ -4044,7 +4042,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             for red in plan.reductions.iter() {
                 if matches!(red.input, ReductionInput::OrderedFadd { .. }) || (needs_chunk && is_minmax_op(red.op)) {
                     // Ordered sums carry a scalar. Chunked extrema splat their carry in vec_chunk.
-                    red_id_splats.push(EmitVal::resolve(&val_map, red.init_val));
+                    red_id_splats.push(EmitVal::resolve(&val_map, red.initial(plan.pre_args)));
                     continue;
                 }
                 if matches!(red.input, ReductionInput::Popcnt { .. }) {
@@ -4054,7 +4052,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     continue;
                 }
                 let id_scalar = if is_minmax_op(red.op) {
-                    map_data_val(func.ops.len(), &val_map, red.init_val, &mut fixups)
+                    map_data_val(func.ops.len(), &val_map, red.initial(plan.pre_args), &mut fixups)
                 } else if plan.elem_ty.is_float() {
                     push_fadd_identity(&mut func, plan.elem_ty, red.flags)
                 } else if red.op == Op::And {
@@ -4119,7 +4117,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 }
                 chunk_init_args.push(EmitVal::New(p0_vec_bytes));
                 for red in plan.reductions.iter() {
-                    chunk_init_args.push(EmitVal::resolve(&val_map, red.init_val));
+                    chunk_init_args.push(EmitVal::resolve(&val_map, red.initial(plan.pre_args)));
                 }
                 push_jump_emit(&mut func, vec_chunk_blk, &chunk_init_args, &mut fixups);
 
@@ -4235,6 +4233,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             for (lidx, ld) in plan.loads.iter().enumerate() {
                 let si = at(&load_stream_idx, lidx);
                 let vptr = at(&ptr_params, si);
+                let mem_attr = at(view.attrs, to_idx(ld.inst));
                 let load_ty = if has_popcnt { loop_vec_ty } else { ld.mem_vec_ty };
                 let lane_bytes_i32 = i32::from_ne_bytes((plan.lanes << ld.mem_shift).to_ne_bytes());
                 for (u, vm) in vmaps.iter_mut().enumerate() {
@@ -4242,7 +4241,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     func.extra.push(vptr);
                     let u_i32 = i32::try_from(u).unwrap_or(0);
                     func.extra.push(u32::from_ne_bytes(ld.const_off.wrapping_add(u_i32.wrapping_mul(lane_bytes_i32)).to_ne_bytes()));
-                    let q = push_inst(&mut func, Op::Load, Flags::NONE, load_ty, idx, ld.mem_attr);
+                    let q = push_inst(&mut func, Op::Load, Flags::NONE, load_ty, idx, mem_attr);
                     set_at(vm, to_idx(ld.inst), q);
                 }
                 let is_last_load_of_stream =
@@ -4416,15 +4415,17 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             for (sidx, st) in plan.stores.iter().enumerate() {
                 let si = at(&store_stream_idx, sidx);
                 let dptr = at(&ptr_params, si);
+                let mem_attr = at(view.attrs, to_idx(st.inst));
+                let stored = to_idx(st.stored_value(&view));
                 let lane_bytes_i32 = i32::from_ne_bytes((plan.lanes << st.mem_shift).to_ne_bytes());
                 for (u, vm) in vmaps.iter().enumerate() {
-                    let sv = at(vm, to_idx(st.store_val));
+                    let sv = at(vm, stored);
                     let idx = to_u32(func.extra.len());
                     func.extra.push(sv);
                     func.extra.push(dptr);
                     let u_i32 = i32::try_from(u).unwrap_or(0);
                     func.extra.push(u32::from_ne_bytes(st.const_off.wrapping_add(u_i32.wrapping_mul(lane_bytes_i32)).to_ne_bytes()));
-                    push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, st.mem_attr);
+                    push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, mem_attr);
                 }
                 let is_last_store_of_stream =
                     !store_stream_idx.get(sidx + 1..).is_some_and(|rest| rest.iter().any(|&s| s == si));
@@ -4572,7 +4573,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 let init_new = if needs_chunk {
                     EmitVal::New(at(&chunk_acc_params, ridx))
                 } else {
-                    EmitVal::resolve(&val_map, red.init_val)
+                    EmitVal::resolve(&val_map, red.initial(plan.pre_args))
                 };
                 if matches!(red.input, ReductionInput::Popcnt { .. }) {
                     // Widen `<16 x i8>` byte accumulators pairwise into `<8 x i16>` (ZERO `u16` overflow:
@@ -4650,10 +4651,10 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 // Every non-IV parameter has an indexed carry in the plan.
                 let mut targs = scratch_filled(plan.pre_args.len(), EmitVal::New(vec_end), scratch);
                 for (sec, &end) in plan.sec_ptr_ivs.iter().zip(sec_ptr_ends.iter()) {
-                    set_at(&mut targs, sec.param_pos, EmitVal::New(end));
+                    set_at(&mut targs, to_idx(sec.param_pos), EmitVal::New(end));
                 }
                 for (red, &acc) in plan.reductions.iter().zip(accs.iter()) {
-                    set_at(&mut targs, red.param_pos, EmitVal::New(acc));
+                    set_at(&mut targs, to_idx(red.param_pos), EmitVal::New(acc));
                 }
                 targs
             };
@@ -4979,9 +4980,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             let elem_val = if l == p_inst { r } else if r == p_inst { l } else { bad = true; break; };
             set_at(&mut is_red_upd, bi, true);
             reductions.push(ReductionSpec {
-                param_pos: pos,
+                param_pos: to_u32(pos),
                 acc_ty: Ty::I64,
-                init_val: at(pre_args, pos),
                 op: bop,
                 flags: Flags::NONE,
                 update_inst: back_v,
@@ -5559,14 +5559,14 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                         Op::Add,
                         Flags::NONE,
                         Ty::I64,
-                        EmitVal::resolve(&val_map, red.init_val),
+                        EmitVal::resolve(&val_map, red.initial(plan.pre_args)),
                         EmitVal::New(r_lane),
                         &mut fixups,
                     ));
                 }
                 let mut tail_args = scratch_filled(plan.pre_args.len(), EmitVal::New(iv_done), scratch);
                 for (red, &acc) in plan.reductions.iter().zip(red_scalars.iter()) {
-                    set_at(&mut tail_args, red.param_pos, EmitVal::New(acc));
+                    set_at(&mut tail_args, to_idx(red.param_pos), EmitVal::New(acc));
                 }
                 push_jump_emit(&mut func, orig_hdr_new, &tail_args, &mut fixups);
             } else {
@@ -5758,14 +5758,14 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                         red.op,
                         Flags::NONE,
                         Ty::I64,
-                        EmitVal::resolve(&val_map, red.init_val),
+                        EmitVal::resolve(&val_map, red.initial(plan.pre_args)),
                         EmitVal::New(r_lane),
                         &mut fixups,
                     ));
                 }
                 let mut tail_args = scratch_filled(plan.pre_args.len(), EmitVal::New(iv_done), scratch);
                 for (red, &acc) in plan.reductions.iter().zip(red_scalars.iter()) {
-                    set_at(&mut tail_args, red.param_pos, EmitVal::New(acc));
+                    set_at(&mut tail_args, to_idx(red.param_pos), EmitVal::New(acc));
                 }
                 push_jump_emit(&mut func, orig_hdr_new, &tail_args, &mut fixups);
             }

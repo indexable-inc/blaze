@@ -20,19 +20,23 @@ const MAX_CARRIED_BITS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
-    Keep,
-    Root,
+    // Only candidates need their saturated use count. Once a chain is
+    // selected, its leaf count can occupy the same space.
+    Keep(u8),
+    Root(u8),
     Inner,
     Omit,
-    Chain(usize),
+    Chain(u32),
 }
 
 #[derive(Clone, Copy)]
 struct Node {
     depth: u64,
-    uses: u8,
     role: Role,
 }
+
+const _: () = assert!(core::mem::size_of::<Role>() == 8);
+const _: () = assert!(core::mem::size_of::<Node>() == 16);
 
 fn pair(view: &View<'_>, i: usize) -> Option<[u32; 2]> {
     let pos = to_idx(*view.data.get(i)?);
@@ -105,11 +109,13 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
                 if args.iter().any(|&v| (i..range.end).contains(&to_idx(v))) {
                     continue;
                 }
-                nodes.get_mut(i)?.role = Role::Root;
+                let node = nodes.get_mut(i)?;
+                let Role::Keep(uses) = node.role else { return None };
+                node.role = Role::Root(uses);
                 for v in args {
                     let j = to_idx(v);
-                    if j >= range.start && j < i && nodes.get(j)?.uses == 1
-                        && nodes.get(j)?.role == Role::Root && view.op(j) == view.op(i)
+                    if j >= range.start && j < i && nodes.get(j)?.role == Role::Root(1)
+                        && view.op(j) == view.op(i)
                     {
                         nodes.get_mut(j)?.role = Role::Inner;
                         has_tree = true;
@@ -165,7 +171,7 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
             }
             let latency = u64::from(op_latency_cycles(view.op(i)));
             let original = ready + latency;
-            if nodes.get(i)?.role != Role::Root || !pair(view, i)?.iter().any(|&v| {
+            if !matches!(nodes.get(i)?.role, Role::Root(_)) || !pair(view, i)?.iter().any(|&v| {
                 nodes.get(to_idx(v)).is_some_and(|n| n.role == Role::Inner)
             }) {
                 nodes.get_mut(i)?.depth = original;
@@ -245,7 +251,8 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
 
             if rewrite {
                 nodes.get_mut(i)?.depth = new_depth;
-                nodes.get_mut(i)?.role = Role::Chain(tree.len());
+                let Ok(count) = u32::try_from(tree.len()) else { return None };
+                nodes.get_mut(i)?.role = Role::Chain(count);
                 for &j in inner.iter() {
                     nodes.get_mut(j)?.role = Role::Omit;
                 }
@@ -279,14 +286,16 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
     }) {
         return Ok(None);
     }
-    let init = Node { depth: 0, uses: 0, role: Role::Keep };
+    let init = Node { depth: 0, role: Role::Keep(0) };
     let heap = Erased::new(alloc);
     let scratch = heap.handle();
     let mut nodes = scratch_filled(view.len(), init, scratch);
     for i in 0..view.len() {
         dce::for_each_use(&view, i, |v| {
             let Some(n) = nodes.get_mut(to_idx(v)) else { return };
-            n.uses = n.uses.saturating_add(1);
+            if let Role::Keep(uses) = &mut n.role {
+                *uses = uses.saturating_add(1);
+            }
         });
     }
     let mut leaves = scratch_vec(0, scratch);
@@ -306,10 +315,11 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
         match node.role {
             Role::Omit => continue,
             Role::Chain(n) => {
-                changed += n - 1;
-                next += n - 1;
+                let emitted = to_idx(n) - 1;
+                changed += emitted;
+                next += emitted;
             }
-            Role::Keep | Role::Root | Role::Inner => next += 1,
+            Role::Keep(_) | Role::Root(_) | Role::Inner => next += 1,
         }
         *map.get_mut(i).ok_or_else(invalid)? = to_u32(next - 1);
     }
@@ -322,7 +332,7 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
         match node.role {
             Role::Omit => continue,
             Role::Chain(n) => {
-                let end = pos.checked_add(n).ok_or_else(invalid)?;
+                let end = pos.checked_add(to_idx(n)).ok_or_else(invalid)?;
                 let (&first, tail) = leaves.get(pos..end).and_then(|s| s.split_first()).ok_or_else(invalid)?;
                 let mut acc = *map.get(to_idx(first)).ok_or_else(invalid)?;
                 for &v in tail {
@@ -333,7 +343,7 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
                 }
                 pos = end;
             }
-            Role::Keep | Role::Root | Role::Inner => {
+            Role::Keep(_) | Role::Root(_) | Role::Inner => {
                 dce::copy_remapped_checked(&view, i, &map, None, &mut out)?;
             }
         }

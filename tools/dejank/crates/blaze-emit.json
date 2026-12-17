@@ -474,6 +474,26 @@
         "crates/blaze-emit/src/variadic_tests.rs",
         "crates/blaze-emit/src/verified_isel.rs"
       ]
+    },
+    {
+      "lane": "H529",
+      "severity": "P2",
+      "summary": "Reduce per-value, per-block and per-fixup storage and remove duplicate frame, scheduler and register state.",
+      "mechanism": "Use one payload per selected value and one traversal state per shrink-wrap block. Derive frame sizes, buffer positions and counts from their owners. Compact register saves, literal pool links, unwind calls and assembly operands. Resolve known x86-64 jump-table stubs immediately. Pin hot layouts with compile-time size assertions.",
+      "files": [
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/frame.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/msched.rs",
+        "crates/blaze-emit/src/opt/shrink_wrap.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/opt/x86_64/asm.rs",
+        "crates/blaze-emit/src/opt/x86_64/asm/assemble.rs",
+        "crates/blaze-emit/src/pass.rs",
+        "crates/blaze-emit/src/pass/frame.rs",
+        "crates/blaze-emit/src/pass/unwind.rs",
+        "crates/blaze-emit/src/tpde_a64.rs"
+      ]
     }
   ],
   "open": [],
@@ -483,6 +503,7 @@
     "notes": "The emitter owns instruction selection, tier policy, final encoding, SFI metering and native execution tests. It consumes the shared CFG layout, machine IR, register allocator, ABI and encoder crates."
   },
   "conclusions": [
+    "H529 static layout and caller audit. Calculated 64-bit sizes in bytes include ValEntry 40 → 32, SaveEntry 24 → 8, BlockState 24 → 12, JumpTablePatch 40 → 24 and x86-64 assembly Block 588 → 260. Public APIs and persisted layouts are unchanged. No builds or tests ran.",
     "H138 audited production and test sources. Production has zero unsafe constructs and lib.rs enforces #![cfg_attr(not(test), forbid(unsafe_code))]. This was a source audit only. Compilation, Miri and native execution were not run.",
     "H138 counted unexpanded sources across all cfg targets before → after the audit. Test-only unsafe constructs totaled 431 → 513, comprising 383 → 430 blocks, 4 → 4 impls, 9 → 14 function definitions (including the unsafe extern C getter), 15 → 13 extern blocks, 19 → 50 unsafe function pointer type occurrences and 1 → 2 unsafe naked attributes. The increase reflects explicit unsafe function types and calls in the native harnesses. Another 11 mentions occur in 8 comments or doc lines and 3 diagnostic literals.",
     "H138 replaced integer-to-function transmutes with Executable::as_fn for mapping entries and retained the placed pointer for interior entries. Corrected argument and return signatures for row and position loads, overflow results and half/quad operations. Mixed integer widths and arities use explicit AAPCS64 or SysV register calls with C clobbers. Shrink-wrap uses typed entries. The shared RA harness saves LR across calls, preserves reported nonvolatile saves and checks frame sizing and spill bounds.",

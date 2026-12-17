@@ -1836,6 +1836,8 @@ const _: () = assert!(size_of::<SigRec>() == 12);
 const _: () = assert!(size_of::<ParamRec>() == 8);
 const _: () = assert!(size_of::<MemAttrsRec>() == 8);
 const _: () = assert!(size_of::<VarRec>() == 52);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<View<'static>>() == 576);
 
 /// A signature, read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

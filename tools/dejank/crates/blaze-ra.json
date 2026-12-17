@@ -29,6 +29,18 @@
         "crates/blaze-ra/src/mra_chordal.rs",
         "crates/blaze-ra/src/mra_fast.rs"
       ]
+    },
+    {
+      "lane": "H529",
+      "severity": "P2",
+      "summary": "Reduce the machine function, instruction facts, register pools and allocation scratch.",
+      "mechanism": "Latch only BuilderLimit, keep FP counts and vertex and writer IDs at u32, borrow pool order and share constant FP arrays. Bound runs by bank capacity and derive free registers from occupancy.",
+      "files": [
+        "crates/blaze-ra/src/mfunc.rs",
+        "crates/blaze-ra/src/mra.rs",
+        "crates/blaze-ra/src/mra_fast.rs",
+        "crates/blaze-ra/src/mra_chordal.rs"
+      ]
     }
   ],
   "open": [],
@@ -43,6 +55,7 @@
     "H387 moved metadata, allocator scratch and test vectors to capability storage. Builders record exhausted IDs and propagate BuilderLimit to verification and allocation. Casts fell from 13 to 0 and production expect calls from 7 to 0. Of 105 production legacy Vec constructor sites, 25 remain for mutable MFunc columns and output transferred into them. ScratchVecGuard implements Deref and DerefMut, so the workspace edition remains. Source inspection only, without builds or tests.",
     "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11. Separately, 2 expect(clippy::too_many_arguments) attributes in mra.rs match the repository lint blaze::no_expect_too_many_args.",
     "H486 static review of PR #4318. Reviewed MFunc ownership and scratch slice access. Reserved x23–x27 across graph, fast and chordal allocation and constrained spill bases. Added pressure and reservation coverage.",
-    "H521 production and tests. Glob imports (use ...::*) remained at 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 98 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
+    "H521 production and tests. Glob imports (use ...::*) remained at 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 98 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran.",
+    "H529 64-bit Rust layout targets in bytes: MFunc 392, InstFacts 40, RegPools 30, FastPoolMasks 48, FastBlockState 656, Bank 124, Active 124, ready entries 4. Multiple four-register operations still require a 40-byte MOp. Static review only. No builds or tests ran."
   ]
 }

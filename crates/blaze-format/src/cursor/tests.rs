@@ -283,6 +283,11 @@ fn a_short_read_names_where_and_what_and_moves_nothing() {
 
 #[test]
 fn a_prefix_past_the_end_is_refused_and_unread() {
+    let mut read = Reader::new(&[7, 3, 1]);
+    assert_eq!(read.uleb(), Ok(7));
+    assert_eq!(read.bytes_uleb(), Err(Error { at: 2, wanted: Wanted::Bytes { len: 3, left: 1 } }));
+    assert_eq!(read.at(), 1);
+    assert_eq!(read.remaining(), &[3, 1]);
     let mut out = Vec::new();
     out.put_u32(10);
     out.put_bytes(b"abc");

@@ -45,6 +45,17 @@
         "crates/blaze-abi/src/lib.rs",
         "crates/blaze-abi/src/soft_fp_abi.rs"
       ]
+    },
+    {
+      "lane": "H529",
+      "severity": "P2",
+      "summary": "Compact scalar locations, argument walking and SCC edges.",
+      "mechanism": "Store scalar stack width once for size and alignment. Keep the OS on AbiWalk, pack fast and sret flags, and derive SCC membership from valid edge endpoints.",
+      "files": [
+        "crates/blaze-abi/src/abi.rs",
+        "crates/blaze-abi/src/plans.rs",
+        "crates/blaze-abi/src/soft_fp_abi.rs"
+      ]
     }
   ],
   "open": [],
@@ -60,6 +71,7 @@
     "H384 static review found no exhaustive external ArgumentReject matches. The sole lossy map_err was fixed. No macro_rules!, ignored fallibles or allow attributes were found.",
     "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11.",
     "H486 static review of PR #4318. Replaced obsolete ModuleAbiPlan teardown with nested DropWith using the plan allocator. Restricted SCC pins to x19–x22 and rejected invalid alignments. Added allocation, pinning and alignment regressions.",
-    "H521 production and tests. Glob imports (use ...::*) 6 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 20 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran."
+    "H521 production and tests. Glob imports (use ...::*) 6 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 20 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran.",
+    "H529 Under the default 64-bit rustc layout (not(mblaze)), AbiLocation shrinks from 16 to 8 bytes and AbiWalk from 24 to 16 bytes. StackArgCursor 8 -> 4 and 64-bit SCC edges 24 -> 16. No external workspace consumer of AbiLocation::Stack found. Static review only. No builds or tests ran."
   ]
 }

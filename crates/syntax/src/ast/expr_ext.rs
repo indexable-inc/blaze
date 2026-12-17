@@ -3,7 +3,11 @@
 //! These methods should only do simple, shallow tasks related to the syntax of the node itself.
 
 use crate::{
-    SyntaxKind::{self, *},
+    SyntaxKind::{
+        self, ARG_LIST, BLOCK_EXPR, BYTE, BYTE_STRING, CHAR, CONST_BLOCK_PAT, C_STRING, FALSE_KW,
+        FLOAT_NUMBER, FN, FOR_EXPR, F_STRING, IF_EXPR, INT_NUMBER, LET_ELSE, LOOP_EXPR, MATCH_EXPR,
+        RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW, UNDERSCORE_EXPR, WHILE_EXPR,
+    },
     NodeOrToken, SyntaxError, SyntaxNode, SyntaxToken,
     ast::{
         self, ArgList, AstChildren, AstNode, BlockExpr, ClosureExpr, Const, Expr,

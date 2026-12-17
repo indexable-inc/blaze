@@ -110,10 +110,13 @@ impl Drop for InternalNode<'_> {
 struct Path<'a> {
     lower: Option<&'a [u8]>,
     upper: Option<&'a [u8]>,
-    depth: u8,
     // All branches visited by this walk must terminate at the same level.
     leaf_depth: &'a Cell<Option<u8>>,
+    depth: u8,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Path<'static>>() == 48);
 
 impl<'a> Path<'a> {
     fn root(leaf_depth: &'a Cell<Option<u8>>) -> Self {
@@ -160,8 +163,11 @@ enum InsertStep {
 enum DeleteStep {
     NotFound,
     Empty,
-    Deleted { new_pba: PageRef, body_bytes: usize },
+    Deleted { new_pba: PageRef, underfull: bool },
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<DeleteStep>() == 32);
 
 impl<'a> LeafNode<'a> {
     fn insert(&mut self, pos: usize, key: &[u8], value: &[u8]) -> Result<(), DbError> {
@@ -536,10 +542,10 @@ fn delete_recursive<D: BlockDriver, A: Allocator + Copy>(
                 pager.retire_page(node_pba.pba)?;
                 return Ok(DeleteStep::Empty);
             }
-            let body_bytes = leaf.encoded_body_len();
+            let underfull = leaf.encoded_body_len() < UNDERFLOW_BYTES;
             let new_pba = write_leaf_node(pager, &leaf)?;
             pager.retire_page(node_pba.pba)?;
-            Ok(DeleteStep::Deleted { new_pba, body_bytes })
+            Ok(DeleteStep::Deleted { new_pba, underfull })
         }
         DecodedNode::Internal(mut internal) => {
             let child_idx = find_child_index(internal.keys.as_slice(), key);
@@ -578,19 +584,19 @@ fn delete_recursive<D: BlockDriver, A: Allocator + Copy>(
                     }
                     internal.keys.remove_shift(child_idx.saturating_sub(1)).drop_with(alloc);
                 }
-                DeleteStep::Deleted { new_pba, body_bytes } => {
+                DeleteStep::Deleted { new_pba, underfull } => {
                     if let Some(slot) = internal.children.get_mut(child_idx) {
                         *slot = new_pba;
                     }
-                    if body_bytes < UNDERFLOW_BYTES && internal.children.len() > 1 {
+                    if underfull && internal.children.len() > 1 {
                         rebalance_child(pager, &mut internal, child_idx, path)?;
                     }
                 }
             }
-            let body_bytes = internal.encoded_body_len();
+            let underfull = internal.encoded_body_len() < UNDERFLOW_BYTES;
             let new_pba = write_internal_node(pager, &internal)?;
             pager.retire_page(node_pba.pba)?;
-            Ok(DeleteStep::Deleted { new_pba, body_bytes })
+            Ok(DeleteStep::Deleted { new_pba, underfull })
         }
     }
 }

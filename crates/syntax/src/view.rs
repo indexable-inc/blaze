@@ -24,11 +24,55 @@ use std::sync::Arc;
 use crate::{AstPtr, Either, FlatTree, Parse, RustLanguage, SyntaxKind, SyntaxNodePtr, TextRange};
 
 pub use self::{
-    expr_ext::*,
-    generated::{nodes::*, tokens::*},
-    node_ext::*,
-    token_ext::*,
-    traits::*,
+    expr_ext::{ArrayExprKind, BlockModifier, CallArg, CallableExpr, ElseBranch, LiteralKind},
+    generated::{
+        nodes::{
+            Abi, Adt, AnyAttr, AnyHasArgList, AnyHasAttrs, AnyHasGenericArgs, AnyHasGenericParams,
+            AnyHasLoopBody, AnyHasModuleItem, AnyHasName, AnyHasTypeBounds, AnyHasVisibility,
+            ArgList, ArrayExpr, ArrayType, AsmClobberAbi, AsmConst, AsmDirSpec, AsmExpr, AsmLabel,
+            AsmOperand, AsmOperandExpr, AsmOperandNamed, AsmOption, AsmOptions, AsmPiece,
+            AsmRegOperand, AsmRegSpec, AsmSym, AssocItem, AssocItemList, AssocTypeArg, Attr,
+            AwaitExpr, BecomeExpr, BinExpr, BlockExpr, BoxPat, BreakExpr, CallExpr, CastExpr,
+            CfgAtom, CfgAttrMeta, CfgComposite, CfgMeta, CfgPredExpr, CfgPredPat, CfgPredicate,
+            ClosureExpr, Const, ConstArg, ConstBlockPat, ConstParam, ContinueExpr, DerefPat,
+            DocComment, DynTraitType, EffectRow, Enum, Expr, ExprStmt, ExternBlock, ExternCrate,
+            ExternItem, ExternItemList, FieldExpr, FieldList, Fn, FnPtrType, ForBinder, ForExpr,
+            ForType, FormatArgsArg, FormatArgsExpr, GenericArg, GenericArgList, GenericParam,
+            GenericParamList, GuardPat, IdentPat, IfExpr, Impl, ImplRestriction, ImplTraitType,
+            IncludeBytesExpr, IndexExpr, InferType, Item, ItemList, KeyValueMeta, Label, LetElse,
+            LetExpr, LetStmt, Lifetime, LifetimeArg, LifetimeParam, Literal, LiteralPat, LoopExpr,
+            MacroCall, MacroDef, MacroExpr, MacroItems, MacroPat, MacroRules, MacroStmts, MacroType,
+            MatchArm, MatchArmList, MatchExpr, MatchGuard, Meta, MethodCallExpr, Module,
+            MutRestriction, Name, NameRef, NeverType, NotNull, OffsetOfExpr, OrPat, Param,
+            ParamList, ParenExpr, ParenPat, ParenType, ParenthesizedArgList, Pat, Path, PathExpr,
+            PathMeta, PathPat, PathSegment, PathType, PatternType, PrefixExpr, PtrType, RangeExpr,
+            RangePat, RecordExpr, RecordExprField, RecordExprFieldList, RecordField,
+            RecordFieldList, RecordPat, RecordPatField, RecordPatFieldList, RecordType, RefExpr,
+            RefPat, RefType, Rename, RestPat, RetType, ReturnExpr, ReturnTypeSyntax, SelfParam,
+            SlicePat, SliceType, SourceFile, SpecClause, Static, Stmt, StmtList, Struct, TokenTree,
+            TokenTreeMeta, Trait, TryBlockModifier, TryExpr, TupleExpr, TupleField, TupleFieldList,
+            TuplePat, TupleStructPat, TupleType, Type, TypeAlias, TypeAnchor, TypeArg, TypeBound,
+            TypeBoundList, TypeParam, UnderscoreExpr, Union, UnionType, UnsafeBinderCastExpr,
+            UnsafeBinderType, UnsafeMeta, Use, UseBoundGenericArg, UseBoundGenericArgs, UseTree,
+            UseTreeList, Variant, VariantDef, VariantList, Visibility, VisibilityInner, WhereClause,
+            WherePred, WhileExpr, WildcardPat, YeetExpr, YieldExpr,
+        },
+        tokens::{
+            Byte, ByteString, CString, Char, Comment, FloatNumber, Ident, IntNumber, String,
+            Whitespace,
+        },
+    },
+    node_ext::{
+        AttrKind, CfgAtomKey, FieldKind, Macro, NameLike, NameOrNameRef, PathSegmentKind,
+        SelfParamKind, SlicePatComponents, StructKind, TokenTreeChildren, TypeBoundKind,
+        TypeOrConstParam, VisibilityKind,
+    },
+    token_ext::{AnyComment, AnyString, CommentKind, CommentShape, IsString, QuoteOffsets, Radix},
+    traits::{
+        AttrsIter, AttrsWithDocIncludingInner, HasArgList, HasAttrs, HasGenericArgs,
+        HasGenericParams, HasLoopBody, HasModuleItem, HasName, HasTypeBounds, HasVisibility,
+        attrs_including_inner, attrs_with_doc_including_inner, block_may_start_with_inner_attr,
+    },
 };
 pub use crate::ast::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering, RangeOp, UnaryOp};
 pub use syntax_tree::view::NodeId;

@@ -91,8 +91,9 @@ struct Measured {
     elements: usize,
 }
 
-fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
-    let before = HELD.load(Ordering::Relaxed) as i128;
+fn measure(texts: &[Arc<str>], outline: bool) -> std::io::Result<Measured> {
+    let live_bytes = || i128::try_from(HELD.load(Ordering::Relaxed)).map_err(std::io::Error::other);
+    let before = live_bytes()?;
     let start = Instant::now();
     let parses: Vec<_> = texts
         .iter()
@@ -102,7 +103,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
         })
         .collect();
     let parsed = start.elapsed();
-    let held = HELD.load(Ordering::Relaxed) as i128 - before;
+    let held = live_bytes()? - before;
     let start = Instant::now();
     let mut elements = 0;
     for parse in &parses {
@@ -114,7 +115,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
         }
     }
     let walked = start.elapsed();
-    let held_walked = HELD.load(Ordering::Relaxed) as i128 - before;
+    let held_walked = live_bytes()? - before;
     let start = Instant::now();
     let mut ptrs = Vec::new();
     for parse in &parses {
@@ -138,7 +139,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     let found = start.elapsed();
     // A parse's tree is freed where it is dropped, so the next count starts from here.
     drop(parses);
-    Measured { parsed, held, walked, held_walked, nodes, found, elements }
+    Ok(Measured { parsed, held, walked, held_walked, nodes, found, elements })
 }
 
 fn main() -> std::io::Result<()> {
@@ -149,15 +150,23 @@ fn main() -> std::io::Result<()> {
     let texts: Vec<Arc<str>> =
         paths.iter().map(|it| std::fs::read_to_string(it).map(Arc::from)).collect::<std::io::Result<_>>()?;
     let bytes: usize = texts.iter().map(|it| it.len()).sum();
-    let full = measure(&texts, false);
-    let outline = measure(&texts, true);
+    let full = measure(&texts, false)?;
+    let outline = measure(&texts, true)?;
     assert_eq!(full.elements, outline.elements, "the trees have the same elements");
     let ms = |it: Duration| it.as_secs_f64() * 1e3;
-    let mb = |it: i128| it as f64 / (1 << 20) as f64;
+    let mb = |bytes: i128| {
+        let magnitude = bytes
+            .unsigned_abs()
+            .to_be_bytes()
+            .into_iter()
+            .fold(0.0, |acc, byte| acc * 256.0 + f64::from(byte));
+        let size = magnitude / 1_048_576.0;
+        if bytes < 0 { -size } else { size }
+    };
     println!(
         "{} files, {:.1} MB of text, {} nodes and tokens",
         texts.len(),
-        bytes as f64 / (1 << 20) as f64,
+        mb(i128::try_from(bytes).map_err(std::io::Error::other)?),
         full.elements
     );
     for (name, it) in [("full", &full), ("outline", &outline)] {

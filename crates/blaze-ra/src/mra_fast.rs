@@ -52,11 +52,14 @@ const VF_MULTI_EXT_USE: u8 = 1 << 7;
 #[derive(Clone, Copy)]
 struct RevInst {
     op: MOp,
-    flags: MInstFlags,
     vdef: u32,
     vuse: u32,
     note: u32,
+    flags: MInstFlags,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<RevInst>() == 56);
 
 /// Instruction-wide physical definition and early-clobber masks, seeded from fixed physical
 /// definitions (`op_pd`) so live-through evacuations, sibling def temporaries, and early-clobber
@@ -96,17 +99,19 @@ const fn preg_from_bit(bit: u8) -> PReg {
 }
 
 /// Precomputed bitmasks and preferred orderings for `O(1)` register selection.
-struct FastPoolMasks {
+struct FastPoolMasks<'s> {
     gpr_scratch_mask: u64,
     gpr_callee_mask: u64,
     fp_scratch_mask: u64,
     fp_callee_mask: u64,
-    custom_gpr_order: Option<[u8; 16]>,
-    custom_gpr_len: usize,
+    custom_gpr_order: Option<&'s [u8]>,
 }
 
-impl FastPoolMasks {
-    fn from_pools(pools: &RegPools, has_custom_gpr_order: bool) -> Self {
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FastPoolMasks<'_>>() == 48);
+
+impl<'s> FastPoolMasks<'s> {
+    fn from_pools(pools: &'s RegPools, has_custom_gpr_order: bool) -> Self {
         let mut gpr_scratch_mask = 0u64;
         for &hw in pools.scratch_slice(RegBank::Gpr) {
             if hw < 32 {
@@ -131,18 +136,12 @@ impl FastPoolMasks {
                 fp_callee_mask |= 1u64 << (32 + hw);
             }
         }
-        let (custom_gpr_order, custom_gpr_len) = if has_custom_gpr_order {
-            (Some(pools.gpr_scratch), pools.gpr_scratch_len)
-        } else {
-            (None, 0)
-        };
         Self {
             gpr_scratch_mask,
             gpr_callee_mask,
             fp_scratch_mask,
             fp_callee_mask,
-            custom_gpr_order,
-            custom_gpr_len,
+            custom_gpr_order: has_custom_gpr_order.then(|| pools.scratch_slice(RegBank::Gpr)),
         }
     }
 
@@ -161,18 +160,13 @@ impl FastPoolMasks {
         self.bank_scratch(is_fp) | self.bank_callee(is_fp)
     }
 
-    #[inline]
-    const fn is_allocatable_bit(&self, is_fp: bool, bit: u8) -> bool {
-        bit < 64 && (self.bank_all(is_fp) & (1u64 << bit)) != 0
-    }
-
     /// Picks one free register bit in `O(1)` (`trailing_zeros` on bitmasks), preferring
     /// `X9..=X15` / `V16..=V28` caller-saved scratch before argument regs and callee-saved regs.
     #[inline]
     fn pick_free(&self, is_fp: bool, avail: u64) -> Option<u8> {
         if !is_fp {
             if let Some(order) = self.custom_gpr_order {
-                for &hw in subslice(&order, 0, self.custom_gpr_len) {
+                for &hw in order {
                     if (avail & (1u64 << hw)) != 0 {
                         return Some(hw);
                     }
@@ -324,33 +318,33 @@ impl Snippet<'_> {
 
 /// Active per-block backwards register-allocation state (all fixed-size stack arrays + flat slices).
 struct FastBlockState<'s> {
-    pools: FastPoolMasks,
+    pools: FastPoolMasks<'s>,
     vreg_class: &'s [VRegClass],
     vreg_flags: &'s mut [u8],
     vreg_spill_off: &'s mut [u32],
     vreg_to_reg: &'s mut [u8],
-    reg_to_vreg: [u32; 64],
-    reg_stamp: [u32; 64],
-    /// Bitmask of currently FREE allocatable physical registers (`1` = free, `0` = occupied/unallocatable).
-    free_mask: u64,
     /// Bitmask of currently OCCUPIED physical registers (`1` = holds a live `VReg`).
     occ_mask: u64,
     /// Bitmask of physical registers holding live non-`VReg` ABI/fixed values.
     phys_live: u64,
-    tick: u32,
     spills: &'s mut SpillSlots,
+    reg_to_vreg: [u32; 64],
+    reg_stamp: [u32; 64],
+    tick: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<FastBlockState<'_>>() == 656);
 
 impl<'s> FastBlockState<'s> {
     fn new(
-        pools: FastPoolMasks,
+        pools: FastPoolMasks<'s>,
         vreg_class: &'s [VRegClass],
         vreg_flags: &'s mut [u8],
         vreg_spill_off: &'s mut [u32],
         vreg_to_reg: &'s mut [u8],
         spills: &'s mut SpillSlots,
     ) -> Self {
-        let all_alloc = pools.bank_all(false) | pools.bank_all(true);
         Self {
             pools,
             vreg_class,
@@ -359,7 +353,6 @@ impl<'s> FastBlockState<'s> {
             vreg_to_reg,
             reg_to_vreg: [NONE_U32; 64],
             reg_stamp: [0u32; 64],
-            free_mask: all_alloc,
             occ_mask: 0,
             phys_live: 0,
             tick: 1,
@@ -381,9 +374,13 @@ impl<'s> FastBlockState<'s> {
             }
         }
         self.occ_mask = 0;
-        self.free_mask = self.pools.bank_all(false) | self.pools.bank_all(true);
         self.phys_live = block_p_live_out;
         self.tick = 1;
+    }
+
+    #[inline]
+    const fn free_mask(&self, is_fp: bool) -> u64 {
+        self.pools.bank_all(is_fp) & !self.occ_mask
     }
 
     #[inline]
@@ -429,7 +426,6 @@ impl<'s> FastBlockState<'s> {
         slice_set(self.vreg_to_reg, to_idx(v), bit);
         let t = self.next_tick();
         slice_set(&mut self.reg_stamp, bi, t);
-        self.free_mask &= !mask;
         self.occ_mask |= mask;
         if let Some(f) = self.vreg_flags.get_mut(to_idx(v)) {
             *f |= VF_ALLOCATED;
@@ -446,10 +442,6 @@ impl<'s> FastBlockState<'s> {
         }
         let mask = 1u64 << bit;
         self.occ_mask &= !mask;
-        let is_fp = bit >= 32;
-        if self.pools.is_allocatable_bit(is_fp, bit) {
-            self.free_mask |= mask;
-        }
     }
 
     /// Evacuates whatever `VReg` currently occupies `bit`:
@@ -479,7 +471,7 @@ impl<'s> FastBlockState<'s> {
         } else {
             0
         };
-        let avail = self.free_mask & !(self.phys_live | forbidden_mask | extra_forbid);
+        let avail = self.free_mask(is_fp) & !(self.phys_live | forbidden_mask | extra_forbid);
         let new_bit = if prefer_callee {
             self.pools.pick_free_callee_first(is_fp, avail)
         } else {
@@ -556,10 +548,10 @@ impl<'s> FastBlockState<'s> {
         let blocked_mask = forbid_self_mask | pinned_mask;
         let cls = slice_at(self.vreg_class, vi, VRegClass::Gpr64);
         let is_fp = cls.is_fp_or_vec();
-        let avail = self.free_mask & !(self.phys_live | blocked_mask);
+        let avail = self.free_mask(is_fp) & !(self.phys_live | blocked_mask);
 
         if let Some(hb) = hint_bit.filter(|&hb| {
-            self.pools.is_allocatable_bit(is_fp, hb) && (avail & (1u64 << hb)) != 0
+            hb < 64 && (avail & (1u64 << hb)) != 0
         }) {
             self.bind_reg(v, hb);
             return Ok(hb);
@@ -629,7 +621,7 @@ impl<'s> FastBlockState<'s> {
         inst: MInst,
     ) -> Result<PReg, MRaError> {
         let busy = self.phys_live | self.occ_mask | blocked_mask;
-        let avail = self.free_mask & self.pools.bank_scratch(is_fp) & !busy;
+        let avail = self.pools.bank_scratch(is_fp) & !busy;
         if let Some(bit) = self.pools.pick_free(is_fp, avail) {
             return Ok(preg_from_bit(bit));
         }
@@ -712,10 +704,12 @@ struct CopySlot {
     readers: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<CopySlot>() == 8);
+
 pub(super) struct CopyWorkspace<'a> {
-    spill_base: u32,
     slots: ScratchVecGuard<'a, CopySlot>,
-    ready: ScratchVecGuard<'a, usize>,
+    ready: ScratchVecGuard<'a, u32>,
+    spill_base: u32,
 }
 
 impl<'a> CopyWorkspace<'a> {
@@ -929,7 +923,7 @@ pub(super) fn lower_parallel_copy_locs(
         if slot.writer != NONE_U32 {
             return Err(MRaError::InvalidParallelCopy { inst });
         }
-        slot.writer = u32_of(i).ok_or(MRaError::FunctionTooLarge)?;
+        slot.writer = u32_of(i).filter(|&id| id != NONE_U32).ok_or(MRaError::FunctionTooLarge)?;
     }
     let mut scratch = 0u64;
     let mut remaining = pending.len();
@@ -947,9 +941,10 @@ pub(super) fn lower_parallel_copy_locs(
             scratch |= scratch_bit(src);
         }
     }
-    for (i, &(dst, src)) in pending.as_slice().iter().enumerate() {
-        if keep(dst, src) && work.slots.as_slice().get(work.index(dst)).ok_or(invalid)?.readers == 0 {
-            with alloc = alloc { work.ready.0.push(i); }
+    for &(dst, _) in pending.as_slice().iter() {
+        let slot = work.slots.as_slice().get(work.index(dst)).ok_or(invalid)?;
+        if slot.writer != NONE_U32 && slot.readers == 0 {
+            with alloc = alloc { work.ready.0.push(slot.writer); }
         }
     }
 
@@ -957,7 +952,7 @@ pub(super) fn lower_parallel_copy_locs(
     while remaining != 0 {
         let live = scratch | protected;
         let consumed = if let Some(i) = work.ready.0.pop() {
-            let (dst, src) = *pending.as_slice().get(i).ok_or(invalid)?;
+            let (dst, src) = *pending.as_slice().get(to_idx(i)).ok_or(invalid)?;
             emit(dst, src, live)?;
             protected |= scratch_bit(dst);
             let d = work.index(dst);
@@ -986,7 +981,7 @@ pub(super) fn lower_parallel_copy_locs(
             if slot.readers == 0 {
                 scratch &= !scratch_bit(consumed);
                 if slot.writer != NONE_U32 {
-                    with alloc = alloc { work.ready.0.push(to_idx(slot.writer)); }
+                    with alloc = alloc { work.ready.0.push(slot.writer); }
                 }
             }
         }
@@ -1643,13 +1638,13 @@ fn allocate_fast<'a>(
                             } else {
                                 let cls = slice_at(st.vreg_class, vi, VRegClass::Gpr64);
                                 let is_fp = cls.is_fp_or_vec();
-                                let avail = st.free_mask & !st.phys_live;
+                                let avail = st.free_mask(is_fp) & !st.phys_live;
                                 let hint = match dst_loc {
                                     CopyLoc::Reg(p) => preg_bit(p),
                                     CopyLoc::Spill { .. } | CopyLoc::Remat { .. } => None,
                                 };
                                 let chosen = hint.filter(|&hb| {
-                                    st.pools.is_allocatable_bit(is_fp, hb) && (avail & (1u64 << hb)) != 0
+                                    hb < 64 && (avail & (1u64 << hb)) != 0
                                 }).or_else(|| st.pools.pick_free(is_fp, avail));
                                 if let Some(bit) = chosen {
                                     st.bind_reg(vs.0, bit);
@@ -2189,7 +2184,7 @@ impl ForwardBlock<'_, '_, '_> {
         let is_fp = vreg_field(self.regs.vreg_class, VReg(v))?.is_fp_or_vec();
         let bank = self.regs.pools.bank_all(is_fp);
         let available = bank & !avoid;
-        let free = self.regs.free_mask & available;
+        let free = available & !self.regs.occ_mask;
         let bit = if let Some(bit) = hint.filter(|&bit| (free & (1u64 << bit)) != 0) {
             bit
         } else if let Some(bit) = self.regs.pools.pick_free(is_fp, free) {
@@ -2297,7 +2292,7 @@ impl ForwardBlock<'_, '_, '_> {
                             continue;
                         } else if let Some(bit) = self.regs.pools.pick_free(
                             dst_fp == Some(true),
-                            self.regs.free_mask & !(live_before | live_after | phys_defs),
+                            self.regs.free_mask(dst_fp == Some(true)) & !(live_before | live_after | phys_defs),
                         ) {
                             self.regs.bind_reg(v.0, bit);
                             CopyLoc::Reg(preg_from_bit(bit))
