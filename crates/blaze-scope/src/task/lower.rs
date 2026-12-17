@@ -547,6 +547,13 @@ impl<'s, 'a> Cfg<'s, 'a> {
     /// Reads one attribute's content (`cfg(..)`, `path = ".."`, `derive(..)`, ...) into
     /// `attrs`, a true `cfg_attr`'s attributes in its place, in order.
     pub fn attr<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut GuardedVec<'_, &'t str>) {
+        self.scan_attr(attrs, content, stack, false);
+    }
+
+    fn scan_attr<'t>(
+        &self, attrs: &mut Attrs<'t, '_>, content: &'t str,
+        stack: &mut GuardedVec<'_, &'t str>, include_disabled: bool,
+    ) {
         let base = stack.len();
         let mut next = Some(content);
         loop {
@@ -564,37 +571,38 @@ impl<'s, 'a> Cfg<'s, 'a> {
             }
             let path = self.native_attr(content);
             let name = prelude_attr(path);
-            if let Some(path) = cells_answer(path) {
-                attrs.checks.push(path);
+            // After a false cfg, only expand wrappers that may still contain a path.
+            // In particular, do not report feature gates from inactive attributes.
+            let path_only = include_disabled && !attrs.cfg_ok;
+            if !path_only {
+                if let Some(path) = cells_answer(path) {
+                    attrs.checks.push(path);
+                }
             }
             match name {
-                "cfg" => match self.eval_detail(args(content)) {
-                    CfgEval::Val(true) => {}
-                    CfgEval::Val(false) => {
-                        attrs.cfg_ok = false;
+                "cfg" if !path_only => {
+                    match self.eval_detail(args(content)) {
+                        CfgEval::Val(true) => continue,
+                        CfgEval::Val(false) => {}
+                        CfgEval::UnstableCfgVersion => {
+                            attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
+                            attrs.cfg_version_gated = true;
+                        }
+                        CfgEval::Unread => attrs.cfg_unread = attrs.cfg_unread.saturating_add(1),
+                    }
+                    attrs.cfg_ok = false;
+                    if !include_disabled {
                         stack.truncate(base);
                         break;
                     }
-                    CfgEval::UnstableCfgVersion => {
-                        attrs.cfg_ok = false;
-                        attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
-                        attrs.cfg_version_gated = true;
-                        stack.truncate(base);
-                        break;
-                    }
-                    CfgEval::Unread => {
-                        attrs.cfg_ok = false;
-                        attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
-                        stack.truncate(base);
-                        break;
-                    }
-                },
+                }
                 "cfg_attr" => {
                     attrs.cfg_attrs = attrs.cfg_attrs.saturating_add(1);
                     let mut parts = SplitTop::new(args(content));
                     let Some(predicate) = parts.next() else { continue };
                     let on = match self.eval_detail(predicate) {
                         CfgEval::Val(on) => on,
+                        CfgEval::UnstableCfgVersion | CfgEval::Unread if path_only => false,
                         CfgEval::UnstableCfgVersion => {
                             attrs.cfg_unread = attrs.cfg_unread.saturating_add(1);
                             attrs.cfg_version_gated = true;
@@ -619,9 +627,9 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     }
                 }
                 "unsafe" => next = Some(args(content).trim()),
-                // A quoted value now; a macro call (`path = concat!(..)`) kept for the walk
-                // and the lowering, which hold the edition (task/attr_value.rs).
+                // The walk and lowering have the bump needed for escapes and macro calls.
                 "path" => (attrs.path, attrs.path_call) = attr_string(content),
+                _ if path_only => continue,
                 "derive" | "derive_const" => {
                     for path in SplitTop::new(args(content)) {
                         let path = path.trim();
@@ -1141,7 +1149,7 @@ pub struct Attrs<'t, 'a> {
     pub lang: Option<&'t str>,
     /// `lang = <macro call>`, read by [`read_call`] where the edition is known.
     pub lang_call: Option<AttrCall<'t>>,
-    /// `path = <macro call>`, read by [`read_call`] where the edition is known.
+    /// An escaped path literal or macro call, read by [`read_call`] with the walk or lowering bump.
     pub path_call: Option<AttrCall<'t>>,
     /// `link_name = <macro call>` and `export_name = <macro call>`, by the attribute's name:
     /// expanded at the item's place once the crate's names are solved (crate::attr_values).
@@ -1263,7 +1271,14 @@ impl<'t> ProcAttr<'t> {
     }
 }
 
-impl<'a> Attrs<'_, 'a> {
+impl<'t, 'a> Attrs<'t, 'a> {
+    pub(crate) fn resolve_path<'b: 't>(&mut self, edition: Edition, bump: Bump<'b>) -> Result<(), AttrValueRefusal<'t>> {
+        if let Some(call) = self.path_call.take() {
+            self.path = Some(read_call(call, edition, bump)?);
+        }
+        Ok(())
+    }
+
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Attrs {
             cfg_ok: true,
@@ -1686,14 +1701,21 @@ pub fn unraw(name: &str) -> &str {
 
 /// What `item`'s attributes say under `cfg` (`text` is its file's or expansion's).
 pub fn item_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item, text: &'t str, alloc: Alloc<'a>) -> Attrs<'t, 'a> {
+    read_item_attrs(cfg, outline, item, text, alloc, false)
+}
+
+pub(crate) fn read_item_attrs<'t, 'a>(
+    cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item, text: &'t str,
+    alloc: Alloc<'a>, include_disabled: bool,
+) -> Attrs<'t, 'a> {
     let mut attrs = Attrs::new_in(alloc);
     let mut stack = GuardedVec::new_in(alloc);
     for attr in outline.attrs(item) {
         if attr.kind == AttrKind::Doc {
             continue;
         }
-        cfg.attr(&mut attrs, strip_attr(item.text(text, attr.range)), &mut stack);
-        if !attrs.cfg_ok {
+        cfg.scan_attr(&mut attrs, strip_attr(item.text(text, attr.range)), &mut stack, include_disabled);
+        if !attrs.cfg_ok && !include_disabled {
             break;
         }
     }
@@ -2281,14 +2303,9 @@ pub fn walk_rows<'t, 'a: 't>(
             continue;
         }
         let Some(name) = child.name.map(|r| unraw(child.text(text, r))) else { continue };
-        if let Some(call) = attrs.path_call.take() {
-            match read_call(call, edition, bump) {
-                Ok(path) => attrs.path = Some(path),
-                // The row mirrors [`walk`], which follows no such module and notes it by its
-                // `mod` item and the refused expression ([`WalkNote::PathValueRefused`]): the
-                // refusal is said there, once, not by this comparison of texts.
-                Err(_) => continue,
-            }
+        // The walk alone reports PathValueRefused. A refused module has no row.
+        if attrs.resolve_path(edition, bump).is_err() {
+            continue;
         }
         out.push(WalkRow { name, inline, no_implicit_prelude: attrs.no_implicit_prelude, macro_use: attrs.macro_use, path: attrs.path });
     }
@@ -2329,8 +2346,10 @@ impl Cfg<'_, '_> {
 pub const MOST_MODULES: usize = 1_000_000;
 
 /// `part` joined onto the path `out`, `.` and `..` taken out by text alone (a part starting
-/// with `/` starts again from the root).
-fn join_into(out: &mut GuardedString<'_>, part: &str) {
+/// with `/` starts again from the root). Report whether every `..` popped a
+/// component, even when the normalized output hides a climb above the root.
+fn join_into(out: &mut GuardedString<'_>, part: &str) -> bool {
+    let mut matched = true;
     if part.starts_with('/') {
         out.clear();
         out.push('/');
@@ -2338,7 +2357,12 @@ fn join_into(out: &mut GuardedString<'_>, part: &str) {
     for piece in part.split('/') {
         match piece {
             "" | "." => {}
-            ".." => pop_dir(out),
+            ".." => {
+                if out.is_empty() || out.as_str() == "/" {
+                    matched = false;
+                }
+                pop_dir(out);
+            }
             piece => {
                 if !out.is_empty() && !out.ends_with('/') {
                     out.push('/');
@@ -2347,6 +2371,33 @@ fn join_into(out: &mut GuardedString<'_>, part: &str) {
             }
         }
     }
+    matched
+}
+
+/// Match discovery's slash-only inventory before '..' can erase an invalid prefix.
+fn has_invalid_inventory_attr_syntax(path: &str) -> bool {
+    path.contains('\\') || path.contains('\0')
+        || matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
+/// A reset or an unmatched parent cannot identify a file in a relative inventory.
+pub(crate) fn inventory_target<'a>(dir: &str, path: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
+    if dir.starts_with('/') || path.starts_with('/') || has_invalid_inventory_attr_syntax(dir) {
+        return None;
+    }
+    module_path_target(dir, path, alloc)
+}
+
+/// Absolute attributes ignore the walk directory. Reject unmatched parents before they get clamped.
+pub(crate) fn module_path_target<'a>(dir: &str, path: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
+    if has_invalid_inventory_attr_syntax(path) {
+        return None;
+    }
+    let mut out = GuardedString::new_in(alloc);
+    if (!path.starts_with('/') && !join_into(&mut out, dir)) || !join_into(&mut out, path) {
+        return None;
+    }
+    Some(out)
 }
 
 /// `out` without its last component (the root stays).
@@ -2367,6 +2418,14 @@ pub(crate) fn joined<'a>(dir: &str, parts: &[&str], alloc: Alloc<'a>) -> Guarded
     out
 }
 
+pub(crate) fn module_candidates<'a>(dir: &str, name: &str, alloc: Alloc<'a>) -> [GuardedString<'a>; 4] {
+    let mut bl = joined(dir, &[name], alloc);
+    let mut rs = bl.clone();
+    bl.push_str(".bl");
+    rs.push_str(".rs");
+    [bl, rs, joined(dir, &[name, "mod.bl"], alloc), joined(dir, &[name, "mod.rs"], alloc)]
+}
+
 /// The module tree of the crate `krate` (named `name`) whose root file is `root`, in the
 /// directory `root_dir`: each `mod` item that is on under `cfg`, inline or in its file.
 pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
@@ -2378,6 +2437,20 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
     root_dir: &str,
     edition: Edition,
     bump: Bump<'a>,
+) -> Tree<'t, 'a> {
+    walk_with_dirs(files, cfg, krate, name, root, root_dir, edition, bump, None)
+}
+
+pub(crate) fn walk_with_dirs<'t, 'a: 't, F: Files<'t> + ?Sized>(
+    files: &F,
+    cfg: &Cfg<'_, '_>,
+    krate: CrateItemKey,
+    name: &str,
+    root: u32,
+    root_dir: &str,
+    edition: Edition,
+    bump: Bump<'a>,
+    mut dirs: Option<&mut crate::dir_modules::DirWalk<'t, 'a>>,
 ) -> Tree<'t, 'a> {
     let alloc = bump.alloc();
     let mut tree = Tree {
@@ -2413,6 +2486,9 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
     let mut level_end = tree.modules.len();
     let mut depth = 0usize;
     while let Some(m) = tree.modules.get(at) {
+        if let Some(dirs) = dirs.as_deref_mut() {
+            dirs.enter(at, m.parent);
+        }
         if at == level_end {
             depth += 1;
             level_end = tree.modules.len();
@@ -2422,23 +2498,36 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
         let text = files.text(file);
         'children: for (idx, child) in o.children(item) {
             let ItemDetail::Mod { inline, .. } = child.detail else { continue };
-            let mut attrs = item_attrs(cfg, o, child, text, alloc);
+            let mut attrs = read_item_attrs(cfg, o, child, text, alloc, !inline && dirs.is_some());
             if attrs.cfg_version_gated {
                 tree.notes.push(WalkNote::UnstableCfgVersion { at: Loc { file, offset: child.range.start } });
             }
             if !attrs.cfg_ok {
+                // An inactive declaration still owns its target, even if
+                // the path attribute follows the false cfg.
+                if !inline {
+                    if let (Some(dirs), Some(parent)) = (dirs.as_deref_mut(), tree.modules.get(at)) {
+                        // A refused path expression names no file.
+                        if attrs.resolve_path(edition, bump).is_err() {
+                            continue;
+                        }
+                        if let Some(path) = attrs.path {
+                            if let Some(target) = module_path_target(&parent.path_dir, path, alloc) {
+                                dirs.claim_target(at, &target);
+                            }
+                        } else if let Some(name) = child.name.map(|r| unraw(child.text(text, r))) {
+                            let candidates = module_candidates(&parent.dir, name, alloc);
+                            dirs.claim_plain(at, &parent.dir, name, &candidates);
+                        }
+                    }
+                }
                 continue;
             }
             let Some(name) = child.name.map(|r| unraw(child.text(text, r))) else { continue };
             let loc = Loc { file, offset: child.range.start };
-            if let Some(call) = attrs.path_call.take() {
-                match read_call(call, edition, bump) {
-                    Ok(path) => attrs.path = Some(path),
-                    Err(refusal) => {
-                        tree.notes.push(WalkNote::PathValueRefused { at: loc, refusal });
-                        continue;
-                    }
-                }
+            if let Err(refusal) = attrs.resolve_path(edition, bump) {
+                tree.notes.push(WalkNote::PathValueRefused { at: loc, refusal });
+                continue;
             }
             if depth >= crate::MAX_MODULE_DEPTH || tree.modules.len() >= MOST_MODULES {
                 tree.notes.push(WalkNote::TooManyModules { at: loc });
@@ -2451,6 +2540,21 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 break;
             };
             let (dir, path_dir) = (&parent.dir, &parent.path_dir);
+            let explicit = if let Some(path) = attrs.path {
+                if dirs.is_some() {
+                    let Some(target) = module_path_target(path_dir, path, alloc) else {
+                        tree.notes.push(WalkNote::PathFileNotFound {
+                            at: loc, path: GuardedString::from_str_in(path, alloc),
+                        });
+                        continue;
+                    };
+                    Some(target)
+                } else {
+                    Some(joined(path_dir, &[path], alloc))
+                }
+            } else {
+                None
+            };
             let mut cpath = GuardedString::with_capacity_in(parent.path.len() + 2 + name.len(), alloc);
             cpath.push_str(parent.path.as_str());
             cpath.push_str("::");
@@ -2460,8 +2564,8 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 // `#[path]` of this module resolves against (`path_dir`: a non-mod-rs file's own
                 // folder, without the file's module name); without one, the directory is the
                 // module's own (`dir`) plus its name.
-                let d = match attrs.path {
-                    Some(p) => joined(path_dir, &[p], alloc),
+                let d = match explicit {
+                    Some(target) => target,
                     None => joined(dir, &[name], alloc),
                 };
                 tree.modules.push(Module {
@@ -2478,22 +2582,19 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 });
                 continue;
             }
-            let (target, cdir, cpdir) = if let Some(p) = attrs.path {
-                let target = joined(path_dir, &[p], alloc);
+            let (target, cdir, cpdir) = if let Some(target) = explicit {
+                if let Some(dirs) = dirs.as_deref_mut() {
+                    dirs.claim_target(at, &target);
+                }
                 let mut parent = target.clone();
                 pop_dir(&mut parent);
                 (target, parent.clone(), parent)
             } else {
-                let mut bl_name = GuardedString::with_capacity_in(name.len() + 3, alloc);
-                bl_name.push_str(name);
-                bl_name.push_str(".bl");
-                let mut rs_name = GuardedString::with_capacity_in(name.len() + 3, alloc);
-                rs_name.push_str(name);
-                rs_name.push_str(".rs");
-                let a_bl = joined(dir, &[&bl_name], alloc);
-                let a_rs = joined(dir, &[&rs_name], alloc);
-                let b_bl = joined(dir, &[name, "mod.bl"], alloc);
-                let b_rs = joined(dir, &[name, "mod.rs"], alloc);
+                let candidates = module_candidates(dir, name, alloc);
+                if let Some(dirs) = dirs.as_deref_mut() {
+                    dirs.claim_plain(at, dir, name, &candidates);
+                }
+                let [a_bl, a_rs, b_bl, b_rs] = candidates;
                 let sub = joined(dir, &[name], alloc);
                 let has_a_bl = files.find(&a_bl).is_some();
                 let has_a_rs = files.find(&a_rs).is_some();
@@ -2603,6 +2704,9 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 macro_use: attrs.macro_use || fattrs.macro_use,
                 path: cpath,
             });
+        }
+        if let Some(dirs) = dirs.as_deref_mut() {
+            dirs.append(&mut tree, at, depth, files, cfg, krate);
         }
         at += 1;
     }
@@ -3721,11 +3825,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 Err(refusal) => self.note(LowerNoteKind::AttrValueRefused(refusal), item.range.start, call.expr),
             }
         }
-        if let Some(call) = attrs.path_call.take() {
-            match read_call(call, self.edition, self.bump) {
-                Ok(path) => attrs.path = Some(path),
-                Err(refusal) => self.note(LowerNoteKind::AttrValueRefused(refusal), item.range.start, call.expr),
-            }
+        if let Err(refusal) = attrs.resolve_path(self.edition, self.bump) {
+            self.note(LowerNoteKind::AttrValueRefused(refusal), item.range.start, refusal.expr);
         }
         attrs
     }

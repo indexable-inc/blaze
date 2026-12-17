@@ -65,6 +65,7 @@ impl MemberRefusalOf for crate::resolve::NamesError<'_> {
             NamesError::Cells { error, .. } => error.member_refusal(),
             NamesError::Graph(_) | NamesError::CratePrefix { .. } | NamesError::NoSuchDep { .. }
             | NamesError::RootNotRead { .. } | NamesError::SourceUnread { .. } | NamesError::WalkUnbounded { .. }
+            | NamesError::DirModules { .. } | NamesError::ClaimCycle { .. }
             | NamesError::OutlineWorker { .. } | NamesError::OutlineCount { .. } | NamesError::RootRecord { .. }
             | NamesError::NotResolved { .. } | NamesError::DepNotFinished { .. } | NamesError::TreeRecord { .. }
             | NamesError::InvalidRecursionLimit { .. } | NamesError::ProcExports { .. } | NamesError::KeyBeginning { .. } => None,

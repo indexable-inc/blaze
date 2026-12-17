@@ -56,12 +56,13 @@ fn implicit(blaze: bool) -> Implicit {
 
 // UnitCrates builds the feature-dependent fields of CrateInput. Its sysroot
 // lookup needs all five library roles even for a graph with no workspace units.
-fn fixture_manifest(triple: &str, alloc: blaze_own::Alloc<'_>) -> blaze_own::cap::Vec<u8> {
+fn fixture_manifest(triple: &str, core_edition: &'static str, alloc: blaze_own::Alloc<'_>) -> blaze_own::cap::Vec<u8> {
     use blaze_toolchain::record::{CrateIn, TargetIn, UnitIn, write};
     use blaze_toolchain::{ImplicitSysroot, Role, UnitKind};
 
     let library = |name: &'static str, role, digest| CrateIn {
-        name, version: "0.0.0", edition: "2024", lib: name, root: "lib.rs", dir: name,
+        name, version: "0.0.0", edition: if role == Role::Core { core_edition } else { "2024" },
+        lib: name, root: "src/lib.rs", dir: name,
         role, pack_kind: 3, pack_len: 1, pack: [digest; 32],
     };
     let crates = [
@@ -72,18 +73,16 @@ fn fixture_manifest(triple: &str, alloc: blaze_own::Alloc<'_>) -> blaze_own::cap
         library("bstd", Role::Bstd, 5),
     ];
     let units = [0, 1, 2, 3, 4].map(|krate| UnitIn {
-        krate, kind: UnitKind::Lib, for_host: false, root: "lib.rs",
+        krate, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs",
         features: &[], deps: &[], sysroot: ImplicitSysroot::None,
     });
     let target = TargetIn { triple, units: &units, cfg: &[] };
     must_ok(write(&crates, &[target], alloc), "write fixture manifest")
 }
 
-fn lower(
-    source: &'static str,
-    blaze: bool,
-    caller: Option<&'static str>,
-    inspect: impl FnOnce(Result<BootstrapWorld<'_, '_>, BootstrapError<'_>>),
+fn with_fixture_units(
+    core_edition: &'static str,
+    inspect: impl for<'a> FnOnce(&'a blaze_scope::units::UnitCrates<'a>, blaze_own::Bump<'a>),
 ) {
     use blaze_manifest::lock::Lock;
     use blaze_own::{DropWith, LinearGuard};
@@ -95,7 +94,7 @@ fn lower(
     let bump = arena.bump();
     let alloc = bump.alloc();
     let triple = "aarch64-apple-darwin";
-    let bytes = LinearGuard::new(fixture_manifest(triple, alloc), |v| v.drop_with(alloc));
+    let bytes = LinearGuard::new(fixture_manifest(triple, core_edition, alloc), |v| v.drop_with(alloc));
     let id = ToolchainView::id_of_bytes(bytes.as_slice());
     let manifest = must_ok(ToolchainView::open(bytes.as_slice(), id), "open fixture manifest");
     let lock = must_ok(Lock::read(b"version = 4\n", alloc), "read fixture lock");
@@ -103,7 +102,71 @@ fn lower(
         units: scratch(alloc), resolver: Resolver::V3, meta: scratch(alloc), left_out: scratch(alloc),
     };
     let units = must_ok(unit_crates(&graph, &lock, &[], manifest, triple, alloc), "build fixture units");
-    let core = must_some(units.inputs().first().copied(), "fixture core");
+    inspect(&units, bump);
+}
+
+#[test]
+fn workspace_directory_import_follows_manifest_edition() {
+    use blaze_scope::resolve::Unread;
+    use blaze_surface::Namespace;
+
+    struct Files;
+
+    impl<'a> SourceTexts<'a> for Files {
+        fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+            [
+                (0, "/toolchain/0/core/src/lib.rs", "#![no_core]\nuse helper::answer;"),
+                (0, "/toolchain/0/core/src/helper.rs", "pub fn answer() -> u32 { 42 }"),
+                (1, "/toolchain/1/alloc/src/lib.rs", "#![no_core]"),
+            ].into_iter().find_map(|(index, file, text)| ((index, file) == (krate, path)).then_some(text))
+        }
+
+        fn dir_modules(&self, krate: usize, root: &str) -> Result<Option<&'a [&'a str]>, Unread<'a>> {
+            assert_eq!((krate, root), (0, "/toolchain/0/core/src/lib.rs"));
+            Ok(Some(&["src/helper.rs"]))
+        }
+    }
+
+    for edition in ["2024", BLAZE.manifest(), BlazeEdition::Blaze2027.manifest()] {
+        with_fixture_units(edition, |units, bump| {
+            let names = must_ok(crate::scope::resolve_workspace(units, &Files, &Serial, bump), "resolve workspace");
+            let root = names.root(0);
+            let helper = must_ok(names.try_lookup(root, Namespace::Types, "helper"), "lookup helper");
+            let imported = must_ok(names.try_lookup(root, Namespace::Values, "answer"), "lookup import");
+            if edition == "2024" {
+                assert!(helper.is_none());
+                assert!(imported.is_none());
+            } else {
+                assert!(names.krate(0).done.iter().all(|(_, done)| done.scope.as_ref().errors.is_empty()));
+                let module = must_some(helper, "implicit module").def.key;
+                let answer = must_ok(names.try_lookup(module, Namespace::Values, "answer"), "lookup function");
+                assert_eq!(must_some(imported, "import").def.key, must_some(answer, "function").def.key);
+            }
+        });
+    }
+}
+
+fn lower(
+    source: &'static str,
+    blaze: bool,
+    caller: Option<&'static str>,
+    inspect: impl FnOnce(Result<BootstrapWorld<'_, '_>, BootstrapError<'_>>),
+) {
+    with_fixture_units("2024", |units, bump| {
+        let core = must_some(units.inputs().first().copied(), "fixture core");
+        lower_in(core, bump, source, blaze, caller, inspect);
+    });
+}
+
+fn lower_in<'a>(
+    core: CrateInput<'a>,
+    bump: blaze_own::Bump<'a>,
+    source: &'static str,
+    blaze: bool,
+    caller: Option<&'static str>,
+    inspect: impl FnOnce(Result<BootstrapWorld<'_, '_>, BootstrapError<'_>>),
+) {
+    let alloc = bump.alloc();
     let sources = Source { core: source, caller };
     let extra = ExtraCrateEnvs { by_crate: &[] };
     // The .bl suffix enables syntax independently of the edition's semantic defaults.

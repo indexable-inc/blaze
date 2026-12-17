@@ -68,6 +68,13 @@ impl UnitDriverConfig {
         matches!(self.effect_edition(), EffectEdition::Blaze2026_11)
     }
 
+    pub fn allows_dir_modules(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_dir_modules(),
+            None => false,
+        }
+    }
+
     pub const fn allows_pub_signature_inference(self) -> bool {
         match self.blaze {
             Some(blaze) => blaze.allows_pub_signature_inference(),
@@ -402,6 +409,7 @@ mod tests {
         ] {
             let package = ::edition::PackageEdition::of_manifest(manifest)?;
             let config = UnitDriverConfig::new(package.blaze);
+            assert_eq!(config.allows_dir_modules(), enabled, "{manifest}");
             assert_eq!(config.allows_pub_signature_inference(), enabled, "{manifest}");
             assert_eq!(config.unifies_const_comptime_params(), enabled, "{manifest}");
             assert_eq!(config.allows_pattern_widening(), enabled, "{manifest}");

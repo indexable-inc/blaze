@@ -23,6 +23,8 @@ type Result<T> = core::result::Result<T, String>;
 // with the C compiler's two-pointer builtin.
 #[cfg(mblaze)]
 unsafe extern "C" {
+    // mblaze_sys_pal.h reads this thread's errno with no preconditions.
+    safe fn mb_sys_errno() -> i32;
     #[cfg(target_os = "macos")]
     fn mb_std_jit_map(len: usize, code: bool) -> *mut u8;
     fn mb_std_jit_unmap(p: *mut u8, len: usize) -> i32;
@@ -135,10 +137,27 @@ pub(super) fn environment_absent(name: &str) -> Result<bool> {
     }
 }
 
+#[cfg(mblaze)]
+pub(super) enum StageInput {
+    Missing,
+    Directory,
+    File,
+}
+
+#[cfg(mblaze)]
+pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
+    match stage_input(path)? {
+        StageInput::Missing => Err("missing stage input".to_owned()),
+        StageInput::Directory => Ok(true),
+        StageInput::File => Ok(false),
+    }
+}
+
 // mb_os_lstat is static inline in the C shim. Use the inode64 ABI on both
 // Darwin hosts (only x86_64 needs the suffix). Never open a special file.
 #[cfg(mblaze)]
-pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
+pub(super) fn stage_input(path: &str) -> Result<StageInput> {
+    const ENOENT: i32 = 2; // Darwin and Linux.
     let mut name = path;
     while name.len() > 1 {
         if let Some(rest) = name.strip_suffix("/") {
@@ -171,7 +190,12 @@ pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
     unsafe {
         let query = core::mem::transmute::<usize, extern "C" fn(*const u8, *mut u64) -> i32>(address);
         if query(key.as_ptr(), stat.as_mut_ptr()) != 0 {
-            return Err("lstat failed".to_owned());
+            // Capture errno before allocation or cleanup can overwrite it.
+            let errno = mb_sys_errno();
+            if errno == ENOENT {
+                return Ok(StageInput::Missing);
+            }
+            return Err(format!("lstat failed with errno {errno}"));
         }
     }
     // Low 16 bits of st_mode on little-endian hosts. See blaze-sys
@@ -186,8 +210,8 @@ pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let [_, _, mode, ..] = stat;
     match mode & 0xf000 {
-        0x4000 => Ok(true),
-        0x8000 => Ok(false),
+        0x4000 => Ok(StageInput::Directory),
+        0x8000 => Ok(StageInput::File),
         _ => Err("refusing link or special file".to_owned()),
     }
 }
