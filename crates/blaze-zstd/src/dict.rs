@@ -8,7 +8,6 @@ use blaze_own::{
 };
 
 use crate::ZstdError;
-use blaze_own::xxhash::xxh64;
 
 /// Maximum raw-content dictionary size (128 KiB, well within both fast 512 KiB and default 2 MiB
 /// LZ77 windows).
@@ -22,7 +21,6 @@ pub const MAX_DICT_BYTES: usize = 128 * 1024;
 /// the dictionary prefix.
 pub struct ZstdDict<A: Allocator + Copy> {
     bytes: Vec<u8, A>,
-    hash: u64,
     fast_table: Vec<u32, A>,
     default_table: Vec<u64, A>,
 }
@@ -55,19 +53,13 @@ impl<A: Allocator + Copy> ZstdDict<A> {
             .map_err(|_| ZstdError::CorruptSequences)?;
         lz77_preload_default(slice, default);
 
-        let hash = xxh64(slice, 0);
-        Ok(Self { bytes, hash, fast_table, default_table })
+        Ok(Self { bytes, fast_table, default_table })
     }
 
     /// Raw dictionary bytes (at most [`MAX_DICT_BYTES`]).
     #[inline]
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_slice()
-    }
-
-    #[inline]
-    pub(crate) fn hash(&self) -> u64 {
-        self.hash
     }
 
     #[inline]

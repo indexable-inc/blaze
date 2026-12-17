@@ -120,6 +120,8 @@ fn number_limits_stop_each_run_and_errors_are_terminal() {
 fn escapes_and_surrogate_pairs() {
     assert_eq!(read(r#""\"\\\/\b\f\n\r\té\u0000""#), value!(in heap(); "\"\\/\u{8}\u{c}\n\r\té\u{0}"));
     assert_eq!(read(r#""\uD83D\uDE00""#), value!(in heap(); "\u{1F600}"));
+    assert_eq!(read(r#""\uDBFF\uDFFF""#), value!(in heap(); "\u{10FFFF}"));
+    assert_eq!(refused(br#""\uDBFF\uD800""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(r#""\uD83D\ué000""#.as_bytes()).what, What::LoneSurrogate);
     assert_eq!(refused(r#"{"😀":1,"\uD83D\uDE00":2}"#.as_bytes()).what, What::DuplicateKey);
     assert_eq!(read(r#""😀""#), value!(in heap(); "\u{1F600}"));
@@ -130,7 +132,10 @@ fn escapes_and_surrogate_pairs() {
     assert_eq!(refused(br#""\udc00\ud800""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\x""#), Error { at: 2, what: What::BadEscape { found: 'x' } });
     assert_eq!(refused(br#""\u12g4""#), Error { at: 3, what: What::Unexpected { found: '1', expected: Expected::Hex } });
-    assert_eq!(refused(b"\"a\nb\""), Error { at: 2, what: What::Control { byte: b'\n' } });
+    for byte in 0u8..=0x1f {
+        let raw = [b'"', b'a', byte, b'b', b'"'];
+        assert_eq!(refused(&raw), Error { at: 2, what: What::Control { byte } });
+    }
     assert_eq!(refused(b"\"abc"), Error { at: 4, what: What::End { expected: Expected::Quote } });
 }
 
@@ -170,12 +175,17 @@ fn what_rfc_8259_leaves_out_is_refused() {
     at("1.", 2, What::End { expected: Expected::Digit });
     at(".5", 0, unexpected('.', Expected::Value));
     at("1e", 2, What::End { expected: Expected::Digit });
+    at("-0.1E+", 6, What::End { expected: Expected::Digit });
+    at("[1e-]", 4, unexpected(']', Expected::Digit));
     at("-", 1, What::End { expected: Expected::Digit });
     at("NaN", 0, unexpected('N', Expected::Value));
     at("Infinity", 0, unexpected('I', Expected::Value));
     at("tru", 3, What::End { expected: Expected::Literal("true") });
     at("nul1", 3, unexpected('1', Expected::Literal("null")));
     at("1 2", 2, unexpected('2', Expected::End));
+    at("null\r\n\t \0", 8, unexpected('\0', Expected::End));
+    at("{}[]", 2, unexpected('[', Expected::End));
+    at("true\u{c}", 4, unexpected('\u{c}', Expected::End));
     at("{\"a\":1,\"a\":2}", 7, What::DuplicateKey);
     at("[1", 2, What::End { expected: Expected::CommaOrEndList });
     at("{\"a\":1", 6, What::End { expected: Expected::CommaOrEndMap });

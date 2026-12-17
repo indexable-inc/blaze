@@ -46,6 +46,7 @@
   "conclusions": [
     "Alphabet validation, padding checks, canonical trailing-bit validation, and buffer sizing verified in H49 (#3909); zero P0/P1 defects remain (#3935).",
     "Wave-3 H188 audit prevented allocation on malformed Base64 input and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
-    "H234 static review found canonical padding, trailing-bit checks and workspace calls consistent with their contracts."
+    "H234 static review found canonical padding, trailing-bit checks and workspace calls consistent with their contracts.",
+    "H260 static review found no listed Stage-0 incompatibilities. Strict engines reject interior padding, trailing data and lengths congruent to one modulo four. Added unit cases for mixed alphabets and every nonzero pad-bit pattern across all four engines. No tests run."
   ]
 }

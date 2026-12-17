@@ -47,6 +47,16 @@
         "crates/blaze-url/src/host.rs",
         "crates/blaze-url/src/url.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Reject ambiguous numeric hosts and inconsistent network authorities.",
+      "mechanism": "Reuse the const IPv4 octet check for hosts ending in a number. Require authorities for ws, wss and ftp through their default ports and prevent javascript and data from acquiring a network origin through an explicit port.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs",
+        "crates/blaze-url/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -59,6 +69,7 @@
     "Strict IPv6/embedded-IPv4 parsing, authority/percent-escape/fragment rules, and credential redaction in diagnostics are hardened by construction (#3925, #3947).",
     "Cross-crate seam audit with blaze-semver confirmed no direct dependency or conversion mismatch (#3947, H92).",
     "Wave-3 H188 audit hardened URL allocation bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
-    "Wave 4 H234 static audit. Authority splits respect UTF-8 boundaries. Percent escapes are validated and preserved as written. Workspace signatures match."
+    "Wave 4 H234 static audit. Authority splits respect UTF-8 boundaries. Percent escapes are validated and preserved as written. Workspace signatures match.",
+    "H260 static review found no listed Stage-0 incompatibilities. Raw targets preserve dot segments and validated escapes. Opaque schemes remain subject to caller policy. Added inline regressions without running builds or tests."
   ]
 }

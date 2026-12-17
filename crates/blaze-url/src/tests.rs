@@ -68,6 +68,34 @@ fn bracketed_hosts_are_ipv6_literals() {
 }
 
 #[test]
+fn numeric_hosts_require_four_decimal_octets() {
+    const SHORT: Option<HostPortWhy> = crate::host::refused("127.1:80");
+    assert_eq!(SHORT, Some(HostPortWhy::BadLabel));
+    for host in ["127.1", "2130706433", "0177.0.0.1", "0X7f.1", "0x7f000001", "0x", "256.1.1.1", "a.123"] {
+        assert_eq!(HostPort::new(host, 80).unwrap_err().why, HostPortWhy::BadLabel, "{host}");
+        assert_eq!(Url::parse(&format!("http://{host}/")).unwrap_err().why, UrlWhy::BadAuthority);
+    }
+    for host in ["0.0.0.0", "255.255.255.255", "127.1.example", "a.0xzzz", "api2"] {
+        assert!(HostPort::new(host, 80).is_ok(), "{host}");
+    }
+}
+
+#[test]
+fn scheme_and_authority_agree() {
+    for (raw, port) in [("ws://host/", 80), ("WSS://host/", 443), ("ftp://host/", 21), ("ws://host:8080/", 8080)] {
+        let url = Url::parse(raw).expect("network URL");
+        assert_eq!(url.origin().map(|origin| origin.at().port()), Some(port), "{raw}");
+    }
+    for raw in ["ws:path", "wss:///path", "ftp:user@host", "JaVaScRiPt://host:80/x", "data://host:80/x"] {
+        assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::BadAuthority, "{raw}");
+    }
+    for raw in ["javascript:void(0)", "data:text/plain,example"] {
+        assert!(Url::parse(raw).expect("opaque URL").origin().is_none());
+    }
+    assert_eq!(Url::parse("https://a@b@c").unwrap_err().why, UrlWhy::UserInfo);
+}
+
+#[test]
 fn authority_and_target_syntax() {
     for raw in ["https:///p", "http:path", "https://?query", "http://[::1]:"] {
         assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::BadAuthority, "{raw}");
@@ -81,6 +109,7 @@ fn authority_and_target_syntax() {
         ("mailto:é@x?x=%25#frag", "é@x?x=%25"),
         ("https://[::1]?x=%2f#é", "/?x=%2f"),
         ("https://h/é%20字#frag", "/é%20字"),
+        ("https://h/a/../%2e./b?@x", "/a/../%2e./b?@x"),
         ("file:///dir/name", "/dir/name"),
     ] {
         let url = Url::parse(raw).expect("valid URL");

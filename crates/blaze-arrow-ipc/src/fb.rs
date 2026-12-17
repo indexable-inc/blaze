@@ -228,7 +228,7 @@ impl<'a> Tab<'a> {
         if offset == 0 {
             return Ok(None);
         }
-        if offset < 4 || offset.checked_add(width).is_none_or(|end| end > self.object_len) || (self.at + offset) % width != 0 {
+        if offset < 4 || offset.checked_add(width).map_or(true, |end| end > self.object_len) || (self.at + offset) % width != 0 {
             return Err(IpcError::Flatbuffer { what: "an invalid field offset", at: self.vtable + entry });
         }
         Ok(Some(self.at + offset))

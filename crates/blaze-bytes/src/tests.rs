@@ -49,6 +49,20 @@ fn the_ascii_prefix_stops_at_the_chunk_with_a_high_byte() {
     assert_eq!(ascii_prefix(b""), 0);
 }
 
+#[test]
+fn utf8_errors_keep_their_absolute_offset_at_chunk_boundaries() {
+    for at in [0, 1, 15, 16, 31, 32, 63, 64] {
+        let mut bytes = [b'a'; 66];
+        assert_eq!(ascii_prefix(&bytes[..at]), at / 64 * 64);
+        bytes[at] = 0xc3;
+        let truncated = check(&bytes[..at + 1]).unwrap_err();
+        assert_eq!(truncated.valid_up_to(), at);
+        assert_eq!(truncated.error_len(), None);
+        bytes[at + 1] = 0xa9;
+        assert_eq!(check(&bytes[..at + 2]), Ok(()));
+    }
+}
+
 fn heap(bytes: &[u8]) -> (Arc<[u8]>, Bytes) {
     let shared: Arc<[u8]> = Arc::from(bytes);
     let bytes = Bytes::from(Arc::clone(&shared));

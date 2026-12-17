@@ -54,6 +54,16 @@
         "crates/blaze-pg/src/proto.rs",
         "crates/blaze-pg/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Track ReadyForQuery status through failed rounds, require idle startup and stable status on successful prepare or close. Reject nonzero statement Describe formats and leading zeros in SCRAM iteration counts. Use const quotient and remainder for Stage-0 nonce sizing.",
+      "files": [
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/scram.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -66,6 +76,7 @@
     "Scalar and array OIDs, big-endian widths, -1 NULL framing, array flags, parameter count and type validation, failed-bind rollback, statement generations, and failed-query deadlines verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
     "Binary text decoding rejects embedded NUL bytes with their exact offset for both scalar text and array elements (#3935).",
     "Wave-3 H188 audit hardened wire pre-allocation, bounded event buffering, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
-    "H234 static review found matching workspace signatures, bit-preserving binary float and i64 codecs, and ordered parameter and column traversal."
+    "H234 static review found matching workspace signatures, bit-preserving binary float and i64 codecs, and ordered parameter and column traversal.",
+    "H260 static review only. The caller retains control of explicit rollback after a transaction error. No builds or tests ran."
   ]
 }

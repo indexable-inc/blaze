@@ -29,6 +29,16 @@
         "crates/blaze-regex/src/parse.rs",
         "crates/blaze-regex/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "severity": "P1",
+      "summary": "Restore Stage-0 compatibility in the NFA state budget check.",
+      "mechanism": "Use map_or to reject overflow and out-of-range state counts before expansion. Added a nested repeat regression for saturated state counts. Static review only.",
+      "files": [
+        "crates/blaze-regex/src/nfa.rs",
+        "crates/blaze-regex/src/tests.rs"
+      ]
     }
   ],
   "open": [],

@@ -1,7 +1,7 @@
 //! The query grammar: statements of [`crate::query`], parsed by
 //! the subset's [`Parser`] with its lexer in [`Grammar::Query`]. Expressions are the subset's,
 //! through the same precedence climbing; the forms only this grammar has (subqueries, `exists`,
-//! `filter`, `over`, `::`, `@table`, `is [not] distinct from`) come in through
+//! `filter`, `over`, `::`, `@table`) come in through
 //! [`Parser::query_operand`], which [`Parser::operand`] hands every operand to in this grammar.
 //!
 //! The words of this grammar that the subset does not reserve (`with`, `union`, `over`,
@@ -20,7 +20,7 @@ use super::{
     ADD, MAX_DEPTH, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError, SyntaxErrorKind, TEXT_MOST,
     cover, error,
 };
-use crate::ast::{CallArgs, CompareOp, ExprKind, Name, ResultColumn, Span, UnaryOp};
+use crate::ast::{CallArgs, ExprKind, Name, ResultColumn, Span, UnaryOp};
 use crate::lex::{Keyword, Lexer, Punct, Tok};
 use crate::query::{
     Aggregate, Analytic, Bound, Constraint, Core, Cte, Frame, FrameUnits, FromItem, GroupBy, Join,
@@ -715,19 +715,6 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         }
         self.expect_word("following", "`preceding` or `following` after a frame offset")?;
         Ok(Bound::Following(offset))
-    }
-
-    /// `left is [not] distinct from right`, from `distinct`; `not_` says whether `not` came
-    /// before it. `is not distinct from` is the subset's `is`, `is distinct from` its `is not`.
-    pub(super) fn distinct_from(
-        &mut self,
-        left: Node<'s, A>,
-        not_: bool,
-    ) -> Parsed<'s, Node<'s, A>> {
-        self.expect_keyword(Keyword::Distinct, "`distinct`")?;
-        self.expect_keyword(Keyword::From, "`from` after `is distinct`")?;
-        let right = self.expr_at(ADD)?;
-        self.compare(if not_ { CompareOp::Is } else { CompareOp::IsNot }, left, right)
     }
 
     /// `left [not] in (query)`, from the `(`.

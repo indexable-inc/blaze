@@ -486,6 +486,26 @@ fn merge_unknown_into_never_overwrites_existing_current_fields() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn present_version_at_depth_limit_is_not_a_typo() {
+    fn read(cursor: &Cursor<'_, '_, Heap>, remaining: usize) -> Result<(), ShapeError<Heap>> {
+        if remaining == 0 {
+            return decode_versioned_str(cursor, "version", &["v1"]).map(|_| ());
+        }
+        read(&cursor.field("child")?, remaining - 1)
+    }
+
+    let mut doc = value!(in heap(); { "version": "v1" });
+    for _ in 0..64 {
+        let mut parent = Map::new_in(heap());
+        parent.insert(text("child"), doc);
+        doc = Value::Map(parent);
+    }
+    let error = read(&Cursor::root(&doc, heap()), 64).unwrap_err();
+    assert_eq!(error.shape, Shape::Invalid { ty: "value" });
+    assert_eq!(error.note.as_str(), "cursor nesting exceeds 64 steps");
+}
+
+#[test]
 fn versioned_str_dispatches_strictly_with_closest_match_hints() {
     let ok_doc = value!(in heap(); { "version": "v2", "payload": 1 });
     let root = Cursor::root(&ok_doc, heap());

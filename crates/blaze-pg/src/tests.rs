@@ -483,6 +483,7 @@ fn scram_refuses_a_server_first_message_by_name() {
     assert_eq!(first(b"r=xyz1,s=c2FsdA==,i=4096"), Err(AuthError::Nonce));
     assert_eq!(first(b"r=abc,s=c2FsdA==,i=4096"), Err(AuthError::Nonce));
     assert_eq!(first(b"r=abcd,s=c2FsdA==,i=0"), Err(AuthError::Iterations { iterations: 0 }));
+    assert!(matches!(first(b"r=abcd,s=c2FsdA==,i=01"), Err(AuthError::ServerFirst { .. })));
     assert_eq!(
         first(b"r=abcd,s=c2FsdA==,i=99999999"),
         Err(AuthError::Iterations { iterations: 99_999_999 })
@@ -1066,6 +1067,76 @@ fn each_difference_is_named() {
         }
         assert_eq!(got.as_deref(), Some(want));
     }
+}
+
+#[test]
+fn startup_requires_one_idle_status_byte() {
+    for body in [&b"T"[..], &b"E"[..], &b"Ix"[..], &b"?"[..]] {
+        let mut connection = Connection::new(config("secret"), [7; 18], Global);
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        authentication(&mut stream, 0, &[]);
+        message(&mut stream, b'Z', body);
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn describe_cannot_choose_binary_format_or_start_a_transaction() {
+    for binary in [true, false] {
+        let mut connection = ready();
+        connection
+            .prepare(StatementId(1), "select 1 as n", &[], Expect::Rows(&INTEGER_N), 100)
+            .unwrap();
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        message(&mut stream, b'1', &[]);
+        parameter_description(&mut stream, &[]);
+        row_description(&mut stream, &[("n", codec::INT8)]);
+        if binary {
+            *stream.last_mut().expect("last byte of the column format") = 1;
+            message(&mut stream, b'Z', b"I");
+        } else {
+            message(&mut stream, b'Z', b"T");
+        }
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::PrepareFailed { .. })));
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn failed_transaction_drains_to_sync_before_explicit_rollback() {
+    let mut connection = ready();
+    let mut stream = Vec::new();
+    for (id, sql) in [(1, "BEGIN"), (2, "UPDATE t SET n = 1"), (3, "ROLLBACK")] {
+        connection.prepare(StatementId(id), sql, &[], Expect::Count, 100).unwrap();
+        prepare_answer(&mut stream, &[], None);
+    }
+    sends(&mut connection);
+    connection.received(&stream);
+    assert_eq!(events(&mut connection).len(), 3);
+    for id in 1..=3 {
+        connection.query(QueryId(id), StatementId(id), &[], 100).unwrap();
+    }
+    sends(&mut connection);
+    stream.clear();
+    message(&mut stream, b'2', &[]);
+    command_complete(&mut stream, "BEGIN");
+    message(&mut stream, b'Z', b"T");
+    message(&mut stream, b'2', &[]);
+    report(&mut stream, b'E', "ERROR", "23505", "duplicate key");
+    message(&mut stream, b'Z', b"E");
+    message(&mut stream, b'2', &[]);
+    command_complete(&mut stream, "ROLLBACK");
+    message(&mut stream, b'Z', b"I");
+    connection.received(&stream);
+    assert!(matches!(connection.next_event(), Some(Event::Done { id: QueryId(1), .. })));
+    assert!(matches!(connection.next_event(), Some(Event::Failed { id: QueryId(2), .. })));
+    assert!(matches!(connection.next_event(), Some(Event::Done { id: QueryId(3), .. })));
+    assert!(connection.next_event().is_none());
+    assert_eq!(connection.next_deadline(), None);
 }
 
 #[test]

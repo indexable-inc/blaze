@@ -28,6 +28,10 @@
     {
       "lane": "H234",
       "summary": "Static review found no workspace signature mismatch. Added overlong UTF-8 coverage alongside surrogate rejection."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static review found no listed Stage-0 calls or bounds defects. Added UTF-8 truncation offset and complete sequence cases at offsets 0, 1, 15, 16, 31, 32, 63 and 64. Tests not run."
     }
   ]
 }

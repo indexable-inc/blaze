@@ -502,6 +502,32 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "ConstPath cannot contain `..` segment")]
+    fn rejects_interior_parent_segment() {
+        ROOT_PATH.join("folder/../leaf");
+    }
+
+    #[test]
+    #[should_panic(expected = "ConstPath cannot contain `..` segment")]
+    fn rejects_final_parent_segment() {
+        ConstPath::new("folder/..");
+    }
+
+    #[test]
+    #[should_panic(expected = "ConstPath cannot contain NUL")]
+    fn rejects_nul_in_join() {
+        ROOT_PATH.join("folder/leaf\0suffix");
+    }
+
+    #[test]
+    fn const_path_construction_preserves_segment_bytes() {
+        const PATH: ConstPath = ConstPath::new("é").join("..hidden/葉");
+        assert_eq!(PATH, ConstPath::new("é/..hidden/葉"));
+        assert_eq!(PATH.parent(), Some(ConstPath::new("é/..hidden")));
+        assert_eq!(PATH.file_name(), "葉");
+    }
+
+    #[test]
     fn unc_prefix_is_not_a_file() {
         assert_eq!(split_parent(r"\\server"), None);
         assert_eq!(split_parent(r"\\server\share"), None);

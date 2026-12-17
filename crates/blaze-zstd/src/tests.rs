@@ -75,7 +75,8 @@ fn skippable_and_concatenated_frames() {
     let h = heap();
     let alloc = h.alloc();
 
-    let f1 = compress_in(b"first frame payload ", CompressOpts::DEFAULT, alloc).expect("c1");
+    let checked = CompressOpts { level: Level::Default, checksum: true };
+    let f1 = compress_in(b"first frame payload ", checked, alloc).expect("c1");
     let f2 = compress_in(b"second frame payload!", CompressOpts::FAST, alloc).expect("c2");
 
     let mut stream = OwnVec::new_in(alloc);
@@ -93,6 +94,19 @@ fn skippable_and_concatenated_frames() {
     assert_eq!(frame_content_size(stream.as_slice()), Ok(Some(20)));
     let decoded = decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc).expect("concat");
     assert_eq!(decoded.as_slice(), b"first frame payload second frame payload!");
+
+    stream.extend_from_slice(f1.as_slice());
+    let end = stream.len();
+    stream.extend_from_slice(b"junk");
+    assert_eq!(decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc), Err(ZstdError::BadMagic));
+    stream.truncate(end);
+    *stream.last_mut().expect("final frame checksum") ^= 1;
+    assert!(matches!(
+        decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc),
+        Err(ZstdError::ChecksumMismatch { .. })
+    ));
+    stream.truncate(end - 1);
+    assert_eq!(decompress_in(stream.as_slice(), ZstdLimits::SHIPPED, alloc), Err(ZstdError::Truncated));
 
     // Skippable-only stream yields empty output and Ok(Some(0)) content size.
     let mut skip_only = OwnVec::new_in(alloc);
@@ -242,6 +256,13 @@ fn huffman_requires_weight_one_symbols() {
 }
 
 #[test]
+fn fse_compressed_mode_requires_multiple_symbols() {
+    let mut table = crate::fse::FseDecTable::new_empty();
+    // Accuracy log 5, symbol 0 occupies all 32 states.
+    assert_eq!(table.decode_header_and_build(&[0xf0, 0x03], 35, 9), Err(ZstdError::CorruptFse));
+}
+
+#[test]
 fn dictionary_offsets_expire_after_the_frame_window() {
     let h = heap();
     let alloc = h.alloc();
@@ -333,6 +354,13 @@ fn sequence_budget_includes_literals_and_minimum_match() {
     assert_eq!(decompress_in(&frame, tight, alloc), Err(ZstdError::OutputTooLarge { limit: 3 }));
     let exact = ZstdLimits { most_output_bytes: 4, ..tight };
     assert_eq!(decompress_in(&frame, exact, alloc).expect("exact budget").as_slice(), b"xxxx");
+
+    // The RLE codes consume no bits. Only the end marker may remain.
+    for last in [0, 3] {
+        let mut invalid = frame;
+        *invalid.last_mut().expect("sequence bitstream") = last;
+        assert_eq!(decompress_in(&invalid, exact, alloc), Err(ZstdError::CorruptSequences));
+    }
 }
 
 fn draw_payload<A: Allocator + Copy>(
@@ -516,6 +544,7 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
     .as_bytes();
 
     let dict = ZstdDict::try_new_in(dict_bytes, alloc).expect("dict builds");
+    let other = ZstdDict::try_new_in(sample, alloc).expect("alternate dictionary");
     let mut enc = ZstdEncoder::try_new_in(alloc).expect("encoder builds");
     let mut dec = ZstdDecoder::new_in(alloc);
 
@@ -523,6 +552,9 @@ fn raw_content_dictionary_round_trips_and_improves_small_rust_files() {
         let opts = CompressOpts { level, checksum: true };
         let plain = enc.compress(sample, opts).expect("plain compress");
         let with_dict = enc.compress_with_dict(sample, &dict, opts).expect("dict compress");
+        enc.compress_with_dict(sample, &other, opts).expect("switch dictionary");
+        let again = enc.compress_with_dict(sample, &dict, opts).expect("restore dictionary");
+        assert_eq!(again.as_slice(), with_dict.as_slice());
         assert!(
             with_dict.len() < plain.len(),
             "{level:?}: dict compressed {} bytes should beat plain {} bytes",

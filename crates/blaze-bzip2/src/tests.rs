@@ -211,10 +211,40 @@ fn concatenated_streams_are_read_in_order() {
     both.extend_from_slice(&EMPTY);
     both.extend_from_slice(run300);
     let mut want = b"a".to_vec();
-    want.extend(std::iter::repeat_n(b'a', 300));
+    want.extend_from_slice(&[b'a'; 300]);
     assert_eq!(decode(&both).expect("three streams").as_slice(), &want[..]);
     // Fed a byte at a time into a byte of room: the same.
     assert_eq!(decode_with(&both, LOOSE, &[1], 1, NoPlant).expect("three streams").as_slice(), &want[..]);
+}
+
+#[test]
+fn an_immediate_end_of_block_has_no_valid_original_pointer() {
+    let mut stream = *include_bytes!("vectors/one.bz2");
+    // The first symbol at bit 208 is RUNA (10). Replace it with end-of-block (0).
+    stream[26] &= 0x7f;
+    let error = decode(&stream).expect_err("empty block");
+    assert_eq!(error.why, Why::OrigPtr { orig_ptr: 0, len: 0 });
+    assert_eq!(error.at.bit, 113);
+}
+
+#[test]
+fn every_end_marker_and_crc_bit_is_checked_after_a_stream() {
+    let mut both = include_bytes!("vectors/one.bz2").to_vec();
+    let start = both.len();
+    both.extend_from_slice(&EMPTY);
+    for bit in 0..80 {
+        let byte = start + 4 + bit / 8;
+        let mask = 0x80u8 >> (bit % 8);
+        both[byte] ^= mask;
+        let error = decode_with(&both, LOOSE, &[1], 1, NoPlant).expect_err("damaged trailer");
+        assert_eq!(error.at.stream, 1);
+        if bit < 48 {
+            assert_eq!(error.why, Why::BlockMagic { got: crate::decode::END_MAGIC ^ (1u64 << (47 - bit)) });
+        } else {
+            assert_eq!(error.why, Why::StreamCrc { stored: 1u32 << (79 - bit), computed: 0 });
+        }
+        both[byte] ^= mask;
+    }
 }
 
 #[test]
@@ -284,7 +314,7 @@ fn shaped(tape: &Tape) -> (StdVec<u8>, u8) {
             for _ in 0..tape.int_in(1usize..=60, "runs") {
                 let byte = tape.int_in(0u8..=3, "run byte");
                 let len = tape.int_in(1usize..=600, "run len");
-                data.extend(std::iter::repeat_n(byte, len));
+                data.extend(std::iter::repeat(byte).take(len));
             }
             (data, tape.int_in(1u8..=9, "level"))
         }

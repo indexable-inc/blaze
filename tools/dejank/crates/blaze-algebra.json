@@ -67,6 +67,16 @@
         "crates/blaze-algebra/src/poly.rs",
         "crates/blaze-algebra/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "severity": "P2",
+      "summary": "Avoid false rational overflow at the signed minimum and with large unsigned denominators.",
+      "mechanism": "Cancel unsigned factors before multiplying or dividing, apply the sign to the reduced result, and reduce shared denominator factors before forming sum and difference denominators.",
+      "files": [
+        "crates/blaze-algebra/src/poly.rs",
+        "crates/blaze-algebra/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -81,6 +91,10 @@
     {
       "lane": "H234",
       "summary": "Static review found no workspace signature mismatch. Added regression cases for signed limits and polynomial cancellation."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static review found no listed Stage-0 incompatibilities. Reviewed NaN normalization, signed zeros, subnormal powers and division. Added inline rational cancellation, overflow and zero-divisor cases. No builds or tests run."
     }
   ]
 }

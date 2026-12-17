@@ -1269,6 +1269,11 @@ impl<'c> Raw<'c> {
                 difference: PrepareDifference::TooLong { bytes },
             }));
         };
+        // SQLite stops at NUL even with an explicit length. Some pragmas take
+        // effect during prepare, before we can inspect the unconsumed tail.
+        if let Some(at) = text.as_bytes().iter().position(|byte| *byte == 0) {
+            return Err(Error::Nul { what: "a statement", text, at });
+        }
         let start = input_ptr(text.as_bytes()).cast::<c_char>();
         let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
         let mut tail: *const c_char = ptr::null();
@@ -1842,7 +1847,7 @@ fn is_placeholder(name: &[u8], k: usize) -> bool {
     let Some(digits) = name.strip_prefix(b"?") else {
         return false;
     };
-    if digits.first().is_none_or(|first| *first == b'0') {
+    if digits.first().map_or(true, |first| *first == b'0') {
         return false;
     }
     let mut value: usize = 0;
@@ -2162,3 +2167,27 @@ impl Error {
 }
 
 impl core::error::Error for Error {}
+
+#[cfg(test)]
+#[test]
+fn prepare_refuses_nul_before_applying_pragma() -> Result<(), Error> {
+    let connection = Connection::open_memory()?;
+    let prefix = "pragma case_sensitive_like = off";
+    let sql = Text::of("pragma case_sensitive_like = off\0;");
+    assert!(matches!(
+        Raw::prepare(&connection, sql, 0),
+        Err(Error::Nul { at, .. }) if at == prefix.len()
+    ));
+    assert_eq!(connection.query_int(LIKE_PROBE)?, Some(0));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn failed_nested_create_preserves_caller_savepoint() -> Result<(), Error> {
+    let connection = Connection::open_memory()?;
+    connection.execute_script("savepoint outer_tx; savepoint inner_tx;")?;
+    assert!(connection.create(&Schema { tables: &[] }).is_err());
+    connection.execute_script("rollback to inner_tx; release inner_tx; release outer_tx;")?;
+    connection.create(&Schema { tables: &[] })
+}

@@ -106,14 +106,17 @@ impl Rat {
         // MIN / -2 fits even though negating MIN as an intermediate does not.
         let pos_den = den.unsigned_abs();
         let g = gcd_u128(num.unsigned_abs(), pos_den);
-        let red_den = pos_den / g;
-        let red_mag = num.unsigned_abs() / g;
-        let red_num = if (num < 0) != (den < 0) {
-            i128::from_ne_bytes(red_mag.wrapping_neg().to_ne_bytes())
+        Self::from_reduced(num.unsigned_abs() / g, pos_den / g, (num < 0) != (den < 0))
+    }
+
+    fn from_reduced(mag: u128, den: u128, negative: bool) -> Result<Self, PolyError> {
+        let num = if negative && mag == i128::MIN.unsigned_abs() {
+            i128::MIN
         } else {
-            i128::try_from(red_mag).map_err(|_| PolyError::Overflow)?
+            let n = i128::try_from(mag).map_err(|_| PolyError::Overflow)?;
+            if negative { -n } else { n }
         };
-        Ok(Self { num: red_num, den: red_den })
+        Ok(Self { num, den })
     }
 
     #[inline]
@@ -216,7 +219,7 @@ impl Rat {
         if self.is_zero() {
             return Ok(rhs);
         }
-        self.combine(rhs, i128::checked_add)
+        self.combine(rhs, rhs.num < 0)
     }
 
     pub fn checked_sub(self, rhs: Self) -> Result<Self, PolyError> {
@@ -224,50 +227,55 @@ impl Rat {
             return rhs.checked_neg();
         }
         // Subtract directly so cancellation never has to negate i128::MIN.
-        self.combine(rhs, i128::checked_sub)
+        self.combine(rhs, rhs.num > 0)
     }
 
-    fn combine(self, rhs: Self, op: impl FnOnce(i128, i128) -> Option<i128>) -> Result<Self, PolyError> {
+    fn combine(self, rhs: Self, rhs_negative: bool) -> Result<Self, PolyError> {
         if rhs.is_zero() {
             return Ok(self);
         }
         let g = gcd_u128(self.den, rhs.den);
-        let d1 = i128::try_from(self.den / g).map_err(|_| PolyError::Overflow)?;
-        let d2 = i128::try_from(rhs.den / g).map_err(|_| PolyError::Overflow)?;
-        let left = self.num.checked_mul(d2).ok_or(PolyError::Overflow)?;
-        let right = rhs.num.checked_mul(d1).ok_or(PolyError::Overflow)?;
-        let n = op(left, right).ok_or(PolyError::Overflow)?;
+        let left = self.num.unsigned_abs().checked_mul(rhs.den / g).ok_or(PolyError::Overflow)?;
+        let right = rhs.num.unsigned_abs().checked_mul(self.den / g).ok_or(PolyError::Overflow)?;
+        let left_negative = self.num < 0;
+        let (mag, negative) = if left_negative == rhs_negative {
+            (left.checked_add(right).ok_or(PolyError::Overflow)?, left_negative)
+        } else if left >= right {
+            (left - right, left_negative)
+        } else {
+            (right - left, rhs_negative)
+        };
+        // Only factors shared by both denominators can still cancel.
+        let cancel = gcd_u128(mag, g);
         let den = (self.den / g)
-            .checked_mul(rhs.den)
+            .checked_mul(rhs.den / cancel)
             .ok_or(PolyError::Overflow)?;
-        let den_i = i128::try_from(den).map_err(|_| PolyError::Overflow)?;
-        Self::new(n, den_i)
+        Self::from_reduced(mag / cancel, den, negative)
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, PolyError> {
-        if self.is_zero() || rhs.is_zero() {
-            return Ok(Self::ZERO);
-        }
-        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den);
-        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den);
-        let g1_i = i128::try_from(g1).map_err(|_| PolyError::Overflow)?;
-        let g2_i = i128::try_from(g2).map_err(|_| PolyError::Overflow)?;
-        let n1 = self.num / g1_i;
-        let n2 = rhs.num / g2_i;
-        let d1 = self.den / g2;
-        let d2 = rhs.den / g1;
-        let num = n1.checked_mul(n2).ok_or(PolyError::Overflow)?;
-        let den = d1.checked_mul(d2).ok_or(PolyError::Overflow)?;
-        Ok(Self { num, den })
+        self.mul_ratio(rhs.num.unsigned_abs(), rhs.den, rhs.num < 0)
     }
 
     pub fn checked_div(self, rhs: Self) -> Result<Self, PolyError> {
         if rhs.is_zero() {
             return Err(PolyError::DivisionByZero);
         }
-        let inv_num = i128::try_from(rhs.den).map_err(|_| PolyError::Overflow)?;
-        let inv = Self::new(inv_num, rhs.num)?;
-        self.checked_mul(inv)
+        self.mul_ratio(rhs.den, rhs.num.unsigned_abs(), rhs.num < 0)
+    }
+
+    // A reciprocal or a cancellation factor may exceed i128::MAX even when
+    // the result fits. Keep both magnitudes unsigned through cancellation.
+    fn mul_ratio(self, num: u128, den: u128, negative: bool) -> Result<Self, PolyError> {
+        if self.is_zero() || num == 0 {
+            return Ok(Self::ZERO);
+        }
+        let mag = self.num.unsigned_abs();
+        let g1 = gcd_u128(mag, den);
+        let g2 = gcd_u128(num, self.den);
+        let product = (mag / g1).checked_mul(num / g2).ok_or(PolyError::Overflow)?;
+        let divisor = (self.den / g2).checked_mul(den / g1).ok_or(PolyError::Overflow)?;
+        Self::from_reduced(product, divisor, (self.num < 0) != negative)
     }
 
     pub fn checked_pow(self, mut exp: u32) -> Result<Self, PolyError> {

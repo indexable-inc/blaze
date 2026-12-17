@@ -28,6 +28,10 @@
     {
       "lane": "H234",
       "summary": "Static review found no workspace signature mismatch. Added i64::MIN formatting and deadline boundary cases."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static review found no listed Stage-0 incompatibilities or defects in signed minimum handling, narrowing, saturation, masked indices or time arithmetic. No source changes or test runs."
     }
   ]
 }

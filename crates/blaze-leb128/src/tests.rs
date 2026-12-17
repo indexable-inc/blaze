@@ -259,6 +259,10 @@ fn both_signs_in_one_buffer() {
 
 #[test]
 fn lengths_are_what_is_written() {
+    const LENGTHS: [usize; 6] = [
+        len_u64(0), len_u64(u64::MAX), len_i64(-1), len_i64(0), len_i64(i64::MIN), len_i64(i64::MAX),
+    ];
+    assert_eq!(LENGTHS, [1, 10, 1, 1, 10, 10]);
     for value in UNSIGNED {
         assert_eq!(len_u64(value), u(value).len(), "{value:#x}");
         let (bytes, len) = encode_u64(value);

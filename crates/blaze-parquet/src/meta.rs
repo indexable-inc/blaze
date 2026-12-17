@@ -883,10 +883,36 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
     Ok(it)
 }
 
+/// IEEE CRC-32 over the stored page body, including any uncompressed V2 levels.
+fn page_crc32(body: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0usize;
+        while i < table.len() {
+            let mut crc = u32::from_le_bytes([i.to_le_bytes()[0], 0, 0, 0]);
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    };
+    let mut crc = u32::MAX;
+    for &byte in body {
+        crc = (crc >> 8) ^ TABLE[usize::from(crc.to_le_bytes()[0] ^ byte)];
+    }
+    !crc
+}
+
 /// A page header, its encoded length and V2 row and null counts, if present.
-pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize, Option<(usize, usize)>), ParquetError> {
+/// Validate the optional checksum before either decoding or recompressing the page.
+pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader, usize, Option<(usize, usize)>), ParquetError> {
     let mut input = In::new(bytes);
     let mut counts = None;
+    let mut checksum = None;
     let mut it = PageHeader {
         ty: -1,
         uncompressed_page_size: -1,
@@ -900,6 +926,13 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize, Optio
             1 => it.ty = i32_field(input, ty, "a page's type is not an i32")?,
             2 => it.uncompressed_page_size = i32_field(input, ty, "a page's size is not an i32")?,
             3 => it.compressed_page_size = i32_field(input, ty, "a page's size is not an i32")?,
+            4 => {
+                if checksum.is_some() {
+                    return Err(ParquetError::Thrift { what: "duplicate page checksum", at: input.read() });
+                }
+                let signed = i32_field(input, ty, "a page's checksum is not an i32")?;
+                checksum = Some(u32::from_ne_bytes(signed.to_ne_bytes()));
+            }
             5 | 8 => {
                 input.expect(ty, STRUCT, "a data page header is not a struct")?;
                 let v2 = id == 8;
@@ -985,6 +1018,14 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize, Optio
     if kind.is_some() || matches!(it.ty, page::DATA_PAGE | page::DATA_PAGE_V2 | page::DICTIONARY_PAGE) {
         if kind != Some(it.ty) {
             return Err(ParquetError::Thrift { what: "page subheader disagrees with page type", at: input.read() });
+        }
+    }
+    if let Some(expected) = checksum {
+        let size = u32::from_ne_bytes(it.compressed_page_size.to_ne_bytes()).widen_to::<usize>();
+        let stored = bytes.get(input.read()..).and_then(|tail| tail.get(..size))
+            .ok_or(ParquetError::Truncated { what: "a checksummed page", at: input.read() })?;
+        if page_crc32(stored) != expected {
+            return Err(ParquetError::Corrupt { column: crate::column_name(column), what: "page CRC32 mismatch" });
         }
     }
     Ok((it, input.read(), counts))

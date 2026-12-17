@@ -114,7 +114,7 @@ impl HuffTable {
         let (num_weights, consumed) = if header_byte >= 128 {
             // Direct 4-bit weight representation (RFC 8878 §4.2.1.2).
             let count = usize::from(header_byte - 127);
-            let weight_bytes = count.div_ceil(2);
+            let weight_bytes = count / 2 + count % 2;
             let total_bytes = 1 + weight_bytes;
             let packed = src.get(1..total_bytes)?;
             let mut i: usize = 0;
@@ -517,7 +517,7 @@ impl HuffTable {
         let (st3, st4) = rest.split_at(s3_len);
 
         let expected_len = dst.len();
-        let seg = expected_len.div_ceil(4);
+        let seg = expected_len / 4 + usize::from(expected_len % 4 != 0);
         let Some(three_segs) = seg.checked_mul(3) else {
             return false;
         };
@@ -1100,7 +1100,7 @@ fn encode_fse_weights<A: Allocator + Copy>(
 }
 
 fn literal_streams(literals: &[u8]) -> Result<[&[u8]; 4], ZstdError> {
-    let seg = literals.len().div_ceil(4);
+    let seg = literals.len() / 4 + usize::from(literals.len() % 4 != 0);
     if seg > literals.len() / 3 {
         return Err(ZstdError::CorruptHuffman);
     }
@@ -1400,7 +1400,7 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
             est_bits += u64::from(counts.get(sym).copied().unwrap_or(0)) * len;
         }
     }
-    let est_hdr_bytes = if max_sym <= 128 { 1 + max_sym.div_ceil(2) } else { 48 };
+    let est_hdr_bytes = if max_sym <= 128 { 1 + max_sym / 2 + max_sym % 2 } else { 48 };
     let est_new_bytes = (est_bits >> 3).truncate_to::<usize>() + est_hdr_bytes + 12;
 
     if can_reuse && reuse_bytes <= est_new_bytes + (lit_len >> 7) && reuse_bytes + 8 < lit_len {

@@ -317,7 +317,7 @@ impl<'a> FwdBitReader<'a> {
 
     #[inline]
     const fn bytes_consumed(&self) -> usize {
-        self.bit_pos.div_ceil(8)
+        self.bit_pos / 8 + if self.bit_pos % 8 == 0 { 0 } else { 1 }
     }
 }
 
@@ -833,8 +833,9 @@ impl FseDecTable {
             return None;
         }
 
-        let mut remaining: i32 = (1i32 << u32::from(accuracy_log)) + 1;
-        let mut threshold: i32 = 1i32 << u32::from(accuracy_log);
+        let table_size = 1i32 << u32::from(accuracy_log);
+        let mut remaining = table_size + 1;
+        let mut threshold = table_size;
         let mut nb_bits: u32 = u32::from(accuracy_log) + 1;
         let mut norm = Pow2Array::<i16, MAX_FSE_SYMBOLS>::splat(0);
         let mut symbol: usize = 0;
@@ -881,6 +882,10 @@ impl FseDecTable {
             };
 
             let prob = count - 1;
+            // A single symbol filling the table requires RLE mode (RFC 8878 §3.1.1.3.2).
+            if prob == table_size {
+                return None;
+            }
             if prob == -1 {
                 remaining -= 1;
             } else if prob > 0 {

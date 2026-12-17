@@ -156,6 +156,7 @@ fn version_refusals_name_the_offset_and_part() {
     at("01.0.0", 0, Part::Major, What::LeadingZero);
     at("1.00.0", 2, Part::Minor, What::LeadingZero);
     at("1.0.0-01", 6, Part::Pre, What::LeadingZero);
+    at("1.0.0-rc.01+001", 9, Part::Pre, What::LeadingZero);
     at("1.0.0-", 6, Part::Pre, What::EmptyIdentifier);
     at("1.0.0-a..b", 8, Part::Pre, What::EmptyIdentifier);
     at("1.0.0+", 6, Part::Build, What::EmptyIdentifier);
@@ -199,6 +200,8 @@ const CARGO_BOOK: &[(&str, &[&str], &[&str])] = &[
     ("> 1", &["2.0.0"], &["1.9.9"]),
     ("< 2", &["1.9.9", "0.0.1"], &["2.0.0"]),
     ("= 1.2.3", &["1.2.3"], &["1.2.4", "1.2.3-rc.1"]),
+    ("=1", &["1.0.0", "1.9.9+001"], &["2.0.0", "1.9.9-rc"]),
+    ("=1.2.3-01a+001", &["1.2.3-01a+002"], &["1.2.3-01A", "1.2.3", "1.2.4-01a"]),
     ("=1.2", &["1.2.0", "1.2.7"], &["1.3.0"]),
     ("<= 1.2", &["1.2.9", "1.0.0"], &["1.3.0"]),
     (">= 1.2, < 1.5", &["1.2.0", "1.4.9"], &["1.1.0", "1.5.0"]),

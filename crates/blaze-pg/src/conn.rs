@@ -400,8 +400,16 @@ enum Auth {
 enum Phase {
     Auth(Auth),
     Starting,
-    Ready,
+    // Last ReadyForQuery. Even after a failure the caller can send ROLLBACK.
+    Ready(Transaction),
     Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transaction {
+    Idle,
+    Active,
+    Failed,
 }
 
 /// Where a statement's prepare is.
@@ -525,12 +533,16 @@ fn body_of(inbox: &[u8], body: Range<usize>) -> &[u8] {
 }
 
 /// A `ReadyForQuery` body: one byte of transaction status.
-fn ready_status(body: &[u8]) -> Result<(), What> {
+fn ready_status(body: &[u8]) -> Result<Transaction, What> {
     let mut reader = Reader::new(body);
-    match reader.u8("transaction status")? {
-        b'I' | b'T' | b'E' => reader.end(),
-        byte => Err(What::ReadyStatus { byte }),
-    }
+    let status = match reader.u8("transaction status")? {
+        b'I' => Transaction::Idle,
+        b'T' => Transaction::Active,
+        b'E' => Transaction::Failed,
+        byte => return Err(What::ReadyStatus { byte }),
+    };
+    reader.end()?;
+    Ok(status)
 }
 
 /// The count a `CommandComplete` tag gives: `INSERT 0 n`, `UPDATE n`, `DELETE n`, `SELECT n`,
@@ -673,7 +685,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                     self.close(here, StoredFatal::StartupDeadline { deadline, now });
                 }
             }
-            Phase::Ready => {
+            Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {
                 let late = self.rounds.iter().position(|r| r.deadline.is_some_and(|d| d <= now));
                 let Some(late) = late else { return };
                 let Some(&InFlight { round, deadline: Some(deadline), .. }) = self.rounds.get(late)
@@ -789,7 +801,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             Phase::Closed => None,
             Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok)
             | Phase::Starting => Some(self.startup_deadline),
-            Phase::Ready => self.rounds.iter().filter_map(|r| r.deadline).min(),
+            Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {
+                self.rounds.iter().filter_map(|r| r.deadline).min()
+            }
         }
     }
 
@@ -840,7 +854,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     /// The checks every round's call shares: the connection is ready, the pipeline has room.
     fn can_send(&self) -> Result<(), Refused> {
         match self.phase {
-            Phase::Ready => {}
+            Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {}
             Phase::Closed => return Err(Refused::Closed),
             Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok)
             | Phase::Starting => {
@@ -1141,7 +1155,8 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             Phase::Auth(Auth::ScramFinal(_)) => State::ScramFinal,
             Phase::Auth(Auth::Ok) => State::AuthenticationOk,
             Phase::Starting => State::Starting,
-            Phase::Ready | Phase::Closed => match self.rounds.get(self.answering) {
+            Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed)
+            | Phase::Closed => match self.rounds.get(self.answering) {
                 Some(flight) => State::Round { round: flight.round, stage: flight.stage },
                 None => State::Idle,
             },
@@ -1157,7 +1172,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             let Ok(len) = Reader::new(rest).u32("message length") else { break };
             let size = idx(len);
             let from = self.read_to();
-            let most = if matches!(self.phase, Phase::Ready) {
+            let most = if matches!(self.phase, Phase::Ready(_)) {
                 MESSAGE_MOST
             } else {
                 STARTUP_MESSAGE_MOST
@@ -1188,7 +1203,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                     auth @ (Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok),
                 ) => self.on_auth(tag, from, start, end, auth),
                 Phase::Starting => self.on_starting(tag, from, start, end),
-                Phase::Ready => self.on_ready(tag, from, start, end),
+                Phase::Ready(Transaction::Idle | Transaction::Active | Transaction::Failed) => {
+                    self.on_ready(tag, from, start, end)
+                }
                 Phase::Closed => Ok(()),
             };
             match handled {
@@ -1448,8 +1465,11 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 self.key = Some(BackendKey { pid, secret });
             }
             b'Z' => {
-                ready_status(body_of(&self.inbox, start..end))?;
-                self.phase = Phase::Ready;
+                let status = ready_status(body_of(&self.inbox, start..end))?;
+                if status != Transaction::Idle {
+                    return Err(What::NotAllowed.into());
+                }
+                self.phase = Phase::Ready(status);
                 self.push(from, Kind::Ready);
             }
             b'E' => {
@@ -1463,6 +1483,17 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             _ => return Err(What::NotAllowed.into()),
         }
         Ok(())
+    }
+
+    // Successful Parse/Describe and Close rounds execute no SQL and cannot
+    // change the transaction. Failed rounds use the server's status at Sync.
+    fn metadata_ready(&self, body: &[u8]) -> Result<(), What> {
+        let status = ready_status(body)?;
+        if matches!(self.phase, Phase::Ready(previous) if previous == status) {
+            Ok(())
+        } else {
+            Err(What::NotAllowed)
+        }
     }
 
     fn on_ready(&mut self, tag: u8, from: u64, start: usize, end: usize) -> Result<(), Fail> {
@@ -1487,7 +1518,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         let body = body_of(&self.inbox, start..end);
         match (stage, tag) {
             (Stage::Skipping, b'Z') => {
-                ready_status(body)?;
+                self.phase = Phase::Ready(ready_status(body)?);
                 self.answered(index);
                 return Ok(());
             }
@@ -1525,7 +1556,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                     Ok(())
                 }
                 (Stage::ReadyForQuery, b'Z') => {
-                    ready_status(body)?;
+                    self.metadata_ready(body)?;
                     self.answered(index);
                     Ok(())
                 }
@@ -1594,7 +1625,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 }
             }
             (Stage::ReadyForQuery, b'Z') => {
-                ready_status(body)?;
+                self.metadata_ready(body)?;
                 if let Some(held) = self.statement_mut(key) {
                     held.prepare = Prepare::Ready;
                 }
@@ -1673,7 +1704,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 }
             }
             (Stage::ReadyForQuery, b'Z') => {
-                ready_status(body)?;
+                self.phase = Phase::Ready(ready_status(body)?);
                 let mut changed = None;
                 if let Some(flight) = self.rounds.get_mut(index) {
                     flight.ended = true;
@@ -2091,7 +2122,9 @@ fn row_description<A: Allocator>(
         let _size = reader.u16("column's type size")?;
         let _modifier = reader.i32("column's type modifier")?;
         // A `Describe` of a statement says format 0: formats are chosen at `Bind`.
-        let _format = reader.u16("column's format")?;
+        if reader.u16("column's format")? != 0 {
+            return Err(What::NotAllowed);
+        }
         if mismatch.is_some() {
             continue;
         }

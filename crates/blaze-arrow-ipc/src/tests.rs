@@ -279,6 +279,18 @@ fn an_end_marker_is_only_recognized_between_messages() {
 }
 
 #[test]
+fn continuation_requires_a_length_and_padded_metadata() {
+    let bytes = stream(&fields(), &[], &[], Global).unwrap();
+    let mut schema = bytes[..bytes.len() - END.len()].to_vec();
+    let len = i32::try_from(schema.len() - 8).unwrap();
+    assert!(read_stream(&schema[4..], Global).is_ok()); // Legacy length prefix.
+    assert!(matches!(read_stream(&schema[..4], Global), Err(IpcError::Truncated { .. })));
+    schema.push(0);
+    schema[4..8].copy_from_slice(&(len + 1).to_le_bytes());
+    assert!(matches!(read_stream(&schema, Global), Err(IpcError::Corrupt { .. })));
+}
+
+#[test]
 fn record_extents_are_validated_before_reserving_rows() {
     let read = |scalar, rows: i64, nulls: i64, buffers: &[i64], body: &[u8]| {
         let fields = [Field::new("x", Type::One(scalar), true)];
@@ -312,6 +324,10 @@ fn record_extents_are_validated_before_reserving_rows() {
     };
     let buffers = [0, 0, 0, 8];
     assert!(read(Scalar::I64, 1, 0, &buffers, &[0; 8]).is_ok());
+    assert!(read(Scalar::I64, 1, 0, &buffers, &[0; 9]).is_err());
+    assert!(read(Scalar::I64, 1, 0, &[0, 0, 1, 8], &[0; 16]).is_err());
+    assert!(read(Scalar::Bool, 9, 0, &[0, 1, 8, 2], &[0xff; 16]).is_err());
+    assert!(read(Scalar::Bool, 9, 0, &[0, 2, 8, 2], &[0xff; 16]).is_ok());
     for scalar in [Scalar::I64, Scalar::Text] {
         for rows in [i64::MAX, -1] {
             assert!(read(scalar, rows, 0, &buffers, &[0; 8]).is_err());
@@ -326,6 +342,20 @@ fn record_extents_are_validated_before_reserving_rows() {
     text[4] = 1;
     text[8] = 0xff;
     assert!(read(Scalar::Text, 1, 0, &[0, 0, 0, 8, 8, 1], &text).is_err());
+    // Null text slots need not contain UTF-8. Adjacent live slots still must.
+    let mut body = [0; 32];
+    body[0] = 2;
+    body[12] = 1;
+    body[16] = 2;
+    body[24] = 0xff;
+    body[25] = b'a';
+    let buffers = [0, 1, 8, 12, 24, 2];
+    let got = read(Scalar::Text, 2, 1, &buffers, &body).unwrap();
+    let column = got.batches[0].column(0);
+    assert!(column.is_null(0));
+    assert_eq!(column.text(1), Some("a"));
+    body[25] = 0xff;
+    assert!(read(Scalar::Text, 2, 1, &buffers, &body).is_err());
 }
 
 #[test]
@@ -359,6 +389,17 @@ fn footer_blocks_must_describe_the_actual_message() {
     let mut broken = bytes.clone();
     broken[at + 16..at + 24].fill(0);
     assert!(read_file(&broken, Global).is_err());
+
+    // Shift only the record, leaving the footer and all relative offsets intact.
+    let offset = crate::fb::i64_of(records, 0).unwrap();
+    let start = usize::try_from(offset).unwrap();
+    let mut shifted = bytes[..start].to_vec();
+    shifted.push(0);
+    shifted.extend_from_slice(&bytes[start..len_at - len]);
+    shifted.extend_from_slice(&[0; 7]);
+    shifted.extend_from_slice(&bytes[len_at - len..]);
+    shifted[at + 8..at + 16].copy_from_slice(&(offset + 1).to_le_bytes());
+    assert!(matches!(read_file(&shifted, Global), Err(IpcError::NotArrow { .. })));
 }
 
 #[test]

@@ -31,7 +31,8 @@ pub(crate) const INT32_BYTES: usize = size_of::<i32>();
 pub(crate) const NONCE_BYTES: usize = 18;
 
 /// The characters of the client nonce as base64.
-pub(crate) const NONCE_CHARS: usize = NONCE_BYTES.div_ceil(3) * 4;
+pub(crate) const NONCE_CHARS: usize =
+    (NONCE_BYTES / 3 + if NONCE_BYTES % 3 == 0 { 0 } else { 1 }) * 4;
 
 /// The base 10 that counts are written and read in.
 pub(crate) const DECIMAL: u64 = 10;

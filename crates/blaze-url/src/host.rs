@@ -16,7 +16,9 @@ pub const GIVEN_MOST: usize = HOST_MOST + 16;
 
 /// A host and a port: a DNS name (labels of letters, digits and `-`, each 1 to 63 bytes and
 /// neither starting nor ending in `-`), an IPv4 address, or an IPv6 address in brackets; then
-/// a port from 1. Made by [`HostPort::new`], [`HostPort::parse`] or, for a literal, bstd's
+/// a port from 1. A numeric final label (decimal or hexadecimal) requires the whole host
+/// to be canonical dotted-decimal IPv4, with four octets and no leading zeros.
+/// Made by [`HostPort::new`], [`HostPort::parse`] or, for a literal, bstd's
 /// `host!` as the crate compiles. The host is held inline (at most [`HOST_MOST`] bytes, the
 /// check's own bound): making one allocates nothing.
 #[derive(Clone, PartialEq, Eq, Hash)] // clone: a copy of the inline host
@@ -78,7 +80,7 @@ pub enum HostPortWhy {
     EmptyHost,
     /// More than [`HOST_MOST`] bytes.
     HostTooLong,
-    /// A label is empty, longer than 63 bytes, or starts or ends with `-`.
+    /// A DNS label is malformed or a numeric host is not dotted-decimal IPv4.
     BadLabel,
     /// A byte that is in no host name or address.
     BadByte,
@@ -98,7 +100,7 @@ impl HostPortWhy {
             HostPortWhy::EmptyHost => "has no host",
             HostPortWhy::HostTooLong => "has a host longer than 253 bytes",
             HostPortWhy::BadLabel => {
-                "has a label that is empty, longer than 63 bytes, or starts or ends with `-`"
+                "has a malformed DNS label or a noncanonical IPv4 address"
             }
             HostPortWhy::BadByte => {
                 "has a byte that is no letter, digit, `-` or `.` in its host name"
@@ -128,7 +130,7 @@ impl fmt::Display for HostPortError {
 
 impl core::error::Error for HostPortError {}
 
-/// A final IPv4 component occupies two IPv6 groups.
+/// Four decimal octets, alone or occupying the final two IPv6 groups.
 #[blaze::pure]
 const fn ipv4_tail(bytes: &[u8], mut at: usize, end: usize) -> bool {
     let mut octets = 0;
@@ -208,9 +210,24 @@ const fn bracketed_ipv6(bytes: &[u8]) -> bool {
     if compressed { groups < 8 } else { groups == 8 }
 }
 
-/// Why `host` is no host, if it is not: a DNS name, an IPv4 address (which is one by these
-/// rules too), or an IPv6 address in brackets. A `const fn`, shared by run time and bstd's
-/// `host!`.
+/// WHATWG treats a numeric last label as IPv4, including a bare `0x` prefix.
+#[blaze::pure]
+const fn numeric_label(bytes: &[u8], start: usize) -> bool {
+    let hex = bytes.len() - start >= 2 && bytes[start] == b'0'
+        && (bytes[start + 1] == b'x' || bytes[start + 1] == b'X');
+    let mut i = if hex { start + 2 } else { start };
+    while i < bytes.len() {
+        let digit = if hex { bytes[i].is_ascii_hexdigit() } else { bytes[i].is_ascii_digit() };
+        if !digit {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Check a DNS name, dotted-decimal IPv4, or an IPv6 address in brackets.
+/// Shared by run time and bstd's `host!`.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -234,6 +251,10 @@ pub const fn refused_host(host: &str) -> Option<HostPortWhy> {
         if at == bytes.len() || bytes[at] == b'.' {
             let len = at - start;
             if len == 0 || len > 63 || bytes[start] == b'-' || bytes[at - 1] == b'-' {
+                return Some(HostPortWhy::BadLabel);
+            }
+            // Never pass a legacy shorthand, octal or hexadecimal address to DNS.
+            if at == bytes.len() && numeric_label(bytes, start) && !ipv4_tail(bytes, 0, at) {
                 return Some(HostPortWhy::BadLabel);
             }
             start = at + 1;

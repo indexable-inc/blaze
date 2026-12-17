@@ -15,7 +15,7 @@
 
 #![blaze::sans_io]
 
-use core::{alloc::Allocator, cell::RefCell, fmt, fmt::Write as _};
+use core::{alloc::Allocator, cell::RefCell, fmt};
 
 use blaze_own::{
     String, Vec,
@@ -24,7 +24,7 @@ use blaze_own::{
 
 use crate::{
     Cursor, FromValue, Map, ShapeError, Step, Value,
-    path::{Asked, closest},
+    path::Asked,
     write_step,
 };
 
@@ -260,17 +260,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     /// [`Shape::Missing`](crate::Shape::Missing) note names it.
     pub fn cursor(&self, key: &'static str) -> Result<Cursor<'v, '_, A>, ShapeError<A>> {
         self.ask(key);
-        self.cursor.field(key).map_err(|mut error| {
-            let near = self
-                .map
-                .iter()
-                .map(|(k, _)| k)
-                .find(|k| closest(k, core::iter::once(key)).is_some());
-            if let Some(near) = near {
-                let _ = write!(error.note, "found unknown field {near:?}");
-            }
-            error
-        })
+        self.cursor.field(key).map_err(|error| error.with_missing_hint(self.map, key))
     }
 
     /// The field `key`, if present.
@@ -500,16 +490,7 @@ pub fn decode_versioned_str<'v, A: Allocator + Clone>(
     allowed: &[&str],
 ) -> Result<&'v str, ShapeError<A>> {
     let map = cursor.map()?;
-    let field = cursor.field(key).map_err(|mut error| {
-        let near = map
-            .iter()
-            .map(|(k, _)| k)
-            .find(|k| closest(k, core::iter::once(key)).is_some());
-        if let Some(near) = near {
-            let _ = write!(error.note, "found unknown field {near:?}");
-        }
-        error
-    })?;
+    let field = cursor.field(key).map_err(|error| error.with_missing_hint(map, key))?;
     let _ = field.one_of(allowed)?;
     field.text()
 }

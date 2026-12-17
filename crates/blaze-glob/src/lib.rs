@@ -434,6 +434,9 @@ impl<A: Allocator + Clone> WalkPath<A> {
 /// `fill_todo` under its default options, all allocations in `alloc`.
 /// If several partitions of a path among recursive wildcards reach the same
 /// directory at the same wildcard, only its first expansion contributes results.
+/// A directory link can match and be followed by a finite pattern component.
+/// Recursive `**` descent uses only directories reported directly by [`Tree::list`]
+/// so a link back to an ancestor cannot keep the same wildcard active forever.
 pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
     tree: &T,
     pattern: &str,
@@ -524,14 +527,14 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
                 path.descend(parent, name.as_str());
                 step = Some((at, dir || tree.is_dir(path.text.as_str())));
             }
-            Todo::Match { parent, name, dir, at } => {
+            Todo::Match { parent, name, dir: listed_dir, at } => {
                 path.descend(parent, name.as_str());
-                let dir = dir || tree.is_dir(path.text.as_str());
+                let dir = listed_dir || tree.is_dir(path.text.as_str());
                 if parts[at].recursive() {
                     // Schedule the deeper walk first so the zero-depth match
                     // runs before it. A final ** emits only directories.
                     let matches_next = parts.get(at + 1).is_some_and(|part| part.matches(name.as_str()));
-                    if dir {
+                    if listed_dir {
                         todo.push(Todo::Expand { parent, name, dir, at });
                     }
                     if at + 1 == parts.len() {

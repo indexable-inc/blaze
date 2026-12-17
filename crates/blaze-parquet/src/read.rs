@@ -397,7 +397,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         // The chunk's byte range includes any index pages after the last value.
         while at < bytes.len() {
             let page = bytes.get(at..).ok_or_else(|| corrupt(name, "a page past its chunk"))?;
-            let (header, header_len, counts) = meta::read_page_header(page)?;
+            let (header, header_len, counts) = meta::read_page_header(page, name)?;
             let body_len = header.compressed_page_size.narrow::<usize>().map_err(|_| corrupt(name, "a page of negative size"))?;
             let page_start = start + at;
             let body_start = at.checked_add(header_len).ok_or_else(|| corrupt(name, "a header past memory"))?;

@@ -205,6 +205,9 @@ impl<'a> Parts<'a> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a buffer past its message's body" };
         let offset = usize::try_from(i64_of(buffer, 0)?).map_err(|_| corrupt)?;
         let len = usize::try_from(i64_of(buffer, 8)?).map_err(|_| corrupt)?;
+        if len != 0 && offset % 8 != 0 {
+            return Err(IpcError::Corrupt { field: Some(field), what: "an unaligned buffer" });
+        }
         let end = offset.checked_add(len).ok_or(corrupt)?;
         // Charge even aliased ranges before reading or allocating for their values.
         self.remaining = self.remaining.checked_sub(len)
@@ -215,7 +218,7 @@ impl<'a> Parts<'a> {
     /// `rows` bits of a bitmap buffer.
     fn bits<A: Allocator + Clone>(&mut self, rows: usize, field: usize, alloc: &A) -> Result<Vec<bool, A>, IpcError> {
         let bytes = self.buffer(field)?;
-        if bytes.len() < rows.div_ceil(8) {
+        if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) {
             return Err(IpcError::Corrupt { field: Some(field), what: "a bitmap shorter than its rows" });
         }
         let mut out = Vec::with_capacity_in(rows.min(4096), alloc.clone());
@@ -230,7 +233,7 @@ impl<'a> Parts<'a> {
         if nulls == 0 {
             let bytes = self.buffer(field)?;
             if !bytes.is_empty() {
-                if bytes.len() < rows.div_ceil(8) || bitmap(bytes, rows).any(|bit| !bit) {
+                if bytes.len() < rows / 8 + usize::from(rows % 8 != 0) || bitmap(bytes, rows).any(|bit| !bit) {
                     return Err(IpcError::Corrupt { field: Some(field), what: "invalid bitmap for an all-valid field" });
                 }
             }
@@ -275,13 +278,33 @@ impl<'a> Parts<'a> {
     }
 
     /// `count` texts: their offsets and data buffers.
-    fn texts<A: Allocator + Clone>(&mut self, count: usize, field: usize, alloc: &A) -> Result<Texts<A>, IpcError> {
-        let (offsets, first) = self.offsets(count, field, alloc)?;
+    fn texts<A: Allocator + Clone>(&mut self, count: usize, field: usize, valid: Option<&[bool]>, alloc: &A) -> Result<Texts<A>, IpcError> {
+        let (mut offsets, first) = self.offsets(count, field, alloc)?;
         let data = self.buffer(field)?;
         let len = offsets.last().map_or(0, |it| it.widen_to::<usize>());
         let text = data.get(first..).and_then(|bytes| bytes.get(..len))
             .ok_or(IpcError::Corrupt { field: Some(field), what: "offsets past their text" })?;
-        let text = core::str::from_utf8(text).map_err(|_| IpcError::Corrupt { field: Some(field), what: "text that is not UTF-8" })?;
+        let invalid = IpcError::Corrupt { field: Some(field), what: "text that is not UTF-8" };
+        // A null slot may span arbitrary bytes. Discard them before constructing UTF-8.
+        let compact = valid.filter(|bits| {
+            offsets.windows(2).zip(bits.iter()).any(|(pair, &live)| !live && pair[0] != pair[1])
+        });
+        if let Some(bits) = compact {
+            let mut out = String::new_in(alloc.clone());
+            let mut start = 0;
+            for (end, &present) in offsets.iter_mut().skip(1).zip(bits) {
+                let next = end.widen_to::<usize>();
+                if present {
+                    let bytes = text.get(start..next).ok_or(invalid)?;
+                    out.try_push_str(core::str::from_utf8(bytes).map_err(|_| invalid)?)
+                        .map_err(|_| IpcError::TooLarge { field, what: "text exceeds the allocation limit" })?;
+                }
+                *end = u32::try_from(out.len()).map_err(|_| IpcError::TooLarge { field, what: "text exceeds the offset limit" })?;
+                start = next;
+            }
+            return Texts::from_parts(offsets, out).map_err(|error| IpcError::Column { field, error });
+        }
+        let text = core::str::from_utf8(text).map_err(|_| invalid)?;
         Texts::from_parts(offsets, String::from_str_in(text, alloc.clone())).map_err(|error| IpcError::Column { field, error })
     }
 
@@ -346,7 +369,7 @@ impl<'a> Parts<'a> {
             },
             Phys::F32 => Values::F64(Vec::from_iter_in(self.fixed::<4>(count, field)?.map(|it| f64::from(f32::from_le_bytes(it))), alloc.clone())),
             Phys::F64 => Values::F64(Vec::from_iter_in(self.fixed::<8>(count, field)?.map(f64::from_le_bytes), alloc.clone())),
-            Phys::Utf8 => Values::Text(self.texts(count, field, alloc)?),
+            Phys::Utf8 => Values::Text(self.texts(count, field, valid, alloc)?),
             Phys::Dict { id, bytes, signed } => {
                 let Values::U32(keys) = by_width!(bytes, signed, u32, U32) else { return Err(corrupt) };
                 let values = dicts.get(&id).and_then(|it| it.1.as_ref()).ok_or(IpcError::NoDictionary { id })?;
@@ -420,17 +443,17 @@ fn dictionary<A: Allocator + Clone>(
         return Err(IpcError::Unsupported { field: Some(field), what: "a dictionary with null values", code: 0 });
     }
     parts.validity(rows, 0, field, alloc)?;
-    let values = parts.texts(rows, field, alloc)?;
+    let values = parts.texts(rows, field, None, alloc)?;
     parts.finish()?;
     match slot {
         Some(old) if delta => {
             // Refuse the entire delta before changing the stream's dictionary.
             if old.text().len().checked_add(values.text().len())
-                .is_none_or(|n| u32::try_from(n).is_err() || core::alloc::Layout::array::<u8>(n).is_err())
+                .map_or(true, |n| u32::try_from(n).is_err() || core::alloc::Layout::array::<u8>(n).is_err())
             {
                 return Err(IpcError::TooLarge { field, what: "dictionary text exceeds the offset or allocation limit" });
             }
-            if old.offsets().len().checked_add(values.len()).is_none_or(|n| core::alloc::Layout::array::<u32>(n).is_err()) {
+            if old.offsets().len().checked_add(values.len()).map_or(true, |n| core::alloc::Layout::array::<u32>(n).is_err()) {
                 return Err(IpcError::TooLarge { field, what: "dictionary offsets exceed the allocation limit" });
             }
             for value in values.iter() {
@@ -468,6 +491,9 @@ fn raw(bytes: &[u8], at: usize) -> Result<(Raw<'_>, usize), IpcError> {
     let truncated = IpcError::Truncated { what: "a message's metadata", at: meta };
     let start = meta.checked_add(len).ok_or(truncated)?;
     let flat = bytes.get(meta..start).ok_or(truncated)?;
+    if meta - at == 8 && len % 8 != 0 {
+        return Err(IpcError::Corrupt { field: None, what: "unaligned metadata after a continuation marker" });
+    }
     let message = Tab::root(flat)?;
     let version = message.i16(0, 0)?;
     if version < 3 {
@@ -478,6 +504,12 @@ fn raw(bytes: &[u8], at: usize) -> Result<(Raw<'_>, usize), IpcError> {
     let body_len = usize::try_from(message.i64(3, 0)?).map_err(|_| IpcError::Corrupt { field: None, what: "a negative body length" })?;
     let end = start.checked_add(body_len).ok_or(IpcError::Truncated { what: "a message's body", at: start })?;
     let body = bytes.get(start..end).ok_or(IpcError::Truncated { what: "a message's body", at: start })?;
+    if body_len % 8 != 0 {
+        return Err(IpcError::Corrupt { field: None, what: "an unaligned message body" });
+    }
+    if tag == header::SCHEMA && !body.is_empty() {
+        return Err(IpcError::Corrupt { field: None, what: "a schema with a body" });
+    }
     Ok((Raw::Message { tag, header, body }, end))
 }
 
@@ -637,7 +669,7 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
             let metadata = usize::try_from(i32_of(block, 8)?).map_err(|_| bad)?;
             let body_len = usize::try_from(i64_of(block, 16)?).map_err(|_| bad)?;
             let end = offset.checked_add(metadata).and_then(|at| at.checked_add(body_len)).ok_or(bad)?;
-            if offset < 8 || end > start {
+            if offset < 8 || offset % 8 != 0 || end > start {
                 return Err(bad);
             }
             blocks_in_order.push((offset, end, body_len, want));
@@ -646,7 +678,7 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
     }
     // Validate in physical order without changing footer order for decoding.
     // Stable passes from low to high bytes take at most one pass per offset byte.
-    if !ranges.is_sorted_by_key(|range| range.0) {
+    if ranges.windows(2).any(|pair| pair[0].0 > pair[1].0) {
         let mut scratch = ranges.clone();
         let mut upper = start;
         for byte in 0..core::mem::size_of::<usize>() {

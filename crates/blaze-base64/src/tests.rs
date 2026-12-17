@@ -64,6 +64,26 @@ fn the_url_safe_alphabet_differs_only_in_its_last_two_symbols() {
     assert_eq!(dec(URL_SAFE, "-_-_").unwrap(), bytes);
     assert_eq!(dec(STANDARD, "-_-_"), Err(DecodeError::NotASymbol { at: 0, byte: b'-' }));
     assert_eq!(dec(URL_SAFE, "+/+/"), Err(DecodeError::NotASymbol { at: 0, byte: b'+' }));
+    assert_eq!(dec(STANDARD_NO_PAD, "+_8"), Err(DecodeError::NotASymbol { at: 1, byte: b'_' }));
+    assert_eq!(dec(URL_SAFE_NO_PAD, "-/8"), Err(DecodeError::NotASymbol { at: 1, byte: b'/' }));
+}
+
+#[test]
+fn every_nonzero_pad_bit_pattern_is_rejected() {
+    for engine in ENGINES {
+        for (at, mask) in [(1, 15u8), (2, 3u8)] {
+            let mut text = *b"AA==";
+            let len = if engine.padding() == Padding::Padded { 4 } else { at + 1 };
+            for bits in 1..=mask {
+                // Both alphabets encode sextets 0 through 15 as A through P.
+                text[at] = b'A' + bits;
+                assert_eq!(
+                    engine.decode_into(&text[..len], &mut [0u8; 2]),
+                    Err(DecodeError::TrailingBits { at })
+                );
+            }
+        }
+    }
 }
 
 #[test]

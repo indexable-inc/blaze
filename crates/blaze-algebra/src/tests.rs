@@ -7,7 +7,7 @@ use crate::{
     diff::diff_with_plant, emit_rust_fn, emit_rust_multi_fn, eval_dual, eval_interval, eval_newton,
     export_lean_theorems, expr_cost, expr_cost_with, expr_to_poly, format_expr, grad, grad_reverse,
     grad_reverse_with_plant, hessian, hvp, jacobian, jvp, newton_step, poly_to_expr,
-    prune_branches, simplify, simplify_poly_expr, simplify_with, simplify_with_rules, solve_for,
+    poly::PolyError, prune_branches, simplify, simplify_poly_expr, simplify_with, simplify_with_rules, solve_for,
     solve_linear_system, standard_rewrite_rules, taylor,
 };
 
@@ -118,6 +118,26 @@ fn rational_reduction_precedes_sign_conversion() {
     assert!(Rat::ZERO.checked_sub(min).is_err());
     let p = Poly::constant_in(min, heap());
     assert!(p.sub(&p).unwrap().is_zero());
+}
+
+#[test]
+fn rational_unsigned_cancellation_at_signed_limit() {
+    let min = Rat::new(i128::MIN, 1).unwrap();
+    let inverse = Rat::new(1, i128::MIN).unwrap();
+    assert_eq!(min.checked_div(min), Ok(Rat::ONE));
+    assert_eq!(min.checked_mul(inverse), Ok(Rat::ONE));
+    assert_eq!(Rat::ZERO.checked_div(inverse), Ok(Rat::ZERO));
+    assert_eq!(Rat::ONE.checked_div(inverse), Ok(min));
+    assert_eq!(inverse.checked_sub(inverse), Ok(Rat::ZERO));
+    assert_eq!(inverse.checked_add(inverse), Rat::new(2, i128::MIN));
+    let almost_one = Rat::new(-i128::MAX, i128::MIN).unwrap();
+    assert_eq!(Rat::ONE.checked_add(inverse), Ok(almost_one));
+    assert_eq!(almost_one.checked_sub(Rat::ONE), Ok(inverse));
+    let half_max = Rat::new(i128::MAX, 2).unwrap();
+    assert_eq!(half_max.checked_add(half_max), Rat::new(i128::MAX, 1));
+    assert_eq!(min.checked_div(Rat::NEG_ONE), Err(PolyError::Overflow));
+    assert_eq!(min.checked_mul(Rat::from_i64(2)), Err(PolyError::Overflow));
+    assert_eq!(inverse.checked_div(Rat::ZERO), Err(PolyError::DivisionByZero));
 }
 
 /// True compile-time symbolic differentiation + compile-time evaluation in `const`!

@@ -43,6 +43,10 @@
     {
       "lane": "H234",
       "summary": "Static review found no workspace signature mismatch and preserved load bounds across SWAR, NEON, SSE2 and AVX2."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static review of full-width loads, lane masks, reverse scans and scalar tails found no listed Stage-0 calls or parity defects. Existing scalar, SWAR and native comparisons span lengths 0 through 513 at every alignment modulo 64. Tests not run."
     }
   ]
 }

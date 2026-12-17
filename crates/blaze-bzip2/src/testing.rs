@@ -389,7 +389,8 @@ fn write_block<A: Allocator + Clone>(
 
     // Selectors, one per group of 50, drawn from the seed; the tables from their groups' counts.
     let tables = usize::from(opts.tables.clamp(2, 6));
-    let groups = symbols.len().div_ceil(usize::from(GROUP));
+    let group_size = usize::from(GROUP);
+    let groups = symbols.len() / group_size + usize::from(symbols.len() % group_size != 0);
     let mut selectors: Vec<u8, A> = Vec::try_with_capacity_in(groups, alloc.clone())?;
     for g in 0..groups {
         let draw = mix(opts.seed ^ u64::try_from(g).unwrap_or(0));
@@ -402,7 +403,7 @@ fn write_block<A: Allocator + Clone>(
         selectors.try_extend_from_slice(&[table])?;
     }
     let mut freq = [[0u32; 258]; 6];
-    for (g, piece) in symbols.chunks(usize::from(GROUP)).enumerate() {
+    for (g, piece) in symbols.chunks(group_size).enumerate() {
         let t = usize::from(selectors.get(g).copied().unwrap_or(0));
         for &s in piece {
             freq[t][usize::from(s)] += 1;
@@ -514,7 +515,7 @@ fn write_block<A: Allocator + Clone>(
     }
 
     // The symbols.
-    for (g, piece) in symbols.chunks(usize::from(GROUP)).enumerate() {
+    for (g, piece) in symbols.chunks(group_size).enumerate() {
         let t = usize::from(selectors.get(g).copied().unwrap_or(0));
         for (k, &s) in piece.iter().enumerate() {
             if g == 0 && k == 0 && fault == Fault::BadCode {

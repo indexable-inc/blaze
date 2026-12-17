@@ -126,8 +126,11 @@ impl Interval {
             self.lo
         } else if self.lo.is_finite() && self.hi.is_finite() {
             // Add before halving so subnormal endpoints round only once.
-            let sum = self.lo + self.hi;
-            let m = if sum.is_finite() { sum * 0.5 } else { self.lo * 0.5 + self.hi * 0.5 };
+            let m = if self.lo.abs() <= f64::MAX * 0.5 && self.hi.abs() <= f64::MAX * 0.5 {
+                (self.lo + self.hi) * 0.5
+            } else {
+                self.lo * 0.5 + self.hi * 0.5
+            };
             max2(self.lo, min2(self.hi, m))
         } else if self.lo.is_finite() {
             self.lo

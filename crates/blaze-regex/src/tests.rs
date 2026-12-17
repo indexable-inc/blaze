@@ -670,10 +670,16 @@ fn compile_work_tracks_emitted_states() {
     let re = Regex::compile("(?:a{0}b{1}){1}", limits, a).expect("identity repeats");
     assert_eq!(re.state_count(), 4);
     assert!(re.is_full_match("b", 100, a).expect("literal"));
-    assert!(matches!(
-        Regex::compile("(?:a{1000000}){1000000}", limits, a),
-        Err(RegexError { kind: RegexErrorKind::TooManyStates { limit: 4 }, .. })
-    ));
+    for pattern in [
+        "(?:a{1000000}){1000000}",
+        // 10^24 states saturate even on 64-bit targets, overflowing the final slot addition.
+        "(?:(?:(?:a{1000000}){1000000}){1000000}){1000000}",
+    ] {
+        assert!(matches!(
+            Regex::compile(pattern, limits, a),
+            Err(RegexError { kind: RegexErrorKind::TooManyStates { limit: 4 }, .. })
+        ));
+    }
 }
 
 #[test]

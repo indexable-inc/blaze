@@ -38,6 +38,21 @@ mod tests {
     impl Plants for SamplePlant {}
 
     #[test]
+    fn zero_sized_values_still_use_one_slot_each() {
+        let mut empty = FixedVec::<(), 0>::new();
+        assert!(empty.is_empty() && empty.is_full());
+        assert_eq!(empty.push(()), Err(Full { value: (), cap: 0 }));
+        assert_eq!(empty.pop(), None);
+
+        let mut one = FixedVec::<(), 1>::new();
+        assert_eq!(one.push(()), Ok(()));
+        assert_eq!(one.try_push(()), Err(()));
+        let mut iter = one.into_iter();
+        assert_eq!(iter.next_back(), Some(()));
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
     fn fixed_vec_push_pop_shift_swap_retain_and_iter() {
         let mut v: FixedVec<u32, 4> = FixedVec::new();
         assert!(v.is_empty());

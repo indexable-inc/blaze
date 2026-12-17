@@ -382,7 +382,7 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
 
     fn emit_block<B: Allocator>(&mut self, last: bool, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
         let span = &self.data[self.block_start..self.pos];
-        let bound = span.len() + 5 * (span.len() / STORED_MOST + 1) + 64;
+        let bound = span.len() + 5 * stored_blocks(span.len()) + 64;
         out.try_reserve(bound)?;
         let block = Block { span, syms: &self.syms, lit_freq: &self.lit_freq, dist_freq: &self.dist_freq };
         block.write(&mut self.bits, out, self.level, last);
@@ -535,7 +535,7 @@ impl Block<'_> {
     }
 
     fn write_stored<B: Allocator>(&self, w: &mut Bits, out: &mut Vec<u8, B>, last: bool) {
-        let count = self.span.len().div_ceil(STORED_MOST).max(1);
+        let count = stored_blocks(self.span.len());
         for i in 0..count {
             let piece = &self.span[(i * STORED_MOST).min(self.span.len())..((i + 1) * STORED_MOST).min(self.span.len())];
             w.put(out, u32::from(last && i == count - 1), 3);
@@ -570,10 +570,16 @@ fn data_bits(lit: &[u32; LIT_SYMBOLS], dist: &[u32; DIST_SYMBOLS], lit_lens: &[u
     bits
 }
 
+/// An empty span still needs a block for the final bit. Otherwise count the
+/// blocks preceding the last byte, avoiding a rounding addition to `len`.
+const fn stored_blocks(len: usize) -> usize {
+    1 + len.saturating_sub(1) / STORED_MOST
+}
+
 /// The bits of `len` bytes sent stored with `n` bits already pending: each block's three header
 /// bits, the padding to a byte, its lengths and its bytes.
 fn stored_bits(len: usize, n: u32) -> u64 {
-    let count = len.div_ceil(STORED_MOST).max(1);
+    let count = stored_blocks(len);
     let (mut at, mut bits) = (u64::from(n), 0u64);
     for _ in 0..count {
         at += 3;

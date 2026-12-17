@@ -28,6 +28,10 @@
     {
       "lane": "H234",
       "summary": "Static Stage-0 review found no issues. Flag names print in declaration order before residual bits, and test calls match blaze-sim on origin/main."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static audit found no listed Stage-0 calls or flag masking defects. Added coverage of strict conversion, truncation and residual iteration for every u8 pattern. Tests not run."
     }
   ]
 }

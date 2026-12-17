@@ -482,7 +482,8 @@ impl Fx {
         num[4..4 + FL].copy_from_slice(&self.mag);
         let mut rem = [0u64; FL + 2];
         let mut root = [0u64; FL + 2];
-        let pairs = sl_bit_len(&num).div_ceil(2) as usize;
+        let bits = sl_bit_len(&num);
+        let pairs = (bits / 2 + bits % 2) as usize;
         for p in (0..pairs).rev() {
             assert_eq!(sl_shl1(&mut rem, sl_bit(&num, 2 * p + 1)), 0);
             assert_eq!(sl_shl1(&mut rem, sl_bit(&num, 2 * p)), 0);
