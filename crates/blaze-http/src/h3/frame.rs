@@ -5,9 +5,11 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::{alloc::Allocator, fmt};
+use core::fmt;
 
-use blaze_own::{FixedVec, Vec};
+use blaze_own::FixedVec;
+#[cfg(test)]
+use blaze_own::Vec;
 
 use super::varint;
 
@@ -197,7 +199,7 @@ fn read_payload(bytes: &[u8], ty: u64, a: usize) -> Result<Option<Frame<'_>>, Fr
 }
 
 /// Appends a frame of `ty` around `payload`.
-pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, ty: u64, payload: &[u8]) {
+pub(crate) fn put(out: &mut impl super::Bytes, ty: u64, payload: &[u8]) {
     varint::put(out, ty);
     varint::put(out, u64::try_from(payload.len()).unwrap_or(u64::MAX));
     out.extend_from_slice(payload);
@@ -205,7 +207,7 @@ pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, ty: u64, payload: &[u8]) {
 
 /// Appends the SETTINGS frame of [`OURS`], its payload written in place (its length is known
 /// before it is written, so nothing is staged).
-pub(crate) fn put_settings<A: Allocator>(out: &mut Vec<u8, A>) {
+pub(crate) fn put_settings(out: &mut impl super::Bytes) {
     let len = OURS.iter().fold(0usize, |n, &(id, value)| {
         n.saturating_add(varint::len(id)).saturating_add(varint::len(value))
     });
@@ -342,7 +344,7 @@ pub(crate) fn close_reason(reason: &str) -> &str {
 /// Appends the DATA frame of a CLOSE_WEBTRANSPORT_SESSION capsule with `code` and `reason` (at
 /// most 1024 bytes, cut at a character boundary), the capsule written in place (its length is
 /// known before it is written, so nothing is staged).
-pub(crate) fn put_close<A: Allocator>(out: &mut Vec<u8, A>, code: u32, reason: &str) {
+pub(crate) fn put_close(out: &mut impl super::Bytes, code: u32, reason: &str) {
     let reason = close_reason(reason);
     let body = 4u64.saturating_add(u64::try_from(reason.len()).unwrap_or(u64::MAX));
     let capsule = body

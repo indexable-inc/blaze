@@ -20,8 +20,9 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Vec,
+    Alloc, DropWith, Erased, cap::Vec,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
 
 use crate::{
@@ -193,15 +194,27 @@ enum State {
 pub struct Response<A: Allocator> {
     limits: Limits,
     method: Method,
-    head: Vec<u8, A>,
+    /// One allocator for all three buffers, borrowed only during growth and teardown.
+    alloc: Erased<A>,
+    head: Vec<u8>,
     interim_bytes: usize,
     /// One size or trailer line, reused across chunks. Never contains body data.
-    line: Vec<u8, A>,
-    fields: Vec<Field, A>,
+    line: Vec<u8>,
+    fields: Vec<Field>,
     state: State,
     failure: Option<Error>,
     body: u64,
     taken: u64,
+}
+
+impl<A: Allocator> Drop for Response<A> {
+    fn drop(&mut self) {
+        // Pair teardown guards the remaining buffers even if a release unwinds.
+        let head = replace_linear(&mut self.head, Vec::new());
+        let line = replace_linear(&mut self.line, Vec::new());
+        let fields = replace_linear(&mut self.fields, Vec::new());
+        (head, (line, fields)).drop_with(self.alloc.handle());
+    }
 }
 
 impl<A: Allocator + Clone> Response<A> {
@@ -211,10 +224,11 @@ impl<A: Allocator + Clone> Response<A> {
         Response {
             limits: opts.limits,
             method: opts.method,
-            head: Vec::new_in(opts.alloc.clone()),
+            alloc: Erased::new(opts.alloc),
+            head: Vec::new(),
             interim_bytes: 0,
-            line: Vec::new_in(opts.alloc.clone()),
-            fields: Vec::new_in(opts.alloc),
+            line: Vec::new(),
+            fields: Vec::new(),
             state: State::Head { line_start: 0 },
             failure: None,
             body: 0,
@@ -425,7 +439,10 @@ impl<A: Allocator> Response<A> {
         let malformed = if line_start == 0 { Why::StatusLine } else { Why::HeaderLine };
         let limit = usize::try_from(most).map_err(Why::Size)?
             .checked_sub(self.interim_bytes).ok_or(Why::HeadOver { most })?;
-        if !read_line(&mut self.head, input, at, limit, Why::HeadOver { most }, malformed)? {
+        let complete = with alloc = self.alloc.handle() {
+            read_line(&mut self.head, input, at, limit, Why::HeadOver { most }, malformed)
+        }?;
+        if !complete {
             return Ok(false);
         }
         let line = self.head.get(line_start..).ok_or(malformed)?;
@@ -540,7 +557,10 @@ impl<A: Allocator> Response<A> {
                 }
                 let most = self.limits.most_chunk_line;
                 let over = Why::ChunkLineOver { most };
-                if !read_line(&mut self.line, input, at, usize::from(most), over, Why::ChunkSize)? {
+                let complete = with alloc = self.alloc.handle() {
+                    read_line(&mut self.line, input, at, usize::from(most), over, Why::ChunkSize)
+                }?;
+                if !complete {
                     return Ok(());
                 }
                 let left = chunk_size(self.line.strip_suffix(b"\r\n").ok_or(Why::ChunkSize)?)?;
@@ -568,7 +588,10 @@ impl<A: Allocator> Response<A> {
                 let most = self.limits.most_head;
                 let room = most.checked_sub(bytes).ok_or(Why::HeadOver { most })?;
                 let limit = usize::try_from(room).map_err(Why::Size)?;
-                if !read_line(&mut self.line, input, at, limit, Why::HeadOver { most }, Why::HeaderLine)? {
+                let complete = with alloc = self.alloc.handle() {
+                    read_line(&mut self.line, input, at, limit, Why::HeadOver { most }, Why::HeaderLine)
+                }?;
+                if !complete {
                     return Ok(());
                 }
                 if self.line.len() == 2 {
@@ -628,12 +651,13 @@ impl<A: Allocator> Response<A> {
             let lead = raw.len().checked_sub(trimmed.len()).ok_or(Why::HeaderLine)?;
             let v0 = colon.checked_add(1).and_then(|n| n.checked_add(lead)).ok_or(Why::HeaderLine)?;
             let v1 = v0.checked_add(strip_trailing_ows(trimmed).len()).ok_or(Why::HeaderLine)?;
-            self.fields
-                .try_push(Field {
-                    name: (field_offset(start)?, field_offset(colon)?),
-                    value: (field_offset(v0)?, field_offset(v1)?),
-                })
-                .map_err(|refused| Why::Alloc(refused.why))?;
+            let field = Field {
+                name: (field_offset(start)?, field_offset(colon)?),
+                value: (field_offset(v0)?, field_offset(v1)?),
+            };
+            with alloc = self.alloc.handle() {
+                self.fields.try_push(field).map_err(|refused| Why::Alloc(refused.why))?;
+            }
         }
         if status == 101 {
             return Err(Why::Switching);
@@ -718,14 +742,14 @@ impl<A: Allocator> Response<A> {
 /// Append through the first CRLF. Only HTAB is allowed among ASCII controls within a line.
 /// Inspect only new bytes and at most one saved CR.
 /// Never search the rest of a large input after the section budget runs out.
-fn read_line<A: Allocator>(
-    buf: &mut Vec<u8, A>,
+fn read_line(
+    buf: &mut Vec<u8>,
     input: &[u8],
     at: &mut usize,
     limit: usize,
     over: Why,
     malformed: Why,
-) -> Result<bool, Why> {
+) -> Result<bool, Why> using alloc: Alloc<'_> {
     let input = input.get(*at..).ok_or(malformed)?;
     let room = limit.checked_sub(buf.len()).ok_or(over)?;
     let mut cr = buf.last() == Some(&b'\r');

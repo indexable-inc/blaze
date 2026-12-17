@@ -1,7 +1,7 @@
 {
   "crate": "blaze-quic",
   "status": "clean",
-  "lane": "H339",
+  "lane": "H365",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -102,13 +102,25 @@
         "crates/blaze-quic/src/types.rs",
         "crates/blaze-quic/src/wire.rs"
       ]
+    },
+    {
+      "lane": "H365",
+      "summary": "Migrate 26 internal vector construction paths to cap::Vec and retain detailed QUIC failure causes.",
+      "mechanism": "Use Buffer for 21 paths and LinearGuard for five scratch vectors. Grow and drop each vector through the same allocator. Preserve eight frame length conversion causes, remove two fixed-width and three datagram size error mappings, and expose decode_frame_detailed alongside the existing wire-code decoder.",
+      "files": [
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/endpoint.rs",
+        "crates/blaze-quic/src/lib.rs",
+        "crates/blaze-quic/src/types.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO RFC 9000/9001/9002/9221 QUIC core over blaze-tls, blaze-sha256, and blaze-own; clean after #3913 (H47), #3957 (H79), and #4057 (H189)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO RFC 9000/9001/9002/9221 QUIC core over blaze-tls, blaze-sha256, and blaze-own; clean after #3913 (H47), #3957 (H79), and #4057 (H189). H365 retained public Vec signatures and zero-copy output buffers."
   },
   "conclusions": [
     "Forged QUIC Retry packets are rejected by construction via RFC 9001 §5.8 AES-128-GCM Retry Integrity Tag verification before any state mutation, verified against RFC 9001 Appendix A.4 (#3957).",
@@ -119,6 +131,7 @@
     "H276 static audit. Packet sealing handles try_seal_in_place errors. No external TransportParams literals or exhaustive event matches need changes. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. No production panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire iteration, partial comparisons or finite-enum wildcards found. Unsafe code is forbidden. No listed Stage-0 traps in production or tests. No compilation or tests run.",
     "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
-    "H339 static audit only. No legacy allocation wrappers, allow attributes, map_err(|_| ...) sites or discarded Results found after cleanup. No production as casts, unwrap/expect calls or finite-enum wildcard arms found. Checked workspace callers and error matches. No compilation or tests ran."
+    "H339 static audit only. No legacy allocation wrappers, allow attributes, map_err(|_| ...) sites or discarded Results found after cleanup. No production as casts, unwrap/expect calls or finite-enum wildcard arms found. Checked workspace callers and error matches. No compilation or tests ran.",
+    "H365 static review only. Audited production error conversions and addressed 14 map_err sites. No production as casts, allow attributes or macro_rules definitions. No builds or tests ran."
   ]
 }

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "lane": "H339",
+  "lane": "H365",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -126,13 +126,21 @@
         "crates/blaze-tls/src/server.rs",
         "crates/blaze-tls/src/x509.rs"
       ]
+    },
+    {
+      "lane": "H365",
+      "summary": "Remove two integer error mappings from QUIC ClientHello serialization.",
+      "mechanism": "Return the bounded ticket age in milliseconds from the shared validity predicate and encode the binder with the existing checked TLS vector writer.",
+      "files": [
+        "crates/blaze-tls/src/quic_keys.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), H123 (#3982), and H189 (#4057)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), H123 (#3982), and H189 (#4057). H365 found no production allocator-owning vectors or macro_rules definitions."
   },
   "conclusions": [
     "Handshake, HRR/PQ downgrade, RFC 8446 record-interleaving, X.509 EKU/DER, QUIC PSK binder, and RAII secret-zeroization invariants are hardened by construction (#3912).",
@@ -144,6 +152,7 @@
     "H276 static audit. Reviewed PQC, Ed25519 and SHA-256 calls. Repo-wide searches found no stale QuicPacketKeys sealing or packet_nonce callers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. All six safe-by-default rules passed production review. The crate forbids unsafe code. No listed Stage-0 traps were found in production or test sources. No compilation or tests ran.",
     "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
-    "H339 static audit only. No legacy allocation wrappers, allow attributes, map_err(|_| ...) sites or discarded Results found after cleanup. No production as casts, unwrap/expect calls or finite-enum wildcard arms found. Checked workspace callers and error matches. No compilation or tests ran."
+    "H339 static audit only. No legacy allocation wrappers, allow attributes, map_err(|_| ...) sites or discarded Results found after cleanup. No production as casts, unwrap/expect calls or finite-enum wildcard arms found. Checked workspace callers and error matches. No compilation or tests ran.",
+    "H365 static review only. Audited all nine production map_err sites. Seven remain and preserve typed causes or translate unit errors. No production as casts or allow attributes. No builds or tests ran."
   ]
 }

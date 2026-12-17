@@ -82,6 +82,133 @@
 
 extern crate std;
 
+mod scratch {
+    use core::{fmt, ops::{Deref, DerefMut}};
+    use blaze_own::{AllocFailure, DropWith, SharedAlloc, cap, replace_linear};
+
+    /// HTTP buffers may outlive a driver turn or cross a mailbox. Keep the
+    /// shared grant with the owner and use the same local view for growth
+    /// and teardown. The vector itself never escapes this module.
+    pub(super) struct Scratch<'a, T> {
+        values: cap::Vec<T>,
+        grant: SharedAlloc<'a>,
+    }
+
+    impl<'a, T> Scratch<'a, T> {
+        pub(super) fn new(grant: SharedAlloc<'a>) -> Self {
+            Self { values: cap::Vec::new(), grant }
+        }
+
+        #[cfg(feature = "h3")]
+        pub(super) fn with_capacity_in(size: usize, grant: SharedAlloc<'a>) -> Self {
+            let values = with alloc = grant.local() { cap::Vec::with_capacity(size) };
+            Self { values, grant }
+        }
+
+        pub(super) fn from_iter_in(iter: impl IntoIterator<Item = T>, grant: SharedAlloc<'a>) -> Self {
+            let mut result = Self::new(grant);
+            with alloc = grant.local() { result.values.extend_from_iter(iter) };
+            result
+        }
+
+        pub(super) fn as_slice(&self) -> &[T] {
+            self.values.as_slice()
+        }
+
+        pub(super) fn push(&mut self, value: T) {
+            with alloc = self.grant.local() { self.values.push(value) }
+        }
+
+        pub(super) fn pop(&mut self) -> Option<T> {
+            self.values.pop()
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.values.clear();
+        }
+
+        pub(super) fn truncate(&mut self, len: usize) {
+            self.values.truncate(len);
+        }
+
+        pub(super) fn try_reserve(&mut self, more: usize) -> Result<(), AllocFailure> {
+            with alloc = self.grant.local() { self.values.try_reserve(more) }
+        }
+    }
+
+    impl<'a, T: Clone> Scratch<'a, T> {
+        pub(super) fn from_slice_in(slice: &[T], grant: SharedAlloc<'a>) -> Self {
+            let mut result = Self::new(grant);
+            result.extend_from_slice(slice);
+            result
+        }
+
+        pub(super) fn extend_from_slice(&mut self, slice: &[T]) {
+            with alloc = self.grant.local() { self.values.extend_from_slice(slice) }
+        }
+
+        pub(super) fn try_extend_from_slice(&mut self, slice: &[T]) -> Result<(), AllocFailure> {
+            with alloc = self.grant.local() { self.values.try_extend_from_slice(slice) }
+        }
+
+        pub(super) fn try_resize(&mut self, len: usize, value: T) -> Result<(), AllocFailure> {
+            with alloc = self.grant.local() { self.values.try_resize(len, value) }
+        }
+    }
+
+    impl Scratch<'_, u8> {
+        pub(super) fn discard_prefix(&mut self, consumed: usize) {
+            let remaining = self.len().saturating_sub(consumed);
+            if remaining != 0 {
+                self.copy_within(consumed.., 0);
+            }
+            self.truncate(remaining);
+        }
+    }
+
+    impl<T> Drop for Scratch<'_, T> {
+        fn drop(&mut self) {
+            replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.grant.local());
+        }
+    }
+
+    impl<T> Deref for Scratch<'_, T> {
+        type Target = [T];
+
+        fn deref(&self) -> &[T] {
+            self.as_slice()
+        }
+    }
+
+    impl<T> DerefMut for Scratch<'_, T> {
+        fn deref_mut(&mut self) -> &mut [T] {
+            self.values.as_mut_slice()
+        }
+    }
+
+    impl<T: Clone> Clone for Scratch<'_, T> {
+        fn clone(&self) -> Self {
+            Self::from_slice_in(self, self.grant)
+        }
+    }
+
+    impl<T: fmt::Debug> fmt::Debug for Scratch<'_, T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(self.as_slice(), f)
+        }
+    }
+
+    impl<T: PartialEq> PartialEq for Scratch<'_, T> {
+        fn eq(&self, other: &Self) -> bool {
+            self.as_slice() == other.as_slice()
+        }
+    }
+
+    impl<T: Eq> Eq for Scratch<'_, T> {}
+}
+
+use scratch::Scratch;
+
 /// Completions used by the HTTP drivers. Keep the original completion for
 /// diagnostics when neither driver handles it.
 pub(crate) enum NetDone {

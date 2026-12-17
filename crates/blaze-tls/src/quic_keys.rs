@@ -146,11 +146,18 @@ const SERVER_TICKET_AAD: &[u8] = b"blaze-quic-ticket-v1";
 /// Magic header for serialized client [`QuicTicketData`].
 const CLIENT_TICKET_MAGIC: [u8; 4] = *b"BQT1";
 
-fn ticket_is_current(issued_unix_s: u64, lifetime_s: u32, now_unix_secs: u64) -> bool {
-    lifetime_s > 0
-        && lifetime_s <= MAX_TICKET_LIFETIME_SECS
-        && now_unix_secs >= issued_unix_s
-        && now_unix_secs.saturating_sub(issued_unix_s) <= u64::from(lifetime_s)
+/// A current ticket is at most seven days old, so its age fits the wire field.
+fn ticket_age_ms(issued_unix_s: u64, lifetime_s: u32, now_unix_secs: u64) -> Option<u32> {
+    if lifetime_s == 0 || lifetime_s > MAX_TICKET_LIFETIME_SECS {
+        return None;
+    }
+    let elapsed = now_unix_secs.checked_sub(issued_unix_s)?;
+    // Any age outside u32 seconds exceeds every possible ticket lifetime.
+    let Ok(age_s) = u32::try_from(elapsed) else { return None };
+    if age_s > lifetime_s {
+        return None;
+    }
+    age_s.checked_mul(1_000)
 }
 
 /// QUIC encryption level (RFC 9001 §2.1).
@@ -885,12 +892,16 @@ impl QuicTlsClient {
         }
 
         // Never expose early keys for an application protocol the client no longer offers.
-        let usable_ticket = ticket.filter(|t| {
-            client_suites_for_policy(config.policy).contains(&t.suite)
-                && t.psk.len() == t.suite.hash_algorithm().hash_len()
-                && config.alpn.contains(t.alpn())
-                && ticket_is_current(t.issued_unix_s, t.lifetime_s, now_unix_secs)
-        });
+        let usable_ticket = ticket
+            .filter(|t| {
+                client_suites_for_policy(config.policy).contains(&t.suite)
+                    && t.psk.len() == t.suite.hash_algorithm().hash_len()
+                    && config.alpn.contains(t.alpn())
+            })
+            .and_then(|t| {
+                let age_ms = ticket_age_ms(t.issued_unix_s, t.lifetime_s, now_unix_secs)?;
+                Some((t, age_ms))
+            });
 
         let mut out = QuicTlsOutput::empty();
         let mut ch_buf = [0u8; QUIC_INIT_OUT_CAP];
@@ -988,7 +999,7 @@ impl QuicTlsClient {
         let mut psk_ks: Option<KeySchedule> = None;
         let mut binder_patch_at: Option<(usize, usize, HashAlgorithm)> = None;
 
-        if let Some(t) = usable_ticket {
+        if let Some((t, age_ms)) = usable_ticket {
             if t.early_data_allowed {
                 // early_data (0x002A, empty in ClientHello) — only when ticket authorizes 0-RTT!
                 w.push_u16(EXT_EARLY_DATA)?;
@@ -1008,22 +1019,15 @@ impl QuicTlsClient {
             let psk_ext_at = w.reserve_u16()?;
             let ids_at = w.reserve_u16()?;
             w.push_vec_u16(t.ticket_bytes())?;
-            let age_ms = now_unix_secs
-                .saturating_sub(t.issued_unix_s)
-                .saturating_mul(1_000)
-                .min(u64::from(u32::MAX));
-            let age_ms = u32::try_from(age_ms).map_err(HandshakeError::from)?;
             // RFC 8446 §4.2.11.1 defines age obfuscation modulo 2^32.
             w.push_u32(age_ms.wrapping_add(t.age_add))?;
             w.patch_u16(ids_at)?;
 
-            let binders_start = w.pos;
-            let b_len_u8 = u8::try_from(hash_len).map_err(HandshakeError::from)?;
-            w.push_u16(u16::from(b_len_u8).saturating_add(1))?;
-            w.push_u8(b_len_u8)?;
-            let binder_value_at = w.pos;
+            let binders_start = w.reserve_u16()?;
             let zeros = [0u8; MAX_HASH_LEN];
-            w.push_slice(zeros.get(..hash_len).ok_or(HandshakeError::BufferTooSmall)?)?;
+            w.push_vec_u8(zeros.get(..hash_len).ok_or(HandshakeError::BufferTooSmall)?)?;
+            let binder_value_at = w.pos.checked_sub(hash_len).ok_or(HandshakeError::BufferTooSmall)?;
+            w.patch_u16(binders_start)?;
             w.patch_u16(psk_ext_at)?;
 
             let ks = KeySchedule::new_with_psk(alg, t.psk());
@@ -1062,7 +1066,7 @@ impl QuicTlsClient {
         let mut has_0rtt = false;
         let mut peer_tp = [0u8; MAX_QUIC_TRANSPORT_PARAMS_LEN];
         let mut peer_tp_len = 0usize;
-        if let (Some(t), Some(ks)) = (usable_ticket, psk_ks.as_ref()) {
+        if let (Some((t, _)), Some(ks)) = (usable_ticket, psk_ks.as_ref()) {
             if t.early_data_allowed {
                 let ch_hash = transcript.current_hash(t.suite.hash_algorithm());
                 let c_early = ks.derive_client_early_traffic_secret(&ch_hash);
@@ -2097,13 +2101,15 @@ impl QuicTlsServer {
             if let Some(opened) = open_server_ticket(&self.config.ticket_key, id_blob) {
                 let suite_allowed = server_suites_for_policy(self.config.policy).contains(&opened.suite)
                     && parsed.offered_suite(opened.suite);
-                let current = ticket_is_current(
+                let age_ms = ticket_age_ms(
                     opened.issued_unix_s,
                     opened.lifetime_s,
                     self.now_unix_secs,
                 );
                 let alpn_matches = opened.alpn.get(..opened.alpn_len) == Some(proto);
-                if suite_allowed && current && alpn_matches && !is_ticket_replayed(&opened.nonce8) {
+                if let Some(server_age_ms) = age_ms.filter(|_| {
+                    suite_allowed && alpn_matches && !is_ticket_replayed(&opened.nonce8)
+                }) {
                     let alg = opened.suite.hash_algorithm();
                     let ks_check = KeySchedule::new_with_psk(alg, opened.psk.as_bytes());
                     let binder_key = ks_check.derive_binder_key();
@@ -2116,10 +2122,7 @@ impl QuicTlsServer {
                     }
                     // RFC 8446 §4.2.10: compare the client's de-obfuscated age to elapsed time.
                     // Undo RFC 8446 §4.2.11.1 age obfuscation modulo 2^32.
-                    let client_age_ms = u64::from(obf_age.wrapping_sub(opened.age_add));
-                    let server_age_ms = self.now_unix_secs
-                        .saturating_sub(opened.issued_unix_s)
-                        .saturating_mul(1_000);
+                    let client_age_ms = obf_age.wrapping_sub(opened.age_add);
                     let age_window_ok = client_age_ms.abs_diff(server_age_ms) <= 60_000;
                     chosen_suite = opened.suite;
                     allow_early_for_ticket =

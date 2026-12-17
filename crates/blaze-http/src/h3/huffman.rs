@@ -4,8 +4,9 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::{alloc::Allocator, fmt};
+use core::fmt;
 
+#[cfg(test)]
 use blaze_own::Vec;
 
 /// The codes of RFC 7541's Appendix B, by length: each length's (code, symbol) pairs sorted by
@@ -566,7 +567,7 @@ impl core::error::Error for HuffmanError {}
 /// Appends the decoding of `input` to `out`, or says why it is not a Huffman string: EOS inside
 /// it, a code longer than 30 bits, or padding that is longer than 7 bits or not all ones
 /// (RFC 7541, 5.2). On an error, `out` holds the symbols decoded before it.
-pub(crate) fn decode<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result<(), HuffmanError> {
+pub(crate) fn decode(input: &[u8], out: &mut impl super::Bytes) -> Result<(), HuffmanError> {
     let mut code: u32 = 0;
     let mut len = 0u8;
     for &byte in input {

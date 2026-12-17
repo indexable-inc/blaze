@@ -511,16 +511,22 @@ enum Section<'a> {
     Regular,
 }
 
-fn check_regulars<'a>(
+#[blaze::pure]
+fn outgoing_fault(index: Option<usize>, why: HeadWhy) -> HeadFault {
+    HeadFault { index: index.map(|i| u16::try_from(i).unwrap_or(u16::MAX)), why }
+}
+
+fn check_regulars<'a, E>(
     fields: impl Iterator<Item = Field<'a>>,
     section: Section<'_>,
-) -> Result<Option<u64>, HeadFault> {
+    report: impl Fn(Option<usize>, HeadWhy) -> E,
+) -> Result<Option<u64>, E> {
     let mut length = None;
     let mut host = None;
     const SINGLETONS: [&[u8]; 4] = [b"range", b"content-range", b"etag", b"location"];
     let mut seen = [false; SINGLETONS.len()];
     for (i, field) in fields.enumerate() {
-        let fault = |why| HeadFault { index: Some(u16::try_from(i).unwrap_or(u16::MAX)), why };
+        let fault = |why| report(Some(i), why);
         if field.name.first() == Some(&b':') {
             return Err(fault(match section {
                 Section::Trailers => HeadWhy::PseudoInTrailers,
@@ -561,7 +567,7 @@ fn check_regulars<'a>(
                 if matches!(section, Section::Trailers | Section::Response(100..=199 | 204)) {
                     return Err(fault(HeadWhy::ContentLength));
                 }
-                let n = parse_length(field.value).ok_or(fault(HeadWhy::ContentLength))?;
+                let n = parse_length(field.value).ok_or_else(|| fault(HeadWhy::ContentLength))?;
                 if length.is_some() || (matches!(section, Section::Response(205)) && n != 0) {
                     return Err(fault(HeadWhy::ContentLength));
                 }
@@ -571,7 +577,7 @@ fn check_regulars<'a>(
         }
     }
     if matches!(section, Section::Request { authority: None, default_port: Some(_) }) && host.is_none() {
-        return Err(HeadFault { index: None, why: HeadWhy::PseudoMissing { which: Pseudo::Authority } });
+        return Err(report(None, HeadWhy::PseudoMissing { which: Pseudo::Authority }));
     }
     Ok(length)
 }
@@ -594,8 +600,7 @@ pub fn check_request(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
     }
     let method = method.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Method })?;
     let section = check_target(method, scheme, authority, path)?;
-    let content_length = check_regulars(fields, section)
-        .map_err(|fault| fault.why)?;
+    let content_length = check_regulars(fields, section, |_, why| why)?;
     Ok(Checked { content_length, status: 0, method: Method::framing(method) })
 }
 
@@ -613,21 +618,20 @@ pub fn check_response(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
     }
     let status = status.ok_or(HeadWhy::PseudoMissing { which: Pseudo::Status })?;
     let status = parse_status(status).ok_or(HeadWhy::Status)?;
-    let content_length = check_regulars(fields, Section::Response(status))
-        .map_err(|fault| fault.why)?;
+    let content_length = check_regulars(fields, Section::Response(status), |_, why| why)?;
     Ok(Checked { content_length, status, method: Method::Other })
 }
 
 /// Checks received trailers (section 8.1: no pseudo-header).
 pub fn check_trailers(fields: &Fields<'_>) -> Result<(), HeadWhy> {
-    check_regulars(fields.iter(), Section::Trailers).map(|_| ()).map_err(|fault| fault.why)
+    check_regulars(fields.iter(), Section::Trailers, |_, why| why).map(|_| ())
 }
 
 /// Checks an outgoing request and returns its declared content length.
 pub fn check_outgoing_request(head: &RequestHead<'_>) -> Result<Option<u64>, HeadFault> {
     let section = check_target(head.method, head.scheme, head.authority, head.path)
         .map_err(|why| HeadFault { index: None, why })?;
-    check_regulars(head.fields.iter().copied(), section)
+    check_regulars(head.fields.iter().copied(), section, outgoing_fault)
 }
 
 /// Checks an outgoing response and returns its declared content length.
@@ -635,16 +639,16 @@ pub fn check_outgoing_response(head: &ResponseHead<'_>) -> Result<Option<u64>, H
     if !valid_status(head.status) {
         return Err(HeadFault { index: None, why: HeadWhy::Status });
     }
-    check_regulars(head.fields.iter().copied(), Section::Response(head.status))
+    check_regulars(head.fields.iter().copied(), Section::Response(head.status), outgoing_fault)
 }
 
 pub(crate) fn check_outgoing_trailers(fields: &[Field<'_>]) -> Result<(), HeadFault> {
-    check_regulars(fields.iter().copied(), Section::Trailers).map(|_| ())
+    check_regulars(fields.iter().copied(), Section::Trailers, outgoing_fault).map(|_| ())
 }
 
 /// Checks regular fields independently of message context.
 pub fn check_outgoing_fields(fields: &[Field<'_>]) -> Result<(), HeadFault> {
-    check_regulars(fields.iter().copied(), Section::Regular).map(|_| ())
+    check_regulars(fields.iter().copied(), Section::Regular, outgoing_fault).map(|_| ())
 }
 
 /// The three ASCII digits of `status` (100 to 999).

@@ -68,14 +68,14 @@ use blaze_core::{
     chan::{self, Receiver, Sender},
     dgram::{BATCH_MOST, Batch, Ecn, Options, RUN_MOST, SEGMENTS_MOST, Slots},
 };
-use blaze_own::{Arc, BTreeMap, SharedAlloc, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, DropWith, SharedAlloc, String, Vec, VecDeque, cap, replace_linear};
 
 use super::{
     ClientConfig, Closed, Direction, Endpoint, Error, Event, Identity, ServerConfig, SessionId,
     SessionRequest, Step, StreamRef, Transmit, Waited, Wire, config::config_error,
     endpoint::{self, error as error_in}, frame, qpack,
 };
-use crate::{NetDone, mailbox::{self, Latch, Setter, Unanswered, deliver, try_deliver}};
+use crate::{NetDone, Scratch, mailbox::{self, Latch, Setter, Unanswered, deliver, try_deliver}};
 
 /// The allocator of the handles and the loop on its own thread: a `SharedAlloc` (the handles
 /// cross threads) that lives as long as the thread may.
@@ -159,7 +159,7 @@ pub struct Loop<'a> {
     /// Driver: blaze-core's `Driver::submit` takes its effects in a std vector.
     effects: std::vec::Vec<Effect>,
     /// Batches back from their effects, cleared, their capacity kept for the next.
-    spare: Vec<Batch, SharedAlloc<'a>>,
+    spare: cap::Vec<Batch>,
     receiving: bool,
     armed: Option<Duration>,
     now: Duration,
@@ -174,6 +174,12 @@ pub struct Loop<'a> {
     receives: u32,
 }
 
+impl Drop for Loop<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.spare, cap::Vec::new()).drop_with(self.alloc.local());
+    }
+}
+
 impl<'a> Loop<'a> {
     /// The driver of `endpoint`, its socket bound at `at`, naming its effects from `base`; its
     /// tables and errors are in `alloc`.
@@ -186,7 +192,7 @@ impl<'a> Loop<'a> {
             at,
             sock: None,
             effects: std::vec::Vec::new(),
-            spare: Vec::new_in(alloc),
+            spare: cap::Vec::new(),
             receiving: false,
             armed: None,
             now: Duration::ZERO,
@@ -288,7 +294,7 @@ impl<'a> Loop<'a> {
                 }
             }
             if batch.is_empty() {
-                recycle(&mut self.spare, batch);
+                recycle(&mut self.spare, batch, self.alloc);
                 return;
             }
             let tag = self.tag(Op::Send);
@@ -323,10 +329,10 @@ impl<'a> Loop<'a> {
     }
 }
 
-fn recycle(spare: &mut Vec<Batch, SharedAlloc<'_>>, mut batch: Batch) {
+fn recycle(spare: &mut cap::Vec<Batch>, mut batch: Batch, grant: SharedAlloc<'_>) {
     if spare.len() < MOST_SPARE {
         batch.clear();
-        spare.push(batch);
+        with alloc = grant.local() { spare.push(batch) }
     }
 }
 
@@ -412,11 +418,11 @@ impl Loop<'_> {
                         self.endpoint.received(head.peer, bytes);
                     }
                 }
-                recycle(&mut self.spare, batch);
+                recycle(&mut self.spare, batch, self.alloc);
             }
             (Op::Recv, NetDone::DatagramsFailed { batch, error }) => {
                 self.receiving = false;
-                recycle(&mut self.spare, batch);
+                recycle(&mut self.spare, batch, self.alloc);
                 // An ICMP error a peer's datagram caused (macOS reports them on the next read):
                 // that peer's connection times out on its own; the next step receives again.
                 if !refused_by_peer(error.errno) {
@@ -429,11 +435,11 @@ impl Loop<'_> {
                 }
             }
             (Op::Send, NetDone::SentDatagrams(batch)) => {
-                recycle(&mut self.spare, batch);
+                recycle(&mut self.spare, batch, self.alloc);
             }
             (Op::Send, NetDone::DatagramsFailed { batch, .. }) => {
                 self.sends_failed = self.sends_failed.saturating_add(1);
-                recycle(&mut self.spare, batch);
+                recycle(&mut self.spare, batch, self.alloc);
             }
             (Op::Timer { due }, NetDone::Fired) => {
                 if self.armed == Some(due) {
@@ -469,20 +475,20 @@ enum Message {
     Connect {
         to: SocketAddr,
         url: String<Shared>,
-        headers: Vec<(String<Shared>, String<Shared>), Shared>,
+        headers: Scratch<'static, (String<Shared>, String<Shared>)>,
         reply: Sender<Result<Session, Closed<'static>>>,
     },
     Accept { session: SessionId, reply: Sender<Result<Session, Closed<'static>>> },
     Refuse { session: SessionId, status: u16 },
     Open { session: SessionId, open: Opening },
-    Send { stream: StreamRef, bytes: Vec<u8, Shared>, reply: Sender<Result<(), StreamError>> },
+    Send { stream: StreamRef, bytes: Scratch<'static, u8>, reply: Sender<Result<(), StreamError>> },
     Finish { stream: StreamRef },
     Reset { stream: StreamRef, code: u32 },
     Stop { stream: StreamRef, code: u32 },
     Consumed { stream: StreamRef, bytes: usize },
     Datagram {
         session: SessionId,
-        bytes: Vec<u8, Shared>,
+        bytes: Scratch<'static, u8>,
         reply: Sender<Result<(), Error<'static>>>,
     },
     Close { session: SessionId, code: u32, reason: String<Shared> },
@@ -773,7 +779,7 @@ impl Driver {
             ))));
         }
         let (reply, answered) = reply();
-        let headers = Vec::from_iter_in(
+        let headers = Scratch::from_iter_in(
             headers
                 .iter()
                 .map(|(n, v)| (String::from_str_in(n, alloc), String::from_str_in(v, alloc))),
@@ -985,7 +991,7 @@ impl Session {
             )));
         }
         let (reply, answered) = reply();
-        let bytes = Vec::from_slice_in(bytes, alloc);
+        let bytes = Scratch::from_slice_in(bytes, alloc);
         self.inner.inbox.post(Message::Datagram { session: self.inner.id, bytes, reply });
         answer("the HTTP/3 driver to take a datagram", &answered, within, || {
             driver_stopped(alloc, Some(peer), Step::Datagram)
@@ -1035,7 +1041,7 @@ impl SendStream {
             )));
         }
         let (reply, answered) = reply();
-        let bytes = Vec::from_slice_in(bytes, self.alloc);
+        let bytes = Scratch::from_slice_in(bytes, self.alloc);
         self.inbox.post(Message::Send { stream: self.stream, bytes, reply });
         match answer("QUIC to take a stream's bytes", &answered, within, || StreamError::Gone) {
             Ok(()) => Ok(()),
@@ -1186,7 +1192,7 @@ struct Routes {
     connects: BTreeMap<SessionId, Sender<Result<Session, Closed<'static>>>, Shared>,
     sessions: BTreeMap<SessionId, SessionTx, Shared>,
     streams: BTreeMap<StreamRef, StreamTx, Shared>,
-    closing: Vec<Sender<()>, Shared>,
+    closing: cap::Vec<Sender<()>>,
     alloc: Shared,
 }
 
@@ -1199,7 +1205,7 @@ fn serve(
     mut routes: Routes,
     alloc: Shared,
 ) {
-    let mut messages = Vec::new_in(alloc);
+    let mut messages = Scratch::new(alloc);
     // Driver: blaze-core's effects and completions are in std vectors.
     let mut effects = std::vec::Vec::new();
     let mut done = std::vec::Vec::new();
@@ -1211,12 +1217,12 @@ fn serve(
         }
         let now = driver.now();
         core.endpoint().advance_clock(now);
-        inbox.take(&mut messages);
+        inbox.take_batch(&mut messages);
         if inbox.overloaded() {
             routes.fail_all(&error_in(alloc, None, Step::Session, format_args!("HTTP/3 inbox full")));
             return;
         }
-        for message in messages.drain(..) {
+        while let Some(message) = messages.pop() {
             if matches!(message, Message::Quit) {
                 return;
             }
@@ -1236,9 +1242,10 @@ fn serve(
             return;
         }
         if !routes.closing.is_empty() && core.endpoint().all_closed() {
-            for closed in routes.closing.drain(..) {
-                deliver(&closed, ());
+            for closed in routes.closing.iter() {
+                deliver(closed, ());
             }
+            routes.closing.clear();
         }
         driver.submit(&mut effects);
         driver.poll(&mut done, core.deadline());
@@ -1250,6 +1257,12 @@ fn serve(
     }
 }
 
+impl Drop for Routes {
+    fn drop(&mut self) {
+        replace_linear(&mut self.closing, cap::Vec::new()).drop_with(self.alloc.local());
+    }
+}
+
 impl Routes {
     fn new(inbox: Arc<Inbox, Shared>, incoming: Sender<Request>, alloc: Shared) -> Routes {
         Routes {
@@ -1258,7 +1271,7 @@ impl Routes {
             connects: BTreeMap::new_in(alloc),
             sessions: BTreeMap::new_in(alloc),
             streams: BTreeMap::new_in(alloc),
-            closing: Vec::new_in(alloc),
+            closing: cap::Vec::new(),
             alloc,
         }
     }
@@ -1286,7 +1299,7 @@ impl Routes {
                     ))));
                     return;
                 }
-                let fields = Vec::from_iter_in(
+                let fields = Scratch::from_iter_in(
                     headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
                     self.alloc,
                 );
@@ -1358,7 +1371,7 @@ impl Routes {
             Message::SetIdentity { identity, reply } => deliver(&reply, endpoint.set_identity(identity)),
             Message::CloseAll { code, reason, reply } => {
                 endpoint.close_all(code, &reason);
-                self.closing.push(reply);
+                with alloc = self.alloc.local() { self.closing.push(reply) }
             }
             Message::Quit => {}
         }
@@ -1652,7 +1665,7 @@ pub struct Wired<'a, D: effects::Driver> {
     sock: Dgram,
     local: SocketAddr,
     out: Batch,
-    spare: Vec<Batch, SharedAlloc<'a>>,
+    spare: cap::Vec<Batch>,
     next: u64,
     flying: BTreeMap<u64, WireOp, SharedAlloc<'a>>,
     receiving: bool,
@@ -1660,6 +1673,12 @@ pub struct Wired<'a, D: effects::Driver> {
     // Driver: blaze-core's completions and effects are in std vectors.
     done: std::vec::Vec<effects::Completion>,
     effects: std::vec::Vec<Effect>,
+}
+
+impl<D: effects::Driver> Drop for Wired<'_, D> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.spare, cap::Vec::new()).drop_with(self.alloc.local());
+    }
 }
 
 impl<'a> Wired<'a, effects::Native> {
@@ -1747,7 +1766,7 @@ impl<'a, D: effects::Driver> Wired<'a, D> {
             sock,
             local,
             out: Batch::new(),
-            spare: Vec::new_in(alloc),
+            spare: cap::Vec::new(),
             next: 2,
             flying,
             receiving: false,
@@ -1870,11 +1889,11 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                                 came = true;
                             }
                         }
-                        recycle(&mut self.spare, batch);
+                        recycle(&mut self.spare, batch, self.alloc);
                     }
                     (WireOp::Recv, NetDone::DatagramsFailed { batch, error }) => {
                         self.receiving = false;
-                        recycle(&mut self.spare, batch);
+                        recycle(&mut self.spare, batch, self.alloc);
                         // An ICMP error a peer's datagram caused: that peer's connection times
                         // out on its own, and the next pass receives again. Any other is the
                         // socket's, recorded for Wired::failed.
@@ -1886,7 +1905,7 @@ impl<D: effects::Driver> Wire for Wired<'_, D> {
                         }
                     }
                     // A send that failed is dropped, as the network may drop it: QUIC sends again.
-                    (WireOp::Send, NetDone::SentDatagrams(batch) | NetDone::DatagramsFailed { batch, .. }) => recycle(&mut self.spare, batch),
+                    (WireOp::Send, NetDone::SentDatagrams(batch) | NetDone::DatagramsFailed { batch, .. }) => recycle(&mut self.spare, batch, self.alloc),
                     (WireOp::Timer { due }, NetDone::Fired) => {
                         if self.armed == Some(due) {
                             self.armed = None;

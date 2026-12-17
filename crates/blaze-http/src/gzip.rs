@@ -15,8 +15,6 @@ use crate::client::Kind;
 
 pub(crate) struct Gunzip<'a> {
     decoder: GzipDecoder<SharedAlloc<'a>>,
-    /// What a piece decodes to, before it is handed over.
-    out: Vec<u8, SharedAlloc<'a>>,
     most: u64,
 }
 
@@ -34,13 +32,26 @@ impl<'a> Gunzip<'a> {
             // most a `u32` says.
             most_header: u32::try_from(most).unwrap_or(u32::MAX),
         };
-        Gunzip { decoder: GzipDecoder::new_in(limits, alloc), out: Vec::new_in(alloc), most }
+        Gunzip { decoder: GzipDecoder::new_in(limits, alloc), most }
     }
 
     /// What `bytes`, the body's next piece, decode to. An error says why they are not gzip,
     /// that they go on past the end of the stream, or that the body decodes past its bound.
-    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<Vec<u8, SharedAlloc<'a>>, Kind<'a>> {
-        let fed = self.decoder.feed(bytes, &mut self.out).map_err(|e| self.refused(e))?;
+    pub(crate) fn feed(
+        &mut self,
+        bytes: &[u8],
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Vec<u8, SharedAlloc<'a>>, Kind<'a>> {
+        // The decoder writes directly into the caller's Event::Body buffer.
+        let mut out = Vec::new_in(alloc);
+        let fed = match self.decoder.feed(bytes, &mut out) {
+            Ok(fed) => fed,
+            // Preserve the decoder's actual bound and the decoded-size cause.
+            Err(Error { why: Why::OutputOver { most }, .. }) => {
+                return Err(Kind::TooBig { most, said: None, decoded: true });
+            }
+            Err(error) => return Err(Kind::Gzip(error)),
+        };
         let too_big = || Kind::TooBig { most: self.most, said: None, decoded: false };
         let extra = bytes.len().checked_sub(fed.consumed)
             .and_then(|left| left.checked_add(self.decoder.over().len()))
@@ -50,29 +61,11 @@ impl<'a> Gunzip<'a> {
             let at = self.decoder.stream_len();
             return Err(Kind::Gzip(Error { format: Format::Gzip, at, why: Why::AfterEnd { extra } }));
         }
-        Ok(self.take())
+        Ok(out)
     }
 
-    /// The rest, once the body has ended: an error when the stream stopped short. (Its CRC and
-    /// length were checked as its trailer came.)
-    pub(crate) fn finish(&mut self) -> Result<Vec<u8, SharedAlloc<'a>>, Kind<'a>> {
-        self.decoder.finish().map_err(|e| self.refused(e))?;
-        Ok(self.take())
-    }
-
-    /// The decoded bytes so far, handed over as the asker's vector: the buffer itself moves
-    /// out, and the next piece decodes into a new one in the same allocator (no copy).
-    fn take(&mut self) -> Vec<u8, SharedAlloc<'a>> {
-        let alloc = *self.out.allocator();
-        core::mem::replace(&mut self.out, Vec::new_in(alloc))
-    }
-
-    /// `error` as the request's failure: past the bound is [`Kind::TooBig`], as for a plain body.
-    fn refused(&self, error: Error) -> Kind<'a> {
-        if let Why::OutputOver { .. } = error.why {
-            Kind::TooBig { most: self.most, said: None, decoded: true }
-        } else {
-            Kind::Gzip(error)
-        }
+    /// All output was delivered by feed. Only the end-of-stream check remains.
+    pub(crate) fn finish(&self) -> Result<(), Kind<'a>> {
+        self.decoder.finish().map_err(Kind::Gzip)
     }
 }

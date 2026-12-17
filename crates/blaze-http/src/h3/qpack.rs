@@ -5,9 +5,12 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::{alloc::Allocator, fmt, str};
+use core::{fmt, str};
 
-use blaze_own::{String, Vec};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, String, cap, replace_linear};
+use crate::Scratch;
+#[cfg(test)]
+use blaze_own::Vec;
 
 use super::frame::MOST_FRAME;
 use super::huffman::{self, HuffmanError};
@@ -121,7 +124,7 @@ pub(crate) const STATIC: [(&str, &str); 99] = [
 /// Appends the field section of `fields`, names lowercase: each field as the static table's
 /// entry when it has the pair, as a literal with the table's name when it has the name, and as
 /// a literal otherwise. Required Insert Count and Base are 0.
-pub(crate) fn encode<A: Allocator>(fields: &[(&str, &str)], out: &mut Vec<u8, A>) {
+pub(crate) fn encode(fields: &[(&str, &str)], out: &mut impl super::Bytes) {
     out.extend_from_slice(&[0, 0]);
     for &(name, value) in fields {
         if let Some(at) = STATIC.iter().position(|&pair| pair == (name, value)) {
@@ -254,14 +257,20 @@ impl<'b> Text<'b> {
 /// and the static table; only Huffman-coded strings are copied, into one buffer the section
 /// holds. Two allocations a section at most (its lines, and its Huffman text when it has any),
 /// none a field.
-pub(crate) struct Section<'b, A: Allocator> {
-    lines: Vec<(Text<'b>, Text<'b>), A>,
+pub(crate) struct Section<'b, 'a> {
+    lines: cap::Vec<(Text<'b>, Text<'b>)>,
     /// Every Huffman-coded string, decoded, back to back: each a whole UTF-8 string, so each
     /// [`Text::Decoded`]'s range is on character boundaries.
-    decoded: String<A>,
+    decoded: String<SharedAlloc<'a>>,
 }
 
-impl<'b, A: Allocator> Section<'b, A> {
+impl Drop for Section<'_, '_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.lines, cap::Vec::new()).drop_with(self.decoded.allocator().local());
+    }
+}
+
+impl<'b, 'a> Section<'b, 'a> {
     /// Each field, as (name, value), in order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         let decoded = self.decoded.as_str();
@@ -277,7 +286,7 @@ impl<'b, A: Allocator> Section<'b, A> {
     }
 }
 
-impl<A: Allocator> fmt::Debug for Section<'_, A> {
+impl fmt::Debug for Section<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
@@ -285,10 +294,10 @@ impl<A: Allocator> fmt::Debug for Section<'_, A> {
 
 /// The fields of the section `block`, in order, or why it is not one this endpoint reads. The
 /// section's lines and Huffman text are in `alloc`; everything else is borrowed from `block`.
-pub(crate) fn decode<'b, A: Allocator + Clone>(
+pub(crate) fn decode<'b, 'a>(
     block: &'b [u8],
-    alloc: A,
-) -> Result<Section<'b, A>, QpackError> {
+    alloc: SharedAlloc<'a>,
+) -> Result<Section<'b, 'a>, QpackError> {
     let Ok(limit) = usize::try_from(MOST_FRAME) else { return Err(QpackError::SectionTooLarge) };
     if block.len() > limit {
         return Err(QpackError::SectionTooLarge);
@@ -308,10 +317,12 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
         block,
         limit,
         // A Huffman string's bytes before they are checked as UTF-8: reused for each.
-        scratch: Vec::new_in(alloc.clone()),
-        decoded: String::new_in(alloc.clone()),
+        scratch: Scratch::new(alloc),
+        decoded: String::new_in(alloc),
     };
-    let mut lines = Vec::new_in(alloc);
+    // The decoded string owns the same grant after we transfer the lines.
+    let grant = alloc.local();
+    let mut lines = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(grant));
     while at < block.len() {
         let line = lines.len();
         if line == MOST_FIELDS {
@@ -352,9 +363,9 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
             .and_then(|left| left.checked_sub(name.len()))
             .and_then(|left| left.checked_sub(value.len()))
             .ok_or(QpackError::SectionTooLarge)?;
-        lines.push(field);
+        with alloc = grant { lines.push(field) };
     }
-    Ok(Section { lines, decoded: strings.decoded })
+    Ok(Section { lines: LinearGuard::dismiss(lines), decoded: strings.decoded })
 }
 
 fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
@@ -365,7 +376,7 @@ fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
 
 /// Appends `value` as an integer with an `n`-bit prefix (RFC 7541, 5.1), `flags` in the
 /// first byte's high bits.
-fn put_int<A: Allocator>(out: &mut Vec<u8, A>, n: u32, flags: u8, value: u64) {
+fn put_int(out: &mut impl super::Bytes, n: u32, flags: u8, value: u64) {
     // A full byte prefix has no flag bits.
     let most = !u8::MAX.checked_shl(n).unwrap_or(0);
     let Some(mut rest) = value.checked_sub(u64::from(most)) else {
@@ -414,14 +425,14 @@ fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError
 
 /// The string literals of one section as it is decoded: the block they are read from, and
 /// where the Huffman-coded ones go.
-struct Strings<'b, A: Allocator> {
+struct Strings<'b, 'a> {
     block: &'b [u8],
     limit: usize,
-    scratch: Vec<u8, A>,
-    decoded: String<A>,
+    scratch: Scratch<'a, u8>,
+    decoded: String<SharedAlloc<'a>>,
 }
 
-impl<'b, A: Allocator> Strings<'b, A> {
+impl<'b, 'a> Strings<'b, 'a> {
     /// The string of field line `line` with an `n`-bit length prefix at `*at`, its Huffman bit
     /// just above the prefix: borrowed from the block when it is written as it is, else decoded
     /// onto [`Strings::decoded`].
@@ -458,7 +469,7 @@ mod tests {
 
     #[test]
     fn integer_high_bit_and_base_underflow() {
-        let alloc = testing::heap().alloc();
+        let alloc = testing::heap().shared();
         let mut block = Vec::new_in(alloc);
         put_int(&mut block, 6, 0, u64::MAX);
         let mut at = 0;
@@ -472,7 +483,7 @@ mod tests {
 
     #[test]
     fn section_limit_includes_per_field_overhead() {
-        let alloc = testing::heap().alloc();
+        let alloc = testing::heap().shared();
         let mut block = Vec::new_in(alloc);
         for extra in [0usize, 1] {
             block.clear();
@@ -491,7 +502,7 @@ mod tests {
 
     #[test]
     fn a_connect_and_its_answer_round_trip() {
-        let alloc = testing::heap().alloc();
+        let alloc = testing::heap().shared();
         let fields = [
             (":method", "CONNECT"),
             (":protocol", "webtransport"),
@@ -520,7 +531,7 @@ mod tests {
     /// (`www.example.com`, RFC 7541's C.4.1), and a long index with a continuation byte.
     #[test]
     fn huffman_values_and_long_indexes_are_read() {
-        let alloc = testing::heap().alloc();
+        let alloc = testing::heap().shared();
         let mut block = Vec::<u8, _>::from_slice_in(&[0, 0, 0x50, 0x80 | 12], alloc);
         block.extend_from_slice(&[
             0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
@@ -536,7 +547,7 @@ mod tests {
 
     #[test]
     fn the_dynamic_table_is_refused_by_name() {
-        let alloc = testing::heap().alloc();
+        let alloc = testing::heap().shared();
         let cases: [(&[u8], DynamicRef); 5] = [
             (&[1, 0], DynamicRef::RequiredInsertCount),
             (&[0, 0, 0x80], DynamicRef::IndexedLine),

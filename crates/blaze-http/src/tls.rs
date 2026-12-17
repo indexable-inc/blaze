@@ -12,7 +12,7 @@ use core::{alloc::Allocator, fmt};
 use blaze_own::{AllocFailure, Box, SharedAlloc, Vec};
 use blaze_tls::{ClientEntropy, RECORD_HEADER_LEN, ServerName, TlsClientConfig, TlsClientConnection};
 
-use crate::roots::RootCertStore;
+use crate::{Scratch, roots::RootCertStore};
 
 pub(crate) const HTTP_11: &[u8] = b"http/1.1";
 /// A request is queued in full, including its head, before the first write.
@@ -74,7 +74,7 @@ pub(crate) struct TlsSession<'a> {
     incoming: RecordProgress,
     /// Application plaintext queued before the TLS 1.3 handshake completes (or when `out_wire`
     /// is temporarily full), encrypted and drained in [`Session::outgoing`].
-    pending_send: Vec<u8, SharedAlloc<'a>>,
+    pending_send: Scratch<'a, u8>,
     pending_offset: usize,
 }
 
@@ -130,7 +130,7 @@ impl<'a> Session<'a> {
                 conn,
                 tls: tls.clone(),
                 incoming: RecordProgress::default(),
-                pending_send: Vec::new_in(alloc),
+                pending_send: Scratch::new(alloc),
                 pending_offset: 0,
             },
             alloc,
@@ -217,7 +217,7 @@ impl<'a> Session<'a> {
 
     /// Feed `bytes` received from the network, appending decrypted plaintext to `plain`.
     /// Returns whether the peer sent a clean `close_notify`.
-    pub(crate) fn received<A: Allocator>(&mut self, bytes: &[u8], plain: &mut Vec<u8, A>) -> Result<bool, TlsError> {
+    pub(crate) fn received(&mut self, bytes: &[u8], plain: &mut Scratch<'_, u8>) -> Result<bool, TlsError> {
         let full = blaze_tls::TlsError::BufferFull;
         let s = match self {
             Session::Plain => {
@@ -254,8 +254,7 @@ impl<'a> Session<'a> {
                     if end > MOST_PLAIN || ready > conn.plaintext_bytes_available() {
                         return Err(full.into());
                     }
-                    plain.try_reserve(ready).map_err(TlsError::OutOfMemory)?;
-                    plain.resize(end, 0);
+                    plain.try_resize(end, 0).map_err(TlsError::OutOfMemory)?;
                     let got = conn.read_plaintext(plain.get_mut(at..end).ok_or(full)?);
                     if got != ready {
                         plain.truncate(at);

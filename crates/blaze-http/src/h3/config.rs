@@ -15,7 +15,7 @@
 #![blaze::sans_io]
 
 use core::{fmt, time::Duration};
-use std::sync::Arc as StdArc;
+use std::sync::{Arc as StdArc, OnceLock};
 
 use blaze_own::{Arc, Box as OwnBox, FixedVec, SharedAlloc, String, Vec};
 use blaze_quic::TransportConfig;
@@ -294,6 +294,23 @@ impl<'a> Tickets<'a> {
 pub(crate) struct Client<'a> {
     pub(crate) quic: blaze_quic::ClientConfig<'a>,
     pub(crate) tickets: Tickets<'a>,
+    pinned: Option<PinCheck<'a>>,
+}
+
+pub(super) type PinCheck<'a> = Arc<PinnedVerifier, SharedAlloc<'a>>;
+
+impl<'a> Client<'a> {
+    /// TLS can only return X509Error. Give each pinned connection its own
+    /// verifier so concurrent handshakes never share a refusal.
+    pub(super) fn connection(&self) -> (blaze_quic::ClientConfig<'a>, Option<PinCheck<'a>>) {
+        let mut config = self.quic.clone();
+        let pinned = self.pinned.as_ref().map(|template| {
+            let check = Arc::new_in(PinnedVerifier::new(&template.pins), *Arc::allocator(template));
+            config.verifier = check.clone();
+            check
+        });
+        (config, pinned)
+    }
 }
 
 /// A config error, its words in `alloc`.
@@ -350,18 +367,34 @@ pub(crate) fn client<'a>(
     if !tls.alpn.push(ALPN) {
         return Err(config_error(alloc, format_args!("client TLS refused the h3 ALPN")));
     }
+    let mut pinned = None;
     let verifier: Arc<dyn CertVerifier + Send + Sync, SharedAlloc<'a>> = match &config.trust {
-        Trust::Pinned(pins) => Arc::new_in(PinnedVerifier { pins: pins.clone() }, alloc),
+        Trust::Pinned(pins) => {
+            let template = Arc::new_in(PinnedVerifier::new(pins), alloc);
+            pinned = Some(template.clone());
+            template
+        }
         Trust::Roots(roots) => Arc::new_in(RootsVerifier { roots: StdArc::clone(roots) }, alloc),
     };
     let tp = transport(&config.transport, alloc)?;
     let quic = blaze_quic::ClientConfig::new(tls, verifier, tp);
-    Ok(Client { quic, tickets: Tickets::new(&config.trust) })
+    Ok(Client { quic, tickets: Tickets::new(&config.trust), pinned })
 }
 
 /// `serverCertificateHashes` verifier implementing [`blaze_tls::CertVerifier`].
-struct PinnedVerifier {
+pub(super) struct PinnedVerifier {
     pins: FixedVec<[u8; 32], MOST_PINS>,
+    refusal: OnceLock<PinRefused>,
+}
+
+impl PinnedVerifier {
+    fn new(pins: &FixedVec<[u8; 32], MOST_PINS>) -> Self {
+        Self { pins: pins.clone(), refusal: OnceLock::new() }
+    }
+
+    pub(super) fn refusal(&self) -> Option<&PinRefused> {
+        self.refusal.get()
+    }
 }
 
 impl CertVerifier for PinnedVerifier {
@@ -372,19 +405,21 @@ impl CertVerifier for PinnedVerifier {
         _server_name: &ServerName,
         now_unix_secs: u64,
     ) -> Result<OwnedPublicKey, X509Error> {
-        check_pinned(leaf_der, &self.pins, now_unix_secs).map_err(|why| match why {
-            PinRefused::NotPinned { .. } => X509Error::UnknownIssuer,
-            PinRefused::NotDer(_) => X509Error::InvalidDerLength,
-            PinRefused::NotP256 => X509Error::UnsupportedPublicKey,
-            PinRefused::ValidTooLong { .. } => X509Error::InvalidValidityTime,
-            PinRefused::NotValidNow { not_before_s, not_after_s, now_s } => {
-                if now_s < not_before_s {
-                    X509Error::NotYetValid { now: now_s, not_before: not_before_s }
-                } else {
-                    X509Error::Expired { now: now_s, not_after: not_after_s }
+        if let Err(why) = check_pinned(leaf_der, &self.pins, now_unix_secs) {
+            return Err(match *self.refusal.get_or_init(|| why) {
+                PinRefused::NotPinned { .. } => X509Error::UnknownIssuer,
+                PinRefused::NotDer(_) => X509Error::InvalidDerLength,
+                PinRefused::NotP256 => X509Error::UnsupportedPublicKey,
+                PinRefused::ValidTooLong { .. } => X509Error::InvalidValidityTime,
+                PinRefused::NotValidNow { not_before_s, not_after_s, now_s } => {
+                    if now_s < not_before_s {
+                        X509Error::NotYetValid { now: now_s, not_before: not_before_s }
+                    } else {
+                        X509Error::Expired { now: now_s, not_after: not_after_s }
+                    }
                 }
-            }
-        })?;
+            });
+        }
         let parsed = parse_certificate(leaf_der)?;
         OwnedPublicKey::from_borrowed(parsed.public_key)
     }

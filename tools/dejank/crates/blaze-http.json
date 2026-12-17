@@ -1,7 +1,7 @@
 {
   "crate": "blaze-http",
   "status": "clean",
-  "lane": "H339",
+  "lane": "H365",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -163,9 +163,38 @@
         "crates/blaze-http/src/roots.rs",
         "crates/blaze-http/src/tls.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H365",
+      "severity": "P1",
+      "summary": "Migrate 47 internal HTTP buffers to blaze_own::cap::Vec and retain gzip and certificate failure causes.",
+      "mechanism": "Pair growth and DropWith with the same SharedAlloc::local grant. Guard QPACK lines through decoding, keep mailbox delivery FIFO, pop expired connections directly and decode gzip into the event buffer. Keep each pin refusal with its handshake.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/mod.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/varint.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/pool.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
     }
   ],
   "open": [],
+  "notes": [
+    "H365 static audit of HTTP/1 and HTTP/3. Reviewed all production map_err sites, allocator lifetimes and public transfers including Inbox::take. No production casts, allow attributes or macro_rules definitions. No builds or tests ran."
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],

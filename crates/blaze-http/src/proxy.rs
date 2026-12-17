@@ -46,7 +46,7 @@ use core::fmt;
 // as a bare (std's) head.
 use core::net::IpAddr;
 
-use blaze_own::{SharedAlloc, String, Vec, format_in};
+use blaze_own::{Alloc, DropWith, SharedAlloc, String, Vec, cap, format_in, replace_linear};
 use blaze_url::{HostPort, HostPortWhy};
 
 /// A proxy's port when its address names none: curl's.
@@ -268,7 +268,7 @@ impl<'a> Proxies<'a> {
 pub struct NoProxy<'a> {
     /// `*`: every origin.
     all: bool,
-    entries: Vec<Bypass<'a>, SharedAlloc<'a>>,
+    entries: crate::Scratch<'a, Bypass<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,7 +282,7 @@ enum Bypass<'a> {
 impl<'a> NoProxy<'a> {
     /// None: every origin through its proxy. Allocates nothing.
     fn new(alloc: SharedAlloc<'a>) -> NoProxy<'a> {
-        NoProxy { all: false, entries: Vec::new_in(alloc) }
+        NoProxy { all: false, entries: crate::Scratch::new(alloc) }
     }
 
     /// `value`, as `var` said it, its names in `alloc`.
@@ -700,9 +700,15 @@ pub struct Handshake<'a> {
     /// What came from the proxy and is not read yet.
     input: Vec<u8, SharedAlloc<'a>>,
     /// What is to go to the proxy.
-    output: Vec<u8, SharedAlloc<'a>>,
+    output: cap::Vec<u8>,
     /// Where its buffers and the origin's first bytes are kept (the client's).
     alloc: SharedAlloc<'a>,
+}
+
+impl Drop for Handshake<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.output, cap::Vec::new()).drop_with(self.alloc.local());
+    }
 }
 
 impl<'a> Handshake<'a> {
@@ -733,11 +739,11 @@ impl<'a> Handshake<'a> {
             // Empty until the proxy answers; a few bytes, once per connection.
             input: Vec::new_in(alloc),
             // One per connection through a proxy, its handshake's bytes.
-            output: Vec::new_in(alloc),
+            output: cap::Vec::new(),
             alloc,
         };
         if !(proxy.kind.local_dns() && address.is_none()) {
-            it.open()?;
+            with alloc = it.alloc.local() { it.open()? };
         }
         Ok(it)
     }
@@ -766,12 +772,13 @@ impl<'a> Handshake<'a> {
             return Err(TunnelWhy::NoAddress { kind: self.proxy.kind });
         };
         self.address = Some(address);
-        self.open()
+        with alloc = self.alloc.local() { self.open() }
     }
 
     /// Adds what is to go to the proxy to `out`.
     pub fn outgoing(&mut self, out: &mut Vec<u8, SharedAlloc<'a>>) {
-        out.append(&mut self.output);
+        out.extend_from_slice(&self.output);
+        self.output.clear();
     }
 
     /// Takes `bytes` from the proxy: `Some` with what came after the handshake (the origin's
@@ -863,8 +870,8 @@ impl<'a> Handshake<'a> {
                     }
                     self.input.clear();
                     match method {
-                        0 => self.socks5_connect()?,
-                        2 if self.proxy.auth.is_some() => self.socks5_auth()?,
+                        0 => with alloc = self.alloc.local() { self.socks5_connect()? },
+                        2 if self.proxy.auth.is_some() => with alloc = self.alloc.local() { self.socks5_auth()? },
                         0xff => return Err(TunnelWhy::Socks5NoWayIn { with_user: self.proxy.auth.is_some() }),
                         other => return Err(TunnelWhy::Socks5Unasked { method: other }),
                     }
@@ -879,7 +886,7 @@ impl<'a> Handshake<'a> {
                     if status != 0 {
                         return Err(TunnelWhy::Socks5UserRefused { status });
                     }
-                    self.socks5_connect()?;
+                    with alloc = self.alloc.local() { self.socks5_connect()? };
                     return Ok(None);
                 }
                 State::Socks5Reply => {
@@ -933,7 +940,7 @@ impl<'a> Handshake<'a> {
     }
 
     /// The first message, now that the origin can be named.
-    fn open(&mut self) -> Result<(), TunnelWhy> {
+    fn open(&mut self) -> Result<(), TunnelWhy> using alloc: Alloc<'_> {
         match self.proxy.kind {
             ProxyKind::Http => {
                 let to = authority(&self.host, self.port, self.alloc);
@@ -993,7 +1000,7 @@ impl<'a> Handshake<'a> {
     }
 
     /// RFC 1929's user and password, the way in the SOCKS5 proxy picked.
-    fn socks5_auth(&mut self) -> Result<(), TunnelWhy> {
+    fn socks5_auth(&mut self) -> Result<(), TunnelWhy> using alloc: Alloc<'_> {
         let Some(auth) = &self.proxy.auth else {
             return Err(TunnelWhy::Socks5WantsUser);
         };
@@ -1013,7 +1020,7 @@ impl<'a> Handshake<'a> {
     }
 
     /// SOCKS5's connect: the origin by its address, else by its name.
-    fn socks5_connect(&mut self) -> Result<(), TunnelWhy> {
+    fn socks5_connect(&mut self) -> Result<(), TunnelWhy> using alloc: Alloc<'_> {
         self.output.extend_from_slice(&[5, 1, 0]);
         match self.address {
             Some(IpAddr::V4(ip)) => {

@@ -28,7 +28,9 @@ use blaze_core::{
     chan::{self, Receiver, RecvTimeoutError, Sender, TrySendError},
     lock::Lock,
 };
-use blaze_own::{Arc, SharedAlloc};
+use blaze_own::{AllocFailure, Arc, SharedAlloc};
+
+use crate::Scratch;
 
 /// Why an asker's wait for the loop ended with no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,13 +178,28 @@ impl<M> Inbox<M> {
 
     /// Moves everything posted so far into `into`, in `into`'s allocator.
     pub fn take<A: core::alloc::Allocator>(&self, into: &mut blaze_own::Vec<M, A>) {
+        let posted = self.reserve_posts(|count| into.try_reserve(count));
+        into.extend(self.from.try_iter().take(posted));
+    }
+
+    /// Take a whole turn before dispatching. A dispatch can itself post to this inbox.
+    pub(crate) fn take_batch(&self, batch: &mut Scratch<'_, M>) {
+        let posted = self.reserve_posts(|count| batch.try_reserve(count));
+        for message in self.from.try_iter().take(posted) {
+            batch.push(message);
+        }
+        // Drivers pop in FIFO order while retaining the allocation for the next turn.
+        batch.reverse();
+    }
+
+    fn reserve_posts(&self, reserve: impl FnOnce(usize) -> Result<(), AllocFailure>) -> usize {
         // Concurrent producers must not keep a single driver turn running forever.
         let posted = self.from.len();
-        if into.try_reserve(posted).is_err() {
+        if reserve(posted).is_err() {
             self.overloaded.store(true, Ordering::Release);
-            return;
+            return 0;
         }
-        into.extend(self.from.try_iter().take(posted));
+        posted
     }
 }
 

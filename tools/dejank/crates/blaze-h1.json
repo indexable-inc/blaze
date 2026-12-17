@@ -1,7 +1,7 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
-  "lane": "H339",
+  "lane": "H365",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -83,13 +83,22 @@
         "crates/blaze-h1/src/response.rs",
         "crates/blaze-h1/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H365",
+      "severity": "P1",
+      "summary": "Migrate the response head, chunk line and header index to cap::Vec.",
+      "mechanism": "Borrow one Erased<A> for growth and teardown. Nested DropWith pairs guard the remaining buffers during unwinding.",
+      "files": [
+        "crates/blaze-h1/src/response.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] HTTP/1.1 core over blaze-own; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] HTTP/1.1 core over blaze-own; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 keeps parser storage in Response and the caller-owned Vec adapter in Out."
   },
   "conclusions": [
     "Strict CRLF, chunked, and TE+CL request/response smuggling checks and terminal parser failure states close framing desync bugs by construction (#3913).",
@@ -99,6 +108,7 @@
     "H276 static audit. HTTP/3 uses the exported valid_authority predicate at all three call sites. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static review. Field validation admits only space and horizontal tab among ASCII whitespace, so OWS trimming preserves header values and Connection token handling. No compilation or tests ran.",
     "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
-    "H339 static audit. Response::new_in remains in use by blaze-http. Redirect errors retain Utf8Error and size conversions retain TryFromIntError. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran."
+    "H339 static audit. Response::new_in remains in use by blaze-http. Redirect errors retain Utf8Error and size conversions retain TryFromIntError. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran.",
+    "H365 static audit. All 14 production map_err calls preserve their causes. No macro_rules!, production as casts or allow attributes found. Public signatures remain unchanged for blaze-http, blaze-std and tests. No builds or tests ran."
   ]
 }
