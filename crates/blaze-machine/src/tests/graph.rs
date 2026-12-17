@@ -1,6 +1,11 @@
 //! State-graph verification, Lean emission and planted controls.
 
-use super::*;
+use blaze_own::FixedString;
+
+use crate::{
+    EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MachineGraph, StateId,
+    StateNode, emit_lean, must_ok, verify_graph, verify_graph_with,
+};
 
 #[test]
 fn verify_graph_valid_open_write_flush_close_and_emit_lean() {
@@ -90,7 +95,7 @@ fn verify_graph_valid_open_write_flush_close_and_emit_lean() {
 
     let mut lean = FixedString::<4096>::new();
     assert_eq!(emit_lean(&graph, &mut lean), Ok(()));
-    let text = lean.text().expect("Lean output fits in 4096 bytes");
+    let text = must_ok(lean.text());
     assert!(text.contains("namespace DurableWrite"), "missing namespace:\n{text}");
     assert!(text.contains("inductive State where"), "missing inductive State:\n{text}");
     assert!(
@@ -108,7 +113,7 @@ fn verify_graph_valid_open_write_flush_close_and_emit_lean() {
     for name in ["Type", "Prop", "Sort"] {
         let mut lean = FixedString::<4096>::new();
         assert_eq!(emit_lean(&MachineGraph { name, ..graph }, &mut lean), Ok(()));
-        let text = lean.text().unwrap();
+        let text = must_ok(lean.text());
         assert!(text.contains("namespace Machine_"));
         assert!(text.contains("end Machine_"));
     }
@@ -263,7 +268,7 @@ fn verify_graph_catches_handle_leak_on_fail_and_done_with_plant_control() {
     assert_eq!(verify_graph_with(&leak_fail, GraphPlant::SkipLeakCheck), Ok(()));
     let mut lean = FixedString::<4096>::new();
     assert!(emit_lean(&leak_fail, &mut lean).is_err());
-    assert_eq!(lean.text().unwrap(), "");
+    assert_eq!(must_ok(lean.text()), "");
 
     // Leak on Done.
     const LEAK_ON_DONE_EDGES: [GraphEdge; 2] = [

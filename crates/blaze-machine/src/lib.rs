@@ -1071,3 +1071,30 @@ where
 {
     drive(handler, cx, CompiledResultMachine::new(workflow), opts)
 }
+
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("expected Ok, got Err({error:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T: fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("expected Err, got Ok({value:?})"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(option: Option<T>) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("expected Some, got None"),
+    }
+}

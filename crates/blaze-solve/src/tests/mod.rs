@@ -550,10 +550,10 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
         }
 
         fn impls(&self, _: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> {
-            let impls: &[Def] = match (t, shape) {
-                (TR_FROM, Shape::Adt(ADT_BYTES)) => &IMPLS_FROM_BYTES,
-                (TR_FROM, Shape::Adt(ADT_OWNED)) => &IMPLS_FROM_OWNED,
-                (TR_PICK, _) => &IMPLS_PICK,
+            let impls: &[Def] = match t {
+                TR_FROM if shape == Shape::Adt(ADT_BYTES) => &IMPLS_FROM_BYTES,
+                TR_FROM if shape == Shape::Adt(ADT_OWNED) => &IMPLS_FROM_OWNED,
+                TR_PICK => &IMPLS_PICK,
                 _ => &[],
             };
             Ok(ImplSet { impls, columns: Columns::EMPTY, digest: t.0.truncate_to::<u64>() ^ crate::len64(impls.len()) })

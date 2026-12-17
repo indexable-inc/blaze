@@ -1,6 +1,9 @@
 //! Absorbing terminal states in graph verification, minimization and liveness.
 
-use super::*;
+use crate::{
+    EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MachineGraph, StateId,
+    StateNode, must_ok,
+};
 
 #[test]
 fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
@@ -43,8 +46,7 @@ fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
         verify_graph_with_terminals(&terminal_entry, &[INIT]),
         Err(GraphError::HandleLeakedOnTerminal { state: INIT, live_mask: 1 })
     );
-    let minimized = minimize_graph_with_terminals(&valid_graph, &TERMINALS)
-        .expect("valid terminal machine must minimize cleanly");
+    let minimized = must_ok(minimize_graph_with_terminals(&valid_graph, &TERMINALS));
     // Equivalent absorbing terminal states CLOSED_A and CLOSED_B collapse into one class,
     // while never merging with non-terminal states INIT or OPEN.
     assert!(minimized.map.are_equivalent(CLOSED_A, CLOSED_B));
@@ -52,8 +54,7 @@ fn terminal_state_absorbing_enforced_in_graph_myhill_nerode_and_buchi() {
     assert_eq!(minimized.proof.minimized_states(), 3);
 
     let spec = LivenessSpec::new(&[INIT, OPEN], &[]);
-    let live_proof = verify_buchi_liveness_with_terminals(&valid_graph, &spec, &TERMINALS)
-        .expect("all non-terminal states reach absorbing terminal states");
+    let live_proof = must_ok(verify_buchi_liveness_with_terminals(&valid_graph, &spec, &TERMINALS));
     assert_eq!(live_proof.states_explored(), 4);
 
     // Negative control 1: transition leaving a declared `terminal state` is refused by all 3 verifiers.

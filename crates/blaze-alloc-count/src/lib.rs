@@ -431,7 +431,34 @@ pub fn assert_at_most<R>(max: u64, what: &str, f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ACTIVE, Counting, OWN, Report, SITE, TRACE, TRACES, Used, assert_at_most,
+        install_panic_hook_once, installed, measure, own, panic_report, record,
+    };
+    use core::cell::Cell;
+    use std::backtrace::Backtrace;
+    use std::rc::Rc;
+    use std::sync::Once;
+
+    #[track_caller]
+    fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn must_some<T>(value: Option<T>, context: &str) -> T {
+        let Some(value) = value else { panic!("{context}") };
+        value
+    }
+
+    #[track_caller]
+    fn budget_message<T>(result: std::thread::Result<T>) -> String {
+        let Err(payload) = result else { panic!("expected an over-budget panic") };
+        *must_ok(payload.downcast::<String>(), "expected a formatted panic")
+    }
 
     #[global_allocator]
     static ALLOC: Counting = Counting;
@@ -443,7 +470,9 @@ mod tests {
 
     #[test]
     fn truncated_report_keeps_its_prefix_and_reservation_error() {
-        let error = String::new().try_reserve(usize::MAX).expect_err("capacity overflow");
+        let Err(error) = String::new().try_reserve(usize::MAX) else {
+            panic!("expected capacity overflow");
+        };
         let expected = format!("prefix\n(allocation report truncated: {error})");
         let report = Report { text: "prefix".to_owned(), failure: Some(error) };
         assert_eq!(report.to_string(), expected);
@@ -456,8 +485,7 @@ mod tests {
             assert_at_most(0, "two boxes", || (Box::new(1u8), Box::new([0u8; 40])));
         });
         FORCE_TRACE.with(|f| f.set(false));
-        let message =
-            *failed.expect_err("over budget").downcast::<String>().expect("a formatted panic");
+        let message = budget_message(failed);
         assert!(message.starts_with("two boxes: 2 allocations (41 bytes), budget 0"), "{message}");
         assert!(message.contains("allocation 1 (1 bytes):\n"), "{message}");
         assert!(message.contains("allocation 2 (40 bytes):\n"), "{message}");
@@ -479,7 +507,7 @@ mod tests {
         FORCE_TRACE.with(|f| f.set(false));
         assert_eq!(used.allocations, 1);
         assert!(failed.is_err(), "the box must exceed the budget");
-        let report = report.expect("a traced measurement's report").to_string();
+        let report = must_some(report, "a traced measurement's report").to_string();
         assert!(report.contains("made 1 traced allocations"), "{report}");
         assert!(report.contains("allocation 1 (24 bytes):\n"), "{report}");
         assert!(after_assert.is_none(), "assert_at_most's message has its traces");
@@ -499,8 +527,7 @@ mod tests {
         if TRACE.get() == Some(&true) {
             return;
         }
-        let message =
-            *failed.expect_err("over budget").downcast::<String>().expect("a formatted panic");
+        let message = budget_message(failed);
         assert!(
             message.ends_with("(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)"),
             "{message}"
@@ -516,8 +543,7 @@ mod tests {
             std::panic::catch_unwind(|| assert_at_most(0, "busy", || record(11)))
         });
         FORCE_TRACE.with(|flag| flag.set(false));
-        let message =
-            *failed.expect_err("over budget").downcast::<String>().expect("a formatted panic");
+        let message = budget_message(failed);
         assert_eq!(
             message,
             "busy: 1 allocations (11 bytes), budget 0\n(allocation tracing enabled, but no measurement sites were saved)"
@@ -528,10 +554,11 @@ mod tests {
     fn nested_measurement_on_another_thread_has_independent_totals() {
         let (child, parent) = measure(|| {
             record(31);
-            std::thread::spawn(|| {
+            let child = std::thread::spawn(|| {
                 assert!(ACTIVE.with(|active| active.get().is_none()));
                 measure(|| record(usize::MAX)).1
-            }).join().expect("child measurement")
+            });
+            must_ok(child.join(), "child measurement")
         });
         let size = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
         assert_eq!(child, Used { allocations: 1, bytes: size, largest: size });
@@ -616,7 +643,7 @@ mod tests {
     fn saturation_is_local_to_each_measurement() {
         let (inner, outer) = measure(|| {
             ACTIVE.with(|active| {
-                let mut current = active.get().unwrap();
+                let mut current = must_some(active.get(), "active measurement");
                 current.used.bytes = u64::MAX;
                 active.set(Some(current));
             });
@@ -632,7 +659,7 @@ mod tests {
     fn nested_totals_saturate_without_disabling_later_measurements() {
         let (inner, outer) = measure(|| {
             ACTIVE.with(|active| {
-                let mut current = active.get().unwrap();
+                let mut current = must_some(active.get(), "active measurement");
                 current.used = Used { allocations: u64::MAX, bytes: u64::MAX - 1, largest: 1 };
                 active.set(Some(current));
             });
@@ -664,18 +691,18 @@ mod tests {
     fn traced_unwind_restores_the_outer_site() {
         FORCE_TRACE.with(|flag| flag.set(true));
         let ((site, before, _allocation), outer) = measure(|| {
-            let site = SITE.with(|slot| slot.borrow().clone().expect("outer site"));
+            let site = SITE.with(|slot| must_some(slot.borrow().clone(), "outer site"));
             let inner = std::panic::catch_unwind(|| measure(|| panic!("inner")));
             assert!(inner.is_err());
             // Panic handling can allocate. Count only the box after the catch.
-            let before = ACTIVE.with(|active| active.get().unwrap().used.allocations);
+            let before = ACTIVE.with(|active| must_some(active.get(), "outer measurement").used.allocations);
             (site, before, core::hint::black_box(Box::new(7u8)))
         });
         FORCE_TRACE.with(|flag| flag.set(false));
         assert_eq!(outer.allocations, before + 1);
         TRACES.with(|traces| {
             let traces = traces.borrow();
-            let (size, recorded) = traces.last().expect("traced box");
+            let (size, recorded) = must_some(traces.last(), "traced box");
             assert_eq!(*size, 1);
             assert!(Rc::ptr_eq(recorded, &site));
         });
@@ -698,11 +725,12 @@ mod tests {
 
         let allocations = Arc::new(AtomicU64::new(0));
         let count = Arc::clone(&allocations);
-        std::thread::spawn(move || {
+        let child = std::thread::spawn(move || {
             // Initialize first so the trace locals are destroyed before OnDrop.
             LAST.with(|slot| slot.set(Some(OnDrop(count))));
             measure(|| ());
-        }).join().expect("thread teardown");
+        });
+        must_ok(child.join(), "thread teardown");
         // Joining publishes the destructor's store, including on AArch64.
         assert_eq!(allocations.load(Ordering::Relaxed), 1);
     }

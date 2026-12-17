@@ -23,6 +23,7 @@ use blaze_own::cap::String;
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
+use crate::{must_err, must_ok, must_some};
 use crate::canon::{CanonPlant, encode};
 use crate::differ::{Column, Difference, DifferPlant, Part, first_difference};
 use crate::front::{FrontFault, ModelFrontEnd, ModelInclude, abi_row};
@@ -43,7 +44,7 @@ use crate::view::{DeclsView, Table};
 
 /// A test text's offset as the `u32` the grammar takes.
 fn offset(n: usize) -> u32 {
-    u32::try_from(n).expect("a test text is short")
+    must_ok(u32::try_from(n), "a test text is short")
 }
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -260,7 +261,7 @@ fn record(b: &mut DeclsBuilder<'_>, name: &str, body: RecordBody<'_>) -> Result<
 }
 
 fn encoded(b: &DeclsBuilder<'_>) -> crate::RecordBytes<'static> {
-    with alloc = heap() { encode(b, NoPlant) }.expect("the model encodes")
+    must_ok(with alloc = heap() { encode(b, NoPlant) }, "the model encodes")
 }
 
 /// The rendering of `b` for `args`, with no unit.
@@ -272,7 +273,7 @@ fn rendered(b: &DeclsBuilder<'_>, args: &'static str) -> (StdString, StdVec<crat
 fn rendered_in(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) -> (StdString, StdVec<crate::finding::Finding>) {
     let record = encoded(b);
     let request = request(args);
-    let out = with alloc = heap() { render(record.as_slice(), &request, unit) }.expect("the record renders");
+    let out = must_ok(with alloc = heap() { render(record.as_slice(), &request, unit) }, "the record renders");
     (out.rust.as_str().into(), out.findings.iter().copied().collect())
 }
 
@@ -280,7 +281,7 @@ fn rendered_in(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) 
 fn test_unit() -> UnitKey {
     let mut bytes = [0u8; 32];
     for (k, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::try_from(k + 1).expect("32 fits a byte");
+        *byte = must_ok(u8::try_from(k + 1), "32 fits a byte");
     }
     UnitKey(ContentId(bytes))
 }
@@ -328,7 +329,7 @@ fn build_in(order: &[usize], fresh: bool) -> DeclsBuilder<'static> {
     let mut b = builder();
     let mut t = Types::new(fresh);
     for which in order {
-        decl(&mut b, &mut t, *which).expect("the model is well formed");
+        must_ok(decl(&mut b, &mut t, *which), "the model is well formed");
     }
     b
 }
@@ -387,7 +388,7 @@ fn every_canon_plant_is_caught() {
 fn the_record_round_trips_through_its_view() {
     let b = build_in(&[0, 1, 2, 3, 4, 5], false);
     let bytes = encoded(&b);
-    let view = DeclsView::open(bytes.as_slice()).expect("opens");
+    let view = must_ok(DeclsView::open(bytes.as_slice()), "opens");
     let names: StdVec<&str> = view.fns.iter().map(|f| view.name(f.name)).collect();
     assert_eq!(names, ["alpha", "beta", "delta", "gamma", "make_pair"]);
     // `int(int)` is one type row for four functions.
@@ -425,9 +426,12 @@ fn a_name_that_is_not_an_identifier_is_refused() {
 fn a_struct_renders_with_its_layout_asserted() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let int = t.int(&mut b).unwrap();
-    let (x, y) = (b.name("x").unwrap(), b.name("y").unwrap());
-    record(&mut b, "point", body(8, 4, None, &[field(Some(x), int, 0), field(Some(y), int, 32)], &[])).unwrap();
+    let int = must_ok(t.int(&mut b), "build int type");
+    let (x, y) = (must_ok(b.name("x"), "intern x"), must_ok(b.name("y"), "intern y"));
+    must_ok(
+        record(&mut b, "point", body(8, 4, None, &[field(Some(x), int, 0), field(Some(y), int, 32)], &[])),
+        "build record point",
+    );
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert!(rust.starts_with("pub mod m {\nconst _: () = {\n"));
     assert_has(
@@ -442,12 +446,28 @@ fn a_struct_renders_with_its_layout_asserted() {
 fn packed_aligned_and_flexible_records() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let (int, ch, uint) = (t.int(&mut b).unwrap(), t.char(&mut b).unwrap(), t.uint(&mut b).unwrap());
-    let (c, i, x, len, data) = (b.name("c").unwrap(), b.name("i").unwrap(), b.name("x").unwrap(), b.name("len").unwrap(), b.name("data").unwrap());
-    record(&mut b, "p", body(5, 1, Some(1), &[field(Some(c), ch, 0), field(Some(i), int, 8)], &[])).unwrap();
-    record(&mut b, "a", body(16, 16, None, &[field(Some(x), int, 0)], &[])).unwrap();
-    let fam = b.ty(CType::Array { elem: ch, len: None, quals: Quals::NONE }).unwrap();
-    record(&mut b, "buf", body(4, 4, None, &[field(Some(len), uint, 0), field(Some(data), fam, 32)], &[])).unwrap();
+    let (int, ch, uint) = (
+        must_ok(t.int(&mut b), "build int type"),
+        must_ok(t.char(&mut b), "build char type"),
+        must_ok(t.uint(&mut b), "build unsigned int type"),
+    );
+    let (c, i, x, len, data) = (
+        must_ok(b.name("c"), "intern c"),
+        must_ok(b.name("i"), "intern i"),
+        must_ok(b.name("x"), "intern x"),
+        must_ok(b.name("len"), "intern len"),
+        must_ok(b.name("data"), "intern data"),
+    );
+    must_ok(
+        record(&mut b, "p", body(5, 1, Some(1), &[field(Some(c), ch, 0), field(Some(i), int, 8)], &[])),
+        "build record p",
+    );
+    must_ok(record(&mut b, "a", body(16, 16, None, &[field(Some(x), int, 0)], &[])), "build record a");
+    let fam = must_ok(b.ty(CType::Array { elem: ch, len: None, quals: Quals::NONE }), "add type");
+    must_ok(
+        record(&mut b, "buf", body(4, 4, None, &[field(Some(len), uint, 0), field(Some(data), fam, 32)], &[])),
+        "build record buf",
+    );
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(
         &rust,
@@ -461,11 +481,17 @@ fn packed_aligned_and_flexible_records() {
 #[test]
 fn packed_record_cannot_contain_an_aligned_type_transitively() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let x = b.name("x").unwrap();
-    let inner = record(&mut b, "inner", body(16, 16, None, &[field(Some(x), int, 0)], &[])).unwrap();
-    let middle = record(&mut b, "middle", body(16, 16, None, &[field(Some(x), inner, 0)], &[])).unwrap();
-    record(&mut b, "outer", body(16, 1, Some(1), &[field(Some(x), middle, 0)], &[])).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let x = must_ok(b.name("x"), "intern x");
+    let inner = must_ok(
+        record(&mut b, "inner", body(16, 16, None, &[field(Some(x), int, 0)], &[])),
+        "build record inner",
+    );
+    let middle = must_ok(
+        record(&mut b, "middle", body(16, 16, None, &[field(Some(x), inner, 0)], &[])),
+        "build record middle",
+    );
+    must_ok(record(&mut b, "outer", body(16, 1, Some(1), &[field(Some(x), middle, 0)], &[])), "build record outer");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub struct outer {\n    __bytes: [::core::primitive::u8; 16],");
     assert_eq!(named_causes(&b, &findings), [("outer", Unexpressed::LayoutNotReproduced)]);
@@ -474,13 +500,16 @@ fn packed_record_cannot_contain_an_aligned_type_transitively() {
 #[test]
 fn bitfield_conversion_keeps_low_bytes_across_storage_widths() {
     let mut b = builder();
-    let uint = Types::new(false).uint(&mut b).unwrap();
-    let byte = b.ty(CType::Int { kind: IntKind::UChar, size: 1, align: 1, signed: false, quals: Quals::NONE }).unwrap();
-    let mut small = field(Some(b.name("small").unwrap()), byte, 0);
+    let uint = must_ok(Types::new(false).uint(&mut b), "build unsigned int type");
+    let byte = must_ok(
+        b.ty(CType::Int { kind: IntKind::UChar, size: 1, align: 1, signed: false, quals: Quals::NONE }),
+        "add type",
+    );
+    let mut small = field(Some(must_ok(b.name("small"), "intern small")), byte, 0);
     small.bitfield = Some(Bitfield { width: 5, unit: 0 });
-    let mut wide = field(Some(b.name("wide").unwrap()), uint, 32);
+    let mut wide = field(Some(must_ok(b.name("wide"), "intern wide")), uint, 32);
     wide.bitfield = Some(Bitfield { width: 6, unit: 1 });
-    record(&mut b, "mixed", body(8, 4, None, &[small, wide], &[(0, 4), (4, 1)])).unwrap();
+    must_ok(record(&mut b, "mixed", body(8, 4, None, &[small, wide], &[(0, 4), (4, 1)])), "build record mixed");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "let [b0, ..] = ((self.__bitfield_0 >> 0) & 0x1f).to_le_bytes(); ::core::ffi::c_uchar::from_le_bytes([b0, ])");
     assert_has(&rust, "let v = ::core::primitive::u32::from(value) & 0x1f;");
@@ -493,11 +522,15 @@ fn bitfield_conversion_keeps_low_bytes_across_storage_widths() {
 fn bitfields_render_as_a_unit_and_accessors() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let (int, uint) = (t.int(&mut b).unwrap(), t.uint(&mut b).unwrap());
-    let (a, s, c) = (b.name("a").unwrap(), b.name("s").unwrap(), b.name("c").unwrap());
+    let (int, uint) = (must_ok(t.int(&mut b), "build int type"), must_ok(t.uint(&mut b), "build unsigned int type"));
+    let (a, s, c) = (
+        must_ok(b.name("a"), "intern a"),
+        must_ok(b.name("s"), "intern s"),
+        must_ok(b.name("c"), "intern c"),
+    );
     let bits = |name, ty, offset_bits, width| Field { name: Some(name), ty, offset_bits, bitfield: Some(Bitfield { width, unit: 0 }), at: 0, len: 0 };
     let fields = [bits(a, uint, 0, 3), bits(s, int, 3, 5), bits(c, uint, 8, 1)];
-    record(&mut b, "flags", body(4, 4, None, &fields, &[(0, 4)])).unwrap();
+    must_ok(record(&mut b, "flags", body(4, 4, None, &fields, &[(0, 4)])), "build record flags");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "::core::assert!(::core::cfg!(target_endian = \"little\") == true);");
     assert_has(&rust, "::core::assert!(::core::mem::align_of::<*const ::core::primitive::u8>() == 8);");
@@ -514,13 +547,13 @@ fn bitfields_render_as_a_unit_and_accessors() {
 fn anonymous_record_names_start_after_the_named_prefix() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let int = t.int(&mut b).unwrap();
-    let x = b.name("x").unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let inner = b.declare_record(RecordKind::Struct, None, NsId::GLOBAL, o).unwrap();
-    b.define_record(inner, body(4, 4, None, &[field(Some(x), int, 0)], &[])).unwrap();
-    let ty = b.ty(CType::Record { record: inner, quals: Quals::NONE }).unwrap();
-    record(&mut b, "outer", body(4, 4, None, &[field(Some(x), ty, 0)], &[])).unwrap();
+    let int = must_ok(t.int(&mut b), "build int type");
+    let x = must_ok(b.name("x"), "intern x");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let inner = must_ok(b.declare_record(RecordKind::Struct, None, NsId::GLOBAL, o), "declare record");
+    must_ok(b.define_record(inner, body(4, 4, None, &[field(Some(x), int, 0)], &[])), "define record");
+    let ty = must_ok(b.ty(CType::Record { record: inner, quals: Quals::NONE }), "add type");
+    must_ok(record(&mut b, "outer", body(4, 4, None, &[field(Some(x), ty, 0)], &[])), "build record outer");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub struct __anon_0 {");
     assert_has(&rust, "pub x: __anon_0,");
@@ -531,23 +564,23 @@ fn anonymous_record_names_start_after_the_named_prefix() {
 fn zero_width_barrier_has_no_storage_and_union_reads_are_not_safe() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let uint = t.uint(&mut b).unwrap();
-    let name = b.name("word").unwrap();
+    let uint = must_ok(t.uint(&mut b), "build unsigned int type");
+    let name = must_ok(b.name("word"), "intern word");
     let barrier = Field {
         bitfield: Some(Bitfield { width: 0, unit: 0 }),
         ..field(None, uint, 0)
     };
     let fields = [barrier, field(Some(name), uint, 0)];
-    record(&mut b, "aligned", body(4, 4, None, &fields, &[(0, 4)])).unwrap();
+    must_ok(record(&mut b, "aligned", body(4, 4, None, &fields, &[(0, 4)])), "build record aligned");
 
-    let tag = b.name("overlay").unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let id = b.declare_record(RecordKind::Union, Some(tag), NsId::GLOBAL, o).unwrap();
+    let tag = must_ok(b.name("overlay"), "intern overlay");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let id = must_ok(b.declare_record(RecordKind::Union, Some(tag), NsId::GLOBAL, o), "declare record");
     let bits = Field {
         bitfield: Some(Bitfield { width: 3, unit: 0 }),
         ..field(Some(name), uint, 0)
     };
-    b.define_record(id, body(4, 4, None, &[bits], &[(0, 4)])).unwrap();
+    must_ok(b.define_record(id, body(4, 4, None, &[bits], &[(0, 4)])), "define record");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub struct aligned {\n    pub word: ::core::ffi::c_uint,\n}");
     assert_has(&rust, "pub union overlay {\n    pub __bitfield_0: ::core::primitive::u32,\n}");
@@ -560,18 +593,21 @@ fn zero_width_barrier_has_no_storage_and_union_reads_are_not_safe() {
 fn an_enum_renders_as_a_newtype_with_constants() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let uint = t.uint(&mut b).unwrap();
-    let name = b.name("level").unwrap();
-    let origin = origin(&mut b, 0).unwrap();
-    let e = b.declare_enum(Some(name), NsId::GLOBAL, origin).unwrap();
-    let (low, high) = (b.name("LOW").unwrap(), b.name("HIGH").unwrap());
+    let uint = must_ok(t.uint(&mut b), "build unsigned int type");
+    let name = must_ok(b.name("level"), "intern level");
+    let origin = must_ok(origin(&mut b, 0), "build source origin");
+    let e = must_ok(b.declare_enum(Some(name), NsId::GLOBAL, origin), "declare enum");
+    let (low, high) = (must_ok(b.name("LOW"), "intern LOW"), must_ok(b.name("HIGH"), "intern HIGH"));
     let consts = [EnumConst { name: low, value: 0, at: 0, len: 0 }, EnumConst { name: high, value: 2, at: 0, len: 0 }];
-    b.define_enum(e, uint, &consts, true, false).unwrap();
+    must_ok(b.define_enum(e, uint, &consts, true, false), "define enum");
     // An anonymous enum: its constants are the module's.
-    let anon = b.declare_enum(None, NsId::GLOBAL, origin).unwrap();
-    let minus = b.name("MINUS").unwrap();
-    let int = t.int(&mut b).unwrap();
-    b.define_enum(anon, int, &[EnumConst { name: minus, value: u64::MAX, at: 0, len: 0 }], true, false).unwrap();
+    let anon = must_ok(b.declare_enum(None, NsId::GLOBAL, origin), "declare enum");
+    let minus = must_ok(b.name("MINUS"), "intern MINUS");
+    let int = must_ok(t.int(&mut b), "build int type");
+    must_ok(
+        b.define_enum(anon, int, &[EnumConst { name: minus, value: u64::MAX, at: 0, len: 0 }], true, false),
+        "define enum",
+    );
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(
         &rust,
@@ -585,19 +621,26 @@ fn an_enum_renders_as_a_newtype_with_constants() {
 fn constants_keywords_and_function_pointers() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let (int, ch, void) = (t.int(&mut b).unwrap(), t.char(&mut b).unwrap(), t.void(&mut b).unwrap());
-    let o = origin(&mut b, 0).unwrap();
-    let n = b.name("MAJOR").unwrap();
-    b.constant(n, MacroValue::Int { bits: 10, ty: int }, o).unwrap();
-    let n = b.name("NAME").unwrap();
-    b.constant(n, MacroValue::Str { bytes: b"rock\"db\n", ty: ch }, o).unwrap();
-    let n = b.name("NUL").unwrap();
-    b.constant(n, MacroValue::Str { bytes: b"a\0b", ty: ch }, o).unwrap();
+    let (int, ch, void) = (
+        must_ok(t.int(&mut b), "build int type"),
+        must_ok(t.char(&mut b), "build char type"),
+        must_ok(t.void(&mut b), "build void type"),
+    );
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let n = must_ok(b.name("MAJOR"), "intern MAJOR");
+    must_ok(b.constant(n, MacroValue::Int { bits: 10, ty: int }, o), "add macro constant");
+    let n = must_ok(b.name("NAME"), "intern NAME");
+    must_ok(b.constant(n, MacroValue::Str { bytes: b"rock\"db\n", ty: ch }, o), "add macro constant");
+    let n = must_ok(b.name("NUL"), "intern NUL");
+    must_ok(b.constant(n, MacroValue::Str { bytes: b"a\0b", ty: ch }, o), "add macro constant");
     // A field named by a Rust keyword, and a callback field.
-    let (ty_name, cb_name) = (b.name("type").unwrap(), b.name("cb").unwrap());
-    let cb = func(&mut b, void, &[int]).unwrap();
-    let pcb = ptr(&mut b, cb).unwrap();
-    record(&mut b, "s", body(16, 8, None, &[field(Some(ty_name), int, 0), field(Some(cb_name), pcb, 64)], &[])).unwrap();
+    let (ty_name, cb_name) = (must_ok(b.name("type"), "intern type"), must_ok(b.name("cb"), "intern cb"));
+    let cb = must_ok(func(&mut b, void, &[int]), "build function type");
+    let pcb = must_ok(ptr(&mut b, cb), "build pointer type");
+    must_ok(
+        record(&mut b, "s", body(16, 8, None, &[field(Some(ty_name), int, 0), field(Some(cb_name), pcb, 64)], &[])),
+        "build record s",
+    );
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub const MAJOR: ::core::ffi::c_int = 10;\n");
     assert_has(&rust, "pub const NAME: &::core::ffi::CStr = c\"rock\\\"db\\x0a\";\n");
@@ -666,7 +709,7 @@ fn rocksdb(b: &mut DeclsBuilder<'_>) -> Result<(), ModelError> {
 #[test]
 fn a_real_c_api_renders() {
     let mut b = builder();
-    rocksdb(&mut b).unwrap();
+    must_ok(rocksdb(&mut b), "build RocksDB model");
     let (rust, findings) = rendered(&b, r#"mod rocksdb; header "rocksdb/c.h"; link "rocksdb";"#);
     assert!(rust.starts_with("pub mod rocksdb {\n"));
     let opaque = |name: &str| {
@@ -697,7 +740,7 @@ fn a_real_c_api_renders() {
 #[test]
 fn selection_drops_with_a_finding_and_keeps_what_is_used() {
     let mut b = builder();
-    rocksdb(&mut b).unwrap();
+    must_ok(rocksdb(&mut b), "build RocksDB model");
     let (rust, findings) = rendered(&b, r#"mod rocksdb; header "rocksdb/c.h"; allow "rocksdb_open";"#);
     assert_has(&rust, "pub unsafe fn rocksdb_open(");
     // The types it uses are kept although the pattern does not name them.
@@ -706,7 +749,7 @@ fn selection_drops_with_a_finding_and_keeps_what_is_used() {
     assert!(!rust.contains("rocksdb_logger_cb"));
     assert!(findings.iter().all(|f| f.cause == Unexpressed::NotSelected), "{findings:?}");
     let view_bytes = encoded(&b);
-    let view = DeclsView::open(view_bytes.as_slice()).unwrap();
+    let view = must_ok(DeclsView::open(view_bytes.as_slice()), "open declaration record");
     let dropped: StdVec<&str> = findings.iter().filter_map(|f| f.name(&view)).collect();
     for name in ["rocksdb_close", "rocksdb_options_set_logger", "rocksdb_simple_open", "ROCKSDB_MAJOR", "rocksdb_logger_cb"] {
         assert!(dropped.contains(&name), "{name} has no finding: {dropped:?}");
@@ -717,34 +760,56 @@ fn selection_drops_with_a_finding_and_keeps_what_is_used() {
 fn cpp_parts_are_findings_not_skips() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let (int, void) = (t.int(&mut b).unwrap(), t.void(&mut b).unwrap());
-    let o = origin(&mut b, 0).unwrap();
-    let ty = func(&mut b, void, &[int]).unwrap();
+    let (int, void) = (must_ok(t.int(&mut b), "build int type"), must_ok(t.void(&mut b), "build void type"));
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let ty = must_ok(func(&mut b, void, &[int]), "build function type");
     // A function in a namespace.
-    let ns_name = b.name("rocks").unwrap();
-    let ns = b.namespace(ns_name, NsId::GLOBAL).unwrap();
-    let f = b.name("open").unwrap();
-    b.function(Function { name: f, ns, symbol: f, ty, param_names: &[None], attrs: FnAttrs::NONE, owner: None, linkage: Linkage::External, body: false, origin: o }).unwrap();
+    let ns_name = must_ok(b.name("rocks"), "intern rocks");
+    let ns = must_ok(b.namespace(ns_name, NsId::GLOBAL), "add namespace");
+    let f = must_ok(b.name("open"), "intern open");
+    must_ok(b.function(Function {
+        name: f, ns, symbol: f, ty, param_names: &[None], attrs: FnAttrs::NONE,
+        owner: None, linkage: Linkage::External, body: false, origin: o,
+    }), "declare function");
     // An overload set of two: one name, two linker symbols.
-    let (g, g1, g2) = (b.name("put").unwrap(), b.name("_Z3puti").unwrap(), b.name("_Z3putl").unwrap());
+    let (g, g1, g2) = (
+        must_ok(b.name("put"), "intern put"),
+        must_ok(b.name("_Z3puti"), "intern _Z3puti"),
+        must_ok(b.name("_Z3putl"), "intern _Z3putl"),
+    );
     for symbol in [g1, g2] {
-        b.function(Function { name: g, ns: NsId::GLOBAL, symbol, ty, param_names: &[None], attrs: FnAttrs::NONE, owner: None, linkage: Linkage::External, body: false, origin: o }).unwrap();
+        must_ok(b.function(Function {
+            name: g, ns: NsId::GLOBAL, symbol, ty, param_names: &[None], attrs: FnAttrs::NONE,
+            owner: None, linkage: Linkage::External, body: false, origin: o,
+        }), "declare function");
     }
     // A method of a record that is not trivially relocatable.
-    let r = b.name("db").unwrap();
-    let rec = b.declare_record(RecordKind::Struct, Some(r), NsId::GLOBAL, o).unwrap();
-    b.define_record(rec, RecordBody { size: 8, align: 8, pack: None, fields: &[], units: &[], bases: &[], relocation: Relocation::AddressOnly }).unwrap();
-    let m = b.name("flush").unwrap();
-    b.function(Function { name: m, ns: NsId::GLOBAL, symbol: m, ty, param_names: &[None], attrs: FnAttrs::NONE, owner: Some((rec, MethodKind::InstanceMut)), linkage: Linkage::External, body: false, origin: o }).unwrap();
+    let r = must_ok(b.name("db"), "intern db");
+    let rec = must_ok(b.declare_record(RecordKind::Struct, Some(r), NsId::GLOBAL, o), "declare record");
+    must_ok(b.define_record(rec, RecordBody {
+        size: 8, align: 8, pack: None, fields: &[],
+        units: &[], bases: &[], relocation: Relocation::AddressOnly,
+    }), "define record");
+    let m = must_ok(b.name("flush"), "intern flush");
+    must_ok(b.function(Function {
+        name: m, ns: NsId::GLOBAL, symbol: m, ty, param_names: &[None], attrs: FnAttrs::NONE,
+        owner: Some((rec, MethodKind::InstanceMut)), linkage: Linkage::External, body: false, origin: o,
+    }), "declare function");
     // A function that may throw.
-    let h = b.name("may_throw").unwrap();
-    b.function(Function { name: h, ns: NsId::GLOBAL, symbol: h, ty, param_names: &[None], attrs: FnAttrs::MAY_THROW, owner: None, linkage: Linkage::External, body: false, origin: o }).unwrap();
+    let h = must_ok(b.name("may_throw"), "intern may_throw");
+    must_ok(b.function(Function {
+        name: h, ns: NsId::GLOBAL, symbol: h, ty, param_names: &[None], attrs: FnAttrs::MAY_THROW,
+        owner: None, linkage: Linkage::External, body: false, origin: o,
+    }), "declare function");
     // A construct the front end could not hold.
-    let x = b.name("CHECK").unwrap();
-    b.unexpressed(x, NsId::GLOBAL, DeclKind::Macro, Unexpressed::FunctionLikeMacro, o).unwrap();
+    let x = must_ok(b.name("CHECK"), "intern CHECK");
+    must_ok(
+        b.unexpressed(x, NsId::GLOBAL, DeclKind::Macro, Unexpressed::FunctionLikeMacro, o),
+        "record unexpressed macro",
+    );
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     let bytes = encoded(&b);
-    let view = DeclsView::open(bytes.as_slice()).unwrap();
+    let view = must_ok(DeclsView::open(bytes.as_slice()), "open declaration record");
     let cause_of = |name: &str| -> StdVec<Unexpressed> { findings.iter().filter(|f| f.name(&view) == Some(name)).map(|f| f.cause).collect() };
     assert_eq!(cause_of("open"), [Unexpressed::CppNamespace]);
     assert_eq!(cause_of("put"), [Unexpressed::CppOverloads, Unexpressed::CppOverloads]);
@@ -759,10 +824,10 @@ fn cpp_parts_are_findings_not_skips() {
 fn field_extent_must_fit_before_adding_its_offset() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let ch = t.char(&mut b).unwrap();
-    let huge = b.ty(CType::Array { elem: ch, len: Some(u64::MAX), quals: Quals::NONE }).unwrap();
-    let name = b.name("data").unwrap();
-    record(&mut b, "too_big", body(4, 1, None, &[field(Some(name), huge, 8)], &[])).unwrap();
+    let ch = must_ok(t.char(&mut b), "build char type");
+    let huge = must_ok(b.ty(CType::Array { elem: ch, len: Some(u64::MAX), quals: Quals::NONE }), "add type");
+    let name = must_ok(b.name("data"), "intern data");
+    must_ok(record(&mut b, "too_big", body(4, 1, None, &[field(Some(name), huge, 8)], &[])), "build record too_big");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub struct too_big {\n    __bytes: [::core::primitive::u8; 4],\n}");
     assert_eq!(findings.len(), 1, "{findings:?}");
@@ -773,10 +838,10 @@ fn field_extent_must_fit_before_adding_its_offset() {
 fn a_layout_repr_c_cannot_make_is_bytes_and_a_finding() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let int = t.int(&mut b).unwrap();
-    let x = b.name("x").unwrap();
+    let int = must_ok(t.int(&mut b), "build int type");
+    let x = must_ok(b.name("x"), "intern x");
     // An int at byte 2 with no packing: `repr(C)` cannot place it there.
-    record(&mut b, "odd", body(8, 4, None, &[field(Some(x), int, 16)], &[])).unwrap();
+    must_ok(record(&mut b, "odd", body(8, 4, None, &[field(Some(x), int, 16)], &[])), "build record odd");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "#[repr(C, align(4))]\n#[derive(Clone, Copy)]\npub struct odd {\n    __bytes: [::core::primitive::u8; 8],\n}\n");
     assert_eq!(findings.len(), 1, "{findings:?}");
@@ -798,7 +863,7 @@ impl<const N: usize> PartialEq<[(&str, Unexpressed); N]> for Causes {
 /// Each finding's name and cause, sorted by name (stable: one name's causes stay in order).
 fn named_causes(b: &DeclsBuilder<'_>, findings: &[crate::finding::Finding]) -> Causes {
     let bytes = encoded(b);
-    let view = DeclsView::open(bytes.as_slice()).unwrap();
+    let view = must_ok(DeclsView::open(bytes.as_slice()), "open declaration record");
     let mut out: StdVec<(StdString, Unexpressed)> = findings.iter().map(|f| (f.name(&view).unwrap_or("").into(), f.cause)).collect();
     out.sort_by(|x, y| x.0.cmp(&y.0));
     Causes(out)
@@ -834,7 +899,7 @@ fn py_refcnt(b: &mut DeclsBuilder<'_>) -> Result<(), ModelError> {
 #[test]
 fn a_header_body_renders_as_its_thunk_in_the_unit() {
     let mut b = builder();
-    py_refcnt(&mut b).unwrap();
+    must_ok(py_refcnt(&mut b), "build Py_REFCNT model");
     // The library's block would carry `link`; the thunk's is the import's own, without it.
     let (rust, findings) = rendered_in(&b, r#"mod m; header "api.h"; link "python3";"#, Some(test_unit()));
     assert_has(
@@ -855,14 +920,17 @@ fn a_header_body_renders_as_its_thunk_in_the_unit() {
 fn a_header_function_without_a_body_or_with_dots_is_a_finding() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let (int, cch) = (t.int(&mut b).unwrap(), t.const_char(&mut b).unwrap());
-    let pcch = ptr(&mut b, cch).unwrap();
+    let (int, cch) = (must_ok(t.int(&mut b), "build int type"), must_ok(t.const_char(&mut b), "build const char type"));
+    let pcch = must_ok(ptr(&mut b, cch), "build pointer type");
     // `static int f(void);` with no definition in the headers: no code to compile.
-    let ty = func(&mut b, int, &[]).unwrap();
-    function_of(&mut b, "no_body", ty, &[], 10, Linkage::Internal, false).unwrap();
+    let ty = must_ok(func(&mut b, int, &[]), "build function type");
+    must_ok(function_of(&mut b, "no_body", ty, &[], 10, Linkage::Internal, false), "declare function no_body");
     // `static inline int log_it(const char *fmt, ...) { .. }`: a thunk cannot pass `...` on.
-    let ty = b.ty(CType::Function { result: int, params: &[pcch], variadic: true, prototyped: true, conv: Conv::C }).unwrap();
-    function_of(&mut b, "log_it", ty, &["fmt"], 20, Linkage::Inline, true).unwrap();
+    let ty = must_ok(
+        b.ty(CType::Function { result: int, params: &[pcch], variadic: true, prototyped: true, conv: Conv::C }),
+        "add type",
+    );
+    must_ok(function_of(&mut b, "log_it", ty, &["fmt"], 20, Linkage::Inline, true), "declare function log_it");
     let (rust, findings) = rendered_in(&b, r#"mod m; header "api.h";"#, Some(test_unit()));
     assert!(!rust.contains("extern"), "{rust}");
     assert_eq!(
@@ -898,13 +966,13 @@ fn py_array_ndim(b: &mut DeclsBuilder<'_>, forward_first: bool, linkage: Linkage
 fn a_forward_declaration_and_its_body_are_one_row() {
     let build = |forward_first: bool, linkage: Linkage, body_twice: bool| {
         let mut b = builder();
-        py_array_ndim(&mut b, forward_first, linkage, body_twice).unwrap();
+        must_ok(py_array_ndim(&mut b, forward_first, linkage, body_twice), "build PyArray_NDIM model");
         b
     };
     let (a, z) = (build(true, Linkage::Inline, false), build(false, Linkage::Inline, false));
     let bytes = encoded(&a);
     assert_eq!(bytes.as_slice(), encoded(&z).as_slice(), "the merge depends on the builder's order");
-    let view = DeclsView::open(bytes.as_slice()).unwrap();
+    let view = must_ok(DeclsView::open(bytes.as_slice()), "open declaration record");
     assert_eq!(view.fns.len(), 1);
     let row = view.fns[0];
     assert_eq!((row.body, row.linkage, row.at), (1, Linkage::Inline.byte(), 1594), "the definition is the row kept");
@@ -918,7 +986,10 @@ fn a_forward_declaration_and_its_body_are_one_row() {
     // Two bodies, or a declaration of another linkage: two declarations, refused by name.
     for (linkage, body_twice) in [(Linkage::Inline, true), (Linkage::External, false)] {
         let b = build(true, linkage, body_twice);
-        let e = with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()).unwrap_err();
+        let e = must_err(
+            with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()),
+            "reject conflicting function declarations",
+        );
         assert!(matches!(e, ModelError::Redeclared { .. }), "{linkage:?} {body_twice}: {e:?}");
     }
 }
@@ -927,22 +998,25 @@ fn a_forward_declaration_and_its_body_are_one_row() {
 fn tied_declarations_choose_names_by_spelling_and_require_matching_attributes() {
     let build = |params: [&str; 2], attrs: FnAttrs| {
         let mut b = builder();
-        let int = Types::new(false).int(&mut b).unwrap();
-        let ty = func(&mut b, int, &[int]).unwrap();
+        let int = must_ok(Types::new(false).int(&mut b), "build int type");
+        let ty = must_ok(func(&mut b, int, &[int]), "build function type");
         for param in params {
-            function_of(&mut b, "f", ty, &[param], 10, Linkage::External, false).unwrap();
+            must_ok(function_of(&mut b, "f", ty, &[param], 10, Linkage::External, false), "declare function f");
         }
         b.fns[1].attrs = attrs.0;
         b
     };
     let bytes = encoded(&build(["z", "a"], FnAttrs::NONE));
     assert_eq!(bytes.as_slice(), encoded(&build(["a", "z"], FnAttrs::NONE)).as_slice());
-    let view = DeclsView::open(bytes.as_slice()).unwrap();
+    let view = must_ok(DeclsView::open(bytes.as_slice()), "open declaration record");
     assert_eq!(view.fns.len(), 1);
     assert_eq!(view.name(view.param_names(&view.fns[0])[0]), "a");
     for params in [["z", "a"], ["a", "z"]] {
         let b = build(params, FnAttrs::MAY_THROW);
-        let e = with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()).unwrap_err();
+        let e = must_err(
+            with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()),
+            "reject mismatched function attributes",
+        );
         assert!(matches!(e, ModelError::Redeclared { .. }), "{e:?}");
     }
 }
@@ -950,15 +1024,15 @@ fn tied_declarations_choose_names_by_spelling_and_require_matching_attributes() 
 #[test]
 fn named_enums_conflict_even_when_their_first_constants_differ() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let name = b.name("level").unwrap();
-    let place = origin(&mut b, 0).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let name = must_ok(b.name("level"), "intern level");
+    let place = must_ok(origin(&mut b, 0), "build source origin");
     for spelling in ["LOW", "HIGH"] {
-        let e = b.declare_enum(Some(name), NsId::GLOBAL, place).unwrap();
-        let c = EnumConst { name: b.name(spelling).unwrap(), value: 0, at: 0, len: 0 };
-        b.define_enum(e, int, &[c], true, false).unwrap();
+        let e = must_ok(b.declare_enum(Some(name), NsId::GLOBAL, place), "declare enum");
+        let c = EnumConst { name: must_ok(b.name(spelling), "intern name"), value: 0, at: 0, len: 0 };
+        must_ok(b.define_enum(e, int, &[c], true, false), "define enum");
     }
-    let e = with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()).unwrap_err();
+    let e = must_err(with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()), "reject duplicate enums");
     assert!(matches!(e, ModelError::Duplicate { kind: DeclKind::Enum, .. }), "{e:?}");
 }
 
@@ -987,7 +1061,7 @@ fn numpy_api(b: &mut DeclsBuilder<'_>) -> Result<(), ModelError> {
 #[test]
 fn a_header_variable_is_the_units_and_its_slots_read_it() {
     let mut b = builder();
-    numpy_api(&mut b).unwrap();
+    must_ok(numpy_api(&mut b), "build NumPy API model");
     let (rust, findings) = rendered_in(&b, r#"mod m; header "api.h";"#, Some(test_unit()));
     // One instance per import: the unit's, reached by its address; no `static mut`.
     assert_has(
@@ -1038,16 +1112,19 @@ pub unsafe fn PyArray_Type() -> *mut PyTypeObject {
 fn a_variables_linkage_and_initializer_are_checked() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let int = t.int(&mut b).unwrap();
+    let int = must_ok(t.int(&mut b), "build int type");
     // `static int n;` with no initializer is a tentative definition C makes zero: the front end
     // says `Zero`; `Absent` on a header-local variable, or an `inline` variable, is refused.
-    let e = variable(&mut b, "n", int, Linkage::Internal, VarInit::Absent).unwrap_err();
+    let e = must_err(
+        variable(&mut b, "n", int, Linkage::Internal, VarInit::Absent),
+        "reject missing internal initializer",
+    );
     assert!(matches!(e, ModelError::BadLinkage { .. }), "{e:?}");
-    let e = variable(&mut b, "m", int, Linkage::Inline, VarInit::Zero).unwrap_err();
+    let e = must_err(variable(&mut b, "m", int, Linkage::Inline, VarInit::Zero), "reject inline variable");
     assert!(matches!(e, ModelError::BadLinkage { .. }), "{e:?}");
-    variable(&mut b, "counter", int, Linkage::Internal, VarInit::Int(7)).unwrap();
+    must_ok(variable(&mut b, "counter", int, Linkage::Internal, VarInit::Int(7)), "declare variable counter");
     let bytes = encoded(&b);
-    let view = DeclsView::open(bytes.as_slice()).unwrap();
+    let view = must_ok(DeclsView::open(bytes.as_slice()), "open declaration record");
     let row = view.vars[0];
     assert_eq!((row.linkage, row.init, row.init_bits), (Linkage::Internal.byte(), crate::model::init::INT, 7));
     let (rust, _) = rendered_in(&b, r#"mod m; header "api.h";"#, Some(test_unit()));
@@ -1058,13 +1135,16 @@ fn a_variables_linkage_and_initializer_are_checked() {
 fn an_address_macro_is_a_function_returning_the_pointer() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let object = py_object(&mut b, &mut t).unwrap();
+    let object = must_ok(py_object(&mut b, &mut t), "build PyObject model");
     // `PyAPI_DATA(PyObject) _Py_NoneStruct;` and `#define Py_None (&_Py_NoneStruct)` (cpython
     // object.h:1106).
-    let none = variable(&mut b, "_Py_NoneStruct", object, Linkage::External, VarInit::Absent).unwrap();
-    let n = b.name("Py_None").unwrap();
-    let o = origin(&mut b, 1106).unwrap();
-    b.constant(n, MacroValue::AddressOf { variable: none }, o).unwrap();
+    let none = must_ok(
+        variable(&mut b, "_Py_NoneStruct", object, Linkage::External, VarInit::Absent),
+        "declare variable _Py_NoneStruct",
+    );
+    let n = must_ok(b.name("Py_None"), "intern Py_None");
+    let o = must_ok(origin(&mut b, 1106), "build source origin");
+    must_ok(b.constant(n, MacroValue::AddressOf { variable: none }, o), "add macro constant");
     // Selecting the macro keeps the variable it names, and the type it reaches.
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h"; allow "Py_None";"#);
     assert_has(&rust, "    pub static mut _Py_NoneStruct: PyObject;\n");
@@ -1077,7 +1157,7 @@ fn an_address_macro_is_a_function_returning_the_pointer() {
 fn macro_causes_and_a_function_of_the_macros_name() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let o = origin(&mut b, 0).unwrap();
+    let o = must_ok(origin(&mut b, 0), "build source origin");
     let causes = [
         // `#define PyObject_HEAD PyObject ob_base;` (cpython object.h:60): a declaration.
         ("PyObject_HEAD", Unexpressed::MacroIsFragment),
@@ -1093,14 +1173,14 @@ fn macro_causes_and_a_function_of_the_macros_name() {
         ("Py_Is", Unexpressed::FunctionLikeMacro),
     ];
     for (name, cause) in causes {
-        let n = b.name(name).unwrap();
-        b.unexpressed(n, NsId::GLOBAL, DeclKind::Macro, cause, o).unwrap();
+        let n = must_ok(b.name(name), "intern name");
+        must_ok(b.unexpressed(n, NsId::GLOBAL, DeclKind::Macro, cause, o), "record unexpressed macro");
     }
     // `PyAPI_FUNC(int) Py_Is(PyObject *x, PyObject *y);` (object.h:234): the function wins.
-    let (void, int) = (t.void(&mut b).unwrap(), t.int(&mut b).unwrap());
-    let pvoid = ptr(&mut b, void).unwrap();
-    let ty = func(&mut b, int, &[pvoid, pvoid]).unwrap();
-    function(&mut b, "Py_Is", ty, &["x", "y"], 234).unwrap();
+    let (void, int) = (must_ok(t.void(&mut b), "build void type"), must_ok(t.int(&mut b), "build int type"));
+    let pvoid = must_ok(ptr(&mut b, void), "build pointer type");
+    let ty = must_ok(func(&mut b, int, &[pvoid, pvoid]), "build function type");
+    must_ok(function(&mut b, "Py_Is", ty, &["x", "y"], 234), "declare function Py_Is");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "    pub unsafe fn Py_Is(x: *mut ::core::ffi::c_void, y: *mut ::core::ffi::c_void) -> ::core::ffi::c_int;\n");
     assert_eq!(
@@ -1133,7 +1213,7 @@ fn macro_fn_model(b: &mut DeclsBuilder<'_>) -> Result<(), ModelError> {
 #[test]
 fn a_macro_fn_is_the_units_wrapper() {
     let mut b = builder();
-    macro_fn_model(&mut b).unwrap();
+    must_ok(macro_fn_model(&mut b), "build macro function model");
     let args = r#"mod m; header "api.h"; link "npymath"; macro_fn PyArray_ISCONTIGUOUS(m: *mut PyArrayObject) -> c_int;"#;
     let (rust, findings) = rendered_in(&b, args, Some(test_unit()));
     assert_has(
@@ -1149,27 +1229,33 @@ fn a_macro_fn_is_the_units_wrapper() {
 #[test]
 fn each_macro_fn_refusal_names_the_ask() {
     let mut b = builder();
-    macro_fn_model(&mut b).unwrap();
+    must_ok(macro_fn_model(&mut b), "build macro function model");
     let mut t = Types::new(false);
-    let (void, int) = (t.void(&mut b).unwrap(), t.int(&mut b).unwrap());
-    let pvoid = ptr(&mut b, void).unwrap();
-    let ty = func(&mut b, int, &[pvoid, pvoid]).unwrap();
-    function(&mut b, "Py_Is", ty, &["x", "y"], 234).unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let n = b.name("Py_Is").unwrap();
-    b.unexpressed(n, NsId::GLOBAL, DeclKind::Macro, Unexpressed::FunctionLikeMacro, o).unwrap();
-    let state = b.name("state").unwrap();
-    b.declare_enum(Some(state), NsId::GLOBAL, o).unwrap();
-    let odd = record(&mut b, "odd", body(8, 4, None, &[field(Some(n), int, 16)], &[])).unwrap();
-    let alias = b.name("OddAlias").unwrap();
-    b.typedef(alias, NsId::GLOBAL, odd, o).unwrap();
-    let array = b.ty(CType::Array { elem: int, len: Some(4), quals: Quals::NONE }).unwrap();
-    let alias = b.name("ArrayAlias").unwrap();
-    b.typedef(alias, NsId::GLOBAL, array, o).unwrap();
+    let (void, int) = (must_ok(t.void(&mut b), "build void type"), must_ok(t.int(&mut b), "build int type"));
+    let pvoid = must_ok(ptr(&mut b, void), "build pointer type");
+    let ty = must_ok(func(&mut b, int, &[pvoid, pvoid]), "build function type");
+    must_ok(function(&mut b, "Py_Is", ty, &["x", "y"], 234), "declare function Py_Is");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let n = must_ok(b.name("Py_Is"), "intern Py_Is");
+    must_ok(
+        b.unexpressed(n, NsId::GLOBAL, DeclKind::Macro, Unexpressed::FunctionLikeMacro, o),
+        "record unexpressed macro",
+    );
+    let state = must_ok(b.name("state"), "intern state");
+    must_ok(b.declare_enum(Some(state), NsId::GLOBAL, o), "declare enum");
+    let odd = must_ok(record(&mut b, "odd", body(8, 4, None, &[field(Some(n), int, 16)], &[])), "build record odd");
+    let alias = must_ok(b.name("OddAlias"), "intern OddAlias");
+    must_ok(b.typedef(alias, NsId::GLOBAL, odd, o), "add typedef");
+    let array = must_ok(b.ty(CType::Array { elem: int, len: Some(4), quals: Quals::NONE }), "add type");
+    let alias = must_ok(b.name("ArrayAlias"), "intern ArrayAlias");
+    must_ok(b.typedef(alias, NsId::GLOBAL, array, o), "add typedef");
     let unit = Some(test_unit());
-    let fault = |args: &'static str, unit: Option<UnitKey>| match render_error(&b, args, unit) {
-        RenderError::MacroFn { index: 0, fault } => fault,
-        other => panic!("{args}: {other:?}"),
+    let fault = |args: &'static str, unit: Option<UnitKey>| {
+        let error = render_error(&b, args, unit);
+        let RenderError::MacroFn { index: 0, fault } = error else {
+            panic!("{args}: {error:?}");
+        };
+        fault
     };
     let ok = r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: *mut PyArrayObject) -> c_int;"#;
     assert_eq!(fault(ok, None), MacroFnFault::NoUnit);
@@ -1196,37 +1282,40 @@ fn each_macro_fn_refusal_names_the_ask() {
     );
     // A value of the module holds the name already.
     let mut c = builder();
-    macro_fn_model(&mut c).unwrap();
-    let int = Types::new(false).int(&mut c).unwrap();
-    variable(&mut c, "PyArray_ISCONTIGUOUS", int, Linkage::External, VarInit::Absent).unwrap();
-    match render_error(&c, ok, unit) {
-        RenderError::MacroFn { index: 0, fault } => assert_eq!(fault, MacroFnFault::NameClash),
-        other => panic!("{other:?}"),
-    }
+    must_ok(macro_fn_model(&mut c), "build macro function model");
+    let int = must_ok(Types::new(false).int(&mut c), "build int type");
+    must_ok(
+        variable(&mut c, "PyArray_ISCONTIGUOUS", int, Linkage::External, VarInit::Absent),
+        "declare variable PyArray_ISCONTIGUOUS",
+    );
+    assert_eq!(render_error(&c, ok, unit), RenderError::MacroFn { index: 0, fault: MacroFnFault::NameClash });
 }
 
 #[test]
 fn a_macro_constant_of_a_typedef_or_an_enum_is_of_that_type() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let (long, uint) = (t.long(&mut b).unwrap(), t.uint(&mut b).unwrap());
-    let o = origin(&mut b, 0).unwrap();
+    let (long, uint) = (must_ok(t.long(&mut b), "build long type"), must_ok(t.uint(&mut b), "build unsigned int type"));
+    let o = must_ok(origin(&mut b, 0), "build source origin");
     // `typedef long Py_ssize_t;` and `#define PY_SSIZE_T_MAX ((Py_ssize_t)(((size_t)-1)>>1))`
     // (cpython pyport.h).
-    let n = b.name("Py_ssize_t").unwrap();
-    let td = b.typedef(n, NsId::GLOBAL, long, o).unwrap();
-    let ssize = b.ty(CType::Typedef { decl: td, quals: Quals::NONE }).unwrap();
-    let n = b.name("PY_SSIZE_T_MAX").unwrap();
-    b.constant(n, MacroValue::Int { bits: u64::MAX >> 1, ty: ssize }, o).unwrap();
+    let n = must_ok(b.name("Py_ssize_t"), "intern Py_ssize_t");
+    let td = must_ok(b.typedef(n, NsId::GLOBAL, long, o), "add typedef");
+    let ssize = must_ok(b.ty(CType::Typedef { decl: td, quals: Quals::NONE }), "add type");
+    let n = must_ok(b.name("PY_SSIZE_T_MAX"), "intern PY_SSIZE_T_MAX");
+    must_ok(b.constant(n, MacroValue::Int { bits: u64::MAX >> 1, ty: ssize }, o), "add macro constant");
     // `enum NPY_TYPES { .., NPY_DOUBLE = 12, .. }` and `#define NPY_DEFAULT_TYPE NPY_DOUBLE`
     // (numpy ndarraytypes.h).
-    let n = b.name("NPY_TYPES").unwrap();
-    let e = b.declare_enum(Some(n), NsId::GLOBAL, o).unwrap();
-    let double = b.name("NPY_DOUBLE").unwrap();
-    b.define_enum(e, uint, &[EnumConst { name: double, value: 12, at: 0, len: 0 }], true, false).unwrap();
-    let ety = b.ty(CType::Enum { decl: e, quals: Quals::NONE }).unwrap();
-    let n = b.name("NPY_DEFAULT_TYPE").unwrap();
-    b.constant(n, MacroValue::Int { bits: 12, ty: ety }, o).unwrap();
+    let n = must_ok(b.name("NPY_TYPES"), "intern NPY_TYPES");
+    let e = must_ok(b.declare_enum(Some(n), NsId::GLOBAL, o), "declare enum");
+    let double = must_ok(b.name("NPY_DOUBLE"), "intern NPY_DOUBLE");
+    must_ok(
+        b.define_enum(e, uint, &[EnumConst { name: double, value: 12, at: 0, len: 0 }], true, false),
+        "define enum",
+    );
+    let ety = must_ok(b.ty(CType::Enum { decl: e, quals: Quals::NONE }), "add type");
+    let n = must_ok(b.name("NPY_DEFAULT_TYPE"), "intern NPY_DEFAULT_TYPE");
+    must_ok(b.constant(n, MacroValue::Int { bits: 12, ty: ety }, o), "add macro constant");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub const PY_SSIZE_T_MAX: Py_ssize_t = 9223372036854775807;\n");
     assert_has(&rust, "pub const NPY_DEFAULT_TYPE: NPY_TYPES = NPY_TYPES(12);\n");
@@ -1304,7 +1393,7 @@ fn the_request_key_changes_with_what_changes_the_record() {
 
 #[test]
 fn the_render_key_holds_what_the_record_key_does_not() {
-    let reads = ReadsBuilder::new(heap()).seal().unwrap();
+    let reads = must_ok(ReadsBuilder::new(heap()).seal(), "seal read list");
     let r1 = request(r#"mod m; header "a.h";"#);
     let r2 = request(r#"mod n; header "a.h";"#);
     let r3 = request(r#"mod m; header "a.h"; allow "x";"#);
@@ -1319,7 +1408,7 @@ fn the_render_key_holds_what_the_record_key_does_not() {
 
 #[test]
 fn bodies_and_macro_fns_key_the_unit_and_the_rendering_never_the_record() {
-    let reads = ReadsBuilder::new(heap()).seal().unwrap();
+    let reads = must_ok(ReadsBuilder::new(heap()).seal(), "seal read list");
     let base = r#"mod m; header "a.h";"#;
     let asks = r#"mod m; header "a.h"; macro_fn PyArray_NDIM(arr: *const PyArrayObject) -> c_int;"#;
     let off = r#"mod m; header "a.h"; inline_bodies off;"#;
@@ -1355,12 +1444,12 @@ fn macro_fn_and_inline_bodies_parse_normalized() {
     assert!(r.inline_bodies);
     let names: StdVec<&str> = r.macro_fns.iter().map(|f| f.name).collect();
     assert_eq!(names, ["A", "B"]);
-    let a = r.params_of(&r.macro_fns[0]).unwrap();
+    let a = must_some(r.params_of(&r.macro_fns[0]), "resolve macro parameters");
     assert_eq!(a.len(), 2);
     assert_eq!((a[0].name, a[0].ty.name, a[0].ty.depth, a[0].ty.muts), ("p", "c_char", 2, 0b01));
     assert_eq!((a[1].name, a[1].ty.name, a[1].ty.depth), ("n", "npy_intp", 0));
     assert_eq!(r.macro_fns[0].result.map(|t| t.name), Some("c_long"));
-    let b = r.params_of(&r.macro_fns[1]).unwrap();
+    let b = must_some(r.params_of(&r.macro_fns[1]), "resolve macro parameters");
     assert_eq!((b.len(), b[0].name, r.macro_fns[1].result), (1, "x", None));
     assert!(!request(r#"mod m; header "a.h"; inline_bodies off;"#).inline_bodies);
     let e = parse_error(r#"mod m; header "a.h"; inline_bodies maybe;"#);
@@ -1380,22 +1469,22 @@ fn macro_fn_and_inline_bodies_parse_normalized() {
 // ------------------------------------------------------------------- the read list
 
 fn place(root: Root, path: &'static str) -> Place<'static> {
-    Place { root, path: RelPath::new(path).unwrap() }
+    Place { root, path: must_ok(RelPath::new(path), "validate relative path") }
 }
 
 #[test]
 fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
     let mut reads = ReadsBuilder::new(heap());
-    reads.push(place(Root::Shelf, "stddef.h"), Some(b"typedef unsigned long size_t;")).unwrap();
-    reads.push(place(Root::Package, "vendor/stddef.h"), None).unwrap();
-    reads.push(place(Root::Package, "a.h"), Some(b"int a;")).unwrap();
-    reads.push(place(Root::Package, "a.h"), Some(b"int a;")).unwrap();
-    let list = reads.seal().unwrap();
+    must_ok(reads.push(place(Root::Shelf, "stddef.h"), Some(b"typedef unsigned long size_t;")), "record header read");
+    must_ok(reads.push(place(Root::Package, "vendor/stddef.h"), None), "record header read");
+    must_ok(reads.push(place(Root::Package, "a.h"), Some(b"int a;")), "record header read");
+    must_ok(reads.push(place(Root::Package, "a.h"), Some(b"int a;")), "record header read");
+    let list = must_ok(reads.seal(), "seal read list");
     let got: StdVec<(Root, &str, bool)> = list.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
     assert_eq!(got, [(Root::Package, "a.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
     // Its record reads back equal, and says which read today's files change.
-    let bytes = with alloc = heap() { list.encode().unwrap() };
-    let view = ReadsView::open(bytes.as_slice()).unwrap();
+    let bytes = with alloc = heap() { must_ok(list.encode(), "encode read list") };
+    let view = must_ok(ReadsView::open(bytes.as_slice()), "open read list");
     assert_eq!(view.len(), 3);
     for (a, b) in view.iter().zip(list.iter()) {
         assert_eq!(a, b);
@@ -1414,10 +1503,10 @@ fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
     assert_eq!(view.first_change(appeared).map(|r| r.place.path.as_str()), Some("vendor/stddef.h"));
     // The digest of the list is the order-free set's.
     let mut again = ReadsBuilder::new(heap());
-    again.push(place(Root::Package, "a.h"), Some(b"int a;")).unwrap();
-    again.push(place(Root::Package, "vendor/stddef.h"), None).unwrap();
-    again.push(place(Root::Shelf, "stddef.h"), Some(b"typedef unsigned long size_t;")).unwrap();
-    assert_eq!(again.seal().unwrap().digest(), list.digest());
+    must_ok(again.push(place(Root::Package, "a.h"), Some(b"int a;")), "record header read");
+    must_ok(again.push(place(Root::Package, "vendor/stddef.h"), None), "record header read");
+    must_ok(again.push(place(Root::Shelf, "stddef.h"), Some(b"typedef unsigned long size_t;")), "record header read");
+    assert_eq!(must_ok(again.seal(), "seal read list").digest(), list.digest());
 }
 
 #[test]
@@ -1425,8 +1514,8 @@ fn a_file_that_changes_during_an_import_is_refused() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     let mut reads = ReadsBuilder::new(erased.handle());
-    reads.push(place(Root::Package, "a.h"), Some(b"int a;")).unwrap();
-    reads.push(place(Root::Package, "a.h"), None).unwrap();
+    must_ok(reads.push(place(Root::Package, "a.h"), Some(b"int a;")), "record header read");
+    must_ok(reads.push(place(Root::Package, "a.h"), None), "record header read");
     assert!(matches!(reads.seal(), Err(ReadsError::Changed { entry: 0 })));
     counting.assert_empty();
 }
@@ -1460,7 +1549,7 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
     let alloc = erased.handle();
     with alloc = alloc {
         let text = r#"mod rocksdb; header "rocksdb/c.h"; include "vendor"; link "rocksdb";"#;
-        let request = parse(&toks(text), offset(text.len())).unwrap();
+        let request = must_ok(parse(&toks(text), offset(text.len())), "parse import request");
         let run = |files: StdVec<(Root, &'static str, &'static [u8])>| {
             let front = ModelFrontEnd::new(&INCLUDES, rocksdb, alloc);
             let opts = ImportOpts {
@@ -1475,22 +1564,22 @@ fn an_import_reads_renders_and_keys_by_its_reads() {
             import(opts, &mut MapFiles { files, clock: 0 }, 1000)
         };
         let files = || StdVec::from([(Root::Package, "rocksdb/c.h", &b"/* rocksdb */"[..]), (Root::Shelf, "stddef.h", &b"/* stddef */"[..])]);
-        let done = run(files()).expect("the import runs");
+        let done = must_ok(run(files()), "the import runs");
         assert_has(done.rendered.rust.as_str(), "pub unsafe fn rocksdb_open(");
         assert!(done.rendered.findings.is_empty());
         // The read list: the root header, the miss in `vendor`, the shelf's header.
         let reads: StdVec<(Root, &str, bool)> = done.imported.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
         assert_eq!(reads, [(Root::Package, "rocksdb/c.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
         // The same files: the same key and record. Another header text, or the miss filled: another key.
-        let again = run(files()).unwrap();
+        let again = must_ok(run(files()), "run import");
         assert_eq!(again.imported.key, done.imported.key);
         assert_eq!(again.imported.record.as_slice(), done.imported.record.as_slice());
         let mut changed = files();
         changed[1].2 = &b"/* stddef, edited */"[..];
-        assert_ne!(run(changed).unwrap().imported.key, done.imported.key);
+        assert_ne!(must_ok(run(changed), "run import").imported.key, done.imported.key);
         let mut shadowed = files();
         shadowed.push((Root::Package, "vendor/stddef.h", &b"/* vendored */"[..]));
-        assert_ne!(run(shadowed).unwrap().imported.key, done.imported.key);
+        assert_ne!(must_ok(run(shadowed), "run import").imported.key, done.imported.key);
         // A root header no folder holds: the front end's typed error.
         let missing = run(StdVec::new());
         let error = missing.as_ref().err();
@@ -1521,22 +1610,31 @@ fn variant(which: usize, second: bool) -> crate::RecordBytes<'static> {
     let mut t = Types::new(false);
     match which {
         0 => {
-            let int = t.int(&mut b).unwrap();
-            let (x, y) = (b.name("x").unwrap(), b.name("y").unwrap());
+            let int = must_ok(t.int(&mut b), "build int type");
+            let (x, y) = (must_ok(b.name("x"), "intern x"), must_ok(b.name("y"), "intern y"));
             let y_at = if second { 64 } else { 32 };
-            record(&mut b, "point", body(12, 4, None, &[field(Some(x), int, 0), field(Some(y), int, y_at)], &[])).unwrap();
+            must_ok(
+                record(&mut b, "point", body(12, 4, None, &[field(Some(x), int, 0), field(Some(y), int, y_at)], &[])),
+                "build record point",
+            );
         }
         1 => {
-            let int = t.int(&mut b).unwrap();
-            let n = b.name("LEVEL").unwrap();
-            let o = origin(&mut b, 0).unwrap();
-            b.constant(n, MacroValue::Int { bits: if second { 2 } else { 1 }, ty: int }, o).unwrap();
+            let int = must_ok(t.int(&mut b), "build int type");
+            let n = must_ok(b.name("LEVEL"), "intern LEVEL");
+            let o = must_ok(origin(&mut b, 0), "build source origin");
+            must_ok(b.constant(n, MacroValue::Int { bits: if second { 2
+            } else {
+                1 }, ty: int }, o), "add macro constant");
         }
         _ => {
-            let ty = if second { t.long(&mut b).unwrap() } else { t.int(&mut b).unwrap() };
-            let n = b.name("t").unwrap();
-            let o = origin(&mut b, 0).unwrap();
-            b.typedef(n, NsId::GLOBAL, ty, o).unwrap();
+            let ty = if second {
+                must_ok(t.long(&mut b), "build long type")
+            } else {
+                must_ok(t.int(&mut b), "build int type")
+            };
+            let n = must_ok(b.name("t"), "intern t");
+            let o = must_ok(origin(&mut b, 0), "build source origin");
+            must_ok(b.typedef(n, NsId::GLOBAL, ty, o), "add typedef");
         }
     }
     encoded(&b)
@@ -1576,15 +1674,18 @@ blaze_sim::plants! {
 fn one_difference(tape: &Tape, plant: impl Planted<DifferPlant>) -> Result<(), Broken<DifferBroken>> {
     let which = tape.index(3, "which");
     let (a, b) = (variant(which, false), variant(which, true));
-    let (va, vb) = (DeclsView::open(a.as_slice()).unwrap(), DeclsView::open(b.as_slice()).unwrap());
+    let (va, vb) = (
+        must_ok(DeclsView::open(a.as_slice()), "open declaration record"),
+        must_ok(DeclsView::open(b.as_slice()), "open declaration record"),
+    );
     if first_difference(&va, &va, plant).is_some() {
         return Err(Broken::Oracle(DifferBroken::SelfDiffers { which }));
     }
     let found = first_difference(&va, &vb, plant);
-    let want = expected(which);
-    match found {
-        Some(d) if d.table == want.table && d.row == want.row && d.decl == want.decl && d.part == want.part && d.column == want.column => Ok(()),
-        other => Err(Broken::Oracle(DifferBroken::Missed { which, found: other.map(|d| (d.table, d.column)) })),
+    if found == Some(expected(which)) {
+        Ok(())
+    } else {
+        Err(Broken::Oracle(DifferBroken::Missed { which, found: found.map(|d| (d.table, d.column)) }))
     }
 }
 
@@ -1601,10 +1702,13 @@ fn every_differ_plant_is_caught() {
 #[test]
 fn a_record_and_its_rebuild_do_not_differ() {
     let (mut a, mut b) = (builder(), builder());
-    rocksdb(&mut a).unwrap();
-    rocksdb(&mut b).unwrap();
+    must_ok(rocksdb(&mut a), "build RocksDB model");
+    must_ok(rocksdb(&mut b), "build RocksDB model");
     let (ra, rb) = (encoded(&a), encoded(&b));
-    let (va, vb) = (DeclsView::open(ra.as_slice()).unwrap(), DeclsView::open(rb.as_slice()).unwrap());
+    let (va, vb) = (
+        must_ok(DeclsView::open(ra.as_slice()), "open declaration record"),
+        must_ok(DeclsView::open(rb.as_slice()), "open declaration record"),
+    );
     assert_eq!(first_difference(&va, &vb, NoPlant), None);
 }
 
@@ -1612,21 +1716,24 @@ fn a_record_and_its_rebuild_do_not_differ() {
 fn noreturn_preserves_indirect_result_abi_and_rejects_inexact_results() {
     let mut b = builder();
     let mut types = Types::new(false);
-    let int = types.int(&mut b).unwrap();
-    let void = types.void(&mut b).unwrap();
-    let words = b.ty(CType::Array { elem: int, len: Some(8), quals: Quals::NONE }).unwrap();
-    let data = b.name("data").unwrap();
-    let large = record(&mut b, "large", body(32, 4, None, &[field(Some(data), words, 0)], &[])).unwrap();
-    let empty = record(&mut b, "empty", body(0, 1, None, &[], &[])).unwrap();
-    let origin = origin(&mut b, 0).unwrap();
-    let code = b.name("code").unwrap();
+    let int = must_ok(types.int(&mut b), "build int type");
+    let void = must_ok(types.void(&mut b), "build void type");
+    let words = must_ok(b.ty(CType::Array { elem: int, len: Some(8), quals: Quals::NONE }), "add type");
+    let data = must_ok(b.name("data"), "intern data");
+    let large = must_ok(
+        record(&mut b, "large", body(32, 4, None, &[field(Some(data), words, 0)], &[])),
+        "build record large",
+    );
+    let empty = must_ok(record(&mut b, "empty", body(0, 1, None, &[], &[])), "build record empty");
+    let origin = must_ok(origin(&mut b, 0), "build source origin");
+    let code = must_ok(b.name("code"), "intern code");
     for (label, result) in [("stop", void), ("stop_large", large), ("stop_empty", empty)] {
-        let name = b.name(label).unwrap();
-        let ty = func(&mut b, result, &[int]).unwrap();
-        b.function(Function {
+        let name = must_ok(b.name(label), "intern name");
+        let ty = must_ok(func(&mut b, result, &[int]), "build function type");
+        must_ok(b.function(Function {
             name, ns: NsId::GLOBAL, symbol: name, ty, param_names: &[Some(code)],
             attrs: FnAttrs::NORETURN, owner: None, linkage: Linkage::External, body: false, origin,
-        }).unwrap();
+        }), "declare function");
     }
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "fn stop(code: ::core::ffi::c_int) -> !;");
@@ -1638,16 +1745,22 @@ fn noreturn_preserves_indirect_result_abi_and_rejects_inexact_results() {
 #[test]
 fn inexact_array_elements_prevent_outer_by_value_calls() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let x = b.name("x").unwrap();
-    let inner = record(&mut b, "inner", body(8, 4, None, &[field(Some(x), int, 16)], &[])).unwrap();
-    let pair = b.ty(CType::Array { elem: inner, len: Some(2), quals: Quals::NONE }).unwrap();
-    let outer = record(&mut b, "outer", body(16, 4, None, &[field(Some(x), pair, 0)], &[])).unwrap();
-    let by_value = func(&mut b, outer, &[]).unwrap();
-    function(&mut b, "get_value", by_value, &[], 0).unwrap();
-    let pointer = ptr(&mut b, outer).unwrap();
-    let by_ptr = func(&mut b, pointer, &[]).unwrap();
-    function(&mut b, "get_ptr", by_ptr, &[], 0).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let x = must_ok(b.name("x"), "intern x");
+    let inner = must_ok(
+        record(&mut b, "inner", body(8, 4, None, &[field(Some(x), int, 16)], &[])),
+        "build record inner",
+    );
+    let pair = must_ok(b.ty(CType::Array { elem: inner, len: Some(2), quals: Quals::NONE }), "add type");
+    let outer = must_ok(
+        record(&mut b, "outer", body(16, 4, None, &[field(Some(x), pair, 0)], &[])),
+        "build record outer",
+    );
+    let by_value = must_ok(func(&mut b, outer, &[]), "build function type");
+    must_ok(function(&mut b, "get_value", by_value, &[], 0), "declare function get_value");
+    let pointer = must_ok(ptr(&mut b, outer), "build pointer type");
+    let by_ptr = must_ok(func(&mut b, pointer, &[]), "build function type");
+    must_ok(function(&mut b, "get_ptr", by_ptr, &[], 0), "declare function get_ptr");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub x: [inner; 2]");
     assert_has(&rust, "fn get_ptr() -> *mut outer");
@@ -1658,18 +1771,18 @@ fn inexact_array_elements_prevent_outer_by_value_calls() {
 #[test]
 fn incomplete_enum_can_only_cross_calls_by_pointer() {
     let mut b = builder();
-    let name = b.name("state").unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let decl = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
-    let ty = b.ty(CType::Enum { decl, quals: Quals::NONE }).unwrap();
-    let alias_name = b.name("StateAlias").unwrap();
-    let alias = b.typedef(alias_name, NsId::GLOBAL, ty, o).unwrap();
-    let alias_ty = b.ty(CType::Typedef { decl: alias, quals: Quals::NONE }).unwrap();
-    let pointer = ptr(&mut b, alias_ty).unwrap();
-    let by_ptr = func(&mut b, pointer, &[]).unwrap();
-    function(&mut b, "state_ptr", by_ptr, &[], 0).unwrap();
-    let by_value = func(&mut b, ty, &[]).unwrap();
-    function(&mut b, "state_value", by_value, &[], 0).unwrap();
+    let name = must_ok(b.name("state"), "intern state");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let decl = must_ok(b.declare_enum(Some(name), NsId::GLOBAL, o), "declare enum");
+    let ty = must_ok(b.ty(CType::Enum { decl, quals: Quals::NONE }), "add type");
+    let alias_name = must_ok(b.name("StateAlias"), "intern StateAlias");
+    let alias = must_ok(b.typedef(alias_name, NsId::GLOBAL, ty, o), "add typedef");
+    let alias_ty = must_ok(b.ty(CType::Typedef { decl: alias, quals: Quals::NONE }), "add type");
+    let pointer = must_ok(ptr(&mut b, alias_ty), "build pointer type");
+    let by_ptr = must_ok(func(&mut b, pointer, &[]), "build function type");
+    must_ok(function(&mut b, "state_ptr", by_ptr, &[], 0), "declare function state_ptr");
+    let by_value = must_ok(func(&mut b, ty, &[]), "build function type");
+    must_ok(function(&mut b, "state_value", by_value, &[], 0), "declare function state_value");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub type StateAlias = state;");
     assert_has(&rust, "fn state_ptr() -> *mut StateAlias");
@@ -1680,18 +1793,18 @@ fn incomplete_enum_can_only_cross_calls_by_pointer() {
 #[test]
 fn enum_bitfield_uses_constructor_through_a_typedef() {
     let mut b = builder();
-    let uint = Types::new(false).uint(&mut b).unwrap();
-    let name = b.name("mode").unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let decl = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
-    b.define_enum(decl, uint, &[], true, false).unwrap();
-    let ty = b.ty(CType::Enum { decl, quals: Quals::NONE }).unwrap();
-    let alias = b.name("ModeAlias").unwrap();
-    let decl = b.typedef(alias, NsId::GLOBAL, ty, o).unwrap();
-    let ty = b.ty(CType::Typedef { decl, quals: Quals::NONE }).unwrap();
-    let mut bits = field(Some(b.name("bits").unwrap()), ty, 0);
+    let uint = must_ok(Types::new(false).uint(&mut b), "build unsigned int type");
+    let name = must_ok(b.name("mode"), "intern mode");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let decl = must_ok(b.declare_enum(Some(name), NsId::GLOBAL, o), "declare enum");
+    must_ok(b.define_enum(decl, uint, &[], true, false), "define enum");
+    let ty = must_ok(b.ty(CType::Enum { decl, quals: Quals::NONE }), "add type");
+    let alias = must_ok(b.name("ModeAlias"), "intern ModeAlias");
+    let decl = must_ok(b.typedef(alias, NsId::GLOBAL, ty, o), "add typedef");
+    let ty = must_ok(b.ty(CType::Typedef { decl, quals: Quals::NONE }), "add type");
+    let mut bits = field(Some(must_ok(b.name("bits"), "intern bits")), ty, 0);
     bits.bitfield = Some(Bitfield { width: 3, unit: 0 });
-    record(&mut b, "settings", body(4, 4, None, &[bits], &[(0, 4)])).unwrap();
+    must_ok(record(&mut b, "settings", body(4, 4, None, &[bits], &[(0, 4)])), "build record settings");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub fn bits(&self) -> ModeAlias {\n        mode(");
     assert!(findings.is_empty(), "{findings:?}");
@@ -1701,12 +1814,12 @@ fn enum_bitfield_uses_constructor_through_a_typedef() {
 fn packed_bitfield_at_byte_one_keeps_its_integer_unit() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let ch = t.char(&mut b).unwrap();
-    let uint = t.uint(&mut b).unwrap();
-    let prefix = field(Some(b.name("prefix").unwrap()), ch, 0);
-    let mut bits = field(Some(b.name("bits").unwrap()), uint, 8);
+    let ch = must_ok(t.char(&mut b), "build char type");
+    let uint = must_ok(t.uint(&mut b), "build unsigned int type");
+    let prefix = field(Some(must_ok(b.name("prefix"), "intern prefix")), ch, 0);
+    let mut bits = field(Some(must_ok(b.name("bits"), "intern bits")), uint, 8);
     bits.bitfield = Some(Bitfield { width: 32, unit: 0 });
-    record(&mut b, "packet", body(5, 1, Some(1), &[prefix, bits], &[(1, 4)])).unwrap();
+    must_ok(record(&mut b, "packet", body(5, 1, Some(1), &[prefix, bits], &[(1, 4)])), "build record packet");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub __bitfield_0: ::core::primitive::u32");
     assert_has(&rust, "((self.__bitfield_0 >> 0) & 0xffffffff)");
@@ -1731,8 +1844,8 @@ fn checked_views_reject_invalid_abi_and_scalar_rows() {
 
     for (kind, size, signed) in [(IntKind::UInt, 4, true), (IntKind::Char, 1, false), (IntKind::Int, 3, true)] {
         let mut b = builder();
-        let ty = b.ty(CType::Int { kind, size, align: size.min(2), signed, quals: Quals::NONE }).unwrap();
-        variable(&mut b, "bad", ty, Linkage::External, VarInit::Absent).unwrap();
+        let ty = must_ok(b.ty(CType::Int { kind, size, align: size.min(2), signed, quals: Quals::NONE }), "add type");
+        must_ok(variable(&mut b, "bad", ty, Linkage::External, VarInit::Absent), "declare variable bad");
         let bytes = encoded(&b);
         assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Types, .. })));
     }
@@ -1741,8 +1854,8 @@ fn checked_views_reject_invalid_abi_and_scalar_rows() {
 #[test]
 fn gnu_dollar_names_cannot_be_rust_identifiers() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    variable(&mut b, "name$ext", int, Linkage::External, VarInit::Absent).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    must_ok(variable(&mut b, "name$ext", int, Linkage::External, VarInit::Absent), "declare variable name$ext");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert!(!rust.contains("name$ext"));
     assert_eq!(named_causes(&b, &findings), [("name$ext", Unexpressed::ReservedName)]);
@@ -1751,17 +1864,17 @@ fn gnu_dollar_names_cannot_be_rust_identifiers() {
 #[test]
 fn forward_enum_cannot_carry_enumerators() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let name = b.name("state").unwrap();
-    let e = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
-    let c = EnumConst { name: b.name("READY").unwrap(), value: 0, at: 0, len: 0 };
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let name = must_ok(b.name("state"), "intern state");
+    let e = must_ok(b.declare_enum(Some(name), NsId::GLOBAL, o), "declare enum");
+    let c = EnumConst { name: must_ok(b.name("READY"), "intern READY"), value: 0, at: 0, len: 0 };
     assert!(matches!(b.define_enum(e, int, &[c], false, false), Err(ModelError::BadEnum { .. })));
-    let ptr = ptr(&mut b, int).unwrap();
+    let ptr = must_ok(ptr(&mut b, int), "build pointer type");
     assert!(matches!(b.define_enum(e, ptr, &[c], true, false), Err(ModelError::BadEnum { .. })));
     let too_large = EnumConst { value: u64::from(u32::MAX), ..c };
     assert!(matches!(b.define_enum(e, int, &[too_large], true, false), Err(ModelError::BadEnum { .. })));
-    b.define_enum(e, int, &[c], true, false).unwrap();
+    must_ok(b.define_enum(e, int, &[c], true, false), "define enum");
     b.enums[0].complete = 0;
     let bytes = encoded(&b);
     assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Enums, .. })));
@@ -1770,8 +1883,8 @@ fn forward_enum_cannot_carry_enumerators() {
 #[test]
 fn bitfield_width_must_fit_both_storage_and_declared_type() {
     let mut b = builder();
-    let ch = Types::new(false).char(&mut b).unwrap();
-    let name = b.name("value").unwrap();
+    let ch = must_ok(Types::new(false).char(&mut b), "build char type");
+    let name = must_ok(b.name("value"), "intern value");
     let bits = |width, offset_bits| Field {
         bitfield: Some(Bitfield { width, unit: 0 }),
         ..field(Some(name), ch, offset_bits)
@@ -1780,7 +1893,7 @@ fn bitfield_width_must_fit_both_storage_and_declared_type() {
         // The field at bit 31 would fit the record but straddles two units.
         assert!(matches!(record(&mut b, tag, body(8, 4, None, &[field], &[(0, 4), (4, 4)])), Err(ModelError::Bitfield { .. })));
     }
-    record(&mut b, "wide", body(4, 4, None, &[bits(9, 0)], &[(0, 4)])).unwrap();
+    must_ok(record(&mut b, "wide", body(4, 4, None, &[bits(9, 0)], &[(0, 4)])), "build record wide");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert!(!rust.contains("fn value("));
     assert_eq!(named_causes(&b, &findings), [("wide", Unexpressed::Bitfield)]);
@@ -1789,14 +1902,14 @@ fn bitfield_width_must_fit_both_storage_and_declared_type() {
 #[test]
 fn selecting_an_enum_reaches_its_underlying_typedef() {
     let mut b = builder();
-    let uint = Types::new(false).uint(&mut b).unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let alias = b.name("word").unwrap();
-    let decl = b.typedef(alias, NsId::GLOBAL, uint, o).unwrap();
-    let ty = b.ty(CType::Typedef { decl, quals: Quals::NONE }).unwrap();
-    let name = b.name("mode").unwrap();
-    let e = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
-    b.define_enum(e, ty, &[], true, false).unwrap();
+    let uint = must_ok(Types::new(false).uint(&mut b), "build unsigned int type");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let alias = must_ok(b.name("word"), "intern word");
+    let decl = must_ok(b.typedef(alias, NsId::GLOBAL, uint, o), "add typedef");
+    let ty = must_ok(b.ty(CType::Typedef { decl, quals: Quals::NONE }), "add type");
+    let name = must_ok(b.name("mode"), "intern mode");
+    let e = must_ok(b.declare_enum(Some(name), NsId::GLOBAL, o), "declare enum");
+    must_ok(b.define_enum(e, ty, &[], true, false), "define enum");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h"; allow "mode";"#);
     assert_has(&rust, "pub type word = ::core::ffi::c_uint;");
     assert_has(&rust, "pub struct mode(pub word);");
@@ -1806,20 +1919,20 @@ fn selecting_an_enum_reaches_its_underlying_typedef() {
 #[test]
 fn invalid_record_layouts_are_rejected_before_publication_and_on_read() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let flex = b.ty(CType::Array { elem: int, len: None, quals: Quals::NONE }).unwrap();
-    let count = field(Some(b.name("count").unwrap()), int, 0);
-    let data = field(Some(b.name("data").unwrap()), flex, 0);
-    let o = origin(&mut b, 0).unwrap();
-    let tag = b.name("buffer").unwrap();
-    let id = b.declare_record(RecordKind::Struct, Some(tag), NsId::GLOBAL, o).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let flex = must_ok(b.ty(CType::Array { elem: int, len: None, quals: Quals::NONE }), "add type");
+    let count = field(Some(must_ok(b.name("count"), "intern count")), int, 0);
+    let data = field(Some(must_ok(b.name("data"), "intern data")), flex, 0);
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let tag = must_ok(b.name("buffer"), "intern buffer");
+    let id = must_ok(b.declare_record(RecordKind::Struct, Some(tag), NsId::GLOBAL, o), "declare record");
     for (size, align, pack) in [(5, 4, None), (6, 3, None), (4, 4, Some(0)), (4, 4, Some(3))] {
         assert!(matches!(b.define_record(id, body(size, align, pack, &[], &[])), Err(ModelError::BadLayout { .. })));
     }
     assert!(matches!(b.define_record(id, body(4, 4, None, &[data, count], &[])), Err(ModelError::BadLayout { .. })));
-    let union = b.declare_record(RecordKind::Union, None, NsId::GLOBAL, o).unwrap();
+    let union = must_ok(b.declare_record(RecordKind::Union, None, NsId::GLOBAL, o), "declare record");
     assert!(matches!(b.define_record(union, body(4, 4, None, &[count, data], &[])), Err(ModelError::BadLayout { .. })));
-    b.define_record(id, body(4, 4, None, &[count, Field { offset_bits: 32, ..data }], &[])).unwrap();
+    must_ok(b.define_record(id, body(4, 4, None, &[count, Field { offset_bits: 32, ..data }], &[])), "define record");
     b.records[0].size = 5;
     let bytes = encoded(&b);
     assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Records, .. })));
@@ -1828,9 +1941,9 @@ fn invalid_record_layouts_are_rejected_before_publication_and_on_read() {
 #[test]
 fn empty_struct_cannot_cross_calls_by_value() {
     let mut b = builder();
-    let empty = record(&mut b, "empty", body(0, 1, None, &[], &[])).unwrap();
-    let f = func(&mut b, empty, &[]).unwrap();
-    function(&mut b, "get_empty", f, &[], 0).unwrap();
+    let empty = must_ok(record(&mut b, "empty", body(0, 1, None, &[], &[])), "build record empty");
+    let f = must_ok(func(&mut b, empty, &[]), "build function type");
+    must_ok(function(&mut b, "get_empty", f, &[], 0), "declare function get_empty");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert!(!rust.contains("fn get_empty("));
     assert_eq!(named_causes(&b, &findings), [("get_empty", Unexpressed::ByValueNotExact)]);
@@ -1839,9 +1952,9 @@ fn empty_struct_cannot_cross_calls_by_value() {
 #[test]
 fn array_stride_overflow_cannot_wrap_to_an_empty_object() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let array = b.ty(CType::Array { elem: int, len: Some(1u64 << 62), quals: Quals::NONE }).unwrap();
-    variable(&mut b, "overflow", array, Linkage::External, VarInit::Absent).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let array = must_ok(b.ty(CType::Array { elem: int, len: Some(1u64 << 62), quals: Quals::NONE }), "add type");
+    must_ok(variable(&mut b, "overflow", array, Linkage::External, VarInit::Absent), "declare variable overflow");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert!(!rust.contains("overflow"));
     assert_eq!(named_causes(&b, &findings), [("overflow", Unexpressed::LayoutNotReproduced)]);
@@ -1853,18 +1966,18 @@ fn array_limits_use_the_targets_pointer_width_and_call_rules() {
     abi.pointer_size = 4;
     abi.pointer_align = 4;
     let mut b = DeclsBuilder::new(DeclsOpts { abi, alloc: heap() });
-    let int = Types::new(false).int(&mut b).unwrap();
-    let huge = b.ty(CType::Array { elem: int, len: Some(1 << 29), quals: Quals::NONE }).unwrap();
-    variable(&mut b, "huge", huge, Linkage::External, VarInit::Absent).unwrap();
-    let flex = b.ty(CType::Array { elem: int, len: None, quals: Quals::NONE }).unwrap();
-    let f = func(&mut b, flex, &[]).unwrap();
-    function(&mut b, "invalid", f, &[], 0).unwrap();
-    let n = b.name("data").unwrap();
-    let count = b.name("count").unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let huge = must_ok(b.ty(CType::Array { elem: int, len: Some(1 << 29), quals: Quals::NONE }), "add type");
+    must_ok(variable(&mut b, "huge", huge, Linkage::External, VarInit::Absent), "declare variable huge");
+    let flex = must_ok(b.ty(CType::Array { elem: int, len: None, quals: Quals::NONE }), "add type");
+    let f = must_ok(func(&mut b, flex, &[]), "build function type");
+    must_ok(function(&mut b, "invalid", f, &[], 0), "declare function invalid");
+    let n = must_ok(b.name("data"), "intern data");
+    let count = must_ok(b.name("count"), "intern count");
     let fields = [field(Some(count), int, 0), field(Some(n), flex, 32)];
-    let buf = record(&mut b, "buf", body(4, 4, None, &fields, &[])).unwrap();
-    let f = func(&mut b, buf, &[]).unwrap();
-    function(&mut b, "get_buf", f, &[], 0).unwrap();
+    let buf = must_ok(record(&mut b, "buf", body(4, 4, None, &fields, &[])), "build record buf");
+    let f = must_ok(func(&mut b, buf, &[]), "build function type");
+    must_ok(function(&mut b, "get_buf", f, &[], 0), "declare function get_buf");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub data: [::core::ffi::c_int; 0]");
     assert_eq!(named_causes(&b, &findings), [
@@ -1877,13 +1990,13 @@ fn array_limits_use_the_targets_pointer_width_and_call_rules() {
 #[test]
 fn array_constness_follows_elements_but_stops_at_pointers() {
     let mut b = builder();
-    let ch = Types::new(false).const_char(&mut b).unwrap();
-    let row = b.ty(CType::Array { elem: ch, len: Some(4), quals: Quals::NONE }).unwrap();
-    let matrix = b.ty(CType::Array { elem: row, len: Some(2), quals: Quals::NONE }).unwrap();
-    variable(&mut b, "matrix", matrix, Linkage::External, VarInit::Absent).unwrap();
-    let row_ptr = ptr(&mut b, row).unwrap();
-    let rows = b.ty(CType::Array { elem: row_ptr, len: Some(2), quals: Quals::NONE }).unwrap();
-    variable(&mut b, "rows", rows, Linkage::External, VarInit::Absent).unwrap();
+    let ch = must_ok(Types::new(false).const_char(&mut b), "build const char type");
+    let row = must_ok(b.ty(CType::Array { elem: ch, len: Some(4), quals: Quals::NONE }), "add type");
+    let matrix = must_ok(b.ty(CType::Array { elem: row, len: Some(2), quals: Quals::NONE }), "add type");
+    must_ok(variable(&mut b, "matrix", matrix, Linkage::External, VarInit::Absent), "declare variable matrix");
+    let row_ptr = must_ok(ptr(&mut b, row), "build pointer type");
+    let rows = must_ok(b.ty(CType::Array { elem: row_ptr, len: Some(2), quals: Quals::NONE }), "add type");
+    must_ok(variable(&mut b, "rows", rows, Linkage::External, VarInit::Absent), "declare variable rows");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub unsafe static matrix: [[::core::ffi::c_char; 4]; 2];");
     assert_has(&rust, "pub static mut rows: [*const [::core::ffi::c_char; 4]; 2];");
@@ -1893,15 +2006,18 @@ fn array_constness_follows_elements_but_stops_at_pointers() {
 #[test]
 fn slot_can_read_a_nullable_callback_as_a_data_pointer() {
     let mut b = builder();
-    let void = Types::new(false).void(&mut b).unwrap();
-    let signature = func(&mut b, void, &[]).unwrap();
-    let callback = ptr(&mut b, signature).unwrap();
-    let entries = ptr(&mut b, callback).unwrap();
-    let table = variable(&mut b, "callbacks", entries, Linkage::External, VarInit::Absent).unwrap();
-    let ty = ptr(&mut b, void).unwrap();
-    let slot = b.name("address").unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    b.constant(slot, MacroValue::Slot { table, index: 0, ty, deref: false }, o).unwrap();
+    let void = must_ok(Types::new(false).void(&mut b), "build void type");
+    let signature = must_ok(func(&mut b, void, &[]), "build function type");
+    let callback = must_ok(ptr(&mut b, signature), "build pointer type");
+    let entries = must_ok(ptr(&mut b, callback), "build pointer type");
+    let table = must_ok(
+        variable(&mut b, "callbacks", entries, Linkage::External, VarInit::Absent),
+        "declare variable callbacks",
+    );
+    let ty = must_ok(ptr(&mut b, void), "build pointer type");
+    let slot = must_ok(b.name("address"), "intern address");
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    must_ok(b.constant(slot, MacroValue::Slot { table, index: 0, ty, deref: false }, o), "add macro constant");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub unsafe fn address() -> *mut ::core::ffi::c_void");
     assert_has(&rust, "unsafe { ::core::mem::transmute(table.add(0).read()) }\n}");
@@ -1911,15 +2027,18 @@ fn slot_can_read_a_nullable_callback_as_a_data_pointer() {
 #[test]
 fn malformed_macro_values_do_not_generate_invalid_reads_or_floats() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let ty = ptr(&mut b, int).unwrap();
-    let array = b.ty(CType::Array { elem: ty, len: Some(1), quals: Quals::NONE }).unwrap();
-    let table = variable(&mut b, "entries", array, Linkage::External, VarInit::Absent).unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let slot = b.name("past_end").unwrap();
-    b.constant(slot, MacroValue::Slot { table, index: 1, ty, deref: false }, o).unwrap();
-    let float = b.name("wrong_type").unwrap();
-    b.constant(float, MacroValue::Float { value: 1.0, ty: int }, o).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let ty = must_ok(ptr(&mut b, int), "build pointer type");
+    let array = must_ok(b.ty(CType::Array { elem: ty, len: Some(1), quals: Quals::NONE }), "add type");
+    let table = must_ok(
+        variable(&mut b, "entries", array, Linkage::External, VarInit::Absent),
+        "declare variable entries",
+    );
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let slot = must_ok(b.name("past_end"), "intern past_end");
+    must_ok(b.constant(slot, MacroValue::Slot { table, index: 1, ty, deref: false }, o), "add macro constant");
+    let float = must_ok(b.name("wrong_type"), "intern wrong_type");
+    must_ok(b.constant(float, MacroValue::Float { value: 1.0, ty: int }, o), "add macro constant");
     let (_, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_eq!(named_causes(&b, &findings), [
         ("past_end", Unexpressed::MacroNotConstant),
@@ -1931,19 +2050,22 @@ fn malformed_macro_values_do_not_generate_invalid_reads_or_floats() {
 fn a_slot_cast_can_be_the_only_reference_to_an_anonymous_record() {
     let mut b = builder();
     let mut t = Types::new(false);
-    let void = t.void(&mut b).unwrap();
-    let entry = ptr(&mut b, void).unwrap();
-    let entries = ptr(&mut b, entry).unwrap();
-    let table = variable(&mut b, "entries", entries, Linkage::External, VarInit::Absent).unwrap();
-    let o = origin(&mut b, 0).unwrap();
-    let anon = b.declare_record(RecordKind::Struct, None, NsId::GLOBAL, o).unwrap();
-    let int = t.int(&mut b).unwrap();
-    let x = b.name("x").unwrap();
-    b.define_record(anon, body(4, 4, None, &[field(Some(x), int, 0)], &[])).unwrap();
-    let row = b.ty(CType::Record { record: anon, quals: Quals::NONE }).unwrap();
-    let ty = ptr(&mut b, row).unwrap();
-    let slot = b.name("first").unwrap();
-    b.constant(slot, MacroValue::Slot { table, index: 0, ty, deref: false }, o).unwrap();
+    let void = must_ok(t.void(&mut b), "build void type");
+    let entry = must_ok(ptr(&mut b, void), "build pointer type");
+    let entries = must_ok(ptr(&mut b, entry), "build pointer type");
+    let table = must_ok(
+        variable(&mut b, "entries", entries, Linkage::External, VarInit::Absent),
+        "declare variable entries",
+    );
+    let o = must_ok(origin(&mut b, 0), "build source origin");
+    let anon = must_ok(b.declare_record(RecordKind::Struct, None, NsId::GLOBAL, o), "declare record");
+    let int = must_ok(t.int(&mut b), "build int type");
+    let x = must_ok(b.name("x"), "intern x");
+    must_ok(b.define_record(anon, body(4, 4, None, &[field(Some(x), int, 0)], &[])), "define record");
+    let row = must_ok(b.ty(CType::Record { record: anon, quals: Quals::NONE }), "add type");
+    let ty = must_ok(ptr(&mut b, row), "build pointer type");
+    let slot = must_ok(b.name("first"), "intern first");
+    must_ok(b.constant(slot, MacroValue::Slot { table, index: 0, ty, deref: false }, o), "add macro constant");
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
     assert_has(&rust, "pub struct __anon_0 {\n    pub x: ::core::ffi::c_int,");
     assert_has(&rust, "pub unsafe fn first() -> *mut __anon_0");
@@ -1953,9 +2075,9 @@ fn a_slot_cast_can_be_the_only_reference_to_an_anonymous_record() {
 #[test]
 fn checked_view_rejects_function_rows_without_a_matching_signature() {
     let mut b = builder();
-    let int = Types::new(false).int(&mut b).unwrap();
-    let ty = func(&mut b, int, &[int]).unwrap();
-    function(&mut b, "f", ty, &["x"], 0).unwrap();
+    let int = must_ok(Types::new(false).int(&mut b), "build int type");
+    let ty = must_ok(func(&mut b, int, &[int]), "build function type");
+    must_ok(function(&mut b, "f", ty, &["x"], 0), "declare function f");
     b.fns[0].params_len = 0;
     let bytes = encoded(&b);
     assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Fns, .. })));
@@ -1999,10 +2121,10 @@ fn import_rejects_foreign_scalar_before_record_publication() {
             b.ty(ty)?;
             Ok(())
         }, heap());
-        let mut machine = crate::Import::new(ImportOpts {
+        let mut machine = must_ok(crate::Import::new(ImportOpts {
             front, request: &req, target: TARGET, dialect: CDialect::C17,
             toolchain: ContentId([0; 32]), now: 0, alloc: heap(),
-        }).unwrap();
+        }), "start import");
         let result = machine.step(1, crate::ImportEvent::Present { text: b"" });
         assert!(matches!(result, Err(ImportError::Model(ModelError::TargetMismatch { ty: Some(TypeId(0)) }))));
         assert_eq!(machine.state(), crate::ImportState::Failed);
@@ -2015,7 +2137,7 @@ fn malformed_macro_parameters_are_refused_before_slicing_or_shifting() {
     assert_eq!(parse_error(r#"mod m; header "a.h"; define defined;"#).fault, GrammarFault::Name);
     let mut req = request(r#"mod m; header "a.h"; macro_fn PyArray_ISCONTIGUOUS(x: c_int);"#);
     let mut b = builder();
-    macro_fn_model(&mut b).unwrap();
+    must_ok(macro_fn_model(&mut b), "build macro function model");
     let bytes = encoded(&b);
     let import = ImportKey(ContentId([0; 32]));
     let valid = RenderKey::of(import, &req, None);
@@ -2070,28 +2192,31 @@ fn empty_searches_yield_and_reading_requires_an_effect() {
     assert!(matches!(Import::new(opts(None)), Err(ImportError::Front {
         fault: FrontFault::OutOfState { state: FrontState::Reading }, ..
     })));
-    let mut machine = Import::new(opts(Some(RelPath::new("a.h").unwrap()))).unwrap();
+    let mut machine = must_ok(
+        Import::new(opts(Some(must_ok(RelPath::new("a.h"), "validate relative path")))),
+        "start import",
+    );
     assert_eq!(machine.state(), ImportState::Waiting);
-    machine.step(1, ImportEvent::Tick).unwrap();
+    must_ok(machine.step(1, ImportEvent::Tick), "advance import");
     assert_eq!(machine.state(), ImportState::Waiting);
-    machine.step(2, ImportEvent::Tick).unwrap();
+    must_ok(machine.step(2, ImportEvent::Tick), "advance import");
     assert_eq!(machine.state(), ImportState::Done);
-    assert_eq!(machine.finish().unwrap().reads.iter().count(), 0);
+    assert_eq!(must_ok(machine.finish(), "finish import").reads.iter().count(), 0);
 }
 
 #[test]
 fn differential_includes_item_relative_field_spans() {
     let make = |at| {
         let mut b = builder();
-        let ty = Types::new(false).int(&mut b).unwrap();
-        let x = Field { at, len: 1, ..field(Some(b.name("x").unwrap()), ty, 0) };
-        record(&mut b, "point", body(4, 4, None, &[x], &[])).unwrap();
+        let ty = must_ok(Types::new(false).int(&mut b), "build int type");
+        let x = Field { at, len: 1, ..field(Some(must_ok(b.name("x"), "intern x")), ty, 0) };
+        must_ok(record(&mut b, "point", body(4, 4, None, &[x], &[])), "build record point");
         encoded(&b)
     };
     let (a, b) = (make(1), make(2));
-    let a = DeclsView::open(a.as_slice()).unwrap();
-    let b = DeclsView::open(b.as_slice()).unwrap();
-    let diff = first_difference(&a, &b, NoPlant).unwrap();
+    let a = must_ok(DeclsView::open(a.as_slice()), "open declaration record");
+    let b = must_ok(DeclsView::open(b.as_slice()), "open declaration record");
+    let diff = must_some(first_difference(&a, &b, NoPlant), "detect field location change");
     assert_eq!(diff.column, Column::Position);
     assert_eq!(diff.part, Some(Part { index: 0, name: Some("x") }));
 }
@@ -2102,13 +2227,22 @@ fn model_front_answers_must_match_the_pending_search() {
     let req = request(r#"mod m; header "api.h";"#);
     for (file, path) in [(FileNo(1), "api.h"), (FileNo(0), "other.h")] {
         let mut model = ModelFrontEnd::new(&[], rocksdb, heap());
-        model.step(0, FrontInput::Begin { request: &req, target: TARGET, dialect: CDialect::C11 }).unwrap();
+        must_ok(
+            model.step(0, FrontInput::Begin { request: &req, target: TARGET, dialect: CDialect::C11 }),
+            "advance model front end",
+        );
         let result = model.step(1, FrontInput::File { file, place: place(Root::Package, path), text: b"" });
-        assert_eq!(result.unwrap_err().fault, FrontFault::UnexpectedFile { file });
+        assert_eq!(must_err(result, "reject unexpected file").fault, FrontFault::UnexpectedFile { file });
         assert_eq!(model.state(), FrontState::Failed);
     }
     let mut model = ModelFrontEnd::new(&INCLUDES, rocksdb, heap());
-    model.step(0, FrontInput::Begin { request: &req, target: TARGET, dialect: CDialect::C11 }).unwrap();
-    model.step(1, FrontInput::File { file: FileNo(0), place: place(Root::Package, "api.h"), text: b"" }).unwrap();
-    assert_eq!(model.step(2, FrontInput::Missing).unwrap_err().file, Some(FileNo(0)));
+    must_ok(
+        model.step(0, FrontInput::Begin { request: &req, target: TARGET, dialect: CDialect::C11 }),
+        "advance model front end",
+    );
+    must_ok(
+        model.step(1, FrontInput::File { file: FileNo(0), place: place(Root::Package, "api.h"), text: b"" }),
+        "advance model front end",
+    );
+    assert_eq!(must_err(model.step(2, FrontInput::Missing), "reject missing header").file, Some(FileNo(0)));
 }

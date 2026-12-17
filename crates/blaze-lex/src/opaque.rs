@@ -151,7 +151,7 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Error, MAX_STRINGS, scan};
 
     #[test]
     fn expression_prefixes_follow_outer_token_recovery() {

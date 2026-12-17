@@ -15,13 +15,40 @@ use crate::{
     write_causal_parquet,
 };
 
+#[cfg(test)]
+#[track_caller]
+fn must_ok<#[blaze::linear] T, E: fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(value: Option<T>, context: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{context}: got None"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T: fmt::Debug, E>(result: Result<T, E>, context: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{context}: got Ok({value:?})"),
+    }
+}
+
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
 fn assert_cone(graph: &CausalGraph<Alloc<'_>>, task_idx: u32, expected: &[u32]) {
     let alloc = heap();
-    let cone = with alloc = alloc { graph.impact_cone(task_idx).unwrap() };
+    let cone = with alloc = alloc { must_ok(graph.impact_cone(task_idx), "compute impact cone") };
     let cone = LinearGuard::new(cone, |v| v.drop_with(alloc));
     assert_eq!(cone.as_slice(), expected);
 }
@@ -63,7 +90,7 @@ fn query_buffers_release_every_partial_allocation() {
     child.definer_label = "root";
     child.cell_kind = "unit_graph";
     let graph = attribute_causal_forest(&[root, child], heap());
-    let events = blaze_own::testing::every_failure(&heap(), |provider| {
+    let events = must_ok(blaze_own::testing::every_failure(&heap(), |provider| {
         let arena = blaze_own::Erased::new(provider);
         with alloc = arena.handle() {
             let roots = graph.top_roots(1)?;
@@ -74,7 +101,7 @@ fn query_buffers_release_every_partial_allocation() {
             cone.free();
         }
         Ok::<_, blaze_own::AllocFailure>(())
-    }).unwrap();
+    }), "exercise every query allocation failure");
     assert!(events > 0);
 }
 
@@ -110,9 +137,9 @@ fn linear_chain_attribution_path_and_impact_cone() {
     let graph = attribute_causal_forest(&[t0, t1, t2], alloc);
     assert_eq!(graph.len(), 3);
 
-    let r0 = graph.row(0).unwrap();
-    let r1 = graph.row(1).unwrap();
-    let r2 = graph.row(2).unwrap();
+    let r0 = must_some(graph.row(0), "causal row");
+    let r1 = must_some(graph.row(1), "causal row");
+    let r2 = must_some(graph.row(2), "causal row");
 
     assert_eq!((r0.root_idx, r0.depth, r0.fanout_direct, r0.fanout_total, r0.wasted_descendants, r0.subtree_dur_ns), (0, 0, 1, 2, 1, 750));
     assert_eq!((r1.root_idx, r1.depth, r1.fanout_direct, r1.fanout_total, r1.wasted_descendants, r1.subtree_dur_ns), (0, 1, 1, 1, 1, 650));
@@ -174,17 +201,23 @@ fn forest_top_roots_tie_breaking_and_stage_cutoffs() {
 
     let graph = attribute_causal_forest(&[r0, c1, r2, c3, c4, r5, c6, r7], alloc);
 
-    let top_all = with alloc = alloc { LinearGuard::new(graph.top_roots(10).unwrap(), |v| v.drop_with(alloc)) };
+    let top_all = with alloc = alloc {
+        LinearGuard::new(must_ok(graph.top_roots(10), "rank roots"), |v| v.drop_with(alloc))
+    };
     assert_eq!(top_all.len(), 4);
     assert_eq!(top_all[0].root_idx, 7);
     assert_eq!(top_all[1].root_idx, 2);
     assert_eq!(top_all[2].root_idx, 0);
     assert_eq!(top_all[3].root_idx, 5);
 
-    let top2 = with alloc = alloc { LinearGuard::new(graph.top_roots(2).unwrap(), |v| v.drop_with(alloc)) };
+    let top2 = with alloc = alloc {
+        LinearGuard::new(must_ok(graph.top_roots(2), "rank roots"), |v| v.drop_with(alloc))
+    };
     assert_eq!(top2.len(), 2);
     assert_eq!((top2[0].root_idx, top2[1].root_idx), (7, 2));
-    let empty = with alloc = alloc { LinearGuard::new(graph.top_roots(0).unwrap(), |v| v.drop_with(alloc)) };
+    let empty = with alloc = alloc {
+        LinearGuard::new(must_ok(graph.top_roots(0), "rank roots"), |v| v.drop_with(alloc))
+    };
     assert!(empty.is_empty());
 
     let cutoffs = graph.stage_cutoffs();
@@ -233,7 +266,7 @@ fn cycle_and_invalid_parent_resilience() {
 
     // Self-loop, out-of-range, and negative parents are normalized to clean roots.
     for idx in 0..3u32 {
-        let row = graph.row(idx).unwrap();
+        let row = must_some(graph.row(idx), "causal row");
         assert_eq!(row.parent_idx, -1);
         assert_eq!(row.root_idx, idx);
         assert_eq!(row.depth, 0);
@@ -241,8 +274,8 @@ fn cycle_and_invalid_parent_resilience() {
 
     // Every node in the forest must reach a real root cleanly in `depth + 1` hops without cycling.
     for idx in 0..9u32 {
-        let row = graph.row(idx).unwrap();
-        let root_row = graph.row(row.root_idx).unwrap();
+        let row = must_some(graph.row(idx), "causal row");
+        let root_row = must_some(graph.row(row.root_idx), "causal row");
         assert_eq!(root_row.parent_idx, -1);
         assert_eq!(row.root_label.as_str(), root_row.label.as_str());
 
@@ -253,12 +286,12 @@ fn cycle_and_invalid_parent_resilience() {
     }
 
     // The first dense walk cuts only the closing edge of each cycle.
-    assert_eq!(graph.row(4).unwrap().parent_idx, -1);
+    assert_eq!(must_some(graph.row(4), "causal row").parent_idx, -1);
     assert_cone(&graph, 4, &[3]);
-    let tail_root = graph.row(5).unwrap().root_idx;
+    let tail_root = must_some(graph.row(5), "causal row").root_idx;
     assert_eq!(tail_root, 8);
     assert_cone(&graph, tail_root, &[7, 6, 5]);
-    let tail_root_row = graph.row(tail_root).unwrap();
+    let tail_root_row = must_some(graph.row(tail_root), "causal row");
     assert_eq!(tail_root_row.fanout_total, 3);
     assert_eq!(tail_root_row.subtree_dur_ns, 400);
 }
@@ -307,15 +340,17 @@ fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
     assert!(imported.shortest_path_to(7).is_empty());
     assert_cone(&imported, 0, &[]);
     assert_cone(&imported, 5, &[]);
-    let roots = with alloc = alloc { LinearGuard::new(imported.top_roots(8).unwrap(), |v| v.drop_with(alloc)) };
+    let roots = with alloc = alloc {
+        LinearGuard::new(must_ok(imported.top_roots(8), "rank roots"), |v| v.drop_with(alloc))
+    };
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].root_idx, 5);
     let meta = CausalMeta::new(0, 0, 8, true);
-    let tab = render_summary_tab(&imported, &meta, alloc).unwrap();
-    let summary = blaze_tab::read(tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
-    let report = summary.as_map().unwrap();
-    assert_eq!(report.get("error").unwrap().as_str(), Some("invalid causal forest"));
-    assert_eq!(report.get("certified").unwrap().as_bool(), Some(false));
+    let tab = must_ok(render_summary_tab(&imported, &meta, alloc), "render summary tab");
+    let summary = must_ok(blaze_tab::read(tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc), "parse tab");
+    let report = must_some(summary.as_map(), "expected map");
+    assert_eq!(must_some(report.get("error"), "error field").as_str(), Some("invalid causal forest"));
+    assert_eq!(must_some(report.get("certified"), "certified field").as_bool(), Some(false));
     assert!(report.get("roots").is_none());
 }
 
@@ -334,7 +369,7 @@ fn cone_orders_forward_edges_by_depth_then_index_despite_repeated_task_ids() {
     assert!(!graph.is_valid());
     assert_cone(&graph, 5, &[1, 4, 0, 2, 3]);
     assert_cone(&graph, 4, &[0, 3]);
-    let root = graph.row(5).unwrap();
+    let root = must_some(graph.row(5), "causal row");
     assert_eq!((root.subtree_dur_ns, root.wasted_descendants), (u64::MAX, 2));
     let stage = graph.stage_cutoffs()[StageKind::Bodies.index()];
     assert_eq!((stage.total_dur_ns, stage.wasted_dur_ns), (u64::MAX, u64::MAX));
@@ -343,7 +378,7 @@ fn cone_orders_forward_edges_by_depth_then_index_despite_repeated_task_ids() {
 // Every generated label fits inline, including the longest decimal index.
 fn label(args: fmt::Arguments<'_>) -> FixedString<32> {
     let mut text = FixedString::new();
-    fmt::write(&mut text, args).expect("test label fits in 32 bytes");
+    must_ok(fmt::write(&mut text, args), "test label fits in 32 bytes");
     text
 }
 
@@ -435,13 +470,13 @@ fn check_overbroad_cells() using alloc: Alloc<'_> {
     }
 
     let graph = attribute_causal_forest(inputs.as_slice(), alloc);
-    let rg_row = graph.row(0).unwrap();
+    let rg_row = must_some(graph.row(0), "causal row");
     assert_eq!(rg_row.fanout_direct, 235);
     assert_eq!(rg_row.fanout_total, 235);
     assert_eq!(rg_row.wasted_descendants, 235);
     assert_eq!(rg_row.subtree_dur_ns, 240_000_000);
 
-    let cells = LinearGuard::new(graph.overbroad_cells(10).unwrap(), |v| v.drop_with(alloc));
+    let cells = LinearGuard::new(must_ok(graph.overbroad_cells(10), "query overbroad cells"), |v| v.drop_with(alloc));
     assert_eq!(cells.len(), 2);
     assert_eq!(cells[0].definer_label.as_str(), "Script(rg)");
     assert_eq!(cells[0].cell_kind.as_str(), "script_out");
@@ -475,34 +510,35 @@ fn blaze_tab_formatters_emit_compact_parseable_tables() {
     let graph = attribute_causal_forest(&[t0, t1], alloc);
     let meta = CausalMeta::new(42, 4_500, 2, true);
 
-    let top_tab = render_top_roots_tab(&graph, 5, alloc).unwrap();
+    let top_tab = must_ok(render_top_roots_tab(&graph, 5, alloc), "render top roots tab");
     assert!(top_tab.as_str().contains("[[root_idx label crate stage cause"));
-    let top_val = blaze_tab::read(top_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
-    assert_eq!(top_val.as_list().unwrap().len(), 1);
+    let top_val = must_ok(blaze_tab::read(top_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc), "parse tab");
+    assert_eq!(must_some(top_val.as_list(), "expected list").len(), 1);
 
-    let wasted_tab = render_wasted_tab(&graph, 5, alloc).unwrap();
+    let wasted_tab = must_ok(render_wasted_tab(&graph, 5, alloc), "render wasted tab");
     assert!(wasted_tab.as_str().contains("overbroad_cells"));
-    let wasted_val = blaze_tab::read(wasted_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
-    let wasted_map = wasted_val.as_map().unwrap();
-    assert_eq!(wasted_map.get("overbroad_cells").unwrap().as_list().unwrap().len(), 1);
+    let wasted_val = must_ok(blaze_tab::read(wasted_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc), "parse tab");
+    let wasted_map = must_some(wasted_val.as_map(), "expected map");
+    let overbroad = must_some(wasted_map.get("overbroad_cells"), "overbroad_cells field");
+    assert_eq!(must_some(overbroad.as_list(), "overbroad_cells list").len(), 1);
 
-    let path_tab = render_path_tab(&graph, 1, alloc).unwrap();
+    let path_tab = must_ok(render_path_tab(&graph, 1, alloc), "render path tab");
     assert!(path_tab.as_str().contains("0x[0102030405060708]"));
-    let path_val = blaze_tab::read(path_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
-    assert_eq!(path_val.as_list().unwrap().len(), 2);
+    let path_val = must_ok(blaze_tab::read(path_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc), "parse tab");
+    assert_eq!(must_some(path_val.as_list(), "expected list").len(), 2);
 
-    let summary_tab = render_summary_tab(&graph, &meta, alloc).unwrap();
-    let summary_val = blaze_tab::read(summary_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
-    let smap = summary_val.as_map().unwrap();
-    assert_eq!(smap.get("schema").unwrap().as_str(), Some(CAUSAL_SCHEMA));
-    assert_eq!(smap.get("request_gen").unwrap().as_u64(), Some(42));
-    assert_eq!(smap.get("certified").unwrap().as_bool(), Some(true));
-    assert_eq!(smap.get("identical_tasks").unwrap().as_u64(), Some(1));
+    let summary_tab = must_ok(render_summary_tab(&graph, &meta, alloc), "render summary tab");
+    let summary_val = must_ok(blaze_tab::read(summary_tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc), "parse tab");
+    let smap = must_some(summary_val.as_map(), "expected map");
+    assert_eq!(must_some(smap.get("schema"), "schema field").as_str(), Some(CAUSAL_SCHEMA));
+    assert_eq!(must_some(smap.get("request_gen"), "request_gen field").as_u64(), Some(42));
+    assert_eq!(must_some(smap.get("certified"), "certified field").as_bool(), Some(true));
+    assert_eq!(must_some(smap.get("identical_tasks"), "identical_tasks field").as_u64(), Some(1));
 
     // Empty graph renders valid blaze-tab too.
     let empty_graph = attribute_causal_forest(&[], alloc);
     let empty_meta = CausalMeta::new(0, 0, 0, true);
-    let empty_summary = render_summary_tab(&empty_graph, &empty_meta, alloc).unwrap();
+    let empty_summary = must_ok(render_summary_tab(&empty_graph, &empty_meta, alloc), "render summary tab");
     assert!(blaze_tab::read(empty_summary.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).is_ok());
 }
 
@@ -513,12 +549,13 @@ fn tab_preserves_control_characters_and_literal_looking_text() {
     let mut input = task(1, label, "true", StageKind::Bodies, CauseKind::Owed, -1);
     input.dur_ns = u64::MAX;
     let graph = attribute_causal_forest(&[input], alloc);
-    let tab = render_path_tab(&graph, 0, alloc).unwrap();
-    let value = blaze_tab::read(tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
-    let hop = value.as_list().unwrap()[0].as_map().unwrap();
-    assert_eq!(hop.get("label").unwrap().as_str(), Some(label));
-    assert_eq!(hop.get("crate").unwrap().as_str(), Some("true"));
-    assert_eq!(hop.get("dur_ns").unwrap().as_u64(), Some(u64::MAX));
+    let tab = must_ok(render_path_tab(&graph, 0, alloc), "render path tab");
+    let value = must_ok(blaze_tab::read(tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc), "parse tab");
+    let first = must_some(value.as_list().and_then(|list| list.first()), "first path entry");
+    let hop = must_some(first.as_map(), "path hop map");
+    assert_eq!(must_some(hop.get("label"), "label field").as_str(), Some(label));
+    assert_eq!(must_some(hop.get("crate"), "crate field").as_str(), Some("true"));
+    assert_eq!(must_some(hop.get("dur_ns"), "dur_ns field").as_u64(), Some(u64::MAX));
 }
 
 #[test]
@@ -561,11 +598,11 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
     let graph = attribute_causal_forest(inputs.as_slice(), alloc);
     let meta = CausalMeta::new(99, 123_456_789, graph.len().narrow_or_stop::<u32>(), false);
 
-    let bytes_a = write_causal_parquet(&graph, &meta, alloc).unwrap();
-    let bytes_b = write_causal_parquet(&graph, &meta, alloc).unwrap();
+    let bytes_a = must_ok(write_causal_parquet(&graph, &meta, alloc), "write causal parquet");
+    let bytes_b = must_ok(write_causal_parquet(&graph, &meta, alloc), "write causal parquet");
     assert_eq!(bytes_a.as_slice(), bytes_b.as_slice(), "Parquet output must be deterministic");
 
-    let (read_meta, read_graph) = read_causal_parquet(bytes_a.as_slice(), alloc).unwrap();
+    let (read_meta, read_graph) = must_ok(read_causal_parquet(bytes_a.as_slice(), alloc), "read causal parquet");
     assert_eq!(read_meta, meta);
     assert_eq!(read_graph, graph);
 
@@ -574,16 +611,16 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
         page_rows: 1,
         ..blaze_parquet::Options::DEFAULT
     };
-    let grouped = crate::write_causal_parquet_with_options(&graph, &meta, options).unwrap();
+    let grouped = must_ok(crate::write_causal_parquet_with_options(&graph, &meta, options), "write causal parquet");
     let grouped = LinearGuard::new(grouped, |v| v.drop_with(alloc));
-    let (group_meta, group_graph) = read_causal_parquet(grouped.as_slice(), alloc).unwrap();
+    let (group_meta, group_graph) = must_ok(read_causal_parquet(grouped.as_slice(), alloc), "read causal parquet");
     assert_eq!(group_meta, meta);
     assert_eq!(group_graph, graph);
 
     assert!(read_causal_parquet(&bytes_a.as_slice()[..bytes_a.len() - 1], alloc).is_err());
     let mut missing = bytes_a.clone();
     let key = b"blaze.table";
-    let at = missing.as_slice().windows(key.len()).rposition(|s| s == key).unwrap();
+    let at = must_some(missing.as_slice().windows(key.len()).rposition(|s| s == key), "metadata key");
     missing[at] = b'x';
     assert!(matches!(
         read_causal_parquet(missing.as_slice(), alloc),
@@ -595,7 +632,7 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
         Err(CausalParquetError::InvalidMeta { key: "blaze.causal.total_tasks" })
     ));
     // Encode malformed fixtures directly to exercise the independent reader checks.
-    let bytes = encode_causal_parquet(&graph, &inconsistent, defaults).unwrap();
+    let bytes = must_ok(encode_causal_parquet(&graph, &inconsistent, defaults), "encode causal parquet");
     assert!(matches!(
         read_causal_parquet(bytes.as_slice(), alloc),
         Err(CausalParquetError::InvalidMeta { key: "blaze.causal.total_tasks" })
@@ -617,7 +654,7 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
             write_causal_parquet(&imported, &meta, alloc),
             Err(CausalParquetError::Parquet(blaze_parquet::ParquetError::Corrupt { .. }))
         ), "{column}");
-        let bytes = encode_causal_parquet(&imported, &meta, defaults).unwrap();
+        let bytes = must_ok(encode_causal_parquet(&imported, &meta, defaults), "encode causal parquet");
         assert!(matches!(
             read_causal_parquet(bytes.as_slice(), alloc),
             Err(CausalParquetError::Parquet(blaze_parquet::ParquetError::Corrupt { .. }))
@@ -628,8 +665,9 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
     let empty_graph = attribute_causal_forest(&[], alloc);
     // Exercise both full-width decimal metadata buffers.
     let empty_meta = CausalMeta::new(u64::MAX, u64::MAX, 0, true);
-    let empty_bytes = write_causal_parquet(&empty_graph, &empty_meta, alloc).unwrap();
-    let (read_empty_meta, read_empty_graph) = read_causal_parquet(empty_bytes.as_slice(), alloc).unwrap();
+    let empty_bytes = must_ok(write_causal_parquet(&empty_graph, &empty_meta, alloc), "write causal parquet");
+    let (read_empty_meta, read_empty_graph) =
+        must_ok(read_causal_parquet(empty_bytes.as_slice(), alloc), "read causal parquet");
     assert_eq!(read_empty_meta, empty_meta);
     assert_eq!(read_empty_graph, empty_graph);
 
@@ -647,9 +685,9 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
         write_causal_parquet(&empty_graph, &bad_meta, alloc),
         Err(CausalParquetError::UnsupportedSchema)
     ));
-    let bytes = encode_causal_parquet(&empty_graph, &bad_meta, defaults).unwrap();
+    let bytes = must_ok(encode_causal_parquet(&empty_graph, &bad_meta, defaults), "encode causal parquet");
     assert_eq!(
-        read_causal_parquet(bytes.as_slice(), alloc).unwrap_err(),
+        must_err(read_causal_parquet(bytes.as_slice(), alloc), "reject unsupported schema"),
         CausalParquetError::UnsupportedSchema
     );
 }
@@ -739,8 +777,8 @@ fn check_causal_forest(
         } else {
             tape.index(i, "parent").narrow_or_stop::<i32>()
         };
-        let stage = *tape.pick(&StageKind::ALL, "stage").unwrap();
-        let cause = *tape.pick(&CauseKind::ALL, "cause").unwrap();
+        let stage = *must_some(tape.pick(&StageKind::ALL, "stage"), "nonempty stage choices");
+        let cause = *must_some(tape.pick(&CauseKind::ALL, "cause"), "nonempty cause choices");
         let dur_ns = tape.range(0..10_000, "dur_ns");
         let identical = tape.coin("identical");
         let failed = tape.one_in(12, "failed");
@@ -880,7 +918,8 @@ fn check_causal_forest(
             }));
         }
         if row.parent_idx < 0 {
-            let cone = LinearGuard::new(graph.impact_cone(row.task_idx).unwrap(), |v| v.drop_with(alloc));
+            let cone = must_ok(graph.impact_cone(row.task_idx), "compute impact cone");
+            let cone = LinearGuard::new(cone, |v| v.drop_with(alloc));
             if cone.len() != want_fanout_total.widen_to::<usize>() {
                 return Err(Broken::Oracle(CausalBroken::ImpactConeMismatch {
                     task_idx: row.task_idx,
@@ -892,7 +931,7 @@ fn check_causal_forest(
     }
 
     // 3. Verify `top_roots` deterministic ordering.
-    let top = LinearGuard::new(graph.top_roots_planted(n, plant).unwrap(), |v| v.drop_with(alloc));
+    let top = LinearGuard::new(must_ok(graph.top_roots_planted(n, plant), "rank roots"), |v| v.drop_with(alloc));
     for at in 1..top.len() {
         let prev = &top[at - 1];
         let curr = &top[at];

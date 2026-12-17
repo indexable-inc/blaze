@@ -6503,8 +6503,16 @@ fn cpu_primal_numeric_edges() -> Result<(), DiffError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::prelude::*;
+    use super::{
+        DiffArena, DiffError, DiffSeeds, EvalVal, TypeEnv, emit_msl_diff_helper,
+        emit_msl_symbolic_grad, emit_msl_symbolic_jvp, emit_wgsl_symbolic_grad,
+        eval_symbolic_grad_fn,
+    };
+    use crate::emit::{IrBinOp, IrExpr, IrTy, StackWriter};
+    use crate::math;
+    use crate::prelude::{
+        Vec2, Vec3, cos, dot, exp, length, normalize, pow, reflect, sin, sqrt, vec2, vec3,
+    };
 
     #[gpu::helper]
     fn poly_trig(x: f32) -> f32 {
@@ -6895,8 +6903,17 @@ mod tests {
 
 #[cfg(test)]
 mod bwd_tests {
-    use super::*;
-    use crate::prelude::*;
+    use super::{
+        Accum, AccumMode, DiffError, EvalVal, emit_msl_bwd_diff, emit_msl_bwd_diff_with,
+        emit_wgsl_bwd_diff, emit_wgsl_bwd_diff_with, eval_bwd_diff_fn, eval_symbolic_grad_fn,
+    };
+    use crate::emit::StackWriter;
+    use crate::math;
+    use crate::prelude::{
+        Vec2, Vec3, Vec4, abs, cos, cross, distance, dot, exp, exp2, fma, fract, length, ln,
+        log2, mix, normalize, pow, reflect, rsqrt, saturate, select, sin, smoothstep, sqrt,
+        step, tan, to_f32, vec2, vec3, vec4,
+    };
 
     #[gpu::helper]
     fn fresnel_schlick_bwd(cos_t: f32, f0: Vec3) -> Vec3 {

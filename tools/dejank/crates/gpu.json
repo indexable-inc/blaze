@@ -184,6 +184,35 @@
         "crates/gpu/src/tests.rs",
         "crates/gpu/src/worklist.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 18 glob imports, 58 expect calls and 425 numeric casts across GPU sources and examples.",
+      "mechanism": "Use explicit imports, checked conversions and shared host math. All 25 wildcard arms match open domains. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/gpu/examples/genesis_120hz.rs",
+        "crates/gpu/examples/poc_2040_renderer.rs",
+        "crates/gpu/examples/rt_120hz_live.rs",
+        "crates/gpu/examples/sea_of_blaze.rs",
+        "crates/gpu/examples/silicon_bench.rs",
+        "crates/gpu/examples/storm_vessel/quarters.rs",
+        "crates/gpu/examples/storm_vessel/shipyard.rs",
+        "crates/gpu/examples/storm_vessel_120hz.rs",
+        "crates/gpu/examples/support/numeric.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/lib.rs",
+        "crates/gpu/src/math.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/slug.rs",
+        "crates/gpu/src/spmd.rs",
+        "crates/gpu/src/tests.rs"
+      ]
     }
   ],
   "open": [],

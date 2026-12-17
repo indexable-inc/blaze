@@ -183,6 +183,31 @@
         "crates/blaze-machine/tests/journal_soundness.rs",
         "crates/blaze-machine/tests/lease_soundness.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 13 glob imports and 126 test calls to unwrap, expect, unwrap_err and expect_err.",
+      "mechanism": "Use explicit imports and caller-tracked test helpers. All 10 wildcard arms match integers or slices. HC12 owns src/race.rs, which remained excluded and untouched. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-machine/src/durable/tests.rs",
+        "crates/blaze-machine/src/lib.rs",
+        "crates/blaze-machine/src/task_frame.rs",
+        "crates/blaze-machine/src/tests/buchi.rs",
+        "crates/blaze-machine/src/tests/composition.rs",
+        "crates/blaze-machine/src/tests/graph.rs",
+        "crates/blaze-machine/src/tests/lease.rs",
+        "crates/blaze-machine/src/tests/mod.rs",
+        "crates/blaze-machine/src/tests/myhill_nerode.rs",
+        "crates/blaze-machine/src/tests/primitives.rs",
+        "crates/blaze-machine/src/tests/record.rs",
+        "crates/blaze-machine/src/tests/task_frame.rs",
+        "crates/blaze-machine/src/tests/terminals.rs",
+        "crates/blaze-machine/src/tests/transport.rs",
+        "crates/blaze-machine/src/tests/verified_race.rs",
+        "crates/blaze-machine/src/tests/workflow.rs",
+        "crates/blaze-machine/tests/lease_soundness.rs"
+      ]
     }
   ],
   "open": [

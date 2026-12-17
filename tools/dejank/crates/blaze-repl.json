@@ -221,6 +221,15 @@
         "crates/blaze-repl/src/runs.rs",
         "crates/blaze-repl/src/session_wire.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace the remaining formatting macro in the session diagnostics test.",
+      "mechanism": "Pass the original allocator and core::format_args! to blaze_own::text::format. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-repl/src/tests.rs"
+      ]
     }
   ],
   "open": [],

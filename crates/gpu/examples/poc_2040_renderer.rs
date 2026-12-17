@@ -11,6 +11,10 @@
 //! - Zero-dependency pure-Rust RGB24 PNG encoder outputting a 640×360 ACES-tonemapped render.
 //! - Clean-slate MSL 2.4 & WGSL shader emission via `gpu::emit_abi`.
 
+#[path = "support/numeric.rs"]
+pub mod numeric;
+
+use numeric::{f32_from_usize, f64_from_u64, f64_from_usize, u32_from_usize};
 use blaze_gpu_emit::AirGpuSafetyCert;
 use blaze_own::{Erased, Inline};
 use blaze_silicon::metal::MetalDevice;
@@ -34,7 +38,7 @@ use gpu::layout::{
 };
 use gpu::math::{
     abs, cos, cross, dot, exp, floor, fract, lerp, normalize, pow, reflect, saturate, sin,
-    smoothstep, sqrt,
+    smoothstep, sqrt, to_u32, to_usize,
 };
 use gpu::ray::{Candidate, Hit, ProceduralAabb, Ray, RayFlags, RayQuery, Tlas, Triangle};
 use gpu::schedule::{
@@ -49,6 +53,22 @@ use std::fs;
 use std::io::Write as _;
 use std::process::ExitCode;
 
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(r: Result<T, E>, msg: &str) -> T {
+    match r {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn must_some<T>(o: Option<T>, msg: &str) -> T {
+    match o {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 const WIDTH: usize = 640;
 const HEIGHT: usize = 360;
 const TILE_DIM: usize = 16;
@@ -56,9 +76,9 @@ const MAX_BOUNCE_WAVES: u32 = 4;
 
 // SceneRoot packs both dimensions into one word, and dispatch uses nonzero tiles.
 const _: () = {
-    assert!(WIDTH > 0 && WIDTH <= u16::MAX as usize);
-    assert!(HEIGHT > 0 && HEIGHT <= u16::MAX as usize);
-    assert!(TILE_DIM > 0 && TILE_DIM <= u16::MAX as usize);
+    assert!(WIDTH > 0 && WIDTH <= 0xffff);
+    assert!(HEIGHT > 0 && HEIGHT <= 0xffff);
+    assert!(TILE_DIM > 0 && TILE_DIM <= 0xffff);
 };
 
 // Coarse enclosing AABB strictly containing the icosahedron, pedestal, and all 4 spheres.
@@ -208,41 +228,44 @@ fn setup_abi_frame(
     let tex_sky = tex_base.offset(2);
 
     // TexId(0): Neon-cyber grid floor [base_rgb, line_rgb, roughness, grid_scale]
-    desc_heap
-        .write(tex_floor, encode_tex_desc([0.025, 0.032, 0.058, 0.08, 0.88, 1.00, 0.14, 1.0]))
-        .expect("TexId(0) fits descriptor heap");
+    must_ok(
+        desc_heap.write(tex_floor, encode_tex_desc([0.025, 0.032, 0.058, 0.08, 0.88, 1.00, 0.14, 1.0])),
+        "TexId(0) fits descriptor heap",
+    );
     // TexId(1): Brushed metallic gold/amber [albedo_rgb, metallic, roughness, brush_freq, clearcoat, ior]
-    desc_heap
-        .write(tex_gold, encode_tex_desc([1.00, 0.75, 0.30, 0.94, 0.16, 48.0, 0.35, 1.5]))
-        .expect("TexId(1) fits descriptor heap");
+    must_ok(
+        desc_heap.write(tex_gold, encode_tex_desc([1.00, 0.75, 0.30, 0.94, 0.16, 48.0, 0.35, 1.5])),
+        "TexId(1) fits descriptor heap",
+    );
     // TexId(2): Twilight gradient sky [zenith_rgb, horizon_rgb, sun_intensity, glow_power]
-    desc_heap
-        .write(tex_sky, encode_tex_desc([0.025, 0.042, 0.165, 0.96, 0.35, 0.22, 1.85, 14.0]))
-        .expect("TexId(2) fits descriptor heap");
+    must_ok(
+        desc_heap.write(tex_sky, encode_tex_desc([0.025, 0.042, 0.165, 0.96, 0.35, 0.22, 1.85, 14.0])),
+        "TexId(2) fits descriptor heap",
+    );
 
-    let tex_floor_addr = desc_heap.gpu_addr_of(tex_floor).expect("floor descriptor addr");
-    let tex_gold_addr = desc_heap.gpu_addr_of(tex_gold).expect("gold descriptor addr");
-    let tex_sky_addr = desc_heap.gpu_addr_of(tex_sky).expect("sky descriptor addr");
+    let tex_floor_addr = must_some(desc_heap.gpu_addr_of(tex_floor), "floor descriptor addr");
+    let tex_gold_addr = must_some(desc_heap.gpu_addr_of(tex_gold), "gold descriptor addr");
+    let tex_sky_addr = must_some(desc_heap.gpu_addr_of(tex_sky), "sky descriptor addr");
 
     let tlas_gpu_addr = GpuAddr::new(0x0002_0000_0000);
     let timeline_addr = GpuAddr::new(0x0003_0000_0000);
 
     let scene_root = SceneRoot {
         camera_pos: cam_pos.extend(42.0 * PI / 180.0),
-        camera_fwd: cam_fwd.extend(WIDTH as f32 / HEIGHT as f32),
+        camera_fwd: cam_fwd.extend(f32_from_usize(WIDTH) / f32_from_usize(HEIGHT)),
         sun_dir: sun_dir.extend(1.18),
         desc_heap_addr: split_gpu_addr(desc_heap.gpu_base()),
         tlas_addr: split_gpu_addr(tlas_gpu_addr),
         tex_base_floor: tex_floor.index(),
         tex_base_gold: tex_gold.index(),
         tex_base_sky: tex_sky.index(),
-        frame_dims_packed: ((WIDTH as u32) << 16) | (HEIGHT as u32),
+        frame_dims_packed: (u32_from_usize(WIDTH) << 16) | u32_from_usize(HEIGHT),
     };
 
     // Bump-allocate `SceneRoot` at 16-byte GPU alignment -> single 64-bit `RootPtr`.
     let mut alloc = GpuFrameAlloc::new(frame_mem, GpuAddr::new(0x0001_0000_0000));
     let root_ptr: RootPtr<'_, SceneRoot> =
-        alloc.alloc(&scene_root).expect("SceneRoot fits GpuFrameAlloc");
+        must_ok(alloc.alloc(&scene_root), "SceneRoot fits GpuFrameAlloc");
     assert!(root_ptr.addr().is_aligned(16), "RootPtr must be 16-byte aligned");
 
     // Thin PSO state: verify mirroring `DynamicDrawState` keeps `PipelineKey` bit-identical.
@@ -256,8 +279,8 @@ fn setup_abi_frame(
         dynamic: DynamicDrawState {
             cull_mode: CullMode::Back,
             front_face_ccw: true,
-            viewport: Viewport::new(WIDTH as f32, HEIGHT as f32),
-            scissor: ScissorRect::new(WIDTH as u32, HEIGHT as u32),
+            viewport: Viewport::new(f32_from_usize(WIDTH), f32_from_usize(HEIGHT)),
+            scissor: ScissorRect::new(u32_from_usize(WIDTH), u32_from_usize(HEIGHT)),
             stencil_ref: 0,
         },
     };
@@ -279,18 +302,23 @@ fn setup_abi_frame(
     let mut cmd: UnifiedCmdBuf<'_, 16> = UnifiedCmdBuf::for_frame(&alloc);
 
     // Wave 0 compute dispatch -> coherent compute->compute barrier (`HazardFlags::NONE`).
-    cmd.dispatch(
-        ray_pso,
-        root_ptr,
-        [WIDTH.div_ceil(TILE_DIM) as u32, HEIGHT.div_ceil(TILE_DIM) as u32, 1],
-    )
-    .expect("primary ray dispatch");
+    must_ok(
+        cmd.dispatch(
+            ray_pso,
+            root_ptr,
+            [u32_from_usize(WIDTH.div_ceil(TILE_DIM)), u32_from_usize(HEIGHT.div_ceil(TILE_DIM)), 1],
+        ),
+        "primary ray dispatch",
+    );
     cmd.hazards_mut().record_write(StageFlags::COMPUTE, StageWriteKind::ComputeBuffer);
 
-    let compute_barrier = cmd
-        .auto_barrier(StageFlags::COMPUTE, StageReadKind::ComputeBuffer)
-        .expect("compute auto_barrier")
-        .expect("compute->compute barrier synthesized");
+    let compute_barrier = must_some(
+        must_ok(
+            cmd.auto_barrier(StageFlags::COMPUTE, StageReadKind::ComputeBuffer),
+            "compute auto_barrier",
+        ),
+        "compute->compute barrier synthesized",
+    );
     assert_eq!(
         compute_barrier.hazards,
         HazardFlags::NONE,
@@ -299,28 +327,31 @@ fn setup_abi_frame(
 
     // Bounded dynamic wave spawn + anti-TDR zero-budget check.
     let spawn_budget_after =
-        cmd.spawn_wave(ray_pso, root_ptr, 3).expect("bounded spawn_wave succeeds");
+        must_ok(cmd.spawn_wave(ray_pso, root_ptr, 3), "bounded spawn_wave succeeds");
     let zero_budget_refused =
         cmd.spawn_wave(ray_pso, root_ptr, 0) == Err(CmdError::WaveBudgetExhausted);
     assert!(zero_budget_refused, "spawn_wave(budget=0) must be refused to prevent GPU TDR");
 
     // Pointer-based `TimelineSignal` split barrier overlapping compute and raster work.
-    cmd.signal_after(StageFlags::COMPUTE, timeline_addr, 1).expect("timeline signal");
-    cmd.wait_before(StageFlags::FRAGMENT, timeline_addr, 1).expect("timeline wait");
+    must_ok(cmd.signal_after(StageFlags::COMPUTE, timeline_addr, 1), "timeline signal");
+    must_ok(cmd.wait_before(StageFlags::FRAGMENT, timeline_addr, 1), "timeline wait");
 
     // Dynamic draw states + meshlet kick (normal + mirrored draw sharing exact same PSO key).
-    cmd.set_dynamic_state(normal_raster.dynamic).expect("set normal dynamic state");
-    cmd.set_depth_stencil(normal_raster.depth_stencil).expect("set depth stencil");
-    cmd.set_blend_state(normal_raster.blend).expect("set blend state");
-    cmd.kick_meshlets(pso_key_before, root_ptr, 16, 126).expect("kick meshlets");
-    cmd.set_dynamic_state(mirrored_raster.dynamic).expect("set mirrored dynamic state");
+    must_ok(cmd.set_dynamic_state(normal_raster.dynamic), "set normal dynamic state");
+    must_ok(cmd.set_depth_stencil(normal_raster.depth_stencil), "set depth stencil");
+    must_ok(cmd.set_blend_state(normal_raster.blend), "set blend state");
+    must_ok(cmd.kick_meshlets(pso_key_before, root_ptr, 16, 126), "kick meshlets");
+    must_ok(cmd.set_dynamic_state(mirrored_raster.dynamic), "set mirrored dynamic state");
 
     // Render pass color write -> fragment read (`COLOR_OUT -> FRAGMENT`, `HazardFlags::COLOR_CACHE`).
     cmd.hazards_mut().record_write(StageFlags::COLOR_OUT, StageWriteKind::ColorTarget);
-    let color_barrier = cmd
-        .auto_barrier(StageFlags::FRAGMENT, StageReadKind::ColorTarget)
-        .expect("color auto_barrier")
-        .expect("color->fragment barrier synthesized");
+    let color_barrier = must_some(
+        must_ok(
+            cmd.auto_barrier(StageFlags::FRAGMENT, StageReadKind::ColorTarget),
+            "color auto_barrier",
+        ),
+        "color->fragment barrier synthesized",
+    );
     assert_eq!(color_barrier.hazards, HazardFlags::COLOR_CACHE);
 
     let report = AbiFrameReport {
@@ -350,9 +381,9 @@ fn verify_layouts_and_schedule() -> VerificationReport {
     let tile_layout = CuteLayout::row_major(32, 32).with_swizzle(swizzle);
 
     let apple_proof =
-        tile_layout.check_bank_conflicts(4, BankConfig::APPLE_32).expect("Apple M4 conflict-free");
+        must_ok(tile_layout.check_bank_conflicts(4, BankConfig::APPLE_32), "Apple M4 conflict-free");
     let nvidia_proof =
-        tile_layout.check_bank_conflicts(4, BankConfig::NVIDIA_32).expect("NVIDIA conflict-free");
+        must_ok(tile_layout.check_bank_conflicts(4, BankConfig::NVIDIA_32), "NVIDIA conflict-free");
 
     let tile_schedule = Schedule {
         tile_m: 32,
@@ -367,82 +398,95 @@ fn verify_layouts_and_schedule() -> VerificationReport {
         swizzle,
         goal: OptGoal::MaxThroughput,
     };
-    let m4_schedule = verify_schedule(tile_schedule, &TargetModel::APPLE_M4)
-        .expect("schedule valid for Apple M4");
+    let m4_schedule = must_ok(
+        verify_schedule(tile_schedule, &TargetModel::APPLE_M4),
+        "schedule valid for Apple M4",
+    );
 
     // CuTe hierarchical logical_divide + Thread-Value partition.
     let tile_a_cute = m4_schedule.tile_a_layout();
-    let tiler = CuteLayout::new(&[Mode::new(8, 1), Mode::new(8, 32)]).expect("8x8 CuTe tiler");
+    let tiler = must_ok(CuteLayout::new(&[Mode::new(8, 1), Mode::new(8, 32)]), "8x8 CuTe tiler");
     let (cute_tile, cute_rest) =
-        CuteLayout::row_major(32, 32).logical_divide(&tiler).expect("CuTe logical_divide");
+        must_ok(CuteLayout::row_major(32, 32).logical_divide(&tiler), "CuTe logical_divide");
     assert_eq!(cute_tile.size() * cute_rest.size(), 32 * 32);
-    let tv_layout: TvLayout = m4_schedule.tv_layout().expect("TV layout");
+    let tv_layout: TvLayout = must_ok(m4_schedule.tv_layout(), "TV layout");
     assert_eq!(tv_layout.num_threads() * tv_layout.vals_per_thread(), 32 * 32);
 
     // TileLang 3-stage layout inference for BOTH Apple GPU and CPU NEON/SME targets.
-    let m4_inferred = m4_schedule
-        .infer_tile_graph(&TargetModel::APPLE_M4)
-        .expect("Apple M4 TileLang layout inference");
+    let m4_inferred = must_ok(
+        m4_schedule.infer_tile_graph(&TargetModel::APPLE_M4),
+        "Apple M4 TileLang layout inference",
+    );
     assert!(m4_inferred.layout(0).is_some());
     let mut cpu_graph = LayoutGraph::new();
-    let cpu_a = cpu_graph
-        .add_node(LayoutNode {
+    let cpu_a = must_ok(
+        cpu_graph.add_node(LayoutNode {
             rows: 32,
             cols: 32,
             elem_bytes: 4,
             space: SpaceKind::Shared,
             constraint: LayoutConstraintKind::Free,
-        })
-        .expect("cpu_a node");
-    let cpu_za = cpu_graph
-        .add_node(LayoutNode {
+        }),
+        "cpu_a node",
+    );
+    let cpu_za = must_ok(
+        cpu_graph.add_node(LayoutNode {
             rows: 32,
             cols: 32,
             elem_bytes: 4,
             space: SpaceKind::TensorMem,
             constraint: LayoutConstraintKind::Free,
-        })
-        .expect("cpu_za node");
-    cpu_graph.add_edge(cpu_a, cpu_za, LayoutEdgeKind::MatMulA).expect("cpu edge");
-    let cpu_inferred = infer_tile_layouts(&cpu_graph, &TargetModel::CPU_NEON_SME)
-        .expect("CPU NEON/SME layout inference");
-    let cpu_aosoa_rank = cpu_inferred.layout(cpu_a).expect("CPU AoSoA layout").rank;
-    let cpu_sme_za_rank = cpu_inferred.layout(cpu_za).expect("CPU SME2 ZA layout").rank;
+        }),
+        "cpu_za node",
+    );
+    must_ok(cpu_graph.add_edge(cpu_a, cpu_za, LayoutEdgeKind::MatMulA), "cpu edge");
+    let cpu_inferred = must_ok(
+        infer_tile_layouts(&cpu_graph, &TargetModel::CPU_NEON_SME),
+        "CPU NEON/SME layout inference",
+    );
+    let cpu_aosoa_rank = must_some(cpu_inferred.layout(cpu_a), "CPU AoSoA layout").rank;
+    let cpu_sme_za_rank = must_some(cpu_inferred.layout(cpu_za), "CPU SME2 ZA layout").rank;
 
     // SPMD Uniform / Varying collective re-uniformization.
-    let u_tile = Uniform::new(TILE_DIM as u32);
+    let u_tile = Uniform::new(u32_from_usize(TILE_DIM));
     let varying_lanes = [
         SpmdVarying::new(AddU32(u_tile.into_inner())),
         SpmdVarying::new(AddU32(u_tile.into_inner())),
     ];
     let spmd_subgroup_sum = SpmdVarying::subgroup_reduce_lanes(&varying_lanes).into_inner().0;
-    assert_eq!(spmd_subgroup_sum, (TILE_DIM as u32) * 2);
+    assert_eq!(spmd_subgroup_sum, u32_from_usize(TILE_DIM) * 2);
 
     // Exo 2 LoopNest rewrites (`split`, `stage_mem`, `bind`) + Helion `bind_config`.
-    let mut nest = LoopNest::matmul_canonical(64, 64, 32).expect("canonical GEMM LoopNest");
-    let m_cur = nest.cursor_by_name("m").expect("m loop");
-    let (m_out, m_in) = nest.split(m_cur, 32, "m_blk", "m_thr").expect("Exo split m");
-    nest.bind(m_out, AxisBinding::GridX).expect("bind GridX");
-    nest.bind(m_in, AxisBinding::BlockX).expect("bind BlockX");
-    nest.stage_mem("tile_a", SpaceKind::Shared, tile_a_cute, 4, 2, &TargetModel::APPLE_M4)
-        .expect("Exo stage_mem tile_a");
-    let bound =
-        bind_config(&nest, LateConfig::from_schedule(tile_schedule), &TargetModel::APPLE_M4)
-            .expect("Helion bind_config");
+    let mut nest = must_ok(LoopNest::matmul_canonical(64, 64, 32), "canonical GEMM LoopNest");
+    let m_cur = must_some(nest.cursor_by_name("m"), "m loop");
+    let (m_out, m_in) = must_ok(nest.split(m_cur, 32, "m_blk", "m_thr"), "Exo split m");
+    must_ok(nest.bind(m_out, AxisBinding::GridX), "bind GridX");
+    must_ok(nest.bind(m_in, AxisBinding::BlockX), "bind BlockX");
+    must_ok(
+        nest.stage_mem("tile_a", SpaceKind::Shared, tile_a_cute, 4, 2, &TargetModel::APPLE_M4),
+        "Exo stage_mem tile_a",
+    );
+    let bound = must_ok(
+        bind_config(&nest, LateConfig::from_schedule(tile_schedule), &TargetModel::APPLE_M4),
+        "Helion bind_config",
+    );
 
     // Futhark incremental flattening selection.
-    let flat_set = FlattenedKernelSet::build(2048, 4096, 4, &TargetModel::APPLE_M4)
-        .expect("Futhark FlattenedKernelSet");
+    let flat_set = must_ok(
+        FlattenedKernelSet::build(2048, 4096, 4, &TargetModel::APPLE_M4),
+        "Futhark FlattenedKernelSet",
+    );
     let flatten_version =
-        flat_set.select_version(16, 256, &TargetModel::APPLE_M4).expect("Futhark select_version");
+        must_ok(flat_set.select_version(16, 256, &TargetModel::APPLE_M4), "Futhark select_version");
     assert_eq!(flatten_version, FlattenVersion::IntraGroupShared);
 
     // Dex typed IndexSet + write-once Destination-Passing Style (`DpsOut`).
     type TileIx = ProdIx<RangeIx<4>, RangeIx<4>>;
     let mut tile_weights = [0u32; TileIx::LEN];
-    let dps = DpsOut::<TileIx, u32>::new(&mut tile_weights).expect("DpsOut");
-    let sealed =
-        gpu::cpu::dispatch_indexed(dps, |ix| (ix.first().get() * 4 + ix.second().get()) as u32);
+    let dps = must_some(DpsOut::<TileIx, u32>::new(&mut tile_weights), "DpsOut");
+    let sealed = gpu::cpu::dispatch_indexed(dps, |ix| {
+        u32_from_usize(ix.first().get() * 4 + ix.second().get())
+    });
     let dps_checksum: u32 = sealed.iter().copied().sum();
     assert_eq!(dps_checksum, 120);
 
@@ -450,13 +494,15 @@ fn verify_layouts_and_schedule() -> VerificationReport {
     let inline = Inline::<262_144>::new();
     let erased = Erased::new(&inline);
     let (lir_msl_bytes, lir_safety_cert) = with alloc = erased.handle() {
-        let compiled = compile_bound_kernel_verified(
-            &bound,
-            "poc_2040_tiled_gemm",
-            GpuBackendTarget::Msl41,
-        )
-        .expect("compile_bound_kernel_verified MSL 4.1");
-        let msl_src = compiled.msl_str().expect("MSL 4.1 emitted");
+        let compiled = must_ok(
+            compile_bound_kernel_verified(
+                &bound,
+                "poc_2040_tiled_gemm",
+                GpuBackendTarget::Msl41,
+            ),
+            "compile_bound_kernel_verified MSL 4.1",
+        );
+        let msl_src = must_some(compiled.msl_str(), "MSL 4.1 emitted");
         assert!(msl_src.contains("poc_2040_tiled_gemm"));
         assert!(msl_src.contains("threadgroup_barrier("));
         let bytes = msl_src.len();
@@ -574,7 +620,7 @@ fn build_scene_mesh() -> ([Triangle; 38], [Vec3; 38]) {
             ico_verts[c],
             ico_center,
             GEOM_CRYSTAL,
-            f_idx as u32,
+            u32_from_usize(f_idx),
         );
         normals[idx] = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
         tris[idx] = tri;
@@ -587,7 +633,7 @@ fn build_scene_mesh() -> ([Triangle; 38], [Vec3; 38]) {
     let mut bot_ring = [Vec3::splat(0.0); 6];
     let mut top_ring = [Vec3::splat(0.0); 6];
     for (i, (bot, top)) in bot_ring.iter_mut().zip(top_ring.iter_mut()).enumerate() {
-        let angle = (i as f32) * (PI / 3.0) + (PI / 6.0);
+        let angle = f32_from_usize(i) * (PI / 3.0) + (PI / 6.0);
         let (ca, sa) = (cos(angle), sin(angle));
         *bot = vec3(ca * 1.08, 0.0, sa * 1.08);
         *top = vec3(ca * 0.86, 0.42, sa * 0.86);
@@ -602,7 +648,7 @@ fn build_scene_mesh() -> ([Triangle; 38], [Vec3; 38]) {
             top_ring[i],
             ped_ref,
             GEOM_PEDESTAL,
-            idx as u32,
+            u32_from_usize(idx),
         );
         normals[idx] = normalize(cross(t_top.v1 - t_top.v0, t_top.v2 - t_top.v0));
         tris[idx] = t_top;
@@ -615,7 +661,7 @@ fn build_scene_mesh() -> ([Triangle; 38], [Vec3; 38]) {
             top_ring[next],
             ped_ref,
             GEOM_PEDESTAL,
-            idx as u32,
+            u32_from_usize(idx),
         );
         normals[idx] = normalize(cross(t_s0.v1 - t_s0.v0, t_s0.v2 - t_s0.v0));
         tris[idx] = t_s0;
@@ -627,7 +673,7 @@ fn build_scene_mesh() -> ([Triangle; 38], [Vec3; 38]) {
             bot_ring[next],
             ped_ref,
             GEOM_PEDESTAL,
-            idx as u32,
+            u32_from_usize(idx),
         );
         normals[idx] = normalize(cross(t_s1.v1 - t_s1.v0, t_s1.v2 - t_s1.v0));
         tris[idx] = t_s1;
@@ -669,7 +715,7 @@ fn build_spheres(tex_gold: TexId) -> ([Sphere; 4], [ProceduralAabb; 4]) {
     for (i, (slot, s)) in aabbs.iter_mut().zip(spheres.iter()).enumerate() {
         let r = Vec3::splat(s.radius);
         *slot =
-            ProceduralAabb::new(s.center - r, s.center + r).with_geometry(GEOM_SPHERE, i as u32);
+            ProceduralAabb::new(s.center - r, s.center + r).with_geometry(GEOM_SPHERE, u32_from_usize(i));
     }
     (spheres, aabbs)
 }
@@ -740,7 +786,7 @@ fn trace_tlas_unified(tlas: &Tlas, spheres: &[Sphere; 4], ray: Ray) -> Option<Hi
     while let Some(cand) = q.proceed() {
         if let Candidate::Procedural { primitive_index, tmin, tmax, .. } = cand {
             if let Some(t) = spheres
-                .get(primitive_index as usize)
+                .get(to_usize(primitive_index))
                 .and_then(|sphere| intersect_sphere(ray.origin, ray.dir, tmin, tmax, sphere))
             {
                 q.commit_at(t);
@@ -766,7 +812,7 @@ fn scene_occluded(
     while let Some(cand) = q.proceed() {
         if let Candidate::Procedural { primitive_index, tmin, tmax, .. } = cand {
             if let Some(t) = spheres
-                .get(primitive_index as usize)
+                .get(to_usize(primitive_index))
                 .filter(|_| ignore_sphere_idx != Some(primitive_index))
                 .and_then(|sphere| intersect_sphere(ray.origin, ray.dir, tmin, tmax, sphere))
             {
@@ -975,9 +1021,14 @@ fn eval_floor_material(p: Vec3, t: f32, floor_params: &[f32; 8]) -> (Vec3, Vec3,
     let fade = exp(-t * 0.052);
 
     // Subtle checker micro-contrast in dark obsidian floor tiles.
-    let cx = floor(p.x * scale) as i32;
-    let cz = floor(p.z * scale) as i32;
-    let checker = if ((cx ^ cz) & 1) == 0 { 1.0 } else { 0.72 };
+    // Saturate the magnitude at the signed endpoint. Two's complement
+    // negation leaves the parity bit unchanged.
+    let parity = |x: f32| {
+        let cell = floor(x * scale);
+        let limit = if cell.is_sign_negative() { i32::MIN } else { i32::MAX };
+        to_u32(abs(cell)).min(limit.unsigned_abs()) & 1
+    };
+    let checker = if parity(p.x) == parity(p.z) { 1.0 } else { 0.72 };
     let albedo = base_col * checker;
 
     let accent_mix = saturate(abs(p.z) * 0.06);
@@ -997,7 +1048,8 @@ fn aces_tonemap_channel(x: f32) -> f32 {
 fn linear_to_srgb_u8(c: f32) -> u8 {
     let clamped = saturate(c);
     let gamma = pow(clamped, 1.0 / 2.2);
-    (gamma * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    let channel = to_u32((gamma * 255.0 + 0.5).clamp(0.0, 255.0));
+    must_ok(u8::try_from(channel), "clamped sRGB channel fits one byte")
 }
 
 /// Renders the 640×360 scene wave-by-wave using persistent `gpu::worklist::run_worklist` over
@@ -1011,15 +1063,15 @@ fn render_scene(
 ) -> (Vec<u8>, WorklistStats) {
     assert_eq!(scene_root.desc_heap_addr, split_gpu_addr(desc_heap.gpu_base()));
     assert_ne!(scene_root.tlas_addr, [0, 0]);
-    let frame_w = (scene_root.frame_dims_packed >> 16) as usize;
-    let frame_h = (scene_root.frame_dims_packed & 0xFFFF) as usize;
+    let frame_w = to_usize(scene_root.frame_dims_packed >> 16);
+    let frame_h = to_usize(scene_root.frame_dims_packed & 0xFFFF);
     assert_eq!((frame_w, frame_h), (WIDTH, HEIGHT));
 
     let floor_params = decode_tex_desc(
-        desc_heap.read(TexId::new(scene_root.tex_base_floor)).expect("TexId(0) present"),
+        must_some(desc_heap.read(TexId::new(scene_root.tex_base_floor)), "TexId(0) present"),
     );
     let sky_params = decode_tex_desc(
-        desc_heap.read(TexId::new(scene_root.tex_base_sky)).expect("TexId(2) present"),
+        must_some(desc_heap.read(TexId::new(scene_root.tex_base_sky)), "TexId(2) present"),
     );
 
     let cam_pos = scene_root.camera_pos.xyz();
@@ -1052,9 +1104,9 @@ fn render_scene(
             let mut initial = [RayTask::default(); TILE_DIM * TILE_DIM];
             let mut count = 0usize;
             for py in y0..y1 {
-                let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / HEIGHT as f32);
+                let ndc_y = 1.0 - 2.0 * ((f32_from_usize(py) + 0.5) / f32_from_usize(HEIGHT));
                 for px in x0..x1 {
-                    let ndc_x = 2.0 * ((px as f32 + 0.5) / WIDTH as f32) - 1.0;
+                    let ndc_x = 2.0 * ((f32_from_usize(px) + 0.5) / f32_from_usize(WIDTH)) - 1.0;
                     let dir = normalize(
                         cam_fwd
                             + cam_right * (ndc_x * aspect * tan_half_fov)
@@ -1138,7 +1190,7 @@ fn render_scene(
 
                     match hit.geometry_index {
                         GEOM_CRYSTAL => {
-                            let mut n = tri_normals[hit.primitive_index as usize];
+                            let mut n = tri_normals[to_usize(hit.primitive_index)];
                             if dot(n, task.dir) > 0.0 {
                                 n = -n;
                             }
@@ -1180,7 +1232,7 @@ fn render_scene(
                             }
                         }
                         GEOM_PEDESTAL => {
-                            let mut n = tri_normals[hit.primitive_index as usize];
+                            let mut n = tri_normals[to_usize(hit.primitive_index)];
                             if dot(n, task.dir) > 0.0 {
                                 n = -n;
                             }
@@ -1210,7 +1262,7 @@ fn render_scene(
                             }
                         }
                         GEOM_SPHERE => {
-                            let s_idx = hit.primitive_index as usize;
+                            let s_idx = to_usize(hit.primitive_index);
                             let sphere = &spheres[s_idx];
                             let mut n = normalize(p - sphere.center);
                             if dot(n, task.dir) > 0.0 {
@@ -1252,7 +1304,7 @@ fn render_scene(
                                 SphereMaterial::BrushedGold(tex_id) => {
                                     // Bindless 32-bit `TexId(1)` material lookup from `DescriptorHeap`.
                                     let gold_params = decode_tex_desc(
-                                        desc_heap.read(tex_id).expect("TexId(1) present"),
+                                        must_some(desc_heap.read(tex_id), "TexId(1) present"),
                                     );
                                     let brush = 0.92 + 0.08 * sin(n.y * gold_params[5] + n.x * 6.0);
                                     let albedo =
@@ -1348,9 +1400,9 @@ fn render_scene(
     // ACES filmic tonemapping + subtle photographic vignette + sRGB gamma -> RGB24.
     let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
     for py in 0..HEIGHT {
-        let vy = (py as f32 + 0.5) / HEIGHT as f32 - 0.5;
+        let vy = (f32_from_usize(py) + 0.5) / f32_from_usize(HEIGHT) - 0.5;
         for px in 0..WIDTH {
-            let vx = (px as f32 + 0.5) / WIDTH as f32 - 0.5;
+            let vx = (f32_from_usize(px) + 0.5) / f32_from_usize(WIDTH) - 0.5;
             let vig = 1.0 - 0.22 * (vx * vx + vy * vy);
             let idx = py * WIDTH + px;
             let c = hdr_fb[idx] * (exposure * vig);
@@ -1411,7 +1463,7 @@ fn encode_png_rgb24(w: usize, h: usize, rgb: &[u8]) -> Result<Vec<u8>, &'static 
     let block_count = raw_len.div_ceil(65_535);
     let zlib_len = raw_len.checked_add(block_count * 5 + 6).ok_or("zlib size overflow")?;
     // One IDAT chunk, plus 57 bytes for the signature, headers, CRCs and IHDR data.
-    if zlib_len > i32::MAX as usize || zlib_len > isize::MAX as usize - 57 {
+    if i32::try_from(zlib_len).is_err() || zlib_len > isize::MAX.unsigned_abs() - 57 {
         return Err("image too large for single-chunk PNG encoder");
     }
     let mut raw = Vec::with_capacity(raw_len);
@@ -1470,7 +1522,9 @@ fn emit_scene_shaders() -> ShaderEmitReport {
 
     let compute_desc = UnifiedKernelDesc {
         name: "poc_2040_trace_wave",
-        kind: UnifiedKernelKind::Compute { workgroup: [TILE_DIM as u32, TILE_DIM as u32, 1] },
+        kind: UnifiedKernelKind::Compute {
+            workgroup: [u32_from_usize(TILE_DIM), u32_from_usize(TILE_DIM), 1],
+        },
         root_struct_name: "SceneRoot",
         root_fields: &ROOT_FIELDS,
         raster: None,
@@ -1491,16 +1545,22 @@ fn emit_scene_shaders() -> ShaderEmitReport {
 
     let mut compute_msl = StackWriter::<4096>::new();
     let mut compute_wgsl = StackWriter::<4096>::new();
-    emit_unified_msl(&compute_desc, &mut compute_msl).expect("compute MSL fits StackWriter<4096>");
-    emit_unified_wgsl(&compute_desc, &mut compute_wgsl)
-        .expect("compute WGSL fits StackWriter<4096>");
+    must_ok(emit_unified_msl(&compute_desc, &mut compute_msl), "compute MSL fits StackWriter<4096>");
+    must_ok(
+        emit_unified_wgsl(&compute_desc, &mut compute_wgsl),
+        "compute WGSL fits StackWriter<4096>",
+    );
 
     let mut fragment_msl = StackWriter::<4096>::new();
     let mut fragment_wgsl = StackWriter::<4096>::new();
-    emit_unified_msl(&fragment_desc, &mut fragment_msl)
-        .expect("fragment MSL fits StackWriter<4096>");
-    emit_unified_wgsl(&fragment_desc, &mut fragment_wgsl)
-        .expect("fragment WGSL fits StackWriter<4096>");
+    must_ok(
+        emit_unified_msl(&fragment_desc, &mut fragment_msl),
+        "fragment MSL fits StackWriter<4096>",
+    );
+    must_ok(
+        emit_unified_wgsl(&fragment_desc, &mut fragment_wgsl),
+        "fragment WGSL fits StackWriter<4096>",
+    );
 
     assert!(compute_msl.as_str().contains("const device SceneRoot* root [[buffer(0)]]"));
     assert!(!compute_msl.as_str().contains("[[buffer(1)]]"));
@@ -2475,7 +2535,7 @@ fn render_scene_metal(
     let mut desc_bytes = [0u8; 8 * 32];
     for slot in 0..8u32 {
         if let Some(desc) = desc_heap.read(TexId::new(slot)) {
-            let base = (slot as usize) * 32;
+            let base = to_usize(slot) * 32;
             desc_bytes[base..base + 32].copy_from_slice(desc.as_bytes());
         }
     }
@@ -2488,7 +2548,7 @@ fn render_scene_metal(
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
         // The shader indexes RGBA bytes with a 32-bit uint.
-        .filter(|&bytes| bytes > 0 && u32::try_from(bytes).is_ok() && bytes <= isize::MAX as usize)
+        .filter(|&bytes| bytes > 0 && u32::try_from(bytes).is_ok() && bytes <= isize::MAX.unsigned_abs())
         .ok_or_else(|| format!("invalid Metal framebuffer size {width}x{height}"))?;
     let fb_buf = device
         .new_buffer_shared(fb_len)
@@ -2500,7 +2560,7 @@ fn render_scene_metal(
     let cam_right = normalize(cross(cam_fwd, vec3(0.0, 1.0, 0.0)));
     let cam_up = cross(cam_right, cam_fwd);
     let tan_half_fov = sin(scene_root.camera_pos.w * 0.5) / cos(scene_root.camera_pos.w * 0.5);
-    let aspect = width as f32 / height as f32;
+    let aspect = f32_from_usize(width) / f32_from_usize(height);
     let sun_dir = normalize(scene_root.sun_dir.xyz());
     let exposure = scene_root.sun_dir.w;
 
@@ -2609,12 +2669,12 @@ fn render_cpu_pixel(
     let cam_right = normalize(cross(cam_fwd, vec3(0.0, 1.0, 0.0)));
     let cam_up = cross(cam_right, cam_fwd);
     let tan_half_fov = sin(scene_root.camera_pos.w * 0.5) / cos(scene_root.camera_pos.w * 0.5);
-    let aspect = width as f32 / height as f32;
+    let aspect = f32_from_usize(width) / f32_from_usize(height);
     let sun_dir = normalize(scene_root.sun_dir.xyz());
     let exposure = scene_root.sun_dir.w;
 
-    let ndc_x = 2.0 * ((px as f32 + 0.5) / width as f32) - 1.0;
-    let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / height as f32);
+    let ndc_x = 2.0 * ((f32_from_usize(px) + 0.5) / f32_from_usize(width)) - 1.0;
+    let ndc_y = 1.0 - 2.0 * ((f32_from_usize(py) + 0.5) / f32_from_usize(height));
     let mut origin = cam_pos;
     let mut dir = normalize(
         cam_fwd + cam_right * (ndc_x * aspect * tan_half_fov) + cam_up * (ndc_y * tan_half_fov),
@@ -2677,7 +2737,7 @@ fn render_cpu_pixel(
 
         match hit.geometry_index {
             GEOM_CRYSTAL => {
-                let mut n = tri_normals[hit.primitive_index as usize];
+                let mut n = tri_normals[to_usize(hit.primitive_index)];
                 if dot(n, dir) > 0.0 {
                     n = -n;
                 }
@@ -2709,7 +2769,7 @@ fn render_cpu_pixel(
                 break;
             }
             GEOM_PEDESTAL => {
-                let mut n = tri_normals[hit.primitive_index as usize];
+                let mut n = tri_normals[to_usize(hit.primitive_index)];
                 if dot(n, dir) > 0.0 {
                     n = -n;
                 }
@@ -2736,7 +2796,7 @@ fn render_cpu_pixel(
                 break;
             }
             GEOM_SPHERE => {
-                let s_idx = hit.primitive_index as usize;
+                let s_idx = to_usize(hit.primitive_index);
                 let sphere = &spheres[s_idx];
                 let mut n = normalize(p - sphere.center);
                 if dot(n, dir) > 0.0 {
@@ -2775,7 +2835,7 @@ fn render_cpu_pixel(
                     }
                     SphereMaterial::BrushedGold(tex_id) => {
                         let gold_params =
-                            decode_tex_desc(desc_heap.read(tex_id).expect("TexId(1) present"));
+                            decode_tex_desc(must_some(desc_heap.read(tex_id), "TexId(1) present"));
                         let brush = 0.92 + 0.08 * sin(n.y * gold_params[5] + n.x * 6.0);
                         let albedo = vec3(gold_params[0], gold_params[1], gold_params[2]) * brush;
                         let direct = eval_direct_pbr(
@@ -2846,8 +2906,8 @@ fn render_cpu_pixel(
         }
     }
 
-    let vx = (px as f32 + 0.5) / width as f32 - 0.5;
-    let vy = (py as f32 + 0.5) / height as f32 - 0.5;
+    let vx = (f32_from_usize(px) + 0.5) / f32_from_usize(width) - 0.5;
+    let vy = (f32_from_usize(py) + 0.5) / f32_from_usize(height) - 0.5;
     let vig = 1.0 - 0.22 * (vx * vx + vy * vy);
     let c = hdr * (exposure * vig);
     let rgb = [
@@ -2876,10 +2936,10 @@ fn verify_metal_against_cpu_oracle(
 
     if samples_per_pixel > 1 {
         let floor_params = decode_tex_desc(
-            desc_heap.read(TexId::new(scene_root.tex_base_floor)).expect("TexId(0) present"),
+            must_some(desc_heap.read(TexId::new(scene_root.tex_base_floor)), "TexId(0) present"),
         );
         let sky_params = decode_tex_desc(
-            desc_heap.read(TexId::new(scene_root.tex_base_sky)).expect("TexId(2) present"),
+            must_some(desc_heap.read(TexId::new(scene_root.tex_base_sky)), "TexId(2) present"),
         );
         let stride = 16usize;
         let mut count = 0usize;
@@ -2904,8 +2964,8 @@ fn verify_metal_against_cpu_oracle(
             }
         }
         compared_pixels = 0;
-        let avg_rays_per_px = sampled_rays as f64 / count.max(1) as f64;
-        est_total_rays = avg_rays_per_px * (width * height) as f64;
+        let avg_rays_per_px = f64_from_u64(sampled_rays) / f64_from_usize(count.max(1));
+        est_total_rays = avg_rays_per_px * f64_from_usize(width * height);
         return OracleDiffReport {
             compared_pixels,
             mean_abs_channel_diff: 0.0,
@@ -2920,13 +2980,13 @@ fn verify_metal_against_cpu_oracle(
             sum_abs += d;
             sum_sq += d * d;
         }
-        est_total_rays = wl_stats.processed as f64;
+        est_total_rays = f64::from(wl_stats.processed);
     } else {
         let floor_params = decode_tex_desc(
-            desc_heap.read(TexId::new(scene_root.tex_base_floor)).expect("TexId(0) present"),
+            must_some(desc_heap.read(TexId::new(scene_root.tex_base_floor)), "TexId(0) present"),
         );
         let sky_params = decode_tex_desc(
-            desc_heap.read(TexId::new(scene_root.tex_base_sky)).expect("TexId(2) present"),
+            must_some(desc_heap.read(TexId::new(scene_root.tex_base_sky)), "TexId(2) present"),
         );
         let stride = 8usize;
         let mut count = 0usize;
@@ -2957,11 +3017,11 @@ fn verify_metal_against_cpu_oracle(
             }
         }
         compared_pixels = count;
-        let avg_rays_per_px = sampled_rays as f64 / count.max(1) as f64;
-        est_total_rays = avg_rays_per_px * (width * height) as f64;
+        let avg_rays_per_px = f64_from_u64(sampled_rays) / f64_from_usize(count.max(1));
+        est_total_rays = avg_rays_per_px * f64_from_usize(width * height);
     }
 
-    let channels = (compared_pixels * 3).max(1) as f64;
+    let channels = f64_from_usize((compared_pixels * 3).max(1));
     let mean_abs_channel_diff = sum_abs / channels;
     let mse = sum_sq / channels;
     let psnr_db = if mse <= 0.0 { f64::INFINITY } else { 10.0 * ((255.0 * 255.0) / mse).log10() };
@@ -2978,19 +3038,23 @@ fn write_metal_report(
     verify_report: &VerificationReport,
     shader_report: &ShaderEmitReport,
 ) -> std::io::Result<()> {
-    let min_ms = metal_report.min_gpu_ns as f64 / 1e6;
-    let med_ms = metal_report.median_gpu_ns as f64 / 1e6;
-    let host_ms = metal_report.median_host_ns as f64 / 1e6;
-    let fps =
-        if metal_report.median_gpu_ns > 0 { 1e9 / metal_report.median_gpu_ns as f64 } else { 0.0 };
-    let spp = metal_report.samples_per_pixel.max(1);
-    let total_rays = oracle_diff.est_total_rays * f64::from(spp);
-    let mrays_per_sec = if metal_report.median_gpu_ns > 0 {
-        (total_rays / (metal_report.median_gpu_ns as f64 / 1e9)) / 1e6
+    let min_ms = f64_from_u64(metal_report.min_gpu_ns) / 1e6;
+    let median_ns = f64_from_u64(metal_report.median_gpu_ns);
+    let med_ms = median_ns / 1e6;
+    let host_ms = f64_from_u64(metal_report.median_host_ns) / 1e6;
+    let fps = if metal_report.median_gpu_ns > 0 {
+        1e9 / median_ns
     } else {
         0.0
     };
-    let ram_gib = metal_report.working_set_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let spp = metal_report.samples_per_pixel.max(1);
+    let total_rays = oracle_diff.est_total_rays * f64::from(spp);
+    let mrays_per_sec = if metal_report.median_gpu_ns > 0 {
+        (total_rays / (median_ns / 1e9)) / 1e6
+    } else {
+        0.0
+    };
+    let ram_gib = f64_from_u64(metal_report.working_set_bytes) / (1024.0 * 1024.0 * 1024.0);
 
     let mut out = std::io::stdout().lock();
     writeln!(out, "=== Blaze 2040 GPU Stack — LIVE Apple Metal GPU Render ===")?;

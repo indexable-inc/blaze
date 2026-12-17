@@ -24,35 +24,51 @@ use blaze_solve::testing::tys::TestTys;
 use blaze_solve::testing::world::{World, def_of};
 use blaze_solve::tys::Tys;
 
+#[track_caller]
+fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+// Both halves convert exactly. Only the final sum can round.
+fn count_f64(count: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = count.to_le_bytes();
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    f64::from(hi) * (f64::from(u32::MAX) + 1.0) + f64::from(lo)
+}
+
 fn world() -> World {
     // core's `impl Clone for u32` (ints are not a builtin Clone candidate: "Implementations are
     // provided in core", structural_traits.rs).
     let text = format!("{PRELUDE}\nextern impl Clone for u32\n");
-    let prelude = parse_file(&text).expect("prelude parses");
+    let prelude = must_ok(parse_file(&text), "prelude parses");
     let decls: Vec<(u32, &DeclA)> = prelude.decls.iter().map(|(l, d)| (*l, d)).collect();
-    World::build(&decls).expect("prelude lowers")
+    must_ok(World::build(&decls), "prelude lowers")
 }
 
 /// `Vec<Vec<..<u32>>>` of depth `d`.
 fn nested(tys: &mut TestTys, d: u32) -> blaze_solve::term::Ty {
     let vec = def_of("adt", "Vec");
-    let mut t = tys.mk(TyKind::Uint(UintTy::U32)).expect("arena");
+    let mut t = must_ok(tys.mk(TyKind::Uint(UintTy::U32)), "arena");
     for _ in 0..d {
-        let l = tys.mk_list(&[t]).expect("arena");
-        t = tys.mk(TyKind::Adt(vec, l)).expect("arena");
+        let l = must_ok(tys.mk_list(&[t]), "arena");
+        t = must_ok(tys.mk(TyKind::Adt(vec, l)), "arena");
     }
     t
 }
 
 fn clone_goal(tys: &mut TestTys, t: blaze_solve::term::Ty) -> Pred {
-    let args = tys.mk_list(&[t]).expect("arena");
+    let args = must_ok(tys.mk_list(&[t]), "arena");
     Pred::Trait { trait_: def_of("trait", "Clone"), args, polarity: Polarity::Positive }
 }
 
 fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Clause], preds: &[Pred], cold: bool, alloc: Alloc<'_>) {
     let mut reads = OVec::new_in(alloc);
     let mut solver = Solver::new_in(alloc);
-    let env = solver.env(tys, w, env_clauses, &mut reads).expect("env");
+    let env = must_ok(solver.env(tys, w, env_clauses, &mut reads), "env");
     let rounds = if cold { 1 } else { 20 };
     let mut stats = Stats::default();
     let t0 = Instant::now();
@@ -62,9 +78,12 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
             if cold {
                 solver = Solver::new_in(alloc);
             }
-            let env = if cold { solver.env(tys, w, env_clauses, &mut reads).expect("env") } else { env };
+            let env = if cold { must_ok(solver.env(tys, w, env_clauses, &mut reads), "env") } else { env };
             reads.clear();
-            let a = solver.evaluate(tys, w, TypingMode::Analysis, Goal { env, pred: p, bound: 0 }, &mut reads).expect("solves");
+            let a = must_ok(
+                solver.evaluate(tys, w, TypingMode::Analysis, Goal { env, pred: p, bound: 0 }, &mut reads),
+                "solves",
+            );
             assert_eq!(a, Answer::Yes, "{label}: every goal holds");
             if cold {
                 // The next goal replaces this solver and its counters.
@@ -83,7 +102,7 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
     }
     println!(
         "{label:<40} {:>12.0} goals/s  ({n} goals, {:.1} ms; frames {}, cache hits {}, fast path {})",
-        n as f64 / dt,
+        count_f64(n) / dt,
         dt * 1e3,
         stats.frames,
         stats.cache_hits,
@@ -93,16 +112,16 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
 
 fn fulfill<S: Strategy>(label: &str, n: u32, alloc: Alloc<'_>) -> u64 {
     let waves = 100;
-    let mut s = staggered(n, waves, |i| (i.wrapping_mul(2_654_435_761) >> 7) % waves).expect("load builds");
+    let mut s = must_ok(staggered(n, waves, |i| (i.wrapping_mul(2_654_435_761) >> 7) % waves), "load builds");
     let mut solver = Solver::new_in(alloc);
     let mut reads = OVec::new_in(alloc);
-    let env = solver.env(&mut s.tys, &s.world, &[], &mut reads).expect("env");
+    let env = must_ok(solver.env(&mut s.tys, &s.world, &[], &mut reads), "env");
     let mut f: Fulfill<'_, S> = Fulfill::new_in(alloc);
     for &p in &s.goals {
-        f.register(Goal { env, pred: p, bound: 0 }).expect("register");
+        must_ok(f.register(Goal { env, pred: p, bound: 0 }), "register");
     }
     let t0 = Instant::now();
-    f.select(&mut solver, &mut s.tys, &s.world, TypingMode::Analysis, &mut reads).expect("select");
+    must_ok(f.select(&mut solver, &mut s.tys, &s.world, TypingMode::Analysis, &mut reads), "select");
     let dt = t0.elapsed().as_secs_f64();
     println!(
         "{label:<40} {:>10.1} ms  evaluations {:>9}  pending after {}",
@@ -172,7 +191,7 @@ fn main() {
         eprintln!("the solver benchmark requires a 64 GiB address range");
         std::process::exit(1);
     };
-    let frame = blaze_mem::Frame::with_reserve(reserve, blaze_mem::Tag::Solver).expect("the entry's frame");
+    let frame = must_ok(blaze_mem::Frame::with_reserve(reserve, blaze_mem::Tag::Solver), "the entry's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
     let w = world();
@@ -182,15 +201,15 @@ fn main() {
     goals_per_sec("ground, cold (fresh solver per goal)", &w, &mut tys, &[], &ground, true, alloc);
     goals_per_sec("ground, warm (canonical cache)", &w, &mut tys, &[], &ground, false, alloc);
     // Generic: `Vec^d<T>: Clone` with `T: Clone` in the env.
-    let p = tys.mk(TyKind::Param(0)).expect("arena");
+    let p = must_ok(tys.mk(TyKind::Param(0)), "arena");
     let env = [Clause { pred: clone_goal(&mut tys, p), bound: 0 }];
     let vec = def_of("adt", "Vec");
     let generic: Vec<Pred> = (0..200)
         .map(|d| {
             let mut t = p;
             for _ in 0..d % 8 {
-                let l = tys.mk_list(&[t]).expect("arena");
-                t = tys.mk(TyKind::Adt(vec, l)).expect("arena");
+                let l = must_ok(tys.mk_list(&[t]), "arena");
+                t = must_ok(tys.mk(TyKind::Adt(vec, l)), "arena");
             }
             clone_goal(&mut tys, t)
         })
@@ -204,7 +223,7 @@ fn main() {
     if a == 0 {
         println!("rescan / wake evaluations: undefined (no wake evaluations)");
     } else {
-        println!("rescan / wake evaluations: {:.1}x", b as f64 / a as f64);
+        println!("rescan / wake evaluations: {:.1}x", count_f64(b) / count_f64(a));
     }
 
     println!();

@@ -112,6 +112,17 @@
       "files": [
         "crates/blaze-api/src/build_spec.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 120 test expectations and seven formatting macros. Remove four legacy purity attributes.",
+      "mechanism": "Use caller-tracked test helpers and blaze_own::text::format. Leave validator bodies unchanged. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
     }
   ],
   "open": [],

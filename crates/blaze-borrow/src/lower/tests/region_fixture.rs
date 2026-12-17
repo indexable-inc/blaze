@@ -744,7 +744,7 @@ pub(crate) fn findings<F: LowerFacts>(fx: &Fx, b: &Bb, owner: ItemKey, root: Exp
 mod checks {
     use blaze_typeck::Mutbl;
 
-    use super::*;
+    use super::{Decls, FnHead, Fx, P0, P1, PNode, PortableTys, RegionFacts, RegionsUnread, UnreadWhy, alloc, vec};
 
     /// `fn pick<'a, 'b>(x: &'a S, y: &'b S) -> &'a S`: its column is laid in the CHECKED table
     /// and reads back as declared, the root's children over the record's own `&S`; its

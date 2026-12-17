@@ -1,6 +1,8 @@
 //! Stackless verified races and linear transfer handles.
 
-use super::*;
+use blaze_sim::{Broke, Config};
+
+use crate::{CancelReason, FixedVec, GraceBudget, HandleSlot, Race, Stopped};
 
 struct ReplicaTransferBranch {
     handle: crate::TransferHandle<u64>,

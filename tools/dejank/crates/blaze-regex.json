@@ -81,6 +81,15 @@
       "files": [
         "crates/blaze-regex/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replace 162 test expectations and 25 formatting macros.",
+      "mechanism": "Use caller-tracked helpers for Result and Option and pass core::format_args! to blaze_own::text::format. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-regex/src/tests.rs"
+      ]
     }
   ],
   "open": [],

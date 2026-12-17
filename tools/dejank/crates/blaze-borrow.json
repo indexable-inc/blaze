@@ -127,6 +127,17 @@
         "crates/blaze-borrow/src/self_ref.rs",
         "crates/blaze-borrow/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H525",
+      "severity": "P2",
+      "summary": "Replaced both test glob imports with explicit imports.",
+      "mechanism": "Reviewed wildcard arms and clarified a static indexing example. Excluded src/lower/linear.rs per HC12. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-borrow/src/lower/mod.rs",
+        "crates/blaze-borrow/src/lower/one_call.rs",
+        "crates/blaze-borrow/src/lower/tests/region_fixture.rs"
+      ]
     }
   ],
   "open": [

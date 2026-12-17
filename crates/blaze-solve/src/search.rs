@@ -642,7 +642,7 @@ impl<'a> Inputs<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Heads, Inputs, NONE, PathKind, Prov, SolveError};
 
     #[test]
     fn seed_scope_tracks_outer_head_after_inner_slot_is_reused() -> Result<(), SolveError> {

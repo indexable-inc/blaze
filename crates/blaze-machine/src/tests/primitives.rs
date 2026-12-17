@@ -1,6 +1,8 @@
 //! Shared primitive types and allocator brands with blaze-own.
 
-use super::*;
+use blaze_own::{BrandedAlloc, Inline};
+
+use crate::{BufferRing, FixedVec, RingGroupId, TaskFramePlant, must_ok};
 
 #[test]
 fn unified_primitives_share_nominal_types_with_blaze_own() {
@@ -24,8 +26,8 @@ fn unified_primitives_share_nominal_types_with_blaze_own() {
         v.free(branded);
 
         // The ring accepts the allocator's fresh brand directly.
-        let mut ring = BufferRing::<1>::with_words(RingGroupId(1), 4, branded.brand()).unwrap();
-        let lease = ring.acquire_for_rx(16).unwrap();
+        let mut ring = must_ok(BufferRing::<1>::with_words(RingGroupId(1), 4, branded.brand()));
+        let lease = must_ok(ring.acquire_for_rx(16));
         assert_eq!(ring.release(lease.into_return()), Ok(()));
         assert_eq!(ring.verify_drained(), Ok(()));
     });

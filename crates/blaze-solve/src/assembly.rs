@@ -901,7 +901,18 @@ impl Merger<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Cand, Cx, Done, EnvId, Goal, InferenceConstraints, Langs, Merger, Rule, Source, Via,
+        filter_specialized_impls,
+    };
+    use blaze_own::cap::Vec as CapVec;
+    use blaze_own::Vec;
+    use crate::error::{SolveError, Stop};
+    use crate::facts::Ask;
+    use crate::fold::Scratch;
+    use crate::guarded::guard;
+    use crate::term::{Certainty, Def, Pred, TypingMode};
+    use crate::tys::Tys;
 
     #[test]
     fn placeholder_universe_cannot_wrap_into_the_root() -> crate::testing::parse::Parsed<()> {

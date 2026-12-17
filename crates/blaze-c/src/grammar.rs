@@ -324,21 +324,27 @@ impl<'k, 't> Cursor<'k, 't> {
     fn ident(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         match self.take() {
             Some(tok @ Tok { kind: TokKind::Ident(text), .. }) => Ok((text, tok)),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Ident))),
+            other @ (Some(Tok { kind: TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Ident)))
+            }
         }
     }
 
     fn string(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         match self.take() {
             Some(tok @ Tok { kind: TokKind::Str(text), .. }) => Ok((text, tok)),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Str))),
+            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Str)))
+            }
         }
     }
 
     fn semi(&mut self, arg: Arg) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(';'), .. }) => Ok(()),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Semi))),
+            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Semi)))
+            }
         }
     }
 
@@ -367,7 +373,9 @@ impl<'k, 't> Cursor<'k, 't> {
     fn punct(&mut self, arg: Arg, want: char) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(p), .. }) if p == want => Ok(()),
-            other => Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Punct(want)))),
+            other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Punct(want))))
+            }
         }
     }
 
@@ -399,13 +407,17 @@ impl<'k, 't> Cursor<'k, 't> {
             match self.take() {
                 Some(Tok { kind: TokKind::Ident("const"), .. }) => {}
                 Some(Tok { kind: TokKind::Ident("mut"), .. }) => muts |= 1 << depth,
-                other => return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type))),
+                other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                    return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
+                }
             }
             depth += 1;
         }
         let (name, tok) = match self.take() {
             Some(tok @ Tok { kind: TokKind::Ident(text), .. }) => (text, tok),
-            other => return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type))),
+            other @ (Some(Tok { kind: TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                return Err(self.error(Some(arg), other, GrammarFault::Expected(Expected::Type)));
+            }
         };
         if !is_c_identifier(name) || (name == "c_void" && depth == 0) {
             return Err(self.error(Some(arg), Some(tok), GrammarFault::Type));
@@ -485,10 +497,14 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                             (Some(Tok { kind: TokKind::Ident(text) | TokKind::Str(text), .. }), false) => {
                                 Some(DefineValue { negative, text })
                             }
-                            (other, _) => return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Value))),
+                            (other @ (Some(Tok { kind: TokKind::Punct(_), .. }) | None), _)
+                            | (other @ Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_), .. }), true) => {
+                                return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Value)));
+                            }
                         }
                     }
-                    Some(_) | None => None,
+                    Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. })
+                    | None => None,
                 };
                 if !seen.insert((arg, name)) {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::DefinedTwice));
@@ -511,7 +527,9 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                 let on = match c.take() {
                     Some(Tok { kind: TokKind::Ident("on"), .. }) => true,
                     Some(Tok { kind: TokKind::Ident("off"), .. }) => false,
-                    other => return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Switch))),
+                    other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
+                        return Err(c.error(Some(arg), other, GrammarFault::Expected(Expected::Switch)));
+                    }
                 };
                 if inline_bodies.is_some() {
                     return Err(c.error(Some(arg), Some(word), GrammarFault::Repeated));

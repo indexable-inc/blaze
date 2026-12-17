@@ -1226,7 +1226,12 @@ impl Param for &Texture2dWrite {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        EntryDesc, Kind, Out, ParamDesc, Slot, Stage, Table, Texture2d, Texture2dWrite, Thread,
+        check, layout, mip_chain_texels, sizes_slot,
+    };
+    use crate::usize_from_u32;
+    use crate::vec::Vec4;
 
     #[test]
     fn local_index_cannot_wrap_to_another_lane() {

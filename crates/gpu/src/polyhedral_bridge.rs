@@ -351,9 +351,13 @@ pub fn bind_proven_tile_nest(
 }
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        PolyhedralBridgeError, TileProofKind, attach_bounds_proofs, bind_proven_tile_nest,
+        prove_permutable_tiled_schedule, prove_tiled_schedule,
+    };
     use alloc::boxed::Box;
-    use crate::schedule::{LoopAxis, OptGoal};
+    use crate::layout::{CuteLayout, Swizzle};
+    use crate::schedule::{LoopAxis, LoopCursor, LoopNest, OptGoal, Schedule, ScheduleError, TargetModel};
     use blaze_lir::polyhedral::{
         AffineAccess, AffineExpr, LoopDomain, PolyhedralError, prove_bounds_in_range,
         prove_level_independence, prove_loop_independence, prove_permutable_band,

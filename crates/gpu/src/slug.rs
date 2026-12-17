@@ -18,7 +18,10 @@ use core::fmt;
 
 use crate as gpu;
 use crate::emit::{IrEntry, IrTy, ShaderModule, emit_msl, emit_wgsl_pipeline};
-use crate::prelude::*;
+use crate::prelude::{
+    Flat, InstanceIndex, Position, Sampler, Texture2d, UVec4, Vec2, Vec3, Vec4, VertexIndex, abs,
+    at, floor, length, mix, pow, saturate, smoothstep, sqrt, to_f32, to_u32, vec2, vec4,
+};
 
 /// Primitive kind constants packed in [`SiteInst::fx`]`[0]`.
 pub mod site_kind {

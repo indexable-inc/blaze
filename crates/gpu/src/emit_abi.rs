@@ -439,9 +439,13 @@ pub fn emit_unified_wgsl<W: Write>(desc: &UnifiedKernelDesc<'_>, out: &mut W) ->
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::abi::{DepthFormat, PixelFormat};
+    use super::{
+        RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl,
+        emit_unified_wgsl,
+    };
+    use crate::abi::{DepthFormat, PipelineKey, PixelFormat, ThinRasterDesc};
     use crate::emit::StackWriter;
+    use core::fmt::{self, Write};
 
     #[test]
     fn emit_unified_compute_msl_and_wgsl_single_root_pointer() -> fmt::Result {

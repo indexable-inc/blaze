@@ -10,6 +10,14 @@ use crate::vec::Vec3;
 use core::f64::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, LN_2, LOG2_E, PI, SQRT_2};
 use core::ops::{Add, Mul, Neg, Sub};
 
+/// Widen a GPU index on a 32- or 64-bit host.
+pub const fn to_usize(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    { usize::from_le_bytes(crate::u64_from_u32(value).to_le_bytes()) }
+}
+
 /// A vector of `f32`s.
 pub trait FloatVec:
     Copy
@@ -239,7 +247,7 @@ pub fn sign(x: f32) -> f32 {
 /// Round the host kernel result once to binary32, including subnormals and
 /// overflow to infinity. The exponent is biased by 1023 in binary64.
 #[inline]
-pub(crate) fn round_f32(value: f64) -> f32 {
+pub fn round_f32(value: f64) -> f32 {
     let sign = u32::from(value.is_sign_negative()) << 31;
     let bits = value.to_bits();
     let exponent = (bits >> 52) & 0x7ff;

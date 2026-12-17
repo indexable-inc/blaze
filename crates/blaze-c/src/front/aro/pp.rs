@@ -4384,7 +4384,7 @@ fn apply_binop(
         B::Gt => return Ok(boolean(if unsigned { x > y } else { sx > sy })),
         B::Ge => return Ok(boolean(if unsigned { x >= y } else { sx >= sy })),
         B::Shl | B::Shr => {
-            // Shift operands are promoted independently. Negative counts also fail as u64.
+            // Shift operands are promoted independently. Negative counts also exceed the limit after conversion to u64.
             if dead {
                 return Ok(PpValue { bits: 0, unsigned: a.unsigned });
             }

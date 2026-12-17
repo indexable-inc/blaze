@@ -19,6 +19,9 @@
 //!    FlashAttention-3), and Apple ANE (64-byte aligned `IOSurface` fp16), with exact
 //!    cross-engine numerical verification.
 
+#[path = "support/numeric.rs"]
+pub mod numeric;
+
 use blaze_gpu_emit::gpu::{ComputeGraph, ComputeOp, NumericPolicy, ScalarTy, Shape};
 use blaze_gpu_emit::{
     ANE_FP16_BYTES, ANE_IOSURFACE_ROW_ALIGN, AneTensorAbi, ComputePtxOpts, DeviceCostModel,
@@ -44,7 +47,9 @@ use gpu::Pod as _;
 use gpu::layout::{
     LayoutConstraintKind, LayoutEdgeKind, LayoutGraph, LayoutNode, SpaceKind, infer_tile_layouts,
 };
+use gpu::math::{round_f32, to_f32, to_usize};
 use gpu::schedule::{FlattenedKernelSet, LateConfig, LoopNest, OptGoal, TargetModel, bind_config};
+use numeric::{f64_from_u64, f64_from_usize};
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -126,7 +131,7 @@ struct TheoreticalFloorRow {
 /// Check the largest host representation (FP32) before allocating or indexing a tensor.
 fn check_tensor_size(batch: u32, rows: u32, cols: u32) -> Result<(), String> {
     let elems = u128::from(batch) * u128::from(rows) * u128::from(cols);
-    if elems == 0 || elems * 4 > isize::MAX as u128 {
+    if elems == 0 || isize::try_from(elems * 4).is_err() {
         return Err(format!("invalid tensor dimensions [{batch}, {rows}, {cols}]"));
     }
     Ok(())
@@ -147,7 +152,8 @@ fn deterministic_matrix(len: usize, mut seed: u64, scale: f32) -> Vec<f32> {
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
-        let unit = ((z >> 40) as f32) * (1.0 / 16_777_216.0);
+        let [hi, mid, lo, ..] = z.to_be_bytes();
+        let unit = to_f32(u32::from_be_bytes([0, hi, mid, lo])) * (1.0 / 16_777_216.0);
         out.push((unit * 2.0 - 1.0) * scale);
     }
     out
@@ -162,7 +168,8 @@ fn deterministic_matrix_i8(len: usize, mut seed: u64) -> Vec<i8> {
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
-        out.push(((z % 7) as i8) - 3);
+        let [residue, ..] = (z % 7).to_le_bytes();
+        out.push(i8::from_le_bytes([residue]) - 3);
     }
     out
 }
@@ -170,7 +177,8 @@ fn deterministic_matrix_i8(len: usize, mut seed: u64) -> Vec<i8> {
 /// Truncates an IEEE-754 `f32` to its top 16 bits (`bf16` bit pattern).
 #[inline]
 fn f32_to_bf16_bits(val: f32) -> u16 {
-    (val.to_bits() >> 16) as u16
+    let [hi, lo, ..] = val.to_be_bytes();
+    u16::from_be_bytes([hi, lo])
 }
 
 fn max_abs_err(actual: &[f32], expected: &[f32]) -> Result<f32, String> {
@@ -397,8 +405,8 @@ fn flash_attn_physical_floor_tflops(
 ) -> f64 {
     // Total GEMM FLOPs = 4 * B * S^2 * D; total softmax exp2 ops = B * S^2.
     // Physical lower-bound time = t_gemm + t_sfu_exp2.
-    let exp2_ops = batch as f64 * seq_len as f64 * seq_len as f64;
-    let flops = 4.0 * exp2_ops * head_dim as f64;
+    let exp2_ops = f64_from_u64(batch) * f64_from_u64(seq_len) * f64_from_u64(seq_len);
+    let flops = 4.0 * exp2_ops * f64_from_u64(head_dim);
     let t_gemm = flops / (gemm_tflops.max(1e-6) * 1e12);
     let t_exp2 = exp2_ops / (sfu_gexp2_per_sec.max(1e-6) * 1e9);
     flops / ((t_gemm + t_exp2) * 1e12)
@@ -615,8 +623,8 @@ fn run_agx_archive_benchmark(
         );
     }
 
-    let cold_ms = cold_stats.compile_elapsed_ns as f64 / 1e6;
-    let warm_ms = warm_stats.compile_elapsed_ns as f64 / 1e6;
+    let cold_ms = f64_from_u64(cold_stats.compile_elapsed_ns) / 1e6;
+    let warm_ms = f64_from_u64(warm_stats.compile_elapsed_ns) / 1e6;
     let speedup = cold_ms / warm_ms.max(1e-6);
     let archive_bytes = warm_stats.archive_bytes.max(cold_stats.archive_bytes);
 
@@ -638,15 +646,15 @@ impl AneTensorSurface {
     fn new(abi: AneTensorAbi) -> Result<Self, String> {
         let total_bytes = usize::try_from(abi.total_bytes)
             .map_err(|_| "ANE IOSurface byte count exceeds the host address space")?;
-        let cols = abi.w as usize;
-        let stride_bytes = abi.row_stride_bytes as usize;
+        let cols = to_usize(abi.w);
+        let stride_bytes = to_usize(abi.row_stride_bytes);
         if cols == 0
             || abi.elem_count == 0
             || !abi.elem_count.is_multiple_of(cols)
             || !abi.row_stride_bytes.is_multiple_of(ANE_IOSURFACE_ROW_ALIGN)
             || abi.row_stride_bytes / ANE_FP16_BYTES < abi.w
             || (abi.elem_count / cols).checked_mul(stride_bytes) != Some(total_bytes)
-            || total_bytes > (isize::MAX as usize) / 2
+            || total_bytes > isize::MAX.unsigned_abs() / 2
         {
             return Err(format!("invalid ANE FP16 surface layout: {abi:?}"));
         }
@@ -655,8 +663,8 @@ impl AneTensorSurface {
     }
 
     fn write_f32_as_f16(&mut self, data: &[f32]) -> Result<(), String> {
-        let cols = self.abi.w as usize;
-        let stride = (self.abi.row_stride_bytes / ANE_FP16_BYTES) as usize;
+        let cols = to_usize(self.abi.w);
+        let stride = to_usize(self.abi.row_stride_bytes / ANE_FP16_BYTES);
         if data.len() != self.abi.elem_count {
             return Err("ANE IOSurface input length differs from its logical tensor".into());
         }
@@ -671,8 +679,8 @@ impl AneTensorSurface {
     }
 
     fn read_f16_as_f32(&self, out: &mut [f32]) -> Result<(), String> {
-        let cols = self.abi.w as usize;
-        let stride = (self.abi.row_stride_bytes / ANE_FP16_BYTES) as usize;
+        let cols = to_usize(self.abi.w);
+        let stride = to_usize(self.abi.row_stride_bytes / ANE_FP16_BYTES);
         if out.len() != self.abi.elem_count {
             return Err("ANE IOSurface output length differs from its logical tensor".into());
         }
@@ -719,7 +727,7 @@ fn run_matmul_benchmark(
         let _ = optimize_graph(&mut graph);
     }
 
-    let flops = graph.estimated_flops() as f64;
+    let flops = f64_from_u64(graph.estimated_flops());
     let cpu_cost = DeviceCostModel::APPLE_M_CPU;
     let ane_cost = NpuCostModel::APPLE_M4_ANE;
     let place_lat =
@@ -794,7 +802,7 @@ fn run_matmul_benchmark(
     }
 
     // Well-scaled deterministic inputs so dot products stay well inside FP16 dynamic range.
-    let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+    let (mu, nu, ku) = (to_usize(m), to_usize(n), to_usize(k));
     let sampled_cpu = m >= 1024 || n >= 1024 || k >= 1024;
     let input_scale = if sampled_cpu { 0.025 } else { 0.05 };
     let a_data = deterministic_matrix(mu * ku, 0x1001 + u64::from(m), input_scale);
@@ -818,8 +826,8 @@ fn run_matmul_benchmark(
             core::hint::black_box(&tmp);
         }
         let cpu_med_ns = best_and_median_u64(&mut cpu_ns_samples)?.1;
-        let cpu_ms = cpu_med_ns as f64 / 1e6;
-        let cpu_gflops = flops / cpu_med_ns as f64;
+        let cpu_ms = f64_from_u64(cpu_med_ns) / 1e6;
+        let cpu_gflops = flops / f64_from_u64(cpu_med_ns);
         (Some(cpu_out), None, Some((cpu_ms, cpu_gflops)))
     };
 
@@ -875,8 +883,8 @@ fn run_matmul_benchmark(
         *slot = timing.gpu_elapsed_ns;
     }
     let gpu_med_ns = best_and_median_u64(&mut gpu_ns_samples)?.1;
-    let gpu_ms = gpu_med_ns as f64 / 1e6;
-    let gpu_tflops = flops / (gpu_med_ns as f64 * 1e3);
+    let gpu_ms = f64_from_u64(gpu_med_ns) / 1e6;
+    let gpu_tflops = flops / (f64_from_u64(gpu_med_ns) * 1e3);
 
     let gpu_out = c_buf
         .try_as_slice::<f32>()
@@ -926,8 +934,8 @@ fn run_matmul_benchmark(
         *slot = timing.elapsed_ns;
     }
     let ane_med_ns = best_and_median_u64(&mut ane_ns_samples)?.1;
-    let ane_ms = ane_med_ns as f64 / 1e6;
-    let ane_tflops = flops / (ane_med_ns as f64 * 1e3);
+    let ane_ms = f64_from_u64(ane_med_ns) / 1e6;
+    let ane_tflops = flops / (f64_from_u64(ane_med_ns) * 1e3);
 
     let mut ane_out = vec![0.0_f32; mu * nu];
     surf_c
@@ -972,7 +980,7 @@ fn run_flash_attention_benchmark(
     check_tensor_size(1, seq_len, head_dim)?;
     let workload = format!("FlashAttn S={seq_len} D={head_dim}");
     let kernel_name = format!("air_flash_attn_s{seq_len}_d{head_dim}");
-    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let scale = 1.0_f32 / to_f32(head_dim).sqrt();
     let info = metal.info();
     let max_threads_per_tg = info.max_threads_per_threadgroup;
     let max_tg_mem_bytes = info.max_threadgroup_memory_bytes;
@@ -1017,7 +1025,7 @@ fn run_flash_attention_benchmark(
         ));
     }
 
-    let flops = graph.estimated_flops() as f64;
+    let flops = f64_from_u64(graph.estimated_flops());
     let cpu_cost = DeviceCostModel::APPLE_M_CPU;
     let ane_cost = NpuCostModel::APPLE_M4_ANE;
     let place_lat =
@@ -1103,7 +1111,7 @@ fn run_flash_attention_benchmark(
         ));
     }
 
-    let (su, du) = (seq_len as usize, head_dim as usize);
+    let (su, du) = (to_usize(seq_len), to_usize(head_dim));
     let q_data = deterministic_matrix(su * du, 0x3003 + u64::from(seq_len), 0.25);
     let k_data = deterministic_matrix(su * du, 0x4004 + u64::from(seq_len), 0.25);
     let v_data = deterministic_matrix(su * du, 0x5005 + u64::from(seq_len), 0.25);
@@ -1127,8 +1135,8 @@ fn run_flash_attention_benchmark(
             core::hint::black_box(&tmp);
         }
         let cpu_med_ns = best_and_median_u64(&mut cpu_ns_samples)?.1;
-        let cpu_ms = cpu_med_ns as f64 / 1e6;
-        let cpu_gflops = flops / cpu_med_ns as f64;
+        let cpu_ms = f64_from_u64(cpu_med_ns) / 1e6;
+        let cpu_gflops = flops / f64_from_u64(cpu_med_ns);
         (Some(cpu_out), None, Some((cpu_ms, cpu_gflops)))
     };
 
@@ -1192,8 +1200,8 @@ fn run_flash_attention_benchmark(
         *slot = timing.gpu_elapsed_ns;
     }
     let gpu_med_ns = best_and_median_u64(&mut gpu_ns_samples)?.1;
-    let gpu_ms = gpu_med_ns as f64 / 1e6;
-    let gpu_tflops = flops / (gpu_med_ns as f64 * 1e3);
+    let gpu_ms = f64_from_u64(gpu_med_ns) / 1e6;
+    let gpu_tflops = flops / (f64_from_u64(gpu_med_ns) * 1e3);
 
     let gpu_out = out_buf
         .try_as_slice::<f32>()
@@ -1249,8 +1257,8 @@ fn run_flash_attention_benchmark(
         *slot = timing.elapsed_ns;
     }
     let ane_med_ns = best_and_median_u64(&mut ane_ns_samples)?.1;
-    let ane_ms = ane_med_ns as f64 / 1e6;
-    let ane_tflops = flops / (ane_med_ns as f64 * 1e3);
+    let ane_ms = f64_from_u64(ane_med_ns) / 1e6;
+    let ane_tflops = flops / (f64_from_u64(ane_med_ns) * 1e3);
 
     let mut ane_out = vec![0.0_f32; su * du];
     surf_out
@@ -1288,7 +1296,7 @@ fn run_flash_attention_benchmark(
 fn fp8_e4m3_to_f32(bits: u8) -> f32 {
     let sign = if (bits & 0x80) != 0 { -1.0_f32 } else { 1.0_f32 };
     let exp = i32::from((bits >> 3) & 0x0F);
-    let mant = (bits & 0x07) as f32;
+    let mant = f32::from(bits & 0x07);
     if exp == 0 {
         sign * (mant * 0.125_f32) * 2.0_f32.powi(-6)
     } else {
@@ -1305,10 +1313,12 @@ fn deterministic_matrix_fp8_e4m3(len: usize, mut seed: u64) -> Vec<u8> {
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
-        let sign = (((z >> 63) as u8) & 1) << 7;
+        let [hi, mid, ..] = z.to_be_bytes();
+        let sign = hi & 0x80;
         // exp in {1, 2, 3} => 2^-6 .. 2^-4 (~0.0156 .. 0.1172), overflow-free over K=4096.
-        let exp = (1u8 + ((z >> 40) % 3) as u8) << 3;
-        let mant = ((z >> 48) & 7) as u8;
+        let [residue, ..] = ((z >> 40) % 3).to_le_bytes();
+        let exp = (1 + residue) << 3;
+        let mant = mid & 7;
         out.push(sign | exp | mant);
     }
     out
@@ -1461,7 +1471,7 @@ fn run_msl41_matmul_benchmark(
         .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_1)
         .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_1) failed: {e}"))?;
 
-    let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+    let (mu, nu, ku) = (to_usize(m), to_usize(n), to_usize(k));
     let sample_rows = sampled_row_indices_count(mu, FLOOR_SAMPLED_VERIFY_ROWS);
     let ops = 2.0 * f64::from(m) * f64::from(n) * f64::from(k);
 
@@ -1646,10 +1656,10 @@ fn run_msl41_matmul_benchmark(
     }
 
     let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples)?;
-    let best_ms = best_ns as f64 / 1e6;
-    let best_tops = ops / (best_ns as f64 * 1e3);
-    let med_ms = med_ns as f64 / 1e6;
-    let med_tops = ops / (med_ns as f64 * 1e3);
+    let best_ms = f64_from_u64(best_ns) / 1e6;
+    let best_tops = ops / (f64_from_u64(best_ns) * 1e3);
+    let med_ms = f64_from_u64(med_ns) / 1e6;
+    let med_tops = ops / (f64_from_u64(med_ns) * 1e3);
     let floor_pct = pct_of_floor(best_tops, floor);
 
     let max_err_str = match kind {
@@ -1795,7 +1805,7 @@ fn run_msl41_flash_attn_benchmark(
         ),
     };
 
-    let scale = 1.0_f32 / (head_dim as f32).sqrt();
+    let scale = 1.0_f32 / to_f32(head_dim).sqrt();
 
     let arena = Inline::<65_536>::new();
     let erased = Erased::new(&arena);
@@ -1883,7 +1893,7 @@ fn run_msl41_flash_attn_benchmark(
         .compile_msl_with_version(&msl_src, kernel_name, MetalLanguageVersion::V4_1)
         .map_err(|e| format!("{workload}: Metal compile_msl_with_version(V4_1) failed: {e}"))?;
 
-    let (bu, su, du) = (usize::from(batch), seq_len as usize, head_dim as usize);
+    let (bu, su, du) = (usize::from(batch), to_usize(seq_len), to_usize(head_dim));
     let head_elems = su * du;
     let total_elems = bu * head_elems;
 
@@ -2004,10 +2014,10 @@ fn run_msl41_flash_attn_benchmark(
     let ops =
         4.0 * f64::from(batch) * f64::from(seq_len) * f64::from(seq_len) * f64::from(head_dim);
     let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples)?;
-    let best_ms = best_ns as f64 / 1e6;
-    let best_tops = ops / (best_ns as f64 * 1e3);
-    let med_ms = med_ns as f64 / 1e6;
-    let med_tops = ops / (med_ns as f64 * 1e3);
+    let best_ms = f64_from_u64(best_ns) / 1e6;
+    let best_tops = ops / (f64_from_u64(best_ns) * 1e3);
+    let med_ms = f64_from_u64(med_ns) / 1e6;
+    let med_tops = ops / (f64_from_u64(med_ns) * 1e3);
     let floor_pct = pct_of_floor(best_tops, floor);
 
     let err = match kind {
@@ -2094,7 +2104,7 @@ fn run_large_ane_matmul_benchmark(
     let ane_prog = AneProgram::compile_mil(&mil_src)
         .map_err(|e| format!("{workload}: ANE compile_mil failed: {e}"))?;
 
-    let (mu, nu, ku) = (m as usize, n as usize, k as usize);
+    let (mu, nu, ku) = (to_usize(m), to_usize(n), to_usize(k));
     let a_data = deterministic_matrix(mu * ku, 0x9109 + u64::from(m), 0.02);
     let b_data = deterministic_matrix(ku * nu, 0x920A + u64::from(n), 0.02);
     let sample_rows = sampled_row_indices_count(mu, FLOOR_SAMPLED_VERIFY_ROWS);
@@ -2131,10 +2141,10 @@ fn run_large_ane_matmul_benchmark(
 
     let ops = 2.0 * f64::from(m) * f64::from(n) * f64::from(k);
     let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples)?;
-    let best_ms = best_ns as f64 / 1e6;
-    let best_tops = ops / (best_ns as f64 * 1e3);
-    let med_ms = med_ns as f64 / 1e6;
-    let med_tops = ops / (med_ns as f64 * 1e3);
+    let best_ms = f64_from_u64(best_ns) / 1e6;
+    let best_tops = ops / (f64_from_u64(best_ns) * 1e3);
+    let med_ms = f64_from_u64(med_ns) / 1e6;
+    let med_tops = ops / (f64_from_u64(med_ns) * 1e3);
     let floor_pct = pct_of_floor(best_tops, ANE_PEAK_FP16_TFLOPS);
 
     let mut ane_out = vec![0.0_f32; mu * nu];
@@ -2207,7 +2217,7 @@ fn run_batched_ane_matmul_benchmark(
     let ane_prog = AneProgram::compile_mil(&mil_src)
         .map_err(|e| format!("{workload}: ANE compile_mil failed: {e}"))?;
 
-    let (bu, mu, nu, ku) = (batch as usize, m as usize, n as usize, k as usize);
+    let (bu, mu, nu, ku) = (to_usize(batch), to_usize(m), to_usize(n), to_usize(k));
     let a_mat_elems = mu * ku;
     let b_mat_elems = ku * nu;
     let c_mat_elems = mu * nu;
@@ -2257,10 +2267,10 @@ fn run_batched_ane_matmul_benchmark(
 
     let ops = 2.0 * f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k);
     let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples)?;
-    let best_ms = best_ns as f64 / 1e6;
-    let best_tops = ops / (best_ns as f64 * 1e3);
-    let med_ms = med_ns as f64 / 1e6;
-    let med_tops = ops / (med_ns as f64 * 1e3);
+    let best_ms = f64_from_u64(best_ns) / 1e6;
+    let best_tops = ops / (f64_from_u64(best_ns) * 1e3);
+    let med_ms = f64_from_u64(med_ns) / 1e6;
+    let med_tops = ops / (f64_from_u64(med_ns) * 1e3);
     let floor_pct = pct_of_floor(best_tops, ANE_PEAK_FP16_TFLOPS);
 
     let mut ane_out = vec![0.0_f32; bu * c_mat_elems];
@@ -2345,8 +2355,8 @@ fn run_ane_conv1x1_benchmark(
     if layers == 0 {
         return Err(format!("{workload}: expected at least one convolution layer"));
     }
-    let cu = c as usize;
-    let su = s as usize;
+    let cu = to_usize(c);
+    let su = to_usize(s);
     let mil = emit_ane_conv1x1_mil(c, s, layers);
     let x_abi = ane_tensor_abi_for(Shape::d4(1, c, 1, s));
     let y_abi = ane_tensor_abi_for(Shape::d4(1, c, 1, s));
@@ -2360,7 +2370,7 @@ fn run_ane_conv1x1_benchmark(
     }
 
     // Spectral-norm-safe deterministic weights so 8 chained layers stay well-conditioned in FP16.
-    let w_scale = 0.75_f32 / (cu as f32).sqrt();
+    let w_scale = 0.75_f32 / to_f32(c).sqrt();
     let w_raw = deterministic_matrix(cu * cu, 0xC001 + u64::from(c), w_scale);
     let mut w_q = Vec::with_capacity(cu * cu);
     let data_bytes = cu * cu * 2;
@@ -2402,7 +2412,7 @@ fn run_ane_conv1x1_benchmark(
         }
         let mut expected = Vec::with_capacity(cu);
         for value in cur {
-            let rounded = value as f32;
+            let rounded = round_f32(value);
             if !rounded.is_finite() {
                 return Err(format!("{workload}: CPU reference exceeds FP32 at column {col}"));
             }
@@ -2433,12 +2443,12 @@ fn run_ane_conv1x1_benchmark(
         *slot = timing.elapsed_ns;
     }
 
-    let ops = (layers as f64) * 2.0 * f64::from(c) * f64::from(c) * f64::from(s);
+    let ops = f64_from_usize(layers) * 2.0 * f64::from(c) * f64::from(c) * f64::from(s);
     let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples)?;
-    let best_ms = best_ns as f64 / 1e6;
-    let best_tops = ops / (best_ns as f64 * 1e3);
-    let med_ms = med_ns as f64 / 1e6;
-    let med_tops = ops / (med_ns as f64 * 1e3);
+    let best_ms = f64_from_u64(best_ns) / 1e6;
+    let best_tops = ops / (f64_from_u64(best_ns) * 1e3);
+    let med_ms = f64_from_u64(med_ns) / 1e6;
+    let med_tops = ops / (f64_from_u64(med_ns) * 1e3);
     let floor_pct = pct_of_floor(best_tops, ANE_PEAK_FP16_TFLOPS);
 
     let mut ane_out = vec![0.0_f32; cu * su];
@@ -2493,7 +2503,7 @@ fn run_all() -> Result<(), String> {
     let probe = probe_metal_gpu(&metal).map_err(|e| format!("probe_metal_gpu failed: {e}"))?;
 
     let dev = &probe.device;
-    let ram_gib = (dev.recommended_max_working_set_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    let ram_gib = f64_from_u64(dev.recommended_max_working_set_bytes) / (1024.0 * 1024.0 * 1024.0);
 
     // Verify auto-synthesized M5 Max schedule for 4096^3 FP16 from live-probed profile.
     let na_4096_spec =
@@ -2590,7 +2600,7 @@ fn run_all() -> Result<(), String> {
             probe.peak_na_int8_tops,
             probe.peak_na_fp32_relaxed_tflops,
             probe.peak_sfu_gexp2_per_sec,
-            (probe.dispatch_overhead_ns as f64) / 1000.0,
+            f64_from_u64(probe.dispatch_overhead_ns) / 1000.0,
             probe.sram_latency_ns,
             probe.dram_latency_ns,
             probe.profile.roofline_ridge_point(),

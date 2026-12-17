@@ -926,12 +926,16 @@ pub fn permitted<F: Facts>(ask: &Ask<'_, F>, reads: &mut impl Log, a: Def, b: De
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        Alloc, Ask, Def, ImplFlags, ImplHeader, ImplPolarity, InCrate, Limit, List, Malformed,
+        Portable, Pred, Read, Scratch, SolveError, Stop, Ty, TyKind, Tys, VarKind, Vec, cap, fold,
+        fresh_for, fresh_for_impl, fresh_header, guard, has_ty_var, impl_params, orphan_walk,
+    };
     use crate::testing::parse::{Parsed, parse_file};
     use crate::testing::run::{PRELUDE, Report, run_text};
 
     #[test]
     fn orphan_walk_reserves_arguments_before_reading_them() -> Parsed<()> {
-        use super::*;
         let alloc = blaze_own::testing::heap().alloc();
         let tys = crate::testing::tys::TestTys::new();
         let world = crate::testing::world::World::build(&[])?;
@@ -948,7 +952,6 @@ mod tests {
 
     #[test]
     fn impl_regions_are_fresh_shared_and_separate_from_const_slots() -> Result<(), crate::error::SolveError> {
-        use super::*;
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = crate::testing::tys::TestTys::new();
         let mut scratch = Scratch::new_in(alloc);
@@ -993,7 +996,6 @@ mod tests {
 
     #[test]
     fn associated_const_parameters_are_scoped_to_the_item() -> Result<(), crate::error::SolveError> {
-        use super::*;
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Scratch::new_in(alloc);
         let item = crate::facts::ImplAssoc { trait_item: Def(2), value: Ty(1), own_generics: 1, is_default: false };
@@ -1017,7 +1019,6 @@ mod tests {
 
     #[test]
     fn malformed_impl_cannot_drop_self_or_a_binder() {
-        use super::*;
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Scratch::new_in(alloc);
         let mut h = ImplHeader {
@@ -1086,7 +1087,6 @@ goal u8: Other => maybe";
 
     #[test]
     fn orphan_alias_only_counts_free_type_slots() -> Result<(), crate::error::SolveError> {
-        use super::*;
         use crate::term::{CONST_SLOT, FnPtrHeader};
         use crate::tys::FnBinder;
         let mut tys = crate::testing::tys::TestTys::new();

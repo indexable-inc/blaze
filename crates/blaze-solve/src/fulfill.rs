@@ -365,7 +365,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Fulfill, Goal, Pred, SolveError, Solver, State, Stop, TyKind, TypingMode, Tys, Vec, Wake};
     use crate::testing::{stagger::staggered, tys::TestTys, world::World};
 
     #[test]

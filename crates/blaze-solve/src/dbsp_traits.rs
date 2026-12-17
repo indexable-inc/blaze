@@ -1981,7 +1981,10 @@ impl<'a> DropWith<Alloc<'a>> for IncrementalTraitSolver<'_> {
 
 #[cfg(test)]
 mod delta_tests {
-    use super::*;
+    use super::{
+        Def, DropWith, GoalKey, ImplDelta, ImplEntry, ImplFlags, ImplPolarity, IncrementalTraitSolver,
+        SelfHeadKey, Shape, SolveOutcome, TraitDbspError, TraitFlags, TraitMeta, guard,
+    };
 
     #[test]
     fn allocator_binding_survives_empty_relations() {

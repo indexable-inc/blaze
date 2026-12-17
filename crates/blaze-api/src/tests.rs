@@ -5,7 +5,7 @@
 
 use blaze_data::{Kind, Shape};
 use blaze_own::testing::FailAt;
-use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap, format_in};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 use crate::{
     ApiDecodeError, ApiEncodeError, BuildSpec, CfgMatrixMode, CheckSpec, CommandStats, CompileMode,
@@ -20,21 +20,42 @@ use crate::{
     encode_test_spec_tab,
 };
 
+#[cfg(test)]
+#[track_caller]
+fn must_ok<#[blaze::linear] T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
 #[test]
 fn request_construction_propagates_allocation_refusals() {
-    let spec = decode_build_spec_json(r#"{"packages":["a","b"],"out":"app"}"#, heap()).expect("spec");
-    let events = blaze_own::testing::every_failure(&heap(), |alloc| -> Result<(), blaze_own::AllocFailure> {
-        drop(spec.to_request_in(alloc)?);
-        drop(Target::package("app", alloc)?);
-        drop(Target::bin(Some("app"), "server", alloc)?);
-        drop(Target::test(Some("app"), Some("filter"), alloc)?);
-        drop(WhyQuery::target("main", alloc)?);
-        Ok(())
-    }).expect("each refusal must reach the caller and release earlier fields");
+    let spec = must_ok(decode_build_spec_json(r#"{"packages":["a","b"],"out":"app"}"#, heap()), "spec");
+    let events = must_ok(
+        blaze_own::testing::every_failure(&heap(), |alloc| -> Result<(), blaze_own::AllocFailure> {
+            drop(spec.to_request_in(alloc)?);
+            drop(Target::package("app", alloc)?);
+            drop(Target::bin(Some("app"), "server", alloc)?);
+            drop(Target::test(Some("app"), Some("filter"), alloc)?);
+            drop(WhyQuery::target("main", alloc)?);
+            Ok(())
+        }),
+        "each refusal must reach the caller and release earlier fields",
+    );
     assert!(events > 0);
 }
 
@@ -42,7 +63,7 @@ fn encoded<'a, E: core::fmt::Debug>(
     alloc: Alloc<'a>,
     #[blaze::consumes] result: Result<cap::String, E>,
 ) -> LinearGuard<cap::String, impl FnOnce(cap::String) + 'a> {
-    LinearGuard::new(result.expect("encode"), move |text| text.drop_with(alloc))
+    LinearGuard::new(must_ok(result, "encode"), move |text| text.drop_with(alloc))
 }
 
 // ToValue builds allocator-bound scratch data infallibly. Measure a successful
@@ -74,12 +95,15 @@ fn capability_encoders_propagate_output_refusals() {
     let build = BuildSpec::default_in(heap());
     let check = CheckSpec::default_in(heap());
     let test = TestSpec::default_in(heap());
-    let run = decode_run_spec_json("{}", heap()).expect("run");
-    let request = build.to_request_in(heap()).expect("request");
-    let response = decode_response_json(
-        r#"{"status":"error","error":{"code":"eval_error","message":"missing arm","path":"code"},"diagnostics":[]}"#,
-        heap(),
-    ).expect("response");
+    let run = must_ok(decode_run_spec_json("{}", heap()), "run");
+    let request = must_ok(build.to_request_in(heap()), "request");
+    let response = must_ok(
+        decode_response_json(
+            r#"{"status":"error","error":{"code":"eval_error","message":"missing arm","path":"code"},"diagnostics":[]}"#,
+            heap(),
+        ),
+        "response",
+    );
     let mode = CompileMode::Jit { eager: true };
     refuse_output(&failing, |a| with alloc = a { encode_compile_mode_json(mode) });
     refuse_output(&failing, |a| with alloc = a { encode_emit_mode_json(EmitMode::Jit) });
@@ -126,9 +150,8 @@ fn round_trip_request(req: &Request<Alloc<'static>>) -> String<Alloc<'static>> {
 
 fn expect_schema_err(json: &str) -> (String<Alloc<'static>>, Shape, String<Alloc<'static>>) {
     let a = heap();
-    let err = decode_request_json(json, a)
-        .expect_err("expected strict schema error, but decode succeeded");
-    let rendered = format_in!(a, "{err}");
+    let err = must_err(decode_request_json(json, a), "expected strict schema error, but decode succeeded");
+    let rendered = blaze_own::text::format(a, core::format_args!("{err}"));
     match err {
         ApiDecodeError::Schema(shape_err) => (shape_err.path, shape_err.shape, rendered),
         ApiDecodeError::Syntax(syntax_err) => {
@@ -157,7 +180,7 @@ fn round_trip_all_request_and_target_variants() {
     let mut custom_safety = SafetyPolicy::strict_in(a);
     custom_safety.allow_all_unsafe = true;
     let check_pkg = Request::Check {
-        target: Target::package("blaze-api", a).expect("wire text"),
+        target: must_ok(Target::package("blaze-api", a), "wire text"),
         safety: custom_safety,
         debug: DebugOpts { stats: true, causal_parquet: true, plain: false },
     };
@@ -165,7 +188,7 @@ fn round_trip_all_request_and_target_variants() {
 
     // 3. Build (JIT lazy, Bin without package, no out)
     let build_jit_lazy = Request::Build {
-        target: Target::bin(None, "hello", a).expect("wire text"),
+        target: must_ok(Target::bin(None, "hello", a), "wire text"),
         mode: CompileMode::Jit { eager: false },
         out: None,
         safety: SafetyPolicy::strict_in(a),
@@ -179,7 +202,7 @@ fn round_trip_all_request_and_target_variants() {
 
     // 4. Build (JIT eager, Bin with package, explicit out)
     let build_jit_eager = Request::Build {
-        target: Target::bin(Some("app"), "server", a).expect("wire text"),
+        target: must_ok(Target::bin(Some("app"), "server", a), "wire text"),
         mode: CompileMode::Jit { eager: true },
         out: Some(String::from_str_in("dist/server", a)),
         safety: SafetyPolicy::strict_in(a),
@@ -192,7 +215,7 @@ fn round_trip_all_request_and_target_variants() {
         let mut safety = SafetyPolicy::strict_in(a);
         safety.allow_all_unsafe = true;
         let build_aot = Request::Build {
-            target: Target::package("demo", a).expect("wire text"),
+            target: must_ok(Target::package("demo", a), "wire text"),
             mode: CompileMode::ExperimentalAot { opt_all },
             out: Some(String::from_str_in("/tmp/demo", a)),
             safety,
@@ -206,7 +229,7 @@ fn round_trip_all_request_and_target_variants() {
     args.push(String::from_str_in("--port", a));
     args.push(String::from_str_in("8080", a));
     let run_req = Request::Run {
-        target: Target::bin(Some("web"), "webd", a).expect("wire text"),
+        target: must_ok(Target::bin(Some("web"), "webd", a), "wire text"),
         args,
         safety: SafetyPolicy::strict_in(a),
         debug: DebugOpts::NONE,
@@ -215,14 +238,14 @@ fn round_trip_all_request_and_target_variants() {
 
     // 7. Test (Test target with and without package/filter)
     let test_all = Request::Test {
-        target: Target::test(None, None, a).expect("wire text"),
+        target: must_ok(Target::test(None, None, a), "wire text"),
         safety: SafetyPolicy::strict_in(a),
         debug: DebugOpts::NONE,
     };
     round_trip_request(&test_all);
 
     let test_filtered = Request::Test {
-        target: Target::test(Some("blaze-api"), Some("round_trip"), a).expect("wire text"),
+        target: must_ok(Target::test(Some("blaze-api"), Some("round_trip"), a), "wire text"),
         safety: SafetyPolicy::strict_in(a),
         debug: DebugOpts { stats: false, causal_parquet: false, plain: true },
     };
@@ -232,7 +255,9 @@ fn round_trip_all_request_and_target_variants() {
     round_trip_request(&Request::Why { query: WhyQuery::Summary { limit: 15 } });
     round_trip_request(&Request::Why { query: WhyQuery::Top { limit: 5 } });
     round_trip_request(&Request::Why { query: WhyQuery::Wasted { limit: 50 } });
-    round_trip_request(&Request::Why { query: WhyQuery::target("src/main.rs::main", a).expect("wire text") });
+    round_trip_request(&Request::Why {
+        query: must_ok(WhyQuery::target("src/main.rs::main", a), "wire text"),
+    });
 }
 
 #[test]
@@ -240,7 +265,7 @@ fn minimal_wire_defaults_for_optional_fields() {
     let a = heap();
 
     // `check` with only `cmd` defaults target -> Workspace, safety -> strict, debug -> NONE.
-    let req = decode_request_json(r#"{"cmd":"check"}"#, a).expect("minimal check");
+    let req = must_ok(decode_request_json(r#"{"cmd":"check"}"#, a), "minimal check");
     assert_eq!(
         req,
         Request::Check {
@@ -251,8 +276,10 @@ fn minimal_wire_defaults_for_optional_fields() {
     );
 
     // `build` with `mode` (`eager` omitted -> false) defaults target/out/safety/debug.
-    let req = decode_request_json(r#"{"cmd":"build","mode":{"kind":"jit"}}"#, a)
-        .expect("minimal jit build");
+    let req = must_ok(
+        decode_request_json(r#"{"cmd":"build","mode":{"kind":"jit"}}"#, a),
+        "minimal jit build",
+    );
     assert_eq!(
         req,
         Request::Build {
@@ -265,11 +292,13 @@ fn minimal_wire_defaults_for_optional_fields() {
     );
 
     // `build` with `experimental_aot` (`opt_all` omitted -> false) and explicit null `out`.
-    let req = decode_request_json(
-        r#"{"cmd":"build","mode":{"kind":"experimental_aot"},"out":null}"#,
-        a,
-    )
-    .expect("minimal aot build");
+    let req = must_ok(
+        decode_request_json(
+            r#"{"cmd":"build","mode":{"kind":"experimental_aot"},"out":null}"#,
+            a,
+        ),
+        "minimal aot build",
+    );
     assert_eq!(
         req,
         Request::Build {
@@ -282,8 +311,10 @@ fn minimal_wire_defaults_for_optional_fields() {
     );
 
     // `why` summary with omitted `limit` defaults to DEFAULT_WHY_LIMIT.
-    let req = decode_request_json(r#"{"cmd":"why","query":{"kind":"summary"}}"#, a)
-        .expect("minimal why summary");
+    let req = must_ok(
+        decode_request_json(r#"{"cmd":"why","query":{"kind":"summary"}}"#, a),
+        "minimal why summary",
+    );
     let expected: Request<blaze_own::Alloc<'_>> =
         Request::Why { query: WhyQuery::Summary { limit: DEFAULT_WHY_LIMIT } };
     assert_eq!(req, expected);
@@ -339,7 +370,7 @@ fn illegal_compile_mode_combinations_are_refused() {
 fn decode_compile_mode_json_for_build_opts() {
     let a = heap();
 
-    let jit_default = decode_compile_mode_json(r#"{"kind":"jit"}"#, a).expect("jit default");
+    let jit_default = must_ok(decode_compile_mode_json(r#"{"kind":"jit"}"#, a), "jit default");
     assert_eq!(jit_default, CompileMode::Jit { eager: false });
     assert_eq!(
         encoded(a, with alloc = a { encode_compile_mode_json(jit_default) }).as_str(),
@@ -347,13 +378,15 @@ fn decode_compile_mode_json_for_build_opts() {
     );
 
     let jit_eager =
-        decode_compile_mode_json(r#"{"kind":"jit","eager":true}"#, a).expect("jit eager");
+        must_ok(decode_compile_mode_json(r#"{"kind":"jit","eager":true}"#, a), "jit eager");
     assert_eq!(jit_eager, CompileMode::Jit { eager: true });
     let json = encoded(a, with alloc = a { encode_compile_mode_json(jit_eager) });
-    assert_eq!(decode_compile_mode_json(json.as_str(), a).expect("mode"), jit_eager);
+    assert_eq!(must_ok(decode_compile_mode_json(json.as_str(), a), "mode"), jit_eager);
 
-    let aot_opt = decode_compile_mode_json(r#"{"kind":"experimental_aot","opt_all":true}"#, a)
-        .expect("aot opt_all");
+    let aot_opt = must_ok(
+        decode_compile_mode_json(r#"{"kind":"experimental_aot","opt_all":true}"#, a),
+        "aot opt_all",
+    );
     assert_eq!(aot_opt, CompileMode::ExperimentalAot { opt_all: true });
     assert_eq!(
         encoded(a, with alloc = a { encode_compile_mode_json(aot_opt) }).as_str(),
@@ -361,10 +394,12 @@ fn decode_compile_mode_json_for_build_opts() {
     );
 
     // Illegal combo on `--opts`: `opt_all` on `jit` is refused.
-    let err = decode_compile_mode_json(r#"{"kind":"jit","opt_all":false}"#, a)
-        .expect_err("opt_all on jit must fail");
+    let err = must_err(
+        decode_compile_mode_json(r#"{"kind":"jit","opt_all":false}"#, a),
+        "opt_all on jit must fail",
+    );
     assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
-    let rendered = format_in!(a, "{err}");
+    let rendered = blaze_own::text::format(a, core::format_args!("{err}"));
     assert!(rendered.as_str().contains(r#"unknown field "opt_all""#), "{rendered}");
 }
 
@@ -442,17 +477,17 @@ fn request_byte_limit_includes_whitespace_before_decoding() {
         for _ in text.as_str().len()..most {
             text.push(' ');
         }
-        decode_request_json(text.as_str(), a).expect("exactly 1 MiB");
+        must_ok(decode_request_json(text.as_str(), a), "exactly 1 MiB");
         text.push(' ');
         let input = text.as_str();
         for error in [
-            decode_request_json(input, a).expect_err("request"),
-            decode_compile_mode_json(input, a).expect_err("compile mode"),
-            decode_emit_mode_json(input, a).expect_err("emit mode"),
-            decode_build_spec_json(input, a).expect_err("build"),
-            decode_run_spec_json(input, a).expect_err("run"),
-            decode_check_spec_json(input, a).expect_err("check"),
-            decode_test_spec_json(input, a).expect_err("test"),
+            must_err(decode_request_json(input, a), "request"),
+            must_err(decode_compile_mode_json(input, a), "compile mode"),
+            must_err(decode_emit_mode_json(input, a), "emit mode"),
+            must_err(decode_build_spec_json(input, a), "build"),
+            must_err(decode_run_spec_json(input, a), "run"),
+            must_err(decode_check_spec_json(input, a), "check"),
+            must_err(decode_test_spec_json(input, a), "test"),
         ] {
             match error {
                 ApiDecodeError::Syntax(e) => {
@@ -462,10 +497,10 @@ fn request_byte_limit_includes_whitespace_before_decoding() {
             }
         }
         for error in [
-            decode_request_tab(input, a).expect_err("request"),
-            decode_build_spec_tab(input, a).expect_err("build"),
-            decode_check_spec_tab(input, a).expect_err("check"),
-            decode_test_spec_tab(input, a).expect_err("test"),
+            must_err(decode_request_tab(input, a), "request"),
+            must_err(decode_build_spec_tab(input, a), "build"),
+            must_err(decode_check_spec_tab(input, a), "check"),
+            must_err(decode_test_spec_tab(input, a), "test"),
         ] {
             match error {
                 crate::ApiTabDecodeError::Syntax(e) => {
@@ -489,15 +524,15 @@ fn escaped_controls_in_request_selectors_and_nul_in_arguments_are_refused() {
         assert_eq!(path.as_str(), expected);
         assert!(matches!(shape, Shape::Invalid { .. }));
     }
-    let err = decode_build_spec_json(r#"{"out":"a\rb"}"#, a).expect_err("invalid path");
+    let err = must_err(decode_build_spec_json(r#"{"out":"a\rb"}"#, a), "invalid path");
     assert_eq!(err.path(), Some("out"));
-    let err = decode_test_spec_json(r#"{"filter":"a\u007fb"}"#, a).expect_err("invalid filter");
+    let err = must_err(decode_test_spec_json(r#"{"filter":"a\u007fb"}"#, a), "invalid filter");
     assert_eq!(err.path(), Some("filter"));
-    let err = decode_check_spec_json(r#"{"packages":["a\tb"]}"#, a).expect_err("invalid name");
+    let err = must_err(decode_check_spec_json(r#"{"packages":["a\tb"]}"#, a), "invalid name");
     assert_eq!(err.path(), Some("packages[0]"));
-    let err = decode_run_spec_json(r#"{"args":["\u0000"]}"#, a).expect_err("invalid argv");
+    let err = must_err(decode_run_spec_json(r#"{"args":["\u0000"]}"#, a), "invalid argv");
     assert_eq!(err.path(), Some("args[0]"));
-    let spec = decode_run_spec_json(r#"{"args":["a\nb"]}"#, a).expect("multiline argument");
+    let spec = must_ok(decode_run_spec_json(r#"{"args":["a\nb"]}"#, a), "multiline argument");
     assert_eq!(spec.args[0].as_str(), "a\nb");
 }
 
@@ -505,16 +540,17 @@ fn escaped_controls_in_request_selectors_and_nul_in_arguments_are_refused() {
 fn syntax_errors_and_duplicate_keys_are_refused() {
     let a = heap();
 
-    let err = decode_request_json(r#"{"cmd":"check","cmd":"test"}"#, a)
-        .expect_err("duplicate key must fail");
+    let err = must_err(
+        decode_request_json(r#"{"cmd":"check","cmd":"test"}"#, a),
+        "duplicate key must fail",
+    );
     assert!(err.is_syntax());
     assert_eq!(err.path(), None);
 
-    let err = decode_request_json(r#"{"cmd":"check"} trailing"#, a)
-        .expect_err("trailing garbage must fail");
+    let err = must_err(decode_request_json(r#"{"cmd":"check"} trailing"#, a), "trailing garbage must fail");
     assert!(err.is_syntax());
 
-    let err = decode_request_json(r#"{bad json"#, a).expect_err("malformed json must fail");
+    let err = must_err(decode_request_json(r#"{bad json"#, a), "malformed json must fail");
     assert!(err.is_syntax());
 }
 
@@ -557,14 +593,16 @@ fn response_json_and_tab_round_trip() {
     };
 
     let json = encode_response_json(&ok_resp, a);
-    let back = decode_response_json(json.as_str(), a).expect("decode ok response");
+    let back = must_ok(decode_response_json(json.as_str(), a), "decode ok response");
     assert_eq!(back, ok_resp);
 
     let tab = encoded(a, with alloc = a { encode_response_tab(&ok_resp) });
     assert!(tab.as_str().contains("status:ok"), "tab: {}", tab.as_str());
     let decoded: Response<Alloc<'_>> =
-        blaze_tab::read_typed(tab.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, a)
-            .expect("decode sparse diagnostics from TAB");
+        must_ok(
+            blaze_tab::read_typed(tab.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, a),
+            "decode sparse diagnostics from TAB",
+        );
     assert_eq!(decoded, ok_resp);
 
     let err_resp = Response::Err {
@@ -576,12 +614,14 @@ fn response_json_and_tab_round_trip() {
         diagnostics: Vec::new_in(a),
     };
     let err_json = encode_response_json(&err_resp, a);
-    let err_back = decode_response_json(err_json.as_str(), a).expect("decode err response");
+    let err_back = must_ok(decode_response_json(err_json.as_str(), a), "decode err response");
     assert_eq!(err_back, err_resp);
     let tab = encoded(a, with alloc = a { encode_response_tab(&err_resp) });
     let decoded: Response<Alloc<'_>> =
-        blaze_tab::read_typed(tab.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, a)
-            .expect("decode typed TAB error");
+        must_ok(
+            blaze_tab::read_typed(tab.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, a),
+            "decode typed TAB error",
+        );
     assert_eq!(decoded, err_resp);
 }
 
@@ -590,20 +630,22 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     let a = heap();
 
     // 1. Default empty BuildSpec -> Dev + Jit.
-    let minimal: BuildSpec<_> = decode_build_spec_json("{}", a).expect("minimal BuildSpec");
+    let minimal: BuildSpec<_> = must_ok(decode_build_spec_json("{}", a), "minimal BuildSpec");
     assert_eq!(minimal.profile, Profile::Dev);
     assert_eq!(minimal.emit, EmitMode::Jit);
     assert!(minimal.packages.is_empty());
 
     // 2. All EmitMode variants: jit, precompiled, bundle, standalone (default link by profile).
-    let jit = decode_build_spec_json(r#"{"emit":"jit"}"#, a).expect("jit");
+    let jit = must_ok(decode_build_spec_json(r#"{"emit":"jit"}"#, a), "jit");
     assert_eq!(jit.emit, EmitMode::Jit);
 
-    let pre = decode_build_spec_json(
-        r#"{"packages":["blaze-api","blaze-repl"],"emit":"precompiled","profile":"release","workers":8}"#,
-        a,
-    )
-    .expect("precompiled release");
+    let pre = must_ok(
+        decode_build_spec_json(
+            r#"{"packages":["blaze-api","blaze-repl"],"emit":"precompiled","profile":"release","workers":8}"#,
+            a,
+        ),
+        "precompiled release",
+    );
     assert_eq!(pre.emit, EmitMode::Precompiled);
     assert_eq!(pre.profile, Profile::Release);
     assert_eq!(pre.workers, Some(8));
@@ -613,68 +655,78 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
 
     // Round-trip JSON + TAB.
     let pre_json = encoded(a, with alloc = a { encode_build_spec_json(&pre) });
-    assert_eq!(decode_build_spec_json(pre_json.as_str(), a).expect("rt json"), pre);
+    assert_eq!(must_ok(decode_build_spec_json(pre_json.as_str(), a), "rt json"), pre);
     let pre_tab = encoded(a, with alloc = a { encode_build_spec_tab(&pre) });
-    assert_eq!(decode_build_spec_tab(pre_tab.as_str(), a).expect("rt tab"), pre);
+    assert_eq!(must_ok(decode_build_spec_tab(pre_tab.as_str(), a), "rt tab"), pre);
 
     // 3. Bundle mode.
-    let bundle = decode_build_spec_json(r#"{"emit":"bundle","pgo_profile":"ci.blzpgo"}"#, a)
-        .expect("bundle");
+    let bundle = must_ok(
+        decode_build_spec_json(r#"{"emit":"bundle","pgo_profile":"ci.blzpgo"}"#, a),
+        "bundle",
+    );
     assert_eq!(bundle.emit, EmitMode::Bundle);
     assert_eq!(bundle.pgo_profile.as_ref().map(|s| s.as_str()), Some("ci.blzpgo"));
 
     // 4. Standalone defaults link=Incremental on Dev, link=Full on Release, and lto=Thin on both!
-    let sa_dev = decode_build_spec_json(r#"{"emit":"standalone"}"#, a).expect("standalone dev");
+    let sa_dev = must_ok(decode_build_spec_json(r#"{"emit":"standalone"}"#, a), "standalone dev");
     assert_eq!(sa_dev.emit, EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin });
 
-    let sa_rel = decode_build_spec_json(
-        r#"{"emit":"standalone","profile":"release"}"#,
-        a,
-    )
-    .expect("standalone release");
+    let sa_rel = must_ok(
+        decode_build_spec_json(
+            r#"{"emit":"standalone","profile":"release"}"#,
+            a,
+        ),
+        "standalone release",
+    );
     assert_eq!(sa_rel.emit, EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin });
 
     // 5. Explicit standalone link/lto object forms override defaults cleanly.
-    let sa_explicit = decode_build_spec_json(
-        r#"{"emit":{"kind":"standalone","link":"incremental"},"profile":"release","opt_all":true}"#,
-        a,
-    )
-    .expect("standalone explicit incremental");
+    let sa_explicit = must_ok(
+        decode_build_spec_json(
+            r#"{"emit":{"kind":"standalone","link":"incremental"},"profile":"release","opt_all":true}"#,
+            a,
+        ),
+        "standalone explicit incremental",
+    );
     assert_eq!(
         sa_explicit.emit,
         EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin }
     );
     assert!(sa_explicit.opt_all);
 
-    let sa_full_lto = decode_build_spec_json(
-        r#"{"emit":{"standalone":{"link":"full","lto":"full"}},"profile":"release"}"#,
-        a,
-    )
-    .expect("standalone explicit full lto");
+    let sa_full_lto = must_ok(
+        decode_build_spec_json(
+            r#"{"emit":{"standalone":{"link":"full","lto":"full"}},"profile":"release"}"#,
+            a,
+        ),
+        "standalone explicit full lto",
+    );
     assert_eq!(sa_full_lto.emit, EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full });
     let sa_full_json = encoded(a, with alloc = a { encode_build_spec_json(&sa_full_lto) });
     assert_eq!(
-        decode_build_spec_json(sa_full_json.as_str(), a).expect("rt standalone full json"),
+        must_ok(decode_build_spec_json(sa_full_json.as_str(), a), "rt standalone full json"),
         sa_full_lto
     );
     let sa_full_tab = encoded(a, with alloc = a { encode_build_spec_tab(&sa_full_lto) });
     assert_eq!(
-        decode_build_spec_tab(sa_full_tab.as_str(), a).expect("rt standalone full tab"),
+        must_ok(decode_build_spec_tab(sa_full_tab.as_str(), a), "rt standalone full tab"),
         sa_full_lto
     );
 
-    let sa_nested_default = decode_build_spec_json(
-        r#"{"emit":{"standalone":{}},"profile":"release"}"#,
-        a,
-    )
-    .expect("standalone nested default");
+    let sa_nested_default = must_ok(
+        decode_build_spec_json(
+            r#"{"emit":{"standalone":{}},"profile":"release"}"#,
+            a,
+        ),
+        "standalone nested default",
+    );
     assert_eq!(
         sa_nested_default.emit,
         EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin }
     );
 
     // 6. Standalone EmitMode JSON codec and CLI shorthand parser.
-    assert_eq!(decode_emit_mode_json(r#""precompiled""#, a).expect("emit pre"), EmitMode::Precompiled);
+    assert_eq!(must_ok(decode_emit_mode_json(r#""precompiled""#, a), "emit pre"), EmitMode::Precompiled);
     assert_eq!(
         encoded(a, with alloc = a {
             encode_emit_mode_json(EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin })
@@ -688,15 +740,15 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
         r#"{"kind":"standalone","link":"full","lto":"full"}"#
     );
     assert_eq!(
-        EmitMode::parse_cli_shorthand("standalone", Profile::Release).expect("cli rel"),
+        must_ok(EmitMode::parse_cli_shorthand("standalone", Profile::Release), "cli rel"),
         EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin }
     );
     assert_eq!(
-        EmitMode::parse_cli_shorthand("standalone", Profile::Dev).expect("cli dev"),
+        must_ok(EmitMode::parse_cli_shorthand("standalone", Profile::Dev), "cli dev"),
         EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin }
     );
     assert_eq!(
-        EmitMode::parse_cli_shorthand("precompiled", Profile::Dev).expect("cli pre"),
+        must_ok(EmitMode::parse_cli_shorthand("precompiled", Profile::Dev), "cli pre"),
         EmitMode::Precompiled
     );
     assert!(EmitMode::parse_cli_shorthand("lazy", Profile::Dev).is_err());
@@ -715,10 +767,13 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     assert!(argv.iter().map(|s| s.as_str()).eq(expected), "expected {expected:?}, got {argv:?}");
 
     // 8. BuildSpec -> Request uses Target::Packages for multi-crate batches.
-    let req = pre.to_request_in(a).expect("build request");
+    let req = must_ok(pre.to_request_in(a), "build request");
     match &req {
         Request::Build { target, mode, .. } => {
-            assert_eq!(target, &Target::packages(["blaze-api", "blaze-repl"].into_iter(), a).expect("packages"));
+            assert_eq!(
+                target,
+                &must_ok(Target::packages(["blaze-api", "blaze-repl"].into_iter(), a), "packages"),
+            );
             assert_eq!(*mode, CompileMode::Jit { eager: true });
         }
         Request::Check { .. } | Request::Run { .. } | Request::Test { .. } | Request::Why { .. } => {
@@ -732,7 +787,7 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
 fn build_packages_obey_request_wire_invariants_without_reordering() {
     let a = heap();
     for json in [r#"{"packages":["z","a","z"]}"#, r#"{"packages":["z",""]}"#] {
-        let err = decode_build_spec_json(json, a).expect_err("invalid build packages");
+        let err = must_err(decode_build_spec_json(json, a), "invalid build packages");
         assert_eq!(err.path(), Some("packages"));
         assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
     }
@@ -742,8 +797,8 @@ fn build_packages_obey_request_wire_invariants_without_reordering() {
     assert_eq!(path.as_str(), "target.names");
     assert!(matches!(shape, Shape::Invalid { .. }));
 
-    let mut spec = decode_build_spec_json(r#"{"packages":["z","a","m"]}"#, a).expect("unique names");
-    let request = spec.to_request_in(a).expect("build request");
+    let mut spec = must_ok(decode_build_spec_json(r#"{"packages":["z","a","m"]}"#, a), "unique names");
+    let request = must_ok(spec.to_request_in(a), "build request");
     let json = round_trip_request(&request);
     assert!(json.as_str().contains(r#""names":["z","a","m"]"#));
     spec.packages.push(String::from_str_in("z", a));
@@ -754,94 +809,115 @@ fn build_packages_obey_request_wire_invariants_without_reordering() {
 fn build_spec_rejects_unknown_keys_and_illegal_combinations() {
     let a = heap();
 
-    let err = decode_build_spec_json(r#"{"emit":[]}"#, a).expect_err("list is not a mode");
+    let err = must_err(decode_build_spec_json(r#"{"emit":[]}"#, a), "list is not a mode");
     assert_eq!(err.path(), Some("emit"));
     assert_eq!(err.shape(), Some(Shape::Expected { expected: Kind::Text, found: Kind::List }));
 
     // Unknown top-level field.
-    let err = decode_build_spec_json(r#"{"emit":"jit","bogus":true}"#, a)
-        .expect_err("unknown key must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"emit":"jit","bogus":true}"#, a),
+        "unknown key must be refused",
+    );
     assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
-    let msg = format_in!(a, "{err}");
+    let msg = blaze_own::text::format(a, core::format_args!("{err}"));
     assert!(msg.as_str().contains(r#"unknown field "bogus""#), "{msg}");
 
     // Invalid emit variant string (e.g. "lazy").
-    let err = decode_build_spec_json(r#"{"emit":"lazy"}"#, a)
-        .expect_err("invalid emit string must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"emit":"lazy"}"#, a),
+        "invalid emit string must be refused",
+    );
     assert_eq!(err.path(), Some("emit"));
     assert_eq!(err.shape(), Some(Shape::UnknownVariant));
-    let msg = format_in!(a, "{err}");
+    let msg = blaze_own::text::format(a, core::format_args!("{err}"));
     assert!(msg.as_str().contains(r#""jit""#), "{msg}");
     assert!(msg.as_str().contains(r#""precompiled""#), "{msg}");
     assert!(msg.as_str().contains(r#""bundle""#), "{msg}");
     assert!(msg.as_str().contains(r#""standalone""#), "{msg}");
 
     // Bogus link mode on standalone.
-    let err = decode_build_spec_json(r#"{"emit":{"kind":"standalone","link":"turbo"}}"#, a)
-        .expect_err("invalid link mode must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"emit":{"kind":"standalone","link":"turbo"}}"#, a),
+        "invalid link mode must be refused",
+    );
     assert_eq!(err.path(), Some("emit.link"));
     assert_eq!(err.shape(), Some(Shape::UnknownVariant));
-    let msg = format_in!(a, "{err}");
+    let msg = blaze_own::text::format(a, core::format_args!("{err}"));
     assert!(msg.as_str().contains(r#""full""#), "{msg}");
     assert!(msg.as_str().contains(r#""incremental""#), "{msg}");
 
     // Bogus lto mode on standalone (both internally and externally tagged forms) refused strictly.
-    let err = decode_build_spec_json(r#"{"emit":{"kind":"standalone","lto":"ultra"}}"#, a)
-        .expect_err("invalid lto mode must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"emit":{"kind":"standalone","lto":"ultra"}}"#, a),
+        "invalid lto mode must be refused",
+    );
     assert_eq!(err.path(), Some("emit.lto"));
     assert_eq!(err.shape(), Some(Shape::UnknownVariant));
-    let msg = format_in!(a, "{err}");
+    let msg = blaze_own::text::format(a, core::format_args!("{err}"));
     assert!(msg.as_str().contains(r#""thin""#), "{msg}");
     assert!(msg.as_str().contains(r#""full""#), "{msg}");
 
-    let err = decode_build_spec_json(
-        r#"{"emit":{"standalone":{"link":"full","lto":"fat"}}}"#,
-        a,
-    )
-    .expect_err("invalid nested lto mode must be refused");
+    let err = must_err(
+        decode_build_spec_json(
+            r#"{"emit":{"standalone":{"link":"full","lto":"fat"}}}"#,
+            a,
+        ),
+        "invalid nested lto mode must be refused",
+    );
     assert_eq!(err.path(), Some("emit.standalone.lto"));
     assert_eq!(err.shape(), Some(Shape::UnknownVariant));
 
     // `link` or `lto` on non-standalone emit mode is refused as unknown field.
-    let err = decode_build_spec_json(r#"{"emit":{"kind":"jit","link":"full"}}"#, a)
-        .expect_err("link on jit must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"emit":{"kind":"jit","link":"full"}}"#, a),
+        "link on jit must be refused",
+    );
     assert_eq!(err.path(), Some("emit"));
     assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
 
-    let err = decode_build_spec_json(r#"{"emit":{"kind":"jit","lto":"full"}}"#, a)
-        .expect_err("lto on jit must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"emit":{"kind":"jit","lto":"full"}}"#, a),
+        "lto on jit must be refused",
+    );
     assert_eq!(err.path(), Some("emit"));
     assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
 
     // `opt_all: true` on non-standalone emit mode is refused.
-    let err = decode_build_spec_json(r#"{"emit":"precompiled","opt_all":true}"#, a)
-        .expect_err("opt_all on precompiled must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"emit":"precompiled","opt_all":true}"#, a),
+        "opt_all on precompiled must be refused",
+    );
     assert_eq!(err.path(), Some("opt_all"));
     assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
 
     // A second invalid option must not redirect the first diagnostic.
-    let err = decode_build_spec_json(
-        r#"{"packages":["a","b"],"bin":"app","opt_all":true}"#,
-        a,
-    )
-    .expect_err("a bin cannot select multiple packages");
+    let err = must_err(
+        decode_build_spec_json(
+            r#"{"packages":["a","b"],"bin":"app","opt_all":true}"#,
+            a,
+        ),
+        "a bin cannot select multiple packages",
+    );
     assert_eq!(err.path(), Some("bin"));
-    assert!(format_in!(a, "{err}").as_str().contains("at most one package"));
+    assert!(blaze_own::text::format(a, core::format_args!("{err}")).as_str().contains("at most one package"));
 
     // Both `out` and `out_dir` refused.
-    let err = decode_build_spec_json(r#"{"out":"./a","out_dir":"./dist"}"#, a)
-        .expect_err("both out and out_dir must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"out":"./a","out_dir":"./dist"}"#, a),
+        "both out and out_dir must be refused",
+    );
     assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
 
     // `workers: 0` refused.
-    let err = decode_build_spec_json(r#"{"workers":0}"#, a)
-        .expect_err("workers=0 must be refused");
+    let err = must_err(decode_build_spec_json(r#"{"workers":0}"#, a), "workers=0 must be refused");
     assert_eq!(err.path(), Some("workers"));
     assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
 
     // Invalid profile value refused.
-    let err = decode_build_spec_json(r#"{"profile":"fast"}"#, a)
-        .expect_err("invalid profile must be refused");
+    let err = must_err(
+        decode_build_spec_json(r#"{"profile":"fast"}"#, a),
+        "invalid profile must be refused",
+    );
     assert_eq!(err.path(), Some("profile"));
     assert_eq!(err.shape(), Some(Shape::UnknownVariant));
 }
@@ -860,10 +936,10 @@ fn tab_decoders_bound_expansion_before_rejecting_unknown_fields() {
         }
         tab.push_str("]}");
         for error in [
-            decode_request_tab(tab.as_str(), a).expect_err("request"),
-            decode_build_spec_tab(tab.as_str(), a).expect_err("build"),
-            decode_check_spec_tab(tab.as_str(), a).expect_err("check"),
-            decode_test_spec_tab(tab.as_str(), a).expect_err("test"),
+            must_err(decode_request_tab(tab.as_str(), a), "request"),
+            must_err(decode_build_spec_tab(tab.as_str(), a), "build"),
+            must_err(decode_check_spec_tab(tab.as_str(), a), "check"),
+            must_err(decode_test_spec_tab(tab.as_str(), a), "test"),
         ] {
             match error {
                 crate::ApiTabDecodeError::Syntax(e) => {
@@ -884,9 +960,9 @@ fn package_selections_reject_empty_duplicate_and_separator_names() {
         (r#"{"packages":["a","b","a"]}"#, "packages"),
     ] {
         for error in [
-            decode_run_spec_json(json, a).expect_err("run"),
-            decode_test_spec_json(json, a).expect_err("test"),
-            decode_check_spec_json(json, a).expect_err("check"),
+            must_err(decode_run_spec_json(json, a), "run"),
+            must_err(decode_test_spec_json(json, a), "test"),
+            must_err(decode_check_spec_json(json, a), "check"),
         ] {
             assert_eq!(error.path(), Some(path));
         }
@@ -895,21 +971,21 @@ fn package_selections_reject_empty_duplicate_and_separator_names() {
         (r#"{"cmd":"check","target":{"kind":"package","name":""}}"#, "target.name"),
         (r#"{"cmd":"run","target":{"kind":"bin","package":"--","name":"a"}}"#, "target.package"),
     ] {
-        assert_eq!(decode_request_json(json, a).expect_err("invalid selector").path(), Some(path));
+        assert_eq!(must_err(decode_request_json(json, a), "invalid selector").path(), Some(path));
     }
 }
 
 #[test]
 fn options_cannot_end_parsing_but_program_arguments_can_contain_separators() {
     let a = heap();
-    let err = decode_build_spec_json(r#"{"out_dir":"--"}"#, a).expect_err("separator");
+    let err = must_err(decode_build_spec_json(r#"{"out_dir":"--"}"#, a), "separator");
     assert_eq!(err.path(), Some("out_dir"));
-    let err = decode_run_spec_json(r#"{"bin":"--"}"#, a).expect_err("separator");
+    let err = must_err(decode_run_spec_json(r#"{"bin":"--"}"#, a), "separator");
     assert_eq!(err.path(), Some("bin"));
     let mut spec = BuildSpec::default_in(a);
     spec.pgo_profile = Some(String::from_str_in("a\0b", a));
     assert!(matches!(spec.validate(), Err(("pgo_profile", _))));
-    let run = decode_run_spec_json(r#"{"args":["","--"]}"#, a).expect("literal arguments");
+    let run = must_ok(decode_run_spec_json(r#"{"args":["","--"]}"#, a), "literal arguments");
     assert_eq!(run.args.len(), 2);
 }
 
@@ -917,9 +993,9 @@ fn options_cannot_end_parsing_but_program_arguments_can_contain_separators() {
 fn target_cannot_be_the_passthrough_separator() {
     let a = heap();
     let input = r#"{"targets":["--"]}"#;
-    let build = decode_build_spec_json(input, a).expect_err("separator in build targets");
+    let build = must_err(decode_build_spec_json(input, a), "separator in build targets");
     assert_eq!(build.path(), Some("targets[0]"));
-    let check = decode_check_spec_json(input, a).expect_err("separator in check targets");
+    let check = must_err(decode_check_spec_json(input, a), "separator in check targets");
     assert_eq!(check.path(), Some("targets[0]"));
 }
 
@@ -927,19 +1003,21 @@ fn target_cannot_be_the_passthrough_separator() {
 fn typed_target_count_survives_cli_expansion() {
     let a = heap();
     let packed = r#"{"targets":["x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu"]}"#;
-    let err = decode_build_spec_json(packed, a).expect_err("two targets in one element");
+    let err = must_err(decode_build_spec_json(packed, a), "two targets in one element");
     assert_eq!(err.path(), Some("targets[0]"));
-    let err = decode_check_spec_json(r#"{"targets":["native","  "]}"#, a)
-        .expect_err("empty target");
+    let err = must_err(decode_check_spec_json(r#"{"targets":["native","  "]}"#, a), "empty target");
     assert_eq!(err.path(), Some("targets[1]"));
 
-    let mut spec = decode_build_spec_json(
-        r#"{"targets":["native"],"emit":"bundle","out":"app"}"#, a,
-    ).expect("one target");
+    let mut spec = must_ok(
+        decode_build_spec_json(
+            r#"{"targets":["native"],"emit":"bundle","out":"app"}"#, a,
+        ),
+        "one target",
+    );
     spec.targets[0] = String::from_str_in("native,aarch64-unknown-linux-gnu", a);
     assert!(matches!(spec.validate(), Err(("targets", _))));
     let tab = encoded(a, with alloc = a { encode_build_spec_tab(&spec) });
-    match decode_build_spec_tab(tab.as_str(), a).expect_err("packed targets in TAB") {
+    match must_err(decode_build_spec_tab(tab.as_str(), a), "packed targets in TAB") {
         crate::ApiTabDecodeError::Schema(e) => assert_eq!(e.path.as_str(), "targets[0]"),
         crate::ApiTabDecodeError::Syntax(e) => panic!("unexpected TAB syntax error: {e}"),
     }
@@ -952,10 +1030,10 @@ fn plain_spec_diagnostics_match_rpc_before_passthrough() {
     let run = r#"{"debug":{"stats":true,"plain":true},"args":["--help"]}"#;
     let test = r#"{"debug":{"stats":true,"plain":true},"filter":"suite"}"#;
     for argv in [
-        decode_build_spec_json(json, a).expect("build").to_cli_argv_in(a),
-        decode_check_spec_json(json, a).expect("check").to_cli_argv_in(a),
-        decode_run_spec_json(run, a).expect("run").to_cli_argv_in(a),
-        decode_test_spec_json(test, a).expect("test").to_cli_argv_in(a),
+        must_ok(decode_build_spec_json(json, a), "build").to_cli_argv_in(a),
+        must_ok(decode_check_spec_json(json, a), "check").to_cli_argv_in(a),
+        must_ok(decode_run_spec_json(run, a), "run").to_cli_argv_in(a),
+        must_ok(decode_test_spec_json(test, a), "test").to_cli_argv_in(a),
     ] {
         let end = argv.iter().position(|s| s.as_str() == "--").unwrap_or(argv.len());
         let expected = ["--stats", "--color", "never", "--view", "agent"];
@@ -969,7 +1047,7 @@ fn plain_spec_diagnostics_match_rpc_before_passthrough() {
 fn test_filter_cannot_change_harness_behavior() {
     let a = heap();
     for json in [r#"{"filter":"--list"}"#, r#"{"filter":"--skip=slow"}"#, r#"{"filter":"-x"}"#] {
-        let err = decode_test_spec_json(json, a).expect_err("harness option used as a filter");
+        let err = must_err(decode_test_spec_json(json, a), "harness option used as a filter");
         assert_eq!(err.path(), Some("filter"));
         assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
     }
@@ -979,13 +1057,13 @@ fn test_filter_cannot_change_harness_behavior() {
     assert_eq!(path.as_str(), "target.filter");
     assert!(matches!(shape, Shape::Invalid { .. }));
 
-    let mut spec = decode_test_spec_json(r#"{"filter":"suite::a-b"}"#, a).expect("literal filter");
+    let mut spec = must_ok(decode_test_spec_json(r#"{"filter":"suite::a-b"}"#, a), "literal filter");
     let argv = spec.to_cli_argv_in(a);
     assert_eq!(argv[2].as_str(), "--");
     assert_eq!(argv[3].as_str(), "suite::a-b");
     spec.filter = Some(String::from_str_in("--ignored", a));
     let tab = encoded(a, with alloc = a { encode_test_spec_tab(&spec) });
-    let err = decode_test_spec_tab(tab.as_str(), a).expect_err("TAB harness option");
+    let err = must_err(decode_test_spec_tab(tab.as_str(), a), "TAB harness option");
     match err {
         crate::ApiTabDecodeError::Schema(e) => assert_eq!(e.path.as_str(), "filter"),
         crate::ApiTabDecodeError::Syntax(e) => panic!("unexpected TAB syntax error: {e}"),
@@ -996,38 +1074,46 @@ fn test_filter_cannot_change_harness_behavior() {
 fn test_check_and_run_specs_round_trip_and_validate() {
     let a = heap();
 
-    let test_spec: TestSpec<_> = decode_test_spec_json(
-        r#"{"packages":["blaze-api","blaze-repl"],"filter":"dst","workers":4,"fail_fast":true}"#,
-        a,
-    )
-    .expect("test spec");
+    let test_spec: TestSpec<_> = must_ok(
+        decode_test_spec_json(
+            r#"{"packages":["blaze-api","blaze-repl"],"filter":"dst","workers":4,"fail_fast":true}"#,
+            a,
+        ),
+        "test spec",
+    );
     assert_eq!(test_spec.filter.as_ref().map(|s| s.as_str()), Some("dst"));
     assert_eq!(test_spec.workers, Some(4));
     assert_eq!(test_spec.fail_fast, Some(true));
     let json = encoded(a, with alloc = a { encode_test_spec_json(&test_spec) });
-    assert_eq!(decode_test_spec_json(json.as_str(), a).expect("rt test json"), test_spec);
+    assert_eq!(must_ok(decode_test_spec_json(json.as_str(), a), "rt test json"), test_spec);
     let tab = encoded(a, with alloc = a { encode_test_spec_tab(&test_spec) });
-    assert_eq!(decode_test_spec_tab(tab.as_str(), a).expect("rt test tab"), test_spec);
+    assert_eq!(must_ok(decode_test_spec_tab(tab.as_str(), a), "rt test tab"), test_spec);
 
-    let check_spec: CheckSpec<_> = decode_check_spec_json(
-        r#"{"packages":["blaze-api"],"verify":true,"allow_unsafe":false}"#,
-        a,
-    )
-    .expect("check spec");
+    let check_spec: CheckSpec<_> = must_ok(
+        decode_check_spec_json(
+            r#"{"packages":["blaze-api"],"verify":true,"allow_unsafe":false}"#,
+            a,
+        ),
+        "check spec",
+    );
     let check_json = encoded(a, with alloc = a { encode_check_spec_json(&check_spec) });
-    assert_eq!(decode_check_spec_json(check_json.as_str(), a).expect("rt check"), check_spec);
+    assert_eq!(must_ok(decode_check_spec_json(check_json.as_str(), a), "rt check"), check_spec);
 
-    let run_spec: RunSpec<_> = decode_run_spec_json(
-        r#"{"packages":["demo"],"bin":"app","args":["--port","8080"]}"#,
-        a,
-    )
-    .expect("run spec");
+    let run_spec: RunSpec<_> = must_ok(
+        decode_run_spec_json(
+            r#"{"packages":["demo"],"bin":"app","args":["--port","8080"]}"#,
+            a,
+        ),
+        "run spec",
+    );
     let run_json = encoded(a, with alloc = a { encode_run_spec_json(&run_spec) });
-    assert_eq!(decode_run_spec_json(run_json.as_str(), a).expect("rt run"), run_spec);
+    assert_eq!(must_ok(decode_run_spec_json(run_json.as_str(), a), "rt run"), run_spec);
 
     // Unknown field on TestSpec refused.
-    let err = decode_test_spec_json(r#"{"filter":"dst","emit":"jit"}"#, a)
-        .expect_err("emit on TestSpec must be refused");
+    let err = must_err(
+        decode_test_spec_json(r#"{"filter":"dst","emit":"jit"}"#, a),
+        "emit on TestSpec must be refused",
+    );
     assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
 
     // Invalid Target::Packages lists refused (empty, empty element, duplicate).
@@ -1061,27 +1147,29 @@ fn check_spec_certify_and_cfg_matrix_defaults_codecs_and_argv() {
     assert!(!def_argv.iter().any(|s| s.as_str() == "--all-cfgs"));
 
     // Empty JSON decodes to the same zero-overhead defaults.
-    let from_empty = decode_check_spec_json("{}", a).expect("empty check spec");
+    let from_empty = must_ok(decode_check_spec_json("{}", a), "empty check spec");
     assert!(!from_empty.certify);
     assert_eq!(from_empty.matrix, CfgMatrixMode::Default);
     assert_eq!(from_empty, def);
 
     // Explicit opt-in: certify + all_cfgs round-trips via strict JSON & TAB and emits CLI flags.
-    let opt_in = decode_check_spec_json(
-        r#"{"packages":["blaze-cert"],"certify":true,"matrix":"all_cfgs"}"#,
-        a,
-    )
-    .expect("opt-in check spec");
+    let opt_in = must_ok(
+        decode_check_spec_json(
+            r#"{"packages":["blaze-cert"],"certify":true,"matrix":"all_cfgs"}"#,
+            a,
+        ),
+        "opt-in check spec",
+    );
     assert!(opt_in.certify);
     assert_eq!(opt_in.matrix, CfgMatrixMode::AllCfgs);
 
     let json = encoded(a, with alloc = a { encode_check_spec_json(&opt_in) });
     assert!(json.as_str().contains(r#""certify":true"#));
     assert!(json.as_str().contains(r#""matrix":"all_cfgs""#));
-    assert_eq!(decode_check_spec_json(json.as_str(), a).expect("rt json"), opt_in);
+    assert_eq!(must_ok(decode_check_spec_json(json.as_str(), a), "rt json"), opt_in);
 
     let tab = encoded(a, with alloc = a { encode_check_spec_tab(&opt_in) });
-    assert_eq!(decode_check_spec_tab(tab.as_str(), a).expect("rt tab"), opt_in);
+    assert_eq!(must_ok(decode_check_spec_tab(tab.as_str(), a), "rt tab"), opt_in);
 
     let argv = opt_in.to_cli_argv_in(a);
     assert!(argv.iter().any(|s| s.as_str() == "--certify"));
@@ -1090,7 +1178,9 @@ fn check_spec_certify_and_cfg_matrix_defaults_codecs_and_argv() {
     // Invalid matrix variant is strictly refused.
     assert!(decode_check_spec_json(r#"{"matrix":"everything"}"#, a).is_err());
     // Unknown field on CheckSpec is strictly refused.
-    let err = decode_check_spec_json(r#"{"certify":true,"unknown_flag":1}"#, a)
-        .expect_err("unknown field must be refused");
+    let err = must_err(
+        decode_check_spec_json(r#"{"certify":true,"unknown_flag":1}"#, a),
+        "unknown field must be refused",
+    );
     assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
 }

@@ -160,7 +160,7 @@ pub enum NodeKind {
     /// `lhs = low 32 bits`, `rhs = high 32 bits`.
     ExprIntLit = 60,
     ExprFloatLit = 61,
-    /// `lhs = character value as u32`, `rhs = NONE`.
+    /// `lhs = u32 character value`, `rhs = NONE`.
     ExprCharLit = 62,
     ExprStrLit = 63,
     /// `lhs = boolean value (0 or 1)`, `rhs = NONE`.

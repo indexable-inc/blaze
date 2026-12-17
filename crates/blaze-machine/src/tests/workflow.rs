@@ -1,6 +1,13 @@
 //! Compiled `.do` workflows driven through the machine and handler bridge.
 
-use super::*;
+use core::num::NonZeroU32;
+
+use super::{ConnToken, NetErr, TransportAns, TransportReq};
+use crate::{
+    CancelAction, CompiledMachine, CompiledResultMachine, DO_STATUS_ASK, DO_STATUS_DONE, DoStatus,
+    DoStep, DoWorkflow, DriveError, DriveOpts, FnDoWorkflow, GraceBudget, RaceOutcome, RecordHandler,
+    Script, Stopped, decode_do_status, drive, drive_do, drive_do_result, must_some,
+};
 
 /// Models the flat zero-`Pin` state frame produced by `split_do_machine_body_bounded` for a
 /// 2-step workflow (`Send.do`, `RecvWithTimeout.do`, and `defer { Close.do }`).
@@ -104,7 +111,7 @@ fn compiled_do_workflow_drives_through_script_handler_and_cancellation() {
     assert_eq!(decode_do_status(DO_STATUS_DONE, u64::MAX), None);
     assert_eq!(decode_do_status(2, 0), None);
 
-    let conn = ConnToken { slot: 9, generation: NonZeroU32::new(3).unwrap() };
+    let conn = ConnToken { slot: 9, generation: must_some(NonZeroU32::new(3)) };
 
     // 2. Drive a fallible compiled `.do` workflow directly through `drive_do_result` + `Script`
     //    without any hand-written `Machine` impl, proving zero-`Pin` (`Send + Unpin`).

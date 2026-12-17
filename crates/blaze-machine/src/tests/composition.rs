@@ -1,6 +1,10 @@
 //! Batch, chain and join requests driven through scripts and sub-machines.
 
-use super::*;
+use crate::{
+    Batch, BatchReady, CancelAction, CancelReason, Chain, ChainOutcome, DoStep, DriveError, DriveOpts,
+    FixedVec, FnDoWorkflow, GraceBudget, Handler, Join, Machine, Perform, Race, Request, ScopeBudget,
+    Script, ScriptError, Stopped, Turn, drive, drive_do, must_ok, run_sub,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct StatReq(u32);
@@ -65,7 +69,7 @@ impl Handler<Batch<StatReq, 4>> for FanOutHandler {
     ) -> Result<Out, Self::Error> {
         let mut out: FixedVec<BatchReady<u64>, 4> = FixedVec::new();
         for (i, req) in request.into_items().iter().enumerate() {
-            let idx = u16::try_from(i).expect("batch index must fit");
+            let idx = must_ok(u16::try_from(i));
             assert!(out.push(BatchReady { index: idx, answer: u64::from(req.0) * 10 }).is_ok());
         }
         Ok(deliver(Perform::Answered(out)))

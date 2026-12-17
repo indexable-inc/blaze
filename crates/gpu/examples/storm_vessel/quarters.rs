@@ -1,6 +1,7 @@
 //! Furnishings in ship-local metres. Large objects follow the side walls to leave the stairs and aisle clear.
 use super::{RtVertex, push_box, push_disc_cap, push_quad, push_tapered_cyl, vec3};
 use core::f32::consts::{PI, TAU};
+use gpu::math::to_f32;
 
 struct Joinery<'a> {
     vertices: &'a mut Vec<RtVertex>,
@@ -91,9 +92,9 @@ impl Joinery<'_> {
             ]
         };
         for i in 0..12 {
-            let (t, s) = (i as f32 / 12., (i + 1) as f32 / 12.);
+            let (t, s) = (to_f32(i) / 12., to_f32(i + 1) / 12.);
             for j in 0..8 {
-                let (u, v) = (j as f32 / 4. - 1., (j + 1) as f32 / 4. - 1.);
+                let (u, v) = (to_f32(j) / 4. - 1., to_f32(j + 1) / 4. - 1.);
                 self.panel(fabric(t, u), fabric(s, u), fabric(s, v), fabric(t, v));
             }
             for u in [-1., 1.] {
@@ -146,8 +147,8 @@ impl Joinery<'_> {
         self.lid(1.9, -0.26, 6.12, 0.034, 8);
         self.spindle([1.82, -0.53, 5.98], [1.76, -0.40, 5.84], 0.070, 0.045, 9);
         for i in 0..10 {
-            let p = |i: usize| {
-                let a = PI * i as f32 / 10.;
+            let p = |i: u32| {
+                let a = PI * to_f32(i) / 10.;
                 [1.9 + 0.188 * a.cos(), -0.46 + 0.31 * a.sin(), 6.12]
             };
             self.spindle(p(i), p(i + 1), 0.022, 0.022, 7);
@@ -179,8 +180,8 @@ impl Joinery<'_> {
     fn sea_chest(&mut self) {
         self.block([-1.9, -1.28, -3.15], [0.52, 0.27, 0.34]);
         for (x, w, r) in [(-1.90, 0.52, 0.34), (-2.23, 0.043, 0.354), (-1.57, 0.043, 0.354)] {
-            let point = |i: usize, side: f32| {
-                let a = PI * i as f32 / 8.;
+            let point = |i: u32, side: f32| {
+                let a = PI * to_f32(i) / 8.;
                 [x + side * w, -1.01 + 0.225 * (r / 0.34) * a.sin(), -3.15 + r * a.cos()]
             };
             for i in 0..8 {
@@ -220,8 +221,8 @@ impl Joinery<'_> {
             );
             self.lid(1.80, -0.684, z, 0.060, 10);
             for i in 0..8 {
-                let p = |i: usize| {
-                    let a = PI * i as f32 / 8.;
+                let p = |i: u32| {
+                    let a = PI * to_f32(i) / 8.;
                     [1.86 + 0.069 * a.sin(), -0.62 + 0.056 * a.cos(), z]
                 };
                 self.spindle(p(i), p(i + 1), 0.013, 0.013, 6);
@@ -236,7 +237,7 @@ impl Joinery<'_> {
             self.spindle([-2.20, 2.827, z], [-1.52, 2.827, z], 0.036, 0.036, 12);
         }
         for i in 0..8 {
-            let a = TAU * i as f32 / 8.;
+            let a = TAU * to_f32(i) / 8.;
             let r = if i % 2 == 0 { 0.146 } else { 0.083 };
             self.spindle(
                 [-1.86, 2.815, 6.04],

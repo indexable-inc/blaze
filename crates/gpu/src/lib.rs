@@ -59,6 +59,8 @@ extern crate alloc;
 // The macros write `::gpu::...`, which this lets the crate's own shaders and tests use too.
 extern crate self as gpu;
 
+use math::to_usize as usize_from_u32;
+
 // Round the quotient so a partial final group fits even at u32::MAX.
 #[inline]
 const fn ceil_div(n: u32, d: u32) -> u32 {
@@ -79,19 +81,13 @@ const fn usize_from_u16(value: u16) -> usize {
     usize_from_u32(u32::from_le_bytes([a, b, 0, 0]))
 }
 
-const fn usize_from_u32(value: u32) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    { usize::from_le_bytes(value.to_le_bytes()) }
-    #[cfg(target_pointer_width = "64")]
-    { usize::from_le_bytes(u64_from_u32(value).to_le_bytes()) }
-}
-
 const fn u64_from_u32(value: u32) -> u64 {
     let [a, b, c, d] = value.to_le_bytes();
     u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
 }
 
-const fn u64_from_usize(value: usize) -> u64 {
+/// Widen a host size to a 64-bit GPU byte count.
+pub const fn u64_from_usize(value: usize) -> u64 {
     #[cfg(target_pointer_width = "32")]
     { u64_from_u32(u32::from_le_bytes(value.to_le_bytes())) }
     #[cfg(target_pointer_width = "64")]
