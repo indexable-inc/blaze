@@ -2090,7 +2090,7 @@ fn clean_single_line<'a>(s: &str, max_bytes: usize) -> Text<'a> using alloc: All
     if truncated && max_bytes >= 12 {
         // Back up to last word boundary to avoid clipped half-words, then add "...".
         let target_len = max_bytes.saturating_sub(3);
-        let cut = out.as_str().floor_char_boundary(target_len);
+        let cut = crate::search::floor_char_boundary(out.as_str(), target_len);
         out.truncate(cut);
         if let Some(last_sp) = out.as_str().rfind(' ').filter(|&pos| pos >= target_len / 2) {
             out.truncate(last_sp);

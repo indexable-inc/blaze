@@ -658,7 +658,7 @@ fn charge_value(
         PipelineValue::List(items) => items.iter().all(|v| charge_value(v, depth + 1, remaining, catalog)),
         PipelineValue::Record { type_tag, fields } => {
             let mut keys = BTreeSet::new();
-            let valid = type_tag.as_ref().is_none_or(|tag| charge_text(tag.as_str(), remaining))
+            let valid = type_tag.as_ref().map_or(true, |tag| charge_text(tag.as_str(), remaining))
                 && fields.iter().all(|f| {
                     charge_bytes(remaining, 24) && charge_text(f.key.as_str(), remaining)
                         && keys.insert(f.key.as_str())
@@ -680,7 +680,7 @@ fn charge_value(
                 && charge_strings(tb.columns.as_slice(), remaining)
                 && tb.columns.iter().all(|col| names.insert(col.as_str()))
                 && charge_strings(tb.plan_steps.as_slice(), remaining)
-                && tb.tty_view.as_ref().is_none_or(|s| charge_text(s.as_str(), remaining))
+                && tb.tty_view.as_ref().map_or(true, |s| charge_text(s.as_str(), remaining))
                 && tb.rows.iter().all(|row| {
                     row.len() == tb.columns.len()
                         && charge_bytes(remaining, core::mem::size_of::<CompactVec<CellValue>>())
@@ -701,7 +701,7 @@ fn charge_value(
                 && cl.params.iter().all(|p| valid_binding_name(p.as_str()))
                 && charge_strings(cl.using_caps.as_slice(), remaining)
                 && cl.using_caps.iter().all(|u| valid_binding_name(u.as_str()))
-                && cl.compiled.as_ref().is_none_or(|c| {
+                && cl.compiled.as_ref().map_or(true, |c| {
                     charge_bytes(remaining, 192) && charge_bytes(remaining, c.env_bytes.len().saturating_mul(2))
                         && charge_strings(c.using_caps.as_slice(), remaining)
                         && c.using_caps.iter().all(|u| valid_binding_name(u.as_str()))

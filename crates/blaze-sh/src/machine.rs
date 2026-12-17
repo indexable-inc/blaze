@@ -461,7 +461,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         self.copy_bytes_left = self.copy_bytes_left.checked_sub(bytes).ok_or_else(|| {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "copy budget exceeded", self.alloc))
         })?;
-        let cost = u32::try_from(bytes.div_ceil(64)).map_err(|_| {
+        let cost = u32::try_from(bytes / 64 + usize::from(bytes % 64 != 0)).map_err(|_| {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "output exceeds execution fuel", self.alloc))
         })?;
         self.charge(cost, span)

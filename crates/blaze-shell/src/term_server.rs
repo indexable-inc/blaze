@@ -492,7 +492,7 @@ impl TermServer {
             .0
             .entities()
             .iter()
-            .filter(|e| kind_filter.is_none_or(|k| e.id.kind == k))
+            .filter(|e| kind_filter.map_or(true, |k| e.id.kind == k))
             .map(EntitySnapshot::from_meta)
             .collect()
     }

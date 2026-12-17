@@ -21,7 +21,7 @@ use blaze_vt::terminal::{Mode as VtMode, Terminal};
 use crate::blocks::{Block, BlockBody, BlockId, BlockStore, BranchId, TABLE_FOLD_ROWS};
 use crate::editor::{
     COMPLETION_VISIBLE_ROWS, CommandPalette, CompletionKind, Editor, HISTORY_VISIBLE_ROWS,
-    LiveHint, PALETTE_VISIBLE_ROWS,
+    LiveHint, PALETTE_VISIBLE_ROWS, clamp_char_boundary, round_up_char_boundary,
 };
 use crate::icons::{Icon, draw_icon, icon_for_record_key};
 use crate::prompt::{GitFileStatus, PromptInfo};
@@ -688,8 +688,7 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
         .iter()
         .enumerate()
         .filter(|(_, br)| {
-            br.parent_branch
-                .is_none_or(|pid| !branches.iter().any(|b| b.id == pid))
+            br.parent_branch.map_or(true, |pid| !branches.iter().any(|b| b.id == pid))
         })
         .map(|(i, _)| i)
         .collect();
@@ -2192,8 +2191,8 @@ fn layout_highlighted_source(
     let mut byte_colors: Vec<[f32; 4]> = vec![theme::INK_1; source.len()];
     let spans = highlight(source, Alloc::global());
     for sp in spans.iter() {
-        let s = source.floor_char_boundary(sp.span.start as usize);
-        let e = source.floor_char_boundary(sp.span.end as usize).max(s);
+        let s = clamp_char_boundary(source, sp.span.start as usize);
+        let e = clamp_char_boundary(source, sp.span.end as usize).max(s);
         let col = if sp.kind == blaze_sh::lex::HighlightKind::Command && s < e {
             let tok = &source[s..e];
             match crate::editor::classify_command_token(tok, abbrevs) {
@@ -2703,7 +2702,7 @@ fn layout_file_grid(
     let mut best_cols = 1usize;
     let mut best_col_widths = vec![width];
     for nc in (1..=max_cols).rev() {
-        let nrows = visible_scan.div_ceil(nc);
+        let nrows = visible_scan / nc + usize::from(visible_scan % nc != 0);
         let mut widths = vec![0.0f32; nc];
         for (i, item) in items.iter().enumerate() {
             let c = i / nrows;
@@ -2728,7 +2727,7 @@ fn layout_file_grid(
         visible_scan
     };
 
-    let nrows = visible.div_ceil(best_cols);
+    let nrows = visible / best_cols + usize::from(visible % best_cols != 0);
     let mut cur_y = y0;
 
     for r in 0..nrows {
@@ -6049,8 +6048,8 @@ fn layout_error_panel(
         scene.text(px, cur_y, gutter, theme::INK_4, false, false, clip_id);
         scene.text(px + gutter_w, cur_y, line_text, theme::INK_2, false, false, clip_id);
 
-        let start_b = source.floor_char_boundary((err.span.start as usize).clamp(lc.line_start, lc.line_end));
-        let end_b = source.ceil_char_boundary((err.span.end as usize).clamp(start_b, lc.line_end));
+        let start_b = clamp_char_boundary(source, (err.span.start as usize).clamp(lc.line_start, lc.line_end));
+        let end_b = round_up_char_boundary(source, (err.span.end as usize).clamp(start_b, lc.line_end));
         let col0 = source[lc.line_start..start_b].chars().count();
         let span_chars = source[start_b..end_b].chars().count().max(1);
         let ux0 = px + gutter_w + col0 as f32 * m.cw;
@@ -6763,8 +6762,8 @@ fn layout_inline_prompt(
         for (li, line) in editor.text.split('\n').enumerate() {
             let line_end_b = line_start_b + line.len();
             if sel_e > line_start_b && sel_s < line_end_b {
-                let s_in = line.floor_char_boundary(sel_s.saturating_sub(line_start_b));
-                let e_in = line.ceil_char_boundary(sel_e.saturating_sub(line_start_b));
+                let s_in = clamp_char_boundary(line, sel_s.saturating_sub(line_start_b));
+                let e_in = round_up_char_boundary(line, sel_e.saturating_sub(line_start_b));
                 let col_s = line[..s_in].chars().count();
                 let col_e = line[..e_in].chars().count();
                 let sx0 = text_x + col_s as f32 * m.cw;
@@ -7299,7 +7298,7 @@ fn layout_completion_popup(
 
     // Anchor horizontally to the start of the active token being completed (rock-steady while typing),
     // shifting gently left if needed so the right-hand preview card stays fully visible inside the window.
-    let tok_start = editor.text.floor_char_boundary(editor.completion_replace_start);
+    let tok_start = clamp_char_boundary(&editor.text, editor.completion_replace_start);
     let anchor_col = editor.text[..tok_start]
         .rsplit('\n')
         .next()
@@ -10205,7 +10204,8 @@ pub fn apply_find_overlay(
         let display_q = truncate_chars(&fb.query, max_ch);
         scene.overlay_text_run(text_x, ty, &display_q, theme::INK_1, false, false, 0);
         if cursor_visible {
-            let cur_cols = fb.query[..fb.query.floor_char_boundary(fb.cursor)].chars().count().min(max_ch);
+            let cursor = clamp_char_boundary(&fb.query, fb.cursor);
+            let cur_cols = fb.query[..cursor].chars().count().min(max_ch);
             let cx = text_x + cur_cols as f32 * m.cw;
             scene.overlay_fill_rect([cx, ty + 1.0, cx + 1.5, ty + m.ch - 1.0], 0.5, theme::INK_1, 0);
         }

@@ -71,6 +71,16 @@
       "files": [
         "crates/blaze-ctx/src/bin/blaze-ctx.rs"
       ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Remove four Stage-0 incompatibilities in token budgeting, seed selection and text truncation.",
+      "mechanism": "Replace both div_ceil calls with quotient and remainder arithmetic, retain checked addition, use map_or for is_none_or and reuse the local UTF-8 boundary helper for truncation.",
+      "files": [
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -96,6 +106,7 @@
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894).",
     "H108 cross-crate seam audit unified blaze-ctx <-> blaze-search Unicode/CJK tokenization, closed path-only cache staleness and duplicate canonical IDs in cache v3, and verified full-precision ranking before display rounding (#3989).",
     "H190 covered cache loading, tree construction, embedding validation and search budgets. No P0 or P1 findings remain.",
-    "H217 hardened CLI text and argument handling. No raw descriptors, child processes or requested Stage-0 blockers found. Generic CBOR materialization still precedes typed schema validation."
+    "H217 hardened CLI text and argument handling. No raw descriptors, child processes or requested Stage-0 blockers found. Generic CBOR materialization still precedes typed schema validation.",
+    "H244 static review found no dependency signature mismatches, including the CLI's bstd walk, stat, read_all and publish calls and blaze-tool-rt Scratch usage. No targeted Stage-0 constructs remain in src, including inline tests."
   ]
 }

@@ -103,6 +103,15 @@
         "crates/blaze-repl/src/pipeline.rs",
         "crates/blaze-repl/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Keep pipeline budget checks compatible with Stage-0.",
+      "mechanism": "Replace three is_none_or calls with map_or(true, ...) so absent values still pass and present values charge the budget in the same order.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs"
+      ]
     }
   ],
   "open": [],
@@ -116,6 +125,7 @@
     "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898).",
     "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989).",
     "H190 bounded both recursive operations and teardown for nested values. No P0 or P1 findings remain.",
-    "H217 static review tightened session framing and source validation. No targeted Stage-0 constructs or process and FD handling were found in this sans-IO crate."
+    "H217 static review tightened session framing and source validation. No targeted Stage-0 constructs or process and FD handling were found in this sans-IO crate.",
+    "H244 static review found no signature mismatches in allocator, data, JSON, TAB, API, BLAKE3 or hex calls. The Stage-0 sweep replaced three is_none_or calls in pipeline budget checks."
   ]
 }

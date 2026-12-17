@@ -73,6 +73,7 @@
     "Preserves #![no_std], #![forbid(unsafe_code)], public signatures, and Stage-0 compatibility (#3894).",
     "H108 cross-crate seam audit closed >64-token query signature order-dependence via BSG1 v2 (preserving validated v1 frecency migration) and unified Unicode/CJK normalization with blaze-ctx (#3989). Out-of-scope follow-up in tools/bfind: bump INDEX_VERSION from 3 to 4 so pre-existing decomposed-Unicode indexes rebuild with newly emitted trigrams.",
     "H190 verified SearchEngine::upsert_doc returns Result<DocId, IndexError>. All 19 test call sites match the signature and the repository audit found no broken callers. No P0 or P1 findings remain.",
-    "H217 reviewed UTF-8 token boundaries, control separators and Stage-0 syntax. No shell, process or descriptor operations and no source changes. BSG1 still caps encoded event counts at u32::MAX."
+    "H217 reviewed UTF-8 token boundaries, control separators and Stage-0 syntax. No shell, process or descriptor operations and no source changes. BSG1 still caps encoded event counts at u32::MAX.",
+    "H244 static review of src, including tests, found no dependency signature mismatches in hashing, collections, allocator usage, data conversion, JSON and tab rendering, math or Unicode. No targeted Stage-0 constructs were found."
   ]
 }

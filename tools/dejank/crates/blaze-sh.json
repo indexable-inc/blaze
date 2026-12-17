@@ -136,6 +136,15 @@
         "crates/blaze-sh/src/builtins.rs",
         "crates/blaze-sh/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Keep byte charging compatible with Stage-0.",
+      "mechanism": "Replace div_ceil with division by 64 plus one unit for a nonzero remainder. This avoids adding 63 to the byte count and preserves checked narrowing to u32.",
+      "files": [
+        "crates/blaze-sh/src/machine.rs"
+      ]
     }
   ],
   "open": [],
@@ -149,6 +158,7 @@
     "Regression cases cover split UTF-8 output, recursive defaults, sparse table padding, and final-branch map lookups (#3898).",
     "H108 cross-crate seam audit aligned blaze-sh <-> blaze-shell execution, piping, rollback, schema-view bounds, and lexer whitespace boundaries (#3989).",
     "H190 covered shell input, execution and output under shared resource budgets. No P0 or P1 findings remain.",
-    "H217 static audit tightened argument, path, text, diagnostic, regex and CSV handling. This sans-IO crate delegates PTYs, descriptors and child processes to its host. No targeted Stage-0 incompatibilities found."
+    "H217 static audit tightened argument, path, text, diagnostic, regex and CSV handling. This sans-IO crate delegates PTYs, descriptors and child processes to its host. No targeted Stage-0 incompatibilities found.",
+    "H244 static review found matching signatures for blaze-own, blaze-data, blaze-json, blaze-toml, blaze-glob, blaze-sniff and test-only blaze-sim. The apps workspace does not enable blaze-toml/data for standalone blaze-sh. Document::to_value_in, write_document and DocumentOptions require that feature. Manifest changes were outside this source audit. No targeted Stage-0 constructs remain, including in tests."
   ]
 }

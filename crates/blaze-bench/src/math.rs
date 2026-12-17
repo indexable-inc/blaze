@@ -381,6 +381,23 @@ fn sift_down(slice: &mut [f64], mut root: usize, end: usize) {
     }
 }
 
+/// Average without overflowing the sum or prematurely rounding subnormal operands.
+#[blaze::pure]
+#[inline]
+pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
+    let abs_a = fabs(a);
+    let abs_b = fabs(b);
+    if abs_a <= f64::MAX * 0.5 && abs_b <= f64::MAX * 0.5 {
+        (a + b) * 0.5
+    } else if abs_a < MIN_NORMAL_F64 * 2.0 {
+        a + b * 0.5
+    } else if abs_b < MIN_NORMAL_F64 * 2.0 {
+        a * 0.5 + b
+    } else {
+        a * 0.5 + b * 0.5
+    }
+}
+
 /// Median of a non-empty sorted `f64` slice (returns `0.0` if empty).
 #[inline]
 pub fn median_sorted(sorted: &[f64]) -> f64 {
@@ -392,7 +409,7 @@ pub fn median_sorted(sorted: &[f64]) -> f64 {
     if n % 2 == 1 {
         sorted[mid]
     } else {
-        sorted[mid - 1].midpoint(sorted[mid])
+        midpoint(sorted[mid - 1], sorted[mid])
     }
 }
 
@@ -419,7 +436,7 @@ pub fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
         return sorted[lo];
     }
     if frac == 0.5 {
-        return sorted[lo].midpoint(sorted[hi]);
+        return midpoint(sorted[lo], sorted[hi]);
     }
     let span = sorted[hi] - sorted[lo];
     if !span.is_finite() {

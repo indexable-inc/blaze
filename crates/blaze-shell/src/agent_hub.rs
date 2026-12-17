@@ -1432,7 +1432,7 @@ fn layout_agent_hub_inner(
     let place_pill = |scene: &mut Scene, x: &mut f32, y, clip, label: &str, bold,
                       (fg, bg, border), min_x: Option<f32>, gap: f32, action| {
         let left = *x - pill_button_w(label, bold, m);
-        if min_x.is_none_or(|limit| left > limit) {
+        if min_x.map_or(true, |limit| left > limit) {
             draw_pill_button(scene, left, y, label, fg, bg, border, bold, m, clip, action);
             *x = left - gap;
         }

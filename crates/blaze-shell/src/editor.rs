@@ -1168,12 +1168,12 @@ impl Editor {
 
         // 3. Auto-pair opening brackets and balanced quotes when followed by boundary/delimiter.
         if let Some(close) = pair_close(ch) {
-            let next_ok = next_ch.is_none_or(|c| {
+            let next_ok = next_ch.map_or(true, |c| {
                 c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';' | '|' | ':')
             });
             let is_quote = ch == '"' || ch == '\'';
             let prev_ok = !is_quote
-                || prev_ch.is_none_or(|c| {
+                || prev_ch.map_or(true, |c| {
                     c.is_whitespace() || matches!(c, '(' | '[' | '{' | '=' | ',' | ':' | '|')
                 });
             let quote_balanced = !is_quote || self.text.chars().filter(|&c| c == ch).count() % 2 == 0;
@@ -1980,7 +1980,7 @@ impl Editor {
                     && (suffix.ends_with('/')
                         || g.as_bytes()
                             .get(suffix.len())
-                            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'/'))
+                            .map_or(true, |b| b.is_ascii_whitespace() || *b == b'/'))
             });
             if !keep_richer_ghost {
                 self.ghost = Some(suffix.to_owned());
@@ -5022,11 +5022,12 @@ pub(crate) fn prev_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 pub(crate) fn next_char_boundary(s: &str, idx: usize) -> usize {
+    round_up_char_boundary(s, idx.saturating_add(1))
+}
+
+pub(crate) fn round_up_char_boundary(s: &str, idx: usize) -> usize {
     let len = s.len();
-    if idx >= len {
-        return len;
-    }
-    let mut i = idx + 1;
+    let mut i = idx.min(len);
     while i < len && !s.is_char_boundary(i) {
         i += 1;
     }

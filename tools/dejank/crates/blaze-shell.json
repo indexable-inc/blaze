@@ -297,6 +297,34 @@
       "files": [
         "crates/blaze-shell/src/host.rs"
       ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Align Git metadata parsing with the scoped allocator API and release temporary CLI values.",
+      "mechanism": "Supply the allocator through with alloc for parse_git_diff_numstat_in, parse_git_log_commits_in and parse_blame_porcelain_in. Guard the rows and their owned strings while copying results. Scope command tokens and promoted help notes with their allocator.",
+      "files": [
+        "crates/blaze-shell/src/prompt.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/help_view.rs"
+      ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Replace unsupported Stage-0 methods in the shell and its inline tests.",
+      "mechanism": "Replace nine is_none_or calls with map_or, two div_ceil calls with quotient and remainder arithmetic, and nine floor_char_boundary and two ceil_char_boundary calls with bounded UTF-8 scans. Replace skip_until with bounded reads, try_update with fetch_update and both repeat_n calls with repeat and take.",
+      "files": [
+        "crates/blaze-shell/src/agent_hub.rs",
+        "crates/blaze-shell/src/cli_spec_driver.rs",
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/help_view.rs",
+        "crates/blaze-shell/src/layout.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/prompt.rs",
+        "crates/blaze-shell/src/sysmon_driver.rs",
+        "crates/blaze-shell/src/term_server.rs"
+      ]
     }
   ],
   "open": [],
@@ -309,6 +337,7 @@
     "H40 static review covered all 16 shell files in #3898, including regression cases for inherited pipe descriptors, partial PTY writes, concurrent registry updates, and stale completion hints.",
     "H108 cross-crate seam audit verified blaze-shell <-> {blaze-tiling, blaze-cli-spec, blaze-sh, blaze-shell-config, blaze-sysmon} contracts with zero remaining findings (#3989).",
     "H190 bounded scans in agent, Git, prompt, zoxide, yazi, find, layout, editor, diagnostic, help and sysmon paths. No P0 or P1 findings remain.",
-    "H217 reviewed PTY and subprocess ownership, quoting, terminal framing, control parsing and Stage-0 syntax by inspection."
+    "H217 reviewed PTY and subprocess ownership, quoting, terminal framing, control parsing and Stage-0 syntax by inspection.",
+    "H244 reviewed all 36 source files against workspace dependency signatures on origin/main, including bgit, platform-specific code and inline tests. Static verification only. No shell public API changes."
   ]
 }

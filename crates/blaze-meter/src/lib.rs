@@ -1215,7 +1215,7 @@ impl Meter {
     /// snapshot is stopped or not as its epoch says), then the system, then the cells.
     fn read(tally: Option<&Tally>) -> Meter {
         let (stopped, epoch) = testing::state();
-        let whose = Whose { thread: thread_serial(), tally: tally.map_or(0, |tally| core::ptr::from_ref(tally).addr()), epoch };
+        let whose = Whose { thread: thread_serial(), tally: tally.map_or(0, |tally| core::ptr::from_ref(tally) as usize), epoch };
         if stopped {
             return Meter { whose, cells: Cells::ZERO, system: System::none(Why::Stopped), waited: Waited::ZERO, locks: Locks::ZERO };
         }

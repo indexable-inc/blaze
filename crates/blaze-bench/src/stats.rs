@@ -18,7 +18,7 @@
 use blaze_rng::SplitMix64;
 
 use crate::math::{
-    exp, f64_to_i64_round, fabs, i64_to_f64, ln, median_sorted, normal_two_sided_p,
+    exp, f64_to_i64_round, fabs, i64_to_f64, ln, median_sorted, midpoint, normal_two_sided_p,
     quantile_sorted, sort_f64, sqrt, u64_to_f64, usize_to_f64,
 };
 use crate::silicon::SiliconDelta;
@@ -302,10 +302,10 @@ fn count_walsh_le(sorted: &[f64], target: f64) -> Result<u128, core::num::TryFro
     let mut j = n - 1;
     let mut i = 0usize;
     while i <= j {
-        while j > i && sorted[i].midpoint(sorted[j]) > target {
+        while j > i && midpoint(sorted[i], sorted[j]) > target {
             j -= 1;
         }
-        if sorted[i].midpoint(sorted[j]) <= target {
+        if midpoint(sorted[i], sorted[j]) <= target {
             let span = (j - i) + 1;
             count += u128::try_from(span)?;
         } else {
@@ -360,7 +360,7 @@ pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
     }
     // In total order NaNs sort at the ends. Opposite infinities also give
     // an unordered average, which invalidates the monotone rank predicate.
-    if sorted[0].midpoint(sorted[n - 1]).is_nan() {
+    if midpoint(sorted[0], sorted[n - 1]).is_nan() {
         return f64::NAN;
     }
     // Widen before multiplying. Even a 2^32-element slice overflows u64 here.
@@ -374,7 +374,7 @@ pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
     } else {
         let a = select_walsh_average(sorted, total_pairs / 2);
         let b = select_walsh_average(sorted, total_pairs / 2 + 1);
-        a.midpoint(b)
+        midpoint(a, b)
     }
 }
 
