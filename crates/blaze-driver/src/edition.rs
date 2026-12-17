@@ -67,6 +67,34 @@ impl UnitDriverConfig {
         matches!(self.effect_edition(), EffectEdition::Blaze2026_11)
     }
 
+    pub const fn allows_pub_signature_inference(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_pub_signature_inference(),
+            None => false,
+        }
+    }
+
+    pub const fn unifies_const_comptime_params(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.unifies_const_comptime_params(),
+            None => false,
+        }
+    }
+
+    pub const fn allows_pattern_widening(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_pattern_widening(),
+            None => false,
+        }
+    }
+
+    pub const fn allows_explicit_variance(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_explicit_variance(),
+            None => false,
+        }
+    }
+
     pub fn using_caps(self) -> bool {
         self.blaze.is_some_and(BlazeEdition::forces_cap_prelude)
     }
@@ -172,6 +200,26 @@ mod tests {
             assert_eq!(FileEdition::from_byte(file_tag).map(|f| (f.syntax, f.blaze)), Some((syntax, Some(edition))));
         }
         assert!(FileEdition::from_byte(0xff).is_none());
+    }
+
+    #[test]
+    fn manifest_selects_signature_and_type_capabilities() -> Result<(), ::edition::NoEdition> {
+        for (manifest, enabled) in [
+            ("2015", false),
+            ("2018", false),
+            ("2021", false),
+            ("2024", false),
+            ("blaze-2026.11", true),
+            ("blaze-2027", true),
+        ] {
+            let package = ::edition::PackageEdition::of_manifest(manifest)?;
+            let config = UnitDriverConfig::new(package.blaze);
+            assert_eq!(config.allows_pub_signature_inference(), enabled, "{manifest}");
+            assert_eq!(config.unifies_const_comptime_params(), enabled, "{manifest}");
+            assert_eq!(config.allows_pattern_widening(), enabled, "{manifest}");
+            assert_eq!(config.allows_explicit_variance(), enabled, "{manifest}");
+        }
+        Ok(())
     }
 
     #[test]

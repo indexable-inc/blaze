@@ -2193,7 +2193,7 @@ pub struct MethodViews {
 
 impl MethodViews {
     pub fn new(alloc: ViewAlloc) -> Self {
-        Self { entries: blaze_core::SharedMap::new_in("private receiver views", alloc), alloc }
+        Self { entries: blaze_core::SharedMap::new_in("receiver views", alloc), alloc }
     }
 }
 
@@ -2232,22 +2232,34 @@ struct Method {
     whole: tc::FieldView,
 }
 
-fn private_receiver(store: &super::heads::Store<'_>, key: tc::ItemKey) -> Option<Method> {
-    let f = store.fns.get(&key)?;
+fn inferable_receiver<'n>(
+    names: impl NamesSource<'n>, store: &super::heads::Store<'n>, key: tc::ItemKey,
+) -> Result<Option<Method>, FactUnread> {
+    let Some(f) = store.fns.get(&key) else { return Ok(None) };
     if !f.self_param || !f.has_body || f.param_views.iter().any(|v| v.0 == 0) {
-        return None;
+        return Ok(None);
     }
-    let ih = store.impls.get(&f.container?)?;
-    let public = super::head_text::after_outer_trivia(f.text).strip_prefix("pub")
-        .is_some_and(|tail| tail.as_bytes().first().map_or(true, |b| b.is_ascii_whitespace() || *b == b'(' || *b == b'/'));
-    if ih.trait_.is_some() || public {
-        return None;
+    let Some(ih) = f.container.and_then(|container| store.impls.get(&container)) else { return Ok(None) };
+    if ih.trait_.is_some() {
+        return Ok(None);
+    }
+    // The impl head normalizes both inherited visibility and pub(self) to SelfMod.
+    let vis = ih.fns.iter().position(|&(_, member)| member == key)
+        .and_then(|at| ih.fn_vis.as_slice().get(at))
+        .ok_or(FactUnread::Malformed { item: key, what: "method's visibility in its impl head" })?;
+    if *vis != super::heads::MemberVis::SelfMod {
+        let unit = super::const_fn_fact::unit_config(names, f.module)
+            .ok_or(FactUnread::Malformed { item: key, what: "method's defining unit for receiver inference" })?;
+        if !unit.allows_pub_signature_inference() {
+            return Ok(None);
+        }
     }
     let tys = store.tys.view();
-    let Ok(tc::PNode::Adt(adt, _)) = tys.node(ih.self_ty) else { return None };
-    let Ok(tc::PNode::Ref(kind, _)) = tys.node(*f.inputs.first()?) else { return None };
+    let Ok(tc::PNode::Adt(adt, _)) = tys.node(ih.self_ty) else { return Ok(None) };
+    let Some(&receiver) = f.inputs.first() else { return Ok(None) };
+    let Ok(tc::PNode::Ref(kind, _)) = tys.node(receiver) else { return Ok(None) };
     let whole = if kind == tc::Mutbl::Mut { tc::FieldView::WHOLE_MUT } else { tc::FieldView::WHOLE_SHARED };
-    Some(Method { key, lib: f.lib, adt, whole })
+    Ok(Some(Method { key, lib: f.lib, adt, whole }))
 }
 
 struct ViewUse {
@@ -2270,7 +2282,7 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
     let item = method.key;
     let mut summary = MethodSummary { direct: method.whole, uses: SharedVec::new_in(alloc), reads: SharedVec::new_in(alloc) };
     let failed = |what| FactUnread::Malformed { item, what };
-    let prepared = r.prepared().ok_or_else(|| failed("private receiver inference needs prepared macros"))?;
+    let prepared = r.prepared().ok_or_else(|| failed("receiver inference needs prepared macros"))?;
     // A fresh probe may lack a head or named array length already made by
     // the caller. Resolve those needs and record their reads in this probe.
     let body = match lower_made(r, prepared, LowerTarget::Member(item)) {
@@ -2283,18 +2295,18 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         )) => return Ok(summary),
         Err(BodyError::Lowered { .. } | BodyError::Convert { .. } | BodyError::PatternName { .. }
             | BodyError::Generics { .. } | BodyError::Traits { .. } | BodyError::Const { .. }
-            | BodyError::Cfg(_) | BodyError::NoBody(_)) => return Err(failed("private receiver lowering was refused")),
+            | BodyError::Cfg(_) | BodyError::NoBody(_)) => return Err(failed("receiver lowering was refused")),
         Err(BodyError::Head { error, .. }) => return Err(FactUnread::Unmade {
-            item, why: AdtUnmade::Head(HeadClass::of(&error)), what: "a private receiver's lowering",
+            item, why: AdtUnmade::Head(HeadClass::of(&error)), what: "a method's lowering",
         }),
         Err(BodyError::Table { error, .. }) => return Err(FactUnread::Table {
-            item: Some(item), what: "a private receiver's lowering", error,
+            item: Some(item), what: "a method's lowering", error,
         }),
         Err(BodyError::NoText(_) | BodyError::NoHead(_) | BodyError::Record { .. }
-            | BodyError::Rounds { .. } | BodyError::Made { .. }) => return Err(failed("could not lower the private receiver's body")),
+            | BodyError::Rounds { .. } | BodyError::Made { .. }) => return Err(failed("could not lower the method's body")),
     };
     let lv = body.lowered.view();
-    let spell = super::spell::Spelling::of(&lv).map_err(|_| failed("could not read the private receiver's spelling"))?;
+    let spell = super::spell::Spelling::of(&lv).map_err(|_| failed("could not read the method's spelling"))?;
     let scope = body.scope(&spell);
     #[cfg(test)]
     { r.store.method_views.checks += 1; }
@@ -2303,17 +2315,17 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         Ok(done) => done,
         Err(CheckFail::Diags { .. }) => return Ok(summary),
         Err(CheckFail::Gap { .. } | CheckFail::Resolve { .. } | CheckFail::Const { .. }
-            | CheckFail::InlineFor { .. } | CheckFail::ImplQuestion { .. }) => return Err(failed("private receiver checking was refused")),
+            | CheckFail::InlineFor { .. } | CheckFail::ImplQuestion { .. }) => return Err(failed("receiver checking was refused")),
         Err(CheckFail::Head { error, .. }) => return Err(FactUnread::Unmade {
-            item, why: AdtUnmade::Head(HeadClass::of(&error)), what: "a private receiver's body",
+            item, why: AdtUnmade::Head(HeadClass::of(&error)), what: "a method's body",
         }),
         Err(CheckFail::Check { error, .. }) => return Err(FactUnread::Table {
-            item: Some(item), what: "a private receiver's body", error,
+            item: Some(item), what: "a method's body", error,
         }),
-        Err(CheckFail::ReadsDiffer { .. }) => return Err(failed("private receiver's type reads differed")),
-        Err(CheckFail::Buckets { .. } | CheckFail::Tables { .. }) => return Err(failed("private receiver's impl lookup failed")),
-        Err(CheckFail::Frame { .. }) => return Err(failed("private receiver's check could not allocate its frame")),
-        Err(CheckFail::NothingToFill { .. } | CheckFail::Rounds { .. }) => return Err(failed("private receiver's check did not converge")),
+        Err(CheckFail::ReadsDiffer { .. }) => return Err(failed("method's type reads differed")),
+        Err(CheckFail::Buckets { .. } | CheckFail::Tables { .. }) => return Err(failed("method's impl lookup failed")),
+        Err(CheckFail::Frame { .. }) => return Err(failed("method's check could not allocate its frame")),
+        Err(CheckFail::NothingToFill { .. } | CheckFail::Rounds { .. }) => return Err(failed("method's check did not converge")),
     };
     if !done.diags.is_empty() {
         // The callee reports its own type diagnostics. No narrowing follows from an ill-typed body.
@@ -2322,7 +2334,7 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
     let source = body.typeck.view(r.store.tys.view());
     let projected = with alloc = scratch { tc::project_exec(&source, &done) };
     let Some(exec) = projected.map_err(|error| FactUnread::Table {
-        item: Some(item), what: "a private receiver's executable body", error,
+        item: Some(item), what: "a method's executable body", error,
     })? else {
         return Ok(summary);
     };
@@ -2336,11 +2348,11 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         });
         all.sort_unstable_by_key(live_call);
         let first = all.partition_point(|binding| live_call(binding).is_none());
-        let live = all.get_mut(first..).ok_or_else(|| failed("private receiver binding range"))?;
+        let live = all.get_mut(first..).ok_or_else(|| failed("receiver binding range"))?;
         for binding in live.iter_mut() {
-            binding.call = exec.expr(binding.call).ok_or_else(|| failed("private receiver call"))?;
+            binding.call = exec.expr(binding.call).ok_or_else(|| failed("receiver call"))?;
             for slot in binding.plan.source_order.as_mut_slice() {
-                slot.expr = exec.expr(slot.expr).ok_or_else(|| failed("private receiver argument"))?;
+                slot.expr = exec.expr(slot.expr).ok_or_else(|| failed("receiver argument"))?;
             }
         }
         live
@@ -2355,7 +2367,7 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         let declared = r.store.fns.get(&key).and_then(|f| {
             f.param_views.iter().find(|v| v.0 == param).map(|v| v.1)
         });
-        let next = if param == 0 { private_receiver(r.store, key).filter(|m| m.adt == method.adt) } else { None };
+        let next = if param == 0 { inferable_receiver(r.names, r.store, key)?.filter(|m| m.adt == method.adt) } else { None };
         summary.uses.push_in(ViewUse { key, param, declared, method: next });
     }
     Ok(summary)
@@ -2440,7 +2452,7 @@ impl<'n> super::tables::seeds::HeadSeed<'n> for ViewSeeds<'n> {
             let recorder = store.maps.const_text_reads.as_ref().ok_or_else(|| {
                 use super::tables::head::{FreezeError, FreezeFailure};
                 super::tables::seeds::SeedError::Freeze(FreezeError::failed(FreezeFailure::OwnerScope {
-                    want: need, why: "missing private receiver input recorder",
+                    want: need, why: "missing receiver input recorder",
                 }))
             })?;
             recorder.read(ViewRead::Head { item, part: 0 });
@@ -2491,7 +2503,7 @@ fn shared_view<'n, S: NamesSource<'n>>(
         // resolve a block's local items against a different set of modules.
         let source = probe.store.fns.get(&method.key)
             .and_then(|head| probe.keys.source_member(names, method.key, head.text))
-            .ok_or(FactUnread::Malformed { item: method.key, what: "private receiver's member row" })?;
+            .ok_or(FactUnread::Malformed { item: method.key, what: "method's member row" })?;
         if source.1.body_holds_items {
             return Ok(None);
         }
@@ -2502,10 +2514,10 @@ fn shared_view<'n, S: NamesSource<'n>>(
         r.store.seed_error.get_or_insert(error);
     }
     let full = |_| FactUnread::Bound {
-        item: method.key, what: "private receiver dependency reads", most: u32::try_from(MOST_READS).unwrap_or(u32::MAX),
+        item: method.key, what: "receiver dependency reads", most: u32::try_from(MOST_READS).unwrap_or(u32::MAX),
     };
     let inputs = store.maps.const_text_reads.take().ok_or(FactUnread::Malformed {
-        item: method.key, what: "private receiver constant recorder",
+        item: method.key, what: "receiver constant recorder",
     })?.finish().map_err(full)?;
     reads.replay(Ok(&inputs));
     let inputs = reads.finish().map_err(full)?;
@@ -2574,8 +2586,8 @@ fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Me
 }
 
 fn ensure_method<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method) -> Result<(), FactUnread> {
-    ensure_fact(r, checker_of(method.lib), Want::Impl(method.lib), "private receiver's impl")?;
-    ensure_fact(r, method.key, Want::MemberFn(method.lib, method.key), "private receiver's signature")
+    ensure_fact(r, checker_of(method.lib), Want::Impl(method.lib), "method's impl")?;
+    ensure_fact(r, method.key, Want::MemberFn(method.lib, method.key), "method's signature")
 }
 
 fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, scratch: Alloc<'_>) -> Result<Summary, FactUnread> {
@@ -2602,7 +2614,7 @@ fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method
     let result = r.with_callee_facts(|r| {
         ensure_method(r, method)?;
         r.store.read_const_body(r.names, r.keys, key)
-            .map_err(|_| FactUnread::Malformed { item: key, what: "private receiver's defining text" })?;
+            .map_err(|_| FactUnread::Malformed { item: key, what: "method's defining text" })?;
         direct_view(r, method, alloc, scratch)
     });
     r.store.sources = sources;
@@ -2619,8 +2631,8 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     out: &mut Covariant<'a, Vec<(u128, u16, tc::FieldView)>>,
 ) -> Result<(), FactUnread> using alloc: Alloc<'a> {
     const MAX_METHODS: usize = 32;
-    let owner_crate = r.store.fns.get(&owner).map(|f| f.lib.crate_prefix());
-    let eligible = |m: Method| m.key != owner && owner_crate.map_or(true, |prefix| m.lib.crate_prefix() == prefix);
+    // Across crates, lower_member resolves the defining crate from the method head
+    // and source_member records the body read for the caller's dependencies.
     let mut queue = Covariant::new(Vec::new(), alloc);
     let mut slots = blaze_hash::HashMap::new_in(alloc);
     // Items are already sorted and unique. Even with more than 32 roots,
@@ -2634,8 +2646,8 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
             }
         }
         if queue.len() < MAX_METHODS && r.consts.is_some() && key != owner {
-            if let Some(method) = private_receiver(r.store, key) {
-                if eligible(method) && !r.store.method_views.active.contains(&key) {
+            if let Some(method) = inferable_receiver(r.names, r.store, key)? {
+                if !r.store.method_views.active.contains(&key) {
                     slots.insert(key, queue.len());
                     queue.push(method);
                 }
@@ -2650,7 +2662,7 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
         for edge in summary.uses.iter() {
             if queue.len() < MAX_METHODS {
                 if let Some(next) = edge.method {
-                    if eligible(next) && !slots.contains_key(&next.key) && !r.store.method_views.active.contains(&next.key) {
+                    if next.key != owner && !slots.contains_key(&next.key) && !r.store.method_views.active.contains(&next.key) {
                         slots.insert(next.key, queue.len());
                         queue.push(next);
                     }
@@ -2665,7 +2677,7 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     for _round in 0..=summaries.len() * 2 {
         let mut changed = false;
         for (i, (summary, method)) in summaries.iter().zip(queue.iter()).enumerate() {
-            let missing = FactUnread::Malformed { item: method.key, what: "private receiver view" };
+            let missing = FactUnread::Malformed { item: method.key, what: "receiver view" };
             let current = *views.as_slice().get(i).ok_or(missing)?;
             if current.is_whole() { continue; }
             let mut next = current;
@@ -8545,7 +8557,8 @@ fn crc_for_loop_ok() -> u32 {
             let keys = &mut world.front.keys;
             crate::must_ok(world.store.ensure(records, keys, Want::Impl(lib)), "impl");
             crate::must_ok(world.store.ensure(records, keys, Want::MemberFn(lib, key)), "method");
-            let method = crate::must_some(super::private_receiver(&world.store, key), "private receiver");
+            let receiver = crate::must_ok(super::inferable_receiver(records, &world.store, key), "receiver eligibility");
+            let method = crate::must_some(receiver, "private receiver");
             let reads = Recorder::new(RecorderOpts { alloc: a() });
             let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[0, 1], reads: &reads });
             let mut consts = crate::front2::consts::Consts::new_in(a());
@@ -8718,7 +8731,7 @@ fn inferred(p: &Pair) -> u32 { p.relay() }
         let verdict = world.check_then(crate::must_some(inferred, "private view caller"), super::Stalls::Decide, alloc, |r, lowered, done| {
             let items = [done.callees.column::<1>()[0].0];
             let mut expected = super::Covariant::new(super::Vec::new(), alloc);
-            super::view_infer::gather_callee_param_views(r, lowered.owner, &items, &mut expected, alloc);
+            crate::must_ok(super::view_infer::gather_callee_param_views(r, lowered.owner, &items, &mut expected, alloc), "receiver oracle");
             assert_eq!(expected.len(), 1);
             for _ in 0..20 {
                 let mut views = super::Covariant::new(super::Vec::new(), alloc);

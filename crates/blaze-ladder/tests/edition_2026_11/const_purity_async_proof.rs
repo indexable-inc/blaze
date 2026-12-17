@@ -110,11 +110,22 @@ fn unmarked_dependency_uses_its_defining_edition() {
             if krate == 0 && path == "/app/src/main.rs" {
                 return Some(self.0);
             }
-            (krate == 1 && path == "/dep/src/lib.rs")
-                .then_some("#![no_core]\npub fn answer() -> i32 { 42 }")
+            (krate == 1 && path == "/dep/src/lib.rs").then_some(r#"#![no_core]
+pub fn answer() -> i32 { 42 }
+pub struct State { pub a: i32, pub b: i32 }
+impl State {
+    pub fn bump_a(&mut self) { self.a = 1; }
+}
+"#)
         }
     }
-    let source = format!("{HEADER}const P: i32 = dep::answer();");
+    let source = format!(r#"{HEADER}const P: i32 = dep::answer();
+fn mutable_b(mut s: dep::State) {{
+    let held = &mut s.b;
+    s.bump_a();
+    *held = 42;
+}}
+"#);
     let app = must_ok(PackageEdition::of_manifest(BLAZE), "app edition");
     for spelling in ["2024", BLAZE] {
         let dep = must_ok(PackageEdition::of_manifest(spelling), "dependency edition");
@@ -159,6 +170,17 @@ fn unmarked_dependency_uses_its_defining_edition() {
         } else {
             assert!(verdict.diagnostics.iter().any(|d| d.code == DiagCode::ConstCallImpure.code()),
                 "{verdict:?}");
+        }
+
+        let path = Written { kind: PathKind::Plain, segments: &["mutable_b"] };
+        let caller = must_ok(names.item_at(names.root(0), Namespace::Values, path, alloc), "mutable_b");
+        let (types, borrows) = world.check_borrows(BodyRef::Free(caller.def.key), alloc);
+        assert!(types.is_clean() && types.undecided.is_empty() && borrows.refused.is_none(),
+            "{spelling} {types:?} {borrows:?}");
+        if spelling == BLAZE {
+            assert!(borrows.is_clean(), "{spelling} {borrows:?}");
+        } else {
+            assert!(borrows.findings.iter().any(|d| d.code == "E0499"), "{spelling} {borrows:?}");
         }
     }
 }

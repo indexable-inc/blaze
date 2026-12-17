@@ -21,6 +21,8 @@ mod named_args;
 mod native;
 #[path = "edition_2026_11/syntax.rs"]
 mod syntax;
+#[path = "edition_2026_11/views.rs"]
+mod views;
 
 #[cfg(all(target_arch = "aarch64", target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]
 mod jit {
