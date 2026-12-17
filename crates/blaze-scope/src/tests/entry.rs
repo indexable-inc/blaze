@@ -5,7 +5,7 @@ use std::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
-use blaze_surface::{DefKind, Edition, Namespace, PathKind};
+use blaze_surface::{DefKind, Edition, Namespace, PathKind, ScopeError, Unresolved, Visibility};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use crate::graph::Sysroot;
@@ -113,6 +113,25 @@ fn directory_only_module_cannot_supply_an_explicit_source_file() {
     let Ok(Some(sub)) = names.try_lookup(root, Namespace::Types, "sub") else { panic!("missing sub") };
     let leaf = Written { kind: PathKind::Plain, segments: &["leaf", "answer"] };
     assert!(names.item_at(sub.def.key, Namespace::Values, leaf, names.alloc()).is_ok());
+}
+
+#[test]
+fn root_mod_rs_requires_an_explicit_path() {
+    let mut inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", r#"#![no_core]
+                #[path = "mod.rs"] mod helper;
+                use helper::answer;"#),
+            ("/pkg/src/mod.rs", ANSWER),
+        ]]),
+        paths: &["src/mod.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    assert!(matches!(names.try_lookup(names.root(0), Namespace::Values, "answer"), Ok(Some(_))));
+    inventory.texts = Texts(&[&[("/pkg/src/lib.rs", "#![no_core]"), ("/pkg/src/mod.rs", ANSWER)]]);
+    assert!(matches!(inventory.try_resolve(BLAZE), Err(NamesError::DirModules {
+        error: blaze_surface::DirModuleError::InvalidPath { file: "src/mod.rs" }, ..
+    })));
 }
 
 #[test]
@@ -720,6 +739,118 @@ pub use ::core::a::Named;
 ";
 
 static SHAPED_TEXTS: Texts = Texts(&[&[("/user/lib.rs", SHAPED), ("/user/macros.rs", SHAPED_MACROS), ("/user/unix.rs", SHAPED_UNIX)], &[("/dep/lib.rs", DEP)]]);
+
+#[test]
+fn generated_module_reports_both_files_and_takes_flat_file() {
+    static SOURCES: Texts = Texts(&[&[
+        ("/user/lib.rs", "#![no_core]\nmacro_rules! make { () => { mod x; } } make!{} use x::answer;"),
+        ("/user/x.rs", ANSWER),
+        ("/user/x/mod.rs", "pub fn other() {}"),
+    ]]);
+    let names = resolved(&[input("user", "/user/lib.rs", &[])], &SOURCES);
+    assert!(names.krate(0).tree.notes.iter().any(|note| matches!(note, WalkNote::BothFiles { .. })));
+    assert!(matches!(names.try_lookup(names.root(0), Namespace::Values, "answer"), Ok(Some(_))));
+}
+
+#[test]
+fn private_enum_bounds_direct_and_aliased_variant_exports() {
+    static SOURCES: Texts = Texts(&[&[("/user/lib.rs", "#![no_core]
+        enum E { V, W }
+        use self::E as Alias;
+        pub use self::E::V;
+        pub use self::Alias::W;")]]);
+    let names = resolved(&[input("user", "/user/lib.rs", &[])], &SOURCES);
+    for variant in ["V", "W"] {
+        for ns in [Namespace::Types, Namespace::Values] {
+            assert!(matches!(names.try_lookup(names.root(0), ns, variant),
+                Ok(Some(binding)) if matches!(binding.vis, Visibility::Crate(_))));
+        }
+        assert!(names.krate(0).done.iter().any(|(_, done)| done.scope.0.errors.iter().any(|error| {
+            matches!(error, ScopeError::WiderReexport { name, .. } if *name == variant)
+        })), "{variant}");
+    }
+}
+
+#[test]
+fn private_alias_does_not_narrow_public_enum_variants() {
+    static SOURCES: Texts = Texts(&[
+        &[("/user/lib.rs", "#![no_core]
+            pub enum E { V }
+            use self::E as Alias;
+            pub use self::Alias::V;
+            use dep::External as Imported;
+            pub use self::Imported::W;")],
+        &[("/dep/lib.rs", "#![no_core] pub enum External { W }")],
+    ]);
+    let crates = [input("user", "/user/lib.rs", &[("dep", 1)]), input("dep", "/dep/lib.rs", &[])];
+    let names = resolved(&crates, &SOURCES);
+    for variant in ["V", "W"] {
+        for ns in [Namespace::Types, Namespace::Values] {
+            assert!(matches!(names.try_lookup(names.root(0), ns, variant),
+                Ok(Some(binding)) if binding.vis == Visibility::Public), "{variant} in {ns:?}");
+        }
+    }
+    assert!(!names.krate(0).done.iter().any(|(_, done)| done.scope.0.errors.iter().any(|error| {
+        matches!(error, ScopeError::WiderReexport { .. })
+    })));
+}
+
+#[test]
+fn held_body_imports_variant_through_alias_of_unloaded_enum() -> Result<(), std::string::String> {
+    use crate::prepares::Prepares;
+    use crate::resolve::{BodyDeps, solve_held_body};
+    use crate::surface::BlockScopes;
+    use crate::task::Par;
+
+    struct HoldBodies;
+    impl Par for HoldBodies {
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::guarded::GuardedVec<'_, T>) {
+            Serial.map(n, f, out);
+        }
+
+        fn block_scopes(&self) -> BlockScopes {
+            BlockScopes::Bodies
+        }
+    }
+
+    static SOURCES: Texts = Texts(&[&[("/user/lib.rs", "#![no_core]
+        mod inner { pub enum E { V } }
+        use inner::E as Alias;
+        fn f() { use crate::Alias::V; }")]]);
+    let bump = super::SyncFrame::leaked();
+    let krate = input("user", "/user/lib.rs", &[]);
+    let names = resolve_crates(&[krate], Sysroot::default(), &SOURCES, &HoldBodies, bump)
+        .map_err(|error| std::format!("{error}"))?;
+    let c = names.krate(0);
+    let body = *c.bodies.first().ok_or("expected a held body for f")?;
+    let deps = BodyDeps::of_names(&names, 0, bump.alloc());
+    let solved = solve_held_body(c, &deps, &krate, 0, body, &SOURCES, Prepares::new_in(bump), bump)
+        .map_err(|error| std::format!("{error}"))?;
+    assert_eq!(solved.reads.modules.as_slice(), &[names.root(0)]);
+    let [owner] = solved.reads.enums.as_slice() else {
+        return Err(std::format!("expected only E, got {:?}", solved.reads.enums));
+    };
+    let [variant] = names.variants(*owner).ok_or("missing variants for E")? else {
+        return Err(std::string::String::from("expected E to have one variant"));
+    };
+    let [(_, scope)] = solved.scopes.as_slice() else {
+        return Err(std::format!("expected one block in f, got {}", solved.scopes.len()));
+    };
+    assert!(scope.0.errors.is_empty(), "{:?}", scope.0.errors);
+    for ns in [Namespace::Types, Namespace::Values] {
+        assert_eq!(scope.0.get(ns, "V").map(|binding| binding.def.key), Some(variant.key), "{ns:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn self_glob_fails_as_an_import() {
+    static SOURCES: Texts = Texts(&[&[("/user/lib.rs", "#![no_core]\nuse self::*;")]]);
+    let names = resolved(&[input("user", "/user/lib.rs", &[])], &SOURCES);
+    assert!(names.krate(0).done.iter().any(|(_, done)| done.scope.0.errors.iter().any(|error| {
+        matches!(error, ScopeError::Import { why: Unresolved::NotFound, .. })
+    })));
+}
 
 #[test]
 fn path_root_segment_is_the_extern_prelude_from_2018() {

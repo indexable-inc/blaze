@@ -105,9 +105,9 @@ pub use crate::file_items::{
     ItemDetail, ItemFlags, OwnedFileItems, SyntaxError, flagged_in_files, flags_of_files,
 };
 pub use crate::impl_index::{
-    BUCKET_SCHEMA, Bucket, BucketHash, BucketKey, BucketView, CrateImpls, DIRECTORY_SCHEMA,
-    DirHit, DirectoryView, ImplIndexError, MAX_ROWS, NO_IMPLS_SCHEMA, NoImplsOfView,
-    build_impl_index, trait_mark,
+    BUCKET_SCHEMA, Bucket, BucketConflict, BucketHash, BucketKey, BucketView, CrateImpls,
+    DIRECTORY_SCHEMA, DirHit, DirectoryView, ImplIndexError, MAX_ROWS, NO_IMPLS_SCHEMA, NoImplsOfView,
+    ReuseBucket, VerifiedReuseBucket, build_impl_index, trait_mark,
 };
 pub use crate::impl_row::{ImplFlags, ImplRow, UnknownFlags};
 pub use crate::items::{Items, Source};
@@ -125,7 +125,9 @@ pub use crate::macro_def::{
     BuiltinAttr, BuiltinDerive, BuiltinFn, DefSite, MacroDef, MacroDefHead, MacroDefView,
     MacroKind, ProcKind, Transparency,
 };
-pub use crate::dir_modules::{DirModule, DirModuleError, DirModules, discover_dir_modules};
+pub use crate::dir_modules::{
+    DirModule, DirModuleError, DirModules, discover_dir_modules, validate_dir_module_path,
+};
 pub use crate::module_decls::{
     ChildModDecl, DeclaredItem, DeclsBuilder, ExpandedDecls, ExternCrateDecl, MacroCallDecl,
     MacroRulesDecl, ModuleDeclsView, ModuleInfo, UseDecl,

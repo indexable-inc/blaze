@@ -37,6 +37,7 @@ use core::fmt;
 use core::mem::offset_of;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
+use blaze_hash::cap::Set;
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, Int, LinearGuard};
@@ -193,6 +194,16 @@ impl BucketKey {
     }
 }
 
+/// Why a hash cannot identify a single verified bucket.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BucketConflict {
+    Keys { first: ItemKey, second: ItemKey },
+    InvalidRecord,
+    ContentIdMismatch,
+    MetadataMismatch,
+    ConflictingRecords,
+}
+
 /// Why rows are not a crate's impl index ([`ImplIndexError::TooManyRows`],
 /// [`ImplIndexError::BucketHashClash`]), or why one row is left out of it (the others, each
 /// naming its impl, in [`CrateImpls::refused`]): one refused impl is a finding on that impl,
@@ -204,8 +215,8 @@ pub enum ImplIndexError {
     /// owner with the reserved zero prefix, the crate key itself stands in for the
     /// item key because even an empty index must reject that owner.
     ForeignImpl { krate: CrateItemKey, impl_: ItemKey },
-    /// One impl given twice: every row of it is left out, so the index is the same for every
-    /// order of the rows.
+    /// Every fresh row of a duplicate key is left out. A collision with a surviving
+    /// bucket rejects the merge because omitting its row would change the bucket ID.
     DuplicateImpl { impl_: ItemKey },
     /// An impl for a placeholder: a goal's shape, which no impl's self type simplifies to.
     PlaceholderSelf { impl_: ItemKey },
@@ -214,8 +225,8 @@ pub enum ImplIndexError {
     /// An inherent impl with a flag only a trait impl has (`unsafe`, `!`, `default`, a
     /// reservation, a derive). `const impl Type { .. }` is an inherent impl's own form.
     InherentFlags { impl_: ItemKey, flags: ImplFlags },
-    /// Two bucket keys with one hash: `first` and `second` are an impl of each.
-    BucketHashClash { first: ItemKey, second: ItemKey },
+    /// The hash has conflicting keys or inconsistent record claims.
+    BucketHashClash { hash: BucketHash, why: BucketConflict },
     /// What the writer read of a header, said in flags that do not go together: a self type
     /// both read and not read to a shape, an unread row with a trait, a why on a read row.
     ReadFlags { impl_: ItemKey, flags: ImplFlags },
@@ -255,10 +266,9 @@ impl fmt::Display for ImplIndexError {
                 "the inherent impl {impl_:x} has the flags {:#x}, which only a trait impl has",
                 flags.bits()
             ),
-            ImplIndexError::BucketHashClash { first, second } => write!(
-                f,
-                "the impls {first:x} and {second:x} are filed under two bucket keys of one hash"
-            ),
+            ImplIndexError::BucketHashClash { hash, why } => {
+                write!(f, "invalid impl bucket {hash}: {why:?}")
+            }
             ImplIndexError::ReadFlags { impl_, flags } => write!(
                 f,
                 "the impl {impl_:x} has the flags {:#x}: what its header's writer read does not go together",
@@ -377,10 +387,10 @@ impl DropWith<Alloc<'_>> for CrateImpls<'_> {
     }
 }
 
-/// A previously encoded, untouched impl bucket passed to [`build_impl_index_with_reuse`].
+/// A previously encoded impl bucket claimed for [`VerifiedReuseBucket::verify`].
 ///
-/// Reused buckets copy their `BucketRoot` bytes and `ContentId` verbatim without re-encoding or
-/// re-hashing, while contributing their `BucketKey` trait/bucket marks and unread row counts to
+/// Verified buckets copy their `BucketRoot` bytes and `ContentId` verbatim without re-encoding,
+/// while contributing their `BucketKey` trait/bucket marks and unread row counts to
 /// the rebuilt `DirectoryRoot` and `NoImplsRoot`.
 #[derive(Clone, Copy, Debug)]
 pub struct ReuseBucket<'a> {
@@ -389,6 +399,94 @@ pub struct ReuseBucket<'a> {
     pub id: ContentId,
     pub rows: u32,
     pub bytes: &'a [u8],
+}
+
+/// An immutable bucket whose bytes, content ID, header and rows agree.
+/// Crate ownership and uniqueness across buckets are checked at each merge.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedReuseBucket<'a> {
+    raw: ReuseBucket<'a>,
+    view: BucketView<'a>,
+}
+
+impl<'a> VerifiedReuseBucket<'a> {
+    /// Validate a directory claim once, before inspecting or reusing its rows.
+    pub fn verify(rb: ReuseBucket<'a>) -> Result<Self, ImplIndexError> {
+        let conflict = |why| ImplIndexError::BucketHashClash { hash: rb.hash, why };
+        let view = BucketView::read(rb.bytes).map_err(|_| conflict(BucketConflict::InvalidRecord))?;
+        let verified = Self::from_verified(view)?;
+        if verified.id() != rb.id {
+            return Err(conflict(BucketConflict::ContentIdMismatch));
+        }
+        if view.key() != rb.key || view.hash() != rb.hash || verified.raw.rows != rb.rows {
+            return Err(conflict(BucketConflict::MetadataMismatch));
+        }
+        Ok(verified)
+    }
+
+    /// Hash the exact bytes accepted by the reader without decoding them again.
+    pub fn from_verified(view: BucketView<'a>) -> Result<Self, ImplIndexError> {
+        let hash = view.hash();
+        let rows = u32::try_from(view.len()).map_err(|_| ImplIndexError::BucketHashClash {
+            hash,
+            why: BucketConflict::InvalidRecord,
+        })?;
+        let bytes = view.buffer;
+        let raw = ReuseBucket { hash, key: view.key(), id: blaze_format::buffer_id(bytes), rows, bytes };
+        Ok(Self { raw, view })
+    }
+
+    pub fn id(&self) -> ContentId {
+        self.raw.id
+    }
+
+    pub fn view(&self) -> BucketView<'a> {
+        self.view
+    }
+}
+
+/// Delay opening untrusted records until the merge decides which claims matter.
+trait BucketClaim<'a> {
+    fn raw(&self) -> &ReuseBucket<'a>;
+    fn verified(&self) -> Result<VerifiedReuseBucket<'a>, ImplIndexError>;
+
+    fn validate(&self, krate: CrateItemKey) -> Result<BucketView<'a>, ImplIndexError> {
+        let rb = self.raw();
+        if wide(rb.rows) > MAX_ROWS {
+            return Err(ImplIndexError::TooManyRows { krate, count: wide(rb.rows) });
+        }
+        let view = self.verified()?.view();
+        // The reader proves the whole bucket has one nonzero crate prefix.
+        let first = view.rows.first().ok_or(ImplIndexError::BucketHashClash {
+            hash: rb.hash,
+            why: BucketConflict::InvalidRecord,
+        })?;
+        let impl_ = ItemKey(first.impl_);
+        if !impl_.is_of(krate) {
+            return Err(ImplIndexError::ForeignImpl { krate, impl_ });
+        }
+        Ok(view)
+    }
+}
+
+impl<'a> BucketClaim<'a> for ReuseBucket<'a> {
+    fn raw(&self) -> &ReuseBucket<'a> {
+        self
+    }
+
+    fn verified(&self) -> Result<VerifiedReuseBucket<'a>, ImplIndexError> {
+        VerifiedReuseBucket::verify(*self)
+    }
+}
+
+impl<'a> BucketClaim<'a> for VerifiedReuseBucket<'a> {
+    fn raw(&self) -> &ReuseBucket<'a> {
+        &self.raw
+    }
+
+    fn verified(&self) -> Result<VerifiedReuseBucket<'a>, ImplIndexError> {
+        Ok(*self)
+    }
 }
 
 /// Planted-bug control for incremental bucket reuse (Rule 43).
@@ -403,7 +501,7 @@ pub enum DeltaPlant {
 impl<'a> CrateImpls<'a> {
     /// Incremental impl index builder accepting pre-encoded untouched bucket tuples
     /// `(hash, key, id, rows, bytes)` alongside dirty rows and dirty bucket hashes.
-    /// Delegates to [`build_impl_index_with_reuse`] (Rule 30).
+    /// For records already verified, use [`Self::build_with_verified_reuse`].
     pub fn build_with_reuse<'b>(
         krate: CrateItemKey,
         dirty_rows: &[ImplRow],
@@ -416,6 +514,17 @@ impl<'a> CrateImpls<'a> {
             alloc,
         );
         build_impl_index_with_reuse(krate, dirty_rows, &items, dirty_buckets, alloc)
+    }
+
+    /// Merge validated buckets without hashing their bytes or decoding their rows again.
+    pub fn build_with_verified_reuse(
+        krate: CrateItemKey,
+        dirty_rows: &[ImplRow],
+        reused: &[VerifiedReuseBucket<'_>],
+        dirty_buckets: &[BucketHash],
+        alloc: Alloc<'a>,
+    ) -> Result<CrateImpls<'a>, ImplIndexError> {
+        build_impl_index_with_reuse_inner(krate, dirty_rows, reused, dirty_buckets, alloc, false)
     }
 }
 
@@ -481,8 +590,10 @@ pub fn build_impl_index<'a>(
 }
 
 /// Builds `krate`'s impl index incrementally from `dirty_rows` and previously encoded `reused`
-/// buckets, reusing untouched `BucketRoot` bytes and `ContentId`s verbatim without re-encoding or
-/// re-hashing. Any bucket whose hash appears in `dirty_buckets` is rebuilt from `dirty_rows` (or
+/// buckets. Surviving records and competing claims for one hash are verified before
+/// reuse. An impl shared across output buckets refuses the merge because dropping a
+/// row from a reused bucket would invalidate its content ID. Any bucket whose hash
+/// appears in `dirty_buckets` is rebuilt from `dirty_rows` (or
 /// omitted if all its rows were removed).
 pub fn build_impl_index_with_reuse<'a, 'b>(
     krate: CrateItemKey,
@@ -491,11 +602,7 @@ pub fn build_impl_index_with_reuse<'a, 'b>(
     dirty_buckets: &[BucketHash],
     alloc: Alloc<'a>,
 ) -> Result<CrateImpls<'a>, ImplIndexError> {
-    #[cfg(test)]
-    let plant = DeltaPlant::None;
-    #[cfg(not(test))]
-    let plant = ();
-    build_impl_index_with_reuse_inner(krate, dirty_rows, reused, dirty_buckets, alloc, plant)
+    build_impl_index_with_reuse_inner(krate, dirty_rows, reused, dirty_buckets, alloc, false)
 }
 
 #[cfg(test)]
@@ -507,17 +614,17 @@ fn build_impl_index_with_reuse_planted<'a, 'b>(
     alloc: Alloc<'a>,
     plant: DeltaPlant,
 ) -> Result<CrateImpls<'a>, ImplIndexError> {
-    build_impl_index_with_reuse_inner(krate, dirty_rows, reused, dirty_buckets, alloc, plant)
+    let skip_dirty = plant == DeltaPlant::SkipDirtyCheck;
+    build_impl_index_with_reuse_inner(krate, dirty_rows, reused, dirty_buckets, alloc, skip_dirty)
 }
 
-fn build_impl_index_with_reuse_inner<'a, 'b>(
+fn build_impl_index_with_reuse_inner<'a, 'b, C: BucketClaim<'b>>(
     krate: CrateItemKey,
     dirty_rows: &[ImplRow],
-    reused: &[ReuseBucket<'b>],
+    reused: &[C],
     dirty_buckets: &[BucketHash],
     alloc: Alloc<'a>,
-    #[cfg(test)] plant: DeltaPlant,
-    #[cfg(not(test))] _plant: (),
+    skip_dirty: bool,
 ) -> Result<CrateImpls<'a>, ImplIndexError> {
     if krate.prefix() == [0; 8] {
         return Err(ImplIndexError::ForeignImpl { krate, impl_: ItemKey(krate.0) });
@@ -525,20 +632,15 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
     if dirty_rows.len() > MAX_ROWS {
         return Err(ImplIndexError::TooManyRows { krate, count: dirty_rows.len() });
     }
-    #[cfg(test)]
-    let skip_dirty = plant == DeltaPlant::SkipDirtyCheck;
-    #[cfg(not(test))]
-    let skip_dirty = false;
-
     with alloc = alloc {
         build_impl_records(krate, dirty_rows, reused, dirty_buckets, skip_dirty)
     }
 }
 
-fn build_impl_records<'a, 'b>(
+fn build_impl_records<'a, 'b, C: BucketClaim<'b>>(
     krate: CrateItemKey,
     dirty_rows: &[ImplRow],
-    reused: &[ReuseBucket<'b>],
+    reused: &[C],
     dirty_buckets: &[BucketHash],
     skip_dirty: bool,
 ) -> Result<CrateImpls<'a>, ImplIndexError> using alloc: Alloc<'a> {
@@ -547,35 +649,29 @@ fn build_impl_records<'a, 'b>(
     dirty_sorted.sort_unstable();
     dirty_sorted.dedup();
 
-    // Sort and filter eligible reused buckets by BucketHash.
-    let mut kept_reused: ScratchVec<'a, ReuseBucket<'b>> = ScratchVec::with_capacity_in(reused.len(), alloc);
-    for &rb in reused {
-        if rb.rows == 0 {
-            continue;
-        }
-        if !skip_dirty && dirty_sorted.binary_search(&rb.hash).is_ok() {
-            continue;
-        }
-        kept_reused.push(rb);
-    }
-    kept_reused.sort_unstable_by_key(|rb| rb.hash);
-    kept_reused.dedup_by(|a, b| a.hash == b.hash);
-
     // The rows by impl key: a key given twice is refused whole, whichever row came first.
     let mut sorted: ScratchVec<'a, ImplRow> = ScratchVec::with_capacity_in(dirty_rows.len(), alloc);
     sorted.extend_from_iter(dirty_rows.iter().copied());
     sorted.sort_unstable();
     let mut kept: ScratchVec<'a, ImplRow> = ScratchVec::with_capacity_in(dirty_rows.len(), alloc);
     let mut refused = LinearGuard::new(Vec::new(), |v: Vec<ImplIndexError>| v.drop_with(alloc));
+    let mut reused_keys = LinearGuard::new(Set::<ItemKey>::new(), |keys: Set<ItemKey>| keys.drop_with(alloc));
     let mut pending = sorted.iter().peekable();
     while let Some(row) = pending.next() {
-        if pending.next_if(|next| next.impl_ == row.impl_).is_some() {
+        let checked = if pending.next_if(|next| next.impl_ == row.impl_).is_some() {
             while pending.next_if(|next| next.impl_ == row.impl_).is_some() {}
-            refused.push(ImplIndexError::DuplicateImpl { impl_: row.impl_ });
+            Err(ImplIndexError::DuplicateImpl { impl_: row.impl_ })
         } else {
-            match check_row(krate, row) {
-                Ok(()) => kept.push(*row),
-                Err(error) => refused.push(error),
+            check_row(krate, row)
+        };
+        match checked {
+            Ok(()) => kept.push(*row),
+            Err(error) => {
+                refused.push(error);
+                // A surviving bucket must never restore a refused dirty key.
+                if !reused.is_empty() {
+                    reused_keys.insert(row.impl_);
+                }
             }
         }
     }
@@ -599,8 +695,8 @@ fn build_impl_records<'a, 'b>(
         while end < keyed.len() && keyed[end].0 == hash {
             if keyed[end].1 != key {
                 return Err(ImplIndexError::BucketHashClash {
-                    first: first.impl_,
-                    second: keyed[end].2.impl_,
+                    hash,
+                    why: BucketConflict::Keys { first: first.impl_, second: keyed[end].2.impl_ },
                 });
             }
             end += 1;
@@ -609,6 +705,57 @@ fn build_impl_records<'a, 'b>(
         start = end;
     }
 
+    // A lone superseded record contributes no bytes. Competing claims must still
+    // agree, even for a dirty hash, before they can be treated as one bucket.
+    let mut claims = ScratchVec::from_iter_in(reused.iter(), alloc);
+    claims.sort_unstable_by_key(|claim| claim.raw().hash);
+    let mut kept_reused = ScratchVec::new_in(alloc);
+    let mut total_rows = rows.len();
+    let mut pending_groups = groups.iter().peekable();
+    for run in claims.as_slice().chunk_by(|a, b| a.raw().hash == b.raw().hash) {
+        let Some((&claim, rest)) = run.split_first() else { continue };
+        let rb = claim.raw();
+        while pending_groups.next_if(|group| group.0 < rb.hash).is_some() {}
+        let fresh = pending_groups.next_if(|group| group.0 == rb.hash);
+        if fresh.is_some_and(|group| group.1 != rb.key) {
+            return Err(ImplIndexError::BucketHashClash {
+                hash: rb.hash,
+                why: BucketConflict::MetadataMismatch,
+            });
+        }
+        let replaced = !skip_dirty && (fresh.is_some() || dirty_sorted.binary_search(&rb.hash).is_ok());
+        if replaced && rest.is_empty() {
+            continue;
+        }
+        let view = claim.validate(krate)?;
+        for other in rest {
+            other.validate(krate)?;
+            if other.raw().bytes != rb.bytes {
+                return Err(ImplIndexError::BucketHashClash {
+                    hash: rb.hash,
+                    why: BucketConflict::ConflictingRecords,
+                });
+            }
+        }
+        if replaced {
+            continue;
+        }
+        total_rows = total_rows.checked_add(view.len())
+            .ok_or(ImplIndexError::TooManyRows { krate, count: usize::MAX })?;
+        if total_rows > MAX_ROWS {
+            return Err(ImplIndexError::TooManyRows { krate, count: total_rows });
+        }
+        for stored in view.rows {
+            let impl_ = ItemKey(stored.impl_);
+            if !reused_keys.insert(impl_) {
+                return Err(ImplIndexError::DuplicateImpl { impl_ });
+            }
+        }
+        kept_reused.push(*rb);
+    }
+    drop(claims);
+    drop(dirty_sorted);
+
     let est_buckets = groups.len().checked_add(kept_reused.len())
         .ok_or(ImplIndexError::TooManyRows { krate, count: usize::MAX })?;
     let mut buckets = LinearGuard::new(Vec::with_capacity(est_buckets), |v: Vec<Bucket<'a>>| v.drop_with(alloc));
@@ -616,41 +763,28 @@ fn build_impl_records<'a, 'b>(
     let mut stored: ScratchVec<'a, StoredRow> = ScratchVec::new_in(alloc);
     let mut traits: ScratchVec<'a, u64> = ScratchVec::with_capacity_in(est_buckets, alloc);
     let mut unread = Unread { trait_: 0, blind: 0 };
-    let mut total_rows = 0usize;
 
     let mut gi = 0usize;
     let mut ri = 0usize;
     while gi < groups.len() || ri < kept_reused.len() {
         let take_reuse = match (groups.get(gi), kept_reused.get(ri)) {
-            (Some(&(gh, ..)), Some(rb)) => match gh.cmp(&rb.hash) {
-                core::cmp::Ordering::Less => false,
-                core::cmp::Ordering::Greater => true,
-                core::cmp::Ordering::Equal => {
-                    // A freshly filed group supersedes the old bucket even when its size is unchanged.
-                    if skip_dirty {
-                        gi += 1;
-                    } else {
-                        ri += 1;
-                    }
-                    skip_dirty
+            (Some(&(gh, ..)), Some(rb)) => {
+                // Only the planted dirty-check omission keeps both copies.
+                if gh == rb.hash {
+                    gi += 1;
                 }
-            },
+                gh >= rb.hash
+            }
             (Some(_), None) => false,
             (None, Some(_)) => true,
             (None, None) => break,
         };
-        // Reject an oversized merge before allocating or copying its next bucket.
         let count = if take_reuse {
             kept_reused[ri].rows
         } else {
             let (_, _, start, end) = groups[gi];
             u32::try_from(end - start).map_err(|_| ImplIndexError::TooManyRows { krate, count: end - start })?
         };
-        total_rows = total_rows.checked_add(wide(count))
-            .ok_or(ImplIndexError::TooManyRows { krate, count: usize::MAX })?;
-        if total_rows > MAX_ROWS {
-            return Err(ImplIndexError::TooManyRows { krate, count: total_rows });
-        }
         let (hash, key, id, bytes) = if take_reuse {
             let rb = kept_reused[ri];
             ri += 1;
@@ -660,6 +794,13 @@ fn build_impl_records<'a, 'b>(
         } else {
             let (hash, key, gstart, gend) = groups[gi];
             gi += 1;
+            if !kept_reused.is_empty() {
+                for (_, _, row) in &keyed[gstart..gend] {
+                    if reused_keys.contains(&row.impl_) {
+                        return Err(ImplIndexError::DuplicateImpl { impl_: row.impl_ });
+                    }
+                }
+            }
             stored.clear();
             stored.extend_from_iter(keyed[gstart..gend].iter().map(|(_, _, row)| StoredRow {
                 impl_: row.impl_.0,
@@ -687,7 +828,7 @@ fn build_impl_records<'a, 'b>(
     drop(groups);
     drop(keyed);
     drop(kept_reused);
-    drop(dirty_sorted);
+    drop(reused_keys);
 
     traits.sort_unstable();
     traits.dedup();
@@ -849,6 +990,7 @@ impl<'a> DirectoryView<'a> {
 /// An impl bucket read in place.
 #[derive(Clone, Copy, Debug)]
 pub struct BucketView<'a> {
+    buffer: &'a [u8],
     hash: BucketHash,
     key: BucketKey,
     rows: &'a [StoredRow],
@@ -862,7 +1004,7 @@ impl<'a> BucketView<'a> {
         let mut layout = Layout::new(buffer);
         layout.pushed(&root.rows)?;
         layout.finish::<BucketRoot>()?;
-        let view = Self::view(root)?;
+        let view = Self::view(root, buffer)?;
         if view.hash != view.key.hash() || view.rows.is_empty() || view.rows.len() > MAX_ROWS {
             return Err(FormatError::Invalid { at: view.at, what: "invalid impl bucket hash or row count" });
         }
@@ -888,15 +1030,16 @@ impl<'a> BucketView<'a> {
     pub unsafe fn trusted(buffer: &'a [u8]) -> Result<Self, FormatError> {
         // SAFETY: read accepted this identical, unchanged range at the same address
         // with open_as::<BucketRoot>(buffer, BUCKET_SCHEMA).
-        Self::view(unsafe { blaze_format::reopen::<BucketRoot>(buffer) })
+        Self::view(unsafe { blaze_format::reopen::<BucketRoot>(buffer) }, buffer)
     }
 
-    fn view(root: &'a blaze_format::Verified<BucketRoot>) -> Result<Self, FormatError> {
+    fn view(root: &'a blaze_format::Verified<BucketRoot>, buffer: &'a [u8]) -> Result<Self, FormatError> {
         let at = blaze_format::Verified::at(root).widen_to::<u64>();
         let Some(key) = BucketKey::from_parts(root.kind, root.trait_.0, root.shape) else {
             return Err(FormatError::Invalid { at, what: "an impl bucket's key that no bucket writes" });
         };
-        Ok(BucketView { hash: BucketHash(root.hash), key, rows: blaze_format::field!(root, BucketRoot, rows).items().as_slice(), at })
+        let rows = blaze_format::field!(root, BucketRoot, rows).items().as_slice();
+        Ok(BucketView { buffer, hash: BucketHash(root.hash), key, rows, at })
     }
 
     pub fn key(&self) -> BucketKey {
@@ -1044,10 +1187,10 @@ impl<'a> NoImplsOfView<'a> {
 #[cfg(test)]
 mod reuse_tests {
     use super::{
-        Alloc, BUCKET_SCHEMA, BucketHash, BucketKey, BucketRoot, BucketView, ContentId, CrateImpls,
+        Alloc, BUCKET_SCHEMA, BucketConflict, BucketHash, BucketKey, BucketRoot, BucketView, ContentId, CrateImpls,
         CrateItemKey, DIRECTORY_SCHEMA, DeltaPlant, DirEntry, DirectoryRoot, DirectoryView, DropWith,
         ImplFlags, ImplIndexError, ImplRow, ItemKey, KIND_BLIND, KIND_TRAIT, LinearGuard, MAX_ROWS,
-        NoImplsOfView, NoImplsRoot, ReuseBucket, ScratchVec, SelfShape, StoredRow, Unread,
+        NoImplsOfView, NoImplsRoot, ReuseBucket, ScratchVec, SelfShape, StoredRow, Unread, VerifiedReuseBucket,
         at_of_record, build_impl_index, build_impl_index_with_reuse, build_impl_index_with_reuse_planted,
         offset_of, write_bucket, write_directory, write_no_impls,
     };
@@ -1183,6 +1326,105 @@ mod reuse_tests {
         ] {
             assert!(BucketView::read(&write_bucket(key.hash(), key, &rows, alloc)).is_err());
         }
+    }
+
+    #[test]
+    fn reuse_checks_competing_claims_even_for_dirty_hashes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let key = BucketKey::Inherent { shape: def_shape(krate, 3) };
+        let hash = key.hash();
+        let row = StoredRow { impl_: item_in(krate, 1).0, header: ContentId([3; 32]), flags: 0 };
+        let bytes = write_bucket(hash, key, &[row], alloc);
+        let changed = write_bucket(hash, key, &[StoredRow { header: ContentId([4; 32]), ..row }], alloc);
+        let id = blaze_format::buffer_id(&bytes);
+        let other = blaze_format::buffer_id(&changed);
+        let valid = (hash, key, id, 1, bytes.as_slice());
+        for (claim, expected) in [
+            ((hash, key, other, 1, bytes.as_slice()), BucketConflict::ContentIdMismatch),
+            ((hash, key, id, 1, changed.as_slice()), BucketConflict::ContentIdMismatch),
+            ((hash, key, id, 1, &[][..]), BucketConflict::InvalidRecord),
+            ((hash, key, id, 0, bytes.as_slice()), BucketConflict::MetadataMismatch),
+            ((hash, BucketKey::Blind, id, 1, bytes.as_slice()), BucketConflict::MetadataMismatch),
+            ((BucketKey::Blind.hash(), key, id, 1, bytes.as_slice()), BucketConflict::MetadataMismatch),
+            ((hash, key, other, 1, changed.as_slice()), BucketConflict::ConflictingRecords),
+        ] {
+            let result = CrateImpls::build_with_reuse(krate, &[], &[valid, claim], &[hash], alloc)
+                .map(|index| index.drop_with(alloc));
+            assert_eq!(result, Err(ImplIndexError::BucketHashClash { hash: claim.0, why: expected }));
+        }
+    }
+
+    #[test]
+    fn reuse_checks_survivors_and_skips_superseded_bytes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let key = BucketKey::Inherent { shape: def_shape(krate, 3) };
+        let hash = key.hash();
+        let old = ReuseBucket { hash, key, id: ContentId([2; 32]), rows: 1, bytes: &[] };
+        let fresh = ImplRow {
+            impl_: item_in(krate, 1), trait_: None, shape: key.shape(),
+            flags: ImplFlags::NONE, header: ContentId([3; 32]),
+        };
+        let build = |rows: &[ImplRow], dirty: &[BucketHash]| {
+            build_impl_index_with_reuse(krate, rows, &[old], dirty, alloc)
+                .map(|index| index.drop_with(alloc))
+        };
+        assert_eq!(build(&[], &[]), Err(ImplIndexError::BucketHashClash {
+            hash, why: BucketConflict::InvalidRecord,
+        }));
+        assert_eq!(build(&[], &[hash]), Ok(()));
+        assert_eq!(build(&[fresh], &[]), Ok(()));
+    }
+
+    #[test]
+    fn reused_impl_cannot_appear_in_another_surviving_or_fresh_bucket() -> Result<(), ImplIndexError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([1; 32]));
+        let impl_ = item_in(krate, 1);
+        let stored = StoredRow { impl_: impl_.0, header: ContentId([3; 32]), flags: 0 };
+        let a = BucketKey::Inherent { shape: def_shape(krate, 3) };
+        let b = BucketKey::Inherent { shape: def_shape(krate, 4) };
+        let first = write_bucket(a.hash(), a, &[stored], alloc);
+        let second = write_bucket(b.hash(), b, &[stored], alloc);
+        let old = ReuseBucket { hash: a.hash(), key: a, id: blaze_format::buffer_id(&first), rows: 1, bytes: &first };
+        let other = ReuseBucket { hash: b.hash(), key: b, id: blaze_format::buffer_id(&second), rows: 1, bytes: &second };
+        let fresh = ImplRow { impl_, trait_: None, shape: b.shape(), flags: ImplFlags::NONE, header: stored.header };
+        let build = |rows: &[ImplRow], reused: &[ReuseBucket<'_>], dirty: &[BucketHash]| {
+            build_impl_index_with_reuse(krate, rows, reused, dirty, alloc)
+                .map(|index| index.drop_with(alloc))
+        };
+        let duplicate = Err(ImplIndexError::DuplicateImpl { impl_ });
+        assert_eq!(build(&[], &[old, other], &[]), duplicate);
+        assert_eq!(build(&[fresh], &[old], &[]), duplicate);
+        assert_eq!(build(&[fresh, fresh], &[old], &[]), duplicate);
+        assert_eq!(build(&[fresh, fresh], &[old], &[old.hash]), Ok(()));
+        assert_eq!(build(&[fresh], &[old], &[old.hash]), Ok(()));
+        assert_eq!(build(&[], &[old, old], &[]), Ok(()));
+
+        let verified = VerifiedReuseBucket::verify(old)?;
+        assert_eq!(verified.id(), old.id);
+        assert_eq!(verified.view().key(), old.key);
+        let index = CrateImpls::build_with_verified_reuse(krate, &[], &[verified], &[], alloc)?;
+        let index = LinearGuard::new(index, |index: CrateImpls<'_>| index.drop_with(alloc));
+        assert_eq!(index.buckets.len(), 1);
+        let copied = index.buckets.first().map(|bucket| (bucket.id, bucket.bytes.as_slice()));
+        assert_eq!(copied, Some((old.id, old.bytes)));
+        let merge = |owner, rows: &[ImplRow]| {
+            CrateImpls::build_with_verified_reuse(owner, rows, &[verified], &[], alloc)
+                .map(|index| index.drop_with(alloc))
+        };
+        assert_eq!(merge(krate, &[fresh, fresh]), duplicate);
+        let placeholder = ImplRow { shape: SelfShape::PLACEHOLDER, ..fresh };
+        let rebuilt = CrateImpls::build_with_verified_reuse(krate, &[placeholder], &[verified], &[old.hash], alloc)?;
+        let rebuilt = LinearGuard::new(rebuilt, |index: CrateImpls<'_>| index.drop_with(alloc));
+        assert_eq!(rebuilt.refused.as_slice(), &[ImplIndexError::PlaceholderSelf { impl_ }]);
+        assert!(rebuilt.buckets.is_empty());
+        assert_eq!(merge(krate, &[placeholder]), duplicate);
+        assert_eq!(build(&[placeholder], &[old], &[]), duplicate);
+        let foreign = CrateItemKey(ContentId([2; 32]));
+        assert_eq!(merge(foreign, &[]), Err(ImplIndexError::ForeignImpl { krate: foreign, impl_ }));
+        Ok(())
     }
 
     #[test]
@@ -1361,7 +1603,14 @@ mod reuse_tests {
         }
 
         let inc = build_impl_index_with_reuse_planted(krate, &dirty_rows, &reused, &dirty, alloc, plant)
-            .map_err(|e| Broke::Oracle(std::format!("inc: {e}")))?;
+            .map_err(|e| {
+                // Keeping the stale source of a moved impl can fail before serialization.
+                if matches!(e, ImplIndexError::DuplicateImpl { .. }) {
+                    Broke::Oracle(std::format!("impl membership differs from full build: {e}"))
+                } else {
+                    Broke::Oracle(std::format!("inc: {e}"))
+                }
+            })?;
         let inc = LinearGuard::new(inc, |index: CrateImpls<'_>| index.drop_with(alloc));
 
         if inc.directory != full.directory {

@@ -145,6 +145,27 @@ fn both_scanners_keep_continuations_and_cut_after_complete_items() {
     for text in [
         "fn f<T>() -> ty!{} where T: Copy {} fn next() {}",
         "fn f() -> ty! /* gap */ {} using alloc: Alloc<'_> {} fn next() {}",
+        "fn f() / {panic} using (a: A) {} fn next() {}",
+        "fn f() / {panic} requires(true) {} fn next() {}",
+        "fn f() / {panic} requires !flag {} fn next() {}",
+        "fn f() using {} / {panic} ensures(true) {} fn next() {}",
+        "fn f() / {panic} using {} recommends(true) {} fn next() {}",
+        "fn f() -> T using {} decreases(1) {} fn next() {}",
+        "fn f<T, requires>(flag: bool) using {} requires !flag {} fn next() {}",
+        "comptime fn f(flag: bool) -> type using {} requires !flag { u32 } fn next() {}",
+        "fn using() -> using { value } fn next() {}",
+        "fn f() -> &'a using { value } fn next() {}",
+        "fn f() -> impl using { value } fn next() {}",
+        "fn f<T>() where T: Copy, requires!{}: Clone {} fn next() {}",
+        "fn f<T>() where T: Copy, recommends!{}: Clone using {} requires !flag {} fn next() {}",
+        "fn f<T>() where T: Copy, ensures /* gap */ !(T): Clone using {} {} fn next() {}",
+        "fn f<T>() where T: Copy, decreases![T]: Clone using {} {} fn next() {}",
+        "fn f<T>(using: bool) where T: Copy, requires !(true) && using {} fn next() {}",
+        "fn f() -> u32 is using { 1 } fn next() {}",
+        "fn f() -> bool is true using {} { true } fn next() {}",
+        "fn f() -> bool is false using {} requires !flag { false } fn next() {}",
+        "union using { value: u32 } fn next() {}",
+        "using!{} fn next() {}",
         "const C: u8 = if true { 1 } else { 2 }; fn next() {}",
         "fn diverge() -> ! { loop {} } fn next() {}",
         "/// doc\n#[cfg(x)] m::emit!{} fn next() {}",
@@ -157,6 +178,27 @@ fn both_scanners_keep_continuations_and_cut_after_complete_items() {
         assert!(!plan.is_fast_path());
         assert_eq!(plan.chunks(), &parts[..], "{text}");
     }
+}
+
+#[test]
+fn contextual_macros_between_functions_have_both_cuts() -> Result<(), &'static str> {
+    let cfg = SplitConfig { threshold_bytes: 0, target_chunk_bytes: 1 };
+    for (text, invocation) in [
+        ("fn a() {} using!{} fn next() {}", " using!{}"),
+        ("fn a() {} requires /* gap */ !{} fn next() {}", " requires /* gap */ !{}"),
+        ("fn a() {} recommends!{} fn next() {}", " recommends!{}"),
+        ("fn a() {} ensures!{} fn next() {}", " ensures!{}"),
+        ("fn a() {} decreases!{} fn next() {}", " decreases!{}"),
+    ] {
+        with alloc = heap().alloc() {
+            let parts = split_top_level(text);
+            let expected = [Some("fn a() {}"), Some(invocation), Some(" fn next() {}")];
+            assert!(parts.iter().map(|part| text.get(part.to_usize())).eq(expected), "{text}");
+            let plan = split_source_chunks_with(text, cfg).map_err(|_| "valid contextual macro")?;
+            assert_eq!(plan.chunks(), parts.as_slice(), "{text}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

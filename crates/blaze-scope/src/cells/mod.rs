@@ -745,8 +745,7 @@ struct Item<'a, N> {
     types_only: bool,
     /// Why its outcome is `Outside`, when it is.
     why: Option<Unfollowed>,
-    /// A path whose last module-like segment is an enum: the visibility the enum was read
-    /// with there, which its glob is narrowed by (a variant is as visible as its enum).
+    /// The enum declaration's visibility bounds both named and glob imports of variants.
     clamp: Option<Visibility>,
     /// The segment the last evaluation's walk was at: where a failure is reported (the scope
     /// record's `segment` of an `Import` or `Macro` error).
@@ -888,6 +887,8 @@ pub(crate) struct Cells<'a, N> {
     modules: GuardedVec<'a, Module<'a, N>>,
     /// Lookup-only module index by key (O(1) hash lookup; sorted on demand only by `tables()`).
     by_key: blaze_hash::HashMap<ItemKey, ModId, Alloc<'a>>,
+    /// Local declarations indexed independently of the aliases that lead to them.
+    enum_vis: blaze_hash::HashMap<ItemKey, Visibility, Alloc<'a>>,
     cells: GuardedVec<'a, Cell<'a, N>>,
     /// Lookup only, never iterated: a hash map keeps the order-free outcome.
     cell_ids: blaze_hash::HashMap<(ModId, u8, N), CellId, Alloc<'a>>,
@@ -1445,6 +1446,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             root: 0,
             modules: GuardedVec::new_in(alloc),
             by_key: blaze_hash::HashMap::new_in(alloc),
+            enum_vis: blaze_hash::HashMap::new_in(alloc),
             cells: GuardedVec::new_in(alloc),
             cell_ids: blaze_hash::HashMap::new_in(alloc),
             items: GuardedVec::new_in(alloc),
@@ -1837,6 +1839,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.member_refusal.get_or_insert(edit::MemberRefusal::Ambiguous { module });
                 break;
             }
+            if e.binding.def.kind == DefKind::Enum && e.binding.origin == Origin::Declared {
+                self.enum_vis.insert(e.binding.def.key, e.binding.vis);
+            }
             self.modules[idx(m)].explicit.insert((e.ns, e.name), (e.binding.def, e.binding.vis, e.binding.origin, FragId::MAX));
         }
         if let Some(digest) = f.textual {
@@ -2035,6 +2040,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// does not mark yet.
     fn add_explicit(&mut self, m: ModId, ns: Namespace, name: N, entry: Entry) -> Result<(), CellError> {
         self.check_final(m, ns, name)?;
+        if entry.0.kind == DefKind::Enum && entry.2 == Origin::Declared {
+            self.enum_vis.insert(entry.0.key, entry.1);
+        }
         self.modules[idx(m)].explicit.entry((ns, name)).or_insert(entry);
         Ok(())
     }
@@ -3529,23 +3537,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     return Step::Done(Outcome::Failed(Unresolved::Private));
                 }
                 Value::Ambiguous(..) => return Step::Done(Outcome::Failed(Unresolved::Ambiguous(amb_kind))),
-                Value::Found(def, vis) if def.kind == DefKind::Enum && self.enum_at(def.key).is_some() => {
-                    // Through an enum whose variants are held: its variants are its names.
-                    if let Some(e) = self.enum_at(def.key) {
-                        cur = e;
-                        self.items[idx(i)].clamp = Some(vis);
-                    }
+                Value::Found(def, alias_vis) if def.kind == DefKind::Enum => {
+                    // Prefix access was checked above. A dependency's enum can only have
+                    // crossed the crate boundary if public, even through a private alias here.
+                    let bound = if def.key.crate_prefix() == self.krate.prefix() {
+                        // Every loaded declaration is indexed. A partial solve can read
+                        // an alias from a finished scope without loading its declaring
+                        // module. Use that binding's bound only for this path.
+                        self.enum_vis.get(&def.key).copied().or_else(|| self.outside.map(|_| alias_vis))
+                    } else {
+                        Some(Visibility::Public)
+                    };
+                    let (Some(e), Some(vis)) = (self.enum_at(def.key), bound) else {
+                        // Without the declaration or variants only types and values are unknown.
+                        self.items[idx(i)].of_enum = self.plant != CellPlant::EnumHidesMacros;
+                        return self.unfollowed(i, Unfollowed::Enum);
+                    };
+                    cur = e;
+                    self.items[idx(i)].clamp = Some(vis);
                 }
                 Value::Found(def, _) if def.kind != DefKind::Module => {
-                    return Step::Done(if def.kind == DefKind::Enum {
-                        // Through an enum: its variants, unread here, are types and values,
-                        // never macros: the import is unknown in those two namespaces alone.
-                        self.items[idx(i)].of_enum = self.plant != CellPlant::EnumHidesMacros;
-                        self.items[idx(i)].why = Some(Unfollowed::Enum);
-                        Outcome::Outside
-                    } else {
-                        Outcome::Failed(Unresolved::NotAModule)
-                    });
+                    return Step::Done(Outcome::Failed(Unresolved::NotAModule));
                 }
                 Value::Found(def, _) => match self.module_at(def.key) {
                     Some(next) => cur = next,
@@ -3554,6 +3566,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         if glob {
+            if cur == m {
+                return Step::Done(Outcome::Failed(Unresolved::NotFound));
+            }
             return Step::Done(Outcome::Glob(self.modules[idx(cur)].key));
         }
         self.items[idx(i)].seg = steps;
@@ -3683,7 +3698,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         && ivis == Visibility::Public
                         && self.plant != CellPlant::ExternReexportNarrowed
                         && self.modules[idx(through)].explicit.get(&(ns, leaf)).map_or(false, |e| e.0 == def && e.2 == Origin::ExternCrate);
-                    out[ns_at(ns)] = Some((def, if of_extern { ivis } else { self.narrower(ivis, vis, m) }));
+                    let mut effective = if of_extern { ivis } else { self.narrower(ivis, vis, m) };
+                    if let Some(bound) = self.items[idx(i)].clamp {
+                        effective = self.narrower(effective, bound, m);
+                    }
+                    out[ns_at(ns)] = Some((def, effective));
                 }
             }
         }
@@ -5025,7 +5044,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if let Outcome::Glob(src) = o {
                 if let Some(&s) = self.by_key.get(&src) {
                     if !(self.modules[idx(s)].foreign && self.plant == CellPlant::DepGlobEmpty) {
-                        // A glob of an enum brings its variants as visible as the enum was read there
+                        // A glob of an enum brings its variants at most as widely as declared
                         // (Reference `vis.default`: "Enum variants in a pub enum are also public by
                         // default": a variant is as visible as its enum, never wider).
                         let vis = match self.items[idx(i)].clamp {

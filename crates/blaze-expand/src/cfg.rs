@@ -13,7 +13,7 @@ use crate::atoms::wide;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::literal::{Buf, string_value};
-use crate::tokens::{Delim, Ident, TokenKind, TokenStream};
+use crate::tokens::{Delim, Ident, Raw, TokenKind, TokenStream};
 
 /// Why a predicate has no outcome.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +86,18 @@ fn eval_version(kind: crate::tokens::LitKind, body: &str) -> Option<bool> {
     let release: Option<(u16, u16, u16)> = None;
     let [major, minor, patch] = parts;
     Some(valid && digits && part >= 1 && matches!(release, Some(v) if v >= (major, minor, patch)))
+}
+
+#[cfg(test)]
+#[test]
+fn cfg_boolean_literals_skip_atom_reads_and_allow_one_trailing_comma() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let lex = |text: &str| crate::ok(crate::lex(text, crate::Edition::E2021, alloc));
+    assert_eq!(cfg_predicate(&lex("all(true, not(false)),"), alloc, &mut |_, _| Err(())), Ok(true));
+    for raw in ["r#true", "r#false"] {
+        assert_eq!(cfg_predicate(&lex(raw), alloc, &mut |_, _| Err(())), Err(CfgPredicateError::Atom(())));
+    }
+    assert_eq!(cfg_predicate(&lex("false,,"), alloc, &mut |_, _| Err(())), Err(CfgPredicateError::Malformed { token: 1 }));
 }
 
 #[cfg(test)]
@@ -315,21 +327,30 @@ pub fn cfg_predicate_at_with_version<E>(
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
 ) -> Result<bool, CfgPredicateError<E>> {
     with alloc = alloc {
-        predicate_in::<bool, E>(tokens, range, cfg_version, atom, &mut || {})
+        predicate_in::<bool, E>(tokens, range, TrailingComma::Allow, cfg_version,
+            &mut |name, _, value| atom(name, value), &mut || {})
     }
 }
 
-/// Like [`cfg_predicate_with_version`], also invoking `on_cfg_version` whenever a `version(..)`
-/// predicate is evaluated so [`crate::cx::Recorder`] can record the `cfg_version` gate as a read.
+/// Only an argument list owns an optional comma after the complete predicate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrailingComma {
+    Allow,
+    Deny,
+}
+
+/// Preserve raw spelling for recorded atoms and report reads of the `cfg_version` gate.
 pub(crate) fn cfg_predicate_with_version_hook<E>(
     tokens: &TokenStream<'_>,
+    range: Range<usize>,
+    trailing: TrailingComma,
     cfg_version: bool,
     alloc: Alloc<'_>,
-    atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
+    atom: &mut dyn FnMut(&str, Raw, Option<&str>) -> Result<bool, E>,
     on_cfg_version: &mut dyn FnMut(),
 ) -> Result<bool, CfgPredicateError<E>> {
     with alloc = alloc {
-        predicate_in::<bool, E>(tokens, 0..tokens.tokens().len(), cfg_version, atom, on_cfg_version)
+        predicate_in::<bool, E>(tokens, range, trailing, cfg_version, atom, on_cfg_version)
     }
 }
 
@@ -344,7 +365,8 @@ pub fn cfg_predicate_tri(
     atom: &mut dyn FnMut(&str, Option<&str>) -> Tri,
 ) -> Result<Tri, CfgPredicateError<core::convert::Infallible>> {
     with alloc = alloc {
-        predicate_in::<Tri, core::convert::Infallible>(tokens, range, false, &mut |name, value| Ok(atom(name, value)), &mut || {})
+        predicate_in::<Tri, core::convert::Infallible>(tokens, range, TrailingComma::Allow, false,
+            &mut |name, _, value| Ok(atom(name, value)), &mut || {})
     }
 }
 
@@ -352,8 +374,9 @@ pub fn cfg_predicate_tri(
 fn predicate_in<V: Truth, E>(
     tokens: &TokenStream<'_>,
     range: Range<usize>,
+    trailing: TrailingComma,
     cfg_version: bool,
-    atom: &mut dyn FnMut(&str, Option<&str>) -> Result<V, E>,
+    atom: &mut dyn FnMut(&str, Raw, Option<&str>) -> Result<V, E>,
     on_cfg_version: &mut dyn FnMut(),
 ) -> Result<V, CfgPredicateError<E>> using alloc: Alloc<'_> {
     let list = tokens.tokens();
@@ -385,7 +408,7 @@ fn predicate_in<V: Truth, E>(
     loop {
         // A predicate starts here: a group opens, or an atom gives a value.
         let token = tok(pos).ok_or(malformed(pos))?;
-        let TokenKind::Ident { .. } = token.kind else { return Err(malformed(pos)) };
+        let TokenKind::Ident { raw: spelling, .. } = token.kind else { return Err(malformed(pos)) };
         let name = Ident(tokens.text_of(token)).nfc(&mut name_buf).map_err(|_| malformed(pos))?;
         let next = tok(pos + 1).map(|t| t.kind);
         let op = match name {
@@ -395,6 +418,10 @@ fn predicate_in<V: Truth, E>(
             _ => None,
         };
         let mut value = match (op, next) {
+            (None, _) if spelling == Raw::No && matches!(name, "true" | "false") => {
+                pos += 1;
+                Some(V::of(name == "true"))
+            }
             (Some(op), Some(TokenKind::Open(Delim::Paren))) => {
                 let acc = V::of(op == Op::All);
                 stack.0.push(Open { op, acc, count: 0, at: u32::try_from(raw(pos)).unwrap_or(u32::MAX) });
@@ -430,20 +457,23 @@ fn predicate_in<V: Truth, E>(
                 value_buf.clear();
                 string_value(kind, tokens.text_of(lit), suffix_len, &mut value_buf).map_err(|_| malformed(pos + 2))?;
                 pos += 3;
-                Some(atom(name, Some(value_buf.as_str())).map_err(CfgPredicateError::Atom)?)
+                Some(atom(name, spelling, Some(value_buf.as_str())).map_err(CfgPredicateError::Atom)?)
             }
             (_, None | Some(TokenKind::Open(Delim::Brace | Delim::Bracket | Delim::Invisible)
                 | TokenKind::Close(_) | TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. })) => {
                 pos += 1;
-                Some(atom(name, None).map_err(CfgPredicateError::Atom)?)
+                Some(atom(name, spelling, None).map_err(CfgPredicateError::Atom)?)
             }
         };
         // Fold values into the groups open, closing each group its `)` ends.
         loop {
             let Some(top) = stack.0.last_mut() else {
-                // The whole predicate: nothing may follow it.
+                // Only one trailing comma may follow the whole predicate.
                 return match (value, tok(pos)) {
                     (Some(v), None) => Ok(v),
+                    (Some(v), Some(token)) if trailing == TrailingComma::Allow
+                        && matches!(token.kind, TokenKind::Punct { char: ',', .. })
+                        && tok(pos + 1).is_none() => Ok(v),
                     (None, _) | (Some(_), Some(_)) => Err(malformed(pos)),
                 };
             };

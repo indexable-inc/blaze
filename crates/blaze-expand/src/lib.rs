@@ -148,7 +148,7 @@ pub use crate::{
     failed::Failed,
     extent::{Extent, ExtentError, ExtentWhy, Words as SyntaxExtents},
     expand::{
-        Prepared, check_macro_allowed, check_macro_allowed_for_cx, check_macro_allowed_in,
+        Prepared, check_generated_macros, check_macro_allowed, check_macro_allowed_for_cx, check_macro_allowed_in,
         denies_rust_macros, expand, expand_prepared, prepare, prepare_for_edition,
     },
     expansion::{

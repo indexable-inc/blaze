@@ -307,9 +307,9 @@ impl Machine<'_, '_, '_, '_> {
 
         // With no placeholder, even an effectful argument follows the inserted value.
         let pure = |e: Expr| matches!(e, Expr::Lit(_) | Expr::Local { .. } | Expr::Path(_));
-        // A call on the left may change a local read by a preceding operand.
+        // The left side may change a local or mutable static read by a preceding operand.
         let lhs_effect = !pure(view.expr(lhs)?);
-        let needs_hoist = |e: Expr| !pure(e) || (lhs_effect && matches!(e, Expr::Local { .. }));
+        let needs_hoist = |e: Expr| !pure(e) || (lhs_effect && matches!(e, Expr::Local { .. } | Expr::Path(_)));
         let target_expr = view.expr(target)?;
         let mut hoist = needs_hoist(target_expr);
         let mut walk = !pure(target_expr);

@@ -15,7 +15,7 @@ use crate::view::Expr::{
 
 pub use crate::ast::prec::{ExprPrecedence, Fixity};
 
-use crate::ast::prec::binary_precedence;
+use crate::ast::prec::{COMPARISON, binary_precedence};
 
 pub fn precedence(expr: Expr<'_>) -> ExprPrecedence {
     expr.precedence()
@@ -52,6 +52,7 @@ impl<'t> Expr<'t> {
             Expr::MatchExpr(e) if e.is_postfix() => ExprPrecedence::Postfix,
             Expr::CastExpr(_) => ExprPrecedence::Cast,
 
+            Expr::LetExpr(e) if e.is_token().is_some() => COMPARISON.0,
             Expr::LetExpr(_) | Expr::PrefixExpr(_) | Expr::RefExpr(_) => ExprPrecedence::Prefix,
 
             Expr::AwaitExpr(_)
@@ -108,6 +109,7 @@ impl<'t> Expr<'t> {
 
             CastExpr(_) => (29, 30),
 
+            LetExpr(e) if e.is_token().is_some() => COMPARISON.1,
             RefExpr(_) | LetExpr(_) | PrefixExpr(_) => (0, 31),
 
             AwaitExpr(_) | CallExpr(_) | MethodCallExpr(_) | IndexExpr(_) | TryExpr(_)
@@ -206,7 +208,7 @@ impl<'t> Expr<'t> {
         let pending = pending.take();
         pending.push(self);
         while let Some(current) = pending.pop() {
-            if matches!(current, Expr::LetExpr(_)) {
+            if matches!(&current, Expr::LetExpr(e) if e.is_token().is_none()) {
                 return true;
             }
             if let Expr::BinExpr(bin) = current {
@@ -260,6 +262,7 @@ impl<'t> Expr<'t> {
         loop {
             let next = match innermost {
                 BinExpr(e) => e.lhs(),
+                LetExpr(e) if e.is_token().is_some() => e.expr(),
                 CallExpr(e) => e.expr(),
                 CastExpr(e) => e.expr(),
                 IndexExpr(e) => e.base(),
@@ -337,7 +340,19 @@ impl<'t> Expr<'t> {
                 RefExpr(e) => e.expr(),
                 TryExpr(e) => e.expr(),
                 CallExpr(e) => e.expr(),
-                LetExpr(e) => e.expr(),
+                LetExpr(e) => {
+                    // An exterior `is` pattern competes with the following block for `{`.
+                    if e.is_token().is_some()
+                        && e.pat().is_some_and(|pat| {
+                            pat.syntax()
+                                .descendants()
+                                .any(|node| node.kind() == SyntaxKind::RECORD_PAT)
+                        })
+                    {
+                        return true;
+                    }
+                    e.expr()
+                }
                 ReturnExpr(e) => e.expr(),
                 BecomeExpr(e) => e.expr(),
                 YieldExpr(e) => e.expr(),
@@ -403,6 +418,41 @@ impl<'t> Expr<'t> {
             && matches!(next_kind(), Some(SyntaxKind::PIPE2 | SyntaxKind::PIPE_GT | SyntaxKind::AMP2))
         {
             return true;
+        }
+
+        // A trailing cast absorbs `is PAT` into its type, and a trailing
+        // `is PAT` absorbs a range into the pattern, even through binary chains.
+        let parent_is_test = matches!(parent, LetExpr(e) if e.is_token().is_some());
+        if parent_is_test || matches!(parent, RangeExpr(_)) {
+            let mut end = self;
+            while let BinExpr(bin) = end {
+                let Some(rhs) = bin.rhs() else { return true };
+                end = rhs;
+            }
+            if (parent_is_test && matches!(end, CastExpr(_)))
+                || (!parent_is_test && matches!(end, LetExpr(e) if e.is_token().is_some()))
+            {
+                return true;
+            }
+        }
+
+        if parent_is_test {
+            // The operand may start a statement or arm through an outer binary expression.
+            let start = parent.syntax().text_range().start();
+            if parent.syntax().ancestors()
+                .take_while(|node| node.text_range().start() == start)
+                .any(|node| matches!(
+                    node.parent().map(|p| p.kind()),
+                    Some(SyntaxKind::EXPR_STMT | SyntaxKind::STMT_LIST | SyntaxKind::MATCH_ARM)
+                ))
+                && (self.is_block_like()
+                    || matches!(self, MacroExpr(m) if m.macro_call()
+                        .and_then(|call| call.token_tree())
+                        .is_some_and(|tree| tree.l_curly_token().is_some()))
+                    || self.needs_parens_in_stmt(None))
+            {
+                return true;
+            }
         }
 
         // Special-case `2 as x < 3`
@@ -484,7 +534,7 @@ impl<'t> Expr<'t> {
                 TryExpr(e) => e.question_mark_token(),
                 YieldExpr(e) => e.yield_token(),
                 YeetExpr(e) => e.do_token(),
-                LetExpr(e) => e.let_token(),
+                LetExpr(e) => e.is_token().or_else(|| e.let_token()),
                 OffsetOfExpr(e) => e.builtin_token(),
                 FormatArgsExpr(e) => e.builtin_token(),
                 AsmExpr(e) => e.builtin_token(),

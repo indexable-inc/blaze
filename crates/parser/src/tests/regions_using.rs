@@ -118,6 +118,28 @@ fn region_stmt_and_in_region_type() {
 }
 
 #[test]
+fn generic_regions_bind_to_individual_union_members() {
+    use crate::SyntaxKind::{IN_REGION_TYPE, PATH_TYPE, TYPE_ARG, UNION_TYPE};
+
+    let tree = clean("type A = Result<Ast in out, _>;");
+    assert!(has_run(&tree, &["TYPE_ARG", "IN_REGION_TYPE", "PATH_TYPE"]), "{tree:?}");
+
+    let mut regions = 0;
+    let mut members = 0;
+    super::lang_2040::blaze_nodes("type B = Result<T, Err in r | Other>;", |parents, kind| {
+        if kind == IN_REGION_TYPE {
+            assert!(parents.ends_with(&[TYPE_ARG, UNION_TYPE]));
+            regions += 1;
+        }
+        if parents.last() == Some(&UNION_TYPE) {
+            assert!(matches!(kind, IN_REGION_TYPE | PATH_TYPE));
+            members += 1;
+        }
+    });
+    assert_eq!((regions, members), (1, 2));
+}
+
+#[test]
 fn contextual_keywords_remain_ordinary_idents() {
     let tree = clean("fn using(with: u32, region: u32) { let using = with + region; region(1); with(2); x.region; x.with(3); }");
     assert!(!tree.iter().any(|it| it == "USING_CLAUSE"), "{tree:#?}");

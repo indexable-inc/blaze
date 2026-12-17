@@ -30,6 +30,22 @@ fn check_replayed_signature(
 }
 
 #[test]
+fn typed_receiver_survives_skipped_body_parameter_type() -> Result<(), std::string::String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let lowered = body::lower_body(
+        "fn f(self: &Self) {}", body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc,
+    ).map_err(test_error)?;
+    let view = lowered.view();
+    assert!(view.diags.is_empty());
+    let params = view.fn_param_rows().ok_or("missing body parameter rows")?;
+    let &[row] = view.rows(params).map_err(test_error)? else { return Err("expected one receiver".into()) };
+    let receiver = body::Param::decode(row).map_err(test_error)?;
+    assert!(receiver.ty.is_none());
+    assert_eq!(receiver.self_kind, body::SelfKind::Typed);
+    Ok(())
+}
+
+#[test]
 fn receiver_views_replay_independent_field_permissions() -> Result<(), std::string::String> {
     use body::{Mutbl, SelfKind, ViewFieldKind};
 
@@ -453,7 +469,7 @@ fn unwinding_fill_releases_partial_file() {
     let alloc = owner.handle();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         with alloc = alloc {
-            let file = ZirFile::empty(Edition::Edition2024, Extensions::NONE);
+            let file = ZirFile::empty(Edition::Edition2024, Extensions::NONE, VerificationEnabled::Disabled);
             let result = lower::fill_file(file, |file| {
                 with alloc = alloc {
                     file.strings.push(b'x');
@@ -1935,12 +1951,17 @@ fn deferred_expansion_body_preserves_token_provenance_and_holes() -> Result<(), 
         let origins = places.iter().map(|&(_, _, index)| TokenOrigin::Def(index));
         let expansion = crate::expand::test_expansion(tokens, origins, Some(8));
         let mut scratch = OutlineScratch::new_in(alloc);
-        let slab = guard(ZirSlab::from_expansion(&expansion, Edition::Edition2021, Extensions::NONE, RenderedItems {
-            text, columns: None, places: &places, scratch: &mut scratch,
-        }).map_err(test_error)?, alloc);
+        let slab = guard(ZirSlab::from_expansion(
+            &expansion, Edition::Edition2021, Extensions::NONE, VerificationEnabled::Enabled,
+            RenderedItems { text, columns: None, places: &places, scratch: &mut scratch },
+        ).map_err(test_error)?, alloc);
+        let replay = slab.view().lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc)
+            .map_err(test_error)?;
+        assert_eq!(replay.view().verification(), VerificationEnabled::Enabled);
         let body = guard(slab.file.lower_body(ItemIdx(0)).map_err(test_error)?, alloc);
         let bytes = blaze_format::to_bytes(&body.file, blaze_format::Own(alloc));
         let view = ZirView::read(&bytes).map_err(test_error)?;
+        assert_eq!(view.verification, VerificationEnabled::Enabled);
         assert_eq!(view.raw_token_text(1), "0u32");
         assert_eq!(view.holes, &[Hole::new(1, HoleOf::Line)]);
         assert_eq!(view.token_input(1), Some(RangeU32 { start: 8, end: 9 }));
@@ -2657,7 +2678,7 @@ mod pipe {
     use super::{Extensions, TestCfg, test_error};
     use std::string::String;
     use crate::body::{
-        DiagKind, Edition, Expr, ExprId, List, MatchSource, MethodCall, NoModule, Stmt, StmtId,
+        DiagKind, Edition, Expr, ExprId, List, MatchSource, MethodCall, NoModule, PatId, Stmt, StmtId,
         ZirBodyView, lower_body, lower_body_with_extensions,
     };
 
@@ -2791,6 +2812,16 @@ mod pipe {
         Ok(())
     }
 
+    fn hoisted_call(view: ZirBodyView<'_>, block: ExprId) -> Result<(PatId, ExprId, ExprId), String> {
+        let Expr::Block { stmts, tail: Some(call), .. } = view.expr(block).map_err(test_error)?
+            else { return Err(view.item().into()) };
+        let &[stmt] = view.ids(stmts).map_err(test_error)? else { return Err(view.item().into()) };
+        let Stmt::Let { pat, init: Some(lhs), else_: None, .. } = view.stmt(StmtId(stmt)).map_err(test_error)?
+            else { return Err(view.item().into()) };
+        assert!(call.0 < block.0);
+        Ok((pat, lhs, call))
+    }
+
     #[test]
     fn chained_calls_feed_postfix_and_piped_match() -> Result<(), String> {
         let alloc = blaze_own::testing::heap().alloc();
@@ -2802,15 +2833,17 @@ mod pipe {
             let view = body.view();
             let Expr::Match { scrutinee, source: MatchSource::Normal, .. } =
                 view.expr(clean_tail(view)?).map_err(test_error)? else { return Err(src.into()) };
-            let g = if src.contains(".match") {
+            let block = if src.contains(".match") {
                 let Expr::Paren(inner) = view.expr(scrutinee).map_err(test_error)? else { return Err(src.into()) };
                 inner
             } else {
                 scrutinee
             };
-            let &[two, f] = call_args(view, g, "g", false)? else { return Err(src.into()) };
+            let (pat, f, g) = hoisted_call(view, block)?;
+            let &[two, local] = call_args(view, g, "g", false)? else { return Err(src.into()) };
             assert_eq!(text(view, ExprId(two))?, "2");
-            let &[a, one] = call_args(view, ExprId(f), "f", false)? else { return Err(src.into()) };
+            assert!(matches!(view.expr(ExprId(local)), Ok(Expr::Local { pat: binding, .. }) if binding == pat));
+            let &[a, one] = call_args(view, f, "f", false)? else { return Err(src.into()) };
             assert_eq!((text(view, ExprId(a))?, text(view, ExprId(one))?), ("a", "1"));
         }
         Ok(())
@@ -2864,11 +2897,7 @@ mod pipe {
         ] {
             let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(test_error)?;
             let view = body.view();
-            let block = clean_tail(view)?;
-            let Expr::Block { stmts, tail: Some(call), .. } = view.expr(block).map_err(test_error)? else { return Err(src.into()) };
-            let &[stmt] = view.ids(stmts).map_err(test_error)? else { return Err(src.into()) };
-            let Stmt::Let { pat, init: Some(lhs), else_: None, .. } = view.stmt(StmtId(stmt)).map_err(test_error)?
-                else { return Err(src.into()) };
+            let (pat, lhs, call) = hoisted_call(view, clean_tail(view)?)?;
             assert!(call_args(view, lhs, "side1", false)?.is_empty());
             let &[a, b] = call_args(view, call, target, target == "make_obj()")? else { return Err(src.into()) };
             let (local, arg) = if target == "f" { (ExprId(b), ExprId(a)) } else { (ExprId(a), ExprId(b)) };
@@ -2876,8 +2905,22 @@ mod pipe {
             assert!(matches!(view.expr(local), Ok(Expr::Local { pat: binding, .. }) if binding == pat));
             assert_eq!(view.expr_range(local).map_err(test_error)?, view.expr_range(lhs).map_err(test_error)?);
             assert_eq!(text(view, local)?, "side1()");
-            assert!(lhs.0 < local.0 && call.0 < block.0);
+            assert!(lhs.0 < local.0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn static_path_read_follows_pipe_assignment() -> Result<(), String> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn p() { { N = 1; 2 } |> pair(crate::N, _) }";
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(test_error)?;
+        let view = body.view();
+        let (pat, lhs, call) = hoisted_call(view, clean_tail(view)?)?;
+        assert_eq!(text(view, lhs)?, "{ N = 1; 2 }");
+        let &[path, local] = call_args(view, call, "pair", false)? else { return Err(src.into()) };
+        assert_eq!(text(view, ExprId(path))?, "crate::N");
+        assert!(matches!(view.expr(ExprId(local)), Ok(Expr::Local { pat: binding, .. }) if binding == pat));
         Ok(())
     }
 
@@ -2982,7 +3025,7 @@ fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() -> Result<(
     assert!(ev.langs & body::LangItem::OptionNone.bit() != 0, "elvis must reference Option::None");
     assert!(ev.langs & body::LangItem::TryTraitFromOutput.bit() != 0, "try block must reference Try::from_output");
 
-    // 2. Pipe `x |> double |> add(3)` desugars directly to nested `Expr::Call` (`add(double(x), 3)`).
+    // 2. Pipe `x |> double |> add(3)` binds double(x) before calling add with the result and 3.
     let pipe_src = "fn f(x: i32) -> i32 { x |> double |> add(3) }";
     let pipe_body = body::lower_body(pipe_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
         .map_err(test_error)?;
@@ -2997,7 +3040,7 @@ fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() -> Result<(
             assert_eq!(expected_counts.next(), Some(args.len), "unexpected pipe call arity");
         }
     }
-    assert_eq!(expected_counts.next(), None, "expected double(x) and add(double(x), 3)");
+    assert_eq!(expected_counts.next(), None, "expected double(x) and add(tmp, 3)");
 
     // 3. `errdefer` emits `Stmt::Let` + `Stmt::Expr(Expr::Defer(..))` directly inside the block's
     //    statement list, plus `Try::branch` disarming on `Ok`/`Some` returns and root tail.

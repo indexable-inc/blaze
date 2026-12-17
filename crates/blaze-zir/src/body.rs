@@ -375,7 +375,9 @@ pub fn lower_signature_in_context_with_extensions_and_scratch<'a, 's, 't>(
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new_outline(pe, text);
     let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
-    let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, extensions, cfg, None, alloc, scratch);
+    let mut m = machine::Machine::new_with_scratch(
+        text, Mode::Signature, edition, extensions, verification(text, cfg), cfg, None, alloc, scratch,
+    );
     let mut adapted = crate::scratch::vector::<u32>(scratch);
     let tokens = crate::syntax::item_tokens(&words, true, extensions, &mut adapted);
     let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
@@ -770,7 +772,9 @@ fn lower_signature_from_words<'a, 's, 't>(
     if !words.valid_for(text) {
         return Err(refused_input(alloc));
     }
-    let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, extensions, cfg, None, alloc, scratch);
+    let mut m = machine::Machine::new_with_scratch(
+        text, Mode::Signature, edition, extensions, verification(text, cfg), cfg, None, alloc, scratch,
+    );
     let mut adapted = crate::scratch::vector::<u32>(scratch);
     let tokens = crate::syntax::item_tokens(words.words, false, extensions, &mut adapted);
     let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));

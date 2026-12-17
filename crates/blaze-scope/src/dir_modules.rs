@@ -189,11 +189,7 @@ impl<'a> Claims<'a> {
         for file in paths {
             if self.paths.contains(relative(file)) {
                 // Explicit paths waive module naming rules only.
-                match blaze_surface::discover_dir_modules(&[*file], alloc) {
-                    Ok(_) | Err(DirModuleError::InvalidIdentifier { .. }) => {}
-                    Err(err @ DirModuleError::InvalidPath { .. })
-                    | Err(err @ DirModuleError::Duplicate { .. }) => return Err(err),
-                }
+                blaze_surface::validate_dir_module_path(*file)?;
             } else {
                 candidates.push(*file);
             }

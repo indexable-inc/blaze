@@ -89,9 +89,14 @@ fn cleanup_names_preserve_rust_constructors() {
             let ambiguous = format!("fn f() {{ {name} {{ value }}; }}");
             let (tree, errors) = parse_lines(&ambiguous, edition);
             assert!(errors.is_empty(), "{edition:?} {ambiguous}: {errors:?}");
-            assert_eq!(tree.iter().any(|it| it == "RECORD_EXPR"), !edition.at_least_2024());
+            assert!(tree.iter().any(|it| it == "RECORD_EXPR"), "{edition:?} {tree:?}");
         }
     }
+    let shorthand = super::lang_2040::blaze_lines("fn f() { defer { value }; errdefer { value }; }");
+    assert!(shorthand.iter().any(|it| it == "DEFER_EXPR"), "{shorthand:?}");
+    assert!(shorthand.iter().any(|it| it == "ERRDEFER_EXPR"), "{shorthand:?}");
+    assert!(!shorthand.iter().any(|it| it == "RECORD_EXPR"), "{shorthand:?}");
+
     let tree = clean("fn f() { defer { io::close(); } errdefer { io::close(); } }");
     assert!(tree.iter().any(|it| it == "DEFER_EXPR"));
     assert!(tree.iter().any(|it| it == "ERRDEFER_EXPR"));

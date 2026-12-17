@@ -16,10 +16,10 @@ use crate::{
 pub use crate::lower::OutlineScratch;
 
 /// File-item Merkle hash over the signature digest, remaining runs and child digests.
-pub const ITEM_DOMAIN: &str = "blaze v2 file item merkle 3";
+pub const ITEM_DOMAIN: &str = "blaze v2 file item merkle 4";
 
-/// File-item keyed signature hash over the edition, header runs and child digests.
-pub const SIGNATURE_DOMAIN: &str = "blaze v2 file item signature 2";
+/// File-item keyed signature hash over syntax settings, header runs and child digests.
+pub const SIGNATURE_DOMAIN: &str = "blaze v2 file item signature 3";
 
 /// What name resolution can observe from one declaration without its types.
 pub const NAMES_DOMAIN: &str = "blaze v2 file item names 3";
@@ -691,8 +691,8 @@ impl OutlineScratch<'_> {
             }
             previous_end = range.end;
         }
-        let file = crate::lower::fill_file(ZirFile::empty(edition, extensions), |file| {
-            file.verification = detect_verification_enabled(text);
+        let verification = detect_verification_enabled(text);
+        let file = crate::lower::fill_file(ZirFile::empty(edition, extensions, verification), |file| {
             file.source_len = source_len;
             file.strings.try_extend_from_slice(text.as_bytes()).map_err(ParseError::allocation)?;
             file.raw_tokens.try_extend_from_slice(words).map_err(ParseError::allocation)?;

@@ -2134,7 +2134,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         Some(prepared) => prepared,
         None => walked_files(graph, input, id, index, edition, &cfg, built, sources, inventory, par, &opts, &mut notes, bump)?,
     };
-    let Prepared { set, tree, mut low, listed, root_attrs, root_bytes, record, cfg_version } = prepared;
+    let Prepared { set, mut tree, mut low, listed, root_attrs, root_bytes, record, cfg_version } = prepared;
     let root_key = tree.modules.first().ok_or(NamesError::TreeRecord {
         krate: input.name,
         error: TreeRecordError::Malformed { what: "missing root module" },
@@ -2216,6 +2216,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     core::mem::swap(&mut base_tables.calls, &mut low.tables.calls);
     core::mem::swap(&mut base_tables.enums, &mut low.tables.enums);
     let run = Run::with_tables_in(set, prepares, low.tables, alloc);
+    let both_files = Lock::new("names.both_files", GuardedVec::new_in(alloc));
     let mut done;
     let added_externs: GuardedVec<'a, (&'a str, ItemKey)>;
     let final_macro_use: Option<blaze_surface::MacroUsePrelude<'a, &'a str>>;
@@ -2235,6 +2236,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             script: input.script,
             cfg: &cfg,
             tree: &tree,
+            both_files: Some(&both_files),
             tables: &base_tables,
             #[cfg(feature = "records")]
             record_macros: None,
@@ -2413,6 +2415,9 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         }
     }
     par.stage(crate::task::Stage::Publish);
+    let mut both_files = both_files.into_inner();
+    both_files.sort_unstable_by_key(|at| (at.file, at.offset));
+    tree.notes.extend(both_files.into_iter().map(|at| crate::task::WalkNote::BothFiles { at }));
     let Run {
         files,
         tables,
@@ -2831,6 +2836,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         script: input.script,
         cfg: &c.cfg,
         tree: &c.tree,
+        both_files: None,
         tables: &c.tables,
         #[cfg(feature = "records")]
         record_macros: None,
@@ -3386,6 +3392,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         script: input.script,
         cfg: &cfg,
         tree: &tree,
+        both_files: None,
         tables: &base_tables,
         record_macros: Some(&record_macros),
         decls: &no_decls,
@@ -4473,6 +4480,9 @@ struct Base<'r, 'a, S> {
     script: Option<OutputsRef<'a>>,
     cfg: &'r Cfg<'a, 'a>,
     tree: &'r Tree<'a, 'a>,
+    /// Crate solves publish generated Rust module conflicts to the walk after workers finish.
+    /// Body solves have only their own names diagnostics.
+    both_files: Option<&'r Lock<GuardedVec<'a, Loc>>>,
     /// The tables of the walked modules' own texts.
     tables: &'r Tables<'a>,
     /// Crate-level definitions read on demand by the serial record-backed body solve.
@@ -5417,18 +5427,19 @@ enum ParCallResult<'a> {
     },
 }
 
-/// Snapshot only the strings and offset. A worker never borrows the file's allocator.
+/// Snapshot call-site data without borrowing the file's allocator.
 #[derive(Clone, Copy)]
 struct ExpansionFile<'a> {
     path: &'a str,
     shown: &'a str,
     text: &'a str,
     at: u32,
+    verification: blaze_zir::VerificationEnabled,
 }
 
 impl<'a> ExpansionFile<'a> {
     fn new(file: &SourceFile<'a>, at: u32) -> Self {
-        Self { path: file.path, shown: file.shown, text: file.text, at }
+        Self { path: file.path, shown: file.shown, text: file.text, at, verification: file.outline.verification() }
     }
 
     fn place<'h>(
@@ -6023,7 +6034,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
         },
     };
 
-    let cfg_atom = |name: &str, value: Option<&str>| base.cfg.atoms().binary_search(&(name, value)).is_ok();
+    let cfg_atom = |name: &str, value: Option<&str>| base.cfg.has_atom(name, value);
     let keyed = base.kept.keeps() && expansion_keyable(mac.body, src.kind, in_call.runner);
     let mut asked = blaze_expand::kept::Asked::new_in(alloc);
     let mut asked_fits = true;
@@ -6152,6 +6163,9 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
             Lookup::Missing => {}
             Lookup::Moved => pending.set(KeptPar::Moved),
             Lookup::Found { earlier_idx, expansion } => {
+                if let Err(error) = blaze_expand::check_generated_macros(expansion.nested.as_slice(), base.blaze_edition) {
+                    return fail_with(ExpandNote::Expand { macro_name: mac.name, error }, &mut notes, &mut last, eager_checked_cell.into_inner());
+                }
                 pending.set(KeptPar::Found { key, earlier_idx });
                 found = Some(expansion);
             }
@@ -6285,7 +6299,9 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
 
     let recorded_cols = token_rec.finish(rendered.as_str());
     let roots_written = roots_written_for(&roots, &expansion, here);
-    let (slab, projected) = match outline_expansion(&expansion, &rendered, recorded_cols.as_ref(), &placed, edition, alloc) {
+    let (slab, projected) = match outline_expansion(
+        &expansion, &rendered, recorded_cols.as_ref(), &placed, edition, in_call.file.verification, alloc,
+    ) {
         Ok(result) => result,
         Err(error) => return fail_with(
             expansion_outline_note(mac.name, error, par_bump),
@@ -7231,12 +7247,13 @@ fn outline_expansion<'a>(
     columns: Option<&TokenColumns<'_>>,
     places: &[(u32, u32, u32)],
     edition: Edition,
+    verification: blaze_zir::VerificationEnabled,
     alloc: Alloc<'a>,
 ) -> Result<(Guarded<'a, ZirSlab>, blaze_zir::OutlineScratch<'a>), blaze_zir::ParseError> {
     let mut scratch = blaze_zir::OutlineScratch::new_in(alloc);
     let slab = with alloc = alloc {
         ZirSlab::from_expansion(
-            expansion, blaze_zir::parser_edition(edition), blaze_zir::Extensions::NONE,
+            expansion, blaze_zir::parser_edition(edition), blaze_zir::Extensions::NONE, verification,
             RenderedItems { text, columns, places, scratch: &mut scratch },
         )
     }?;
@@ -7816,7 +7833,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         // A host's answers (`file!()`'s text, a D111 finding) are kept with the crate.
         bump: home_bump,
     };
-    let cfg_atom = |name: &str, value: Option<&str>| base.cfg.atoms().binary_search(&(name, value)).is_ok();
+    let cfg_atom = |name: &str, value: Option<&str>| base.cfg.has_atom(name, value);
     // The crate's kept expansions ([`crate::expansions`]) are keyed by the ONE key of an
     // expansion, [`blaze_expand::call_key`]: the definition's content and site and the call's
     // tokens as shaped, made below once the call is (the body's lowering keys its calls by the
@@ -8040,6 +8057,10 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             Lookup::Missing => {}
             Lookup::Moved | Lookup::Serial => kept.moved(),
             Lookup::Found { earlier_idx, expansion } => {
+                if let Err(error) = blaze_expand::check_generated_macros(expansion.nested.as_slice(), base.blaze_edition) {
+                    note(ExpandNote::Expand { macro_name: mac.name, error });
+                    return None;
+                }
                 kept.found(key, earlier_idx);
                 found = Some(expansion);
             }
@@ -8222,7 +8243,9 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // refuses), return without ever building `origin_column` or copying `rendered`/`Outline` into
     // `home_bump` (saves ~15% of all expansion renders & outlines on `core`).
     part(ExpandPart::Outline, mac.name, rendered.len());
-    let (slab, projected) = match outline_expansion(&expansion, &rendered, recorded_cols.as_ref(), &placed, edition, alloc) {
+    let (slab, projected) = match outline_expansion(
+        &expansion, &rendered, recorded_cols.as_ref(), &placed, edition, file.outline.verification(), alloc,
+    ) {
         Ok(result) => result,
         Err(error) => {
             note(expansion_outline_note(mac.name, error, home_bump));
@@ -9347,7 +9370,15 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
                         note(MadeNote::AmbiguousFiles { first: keep(&a_rs, bump), second: keep(&b_bl, bump) });
                         continue;
                     }
-                    (Some(file), None, None, None) | (None, Some(file), None, _) => (file, sub, keep(dir, bump)),
+                    (None, Some(file), None, Some(_)) => {
+                        // As in the source walk, diagnose both Rust files and take x.rs.
+                        match base.both_files {
+                            Some(locations) => locations.lock().push(m.loc),
+                            None => note(MadeNote::AmbiguousFiles { first: keep(&a_rs, bump), second: keep(&b_rs, bump) }),
+                        }
+                        (file, sub, keep(dir, bump))
+                    }
+                    (Some(file), None, None, None) | (None, Some(file), None, None) => (file, sub, keep(dir, bump)),
                     (None, None, Some(file), None) | (None, None, None, Some(file)) => (file, sub, sub),
                     (None, None, None, None) => {
                         note(MadeNote::FileNotFound { path: keep(&b_rs, bump) });

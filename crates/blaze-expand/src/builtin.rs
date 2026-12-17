@@ -14,7 +14,7 @@ use crate::limit::reserve_table;
 
 use crate::{
     call::Inside,
-    cfg::CfgPredicateError,
+    cfg::{CfgPredicateError, TrailingComma},
     cx::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, Place, PlaceOf, Recorder, RecorderOpts},
     def::BuiltinFn,
     error::{ExpandError, Stream, StreamError, Table, Unbuilt},
@@ -852,9 +852,6 @@ fn cfg_select(
         if words.after(at) == After::Comma {
             at += 1;
         }
-        if chosen.is_some() {
-            continue;
-        }
         let wildcard = arrow == start + 1
             && match tokens.get(start).ok_or(ExpandError::ForeignOrigin {
                 origin: TokenOrigin::Input(index(start)),
@@ -866,14 +863,23 @@ fn cfg_select(
             };
         let holds = if wildcard {
             true
+        } else if chosen.is_some() {
+            // The remaining arms still have to parse. Ignore feature gates and
+            // atom values here so they add no dependencies to the expansion.
+            if let Err(error) = crate::cfg::cfg_predicate_with_version_hook(
+                input, start..arrow, TrailingComma::Deny, true, out.alloc,
+                &mut |_, _, _| Ok(false), &mut || {},
+            ) {
+                return refuse_predicate(out, error);
+            }
+            false
         } else {
-            let predicate = input.copy_in(start..arrow, out.alloc)?;
-            match rec.cfg(&predicate) {
+            match rec.cfg(input, start..arrow, TrailingComma::Deny) {
                 Ok(outcome) => outcome,
-                Err(error) => return refuse_predicate(out, error, start),
+                Err(error) => return refuse_predicate(out, error),
             }
         };
-        if holds {
+        if holds && chosen.is_none() {
             chosen = Some(body);
         }
     }
@@ -1211,20 +1217,18 @@ fn cfg(out: &mut Out<'_, '_>, rec: &mut Recorder<'_, '_, impl ExpandCx>) -> Resu
     if input.is_empty() {
         return refuse(out, "`cfg!` takes a cfg predicate", None);
     }
-    let outcome = match rec.cfg(input) {
+    let outcome = match rec.cfg(input, 0..input.len(), TrailingComma::Allow) {
         Ok(outcome) => outcome,
-        Err(error) => return refuse_predicate(out, error, 0),
+        Err(error) => return refuse_predicate(out, error),
     };
     ident(out, if outcome { "true" } else { "false" })
 }
 
 /// A cfg predicate that is none (`cfg!(unix windows)`, `not(a, b)`): the builtin's own error
-/// at its token, the predicate starting at input token `start`. A failed ask stops the
-/// expansion instead.
+/// at its input token. A failed ask stops the expansion instead.
 fn refuse_predicate(
     out: &mut Out<'_, '_>,
     error: CfgPredicateError<ExpandError>,
-    start: usize,
 ) -> Result<(), ExpandError> {
     let token = match error {
         CfgPredicateError::Malformed { token }
@@ -1232,7 +1236,7 @@ fn refuse_predicate(
         | CfgPredicateError::UnstableCfgVersion { token } => token,
         CfgPredicateError::Atom(error) => return Err(error),
     };
-    let at = start.saturating_add(wide(token));
+    let at = wide(token);
     let at = (at < out.call.input().len()).then(|| TokenOrigin::Input(index(at)));
     let message = out.note_display(&error)?;
     out.diagnose(Diagnostic::Builtin { message, at });

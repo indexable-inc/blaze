@@ -81,6 +81,51 @@ pub(crate) fn dedup_sorted_by_key<T: Copy, K: PartialEq>(values: &mut Vec<T>, mu
 /// The fixed teardown policy needs no per-vector function pointer.
 pub struct GuardedVec<'a, T>(Vec<T>, Alloc<'a>);
 
+/// Immutable cfg rows. The slice borrows this owner because a key can point
+/// into one of its strings. Values always borrow the original input.
+#[derive(Debug)]
+pub(crate) struct CfgAtoms<'s, 'a> {
+    rows: GuardedVec<'a, (&'s str, Option<&'s str>)>,
+    canonical: GuardedVec<'a, GuardedString<'a>>,
+}
+
+impl<'s, 'a> CfgAtoms<'s, 'a> {
+    pub(crate) fn new(
+        mut rows: GuardedVec<'a, (&'s str, Option<&'s str>)>,
+        normalize: impl Fn(&str, Alloc<'a>) -> Option<GuardedString<'a>>,
+    ) -> Self {
+        let alloc = rows.allocator();
+        let mut canonical = GuardedVec::new_in(alloc);
+        for (key, _) in rows.iter_mut() {
+            if let Some(text) = normalize(key, alloc) {
+                let name = core::ptr::from_ref(text.as_str());
+                canonical.push(text);
+                // SAFETY: GuardedString owns a separate byte allocation, stable across
+                // moves. We never mutate these strings and drop rows before canonical.
+                // The private rows cannot escape with the input lifetime. as_slice
+                // reborrows keys for &self and Clone rebuilds all owned references.
+                *key = unsafe { &*name };
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        Self { rows, canonical }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[(&str, Option<&'s str>)] {
+        &self.rows
+    }
+}
+
+impl Clone for CfgAtoms<'_, '_> {
+    fn clone(&self) -> Self {
+        if self.canonical.is_empty() {
+            return Self { rows: self.rows.clone(), canonical: GuardedVec::new_in(self.rows.allocator()) };
+        }
+        Self::new(self.rows.clone(), |name, alloc| Some(GuardedString::from_str_in(name, alloc)))
+    }
+}
+
 impl<'t, 'a> From<blaze_lib_features::FeatureNames<'t, 'a>> for GuardedVec<'a, &'t str> {
     fn from(names: blaze_lib_features::FeatureNames<'t, 'a>) -> Self {
         let (values, alloc) = names.into_parts();

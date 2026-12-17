@@ -754,6 +754,25 @@ fn skipping_bodies_outlines_as_parsing_them() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn extensions_change_batched_and_streamed_digests() -> Result<(), String> {
+    use blaze_zir::Extensions;
+    let text = format!("fn short() {{}} fn long() {{ {} }}", "0;".repeat(600));
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scratch = OutlineScratch::new_in(alloc);
+    let plain = parse(&text);
+    let extended = with alloc = alloc {
+        scratch.outline_with_extensions(&text, Edition::E2024, Bodies::Skipped, Extensions::UNIQ)
+    };
+    for name in ["short", "long"] {
+        let (_, before) = named(&plain, &text, name)?;
+        let (_, after) = named(&extended, &text, name)?;
+        assert_ne!(before.signature_hash, after.signature_hash, "{name}");
+        assert_ne!(before.hash, after.hash, "{name}");
+    }
+    Ok(())
+}
+
 /// Whether the digests hashed side by side equal those hashed one by one (the whole outline,
 /// sibling keys and disambiguators too), and each entry's digest and signature digest equal
 /// the crate docs' definition ("Identity") computed here with one streaming hasher per entry,
@@ -803,8 +822,8 @@ fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
         };
         let signature_end = start + item.signature.end;
         let mut digest = blaze_ids::Hasher::new(blaze_zir::file_items::SIGNATURE_DOMAIN);
-        // Edition 2024's byte plus the verification gate bit.
-        digest.update(&[3 | (u8::from(side.verification().is_enabled()) << 2)]);
+        // Edition 2024 and the verification gate, followed by the extension bits.
+        digest.update(&[3 | (u8::from(side.verification().is_enabled()) << 2), side.extensions().bits()]);
         let mut fed = start;
         let mut signature = None;
         let index = ItemIndex(u32::try_from(at).map_err(|e| format!("{what}: item {at}: {e}"))?);

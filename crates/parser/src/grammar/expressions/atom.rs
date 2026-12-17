@@ -895,6 +895,7 @@ fn starts_record_literal<S: Sink>(p: &Parser<'_, S>) -> bool {
         return !p.nth_at(2, DOT2EQ) && !p.nth_at(4, SEMICOLON);
     }
     p.nth(2) == R_CURLY
+        || (p.nth(2) == IDENT && p.nth(3) == R_CURLY && !p.blaze_enabled_at(0))
         || (p.nth(2) == POUND && p.nth(3) == L_BRACK)
         || (matches!(p.nth(2), IDENT | INT_NUMBER)
             && (p.nth(3) == COMMA || (p.nth(3) == COLON && !p.nth_at(3, COLON2))))

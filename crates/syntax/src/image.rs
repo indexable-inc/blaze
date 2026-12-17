@@ -39,7 +39,10 @@ use crate::{
 /// 8: effect rows form `EFFECT_ROW` nodes and named arguments form `RECORD_EXPR_FIELD`
 /// nodes inside `ARG_LIST`.
 /// 9: `ghost fn` produces a function node with a `GHOST_KW` qualifier.
-pub const TREE_VERSION: u32 = 9;
+/// 10: generic path arguments accept region suffixes before unions, Rust shorthand
+/// records named `defer` or `errdefer` stay records, and validation accepts Blaze
+/// `is` expressions and package visibility.
+pub const TREE_VERSION: u32 = 10;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"bzp1");
 const HEAD: usize = 12;

@@ -876,12 +876,18 @@ fn token_trees() {
 }
 
 #[test]
-fn effect_row_block_structure() {
-    for source in ["fn f() / {diverge, ..e} {}", "fn f() / {} {}", "fn f() ! {Alloc | E} {}"] {
+fn prefixed_block_structure() {
+    for (source, kind) in [
+        ("fn f() / {diverge, ..e} {}", SyntaxKind::EFFECT_ROW),
+        ("fn f() / {} {}", SyntaxKind::EFFECT_ROW),
+        ("fn f() ! {Alloc | E} {}", SyntaxKind::EFFECT_ROW),
+        ("fn f() using { mut cap: Cap } -> Value {}", SyntaxKind::USING_CLAUSE),
+        ("pub machine Conn { state Open(fd: u32) {} }", SyntaxKind::MACHINE_STATE),
+    ] {
         let fixture = Fixture::blaze(source);
         assert!(fixture.parse.errors().is_empty(), "{source}");
         let root = fixture.view();
-        assert!(root.descendants().any(|node| node.kind() == SyntaxKind::EFFECT_ROW), "{source}");
+        assert!(root.descendants().any(|node| node.kind() == kind), "{source}");
         crate::validation::validate_block_structure(root);
     }
 }
@@ -1084,6 +1090,35 @@ fn match_and_pipe_views() {
     for ((h, v), expected) in pipes.into_iter().zip([true, false, false]) {
         assert_eq!(h.has_placeholder(), expected);
         assert_eq!(v.has_placeholder(), expected);
+    }
+
+    let named = Fixture::blaze("fn f() { x |> foo(offset: _, len: 2); x |> foo(offset: g(_)); }");
+    assert!(named.parse.errors().is_empty());
+    let pipes = named.nodes::<ast::BinExpr, view::BinExpr<'_>>();
+    assert_eq!(pipes.len(), 2);
+    for ((h, v), expected) in pipes.into_iter().zip([true, false]) {
+        assert_eq!(h.has_placeholder(), expected);
+        assert_eq!(v.has_placeholder(), expected);
+    }
+}
+
+#[test]
+fn is_and_let_views() {
+    use ast::prec::ExprPrecedence::{Compare, Prefix};
+
+    let f = Fixture::blaze(
+        "fn f() { let ok = x is Some(v); !(x is 0); a || x is Some(v); if let Some(v) = x {} }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::LetExpr, view::LetExpr<'_>>();
+    assert_eq!(forms.len(), 4);
+    for ((h, v), prec) in forms.into_iter().zip([Compare, Compare, Compare, Prefix]) {
+        assert_eq!(h.is_token().is_some(), prec == Compare);
+        assert_eq!(h.let_token().is_some(), prec == Prefix);
+        assert_eq!(hto(h.is_token()), vto(v.is_token()));
+        assert_eq!(hto(h.let_token()), vto(v.let_token()));
+        assert_eq!(ast::Expr::LetExpr(h).precedence(), prec);
+        assert_eq!(view::Expr::LetExpr(v).precedence(), prec);
     }
 }
 
@@ -1419,6 +1454,64 @@ fn incomplete_inclusive_range_is_not_a_full_range() {
     for ((h, v), full) in ranges.into_iter().zip([true, false, false, false]) {
         assert_eq!(h.is_range_full(), full);
         assert_eq!(v.is_range_full(), full);
+    }
+}
+
+#[test]
+fn is_preserves_cast_targets_and_statement_boundaries() {
+    let f = Fixture::blaze(
+        "fn f() {
+            (x as u8) is 0;
+            (1 + x as u8) is 0;
+            ({ 1 } + 2) is 3;
+            ({ 1 } + 2) is 3 && ok;
+            let ok = ({ 1 } + 2) is 3;
+            (x as u8 + 1) is 0;
+        }",
+    );
+    assert!(f.parse.errors().is_empty());
+    let forms = f.nodes::<ast::LetExpr, view::LetExpr<'_>>();
+    let expected = [true, true, true, true, false, false];
+    assert_eq!(forms.len(), expected.len());
+    for ((h, v), needed) in forms.into_iter().zip(expected) {
+        let Some(ast::Expr::ParenExpr(hp)) = h.expr() else { panic!() };
+        let Some(view::Expr::ParenExpr(vp)) = v.expr() else { panic!() };
+        let (Some(owned), Some(borrowed)) = (hp.expr(), vp.expr()) else {
+            panic!("missing parenthesized operand");
+        };
+        assert_eq!(owned.needs_parens_in_place_of(h.syntax(), hp.syntax()), needed);
+        assert_eq!(borrowed.needs_parens_in_place_of(v.syntax(), vp.syntax()), needed);
+    }
+}
+
+#[test]
+fn is_preserves_block_operands_range_boundaries_and_record_patterns() {
+    for source in [
+        "fn f() { ({ 1 }) is 1; }",
+        "fn f() { match () { () => ({ 1 }) is 1, } }",
+        "fn f() { (m!{}) is 1; }",
+        "fn f() { (x is true)..=false; }",
+        "fn f() { (ok && x is true)..=false; }",
+        "fn f() { if (x is S { f }) {} }",
+    ] {
+        let f = Fixture::blaze(source);
+        assert!(f.parse.errors().is_empty(), "{source}");
+        let forms = f.nodes::<ast::ParenExpr, view::ParenExpr<'_>>();
+        assert_eq!(forms.len(), 1, "{source}");
+        for (h, v) in forms {
+            assert!(
+                h.syntax().parent().zip(h.expr()).is_some_and(|(parent, expr)| {
+                    expr.needs_parens_in_place_of(&parent, h.syntax())
+                }),
+                "{source}"
+            );
+            assert!(
+                v.syntax().parent().zip(v.expr()).is_some_and(|(parent, expr)| {
+                    expr.needs_parens_in_place_of(parent, v.syntax())
+                }),
+                "{source}"
+            );
+        }
     }
 }
 

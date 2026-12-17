@@ -6,7 +6,8 @@ use crate::{
     SyntaxKind::{
         self, ARG_LIST, BLOCK_EXPR, BYTE, BYTE_STRING, CHAR, CONST_BLOCK_PAT, C_STRING, FALSE_KW,
         FLOAT_NUMBER, FN, FOR_EXPR, F_STRING, IF_EXPR, INT_NUMBER, LET_ELSE, LOOP_EXPR, MATCH_EXPR,
-        RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW, UNDERSCORE_EXPR, WHILE_EXPR,
+        RECORD_EXPR_FIELD, RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW, UNDERSCORE_EXPR,
+        WHILE_EXPR,
     },
     NodeOrToken, SyntaxError, SyntaxNode, SyntaxToken,
     ast::{
@@ -21,6 +22,12 @@ use crate::{
 use super::RangeItem;
 
 impl ast::HasAttrs for ast::Expr {}
+
+impl ast::LetExpr {
+    pub fn is_token(&self) -> Option<SyntaxToken> {
+        support::token(self.syntax(), SyntaxKind::IS_KW)
+    }
+}
 
 #[inline]
 pub(crate) fn is_block_like(
@@ -288,11 +295,18 @@ pub(crate) fn pipe_has_placeholder<N, I: Iterator<Item = N>>(
     CallableExpr::can_cast(kind(&call))
         && children(&call)
             .find(|node| kind(node) == ARG_LIST)
-            .map_or(false, |list| children(&list).any(|arg| kind(&arg) == UNDERSCORE_EXPR))
+            .is_some_and(|list| {
+                children(&list).any(|arg| {
+                    let arg_kind = kind(&arg);
+                    arg_kind == UNDERSCORE_EXPR
+                        || (arg_kind == RECORD_EXPR_FIELD
+                            && children(&arg).any(|value| kind(&value) == UNDERSCORE_EXPR))
+                })
+            })
 }
 
 impl ast::BinExpr {
-    /// Whether the pipe target has a direct `_` argument, excluding nested calls.
+    /// Whether the pipe target has a direct positional or named `_` argument.
     pub fn has_placeholder(&self) -> bool {
         pipe_has_placeholder(
             self.op_kind(),

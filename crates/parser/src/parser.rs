@@ -40,51 +40,77 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// Current syntactic recursion depth, bounded by [`PARSER_DEPTH_LIMIT`] via
     /// [`Parser::with_depth`] and [`Parser::with_depth_or`].
     depth: u16,
+    flags: ParserFlags,
+}
+
+// On 64-bit targets Tokens (24), three positions (24), EventSink (56),
+// optional Cow (24) and Vec (24) occupy 152 bytes. Steps (4), depth (2)
+// and all eleven flags (2) fill the remaining eight bytes.
+#[cfg(all(target_pointer_width = "64", not(mblaze)))]
+const _: () = assert!(core::mem::size_of::<Parser<'static>>() == 160);
+
+#[derive(Clone, Copy, Default)]
+struct ParserFlags(u16);
+
+impl ParserFlags {
     /// Missing delimiters share one diagnostic until the cursor moves.
-    unwind_reported: bool,
+    const UNWIND_REPORTED: Self = Self(1 << 0);
     /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
-    outline: bool,
+    const OUTLINE: Self = Self(1 << 1);
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
     /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
     /// whole file or expansion, where `T is` was never valid; false for a macro fragment
     /// (`$t:ty`), so a `macro_rules!` matcher takes exactly the tokens it took before.
-    bare_pattern_types: bool,
+    const BARE_PATTERN_TYPES: Self = Self(1 << 2);
     /// Whether a type here may be an error union `A | B` (`#![blaze::error_unions]`): whether
     /// some token of the input has the extension, off while a type is read where Rust lets a
     /// `|` follow one (a closure's parameters, after `as`)
     /// ([`Parser::with_unions`]). The `|` itself must have it ([`Parser::union_bar_gate`]).
-    unions: bool,
-    // Suppress recursion within a member without losing the enclosing delimiter policy.
-    union_member: bool,
+    const UNIONS: Self = Self(1 << 3);
+    /// Suppress recursion within a member without losing the enclosing delimiter policy.
+    const UNION_MEMBER: Self = Self(1 << 4);
     /// Whether the type being read is the base of a `builtin#pattern_type(T is PAT)`
     /// (`core::pattern_type!`), outside any delimiter within it: there the `is` after a path is
     /// the builtin's own, never a bare pattern type's, so `u8 is 1..` and `*const T is !null`
     /// are read as rustc reads them ([`Parser::with_pattern_base`]).
-    pattern_base: bool,
+    const PATTERN_BASE: Self = Self(1 << 5);
     /// Whether an `IDENT_PAT` or `WILDCARD_PAT` may carry a union member type ascription
     /// (`Err(e: FsError)`, `Err(_: Stopped)`, `match e { x: FsError => .. }` under
     /// `#![blaze::error_unions]`). Enabled inside `match` arms and nested pattern delimiters
     /// (tuples, tuple structs, slices, parens); false at top-level `let`, `fn`, and closure
     /// parameter bindings where `:` belongs to the surrounding item.
-    typed_pats: bool,
+    const TYPED_PATS: Self = Self(1 << 6);
     /// Whether the type being parsed is the outer return type of a `fn` or `fn(...)` pointer
     /// right after `->`, outside any delimiter: there `! {Alloc}` / `! E` belongs to the
     /// enclosing function's effect row, not a `MACRO_TYPE` (`Parser::with_ret_type`).
-    ret_type: bool,
+    const RET_TYPE: Self = Self(1 << 7);
     /// A slash after an undelimited cast target belongs to the surrounding expression.
-    in_cast: bool,
+    const IN_CAST: Self = Self(1 << 8);
     /// A bare refinement can end at the enclosing generic argument's `>`.
-    pub(crate) generic_closer: bool,
+    const GENERIC_CLOSER: Self = Self(1 << 9);
     /// Whether inside `comptime for <ident> in <expr> { ... }` blocks in an `impl`,
     /// enabling checked identifier interpolation (`{f.name}`, `set_{f.name}`) strictly inside
     /// `comptime for` associated items.
-    in_comptime_for: bool,
-}
+    const IN_COMPTIME_FOR: Self = Self(1 << 10);
 
-// Tokens, three positions, EventSink, optional Cow and Vec occupy 152 bytes.
-// Steps, depth and ten mode flags fill the final 16 bytes.
-#[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<Parser<'static>>() == 168);
+    fn has(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+
+    fn set(&mut self, flag: Self, on: bool) {
+        if on {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+
+    fn replace(&mut self, flag: Self, on: bool) -> bool {
+        let before = self.has(flag);
+        self.set(flag, on);
+        before
+    }
+}
 
 /// Lookahead shared by successive Rust 2015 trait parameters in a single list.
 #[derive(Default)]
@@ -136,11 +162,15 @@ impl<'t> Parser<'t> {
     /// A parser for a macro fragment: a bare `T is PAT` is not taken as a type
     /// ([`Parser::bare_pattern_types`]).
     pub(super) fn new_fragment(inp: impl Into<Tokens<'t>>) -> Parser<'t> {
-        Parser { bare_pattern_types: false, ..Parser::new(inp) }
+        let mut parser = Parser::new(inp);
+        parser.flags.set(ParserFlags::BARE_PATTERN_TYPES, false);
+        parser
     }
 
     pub(super) fn new_outline(inp: impl Into<Tokens<'t>>) -> Parser<'t> {
-        Parser { outline: true, ..Parser::new(inp) }
+        let mut parser = Parser::new(inp);
+        parser.flags.set(ParserFlags::OUTLINE, true);
+        parser
     }
 
     /// Start at a token in the original input. In particular, lookbehind, lookahead
@@ -172,28 +202,35 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// A parser of `inp` whose steps go to `sink`; `outline` is whether `fn` bodies are
     /// skipped as lazy nodes ([`crate::outline`]).
     pub(super) fn with_sink(inp: Tokens<'t>, outline: bool, sink: S) -> Parser<'t, S> {
+        let mut flags = ParserFlags::default();
+        flags.set(ParserFlags::OUTLINE, outline);
+        flags.set(ParserFlags::BARE_PATTERN_TYPES, true);
+        flags.set(ParserFlags::UNIONS, inp.any_extensions().error_unions());
         Parser {
             inp,
             pos: 0,
             modifier_end: 0,
             sink,
             steps: 0,
-            unwind_reported: false,
             depth: 0,
-            outline,
+            flags,
             closed_curlies: None,
             paren_base: 0,
             paren_closes: Vec::new(),
-            bare_pattern_types: true,
-            unions: inp.any_extensions().error_unions(),
-            union_member: false,
-            pattern_base: false,
-            typed_pats: false,
-            ret_type: false,
-            in_cast: false,
-            generic_closer: false,
-            in_comptime_for: false,
         }
+    }
+
+    /// Restore only the scoped mode. Cursor progress can change UNWIND_REPORTED.
+    fn with_flag<R>(
+        &mut self,
+        flag: ParserFlags,
+        on: bool,
+        parse: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let before = self.flags.replace(flag, on);
+        let result = parse(self);
+        self.flags.set(flag, before);
+        result
     }
 
     /// The parse done: its sink.
@@ -216,7 +253,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         let previous = self.pos;
         self.pos += count;
         if count != 0 {
-            self.unwind_reported = false;
+            self.flags.set(ParserFlags::UNWIND_REPORTED, false);
         }
         debug_assert!(self.pos <= self.inp.len(), "a bump past the end of the input");
         self.steps = 0;
@@ -227,26 +264,23 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether a bare `T is PAT` is a type here (`#![blaze::pattern_types]`).
     pub(crate) fn bare_pattern_types(&self) -> bool {
-        self.bare_pattern_types && !self.pattern_base
+        self.flags.has(ParserFlags::BARE_PATTERN_TYPES)
+            && !self.flags.has(ParserFlags::PATTERN_BASE)
     }
 
     /// Leave `is PAT` for the enclosing raw pointer or `builtin#pattern_type`.
     /// Opening a delimiter ([`Parser::with_unions`] with `true`) restores nested refinements.
     pub(crate) fn with_pattern_base(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let before = core::mem::replace(&mut self.pattern_base, true);
-        parse(self);
-        self.pattern_base = before;
+        self.with_flag(ParserFlags::PATTERN_BASE, true, parse);
     }
 
     /// Whether a type parsed here may be an error union `A | B`.
     pub(crate) fn unions(&self) -> bool {
-        self.unions && !self.union_member
+        self.flags.has(ParserFlags::UNIONS) && !self.flags.has(ParserFlags::UNION_MEMBER)
     }
 
     pub(crate) fn with_union_member(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let before = core::mem::replace(&mut self.union_member, true);
-        parse(self);
-        self.union_member = before;
+        self.with_flag(ParserFlags::UNION_MEMBER, true, parse);
     }
 
     pub(crate) fn blaze_enabled_at(&self, offset: usize) -> bool {
@@ -306,37 +340,31 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether the parser is currently inside a `comptime for` block of an `impl`.
     pub(crate) fn in_comptime_for(&self) -> bool {
-        self.in_comptime_for
+        self.flags.has(ParserFlags::IN_COMPTIME_FOR)
     }
 
     /// Runs `parse` inside a `comptime for` associated-item block, enabling checked identifier
     /// interpolation (`{f.name}`, `set_{f.name}`) for associated item names inside it.
     pub(crate) fn with_comptime_for(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let saved = core::mem::replace(&mut self.in_comptime_for, true);
-        parse(self);
-        self.in_comptime_for = saved;
+        self.with_flag(ParserFlags::IN_COMPTIME_FOR, true, parse);
     }
 
     /// Temporarily leaves `comptime for` item-header context (e.g. while parsing a `fn` body) so
     /// inner local items never parse as interpolated associated-item names.
     pub(crate) fn without_comptime_for(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let saved = core::mem::replace(&mut self.in_comptime_for, false);
-        parse(self);
-        self.in_comptime_for = saved;
+        self.with_flag(ParserFlags::IN_COMPTIME_FOR, false, parse);
     }
 
     /// Whether a typed binding pattern (`e: FsError`, `_: Stopped`) is permitted here under
     /// `#![blaze::error_unions]`.
     pub(crate) fn typed_pat_gate(&self) -> bool {
-        self.typed_pats && self.inp.extensions_at(self.pos).error_unions()
+        self.flags.has(ParserFlags::TYPED_PATS) && self.inp.extensions_at(self.pos).error_unions()
     }
 
     /// Runs `parse` with typed binding patterns allowed or disallowed, then restores the prior
     /// setting.
     pub(crate) fn with_typed_pats(&mut self, allowed: bool, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let before = core::mem::replace(&mut self.typed_pats, allowed);
-        parse(self);
-        self.typed_pats = before;
+        self.with_flag(ParserFlags::TYPED_PATS, allowed, parse);
     }
 
     /// Runs `parse` with error unions allowed (`true`, inside a delimiter: only when some
@@ -345,41 +373,35 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// `builtin#pattern_type` ([`Parser::with_pattern_base`]): `Foo<E is E::A>` there is a bare
     /// pattern type again.
     pub(crate) fn with_unions(&mut self, allowed: bool, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let pattern_base = self.pattern_base && !allowed;
-        let pattern_base_before = core::mem::replace(&mut self.pattern_base, pattern_base);
-        let ret_type = self.ret_type && !allowed;
-        let ret_type_before = core::mem::replace(&mut self.ret_type, ret_type);
-        let in_cast = self.in_cast && !allowed;
-        let cast_before = core::mem::replace(&mut self.in_cast, in_cast);
-        let generic_closer = self.generic_closer && !allowed;
-        let closer_before = core::mem::replace(&mut self.generic_closer, generic_closer);
-        let allowed = allowed && self.inp.any_extensions().error_unions();
-        let before = core::mem::replace(&mut self.unions, allowed);
-        let member = core::mem::replace(&mut self.union_member, false);
+        let before = self.flags;
+        if allowed {
+            self.flags.set(ParserFlags::PATTERN_BASE, false);
+            self.flags.set(ParserFlags::RET_TYPE, false);
+            self.flags.set(ParserFlags::IN_CAST, false);
+            self.flags.set(ParserFlags::GENERIC_CLOSER, false);
+        }
+        self.flags.set(ParserFlags::UNIONS, allowed && self.inp.any_extensions().error_unions());
+        self.flags.set(ParserFlags::UNION_MEMBER, false);
         parse(self);
-        self.union_member = member;
-        self.unions = before;
-        self.ret_type = ret_type_before;
-        self.in_cast = cast_before;
-        self.generic_closer = closer_before;
-        self.pattern_base = pattern_base_before;
+        let reported = self.flags.has(ParserFlags::UNWIND_REPORTED);
+        self.flags = before;
+        self.flags.set(ParserFlags::UNWIND_REPORTED, reported);
     }
 
     pub(crate) fn in_cast(&self) -> bool {
-        self.in_cast
+        self.flags.has(ParserFlags::IN_CAST)
     }
 
     pub(crate) fn with_cast_type(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let before = core::mem::replace(&mut self.in_cast, true);
-        parse(self);
-        self.in_cast = before;
+        self.with_flag(ParserFlags::IN_CAST, true, parse);
     }
 
     pub(crate) fn without_cast_type<R>(&mut self, parse: impl FnOnce(&mut Parser<'t, S>) -> R) -> R {
-        let before = core::mem::replace(&mut self.in_cast, false);
-        let result = parse(self);
-        self.in_cast = before;
-        result
+        self.with_flag(ParserFlags::IN_CAST, false, parse)
+    }
+
+    pub(crate) fn generic_closer(&self) -> bool {
+        self.flags.has(ParserFlags::GENERIC_CLOSER)
     }
 
     pub(crate) fn with_generic_closer(
@@ -387,23 +409,19 @@ impl<'t, S: Sink> Parser<'t, S> {
         enabled: bool,
         parse: impl FnOnce(&mut Parser<'t, S>),
     ) {
-        let before = core::mem::replace(&mut self.generic_closer, enabled);
-        parse(self);
-        self.generic_closer = before;
+        self.with_flag(ParserFlags::GENERIC_CLOSER, enabled, parse);
     }
 
     pub(crate) fn in_ret_type(&self) -> bool {
-        self.ret_type
+        self.flags.has(ParserFlags::RET_TYPE)
     }
 
     /// Runs `parse` on the outer return type of a `fn` or `fn(...)` pointer right after `->`:
     /// until a delimiter opens, a spaced `! {Effects}` can be a Blaze effect row.
     pub(crate) fn with_ret_type(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let before = core::mem::replace(&mut self.ret_type, true);
-        let member = core::mem::replace(&mut self.union_member, false);
-        parse(self);
-        self.union_member = member;
-        self.ret_type = before;
+        let member = self.flags.replace(ParserFlags::UNION_MEMBER, false);
+        self.with_flag(ParserFlags::RET_TYPE, true, parse);
+        self.flags.set(ParserFlags::UNION_MEMBER, member);
     }
 
     /// Whether `!` at `self.pos` starts a Blaze 2040 effect row (`! E`, `! {Alloc, Fs}`, `! {}`)
@@ -418,7 +436,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         if self.peek_kind(1) == SyntaxKind::IDENT {
             return true;
         }
-        if !self.ret_type || self.peek_kind(1) != SyntaxKind::L_CURLY {
+        if !self.in_ret_type() || self.peek_kind(1) != SyntaxKind::L_CURLY {
             return false;
         }
         if self.pos > 0 && self.inp.kind(self.pos - 1) == SyntaxKind::R_ANGLE {
@@ -475,7 +493,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         {
             return Some(1);
         }
-        if !self.outline {
+        if !self.flags.has(ParserFlags::OUTLINE) {
             return None;
         }
         crate::outline::lazy_block_len(self.inp, self.pos)
@@ -490,9 +508,7 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Runs `parse` with every body in it parsed, in an outline too.
     pub(crate) fn in_full(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let outline = core::mem::replace(&mut self.outline, false);
-        parse(self);
-        self.outline = outline;
+        self.with_flag(ParserFlags::OUTLINE, false, parse);
     }
 
     /// Whether the sink has all it reads of this parse ([`Sink::satisfied`]).
@@ -1051,7 +1067,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// independent of an enclosing attribute's bracket. Keep flat and nested
     /// trees alike when their inner delimiters were all balanced.
     pub(crate) fn close_token_tree_root(&mut self, kind: SyntaxKind) {
-        if self.at(EOF) && !self.unwind_reported {
+        if self.at(EOF) && !self.flags.has(ParserFlags::UNWIND_REPORTED) {
             self.expect_token(kind);
         } else {
             self.unwind_closer(kind);
@@ -1061,10 +1077,10 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Each call retires a marker. Only the innermost missing closer at a
     /// given token counts as an error, even when an outer delimiter matches.
     pub(crate) fn unwind_closer(&mut self, kind: SyntaxKind) {
-        if self.eat(kind) || self.unwind_reported {
+        if self.eat(kind) || self.flags.has(ParserFlags::UNWIND_REPORTED) {
             return;
         }
-        self.unwind_reported = true;
+        self.flags.set(ParserFlags::UNWIND_REPORTED, true);
         self.error(format!("expected {kind:?}"));
     }
 

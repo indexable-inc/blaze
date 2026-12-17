@@ -7,7 +7,7 @@ use parser::SyntaxKind as K;
 
 use crate::{
     ByTokens, Edition, Extensions, Hole, Origin, OutlineScratch, ParseError, RangeU32, SideBySide,
-    ZirFile, ZirSlab, file_items, lower,
+    VerificationEnabled, ZirFile, ZirSlab, file_items, lower,
 };
 
 /// Item text rendered for name resolution. The presentation can spell a marked `$crate`
@@ -38,10 +38,15 @@ impl<'r, 's: 'r> From<RenderedItems<'r, 's>> for ExpansionInput<'r, 's> {
 impl ZirSlab {
     /// Lower the output of one macro call against the grammar for its fragment.
     /// Origin indexes remain relative to the call's and definition's streams.
+    /// The caller supplies the enclosing file's verification mode for all fragments.
     pub fn from_expansion<'r, 's: 'r>(
-        expansion: &Expansion<'_>, edition: Edition, ext: Extensions, input: impl Into<ExpansionInput<'r, 's>>,
+        expansion: &Expansion<'_>,
+        edition: Edition,
+        ext: Extensions,
+        verification: VerificationEnabled,
+        input: impl Into<ExpansionInput<'r, 's>>,
     ) -> Result<Self, ParseError> using alloc: Alloc<'_> {
-        let file = lower::fill_file(ZirFile::empty(edition, ext), |file| append_metadata(file, expansion))?;
+        let file = lower::fill_file(ZirFile::empty(edition, ext, verification), |file| append_metadata(file, expansion))?;
         let file = match input.into() {
             ExpansionInput::Fragment(fragment) => {
                 let file = lower::fill_file(file, |file| append_expansion_tokens(file, expansion))?;
@@ -318,6 +323,13 @@ using alloc: Alloc<'_> {
         }
         file.holes.try_push(Hole::new(u32::try_from(word).map_err(ParseError::size_limit)?, hole.of)).map_err(ParseError::refused)?;
     }
+    // Both token hashing and deferred body lookup consume this ordered, unique map.
+    if file.holes.windows(2).any(|pair| matches!(pair, [a, b] if a.token > b.token)) {
+        file.holes.sort_unstable_by_key(|hole| hole.token);
+    }
+    if file.holes.windows(2).any(|pair| matches!(pair, [a, b] if a.token == b.token)) {
+        return Err(ParseError::BadExpansion("duplicate location hole for parser token"));
+    }
     if file.token_inputs.len() == file.origin_map.len()
         && file.token_inputs.iter().enumerate().all(|(word, range)| {
             usize::try_from(range.start) == Ok(word) && range.len() == 1
@@ -376,7 +388,7 @@ mod tests {
         Delim, Edition, Extensions, Fragment, Hole, HoleOf, K, OutlineScratch, ParseError, RangeU32,
         RenderedItems, TokenKind, ZirSlab, file_items, rendered_word, test_expansion,
     };
-    use crate::{ZirInst, ZirTag, ZirView};
+    use crate::{VerificationEnabled, ZirInst, ZirTag, ZirView};
 
     #[test]
     fn rendered_keywords_follow_the_token_edition_and_raw_spelling() {
@@ -421,7 +433,7 @@ mod tests {
             for columns in [None, Some(&columns)] {
                 let mut scratch = OutlineScratch::new_in(alloc);
                 let slab = crate::scratch::guard(ZirSlab::from_expansion(
-                    &expansion, Edition::Edition2024, Extensions::NONE,
+                    &expansion, Edition::Edition2024, Extensions::NONE, VerificationEnabled::Disabled,
                     RenderedItems { text, columns, places: &places, scratch: &mut scratch },
                 ).map_err(|_| "mixed-edition item")?, alloc);
                 let view = slab.view();
@@ -447,7 +459,7 @@ mod tests {
                 let places = [(0, 2, 0), name, (6, 7, 2), (7, 8, 3), (8, 9, 4), (9, 10, 5)];
                 let mut scratch = OutlineScratch::new_in(alloc);
                 match ZirSlab::from_expansion(
-                    &expansion, Edition::Edition2021, Extensions::NONE,
+                    &expansion, Edition::Edition2021, Extensions::NONE, VerificationEnabled::Disabled,
                     RenderedItems { text, columns: None, places: &places, scratch: &mut scratch },
                 ) {
                     Err(ParseError::BadExpansion("incomplete rendered expansion word placement")) => {}
@@ -486,10 +498,11 @@ mod tests {
             let origins = (0..count).map(TokenOrigin::Def);
             let expansion = test_expansion(tokens, origins, None);
             let slab = crate::scratch::guard(ZirSlab::from_expansion(
-                &expansion, Edition::Edition2021, Extensions::NONE, Fragment::Expr,
+                &expansion, Edition::Edition2021, Extensions::NONE, VerificationEnabled::Enabled, Fragment::Expr,
             ).map_err(|_| "direct expression")?, alloc);
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
             let view = ZirView::read(&bytes).map_err(|_| "direct expression round-trip")?;
+            assert_eq!(view.verification, VerificationEnabled::Enabled);
             assert_eq!(view.raw_tokens.len(), expansion.tokens.len());
             assert_eq!(view.raw_token_text(0), "$crate");
             assert_eq!(view.token_input(0), Some(RangeU32 { start: 0, end: 2 }));
@@ -551,7 +564,7 @@ mod tests {
             let expansion = test_expansion(tokens, origins, line);
             let mut scratch = OutlineScratch::new_in(alloc);
             let slab = crate::scratch::guard(ZirSlab::from_expansion(
-                &expansion, Edition::Edition2021, Extensions::NONE,
+                &expansion, Edition::Edition2021, Extensions::NONE, VerificationEnabled::Disabled,
                 RenderedItems { text: &text, columns: None, places: &places, scratch: &mut scratch },
             ).map_err(|_| "rendered item expansion")?, alloc);
             let outline = scratch.copy_surface_outline(alloc);
@@ -620,7 +633,7 @@ mod tests {
             origins[7] = TokenOrigin::Input(5);
             let expansion = test_expansion(tokens, origins.into_iter(), Some(4));
             let slab = crate::scratch::guard(ZirSlab::from_expansion(
-                &expansion, Edition::Edition2024, Extensions::NONE, Fragment::Expr,
+                &expansion, Edition::Edition2024, Extensions::NONE, VerificationEnabled::Disabled, Fragment::Expr,
             ).map_err(|_| "direct expansion")?, alloc);
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
             let view = ZirView::read(&bytes).map_err(|_| "expansion slab round-trip")?;

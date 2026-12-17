@@ -15,7 +15,7 @@ use alloc::{format, vec, vec::Vec};
 use blaze_expand::{
     AlsoCopy, BuiltinAttr, BuiltinDerive, BuiltinFn, Call, CallKind, CallShape, CallSite, Constness, Ctx, DefAt,
     DefSite, Delim, DeriveFacts, Diagnostic, Eager, Edition, ExpandCx, ExpandError, Expanded,
-    Expansion, Export, Hole, HoleOf, HostAsk, HostError, HostWhy, IncludeAs, Included, Inside,
+    Expansion, Export, Held, Hole, HoleOf, HostAsk, HostError, HostWhy, IncludeAs, Included, Inside,
     LitKind, LocalInner, MacroDefinition, MarkOf, NestedKind, TokenOrigin, Place, PlaceOf, ProcCall, ProcDiagnostic,
     ProcKind, ProcLevel, Produced, Raw, Text, ReadAnswer, ReadKind, Reads, Spacing, TokenKind, TokenStream, call_key, expand,
     expansion_key, find_calls, lex, CfgPredicateError, cfg_predicate,
@@ -106,10 +106,11 @@ impl ExpandCx for TestCx {
         Ok(self.env.iter().find(|(it, _)| *it == name).map(|(_, value)| *value))
     }
 
-    /// A predicate holds when its first token is an enabled name.
+    /// Reparse recorded predicates so bare booleans and raw names stay distinct.
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        let first = predicate.tokens().first();
-        Ok(first.is_some_and(|token| self.cfgs.contains(&predicate.text_of(token))))
+        cfg_predicate(predicate, blaze_own::testing::heap().alloc(), &mut |name, _| {
+            Ok::<bool, ()>(self.cfgs.contains(&name))
+        }).map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Unreadable })
     }
 
     fn include(&self, path: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
@@ -521,6 +522,41 @@ fn cfg_reads_its_outcome() {
     assert_eq!(exp.reads.subject(&read), "unix");
     let exp = call_fn(&builtin(BuiltinFn::Cfg), "windows", &cx);
     assert_eq!(show(&exp.tokens), "false");
+}
+
+#[test]
+fn raw_cfg_flags_survive_recording_and_replay() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let absent = TestCx::new();
+    let enabled = TestCx { cfgs: &["true", "false", "type"], ..TestCx::new() };
+    for raw in ["r#true", "r#false", "r#type"] {
+        let exp = call_fn(&builtin(BuiltinFn::Cfg), raw, &absent);
+        assert_eq!(show(&exp.tokens), "false");
+        let reads = &exp.reads;
+        assert_eq!(reads.list().len(), 1);
+        let read = some(reads.list().first(), "a raw flag reads one atom");
+        assert_eq!((read.kind, reads.subject(read), read.answer), (ReadKind::Cfg, raw, ReadAnswer::Bool(false)));
+        assert_eq!(reads.hold(&absent, site().edition, alloc), Ok(Held::Holds));
+        assert_eq!(reads.hold(&enabled, site().edition, alloc), Ok(Held::Moved { read: 0 }));
+    }
+}
+
+#[test]
+fn cfg_argument_lists_allow_one_trailing_comma_but_select_predicates_do_not() {
+    let cx = TestCx::new();
+    for args in ["all(),", "true,"] {
+        let exp = call_fn(&builtin(BuiltinFn::Cfg), args, &cx);
+        assert_eq!(show(&exp.tokens), "true");
+        assert!(exp.reads.list().is_empty());
+    }
+    let item = blaze_expand::ItemAttrs::new(tokens("#[cfg(true,)] struct S;"));
+    assert!(matches!(item.derives(&mut |_, _| Err(())), Ok(Some(_))));
+    for arms in ["unix, => { A } _ => { B }", "unix => { A } windows, => { B }"] {
+        let exp = call_fn(&builtin(BuiltinFn::CfgSelect), arms, &cx);
+        assert!(matches!(exp.diagnostics[..], [Diagnostic::Builtin { .. }]));
+        assert!(exp.tokens.is_empty());
+        assert_eq!(exp.reads.list().len(), 1);
+    }
 }
 
 /// `cfg!` evaluates its predicate itself and records one read per atom, in evaluation order
