@@ -98,7 +98,10 @@ impl BootstrapHop {
     /// first `0x00`) and that the non-zero prefix is valid UTF-8.
     pub fn validate_version_tag(tag: &[u8; 32]) -> Result<&str, HopChainCodecError> {
         let len = tag.iter().position(|&b| b == 0).unwrap_or(tag.len());
-        let (label, padding) = tag.split_at_checked(len).ok_or(HopChainCodecError::InvalidVersionTag)?;
+        if len > tag.len() {
+            return Err(HopChainCodecError::InvalidVersionTag);
+        }
+        let (label, padding) = tag.split_at(len);
         if padding.iter().any(|&b| b != 0) {
             return Err(HopChainCodecError::InvalidVersionTag);
         }

@@ -19,6 +19,8 @@ use crate::lean_kernel::{DeclKind, Expr, ExprId, KernelEnv, KernelError, LevelId
 
 /// Maximum recursion depth for expression evaluation and lowering.
 const MAX_EVAL_DEPTH: u32 = 256;
+/// Bound expanded work even for a shallow DAG with repeated children.
+const MAX_EXPR_STEPS: usize = 4096;
 
 /// Maximum Cartesian domain size for exhaustive falsification before switching to
 /// corner-case + seeded SplitMix64 sampling.
@@ -412,7 +414,7 @@ impl<'a> CicFn<'a> {
         }
         // Charge expanded size even on cache hits: the concrete evaluator
         // and term lowering both follow every edge of the expanded tree.
-        let mut steps = 4096usize;
+        let mut steps = MAX_EXPR_STEPS;
         let cache = memo.0.as_mut_slice();
         let outcome = matches!(self.expr(self.body), Some(CicExpr::Trap | CicExpr::Ub));
         let premise_mode = if mode == RefinementMode::Contract {
@@ -637,9 +639,10 @@ pub fn eval_expr(
     args: &[EvalVal],
     ret_val: Option<EvalVal>,
 ) -> EvalVal {
-    let mut nat_overflow = false;
+    let mut incomplete = false;
+    let mut steps = MAX_EXPR_STEPS;
     let expected = if id == func.body { func.ret_ty } else { func.infer_expr_ty(id) };
-    eval_expr_rec(func, id, args, ret_val, expected, 0, &mut nat_overflow)
+    eval_expr_rec(func, id, args, ret_val, expected, 0, &mut incomplete, &mut steps)
 }
 
 fn eval_expr_checked(
@@ -648,13 +651,14 @@ fn eval_expr_checked(
     args: &[EvalVal],
     ret_val: Option<EvalVal>,
 ) -> Option<EvalVal> {
-    let mut nat_overflow = false;
+    let mut incomplete = false;
+    let mut steps = MAX_EXPR_STEPS;
     let expected = if id == func.body { func.ret_ty } else { func.infer_expr_ty(id) };
-    let val = eval_expr_rec(func, id, args, ret_val, expected, 0, &mut nat_overflow);
-    if nat_overflow { None } else { Some(val) }
+    let val = eval_expr_rec(func, id, args, ret_val, expected, 0, &mut incomplete, &mut steps);
+    if incomplete { None } else { Some(val) }
 }
 
-fn eval_fn_checked(func: &CicFn<'_>, args: &[EvalVal]) -> Option<EvalVal> {
+pub(crate) fn eval_fn_checked(func: &CicFn<'_>, args: &[EvalVal]) -> Option<EvalVal> {
     eval_expr_checked(func, func.body, args, None)
 }
 
@@ -665,15 +669,22 @@ fn eval_expr_rec(
     ret_val: Option<EvalVal>,
     expected: CicTy,
     depth: u32,
-    nat_overflow: &mut bool,
+    incomplete: &mut bool,
+    steps: &mut usize,
 ) -> EvalVal {
-    if depth > MAX_EVAL_DEPTH {
+    if depth > MAX_EVAL_DEPTH || *steps == 0 {
+        // A resource limit is not an observed program trap.
+        *incomplete = true;
         return EvalVal::Trap;
     }
+    *steps -= 1;
     let Some(expr) = func.expr(id) else {
+        *incomplete = true;
         return EvalVal::Trap;
     };
-    let child = |arg, ty, ovf: &mut bool| eval_expr_rec(func, arg, args, ret_val, ty, depth + 1, ovf);
+    let mut child = |arg, ty, ovf: &mut bool| {
+        eval_expr_rec(func, arg, args, ret_val, ty, depth + 1, ovf, steps)
+    };
     match expr {
         CicExpr::Param(p) => args.get(idx(p)).copied().unwrap_or(EvalVal::Trap),
         CicExpr::Result => ret_val.unwrap_or(EvalVal::Trap),
@@ -683,39 +694,39 @@ fn eval_expr_rec(
         CicExpr::Trap => EvalVal::Trap,
         CicExpr::Ub => EvalVal::Ub,
         CicExpr::Select { cond, then_val, else_val } => {
-            match child(cond, CicTy::Bool, nat_overflow) {
-                EvalVal::Bool(true) => child(then_val, expected, nat_overflow),
-                EvalVal::Bool(false) => child(else_val, expected, nat_overflow),
+            match child(cond, CicTy::Bool, incomplete) {
+                EvalVal::Bool(true) => child(then_val, expected, incomplete),
+                EvalVal::Bool(false) => child(else_val, expected, incomplete),
                 EvalVal::Ub => EvalVal::Ub,
                 EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
             }
         }
         CicExpr::UnOp { op, arg } => {
-            eval_unop(op, child(arg, expected, nat_overflow), expected)
+            eval_unop(op, child(arg, expected, incomplete), expected)
         }
         CicExpr::BinOp { op, lhs, rhs } => {
             // Short-circuiting boolean connectives.
             match op {
                 CicBinOp::And => {
-                    return match child(lhs, CicTy::Bool, nat_overflow) {
+                    return match child(lhs, CicTy::Bool, incomplete) {
                         EvalVal::Bool(false) => EvalVal::Bool(false),
-                        EvalVal::Bool(true) => child(rhs, CicTy::Bool, nat_overflow),
+                        EvalVal::Bool(true) => child(rhs, CicTy::Bool, incomplete),
                         EvalVal::Ub => EvalVal::Ub,
                         EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
                 }
                 CicBinOp::Or => {
-                    return match child(lhs, CicTy::Bool, nat_overflow) {
+                    return match child(lhs, CicTy::Bool, incomplete) {
                         EvalVal::Bool(true) => EvalVal::Bool(true),
-                        EvalVal::Bool(false) => child(rhs, CicTy::Bool, nat_overflow),
+                        EvalVal::Bool(false) => child(rhs, CicTy::Bool, incomplete),
                         EvalVal::Ub => EvalVal::Ub,
                         EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
                 }
                 CicBinOp::Implies => {
-                    return match child(lhs, CicTy::Bool, nat_overflow) {
+                    return match child(lhs, CicTy::Bool, incomplete) {
                         EvalVal::Bool(false) => EvalVal::Bool(true),
-                        EvalVal::Bool(true) => child(rhs, CicTy::Bool, nat_overflow),
+                        EvalVal::Bool(true) => child(rhs, CicTy::Bool, incomplete),
                         EvalVal::Ub => EvalVal::Ub,
                         EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
@@ -726,15 +737,15 @@ fn eval_expr_rec(
             }
 
             let op_ty = func.operand_ty(op, lhs, rhs, expected);
-            let lv = child(lhs, op_ty, nat_overflow);
+            let lv = child(lhs, op_ty, incomplete);
             if matches!(lv, EvalVal::Ub | EvalVal::Trap) {
                 return lv;
             }
-            let rv = child(rhs, op_ty, nat_overflow);
+            let rv = child(rhs, op_ty, incomplete);
             if matches!(rv, EvalVal::Ub | EvalVal::Trap) {
                 return rv;
             }
-            eval_binop_checked(op, lv, rv, op_ty, nat_overflow)
+            eval_binop_checked(op, lv, rv, op_ty, incomplete)
         }
     }
 }
@@ -1224,10 +1235,10 @@ fn sample_val(ty: CicTy, rng: &mut u64, corners: &[EvalVal], draw_idx: u32) -> E
         }
         CicTy::Int(w) => {
             if mode == 1 {
-                let small = i128::from((r & 63).cast_signed()) - 32;
+                let small = i128::from(r & 63) - 32;
                 EvalVal::Int(wrap_signed(small, w))
             } else {
-                EvalVal::Int(wrap_signed(i128::from(r.cast_signed()), w))
+                EvalVal::Int(wrap_signed(i128::from(i64::from_ne_bytes(r.to_ne_bytes())), w))
             }
         }
     }
@@ -1348,7 +1359,7 @@ fn visit_test_inputs<T>(
     None
 }
 
-fn requires_hold(func: &CicFn<'_>, args: &[EvalVal]) -> bool {
+pub(crate) fn requires_hold(func: &CicFn<'_>, args: &[EvalVal]) -> bool {
     for &req in func.requires.as_slice() {
         if eval_expr_checked(func, req, args, None) != Some(EvalVal::Bool(true)) {
             return false;
@@ -1592,7 +1603,7 @@ pub(crate) fn cic_eq_subst<'a>(
     let (x_id, x_fv) = env.try_mk_fresh_fvar(alpha)?;
     let eq_a_x = cic_eq(env, prelude, alpha, a, x_fv)?;
     let m_x_raw = env.mk_app(motive_fn, x_fv);
-    let m_x = env.whnf(m_x_raw).unwrap_or(m_x_raw);
+    let m_x = env.whnf(m_x_raw)?;
     let v = env.infer_sort(m_x)?;
 
     let (h_id, _) = env.try_mk_fresh_fvar(eq_a_x)?;
@@ -1694,8 +1705,8 @@ pub(crate) fn cic_ctor_ne_false<'a>(
     rhs: ExprId,
     h_eq: ExprId,
 ) -> Option<ExprId> {
-    let lw = env.whnf(lhs).unwrap_or(lhs);
-    let rw = env.whnf(rhs).unwrap_or(rhs);
+    let lw = env.whnf(lhs).ok()?;
+    let rw = env.whnf(rhs).ok()?;
 
     let prop = env.mk_prop();
     let true_c = env.mk_const(prelude.prop_true, &[]);
@@ -1798,23 +1809,23 @@ fn lift_to_word_if_needed<'a>(
     prelude: &Prelude,
     val_ty: ExprId,
     val: ExprId,
-) -> ExprId {
+) -> Result<ExprId, KernelError> {
     let word_ty = env.mk_const(prelude.ty_word, &[]);
-    if env.is_def_eq(val_ty, word_ty).unwrap_or(false) {
-        return val;
+    if env.is_def_eq(val_ty, word_ty)? {
+        return Ok(val);
     }
     let nat_ty = env.mk_const(prelude.ty_nat, &[]);
-    if env.is_def_eq(val_ty, nat_ty).unwrap_or(false) {
+    if env.is_def_eq(val_ty, nat_ty)? {
         let mk_c = env.mk_const(prelude.word_mk, &[]);
-        return env.mk_app(mk_c, val);
+        return Ok(env.mk_app(mk_c, val));
     }
     let bool_ty = env.mk_const(prelude.ty_bool, &[]);
-    if env.is_def_eq(val_ty, bool_ty).unwrap_or(false) {
+    if env.is_def_eq(val_ty, bool_ty)? {
         let w1 = cic_word_lit(env, prelude, 1);
         let w0 = cic_word_lit(env, prelude, 0);
-        return prelude.mk_app3(env, prelude.word_select, val, w1, w0);
+        return Ok(prelude.mk_app3(env, prelude.word_select, val, w1, w0));
     }
-    cic_word_lit(env, prelude, 0)
+    Err(KernelError::TypeMismatch { expected: word_ty, got: val_ty })
 }
 
 /// Construct `Outcome.ok` adapting automatically to polymorphic `Outcome α` vs monomorphic `Outcome`.
@@ -1828,7 +1839,7 @@ pub(crate) fn cic_outcome_ok<'a>(
         let ok = apply_type(env, prelude.outcome_ok, val_ty)?;
         Ok(env.mk_app(ok, val))
     } else {
-        let w = lift_to_word_if_needed(env, prelude, val_ty, val);
+        let w = lift_to_word_if_needed(env, prelude, val_ty, val)?;
         Ok(prelude.mk_outcome_ok(env, w))
     }
 }
@@ -1926,7 +1937,8 @@ pub fn lower_expr_to_cic<'a>(
     ret_expr: Option<ExprId>,
 ) -> Result<ExprId, KernelError> {
     let expected = if expr_id == func.body { func.ret_ty } else { func.infer_expr_ty(expr_id) };
-    lower_expr_with_expected_ty(env, prelude, func, expr_id, expected, param_fvars, ret_expr, 0)
+    let mut steps = MAX_EXPR_STEPS;
+    lower_expr_with_expected_ty(env, prelude, func, expr_id, expected, param_fvars, ret_expr, 0, &mut steps)
 }
 
 fn lower_expr_with_expected_ty<'a>(
@@ -1938,7 +1950,9 @@ fn lower_expr_with_expected_ty<'a>(
     param_fvars: &[ExprId],
     ret_expr: Option<ExprId>,
     depth: u32,
+    steps: &mut usize,
 ) -> Result<ExprId, KernelError> {
+    *steps = steps.checked_sub(1).ok_or(KernelError::FuelExhausted)?;
     if depth > MAX_EVAL_DEPTH {
         return Err(KernelError::DepthExceeded);
     }
@@ -1962,7 +1976,10 @@ fn lower_expr_with_expected_ty<'a>(
         CicExpr::Result => ret_expr.ok_or(KernelError::LooseBVar(u32::MAX)),
         CicExpr::BoolLit(b) => Ok(prelude.mk_bool(env, b)),
         CicExpr::IntLit(n) if expected == CicTy::Nat => {
-            let u = if n <= 0 { 0 } else { u64::try_from(n).unwrap_or(u64::MAX) };
+            let u = u64::try_from(n).map_err(|_| KernelError::TypeMismatch {
+                expected: lower_ty_to_cic(env, prelude, expected),
+                got: lower_ty_to_cic(env, prelude, actual),
+            })?;
             Ok(cic_nat(env, prelude, u))
         }
         CicExpr::UintLit(n) if expected == CicTy::Nat => Ok(cic_nat(env, prelude, n)),
@@ -1989,6 +2006,7 @@ fn lower_expr_with_expected_ty<'a>(
                 param_fvars,
                 ret_expr,
                 depth + 1,
+                steps,
             )?;
             let c = env.mk_const(prelude.bool_not, &[]);
             Ok(env.mk_app(c, a))
@@ -2024,6 +2042,7 @@ fn lower_expr_with_expected_ty<'a>(
                 param_fvars,
                 ret_expr,
                 depth + 1,
+                steps,
             )?;
             let r = lower_expr_with_expected_ty(
                 env,
@@ -2034,6 +2053,7 @@ fn lower_expr_with_expected_ty<'a>(
                 param_fvars,
                 ret_expr,
                 depth + 1,
+                steps,
             )?;
             match pair_ty {
                 CicTy::Bool => lower_bool_binop(env, prelude, op, l, r),
@@ -2053,6 +2073,7 @@ fn lower_expr_with_expected_ty<'a>(
                 param_fvars,
                 ret_expr,
                 depth + 1,
+                steps,
             )?;
             let branch_ty = expected;
             let t = lower_expr_with_expected_ty(
@@ -2064,6 +2085,7 @@ fn lower_expr_with_expected_ty<'a>(
                 param_fvars,
                 ret_expr,
                 depth + 1,
+                steps,
             )?;
             let e = lower_expr_with_expected_ty(
                 env,
@@ -2074,6 +2096,7 @@ fn lower_expr_with_expected_ty<'a>(
                 param_fvars,
                 ret_expr,
                 depth + 1,
+                steps,
             )?;
             match branch_ty {
                 CicTy::Bool => {

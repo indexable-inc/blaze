@@ -59,7 +59,11 @@ fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]
     let mut count = subtree::<N>(e, key, flags, input, counter, &mut cvs);
     debug_assert!(count >= 2, "a subtree of more than a chunk gives two chaining values or more");
     if count == 2 {
-        return [cvs[0], cvs[1]];
+        let pair = [cvs[0], cvs[1]];
+        if flags != 0 {
+            crate::scrub(&mut cvs, [0; 8]);
+        }
+        return pair;
     }
     // More than two: whole levels of parents side by side until two are left.
     let mut scratch = [[0u32; 8]; MOST_CVS];
@@ -70,7 +74,12 @@ fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]
         count = parents::<N>(e, key, flags, children, next);
         core::mem::swap(&mut level, &mut next);
     }
-    [level[0], level[1]]
+    let pair = [level[0], level[1]];
+    if flags != 0 {
+        crate::scrub(level, [0; 8]);
+        crate::scrub(next, [0; 8]);
+    }
+    pair
 }
 
 /// The chaining values of `input`'s subtree, its chunks numbered from `counter`, written to
@@ -91,16 +100,21 @@ fn subtree<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], 
     let left_count = subtree::<N>(e, key, flags, left, counter, left_out);
     let right_count = subtree::<N>(e, key, flags, right, right_counter, right_out);
     debug_assert_eq!(left_count, width, "a complete left subtree fills its width");
-    if left_count == 1 {
+    let count = if left_count == 1 {
         let [first, second, ..] = out else {
             panic!("blaze_blake3::tree: no room for both children");
         };
         *first = children[0];
         *second = children[1];
-        return 2;
+        2
+    } else {
+        let (level, _) = children.split_at(left_count + right_count);
+        parents::<N>(e, key, flags, level, out)
+    };
+    if flags != 0 {
+        crate::scrub(&mut children, [0; 8]);
     }
-    let (level, _) = children.split_at(left_count + right_count);
-    parents::<N>(e, key, flags, level, out)
+    count
 }
 
 /// The chaining values of `input`'s chunks (one to `N`, the last maybe partial), numbered from
@@ -120,6 +134,10 @@ fn chunks<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], c
         panic!("blaze_blake3::tree: no room for the partial chunk");
     };
     *slot = chunk.output(e).chaining_value();
+    if flags != 0 {
+        crate::scrub(&mut chunk.cv, 0);
+        crate::scrub(&mut chunk.block, 0);
+    }
     whole.len() + 1
 }
 
@@ -266,11 +284,13 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[[u8
     // goes through memory between blocks (`lanes::compress_in_registers`).
     let mut cv = splat_key::<L>(key);
     // Each lane's counter, split into its low and high words: dropping the other half is the
-    // point. A lane past the chunks counts on; its result is dropped.
+    // point. Inactive lanes retain zero and cannot advance the counter.
     let mut low = [0u32; L];
     let mut high = [0u32; L];
-    for (lane, (lo, hi)) in low.iter_mut().zip(high.iter_mut()).enumerate() {
-        let count = counter.wrapping_add(lane.widen_to::<u64>());
+    for (lane, (lo, hi)) in low.iter_mut().zip(high.iter_mut()).take(real).enumerate() {
+        let Some(count) = counter.checked_add(lane.widen_to::<u64>()) else {
+            panic!("BLAKE3 chunk counter overflow");
+        };
         *lo = count.truncate_to::<u32>();
         *hi = (count >> 32).truncate_to::<u32>();
     }
@@ -297,9 +317,13 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[[u8
         let mask = Simd::<u32, L>::splat(block_flags);
         cv = lanes::compress_in_registers::<L>(cv, &message, counter_low, counter_high, full, mask);
     }
-    let rows = lanes::rows_of::<L>(&lanes::arrays::<L>(&cv));
+    let mut rows = lanes::rows_of::<L>(&lanes::arrays::<L>(&cv));
     for (slot, row) in out.iter_mut().zip(&rows) {
         *slot = *row;
+    }
+    if flags != 0 {
+        crate::scrub(&mut rows, [0; 8]);
+        crate::scrub(&mut cv, Simd::<u32, L>::splat(0));
     }
 }
 
@@ -322,11 +346,17 @@ fn chunks_pair(key: &[u32; 8], flags: u32, whole: &[[u8; CHUNK_LEN]], counter: u
         if at == left.len() - 1 {
             block_flags |= CHUNK_END;
         }
-        let message = [lanes::block_words(l), lanes::block_words(r)];
+        let mut message = [lanes::block_words(l), lanes::block_words(r)];
         cv = pair::compress([&cv[0], &cv[1]], [&message[0], &message[1]], [counter, counter + 1], full, block_flags);
+        if flags != 0 {
+            crate::scrub(&mut message, [0; 16]);
+        }
     }
     for (slot, row) in out.iter_mut().zip(&cv) {
         *slot = *row;
+    }
+    if flags != 0 {
+        crate::scrub(&mut cv, [0; 8]);
     }
 }
 
@@ -337,11 +367,15 @@ fn parents_pair(key: &[u32; 8], flags: u32, pairs: &[[[u32; 8]; 2]], out: &mut [
     };
     assert_eq!(out.len(), 2, "a chaining value for each of the pair");
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
-    let message = [parent_block(left), parent_block(right)];
+    let mut message = [parent_block(left), parent_block(right)];
     // Parents always count 0 (the BLAKE3 paper, section 2.5).
-    let cv = pair::compress([key, key], [&message[0], &message[1]], [0, 0], full, flags | PARENT);
+    let mut cv = pair::compress([key, key], [&message[0], &message[1]], [0, 0], full, flags | PARENT);
     for (slot, row) in out.iter_mut().zip(&cv) {
         *slot = *row;
+    }
+    if flags != 0 {
+        crate::scrub(&mut cv, [0; 8]);
+        crate::scrub(&mut message, [0; 16]);
     }
 }
 
@@ -357,11 +391,11 @@ pub(crate) fn parents_of<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[[[
     for (row, pair) in rows.iter_mut().zip(pairs) {
         *row = parent_block(pair);
     }
-    let message = lanes::vectors::<L, 16>(&lanes::columns::<L>(&rows));
+    let mut message = lanes::vectors::<L, 16>(&lanes::columns::<L>(&rows));
     // Parents always count 0 (the BLAKE3 paper, section 2.5). Splats, not `[x; L]` arrays,
     // which LLVM built by a `memset_pattern16` call (`lanes::compress_in_registers`).
     let zero = Simd::<u32, L>::splat(0);
-    let cv = lanes::compress_in_registers::<L>(
+    let mut cv = lanes::compress_in_registers::<L>(
         splat_key::<L>(key),
         &message,
         zero,
@@ -369,8 +403,14 @@ pub(crate) fn parents_of<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[[[
         Simd::<u32, L>::splat(full),
         Simd::<u32, L>::splat(flags | PARENT),
     );
-    let rows = lanes::rows_of::<L>(&lanes::arrays::<L>(&cv));
-    for (slot, row) in out.iter_mut().zip(&rows) {
+    let mut results = lanes::rows_of::<L>(&lanes::arrays::<L>(&cv));
+    for (slot, row) in out.iter_mut().zip(&results) {
         *slot = *row;
+    }
+    if flags != 0 {
+        crate::scrub(&mut rows, [0; 16]);
+        crate::scrub(&mut message, zero);
+        crate::scrub(&mut cv, zero);
+        crate::scrub(&mut results, [0; 8]);
     }
 }

@@ -38,6 +38,10 @@ use crate::pcc::{
 /// Maximum recursion depth allowed when traversing a [`RuleExpr`] DAG.
 const MAX_EXPR_DEPTH: u32 = 64;
 
+/// Each expanded occurrence weighs at least one. Matching and substitution may
+/// visit every pair of occurrences, even for shallow, heavily shared DAGs.
+const MAX_EXPANDED_WEIGHT: u32 = 1024;
+
 /// Number of edge-case + deterministic SplitMix64 concrete bitvector tests executed in Gate 1.
 const GATE1_FUZZ_CASES: u32 = 256;
 
@@ -285,7 +289,7 @@ impl<'a> RuleArena<'a> {
             if !out.0.as_str().is_empty() {
                 out.0.push_str(" -> ");
             }
-            if (1..=1024).contains(&kbo_weight(self, id)) {
+            if (1..=MAX_EXPANDED_WEIGHT).contains(&kbo_weight(self, id)) {
                 self.fmt_into(id, 0, &mut out.0);
             } else {
                 format_into(&mut out.0, format_args!("#{}", id.0));
@@ -490,6 +494,30 @@ fn visit_expr<'a>(
     Ok(height)
 }
 
+// Preflight the two operations that need trees rather than DAGs: enumerating
+// one-step rewrites and serializing the certificate's expression text.
+fn validate_rule_dag<'a>(
+    arena: &RuleArena<'_>,
+    rule: &RewriteRule<'_>,
+) -> Result<RuleDag<'a>, OptGateReject<'a>> using alloc: Alloc<'a> {
+    let dag = validate_expr_dag(arena, &[rule.lhs, rule.rhs])
+        .map_err(|reason| OptGateReject::InvalidRule { reason })?;
+    let mut weights = guard(Vec::from_elem(0u64, arena.exprs.0.len()), alloc);
+    let lhs = kbo_weight_inner(arena, &dag, rule.lhs, weights.0.as_mut_slice());
+    let rhs = weights.0.as_slice().get(idx(rule.rhs.0)).copied();
+    if let (Some(l), Some(r)) = (lhs, rhs) {
+        if l.max(r) <= u64::from(MAX_EXPANDED_WEIGHT) {
+            return Ok(dag);
+        }
+    }
+    Err(OptGateReject::InvalidRule {
+        reason: format_scratch(
+            alloc,
+            format_args!("expanded rule weight exceeds {MAX_EXPANDED_WEIGHT}"),
+        ),
+    })
+}
+
 fn collect_vars<'a>(
     arena: &RuleArena<'_>,
     dag: &RuleDag<'_>,
@@ -613,7 +641,7 @@ fn eval_node(expr: RuleExpr, width: u8, vars: &[u64], values: &[Option<u64>]) ->
             }
             let Ok(sh) = u32::try_from(bv) else { return None };
             let signed = bv_sign_extend(av, width);
-            Some((signed >> sh).cast_unsigned() & mask)
+            Some(u64::from_ne_bytes((signed >> sh).to_ne_bytes()) & mask)
         }
         RuleExpr::IcmpEq(a, b) => Some(u64::from(value(a)? == value(b)?) & mask),
         RuleExpr::IcmpNe(a, b) => Some(u64::from(value(a)? != value(b)?) & mask),
@@ -906,8 +934,7 @@ fn check_subsumption<'a>(
             continue;
         }
         // Check references in the original arena before scratch insertions can alias them.
-        let dag = validate_expr_dag(arena, &[ex.lhs, ex.rhs])
-            .map_err(|reason| OptGateReject::InvalidRule { reason })?;
+        let dag = validate_rule_dag(arena, ex)?;
         let mut vars = guard(Vec::new(), alloc);
         collect_vars(arena, &dag, ex.lhs, &mut vars.0)?;
         rewrites.0.clear();
@@ -1250,7 +1277,7 @@ pub fn kbo_strictly_greater(
     if kbo_weight_inner(arena, &dag, lhs, weights.0.as_mut_slice()).is_none() {
         return false;
     }
-    kbo_gt_inner(arena, &dag, weights.0.as_slice(), lhs, rhs)
+    kbo_gt_inner(arena, &dag, weights.0.as_slice(), lhs, rhs, 0)
 }
 
 fn kbo_gt_inner(
@@ -1259,8 +1286,9 @@ fn kbo_gt_inner(
     weights: &[u64],
     lhs: RuleExprId,
     rhs: RuleExprId,
+    depth: u32,
 ) -> bool using alloc: Alloc<'_> {
-    if lhs == rhs {
+    if depth >= MAX_EXPR_DEPTH || lhs == rhs {
         return false;
     }
 
@@ -1315,7 +1343,7 @@ fn kbo_gt_inner(
     let mut pairs = el.children().zip(er.children()).peekable();
     while let Some((a, b)) = pairs.next() {
         if pairs.peek().is_none() || !expr_structurally_eq(arena, a, b) {
-            return kbo_gt_inner(arena, dag, weights, a, b);
+            return kbo_gt_inner(arena, dag, weights, a, b, depth + 1);
         }
     }
     false
@@ -1495,8 +1523,7 @@ pub fn verify_rewrite_rule_pr<'r, 'a>(
         });
     }
     let mut lhs_vars = guard(Vec::new(), alloc);
-    let dag = validate_expr_dag(arena, &[candidate.lhs, candidate.rhs])
-        .map_err(|reason| OptGateReject::InvalidRule { reason })?;
+    let dag = validate_rule_dag(arena, candidate)?;
     collect_vars(arena, &dag, candidate.lhs, &mut lhs_vars.0)?;
 
     // Gate 1: Edge-case + deterministic fuzzing AND structural subsumption check.

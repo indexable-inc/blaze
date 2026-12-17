@@ -25,7 +25,7 @@ use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert,
     PredId, eval_bin_bv, eval_cmp_bv, eval_un_bv, prove_bv, validate_builder, width_mask,
 };
-use crate::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
+use crate::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp, max_signed, min_signed};
 use crate::guarded::{Guarded, format_scratch, guard};
 use crate::report::{and_all, lookup_bv};
 use crate::pcc::{
@@ -1291,77 +1291,88 @@ fn lower_node_rec(
     }
 }
 
-fn bin_op_rust_symbol(op: BvBinOp) -> &'static str {
-    match op {
-        BvBinOp::Add => "+",
-        BvBinOp::Sub => "-",
-        BvBinOp::Mul => "*",
-        BvBinOp::BitAnd => "&",
-        BvBinOp::BitOr => "|",
-        BvBinOp::BitXor => "^",
-        BvBinOp::Shl => "<<",
-        BvBinOp::LShr => ">>",
-        BvBinOp::AShr => ">>",
-        BvBinOp::UDiv => "/",
-        BvBinOp::URem => "%",
-    }
-}
-
-fn cmp_op_rust_symbol(cmp: BvCmp) -> &'static str {
-    match cmp {
-        BvCmp::Eq => "==",
-        BvCmp::Ne => "!=",
-        BvCmp::Ult | BvCmp::Slt => "<",
-        BvCmp::Ule | BvCmp::Sle => "<=",
-        BvCmp::Ugt | BvCmp::Sgt => ">",
-        BvCmp::Uge | BvCmp::Sge => ">=",
-    }
-}
-
 fn write_node_rust(
     out: &mut impl Write,
     nodes: &[SynthExpr],
     node_id: u32,
     param_names: &[&str],
+    width: u8,
 ) -> fmt::Result {
+    let mask = width_mask(width);
+    let sign = 1u64 << (width - 1);
     match *nodes.get(idx(node_id)).ok_or(fmt::Error)? {
         SynthExpr::Var(i) => {
-            let p = idx(i);
-            if let Some(name) = param_names.get(p) {
-                out.write_str(name)
-            } else {
-                write!(out, "p{i}")
+            let &name = param_names.get(idx(i)).ok_or(fmt::Error)?;
+            // Only unambiguous raw identifiers may enter the generated expression.
+            if matches!(name, "" | "_" | "crate" | "self" | "Self" | "super")
+                || name.as_bytes()[0].is_ascii_digit()
+                || !name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+                || param_names.iter().enumerate().any(|(j, &n)| j != idx(i) && n == name)
+            {
+                return Err(fmt::Error);
             }
+            write!(out, "((r#{name} as u64) & {mask}u64)")
         }
-        SynthExpr::Const(v) => write!(out, "{v}"),
+        SynthExpr::Const(v) => write!(out, "{}u64", v & mask),
         SynthExpr::Un(op, a) => {
             let (prefix, suffix) = match op {
-                BvUnOp::Not => ("(!", ")"),
-                BvUnOp::Neg => ("(", ".wrapping_neg())"),
+                BvUnOp::Not => ("(!", ""),
+                BvUnOp::Neg => ("(", ".wrapping_neg()"),
             };
             out.write_str(prefix)?;
-            write_node_rust(out, nodes, a, param_names)?;
-            out.write_str(suffix)
+            write_node_rust(out, nodes, a, param_names, width)?;
+            write!(out, "{suffix} & {mask}u64)")
         }
         SynthExpr::Bin(op, a, c) => {
-            let sym = bin_op_rust_symbol(op);
-            out.write_char('(')?;
-            write_node_rust(out, nodes, a, param_names)?;
-            write!(out, " {sym} ")?;
-            write_node_rust(out, nodes, c, param_names)?;
-            out.write_char(')')
+            // Bind both operands together so neither name shadows a parameter
+            // inside the other operand. Each subtree is emitted exactly once.
+            out.write_str("({ let (__a, __b) = (")?;
+            write_node_rust(out, nodes, a, param_names, width)?;
+            out.write_str(", ")?;
+            write_node_rust(out, nodes, c, param_names, width)?;
+            out.write_str("); (")?;
+            match op {
+                BvBinOp::Add => out.write_str("__a.wrapping_add(__b)"),
+                BvBinOp::Sub => out.write_str("__a.wrapping_sub(__b)"),
+                BvBinOp::Mul => out.write_str("__a.wrapping_mul(__b)"),
+                BvBinOp::BitAnd => out.write_str("__a & __b"),
+                BvBinOp::BitOr => out.write_str("__a | __b"),
+                BvBinOp::BitXor => out.write_str("__a ^ __b"),
+                BvBinOp::UDiv => out.write_str("__a.checked_div(__b).unwrap_or(0)"),
+                BvBinOp::URem => out.write_str("__a.checked_rem(__b).unwrap_or(__a)"),
+                // Width-masking the operands and result handles shifts in [width, 64).
+                BvBinOp::Shl => out.write_str("__a.checked_shl(__b.min(64) as u32).unwrap_or(0)"),
+                BvBinOp::LShr => out.write_str("__a.checked_shr(__b.min(64) as u32).unwrap_or(0)"),
+                BvBinOp::AShr => write!(
+                    out,
+                    "(((__a ^ {sign}u64).wrapping_sub({sign}u64) as i64) >> __b.min(63)) as u64",
+                ),
+            }?;
+            write!(out, ") & {mask}u64 }})")
         }
         SynthExpr::Ite { cmp, lhs, rhs, then_e, else_e } => {
-            let sym = cmp_op_rust_symbol(cmp);
-            out.write_str("if ")?;
-            write_node_rust(out, nodes, lhs, param_names)?;
-            write!(out, " {sym} ")?;
-            write_node_rust(out, nodes, rhs, param_names)?;
-            out.write_str(" { ")?;
-            write_node_rust(out, nodes, then_e, param_names)?;
+            // Flipping the sign bit maps two's-complement order to unsigned order.
+            let (sym, bias) = match cmp {
+                BvCmp::Eq => ("==", 0),
+                BvCmp::Ne => ("!=", 0),
+                BvCmp::Ult => ("<", 0),
+                BvCmp::Ule => ("<=", 0),
+                BvCmp::Ugt => (">", 0),
+                BvCmp::Uge => (">=", 0),
+                BvCmp::Slt => ("<", sign),
+                BvCmp::Sle => ("<=", sign),
+                BvCmp::Sgt => (">", sign),
+                BvCmp::Sge => (">=", sign),
+            };
+            out.write_str("(if (")?;
+            write_node_rust(out, nodes, lhs, param_names, width)?;
+            write!(out, " ^ {bias}u64) {sym} (")?;
+            write_node_rust(out, nodes, rhs, param_names, width)?;
+            write!(out, " ^ {bias}u64) {{ ")?;
+            write_node_rust(out, nodes, then_e, param_names, width)?;
             out.write_str(" } else { ")?;
-            write_node_rust(out, nodes, else_e, param_names)?;
-            out.write_str(" }")
+            write_node_rust(out, nodes, else_e, param_names, width)?;
+            out.write_str(" })")
         }
     }
 }
@@ -1374,8 +1385,12 @@ impl<'a> SynthProgram<'a> {
             let Some(next) = depth.checked_sub(1) else { return false };
             let Some(left) = fuel.checked_sub(1) else { return false };
             *fuel = left;
-            let Some((children, tail)) = nodes.split_at_checked(idx(id)) else { return false };
-            let Some(&node) = tail.first() else { return false };
+            let pos = idx(id);
+            if pos >= nodes.len() {
+                return false;
+            }
+            let (children, tail) = nodes.split_at(pos);
+            let node = tail[0];
             match node {
                 SynthExpr::Var(_) | SynthExpr::Const(_) => true,
                 SynthExpr::Un(_, a) => visit(children, a, next, fuel),
@@ -1411,12 +1426,15 @@ impl<'a> SynthProgram<'a> {
         lower_node_rec(self.nodes.0.as_slice(), self.root, self.width, b, param_ids)
     }
 
-    /// Render the synthesized program as clean, idiomatic Rust source.
+    /// Render a Rust expression in a context with the expected result integer type.
+    /// Intermediate values are masked u64 words, independent of host overflow checks.
     pub fn format_rust(&self, param_names: &[&str], out: &mut impl Write) -> fmt::Result {
         if !self.can_expand() {
             return Err(fmt::Error);
         }
-        write_node_rust(out, self.nodes.0.as_slice(), self.root, param_names)
+        out.write_char('(')?;
+        write_node_rust(out, self.nodes.0.as_slice(), self.root, param_names, self.width)?;
+        out.write_str(" as _)")
     }
 }
 
@@ -1687,7 +1705,10 @@ fn passes_corpus(
     }
     let mut remaining = corpus;
     for &candidate in cand_outs {
-        let Some((row, rest)) = remaining.split_at_checked(num_params) else { return false };
+        if num_params > remaining.len() {
+            return false;
+        }
+        let (row, rest) = remaining.split_at(num_params);
         let Some((result, args)) = eval_env.split_last_mut() else { return false };
         if args.len() != row.len() {
             return false;
@@ -2296,18 +2317,17 @@ fn fits_cic_budget(f: &CicFn<'_>, id: CicExprId, depth: u32, fuel: &mut u32) -> 
     }
     *fuel -= 1;
     let Some(expr) = f.expr(id) else { return false };
+    let mut child = |arg: CicExprId| {
+        arg.0 < id.0 && fits_cic_budget(f, arg, depth + 1, fuel)
+    };
     match expr {
         CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::IntLit(_)
-        | CicExpr::UintLit(_) | CicExpr::Trap | CicExpr::Ub => true,
-        CicExpr::UnOp { arg, .. } => fits_cic_budget(f, arg, depth + 1, fuel),
-        CicExpr::BinOp { lhs, rhs, .. } => {
-            fits_cic_budget(f, lhs, depth + 1, fuel)
-                && fits_cic_budget(f, rhs, depth + 1, fuel)
-        }
+        | CicExpr::UintLit(_) => true,
+        CicExpr::Trap | CicExpr::Ub => false,
+        CicExpr::UnOp { arg, .. } => child(arg),
+        CicExpr::BinOp { lhs, rhs, .. } => child(lhs) && child(rhs),
         CicExpr::Select { cond, then_val, else_val } => {
-            fits_cic_budget(f, cond, depth + 1, fuel)
-                && fits_cic_budget(f, then_val, depth + 1, fuel)
-                && fits_cic_budget(f, else_val, depth + 1, fuel)
+            child(cond) && child(then_val) && child(else_val)
         }
     }
 }
@@ -2410,7 +2430,7 @@ fn lower_signed_div_or_rem(
 fn lower_cic_bv(
     spec_fn: &CicFn<'_>,
     id: CicExprId,
-    expected_width: u8,
+    expected: CicTy,
     b: &mut BvBuilder<'_>,
     params: &[BvId],
     result: Option<BvId>,
@@ -2419,19 +2439,35 @@ fn lower_cic_bv(
     if depth > MAX_CIC_LOWER_DEPTH {
         return None;
     }
+    let width = expected.bit_width()?;
     let expr = spec_fn.expr(id)?;
     match expr {
-        CicExpr::Param(p) => params.get(idx(p)).copied(),
-        CicExpr::Result => result,
-        CicExpr::UintLit(v) => Some(b.bv_const(v, expected_width)),
-        CicExpr::IntLit(n) => Some(b.bv_const(low_u64_of_i128(n), expected_width)),
+        CicExpr::Param(p) => {
+            if spec_fn.params.as_slice().get(idx(p))?.ty != expected {
+                return None;
+            }
+            params.get(idx(p)).copied()
+        }
+        CicExpr::Result => result.filter(|_| spec_fn.ret_ty == expected),
+        CicExpr::UintLit(v) => {
+            if !expected.is_unsigned() || v > width_mask(width) {
+                return None;
+            }
+            Some(b.bv_const(v, width))
+        }
+        CicExpr::IntLit(n) => {
+            if !expected.is_signed() || n < min_signed(width) || n > max_signed(width) {
+                return None;
+            }
+            Some(b.bv_const(low_u64_of_i128(n), width))
+        }
         CicExpr::UnOp { op, arg } => match op {
             CicUnOp::Neg => {
-                let inner = lower_cic_bv(spec_fn, arg, expected_width, b, params, result, depth + 1)?;
+                let inner = lower_cic_bv(spec_fn, arg, expected, b, params, result, depth + 1)?;
                 Some(b.bv_un(BvUnOp::Neg, inner))
             }
             CicUnOp::BitNot => {
-                let inner = lower_cic_bv(spec_fn, arg, expected_width, b, params, result, depth + 1)?;
+                let inner = lower_cic_bv(spec_fn, arg, expected, b, params, result, depth + 1)?;
                 Some(b.bv_un(BvUnOp::Not, inner))
             }
             CicUnOp::Not => None,
@@ -2440,12 +2476,9 @@ fn lower_cic_bv(
             if op.returns_bool() {
                 return None;
             }
-            let pair_ty = infer_cic_bv_ty(spec_fn, lhs, depth + 1)
-                .or_else(|| infer_cic_bv_ty(spec_fn, rhs, depth + 1));
-            let op_width = pair_ty.and_then(CicTy::bit_width).unwrap_or(expected_width);
-            let is_signed = pair_ty.map_or(spec_fn.ret_ty.is_signed(), CicTy::is_signed);
-            let lv = lower_cic_bv(spec_fn, lhs, op_width, b, params, result, depth + 1)?;
-            let rv = lower_cic_bv(spec_fn, rhs, op_width, b, params, result, depth + 1)?;
+            let is_signed = expected.is_signed();
+            let lv = lower_cic_bv(spec_fn, lhs, expected, b, params, result, depth + 1)?;
+            let rv = lower_cic_bv(spec_fn, rhs, expected, b, params, result, depth + 1)?;
             let lw = b.term_width(lv);
             if lw != b.term_width(rv) {
                 return None;
@@ -2493,12 +2526,8 @@ fn lower_cic_bv(
         }
         CicExpr::Select { cond, then_val, else_val } => {
             let c = lower_cic_pred(spec_fn, cond, b, params, result, depth + 1)?;
-            let branch_w = infer_cic_bv_ty(spec_fn, then_val, depth + 1)
-                .or_else(|| infer_cic_bv_ty(spec_fn, else_val, depth + 1))
-                .and_then(CicTy::bit_width)
-                .unwrap_or(expected_width);
-            let tv = lower_cic_bv(spec_fn, then_val, branch_w, b, params, result, depth + 1)?;
-            let ev = lower_cic_bv(spec_fn, else_val, branch_w, b, params, result, depth + 1)?;
+            let tv = lower_cic_bv(spec_fn, then_val, expected, b, params, result, depth + 1)?;
+            let ev = lower_cic_bv(spec_fn, else_val, expected, b, params, result, depth + 1)?;
             if b.term_width(tv) != b.term_width(ev) {
                 return None;
             }
@@ -2589,12 +2618,11 @@ fn lower_cic_pred(
                 }
 
                 let pair_ty = infer_cic_bv_ty(spec_fn, lhs, depth + 1)
-                    .or_else(|| infer_cic_bv_ty(spec_fn, rhs, depth + 1));
-                let default_w = spec_fn.ret_ty.bit_width().unwrap_or(64);
-                let cmp_w = pair_ty.and_then(CicTy::bit_width).unwrap_or(default_w);
-                let is_signed = pair_ty.map_or(spec_fn.ret_ty.is_signed(), CicTy::is_signed);
-                let lv = lower_cic_bv(spec_fn, lhs, cmp_w, b, params, result, depth + 1)?;
-                let rv = lower_cic_bv(spec_fn, rhs, cmp_w, b, params, result, depth + 1)?;
+                    .or_else(|| infer_cic_bv_ty(spec_fn, rhs, depth + 1))
+                    .unwrap_or(spec_fn.ret_ty);
+                let is_signed = pair_ty.is_signed();
+                let lv = lower_cic_bv(spec_fn, lhs, pair_ty, b, params, result, depth + 1)?;
+                let rv = lower_cic_bv(spec_fn, rhs, pair_ty, b, params, result, depth + 1)?;
                 if b.term_width(lv) != b.term_width(rv) {
                     return None;
                 }

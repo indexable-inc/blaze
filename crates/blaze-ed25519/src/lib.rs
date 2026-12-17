@@ -89,6 +89,23 @@ use blaze_own::planted::{NoPlant, Planted, Plants};
 pub use point::Encoding;
 use point::Point;
 
+// Best-effort erasure of owned storage. Compiler copies and registers may remain.
+fn scrub<T: Copy>(buf: &mut [T], zero: T) {
+    buf.fill(zero);
+    core::hint::black_box(&*buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Best-effort clearing of these bytes using `black_box` and `compiler_fence`.
+pub fn scrub_bytes(buf: &mut [u8]) {
+    scrub(buf, 0);
+}
+
+/// Best-effort clearing of these words using `black_box` and `compiler_fence`.
+pub fn scrub_u64s(buf: &mut [u64]) {
+    scrub(buf, 0);
+}
+
 /// Which check refused a signature: every reason names the step of the crate's doc it failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refused {

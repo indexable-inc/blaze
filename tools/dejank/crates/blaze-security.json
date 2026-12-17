@@ -35,6 +35,17 @@
         "crates/blaze-security/src/tlog.rs",
         "crates/blaze-security/src/unsafe_audit.rs"
       ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P0",
+      "summary": "Eliminate Stage-0 split_at_checked calls in hop_chain/tlog and harden Ed25519 signing secret scrubbing & CT barriers",
+      "mechanism": "Replaced all three split_at_checked calls in hop_chain.rs and tlog.rs with explicit bounds checks + split_at; added RAII Drop guard (SecretScalar) for signing nonce/secret scalar, projective coordinate scrubbing in encoded_base_multiple, and black_box CT equality barriers in signing.rs while preserving #![forbid(unsafe_code)].",
+      "files": [
+        "crates/blaze-security/src/hop_chain.rs",
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-security/src/tlog.rs"
+      ]
     }
   ],
   "open": [],
@@ -48,6 +59,7 @@
     "Cross-crate crypto seam verified (#3936): signing.rs consumes blaze-ed25519::sha512 and re-exports blaze-ed25519 verification over 32-byte seeds and 64-byte signatures; sbom/cap_lock/tlog hash canonical payloads with blaze-blake3.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and panic-free untrusted-input handling across all 9 source files (no local compilation/tests run per Horde mandate).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 panic-free sweep (#3912, #3936, H187)."
+    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 panic-free sweep (#3912, #3936, H187).",
+    "H223 static audit verified zero Stage-0 traps, fail-closed Merkle/hop-chain decoding, constant-time equality barriers, and RAII secret scrubbing under #![forbid(unsafe_code)]."
   ]
 }

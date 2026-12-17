@@ -1,27 +1,24 @@
-//! Self-certifying state-machine verification and real-world trace conformance checking
-//! inside Blaze's in-process Lean 4 CIC kernel ([`crate::lean_kernel::KernelEnv`]).
+//! State-machine proof obligations and concrete trace checks.
 //!
 //! A [`WorldMachineSpec`] specifies the three classic inductive invariant proof obligations:
 //! 1. `init_holds_wf`: the initial state satisfies the well-formedness invariant `wf`.
 //! 2. `step_preserves_wf`: every allowed step preserves `wf`.
 //! 3. `wf_implies_prop`: `wf` implies the desired safety property `prop`.
 //!
-//! [`prove_world_machine`] checks vacuity and falsifies all three obligations first, proves
-//! all three inside a single shared [`KernelEnv`], composes the three kernel-verified
-//! theorems with [`Prelude::machine_invariant_all_runs`] to register a single all-runs
-//! theorem, exports its portable `.export` certificate, and independently re-verifies it
-//! in a fresh [`KernelEnv`].
+//! [`prove_world_machine`] proves the three supplied propositions independently.
+//! Its all-runs theorem uses an identity transition, allows every event, and
+//! takes the conjunction of the propositions as a state-independent invariant.
+//! The caller must establish how the propositions describe the intended machine.
 //!
-//! [`check_world_conformance`] checks concrete execution traces against the exact same
-//! `allows` [`CicFn`] predicate used for symbolic verification.
+//! [`check_world_conformance`] evaluates a separately supplied trace predicate.
 
 use blaze_int::len32;
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 
 use crate::cic_ir::{
-    CicFn, EvalVal, check_vacuity, cic_nat, cic_word_lit, eval_fn, falsify_fn,
-    lower_fn_to_prop_cic, lower_ty_to_cic,
+    CicFn, EvalVal, check_vacuity, cic_nat, cic_word_lit, eval_fn_checked, falsify_fn,
+    lower_fn_to_prop_cic, lower_ty_to_cic, mask_u64, max_signed, min_signed, requires_hold,
 };
 use crate::cic_prelude::Prelude;
 use crate::cic_solver::{
@@ -31,7 +28,8 @@ use crate::cic_solver::{
 use crate::guarded::{Guarded, format_scratch};
 use crate::lean_kernel::{DEFAULT_ALLOWED_AXIOMS, Decl, ExprId, KernelEnv, NameId};
 
-/// Inductive state-machine specification over three IR-agnostic [`CicFn`] obligations.
+/// Three [`CicFn`] obligations, each a theorem or a contract with postconditions.
+/// The specification carries no explicit initial state or transition function.
 #[derive(Debug)]
 pub struct WorldMachineSpec<'a> {
     pub name: Guarded<'a, String>,
@@ -48,14 +46,29 @@ pub struct TraceCheckOutcome {
     pub first_violation: Option<u32>,
 }
 
-/// Check concrete execution steps in `trace` against the exact same `allows` [`CicFn`]
-/// predicate verified symbolically.
+/// Check each step independently against the preconditions and Boolean body of
+/// `allows`. The predicate is independent of the [`prove_world_machine`] certificate.
 ///
 /// Each element of `trace` is a slice of [`EvalVal`] arguments matching `allows.params`.
 pub fn check_world_conformance(allows: &CicFn<'_>, trace: &[&[EvalVal]]) -> TraceCheckOutcome {
-    for (i, step_args) in trace.iter().enumerate() {
+    use crate::cic_ir::CicTy;
+
+    if !allows.ret_ty.is_bool() || !allows.refinement_well_formed() || len32(trace.len()).is_err() {
+        return TraceCheckOutcome { steps_checked: 0, all_allowed: false, first_violation: None };
+    }
+    for (i, &step_args) in trace.iter().enumerate() {
         let step_idx = len32(i).unwrap_or(u32::MAX);
-        if eval_fn(allows, step_args) != EvalVal::Bool(true) {
+        let valid_args = step_args.len() == allows.params.len()
+            && step_args.iter().zip(allows.params.as_slice()).all(|(&arg, p)| match arg {
+                EvalVal::Bool(_) => p.ty == CicTy::Bool,
+                EvalVal::Uint(n) => p.ty == CicTy::Nat || matches!(p.ty, CicTy::Uint(w) if n <= mask_u64(w)),
+                EvalVal::Int(n) => matches!(p.ty, CicTy::Int(w) if n >= min_signed(w) && n <= max_signed(w)),
+                EvalVal::Unit => p.ty == CicTy::Unit,
+                EvalVal::Trap | EvalVal::Ub => false,
+            });
+        if !valid_args || !requires_hold(allows, step_args)
+            || eval_fn_checked(allows, step_args) != Some(EvalVal::Bool(true))
+        {
             return TraceCheckOutcome {
                 steps_checked: step_idx.saturating_add(1),
                 all_allowed: false,
@@ -70,9 +83,9 @@ pub fn check_world_conformance(allows: &CicFn<'_>, trace: &[&[EvalVal]]) -> Trac
     }
 }
 
-/// Prove all three inductive obligations of `spec` inside one shared [`KernelEnv`], compose
-/// them with [`Prelude::machine_invariant_all_runs`] into a single all-runs theorem, export
-/// its `.export` certificate, and round-trip audit it in a fresh [`KernelEnv`].
+/// Prove the three obligations in a shared [`KernelEnv`] and export their conjunction
+/// as a constant invariant of the identity machine. The certificate alone cannot
+/// establish that the obligations refer to a common transition system.
 pub fn prove_world_machine<'a>(
     spec: &WorldMachineSpec<'a>,
     opts: ProveOpts,
@@ -83,6 +96,18 @@ pub fn prove_world_machine<'a>(
         ("step_preserves_wf", &spec.step_preserves_wf),
         ("wf_implies_prop", &spec.wf_implies_prop),
     ];
+
+    // A contract without postconditions lowers to True regardless of its body.
+    for (label, obl) in obligations {
+        if !obl.is_theorem && obl.ensures.is_empty() {
+            return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!(
+                    "world machine `{}` obligation `{label}` requires a theorem or postcondition",
+                    spec.name.as_str()
+                )),
+            };
+        }
+    }
 
     // 1. Vacuity + falsifier-first gate across all three obligations.
     for (label, obl) in obligations {
@@ -140,7 +165,8 @@ pub fn prove_world_machine<'a>(
             }
         };
 
-        let (proof, steps, fuel_used) = match prove_goal_in_env(&mut env, &prelude, goal_ty, opts) {
+        let remaining_opts = ProveOpts { fuel: opts.fuel.saturating_sub(total_fuel), ..opts };
+        let (proof, steps, fuel_used) = match prove_goal_in_env(&mut env, &prelude, goal_ty, remaining_opts) {
             InternalProve::Proved { proof, steps, fuel_used } => (proof, steps, fuel_used),
             InternalProve::Open(remaining) => {
                 return ProveVerdict::Open {
@@ -286,15 +312,15 @@ fn compose_all_runs_theorem<'a>(
 
     // wf : S → Prop := fun _ => bundle_prop
     let wf = {
-        let (s_id, _) = env.mk_fresh_fvar(s_ty);
+        let (s_id, _) = env.try_mk_fresh_fvar(s_ty).ok()?;
         let abs = env.abstract_fvar(bundle_prop, s_id).ok()?;
         env.mk_lam(s_ty, abs)
     };
 
     // allows : S → E → Prop := fun _ _ => True
     let allows = {
-        let (s_id, _) = env.mk_fresh_fvar(s_ty);
-        let (e_id, _) = env.mk_fresh_fvar(e_ty);
+        let (s_id, _) = env.try_mk_fresh_fvar(s_ty).ok()?;
+        let (e_id, _) = env.try_mk_fresh_fvar(e_ty).ok()?;
         let inner_abs = env.abstract_fvar(true_c, e_id).ok()?;
         let inner = env.mk_lam(e_ty, inner_abs);
         let outer_abs = env.abstract_fvar(inner, s_id).ok()?;
@@ -303,8 +329,8 @@ fn compose_all_runs_theorem<'a>(
 
     // step : S → E → S := fun s _ => s
     let step = {
-        let (s_id, s_fv) = env.mk_fresh_fvar(s_ty);
-        let (e_id, _) = env.mk_fresh_fvar(e_ty);
+        let (s_id, s_fv) = env.try_mk_fresh_fvar(s_ty).ok()?;
+        let (e_id, _) = env.try_mk_fresh_fvar(e_ty).ok()?;
         let inner_abs = env.abstract_fvar(s_fv, e_id).ok()?;
         let inner = env.mk_lam(e_ty, inner_abs);
         let outer_abs = env.abstract_fvar(inner, s_id).ok()?;
@@ -319,12 +345,12 @@ fn compose_all_runs_theorem<'a>(
 
     // h_pres : ∀ (s : S) (e : E), wf s → allows s e → wf (step s e)
     let h_pres = {
-        let (s_id, s_fv) = env.mk_fresh_fvar(s_ty);
-        let (e_id, e_fv) = env.mk_fresh_fvar(e_ty);
+        let (s_id, s_fv) = env.try_mk_fresh_fvar(s_ty).ok()?;
+        let (e_id, e_fv) = env.try_mk_fresh_fvar(e_ty).ok()?;
         let wf_s = env.mk_app(wf, s_fv);
         let al_se = env.mk_apps(allows, &[s_fv, e_fv]);
-        let (hwf_id, hwf_fv) = env.mk_fresh_fvar(wf_s);
-        let (hal_id, _) = env.mk_fresh_fvar(al_se);
+        let (hwf_id, hwf_fv) = env.try_mk_fresh_fvar(wf_s).ok()?;
+        let (hal_id, _) = env.try_mk_fresh_fvar(al_se).ok()?;
         let a3 = env.abstract_fvar(hwf_fv, hal_id).ok()?;
         let l3 = env.mk_lam(al_se, a3);
         let a2 = env.abstract_fvar(l3, hwf_id).ok()?;
@@ -337,9 +363,9 @@ fn compose_all_runs_theorem<'a>(
 
     // h_impl : ∀ (s : S), wf s → inv_prop s
     let h_impl = {
-        let (s_id, s_fv) = env.mk_fresh_fvar(s_ty);
+        let (s_id, s_fv) = env.try_mk_fresh_fvar(s_ty).ok()?;
         let wf_s = env.mk_app(wf, s_fv);
-        let (hwf_id, hwf_fv) = env.mk_fresh_fvar(wf_s);
+        let (hwf_id, hwf_fv) = env.try_mk_fresh_fvar(wf_s).ok()?;
         let a1 = env.abstract_fvar(hwf_fv, hwf_id).ok()?;
         let l1 = env.mk_lam(wf_s, a1);
         let a0 = env.abstract_fvar(l1, s_id).ok()?;
@@ -351,7 +377,7 @@ fn compose_all_runs_theorem<'a>(
     //     Machine.invariant_all_runs S E wf allows step inv_prop s0 evs h_init h_pres h_impl
     let list_0 = env.mk_const(prelude.ty_list, &[zero_lvl]);
     let list_e = env.mk_app(list_0, e_ty);
-    let (evs_id, evs_fv) = env.mk_fresh_fvar(list_e);
+    let (evs_id, evs_fv) = env.try_mk_fresh_fvar(list_e).ok()?;
 
     let inv_all_runs_c = env.mk_const(prelude.machine_invariant_all_runs, &[]);
     let applied = env.mk_apps(

@@ -426,7 +426,7 @@ pub enum TlogError {
     LeafIndexOutOfRange { leaf_idx: u64, tree_size: u64 },
     /// Consistency check saw `old_size > new_size` (log shrank / rolled back).
     TreeShrunk { old_size: u64, new_size: u64 },
-    /// Proof exceeded `MAX_MERKLE_PROOF_HASHES` or had too few / too many sibling hashes.
+    /// Proof exceeded its inclusion or consistency limit, or had the wrong number of hashes.
     InvalidProofLength { len: usize },
     /// Recomputed Merkle root did not match the expected signed root.
     RootMismatch { expected: [u8; 32], computed: [u8; 32] },
@@ -555,8 +555,10 @@ using alloc: Alloc<'_>
     let mut index = leaf_idx;
     while subtree.len() > 1 {
         let k = largest_power_of_two_less_than(subtree.len());
-        let (left, right) = subtree.split_at_checked(k)
-            .ok_or(TlogError::InvalidProofLength { len: hashes.len() })?;
+        if k == 0 || k >= subtree.len() {
+            return Err(TlogError::InvalidProofLength { len: hashes.len() });
+        }
+        let (left, right) = subtree.split_at(k);
         if index < k {
             hashes.push(compute_merkle_root(right));
             subtree = left;
@@ -598,8 +600,10 @@ using alloc: Alloc<'_>
 
     while m < subtree.len() {
         let k = largest_power_of_two_less_than(subtree.len());
-        let (left, right) = subtree.split_at_checked(k)
-            .ok_or(TlogError::InvalidProofLength { len: hashes.len() })?;
+        if k == 0 || k >= subtree.len() {
+            return Err(TlogError::InvalidProofLength { len: hashes.len() });
+        }
+        let (left, right) = subtree.split_at(k);
         if m <= k {
             hashes.push(compute_merkle_root(right));
             subtree = left;

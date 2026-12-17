@@ -145,6 +145,21 @@ pub use many::{CountMismatch, MANY_DEFAULT, Many, Mode, many_checked, many_check
 
 use blaze_int::{Cast, Int};
 
+// Best-effort erasure with black_box and compiler_fence. Copies and registers may remain.
+fn scrub<T: Copy>(buf: &mut [T], zero: T) {
+    buf.fill(zero);
+    core::hint::black_box(&*buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+struct KeyWords([u32; 8]);
+
+impl Drop for KeyWords {
+    fn drop(&mut self) {
+        scrub(&mut self.0, 0);
+    }
+}
+
 /// Bytes of a hash, and of a key.
 pub const OUT_LEN: usize = 32;
 /// Bytes of a block, the unit of one compression.
@@ -203,9 +218,9 @@ fn by_default(key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LEN] {
 
 /// The digest of `input` in `mode`, by `engine`: [`hash`], [`keyed_hash`] or
 /// [`derive_key_with`], with the strategies handed in.
-pub fn digest_on(engine: Engine, mode: Mode, input: &[u8]) -> [u8; OUT_LEN] {
+pub fn digest_on(engine: Engine, mut mode: Mode, input: &[u8]) -> [u8; OUT_LEN] {
     let (key, flags) = mode.key_and_flags();
-    one_shot(engine, &key, flags, input)
+    one_shot(engine, &key.0, flags, input)
 }
 
 /// [`hash`] of each of `inputs`, into the same place of `out`: inputs of at most a chunk side
@@ -218,18 +233,18 @@ pub fn hash_many(inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
 /// [`keyed_hash`] under `key` of each of `inputs`, into the same place of `out`, as
 /// [`hash_many`] runs them.
 pub fn keyed_hash_many(key: &[u8; OUT_LEN], inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
-    many(&words_of(key), KEYED_HASH, inputs, out);
+    many(&KeyWords(words_of(key)).0, KEYED_HASH, inputs, out);
 }
 
 /// [`derive_key_with`] under the context key `key` of each of `inputs`, into the same place of
 /// `out`, as [`hash_many`] runs them.
 pub fn derive_key_many(key: &[u8; OUT_LEN], inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
-    many(&words_of(key), DERIVE_KEY_MATERIAL, inputs, out);
+    many(&KeyWords(words_of(key)).0, DERIVE_KEY_MATERIAL, inputs, out);
 }
 
 /// The hash of `input` under `key`, BLAKE3's keyed mode.
 pub fn keyed_hash(key: &[u8; OUT_LEN], input: &[u8]) -> [u8; OUT_LEN] {
-    by_default(&words_of(key), KEYED_HASH, input)
+    by_default(&KeyWords(words_of(key)).0, KEYED_HASH, input)
 }
 
 /// The key `material` derives under `context`, BLAKE3's key derivation mode.
@@ -246,7 +261,7 @@ pub fn context_key(context: &str) -> [u8; OUT_LEN] {
 /// The key `material` derives under the context whose [`context_key`] is `key`: what
 /// [`derive_key`] computes after the context's key, with the key already made.
 pub fn derive_key_with(key: &[u8; OUT_LEN], material: &[u8]) -> [u8; OUT_LEN] {
-    by_default(&words_of(key), DERIVE_KEY_MATERIAL, material)
+    by_default(&KeyWords(words_of(key)).0, DERIVE_KEY_MATERIAL, material)
 }
 
 /// An input of at most a chunk is its own root, compressed with no hasher (and no chaining
@@ -278,7 +293,13 @@ fn one_chunk(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LE
     // At most `BLOCK_LEN` (64) bytes are left: the length fits a `u32`.
     let len = rest.len().narrow_or_stop::<u32>();
     let flags = flags | start | CHUNK_END | ROOT;
-    bytes_of(&first_8(&single(e, &cv, &lanes::padded_words(rest), 0, len, flags)))
+    let mut block = lanes::padded_words(rest);
+    let digest = bytes_of(&first_8(&single(e, &cv, &block, 0, len, flags)));
+    if flags & (KEYED_HASH | DERIVE_KEY_MATERIAL | DERIVE_KEY_CONTEXT) != 0 {
+        scrub(&mut cv, 0);
+        scrub(&mut block, 0);
+    }
+    digest
 }
 
 /// Eight words as their 32 little-endian bytes.
@@ -413,7 +434,7 @@ pub(crate) fn single_in_place(e: Engine, cv: &mut [u32; 8], block: &[u8; BLOCK_L
 
 /// A node not yet compressed: the last block of a chunk, or a parent's two children. Its
 /// chaining value is what its parent takes; as the root, it gives the output.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Output {
     engine: Engine,
     input_cv: [u32; 8],
@@ -624,9 +645,9 @@ impl Hasher {
 
     /// A hasher of `mode` that runs by `engine`.
     #[inline(always)]
-    pub fn on(engine: Engine, mode: Mode) -> Hasher {
+    pub fn on(engine: Engine, mut mode: Mode) -> Hasher {
         let (key, flags) = mode.key_and_flags();
-        Hasher::with_key(engine, key, flags)
+        Hasher::with_key(engine, key.0, flags)
     }
 
     /// A hasher of the keyed mode under `key`.
@@ -828,9 +849,9 @@ impl SubtreeHasher {
     }
 
     /// A subtree hasher of `mode` starting at `start_chunk` on a handed `engine`.
-    pub fn on(engine: Engine, mode: Mode, start_chunk: u64) -> SubtreeHasher {
+    pub fn on(engine: Engine, mut mode: Mode, start_chunk: u64) -> SubtreeHasher {
         let (key, flags) = mode.key_and_flags();
-        SubtreeHasher::with_engine(engine, key, flags, start_chunk)
+        SubtreeHasher::with_engine(engine, key.0, flags, start_chunk)
     }
 
     fn with_engine(engine: Engine, key: [u32; 8], flags: u32, start_chunk: u64) -> SubtreeHasher {
@@ -998,7 +1019,7 @@ pub fn finalize_subtrees_keyed(
     full_cvs: &[[u32; 8]],
     tail_cv: Option<[u32; 8]>,
 ) -> [u8; OUT_LEN] {
-    finalize_subtrees_with(Engine::detected(), &words_of(key), KEYED_HASH, stripe_chunks, full_cvs, tail_cv)
+    finalize_subtrees_with(Engine::detected(), &KeyWords(words_of(key)).0, KEYED_HASH, stripe_chunks, full_cvs, tail_cv)
 }
 
 /// [`finalize_subtrees`] in key-derivation material mode under context key `key`.
@@ -1008,19 +1029,19 @@ pub fn finalize_subtrees_from_context_key(
     full_cvs: &[[u32; 8]],
     tail_cv: Option<[u32; 8]>,
 ) -> [u8; OUT_LEN] {
-    finalize_subtrees_with(Engine::detected(), &words_of(key), DERIVE_KEY_MATERIAL, stripe_chunks, full_cvs, tail_cv)
+    finalize_subtrees_with(Engine::detected(), &KeyWords(words_of(key)).0, DERIVE_KEY_MATERIAL, stripe_chunks, full_cvs, tail_cv)
 }
 
 /// [`finalize_subtrees`] for `mode` on a handed `engine`.
 pub fn finalize_subtrees_on(
     engine: Engine,
-    mode: Mode,
+    mut mode: Mode,
     stripe_chunks: u64,
     full_cvs: &[[u32; 8]],
     tail_cv: Option<[u32; 8]>,
 ) -> [u8; OUT_LEN] {
     let (key, flags) = mode.key_and_flags();
-    finalize_subtrees_with(engine, &key, flags, stripe_chunks, full_cvs, tail_cv)
+    finalize_subtrees_with(engine, &key.0, flags, stripe_chunks, full_cvs, tail_cv)
 }
 
 /// [`finalize_subtrees`] with explicit `engine`, `key` words, and `flags`.
@@ -1061,14 +1082,11 @@ pub struct OutputReader {
     position: u64,
 }
 
-// Best effort for storage still owned at drop. black_box discourages dead-store
-// removal, but cannot guarantee erasure of compiler copies or temporaries.
 fn clear_state(key: &mut [u32; 8], chunk: &mut ChunkState, stack: &mut [[u32; 8]]) {
-    key.fill(0);
-    chunk.cv.fill(0);
-    chunk.block.fill(0);
-    stack.fill([0; 8]);
-    core::hint::black_box((key, chunk, stack));
+    scrub(key, 0);
+    scrub(&mut chunk.cv, 0);
+    scrub(&mut chunk.block, 0);
+    scrub(stack, [0; 8]);
 }
 
 impl Drop for Hasher {
@@ -1090,11 +1108,12 @@ impl Drop for SubtreeHasher {
     }
 }
 
-impl Drop for OutputReader {
+impl Drop for Output {
     fn drop(&mut self) {
-        self.root.input_cv.fill(0);
-        self.root.block.fill(0);
-        core::hint::black_box(&self.root);
+        if self.flags & (KEYED_HASH | DERIVE_KEY_MATERIAL | DERIVE_KEY_CONTEXT) != 0 {
+            scrub(&mut self.input_cv, 0);
+            scrub(&mut self.block, 0);
+        }
     }
 }
 
@@ -1104,13 +1123,16 @@ impl OutputReader {
     pub fn fill(&mut self, mut out: &mut [u8]) {
         assert!(out.len().widen_to::<u64>() <= u64::MAX - self.position, "BLAKE3 output too long");
         while !out.is_empty() {
-            let block = self.root.root_block(self.position / BLOCK_LEN.widen_to::<u64>());
+            let mut block = self.root.root_block(self.position / BLOCK_LEN.widen_to::<u64>());
             // A remainder of `BLOCK_LEN` (64): it fits a `usize`.
             let offset = (self.position % BLOCK_LEN.widen_to::<u64>()).narrow_or_stop::<usize>();
             let take = (BLOCK_LEN - offset).min(out.len());
             let (head, rest) = core::mem::take(&mut out).split_at_mut(take);
             for (dst, src) in head.iter_mut().zip(block.iter().skip(offset)) {
                 *dst = *src;
+            }
+            if self.root.flags & (KEYED_HASH | DERIVE_KEY_MATERIAL | DERIVE_KEY_CONTEXT) != 0 {
+                scrub(&mut block, 0);
             }
             out = rest;
             self.position += take.widen_to::<u64>();
@@ -1199,6 +1221,9 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
             live |= slot.is_some();
         }
         if !live {
+            if flags != 0 {
+                scrub(&mut cv, [0; N]);
+            }
             return;
         }
         let mut rows = [[0; 16]; N];
@@ -1230,6 +1255,9 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
             block_len,
             lane_flags,
         );
+        if flags != 0 {
+            scrub(&mut rows, [0; 16]);
+        }
         for (lane, slot) in slots.iter_mut().enumerate() {
             if !last[lane] {
                 continue;
@@ -1240,6 +1268,9 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
                     *word = column[lane];
                 }
                 *dest = bytes_of(&digest);
+                if flags != 0 {
+                    scrub(&mut digest, 0);
+                }
             }
         }
     }

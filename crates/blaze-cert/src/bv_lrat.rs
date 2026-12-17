@@ -10,7 +10,7 @@
 //!    binary max-heap, phase saving, 1-UIP conflict analysis with iterative clause minimization,
 //!    Luby restarts, and unified topological LRAT hint generation.
 //! 4. **Self-Check Gate (Rule 74):** before [`prove_bv`] returns [`BvVerdict::Proved`], it runs
-//!    [`verify_lrat_text`] on the emitted CNF + LRAT text when `opts.verify_fresh` is set.
+//!    [`verify_lrat_text`] on the emitted CNF + LRAT text.
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
@@ -214,13 +214,18 @@ impl<'a> BvBuilder<'a> {
     }
 
     pub fn add_assume(&mut self, p: PredId) {
+        // A future predicate must never retroactively become an assumption.
+        if idx(p.0) >= self.preds.0.len() {
+            self.invalid.get_or_insert("invalid assumption predicate ID");
+            return;
+        }
         with alloc = self.alloc {
             self.assumes.0.push(p);
         }
     }
 
     pub fn set_goal(&mut self, p: PredId) {
-        self.goal = Some(p);
+        self.goal = (idx(p.0) < self.preds.0.len()).then_some(p);
     }
 
     pub fn term_width(&self, id: BvId) -> u8 {
@@ -272,7 +277,7 @@ impl<'a> BvBuilder<'a> {
             BvTerm::SExt { inner, to_width } => {
                 let in_w = self.term_width(inner);
                 let a = self.eval_term(inner, bv_env, bool_env) & width_mask(in_w);
-                sign_extend_u64(a, in_w).cast_unsigned() & width_mask(to_width)
+                u64::from_ne_bytes(sign_extend_u64(a, in_w).to_ne_bytes()) & width_mask(to_width)
             }
             BvTerm::Trunc { inner, to_width } => {
                 self.eval_term(inner, bv_env, bool_env) & width_mask(to_width)
@@ -379,6 +384,7 @@ impl<'a> BvBuilder<'a> {
 pub struct BvOpts {
     pub max_conflicts: u32,
     pub max_vars: u32,
+    /// Retained for callers constructing options. Proof replay is mandatory even when false.
     pub verify_fresh: bool,
 }
 
@@ -447,13 +453,13 @@ pub(super) const fn sign_extend_u64(val: u64, from_width: u8) -> i64 {
     let mask = width_mask(from_width);
     let masked = val & mask;
     if from_width >= 64 {
-        return masked.cast_signed();
+        return i64::from_ne_bytes(masked.to_ne_bytes());
     }
     let sign_bit = 1u64 << (from_width - 1);
     if (masked & sign_bit) != 0 {
-        (masked | !mask).cast_signed()
+        i64::from_ne_bytes((masked | !mask).to_ne_bytes())
     } else {
-        masked.cast_signed()
+        i64::from_ne_bytes(masked.to_ne_bytes())
     }
 }
 
@@ -496,7 +502,7 @@ pub(super) fn eval_bin_bv<const BUILDER: bool>(op: BvBinOp, lhs: u64, rhs: u64, 
             if oversized {
                 if negative { mask } else { 0 }
             } else {
-                (signed >> shift).cast_unsigned()
+                u64::from_ne_bytes((signed >> shift).to_ne_bytes())
             }
         }
     };
@@ -739,7 +745,7 @@ using alloc: Alloc<'a>
                     format_args!("LRAT step {id}: RAT hint {h} unsupported"),
                 ));
             }
-            step_hints.0.push(h.cast_unsigned());
+            step_hints.0.push(h.unsigned_abs());
         }
         if !saw_hint_zero || it.next().is_some() {
             return Err(format_scratch(alloc, format_args!("LRAT step {id}: malformed hint list")));
@@ -1047,7 +1053,7 @@ using alloc: Alloc<'a>
                     format_args!("trim_lrat_proof: LRAT step {id}: RAT hint {h} unsupported"),
                 ));
             }
-            hint_pool.0.push(h.cast_unsigned());
+            hint_pool.0.push(h.unsigned_abs());
         }
         if !saw_hint_zero || it.next().is_some() {
             return Err(format_scratch(
@@ -1226,7 +1232,7 @@ impl Lit {
 
     #[inline]
     const fn to_dimacs(self) -> i32 {
-        let v = (self.var() + 1).cast_signed();
+        let v = i32::from_ne_bytes((self.var() + 1).to_ne_bytes());
         if self.is_neg() { -v } else { v }
     }
 }
@@ -3009,12 +3015,17 @@ pub(super) fn validate_builder<E>(
                     return Err(report(format_args!("term {i} has mismatched ite branch widths")));
                 }
             }
-            BvTerm::Var { .. }
-            | BvTerm::Const { .. }
-            | BvTerm::UnOp { .. }
-            | BvTerm::ZExt { .. }
-            | BvTerm::SExt { .. }
-            | BvTerm::Trunc { .. } => {}
+            BvTerm::ZExt { inner, to_width } | BvTerm::SExt { inner, to_width } => {
+                if to_width < b.term_width(inner) {
+                    return Err(report(format_args!("term {i} narrows with an extension")));
+                }
+            }
+            BvTerm::Trunc { inner, to_width } => {
+                if to_width > b.term_width(inner) {
+                    return Err(report(format_args!("term {i} widens with a truncation")));
+                }
+            }
+            BvTerm::Var { .. } | BvTerm::Const { .. } | BvTerm::UnOp { .. } => {}
         }
     }
     for (i, &(pred, _)) in b.preds.0.as_slice().iter().enumerate() {
@@ -3088,24 +3099,23 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                 // Emit directly into the certificate only when a proof is available.
                 let mut cnf_text = guard(String::with_capacity(blaster.clause_lits.0.len() * 6 + 32), alloc);
                 blaster.write_dimacs(|ch| cnf_text.0.push(ch));
-                let num_proof_steps = trim_stats.trimmed_steps;
-                let fresh_verified = if opts.verify_fresh {
-                    match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str()) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            return BvVerdict::Refused {
-                                reason: format_scratch(
-                                    alloc,
-                                    format_args!(
-                                        "internal error: trimmed LRAT proof failed independent TCB check: {}",
-                                        err.0.as_str()
-                                    ),
+                // Neither the solver nor the backward trimmer is trusted.
+                let num_proof_steps = match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str()) {
+                    Ok(steps) if steps == trim_stats.trimmed_steps => steps,
+                    Ok(_) => return BvVerdict::Refused {
+                        reason: Guarded::from_str("LRAT replay disagrees with trimmed step count"),
+                    },
+                    Err(err) => {
+                        return BvVerdict::Refused {
+                            reason: format_scratch(
+                                alloc,
+                                format_args!(
+                                    "internal error: trimmed LRAT proof failed independent TCB check: {}",
+                                    err.0.as_str()
                                 ),
-                            };
-                        }
+                            ),
+                        };
                     }
-                } else {
-                    false
                 };
                 BvVerdict::Proved(LratCert {
                     num_vars,
@@ -3114,7 +3124,7 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                     trim_stats,
                     cnf_text,
                     lrat_text,
-                    fresh_verified,
+                    fresh_verified: true,
                     conflicts,
                 })
             }

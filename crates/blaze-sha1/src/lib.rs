@@ -36,6 +36,12 @@ pub const BLOCK_LEN: usize = 64;
 
 const INITIAL: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
 
+fn wipe<T: Copy + Default, const N: usize>(buffer: &mut [T; N]) {
+    buffer.fill(T::default());
+    core::hint::black_box(&*buffer);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// The SHA-1 of `bytes`. Whole blocks are compressed in place, never copied.
 #[must_use]
 pub fn digest(bytes: &[u8]) -> [u8; DIGEST_LEN] {
@@ -62,8 +68,8 @@ impl Default for Sha1 {
 
 impl Sha1 {
     fn clear(&mut self) {
-        self.state.fill(0);
-        self.pending.fill(0);
+        wipe(&mut self.state);
+        wipe(&mut self.pending);
         self.pending_len = 0;
         self.len = 0;
         core::hint::black_box(&*self);
@@ -87,8 +93,7 @@ impl Sha1 {
             if self.pending_len < BLOCK_LEN {
                 return self;
             }
-            let block = self.pending;
-            compress(&mut self.state, &block);
+            compress(&mut self.state, &self.pending);
             self.pending_len = 0;
         }
         let (blocks, rest) = bytes.as_chunks::<BLOCK_LEN>();
@@ -119,6 +124,8 @@ impl Sha1 {
         for (word, at) in state.iter().zip(out.as_chunks_mut::<4>().0) {
             *at = word.to_be_bytes();
         }
+        wipe(&mut state);
+        wipe(&mut tail);
         out
     }
 }
@@ -126,8 +133,8 @@ impl Sha1 {
 /// HMAC-SHA-1 (RFC 2104) of a message given in parts. A key longer than SHA-1's block (64
 /// bytes) is hashed first, a shorter one padded with zeros.
 ///
-/// Clearing owned state on drop and temporary pads after use is best effort.
-/// `black_box` cannot guarantee erasure of compiler copies or registers.
+/// Best-effort erasure uses `black_box` and `compiler_fence` on owned state and
+/// temporary pads. Compiler copies and registers may retain secrets.
 /// The caller retains responsibility for the original key.
 #[derive(Clone)]
 pub struct HmacSha1 {
@@ -151,8 +158,7 @@ impl HmacSha1 {
             let mut reduced = long_key.update(key).finish();
             long_key.clear();
             block[..DIGEST_LEN].copy_from_slice(&reduced);
-            reduced.fill(0);
-            core::hint::black_box(&reduced);
+            wipe(&mut reduced);
         } else {
             block[..key.len()].copy_from_slice(key);
         }
@@ -167,8 +173,7 @@ impl HmacSha1 {
         }
         let mut outer = Sha1::new();
         outer.update(&block);
-        block.fill(0);
-        core::hint::black_box(&block);
+        wipe(&mut block);
         HmacSha1 { inner, outer }
     }
 
@@ -183,8 +188,7 @@ impl HmacSha1 {
         let mut outer = self.outer.clone(); // clone: 100 bytes of hasher state, so `finish` borrows
         let mut inner_tag = self.inner.finish();
         outer.update(&inner_tag);
-        inner_tag.fill(0);
-        core::hint::black_box(&inner_tag);
+        wipe(&mut inner_tag);
         let tag = outer.finish();
         outer.clear();
         tag
@@ -258,6 +262,7 @@ fn compress(state: &mut [u32; 5], block: &[u8; BLOCK_LEN]) {
     state[2] = state[2].wrapping_add(c);
     state[3] = state[3].wrapping_add(d);
     state[4] = state[4].wrapping_add(e);
+    wipe(&mut w);
 }
 
 #[cfg(test)]

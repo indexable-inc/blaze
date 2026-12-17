@@ -152,8 +152,10 @@ impl<'d> Words<'d> {
 
     /// Appends every word to `out` (the decoder takes `&[u32]`; the bytes need not be aligned).
     pub fn copy_into(&self, out: &mut CapVec<u32>) using alloc: Alloc<'_> {
-        let (words, _) = self.bytes.as_chunks::<4>();
-        out.extend_from_iter(words.iter().copied().map(u32::from_le_bytes));
+        // The view's offsets are in whole words, even for an empty range.
+        out.extend_from_iter(self.bytes.chunks_exact(4).map(|b| {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        }));
     }
 }
 
@@ -246,7 +248,8 @@ impl core::fmt::Display for BuildError {
 impl core::error::Error for BuildError {}
 
 fn le32(b: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*b.get(o..)?.first_chunk::<4>()?))
+    let Ok(word) = b.get(o..)?.get(..4)?.try_into() else { return None };
+    Some(u32::from_le_bytes(word))
 }
 
 /// Writes a derivation step by step (post-order) and then its bytes.
@@ -368,7 +371,10 @@ impl<'a> Builder<'a> {
         for &t in args {
             self.canon.term(tys, &mut self.scratch, t).map_err(BuildError::Canon)?;
         }
-        let (goal_words, arg_words) = self.scratch.split_at_checked(split).ok_or(BuildError::Empty)?;
+        if split > self.scratch.len() {
+            return Err(BuildError::Empty);
+        }
+        let (goal_words, arg_words) = self.scratch.split_at(split);
         grow(self.goal_words.0.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
         grow(self.arg_words.0.len(), arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?;
         grow(self.nested.0.len(), nested.len(), Table::Nested, MAX_NESTED)?;
@@ -542,6 +548,7 @@ impl<'d> View<'d> {
 
     fn check_rows(&self, goals: u32, args: u32, nested: u32, defs: u32) -> Result<(), FormatError> {
         let (mut g0, mut a0, mut n0) = (0u32, 0u32, 0u32);
+        let mut next_def = 0u32;
         for row in 0..self.rows {
             let (g, a, n) = (self.col(self.goal_end, row), self.col(self.arg_end, row), self.col(self.nested_end, row));
             if g <= g0 || g > goals {
@@ -558,9 +565,11 @@ impl<'d> View<'d> {
             let takes_args = matches!(tag, TAG_IMPL | TAG_NORMALIZE);
             match tag {
                 TAG_IMPL | TAG_NORMALIZE => {
-                    if p >= defs {
+                    // Builder writes one key per impl/normalization, in row order.
+                    if p >= defs || p != next_def {
                         return Err(FormatError::DefIndex { row, index: p });
                     }
+                    next_def += 1;
                 }
                 TAG_BUILTIN => {
                     if Builtin::from_code(p).is_none() {
@@ -575,6 +584,7 @@ impl<'d> View<'d> {
                         return Err(FormatError::Payload { row });
                     }
                 }
+                TAG_AUTO if p != 0 => return Err(FormatError::Payload { row }),
                 TAG_ENV | TAG_AUTO | TAG_OBJECT | TAG_ALIAS_BOUND => {}
                 _ => return Err(FormatError::Tag { row, tag }),
             }
@@ -588,6 +598,9 @@ impl<'d> View<'d> {
                 }
             }
             (g0, a0, n0) = (g, a, n);
+        }
+        if next_def != defs {
+            return Err(FormatError::DefIndex { row: self.rows, index: next_def });
         }
         if g0 != goals {
             return Err(FormatError::Ends { column: Column::Goal, row: self.rows });
@@ -657,8 +670,9 @@ impl<'d> View<'d> {
             tag @ (TAG_IMPL | TAG_NORMALIZE) => {
                 // Only these tags have a payload bounded by the key count.
                 let o = self.defs + 16 * idx(p);
-                let Some(key) = self.bytes.get(o..).and_then(|s| s.first_chunk::<16>()) else { return invalid };
-                let impl_ = Def(u128::from_le_bytes(*key));
+                let Some(bytes) = self.bytes.get(o..o + 16) else { return invalid };
+                let Ok(key) = bytes.try_into() else { return invalid };
+                let impl_ = Def(u128::from_le_bytes(key));
                 if tag == TAG_IMPL { Step::Impl { impl_, args } } else { Step::Normalize { impl_, args } }
             }
             TAG_ENV => Step::Env { clause: p },

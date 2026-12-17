@@ -1118,7 +1118,9 @@ pub fn verify_planted_scheduler_unbounded_wait_hang<'a>() -> BackendRuntimeRepor
                 counterexample: Some(ce_str),
             }
         }
-        other => failed_report(
+        other @ (LivenessVerdict::Proved { .. }
+        | LivenessVerdict::BudgetExceeded { .. }
+        | LivenessVerdict::Refused { .. }) => failed_report(
             name,
             BackendRuntimeKind::PlantedBugControl,
             format_scratch(

@@ -386,7 +386,8 @@ pub fn prove_refinement<'a>(
     };
 
     // Fast path: direct algebraic/bitwise/conditional normalization proof for Refinement!
-    if let Some((proof, steps, fuel_used)) = try_prove_refinement_direct(
+    let mut budget = NormBudget::new(opts.fuel);
+    if let Some(proof) = try_prove_refinement_direct(
         &mut env,
         &prelude,
         before,
@@ -397,17 +398,18 @@ pub fn prove_refinement<'a>(
         req_props.as_slice(),
         after_out,
         before_out,
-        opts.fuel,
+        &mut budget,
     ) {
         if verify_term_matches(&mut env, proof, goal_ty) {
             return finalize_verified_theorem(
-                &mut env, thm_name, goal_ty, proof, steps, fuel_used, opts,
+                &mut env, thm_name, goal_ty, proof, budget.steps, opts.fuel - budget.fuel, opts,
             );
         }
     }
 
-    // General path: unified CIC goal prover + `lean_auto::auto_prove_portfolio`.
-    match prove_goal_in_env(&mut env, &prelude, goal_ty, opts) {
+    // Charge unsuccessful normalization against the same search budget.
+    budget.steps = 0;
+    match prove_goal_with_budget(&mut env, &prelude, goal_ty, opts, budget) {
         InternalProve::Proved { proof, steps, fuel_used } => {
             finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts)
         }
@@ -915,15 +917,13 @@ fn normalize_with_proof<'a>(
     depth: u32,
 ) -> Option<(ExprId, ExprId)> {
     if depth > 48 || !budget.tick() {
-        let ty = env.infer_type(expr).ok()?;
-        let rfl = cic_eq_refl(env, prelude, ty, expr).ok()?;
-        return Some((expr, rfl));
+        return None;
     }
 
     let orig_ty = env.infer_type(expr).ok()?;
 
     // 1. Constant folding for closed subexpressions (definitional via `Eq.refl`).
-    if !env.contains_fvar(expr, None, 0) {
+    if !env.contains_fvar(expr, None, 0).ok()? {
         if let Ok(w) = env.whnf(expr) {
             if w != expr && env.is_def_eq(expr, w).unwrap_or(false) {
                 let rfl = cic_eq_refl(env, prelude, orig_ty, expr).ok()?;
@@ -980,10 +980,10 @@ fn normalize_with_proof<'a>(
     // 3. Root rewrite fixed-point loop using `Prelude`'s kernel-checked `thm_*` lemmas.
     for _ in 0..24 {
         if !budget.tick() {
-            break;
+            return None;
         }
         // Closed constant folding after subterms normalized.
-        if !env.contains_fvar(cur, None, 0) {
+        if !env.contains_fvar(cur, None, 0).ok()? {
             if let Ok(w) = env.whnf(cur) {
                 if w != cur && env.is_def_eq(cur, w).unwrap_or(false) {
                     cur = w;
@@ -1251,9 +1251,11 @@ fn try_prove_refinement_direct<'a>(
     req_props: &[ExprId],
     after_out: ExprId,
     before_out: ExprId,
-    fuel: u32,
-) -> Option<(ExprId, u32, u32)> {
-    let mut budget = NormBudget::new(fuel);
+    budget: &mut NormBudget,
+) -> Option<ExprId> {
+    if !budget.tick() {
+        return None;
+    }
 
     let body_pf = match (before.expr(before.body), after.expr(after.body)) {
         // Any `after` refines `before = Ub` directly via `refines_ub`.
@@ -1279,8 +1281,8 @@ fn try_prove_refinement_direct<'a>(
                     lower_expr_to_cic(env, prelude, before, before.body, fvar_exprs, None).ok()?;
                 let v_after =
                     lower_expr_to_cic(env, prelude, after, after.body, fvar_exprs, None).ok()?;
-                let (nb, pf_b) = normalize_with_proof(env, prelude, v_before, &mut budget, 0)?;
-                let (na, pf_a) = normalize_with_proof(env, prelude, v_after, &mut budget, 0)?;
+                let (nb, pf_b) = normalize_with_proof(env, prelude, v_before, budget, 0)?;
+                let (na, pf_a) = normalize_with_proof(env, prelude, v_after, budget, 0)?;
                 if !env.is_def_eq(na, nb).unwrap_or(false) {
                     return None;
                 }
@@ -1355,8 +1357,7 @@ fn try_prove_refinement_direct<'a>(
         pf = env.mk_lam(ty, abs);
     }
 
-    let used = fuel.saturating_sub(budget.fuel).max(1);
-    Some((pf, budget.steps.max(1), used))
+    Some(pf)
 }
 
 // =================================================================================================
@@ -1376,8 +1377,17 @@ pub(crate) fn prove_goal_in_env<'a>(
     goal_ty: ExprId,
     opts: ProveOpts,
 ) -> InternalProve {
+    prove_goal_with_budget(env, prelude, goal_ty, opts, NormBudget::new(opts.fuel))
+}
+
+fn prove_goal_with_budget<'a>(
+    env: &mut KernelEnv<'a>,
+    prelude: &Prelude,
+    goal_ty: ExprId,
+    opts: ProveOpts,
+    mut budget: NormBudget,
+) -> InternalProve {
     let alloc = env.alloc();
-    let mut budget = NormBudget::new(opts.fuel);
     // 1. Direct proof-producing solver (normalizer, And-split, Bool.rec, Word.rec + Nat.rec peeling).
     let direct = with alloc = alloc {
         let mut hyps = guard(Vec::new(), alloc);
@@ -1395,16 +1405,17 @@ pub(crate) fn prove_goal_in_env<'a>(
     }
 
     // 2. Fallback to deterministic seeded `lean_auto::auto_prove_portfolio`.
-    match auto_prove_portfolio(env, goal_ty, opts.fuel, opts.seed, 4) {
+    let spent = opts.fuel - budget.fuel;
+    match auto_prove_portfolio(env, goal_ty, budget.fuel, opts.seed, 4) {
         AutoOutcome::Proved(ap) => InternalProve::Proved {
             proof: ap.proof,
             steps: ap.tactic_steps.max(1),
-            fuel_used: ap.fuel_used.max(1),
+            fuel_used: spent.saturating_add(ap.fuel_used),
         },
         AutoOutcome::Failed(fail) => InternalProve::Open(OpenGoal {
             reason: fail.reason,
-            fuel_used: fail.fuel_used,
-            fuel_limit: fail.fuel_limit,
+            fuel_used: spent.saturating_add(fail.fuel_used),
+            fuel_limit: opts.fuel,
         }),
     }
 }
@@ -1461,7 +1472,7 @@ fn prove_open_goal<'a>(
         if env.is_def_eq(eq_ty, bool_ty).unwrap_or(false)
             && env.is_def_eq(rhs, b_true).unwrap_or(false)
         {
-            let lw = env.whnf(lhs).unwrap_or(lhs);
+            let lw = env.whnf(lhs).ok()?;
             let (lh, largs) = env.unpack_app_spine(lw);
             let largs = largs.0.as_slice();
             if let (&[a, b], true) = (largs,
@@ -1738,9 +1749,9 @@ fn try_bool_case_split<'a>(
 
     // Abstract ALL dependent hypotheses occurring after `hyp_idx` into the motive so substituting
     // `b = false` / `b = true` updates hypotheses too!
-    let tail_hyps = collect_tail_hyps(env, hyps.as_slice(), hyp_idx + 1, fv_id);
+    let tail_hyps = collect_tail_hyps(env, hyps.as_slice(), hyp_idx + 1, fv_id)?;
     let tail_hyps = tail_hyps.0.as_slice();
-    let full_goal = wrap_tail_hyps_as_arrows(env, tail_hyps, goal)?;
+    let full_goal = abstract_tail_hyps(env, tail_hyps, goal)?;
 
     let abs_goal = env.abstract_fvar(full_goal, fv_id).ok()?;
     let motive = env.mk_lam(bool_ty, abs_goal);
@@ -1814,9 +1825,9 @@ fn try_unpack_word_var<'a>(
     }
     let (hyp_idx, fv_id, fv_expr) = candidate?;
 
-    let tail_hyps = collect_tail_hyps(env, hyps.as_slice(), hyp_idx + 1, fv_id);
+    let tail_hyps = collect_tail_hyps(env, hyps.as_slice(), hyp_idx + 1, fv_id)?;
     let tail_hyps = tail_hyps.0.as_slice();
-    let full_goal = wrap_tail_hyps_as_arrows(env, tail_hyps, goal)?;
+    let full_goal = abstract_tail_hyps(env, tail_hyps, goal)?;
 
     let abs_goal = env.abstract_fvar(full_goal, fv_id).ok()?;
     let motive = env.mk_lam(word_ty, abs_goal);
@@ -1870,9 +1881,9 @@ fn try_nat_peel_or_induction<'a>(
     }
     let (hyp_idx, fv_id, fv_expr) = candidate?;
 
-    let tail_hyps = collect_tail_hyps(env, hyps.as_slice(), hyp_idx + 1, fv_id);
+    let tail_hyps = collect_tail_hyps(env, hyps.as_slice(), hyp_idx + 1, fv_id)?;
     let tail_hyps = tail_hyps.0.as_slice();
-    let full_goal = wrap_tail_hyps_as_arrows(env, tail_hyps, goal)?;
+    let full_goal = abstract_tail_hyps(env, tail_hyps, goal)?;
     let abs_goal = env.abstract_fvar(full_goal, fv_id).ok()?;
 
     let mut base_hyps = collect_split_base_hyps(hyps.as_slice(), tail_hyps, hyp_idx);
@@ -1927,6 +1938,9 @@ fn peel_nat_proof<'a>(
     let zero_c = env.mk_const(prelude.nat_zero, &[]);
     let succ_c = env.mk_const(prelude.nat_succ, &[]);
 
+    if !budget.tick() {
+        return None;
+    }
     if peel_k == 0 {
         // Tail case: `∀ m : Nat, body_abs[0 := m]` — prove directly (usually `ex falso` from
         // `blt (succ^K m) K = false = true`, or `rfl` for lower-bound conclusions like `NonZero`!).
@@ -2059,7 +2073,7 @@ fn detect_nat_peel_bound_in_expr<'a>(
     fv_id: u32,
 ) -> Option<u32> {
     let mut best: Option<u32> = None;
-    let w = env.whnf(expr).unwrap_or(expr);
+    let w = env.whnf(expr).ok()?;
     scan_bound_expr(env, prelude, expr, fv_id, &mut best, 0);
     if w != expr {
         scan_bound_expr(env, prelude, w, fv_id, &mut best, 0);
@@ -2069,7 +2083,7 @@ fn detect_nat_peel_bound_in_expr<'a>(
 
 fn extract_concrete_nat(env: &KernelEnv<'_>, mut e: ExprId, prelude: &Prelude) -> Option<u32> {
     let mut count = 0u32;
-    loop {
+    for _ in 0..crate::lean_kernel::DEFAULT_MAX_DEPTH {
         if count > MAX_PEEL_BOUND + 4 {
             return None;
         }
@@ -2096,14 +2110,18 @@ fn extract_concrete_nat(env: &KernelEnv<'_>, mut e: ExprId, prelude: &Prelude) -
             | Expr::Proj { .. } => return None,
         }
     }
+    None
 }
 
-fn is_var_or_word_of(env: &KernelEnv<'_>, e: ExprId, fv_id: u32, prelude: &Prelude) -> bool {
+fn is_var_or_word_of(env: &KernelEnv<'_>, e: ExprId, fv_id: u32, prelude: &Prelude, depth: u32) -> bool {
+    if depth > crate::lean_kernel::DEFAULT_MAX_DEPTH {
+        return false;
+    }
     match env.expr(e) {
         Expr::FVar { id, .. } => id == fv_id,
         Expr::App(f, a) => {
             matches!(env.expr(f), Expr::Const { name, .. } if name == prelude.word_mk || name == prelude.word_val)
-                && is_var_or_word_of(env, a, fv_id, prelude)
+                && is_var_or_word_of(env, a, fv_id, prelude, depth + 1)
         }
         Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lam { .. } | Expr::ForallE { .. }
         | Expr::LetE { .. } | Expr::Lit(_) | Expr::Proj { .. } => false,
@@ -2125,7 +2143,7 @@ fn scan_bound_expr<'a>(
     let args = args.0.as_slice();
     if let ([a, b], Expr::Const { name, .. }) = (args, env.expr(head)) {
         let mut record = |variable, constant, increment| {
-            if !is_var_or_word_of(env, variable, fv_id, prelude) {
+            if !is_var_or_word_of(env, variable, fv_id, prelude, 0) {
                 return;
             }
             let Some(value) = extract_concrete_nat(env, constant, prelude) else { return };
@@ -2169,14 +2187,24 @@ fn collect_tail_hyps<'a>(
     hyps: &[LocalHyp],
     start: usize,
     fv_id: u32,
-) -> Guarded<'a, Vec<(usize, ExprId)>> using alloc: Alloc<'a> {
-    let mut out = guard(Vec::new(), alloc);
+) -> Option<Guarded<'a, Vec<(usize, ExprId)>>> using alloc: Alloc<'a> {
+    let mut out = guard(Vec::<(usize, ExprId)>::new(), alloc);
     for (i, h) in hyps.iter().enumerate().skip(start) {
-        if env.contains_fvar(h.ty, Some(fv_id), 0) {
+        // A later hypothesis may depend on the split variable only through
+        // another local. Generalize the entire dependent telescope in order.
+        let mut depends = env.contains_fvar(h.ty, Some(fv_id), 0).ok()?;
+        for &(_, prior) in out.0.as_slice() {
+            let Expr::FVar { id, .. } = env.expr(prior) else { return None };
+            if depends || env.contains_fvar(h.ty, Some(id), 0).ok()? {
+                depends = true;
+                break;
+            }
+        }
+        if depends {
             out.0.push((i, h.expr));
         }
     }
-    out
+    Some(out)
 }
 
 fn collect_split_base_hyps<'a>(
@@ -2193,14 +2221,15 @@ fn collect_split_base_hyps<'a>(
     out
 }
 
-fn wrap_tail_hyps_as_arrows<'a>(
+fn abstract_tail_hyps<'a>(
     env: &mut KernelEnv<'a>,
     tail: &[(usize, ExprId)],
     mut goal: ExprId,
 ) -> Option<ExprId> {
     for &(_, h_expr) in tail.iter().rev() {
-        let h_ty = env.infer_type(h_expr).ok()?;
-        goal = env.mk_arrow(h_ty, goal).ok()?;
+        let Expr::FVar { id, ty } = env.expr(h_expr) else { return None };
+        let body = env.abstract_fvar(goal, id).ok()?;
+        goal = env.mk_forall(ty, body);
     }
     Some(goal)
 }

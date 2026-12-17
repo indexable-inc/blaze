@@ -50,13 +50,12 @@ const fn load8(bytes: &[u8; 32], at: usize) -> u64 {
 /// Whether two byte strings are equal (`==` on arrays is not `const`).
 pub(crate) const fn bytes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut i = 0;
+    let mut diff = 0u8;
     while i < 32 {
-        if a[i] != b[i] {
-            return false;
-        }
+        diff |= a[i] ^ b[i];
         i += 1;
     }
-    true
+    diff == 0
 }
 
 /// Limbs from five 128-bit sums: carries each into the next and the last, times 19, into the
