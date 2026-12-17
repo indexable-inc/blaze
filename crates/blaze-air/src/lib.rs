@@ -28,6 +28,7 @@ use blaze_zir::{ItemMetadata, blaze_flags, repr_flags};
 
 pub mod checked_arith;
 pub mod comptime_type;
+pub mod const_eval_seam;
 pub mod consteval_host;
 mod record;
 

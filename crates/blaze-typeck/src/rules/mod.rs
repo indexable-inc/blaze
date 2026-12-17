@@ -44,6 +44,8 @@ pub mod effect_row;
 pub mod named_args;
 pub mod compute_contracts;
 pub(crate) mod const_check;
+pub mod const_requires;
+pub mod const_try;
 pub mod context;
 #[cfg(feature = "contracts")]
 pub mod contracts;
@@ -162,7 +164,18 @@ fn has_adt_marker<W: World>(
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// One step of `e`'s rule (`check_expr_kind`).
-    pub(crate) fn expr_rule(&mut self, f: Frame, e: ExprId, expr: Expr) -> Result<Flow, Stop> {
+    pub(crate) fn expr_rule(&mut self, mut f: Frame, e: ExprId, expr: Expr) -> Result<Flow, Stop> {
+        // These three rules reserve f.c for the enclosing const depth. A deferred
+        // body starts fresh, but can itself contain another inline const.
+        let boundary = matches!(expr, Expr::Closure { .. } | Expr::AsyncBlock { .. } | Expr::ConstBlock { .. });
+        if boundary && f.state == 0 {
+            f.c = self.const_block_depth;
+            self.const_block_depth = if matches!(expr, Expr::ConstBlock { .. }) {
+                f.c.checked_add(1).ok_or(CheckError::Limit(Limit::Frames))?
+            } else {
+                0
+            };
+        }
         // Both logical modes see immutable runtime snapshots. Check the operation itself, even
         // when the target is a destructuring assignment with no individual place.
         if f.state == 0 && self.mode != FnMode::Exec && matches!(
@@ -222,6 +235,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Record { fields, base } => self.expr_record(f, e, fields, base),
             Expr::Index { base, index } => self.expr_index(f, e, base, index),
             Expr::Closure { params, param_tys, ret, body, is_async, .. } => {
+                if is_async && f.state == 0 {
+                    self.deny_edition_async(At::Expr(e));
+                }
                 self.expr_closure(f, e, params, param_tys, ret, body, is_async)
             }
             Expr::FormatArgs { args, uses } => self.expr_format_args(f, e, args, uses),
@@ -236,6 +252,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::ConstBlock { stmts, tail, scope: _ } => self.expr_block(f, e, stmts, tail),
             Expr::Asm { operands, options, arch, .. } => self.expr_asm(f, operands, arch, options),
         }?;
+        if boundary && matches!(flow, Flow::Done(_)) {
+            self.const_block_depth = f.c;
+        }
         if track && matches!(flow, Flow::Done(_)) {
             // An argument or RHS may have re-established facts after the initial kill.
             // Calls can mutate captures or escaped pointers, even without a visible &mut.

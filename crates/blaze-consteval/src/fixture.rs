@@ -7,7 +7,10 @@
 //! `Def::Const` path by its item's `fn_sig` output). Layout is blaze-build's, one
 //! [`Layouts`](crate::Layouts) and ground table kept for every evaluation of the world.
 
+use blaze_air::const_eval_seam::{ConstUsingCaps, evaluate_const_call_purity};
 use blaze_ids::{ContentId, Hasher};
+use blaze_ty::effect_ty::EffectRow;
+use blaze_typeck::{BlazeEdition, LangItem};
 use blaze_own::{DropWith, LenIdx, cap, format_in, replace_linear};
 use blaze_zir::body::form::{
     ExprId as LExprId, Field as LField, Param, SegKind, Segment, SelfKind, Shape, TypeId, TypeRef, Variant as LVariant,
@@ -444,6 +447,7 @@ struct WorldTables {
     packed: cap::Vec<ItemKey>,
     discs: cap::Vec<((ItemKey, u32), ItemKey)>,
     kinds: cap::Vec<(ItemKey, FnKind)>,
+    effects: cap::Vec<(ItemKey, EffectRow, ConstUsingCaps)>,
     texts: cap::Vec<(ItemKey, String)>,
     bodies: cap::Vec<Body>,
     store: cap::Vec<ConstRecord<Alloc<'static>>>,
@@ -478,6 +482,7 @@ impl Drop for WorldTables {
         replace_linear(&mut self.packed, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.discs, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.kinds, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.effects, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.texts, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.bodies, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.store, cap::Vec::new()).drop_with(alloc);
@@ -496,6 +501,12 @@ impl Drop for WorldTables {
 /// The test world (see the module).
 pub struct World {
     pub fx: Fx,
+    blaze_edition: Option<BlazeEdition>,
+    option_adt: Option<ItemKey>,
+    /// Fixtures can model the residual instantiation of `Result` as a separate enum.
+    pub(crate) result_adt: Option<ItemKey>,
+    /// A predicate resolved by owner and expression, independent of its spelling.
+    pub requires: Option<(ItemKey, ExprId, ItemKey)>,
     tables: WorldTables,
     pub limits: Limits,
     failures: Vec<(ItemKey, Skip)>,
@@ -561,6 +572,10 @@ impl World {
     pub fn new() -> World {
         World {
             fx: Fx::new(),
+            blaze_edition: None,
+            option_adt: None,
+            result_adt: None,
+            requires: None,
             tables: WorldTables {
                 names: cap::Vec::new(),
                 adt_names: cap::Vec::new(),
@@ -569,6 +584,7 @@ impl World {
                 packed: cap::Vec::new(),
                 discs: cap::Vec::new(),
                 kinds: cap::Vec::new(),
+                effects: cap::Vec::new(),
                 texts: cap::Vec::new(),
                 bodies: cap::Vec::new(),
                 store: cap::Vec::new(),
@@ -594,6 +610,45 @@ impl World {
             field_names_known: true,
             staged_api: false,
         }
+    }
+
+    /// Set the package policy for const evaluation. By default the fixture uses Rust rules.
+    pub fn blaze_edition(&mut self, edition: BlazeEdition) {
+        self.blaze_edition = Some(edition);
+        self.clear_records();
+    }
+
+    /// Give a function a known effect row and capability requirements.
+    pub fn fn_effects(&mut self, item: ItemKey, row: EffectRow, caps: ConstUsingCaps) {
+        if let Some(entry) = self.tables.effects.iter_mut().find(|entry| entry.0 == item) {
+            *entry = (item, row, caps);
+        } else {
+            with alloc = heap() { self.tables.effects.push((item, row, caps)); }
+        }
+        self.clear_records();
+    }
+
+    /// Register a concrete `Try::branch` and its `ControlFlow<Break, Continue>` patterns.
+    pub fn try_branch(&mut self, branch: ItemKey, control_flow: ItemKey) {
+        self.fx.lang_def(LangItem::TryTraitBranch, Def::Fn(branch));
+        for (lang, variant) in [(LangItem::ControlFlowContinue, 0), (LangItem::ControlFlowBreak, 1)] {
+            self.fx.lang_def(lang, Def::Ctor { adt: control_flow, variant, kind: CtorKind::Tuple });
+        }
+    }
+
+    /// An inherent `str` method with receiver `raw: &str` and no const qualifier.
+    pub fn str_method(&mut self, name: &str, out: &str, body: &str) -> ItemKey {
+        let string = self.fx.ty(PNode::Str);
+        let receiver = self.fx.r(Mutbl::Not, string);
+        let output = self.ty(out);
+        let imp = self.fx.imp("impl str", 0, string, None, &[], no_clauses());
+        let item = self.fx.impl_fn(imp, name, true, &[receiver], output);
+        self.declare(name, item);
+        with alloc = heap() {
+            self.tables.kinds.push((item, FnKind::NotConst));
+            self.tables.texts.push((item, format_in!(heap(), "fn {name}(raw: &str) -> {out} {body}")));
+        }
+        item
     }
 
     fn name_text_known(&mut self, text: &str) {
@@ -719,6 +774,7 @@ impl World {
     pub fn konst(&mut self, name: &str, ty: &str, body: &str) -> ItemKey {
         let t = self.ty(ty);
         let k = self.fx.func(&format_in!(heap(), "const {name}"), 0, &[], t, no_clauses());
+        self.fx.set_const_initializer(k);
         self.fx.use_path(name, Def::Const(k));
         self.declare(name, k);
         with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
@@ -734,6 +790,7 @@ impl World {
         let t = self.ty(ty);
         let pt = self.ty(param.1);
         let k = self.fx.func(&format_in!(heap(), "const {name}"), 1, &[], t, no_clauses());
+        self.fx.set_const_initializer(k);
         self.fx.const_param(k, 0, pt);
         self.fx.use_path(param.0, Def::TyParam(0));
         self.fx.use_path(name, Def::Const(k));
@@ -747,6 +804,7 @@ impl World {
     pub fn stat(&mut self, name: &str, ty: &str, body: &str) -> ItemKey {
         let t = self.ty(ty);
         let k = self.fx.func(&format_in!(heap(), "static {name}"), 0, &[], t, no_clauses());
+        self.fx.set_const_initializer(k);
         self.fx.use_path(name, Def::Static(k, Mutbl::Not));
         self.declare(name, k);
         with alloc = heap() { self.tables.statics.push(k); }
@@ -759,6 +817,7 @@ impl World {
     pub fn stat_mut(&mut self, name: &str, ty: &str, body: &str) -> ItemKey {
         let t = self.ty(ty);
         let k = self.fx.func(&format_in!(heap(), "static mut {name}"), 0, &[], t, no_clauses());
+        self.fx.set_const_initializer(k);
         self.fx.use_path(name, Def::Static(k, Mutbl::Mut));
         self.declare(name, k);
         with alloc = heap() { self.tables.statics.push(k); }
@@ -772,7 +831,7 @@ impl World {
         self.any_fn(name, params, out, body, FnKind::Const)
     }
 
-    /// `fn NAME(PARAMS) -> OUT BODY`: not callable in a constant.
+    /// `fn NAME(PARAMS) -> OUT BODY`: no explicit const qualifier.
     pub fn plain_fn(&mut self, name: &str, params: &[(&str, &str)], out: &str, body: &str) -> ItemKey {
         self.any_fn(name, params, out, body, FnKind::NotConst)
     }
@@ -926,6 +985,11 @@ impl World {
         if let Some(r) = repr {
             with alloc = heap() { self.tables.reprs.push((k, r)); }
         }
+        if name == "Option" {
+            self.option_adt = Some(k);
+        } else if name == "Result" {
+            self.result_adt = Some(k);
+        }
         with alloc = heap() { self.tables.adts.push(row); }
         with alloc = heap() { self.tables.adt_names.push((String::from_str_in(name, heap()), k)); }
         self.declare(name, k);
@@ -1029,6 +1093,7 @@ impl World {
             Value::Static(m) => ("static", Some(m)),
         };
         let k = self.fx.func(&format_in!(heap(), "{label} {name}"), 0, &[], t, no_clauses());
+        self.fx.set_const_initializer(k);
         if def.is_some() {
             with alloc = heap() { self.tables.statics.push(k); }
         }
@@ -1046,6 +1111,7 @@ impl World {
         // Every anonymous constant contributes one kind row.
         let n = self.tables.kinds.len();
         let k = self.fx.func(&format_in!(heap(), "anon const {n}"), 0, &[], t, no_clauses());
+        self.fx.set_const_initializer(k);
         with alloc = heap() { self.tables.kinds.push((k, FnKind::NotConst)); }
         k
     }
@@ -1385,6 +1451,42 @@ impl ConstWorld for World {
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {
         self.tables.kinds.iter().find(|(k, _)| *k == item).map_or(FnKind::NotConst, |&(_, f)| f)
+    }
+
+    fn option_adt(&self) -> Option<ItemKey> {
+        self.option_adt
+    }
+
+    fn result_adt(&self) -> Option<ItemKey> {
+        self.result_adt
+    }
+
+    fn const_purity_denied(&self, _caller: ItemKey, callee: ItemKey) -> bool {
+        let explicit = self.blaze_edition.is_some_and(BlazeEdition::forces_explicit_effects);
+        if !explicit {
+            return false;
+        }
+        let Some(&(_, row, caps)) = self.tables.effects.iter().find(|entry| entry.0 == callee)
+        else { return false };
+        let EffectRow::Concrete(set) = row else { return true };
+        !evaluate_const_call_purity(explicit, self.fn_kind(callee) == FnKind::Const, set.bits(), caps).is_allowed()
+    }
+
+    fn is_pure_consteval(&self, _caller: ItemKey, callee: ItemKey) -> bool {
+        let Some(&(_, EffectRow::Concrete(set), caps)) = self.tables.effects.iter().find(|entry| entry.0 == callee)
+        else { return false };
+        let explicit = self.blaze_edition.is_some_and(BlazeEdition::forces_explicit_effects);
+        evaluate_const_call_purity(explicit, false, set.bits(), caps).is_allowed()
+    }
+
+    fn requires_predicate(&self, callee: ItemKey, pred_expr: ExprId) -> Option<crate::const_requires::RequiresPredicate<'_>> {
+        let (owner, expr, predicate) = self.requires?;
+        (owner == callee && expr == pred_expr).then_some(crate::const_requires::RequiresPredicate {
+            item: predicate,
+            alloc: heap(),
+            ptr_bytes: 8,
+            arch: blaze_build::layout::LayoutArch::Other,
+        })
     }
 
     fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<Name> {

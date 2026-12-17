@@ -474,6 +474,7 @@ pub(crate) struct MachineSnapshot<S> {
     adjust: usize,
     adj_scratch: usize,
     callees: usize,
+    const_try_discharges: usize,
     call_sites: usize,
     indirect_calls: usize,
     unresolved_operators: usize,
@@ -914,6 +915,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub closure_stack: Vec<ExprId, Alloc<'a>>,
     /// The innermost body's return site (function, closure or async block).
     pub ret_sites: Vec<u32, Alloc<'a>>,
+    pub const_block_depth: u32,
+    /// Walk-local evidence. Consumers can recover the expansion from the body.
+    const_try_discharges: Vec<blaze_air::const_eval_seam::ConstTryDischarge, Alloc<'a>>,
     /// One per open body, as `ret_sites`: whether it is async (where `.await` may be).
     pub async_sites: Vec<bool, Alloc<'a>>,
     /// Arguments whose formal input the call's expected type made unsized (`str`, a slice, a
@@ -1150,6 +1154,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             name_index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             breaks: Vec::new_in(alloc),
             ret_sites: Vec::new_in(alloc),
+            const_block_depth: 0,
+            const_try_discharges: Vec::new_in(alloc),
             closure_stack: Vec::new_in(alloc),
             async_sites: Vec::new_in(alloc),
             unsized_arg_hints: Vec::new_in(alloc),
@@ -1304,6 +1310,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             + core::mem::size_of_val(self.diags.as_slice())
             + core::mem::size_of::<(ExprId, AdjustKind, Ty)>() * self.adjust.len()
             + core::mem::size_of_val(self.callees.as_slice())
+            + core::mem::size_of_val(self.const_try_discharges.as_slice())
             + core::mem::size_of_val(self.defs.as_slice())
             + core::mem::size_of_val(self.fields.as_slice())
             + core::mem::size_of_val(self.captures.as_slice())
@@ -1526,6 +1533,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn forbidden_control(&mut self, f: Frame, e: ExprId, expr: crate::body::Expr) -> Result<(), Stop> {
         use crate::body::Expr;
         if f.state == 0 {
+            if matches!(expr, Expr::Await(_)) {
+                self.deny_edition_async(At::Expr(e));
+            }
             self.diag(DiagCode::ModeControl, At::Expr(e), About::Rule {
                 rule: "mode.control", says: "verification code cannot suspend or escape its checking mode",
             });
@@ -1537,6 +1547,24 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
         }
         self.finish_expr(f, e, self.common.err)
+    }
+
+    pub(crate) fn const_try_discharges(&self) -> &[blaze_air::const_eval_seam::ConstTryDischarge] {
+        self.const_try_discharges.as_slice()
+    }
+
+    pub(crate) fn record_const_try_discharge(
+        &mut self,
+        site: blaze_air::const_eval_seam::ConstTryDischarge,
+    ) -> Result<(), Stop> {
+        self.const_try_discharges.try_push(site).map_err(|r| crate::error::table_alloc(r.why))?;
+        Ok(())
+    }
+
+    /// Record synthetic const termination for dense writeback without a return site.
+    pub(crate) fn finish_const_residual(&mut self, e: ExprId) -> Result<(), Stop> {
+        let f = self.frame(Node::Expr(e), Expectation::None, Then::Nothing);
+        self.finish_expr(f, e, self.common.never)
     }
 
     /// Writes `e`'s type, folds divergence, and sends the result where `f.then` says.
@@ -3050,6 +3078,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             adjust: self.adjust.len(),
             adj_scratch: self.deferred.adj_scratch.len(),
             callees: self.callees.len(),
+            const_try_discharges: self.const_try_discharges.len(),
             call_sites: self.call_sites.len(),
             indirect_calls: self.indirect_calls.len(),
             unresolved_operators: self.unresolved_operators.len(),
@@ -3095,6 +3124,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         self.callee_links.truncate(s.callees);
         self.callees.truncate(s.callees);
+        self.const_try_discharges.truncate(s.const_try_discharges);
         self.call_sites.truncate(s.call_sites);
         self.indirect_calls.truncate(s.indirect_calls);
         self.unresolved_operators.truncate(s.unresolved_operators);

@@ -5,7 +5,7 @@
 //!
 //! 1. **[`check_blaze_pure`]**: proves that a `#[blaze::pure]` item satisfies strict referential
 //!    transparency:
-//!    - `EffectSet::PURE` (no `panic`, `alloc`, `block`, `diverge`, or `suspend`),
+//!    - `EffectSet::PURE` (no intrinsic effects),
 //!    - reads/writes zero mutable or interior-mutable statics,
 //!    - takes/captures zero `#[blaze::capability]` values,
 //!    - contains zero inline assembly (`asm!`),
@@ -264,7 +264,7 @@ pub fn check_blaze_pure<'a>(
     }))
 }
 
-/// Checks a Wave-1 `pure fn` (`sig::PURE`) or empty effect-row (`! {}`) declaration together with
+/// Checks a Wave-1 `pure fn` (`sig::PURE`) or empty effect-row (`/ {}`) declaration together with
 /// its body facts via [`check_blaze_pure`].
 ///
 /// - When `sig_is_pure` is `true` and a non-empty `declared_effect_row` was also written, the
@@ -273,11 +273,10 @@ pub fn check_blaze_pure<'a>(
 /// The outer error denotes allocation failure. The inner result has these outcomes.
 /// - Returns `Ok(Some(PureProof))` when the function declares purity (`sig_is_pure` or
 ///   `declared_effect_row == Some(EffectSet::PURE)`) and passes all checks.
-/// - Returns `Ok(None)` when the function does not declare strict purity (e.g. `! {Fs, Alloc}` or
+/// - Returns `Ok(None)` when the function does not declare strict purity (e.g. `/ {block, state}` or
 ///   unmarked).
-/// - Returns `Err(violations)` whenever a `pure fn` or `! {}` body performs `Fs`, `Net`, `Alloc`,
-///   `Panic`, `Block`, `Diverge`, `State`, `Suspend`, reads mutable statics, takes capabilities,
-///   runs inline asm, or calls a non-pure callee.
+/// - Returns `Err(violations)` whenever a `pure fn` or `/ {}` body performs intrinsic effects,
+///   reads mutable statics, takes or captures capabilities, runs inline asm, or calls a non-pure callee.
 pub fn check_pure_fn_with_effect_row<'a>(
     sig_is_pure: bool,
     declared_effect_row: Option<EffectSet>,
@@ -611,7 +610,7 @@ mod tests {
         let impure = PureCheckInput {
             item: target_item,
             body_hash: 1,
-            effects: EffectSet::ALLOC,
+            effects: EffectSet::STATE,
             mutable_statics: &[],
             capability_params: &[],
             inline_asm_exprs: &[],
@@ -619,10 +618,10 @@ mod tests {
         };
         let result = with alloc = alloc { check_blaze_pure(&impure) };
         let Ok(Err(v1)) = result else {
-            panic!("allocating body must fail check_blaze_pure");
+            panic!("stateful body must fail check_blaze_pure");
         };
         let v1 = crate::zir::Guarded::new(v1, alloc);
-        assert_eq!(v1.as_slice(), &[PureViolation::ImpureEffect { effects: EffectSet::ALLOC }]);
+        assert_eq!(v1.as_slice(), &[PureViolation::ImpureEffect { effects: EffectSet::STATE }]);
 
         // 2. ReadsMutableStatic
         let reads_static = PureCheckInput {
@@ -912,33 +911,33 @@ mod tests {
             })))
         );
 
-        // 4. Pure caller invoking `inline fn` with an allocating closure fails with EffectMismatch.
-        let alloc_args = [ClosureArgCheck {
+        // 4. Pure caller invoking `inline fn` with a stateful closure fails with EffectMismatch.
+        let stateful_args = [ClosureArgCheck {
             param_index: 0,
             param_spec: Some(InlineClosureParam::non_local()),
             param_uses: &[InlineParamUse::DirectCall],
-            closure_effects: EffectSet::ALLOC,
+            closure_effects: EffectSet::STATE,
             non_local_jumps: &[],
         }];
-        let alloc_call = InlineCallCheck {
+        let stateful_call = InlineCallCheck {
             call_expr: ExprId(203),
             callee: ItemKey(0x8888_0004),
             callee_is_inline: true,
             callee_base_effects: EffectSet::PURE,
             enclosing,
-            closure_args: &alloc_args,
+            closure_args: &stateful_args,
         };
         assert_eq!(
-            with alloc = alloc { check_inline_fn_call(&alloc_call) }.map(|plan| plan.drop_with(alloc)),
+            with alloc = alloc { check_inline_fn_call(&stateful_call) }.map(|plan| plan.drop_with(alloc)),
             Err(PureInlineError::Inline(InlineCheckError::Closure(InlineClosureError::EffectMismatch {
-                required: EffectSet::ALLOC,
+                required: EffectSet::STATE,
                 allowed: EffectSet::PURE,
             })))
         );
     }
 
     #[test]
-    fn pure_fn_rejects_fs_net_alloc_panic_and_mints_pure_proof_for_pure_body() {
+    fn pure_fn_rejects_intrinsic_effects_and_mints_pure_proof_for_pure_body() {
         let h = heap();
         let alloc = h.alloc();
 
@@ -965,8 +964,8 @@ mod tests {
         assert_eq!(proof_a, proof_b);
         assert_eq!(proof_a.item(), pure_item);
 
-        // 2. Effectful `pure fn` bodies performing `Fs`, `Net`, `Alloc`, or `Panic` are rejected.
-        for bad_effect in [EffectSet::FS, EffectSet::NET, EffectSet::ALLOC, EffectSet::PANIC] {
+        // 2. Every intrinsic effect invalidates strict purity.
+        for (_, bad_effect) in EffectSet::INTRINSIC_WORDS {
             let impure_input = PureCheckInput { effects: bad_effect, ..pure_input };
             let result = with alloc = alloc { super::check_pure_fn_with_effect_row(true, None, &impure_input) };
             let Ok(Err(errs)) = result else { panic!("effectful pure fn must be rejected") };
@@ -975,43 +974,43 @@ mod tests {
         }
 
         // 3. `pure fn` calling a non-pure effectful callee is rejected with both ImpureEffect & CallsNonPure.
-        let fs_callee = ItemKey(0x9999_0002);
+        let blocking_callee = ItemKey(0x9999_0002);
         let call_expr = ExprId(42);
-        let callees = [PureCallee { item: fs_callee, call_expr, proof: None }];
-        let calls_fs = PureCheckInput {
-            effects: EffectSet::FS,
+        let callees = [PureCallee { item: blocking_callee, call_expr, proof: None }];
+        let calls_blocking = PureCheckInput {
+            effects: EffectSet::BLOCK,
             callees: &callees,
             ..pure_input
         };
-        let result = with alloc = alloc { super::check_pure_fn_with_effect_row(true, None, &calls_fs) };
-        let Ok(Err(errs)) = result else { panic!("pure fn calling Fs callee must fail") };
+        let result = with alloc = alloc { super::check_pure_fn_with_effect_row(true, None, &calls_blocking) };
+        let Ok(Err(errs)) = result else { panic!("pure fn calling a blocking callee must fail") };
         let errs = crate::zir::Guarded::new(errs, alloc);
         assert_eq!(
             errs.as_slice(),
             &[
-                PureViolation::ImpureEffect { effects: EffectSet::FS },
-                PureViolation::CallsNonPure { callee: fs_callee, call_expr },
+                PureViolation::ImpureEffect { effects: EffectSet::BLOCK },
+                PureViolation::CallsNonPure { callee: blocking_callee, call_expr },
             ]
         );
 
-        // 4. Non-pure function declaring `! {Fs, Net}` does not require `PureProof`.
-        let fs_net_input = PureCheckInput {
-            effects: EffectSet::FS.union(EffectSet::NET),
+        // 4. Non-pure function declaring `/ {block, suspend}` does not require `PureProof`.
+        let effectful_input = PureCheckInput {
+            effects: EffectSet::BLOCK.union(EffectSet::SUSPEND),
             ..pure_input
         };
         let result = with alloc = alloc { super::check_pure_fn_with_effect_row(
             false,
-            Some(EffectSet::FS.union(EffectSet::NET)),
-            &fs_net_input) };
+            Some(effectful_input.effects),
+            &effectful_input) };
         let Ok(Ok(skipped)) = result.map(|verdict| verdict.map_err(|v| v.drop_with(alloc))) else {
             panic!("unexpected purity verdict");
         };
         assert_eq!(skipped, None);
 
-        // 5. Contradictory `pure fn ... ! {Fs}` is rejected cleanly.
-        let result = with alloc = alloc { super::check_pure_fn_with_effect_row(true, Some(EffectSet::FS), &pure_input) };
-        let Ok(Err(conflict)) = result else { panic!("pure fn with Fs must be rejected") };
+        // 5. Contradictory `pure fn ... / {block}` is rejected cleanly.
+        let result = with alloc = alloc { super::check_pure_fn_with_effect_row(true, Some(EffectSet::BLOCK), &pure_input) };
+        let Ok(Err(conflict)) = result else { panic!("pure fn with block must be rejected") };
         let conflict = crate::zir::Guarded::new(conflict, alloc);
-        assert_eq!(conflict.as_slice(), &[PureViolation::ImpureEffect { effects: EffectSet::FS }]);
+        assert_eq!(conflict.as_slice(), &[PureViolation::ImpureEffect { effects: EffectSet::BLOCK }]);
     }
 }

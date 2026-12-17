@@ -75,6 +75,42 @@ pub enum ZirTypeckError<'a> {
     Typeck(Refused),
 }
 
+/// Only parser-remapped qualifiers carry a mode. Identifiers named `ghost` or
+/// `proof` in attributes, parameters and bodies have no effect.
+fn verification_mode(tokens: &mut impl Iterator<Item = blaze_zir::SyntaxKind>) -> Option<FnMode> {
+    use blaze_zir::SyntaxKind as K;
+    let mut mode = None;
+    for kind in tokens {
+        if kind == K::FN_KW {
+            return mode;
+        }
+        if matches!(kind, K::GHOST_KW | K::SPEC_KW) {
+            mode = Some(FnMode::Spec);
+        } else if kind == K::PROOF_KW {
+            mode = Some(FnMode::Proof);
+        }
+    }
+    None
+}
+
+/// Return the erased mode and the remaining signature tokens after `fn`.
+pub(crate) fn verification_signature<'a>(
+    zir: blaze_zir::ZirView<'a>, item: usize,
+) -> Option<(FnMode, impl Iterator<Item = blaze_zir::SyntaxKind> + 'a)> {
+    if zir.extensions.is_none() || *zir.item_kind.get(item)? != blaze_zir::ItemKind::Fn.byte() {
+        return None;
+    }
+    let mut tokens = zir.item_sig_range.get(item)?.as_range()
+        .filter_map(move |i| {
+            if *zir.tags.get(i)? != blaze_zir::ZirTag::Token.byte() {
+                return None;
+            }
+            let Ok(kind) = u16::try_from(*zir.data.get(i)?) else { return None };
+            Some(blaze_zir::syntax_kind(kind))
+        });
+    Some((verification_mode(&mut tokens)?, tokens))
+}
+
 /// Lowers one ZIR item's body and converts it with the caller's written-type adapter.
 pub fn lower_zir_item_to_typeck<'a>(
     zir: blaze_zir::ZirView<'_>,
@@ -89,7 +125,7 @@ pub fn lower_zir_item_to_typeck<'a>(
         return Err(ZirTypeckError::NoItem(item));
     }
     let body = zir.lower_item_body(item, cfg, values, alloc).map_err(ZirTypeckError::Lower)?;
-    typeck_item(body.view(), owner, tys, types)
+    typeck_item(zir, item, body.view(), owner, tys, types)
 }
 
 /// As [`lower_zir_item_to_typeck`], expanding body macros through `expand`.
@@ -107,10 +143,12 @@ pub fn lower_zir_item_to_typeck_expanding<'a>(
         return Err(ZirTypeckError::NoItem(item));
     }
     let body = zir.lower_item_body_expanding(item, cfg, values, expand, alloc).map_err(ZirTypeckError::Lower)?;
-    typeck_item(body.view(), owner, tys, types)
+    typeck_item(zir, item, body.view(), owner, tys, types)
 }
 
 fn typeck_item<'a>(
+    zir: blaze_zir::ZirView<'_>,
+    item: usize,
     view: ZirBodyView<'_>,
     owner: ItemKey,
     tys: &mut PortableTys<'_>,
@@ -130,7 +168,11 @@ fn typeck_item<'a>(
             range: site(form.range)?,
         });
     }
-    to_typeck(&view, owner, tys, types).map_err(ZirTypeckError::Typeck)
+    let mut body = to_typeck(&view, owner, tys, types).map_err(ZirTypeckError::Typeck)?;
+    if let Some((mode, _)) = verification_signature(zir, item) {
+        body.value_mut().fn_mode = mode;
+    }
+    Ok(body)
 }
 
 /// The caller's types: a written type to a portable one, an array length to its value.
@@ -3940,7 +3982,7 @@ mod record_ops_tests {
 
     /// Use the real parser, body lowerer and inference engine. Only the other items' heads
     /// come from the fixture, so a dropped qualifier or block marker fails the test.
-    fn check_modes(src: &str, mode: blaze_zir::FnMode) -> tc::Checked<'static> {
+    fn check_modes(src: &str, mode: blaze_zir::FnMode) -> Result<tc::Checked<'static>, &'static str> {
         use blaze_zir::FnMode;
 
         struct VerifyCfg;
@@ -3967,6 +4009,10 @@ mod record_ops_tests {
         fx.set_fn_mode(owner, mode);
         let predicate = fx.func("predicate", 0, &[], boolean, Default::default());
         fx.set_fn_mode(predicate, FnMode::Spec);
+        let ghost = fx.func("ghost_predicate", 0, &[], boolean, Default::default());
+        use blaze_zir::SyntaxKind as K;
+        let ghost_mode = verification_mode(&mut [K::GHOST_KW, K::FN_KW].into_iter()).ok_or("ghost fn mode")?;
+        fx.set_fn_mode(ghost, ghost_mode);
         let lemma = fx.func("lemma", 0, &[], unit, Default::default());
         fx.set_fn_mode(lemma, FnMode::Proof);
         fx.func("runtime", 0, &[], boolean, Default::default());
@@ -3992,29 +4038,29 @@ mod record_ops_tests {
             &mut VerifyCfg,
             &mut blaze_zir::body::NoModule,
             alloc,
-        ).expect("verification body lowers");
+        ).map_err(|_| "verification body lowering")?;
         let view = lowered.view();
         assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
         let mut tys = PortableTys::new_in(alloc);
         let mut env = RecordTestTypes::new(alloc);
         let body = with alloc = alloc { to_typeck(&view, owner, &mut tys, &mut env) }
-            .expect("verification body converts");
+            .map_err(|_| "verification body conversion")?;
         let body = with alloc = alloc { body.copy_in() };
         assert_eq!(body.fn_mode, mode, "{src}");
         let mut cx = tc::InferCtx::new_in(alloc);
         let input = body.view(tys.view());
         let checked = match tc::check(&input, &fx, &mut cx, &tc::Needs::new_in(alloc), alloc)
-            .expect("type checking completes")
+            .map_err(|_| "verification type checking")?
         {
             tc::Outcome::Done(checked) => checked,
-            tc::Outcome::Need(need) => panic!("{src}: unexpected need {need:?}"),
+            tc::Outcome::Need(_) => return Err("unexpected verification dependency"),
         };
         {
             let projection = with alloc = alloc { tc::project_exec(&input, &checked) };
             match mode {
-                FnMode::Spec | FnMode::Proof => assert!(projection.expect("logical owner").is_none(), "{src}"),
+                FnMode::Spec | FnMode::Proof => assert!(matches!(projection, Ok(None)), "{src}"),
                 FnMode::Exec if checked.diags.is_empty() => {
-                    let exec = projection.expect("project clean body").expect("executable owner");
+                    let exec = projection.map_err(|_| "project clean body")?.ok_or("executable owner")?;
                     let runtime = exec.body();
                     assert!(!runtime.needs_erasure(), "{src}");
                     assert_eq!(runtime.exprs.len(), exec.checked().expr_ty.len(), "{src}");
@@ -4027,16 +4073,30 @@ mod record_ops_tests {
                 ), "{src}"),
             }
         }
-        checked
+        Ok(checked)
     }
 
     #[test]
-    fn mode_violations_are_diagnosed_at_the_source_boundary() {
+    fn ghost_and_spec_functions_share_one_erased_mode() {
+        use blaze_zir::SyntaxKind as K;
+        for qualifier in [K::GHOST_KW, K::SPEC_KW] {
+            let mut signature = [qualifier, K::FN_KW, K::IDENT].into_iter();
+            assert_eq!(verification_mode(&mut signature), Some(FnMode::Spec));
+            assert_eq!(signature.next(), Some(K::IDENT));
+        }
+        assert_eq!(verification_mode(&mut [K::FN_KW, K::GHOST_KW].into_iter()), None);
+    }
+
+    #[test]
+    fn mode_violations_are_diagnosed_at_the_source_boundary() -> Result<(), &'static str> {
         use blaze_zir::FnMode::{Exec, Proof, Spec};
         use crate::DiagCode::{InvalidDecreases, ModeCall, ModeControl, ModeMutation, ModeRead};
 
         for (mode, src, want) in [
             (Exec, "fn f() { predicate(); }", ModeCall),
+            (Exec, "fn f() { ghost_predicate(); }", ModeCall),
+            (Exec, "fn f() { ghost let x = ghost_predicate(); let y = x; }", ModeRead),
+            (Exec, "fn f() { let mut x = false; ghost { x = ghost_predicate(); } }", ModeMutation),
             (Exec, "fn f() { lemma(); }", ModeCall),
             (Exec, "fn f() { true.logical(); }", ModeCall),
             (Exec, "fn f() { true.establish(); }", ModeCall),
@@ -4068,17 +4128,22 @@ mod record_ops_tests {
             (Exec, "fn f() decreases true {}", InvalidDecreases),
             (Exec, "fn f() decreases (1, false) {}", InvalidDecreases),
         ] {
-            let checked = check_modes(src, mode);
+            let checked = check_modes(src, mode)?;
             assert!(checked.diags.iter().any(|d| d.code == want), "{src}: {:?}", checked.diags);
         }
+        Ok(())
     }
 
     #[test]
-    fn verification_blocks_restore_exec_and_hide_their_tail_values() {
+    fn verification_blocks_restore_exec_and_hide_their_tail_values() -> Result<(), &'static str> {
         use blaze_zir::FnMode::{Exec, Proof, Spec};
 
         for (mode, src) in [
             (Proof, "proof fn f() { predicate(); lemma(); ghost { predicate(); } }"),
+            (Proof, "proof fn f() { ghost_predicate(); }"),
+            (Exec, "fn f() requires(ghost_predicate()) ensures(ghost_predicate()) {
+                ghost let x = ghost_predicate(); ghost { ghost_predicate(); x }
+            }"),
             (Proof, "proof fn f() { true.establish(); true.logical(); }"),
             (Proof, "proof fn f() { let mut x = 1; x = 2; }"),
             (Spec, "spec fn f() { predicate(); true.logical(); }"),
@@ -4088,37 +4153,41 @@ mod record_ops_tests {
             (Exec, "fn f() { let x = 1; ghost let y: u8 = x; let z: u8 = x; }"),
             (Exec, "fn f() requires predicate() recommends true ensures predicate() decreases (1, 2) {}"),
         ] {
-            let checked = check_modes(src, mode);
+            let checked = check_modes(src, mode)?;
             assert!(checked.diags.is_empty(), "{src}: {:?}", checked.diags);
         }
+        Ok(())
     }
 
     #[test]
-    fn a_ghost_annotation_cannot_choose_a_runtime_integer_type() {
+    fn a_ghost_annotation_cannot_choose_a_runtime_integer_type() -> Result<(), &'static str> {
         let checked = check_modes(
             "fn f() { let x = 1; ghost let y: u8 = x; }",
             blaze_zir::FnMode::Exec,
-        );
+        )?;
         assert!(checked.diags.iter().any(|d| d.code == tc::DiagCode::Mismatch), "{:?}", checked.diags);
         // The first binding is x. Runtime integer fallback must still choose i32.
-        assert_eq!(checked.types.view().node(checked.local_ty[0]), Ok(tc::PNode::Int(IntTy::I32)));
+        let first = checked.local_ty.first().copied().ok_or("runtime binding")?;
+        assert_eq!(checked.types.view().node(first), Ok(tc::PNode::Int(IntTy::I32)));
+        Ok(())
     }
 
     #[test]
-    fn verification_reads_do_not_capture_runtime_places() {
+    fn verification_reads_do_not_capture_runtime_places() -> Result<(), &'static str> {
         let checked = check_modes(
             "fn f() { let x = true; let c = || { ghost { x }; proof { x }; }; }",
             blaze_zir::FnMode::Exec,
-        );
+        )?;
         assert!(checked.diags.is_empty(), "{:?}", checked.diags);
         assert_eq!(checked.closures.len(), 1);
         assert_eq!(checked.captures.len(), 0);
         assert_eq!(checked.capture_places.len(), 0);
         assert_eq!(checked.capture_projs.len(), 0);
 
-        let control = check_modes("fn f() { let x = true; let c = || x; }", blaze_zir::FnMode::Exec);
+        let control = check_modes("fn f() { let x = true; let c = || x; }", blaze_zir::FnMode::Exec)?;
         assert!(control.diags.is_empty(), "{:?}", control.diags);
         assert_eq!(control.captures.len(), 1);
+        Ok(())
     }
 
     #[test]

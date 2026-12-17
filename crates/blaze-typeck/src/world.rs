@@ -9,6 +9,7 @@
 
 #![blaze::sans_io]
 
+use blaze_air::const_eval_seam::ConstUsingCaps;
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Soa, Vec, blaze_int::Cast};
 use blaze_ty::effect_ty::EffectRow;
@@ -24,6 +25,61 @@ use crate::regions::Region;
 
 #[cfg(test)]
 mod read_digest;
+
+#[cfg(test)]
+#[test]
+fn initializer_kind_is_distinct_from_enum_repr_and_const_check_exemption() {
+    let initializer = TypeAttrs(TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER);
+    assert!(initializer.is_const_initializer());
+    assert!(!initializer.do_not_const_check());
+    assert_eq!(initializer.discr(), DiscrRepr::Unread);
+    let exempt = TypeAttrs(TypeAttrs::CONST_BODY | TypeAttrs::DO_NOT_CONST_CHECK);
+    assert!(!exempt.is_const_initializer());
+    for code in 0u64..=12 {
+        assert!(!TypeAttrs(code << 8).is_const_initializer());
+    }
+
+    let mut fx = crate::fixture::Fx::new();
+    let unit = fx.unit();
+    let item = fx.konst("UNIT", unit);
+    fx.finish();
+    let mut reads = Reads::new_in(&fx, blaze_own::testing::heap().alloc());
+    assert_eq!(reads.attrs(item), Ok(initializer));
+}
+
+#[cfg(test)]
+#[test]
+fn using_caps_replay_with_the_signature() {
+    use crate::Replay;
+    use crate::replay::replay;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut fx = crate::fixture::Fx::new();
+    let unit = fx.unit();
+    let item = fx.func("parse", 0, &[], unit, std::vec::Vec::new());
+    fx.finish();
+    let mut builder = crate::fixture::Bb::new();
+    let root = builder.bool();
+    let body = builder.view(item, root);
+    let question = Question::FnSig(item);
+    let mut reads = Reads::new_in(&fx, alloc);
+    assert!(matches!(reads.fn_sig(item), Ok(Some(_))));
+    let (implicit, _) = reads.finish(alloc);
+
+    fx.set_tracks_using_caps(false);
+    assert_eq!(replay(&fx, &body, &implicit, alloc), Ok(Replay::Moved(question)));
+    fx.set_tracks_using_caps(true);
+    fx.set_using_caps(item, ConstUsingCaps::EMPTY);
+    assert_eq!(replay(&fx, &body, &implicit, alloc), Ok(Replay::Moved(question)));
+    let mut reads = Reads::new_in(&fx, alloc);
+    assert_eq!(reads.fn_using_caps(item), Ok(Some(ConstUsingCaps::EMPTY)));
+    assert!(matches!(reads.fn_sig(item), Ok(Some(_))));
+    let (explicit, _) = reads.finish(alloc);
+    assert_eq!(explicit.rows.len(), 1);
+    assert_eq!(replay(&fx, &body, &explicit, alloc), Ok(Replay::Holds));
+    fx.set_using_caps(item, ConstUsingCaps::FS);
+    assert_eq!(replay(&fx, &body, &explicit, alloc), Ok(Replay::Moved(question)));
+}
 
 #[cfg(test)]
 #[test]
@@ -803,8 +859,12 @@ impl TypeAttrs {
     /// rustc_hir_typeck upvar.rs `restrict_repr_packed_field_ref_capture`). The world sets it
     /// from the type's repr, the one fact layout reads too. Bit 128.
     pub const PACKED: u64 = 128;
-    /// Bits 8..12: an enum's discriminant type ([`DiscrRepr`]); 0 is `Unread`.
+    /// Bits 8..12: enum discriminant codes 1..=12 ([`DiscrRepr`]); 0 is `Unread`.
     const DISCR: u64 = 0xf << 8;
+    /// Const/static initializer. All 64 bits are occupied, including bit 53
+    /// (`DO_NOT_CONST_CHECK`). Initializers cannot be enum definitions, so use
+    /// reserved discriminant code 15 and compare the entire field.
+    pub const CONST_INITIALIZER: u64 = 0xf << 8;
     /// Blaze edition: transparent all-`pub` struct eligible for automatic `Copy`/`Clone`
     /// (`blaze_solve::facts::AdtFlags::AUTO_COPY_PUB`). Bit 12.
     pub const AUTO_COPY_PUB: u64 = 1 << 12;
@@ -1059,6 +1119,11 @@ impl TypeAttrs {
     /// Whether this item's body is checked in a constant context (`const`, `static`, `const fn`).
     pub const fn is_const_body(self) -> bool {
         (self.0 & Self::CONST_BODY) != 0
+    }
+
+    /// Whether this body initializes a constant or static item.
+    pub const fn is_const_initializer(self) -> bool {
+        (self.0 & Self::DISCR) == Self::CONST_INITIALIZER
     }
 
     /// Whether this item carries `#[rustc_do_not_const_check]`.
@@ -1457,6 +1522,17 @@ pub trait World {
         Ok(None)
     }
 
+    /// Whether omitted capability summaries are known to denote an empty `using` list.
+    fn tracks_using_caps(&self, _: Seal) -> bool {
+        false
+    }
+
+    /// The function's `using` capability summary for purity-based constant evaluation.
+    /// `None` means unavailable unless the world explicitly tracks capability summaries.
+    fn fn_using_caps(&self, _: Seal, _: ItemKey) -> Fetch<Option<ConstUsingCaps>> {
+        Ok(None)
+    }
+
     fn predicates(&self, seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>>;
     fn adt(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>>;
     /// The impls of `trait_` whose self type may have `shape`, blanket impls included, in an
@@ -1485,6 +1561,11 @@ pub trait World {
     /// A variant's ctor key answers `fn_sig` as rustc's ctor fn: the ADT's generics as its own,
     /// the fields as inputs, the ADT as output.
     fn lang_path(&self, seal: Seal, item: LangItem) -> Fetch<Option<Def>>;
+    /// Item identity only, independent of whether a numeric value is available.
+    /// Providers that already encode `CONST_INITIALIZER` in `attrs` can omit this.
+    fn const_(&self, _: Seal, _: ItemKey) -> Fetch<Option<()>> {
+        Ok(None)
+    }
     fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>>;
     fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>>;
     /// The facts of closure `ordinal` of `owner`'s body (`Question::Closure`): `Missing` while
@@ -1752,6 +1833,7 @@ struct FnFacts<'w> {
     sig: Option<FnSig<'w>>,
     names: Option<&'w [Option<Name>]>,
     effects: Option<EffectRow>,
+    using_caps: Option<ConstUsingCaps>,
 }
 
 impl Holed for FnFacts<'_> {
@@ -2910,18 +2992,26 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
                 sig,
                 names: world.fn_param_names(Self::seal(), item)?,
                 effects: world.fn_effect_row(Self::seal(), item)?,
+                using_caps: world.fn_using_caps(Self::seal(), item)?,
             })
         });
         let tracks_effects = world.tracks_effect_rows(Self::seal());
+        let tracks_caps = world.tracks_using_caps(Self::seal());
         self.record_with(question, got, asked_at, |hashes, facts| {
             let rooted = hashes.rooted(&facts.sig)?;
             // Only legacy producers without call metadata can reuse the rooted signature.
-            if !tracks_effects && facts.names.is_none() && facts.effects.is_none() {
+            if !tracks_effects
+                && !tracks_caps
+                && facts.names.is_none()
+                && facts.effects.is_none()
+                && facts.using_caps.is_none()
+            {
                 return Ok(Some(rooted));
             }
-            let mut hash = StableHasher::new("typeck fn signature and call metadata v1");
+            let mut hash = StableHasher::new("typeck fn signature and call metadata v3");
             hash.u64(rooted);
             hash.tag(u8::from(tracks_effects));
+            hash.tag(u8::from(tracks_caps));
             hash.tag(u8::from(facts.names.is_some()));
             if let Some(names) = facts.names {
                 names.hash_into(&mut hash);
@@ -2937,6 +3027,10 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
                     hash.u32(u32::from(base.bits()));
                     hash.u32(var.0);
                 }
+            }
+            hash.tag(u8::from(facts.using_caps.is_some()));
+            if let Some(caps) = facts.using_caps {
+                hash.u32(u32::from(caps.bits()));
             }
             Ok(Some(hash.finish()))
         })
@@ -2954,8 +3048,16 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.world.tracks_effect_rows(Self::seal())
     }
 
+    pub fn tracks_using_caps(&self) -> bool {
+        self.world.tracks_using_caps(Self::seal())
+    }
+
     pub fn fn_effect_row(&mut self, item: ItemKey) -> Result<Option<EffectRow>, Stop> {
         Ok(self.fn_facts(item)?.effects)
+    }
+
+    pub fn fn_using_caps(&mut self, item: ItemKey) -> Result<Option<ConstUsingCaps>, Stop> {
+        Ok(self.fn_facts(item)?.using_caps)
     }
 
     pub fn predicates(&mut self, item: ItemKey) -> Result<Predicates<'w>, Stop> {
@@ -3148,7 +3250,15 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
 
     pub fn attrs(&mut self, item: ItemKey) -> Result<TypeAttrs, Stop> {
         let asked_at = self.ask(Question::Attrs(item));
-                let got = self.world.attrs(Self::seal(), item);
+        // Record the resolved owner kind so replay notices a change of item kind
+        // even when the provider keeps constant declarations in a separate table.
+        let got = self.world.attrs(Self::seal(), item).and_then(|attrs| {
+            if attrs.is_const_initializer() || self.world.const_(Self::seal(), item)?.is_some() {
+                Ok(TypeAttrs(attrs.0 | TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER))
+            } else {
+                Ok(attrs)
+            }
+        });
         self.record(Question::Attrs(item), got, asked_at)
     }
 

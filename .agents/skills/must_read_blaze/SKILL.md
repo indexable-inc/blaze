@@ -39,7 +39,7 @@ Use [`bstd::safety`](../../../crates/blaze-std/src/safety.rs) for the following 
 
 - Validate layout with `Align` and numeric keys with `FiniteF32` or `FiniteF64`. Build an item-relative `RelSpan` from `FileOffset` endpoints before hashing.
 - Bound recursion with `Depth<MAX>`, reservations with `WireSlice::checked_reserve_count` and LEB128 decoding with `CheckedLeb128`. Group adjacent equal keys with `KeyRuns`.
-- Parse extraction names with `SafeRelPath` and site links with `SafeUrl`. Use `Secret<N>` for fixed-size secret bytes.
+- Today, parse extraction names with `SafeRelPath` and site links with `SafeUrl`. The canonical safe names are `RelPath`, `Url` and `EnvVar`. Reserve `Raw*` for untrusted variants. Use `Secret<N>` for fixed-size secret bytes.
 - Use `ScopeGuard` for cleanup, `eintr_retry` for retryable interruptions (never `close`) and `bstd::fs::write_atomic` for file replacement. Directory sync can fail after publication.
 
 ### Persistence, Evolving Schemas & Portable VT Snapshots
@@ -77,12 +77,17 @@ Enforce these 11 defaults in [`crates/edition/src/lib.rs`](../../../crates/editi
 
 ### One canonical way per concept
 
+- **Three verification primitives (`blaze-2026.11`+).** State contracts with `requires(...)` and `ensures(...)`. Use erased `proof fn` for lemmas and trait/quotient laws. Replace `law ...: ...;` with `proof fn assoc(...) ensures(...);` in the trait and `proof name(...) {}` with `proof fn assoc(...) {}` in the impl. Migrate `spec fn` to pure `fn` or erased `ghost fn`. Keep erased values and computations in `ghost let` and `ghost { ... }`.
 - **Syntax.** Do not use inferred `.Variant`, Elvis `?:` or interpolated `f"..."` strings. Write `Enum::Variant`, use `Option`/`Result` combinators or `match`, and format with the single macro-free `bstd::fmt::format`/`println` API. Keep `|>` and postfix `.match`.
 - **Effects.** Once `/` and pure-by-default functions are wired, remove and never introduce `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` or `! {..}`.
+- **General PL primitives.** Never add duplicate `const_*` constructors (`const_parse`, `const_new`), `::lit()` special cases or `Safe*` prefixes. Reserve `Raw*` for untrusted types. In `const`, a failure propagated by `?` is a compile error. Discharge `requires(...)` at consteval. The `.unwrap()` ban includes `const`.
+- **Compile-time evaluation.** In `blaze-2026.11`+, pure functions (`using () / {}` or `using alloc / {}`) are compile-time evaluable without `const fn`, `const trait` or `~const` coloring. Reserve `const` for values and blocks (`const P: RelPath = "...".parse()?;`).
+- **Concurrency.** In `blaze-2026.11`+, deny `async fn`, `async { ... }`, `async move` and `.await`. Use `/ {suspend}` (or `/ e`) + `.do` + `machine`/`Cx::scope`/passive `wait_any`. No `Pin`/`Future` or destructive `select!`.
 - **Containers.** Track 2 will expose today’s `bstd::cap::{Vec, Box, Soa}` as `bstd::{Vec, Box, Soa}` and as `Vec`, `Box` and `Soa` in the edition prelude. Port all callers and delete `ABox`, `CapVec` and `blaze_own::Vec<T, A>`. Track 1B then removes `LinearGuard`.
 
 ### Language cheatsheet
 
+- **Seven orthogonal primitives (`blaze-2026.11`+).** Capabilities use `using`/`with`, intrinsic effects and suspension use `/` + `.do`, and resource obligations use `linear` + automatic `DropWith`. Refine and validate with `T is PAT`, `requires`/`ensures` and `?` in `const`. Generate types with `comptime fn(...) -> type` + `reflect`. Verify with `requires`/`ensures`, `proof fn` and `ghost`. Combine errors or values with `A | B`.
 - **No Rust macros.** `BlazeEdition::denies_macros()` bans `macro_rules!`, `macro` and user procedural macros. Pack 3 ships `blaze::no_macros_in_blaze_edition`. When `ExpandCx` supplies a Blaze edition, `blaze-proc-macro` forwards it and `blaze-expand` rejects user macros before dispatch. Compiler built-ins remain available.
 - **Typed generation.** Use `#[blaze::reflect]` and `inline for` over fields or variants. `BlazeEdition::enables_comptime_type_fns()` sets policy for `comptime fn(...) -> type`. See [type synthesis](../../../docs/plan/design/comptime.md) for parser and evaluator support.
 - **Preserve results.** Pack 3 also ships `blaze::lossy_map_err`, `blaze::ignored_fallible_result` and `blaze::unused_non_unit_return`. Keep the cause, handle failures and consume returned values.

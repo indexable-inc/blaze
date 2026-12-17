@@ -341,20 +341,10 @@ fn sans_io_effect_and_syscall_sound_check() {
 
     // 1. Pure core (`EffectSet::PURE`, `SyscallSet::EMPTY`) passes `check_sans_io` and body check.
     assert_eq!(check_sans_io(EffectSet::PURE, SyscallSet::EMPTY), Ok(()));
-    assert_eq!(
-        check_sans_io_body(&fx, core_fn, EffectSet::PURE, SyscallSet::EMPTY, alloc()).expect("pure core"),
-        Ok(())
-    );
-    // Allocating, panicking, or diverging pure cores and inert `#[blaze::handle]` methods pass too.
-    let pure_compute = EffectSet::PANIC.union(EffectSet::ALLOC).union(EffectSet::DIVERGE);
-    assert_eq!(
-        check_sans_io_body(&fx, core_fn, pure_compute, SyscallSet::EMPTY, alloc()).expect("pure compute"),
-        Ok(())
-    );
-    assert_eq!(
-        check_sans_io_body(&fx, handle_fn, EffectSet::PURE, SyscallSet::EMPTY, alloc()).expect("handle method"),
-        Ok(())
-    );
+    let compute = EffectSet::PANIC.union(EffectSet::STATE).union(EffectSet::DIVERGE);
+    for (owner, effects) in [(core_fn, EffectSet::PURE), (core_fn, compute), (handle_fn, EffectSet::PURE)] {
+        assert_eq!(check_sans_io_body(&fx, owner, effects, SyscallSet::EMPTY, alloc()), Ok(Ok(())));
+    }
 
     // 2. Any kernel syscall domain (`FS`, `CLOCK`, `NET`, `VM`, `RNG`, `STAT`, `PROC`, `SYNC`)
     //    or `EffectSet::SUSPEND` / `EffectSet::BLOCK` fails `check_sans_io` with `SansIoViolation`.
@@ -371,8 +361,8 @@ fn sans_io_effect_and_syscall_sound_check() {
         let expected_err = SyscallPolicyError::SansIoViolation { effects: EffectSet::PURE, syscalls: domain };
         assert_eq!(check_sans_io(EffectSet::PURE, domain), Err(expected_err));
         assert_eq!(
-            check_sans_io_body(&fx, core_fn, EffectSet::PURE, domain, alloc()).expect("domain check"),
-            Err(SansIoBodyFinding { owner: core_fn, error: expected_err })
+            check_sans_io_body(&fx, core_fn, EffectSet::PURE, domain, alloc()),
+            Ok(Err(SansIoBodyFinding { owner: core_fn, error: expected_err }))
         );
     }
 
@@ -380,19 +370,19 @@ fn sans_io_effect_and_syscall_sound_check() {
         let expected_err = SyscallPolicyError::SansIoViolation { effects: bad_effect, syscalls: SyscallSet::EMPTY };
         assert_eq!(check_sans_io(bad_effect, SyscallSet::EMPTY), Err(expected_err));
         assert_eq!(
-            check_sans_io_body(&fx, core_fn, bad_effect, SyscallSet::EMPTY, alloc()).expect("effect check"),
-            Err(SansIoBodyFinding { owner: core_fn, error: expected_err })
+            check_sans_io_body(&fx, core_fn, bad_effect, SyscallSet::EMPTY, alloc()),
+            Ok(Err(SansIoBodyFinding { owner: core_fn, error: expected_err }))
         );
     }
 
     // Non-sans-IO driver bodies and `#[blaze::capability]` definitions are allowed to perform syscalls.
     assert_eq!(
-        check_sans_io_body(&fx, driver_fn, EffectSet::SUSPEND, SyscallSet::FS, alloc()).expect("driver"),
-        Ok(())
+        check_sans_io_body(&fx, driver_fn, EffectSet::SUSPEND, SyscallSet::FS, alloc()),
+        Ok(Ok(()))
     );
     assert_eq!(
-        check_sans_io_body(&fx, cap_fn, EffectSet::SUSPEND, SyscallSet::NET, alloc()).expect("cap def"),
-        Ok(())
+        check_sans_io_body(&fx, cap_fn, EffectSet::SUSPEND, SyscallSet::NET, alloc()),
+        Ok(Ok(()))
     );
     assert_eq!(
         check_sans_io_effects(driver_fn, TypeAttrs::default(), EffectSet::BLOCK, SyscallSet::PROC),

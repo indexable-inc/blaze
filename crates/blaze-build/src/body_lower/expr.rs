@@ -1948,6 +1948,19 @@ using alloc: Alloc<'a> {
             Expr::Block { stmts, tail, .. } => self.lower_block(expr, stmts, tail, dest),
             Expr::If { cond, then, else_ } => self.lower_if(expr, cond, then, else_, dest),
             Expr::Match { scrutinee, arms } => {
+                // Typeck marks both expressions as diverging when it omits FromResidual.
+                if let Some(site) = blaze_typeck::const_try::detect_desugared_try_match(self.body, expr) {
+                    if self.callee_of(site.residual_call)?.is_none() {
+                        for id in [site.break_body, site.residual_call] {
+                            if !matches!(self.checked.types.view().get(self.raw_ty(id)?), Some(PNode::Never)) {
+                                return Err(malformed("missing FromResidual callee without both never types"));
+                            }
+                        }
+                        return Err(malformed(
+                            "const-context `?` reached runtime lowering without compile-time const evaluation",
+                        ));
+                    }
+                }
                 #[cfg(feature = "regex")]
                 if self.try_lower_regex_match(expr, scrutinee, arms, dest)? {
                     return Ok(());
@@ -2128,8 +2141,8 @@ using alloc: Alloc<'a> {
                 self.struct_expr(expr, dest, fields, base)
             }
             Expr::ConstBlock { .. } => {
-                // The block is a compile-time computation, even when its generic arguments
-                // are symbolic. Its assertions must never enter runtime effect AIR.
+                // Layout resolves Anon through const_block_record at the concrete instance.
+                // Keep the block's assertions and discharged `?` arms out of runtime AIR.
                 let value = self.constant(ty, ConstKind::Anon(self.body.source_expr(expr).0))?;
                 self.assign(dest, Value::Use(value), span)
             }

@@ -307,7 +307,7 @@ mod tests {
         let question = Question::FnSig(item);
         let body = body(&world());
         let names = [Some(Name::of("offset")), None];
-        let row = EffectRow::poly(EffectSet::ALLOC, EffectVar(1));
+        let row = EffectRow::poly(EffectSet::STATE, EffectVar(1));
         fx.set_param_names(item, &names);
         fx.set_effect_row(item, row);
 
@@ -323,9 +323,9 @@ mod tests {
         assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));
         fx.set_param_names(item, &names);
         for changed in [
-            EffectRow::poly(EffectSet::ALLOC, EffectVar(2)),
-            EffectRow::poly(EffectSet::FS, EffectVar(1)),
-            EffectRow::concrete(EffectSet::ALLOC),
+            EffectRow::poly(EffectSet::STATE, EffectVar(2)),
+            EffectRow::poly(EffectSet::BLOCK, EffectVar(1)),
+            EffectRow::concrete(EffectSet::STATE),
         ] {
             fx.set_effect_row(item, changed);
             assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));

@@ -471,8 +471,8 @@ mod tests {
         let read = fx.func("read", 0, &[], unit, [].into());
         let send = fx.func("send", 0, &[], unit, [].into());
         fx.set_effect_row(noop, EffectRow::PURE);
-        fx.set_effect_row(read, EffectRow::concrete(EffectSet::FS));
-        fx.set_effect_row(send, EffectRow::concrete(EffectSet::NET));
+        fx.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
+        fx.set_effect_row(send, EffectRow::concrete(EffectSet::SUSPEND));
         fx.finish();
         let mut body = Bb::new();
         let arms = [body.bool(), body.bool(), body.bool()];
@@ -482,15 +482,15 @@ mod tests {
         let io = tys.mk_ty_list(&[blaze_ty::Ty::UNIT]);
         let mut ptr = |effects| Ty(tys.fn_ptr(io, blaze_ty::FnHeader::RUST.with_effects(effects)).node().bits());
         let pure = ptr(EffectSet::PURE);
-        let fs = ptr(EffectSet::FS);
-        let net = ptr(EffectSet::NET);
-        let expected = ptr(EffectSet::FS.union(EffectSet::NET));
+        let block = ptr(EffectSet::BLOCK);
+        let suspend = ptr(EffectSet::SUSPEND);
+        let expected = ptr(EffectSet::BLOCK.union(EffectSet::SUSPEND));
         let mut m = Machine::new_in(body.view(noop, root), Reads::new_in(&fx, alloc), &mut cx, Plant::None, alloc)?;
         let args = m.mk_list(&[])?;
         let f = m.mk(TyView::FnDef(noop, args))?;
         let g = m.mk(TyView::FnDef(read, args))?;
         let h = m.mk(TyView::FnDef(send, args))?;
-        for [a, b, c] in [[f, g, h], [pure, g, h], [f, fs, net], [pure, fs, net]] {
+        for [a, b, c] in [[f, g, h], [pure, g, h], [f, block, suspend], [pure, block, suspend]] {
             for order in [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
                 let hint = m.fresh()?;
                 let site = m.new_coerce_many(hint)?;
@@ -503,17 +503,19 @@ mod tests {
         Ok(())
     }
 
-    fn run_check(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> crate::Checked<'static> {
+    fn run_check(
+        fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId,
+    ) -> Result<crate::Checked<'static>, crate::error::CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
-        match crate::check_with(&b.view(owner, root), fx, &mut cx, &crate::world::Needs::new_in(alloc), crate::machine::Plant::None, alloc).expect("check") {
-            crate::Outcome::Done(c) => c,
+        match crate::check_with(&b.view(owner, root), fx, &mut cx, &crate::world::Needs::new_in(alloc), crate::machine::Plant::None, alloc)? {
+            crate::Outcome::Done(c) => Ok(c),
             crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
         }
     }
 
     #[test]
-    fn large_match_and_array_200_coercible_arms_are_deterministic() {
+    fn large_match_and_array_200_coercible_arms_are_deterministic() -> Result<(), crate::error::CheckError> {
         const ARMS: usize = 200;
         let mut fx = Fx::new();
         let u8_ = fx.ty(PNode::Uint(UintTy::U8));
@@ -570,8 +572,8 @@ mod tests {
         let s3 = b.let_(f3, None, m2);
 
         let root = b.block(&[s1, s2, s3], None);
-        let c1 = run_check(&fx, &b, main, root);
-        let c2 = run_check(&fx, &b, main, root);
+        let c1 = run_check(&fx, &b, main, root)?;
+        let c2 = run_check(&fx, &b, main, root)?;
         assert!(c1.diags.is_empty(), "expected no diags, got {:?}", c1.diags);
         assert_eq!(show(&fx, c1.types.view(), c1.local_ty[f1.ix()]), "fn(u8) -> u8");
         assert_eq!(show(&fx, c1.types.view(), c1.local_ty[f3.ix()]), "&mut [u8]");
@@ -603,5 +605,6 @@ mod tests {
         // Exact determinism across independent runs.
         assert_eq!(c1.adjusts.column::<0>(), c2.adjusts.column::<0>());
         assert_eq!(c1.adjusts.column::<1>(), c2.adjusts.column::<1>());
+        Ok(())
     }
 }

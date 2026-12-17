@@ -17,6 +17,7 @@
 //! with the site's expected type as a hint, push it (or a forced `()`) into the site, and are
 //! `!`.
 
+use blaze_air::const_eval_seam::{ConstTryDischarge, ConstTryKind};
 use blaze_own::Alloc;
 use blaze_own::blaze_int::idx;
 
@@ -28,7 +29,7 @@ use crate::ids::{ExprId, LangItem, List, Mutbl, PatId};
 use crate::machine::{BreakCtx, Expectation, Flow, Frame, Lower, Machine, MatchNarrow, Source, Then};
 use crate::selected::TypeStack;
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx};
-use crate::world::{PClause, World};
+use crate::world::{Def, ImplPolarity, PClause, Shape, World};
 
 use super::MAX_INITIAL_CAPACITY;
 
@@ -37,6 +38,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// opened, and the body and then the parameter patterns are pushed (so the patterns run
     /// first). Returns the declared output.
     pub(crate) fn start_body(&mut self) -> Result<Ty, Stop> {
+        if self.body.coroutine.is_some() {
+            self.deny_edition_async(At::Body);
+        }
         // Verify trait-impl method signature and where-clauses against the trait BEFORE assuming
         // `owner`'s own method clauses into `self.ty` (rules/impl_sig.rs, E0053 / E0276).
         self.check_trait_impl_sig()?;
@@ -125,7 +129,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let output_kind = sig.types.node(sig.output)?;
                 let is_result_err_infer = if let crate::PNode::Adt(k, args) = output_kind {
                     matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
-                        && self.is_result_adt(k)?
+                        && self.try_kind(k)? == Some(ConstTryKind::ResultErr)
                 } else if let crate::PNode::Union(args) = output_kind {
                     matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
                 } else {
@@ -315,17 +319,63 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(false)
     }
 
-    /// Whether `k` is a `Result`-shaped enum (two variants named `Ok` and `Err`).
-    fn is_result_adt(&mut self, k: crate::ids::ItemKey) -> Result<bool, Stop> {
-        let Some(adt) = self.reads.adt(k)? else { return Ok(false) };
+    /// A registered constructor identifies its parent even if its spelling changes.
+    fn try_kind(&mut self, k: crate::ids::ItemKey) -> Result<Option<ConstTryKind>, Stop> {
+        let some = self.reads.lang_path(LangItem::OptionSome)?;
+        let none = self.reads.lang_path(LangItem::OptionNone)?;
+        let option_known = some.is_some() || none.is_some();
+        if option_known && [some, none].into_iter().flatten().all(|def| {
+            matches!(def, Def::Ctor { adt, .. } if adt == k)
+        }) {
+            return Ok(Some(ConstTryKind::OptionNone));
+        }
+        let Some(adt) = self.reads.adt_header(k)? else { return Ok(None) };
         if adt.kind != crate::world::AdtKind::Enum {
+            return Ok(None);
+        }
+        let count = match adt.variants {
+            crate::world::AdtVariantNames::Names(names) => names.len(),
+            crate::world::AdtVariantNames::Variants(variants) => variants.len(),
+        };
+        let has = |name| adt.variants.contains(crate::ids::Name::of(name));
+        let kind = if count == 2 && has("Ok") && has("Err") {
+            ConstTryKind::ResultErr
+        } else if !option_known && count == 2 && has("Some") && has("None") {
+            ConstTryKind::OptionNone
+        } else {
+            return Ok(None);
+        };
+        // There is no Result constructor lang item. Require the resolved Try trait's
+        // own nominal impl, never a blanket candidate or just matching variant names.
+        let Some(branch) = self.reads.lang_path(LangItem::TryTraitBranch)? else {
+            return Ok((!option_known).then_some(kind));
+        };
+        let Def::Fn(branch) = branch else { return Ok(None) };
+        let Some(parent) = self.reads.assoc_parent(branch)? else { return Ok(None) };
+        let tr = parent.container;
+        for &imp in self.reads.impls_of(tr, Shape::Adt(k))? {
+            if let Some(header) = self.reads.impl_header(imp)? {
+                if header.trait_ == Some(tr) && header.polarity == ImplPolarity::Positive
+                    && matches!(header.types.node(header.self_ty)?, crate::PNode::Adt(key, _) if key == k)
+                {
+                    return Ok(Some(kind));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// A const function still has a normal return site, even at arity zero.
+    pub(crate) fn owner_discharges_const_try(&mut self) -> Result<bool, Stop> {
+        if !self.reads.attrs(self.body.owner)?.is_const_initializer() {
             return Ok(false);
         }
-        let ok = crate::ids::Name::of("Ok");
-        let err = crate::ids::Name::of("Err");
-        let [first, second] = adt.variants else { return Ok(false) };
-        let (v0, v1) = (first.name, second.name);
-        Ok((v0 == ok && v1 == err) || (v0 == err && v1 == ok))
+        if let Some((_, output)) = self.own_sig {
+            if let TyView::Adt(key, _) = self.view(output) {
+                return Ok(self.try_kind(key)?.is_none());
+            }
+        }
+        Ok(true)
     }
 
     /// Finalizes `inferred_err_var` for `Result<T, _>` / `T ! _` functions from all collected
@@ -560,6 +610,39 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
+    /// Only the residual local remains to check. The synthetic conversion has
+    /// no runtime callee and contributes nothing to either coercion site.
+    fn const_residual(&mut self, e: ExprId, arm: u32) -> Result<Option<ExprId>, Stop> {
+        let Some(site) = super::const_try::detect_desugared_try_match(&self.body, e) else {
+            return Ok(None);
+        };
+        // Nested closures and async blocks have their own return sites.
+        if arm != site.break_arm
+            || (self.const_block_depth == 0 && (self.ret_sites.len() != 1 || !self.owner_discharges_const_try()?))
+        {
+            return Ok(None);
+        }
+        let malformed = CheckError::Malformed(Malformed::Expr(site.residual_call));
+        let crate::body::Expr::Call { callee, .. } = self.body.expr(site.residual_call)? else {
+            return Err(malformed.into());
+        };
+        let residual = site.residual_operand(&self.body).ok_or(malformed)?;
+        let operand = self.checked_expr_ty(site.operand)?;
+        let is_option = if let TyView::Adt(k, _) = self.view(operand) {
+            self.try_kind(k)? == Some(ConstTryKind::OptionNone)
+        } else {
+            false
+        };
+        let span = self.body.expr_range(e);
+        self.record_const_try_discharge(ConstTryDischarge {
+            expr_index: e.0, is_option, span_start: span.start, span_end: span.end,
+        })?;
+        for skipped in [callee, site.residual_call, site.break_body] {
+            self.finish_const_residual(skipped)?;
+        }
+        Ok(Some(residual))
+    }
+
     /// `check_match`. `f.t` is the scrutinee's type, `f.a` the arm, `f.b` the site, `f.c` bit 0
     /// the scrutinee's divergence and bit 1 "every arm so far diverges".
     pub(crate) fn expr_match(&mut self, mut f: Frame, e: ExprId, scrutinee: ExprId, arms: List) -> Result<Flow, Stop> {
@@ -700,6 +783,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }))?;
                 self.diverges = false;
                 self.resume(f, 4)?;
+                if matches!(self.body.expr(arm.body)?, crate::body::Expr::Return { .. }) {
+                    if let Some(residual) = self.const_residual(e, f.a)? {
+                        self.push_expr(residual, Expectation::None, Then::Nothing)?;
+                        return Ok(Flow::Wait);
+                    }
+                }
                 self.push_expr(arm.body, f.expect, Then::CoerceMany(f.b))?;
                 Ok(Flow::Wait)
             }
@@ -910,4 +999,53 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         Ok(Flow::Done(self.common.never))
     }
+}
+
+#[test]
+fn const_try_distinguishes_registered_types_from_variant_lookalikes() -> Result<(), Stop> {
+    use crate::fixture::{Bb, rung_7c};
+    use crate::infer::InferCtx;
+    use crate::machine::Plant;
+    use crate::world::{CtorKind, Reads};
+
+    for (item, variant, kind) in [
+        (LangItem::OptionSome, 0, CtorKind::Tuple),
+        (LangItem::OptionNone, 1, CtorKind::Unit),
+    ] {
+        let (mut world, items) = rung_7c();
+        let fx = &mut world;
+        fx.lang_def(item, Def::Ctor { adt: items.option, variant, kind });
+        let t = fx.param(0);
+        let e = fx.param(1);
+        let (maybe, _) = fx.enum_("Maybe", 1, &[("Some", &[t]), ("None", &[])]);
+        let (status, _) = fx.enum_("Status", 2, &[("Ok", &[t]), ("Err", &[e])]);
+        let n = fx.u32();
+        let result = fx.adt(items.result, &[n, n]);
+        let option = fx.adt(items.option, &[n]);
+        let custom_result = fx.adt(status, &[n, n]);
+        let custom_option = fx.adt(maybe, &[n]);
+        let owners = [
+            ("RESULT", result, false),
+            ("OPTION", option, false),
+            ("STATUS", custom_result, true),
+            ("MAYBE", custom_option, true),
+        ].map(|(name, output, discharge)| {
+            let owner = fx.func(name, 0, &[], output, Default::default());
+            fx.set_const_initializer(owner);
+            (name, owner, discharge)
+        });
+        fx.finish();
+        for (name, owner, discharge) in owners {
+            let mut b = Bb::new();
+            let empty = b.block(&[], None);
+            let root = b.loop_(empty);
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut ctx = InferCtx::new_in(alloc);
+            let reads = Reads::new_in(&*fx, alloc);
+            let mut machine = crate::machine_boxed(b.view(owner, root), reads, &mut ctx, Plant::None, alloc)?;
+            crate::walk(&mut *machine, None)?;
+            assert_eq!(machine.owner_discharges_const_try()?, discharge, "{item:?} {name}");
+        }
+    }
+    Ok(())
 }

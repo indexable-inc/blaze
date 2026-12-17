@@ -137,7 +137,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             | C::IfThen { .. } | C::IfElse { .. } | C::Logic(_) | C::LogicEnd { .. } | C::Block { .. }
             | C::BlockEnd(_) | C::StmtEnd { .. } | C::Let { .. } | C::LetElse { .. } | C::LoopBody(_)
             | C::LoopEnd(_) | C::Break(_) | C::Return(_) | C::Match(_) | C::Arm { .. } | C::Guard { .. }
-            | C::ArmBody { .. } => return Err(malformed("a task that is not a condition link's")),
+            | C::ArmBody { .. } | C::ConstTryFail { .. } => return Err(malformed("a task that is not a condition link's")),
         }
         Ok(())
     }

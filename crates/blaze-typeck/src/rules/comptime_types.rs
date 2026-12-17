@@ -28,7 +28,7 @@ use blaze_comptime::{
     synthesize_omit, synthesize_partial, synthesize_pick, synthesize_required,
     synthesize_soa_columns,
 };
-use blaze_own::cap::{BTreeMap, Box as CapBox, BrandedVecIdx, Vec as CapVec};
+use blaze_own::cap::{BTreeMap, BTreeSet, Box as CapBox, BrandedVecIdx, Vec as CapVec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, TextHead};
 use blaze_zir::{
     ItemIdx, ItemKind, ZirSlab, ZirView, expand_impl_for_to_slab, extract_comptime_for_blocks,
@@ -579,6 +579,76 @@ impl DropWith<Alloc<'_>> for ResolvedImplFor {
     }
 }
 
+/// Store only stable name hashes and item indices across alias walks.
+struct SiblingIndex {
+    key: Option<ContentId>,
+    map: BTreeMap<(u32, Name), ItemIdx>,
+}
+
+impl SiblingIndex {
+    fn empty() -> Self {
+        Self { key: None, map: BTreeMap::new() }
+    }
+
+    fn key(view: ZirView<'_>) -> ContentId {
+        let mut hash = Hasher::new("blaze.typeck.alias_siblings.v1");
+        if let (Some(file), Some(surface)) = (view.file_items(), view.outline().surface()) {
+            hash.part(b"file").id(&file.file()).id(&surface).part(&view.item_kind.len().to_le_bytes());
+        } else {
+            // Rendered expansions can lack a file record. Hash just the directory inputs.
+            hash.part(b"directory").part(view.item_kind);
+            for (i, &kind) in view.item_kind.iter().enumerate() {
+                if ItemKind::from_byte(kind) == Some(ItemKind::Type) {
+                    if let Some(parent) = view.item_parent.get(i) {
+                        hash.part(&parent.to_le_bytes());
+                    } else {
+                        hash.part(&[]);
+                    }
+                    hash.part(view.item_name_text(i).as_bytes());
+                }
+            }
+        }
+        hash.finish()
+    }
+
+    fn new(view: ZirView<'_>, key: ContentId) -> Result<Self, ComptimeTypeError> using alloc: Alloc<'_> {
+        let mut map = LinearGuard::new(BTreeMap::new(), |map| map.drop_with(alloc));
+        for (i, &kind) in view.item_kind.iter().enumerate() {
+            if ItemKind::from_byte(kind) == Some(ItemKind::Type) {
+                let parent = *view.item_parent.get(i).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
+                let key = (parent, Name::of(view.item_name_text(i)));
+                // Preserve the first declaration in each parent namespace.
+                if !map.contains_key(&key) {
+                    let index = u32::try_from(i).map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?;
+                    let _ = map.try_insert(key, ItemIdx(index)).map_err(|e| e.why)?;
+                }
+            }
+        }
+        Ok(Self { key: Some(key), map: LinearGuard::dismiss(map) })
+    }
+
+    fn lookup(&self, view: ZirView<'_>, parent: u32, target: &str) -> Option<ItemIdx> {
+        let &item = self.map.get(&(parent, Name::of(target)))?;
+        if view.item_name_text(crate::u32_to_usize(item.0)) == target {
+            return Some(item);
+        }
+        // A name hash collision must still select the first exact sibling.
+        let index = view.item_kind.iter().enumerate().position(|(i, &kind)| {
+            ItemKind::from_byte(kind) == Some(ItemKind::Type)
+                && view.item_parent.get(i) == Some(&parent)
+                && view.item_name_text(i) == target
+        })?;
+        let Ok(index) = u32::try_from(index) else { return None };
+        Some(ItemIdx(index))
+    }
+}
+
+impl DropWith<Alloc<'_>> for SiblingIndex {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.map.drop_with(alloc);
+    }
+}
+
 /// Type-checker resolver bridging [`ComptimeTypeArena`], registered `comptime fn(T: Type) -> Type`
 /// transforms, blanket `impl<T: Reflect> Trait for T { type Assoc = Fn(T); }` templates, and
 /// direct [`ZirSlab`] registration.
@@ -591,6 +661,7 @@ pub struct ComptimeTypeResolver {
     blanket_assocs: CapVec<BlanketAssocType>,
     alias_names: CapVec<u8>,
     resolved_aliases: CapVec<(TextSpan, ComptimeType)>,
+    siblings: SiblingIndex,
 }
 
 impl ComptimeTypeResolver {
@@ -607,6 +678,7 @@ impl ComptimeTypeResolver {
                 blanket_assocs: CapVec::new(),
                 alias_names: CapVec::new(),
                 resolved_aliases: CapVec::new(),
+                siblings: SiblingIndex::empty(),
             },
             move |r: Self| r.drop_with(alloc),
         );
@@ -1631,20 +1703,30 @@ impl ComptimeTypeResolver {
     // consulting completed aliases, even when a previous revision populated them.
     // ZIR siblings share a namespace here. Never follow an ident into another impl.
     fn guard_alias_chain(
-        &self,
+        &mut self,
         view: ZirView<'_>,
         mut item: ItemIdx,
     ) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
-        let parent = view.item_parent.get(crate::u32_to_usize(item.0));
-        let mut active = blaze_own::FixedVec::<ItemIdx, { blaze_comptime::MAX_CYCLE_DEPTH }>::new();
+        let Some(&parent) = view.item_parent.get(crate::u32_to_usize(item.0)) else {
+            return Err(ComptimeTypeError::NotAComptimeTypeAlias { item });
+        };
+        let key = SiblingIndex::key(view);
+        if self.siblings.key != Some(key) {
+            let index = SiblingIndex::new(view, key)?;
+            blaze_own::replace_linear(&mut self.siblings, index).drop_with(alloc);
+        }
+        let mut active = LinearGuard::new(BTreeSet::<ItemIdx>::new(), |set| set.drop_with(alloc));
         BrandedAlloc::scope(alloc, |cx| {
             while let Some((name, rhs)) = extract_type_alias_rhs(view, item) {
-                if active.as_slice().contains(&item) {
+                if active.get(&item).is_some() {
                     return Err(ComptimeTypeError::AliasCycle { name: TextHead::of(name) });
                 }
-                active.push(item).map_err(|full| TypeSynthesisError::DepthLimitExceeded {
-                    max_depth: full.cap,
-                })?;
+                if active.len() == blaze_comptime::MAX_CYCLE_DEPTH {
+                    return Err(TypeSynthesisError::DepthLimitExceeded {
+                        max_depth: blaze_comptime::MAX_CYCLE_DEPTH,
+                    }.into());
+                }
+                let _ = active.try_insert(item).map_err(|e| e.why)?;
                 let mut clean = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
                 strip_rust_comments(cx, rhs, &mut clean)?;
                 let expr = core::str::from_utf8(clean.as_slice()).map_err(|e| ComptimeTypeError::InvalidUtf8 {
@@ -1657,12 +1739,8 @@ impl ComptimeTypeResolver {
                 if self.arena.source_struct_by_name(target).is_some() {
                     break;
                 }
-                let Some((index, _)) = view.item_kind.iter().enumerate().find(|&(i, &kind)| {
-                    ItemKind::from_byte(kind) == Some(ItemKind::Type)
-                        && view.item_parent.get(i) == parent
-                        && view.item_name_text(i) == target
-                }) else { break };
-                item = ItemIdx(u32::try_from(index).or(Err(ComptimeTypeError::ZirRegistrationFailed))?);
+                let Some(next) = self.siblings.lookup(view, parent, target) else { break };
+                item = next;
             }
             Ok(())
         })
@@ -1901,6 +1979,7 @@ impl DropWith<Alloc<'_>> for ComptimeTypeResolver {
         self.blanket_assocs.drop_with(alloc);
         self.alias_names.drop_with(alloc);
         self.resolved_aliases.drop_with(alloc);
+        self.siblings.drop_with(alloc);
     }
 }
 
@@ -2490,7 +2569,18 @@ mod tests {
     use blaze_zir::lower_file;
     use edition::{BlazeEdition, Edition};
 
-    use super::*;
+    use super::{
+        AirComptimeEvaluatorHook, Alloc, ComptimeAlias, ComptimeEvalFailure, ComptimeEvalLimits,
+        ComptimeStructTransform, ComptimeType, ComptimeTypeArena, ComptimeTypeArg, ComptimeTypeDef,
+        ComptimeTypeError, ComptimeTypeEvalResult, ComptimeTypeEvaluatorHook, ComptimeTypeKey,
+        ComptimeTypeResolver, ComptimeTypeTable, ConstEvalHost, ContentId, DropWith, EnumRepr,
+        Extensions, Hasher, ItemIdx, ItemKey, ItemKind, LinearGuard, Name, ResolvedComptimeStruct,
+        ResolvedComptimeType, ResolvedImplFor, ResolvedNominalComptimeType, SynthEnumDef,
+        SynthField, SynthRepr, SynthStructDef, SynthTypeError, SynthVariant, SynthVariantFields,
+        SynthVisibility, TextHead, TypeKey, TypeSynthesisError, comptime_args_digest,
+        comptime_call_key, comptime_types_enabled, comptime_types_enabled_for, consteval_host,
+        synthesize_partial,
+    };
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
@@ -2775,6 +2865,10 @@ mod tests {
         let ext = Extensions::ALL_BLAZE;
         let edition = Edition::Edition2024;
         with alloc = alloc {
+            let file = LinearGuard::new(
+                lower_file(b"type A = Partial(A);", edition, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
             let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc));
             let flag = resolver.arena.prim(PrimType::Bool)?;
@@ -2783,10 +2877,6 @@ mod tests {
                 &[FieldDesc::pub_field("flag", flag)],
             )?;
             resolver.register_alias("A", source)?;
-            let file = LinearGuard::new(
-                lower_file(b"type A = Partial(A);", edition, ext).map_err(lowering_error)?,
-                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
-            );
             let cycle = ComptimeTypeError::AliasCycle { name: TextHead::of("A") };
             assert_eq!(resolver.resolve_type_alias(file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err(), cycle);
             assert_eq!(resolver.eval_type_expr("A", "Required<Partial<A>>", edition, ext).map(|r| r.drop_with(alloc)).unwrap_err(), cycle);
@@ -2804,10 +2894,9 @@ mod tests {
     fn mutual_alias_cycles_fail_before_any_synthesis() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
-                move |r: ComptimeTypeResolver| r.drop_with(alloc));
             for src in [
                 b"type A = B; type B = A;".as_slice(),
+                b"type A = C; type B = A; type C = B;",
                 b"type A = Partial<B>; type B = Required</* target */ A>;",
                 b"type A = bstd :: ownership :: Borrowed<'static, B>; type B = Partial<A>;",
             ] {
@@ -2815,12 +2904,45 @@ mod tests {
                     lower_file(src, Edition::Edition2024, Extensions::ALL_BLAZE).map_err(lowering_error)?,
                     move |r: blaze_zir::ZirFile| r.drop_with(alloc),
                 );
+                let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
+                    move |r: ComptimeTypeResolver| r.drop_with(alloc));
                 for (item, name) in [(ItemIdx(0), "A"), (ItemIdx(1), "B")] {
                     let error = resolver.resolve_type_expr_alias(file.view(), item).map(|r| r.drop_with(alloc)).unwrap_err();
                     assert_eq!(error, ComptimeTypeError::AliasCycle { name: TextHead::of(name) });
                     assert!(resolver.lookup_target_ty(name).is_none());
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolver_outlives_each_alias_view() -> Result<(), ComptimeTypeError> {
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc));
+            {
+                let first = LinearGuard::new(
+                    lower_file(b"type A = B; type B = A;", Edition::Edition2024, Extensions::ALL_BLAZE)
+                        .map_err(lowering_error)?,
+                    move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+                );
+                assert_eq!(
+                    resolver.resolve_type_alias(first.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)),
+                    Err(ComptimeTypeError::AliasCycle { name: TextHead::of("A") }),
+                );
+            }
+            // Same indices, but B is no longer a sibling. A stale lookup would report a cycle.
+            let second = LinearGuard::new(
+                lower_file(b"type A = B; type C = A;", Edition::Edition2024, Extensions::ALL_BLAZE)
+                    .map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
+            assert_eq!(
+                resolver.resolve_type_expr_alias(second.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)),
+                Err(ComptimeTypeError::NotAComptimeTypeAlias { item: ItemIdx(0) }),
+            );
         }
         Ok(())
     }
@@ -3169,6 +3291,10 @@ mod tests {
         "#;
 
         with alloc = alloc {
+            let plain_file = LinearGuard::new(
+                lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
             let file = LinearGuard::new(
                 lower_file(src, Edition::Edition2024, ext).map_err(lowering_error)?,
                 move |r: blaze_zir::ZirFile| r.drop_with(alloc),
@@ -3297,10 +3423,6 @@ mod tests {
             assert!(matches!(bogus_err, ComptimeTypeError::UnknownComptimeFn { .. }));
 
             // 6. Plain Rust `edition = "2024"` (`Extensions::NONE`) is strictly rejected/unaffected.
-            let plain_file = LinearGuard::new(
-                lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE).map_err(lowering_error)?,
-                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
-            );
             let plain_err = resolver.resolve_type_alias(plain_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
         }
@@ -3465,6 +3587,11 @@ mod tests {
         "#;
 
         with alloc = alloc {
+            let fresh_src = b"type LeakedCheckKeys = KeyOf<User>;";
+            let fresh_file = LinearGuard::new(
+                lower_file(fresh_src, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
             let file = LinearGuard::new(
                 lower_file(src, Edition::Edition2024, ext).map_err(lowering_error)?,
                 move |r: blaze_zir::ZirFile| r.drop_with(alloc),
@@ -3639,11 +3766,6 @@ mod tests {
 
             // `resolve_type_alias` on `type UserKeys = KeyOf<User>;` returns ExpectedStructResult
             // and must NOT register `"UserKeys"` as an alias on error.
-            let fresh_src = b"type LeakedCheckKeys = KeyOf<User>;";
-            let fresh_file = LinearGuard::new(
-                lower_file(fresh_src, Edition::Edition2024, ext).map_err(lowering_error)?,
-                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
-            );
             let non_struct_err =
                 resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(non_struct_err, ComptimeTypeError::ExpectedStructResult { .. }));

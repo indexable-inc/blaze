@@ -548,11 +548,15 @@ impl<'a, 's> NarrowMap<'a, 's> {
         })
     }
 
+    fn append_cloned(&mut self, entry: &NarrowEntry<'_, 's>) -> Result<(), AllocFailure> {
+        self.append(entry.place, entry.fact.clone_in(self.alloc)?)
+    }
+
     fn clone_in<'b>(&self, alloc: Alloc<'b>) -> Result<NarrowMap<'b, 's>, AllocFailure> {
         let mut copy = NarrowMap::new_in(alloc);
         with alloc = alloc { copy.entries.try_reserve(self.entries.len()) }?;
         for entry in self.entries.iter() {
-            copy.append(entry.place, entry.fact.clone_in(alloc)?)?;
+            copy.append_cloned(entry)?;
         }
         Ok(copy)
     }
@@ -591,18 +595,26 @@ impl<'a, 's> NarrowMap<'a, 's> {
         }
         let mut merged = NarrowMap::new_in(self.alloc);
         let mut old = self.entries.iter().peekable();
-        for d in delta.entries.iter() {
-            while let Some(o) = old.next_if(|o| o.place < d.place) {
-                merged.append(o.place, o.fact.clone_in(self.alloc)?)?;
+        let mut updates = delta.entries.iter().peekable();
+        while let (Some(&o), Some(&d)) = (old.peek(), updates.peek()) {
+            match o.place.cmp(&d.place) {
+                core::cmp::Ordering::Less => {
+                    merged.append_cloned(o)?;
+                    let _ = old.next();
+                }
+                core::cmp::Ordering::Greater => {
+                    merged.append_cloned(d)?;
+                    let _ = updates.next();
+                }
+                core::cmp::Ordering::Equal => {
+                    merged.append(d.place, meet_facts(&o.fact, &d.fact, self.alloc)?)?;
+                    let _ = old.next();
+                    let _ = updates.next();
+                }
             }
-            let fact = match old.next_if(|o| o.place == d.place) {
-                Some(o) => meet_facts(&o.fact, &d.fact, self.alloc)?,
-                None => d.fact.clone_in(self.alloc)?,
-            };
-            merged.append(d.place, fact)?;
         }
-        for o in old {
-            merged.append(o.place, o.fact.clone_in(self.alloc)?)?;
+        for entry in old.chain(updates) {
+            merged.append_cloned(entry)?;
         }
         *self = merged;
         Ok(())
@@ -2493,7 +2505,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BinOp, CheckError, CondArena, CondNode, DropWith, Expr, InteriorMutKind, LinearGuard,
+        LiteralAtom, LiteralUnionSet, MAX_PLACE_PEEL_DEPTH, Machine, Name, NarrowEnv, NarrowFact,
+        NarrowMap, NarrowRefusal, Pat, PatId, PlaceDomain, PlaceEligibility, PlaceKey, Stop, Ty,
+        TyView, UnOp, classify_interior_mut_name, table_alloc,
+    };
 
     const USER: Ty = Ty(10);
     const NOT_FOUND: Ty = Ty(11);
@@ -2503,14 +2520,14 @@ mod tests {
     const ERR_TY: Ty = Ty(31);
 
     #[test]
-    fn union_narrowing_releases_partial_frames_on_allocation_failure() {
+    fn union_narrowing_releases_partial_frames_on_allocation_failure() -> Result<(), CheckError> {
         use blaze_own::testing::{TestHeap, every_failure};
         let alloc = blaze_own::testing::heap().alloc();
         let x = PlaceKey::Local(PatId(1));
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
         let cond = with alloc = alloc {
             arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT })
-        }.expect("condition");
+        }?;
         let events = every_failure(&TestHeap, |failing| {
             let erased = blaze_own::Erased::new(failing);
             let alloc = erased.handle();
@@ -2525,66 +2542,69 @@ mod tests {
             env.exit_block(true)
         });
         assert!(matches!(events, Ok(n) if n >= 3), "{events:?}");
+        Ok(())
     }
 
     #[test]
-    fn guard_clause_narrowing_steps_union_down_to_single_member() {
+    fn guard_clause_narrowing_steps_union_down_to_single_member() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let x = PlaceKey::Local(PatId(1));
         env.register_place(
             x,
             PlaceEligibility::ImmutableLocal,
-            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.expect("union"),
-        ).expect("register place");
+            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.map_err(table_alloc)?,
+        ).map_err(table_alloc)?;
 
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let c_timeout = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT }) }.expect("condition");
-        let c_not_found = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: NOT_FOUND }) }.expect("condition");
+        let c_timeout = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT }) }?;
+        let c_not_found = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: NOT_FOUND }) }?;
 
         // `if x is Timeout { return retry(); }`
-        env.enter_if_then(&arena, c_timeout).expect("narrowing");
+        env.enter_if_then(&arena, c_timeout).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(TIMEOUT)));
-        env.finish_if_no_else(true).expect("narrowing"); // then diverges -> complement persists!
+        env.finish_if_no_else(true).map_err(table_alloc)?; // then diverges -> complement persists!
 
         assert!(matches!(env.lookup(x), Some(NarrowFact::UnionResidual(m)) if m.as_slice() == [USER, NOT_FOUND]));
 
         // `if x is NotFound { return default_user(); }`
-        env.enter_if_then(&arena, c_not_found).expect("narrowing");
+        env.enter_if_then(&arena, c_not_found).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(NOT_FOUND)));
-        env.finish_if_no_else(true).expect("narrowing"); // then diverges -> collapses to Exact(USER)!
+        env.finish_if_no_else(true).map_err(table_alloc)?; // then diverges -> collapses to Exact(USER)!
 
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
         assert_eq!(env.active_narrowed_ty(x, TIMEOUT), USER);
+        Ok(())
     }
 
     #[test]
-    fn disjunctive_guard_clause_narrows_two_variants_in_one_step() {
+    fn disjunctive_guard_clause_narrows_two_variants_in_one_step() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let x = PlaceKey::Local(PatId(2));
         env.register_place(
             x,
             PlaceEligibility::ImmutableLocal,
-            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.expect("union"),
-        ).expect("register place");
+            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.map_err(table_alloc)?,
+        ).map_err(table_alloc)?;
 
         // `if x is Timeout || x is NotFound { return; }`
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let c_t = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT }) }.expect("condition");
-        let c_nf = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: NOT_FOUND }) }.expect("condition");
-        let c_or = with alloc = alloc { arena.value_mut().push(CondNode::Or(c_t, c_nf)) }.expect("condition");
+        let c_t = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT }) }?;
+        let c_nf = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: NOT_FOUND }) }?;
+        let c_or = with alloc = alloc { arena.value_mut().push(CondNode::Or(c_t, c_nf)) }?;
 
-        env.enter_if_then(&arena, c_or).expect("narrowing");
+        env.enter_if_then(&arena, c_or).map_err(table_alloc)?;
         assert!(matches!(env.lookup(x), Some(NarrowFact::UnionResidual(m)) if m.as_slice() == [NOT_FOUND, TIMEOUT]));
-        env.finish_if_no_else(true).expect("narrowing");
+        env.finish_if_no_else(true).map_err(table_alloc)?;
 
         // After the guard clause, x is statically `User`!
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
+        Ok(())
     }
 
     #[test]
-    fn option_and_result_narrowing_with_logical_negation_and_conjunction() {
+    fn option_and_result_narrowing_with_logical_negation_and_conjunction() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let opt = PlaceKey::Local(PatId(3));
@@ -2593,19 +2613,19 @@ mod tests {
             opt,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        ).expect("register place");
+        ).map_err(table_alloc)?;
         env.register_place(
             res,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Result { result_ty: RES_USER_ERR, ok_ty: USER, err_ty: ERR_TY },
-        ).expect("register place");
+        ).map_err(table_alloc)?;
 
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
         // `if opt is None { return; }` -> opt is statically `User` after!
-        let c_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: opt }) }.expect("condition");
-        env.enter_if_then(&arena, c_none).expect("narrowing");
+        let c_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: opt }) }?;
+        env.enter_if_then(&arena, c_none).map_err(table_alloc)?;
         assert_eq!(env.lookup(opt), Some(&NarrowFact::OptionNone { option_ty: OPT_USER }));
-        env.finish_if_no_else(true).expect("narrowing");
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(
             env.lookup(opt),
             Some(&NarrowFact::OptionSome { option_ty: OPT_USER, inner_ty: USER })
@@ -2613,9 +2633,9 @@ mod tests {
         assert_eq!(env.active_narrowed_ty(opt, OPT_USER), USER);
 
         // `if !(res is Err) { /* Ok(User) */ } else { /* Err(ERR_TY) */ }`
-        let c_err = with alloc = alloc { arena.value_mut().push(CondNode::IsErr { place: res }) }.expect("condition");
-        let c_not_err = with alloc = alloc { arena.value_mut().push(CondNode::Not(c_err)) }.expect("condition");
-        env.enter_if_then(&arena, c_not_err).expect("narrowing");
+        let c_err = with alloc = alloc { arena.value_mut().push(CondNode::IsErr { place: res }) }?;
+        let c_not_err = with alloc = alloc { arena.value_mut().push(CondNode::Not(c_err)) }?;
+        env.enter_if_then(&arena, c_not_err).map_err(table_alloc)?;
         assert_eq!(
             env.lookup(res),
             Some(&NarrowFact::ResultOk { result_ty: RES_USER_ERR, ok_ty: USER, err_ty: ERR_TY })
@@ -2629,7 +2649,7 @@ mod tests {
         );
         assert_eq!(env.active_narrowed_ty(res, RES_USER_ERR), ERR_TY);
 
-        env.finish_if_with_else(false).expect("narrowing");
+        env.finish_if_with_else(false).map_err(table_alloc)?;
         // After join of Ok and Err, `res` returns to un-narrowed `Result<User, Err>`!
         assert_eq!(env.lookup(res), None);
 
@@ -2640,20 +2660,21 @@ mod tests {
             opt2,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        ).expect("register place");
-        let c_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: opt2 }) }.expect("condition");
-        let c_unk = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }.expect("condition");
-        let c_and = with alloc = alloc { arena.value_mut().push(CondNode::And(c_some, c_unk)) }.expect("condition");
-        env.enter_if_then(&arena, c_and).expect("narrowing");
+        ).map_err(table_alloc)?;
+        let c_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: opt2 }) }?;
+        let c_unk = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }?;
+        let c_and = with alloc = alloc { arena.value_mut().push(CondNode::And(c_some, c_unk)) }?;
+        env.enter_if_then(&arena, c_and).map_err(table_alloc)?;
         assert_eq!(env.active_narrowed_ty(opt2, OPT_USER), USER);
         env.switch_to_else(false);
         assert_eq!(env.lookup(opt2), None);
-        env.finish_if_with_else(false).expect("narrowing");
+        env.finish_if_with_else(false).map_err(table_alloc)?;
         assert_eq!(env.lookup(opt2), None);
+        Ok(())
     }
 
     #[test]
-    fn soundness_kill_set_invalidation_on_assign_mut_borrow_move_and_interior_mut() {
+    fn soundness_kill_set_invalidation_on_assign_mut_borrow_move_and_interior_mut() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let local_x = PatId(10);
@@ -2663,41 +2684,41 @@ mod tests {
             x,
             PlaceEligibility::UnmutatedOwnedLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        ).expect("register place");
+        ).map_err(table_alloc)?;
         env.register_place(
             x_field,
             PlaceEligibility::UnmutatedOwnedLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        ).expect("register place");
+        ).map_err(table_alloc)?;
 
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let c_none_x = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: x }) }.expect("condition");
-        let c_none_f = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: x_field }) }.expect("condition");
+        let c_none_x = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: x }) }?;
+        let c_none_f = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: x_field }) }?;
 
         // Narrow both `x` and `x.data` via guard clauses.
-        env.enter_if_then(&arena, c_none_x).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
-        env.enter_if_then(&arena, c_none_f).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
+        env.enter_if_then(&arena, c_none_x).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
+        env.enter_if_then(&arena, c_none_f).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(env.active_narrowed_ty(x, OPT_USER), USER);
         assert_eq!(env.active_narrowed_ty(x_field, OPT_USER), USER);
 
         // Reassignment `x = other` MUST clear BOTH `x` and `x.data`!
-        env.invalidate_on_assign(local_x).expect("narrowing");
+        env.invalidate_on_assign(local_x).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
         assert_eq!(env.lookup(x_field), None);
 
         // Re-narrow, then `&mut x` MUST clear narrowing!
-        env.enter_if_then(&arena, c_none_x).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
+        env.enter_if_then(&arena, c_none_x).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(env.active_narrowed_ty(x, OPT_USER), USER);
-        env.invalidate_on_mut_borrow(local_x).expect("narrowing");
+        env.invalidate_on_mut_borrow(local_x).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
 
         // Re-narrow, then move of `x` MUST clear narrowing!
-        env.enter_if_then(&arena, c_none_x).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
-        env.invalidate_on_move(local_x).expect("narrowing");
+        env.enter_if_then(&arena, c_none_x).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
+        env.invalidate_on_move(local_x).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
 
         // Interior mutability (`Cell` field) MUST be refused and NEVER narrowed!
@@ -2711,66 +2732,68 @@ mod tests {
             cell_place,
             PlaceEligibility::InteriorMutable(InteriorMutKind::Cell),
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        ).expect("register place");
-        let c_cell_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: cell_place }) }.expect("condition");
-        env.enter_if_then(&arena, c_cell_some).expect("narrowing");
+        ).map_err(table_alloc)?;
+        let c_cell_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: cell_place }) }?;
+        env.enter_if_then(&arena, c_cell_some).map_err(table_alloc)?;
         assert_eq!(env.lookup(cell_place), None);
-        env.finish_if_no_else(false).expect("narrowing");
+        env.finish_if_no_else(false).map_err(table_alloc)?;
         assert!(
             env.refusals()
                 .contains(&(cell_place, NarrowRefusal::InteriorMutability(InteriorMutKind::Cell)))
         );
+        Ok(())
     }
 
     #[test]
-    fn cfg_join_point_lattice_intersection_never_leaks_one_branch() {
+    fn cfg_join_point_lattice_intersection_never_leaks_one_branch() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let x = PlaceKey::Local(PatId(20));
         env.register_place(
             x,
             PlaceEligibility::UnmutatedOwnedLocal,
-            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.expect("union"),
-        ).expect("register place");
+            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.map_err(table_alloc)?,
+        ).map_err(table_alloc)?;
 
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let c_unk = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }.expect("condition");
-        let c_user = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: USER }) }.expect("condition");
+        let c_unk = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }?;
+        let c_user = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: USER }) }?;
 
         // Outer `if flag { if x is User { ... } } else { /* no narrowing */ }`
-        env.enter_if_then(&arena, c_unk).expect("narrowing");
+        env.enter_if_then(&arena, c_unk).map_err(table_alloc)?;
         assert_eq!(env.try_narrow_place(x, NarrowFact::Exact(USER)), Ok(()));
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
         env.switch_to_else(false);
         assert_eq!(env.lookup(x), None);
-        env.finish_if_with_else(false).expect("narrowing");
+        env.finish_if_with_else(false).map_err(table_alloc)?;
         // Narrowing only in `then` MUST NOT leak past the join!
         assert_eq!(env.lookup(x), None);
 
         // Narrowing to `User` in BOTH branches DOES survive the join!
-        env.enter_if_then(&arena, c_unk).expect("narrowing");
+        env.enter_if_then(&arena, c_unk).map_err(table_alloc)?;
         assert_eq!(env.try_narrow_place(x, NarrowFact::Exact(USER)), Ok(()));
         env.switch_to_else(false);
         assert_eq!(env.try_narrow_place(x, NarrowFact::Exact(USER)), Ok(()));
-        env.finish_if_with_else(false).expect("narrowing");
+        env.finish_if_with_else(false).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
 
         // Reassigning `x` inside only one branch of a subsequent `if flag { x = ...; }`
         // MUST invalidate the pre-`if` narrowing at the join!
-        env.enter_if_then(&arena, c_unk).expect("narrowing");
-        env.invalidate_on_assign(PatId(20)).expect("narrowing");
-        env.finish_if_no_else(false).expect("narrowing");
+        env.enter_if_then(&arena, c_unk).map_err(table_alloc)?;
+        env.invalidate_on_assign(PatId(20)).map_err(table_alloc)?;
+        env.finish_if_no_else(false).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
 
         // Narrowing via `if x is User { ... } else { return; }` (else diverges -> positive persists!)
-        env.enter_if_then(&arena, c_user).expect("narrowing");
+        env.enter_if_then(&arena, c_user).map_err(table_alloc)?;
         env.switch_to_else(false);
-        env.finish_if_with_else(true).expect("narrowing");
+        env.finish_if_with_else(true).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
+        Ok(())
     }
 
     #[test]
-    fn literal_singleton_union_smartcast_narrowing_with_guard_clauses() {
+    fn literal_singleton_union_smartcast_narrowing_with_guard_clauses() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let method = PlaceKey::Local(PatId(30));
@@ -2781,25 +2804,25 @@ mod tests {
             method,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::LiteralUnion(all_methods),
-        ).expect("register place");
+        ).map_err(table_alloc)?;
 
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
         let c_get = with alloc = alloc { arena.value_mut().push(CondNode::EqLiteral {
             place: method,
             atom: LiteralAtom::Str("GET"),
-        }) }.expect("condition");
+        }) }?;
         let c_post = with alloc = alloc { arena.value_mut().push(CondNode::EqLiteral {
             place: method,
             atom: LiteralAtom::Str("POST"),
-        }) }.expect("condition");
+        }) }?;
 
         // `if method == "GET" { return; }`
-        env.enter_if_then(&arena, c_get).expect("narrowing");
+        env.enter_if_then(&arena, c_get).map_err(table_alloc)?;
         assert_eq!(
             env.lookup(method).and_then(NarrowFact::literal_union).and_then(LiteralUnionSet::sole_atom),
             Some(LiteralAtom::Str("GET"))
         );
-        env.finish_if_no_else(true).expect("narrowing");
+        env.finish_if_no_else(true).map_err(table_alloc)?;
 
         // After guard: method is `"POST" | "DELETE"`!
         let Ok(post_or_delete) = LiteralUnionSet::from_strs(&["POST", "DELETE"], alloc) else {
@@ -2811,50 +2834,52 @@ mod tests {
         );
 
         // `if method == "POST" { return; }` -> collapses to singleton `"DELETE"`!
-        env.enter_if_then(&arena, c_post).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
+        env.enter_if_then(&arena, c_post).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(
             env.lookup(method).and_then(NarrowFact::literal_union).and_then(LiteralUnionSet::sole_atom),
             Some(LiteralAtom::Str("DELETE"))
         );
 
         // Incompatible `IsType` predicate on a `LiteralUnion` place MUST be refused!
-        let c_bad = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: method, target_ty: USER }) }.expect("condition");
-        env.enter_if_then(&arena, c_bad).expect("narrowing");
-        env.finish_if_no_else(false).expect("narrowing");
+        let c_bad = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: method, target_ty: USER }) }?;
+        env.enter_if_then(&arena, c_bad).map_err(table_alloc)?;
+        env.finish_if_no_else(false).map_err(table_alloc)?;
         assert!(env.refusals().contains(&(method, NarrowRefusal::IncompatibleNarrowing)));
+        Ok(())
     }
 
     #[test]
-    fn replacement_metadata_invalidates_both_if_paths() {
+    fn replacement_metadata_invalidates_both_if_paths() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let x = PlaceKey::Local(PatId(1));
         env.register_place(x, PlaceEligibility::ImmutableLocal,
-            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).expect("register place");
+            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).map_err(table_alloc)?;
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let cond = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: x }) }.expect("condition");
-        env.enter_if_then(&arena, cond).expect("narrowing");
+        let cond = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: x }) }?;
+        env.enter_if_then(&arena, cond).map_err(table_alloc)?;
         env.switch_to_else(false);
         assert!(env.lookup(x).is_some());
-        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER)).expect("register place");
+        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER)).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
-        env.finish_if_with_else(true).expect("narrowing");
+        env.finish_if_with_else(true).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
 
         // Replacing metadata in the then arm must also invalidate the implicit
         // else path, even if the then arm subsequently diverges.
         env.register_place(x, PlaceEligibility::ImmutableLocal,
-            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).expect("register place");
-        env.enter_if_then(&arena, cond).expect("narrowing");
+            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).map_err(table_alloc)?;
+        env.enter_if_then(&arena, cond).map_err(table_alloc)?;
         assert!(env.lookup(x).is_some());
-        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER)).expect("register place");
-        env.finish_if_no_else(true).expect("narrowing");
+        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER)).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
+        Ok(())
     }
 
     #[test]
-    fn alias_write_clears_saved_facts_and_condition_deltas() {
+    fn alias_write_clears_saved_facts_and_condition_deltas() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
@@ -2862,31 +2887,32 @@ mod tests {
         let field = PlaceKey::TupleField { root: PatId(20), index: 0 };
         for place in [x, field] {
             env.register_place(place, PlaceEligibility::ImmutableLocal,
-                PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).expect("register place");
+                PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).map_err(table_alloc)?;
         }
-        let some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: x }) }.expect("condition");
-        let none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: field }) }.expect("condition");
-        env.enter_if_then(&arena, some).expect("narrowing");
-        env.enter_loop().expect("narrowing");
-        env.enter_block().expect("narrowing");
-        env.begin_cond().expect("narrowing");
-        env.begin_cond().expect("narrowing");
-        env.enter_shortcircuit_rhs(BinOp::Or, &arena, none).expect("narrowing");
+        let some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: x }) }?;
+        let none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: field }) }?;
+        env.enter_if_then(&arena, some).map_err(table_alloc)?;
+        env.enter_loop().map_err(table_alloc)?;
+        env.enter_block().map_err(table_alloc)?;
+        env.begin_cond().map_err(table_alloc)?;
+        env.begin_cond().map_err(table_alloc)?;
+        env.enter_shortcircuit_rhs(BinOp::Or, &arena, none).map_err(table_alloc)?;
         assert_eq!(env.active_narrowed_ty(field, OPT_USER), USER);
         env.invalidate_aliases();
-        env.exit_shortcircuit_rhs().expect("narrowing");
-        env.enter_if_then(&arena, none).expect("narrowing");
+        env.exit_shortcircuit_rhs().map_err(table_alloc)?;
+        env.enter_if_then(&arena, none).map_err(table_alloc)?;
         assert_eq!(env.lookup(field), None);
-        env.finish_if_no_else(true).expect("narrowing");
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(env.lookup(field), None);
-        env.exit_block(true).expect("narrowing");
-        env.exit_loop(true).expect("narrowing");
+        env.exit_block(true).map_err(table_alloc)?;
+        env.exit_loop(true).map_err(table_alloc)?;
         assert_eq!(env.lookup(x), None);
-        env.finish_if_no_else(false).expect("narrowing");
+        env.finish_if_no_else(false).map_err(table_alloc)?;
+        Ok(())
     }
 
     #[test]
-    fn indirect_and_deep_writes_and_untrusted_discriminants() {
+    fn indirect_and_deep_writes_and_untrusted_discriminants() -> Result<(), Stop> {
         use crate::fixture::{Bb, Fx};
         use crate::ids::ItemKey;
         use crate::infer::InferCtx;
@@ -2914,28 +2940,28 @@ mod tests {
         let fake = b.method(local, "is_some", &[]);
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&fx, alloc);
-        let mut m = Machine::new_in(b.view(ItemKey(42), fake), reads, &mut cx, Plant::None, alloc)
-            .expect("checker");
+        let mut m = Machine::new_in(b.view(ItemKey(42), fake), reads, &mut cx, Plant::None, alloc)?;
         let empty = m.common.empty;
-        let ty = m.mk(TyView::Adt(open, empty)).expect("enum");
-        let domain = m.classify_place_domain(ty).expect("enum domain");
+        let ty = m.mk(TyView::Adt(open, empty))?;
+        let domain = m.classify_place_domain(ty)?;
         let domain = LinearGuard::new(domain, |domain: PlaceDomain<'_, '_>| domain.drop_with(alloc));
         assert!(matches!(&*domain, PlaceDomain::Other(_)));
         let field = PlaceKey::Field { root: x, field: Name::of("data") };
         m.smartcast_env.register_place(field, PlaceEligibility::UnmutatedOwnedLocal,
-            with alloc = alloc { PlaceDomain::union([USER, TIMEOUT]) }.expect("union")).expect("register place");
+            with alloc = alloc { PlaceDomain::union([USER, TIMEOUT]) }.map_err(table_alloc)?).map_err(table_alloc)?;
         for target in [indirect, deep] {
-            m.smartcast_env.try_narrow_place(field, NarrowFact::Exact(USER)).expect("narrow");
-            m.smartcast_on_assign(target).expect("write");
+            assert_eq!(m.smartcast_env.try_narrow_place(field, NarrowFact::Exact(USER)), Ok(()));
+            m.smartcast_on_assign(target)?;
             assert_eq!(m.smartcast_env.lookup(field), None);
         }
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let id = m.extract_smartcast_cond(fake, arena.value_mut(), 0).expect("condition");
+        let id = m.extract_smartcast_cond(fake, arena.value_mut(), 0)?;
         assert!(matches!(arena.get(id), CondNode::Unknown));
+        Ok(())
     }
 
     #[test]
-    fn typed_if_let_uses_the_selected_union_member_and_arm_facts_do_not_escape() {
+    fn typed_if_let_uses_the_selected_union_member_and_arm_facts_do_not_escape() -> Result<(), Stop> {
         use crate::fixture::{Bb, Fx};
         use crate::ids::ItemKey;
         use crate::infer::InferCtx;
@@ -2960,43 +2986,45 @@ mod tests {
         view.pats = &pats;
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&fx, alloc);
-        let mut m = Machine::new_in(view, reads, &mut cx, Plant::None, alloc).expect("checker");
+        let mut m = Machine::new_in(view, reads, &mut cx, Plant::None, alloc)?;
         let selected = m.common.bool_;
         let other = m.common.u8_;
-        let list = m.mk_list(&[selected, other]).expect("members");
-        let union = m.mk(TyView::Union(list)).expect("union");
+        let list = m.mk_list(&[selected, other])?;
+        let union = m.mk(TyView::Union(list))?;
         m.local_ty[x.ix()] = union;
         m.pat_ty[pat.ix()] = union;
         m.union_pats.push((pat, crate::columns::UnionPat::Variant(0)));
         let place = PlaceKey::Local(x);
-        m.smartcast_enter_block().expect("narrowing");
-        m.smartcast_begin_cond().expect("narrowing");
-        m.smartcast_enter_if_then(cond).expect("pattern guard");
+        m.smartcast_enter_block()?;
+        m.smartcast_begin_cond()?;
+        m.smartcast_enter_if_then(cond)?;
         assert_eq!(m.smartcast_env.lookup(place), Some(&NarrowFact::Exact(selected)));
-        m.smartcast_finish_if_no_else(true).expect("narrowing");
+        m.smartcast_finish_if_no_else(true)?;
         assert_eq!(m.smartcast_env.lookup(place), Some(&NarrowFact::Exact(other)));
-        m.smartcast_exit_block(true).expect("narrowing");
+        m.smartcast_exit_block(true)?;
         assert_eq!(m.smartcast_env.lookup(place), None);
+        Ok(())
     }
 
     #[test]
-    fn repeated_condition_dag_has_a_total_work_bound() {
+    fn repeated_condition_dag_has_a_total_work_bound() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let mut root = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }.expect("condition");
+        let mut root = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }?;
         for _ in 0..20 {
-            root = with alloc = alloc { arena.value_mut().push(CondNode::Or(root, root)) }.expect("condition");
+            root = with alloc = alloc { arena.value_mut().push(CondNode::Or(root, root)) }?;
         }
         let base = NarrowMap::new_in(alloc);
         let mut fuel = 24;
-        let (yes, no) = env.eval_cond_in(&base, &arena, root, 0, &mut fuel).expect("narrowing");
+        let (yes, no) = env.eval_cond_in(&base, &arena, root, 0, &mut fuel).map_err(table_alloc)?;
         assert_eq!(fuel, 0);
         assert!(yes.entries.is_empty() && no.entries.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn condition_side_mutation_and_loop_break_soundness() {
+    fn condition_side_mutation_and_loop_break_soundness() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
         let mut_x_id = PatId(40);
@@ -3007,49 +3035,50 @@ mod tests {
             mut_x,
             PlaceEligibility::UnmutatedOwnedLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        ).expect("register place");
+        ).map_err(table_alloc)?;
         env.register_place(
             imm_y,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        ).expect("register place");
+        ).map_err(table_alloc)?;
 
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let c_x_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: mut_x }) }.expect("condition");
-        let c_x_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: mut_x }) }.expect("condition");
-        let c_y_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: imm_y }) }.expect("condition");
+        let c_x_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: mut_x }) }?;
+        let c_x_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: mut_x }) }?;
+        let c_y_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: imm_y }) }?;
 
         // `if x.is_some() && { x = None; true } { ... }`: mutation inside `cond` strips `x` from `then`!
-        env.begin_cond().expect("narrowing");
-        env.invalidate_on_assign(mut_x_id).expect("narrowing");
-        env.enter_if_then(&arena, c_x_some).expect("narrowing");
+        env.begin_cond().map_err(table_alloc)?;
+        env.invalidate_on_assign(mut_x_id).map_err(table_alloc)?;
+        env.enter_if_then(&arena, c_x_some).map_err(table_alloc)?;
         assert_eq!(env.lookup(mut_x), None);
-        env.finish_if_no_else(false).expect("narrowing");
+        env.finish_if_no_else(false).map_err(table_alloc)?;
 
         // Pre-loop narrow both `mut_x` and `imm_y`:
-        env.enter_if_then(&arena, c_x_none).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
-        env.enter_if_then(&arena, c_y_none).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
+        env.enter_if_then(&arena, c_x_none).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
+        env.enter_if_then(&arena, c_y_none).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(env.active_narrowed_ty(mut_x, OPT_USER), USER);
         assert_eq!(env.active_narrowed_ty(imm_y, OPT_USER), USER);
 
         // Entering a loop drops `mut_x` (mutable), keeps `imm_y` (immutable).
-        env.enter_loop().expect("narrowing");
+        env.enter_loop().map_err(table_alloc)?;
         assert_eq!(env.lookup(mut_x), None);
         assert_eq!(env.active_narrowed_ty(imm_y, OPT_USER), USER);
 
         // Post-`break` guard inside loop narrows `mut_x` inside the loop body, but MUST NOT leak on `exit_loop(true)`!
-        env.enter_if_then(&arena, c_x_none).expect("narrowing");
-        env.finish_if_no_else(true).expect("narrowing");
+        env.enter_if_then(&arena, c_x_none).map_err(table_alloc)?;
+        env.finish_if_no_else(true).map_err(table_alloc)?;
         assert_eq!(env.active_narrowed_ty(mut_x, OPT_USER), USER);
-        env.exit_loop(true).expect("narrowing");
+        env.exit_loop(true).map_err(table_alloc)?;
         assert_eq!(env.lookup(mut_x), None);
         assert_eq!(env.active_narrowed_ty(imm_y, OPT_USER), USER);
+        Ok(())
     }
 
     #[test]
-    fn sorted_union_residual_meet_join_and_multi_place_merge() {
+    fn sorted_union_residual_meet_join_and_multi_place_merge() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let a = Ty(10);
         let b = Ty(20);
@@ -3059,28 +3088,28 @@ mod tests {
         let mut env = NarrowEnv::new_in(alloc);
         let p2 = PlaceKey::Local(PatId(52));
         let p1 = PlaceKey::Local(PatId(51));
-        env.register_place(p2, PlaceEligibility::ImmutableLocal, with alloc = alloc { PlaceDomain::union([d, b, c, a]) }.expect("union")).expect("register place");
-        env.register_place(p1, PlaceEligibility::ImmutableLocal, with alloc = alloc { PlaceDomain::union([c, a, b]) }.expect("union")).expect("register place");
+        env.register_place(p2, PlaceEligibility::ImmutableLocal, with alloc = alloc { PlaceDomain::union([d, b, c, a]) }.map_err(table_alloc)?).map_err(table_alloc)?;
+        env.register_place(p1, PlaceEligibility::ImmutableLocal, with alloc = alloc { PlaceDomain::union([c, a, b]) }.map_err(table_alloc)?).map_err(table_alloc)?;
 
         let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
-        let c_p1_a = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p1, target_ty: a }) }.expect("condition");
-        let c_p2_b = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p2, target_ty: b }) }.expect("condition");
-        let c_p2_c = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p2, target_ty: c }) }.expect("condition");
-        let c_not_a = with alloc = alloc { arena.value_mut().push(CondNode::Not(c_p1_a)) }.expect("condition");
+        let c_p1_a = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p1, target_ty: a }) }?;
+        let c_p2_b = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p2, target_ty: b }) }?;
+        let c_p2_c = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p2, target_ty: c }) }?;
+        let c_not_a = with alloc = alloc { arena.value_mut().push(CondNode::Not(c_p1_a)) }?;
 
         // Out-of-order narrowing and branch join on sorted `NarrowMap` & `UnionResidual`.
-        env.enter_if_then(&arena, c_not_a).expect("narrowing");
+        env.enter_if_then(&arena, c_not_a).map_err(table_alloc)?;
         assert!(matches!(
             env.lookup(p1),
             Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [b, c]
         ));
-        env.finish_if_no_else(false).expect("narrowing");
+        env.finish_if_no_else(false).map_err(table_alloc)?;
         // Joining `{b, c}` with `{a}` widens back to full domain `{a, b, c}` -> cleared!
         assert_eq!(env.lookup(p1), None);
 
         // `if p2 is b || p2 is c { ... }`: join produces sorted `[b, c]`, complement produces `[a, d]`.
-        let c_b_or_c = with alloc = alloc { arena.value_mut().push(CondNode::Or(c_p2_b, c_p2_c)) }.expect("condition");
-        env.enter_if_then(&arena, c_b_or_c).expect("narrowing");
+        let c_b_or_c = with alloc = alloc { arena.value_mut().push(CondNode::Or(c_p2_b, c_p2_c)) }?;
+        env.enter_if_then(&arena, c_b_or_c).map_err(table_alloc)?;
         assert!(matches!(
             env.lookup(p2),
             Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [b, c]
@@ -3090,8 +3119,9 @@ mod tests {
             env.lookup(p2),
             Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [a, d]
         ));
-        env.finish_if_with_else(false).expect("narrowing");
+        env.finish_if_with_else(false).map_err(table_alloc)?;
         // Full join `[b, c] ∪ [a, d] == [a, b, c, d]` covers whole domain -> cleared!
         assert_eq!(env.lookup(p2), None);
+        Ok(())
     }
 }

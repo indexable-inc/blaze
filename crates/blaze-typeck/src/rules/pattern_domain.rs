@@ -16,7 +16,7 @@ use core::net::Ipv4Addr;
 
 use blaze_own::{Alloc, DropWith, LinearGuard, TextHead, cap::Vec};
 use blaze_zir::{
-    ItemIdx, ZirProofKind, ZirView, extract_impl_proofs, extract_trait_laws,
+    FnMode, ItemIdx, ItemKind, SyntaxKind, ZirProofKind, ZirView, extract_impl_proofs, extract_trait_laws,
 };
 use edition::Extensions;
 
@@ -196,7 +196,7 @@ pub struct DischargedLaw {
     pub kind: LawDischargeKind,
 }
 
-/// Result of checking every `law` of a ZIR `trait` against the erased `proof` items of an `impl`.
+/// Result of matching trait law declarations to erased impl witnesses.
 #[derive(Debug)]
 #[blaze::linear]
 pub struct TraitLawCheckReport {
@@ -214,6 +214,66 @@ impl DropWith<Alloc<'_>> for TraitLawCheckReport {
         self.discharged.drop_with(alloc);
         self.missing_laws.drop_with(alloc);
     }
+}
+
+#[derive(Clone, Copy)]
+struct ProofMethod<'a> {
+    name: &'a str,
+    item: usize,
+    has_ensures: bool,
+}
+
+/// Compare the written parameters (including their types), result and clauses.
+/// An omitted impl postcondition inherits the trait's. An explicit restatement
+/// must agree token for token. ZIR has no type substitutions at this stage.
+fn compatible_proof(view: ZirView<'_>, law: ProofMethod<'_>, witness: ProofMethod<'_>) -> bool {
+    let signature = |item: usize| {
+        view.item_sig_range.get(item).into_iter().flat_map(|range| range.as_range())
+            .filter(|&i| view.tags.get(i) == Some(&blaze_zir::ZirTag::Token.byte()))
+            .map(|i| (view.data.get(i).copied(), view.token_text(i)))
+            .skip_while(|&(kind, _)| kind != Some(u64::from(u16::from(SyntaxKind::FN_KW))))
+    };
+    let mut required = signature(law.item);
+    for token in signature(witness.item) {
+        if required.next() != Some(token) {
+            return false;
+        }
+    }
+    match required.next() {
+        Some((_, ";")) => required.next().is_none(),
+        Some((kind, _)) => !witness.has_ensures
+            && kind == Some(u64::from(u16::from(SyntaxKind::ENSURES_KW))),
+        None => witness.has_ensures,
+    }
+}
+
+/// A required law has a postcondition and no default body. An impl must
+/// supply a body. Only direct children participate in either role.
+fn proof_methods<'a>(
+    view: ZirView<'a>, owner: ItemIdx, role: ItemKind,
+) -> impl Iterator<Item = ProofMethod<'a>> {
+    let first = match usize::try_from(owner.0) {
+        Ok(i) if view.item_kind.get(i) == Some(&role.byte()) => view.item_first_child(owner.0),
+        Ok(_) | Err(_) => None,
+    };
+    core::iter::successors(first, move |&child| view.item_next_sibling(child))
+        .filter_map(move |child| {
+            let Ok(i) = usize::try_from(child) else { return None };
+            let (FnMode::Proof, mut signature) = crate::zir::verification_signature(view, i)? else {
+                return None;
+            };
+            let declaration = view.item_body_range.get(i)?.is_empty();
+            let has_ensures = signature.any(|k| k == SyntaxKind::ENSURES_KW);
+            if role == ItemKind::Trait {
+                if !declaration || !has_ensures {
+                    return None;
+                }
+            } else if declaration {
+                return None;
+            }
+            let name = view.item_name_text(i);
+            (!name.is_empty()).then_some(ProofMethod { name, item: i, has_ensures })
+        })
 }
 
 impl PatternDomainCheck {
@@ -358,8 +418,8 @@ impl PatternDomainCheck {
         Ok(GenericDomainMatchReport { dead_arms: LinearGuard::dismiss(dead_arms), missing_witness, exhaustive })
     }
 
-    /// Checks every erased `law` item on `trait_item` against the erased `proof` items on
-    /// `impl_item` directly from a lowered [`ZirView`] (Blaze-edition gated).
+    /// Match proof signatures before sending their bodies for verification.
+    /// Legacy clauses have no method signature and require a legacy witness.
     pub fn check_trait_impl_laws<'a>(
         view: ZirView<'a>,
         trait_item: ItemIdx,
@@ -371,43 +431,42 @@ impl PatternDomainCheck {
         let mut discharged = crate::scratch_vec::<DischargedLaw>(alloc);
         let mut missing_laws = crate::scratch_vec::<TextHead<64>>(alloc);
 
-        let mut duplicate: Option<TextHead<64>> = None;
         {
             let laws = crate::zir::Guarded::new(extract_trait_laws(view, trait_item), alloc);
             let proofs = crate::zir::Guarded::new(extract_impl_proofs(view, impl_item), alloc);
-
-            for law in laws.as_slice() {
-                let mut matched: Option<ZirProofKind<'_>> = None;
-                let mut match_count = 0usize;
-                for proof in proofs.as_slice() {
-                    if proof.law_name == law.name {
-                        match_count += 1;
-                        if matched.is_none() {
-                            matched = Some(proof.kind);
-                        }
-                    }
-                }
-                if match_count > 1 {
-                    duplicate = Some(TextHead::of(law.name));
-                    break;
-                }
-                if let Some(kind_raw) = matched {
-                    let kind = match kind_raw {
-                        ZirProofKind::LeanTheorem(path) => {
-                            LawDischargeKind::LeanTheorem(TextHead::of(path))
-                        }
+            let mut methods = crate::scratch_vec::<ProofMethod<'_>>(alloc);
+            for method in proof_methods(view, impl_item, ItemKind::Impl) {
+                methods.try_push(method).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
+            }
+            for (name, required) in laws.as_slice().iter().map(|law| (law.name, None))
+                .chain(proof_methods(view, trait_item, ItemKind::Trait).map(|law| (law.name, Some(law))))
+            {
+                let mut matches = proofs.as_slice().iter()
+                    .filter(|proof| proof.law_name == name)
+                    .map(|proof| (None, match proof.kind {
+                        ZirProofKind::LeanTheorem(path) => LawDischargeKind::LeanTheorem(TextHead::of(path)),
                         ZirProofKind::Auto => LawDischargeKind::Auto,
                         ZirProofKind::Expr(_) => LawDischargeKind::Expr,
-                    };
-                    discharged.try_push(DischargedLaw { law_name: TextHead::of(law.name), kind })
+                    }))
+                    .chain(methods.as_slice().iter().filter(|method| method.name == name)
+                        .map(|&method| (Some(method), LawDischargeKind::Expr)));
+                let law_name = TextHead::of(name);
+                let matched = matches.next();
+                if matches.next().is_some() {
+                    return Err(DomainCheckError::DuplicateProof { law_name });
+                }
+                let compatible = matched.filter(|&(method, _)| match (required, method) {
+                    (Some(law), Some(witness)) => compatible_proof(view, law, witness),
+                    (None, None) => true,
+                    (None, Some(_)) | (Some(_), None) => false,
+                });
+                if let Some((_, kind)) = compatible {
+                    discharged.try_push(DischargedLaw { law_name, kind })
                         .map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
                 } else {
-                    missing_laws.try_push(TextHead::of(law.name)).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
+                    missing_laws.try_push(law_name).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
                 }
             }
-        }
-        if let Some(law_name) = duplicate {
-            return Err(DomainCheckError::DuplicateProof { law_name });
         }
 
         let all_discharged = missing_laws.is_empty();
@@ -779,8 +838,13 @@ fn parse_cidr_pat(src: &str) -> Result<Parsed<u32>, DomainSyntaxError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_zir::{Edition, ItemKind, lower_file};
+    use super::{
+        BuiltinDomainKind, DomainCheckError, DomainSubtypeVerdict, DomainSyntaxError,
+        DomainWitness, Extensions, Ipv4Addr, ItemIdx, ItemKind, LawDischargeKind,
+        PatternDomainCheck, RefinedDomainTy, TypeckDomainPlant, TypeckPatternDomain,
+        parse_cidr_one, parse_i64, parse_u32_part,
+    };
+    use blaze_zir::{Edition, lower_file};
     use edition::BlazeEdition;
 
     fn blaze_ext() -> Extensions {
@@ -1018,40 +1082,89 @@ mod tests {
     }
 
     #[test]
-    fn checks_zir_trait_laws_against_impl_proofs_end_to_end() {
+    fn proof_law_requires_a_compatible_proof_body() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = br#"
+            #![feature(blaze_verify)]
+            trait Law {
+                proof fn assoc(x: bool) ensures(x == x);
+            }
+            impl Law for Executable { fn assoc(x: bool) {} }
+            impl Law for WrongType { proof fn assoc(x: u32) {} }
+            impl Law for WrongArity { proof fn assoc(x: bool, y: bool) {} }
+            impl Law for MissingBody { proof fn assoc(x: bool); }
+            impl Law for WrongClaim { proof fn assoc(x: bool) ensures(x != x) {} }
+            impl Law for SameClaim { proof fn assoc(x: bool) ensures(x == x) {} }
+        "#;
+        with alloc = alloc {
+            let file = lower_file(src, Edition::Edition2024, blaze_ext()).map_err(|_| "lower law")?;
+            let file = crate::zir::Guarded::new(file, alloc);
+            let view = file.view();
+            let item = |i: usize| u32::try_from(i).map(ItemIdx).map_err(|_| "fixture item index");
+            let law = item(view.item_kind.iter().position(|&k| k == ItemKind::Trait.byte()).ok_or("law")?)?;
+            let mut impls = view.item_kind.iter().enumerate()
+                .filter_map(|(i, &kind)| (kind == ItemKind::Impl.byte()).then(|| item(i)));
+            for expected in [false, false, false, false, false, true] {
+                let witness = impls.next().ok_or("missing impl")??;
+                let report = PatternDomainCheck::check_trait_impl_laws(view, law, witness)
+                    .map_err(|_| "check assoc")?;
+                let report = crate::zir::Guarded::new(report, alloc);
+                assert_eq!(report.all_discharged, expected, "{witness:?}");
+                assert_eq!(report.discharged.len(), usize::from(expected));
+                assert_eq!(report.missing_laws.len(), usize::from(!expected));
+            }
+            assert_eq!(impls.next(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checks_zir_trait_laws_against_impl_proofs_end_to_end() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = blaze_ext();
 
         let src = br#"
+            #![feature(blaze_verify)]
             trait PatternDomain<T> {
                 type Pat;
+                proof fn assoc(x: bool) ensures(x == x);
+                fn executable() ensures(true);
+                proof fn helper() {}
                 law subset_sound(a: &Self::Pat, b: &Self::Pat, x: &T): true;
                 law exhaustive_sound(u: &Self::Pat, arms: &[Self::Pat], x: &T): true;
             }
 
             impl PatternDomain<Semver> for SemverDomain {
                 type Pat = SemverPat;
+                proof fn assoc(x: bool) {}
                 proof subset_sound = lean:BlazeLir.LawfulTraits.semver_subset_sound;
                 proof exhaustive_sound = lean:BlazeLir.LawfulTraits.semver_exhaustive_sound;
             }
 
             impl PatternDomain<i64> for UnprovenDomain {
                 type Pat = IntIntervalPat;
+                fn assoc(x: bool) {}
                 proof subset_sound = auto;
+            }
+
+            impl PatternDomain<bool> for Duplicate {
+                proof assoc = auto;
+                proof fn assoc(x: bool) {}
             }
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, ext).expect("lower ZIR");
+            let file = lower_file(src, Edition::Edition2024, ext).map_err(|_| "lower ZIR")?;
             let file = crate::zir::Guarded::new(file, alloc);
             let view = file.view();
 
-            let item = |i| ItemIdx(u32::try_from(i).expect("fixture item index"));
-            let trait_idx = item(view.item_kind.iter().position(|&kind| kind == ItemKind::Trait.byte()).expect("trait"));
+            let item = |i: usize| u32::try_from(i).map(ItemIdx).map_err(|_| "fixture item index");
+            let trait_idx = item(view.item_kind.iter().position(|&kind| kind == ItemKind::Trait.byte()).ok_or("trait")?)?;
             let mut impls = view.item_kind.iter().enumerate()
                 .filter_map(|(i, &kind)| (kind == ItemKind::Impl.byte()).then(|| item(i)));
-            let semver = impls.next().expect("SemverDomain impl");
-            let unproven = impls.next().expect("UnprovenDomain impl");
+            let semver = impls.next().ok_or("SemverDomain impl")??;
+            let unproven = impls.next().ok_or("UnprovenDomain impl")??;
+            let duplicate = impls.next().ok_or("Duplicate impl")??;
             assert_eq!(impls.next(), None);
 
             let ok = PatternDomainCheck::check_trait_impl_laws(
@@ -1059,10 +1172,12 @@ mod tests {
                 trait_idx,
                 semver,
             )
-            .expect("check SemverDomain laws");
+            .map_err(|_| "check SemverDomain laws")?;
             let ok = crate::zir::Guarded::new(ok, alloc);
             assert!(ok.all_discharged);
-            assert_eq!(ok.discharged.len(), 2);
+            assert_eq!(ok.discharged.len(), 3);
+            assert!(ok.discharged.as_slice().iter().any(|law|
+                law.law_name.kept() == "assoc" && law.kind == LawDischargeKind::Expr));
             assert!(ok.missing_laws.is_empty());
 
             let incomplete = PatternDomainCheck::check_trait_impl_laws(
@@ -1070,12 +1185,18 @@ mod tests {
                 trait_idx,
                 unproven,
             )
-            .expect("check UnprovenDomain laws");
+            .map_err(|_| "check UnprovenDomain laws")?;
             let incomplete = crate::zir::Guarded::new(incomplete, alloc);
             assert!(!incomplete.all_discharged);
             assert_eq!(incomplete.discharged.len(), 1);
-            assert_eq!(incomplete.missing_laws.len(), 1);
-            assert_eq!(incomplete.missing_laws.first().map(|name| name.kept()), Some("exhaustive_sound"));
+            assert_eq!(incomplete.missing_laws.len(), 2);
+            for missing in ["exhaustive_sound", "assoc"] {
+                assert!(incomplete.missing_laws.as_slice().iter().any(|name| name.kept() == missing));
+            }
+            let result = PatternDomainCheck::check_trait_impl_laws(view, trait_idx, duplicate)
+                .map(|report| crate::zir::Guarded::new(report, alloc));
+            assert!(matches!(result, Err(DomainCheckError::DuplicateProof { law_name }) if law_name.kept() == "assoc"));
         }
+        Ok(())
     }
 }
