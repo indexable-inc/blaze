@@ -1,5 +1,11 @@
 use blaze_lint_defs::LintId;
 
+#[test]
+fn unit_return_before_using() {
+    super::check("clippy::unused_unit", "fn f() -> () using alloc: Alloc<'_> {}",
+        &["fn f() -> (u8,) using alloc: Alloc<'_> { (0,) }"]);
+}
+
 macro_rules! cases {
     ($($test:ident: $lint:literal, $yes:expr, [$($no:expr),+ $(,)?];)+) => {
         pub(super) const COVERED: &[LintId] = &[$(LintId::named($lint)),+];
@@ -88,6 +94,8 @@ cases! {
         ["fn f() { let x = 1.3f32.ceil(); }", "fn f(x: FloatLike) { x.ceil(); }"];
     string_as_bytes: "clippy::string_lit_as_bytes", r#"fn f() { let x = "ascii".as_bytes(); }"#,
         [r#"fn f() { let x = "café".as_bytes(); }"#,
+         r#"fn f() { "ascii".as_bytes().match { b"a" => (), _ => () } }"#,
+         r#"fn f() { "ascii".as_bytes() |> match { b"a" => (), _ => () } }"#,
          r#"fn f() { match "ascii".as_bytes() { b"a" => (), _ => () } }"#];
     needless_as_bytes: "clippy::needless_as_bytes",
         r#"fn f() { let x = "text".as_bytes().len(); }"#,

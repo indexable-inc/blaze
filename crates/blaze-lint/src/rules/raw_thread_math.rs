@@ -22,7 +22,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::RawThreadMath,
     name: "raw-thread-math",
     lint: "raw_thread_math",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -147,27 +147,20 @@ fn match_coord_stride(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usi
     }
     // Look ahead within the same statement for `+` (outside `+=`).
     let mut j = star + 1;
-    let mut group = 0u32;
-    // Bounded: scans up to `limit` or statement terminator `;` / `}`.
-    while j < limit {
+    // A multiplication chain may contain many coordinate accesses and no sum.
+    // Count balanced groups as a single step, and never borrow a sum from a pipe target.
+    for _ in 0..1024 {
+        if j >= limit || view.pair(j, b'|', b'>') || view.punct(j, b';') || view.punct(j, b',') {
+            return None;
+        }
         if view.punct(j, b'(') || view.punct(j, b'[') || view.punct(j, b'{') {
-            group = group.saturating_add(1);
+            j = view.closing(j)?;
         } else if view.punct(j, b')') || view.punct(j, b']') || view.punct(j, b'}') {
-            if group == 0 {
-                // Allow `(global().y * stride) + x` when the outer paren closes right before `+`.
-                if view.punct(j, b')') && j + 1 < limit && view.punct(j + 1, b'+') && !view.pair(j + 1, b'+', b'=') {
-                    return Some(j + 1);
-                }
-                return None;
-            }
-            group = group.saturating_sub(1);
-        } else if group == 0 {
-            if view.punct(j, b';') || view.punct(j, b',') {
-                return None;
-            }
-            if view.punct(j, b'+') && !view.pair(j, b'+', b'=') {
-                return Some(j);
-            }
+            // Allow `(global().y * stride) + x`.
+            return (view.punct(j, b')') && j + 1 < limit && view.punct(j + 1, b'+')
+                && !view.pair(j + 1, b'+', b'=')).then_some(j + 1);
+        } else if view.punct(j, b'+') && !view.pair(j, b'+', b'=') {
+            return Some(j);
         }
         j += 1;
     }
@@ -200,6 +193,11 @@ mod tests {
 
     #[test]
     fn flags_raw_thread_math_and_raw_barriers_in_kernels() {
+        let scope = FILE.in_blaze_edition();
+        let src = "fn f(t: Thread) { t.global().y * (w + padding) + offset |> convert }";
+        assert_eq!(found(R, src, scope), [("raw-thread-index", "global().y * (w + padding) +")]);
+        let control = "fn f(t: Thread) { t.global().y * (w + padding) |> convert }";
+        assert!(found(R, control, scope).is_empty());
         assert!(
             found(
                 R,

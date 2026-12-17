@@ -21,7 +21,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ZipTruncating,
     name: "zip-truncating",
     lint: "zip_truncating",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "zip-truncating",
@@ -67,8 +67,7 @@ const OPTION_METHODS_AFTER: [&str; 10] = [
 
 const OPTION_PRODUCERS: [&str; 8] = ["get", "get_mut", "ok", "first", "last", "next", "find", "pop"];
 
-/// Fused single-pass entry point called from `Pass::on_word` on `W_ZIP` when
-/// `tok.after_dot() && !tok.in_attr()`.
+/// Fused single-pass entry point for method and pipe calls to `zip`.
 #[inline]
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if i == 0 || !view.punct(i + 1, b'(') {
@@ -77,19 +76,33 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     let Some(close_paren) = view.closing(i + 1) else {
         return;
     };
-    let dot = i - 1;
+    let pipe = view.after_pipe(i);
+    let operator = if pipe { i - 2 } else { i - 1 };
 
-    if view.punct(close_paren + 1, b'.')
-        && view.path_ident(close_paren + 2).is_some_and(|after| OPTION_METHODS_AFTER.contains(&after))
-    {
+    let following = if view.punct(close_paren + 1, b'.') {
+        view.path_ident(close_paren + 2)
+    } else if view.pair(close_paren + 1, b'|', b'>') {
+        view.path_ident(close_paren + 3)
+    } else {
+        None
+    };
+    if following.is_some_and(|after| OPTION_METHODS_AFTER.contains(&after)) {
         return;
     }
-    let start = i + 2;
-    let end = if view.punct(close_paren - 1, b',') { close_paren - 1 } else { close_paren };
+    let mut start = i + 2;
+    let mut end = if view.punct(close_paren - 1, b',') { close_paren - 1 } else { close_paren };
+    // Either argument can be the pipe input. Truncation is symmetric.
+    if pipe && start + 2 < end {
+        if view.is_ident(start, "_") && view.punct(start + 1, b',') {
+            start += 2;
+        } else if view.punct(end - 2, b',') && view.is_ident(end - 1, "_") {
+            end -= 2;
+        }
+    }
     if start >= end {
         return;
     }
-    let receiver = operand(view, 0, dot);
+    let receiver = operand(view, 0, operator);
     let arg = operand(view, start, end);
     if matches!(receiver, Operand::Intentional | Operand::Option)
         || matches!(arg, Operand::Intentional)
@@ -101,7 +114,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if is_locally_allowed(view, i, "zip_truncating") {
         return;
     }
-    sink.report(view.span(dot, close_paren), ZIP_TRUNCATING);
+    sink.report(view.span(operator, close_paren), ZIP_TRUNCATING);
 }
 
 #[derive(Clone, Copy)]
@@ -138,19 +151,25 @@ fn operand(view: &View<'_, '_>, mut start: usize, mut end: usize) -> Operand {
             }
             return if range { Operand::Iter } else { Operand::Unknown };
         }
-        if !view.punct(last, b')') {
+        let name = if view.punct(last, b')') {
+            let Some(open) = view.opening(last).filter(|&k| k >= start) else { break };
+            if open == start || matches!(view.ident(open - 1), Some("in" | "return" | "break" | "match"))
+                || (view.path_ident(open - 1).is_none() && !view.punct(open - 1, b')'))
+            {
+                start = open + 1;
+                end = last;
+                continue;
+            }
+            open - 1
+        } else if view.after_pipe(last) {
+            // A bare pipeline stage invokes the callee without parentheses.
+            last
+        } else {
             break;
-        }
-        let Some(open) = view.opening(last).filter(|&k| k >= start) else { break };
-        if open == start || matches!(view.ident(open - 1), Some("in" | "return" | "break" | "match"))
-            || (view.path_ident(open - 1).is_none() && !view.punct(open - 1, b')'))
-        {
-            start = open + 1;
-            end = last;
-            continue;
-        }
-        let Some(callee) = view.path_ident(open - 1) else { break };
-        let method = view.tok(open - 1).is_some_and(|tok| tok.after_dot());
+        };
+        let Some(callee) = view.path_ident(name) else { break };
+        let pipe = view.after_pipe(name);
+        let method = pipe || view.tok(name).is_some_and(|tok| tok.after_dot());
         if callee == "min" {
             return Operand::Intentional;
         }
@@ -162,8 +181,9 @@ fn operand(view: &View<'_, '_>, mut start: usize, mut end: usize) -> Operand {
                 _ => Operand::Unknown,
             };
         }
+        let operator = name - 1 - usize::from(pipe);
         if ITER_PRODUCERS.contains(&callee) {
-            if open >= start + 3 && view.punct(open - 3, b']') && statement_has_min_truncation(view, open - 2) {
+            if operator > start && view.punct(operator - 1, b']') && statement_has_min_truncation(view, operator) {
                 return Operand::Intentional;
             }
             return Operand::Iter;
@@ -176,9 +196,9 @@ fn operand(view: &View<'_, '_>, mut start: usize, mut end: usize) -> Operand {
         }
         if matches!(callee, "map" | "filter" | "filter_map" | "flat_map" | "flatten" | "inspect"
             | "enumerate" | "rev" | "copied" | "cloned" | "skip" | "step_by" | "fuse" | "peekable")
-            && open >= start + 2
+            && operator > start
         {
-            end = open - 2;
+            end = operator;
         } else {
             break;
         }
@@ -227,6 +247,23 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::ZipTruncating;
+
+    #[test]
+    fn piped_zip_preserves_explicit_truncation() {
+        assert_eq!(found(R, "fn f() { a.iter() |> zip(b); }", FILE),
+            [("zip-truncating", "|> zip(b)")]);
+        assert_eq!(found(R, "fn f() { a |> iter |> copied |> zip(b); }", FILE),
+            [("zip-truncating", "|> zip(b)")]);
+        assert_eq!(found(R, "fn f() { a |> zip(b.iter(), _); }", FILE),
+            [("zip-truncating", "|> zip(b.iter(), _)")]);
+        none(R, &[
+            "fn f() { a.iter() |> take(4) |> zip(b.iter()); }",
+            "fn f() { a.iter() |> take(4) |> copied |> zip(b.iter()); }",
+            "fn f() { let n = a.len().min(b.len()); a[..n] |> iter |> zip(b); }",
+            "fn f() { a.iter() |> zip(_, 0..); }",
+            "fn f() { a.first() |> zip(b.first()); }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {

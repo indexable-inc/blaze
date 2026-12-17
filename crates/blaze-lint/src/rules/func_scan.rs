@@ -28,7 +28,7 @@ const LOOP_RULES: RuleMask = RuleSet::only(&[
     Rule::TempVecBetweenLoops,
 ]).enabled_bits();
 const BINDING_RULES: RuleMask = LOOP_RULES.union(Rule::ImpureCombinatorCapture.bit());
-const RULES: RuleMask = BINDING_RULES.union(Rule::ManualOptionResultCombinator.bit());
+pub(super) const RULES: RuleMask = BINDING_RULES.union(Rule::ManualOptionResultCombinator.bit());
 const VEC_RULES: RuleMask = Rule::ManualMapFilterPush.bit().union(Rule::TempVecBetweenLoops.bit());
 const MAX_FN_DEPTH: usize = 32;
 const MAX_BLOCK_DEPTH: usize = 128;
@@ -161,7 +161,9 @@ impl<'u> Stream<'u> {
             K::P(b';') if self.item_group == 0 => self.pending_item = false,
             K::P(b'{') => {
                 self.block_depth += 1;
-                if self.pending_item && self.item_group == 0 && !(i > 0 && view.is_ident(i - 1, "const")) {
+                if self.pending_item && self.item_group == 0
+                    && !(i > 0 && matches!(view.ident(i - 1), Some("const" | "using" | "comptime")))
+                {
                     self.pending_item = false;
                     if self.fn_depth < MAX_FN_DEPTH {
                         self.fn_depths[self.fn_depth] = self.block_depth;
@@ -173,8 +175,17 @@ impl<'u> Stream<'u> {
                 }
             }
             K::P(b'}') => self.close_block(),
+            K::Ident if !self.muts.rows().is_empty() && !tok.in_comptime()
+                && view.punct(i + 1, b'(') && capture::PURE_COMBINATORS.contains(&view.str_at(i))
+                && (tok.after_dot() || super::scope_track::piped_path(view, i)) =>
+            {
+                if let Some(close) = view.closing(i + 1) {
+                    let mut sink = cands.sink::<{ Template::ImpureCombinatorCapture.id() }>(alloc);
+                    capture::check_combinator_call(view, &mut sink, self.muts.rows(), self.fn_depth, i, i + 1, close);
+                }
+            }
             K::Ident if bare_word => match tok.word() {
-                W_FN if view.ident(i + 1).is_some() => {
+                W_FN if view.path_ident(i + 1).is_some() => {
                     self.pending_item = true;
                     self.item_group = 0;
                     if rules.runs(Rule::ManualFoldReduce) {
@@ -196,14 +207,6 @@ impl<'u> Stream<'u> {
                 }
                 _ => {}
             },
-            K::Ident if tok.after_dot() && !tok.after_colons() => {
-                if !self.muts.rows().is_empty() && capture::PURE_COMBINATORS.contains(&view.str_at(i)) {
-                    if let Some(close) = view.closing(i + 1).filter(|_| view.punct(i + 1, b'(')) {
-                        let mut sink = cands.sink::<{ Template::ImpureCombinatorCapture.id() }>(alloc);
-                        capture::check_combinator_call(view, &mut sink, self.muts.rows(), self.fn_depth, i, i + 1, close);
-                    }
-                }
-            }
             K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
@@ -242,7 +245,9 @@ impl<'u> Stream<'u> {
         if rules.runs_any(VEC_RULES) {
             let block_close = self.block_closes.get(depth).copied().flatten().unwrap_or(view.len());
             let init = eq.and_then(|eq| {
-                let semi = find_stmt_semi(view, eq + 1, block_close)?;
+                // Repeated incomplete bindings can all share one terminator.
+                let limit = block_close.min(eq.saturating_add(super::MAX_HEADER_STEPS));
+                let semi = find_stmt_semi(view, eq + 1, limit)?;
                 is_vec_ctor_expr(view, eq + 1, semi).then_some(VecInitializer { semi, block_close })
             });
             self.vecs.bind(name, i, depth, f, init);
@@ -267,7 +272,8 @@ impl<'u> Stream<'u> {
         }
         let Some(open) = find_loop_body_open(view, i + 1) else { return };
         let Some(close) = view.closing(open) else { return };
-        if find_for_in_kw(view, i, open).is_none() {
+        // Bodies overlap for nested loops. Do not infer purity from a prefix.
+        if close.saturating_sub(i) > super::MAX_HEADER_STEPS || find_for_in_kw(view, i, open).is_none() {
             return;
         }
         if !vecs.is_empty() && rules.runs(Rule::TempVecBetweenLoops) {
@@ -300,6 +306,7 @@ impl<'u> Stream<'u> {
 pub(crate) fn is_for_loop_start(view: &View<'_, '_>, i: usize) -> bool {
     let Some(tok) = view.tok(i) else { return false };
     !tok.in_attr()
+        && !tok.in_comptime()
         && !tok.after_dot()
         && !tok.after_colons()
         && !tok.in_impl_hdr()
@@ -323,31 +330,27 @@ pub(crate) fn skip_let_type_to_eq(view: &View<'_, '_>, start: usize) -> Option<u
     let mut cur = start;
     if view.punct(cur, b':') && !view.colons(cur) {
         cur += 1;
-        let len = view.len();
-        let mut group = 0u32;
-        // Bounded: advances `cur` strictly forward up to `len`.
-        while cur < len {
+        let limit = view.len().min(start.saturating_add(super::MAX_HEADER_STEPS));
+        while cur < limit {
             if view.punct(cur, b'<') {
-                if let Some(gt) = matching_angle_close(view, cur) {
-                    cur = gt + 1;
-                    continue;
-                }
-                return None;
+                cur = matching_angle_close(view, cur)? + 1;
+                continue;
             }
             if view.punct(cur, b'(') || view.punct(cur, b'[') {
-                group = group.saturating_add(1);
-            } else if view.punct(cur, b')') || view.punct(cur, b']') {
-                group = group.checked_sub(1)?;
-            } else if group == 0 {
-                if view.punct(cur, b'=') && !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') {
-                    break;
-                }
-                if view.punct(cur, b';') || view.punct(cur, b'{') || view.punct(cur, b'}') {
-                    return None;
-                }
+                cur = view.closing(cur)? + 1;
+                continue;
+            }
+            if view.punct(cur, b'=') && !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') {
+                return Some(cur);
+            }
+            if matches!(view.kind(cur), Some(K::P(b';' | b'{' | b'}' | b')' | b']') | K::Hole))
+                || view.is_ident(cur, "let")
+            {
+                return None;
             }
             cur += 1;
         }
+        return None;
     }
     if view.punct(cur, b'=') && !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') {
         Some(cur)
@@ -446,12 +449,15 @@ pub(crate) fn is_indexed_len_loop(
             j = (end + 1).min(body_close);
             continue;
         }
-        if view.punct(j, b'[')
-            && view.closing(j).is_some_and(|close| {
-                close < body_close && range_mentions_ident(view, j + 1, close, idx_name)
-            })
-        {
-            return true;
+        if view.punct(j, b'[') {
+            if let Some(close) = view.closing(j).filter(|&close| close < body_close) {
+                if range_mentions_ident(view, j + 1, close, idx_name) {
+                    return true;
+                }
+                // Already inspected every nested index in this bracket.
+                j = close + 1;
+                continue;
+            }
         }
         j += 1;
     }
@@ -781,6 +787,11 @@ pub(crate) fn matches_temp_vec_second_loop(
     loop1_close: usize,
     block_close: usize,
 ) -> Option<usize> {
+    // Many consecutive producer/consumer pairs share suffixes. A missing
+    // later use can only be inferred after reading the entire suffix.
+    if block_close.saturating_sub(loop1_close) > super::MAX_HEADER_STEPS {
+        return None;
+    }
     let mut next = loop1_close + 1;
     if next < block_close && view.punct(next, b';') {
         next += 1;
@@ -810,9 +821,9 @@ pub(crate) fn matches_temp_vec_second_loop(
 /// enclosing `{` block and return its matching `}` index.
 pub(crate) fn find_enclosing_block_close(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let mut p = start;
-    // Bounded: `p` strictly decreases down to 0.
-    while p > 0 {
-        p -= 1;
+    // Repeated declarations in a flat block otherwise rescan every earlier statement.
+    for _ in 0..super::MAX_HEADER_STEPS {
+        p = p.checked_sub(1)?;
         let tok = view.tok(p)?;
         match tok.k {
             K::P(b')' | b']' | b'}') => {
@@ -821,6 +832,29 @@ pub(crate) fn find_enclosing_block_close(view: &View<'_, '_>, start: usize) -> O
             K::P(b'{') => return view.closing(p),
             K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
+    }
+    None
+}
+
+/// End of a closure's parameter list. Do not cross a statement or read a
+/// pipeline operator as a bar. A failed generic probe ends the scan immediately.
+pub(super) fn closure_close(view: &View<'_, '_>, open: usize, limit: usize) -> Option<usize> {
+    if !view.punct(open, b'|') || view.pair(open, b'|', b'>') || view.pair(open, b'|', b'=') {
+        return None;
+    }
+    let mut k = open + 1;
+    for _ in 0..super::MAX_HEADER_STEPS {
+        if k >= limit {
+            break;
+        }
+        match view.kind(k)? {
+            K::P(b'(' | b'[' | b'{') => k = view.closing(k)?,
+            K::P(b'<') => k = matching_angle_close(view, k)?,
+            K::P(b'|') => return (!view.pair(k, b'|', b'>')).then_some(k),
+            K::P(b';' | b')' | b']' | b'}') | K::Hole => return None,
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Other => {}
+        }
+        k += 1;
     }
     None
 }
@@ -845,32 +879,7 @@ pub(crate) fn is_inside_move_closure(view: &View<'_, '_>, from: usize, target: u
             && k + 1 < target
         {
             // Find the closure parameter list `||` or `|...|`.
-            let body_start = if view.pair(k + 1, b'|', b'|') {
-                Some(k + 3)
-            } else if view.punct(k + 1, b'|') {
-                let mut p = k + 2;
-                let mut found = None;
-                // Bounded: advances `p` strictly forward up to `target`.
-                while p < target {
-                    if view.punct(p, b'(') || view.punct(p, b'[') || view.punct(p, b'{') {
-                        match view.closing(p) {
-                            Some(close) if close < target => {
-                                p = close + 1;
-                                continue;
-                            }
-                            Some(_) | None => break,
-                        }
-                    }
-                    if view.punct(p, b'|') {
-                        found = Some(p + 1);
-                        break;
-                    }
-                    p += 1;
-                }
-                found
-            } else {
-                None
-            };
+            let body_start = closure_close(view, k + 1, target).map(|end| end + 1);
             if let Some(mut body) = body_start {
                 // Skip optional return type `-> Ty` before `{`.
                 if body + 1 < len && view.pair(body, b'-', b'>') {
@@ -945,6 +954,45 @@ mod tests {
         let unit = Unit { text, holes: &[], scope: FILE };
         assert!(lint(&RuleSet::only(rules), &unit, alloc, &mut out).is_ok());
         Rows::from_iter(out.list.iter().map(|f| f.template.rule()))
+    }
+
+    #[test]
+    fn incomplete_bindings_and_nested_indices_leave_later_loops_visible() {
+        use core::fmt::Write;
+
+        let mut src = blaze_own::FixedString::<32768>::new();
+        assert!(src.write_str("fn f() {").is_ok());
+        for prefix in ["let mut x = ", "let mut x: "] {
+            for _ in 0..1024 {
+                assert!(src.write_str(prefix).is_ok());
+            }
+            assert!(src.write_str(";").is_ok());
+        }
+        assert!(src.write_str("let mut n = 0; for i in 0..xs.len() { n += ").is_ok());
+        for _ in 0..512 {
+            assert!(src.write_str("a[").is_ok());
+        }
+        assert!(src.write_str("j").is_ok());
+        for _ in 0..512 {
+            assert!(src.write_str("]").is_ok());
+        }
+        assert!(src.write_str("; } }").is_ok());
+        assert_eq!(rules_fired(&[Rule::ManualMapFilterPush, Rule::ManualFoldReduce], src.as_str()),
+            [Rule::ManualFoldReduce]);
+    }
+
+    #[test]
+    fn runtime_loop_rewrites_skip_compile_time_loops() {
+        let rules = [Rule::ManualFoldReduce];
+        for src in [
+            "fn f() { comptime { let mut n = 0; for x in xs { n += x; } n } }",
+            "comptime fn f() -> type using { a: A } { let mut n = 0; for x in xs { n += x; } T }",
+            "fn f() { let mut n = 0; inline for x in xs { n += x; } n }",
+        ] {
+            assert!(rules_fired(&rules, src).is_empty(), "{src}");
+        }
+        let src = "fn f(xs: &[u64]) -> u64 using { a: A } { let mut n = 0; for &x in xs { n += x; } n }";
+        assert!(rules_fired(&rules, src) == rules);
     }
 
     #[test]

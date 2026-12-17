@@ -26,9 +26,9 @@ use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_own::{Alloc, cap::{BTreeMap, BTreeSet, Vec}};
 use bstd::int::Int as _;
 
-use crate::engine::{Cand, K, Plan, Tok as EngineTok};
+use crate::engine::{Cand, K, NO_MATCH_POS, Plan, Tok as EngineTok};
 use crate::loop_tokens::{
-    Token, is_double_colon, is_ident, is_linear_seq_type_name, match_delim,
+    Token, is_double_colon, is_ident, is_linear_seq_type_name, is_pipe, match_delim,
     parse_uint_lit, preceding_iter_chain_dot, receiver_is_small_array, small_array, text_slice, tok_str,
 };
 use crate::{Arg, Cost, Rule, RuleSet, Span, Template};
@@ -431,6 +431,8 @@ struct Tok {
     line: u32,
     /// True when a valid `// complexity-proof: <reason>` comment appeared directly before this token.
     proof_before: bool,
+    // Bidirectional angle links. While indexing, a pending '<' links to its parent.
+    angle: u32,
 }
 
 const SUPPRESS_INTERLEAVED: u8 = 1 << 0;
@@ -634,12 +636,12 @@ fn child_declarations(text: &str, hole: Span, line: u32, toks: &mut Vec<Tok>) us
         if matches!(kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
             continue;
         }
-        let tok = Tok { kind, start, end: pos, line, proof_before: false };
+        let tok = Tok { kind, start, end: pos, line, proof_before: false, angle: NO_MATCH_POS };
         toks.push(tok);
         if after_fn && matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
             // Both function discovery and nested-item skipping expect a body.
             for brace in [TokenKind::OpenBrace, TokenKind::CloseBrace] {
-                toks.push(Tok { kind: brace, start: pos, end: pos, line, proof_before: false });
+                toks.push(Tok { kind: brace, start: pos, end: pos, ..tok });
             }
             return;
         }
@@ -692,7 +694,10 @@ fn analyze_unit(
                     }
                 }
             } else if raw.kind != TokenKind::Whitespace {
-                toks.push(Tok { kind: raw.kind, start, end: pos, line: tok_line, proof_before: pending_proof });
+                toks.push(Tok {
+                    kind: raw.kind, start, end: pos, line: tok_line, proof_before: pending_proof,
+                    angle: NO_MATCH_POS,
+                });
                 pending_proof = false;
             }
         }
@@ -702,7 +707,10 @@ fn analyze_unit(
             }
             // Never join attributes, expressions or same-line proof comments
             // across an omitted item. Line numbers are private proof keys.
-            toks.push(Tok { kind: TokenKind::Semi, start: hole.end, end: hole.end, line, proof_before: false });
+            toks.push(Tok {
+                kind: TokenKind::Semi, start: hole.end, end: hole.end, line, proof_before: false,
+                angle: NO_MATCH_POS,
+            });
             line = line.saturating_add(1);
         }
         from = hole.end;
@@ -713,15 +721,38 @@ fn analyze_unit(
     let mut match_pos = Vec::<u32>::with_capacity(n);
     let mut continues = Vec::new();
     let mut delim_stack = Vec::<(u32, TokenKind)>::with_capacity(64);
-    for (ti, tok) in toks.iter().enumerate() {
-        if is_ident(text, *tok, "continue") {
+    let mut pending = NO_MATCH_POS;
+    for ti in 0..n {
+        let Some(tok) = toks.get(ti).copied() else { break };
+        if is_ident(text, tok, "continue") {
             continues.push(ti);
         }
-        match_pos.push(crate::engine::NO_MATCH_POS);
+        match_pos.push(NO_MATCH_POS);
         let kind = tok.kind;
-        if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+        // Generic calls can nest arbitrarily. Index them once, isolating comparisons
+        // in const expressions and ignoring the punctuation in ->, => and |>.
+        if kind == TokenKind::Lt {
+            if let (Ok(open), Some(t)) = (u32::try_from(ti), toks.get_mut(ti)) {
+                t.angle = pending;
+                pending = open;
+            }
+        } else if kind == TokenKind::Gt && pending != NO_MATCH_POS && !compound_gt(toks.as_slice(), ti) {
+            if let (Ok(close), Some(t)) = (u32::try_from(ti), toks.get_mut(crate::index(pending))) {
+                let open = pending;
+                pending = core::mem::replace(&mut t.angle, close);
+                if let Some(t) = toks.get_mut(ti) {
+                    t.angle = open;
+                }
+            }
+        } else if kind == TokenKind::Semi {
+            pending = NO_MATCH_POS;
+        } else if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
             if let Ok(open) = u32::try_from(ti) {
                 delim_stack.push((open, kind));
+                if let Some(t) = toks.get_mut(ti) {
+                    t.angle = pending;
+                }
+                pending = NO_MATCH_POS;
             }
         } else if let Some(&(open, opener)) = delim_stack.last() {
             let matches_opener = matches!((opener, kind),
@@ -730,6 +761,7 @@ fn analyze_unit(
                 | (TokenKind::OpenBrace, TokenKind::CloseBrace));
             if matches_opener {
                 let _ = delim_stack.pop();
+                pending = toks.get(crate::index(open)).map_or(NO_MATCH_POS, |t| t.angle);
                 if let Ok(close) = u32::try_from(ti) {
                     match_pos[open.widen_to::<usize>()] = close;
                     match_pos[ti] = open;
@@ -861,15 +893,27 @@ fn item_body_open(
     let function = is_ident(text, toks[item], "fn");
     let mut j = item + 1;
     while j < limit {
-        let kind = toks[j].kind;
-        if matches!(kind, TokenKind::Semi | TokenKind::CloseBrace) {
+        let tok = *toks.get(j)?;
+        let kind = tok.kind;
+        // A second named function cannot be part of this header. Avoid assigning
+        // the same suffix/body to every prefix of malformed `fn a fn b ...`.
+        if matches!(kind, TokenKind::Semi | TokenKind::CloseBrace)
+            || is_ident(text, tok, "fn") && toks.get(j + 1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Ident | TokenKind::RawIdent))
+        {
             return None;
         }
+        if kind == TokenKind::Lt {
+            if let Some(after) = after_angles(toks, j, limit) {
+                j = after;
+                continue;
+            }
+        }
         if kind == TokenKind::OpenBrace {
-            let capability_list = function && j >= item + 3 && is_ident(text, toks[j - 1], "using")
-                && !is_double_colon(toks, j - 3)
-                && !(toks[j - 3].kind == TokenKind::Minus && toks[j - 2].kind == TokenKind::Gt);
-            if !capability_list && !is_ident(text, toks[j - 1], "const") {
+            let prev = tok_str(text, *toks.get(j - 1)?);
+            let type_name = j >= item + 3 && (is_double_colon(toks, j - 3)
+                || (toks.get(j - 3)?.kind == TokenKind::Minus && toks.get(j - 2)?.kind == TokenKind::Gt));
+            if type_name || !(function && prev == "using" || matches!(prev, "const" | "comptime")) {
                 return Some(j);
             }
         }
@@ -931,6 +975,8 @@ fn discover_functions<'t>(
                 continue;
             }
         }
+        // Discover nested runtime items even inside compile-time regions.
+        // The per-function walk skips their enclosing compile-time expressions.
         if is_ident(text, toks[i], "fn")
             && i + 1 < n
             && matches!(toks[i + 1].kind, TokenKind::Ident | TokenKind::RawIdent)
@@ -948,8 +994,14 @@ fn discover_functions<'t>(
                     Owner::TraitImpl { ty, .. } => Owner::Method(ty),
                     Owner::Free | Owner::Module(_) | Owner::Method(_) | Owner::AnyMethod => block,
                 };
-                let (max_complexity, suppress_mask) =
+                let (max_complexity, suppress_mask, comptime) =
                     scan_fn_outer_attrs(text, toks, match_pos, i, name_span, out);
+                // Keep malformed contract diagnostics, but neither charge a compile-time
+                // body to its caller nor index it as a runtime callee.
+                if comptime {
+                    i = open_idx;
+                    continue;
+                }
                 if let (Ok(sig_start), Ok(bo), Ok(bc)) = (
                     u32::try_from(i + 2),
                     u32::try_from(open_idx),
@@ -1001,8 +1053,9 @@ fn scan_fn_outer_attrs(
     fn_idx: usize,
     fn_name: Span,
     out: &mut Vec<ComplexityFinding>,
-) -> (Option<ComplexityClass>, u8) using alloc: Alloc<'_> {
+) -> (Option<ComplexityClass>, u8, bool) using alloc: Alloc<'_> {
     let mut cur = fn_idx;
+    let mut comptime = false;
     // 1. Step backward over item qualifiers.
     // Bounded: strictly decrements `cur`.
     while cur > 0 {
@@ -1024,6 +1077,7 @@ fn scan_fn_outer_attrs(
         if prev.kind == TokenKind::Ident {
             let word = tok_str(text, prev);
             if matches!(word, "pub" | "extern") || crate::engine::is_fn_modifier(word) {
+                comptime |= word == "comptime";
                 cur -= 1;
                 continue;
             }
@@ -1115,7 +1169,16 @@ fn scan_fn_outer_attrs(
         cur = attr_start;
     }
 
-    (max_complexity, suppress_mask)
+    (max_complexity, suppress_mask, comptime)
+}
+
+fn comptime_block(text: &str, toks: &[Tok], match_pos: &[u32], at: usize) -> Option<usize> {
+    if is_ident(text, *toks.get(at)?, "comptime") && toks.get(at + 1)?.kind == TokenKind::OpenBrace
+        && !at.checked_sub(2).is_some_and(|i| is_double_colon(toks, i))
+    {
+        return match_delim(match_pos, at + 1);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,6 +1225,20 @@ fn analyze_function(
     while i < body_close {
         let tok = toks[i];
 
+        if let Some(close) = comptime_block(text, toks, match_pos, i) {
+            i = close + 1;
+            continue;
+        }
+        // An attribute may contain arbitrary tokens, including calls and loops.
+        if tok.kind == TokenKind::Pound {
+            let open = i + 1 + usize::from(toks.get(i + 1).is_some_and(|t| t.kind == TokenKind::Bang));
+            if toks.get(open).is_some_and(|t| t.kind == TokenKind::OpenBracket) {
+                if let Some(close) = match_delim(match_pos, open) {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
         // Skip nested items (`fn`, `mod`, `impl`, `trait`, `macro_rules!`) so nested items are
         // analyzed independently without leaking their loops/calls into the outer function.
         if tok.kind == TokenKind::Ident
@@ -1290,6 +1367,15 @@ fn analyze_function(
             K::Ident => {
                 let word = tok_str(text, tok);
                 match word {
+                    // The arms in `while x.match { ... } { ... }` and
+                    // `while x |> match { ... } { ... }` belong to the condition.
+                    "match" if toks.get(i + 1).is_some_and(|t| t.kind == TokenKind::OpenBrace) => {
+                        if let Some((header, _, _)) = pending_loop.as_mut() {
+                            if let Some(close) = match_delim(match_pos, i + 1).and_then(|at| toks.get(at)) {
+                                header.end = header.end.max(close.end);
+                            }
+                        }
+                    }
                     "const" if i + 6 < body_close && toks[i + 1].kind == TokenKind::Ident
                         && toks[i + 2].kind == TokenKind::Colon
                         && is_ident(text, toks[i + 3], "usize")
@@ -1569,22 +1655,20 @@ fn parse_fn_signature(
     }
 }
 
+fn compound_gt(toks: &[Tok], at: usize) -> bool {
+    let Some(prev) = at.checked_sub(1).and_then(|i| toks.get(i)) else { return false };
+    matches!(prev.kind, TokenKind::Or | TokenKind::Eq | TokenKind::Minus)
+        && toks.get(at).is_some_and(|t| prev.end == t.start)
+}
+
+fn after_angles(toks: &[Tok], open_lt: usize, limit: usize) -> Option<usize> {
+    toks.get(open_lt).map(|t| crate::index(t.angle))
+        .filter(|&close| open_lt < close && close < limit)
+        .map(|close| close + 1)
+}
+
 fn skip_angle_group(toks: &[Tok], open_lt: usize, limit: usize) -> usize {
-    let mut depth = 0u32;
-    let mut k = open_lt;
-    // Bounded: scans angle brackets up to `limit`.
-    while k < limit {
-        if toks[k].kind == TokenKind::Lt {
-            depth = depth.saturating_add(1);
-        } else if toks[k].kind == TokenKind::Gt {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return k + 1;
-            }
-        }
-        k += 1;
-    }
-    limit
+    after_angles(toks, open_lt, limit).unwrap_or(limit)
 }
 
 fn find_top_level_comma(toks: &[Tok], match_pos: &[u32], start: usize, end: usize) -> usize {
@@ -1599,7 +1683,7 @@ fn find_top_level_comma(toks: &[Tok], match_pos: &[u32], start: usize, end: usiz
             }
         } else if kind == TokenKind::Lt {
             angle = angle.saturating_add(1);
-        } else if kind == TokenKind::Gt {
+        } else if kind == TokenKind::Gt && !compound_gt(toks, k) {
             angle = angle.saturating_sub(1);
         } else if kind == TokenKind::Comma && angle == 0 {
             return k;
@@ -2053,22 +2137,25 @@ fn analyze_for_header(
 ) -> Option<(usize, bool)> {
     let mut k = for_idx + 1;
     let mut in_idx: Option<usize> = None;
-    let mut pdepth = 0u32;
     let mut brace_idx: Option<usize> = None;
     // Bounded: scans tokens from `for` to the loop body `{`.
     while k < body_close {
-        let kind = toks[k].kind;
+        let tok = *toks.get(k)?;
+        let kind = tok.kind;
         if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket) {
-            pdepth = pdepth.saturating_add(1);
-        } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket) {
-            pdepth = pdepth.saturating_sub(1);
-        } else if pdepth == 0 {
-            if kind == TokenKind::Semi {
-                return None;
-            }
-            if in_idx.is_none() && is_ident(text, toks[k], "in") {
-                in_idx = Some(k);
-            } else if kind == TokenKind::OpenBrace {
+            k = match_delim(match_pos, k)?;
+        } else if matches!(kind, TokenKind::Semi | TokenKind::CloseBrace)
+            || is_ident(text, tok, "for") && !toks.get(k + 1).is_some_and(|t| t.kind == TokenKind::Lt)
+        {
+            return None;
+        } else if in_idx.is_none() && is_ident(text, tok, "in") {
+            in_idx = Some(k);
+        } else if let Some(close) = comptime_block(text, toks, match_pos, k) {
+            k = close;
+        } else if kind == TokenKind::OpenBrace {
+            if k.checked_sub(1).and_then(|at| toks.get(at)).is_some_and(|&t| is_ident(text, t, "match")) {
+                k = match_delim(match_pos, k)?;
+            } else {
                 brace_idx = Some(k);
                 break;
             }
@@ -2079,7 +2166,11 @@ fn analyze_for_header(
     let brace_at = brace_idx?;
     let iter_start = in_at + 1;
     let iter_end = brace_at;
-    let is_small_const = is_small_const_iter(text, toks, match_pos, iter_start, iter_end, config, locals);
+    // Reflection unrolls one copy per field. Calls in each copy still execute,
+    // including any work repeated by an enclosing runtime loop.
+    let is_small_const = for_idx.checked_sub(1).and_then(|at| toks.get(at))
+        .is_some_and(|&t| is_ident(text, t, "inline"))
+        || is_small_const_iter(text, toks, match_pos, iter_start, iter_end, config, locals);
     Some((brace_at.saturating_sub(1), is_small_const))
 }
 
@@ -2297,15 +2388,22 @@ fn handle_method_call(
         return;
     }
     let Some(close) = match_delim(match_pos, open) else { return };
-    if open + 1 == close {
+    // `x |> v.push()` supplies the sole argument just as `v.push(x)` does.
+    let piped_receiver = method_idx.checked_sub(4).is_some_and(|at| is_pipe(toks, at));
+    if open + 1 == close && !piped_receiver {
         return;
     }
     let dot = method_idx - 1;
     if reserve {
         if let Some(idx) = direct_local(text, toks, dot, locals) {
             let first = find_top_level_comma(toks, match_pos, open + 1, close);
-            if locals.stack[idx].reserved_at.is_none() && !is_single_zero_arg(text, toks, open + 1, first) {
-                locals.stack[idx].reserved_at = Some(brace_depth);
+            let zero = if piped_receiver && open + 1 == close {
+                method_idx.checked_sub(5).and_then(|at| toks.get(at)).is_some_and(|&t| is_zero_int_tok(text, t))
+            } else {
+                is_single_zero_arg(text, toks, open + 1, first)
+            };
+            if let Some(local) = locals.stack.get_mut(idx).filter(|v| v.reserved_at.is_none() && !zero) {
+                local.reserved_at = Some(brace_depth);
                 reservations.push((brace_depth, idx));
             }
         }
@@ -2723,28 +2821,30 @@ fn qualifier<'t>(
     if toks[at].kind == TokenKind::Gt {
         let end = at;
         let mut trait_start = None;
-        let mut depth = 1usize;
-        // Strictly backwards within this statement, skipping matched groups.
-        while at > body_open && depth != 0 {
+        let open = crate::index(toks.get(at)?.angle);
+        if open <= body_open || open >= at {
+            return None;
+        }
+        // Skip nested groups by link. Only a top-level `as` names the trait.
+        while at > open + 1 {
             at -= 1;
-            let kind = toks[at].kind;
-            if depth == 1 && is_ident(text, toks[at], "as") {
+            let tok = *toks.get(at)?;
+            let kind = tok.kind;
+            if is_ident(text, tok, "as") {
                 trait_start = Some(at + 1);
-            } else if kind == TokenKind::Gt {
-                if at == 0 || toks[at - 1].kind != TokenKind::Minus {
-                    depth += 1;
+            } else if kind == TokenKind::Gt && !compound_gt(toks, at) {
+                let inner = crate::index(tok.angle);
+                if inner <= open || inner >= at {
+                    return None;
                 }
-            } else if kind == TokenKind::Lt {
-                depth -= 1;
+                at = inner;
             } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
                 at = match_delim(match_pos, at)?;
             } else if kind == TokenKind::Semi {
                 return None;
             }
         }
-        if depth != 0 {
-            return None;
-        }
+        at = open;
         if at < 3 || !is_double_colon(toks, at - 2) {
             if let Some(start) = trait_start {
                 let trait_name = last_path_segment_at(text, toks, start, end)?;
@@ -2797,6 +2897,24 @@ fn lookup_callee_complexity(
     }
 }
 
+// A bare path stage is a call too. Only walk backwards from the end of
+// a path, so even a long sequence of `::` segments is traversed once.
+fn bare_pipe_stage(toks: &[Tok], mut start: usize, after: usize) -> bool {
+    if !is_pipe(toks, after) && !toks.get(after).is_some_and(|t| matches!(t.kind,
+        TokenKind::Semi | TokenKind::Comma | TokenKind::CloseParen | TokenKind::CloseBrace
+        | TokenKind::CloseBracket | TokenKind::OpenBrace))
+    {
+        return false;
+    }
+    while let Some(prev) = start.checked_sub(3) {
+        if !is_double_colon(toks, prev + 1) || !toks.get(prev).is_some_and(|t| t.kind == TokenKind::Ident) {
+            break;
+        }
+        start = prev;
+    }
+    start.checked_sub(2).is_some_and(|at| is_pipe(toks, at))
+}
+
 fn check_callee_complexity(
     text: &str,
     toks: &[Tok],
@@ -2826,16 +2944,23 @@ fn check_callee_complexity(
         && is_double_colon(toks, paren_idx)
         && toks[paren_idx + 2].kind == TokenKind::Lt
     {
-        paren_idx = skip_angle_group(toks, paren_idx + 2, body_close);
-    }
-    if paren_idx >= body_close || toks[paren_idx].kind != TokenKind::OpenParen {
-        return;
+        let Some(after) = after_angles(toks, paren_idx + 2, body_close) else { return };
+        paren_idx = after;
     }
     // Reject `fn name(` declaration headers just in case.
     if ident_idx > body_open && is_ident(text, toks[ident_idx - 1], "fn") {
         return;
     }
-    let Some(close_paren) = match_delim(match_pos, paren_idx) else { return };
+    let end = if toks.get(paren_idx).is_some_and(|t| t.kind == TokenKind::OpenParen) {
+        match match_delim(match_pos, paren_idx).and_then(|k| toks.get(k)) {
+            Some(close) => close.end,
+            None => return,
+        }
+    } else if bare_pipe_stage(toks, ident_idx, paren_idx) {
+        paren_idx.checked_sub(1).and_then(|at| toks.get(at)).map_or(tok.end, |last| last.end)
+    } else {
+        return;
+    };
 
     let fn_name = item.name_span;
     let owner = if ident_idx >= 3 && is_double_colon(toks, ident_idx - 2) {
@@ -2860,7 +2985,7 @@ fn check_callee_complexity(
     if callee_class > declared {
         out.push(ComplexityFinding {
             kind: ComplexityLintKind::MaxComplexityCall,
-            range: Span::new(tok.start, toks[close_paren].end),
+            range: Span::new(tok.start, end),
             fn_name,
             observed: callee_class.rank(),
             limit: declared.rank(),
@@ -2877,7 +3002,7 @@ fn check_callee_complexity(
     {
         out.push(ComplexityFinding {
             kind: ComplexityLintKind::MaxComplexityCall,
-            range: Span::new(tok.start, toks[close_paren].end),
+            range: Span::new(tok.start, end),
             fn_name,
             observed: callee_class.rank().saturating_add(effective_loop_depth),
             limit: declared.rank(),
@@ -2903,6 +3028,93 @@ mod tests {
             found.free();
             out
         }
+    }
+
+    #[test]
+    fn runtime_complexity_excludes_comptime_and_preserves_unrolled_work() {
+        let nested = run("comptime fn make() -> type {
+            fn inner(xs: &[u8]) -> Ty<{1}> { for x in xs { xs.contains(x); } }
+            T
+        }");
+        assert_eq!(nested.len(), 1, "{nested:?}");
+        let src = "
+            #[blaze::reflect] struct Input { field: u8 }
+            #[blaze::max_complexity(O(1))]
+            pub comptime fn shape(xs: &[u8]) -> type {
+                for x in xs { xs.contains(x); }
+                Input
+            }
+            #[blaze::max_complexity(O(N))]
+            fn runtime(xs: &[u8]) -> usize using alloc: Alloc<'_> {
+                comptime { for x in xs { xs.contains(x); } }
+                inline for f in fields_of::<Input>() { xs.contains(&0); }
+                for x in xs.match { _ => xs } {
+                    #[attr(xs.contains(x))] let y = x;
+                    comptime { xs.contains(y); }
+                    inline for f in fields_of::<Input>() { y |> xs.contains(); }
+                }
+                xs.len()
+            }";
+        let found = run(src);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found.first().is_some_and(|f| f.kind == ComplexityLintKind::QuadraticLoopOp
+            && text_slice(src, f.fn_name) == "runtime" && text_slice(src, f.range) == "contains()"));
+        let found = run("fn f(xs: &[u8]) {
+            while next() |> match { Some(_) => true, None => false } { xs.contains(&0); }
+        }");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found.first().is_some_and(|f| f.kind == ComplexityLintKind::QuadraticLoopOp));
+    }
+
+    #[test]
+    fn pipe_stages_respect_contracts_and_match_arm_exclusivity() {
+        let calls = "
+            #[blaze::max_complexity(O(N))] fn slow(x: usize) -> usize { x }
+            mod helpers { #[blaze::max_complexity(O(N))] fn scan<T>(x: T) -> T { x } }
+            #[blaze::max_complexity(O(1))] fn fast(x: usize) {
+                let f = slow;
+                let g = helpers::scan::<usize>;
+                comptime { x |> slow; }
+                x |> slow |> helpers::scan::<usize> |> slow(_);
+            }";
+        let found = run(calls);
+        assert_eq!(found.len(), 3, "{found:?}");
+        for (f, target) in found.iter().zip(["slow", "scan::<usize>", "slow(_)"]) {
+            assert_eq!(f.kind, ComplexityLintKind::MaxComplexityCall);
+            assert_eq!(text_slice(calls, f.range), target);
+        }
+        let pushes = "
+            fn f(xs: &[u8]) using alloc: Bump<'_> {
+                let mut a = Vec::new(); let mut b = Vec::new();
+                for &x in xs { x.match { 0 => x |> a.push(), _ => x |> b.push() } }
+                0 |> a.reserve();
+                for &x in xs { x |> a.push(); x |> b.push(); }
+            }";
+        let found = run(pushes);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found.first().is_some_and(|f| f.kind == ComplexityLintKind::InterleavedBumpVecPush));
+    }
+
+    #[test]
+    fn nested_and_incomplete_turbofish_do_not_hide_later_calls() {
+        use core::fmt::Write as _;
+        let mut src = blaze_own::FixedString::<32768>::new();
+        assert!(src.write_str("#[blaze::max_complexity(O(1))] fn fast() { ").is_ok());
+        for _ in 0..2048 {
+            assert!(src.write_str("X::<").is_ok());
+        }
+        assert!(src.write_str("fn() -> usize").is_ok());
+        for _ in 0..2048 {
+            assert!(src.write_str(">").is_ok());
+        }
+        assert!(src.write_str("(); ").is_ok());
+        for _ in 0..2048 {
+            assert!(src.write_str("x::<").is_ok());
+        }
+        assert!(src.write_str("; x |> map_all_for_maintenance::<fn() -> usize>; }").is_ok());
+        let found = run(src.as_str());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found.first().is_some_and(|f| f.kind == ComplexityLintKind::MaxComplexityCall));
     }
 
     #[test]
@@ -2942,11 +3154,15 @@ mod tests {
         fn named(zs: &[u8]) -> types::using {
             for z in zs { zs.contains(z); }
             result
+        }
+        fn contextual(zs: &[u8]) -> types::comptime {
+            for z in zs { zs.contains(z); }
+            result
         }";
         let found = run(src);
-        assert_eq!(found.len(), 4, "{found:?}");
+        assert_eq!(found.len(), 5, "{found:?}");
         assert_eq!(found[0].kind, ComplexityLintKind::InterleavedBumpVecPush);
-        for (finding, owner) in found.iter().zip(["inner", "inner", "pure", "named"]) {
+        for (finding, owner) in found.iter().zip(["inner", "inner", "pure", "named", "contextual"]) {
             assert_eq!(text_slice(src, finding.fn_name), owner);
         }
     }

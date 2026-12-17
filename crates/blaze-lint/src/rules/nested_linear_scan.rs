@@ -16,7 +16,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::NestedLinearScan,
     name: "nested-linear-scan",
     lint: "nested_linear_scan",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -122,7 +122,7 @@ impl<'u> Stream<'u> {
             self.implementation = None;
         }
         let Some(tok) = v.tok(i) else { return };
-        if tok.in_attr() {
+        if tok.in_attr() || tok.in_comptime() {
             return;
         }
         if v.punct(i, b'{') {
@@ -133,7 +133,8 @@ impl<'u> Stream<'u> {
         let (left, right) = self.blocks.last().copied().unwrap_or((0, v.len()));
         let function = self.active.last().map_or(0, |&id| self.bodies[id].function);
         // An uncalled closure is not work performed by the function that creates it.
-        if v.punct(i, b'|') && !self.active.last().is_some_and(|&id| self.bodies[id].start == i)
+        if v.punct(i, b'|') && !v.pair(i, b'|', b'>')
+            && !self.active.last().and_then(|&id| self.bodies.get(id)).is_some_and(|body| body.start == i)
         {
             let Some(end) = closure_end(v, i, right) else { return };
             self.active.push(self.bodies.len());
@@ -241,10 +242,17 @@ impl<'u> Stream<'u> {
                 self.bodies[id].linear = true;
             }
         }
-        if !v.punct(i + 1, b'(') || tok.is_decl_name() {
+        if tok.is_decl_name() {
             return;
         }
-        let Some(close) = v.closing(i + 1) else { return };
+        let close = if v.punct(i + 1, b'(') {
+            let Some(close) = v.closing(i + 1) else { return };
+            close
+        } else if v.after_pipe(i) && crate::loop_tokens::terminal_target(v, i) {
+            i
+        } else {
+            return;
+        };
         let ufcs = (name == "contains").then(|| ufcs_start(v, i)).flatten();
         if ufcs.is_some() {
             let arg = i + 2 + usize::from(v.punct(i + 2, b'&'));
@@ -522,6 +530,14 @@ fn small_literal(v: &View<'_, '_>, mut start: usize, end: usize) -> bool {
 mod tests {
     use super::RULE;
     use crate::rules::tests::{FILE, found, kinds, none};
+
+    #[test]
+    fn bare_piped_helper_runs_only_in_runtime_iteration() {
+        let text = "fn has(k: K) -> bool { xs.iter().any(pred) }
+            fn f() { comptime { loop { k |> has; } }
+                for k in keys { k |> has; let f = has; k |> has::other; } }";
+        assert_eq!(found(RULE.rule, text, FILE), [("helper-linear-scan", "has")]);
+    }
 
     #[test]
     fn direct_calls_keep_the_receiver_and_arguments() {

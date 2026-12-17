@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ChainedStrMatch,
     name: "chained-str-match",
     lint: "chained_str_match",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "chained-str-match",
@@ -92,7 +92,9 @@ fn find_branch_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
         if view.punct(k, b'{') {
             return Some(k);
         }
-        if view.punct(k, b';') || view.punct(k, b'}') {
+        // Nested conditions cannot be a simple string predicate. Do not
+        // search the same suffix again for a run of unfinished `if`s.
+        if view.punct(k, b';') || view.punct(k, b'}') || view.is_ident(k, "if") || view.pair(k, b'=', b'>') {
             return None;
         }
         if view.punct(k, b'(') || view.punct(k, b'[') {
@@ -188,31 +190,44 @@ fn extract_single_clause_target(
     if !view.punct(hi - 1, b')') {
         return None;
     }
-    let open_paren = find_matching_open_paren(view, lo, hi - 1)?;
+    let open_paren = view.opening(hi - 1)?;
     if open_paren < lo + 2 {
         return None;
     }
     let method_idx = open_paren - 1;
-    let dot_idx = open_paren - 2;
-    if !view.punct(dot_idx, b'.') {
-        return None;
-    }
     let method = view.ident(method_idx)?;
     if !matches!(method, "ends_with" | "starts_with" | "contains") {
         return None;
     }
 
+    let (target_end, arg) = if view.punct(method_idx - 1, b'.') {
+        (method_idx - 1, open_paren + 1)
+    } else {
+        // `s |> str::starts_with("a")` supplies the receiver as argument
+        // zero. An explicit placeholder must occupy that same position.
+        let root = if method_idx >= lo + 3 && view.colons(method_idx - 2) && view.is_ident(method_idx - 3, "str") {
+            method_idx - 3
+        } else {
+            method_idx
+        };
+        if root < lo + 3 || !view.after_pipe(root) {
+            return None;
+        }
+        let first = open_paren + 1;
+        let placeholder = view.is_ident(first, "_") && view.punct(first + 1, b',');
+        (root - 2, first + 2 * usize::from(placeholder))
+    };
     // Argument inside `(...)` must be a single string literal (optional trailing comma).
     let mut arg_hi = hi - 1;
     if arg_hi > open_paren + 1 && view.punct(arg_hi - 1, b',') {
         arg_hi -= 1;
     }
-    if !is_single_str_lit(view, open_paren + 1, arg_hi) {
+    if !is_single_str_lit(view, arg, arg_hi) {
         return None;
     }
 
-    if is_valid_target(view, lo, dot_idx) {
-        Some((lo, dot_idx))
+    if is_valid_target(view, lo, target_end) {
+        Some((lo, target_end))
     } else {
         None
     }
@@ -227,26 +242,6 @@ fn find_top_level_eq_eq(view: &View<'_, '_>, lo: usize, hi: usize) -> Option<usi
         }
         if view.pair(k, b'=', b'=') {
             return Some(k);
-        }
-        k += 1;
-    }
-    None
-}
-
-fn find_matching_open_paren(view: &View<'_, '_>, lo: usize, close_paren: usize) -> Option<usize> {
-    let mut k = lo;
-    while k < close_paren {
-        if view.punct(k, b'(') {
-            let close = view.closing(k)?;
-            if close == close_paren {
-                return Some(k);
-            }
-            k = close + 1;
-            continue;
-        }
-        if view.punct(k, b'[') || view.punct(k, b'{') {
-            k = view.closing(k)? + 1;
-            continue;
         }
         k += 1;
     }
@@ -301,6 +296,20 @@ fn same_target(view: &View<'_, '_>, a: (usize, usize), b: (usize, usize)) -> boo
 mod tests {
     use super::*;
     use crate::rules::tests::{FILE, found, none};
+
+    #[test]
+    fn piped_predicates_require_the_same_receiver() {
+        let rule = Rule::ChainedStrMatch;
+        let text = r#"fn f(s: &str) {
+            if s |> str::starts_with("a") {} else if s |> str::ends_with(_, "b") {} else if s == "c" {}
+        }"#;
+        assert_eq!(found(rule, text, FILE), [("chained-str-match", "if")]);
+        none(rule, &[
+            r#"fn f() { if s |> str::starts_with("a") {} else if s |> str::ends_with("b", _) {} else if s == "c" {} }"#,
+            r#"fn f() { s.match { "a" => 0, "b" => 1, "c" => 2, _ => 3 } }"#,
+            r#"fn f() { stringify!(if s == "a" {} else if s == "b" {} else if s == "c" {}); }"#,
+        ]);
+    }
 
     #[test]
     fn flags_three_branch_chained_str_match_and_mixed_predicates() {

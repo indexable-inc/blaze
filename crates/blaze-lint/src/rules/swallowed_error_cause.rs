@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SwallowedErrorCause,
     name: "swallowed-error-cause",
     lint: "swallowed_error_cause",
-    version: 4,
+    version: 5,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -72,6 +72,7 @@ fn is_arm_value(v: &View<'_, '_>, body: usize, mut end: usize) -> bool {
     while v.punct(end, b'}') {
         if v.opening(end) == Some(body) {
             return !matches!(v.kind(end + 1), Some(K::P(b'.' | b'?')))
+                && !v.pair(end + 1, b'|', b'>')
                 && !v.is_ident(end + 1, "as");
         }
         end += 1;
@@ -134,6 +135,17 @@ mod tests {
             "fn f() { match read() { Err(_) => Ok(0), Ok(v) => Ok(v) } }",
             "fn f() { match read() { Err(_) => { Err(E::Io); Ok(0) }, Ok(v) => Ok(v) } }",
             "fn f() { match read() { Err(_) => {{ Err(E::Io) }.or(Ok(0))}, Ok(v) => Ok(v) } }",
+        ]);
+    }
+
+    #[test]
+    fn postfix_matches_require_a_complete_replacement() {
+        assert_eq!(found(R, "fn f() { read().match { Err(e) => Err(E::Io), Ok(x) => Ok(x) } }", FILE),
+            [("err-arm", "Err(e)")]);
+        none(R, &[
+            "fn f() { read() |> match { Err(e) => Err(E::Io(e)), Ok(x) => Ok(x) } }",
+            "fn f() { read().match { Err(e) => { Err(E::Io) } |> attach(e), Ok(x) => Ok(x) } }",
+            "fn f() { xs.binary_search(k).match { Err(_) => Err(E::Missing), Ok(x) => Ok(x) } }",
         ]);
     }
 

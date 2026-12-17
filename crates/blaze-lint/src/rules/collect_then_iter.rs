@@ -38,7 +38,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CollectThenIter,
     name: "collect-then-iter",
     lint: "collect_then_iter",
-    version: 4,
+    version: 5,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -130,14 +130,26 @@ const TERMINAL_ITER_METHODS: [&str; 13] = [
     "position",
 ];
 
-/// Fused single-pass entry point called from `Pass::on_word` on `W_COLLECT` when
-/// `tok.after_dot() && !tok.in_attr()`.
+/// A method needs `()`. A pipe target can be bare or spell out the input slot.
+fn after_unary_call(view: &View<'_, '_>, args: usize, pipe: bool) -> Option<usize> {
+    if !view.punct(args, b'(') {
+        return (pipe && crate::loop_tokens::terminal_target(view, args - 1)).then_some(args);
+    }
+    let close = view.closing(args)?;
+    let empty = close == args + 1;
+    let placeholder = pipe && view.is_ident(args + 1, "_")
+        && (close == args + 2 || (close == args + 3 && view.punct(args + 2, b',')));
+    (empty || placeholder).then_some(close + 1)
+}
+
+/// Fused single-pass entry point for method and pipe calls to `collect`.
 #[inline]
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-    if i == 0 {
+    if i == 0 || view.tok(i).is_some_and(|tok| tok.in_comptime()) {
         return;
     }
-    let dot = i - 1;
+    let pipe = view.after_pipe(i);
+    let operator = if pipe { i - 2 } else { i - 1 };
     let mut cur = i + 1;
 
     // Optional turbofish `::<Type>`.
@@ -150,43 +162,40 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         cur = gt + 1;
     }
 
-    // Must be `.collect()` (empty parens).
-    if !view.punct(cur, b'(') || !view.punct(cur + 1, b')') {
-        return;
-    }
-    let after_collect = cur + 2;
+    let Some(after_collect) = after_unary_call(view, cur, pipe) else { return };
 
     // 1. Inline chained `.collect().into_iter()` / `.iter()` / `.iter_mut()`.
-    if view.punct(after_collect, b'.') {
+    let iter_pipe = view.pair(after_collect, b'|', b'>');
+    if view.punct(after_collect, b'.') || iter_pipe {
         if turbo_range.is_some_and(|(from, gt)| turbofish_is_semantic(view, from, gt)) {
             return;
         }
-        let iter_tok = after_collect + 1;
+        let iter_tok = after_collect + if iter_pipe { 2 } else { 1 };
         if !view
             .tok(iter_tok)
             .is_some_and(|t| matches!(t.word(), W_INTO_ITER | W_ITER | W_ITER_MUT))
         {
             return;
         }
-        if !view.punct(iter_tok + 1, b'(') || !view.punct(iter_tok + 2, b')') {
-            return;
-        }
+        let Some(after_iter) = after_unary_call(view, iter_tok + 1, iter_pipe) else { return };
         // Skip `.collect().into_iter().rev()` etc. where `.collect()` provides `DoubleEndedIterator`.
-        if view.punct(iter_tok + 3, b'.')
-            && view.ident(iter_tok + 4).is_some_and(|m| NON_LINEAR_ITER_METHODS.contains(&m))
+        if (view.punct(after_iter, b'.')
+            && view.ident(after_iter + 1).is_some_and(|m| NON_LINEAR_ITER_METHODS.contains(&m)))
+            || (view.pair(after_iter, b'|', b'>')
+                && view.ident(after_iter + 2).is_some_and(|m| NON_LINEAR_ITER_METHODS.contains(&m)))
         {
             return;
         }
         if is_locally_allowed(view, i, "collect_then_iter") {
             return;
         }
-        sink.report(view.span(dot, iter_tok + 2), COLLECT_THEN_ITER);
+        sink.report(view.span(operator, after_iter - 1), COLLECT_THEN_ITER);
         return;
     }
 
     // 2. Single-use intermediate `let [mut] tmp [: Vec<_>] = <expr>.collect[::<Vec<_>>]();`.
     if view.punct(after_collect, b';') {
-        check_let_binding(view, sink, dot, turbo_range, after_collect);
+        check_let_binding(view, sink, operator, turbo_range, after_collect);
     }
 }
 
@@ -239,7 +248,9 @@ fn check_let_binding(
     let Some(block_close) = find_enclosing_block_close(view, let_idx) else {
         return;
     };
-    if semi_idx >= block_close {
+    // A run of distinct bindings would otherwise rescan every suffix of a
+    // large block. Decline advice unless the *whole* use interval fits.
+    if semi_idx >= block_close || block_close - semi_idx > 4096 {
         return;
     }
 
@@ -335,9 +346,11 @@ fn find_enclosing_let(view: &View<'_, '_>, dot: usize) -> Option<(usize, usize)>
                 let open = view.opening(q)?;
                 q = open;
             }
-            K::P(b'>') => angle_depth = angle_depth.saturating_add(1),
+            K::P(b'>') if !view.after_pipe(q + 1) && !(q > 0 && view.pair(q - 1, b'-', b'>')) => {
+                angle_depth = angle_depth.saturating_add(1);
+            }
             K::P(b'<') => angle_depth = angle_depth.saturating_sub(1),
-            K::P(b'(' | b'[' | b'{' | b';') if angle_depth == 0 => return None,
+            K::P(b'(' | b'[' | b'{' | b';') => return None,
             K::Ident if angle_depth == 0 && !tok.after_dot() && !tok.after_colons() && view.is_ident(q, "let") => {
                 // Verify `skip_let_type_to_eq` agrees with `eq` (ensuring a clean simple `let`).
                 let after_name = if view.is_ident(q + 1, "mut") { q + 3 } else { q + 2 };
@@ -510,21 +523,22 @@ fn match_sole_pipeline_consumer(
     let mut last_method: Option<&str> = None;
     // Bounded: advances `cur` strictly forward up to `block_close`.
     while cur < block_close && view.punct(cur, b'.') {
-        let Some(m) = view.ident(cur + 1) else { break };
+        let m = view.ident(cur + 1)?;
         if NON_LINEAR_ITER_METHODS.contains(&m) {
             return None;
         }
         last_method = Some(m);
         let mut next = cur + 2;
         if next + 2 < block_close && view.colons(next) && view.punct(next + 2, b'<') {
-            let Some(gt) = matching_angle_close(view, next + 2) else { break };
+            let gt = matching_angle_close(view, next + 2)?;
             next = gt + 1;
         }
         if next < block_close && view.punct(next, b'(') {
-            let Some(close) = view.closing(next) else { break };
+            let close = view.closing(next)?;
             cur = close + 1;
         } else {
-            cur = next;
+            // A field, `.await` or postfix `.match` is not a method call.
+            return None;
         }
     }
 
@@ -657,6 +671,26 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::CollectThenIter;
+
+    #[test]
+    fn pipe_stages_and_postfix_match_are_distinct() {
+        assert_eq!(
+            found(R, "fn f() { xs.iter() |> collect::<Vec<_>> |> into_iter; }", FILE),
+            [("collect-then-iter", "|> collect::<Vec<_>> |> into_iter")]
+        );
+        assert_eq!(
+            found(R, "fn f() { let v: Vec<_> = xs.iter() |> collect(_); for x in v { emit(x); } }", FILE),
+            [("collect-let-then-iter", "let v: Vec<_> = xs.iter() |> collect(_);")]
+        );
+        none(R, &[
+            "fn f() { xs.iter() |> collect::<HashSet<_>> |> into_iter; }",
+            "fn f() { xs.iter().collect::<Vec<_>>() |> iter::consume; }",
+            "fn f() { xs.iter().collect::<Vec<_>>() |> iter!(); }",
+            "fn f() { xs.iter().collect::<Vec<_>>() |> into_iter |> rev; }",
+            "fn f() { let v: Vec<_> = xs.iter().collect(); v.into_iter().match { it => consume(it) }; }",
+            "fn f() { comptime { xs.iter().collect::<Vec<_>>().iter(); } }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {

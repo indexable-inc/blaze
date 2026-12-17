@@ -21,7 +21,8 @@ use blaze_own::cap::Vec;
 use crate::engine::{Cand, Plan};
 use crate::rules::{
     Kind, Module, View,
-    scope_track::{is_locally_allowed, matching_angle_close},
+    scope_track::is_locally_allowed,
+    thread_bound_cache::{field_separator, struct_body_or_semi},
 };
 use crate::{Arg, Rule, Run, Span, Template, TestBits};
 
@@ -30,7 +31,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::RedundantAutoDerive,
     name: "redundant-auto-derive",
     lint: "redundant_auto_derive",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "redundant-auto-derive",
@@ -223,67 +224,12 @@ fn item_visibility_before(view: &View<'_, '_>, struct_idx: usize) -> (usize, boo
 /// True when the `struct` at `struct_idx` has all bare-`pub` fields (or is a bare-`pub` unit/empty
 /// struct), matching the compiler's `is_auto_copy_pub_view`.
 fn struct_is_all_pub(view: &View<'_, '_>, struct_idx: usize, struct_is_pub: bool) -> bool {
-    let len = view.len();
-    let mut cur = struct_idx + 2;
-    if cur < len && view.punct(cur, b'<') {
-        let Some(end) = matching_angle_close(view, cur) else { return false };
-        cur = end + 1;
-    }
-    if cur < len && view.is_ident(cur, "where") {
-        cur = skip_where_clause(view, cur + 1);
-    }
-    if cur >= len {
-        return false;
-    }
-    if view.punct(cur, b';') {
+    let Some(open) = struct_body_or_semi(view, struct_idx) else { return false };
+    if view.punct(open, b';') {
         return struct_is_pub;
     }
-    if view.punct(cur, b'{') {
-        let Some(close) = view.closing(cur) else { return false };
-        return delimited_fields_all_pub(view, cur, close, struct_is_pub);
-    }
-    if view.punct(cur, b'(') {
-        let Some(close) = view.closing(cur) else { return false };
-        return delimited_fields_all_pub(view, cur, close, struct_is_pub);
-    }
-    false
-}
-
-/// Advances past a `where ...` clause to the opening `{` or terminating `;` of a struct.
-fn skip_where_clause(view: &View<'_, '_>, mut cur: usize) -> usize {
-    let len = view.len();
-    let mut angle = 0u32;
-    while cur < len {
-        if view.punct(cur, b'(') || view.punct(cur, b'[') {
-            if let Some(close) = view.closing(cur) {
-                cur = close + 1;
-                continue;
-            }
-            return len;
-        }
-        if view.punct(cur, b'{') {
-            if cur > 0 && view.is_ident(cur - 1, "const") {
-                if let Some(close) = view.closing(cur) {
-                    cur = close + 1;
-                    continue;
-                }
-                return len;
-            }
-            if angle == 0 {
-                return cur;
-            }
-        }
-        if view.punct(cur, b';') && angle == 0 {
-            return cur;
-        }
-        if view.punct(cur, b'<') {
-            angle = angle.saturating_add(1);
-        } else if view.punct(cur, b'>') {
-            angle = angle.saturating_sub(1);
-        }
-        cur += 1;
-    }
-    len
+    let Some(close) = view.closing(open) else { return false };
+    delimited_fields_all_pub(view, open, close, struct_is_pub)
 }
 
 /// Checks every field inside a struct's `{ ... }` or `( ... )` body has bare `pub` visibility
@@ -309,29 +255,19 @@ fn delimited_fields_all_pub(
             break;
         }
         count += 1;
-        // Must begin with bare `pub` (NOT `pub(...)`).
-        if !view.is_ident(at, "pub") || view.punct(at + 1, b'(') {
+        // In a tuple struct `pub (A, B)` is a public tuple-typed field.
+        if !view.is_ident(at, "pub") || (view.punct(at + 1, b'(')
+            && matches!(view.ident(at + 2), Some("crate" | "in" | "super" | "self")))
+        {
             return false;
         }
-        at += 1;
-        // Advance past field declaration (name + type + optional `= default`) to top-level `,` or `close`.
-        let mut angle = 0u32;
-        while at < close {
-            if view.punct(at, b'(') || view.punct(at, b'[') || view.punct(at, b'{') {
-                let Some(inner_close) = view.closing(at) else { return false };
-                at = inner_close + 1;
-                continue;
-            }
-            if view.punct(at, b'<') {
-                angle = angle.saturating_add(1);
-            } else if view.punct(at, b'>') {
-                angle = angle.saturating_sub(1);
-            } else if view.punct(at, b',') && angle == 0 {
-                at += 1;
-                break;
-            }
-            at += 1;
+        let Some(end) = field_separator(view, at + 1, close, b',') else {
+            return false;
+        };
+        if end <= at + 1 {
+            return false;
         }
+        at = end + 1;
     }
     if count == 0 { struct_is_pub } else { true }
 }
@@ -489,24 +425,25 @@ fn full_attr_delete_span(text: &str, attr_span: Span) -> Option<Span> {
     let end = crate::index(attr_span.end);
     text.get(start..end)?;
 
-    // Scan backward to the beginning of the line to check if only horizontal whitespace precedes `#`.
+    // Stop at the first non-space. Repeated inline derives must not each
+    // rescan the entire line prefix.
     let mut line_start = start;
-    while line_start > 0 && bytes[line_start - 1] != b'\n' {
+    while line_start > 0 && matches!(bytes.get(line_start - 1), Some(b' ' | b'\t')) {
         line_start -= 1;
     }
-    let only_ws_before = bytes[line_start..start].iter().all(|&b| b == b' ' || b == b'\t');
+    let only_ws_before = line_start == 0 || bytes.get(line_start - 1) == Some(&b'\n');
 
     // Scan forward past trailing horizontal whitespace.
     let mut after = end;
-    while after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t') {
+    while matches!(bytes.get(after), Some(b' ' | b'\t')) {
         after += 1;
     }
 
     if only_ws_before {
-        if after < bytes.len() && bytes[after] == b'\n' {
+        if bytes.get(after) == Some(&b'\n') {
             return Some(Span::new(crate::low_u32(line_start), crate::low_u32(after + 1)));
         }
-        if after + 1 < bytes.len() && bytes[after] == b'\r' && bytes[after + 1] == b'\n' {
+        if bytes.get(after..)?.starts_with(b"\r\n") {
             return Some(Span::new(crate::low_u32(line_start), crate::low_u32(after + 2)));
         }
     }
@@ -672,6 +609,27 @@ pub struct FullOptOut {
 }
 "
         );
+    }
+
+    #[test]
+    fn reflection_keeps_private_fields_and_respects_type_and_expression_boundaries() {
+        for src in [
+            "#[blaze::reflect] #[derive(Debug)] struct S { pub b: bool = X < Y, secret: u8 }",
+            "#[derive(Debug)] #[blaze::reflect] struct S { pub b: Foo<T, hidden: u8 }",
+            "#[derive(Debug)] #[blaze::reflect] struct S(pub(crate) (T, U));",
+        ] {
+            let (count, fixed) = fix_with(src, blaze_scope());
+            assert_eq!(count, 0);
+            assert_eq!(fixed.as_str(), src);
+        }
+        let src = "#[blaze::reflect] #[derive(Debug)] #[derive(Clone)] struct Pair(pub (u8, u8));";
+        let (count, fixed) = fix_with(src, blaze_scope());
+        assert_eq!(count, 2);
+        assert_eq!(fixed.as_str(), "#[blaze::reflect] struct Pair(pub (u8, u8));");
+        let src = "#[derive(Debug)] #[blaze::reflect] struct S { pub f: Pair<fn() -> T, U>, pub b: bool = X |> check }";
+        let (count, fixed) = fix_with(src, blaze_scope());
+        assert_eq!(count, 1);
+        assert_eq!(fixed.as_str(), "#[blaze::reflect] struct S { pub f: Pair<fn() -> T, U>, pub b: bool = X |> check }");
     }
 
     #[test]

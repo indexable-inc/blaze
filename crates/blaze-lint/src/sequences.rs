@@ -5,8 +5,8 @@
 //!   2 KB L1 slot lookup, early empty-slot rejection, and one `u64` compare (zero `memcmp`, zero
 //!   second load, zero length table load).
 //! - Sequence-participating words occupy `WORDS[0..SEQ_WORD_COUNT]` so `SEQ_DFA`'s `u8` alphabet
-//!   stays compact (`<= 130` symbols) while `WORDS` scales to `1,023` words (`u16` IDs packed
-//!   with 6 lex-time context flag bits inside the same 12-byte `Tok`).
+//!   stays compact (`<= 130` symbols) while `WORDS` uses nine-bit IDs packed
+//!   with seven lex-time context flag bits inside the same 12-byte `Tok`.
 //! - The sequences compile at `const` time via [`bstd::automaton::compile_token_dfa`] into one
 //!   L1-resident equivalence-class + comb-compressed Aho-Corasick [`bstd::automaton::TokenDfa`]
 //!   (`<= 16 KB`), stepped inside the single streaming walk pass.
@@ -18,15 +18,15 @@ use crate::{RENAMES, Template};
 /// Longest sequence pattern length in symbols (re-exported for differential tests).
 pub(crate) const LIVE: usize = 8;
 
-/// Bitmask for extracting the 10-bit word index from `Tok::wf` (`0..1023`, `NO_WORD = 0x03FF`).
-pub(crate) const WORD_MASK: u16 = 0x03FF;
+/// The seventh context flag shares the packed field with the nine-bit word index.
+pub(crate) const WORD_MASK: u16 = 0x01FF;
 
 /// A token that is no word of [`WORDS`].
 pub(crate) const NO_WORD: u16 = WORD_MASK;
 
 /// Every word referenced by [`SEQS`] MUST appear in `WORDS[..SEQ_WORD_COUNT]`, keeping
 /// `SEQ_DFA`'s `u8` symbol alphabet compact (~120 symbols) while allowing `WORDS` to grow up to
-/// `1,023` entries (`u16`).
+/// the sentinel limit below.
 ///
 /// Kept as a plain literal slice (not a computed `const` block) so const-eval indexing is O(1).
 pub(crate) const SEQ_WORD_COUNT: usize = 106;
@@ -138,7 +138,7 @@ pub(crate) const fn byte_index(byte: u8) -> usize {
     usize::from_le_bytes(crate::zero_extend([byte]))
 }
 
-// WORDS is bounded by the 10-bit sentinel below.
+// WORDS is bounded by the nine-bit sentinel below.
 const fn word_id(index: usize) -> u16 {
     let [lo, hi, ..] = index.to_le_bytes();
     u16::from_le_bytes([lo, hi])
@@ -146,7 +146,7 @@ const fn word_id(index: usize) -> u16 {
 
 const _: () = {
     let limit = usize::from_le_bytes(crate::zero_extend(NO_WORD.to_le_bytes()));
-    assert!(WORDS.len() < limit, "word numbers fit in 10 bits below NO_WORD");
+    assert!(WORDS.len() < limit, "word numbers fit in 9 bits below NO_WORD");
     assert!(bytes_eq(WORDS[SEQ_WORD_COUNT - 1].as_bytes(), b"transmute_copy"), "SEQ_WORD_COUNT matches last SEQ word");
     assert!(bytes_eq(WORDS[SEQ_WORD_COUNT].as_bytes(), b"use"), "SEQ_WORD_COUNT matches first EXTRA word");
 };

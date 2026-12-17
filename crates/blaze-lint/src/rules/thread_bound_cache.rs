@@ -31,7 +31,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ThreadBoundCache,
     name: "thread-bound-cache",
     lint: "thread_bound_cache",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "cell-field",
@@ -59,22 +59,34 @@ pub(crate) fn check_struct_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: u
 /// Only parentheses immediately after the name and generics open a tuple
 /// struct. Skip entire groups in bounds, including const generic arguments.
 pub(super) fn struct_body_open(view: &View<'_, '_>, keyword: usize) -> Option<usize> {
+    struct_body_or_semi(view, keyword).filter(|&at| !view.punct(at, b';'))
+}
+
+pub(crate) fn struct_body_or_semi(view: &View<'_, '_>, keyword: usize) -> Option<usize> {
     view.path_ident(keyword + 1)?;
     let mut k = keyword + 2;
     if view.punct(k, b'<') {
         k = matching_angle_close(view, k)? + 1;
     }
-    if view.punct(k, b'(') {
+    if view.punct(k, b'(') || view.punct(k, b'{') || view.punct(k, b';') {
         return Some(k);
     }
-    while k < view.len() && !view.punct(k, b';') && !view.punct(k, b'}') {
-        if view.punct(k, b'{') && !view.is_ident(k - 1, "const") {
+    if !view.is_ident(k, "where") {
+        return None;
+    }
+    while k < view.len() && !view.punct(k, b'}') && !view.is_ident(k, "struct") {
+        if view.punct(k, b';') {
+            return Some(k);
+        }
+        if view.punct(k, b'{') && !matches!(view.ident(k - 1), Some("const" | "comptime")) {
             return Some(k);
         }
         if view.punct(k, b'<') {
             k = matching_angle_close(view, k)? + 1;
+        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            k = view.closing(k)? + 1;
         } else {
-            k = view.closing(k).unwrap_or(k) + 1;
+            k += 1;
         }
     }
     None
@@ -85,7 +97,7 @@ fn fields(view: &View<'_, '_>, open: usize, close: usize, braced: bool, sink: &m
     let mut start = open + 1;
     // Bounded: each turn moves `start` past one field (its next top-level `,`).
     while start < close {
-        let end = next_comma(view, start, close);
+        let Some(end) = field_separator(view, start, close, b',') else { return };
         let mut k = skip_attributes_and_visibility(view, start, end);
         let first = k;
         if braced {
@@ -104,25 +116,32 @@ fn fields(view: &View<'_, '_>, open: usize, close: usize, braced: bool, sink: &m
     }
 }
 
-/// The first `,` in `from..to` outside brackets and angle brackets, else `to`.
-fn next_comma(view: &View<'_, '_>, from: usize, to: usize) -> usize {
+/// The first top-level field separator, or `to`. Refuse malformed groups so
+/// autofixes never infer publicity when a field boundary is uncertain.
+pub(crate) fn field_separator(view: &View<'_, '_>, from: usize, to: usize, sep: u8) -> Option<usize> {
     let mut k = from;
     let mut angles = 0usize;
+    let mut default_expr = false;
     // Bounded: each turn moves `k` forward; a bracket jumps to its close.
     while k < to {
-        if view.punct(k, b',') && angles == 0 {
-            return k;
+        if view.punct(k, sep) && angles == 0 {
+            return Some(k);
         }
-        if view.punct(k, b'<') {
+        if view.punct(k, b'=') && angles == 0 {
+            default_expr = true;
+        } else if view.punct(k, b'<') && (!default_expr || angles > 0 || (k >= 2 && view.colons(k - 2))) {
+            // A comparison or shift in a default is not a generic argument.
             angles += 1;
-        } else if view.punct(k, b'>') && !(k > 0 && view.punct(k - 1, b'-') && view.touching(k - 1)) {
+        } else if view.punct(k, b'>') && !view.after_pipe(k + 1)
+            && !(k > 0 && (view.pair(k - 1, b'-', b'>') || view.pair(k - 1, b'=', b'>')))
+        {
             angles = angles.saturating_sub(1);
-        } else if let Some(shut) = view.closing(k) {
-            k = shut;
+        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
+            k = view.closing(k).filter(|&close| close < to)?;
         }
         k += 1;
     }
-    to
+    (angles == 0).then_some(to)
 }
 
 /// Past a field's `#[..]` attributes and its `pub`, `pub(crate)`, `pub(in path)`.
@@ -180,6 +199,8 @@ mod tests {
 
     #[test]
     fn a_cell_around_a_container_is_reported() {
+        assert_eq!(kinds(R, "#[blaze::reflect] struct S { a: bool = X < Y, b: Cell<Option<u8>> }"), ["cell-field"]);
+        assert_eq!(kinds(R, "struct S { a: Pair<fn() -> T, U>, b: Cell<Option<u8>> }"), ["cell-field"]);
         assert_eq!(
             found(R, "pub struct Records {\n    beginnings: RefCell<bstd::cap::Map<[u8; 16], Option<ItemKey>>>,\n}", FILE),
             [("cell-field", "beginnings: RefCell<bstd::cap::Map")]

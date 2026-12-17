@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::FailOpenBudgetBreak,
     name: "fail-open-budget-break",
     lint: "fail_open_budget_break",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "fail-open-break",
@@ -262,7 +262,7 @@ fn skip(v: &View<'_, '_>, i: usize, end: usize) -> Option<usize> {
     if v.punct(i, b'!') {
         return super::macro_input_end(v, i);
     }
-    if matches!(v.ident(i), Some("async" | "const")) {
+    if matches!(v.ident(i), Some("async" | "const" | "comptime")) {
         let open = if v.is_ident(i + 1, "move") { i + 2 } else { i + 1 };
         if v.punct(open, b'{') {
             return v.closing(open);
@@ -353,6 +353,7 @@ mod tests {
             "fn f() -> Result<()> { 'a: loop { loop { if MAX_STEPS <= steps { break 'a; } } } Ok(()) }",
             "fn f() -> Result<()> { if on { loop { if hops == MAX_HOPS { break; } } return Ok(()); } Err(E) }",
             "fn f() -> Result<()> { loop { if fuel == 0 { break; } } let g = || { Err(E) }; Ok(()) }",
+            "fn f() -> Result<()> { loop { if fuel == 0 { break; } } comptime { check()?; } Ok(()) }",
             "fn f() -> Result<()> { loop { if fuel == 0 { break; } } fn g() -> Result<()> { Err(E) } Ok(()) }",
         ] {
             assert!(found(R, src, FILE) == [("fail-open-break", "break")], "{src}");
@@ -430,6 +431,7 @@ mod tests {
             "fn f() -> Result<()> { loop { if fuel == 0 { break; } } ensure!(fuel > 0, Limit); Ok(()) }",
             "fn f() -> Result<()> { let r = { loop { if fuel == 0 { break; } } Ok(()) }; Err(E) }",
             "fn f() -> Result<()> { quote! { loop { if fuel == 0 { break; } } } Ok(()) }",
+            "fn f() -> Result<()> { comptime { loop { if fuel == 0 { break; } } } Ok(()) }",
             "quote! { fn f() -> Result<()> { loop { if fuel == 0 { break; } } Ok(()) } }",
             "fn f() -> Result<()> { loop { if fuel == 0 { break; } } if complete { return Ok(()); } Err(E) }",
             "fn f() -> Result<()> { loop { if depth > LIMIT { loop { break; } } } Ok(()) }",

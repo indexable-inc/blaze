@@ -176,6 +176,8 @@ fn simple_return_without_body(v: Tokens<'_>, start: usize) -> bool {
 fn next_item_after_blank_line(v: Tokens<'_>, end: usize) -> bool {
     if !matches!(v.at(end + 1), "fn" | "struct" | "enum" | "trait" | "mod" | "pub"
         | "union" | "const" | "static" | "type" | "use" | "impl" | "extern")
+        && !(v.is(end + 1, "comptime") && v.is(end + 2, "fn"))
+        && !(v.is(end + 1, "machine") && v.ident(end + 2))
     {
         return false;
     }

@@ -59,7 +59,9 @@ cases! {
     non_snake_case: "non_snake_case", "fn doWork() {}",
         ["fn do_work() {}", "fn f() { let Some(x) = y; }"];
     non_camel_case_types: "non_camel_case_types", "struct byte_count;",
-        ["struct ByteCount;", "fn f() { let byte_count = 0; }"];
+        ["struct ByteCount;", "fn f() { let byte_count = 0; }",
+         "pub comptime fn schema() -> type using alloc: Alloc<'_> { u8 }",
+         "comptime fn schema<T>() -> type where T: Copy { T }"];
     non_upper_case_globals: "non_upper_case_globals", "static mut byte_count: u8 = 0;",
         ["const COUNT: u8 = 0;", "const fn byte_count() {}"];
     almost_swapped: "clippy::almost_swapped", "fn f(mut a: u8, mut b: u8) { a = b; b = a; }",
@@ -140,6 +142,72 @@ cases! {
          "const X: f32 = 3.4028235678e38f32;"];
     use_self: "clippy::use_self", "impl Widget { fn new() -> Widget { Self {} } }",
         ["impl Widget { fn new() -> Self { Self {} } }", "impl Widget { fn new() -> Other { Other {} } }"];
+}
+
+#[test]
+fn cognitive_complexity_tracks_the_body_after_using_and_both_match_forms() {
+    // Each nested if scores two. The match itself brings the total to 27.
+    for positive in [
+        concat!("fn f<T>(x: T) -> () using alloc: Alloc<'_> { x.match { _ => {",
+            "if a {} if a {} if a {} if a {} if a {} if a {} if a {}",
+            "if a {} if a {} if a {} if a {} if a {} if a {} } } }"),
+        concat!("fn f(x: bool) { x |> match { _ => {",
+            "if a {} if a {} if a {} if a {} if a {} if a {} if a {}",
+            "if a {} if a {} if a {} if a {} if a {} if a {} } } }"),
+        concat!("fn f(x: bool) { x.match { _ => {",
+            "if a {} if a {} if a {} if a {} if a {} if a {} if a {}",
+            "fn local<T>() using alloc: Alloc<'_> { if b {} } fn empty() {}",
+            "if a {} if a {} if a {} if a {} if a {} if a {} } } }"),
+    ] {
+        check("clippy::cognitive_complexity", positive, &[
+            concat!("fn f(x: bool) { x.match { _ => {} }",
+                "if a {} if a {} if a {} if a {} if a {} if a {} if a {}",
+                "if a {} if a {} if a {} if a {} if a {} if a {} }"),
+            concat!("fn f(x: bool) { x.match { _ => {",
+                "if a {} if a {} if a {} if a {} if a {} if a {}",
+                "fn local<T>() { if b {} }",
+                "if a {} if a {} if a {} if a {} if a {} if a {} } } }"),
+        ]);
+    }
+}
+
+#[test]
+fn both_waves_walk_deep_matches_and_attributes_once() -> Result<(), crate::LintError> {
+    use core::fmt::Write;
+
+    let mut source = blaze_own::FixedString::<16384>::new();
+    assert!(source.write_str("#[a").is_ok());
+    for _ in 0..512 {
+        assert!(source.write_str("(").is_ok());
+    }
+    for _ in 0..512 {
+        assert!(source.write_str(")").is_ok());
+    }
+    assert!(source.write_str("] fn f(x: bool) { ").is_ok());
+    for _ in 0..512 {
+        assert!(source.write_str("x.match{_=>x |> match{_=>").is_ok());
+    }
+    assert!(source.write_str("x").is_ok());
+    for _ in 0..512 {
+        assert!(source.write_str("}}").is_ok());
+    }
+    assert!(source.write_str("}").is_ok());
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scratch = Scratch::new_in(alloc);
+    let mut findings = Findings::new_in(alloc);
+    let mut syntax = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+    let unit = Unit { text: source.as_str(), holes: &[], scope: FILE.in_blaze_edition() };
+    let variants = Variants::new_in(alloc);
+    let mut stream = Stream::new(ActiveLintMask::ALL, true, &mut syntax, alloc);
+    let done = crate::lint_in_scratch_with_wave1(
+        &RuleSet::only(&[]), &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
+    )?;
+    assert_eq!(done.walk_visits, crate::index(done.tokens));
+    drop(stream);
+    let cognitive = LintId::named("clippy::cognitive_complexity");
+    assert_eq!(syntax.iter().filter(|f| f.lint == cognitive).count(), 1);
+    Ok(())
 }
 
 #[test]

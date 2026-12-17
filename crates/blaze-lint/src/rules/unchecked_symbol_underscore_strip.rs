@@ -1,5 +1,6 @@
 //! An ELF symbol's initial underscore is part of its identity.
 
+use blaze_hash::cap::Map;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use super::{K, Kind, Module, Sink, View, find_fn_parts, find_loop_body_open, scope_track};
 use crate::allowed::{ALLOW_SYMBOL_STRIP, SYMBOL_CONTEXT};
@@ -10,7 +11,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedSymbolUnderscoreStrip,
     name: "unchecked-symbol-underscore-strip",
     lint: "unchecked_symbol_underscore_strip",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-symbol-underscore-strip",
@@ -47,17 +48,22 @@ pub(crate) struct Context<'u> {
     blocks: Vec<usize>,
     pending: Vec<(usize, usize)>,
     bindings: Vec<Binding<'u>>,
+    verbatim: Map<&'u str, usize>,
 }
 
 impl<'u> Context<'u> {
     pub(crate) const fn new() -> Self {
-        Self { symbol_end: 0, gated_end: 0, blocks: Vec::new(), pending: Vec::new(), bindings: Vec::new() }
+        Self {
+            symbol_end: 0, gated_end: 0, blocks: Vec::new(), pending: Vec::new(),
+            bindings: Vec::new(), verbatim: Map::new(),
+        }
     }
 
     pub(crate) fn finish(self, alloc: Alloc<'_>) {
         self.blocks.drop_with(alloc);
         self.pending.drop_with(alloc);
         self.bindings.drop_with(alloc);
+        self.verbatim.drop_with(alloc);
     }
 
     pub(crate) fn bits(&self, i: usize) -> u16 {
@@ -76,7 +82,9 @@ impl<'u> Context<'u> {
             self.blocks.pop();
         }
         while self.bindings.last().is_some_and(|b| b.end <= i) {
-            self.bindings.pop();
+            if let Some(binding) = self.bindings.pop() {
+                let _removed = self.verbatim.remove(binding.name);
+            }
         }
         if i < self.gated_end {
             return;
@@ -136,7 +144,11 @@ impl<'u> Context<'u> {
             self.gated_end = arm_end(v, i + 2, block_end);
         } else if v.is_ident(i, "let") {
             if let Some(binding) = verbatim_binding(v, i, block_end) {
-                self.bindings.push(binding);
+                // The first live binding already covers nested occurrences.
+                if !self.verbatim.contains_key(binding.name) {
+                    let _previous = self.verbatim.insert(binding.name, binding.start);
+                    self.bindings.push(binding);
+                }
             }
         }
     }
@@ -186,7 +198,9 @@ fn platform_arm(v: &View<'_, '_>, arrow: usize) -> bool {
     let mut end = arrow;
     while start > 0 {
         let prev = start - 1;
-        if matches!(v.kind(prev), Some(K::P(b'{' | b'}' | b',' | b';'))) {
+        if matches!(v.kind(prev), Some(K::P(b'{' | b'}' | b',' | b';')))
+            || (prev > 0 && v.pair(prev - 1, b'=', b'>'))
+        {
             break;
         }
         if v.is_ident(prev, "if") {
@@ -397,8 +411,12 @@ fn platform_pattern(v: &View<'_, '_>, mut start: usize, end: usize) -> bool {
 
 /// Follow fields, calls and projections back to their receiver. Skip call arguments
 /// so that e.g. parser.text(symbol) does not itself become a symbol.
-fn symbol_receiver(v: &View<'_, '_>, mut end: usize, bindings: &[Binding<'_>], resolution: bool) -> bool {
-    while end > 0 {
+fn symbol_receiver(v: &View<'_, '_>, mut end: usize, verbatim: &Map<&str, usize>, resolution: bool) -> bool {
+    // A repeated strip_prefix chain can trigger at every projection.
+    for _ in 0..256 {
+        if end == 0 {
+            break;
+        }
         let mut at = end - 1;
         if v.punct(at, b'?') {
             end = at;
@@ -428,7 +446,7 @@ fn symbol_receiver(v: &View<'_, '_>, mut end: usize, bindings: &[Binding<'_>], r
             continue;
         }
         let Some(name) = v.path_ident(at) else { return false };
-        if symbol(name) || bindings.iter().any(|b| b.start <= at && at < b.end && b.name == name)
+        if symbol(name) || verbatim.get(name).is_some_and(|&start| start <= at)
             || (resolution && matches!(name, "s" | "name" | "raw" | "verbatim" | "spelling"))
         {
             return true;
@@ -444,14 +462,17 @@ fn symbol_receiver(v: &View<'_, '_>, mut end: usize, bindings: &[Binding<'_>], r
 fn generic_method(v: &View<'_, '_>, mut at: usize) -> Option<usize> {
     // At most one increment per token before the closing angle.
     let mut depth = 1usize;
-    while at > 0 {
+    for _ in 0..super::MAX_HEADER_STEPS {
+        if at == 0 {
+            break;
+        }
         at -= 1;
         if v.punct(at, b'<') {
             depth -= 1;
             if depth == 0 {
                 return (at >= 3 && v.colons(at - 2)).then(|| at - 3);
             }
-        } else if v.punct(at, b'>') && !(at > 0 && v.punct(at - 1, b'-')) {
+        } else if v.punct(at, b'>') && !v.after_pipe(at + 1) && !(at > 0 && v.punct(at - 1, b'-')) {
             depth += 1;
         } else if matches!(v.kind(at), Some(K::P(b';' | b'{'))) {
             break;
@@ -508,8 +529,19 @@ impl Context<'_> {
         if end <= open + 1 || !underscore(v.str_at(end - 1)) {
             return;
         }
+        let path = scope_track::path_start(v, i);
+        let target = if path >= 2 && v.colons(path - 2) { path - 2 } else { path };
         let receiver_end = if v.punct(i - 1, b'.') && end == open + 2 {
             i - 1
+        } else if target >= 3 && v.after_pipe(target)
+            && (path == i || (i >= 3 && v.path_ident(i - 3) == Some("str")))
+            && (end == open + 2 || (end == open + 4 && v.is_ident(open + 1, "_") && v.punct(open + 2, b',')))
+        {
+            let last = target - 3;
+            if !v.direct_pipe_input(last) {
+                return;
+            }
+            last + 1
         } else if i >= 3 && v.colons(i - 2) && v.path_ident(i - 3) == Some("str")
             && end >= open + 4 && v.punct(end - 2, b',')
         {
@@ -518,7 +550,7 @@ impl Context<'_> {
         } else {
             return;
         };
-        if symbol_receiver(v, receiver_end, &self.bindings[..], bits & SYMBOL_CONTEXT != 0)
+        if symbol_receiver(v, receiver_end, &self.verbatim, bits & SYMBOL_CONTEXT != 0)
             && !scope_track::is_locally_allowed(v, i, RULE.lint)
         {
             sink.report(v.span(i, i), 0);
@@ -530,6 +562,22 @@ impl Context<'_> {
 mod tests {
     use super::RULE;
     use crate::rules::tests::{FILE, found, none};
+
+    #[test]
+    fn pipe_receivers_and_platform_arms() {
+        for src in [
+            "fn f() { sym |> strip_prefix('_'); }",
+            "fn f() { sym.as_str() |> str::strip_prefix(_, '_'); }",
+            "fn f() { fmt.match { Elf => sym |> str::strip_prefix('_'), _ => None } }",
+        ] {
+            assert_eq!(found(RULE.rule, src, FILE), [("unchecked-symbol-underscore-strip", "strip_prefix")], "{src}");
+        }
+        none(RULE.rule, &[
+            "fn f() { other |> str::strip_prefix('_'); }",
+            "fn f() { sym |> other::strip_prefix('_'); }",
+            "fn f() { fmt.match { MachO => sym |> str::strip_prefix('_'), _ => None } }",
+        ]);
+    }
 
     #[test]
     fn unicode_underscore_escapes() {

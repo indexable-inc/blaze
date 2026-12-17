@@ -38,7 +38,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::PreferBstdBattery,
     name: "prefer-bstd-battery",
     lint: "prefer_bstd_battery",
-    version: 4,
+    version: 5,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "prefer-bstd-battery",
@@ -111,19 +111,28 @@ fn visit_use(
     mut report: impl FnMut(usize, usize),
 ) {
     let mut head = use_idx + 1;
-    while head < view.len() {
+    // A malformed `use local::{use local::{...}}` can hide another import
+    // inside a group jumped by next_top_level_comma. Partition at real
+    // keywords before walking leaves so no two imports rescan a subtree.
+    let limit = (head..view.len())
+        .find(|&i| view.punct(i, b';') || view.is_ident(i, "use"))
+        .unwrap_or(view.len());
+    while head < limit {
         if view.colons(head) {
             head += 2;
+            if head >= limit {
+                break;
+            }
         }
         if view.punct(head, b'{') || view.punct(head, b'}') || view.punct(head, b',') {
             head += 1;
             continue;
         }
         let Some(name) = view.path_ident(head) else { break };
-        if view.is_ident(head, "use") || !is_use_head_continuation(view, head + 1, view.len()) {
+        if !is_use_head_continuation(view, head + 1, limit) {
             break;
         }
-        let end = next_top_level_comma(view, head + 1, view.len());
+        let end = next_top_level_comma(view, head + 1, limit);
         if let Some(idx) = lookup_external_crate_index(name) {
             report(head, idx);
             if !in_test {
@@ -269,7 +278,6 @@ const fn is_disallowed_prefix_word(word: u16) -> bool {
 fn is_use_head_continuation(view: &View<'_, '_>, at: usize, limit: usize) -> bool {
     at >= limit
         || view.colons(at)
-        || view.punct(at, b';')
         || view.punct(at, b',')
         || view.punct(at, b'}')
         || view.tok(at).is_some_and(|t| t.word() == W_AS)
@@ -279,7 +287,7 @@ fn is_use_head_continuation(view: &View<'_, '_>, at: usize, limit: usize) -> boo
 fn next_top_level_comma(view: &View<'_, '_>, mut i: usize, limit: usize) -> usize {
     // Bounded: `i` strictly advances toward `limit`.
     while i < limit {
-        if view.punct(i, b',') || view.punct(i, b'}') || view.punct(i, b';') || view.is_ident(i, "use") {
+        if view.punct(i, b',') || view.punct(i, b'}') {
             return i;
         }
         if view.punct(i, b'{') {
@@ -625,7 +633,8 @@ impl crate::Scope {
 }
 
 /// Non-recursive, zero-alloc scanner for the body of one `use ...;` statement starting
-/// immediately after the `use` keyword. Consumes tokens up through `;` (or EOF).
+/// immediately after the `use` keyword. Stop before a second import on malformed
+/// input so the file scanner can still process its bindings.
 fn scan_use_after_keyword(
     sig: &mut Peekable<Sig<'_>>,
     imports: &mut ScopeImports,
@@ -643,11 +652,8 @@ fn scan_use_after_keyword(
     let mut root_depth = 0usize;
     let mut at_root = true;
 
-    // Bounded: consumes at least one token per turn until `;` or EOF.
-    while let Some((kind, _, word)) = sig.next() {
-        // A second use cannot belong to this tree. Stop malformed imports
-        // here so read_use on each keyword never scans the same suffix.
-        if kind == TokenKind::Semi || (kind == TokenKind::Ident && word == "use") {
+    while let Some((kind, _, word)) = sig.next_if(|t| t.0 != TokenKind::Ident || t.2 != "use") {
+        if kind == TokenKind::Semi {
             break;
         }
         if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
@@ -981,6 +987,33 @@ mod tests {
     };
 
     const R: Rule = Rule::PreferBstdBattery;
+
+    #[test]
+    fn malformed_imports_stop_at_the_next_keyword_even_inside_groups() {
+        let expected = super::top_level_battery_bound("use serde_json;");
+        assert_eq!(super::top_level_battery_bound("use local::Thing use serde_json::Value;"), expected);
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut src = blaze_own::cap::String::new();
+            for _ in 0..2048 {
+                src.push_str("use local::{");
+            }
+            src.push_str("use serde_json::Value;");
+            for _ in 0..2048 {
+                src.push('}');
+            }
+            assert_eq!(found(R, src.as_str(), FILE), [("prefer-bstd-battery", "serde_json")]);
+            assert_eq!(super::top_level_battery_bound(src.as_str()), expected);
+            src.free();
+        }
+    }
+
+    #[test]
+    fn absolute_pipe_targets_bypass_shadows_in_reflected_code() {
+        let src = "use bstd::url; #[blaze::reflect] struct S; \
+            comptime fn f() -> type { x.match { _ => x |> url::parse } |> ::r#url::parse }";
+        assert_eq!(found(R, src, FILE.in_blaze_edition()), [("prefer-bstd-battery", "r#url")]);
+    }
 
     #[test]
     fn nested_roots_raw_names_and_aliases_agree_across_walks() {

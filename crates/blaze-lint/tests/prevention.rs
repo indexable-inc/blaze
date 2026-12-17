@@ -1,4 +1,4 @@
-//! Exercise prevention rules in the third mask word through the public item pass.
+//! Exercise syntax, prevention rules and hostile input through the public item pass.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -10,6 +10,106 @@ const STAGE0: Rule = Rule::Stage0UnsupportedStd;
 const ORDER: Rule = Rule::UnorderedMapIterInCodegen;
 const RULES: [Rule; 3] = [CAPACITY, STAGE0, ORDER];
 const FILE: Scope = Scope::file(TestBits::NONE, false, false);
+
+#[test]
+fn reflection_and_comptime_leave_edition_and_proof_checks_active() {
+    let src = "
+        #[blaze::linear] #[blaze::reflect] pub(crate) struct StreamHandle;
+        #[blaze::reflect] struct SocketHandle;
+        #[blaze::verified_by(verify)] #[derive(Clone)] #[blaze::reflect]
+        struct VerifiedHeader { pub size: u32 }
+        #[blaze::reflect] struct Data { pub size: u32 }
+        comptime fn schema(comptime T: type) -> type using alloc: Alloc<'_> {
+            inline for f in fields { f |> std::mem::forget; }
+            T
+        }
+        fn read(bytes: [u8; 4]) {
+            bytes |> u32::from_le_bytes;
+            x.match { VerifiedHeader { size } => consume(size), _ => {} }
+            x |> Pin::new_unchecked;
+        }
+        impl core::ops::Deref for Data {}
+    ";
+    for rule in [Rule::BlazeEditionMacroRules, Rule::BlazeEditionProcMacro, Rule::ProcMacroDef] {
+        blaze_spans(rule, src, &[]);
+    }
+    blaze_spans(Rule::NonLinearTransfer, src, &["struct SocketHandle"]);
+    blaze_spans(Rule::VerifiedByConstruction, src, &["pub"]);
+    blaze_spans(Rule::Ambient, src, &["std"]);
+    blaze_spans(Rule::BlazeEditionForget, src, &["std::mem::forget"]);
+    blaze_spans(Rule::ManualWireCodec, src, &["u32::from_le_bytes"]);
+    blaze_spans(Rule::BlazeEditionManualFuture, src, &["Pin::new_unchecked"]);
+    blaze_spans(Rule::BlazeEditionDerefImpl, src, &["impl core::ops::Deref"]);
+}
+
+#[test]
+fn stacked_attributes_stop_at_their_own_target() {
+    blaze_spans(Rule::ConstantTime, "
+        mod m { #![blaze::constant_time] #![blaze::constant_time] fn a() { x / y } }
+        #[blaze::constant_time] #[blaze::reflect] #[blaze::constant_time]
+        fn b() using alloc: Alloc<'_> { x % y }
+        fn c() { x / y }
+    ", &["/", "%"]);
+    blaze_spans(Rule::UnprovenUnsafe, r#"
+        fn f() {
+            #[blaze::trust(unsafe, reason = "validated by caller")] #[cold]
+            let x = value.match { A => unsafe { g() }, _ => h() };
+            unsafe { next() }
+        }
+    "#, &["unsafe"]);
+    blaze_spans(Rule::NoExpectTooManyArgs, "
+        #[allow(too_many_arguments)] #[expect(too_many_arguments)] #[test] fn t() {}
+        #[allow(too_many_arguments)] #[cold] #[expect(too_many_arguments)] fn f() {}
+    ", &["#[allow(too_many_arguments)]", "#[expect(too_many_arguments)]"]);
+}
+
+#[test]
+fn deep_and_incomplete_token_streams_reach_the_end_of_the_item_pass() {
+    const DEPTH: usize = 2048;
+    let heap = blaze_own::testing::heap().alloc();
+    with alloc = heap {
+        for (prefix, open, middle, close, suffix) in [
+            ("fn f() { ", "{", "x", "}", " }"),
+            ("fn f() { ", "x.match { _ => ", "x", " }", " }"),
+            ("fn f() { ", "x |> ", "f", "", " }"),
+            ("fn f() { ", "a < ", "b", "", " }"),
+            ("fn f() { ", "a | ", "b", "", " }"),
+            ("fn f() { m!", "([", "x", "])", "; }"),
+            ("#[a", "(b", "", ")", "] fn f() {}"),
+            ("type T = ", "Foo<", "u8", ">", ";"),
+            ("fn f() { ", "loop {", "break", "}", " }"),
+            ("", "#[blaze::constant_time] ", "fn f() { x / y }", "", ""),
+            ("", "#[allow(too_many_arguments)] ", "#[test] fn t() {}", "", ""),
+            ("fn f() { use a; ", "{ ( [", "x |", "", ""),
+        ] {
+            let mut source = blaze_own::cap::String::new();
+            source.push_str(prefix);
+            for _ in 0..DEPTH {
+                source.push_str(open);
+            }
+            source.push_str(middle);
+            for _ in 0..DEPTH {
+                source.push_str(close);
+            }
+            source.push_str(suffix);
+            let mut out = Findings::new_in(heap);
+            let unit = Unit { text: source.as_str(), holes: &[], scope: FILE.in_blaze_edition() };
+            let result = lint(&RuleSet::ALL, &unit, heap, &mut out);
+            assert!(result.is_ok_and(|done| done.tokens >= 2048), "deep {open}");
+            assert!(out.list.iter().all(|f| {
+                let span = f.range;
+                span.start <= span.end && u32::try_from(span.of(unit.text).len()) == Ok(span.len())
+            }));
+            if open == "{" {
+                // The file-wide enum pass has its own explicit nesting limit.
+                source.push_str(" enum E { A, B, C }");
+                assert!(matches!(blaze_lint::Variants::gather(source.as_str(), heap),
+                    Err(blaze_lint::LintError::Capped { what: "bracket nesting in one file", .. })));
+            }
+            source.free();
+        }
+    }
+}
 
 fn expect(rule: Rule, text: &str, count: usize) {
     let alloc = blaze_own::testing::heap().alloc();
@@ -30,6 +130,80 @@ fn blaze_spans(rule: Rule, text: &str, expected: &[&str]) {
         assert_eq!(hit.rule(), rule);
         assert_eq!(hit.range.of(text), span, "{rule:?} in {text}");
     }
+}
+
+#[test]
+fn compile_time_regions_suspend_runtime_work_and_restore_it_at_item_boundaries() {
+    let text = "#[blaze::reflect] pub const comptime fn schema(comptime T: type) -> type
+        using { cap: Custom } where const { true } {
+            loop { x.clone(); Vec::new(); thread::sleep(d); break; }
+            fn runtime() { loop { y.clone(); Box::new(x); thread::spawn(f); break; } }
+            T
+        }
+        fn next() using alloc: Alloc<'_> {
+            loop {
+                comptime { { z.clone(); Vec::new(); thread::sleep(d); } }
+                r.clone(); String::new(); thread::sleep(d); break;
+            }
+        }";
+    blaze_spans(Rule::CloneInLoop, text, &[".clone()", ".clone()"]);
+    blaze_spans(Rule::Clones, text, &["clone()", "clone()"]);
+    blaze_spans(Rule::AmbientHeap, text, &["Box::new", "String::new"]);
+    blaze_spans(Rule::BlockingOnPool, text, &["thread::spawn", "thread::sleep"]);
+    let generics = "comptime fn a() -> T<{1}> { loop { x.clone(); } }
+        comptime fn b() -> T<A, { if c { 1 } else { 2 } }> { loop { x.clone(); } }
+        fn c<A>() where A: Trait, { loop { runtime.clone(); } }";
+    blaze_spans(Rule::CloneInLoop, generics, &[".clone()"]);
+}
+
+#[test]
+fn direct_and_qualified_pipe_targets_are_calls() {
+    let text = "fn f(x: T) {
+        x |> clone; x |> Clone::clone; r |> Result::unwrap; r |> expect(msg);
+        x |> Box::new; x |> to_owned; x |> to_vec(); d |> thread::sleep;
+        let value = Clone::clone; let ctor = Box::new; let sleeper = thread::sleep;
+        x |> clone::other; x |> unwrap::ok; x |> to_owned!(); x |> helper;
+    }";
+    blaze_spans(Rule::Clones, text, &["clone", "clone"]);
+    blaze_spans(Rule::Stops, text, &["unwrap", "expect"]);
+    blaze_spans(Rule::AmbientHeap, text, &["Box::new", "to_owned", "to_vec"]);
+    blaze_spans(Rule::AmbientHeap, "fn f(x: T) { x |> to_vec }", &["to_vec"]);
+    blaze_spans(Rule::AmbientHeap, "fn f(x: T) { x |> bstd::cap::Box::new }", &[]);
+    blaze_spans(Rule::BlockingOnPool, text, &["thread::sleep"]);
+    blaze_spans(Rule::Recursion, "fn recur(x: T) { x |> recur } fn other() { x |> other::f }", &["recur"]);
+}
+
+#[test]
+fn loop_header_match_arms_run_once_and_while_conditions_repeat() {
+    for text in [
+        "fn f() { for x in a.match { A => xs.clone(), B => ys } { x.clone(); } }",
+        "fn f() { for x in a |> match { A => xs.clone(), B => ys } { x.clone(); } }",
+        "fn f() { for x in (a.match { A => xs.clone(), B => ys }) { x.clone(); } }",
+    ] {
+        blaze_spans(Rule::CloneInLoop, text, &[".clone()"]);
+    }
+    blaze_spans(Rule::CloneInLoop, "fn f() { while x.match { A => x.clone(), B => y } { z.clone(); } }",
+        &[".clone()", ".clone()"]);
+}
+
+#[test]
+fn parameter_qualifiers_and_grouped_capabilities_keep_header_boundaries() {
+    let text = "pub comptime fn make<F: Fn() -> type>(comptime enabled: bool, comptime port: u16)
+        -> type using { cap: Cap } { T }
+        pub fn pair(comptime src: u32, comptime dst: u32) -> (u32, bool) using alloc: Alloc<'_> { work() }
+        fn private(comptime flag: bool) -> type { T }";
+    blaze_spans(Rule::BoolParam, text, &["enabled: bool"]);
+    blaze_spans(Rule::PrimitiveMeaning, text, &["port: u16"]);
+    blaze_spans(Rule::SwappableParameters, text, &["src: u32, comptime dst: u32"]);
+    blaze_spans(Rule::AnonTupleReturn, text, &["fn pair"]);
+    blaze_spans(Rule::Untyped, text, &[]);
+    let generated = "#[metadata(pub fn fake(flag: bool) {}, type Alias = Result<(), String>;)]
+        pub fn generated(a:A,b:B,c:C,d:D,e:E,f:F,g:G,h:H,i:I,j:J,k:K,l:L,m:M,n:N,o:O,p:P,
+            #[blaze::reflect] comptime enabled: bool, src: u32, _: u32, dst: u32) {}";
+    blaze_spans(Rule::BoolParam, generated, &["enabled: bool"]);
+    blaze_spans(Rule::SwappableParameters, generated, &[]);
+    blaze_spans(Rule::Untyped, generated, &[]);
+    blaze_spans(Rule::Untyped, "type Bad = Outer<; type Good = Result<(), String>;", &["type Good"]);
 }
 
 #[test]

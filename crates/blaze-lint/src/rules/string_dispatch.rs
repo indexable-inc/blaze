@@ -11,7 +11,8 @@
 
 use crate::engine::K;
 use crate::rules::fmt_idiom::string_or_bytes_content;
-use crate::rules::{Kind, Module, Sink, View};
+use crate::rules::scope_track::matching_angle_close;
+use crate::rules::{find_fn_parts, Kind, Module, Sink, View};
 use crate::sequences::{W_FN, W_IMPL, W_MATCH};
 use crate::{Rule, Template, TestBits};
 
@@ -20,7 +21,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::StringDispatch,
     name: "string-dispatch",
     lint: "string_dispatch",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "string-dispatch",
@@ -45,8 +46,8 @@ pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize,
         }
         W_FN => {
             if view.ident(i + 1).is_some_and(is_exempt_parser_fn_name) {
-                let open = find_body_open(view, i + 2)?;
-                return Some(view.closing(open)? + 1);
+                let (_, _, _, close) = find_fn_parts(view, i)?;
+                return Some(close + 1);
             }
         }
         W_MATCH => {
@@ -71,7 +72,7 @@ fn scan_impl_header(view: &View<'_, '_>, start: usize) -> Option<(usize, bool)> 
     let mut k = start;
     // Skip optional `impl<...>` generics.
     if view.punct(k, b'<') {
-        k = skip_angle_group(view, k)?;
+        k = matching_angle_close(view, k)? + 1;
     }
     let mut last_trait_ident: Option<&str> = None;
     let mut saw_for = false;
@@ -81,13 +82,13 @@ fn scan_impl_header(view: &View<'_, '_>, start: usize) -> Option<(usize, bool)> 
             let exempt = saw_for && matches!(last_trait_ident, Some("FromStr" | "Parse"));
             return Some((k, exempt));
         }
-        if view.punct(k, b';') {
+        if view.punct(k, b';') || view.is_ident(k, "impl") {
             return None;
         }
         if view.punct(k, b'(') || view.punct(k, b'[') {
             k = view.closing(k)?;
         } else if view.punct(k, b'<') {
-            k = skip_angle_group(view, k)?;
+            k = matching_angle_close(view, k)? + 1;
             continue;
         } else if !saw_for {
             if view.is_ident(k, "for") {
@@ -101,90 +102,38 @@ fn scan_impl_header(view: &View<'_, '_>, start: usize) -> Option<(usize, bool)> 
     None
 }
 
-/// Skips a balanced `<...>` generic argument/parameter list starting at `open`, returning the
-/// index immediately after the matching `>`.
-fn skip_angle_group(view: &View<'_, '_>, open: usize) -> Option<usize> {
-    let n = view.len();
-    let mut depth = 0usize;
-    let mut k = open;
-    // Bounded: each turn moves `k` forward.
-    while k < n {
-        if view.punct(k, b'<') {
-            depth += 1;
-        } else if view.punct(k, b'>') {
-            depth = depth.checked_sub(1)?;
-            if depth == 0 {
-                return Some(k + 1);
-            }
-        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
-            k = view.closing(k)?;
-        }
-        k += 1;
-    }
-    None
-}
-
-/// Finds the opening `{` of a `fn` body, returning `None` if `;` ends a signature.
-fn find_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
-    let n = view.len();
-    let mut k = start;
-    // Bounded: each turn moves `k` forward.
-    while k < n {
-        if view.punct(k, b'{') {
-            return Some(k);
-        }
-        if view.punct(k, b';') {
-            return None;
-        }
-        if view.punct(k, b'(') || view.punct(k, b'[') {
-            k = view.closing(k)?;
-        }
-        k += 1;
-    }
-    None
-}
-
-/// Inspects `match <expr> { ... }` and `<expr>.match { ... }` with `match` at `at`.
-fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
-    let n = view.len();
-    let mut open = at + 1;
-    let receiver_end = view.match_receiver_end(at);
-    if let Some(last) = receiver_end {
-        let receiver = matches!(
+/// Return the arm brace and final scrutinee token for prefix, postfix and pipe match.
+pub(super) fn match_head(view: &View<'_, '_>, at: usize) -> Option<(usize, usize)> {
+    if let Some(last) = view.match_receiver_end(at) {
+        return matches!(
             view.kind(last),
             Some(K::Ident | K::Raw | K::Lit | K::Int | K::Float | K::P(b')' | b']' | b'}' | b'?'))
-        );
-        if !receiver {
-            return;
-        }
-    } else if view.tok(at).is_some_and(|t| t.after_dot()) {
-        return;
+        ).then_some((at + 1, last));
     }
-    // Bounded: each turn moves `open` forward (brackets jump to their close).
-    while open < n {
-        // The inner suffix owns its arms in `match s.match { ... } { ... }`.
-        if view.is_ident(open, "match") && view.match_receiver_end(open).is_some() {
-            let Some(end) = view.closing(open + 1) else { return };
-            open = end + 1;
-            continue;
-        }
-        if view.punct(open, b'{') {
-            break;
-        }
-        if view.punct(open, b'(') || view.punct(open, b'[') {
-            match view.closing(open) {
-                Some(close) => open = close,
-                None => return,
-            }
-        }
-        if view.punct(open, b';') || view.punct(open, b'}') {
-            return;
+    if view.tok(at)?.after_dot() {
+        return None;
+    }
+    let mut open = at + 1;
+    while open < view.len() {
+        if view.is_ident(open, "match") {
+            // A nested suffix owns its arms. A second prefix starts an independent
+            // search, so malformed runs of keywords never rescan the same tail.
+            view.match_receiver_end(open)?;
+            open = view.closing(open + 1)?;
+        } else if view.punct(open, b'{') {
+            return (open > at + 1).then_some((open, open - 1));
+        } else if view.punct(open, b'(') || view.punct(open, b'[') {
+            open = view.closing(open)?;
+        } else if matches!(view.kind(open), Some(K::P(b';' | b'}' | b']' | b')') | K::Hole)) {
+            return None;
         }
         open += 1;
     }
-    if open >= n || (receiver_end.is_none() && open == at + 1) {
-        return;
-    }
+    None
+}
+
+fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
+    let Some((open, _)) = match_head(view, at) else { return };
     let Some(close) = view.closing(open) else { return };
 
     let mut total_arms = 0u32;
@@ -326,6 +275,7 @@ mod tests {
         let nested = r#"fn f(s: &str) { match s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } { _ => 1 } }"#;
         assert_eq!(found(R, nested, scope), [("string-dispatch", "match")]);
         for src in [
+            r#"fn parse(s: &str) -> u8 using { alloc: Alloc<'_> } { s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#,
             r#"fn parse(s: &str) { s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#,
             r#"fn f() { s.r#match() { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5 } }"#,
             r#"fn f() { s.match() { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5 } }"#,

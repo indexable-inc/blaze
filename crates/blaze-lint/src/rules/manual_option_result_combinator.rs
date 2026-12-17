@@ -35,7 +35,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualOptionResultCombinator,
     name: "manual-option-result-combinator",
     lint: "manual_option_result_combinator",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -162,11 +162,31 @@ impl ConstContext {
                 self.block_depth = self.block_depth.saturating_sub(1);
                 self.in_const = if self.block_depth < MAX_BLOCK_DEPTH { self.const_stack[self.block_depth] } else { false };
             }
+            K::Ident if tok.word() == W_MATCH && !self.in_const && !tok.in_comptime() => {
+                // In postfix and piped matches the keyword itself ends the
+                // header. A prefix match may instead have a block scrutinee.
+                let open = if view.match_receiver_end(i).is_some() {
+                    i + 1
+                } else if bare_word {
+                    let Some(open) = find_loop_body_open(view, i + 1) else { return };
+                    if open <= i + 1 {
+                        return;
+                    }
+                    open
+                } else {
+                    return;
+                };
+                let Some(close) = view.closing(open) else { return };
+                let Some(kind) = classify_trivial_match(view, open + 1, close) else { return };
+                if !is_locally_allowed(view, i, RULE.lint) {
+                    sink.report(view.span(i, open - 1), kind);
+                }
+            }
             K::Ident if bare_word => match tok.word() {
                 W_CONST => {
                     if is_const_fn_prefix(view, i) {
                         self.pending_fn_const = true;
-                    } else if !view.punct(i + 1, b'{') && view.ident(i + 1).is_some() {
+                    } else if !view.punct(i + 1, b'{') && view.path_ident(i + 1).is_some() {
                         // `const NAME: Ty = ...;` (not `const { ... }`, not `for const`).
                         let is_for_const = i > 0 && view.is_ident(i - 1, "for");
                         if !is_for_const {
@@ -178,13 +198,13 @@ impl ConstContext {
                 }
                 W_STATIC => {
                     // `static [mut] NAME: Ty = ...;` (exclude `'static`, which has `K::Life`).
-                    if view.ident(i + 1).is_some() {
+                    if view.path_ident(i + 1).is_some() {
                         self.in_const_item_init = true;
                         self.const_item_depth = self.block_depth;
                         self.in_const = true;
                     }
                 }
-                W_FN if view.ident(i + 1).is_some() => {
+                W_FN if view.path_ident(i + 1).is_some() => {
                     self.pending_fn = true;
                     self.item_group = 0;
                 }
@@ -194,17 +214,6 @@ impl ConstContext {
                     self.pending_fn_const = false;
                     self.item_group = 0;
                 }
-                W_MATCH if !self.in_const => {
-                    let Some(open) = find_loop_body_open(view, i + 1) else { return };
-                    if open <= i + 1 {
-                        return;
-                    }
-                    let Some(close) = view.closing(open) else { return };
-                    let Some(kind) = classify_trivial_match(view, open + 1, close) else { return };
-                    if !is_locally_allowed(view, i, "manual_option_result_combinator") {
-                        sink.report(view.span(i, open - 1), kind);
-                    }
-                }
                 _ => {}
             },
             K::P(_) | K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other => {}
@@ -212,10 +221,10 @@ impl ConstContext {
     }
 }
 
-/// True when `const` at `i` introduces a `const [unsafe] [extern ["ABI"]] fn <name>`.
+/// A const function can have additional modifiers, including `comptime`.
 fn is_const_fn_prefix(view: &View<'_, '_>, i: usize) -> bool {
     let mut k = i + 1;
-    if view.is_ident(k, "unsafe") {
+    while view.ident(k).is_some_and(|word| word != "const" && crate::engine::is_fn_modifier(word)) {
         k += 1;
     }
     if view.is_ident(k, "extern") {
@@ -224,7 +233,7 @@ fn is_const_fn_prefix(view: &View<'_, '_>, i: usize) -> bool {
             k += 1;
         }
     }
-    view.is_ident(k, "fn") && view.ident(k + 1).is_some()
+    view.is_ident(k, "fn") && view.path_ident(k + 1).is_some()
 }
 
 /// Parses `from..to` as an exact 2-arm `match` body and classifies trivial `Option` / `Result`
@@ -321,7 +330,7 @@ fn parse_exact_two_arms(view: &View<'_, '_>, from: usize, to: usize) -> Option<[
         if body_from >= body_to {
             return None;
         }
-        arms[count] = Arm { pat_from, pat_to, body_from, body_to };
+        *arms.get_mut(count)? = Arm { pat_from, pat_to, body_from, body_to };
         count += 1;
         cur = next_cur;
     }
@@ -386,7 +395,7 @@ fn check_option_pair(view: &View<'_, '_>, some_arm: Arm, none_arm: Arm) -> Optio
     if !is_pure_single_expr(view, b_from, b_to) || is_none_path(view, b_from, b_to) {
         return None;
     }
-    if is_variant_call(view, b_from, b_to, "Option", "Some") {
+    if variant_argument(view, b_from, b_to, "Option", "Some").is_some() {
         Some(MANUAL_OPTION_MAP)
     } else {
         Some(MANUAL_OPTION_AND_THEN)
@@ -396,17 +405,18 @@ fn check_option_pair(view: &View<'_, '_>, some_arm: Arm, none_arm: Arm) -> Optio
 fn check_result_pair(view: &View<'_, '_>, ok_arm: Arm, err_arm: Arm) -> Option<u8> {
     let err_name = parse_variant_single_binding(view, err_arm.pat_from, err_arm.pat_to, "Result", "Err", false)?;
     let (e_from, e_to) = unwrap_single_expr_body(view, err_arm.body_from, err_arm.body_to)?;
-    if !is_variant_forwarding_ident(view, e_from, e_to, "Result", "Err", err_name) {
+    let (arg, end) = variant_argument(view, e_from, e_to, "Result", "Err")?;
+    if end != arg + 1 || !view.is_ident(arg, err_name) {
         return None;
     }
     if parse_variant_single_binding(view, ok_arm.pat_from, ok_arm.pat_to, "Result", "Ok", true).is_none() {
         return None;
     }
     let (b_from, b_to) = unwrap_single_expr_body(view, ok_arm.body_from, ok_arm.body_to)?;
-    if !is_pure_single_expr(view, b_from, b_to) || is_variant_call(view, b_from, b_to, "Result", "Err") {
+    if !is_pure_single_expr(view, b_from, b_to) || variant_argument(view, b_from, b_to, "Result", "Err").is_some() {
         return None;
     }
-    if is_variant_call(view, b_from, b_to, "Result", "Ok") {
+    if variant_argument(view, b_from, b_to, "Result", "Ok").is_some() {
         Some(MANUAL_RESULT_MAP)
     } else {
         Some(MANUAL_RESULT_AND_THEN)
@@ -417,7 +427,9 @@ fn is_pure_single_expr(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
-    if matches!(view.ident(from), Some("loop" | "while" | "for" | "match")) {
+    // Stop at the first nested match before running the full expression
+    // scans. On deeply nested maps, each level only reads its own prefix.
+    if (from..to).any(|i| matches!(view.ident(i), Some("loop" | "while" | "for" | "match"))) {
         return false;
     }
     !range_has_early_exit(view, from, to)
@@ -482,35 +494,45 @@ fn parse_variant_single_binding<'u>(
     Some(name)
 }
 
-/// Matches `[prefix]<Variant>(<non_empty_expr>)` covering the entire `from..to`.
-fn is_variant_call(view: &View<'_, '_>, from: usize, to: usize, enum_name: &str, variant: &str) -> bool {
-    let cur = skip_enum_prefix(view, from, to, enum_name);
-    if cur + 2 >= to || !view.is_ident(cur, variant) || !view.punct(cur + 1, b'(') {
-        return false;
-    }
-    let Some(close) = view.closing(cur + 1) else {
-        return false;
-    };
-    close + 1 == to && close > cur + 2
-}
-
-/// Matches `[prefix]<Variant>(<ident>)` where `<ident>` equals `expected_name`.
-fn is_variant_forwarding_ident(
+/// The payload of a complete `Variant(expr)` or `expr |> Variant` arm.
+/// For example, `convert(e) |> Err` does not forward `e` unchanged.
+fn variant_argument(
     view: &View<'_, '_>,
     from: usize,
     to: usize,
     enum_name: &str,
     variant: &str,
-    expected_name: &str,
-) -> bool {
-    let cur = skip_enum_prefix(view, from, to, enum_name);
-    if cur + 3 >= to || !view.is_ident(cur, variant) || !view.punct(cur + 1, b'(') {
-        return false;
+) -> Option<(usize, usize)> {
+    let last = to.checked_sub(1)?;
+    let open = if view.punct(last, b')') { view.opening(last)? } else { to };
+    if open <= from {
+        return None;
     }
-    let Some(close) = view.closing(cur + 1) else {
-        return false;
-    };
-    close + 1 == to && cur + 3 == close && view.is_ident(cur + 2, expected_name)
+    let name = open - 1;
+    if !view.is_ident(name, variant) {
+        return None;
+    }
+    let mut end = last;
+    if open < last && view.punct(last - 1, b',') {
+        end -= 1;
+    }
+    if skip_enum_prefix(view, from, open, enum_name) == name {
+        return (open + 1 < end).then_some((open + 1, end));
+    }
+    if open < to && end != open + 1 && !(end == open + 2 && view.is_ident(open + 1, "_")) {
+        return None;
+    }
+    // A standard path has at most three qualifiers (`core::result::Result::`).
+    for width in [0, 3, 6, 9] {
+        let root = name.checked_sub(width)?;
+        if root < from + 3 {
+            return None;
+        }
+        if view.after_pipe(root) && skip_enum_prefix(view, root, open, enum_name) == name {
+            return Some((from, root - 2));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -536,6 +558,53 @@ mod tests {
         }
         let allow = RootMarks::read("#![allow(blaze::manual_option_result_combinator)]\nfn f() {}");
         assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
+    }
+
+    #[test]
+    fn piped_constructors_use_the_complete_payload() {
+        for text in [
+            "fn f() { x.match { Some(v) => v |> Some, None => None } }",
+            "fn f() { x |> match { Some(v) => v |> next |> Option::Some(_), None => None } }",
+        ] {
+            assert_eq!(found(R, text, FILE), [("manual-option-map", "match")]);
+        }
+        for text in [
+            "fn f() { r.match { Ok(v) => v |> Ok, Err(e) => e |> Err } }",
+            "fn f() { r |> match { Ok(v) => v |> Result::Ok(), Err(e) => e |> core::result::Result::Err(_) } }",
+        ] {
+            assert_eq!(found(R, text, FILE), [("manual-result-map", "match")]);
+        }
+        assert_eq!(found(R, "fn f() { r.match { Ok(v) => v |> parse, Err(e) => e |> Err } }", FILE),
+            [("manual-result-and-then", "match")]);
+        none(R, &[
+            "fn f() { r.match { Ok(v) => v |> Err, Err(e) => e |> Err } }",
+            "fn f() { r.match { Ok(v) => v |> Ok, Err(e) => e |> convert |> Err } }",
+            "fn f() { r.match { Ok(v) => v |> Ok, Err(e) => e |> other::Err } }",
+        ]);
+    }
+
+    #[test]
+    fn matches_after_receivers_and_pipes() {
+        for text in [
+            "fn f(x: Option<u32>) -> Option<u32> using alloc: Alloc<'_> { x.match { Some(v) => Some(v + 1), None => None } }",
+            "fn f() { get() |> match { Some(v) => Some(v + 1), None => None } }",
+            "fn f() { assert_eq!(x.match { Some(v) => Some(v), None => None }, x); }",
+            "fn f() { x.match { Some(v) => v.match { Some(w) => Some(w), None => None }, None => None } }",
+        ] {
+            assert_eq!(found(R, text, FILE), [("manual-option-map", "match")]);
+        }
+        assert_eq!(found(R, "fn f() { r.match { Ok(v) => Ok(v + 1), Err(e) => Err(e) } }", FILE),
+            [("manual-result-map", "match")]);
+        none(R, &[
+            "fn f() { r.match { Ok(v) => Ok(v + 1), Err(e) => Err(convert(e)) } }",
+            "fn f() { x |> match { Some(v) if ready(v) => Some(v), None => None } }",
+            "fn f() { comptime { x.match { Some(v) => Some(v), None => None } } }",
+            "fn f() { stringify!(x.match { Some(v) => Some(v), None => None }); }",
+            "pub comptime fn f(x: Option<type>) -> type { x |> match { Some(v) => Some(v), None => None } }",
+            "const fn f() { x.match { Some(v) => Some(v), None => None } }",
+            "const r#type: Option<u8> = x.match { Some(v) => Some(v), None => None };",
+            "static r#type: Option<u8> = x.match { Some(v) => Some(v), None => None };",
+        ]);
     }
 
     #[test]

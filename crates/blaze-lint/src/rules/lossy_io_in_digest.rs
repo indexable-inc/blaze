@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyIoInDigest,
     name: "lossy-io-in-digest",
     lint: "lossy_io_in_digest",
-    version: 3,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -173,8 +173,21 @@ fn scan<'u>(v: &View<'u, '_>, sink: &mut Sink<'_, '_>, body: usize, end: usize) 
                 if let Some(close) = v.closing(at + 1) {
                     check_read(v, sink, at, close);
                 }
-            } else if lossy_adapter(v, at) && receiver(v, &locals, body + 1, at, false) == Source::Directory {
-                report(v, sink, at + 1, at + 1, 0);
+            } else if piped_read(v, at) {
+                check_read(v, sink, at, at);
+            } else if v.punct(at, b'.') || v.pair(at, b'|', b'>') {
+                let piped = v.punct(at, b'|');
+                let mut method = at + 1 + usize::from(piped);
+                if piped && v.is_ident(method, "Iterator") && v.colons(method + 1) {
+                    method += 3;
+                }
+                if lossy_adapter(v, method, piped)
+                    && (!piped || v.direct_pipe_input(at - 1)
+                        || piped_read(v, at - 1 - usize::from(v.punct(at - 1, b'?'))))
+                    && receiver(v, &locals, body + 1, at, false) == Source::Directory
+                {
+                    report(v, sink, method, method, 0);
+                }
             } else if v.is_ident(at, "match") {
                 // Postfix arms start immediately. A prefix scan would skip
                 // their braces as a block-valued scrutinee.
@@ -226,12 +239,21 @@ fn surfaces_failure(v: &View<'_, '_>, next: usize) -> bool {
             && v.closing(next + 2).is_some_and(|close| v.punct(close + 1, b'?')))
 }
 
+fn piped_read(v: &View<'_, '_>, at: usize) -> bool {
+    v.path_ident(at) == Some("read_dir") && !v.colons(at + 1) && !v.punct(at + 1, b'!')
+        && super::scope_track::piped_path(v, at)
+}
+
 fn check_read(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize, close: usize) {
     let mut next = close + 1;
     if empty_method(v, next, "ok") && !surfaces_failure(v, next + 4) {
         report(v, sink, next + 1, next + 1, 1);
     }
     let mut rhs = read_start(v, at);
+    if rhs >= 3 && v.after_pipe(rhs) {
+        let Some(input) = v.pipe_input_start(rhs - 3) else { return };
+        rhs = input;
+    }
     // Only peel parentheses enclosing the entire call. A wrapper can
     // change its result and handle the directory error itself.
     while rhs > 0 && v.punct(rhs - 1, b'(') && v.closing(rhs - 1) == Some(next)
@@ -242,7 +264,7 @@ fn check_read(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize, close: usize
     }
     let keyword = next + 1 + usize::from(v.pair(next, b'|', b'>'));
     let arms = if v.match_receiver_end(keyword) == Some(next - 1)
-        && (v.punct(next, b'.') || v.direct_pipe_input(next - 1))
+        && (v.punct(next, b'.') || close == at || v.direct_pipe_input(next - 1))
     {
         Some(keyword + 1)
     } else {
@@ -351,6 +373,9 @@ fn receiver(v: &View<'_, '_>, locals: &Locals<'_>, mut start: usize, mut end: us
             continue;
         }
         if !v.punct(last, b')') {
+            if piped_read(v, last) {
+                return Source::Directory;
+            }
             // A complete initializer or match operand must reduce to the
             // binding itself. A comparison ending in that binding is a bool.
             if last > start && (whole || v.punct(last - 1, b'.') || (last >= 2 && v.colons(last - 2))) {
@@ -389,19 +414,23 @@ fn receiver(v: &View<'_, '_>, locals: &Locals<'_>, mut start: usize, mut end: us
     Source::Other
 }
 
-fn lossy_adapter(v: &View<'_, '_>, dot: usize) -> bool {
-    if !v.punct(dot, b'.') {
+fn lossy_adapter(v: &View<'_, '_>, method: usize, piped: bool) -> bool {
+    if v.is_ident(method, "flatten") {
+        return if v.punct(method + 1, b'(') {
+            v.punct(method + 2, b')') || (piped && v.is_ident(method + 2, "_") && v.punct(method + 3, b')'))
+        } else {
+            piped && !v.colons(method + 1) && !v.punct(method + 1, b'!')
+        };
+    }
+    if !matches!(v.path_ident(method), Some("filter_map" | "map_while" | "flat_map")) || !v.punct(method + 1, b'(') {
         return false;
     }
-    if empty_method(v, dot, "flatten") {
-        return true;
-    }
-    if !matches!(v.path_ident(dot + 1), Some("filter_map" | "map_while" | "flat_map")) || !v.punct(dot + 2, b'(') {
-        return false;
-    }
-    let Some(close) = v.closing(dot + 2) else { return false };
+    let Some(close) = v.closing(method + 1) else { return false };
     let end = close - usize::from(v.punct(close - 1, b','));
-    let arg = dot + 3;
+    let mut arg = method + 2;
+    if piped && v.is_ident(arg, "_") && v.punct(arg + 1, b',') {
+        arg += 2;
+    }
     if end >= arg + 4 && v.is_ident(end - 4, "Result") && v.colons(end - 3) && v.is_ident(end - 1, "ok") {
         return path_end(v, arg) == Some((end - 1, end));
     }
@@ -466,6 +495,28 @@ mod tests {
     use crate::Rule;
 
     const R: Rule = Rule::LossyIoInDigest;
+
+    #[test]
+    fn piped_directory_sources_and_adapters() {
+        for src in [
+            "fn digest() { fs::read_dir(p)? |> flatten; }",
+            "fn digest() { p |> fs::read_dir? |> flatten; }",
+            "fn digest() { let it = p |> fs::read_dir?; it.flatten(); }",
+            "fn digest() { let it = read_dir(p)?; it |> Iterator::filter_map(_, Result::ok); }",
+            "fn digest() { read_dir(p)? |> flat_map(|e| e.ok()); }",
+        ] {
+            assert_eq!(kinds(R, src), ["read-dir-flatten"], "{src}");
+        }
+        let src = "fn digest() { (p |> fs::read_dir).match { Ok(d) => visit(d), Err(_) => {} } }";
+        assert_eq!(found(R, src, FILE), [("read-dir-discard", "Err")]);
+        let src = "fn digest() { p |> fs::read_dir |> match { Ok(d) => visit(d), Err(_) => {} } }";
+        assert_eq!(found(R, src, FILE), [("read-dir-discard", "Err")]);
+        none(R, &[
+            "fn digest() { xs |> flatten; }",
+            "fn digest() { read_dir(p)? |> filter_map(keep); }",
+            "fn digest() { let it = p |> fs::read_dir?; it |> custom::flatten; }",
+        ]);
+    }
 
     #[test]
     fn directory_chains_and_bindings() {

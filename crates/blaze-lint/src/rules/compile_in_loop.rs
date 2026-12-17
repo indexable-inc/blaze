@@ -10,9 +10,10 @@
 //! `#[allow(blaze::compile_in_loop)]` / `#[expect(blaze::compile_in_loop)]` /
 //! `#![allow(blaze::compile_in_loop)]`.
 
-use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
+use crate::loop_tokens::constructor_target;
+use crate::rules::scope_track::{is_locally_allowed, path_start};
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::{W_NEW, W_NEW_IN};
+use crate::sequences::W_NEW_IN;
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -20,7 +21,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CompileInLoop,
     name: "compile-in-loop",
     lint: "compile_in_loop",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "compile-in-loop",
@@ -40,7 +41,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if tok.after_dot() || tok.is_decl_name() {
         return;
     }
-    let Some(method_idx) = ctor_call_end(view, i) else {
+    let Some(method_idx) = constructor_target(view, i, W_NEW_IN) else {
         return;
     };
     if is_locally_allowed(view, i, "compile_in_loop") {
@@ -48,31 +49,6 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     }
     let start = path_start(view, i);
     sink.report(view.span(start, method_idx), COMPILE_IN_LOOP);
-}
-
-/// If token `i` (`Pattern`, `Regex`, `RegexSet`, `Glob`, `Finder`, `AhoCorasick`) is followed by
-/// `::new(` or `::new_in(` (with optional turbofish `::<...>::new(` / `::new_in(`), returns the
-/// token index of `new`/`new_in`.
-fn ctor_call_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
-    if !view.colons(i + 1) {
-        return None;
-    }
-    let method_idx = if view.punct(i + 3, b'<') {
-        let gt = matching_angle_close(view, i + 3)?;
-        if !view.colons(gt + 1) {
-            return None;
-        }
-        gt + 3
-    } else {
-        i + 3
-    };
-    if view.tok(method_idx).is_some_and(|t| matches!(t.word(), W_NEW | W_NEW_IN))
-        && view.punct(method_idx + 1, b'(')
-    {
-        Some(method_idx)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -99,6 +75,13 @@ mod tests {
         }
         let allow = RootMarks::read("#![allow(blaze::compile_in_loop)]\nfn f() {}");
         assert!(allow.levels(Step::Suggest.levels()).of(R) == Level::Off);
+    }
+
+    #[test]
+    fn pipe_invokes_constructor_but_a_path_alone_does_not() {
+        let text = "fn f() { loop { s |> ::regex::Regex::new; let p = Pattern::new;
+            comptime { s |> Finder::new; } s |> Glob::new::other; } }";
+        assert_eq!(found(R, text, FILE), [("compile-in-loop", "regex::Regex::new")]);
     }
 
     #[test]

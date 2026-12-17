@@ -945,7 +945,12 @@ fn mut_from_ref(v: Tokens<'_>, i: usize) -> Option<Span> {
 }
 
 fn match_str_case_mismatch(v: Tokens<'_>, i: usize) -> Option<Span> {
-    let recv = i + 1;
+    // The literal and the two zero-argument calls occupy exactly nine tokens.
+    let operator = v.match_operator(i);
+    let recv = match operator {
+        Some(op) => op.checked_sub(9)?,
+        None => i + 1,
+    };
     let first = recv + 1;
     let method = v.at(first + 1);
     if !v.is_kind(recv, K::Lit) || !v.at(recv).starts_with('"')
@@ -955,8 +960,9 @@ fn match_str_case_mismatch(v: Tokens<'_>, i: usize) -> Option<Span> {
         return None;
     }
     let end = method_end(v, first + 4, "as_str")?;
-    let pat = end + 2;
-    if end != first + 7 || !v.is(end + 1, "{")
+    let open = if operator.is_some() { i + 1 } else { end + 1 };
+    let pat = open + 1;
+    if end != first + 7 || !v.is(open, "{")
         || !v.is_kind(pat, K::Lit) || !v.at(pat).starts_with('"') || !v.pair(pat + 1, "=", ">")
     {
         return None;

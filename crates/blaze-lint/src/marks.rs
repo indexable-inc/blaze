@@ -471,6 +471,16 @@ impl OwnHeads {
         let bit = |name: &str| crate::engine::IO_MODULES.iter().position(|m| *m == name).map_or(0, |at| 1u8 << at);
         // Bounded: each turn takes one token of the text (a `use` reads to its `;`).
         while let Some((kind, word)) = sig.next() {
+            // Tokens in attribute payloads never declare module bindings.
+            if kind == TokenKind::Pound {
+                if peek_is(&mut sig, TokenKind::Bang) {
+                    let _bang = sig.next();
+                }
+                if peek_is(&mut sig, TokenKind::OpenBracket) {
+                    let _bracket = sig.next();
+                    close(&mut sig, 1);
+                }
+            }
             if kind != TokenKind::Ident {
                 continue;
             }
@@ -750,6 +760,10 @@ mod tests {
 
     #[test]
     fn imports_only_bind_their_local_name_and_keep_distinct_roots() {
+        assert_eq!(
+            OwnHeads::read("#![tool(use crate::io;)] #[blaze::reflect] #[tool(mod fs)] mod net;"),
+            OwnHeads::read("mod net;"),
+        );
         assert_eq!(OwnHeads::read("use crate::fs as local_fs;"), OwnHeads::NONE);
         assert_eq!(OwnHeads::read("use {crate::x, std::{fs, io}, core::net};"), OwnHeads::read("use core::net;"));
         assert_eq!(OwnHeads::read("use {std::fs, crate::local as io};"), OwnHeads::read("mod io;"));

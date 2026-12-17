@@ -40,6 +40,9 @@ pub(crate) const MIN_COUNT: u32 = 3;
 pub(crate) const MAX_ENUMS: u32 = 1 << 14;
 /// The most sites one file's table holds.
 pub(crate) const MAX_SITES: u32 = 1 << 16;
+/// Bound expansion as well as input: each matching name and argument
+/// is copied into a diagnostic, and a unique name may occur in a fix.
+const MAX_MATCH_BYTES: u32 = 64 * 1024 * 1024;
 /// The deepest bracket nesting a file may have.
 pub(crate) const MAX_DEPTH: u32 = 1 << 10;
 /// How many tokens before a `=` the `const` or `static` of an initializer is looked for.
@@ -63,6 +66,9 @@ struct EnumFact {
     /// Its name, in [`VariantTables::names`].
     name: Run,
     count: u32,
+    /// Estimated bytes of matching names and arguments from here to the end
+    /// of the equal-count run. Only the first entry is queried.
+    match_bytes: u32,
     /// The chain of inline `mod`s it is in, as a hash of their names ([`mix`]).
     module: u64,
     /// It is declared in a block (a function body, an `impl`, a `const` block), where a bare name
@@ -371,6 +377,7 @@ impl<'a> Variants<'a> {
                             made.tables.0.enums.push(EnumFact {
                                 name,
                                 count: total,
+                                match_bytes: 0,
                                 module: e.module,
                                 in_block: e.in_block,
                                 generic: e.generic,
@@ -384,6 +391,32 @@ impl<'a> Variants<'a> {
                     }
                 }
                 G::Int | G::P(_) | G::Other => {}
+            }
+        }
+        // Preserve file order within each count. Reject an excessive Cartesian
+        // product before either hashing its names or materializing findings.
+        let enums = &mut made.tables.0.enums;
+        enums.sort_unstable_by_key(|e| (e.count, e.name.from));
+        let mut previous = None;
+        let mut bytes = 0u32;
+        for e in enums.iter_mut().rev() {
+            if previous != Some(e.count) {
+                previous = Some(e.count);
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(16).saturating_add((e.name.to - e.name.from).saturating_mul(2));
+            e.match_bytes = bytes;
+        }
+        let view = made.view();
+        let mut remaining = MAX_MATCH_BYTES;
+        for site in view.sites {
+            if view.may_match(site.value) {
+                if let Some(first) = view.matching(site.value).first() {
+                    remaining = remaining.checked_sub(first.match_bytes).ok_or(LintError::Capped {
+                        what: "variant-count match bytes in one file",
+                        cap: MAX_MATCH_BYTES,
+                    })?;
+                }
             }
         }
         Ok(made)
@@ -438,6 +471,12 @@ pub struct VariantsView<'a> {
 }
 
 impl<'a> VariantsView<'a> {
+    fn matching(&self, value: u32) -> &'a [EnumFact] {
+        let start = self.enums.partition_point(|e| e.count < value);
+        let end = self.enums.partition_point(|e| e.count <= value);
+        self.enums.get(start..end).unwrap_or(&[])
+    }
+
     #[inline(always)]
     fn may_match(&self, value: u32) -> bool {
         if value < 64 {
@@ -449,13 +488,15 @@ impl<'a> VariantsView<'a> {
     /// The digest [`Variants::unit_key`] makes, its sites' places own places ([`crate::own_place`]):
     /// what a unit linted as its own text reads of the rest of the file, with no child's length.
     pub fn unit_key_own(&self, at: Geometry<'_>) -> Option<[u8; 32]> {
-        self.key_of(at.base, at.len, at.holes, |range| Span::new(crate::own_place(at.holes, range.start), crate::own_place(at.holes, range.end)))
+        let mut place = crate::units::own_places(at.holes);
+        self.key_of(at.base, at.len, at.holes, |range| Span::new(place(range.start), place(range.end)))
     }
 
     /// The findings of `variant-count` in the unit at `at`, linted as its own text, each placed
     /// in that text ([`crate::own_place`]), pushed onto `out`.
     pub(crate) fn find_own(&self, at: Geometry<'_>, out: &mut Findings<'_>) -> Result<(), LintError> {
-        self.find_in(at.base, at.len, at.holes, |range| Span::new(crate::own_place(at.holes, range.start), crate::own_place(at.holes, range.end)), out)
+        let mut place = crate::units::own_places(at.holes);
+        self.find_in(at.base, at.len, at.holes, |range| Span::new(place(range.start), place(range.end)), out)
     }
 
     fn unit_key(&self, base: u32, len: u32, holes: &[Span]) -> Option<[u8; 32]> {
@@ -475,19 +516,29 @@ impl<'a> VariantsView<'a> {
     /// (item-relative, in order), each with its item-relative range.
     fn sites_of<'s>(&'s self, base: u32, len: u32, holes: &'s [Span]) -> impl Iterator<Item = (Span, Site)> + 's {
         let end = base.saturating_add(len);
-        let from = self.sites.partition_point(|s| s.start < base);
-        self.sites[from..].iter().take_while(move |s| s.end <= end).filter_map(move |s| {
-            let range = Span::new(s.start - base, s.end - base);
-            let at = holes.partition_point(|h| h.end <= range.start);
-            match holes.get(at) {
-                Some(h) if h.start < range.end => None,
-                Some(_) | None => Some((range, *s)),
+        let mut from = self.sites.partition_point(|s| s.start < base);
+        core::iter::from_fn(move || {
+            loop {
+                let s = self.sites.get(from)?;
+                if s.end > end {
+                    return None;
+                }
+                from += 1;
+                let range = Span::new(s.start - base, s.end - base);
+                let at = holes.partition_point(|h| h.end <= range.start);
+                if let Some(h) = holes.get(at).filter(|h| h.start < range.end) {
+                    // Skip a whole child, including its descendants, in one search.
+                    let after = base.saturating_add(h.end);
+                    from += self.sites.get(from..)?.partition_point(|next| next.start < after);
+                } else {
+                    return Some((range, *s));
+                }
             }
         })
     }
 
     /// [`Variants::unit_key`], each site's place made by `place` from its item-relative range.
-    fn key_of(&self, base: u32, len: u32, holes: &[Span], place: impl Fn(Span) -> Span) -> Option<[u8; 32]> {
+    fn key_of(&self, base: u32, len: u32, holes: &[Span], mut place: impl FnMut(Span) -> Span) -> Option<[u8; 32]> {
         if self.enums.is_empty() {
             return None;
         }
@@ -497,7 +548,7 @@ impl<'a> VariantsView<'a> {
                 continue;
             }
             let range = place(range);
-            for e in self.enums.iter().filter(|e| e.count == site.value) {
+            for e in self.matching(site.value) {
                 let h = hasher.get_or_insert_with(|| blaze_blake3::Hasher::new_derive_key("blaze-lint variant-count unit 1"));
                 h.update(&range.start.to_le_bytes());
                 h.update(&site.value.to_le_bytes());
@@ -514,7 +565,7 @@ impl<'a> VariantsView<'a> {
 
     /// The findings of `variant-count` in the unit at `base` of `len` bytes with `holes`, each
     /// placed by `place` from its item-relative range, pushed onto `out`.
-    fn find_in(&self, base: u32, len: u32, holes: &[Span], place: impl Fn(Span) -> Span, out: &mut Findings<'_>) -> Result<(), LintError> {
+    fn find_in(&self, base: u32, len: u32, holes: &[Span], mut place: impl FnMut(Span) -> Span, out: &mut Findings<'_>) -> Result<(), LintError> {
         if self.enums.is_empty() {
             return Ok(());
         }
@@ -525,9 +576,9 @@ impl<'a> VariantsView<'a> {
                     continue;
                 }
                 let range = place(range);
-                let mut matching = self.enums.iter().filter(|e| e.count == site.value);
-                let Some(first) = matching.next() else { continue };
-                let many = matching.next().is_some();
+                let matching = self.matching(site.value);
+                let Some(first) = matching.first() else { continue };
+                let many = matching.len() > 1;
                 // Two enums of the count: which one it counts is for a person, so no reason applies
                 // and no fix is made.
                 let reason = if many {
@@ -543,7 +594,7 @@ impl<'a> VariantsView<'a> {
                 };
                 let args_from = count(out.args.len())?;
                 out.args.push(Arg::Int(reason));
-                for e in self.enums.iter().filter(|e| e.count == site.value) {
+                for e in matching {
                     let from = count(out.text.len())?;
                     out.text.extend_from_slice(self.name(e));
                     out.args.push(Arg::Text(Run { from, to: count(out.text.len())? }));
@@ -571,7 +622,7 @@ impl<'a> VariantsView<'a> {
 
 /// The significant tokens of `text`: no whitespace, no comment.
 fn lex(text: &str) -> Vec<T> using alloc: Alloc<'_> {
-    let mut toks = Vec::with_capacity(text.len() / 5 + 8);
+    let mut toks = Vec::with_capacity((text.len() / 5 + 8).min(64 * 1024));
     let mut pos = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let (start, end) = (pos, pos + token.len);
@@ -657,4 +708,37 @@ fn site_at(text: &str, toks: &[T], i: usize, top: Frame) -> Option<Site> {
         }
     }
     None
+}
+
+#[test]
+fn reject_excessive_variant_name_expansion_before_emitting() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut src = blaze_own::cap::String::new();
+        for _ in 0..2048 {
+            src.push_str("enum E { A, B, C } const N: usize = 3;\n");
+        }
+        assert!(matches!(Variants::gather(src.as_str(), alloc), Err(LintError::Capped { cap: MAX_MATCH_BYTES, .. })));
+        src.free();
+    }
+}
+
+#[test]
+fn ordered_variant_sites_skip_whole_holes_and_keep_relative_offsets() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let prefix = "enum E { A, B, C } const N: usize = 3;";
+    let child = "fn f() { let a = [0; 3]; let b = [0; 3]; }";
+    let text = "enum E { A, B, C } const N: usize = 3;fn f() { let a = [0; 3]; let b = [0; 3]; }const M: usize = 3;";
+    let own = "enum E { A, B, C } const N: usize = 3;{}const M: usize = 3;";
+    let holes = [Span::new(crate::low_u32(prefix.len()), crate::low_u32(prefix.len() + child.len()))];
+    let actual = Variants::gather(text, alloc);
+    let expected = Variants::gather(own, alloc);
+    assert!(actual.is_ok() && expected.is_ok());
+    if let (Ok(actual), Ok(expected)) = (actual, expected) {
+        let at = Geometry { base: 0, len: crate::low_u32(text.len()), holes: &holes };
+        assert_eq!(actual.view().sites_of(0, at.len, &holes).count(), 2);
+        let key = actual.view().unit_key_own(at);
+        assert!(key.is_some());
+        assert_eq!(key, expected.unit_key(0, crate::low_u32(own.len()), &[]));
+    }
 }

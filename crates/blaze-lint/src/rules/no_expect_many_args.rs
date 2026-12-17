@@ -29,7 +29,9 @@ const EXPECT_TOO_MANY_ARGS: u8 = 0;
 
 /// Fused single-pass entry point called on `#` when `SAW_TOO_MANY_ARGS` is set.
 #[inline]
-pub(crate) fn check_attr_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+pub(crate) fn check_attr_at(
+    view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, next_test: &mut (usize, bool),
+) -> Option<usize> {
     let (inner, bracket) = if view.punct(i + 1, b'!') && view.punct(i + 2, b'[') {
         (true, i + 2)
     } else if view.punct(i + 1, b'[') {
@@ -43,7 +45,12 @@ pub(crate) fn check_attr_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usi
         suppresses |= list_has_too_many_args(view, from, to);
     });
     if suppresses {
-        if inner || !followed_by_test_attr(view, close_bracket + 1) {
+        // A run of suppressions shares the first following test attribute or
+        // the first non-attribute token. Each suffix is inspected only once.
+        if !inner && close_bracket >= next_test.0 {
+            *next_test = following_test_attr(view, close_bracket + 1);
+        }
+        if inner || !next_test.1 {
             sink.report(view.span(i, close_bracket), EXPECT_TOO_MANY_ARGS);
         }
     }
@@ -83,19 +90,18 @@ fn pred_is_test(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     to == from + 1 && view.is_ident(from, "test")
 }
 
-/// Returns `true` if consecutive outer attributes starting at `from` include `#[test]`,
-/// `#[...::test]`, or `#[cfg(test)]`.
-fn followed_by_test_attr(view: &View<'_, '_>, mut k: usize) -> bool {
+/// Return the stopping token and whether it starts a test attribute.
+fn following_test_attr(view: &View<'_, '_>, mut k: usize) -> (usize, bool) {
     let n = view.len();
     // Bounded: advances `k` strictly past each outer attribute.
     while k + 1 < n && view.punct(k, b'#') && view.punct(k + 1, b'[') {
         let Some(close) = view.closing(k + 1) else { break };
         if is_test_attr_body(view, k + 2, close) {
-            return true;
+            return (k, true);
         }
         k = close + 1;
     }
-    false
+    (k, false)
 }
 
 /// Checks whether the tokens inside `#[...]` (`from..to`) are `test`, `...::test`, or `cfg(test)`.

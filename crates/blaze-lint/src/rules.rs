@@ -32,7 +32,9 @@ use blaze_own::{Alloc, cap::Vec};
 use edition::BlazeEdition;
 
 use crate::engine::{Cand, K, Plan, Tok};
-use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_AS, W_ENUM, W_FN, W_IF, W_MATCH, W_STRUCT, W_UNSAFE};
+use crate::sequences::{
+    SAW_DIGEST, SAW_DURATION, SAW_QUERY, SAW_ROOT_CTOR, W_AS, W_ENUM, W_FN, W_IF, W_MATCH, W_STRUCT, W_UNSAFE,
+};
 use crate::{Arg, Rule, RuleMask, RuleSet, Scope, Span, Template, TestBits};
 
 pub(crate) mod alloc_in_loop;
@@ -533,6 +535,11 @@ impl<'u, 't> View<'u, 't> {
                 last -= 1;
                 continue;
             }
+            // After peeling a call or a path suffix, step over the entire
+            // turbofish. A comparison or pipe has no matching `name::<`.
+            if self.punct(last, b'>') {
+                last = discarded_error::segment_before(self, last + 1)?;
+            }
             if let Some(open) = self.opening(last) {
                 last = open;
                 if last > 0 && !self.grouping_paren(last) && self.punct(last, b'(') {
@@ -849,6 +856,8 @@ pub(crate) struct Stream<'u> {
 
 // Keep quoting consistent when any of these checks runs alone.
 const QUOTE_READERS: RuleMask = RuleSet::BLAZE_EDITION_ONLY_MASK
+    .union(func_scan::RULES)
+    .union(Rule::ChainedStrMatch.bit())
     .union(Rule::ProcMacroDef.bit())
     .union(Rule::ProcMacroFnLike.bit())
     .union(Rule::DiscardedError.bit())
@@ -896,7 +905,7 @@ impl<'u> Stream<'u> {
         if self.saw & SAW_DIGEST != 0 && rules.runs(Rule::RawKeyBytes) {
             self.keys.token(view, &mut self.findings.sink::<{ Template::RawKeyBytes.id() }>(alloc), i);
         }
-        if self.saw & SAW_DURATION != 0 && rules.runs(Rule::FreestandingBound) {
+        if self.saw & (SAW_DURATION | SAW_ROOT_CTOR) != 0 && rules.runs(Rule::FreestandingBound) {
             self.waits.token(view, &mut self.findings.sink::<{ Template::FreestandingBound.id() }>(alloc), i);
         }
         if rules.runs(Rule::SequentialFloatAccum) {
@@ -1026,7 +1035,7 @@ impl<'u> Stream<'u> {
             && view.scope.statics & crate::allowed::ALLOW_SYMBOL_STRIP == 0 && !tok.in_attr()
         {
             self.symbols.observe(view, i);
-            if (tok.after_dot() || tok.after_colons()) && i >= self.attr_skip_until
+            if (tok.after_dot() || tok.after_colons() || view.after_pipe(i)) && i >= self.attr_skip_until
                 && matches!(view.path_ident(i), Some("strip_prefix" | "trim_start_matches"))
             {
                 self.symbols.check_at(
@@ -1085,7 +1094,9 @@ impl<'u> Stream<'u> {
                 duplicate_container::check_at(view, &mut self.findings.sink::<{ Template::DuplicateContainer.id() }>(alloc), i);
             }
         }
-        if tok.k == K::Ident && word == W_IF && rules.runs(Rule::ChainedStrMatch) {
+        if i >= self.quoted_until && !tok.in_attr() && tok.k == K::Ident && word == W_IF
+            && rules.runs(Rule::ChainedStrMatch)
+        {
             chained_str_match::check_at(view, &mut self.findings.sink::<{ Template::ChainedStrMatch.id() }>(alloc), i);
         }
         if tok.k == K::Ident {
@@ -1102,7 +1113,9 @@ impl<'u> Stream<'u> {
         if view.scope.sans_io && rules.runs(Rule::ManualCapThreading) {
             self.capabilities.token(view, &mut self.findings.sink::<{ Template::ManualCapThreading.id() }>(alloc), i);
         }
-        self.functional.token(view, i, rules, &mut self.findings, alloc);
+        if i >= self.quoted_until {
+            self.functional.token(view, i, rules, &mut self.findings, alloc);
+        }
         if tok.k == K::P(b'#') && view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow)
             && !view.marked(inherited_safety(Rule::PreferExpectOverAllow.bit()))
         {
@@ -1213,11 +1226,17 @@ pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize
     Some((params_open, params_close, body, view.closing(body)?))
 }
 
+/// Malformed runs of item or loop keywords can restart discovery at every
+/// token. Charge one step per outer token, including an entire delimited
+/// group. Never use a partial header as evidence of a body.
+const MAX_HEADER_STEPS: usize = 4096;
+
 /// First body brace or declaration semicolon. Discovery and nested-item
 /// skipping must agree even when a type or a capability list contains braces.
 pub(crate) fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool) -> Option<usize> {
     let mut angles = 0usize;
-    while j < view.len() {
+    for _ in 0..MAX_HEADER_STEPS {
+        view.tok(j)?;
         if view.punct(j, b'(') || view.punct(j, b'[') {
             j = view.closing(j)?;
         } else if view.punct(j, b'<') {
@@ -1252,8 +1271,12 @@ pub(crate) fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool)
 /// `()` and `[]` groups.
 pub(crate) fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
     let mut j = start;
-    while j < view.len() {
-        if view.punct(j, b'(') || view.punct(j, b'[') {
+    let mut prefix_matches = 0usize;
+    for _ in 0..MAX_HEADER_STEPS {
+        let tok = view.tok(j)?;
+        if tok.word() == W_MATCH && !tok.after_dot() && !view.after_pipe(j) {
+            prefix_matches += 1;
+        } else if view.punct(j, b'(') || view.punct(j, b'[') {
             j = view.closing(j)?;
         } else if view.pair(j, b'=', b'>')
             || matches!(view.kind(j), Some(K::P(b';' | b')' | b']' | b'}') | K::Hole))
@@ -1269,9 +1292,12 @@ pub(crate) fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<u
             // Struct patterns and block-valued conditions precede the actual body.
             let pattern = view.is_ident(close + 1, "in")
                 || (view.punct(close + 1, b'=') && !view.pair(close + 1, b'=', b'=') && !view.pair(close + 1, b'=', b'>'));
-            let operand = j > 0 && matches!(view.ident(j - 1), Some("in" | "while" | "if" | "match" | "const" | "unsafe"));
+            let operand = j > 0 && matches!(view.ident(j - 1), Some("in" | "while" | "if" | "match" | "const" | "comptime" | "unsafe"));
             if !pattern && !operand {
-                return Some(j);
+                if prefix_matches == 0 {
+                    return Some(j);
+                }
+                prefix_matches -= 1;
             }
             j = close;
         }
@@ -1433,9 +1459,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn deep_postfix_matches_and_unfinished_headers() {
+        use core::fmt::Write;
+
+        let mut matches = FixedString::<32768>::new();
+        for _ in 0..512 {
+            assert!(matches.write_str("x.match { Some(x) => ").is_ok());
+        }
+        assert!(matches.write_str("Some(x)").is_ok());
+        for _ in 0..512 {
+            assert!(matches.write_str(", None => None }").is_ok());
+        }
+        assert_eq!(kinds(Rule::ManualOptionResultCombinator, matches.as_str()), ["manual-option-map"]);
+
+        let mut incomplete = FixedString::<8192>::new();
+        for _ in 0..2048 {
+            assert!(incomplete.write_str("if ").is_ok());
+        }
+        none(Rule::ChainedStrMatch, &[incomplete.as_str()]);
+    }
+
+    #[test]
     fn loop_headers_can_contain_braces() {
         for text in [
+            "fn f() { for T { x } in xs { x |> clone; } }",
+            "fn f() { for T { x } in match y { A => xs.clone() } { x |> clone; } }",
+            "fn f() { for x in { xs.clone() } { x |> clone; } }",
+            "fn f() { for x in unsafe { xs.clone() } { x |> clone; } }",
+            "fn f() { for x in iter!{} { x |> clone; } }",
+        ] {
+            assert_eq!(found(Rule::CloneInLoop, text, FILE), [("clone-in-loop", "clone")], "{text}");
+        }
+        for text in [
             "fn f() -> Result<()> { for T { x } in xs { if fuel == 0 { break; } } Ok(()) }",
+            "fn f() -> Result<()> { for x in match y { A => xs } { if fuel == 0 { break; } } Ok(()) }",
             "fn f() -> Result<()> { for x in iter!{} { if fuel == 0 { break; } } Ok(()) }",
             "fn f() -> Result<()> { while ready::<{1}>() { if fuel == 0 { break; } } Ok(()) }",
             "fn f() -> Result<()> { while { ready() } { if fuel == 0 { break; } } Ok(()) }",

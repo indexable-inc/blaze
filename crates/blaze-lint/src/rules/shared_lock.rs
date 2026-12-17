@@ -24,7 +24,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SharedLock,
     name: "shared-lock",
     lint: "shared_lock",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "shared-lock",
@@ -267,20 +267,19 @@ fn has_sync_or_lock_prefix(view: &View<'_, '_>, i: usize) -> bool {
     }
     // Check enclosing `use ...::{..., Ident}` brace group within the same statement.
     let mut p = i;
-    let mut depth = 0u32;
-    // Bounded: scans backward at most to the start of the enclosing `use` statement.
-    while p > 0 {
-        p -= 1;
+    // A grouped import can contain many guards. Jump complete sibling groups
+    // and bound the number of ungrouped tokens inspected for each guard.
+    for _ in 0..1024 {
+        let Some(prev) = p.checked_sub(1) else { return false };
+        p = prev;
         if view.punct(p, b'}') {
-            depth = depth.saturating_add(1);
+            let Some(open) = view.opening(p) else { return false };
+            p = open;
         } else if view.punct(p, b'{') {
-            if depth == 0 {
-                return p >= 3
-                    && view.colons(p - 2)
-                    && matches!(view.ident(p - 3), Some("sync" | "lock"));
-            }
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && (view.punct(p, b';') || view.is_ident(p, "use")) {
+            return p >= 3
+                && view.colons(p - 2)
+                && matches!(view.ident(p - 3), Some("sync" | "lock"));
+        } else if view.punct(p, b';') || view.is_ident(p, "use") {
             return false;
         }
     }
@@ -335,6 +334,13 @@ mod tests {
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::SharedLock;
+
+    #[test]
+    fn grouped_guard_lookup_skips_sibling_imports() {
+        let src = "use bstd::sync::{sub::{A, B}, ReadGuard};";
+        assert_eq!(found(R, src, FILE), [("shared-lock", "ReadGuard")]);
+        assert!(found(R, "use fs::{sync::{A, B}, ReadGuard};", FILE).is_empty());
+    }
 
     #[test]
     fn registration_metadata_and_steps() {

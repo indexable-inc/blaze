@@ -12,6 +12,7 @@
 //! `#![allow(blaze::dyn_dispatch_in_hot_loop)]`.
 
 use crate::engine::K;
+use blaze_hash::cap::Map;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::rules::scope_track::is_locally_allowed;
@@ -23,7 +24,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DynDispatchInHotLoop,
     name: "dyn-dispatch-in-hot-loop",
     lint: "dyn_dispatch_in_hot_loop",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -84,22 +85,17 @@ struct Frame<'u> {
     vars_len: usize,
 }
 
-struct Iteration<'u> {
-    function: usize,
-    open: usize,
-    close: usize,
-    item: &'u str,
-}
-
 pub(crate) struct Stream<'u> {
     frames: Vec<Frame<'u>>,
-    loops: Vec<Iteration<'u>>,
+    // (function, binding) -> (open, close). No scan through every nested
+    // loop for each identifier. A nested same-name interval is redundant.
+    loops: Map<(usize, &'u str), (usize, usize)>,
     reported: Reported,
 }
 
 impl<'u> Stream<'u> {
     pub(crate) fn new() -> Self {
-        Self { frames: Vec::new(), loops: Vec::new(), reported: Reported::new() }
+        Self { frames: Vec::new(), loops: Map::new(), reported: Reported::new() }
     }
 
     pub(crate) fn finish(self, alloc: Alloc<'_>) {
@@ -111,11 +107,8 @@ impl<'u> Stream<'u> {
         while self.frames.last().is_some_and(|frame| i >= frame.close) {
             self.frames.pop();
         }
-        while self.loops.last().is_some_and(|entry| i >= entry.close) {
-            self.loops.pop();
-        }
         let Some(tok) = view.tok(i) else { return };
-        if tok.in_attr() {
+        if tok.in_attr() || tok.in_comptime() {
             return;
         }
         let dyn_token = is_dyn_keyword(view, i);
@@ -146,17 +139,20 @@ impl<'u> Stream<'u> {
                                 .filter(|&open| open < frame.close)
                                 .and_then(|open| view.closing(open).map(|close| (open, close)));
                             if let (Some(item), Some((open, close))) = (item, body) {
-                                if iter_uses_dyn_var(view, i + 3, open, &frame.vars[..frame.vars_len]) {
+                                let key = (frame.open, item);
+                                if !self.loops.get(&key).is_some_and(|&(_, end)| end >= close)
+                                    && frame.vars.get(..frame.vars_len)
+                                        .is_some_and(|vars| iter_uses_dyn_var(view, i + 3, open, vars))
+                                {
                                     with alloc = sink.alloc {
-                                        self.loops.push(Iteration { function: frame.open, open, close: close.min(frame.close), item });
+                                        let _previous = self.loops.insert(key, (open, close.min(frame.close)));
                                     }
                                 }
                             }
                         }
                         if let Some(name) = view.ident(i).filter(|_| !tok.is_decl_name()) {
-                            let iteration_end = self.loops.iter().find_map(|entry| {
-                                (entry.function == frame.open && i > entry.open && i < entry.close && name == entry.item)
-                                    .then(|| dyn_call_end(view, i, entry.close)).flatten()
+                            let iteration_end = self.loops.get(&(frame.open, name)).and_then(|&(open, close)| {
+                                (i > open && i < close).then(|| dyn_call_end(view, i, close)).flatten()
                             });
                             let end = iteration_end.or_else(|| {
                                 if tok.in_loop() && frame.vars[..frame.vars_len].contains(&name) {
@@ -201,6 +197,9 @@ impl<'u> Stream<'u> {
 fn dyn_call_end(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usize> {
     if k + 1 < limit && view.punct(k + 1, b'(') {
         return Some(k + 1);
+    }
+    if view.after_pipe(k) && crate::loop_tokens::terminal_target(view, k) {
+        return Some(k);
     }
     if k + 3 < limit
         && view.punct(k + 1, b'.')
@@ -304,7 +303,6 @@ fn parse_dyn_let_binding<'u>(view: &View<'u, '_>, let_idx: usize, limit: usize) 
 }
 
 fn iter_uses_dyn_var(view: &View<'_, '_>, from: usize, to: usize, dyn_vars: &[&str]) -> bool {
-    assert!(dyn_vars.len() <= 16);
     let mut k = from;
     // Bounded: scans `from..to`.
     while k < to {
@@ -372,6 +370,16 @@ mod tests {
         let deny = RootMarks::read("#![deny(blaze::dyn_dispatch_in_hot_loop)]\nfn f() {}");
         assert!(deny.rules(Step::Rust.rules()).runs(R));
         assert!(deny.levels(Step::Rust.levels()).of(R) == Level::Error);
+    }
+
+    #[test]
+    fn piped_dispatch_tracks_nested_and_expired_bindings() {
+        let text = "fn run(fs: &[&dyn Fn(u32)], h: &dyn Fn(u32)) {
+            for f in fs { for g in fs { x |> f; x |> g; } x |> h;
+                comptime { x |> f; } let callback = h; }
+            loop { x |> f; x |> h::other; }
+        }";
+        assert_eq!(found(R, text, FILE), [("dyn-in-loop", "f"), ("dyn-in-loop", "g"), ("dyn-in-loop", "h")]);
     }
 
     #[test]

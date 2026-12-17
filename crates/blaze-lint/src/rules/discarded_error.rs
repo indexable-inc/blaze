@@ -57,7 +57,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DiscardedError,
     name: "discarded-error",
     lint: "discarded_error",
-    version: 5,
+    version: 6,
     exempt: TestBits::ANY,
     kinds: &KINDS,
 };
@@ -213,6 +213,10 @@ pub(super) fn not_an_error(v: &View<'_, '_>, mut close: usize) -> bool {
 /// but `if let Ok` also needs the block after any chained conditions.
 fn condition_end(v: &View<'_, '_>, mut at: usize, stop_at_chain: bool) -> Option<usize> {
     while let Some(t) = v.tok(at) {
+        if v.match_receiver_end(at).is_some() {
+            at = v.closing(at + 1)? + 1;
+            continue;
+        }
         if matches!(t.k, K::P(b'{' | b';' | b')' | b']' | b'}')) || (stop_at_chain && v.pair(at, b'&', b'&')) {
             return Some(at);
         }
@@ -240,27 +244,51 @@ fn stops_or_errs(v: &View<'_, '_>, mut at: usize) -> bool {
     }
 }
 
+/// Inclusive operator and call bounds for a zero-argument method or
+/// its pipe spelling. A pipe can omit the argument list entirely.
+pub(super) fn unary_result_call(v: &View<'_, '_>, i: usize) -> Option<(usize, usize)> {
+    let empty = v.punct(i + 1, b'(') && v.punct(i + 2, b')');
+    if i >= 2 && v.punct(i - 1, b'.') {
+        return empty.then_some((i - 1, i + 2));
+    }
+    let root = super::lossy_map_err::pipe_target(v, i)?;
+    if root < 3 || !crate::loop_tokens::terminal_target(v, i) {
+        return None;
+    }
+    let end = if empty {
+        i + 2
+    } else if v.punct(i + 1, b'(') {
+        if !v.is_ident(i + 2, "_") || !v.punct(i + 3, b')') {
+            return None;
+        }
+        i + 3
+    } else {
+        i
+    };
+    Some((root - 2, end))
+}
+
 /// `.ok()`, not then `.ok_or(`/`.ok_or_else(`, on a receiver that is not a non-error call.
 fn ok(v: &View<'_, '_>, i: usize, ignored_fallible: bool, sink: &mut Sink<'_, '_>) {
-    if !(i > 0 && v.punct(i - 1, b'.') && v.punct(i + 1, b'(') && v.punct(i + 2, b')')) {
+    let Some((start, last)) = unary_result_call(v, i) else { return };
+    if v.punct(last + 1, b'.') && matches!(v.ident(last + 2), Some("ok_or" | "ok_or_else")) {
         return;
     }
-    if v.punct(i + 3, b'.') && (v.is_ident(i + 4, "ok_or") || v.is_ident(i + 4, "ok_or_else")) {
+    if v.pair(last + 1, b'|', b'>') && matches!(v.ident(last + 3), Some("ok_or" | "ok_or_else")) {
         return;
     }
-    if i >= 2 && not_an_error(v, i - 2) {
+    if not_an_error(v, start - 1) {
         return;
     }
-    if ignored_fallible && ends_ignored_call(v, i) {
+    if ignored_fallible && ends_ignored_call(v, i, last + 1) {
         return;
     }
-    sink.report(v.span(i - 1, i + 2), OK);
+    sink.report(v.span(start, last), OK);
 }
 
 /// A terminal `.ok()` may already belong to the more specific wildcard
 /// binding rule. Jump argument groups back to the start of this statement.
-fn ends_ignored_call(v: &View<'_, '_>, mut at: usize) -> bool {
-    let after_call = at + 3;
+fn ends_ignored_call(v: &View<'_, '_>, mut at: usize, after_call: usize) -> bool {
     let mut end = after_call;
     while v.punct(end, b')') {
         let Some(open) = v.opening(end) else { return false };
@@ -315,10 +343,15 @@ pub(super) fn statement_end(v: &View<'_, '_>, from: usize) -> Option<usize> {
 fn report_dropped_call(v: &View<'_, '_>, start: usize, from: usize, ignored_fallible: bool, sink: &mut Sink<'_, '_>) {
     let Some(end) = statement_end(v, from) else { return };
     let last = end.saturating_sub(1);
-    if last < from || !v.punct(last, b')') || not_an_error(v, last) {
+    if last < from || not_an_error(v, last) {
         return;
     }
-    if ignored_fallible && super::ignored_fallible_result::fallible(v, from, end) {
+    let bare_pipe = !v.punct(last, b')');
+    if bare_pipe && v.path_ident(last).is_none() {
+        return;
+    }
+    let fallible = (bare_pipe || ignored_fallible) && super::ignored_fallible_result::fallible(v, from, end);
+    if (bare_pipe && !fallible) || (ignored_fallible && fallible) {
         return;
     }
     sink.report(v.span(start, last), LET_UNDERSCORE);
@@ -346,19 +379,14 @@ fn bare_underscore(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
 
 /// `.unwrap_or_else(|_| ..)` and its two kin, whose body neither stops nor is an error.
 fn closure_wildcard(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
-    let shaped = i > 0
-        && v.punct(i - 1, b'.')
-        && v.punct(i + 1, b'(')
-        && v.punct(i + 2, b'|')
-        && v.is_ident(i + 3, "_")
-        && v.punct(i + 4, b'|');
-    if !shaped || stops_or_errs(v, i + 5) {
+    let Some((operator, pipe)) = super::lossy_map_err::handler_start(v, i) else { return };
+    if !v.punct(pipe, b'|') || !v.is_ident(pipe + 1, "_") || !v.punct(pipe + 2, b'|') || stops_or_errs(v, pipe + 3) {
         return;
     }
-    if i >= 2 && not_an_error(v, i - 2) {
+    if not_an_error(v, operator - 1) {
         return;
     }
-    sink.report(v.span(i - 1, i + 4), CLOSURE_WILDCARD);
+    sink.report(v.span(operator, pipe + 2), CLOSURE_WILDCARD);
 }
 
 /// Use the walk's innermost brace so no arm scans its preceding siblings.
@@ -407,7 +435,7 @@ fn err_wildcard(v: &View<'_, '_>, i: usize, brace: Option<usize>, sink: &mut Sin
         if condition_end(v, after + 1, true).is_some_and(|to| names_not_an_error(v, after + 1, to)) {
             return;
         }
-    } else if !(v.punct(after, b'|') || v.is_ident(after, "if")) {
+    } else if !((v.punct(after, b'|') && !v.pair(after, b'|', b'>')) || v.is_ident(after, "if")) {
         return;
     } else if in_match_of_not_an_error(v, brace) {
         return;
@@ -487,6 +515,25 @@ mod tests {
 
     /// Each kind fires on its shape; the control beside it (one token changed) does not. The
     /// comment names the line of the rule whose removal flips the pair.
+    #[test]
+    fn piped_results_and_match_conditions() {
+        assert_eq!(found(R, "fn f() { r |> Result::ok }", FILE), [("ok", "|> Result::ok")]);
+        assert_eq!(kinds(R, "fn f() { r |> ok(_) }"), ["ok"]);
+        assert_eq!(kinds(R, "fn f() { r |> Result::or_else(_, move |_| Ok(1)) }"), ["closure-wildcard"]);
+        assert_eq!(kinds(R, "fn f() { let _ = p |> try_read; }"), ["let-underscore"]);
+        assert_eq!(kinds(R, "fn f() { if let Ok(v) = x.match { A => a(), B => b() } {} }"), ["if-let-ok"]);
+        none(R, &[
+            "fn f() { if let Ok(v) = x |> match { A => a(), B => b() } {} else { fail() } }",
+            "fn f() { Err(_cause) |> handle }",
+            "fn f() { r |> other::Result::ok }",
+            "fn f() { r |> ok!(); }",
+            "fn f() { xs.binary_search(k) |> Result::ok }",
+            "fn f() { r |> ok |> ok_or(E) }",
+            "fn f() { let _ = p |> try_read?; }",
+            "fn f() { r |> or_else(|_| Err(E)) }",
+        ]);
+    }
+
     #[test]
     fn ok_and_its_controls() {
         assert_eq!(found(R, "fn f() { let m = fs.stat(p).ok(); }", FILE), [("ok", ".ok()")]);

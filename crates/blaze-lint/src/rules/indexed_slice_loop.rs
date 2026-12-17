@@ -17,7 +17,7 @@
 
 use crate::engine::K;
 use crate::rules::scope_track::{is_locally_allowed, is_method_at};
-use crate::rules::{Kind, Module, Sink, View};
+use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
 use crate::sequences::{W_FOR, W_WHILE};
 use crate::{Rule, Template, TestBits};
 
@@ -26,7 +26,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::IndexedSliceLoop,
     name: "indexed-slice-loop",
     lint: "indexed_slice_loop",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -65,6 +65,9 @@ const INDEXED_MULTI_SLICE_LOOP: u8 = 2;
 const INDEXED_WINDOW_LOOP: u8 = 3;
 
 const MAX_TRACKED_SLICES: usize = 8;
+// Nested candidate loops have overlapping bodies. Only suggest a rewrite
+// when the entire region inspected for mutations fits this window.
+const MAX_LOOP_TOKENS: usize = 4096;
 
 const STRUCTURAL_MUT_METHODS: [&str; 16] = [
     "push",
@@ -131,7 +134,7 @@ fn match_for_len_loop<'u>(view: &View<'u, '_>, for_at: usize) -> Option<LoopMatc
 
     let body_open = find_loop_body_open(view, for_at + 3)?;
     let body_close = view.closing(body_open)?;
-    if body_open <= for_at + 3 {
+    if body_open <= for_at + 3 || body_close - for_at > MAX_LOOP_TOKENS {
         return None;
     }
 
@@ -180,7 +183,7 @@ fn match_while_len_loop<'u>(view: &View<'u, '_>, while_at: usize) -> Option<Loop
 
     let body_open = find_loop_body_open(view, while_at + 3)?;
     let body_close = view.closing(body_open)?;
-    if body_open <= while_at + 3 {
+    if body_open <= while_at + 3 || body_close - while_at > MAX_LOOP_TOKENS {
         return None;
     }
 
@@ -191,12 +194,14 @@ fn match_while_len_loop<'u>(view: &View<'u, '_>, while_at: usize) -> Option<Loop
     let mut group = 0u32;
     // Bounded: advances `j` strictly forward up to `body_open`.
     while j < body_open {
-        if view.punct(j, b'(') || view.punct(j, b'[') {
+        if view.punct(j, b'{') {
+            j = view.closing(j)?;
+        } else if view.punct(j, b'(') || view.punct(j, b'[') {
             group = group.saturating_add(1);
         } else if view.punct(j, b')') || view.punct(j, b']') {
             group = group.saturating_sub(1);
         } else if group == 0 {
-            if view.pair(j, b'|', b'|') {
+            if view.pair(j, b'|', b'|') || view.pair(j, b'|', b'>') {
                 return None;
             }
             if view.pair(j, b'&', b'&') {
@@ -236,30 +241,6 @@ fn match_while_len_loop<'u>(view: &View<'u, '_>, while_at: usize) -> Option<Loop
         body_close,
         is_while: true,
     })
-}
-
-/// Scans forward from `start` to the `{` opening the loop body, respecting nested `()` and `[]`.
-fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
-    let len = view.len();
-    let mut j = start;
-    let mut group = 0u32;
-    // Bounded: advances `j` strictly forward up to `len`.
-    while j < len {
-        if view.punct(j, b'(') || view.punct(j, b'[') {
-            group = group.saturating_add(1);
-        } else if view.punct(j, b')') || view.punct(j, b']') {
-            group = group.checked_sub(1)?;
-        } else if group == 0 {
-            if view.punct(j, b'{') {
-                return Some(j);
-            }
-            if view.punct(j, b';') || view.punct(j, b'}') {
-                return None;
-            }
-        }
-        j += 1;
-    }
-    None
 }
 
 #[inline]
@@ -358,11 +339,14 @@ fn ends_with_dot_len(view: &View<'_, '_>, start: usize, end: usize) -> bool {
     let mut group = 0u32;
     // Bounded: advances `j` up to `end - 3`.
     while j <= end - 3 {
-        if view.punct(j, b'(') || view.punct(j, b'[') {
+        if view.punct(j, b'{') {
+            let Some(close) = view.closing(j) else { return false };
+            j = close;
+        } else if view.punct(j, b'(') || view.punct(j, b'[') {
             group = group.saturating_add(1);
         } else if view.punct(j, b')') || view.punct(j, b']') {
             group = group.saturating_sub(1);
-        } else if group == 0 && (view.pair(j, b'.', b'.') || view.punct(j, b';')) {
+        } else if group == 0 && (view.pair(j, b'.', b'.') || view.pair(j, b'|', b'>') || view.punct(j, b';')) {
             return false;
         }
         j += 1;
@@ -459,9 +443,14 @@ fn analyze_body(view: &View<'_, '_>, m: &LoopMatch<'_>) -> Option<u8> {
         }
 
         // Skip nested item bodies (`fn name`, `impl`, `trait`, `mod`) for `whole == split`.
-        if let Some(skip_to) = skip_nested_item(view, k, m.body_close) {
-            k = skip_to;
+        if let Some(end) = nested_item_end(view, k) {
+            k = end + 1;
             continue;
+        }
+        if view.is_ident(k, "for") && view.is_ident(k + 1, m.idx_name) && view.is_ident(k + 2, "in") {
+            // The nested loop binds a different index, even if it has the
+            // same spelling. Do not attribute its reads to the outer loop.
+            return None;
         }
 
         // Track brace depth inside the loop body.
@@ -752,38 +741,6 @@ fn top_level_mentions_ident(view: &View<'_, '_>, start: usize, close: usize, idx
     false
 }
 
-/// If token `k` begins a nested item (`fn name`, `impl`, `trait`, `mod`), returns the token index
-/// right after its `{ ... }` body (or `;`).
-fn skip_nested_item(view: &View<'_, '_>, k: usize, limit: usize) -> Option<usize> {
-    let is_item = match view.ident(k) {
-        Some("fn") => view.ident(k + 1).is_some(),
-        Some("impl" | "trait" | "mod") => true,
-        Some(_) | None => false,
-    };
-    if !is_item {
-        return None;
-    }
-    let mut j = k + 1;
-    let mut group = 0u32;
-    // Bounded: advances `j` strictly forward up to `limit`.
-    while j < limit {
-        if view.punct(j, b'(') || view.punct(j, b'[') {
-            group = group.saturating_add(1);
-        } else if view.punct(j, b')') || view.punct(j, b']') {
-            group = group.saturating_sub(1);
-        } else if group == 0 {
-            if view.punct(j, b'{') {
-                return Some(view.closing(j).map_or(limit, |c| (c + 1).min(limit)));
-            }
-            if view.punct(j, b';') {
-                return Some(j + 1);
-            }
-        }
-        j += 1;
-    }
-    Some(limit)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::rules::tests::{FILE, found, message, none};
@@ -792,6 +749,35 @@ mod tests {
     };
 
     const R: Rule = Rule::IndexedSliceLoop;
+
+    #[test]
+    fn deeply_shadowed_indices_only_belong_to_the_inner_loop() {
+        use core::fmt::Write;
+
+        let mut text = blaze_own::FixedString::<16384>::new();
+        assert!(text.write_str("fn f() {").is_ok());
+        for _ in 0..512 {
+            assert!(text.write_str("for i in 0..xs.len() {").is_ok());
+        }
+        assert!(text.write_str("emit(xs[i]);").is_ok());
+        for _ in 0..513 {
+            assert!(text.write_str("}").is_ok());
+        }
+        assert_eq!(found(R, text.as_str(), FILE), [("indexed-slice-loop", "for i in 0..xs.len()")]);
+    }
+
+    #[test]
+    fn match_arms_and_capability_groups_are_not_loop_bodies() {
+        assert_eq!(
+            found(R, "fn f() { for i in 0..x.match { Some(s) => s, None => xs }.len() { emit(xs[i]); } }", FILE),
+            [("indexed-slice-loop", "for i in 0..x.match { Some(s) => s, None => xs }.len()")]
+        );
+        none(R, &[
+            "fn f() { for i in 0..xs.len() { fn g() using { alloc: Alloc<'_> } { emit(xs[i]); } } }",
+            "fn f() { for i in 0..xs.len() { for i in range { emit(xs[i]); } } }",
+            "fn f() { comptime { while i < xs.len() { emit(xs[i]); i += 1; } } }",
+        ]);
+    }
 
     #[test]
     fn registration_metadata_and_steps() {

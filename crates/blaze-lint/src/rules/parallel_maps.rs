@@ -15,6 +15,7 @@
 use blaze_hash::fnv::{FNV64_OFFSET, Fnv1a64};
 
 use crate::engine::K;
+use crate::rules::scope_track::matching_angle_close;
 use crate::rules::{Kind, Module, Sink, View};
 use crate::{Rule, Span, Template, TestBits};
 
@@ -23,7 +24,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ParallelSameKeyMaps,
     name: "parallel-same-key-maps",
     lint: "parallel_same_key_maps",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -124,9 +125,11 @@ pub(crate) fn scan_struct_header(view: &View<'_, '_>, struct_kw: usize) -> Optio
     let mut k = name_at + 1;
     // Skip optional `<...>` generics.
     if k < n && view.punct(k, b'<') {
-        k = skip_angle_group(view, k, n)?;
+        k = matching_angle_close(view, k)? + 1;
     }
-    // Bounded: moves `k` forward until `{`, `(`, or `;`.
+    // Only an immediate group can be a tuple struct. Parentheses in a
+    // `where F: Fn(...)` bound must not terminate a named-field header.
+    let tuple_start = k;
     while k < n {
         if view.punct(k, b'{') {
             let close = view.closing(k)?;
@@ -134,13 +137,19 @@ pub(crate) fn scan_struct_header(view: &View<'_, '_>, struct_kw: usize) -> Optio
         }
         if view.punct(k, b'(') {
             let close = view.closing(k)?;
-            return Some((view.span(struct_kw, name_at), k, close, false));
+            if k == tuple_start {
+                return Some((view.span(struct_kw, name_at), k, close, false));
+            }
+            k = close + 1;
+            continue;
         }
-        if view.punct(k, b';') {
+        if matches!(view.kind(k), Some(K::P(b';' | b'}' | b']' | b')') | K::Hole))
+            || matches!(view.ident(k), Some("struct" | "enum" | "mod" | "trait"))
+        {
             return None;
         }
         if view.punct(k, b'<') {
-            k = skip_angle_group(view, k, n)?;
+            k = matching_angle_close(view, k)? + 1;
             continue;
         }
         if view.punct(k, b'[') {
@@ -160,7 +169,7 @@ fn scan_fn_params_header(view: &View<'_, '_>, fn_kw: usize) -> Option<(Span, usi
     let n = view.len();
     let mut k = name_at + 1;
     if k < n && view.punct(k, b'<') {
-        k = skip_angle_group(view, k, n)?;
+        k = matching_angle_close(view, k)? + 1;
     }
     if k < n && view.punct(k, b'(') {
         let close = view.closing(k)?;
@@ -229,8 +238,6 @@ pub(crate) fn extract_container_first_type_arg(
     mut to: usize,
     containers: &[&str],
 ) -> Option<(usize, usize)> {
-    // MAP_SET_TYPES or BUCKET_VEC_TYPES.
-    assert!(containers.len() <= 13);
     // Bounded: at most `MAX_WRAPPER_DEPTH + 1` unwraps.
     for _ in 0..=MAX_WRAPPER_DEPTH {
         from = strip_ref_and_ptr_prefixes(view, from, to);
@@ -241,7 +248,7 @@ pub(crate) fn extract_container_first_type_arg(
         if after_path >= to || !view.punct(after_path, b'<') {
             return None;
         }
-        let close_angle = find_matching_angle(view, after_path, to)?;
+        let close_angle = matching_angle_close(view, after_path).filter(|&close| close < to)?;
         let inner_arg = first_non_lifetime_generic_arg(view, after_path + 1, close_angle)?;
         if containers.contains(&last_ident) {
             // Skip inferred `_` placeholder key/element types.
@@ -350,37 +357,6 @@ fn skip_visibility(view: &View<'_, '_>, mut k: usize, to: usize) -> usize {
     k
 }
 
-/// Skips a balanced `<...>` group starting at `open` within `open..limit`, returning `close + 1`.
-fn skip_angle_group(view: &View<'_, '_>, open: usize, limit: usize) -> Option<usize> {
-    find_matching_angle(view, open, limit).map(|close| close + 1)
-}
-
-/// Finds the matching `>` for `<` at `open` within `open..limit`, ignoring `->` and `=>` arrows
-/// and jumping over balanced `()`, `[]`, `{}`.
-fn find_matching_angle(view: &View<'_, '_>, open: usize, limit: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut k = open;
-    // Bounded: each turn moves `k` strictly forward.
-    while k < limit {
-        if view.punct(k, b'<') {
-            depth += 1;
-        } else if view.punct(k, b'>') && !is_arrow_gt(view, k) {
-            depth = depth.checked_sub(1)?;
-            if depth == 0 {
-                return Some(k);
-            }
-        } else if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
-            let close = view.closing(k)?;
-            if close >= limit {
-                return None;
-            }
-            k = close;
-        }
-        k += 1;
-    }
-    None
-}
-
 /// Finds the first `,` in `from..to` outside balanced `()`, `[]`, `{}`, and `<>`.
 fn find_top_level_comma(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut angle = 0usize;
@@ -435,10 +411,10 @@ fn find_top_level_single_colon(view: &View<'_, '_>, from: usize, to: usize) -> O
     None
 }
 
-/// Returns `true` if the `>` at `k` is the second half of `->` or `=>`.
+/// Returns `true` if the `>` at `k` is the second half of `->`, `=>` or `|>`.
 #[inline]
 fn is_arrow_gt(view: &View<'_, '_>, k: usize) -> bool {
-    k > 0 && (view.pair(k - 1, b'-', b'>') || view.pair(k - 1, b'=', b'>'))
+    view.after_pipe(k + 1) || (k > 0 && (view.pair(k - 1, b'-', b'>') || view.pair(k - 1, b'=', b'>')))
 }
 
 /// One normalized token slice (`from..to`) plus its FNV-1a hash for fast grouping.
@@ -604,6 +580,17 @@ mod tests {
     use crate::{Rule, Scope, Template, TestBits};
 
     const R: Rule = Rule::ParallelSameKeyMaps;
+
+    #[test]
+    fn reflected_struct_skips_callable_bounds_and_nested_attributes() {
+        let src = "#[blaze::reflect] struct S<F> where F: Fn(u8) -> u8 {
+            #[hint(a(b(c)))] a: Map<K, F>, b: Set<K>, c: Map<K, u8> }";
+        assert_eq!(found(R, src, FILE), [("struct-fields", "struct S")]);
+        none(R, &[
+            "#[blaze::reflect] struct S<F> where F: Fn(Set<K>, Set<K>, Set<K>) { f: F }",
+            "struct Broken struct Good { x: Map<K, A>, y: Set<K> }",
+        ]);
+    }
 
     #[test]
     fn registration_and_metadata() {
