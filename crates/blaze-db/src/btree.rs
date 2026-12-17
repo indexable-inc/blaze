@@ -12,6 +12,7 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
+use core::cell::Cell;
 use core::cmp::Ordering;
 
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
@@ -110,10 +111,14 @@ struct Path<'a> {
     lower: Option<&'a [u8]>,
     upper: Option<&'a [u8]>,
     depth: u8,
+    // All branches visited by this walk must terminate at the same level.
+    leaf_depth: &'a Cell<Option<u8>>,
 }
 
 impl<'a> Path<'a> {
-    const ROOT: Self = Self { lower: None, upper: None, depth: 0 };
+    fn root(leaf_depth: &'a Cell<Option<u8>>) -> Self {
+        Self { lower: None, upper: None, depth: 0, leaf_depth }
+    }
 
     fn child<'b>(self, keys: &'b [Vec<u8>], index: usize) -> Path<'b>
     where
@@ -125,6 +130,7 @@ impl<'a> Path<'a> {
             lower: lower.or(self.lower),
             upper: upper.or(self.upper),
             depth: self.depth,
+            leaf_depth: self.leaf_depth,
         }
     }
 
@@ -251,7 +257,9 @@ pub fn get<D: BlockDriver, A: Allocator + Copy>(
     }
     let alloc = pager.allocator();
     let erased = Erased::new(alloc);
-    let value = with (alloc = erased.handle()) { get_recursive(pager, root_pba, key, Path::ROOT) }?;
+    let value = with (alloc = erased.handle()) {
+        get_recursive(pager, root_pba, key, Path::root(&Cell::new(None)))
+    }?;
     let Some(bytes) = value else {
         return Ok(None);
     };
@@ -333,7 +341,7 @@ fn insert_active<D: BlockDriver, A: Allocator + Copy>(
         return Ok(InsertOutcome { root_pba: new_pba, replaced: false });
     }
 
-    match insert_recursive(pager, root_pba, key, value, Path::ROOT)? {
+    match insert_recursive(pager, root_pba, key, value, Path::root(&Cell::new(None)))? {
         InsertStep::Updated { new_pba, replaced } => {
             Ok(InsertOutcome { root_pba: new_pba, replaced })
         }
@@ -485,12 +493,13 @@ fn delete_active<D: BlockDriver, A: Allocator + Copy>(
     root_pba: PageRef,
     key: &[u8],
 ) -> Result<DeleteOutcome, DbError> using alloc: Alloc<'_> {
-    match delete_recursive(pager, root_pba, key, Path::ROOT)? {
+    match delete_recursive(pager, root_pba, key, Path::root(&Cell::new(None)))? {
         DeleteStep::NotFound => Ok(DeleteOutcome { root_pba, deleted: false }),
         DeleteStep::Empty => Ok(DeleteOutcome { root_pba: PageRef::EMPTY, deleted: true }),
         DeleteStep::Deleted { new_pba, .. } => {
             let mut root = new_pba;
-            let mut path = Path::ROOT;
+            let leaf_depth = Cell::new(None);
+            let mut path = Path::root(&leaf_depth);
             while let DecodedNode::Internal(internal) = read_node(pager, root, &mut path)? {
                 if !internal.keys.is_empty() {
                     break;
@@ -544,6 +553,24 @@ fn delete_recursive<D: BlockDriver, A: Allocator + Copy>(
             match delete_recursive(pager, child_pba, key, child_path)? {
                 DeleteStep::NotFound => return Ok(DeleteStep::NotFound),
                 DeleteStep::Empty => {
+                    // Removing a separator widens the adjacent subtree's range.
+                    // Follow its exposed edge under the original fences first,
+                    // or a hidden duplicate could reappear after root collapse.
+                    if internal.children.len() > 1 {
+                        let sibling_idx = if child_idx == 0 { 1 } else { child_idx - 1 };
+                        let sibling = *internal.children.get(sibling_idx).ok_or(DbError::CorruptPage {
+                            page: node_pba.pba,
+                            reason: "missing internal sibling",
+                        })?;
+                        let edge = path.child(internal.keys.as_slice(), sibling_idx);
+                        if let Some(value) = get_recursive(pager, sibling, key, edge)? {
+                            value.drop_with(alloc);
+                            return Err(DbError::CorruptPage {
+                                page: sibling.pba,
+                                reason: "duplicate key across B+Tree siblings",
+                            });
+                        }
+                    }
                     internal.children.remove_shift(child_idx);
                     if internal.children.is_empty() {
                         pager.retire_page(node_pba.pba)?;
@@ -709,7 +736,9 @@ pub fn scan_range<D: BlockDriver, A: Allocator + Copy>(
         return Ok(out);
     }
     let erased = Erased::new(alloc);
-    with (alloc = erased.handle()) { scan_range_recursive(pager, root_pba, start, end, &mut out, Path::ROOT)?; }
+    with (alloc = erased.handle()) {
+        scan_range_recursive(pager, root_pba, start, end, &mut out, Path::root(&Cell::new(None)))?;
+    }
     Ok(out)
 }
 
@@ -731,7 +760,7 @@ pub fn count<D: BlockDriver, A: Allocator + Copy>(
         return Ok(0);
     }
     let erased = Erased::new(pager.allocator());
-    with (alloc = erased.handle()) { count_recursive(pager, root_pba, Path::ROOT) }
+    with (alloc = erased.handle()) { count_recursive(pager, root_pba, Path::root(&Cell::new(None))) }
 }
 
 /// Collects every live page PBA reachable from `root_pba` (useful for table drops & integrity DST).
@@ -748,7 +777,9 @@ pub fn collect_pages<D: BlockDriver, A: Allocator + Copy>(
         return Ok(out);
     }
     let erased = Erased::new(alloc);
-    with (alloc = erased.handle()) { collect_pages_recursive(pager, root_pba, &mut out, Path::ROOT)?; }
+    with (alloc = erased.handle()) {
+        collect_pages_recursive(pager, root_pba, &mut out, Path::root(&Cell::new(None)))?;
+    }
     Ok(out)
 }
 
@@ -1010,7 +1041,8 @@ pub(crate) fn read_verified_page<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     expected: PageRef,
 ) -> Result<(), DbError> {
-    let mut path = Path::ROOT;
+    let leaf_depth = Cell::new(None);
+    let mut path = Path::root(&leaf_depth);
     let erased = Erased::new(pager.allocator());
     with (alloc = erased.handle()) { read_node(pager, expected, &mut path).map(|_| ()) }
 }
@@ -1077,6 +1109,10 @@ fn read_node<'a, D: BlockDriver, A: Allocator + Copy>(
 
     let node = match kind {
         KIND_LEAF => {
+            if path.leaf_depth.get().is_some_and(|depth| depth != path.depth) {
+                return Err(DbError::CorruptPage { page: expected_pba, reason: "unequal B+Tree leaf depths" });
+            }
+            path.leaf_depth.set(Some(path.depth));
             // Deleting the last entry retires the leaf. Only PageRef::EMPTY
             // denotes an empty tree, never an allocated zero-entry leaf.
             if entry_count == 0 {
@@ -1133,6 +1169,9 @@ fn read_node<'a, D: BlockDriver, A: Allocator + Copy>(
             DecodedNode::Leaf(leaf)
         }
         KIND_INTERNAL => {
+            if path.leaf_depth.get().is_some_and(|depth| depth <= path.depth) {
+                return Err(DbError::CorruptPage { page: expected_pba, reason: "unequal B+Tree leaf depths" });
+            }
             if entry_count > (NODE_BODY_LEN - PageRef::LEN) / SEPARATOR_HEADER_LEN {
                 return Err(DbError::CorruptPage {
                     page: expected_pba,
@@ -1250,6 +1289,56 @@ mod tests {
     use blaze_own::testing::TestHeap;
     use bstd::storage::SimBlockVol;
     use crate::pager::DriverRef;
+
+    #[test]
+    fn deleting_a_singleton_cannot_expose_a_hidden_duplicate() {
+        let mut sim = SimBlockVol::<12, 8>::new();
+        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
+        for key in [b"a", b"b"] {
+            pager.begin_tx().unwrap();
+            let left = insert(&mut pager, PageRef::EMPTY, key, b"left").unwrap().root_pba;
+            let right = insert(&mut pager, PageRef::EMPTY, key, b"right").unwrap().root_pba;
+            let erased = Erased::new(TestHeap);
+            let root = with (alloc = erased.handle()) {
+                let mut node = InternalNode::new(1).unwrap();
+                node.children.push(left);
+                node.children.push(right);
+                node.keys.push(Vec::try_from_slice(b"b").unwrap());
+                write_internal_node(&mut pager, &node).unwrap()
+            };
+            let hidden = if key == b"a" { right } else { left };
+            let expected = DbError::CorruptPage { page: hidden.pba, reason: "invalid leaf key order" };
+            assert_eq!(delete(&mut pager, root, key), Err(expected));
+            assert_eq!(pager.commit_tx(), Err(expected));
+            pager.rollback_tx().unwrap();
+        }
+    }
+
+    #[test]
+    fn walks_reject_an_extra_internal_level_under_one_sibling() {
+        let mut sim = SimBlockVol::<12, 8>::new();
+        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
+        pager.begin_tx().unwrap();
+        let left = insert(&mut pager, PageRef::EMPTY, b"a", b"x").unwrap().root_pba;
+        let right = insert(&mut pager, PageRef::EMPTY, b"b", b"y").unwrap().root_pba;
+        let erased = Erased::new(TestHeap);
+        let (root, extra) = with (alloc = erased.handle()) {
+            let mut child = InternalNode::new(0).unwrap();
+            child.children.push(right);
+            let extra = write_internal_node(&mut pager, &child).unwrap();
+            let mut node = InternalNode::new(1).unwrap();
+            node.children.push(left);
+            node.children.push(extra);
+            node.keys.push(Vec::try_from_slice(b"b").unwrap());
+            (write_internal_node(&mut pager, &node).unwrap(), extra)
+        };
+        let expected = DbError::CorruptPage { page: extra.pba, reason: "unequal B+Tree leaf depths" };
+        assert_eq!(scan_all(&mut pager, root).err(), Some(expected));
+        assert_eq!(count(&mut pager, root), Err(expected));
+        assert_eq!(collect_pages(&mut pager, root).err(), Some(expected));
+        assert_eq!(delete(&mut pager, root, b"a"), Err(expected));
+        pager.rollback_tx().unwrap();
+    }
 
     #[test]
     fn path_copy_rejects_a_retired_sibling_before_reusing_its_address() {

@@ -141,7 +141,7 @@ pub enum Malformed {
     Env,
     /// `rustc-link-search` with a kind Cargo does not know, or an empty path.
     LinkSearch,
-    /// An empty `rustc-link-lib`.
+    /// A malformed library specification.
     LinkLib,
     /// `rustc-link-arg-bin` without `BIN=`.
     LinkArgBin,
@@ -187,7 +187,7 @@ pub fn parse(line: &[u8]) -> Line<'_> {
     let Some((key, value)) = rest.split_once('=') else {
         return Line::Malformed { key: rest.trim_end(), why: Malformed::NoValue };
     };
-    if key.is_empty() {
+    if !valid_key(key) {
         return Line::Malformed { key, why: Malformed::Metadata };
     }
     let value = value.trim_end();
@@ -196,15 +196,14 @@ pub fn parse(line: &[u8]) -> Line<'_> {
             Some((name, value)) => Instr::Cfg { name, value },
             None => return Line::Malformed { key, why: Malformed::Cfg },
         },
+        "rustc-check-cfg" if value.is_empty() => return Line::Malformed { key, why: Malformed::NoValue },
         "rustc-check-cfg" => Instr::CheckCfg(value),
         "rustc-env" => match value.split_once('=') {
-            Some((name, value)) if !name.is_empty() => Instr::Env { name, value },
+            Some((name, value)) if valid_key(name) => Instr::Env { name, value },
             Some(_) | None => return Line::Malformed { key, why: Malformed::Env },
         },
-        "rustc-link-lib" => match value.is_empty() {
-            true => return Line::Malformed { key, why: Malformed::LinkLib },
-            false => Instr::LinkLib(value),
-        },
+        "rustc-link-lib" if valid_library(value) => Instr::LinkLib(value),
+        "rustc-link-lib" => return Line::Malformed { key, why: Malformed::LinkLib },
         "rustc-link-search" => match search(value) {
             Some((kind, path)) => Instr::LinkSearch { kind, path },
             None => return Line::Malformed { key, why: Malformed::LinkSearch },
@@ -216,17 +215,18 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         "rustc-link-arg-examples" => Instr::LinkArg { to: LinkTo::Examples, arg: value },
         "rustc-link-arg-benches" => Instr::LinkArg { to: LinkTo::Benches, arg: value },
         "rustc-link-arg-bin" => match value.split_once('=') {
-            Some((bin, arg)) if !bin.is_empty() => Instr::LinkArg { to: LinkTo::Bin(bin), arg },
+            Some((bin, arg)) if valid_key(bin) && !arg.is_empty() => Instr::LinkArg { to: LinkTo::Bin(bin), arg },
             Some(_) | None => return Line::Malformed { key, why: Malformed::LinkArgBin },
         },
         "rustc-flags" => return Line::Flags(syntax, value),
         "rerun-if-changed" if valid_guest_path(value) => Instr::RerunIfChanged(value),
         "rerun-if-changed" => return Line::Malformed { key, why: Malformed::RerunPath },
-        "rerun-if-env-changed" => Instr::RerunIfEnvChanged(value),
+        "rerun-if-env-changed" if valid_key(value) => Instr::RerunIfEnvChanged(value),
+        "rerun-if-env-changed" => return Line::Malformed { key, why: Malformed::Env },
         "warning" => Instr::Warning(value),
         "error" => Instr::Error(value),
         "metadata" if syntax == Syntax::New => match value.split_once('=') {
-            Some((key, value)) if !key.is_empty() => Instr::Metadata { key, value },
+            Some((key, value)) if valid_key(key) => Instr::Metadata { key, value },
             Some(_) | None => return Line::Malformed { key, why: Malformed::Metadata },
         },
         _ => match syntax {
@@ -234,6 +234,9 @@ pub fn parse(line: &[u8]) -> Line<'_> {
             Syntax::New => return Line::Unknown { key },
         },
     };
+    if matches!(instr, Instr::LinkArg { arg: "", .. }) {
+        return Line::Malformed { key, why: Malformed::NoValue };
+    }
     Line::Instr(syntax, instr)
 }
 
@@ -241,6 +244,43 @@ pub fn parse(line: &[u8]) -> Line<'_> {
 /// and CR/LF frame output lines. Tabs and spaces are ordinary field data.
 pub(crate) fn valid_field(text: &str) -> bool {
     !text.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+}
+
+pub(crate) fn valid_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.chars().any(char::is_whitespace)
+}
+
+/// Validate the target-independent shape before a link request is recorded.
+pub(crate) fn valid_library(text: &str) -> bool {
+    let name = if let Some((head, name)) = text.split_once('=') {
+        let (kind, modifiers) = match head.split_once(':') {
+            Some((kind, modifiers)) => (kind, Some(modifiers)),
+            None => (head, None),
+        };
+        if !matches!(kind, "static" | "dylib" | "framework" | "raw-dylib") {
+            return false;
+        }
+        let mut seen = 0u8;
+        for item in modifiers.into_iter().flat_map(|list| list.split(',')) {
+            let Some(modifier) = item.strip_prefix('+').or_else(|| item.strip_prefix('-')) else { return false };
+            let bit = match modifier {
+                "bundle" if kind == "static" => 1,
+                "whole-archive" if kind == "static" => 2,
+                "as-needed" if matches!(kind, "dylib" | "framework") => 4,
+                "verbatim" => 8,
+                _ => return false,
+            };
+            if seen & bit != 0 {
+                return false;
+            }
+            seen |= bit;
+        }
+        name
+    } else {
+        text
+    };
+    let mut names = name.split(':');
+    names.next().is_some_and(valid_key) && names.next().map_or(true, valid_key) && names.next().is_none()
 }
 
 fn is_ident(text: &str) -> bool {
@@ -252,26 +292,19 @@ fn is_ident(text: &str) -> bool {
 fn cfg(text: &str) -> Option<(&str, Option<&str>)> {
     let (name, value) = match text.split_once('=') {
         None => (text, None),
-        Some((name, quoted)) => (name, Some(quoted.strip_prefix('"')?.strip_suffix('"')?)),
+        Some((name, quoted)) => (name, Some(cfg_value(quoted)?)),
     };
-    valid_cfg(name, value).then_some((name, value))
+    valid_cfg_name(name).then_some((name, value))
 }
 
-/// The record stores the inner text of a quoted cfg value, including its escapes.
-pub(crate) fn valid_cfg(name: &str, value: Option<&str>) -> bool {
-    if !is_ident(name.strip_prefix("r#").unwrap_or(name)) {
-        return false;
-    }
-    let Some(inner) = value else { return true };
-    let mut escaped = false;
-    for byte in inner.bytes() {
-        if !escaped && byte == b'"' {
-            return false;
-        }
-        escaped = !escaped && byte == b'\\';
-    }
-    // A trailing unpaired backslash would escape the closing quote.
-    !escaped
+pub(crate) fn valid_cfg_name(name: &str) -> bool {
+    is_ident(name.strip_prefix("r#").unwrap_or(name))
+}
+
+/// Validate escapes with the compiler while retaining the original borrowed spelling.
+pub(crate) fn cfg_value(quoted: &str) -> Option<&str> {
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    blaze_expand::decode_str_literal(quoted, |_| {}).then_some(inner)
 }
 
 /// Absolute names here identify guest paths. Consumers must map them to a
@@ -286,7 +319,7 @@ pub(crate) fn valid_guest_path(path: &str) -> bool {
         })
 }
 
-fn search(text: &str) -> Option<(SearchKind, &str)> {
+pub(crate) fn search(text: &str) -> Option<(SearchKind, &str)> {
     let (kind, path) = match text.split_once('=') {
         Some(("dependency", path)) => (SearchKind::Dependency, path),
         Some(("crate", path)) => (SearchKind::Crate, path),
@@ -294,30 +327,41 @@ fn search(text: &str) -> Option<(SearchKind, &str)> {
         Some(("framework", path)) => (SearchKind::Framework, path),
         Some(("all", path)) => (SearchKind::All, path),
         // A kind is a lowercase word; anything else before `=` is part of a path.
-        Some((kind, _)) if !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase()) => return None,
+        Some((kind, _)) if kind.bytes().all(|b| b.is_ascii_lowercase()) => return None,
         Some(_) | None => (SearchKind::Unspecified, text),
     };
-    valid_guest_path(path).then_some((kind, path))
+    (!path.trim().is_empty() && valid_guest_path(path)).then_some((kind, path))
 }
 
 /// The instructions of a `rustc-flags` value: `-l NAME`, `-lNAME`, `-L PATH`, `-LPATH`, as
 /// Cargo reads it (whitespace-separated; any other flag refused).
 pub fn flags(value: &str) -> Flags<'_> {
-    Flags { words: valid_field(value).then(|| value.split_ascii_whitespace()) }
+    let words = if !valid_field(value) {
+        Err(Malformed::Control)
+    } else if value.trim().is_empty() {
+        Err(Malformed::Flags)
+    } else {
+        Ok(value.split_ascii_whitespace())
+    };
+    Flags { words }
 }
 
 /// What [`flags`] gives.
 pub struct Flags<'a> {
-    words: Option<core::str::SplitAsciiWhitespace<'a>>,
+    words: Result<core::str::SplitAsciiWhitespace<'a>, Malformed>,
 }
 
 impl<'a> Iterator for Flags<'a> {
     type Item = Result<Instr<'a>, Malformed>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let Some(words) = self.words.as_mut() else {
-            self.words = Some("".split_ascii_whitespace());
-            return Some(Err(Malformed::Control));
+        let words = match &mut self.words {
+            Ok(words) => words,
+            Err(why) => {
+                let error = *why;
+                self.words = Ok("".split_ascii_whitespace());
+                return Some(Err(error));
+            }
         };
         let word = words.next()?;
         let (library, inline) = if let Some(rest) = word.strip_prefix("-l") {
@@ -329,13 +373,17 @@ impl<'a> Iterator for Flags<'a> {
         };
         let value = match inline.is_empty() {
             true => match words.next() {
-                Some(value) if !value.starts_with('-') => value,
-                Some(_) | None => return Some(Err(Malformed::Flags)),
+                Some(value) => value,
+                None => return Some(Err(Malformed::Flags)),
             },
             false => inline,
         };
+        if value.starts_with('-') || value.contains('"') || value.starts_with('\'') || value.ends_with('\'') || value.contains('\\') {
+            return Some(Err(Malformed::Flags));
+        }
         Some(Ok(match library {
-            true => Instr::LinkLib(value),
+            true if valid_library(value) => Instr::LinkLib(value),
+            true => return Some(Err(Malformed::LinkLib)),
             false => match search(value) {
                 Some((kind, path)) => Instr::LinkSearch { kind, path },
                 None => return Some(Err(Malformed::LinkSearch)),
@@ -361,6 +409,8 @@ impl OutputLimits {
 /// Why no outputs record can be returned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OutputError {
+    /// The script exceeded the instruction budget after expanding rustc-flags.
+    TooManyDirectives { line: usize, limit: usize },
     /// A directive on this line contains NUL or an embedded carriage return.
     Control { line: usize },
     /// A directive on this line is not UTF-8. Ordinary script output can be binary.

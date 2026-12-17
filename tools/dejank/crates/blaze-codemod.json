@@ -1,12 +1,22 @@
 {
   "crate": "blaze-codemod",
-  "lane": "H460",
+  "lane": "H493",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P1",
+      "summary": "Protect pipe operators, preserve string substitutions and keep generated imports idempotent around aliases and comments.",
+      "mechanism": "Treat |> as joint punctuation in patterns and edits and recognize absolute paths after it. Resolve cooked string continuations before substituting $rest. Compare grouped self aliases against the requested import and consume complete trailing comment tokens before inserting a use line.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    },
     {
       "pr": 3881,
       "lane": "H18",
@@ -94,6 +104,7 @@
     "notes": "Clean single-file #![no_std] zero-unsafe sans-IO lexical codemod engine over blaze-lex. H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
+    "H493 static review only. No builds or tests ran. Public signatures and edition readiness flags are unchanged.",
     "H460 static audit and edits only. No local builds, checks or tests ran. No external callers of the token and argument helpers changed by #4292. The CLI still uses the same rule and rendering signatures.",
     "Span edit application is single-pass O(L + K log K) with explicit overlap errors (#3881).",
     "Full line-by-line audit of lib.rs completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], explicit allocators, and Stage-0 compatibility (#3941).",

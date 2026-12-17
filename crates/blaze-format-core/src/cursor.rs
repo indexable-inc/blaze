@@ -471,28 +471,14 @@ pub trait Put {
     fn put_sleb(&mut self, value: i64) using alloc: Alloc<'_>;
     /// `bytes` as they are, no length.
     fn put_bytes(&mut self, bytes: &[u8]) using alloc: Alloc<'_>;
-    /// A `u32` length, then `bytes`. Leaves the output unchanged past `u32::MAX` bytes.
-    fn put_bytes_u32(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_> {
-        let Ok(len) = u32::try_from(bytes.len()) else {
-            return Err(PutError::Length { len: bytes.len() });
-        };
-        self.put_u32(len);
-        self.put_bytes(bytes);
-        Ok(())
-    }
+    /// A `u32` length, then `bytes`. Leaves the output unchanged on error.
+    fn put_bytes_u32(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_>;
     /// A `u64` length, then `bytes`.
     fn put_bytes_u64(&mut self, bytes: &[u8]) using alloc: Alloc<'_>;
     /// An unsigned LEB128 length, then `bytes`.
     fn put_bytes_uleb(&mut self, bytes: &[u8]) using alloc: Alloc<'_>;
-    /// `bytes`, then a NUL. Leaves the output unchanged for an embedded NUL.
-    fn put_cstr(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_> {
-        if let Some(at) = bytes.iter().position(|&byte| byte == 0) {
-            return Err(PutError::EmbeddedNul { at });
-        }
-        self.put_bytes(bytes);
-        self.put_u8(0);
-        Ok(())
-    }
+    /// `bytes`, then a NUL. Leaves the output unchanged on error.
+    fn put_cstr(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_>;
     /// Zeros up to the next multiple of `multiple` bytes (not 0) of what is written.
     fn pad_to(&mut self, multiple: usize) -> Result<(), PutError> using alloc: Alloc<'_>;
     /// Writes `value` over the 4 bytes at `at`, written before: a length or an offset known
@@ -565,6 +551,19 @@ impl Put for Vec<u8> {
     }
 
     #[inline]
+    fn put_bytes_u32(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_> {
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            return Err(PutError::Length { len: bytes.len() });
+        };
+        let need = bytes.len().checked_add(size_of::<u32>())
+            .ok_or(PutError::Length { len: bytes.len() })?;
+        self.try_reserve(need).map_err(PutError::Allocation)?;
+        self.put_u32(len);
+        self.put_bytes(bytes);
+        Ok(())
+    }
+
+    #[inline]
     fn put_bytes_u64(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
         self.put_u64(crate::derive_record::usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
@@ -574,6 +573,18 @@ impl Put for Vec<u8> {
     fn put_bytes_uleb(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
         leb::write_u64_in(self, crate::derive_record::usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn put_cstr(&mut self, bytes: &[u8]) -> Result<(), PutError> using alloc: Alloc<'_> {
+        if let Some(at) = bytes.iter().position(|&byte| byte == 0) {
+            return Err(PutError::EmbeddedNul { at });
+        }
+        let need = bytes.len().checked_add(1).ok_or(PutError::Length { len: bytes.len() })?;
+        self.try_reserve(need).map_err(PutError::Allocation)?;
+        self.put_bytes(bytes);
+        self.put_u8(0);
+        Ok(())
     }
 
     #[inline]
@@ -602,6 +613,31 @@ impl Put for Vec<u8> {
         let slot = dst.ok_or(PutError::Patch { at, width: bytes.len() })?;
         slot.copy_from_slice(&bytes);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn allocation_refusal_keeps_complete_fields_only() {
+    use blaze_own::{DropWith, Erased, Inline, LinearGuard};
+
+    let inline = Inline::<64>::new();
+    let erased = Erased::new(&inline);
+    let alloc = erased.handle();
+    let mut bytes = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
+    with alloc = alloc {
+        assert_eq!(bytes.try_reserve(64), Ok(()));
+        bytes.put_u8(42);
+        assert!(matches!(
+            bytes.put_bytes_u32(&[1; 64]),
+            Err(PutError::Allocation(AllocFailure::Refused { .. }))
+        ));
+        assert_eq!(bytes.as_slice(), &[42]);
+        assert!(matches!(
+            bytes.put_cstr(&[1; 63]),
+            Err(PutError::Allocation(AllocFailure::Refused { .. }))
+        ));
+        assert_eq!(bytes.as_slice(), &[42]);
     }
 }
 

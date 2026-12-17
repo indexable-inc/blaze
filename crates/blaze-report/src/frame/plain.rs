@@ -81,10 +81,10 @@ pub struct Plain<'a> {
     pub fix: Option<(Edit<'a>, &'a str)>,
 }
 
-/// Why a plain view was not written: the caller's fix does not fit its text.
+/// Why a plain view was not written: the finding or fix does not fit its text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlainError {
-    /// The edit's range is not in the text, ends before it starts, or splits a character.
+    /// A range is outside the text, reversed, or an edit splits a character.
     OutOfText { start: u32, end: u32, len: usize },
     /// The edit covers invalid UTF-8, relative to its starting byte.
     InvalidUtf8 { start: u32, source: core::str::Utf8Error },
@@ -94,7 +94,7 @@ impl core::fmt::Display for PlainError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             PlainError::OutOfText { start, end, len } => {
-                write!(f, "blaze_report::frame::plain: a fix's edit {start}..{end} is not in its file of {len} bytes")
+                write!(f, "blaze_report::frame::plain: range {start}..{end} is not in its file of {len} bytes")
             }
             PlainError::InvalidUtf8 { start, source } => {
                 write!(f, "blaze_report::frame::plain: a fix's edit starting at byte {start}: {source}")
@@ -110,6 +110,19 @@ impl core::error::Error for PlainError {
             PlainError::InvalidUtf8 { source, .. } => Some(source),
         }
     }
+}
+
+// Validate before writing either view. Otherwise line_col clamps a stale
+// location to EOF, and a fix without source text silently disappears.
+fn checked_fix<'a>(plain: &Plain<'a>) -> Result<Option<(Edit<'a>, &'a str, &'a str, &'a [u8])>, PlainError> {
+    if let Some(text) = plain.text {
+        if plain.start > plain.end || super::index_of(plain.end) > text.len() {
+            return Err(PlainError::OutOfText { start: plain.start, end: plain.end, len: text.len() });
+        }
+    }
+    let Some((edit, reason)) = plain.fix else { return Ok(None) };
+    let text = plain.text.ok_or(PlainError::OutOfText { start: edit.start, end: edit.end, len: 0 })?;
+    Ok(Some((edit, reason, replaced(text, &edit)?, text)))
 }
 
 /// What a fix replaces: the text under it, checked to be text.
@@ -157,11 +170,7 @@ pub fn agent(out: &mut String, plain: &Plain<'_>) -> Result<(), PlainError> usin
 
 /// [`agent`] for a caller-supplied text sink.
 pub(crate) fn agent_into<'a>(out: &mut impl Output<'a>, plain: &Plain<'_>) -> Result<(), PlainError> {
-    // The fix's words first, so nothing is written for a fix that does not fit.
-    let fix = match (plain.fix, plain.text) {
-        (Some((edit, reason)), Some(text)) => Some((edit, reason, replaced(text, &edit)?, text)),
-        (None, _) | (Some(_), None) => None,
-    };
+    let fix = checked_fix(plain)?;
     plain_str(out, plain.id);
     out.str("  ").str(plain.severity.label()).str("[");
     plain_str(out, plain.code);
@@ -224,10 +233,7 @@ pub fn json(out: &mut String, plain: &Plain<'_>) -> Result<(), PlainError> using
 
 /// [`json`] for a caller-supplied text sink.
 pub(crate) fn json_into(out: &mut impl Put, plain: &Plain<'_>) -> Result<(), PlainError> {
-    let fix = match (plain.fix, plain.text) {
-        (Some((edit, reason)), Some(text)) => Some((edit, reason, replaced(text, &edit)?, text)),
-        (None, _) | (Some(_), None) => None,
-    };
+    let fix = checked_fix(plain)?;
     out.str("{\"id\":");
     out.json_str(plain.id);
     out.str(",\"severity\":");

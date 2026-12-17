@@ -498,7 +498,11 @@ impl<'a> Event<'a> {
     #[inline]
     pub fn emit(site: &'static Site, how: record::How, parent: Parent, values: Values<'_>) {
         match how {
-            record::How::Ring(config, id) => record::event(config, id, parent, values),
+            record::How::Ring(config, id) => {
+                if site.accepts_id(id) {
+                    record::event(config, id, parent, values);
+                }
+            }
             record::How::Sink(sink) => Event::dispatch(sink, site.metadata(), parent, values),
         }
     }
@@ -722,6 +726,9 @@ impl Span {
     pub fn open(site: &'static Site, how: record::How, parent: Parent, values: Values<'_>) -> Span {
         match how {
             record::How::Ring(config, id) => {
+                if !site.accepts_id(id) {
+                    return Span::none();
+                }
                 let span = record::open(config, id, parent, values);
                 if span == 0 {
                     return Span::none();

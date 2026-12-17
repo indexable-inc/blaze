@@ -225,8 +225,8 @@ pub(crate) fn combine_strs_with_missing_comments(
         indent.to_string_with_newline(config)
     } else {
         one_line_width = one_line_width
-            .saturating_add(missing_comment.len())
-            .saturating_add(first_sep.len())
+            .saturating_add(first_line_width(&missing_comment))
+            .saturating_add(first_line_width(&first_sep))
             .saturating_add(1);
         allow_one_line &= !missing_comment.starts_with("//") && !missing_comment.contains('\n');
         if prefer_same_line && allow_one_line && one_line_width <= shape.width {
@@ -590,7 +590,7 @@ impl<'a> CommentRewrite<'a> {
 
         let max_width = shape
             .width
-            .checked_sub(closer.len() + opener.len())
+            .checked_sub(unicode_str_width(closer) + unicode_str_width(opener))
             .unwrap_or(1);
         let indent_str = shape.indent.to_string_with_newline(config).to_string();
 
@@ -1052,7 +1052,9 @@ pub(crate) fn recover_missing_comment_in_span(
         let missing_snippet = context.snippet(span);
         let (before, _) = missing_snippet.split_once('/').unknown_error()?;
         // 1 = ` `
-        let total_width = missing_comment.len().saturating_add(used_width).saturating_add(1);
+        let total_width = first_line_width(&missing_comment)
+            .saturating_add(used_width)
+            .saturating_add(1);
         let force_new_line_before_comment =
             before.contains('\n') || total_width > context.config.max_width();
         let sep = if force_new_line_before_comment {
@@ -1062,6 +1064,25 @@ pub(crate) fn recover_missing_comment_in_span(
         };
         Ok(format!("{sep}{missing_comment}"))
     }
+}
+
+#[test]
+fn unicode_match_comments_fit_at_the_column_limit() {
+    for src in ["x /* αααα */ |> match {}", "x.match /* αααα */ {}"] {
+        let mut config = Config::default();
+        let width = unicode_str_width(src) + config.tab_spaces();
+        config.set().max_width(width);
+        let formatted = crate::format_code_block(src, &config, false).expect("match fits");
+        assert_eq!(formatted.snippet, src);
+    }
+}
+
+#[test]
+fn custom_comment_opener_consumes_display_columns() {
+    let config = Config::default();
+    let shape = Shape::legacy(10, Indent::empty());
+    let comment = CommentRewrite::new("//→ body", false, shape, &config);
+    assert_eq!(comment.max_width, 6);
 }
 
 /// Trim trailing whitespaces unless they consist of two or more whitespaces.

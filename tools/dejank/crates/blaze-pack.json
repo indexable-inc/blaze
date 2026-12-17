@@ -100,6 +100,17 @@
       "files": [
         "crates/blaze-pack/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Enforce Git source padding and reject empty link metadata",
+      "mechanism": "Write twelve zero bytes after the Git commit and reject nonzero padding in both open paths. Refuse zero-length link targets in row validation and canonical tree listings before payload access.",
+      "files": [
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
     }
   ],
   "open": [],

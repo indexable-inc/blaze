@@ -19,7 +19,7 @@ use blaze_own::Share;
 use blaze_keyed::{
     exec::RecordRef,
     kind::{Namespace, Tag},
-    store::{FOOTER, HEADER, Holder, Located, Put, Refused, SegmentId, SegmentLen, SegmentRef, Source, Statement, StoreError, StoreFile, TwoValues, Verifier},
+    store::{ENTRY, FOOTER, HEADER, Holder, Located, Put, Refused, SegmentId, SegmentLen, SegmentRef, Source, Statement, StoreError, StoreFile, TwoValues, Verifier},
 };
 
 use super::{
@@ -429,6 +429,21 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         self.open_files()?;
         Ok(committed)
     }
+}
+
+fn fetch_segments(found: &[Option<Located>]) -> Result<BTreeMap<SegmentId, SegmentRef>, StoreError> {
+    let mut segments = BTreeMap::new();
+    for it in found.iter().flatten() {
+        let segment = it.segment.digest();
+        if let Some(previous) = segments.insert(segment, it.segment) {
+            if previous != it.segment {
+                return Err(StoreError::Layout {
+                    segment, what: "conflicting fetched layouts for one segment digest", at: it.segment.index_at(),
+                });
+            }
+        }
+    }
+    Ok(segments)
 }
 
 impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
@@ -1312,7 +1327,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         for completion in self.own.drain(..) {
             if completion.tag == stat_tag {
                 match completion.done {
-                    Done::Stat(meta) => head_stat = Some(meta.filter(|m| !m.dir).map(|m| (m.dev, m.ino))),
+                    Done::Stat(Some(meta)) if meta.dir => {
+                        stat_error.get_or_insert(StoreError::Other { what: "the store head is a directory" });
+                    }
+                    Done::Stat(meta) => head_stat = Some(meta.map(|m| (m.dev, m.ino))),
                     Done::Failed(error) | Done::Broken { error, .. } => {
                         stat_error.get_or_insert(StoreError::Io { doing: "reading the head generation", file: StoreFile::Head, error: error.0 });
                     }
@@ -1467,10 +1485,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         })?;
         with (alloc = scratch) { found.resize(missing.len(), None); }
         source.find(namespace, &missing, &mut found)?;
-        let mut segments: BTreeMap<SegmentId, SegmentRef> = BTreeMap::new();
-        for it in found.iter().flatten() {
-            segments.insert(it.segment.digest(), it.segment);
-        }
+        let segments = fetch_segments(&found)?;
         drop(found);
         drop(missing);
         let mut wanted = crate::scratch_vec::<SegmentRef>(0, scratch);
@@ -1529,6 +1544,20 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 return Err(StoreError::Layout { segment, what: "the fetched index disagrees with its reference or signed record count", at: described.index_at });
             }
             let mut seg = Segment::of(&described, want.size());
+            // A producer can sign a valid digest over inconsistent record checksums.
+            // Check before staging, since adoption grants a local segment proof.
+            for row in seg.run(&bytes).chunks_exact(ENTRY) {
+                let entry = format::Entry::read(row);
+                let at = usize::try_from(entry.at).map_err(|_| StoreError::Layout {
+                    segment, what: "fetched record offset exceeds the address space", at: entry.at,
+                })?;
+                let payload = bytes.get(at..)
+                    .and_then(|tail| tail.get(..entry.len.widen_to::<usize>()))
+                    .ok_or(StoreError::Layout { segment, what: "truncated fetched record", at: entry.at })?;
+                if format::record_crc(&entry.key, entry.tag, payload) != entry.crc {
+                    return Err(StoreError::Layout { segment, what: "record CRC-32C mismatch", at: entry.at });
+                }
+            }
             seg.temperature = format::temperature(&bytes).ok_or(StoreError::Layout {
                 segment, what: "missing segment footer", at: described.index_at,
             })?;
@@ -1897,6 +1926,34 @@ mod sota10_commit_floor_tests {
     }
 
     #[test]
+    fn directory_at_head_is_not_a_missing_store() {
+        let root = test_root();
+        let cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
+        let mut store = Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root).expect("open");
+        let head = store.core.head_file().share();
+        store.driver.delete(&head);
+        assert_eq!(store.head_identity_on_disk().expect("missing"), None);
+        store.driver.mkdir(&head);
+        assert!(matches!(store.head_identity_on_disk(), Err(StoreError::Other { what: "the store head is a directory" })));
+    }
+
+    #[test]
+    fn fetch_deduplicates_only_equal_segment_references() {
+        let digest = SegmentId(test_key(1).0);
+        let located = |index_at: u64| {
+            let len = index_at + u64::try_from(ENTRY + FOOTER).expect("metadata size");
+            let segment = SegmentRef::new(digest, len, index_at, 1).expect("reference");
+            Some(Located { segment, at: u64::try_from(HEADER).expect("header"), len: 1 })
+        };
+        let first = located(4096);
+        let second = located(8192);
+        assert_eq!(fetch_segments(&[first, first]).expect("equal references").len(), 1);
+        for pair in [[first, second], [second, first]] {
+            assert!(matches!(fetch_segments(&pair), Err(StoreError::Layout { .. })));
+        }
+    }
+
+    #[test]
     fn fetch_cannot_hide_a_conflicting_kind_as_a_hit_or_duplicate() {
         let root = test_root();
         let cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
@@ -1957,15 +2014,8 @@ mod sota10_commit_floor_tests {
         }
     }
 
-    #[test]
-    fn pull_survives_power_cut_and_preserves_a_sealed_local_file() {
-        let key = test_key(23);
-        let mut payload = [0u8; 4096];
-        fill_payload(23, &mut payload);
-        let mut bytes = Vec::new_in(Global);
-        let records = [(RecordRef { key: key.0, tag: TAG }, payload.as_slice())];
-        let desc = format::seal_segment(Namespace::PUBLIC, &records, &mut bytes).expect("seal fixture");
-        let id = format::segment_id(&desc.digest);
+    fn pull_fixture(bytes: Vec<u8>) -> (PullSource, SegmentRef) {
+        let desc = format::check_segment(&bytes).expect("valid fixture digest and layout");
         let len = u64::try_from(bytes.len()).expect("fixture size");
         let segment = SegmentId(desc.digest);
         let want = SegmentRef::new(segment, len, desc.index_at, desc.count).expect("reference");
@@ -1980,8 +2030,42 @@ mod sota10_commit_floor_tests {
             signer: [3; 32],
             signature: [5; 64],
         };
-        let verifier = ExpectedStatement(statement);
-        let mut source = PullSource { bytes, statement };
+        (PullSource { bytes, statement }, want)
+    }
+
+    #[test]
+    fn pull_rejects_bad_record_crc_under_a_valid_digest() {
+        let root = test_root();
+        let mut cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
+        cfg.reads.push(Namespace::PUBLIC);
+        let mut store = Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root).expect("open");
+        let mut bytes = Vec::new_in(Global);
+        let records = [(RecordRef { key: test_key(23).0, tag: TAG }, b"payload".as_slice())];
+        format::seal_segment(Namespace::PUBLIC, &records, &mut bytes).expect("seal fixture");
+        bytes[HEADER] ^= 1;
+        let end = bytes.len() - 32;
+        let digest = ContentId::of(format::SEGMENT_DIGEST, &bytes[..end]);
+        bytes[end..].copy_from_slice(&digest.0);
+        let (mut source, want) = pull_fixture(bytes);
+        let verifier = ExpectedStatement(source.statement);
+        let before = store.head_generation_on_disk().expect("probe");
+        assert!(matches!(store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]),
+            Err(StoreError::Layout { what: "record CRC-32C mismatch", .. })));
+        assert_eq!(store.head_generation_on_disk().expect("probe"), before);
+        assert!(store.core().segment(format::segment_id(&digest)).is_none());
+    }
+
+    #[test]
+    fn pull_survives_power_cut_and_preserves_a_sealed_local_file() {
+        let key = test_key(23);
+        let mut payload = [0u8; 4096];
+        fill_payload(23, &mut payload);
+        let mut bytes = Vec::new_in(Global);
+        let records = [(RecordRef { key: key.0, tag: TAG }, payload.as_slice())];
+        let desc = format::seal_segment(Namespace::PUBLIC, &records, &mut bytes).expect("seal fixture");
+        let id = format::segment_id(&desc.digest);
+        let (mut source, want) = pull_fixture(bytes);
+        let verifier = ExpectedStatement(source.statement);
         for seed in 1..=16 {
             let root = test_root();
             let open = |sim: Sim, boot: u64, durable: bool| {

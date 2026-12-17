@@ -43,12 +43,12 @@ pub(crate) fn rewrite_all_pairs(
     context: &RewriteContext<'_>,
 ) -> RewriteResult {
     let list = PairList::flatten(expr, context, shape).unknown_error()?;
-    if list.contains_let() && !list.can_rewrite_let_chain_single_line() {
-        return rewrite_pairs_multiline(&list, shape, context);
+    if !list.contains_let() || list.can_rewrite_let_chain_single_line() {
+        if let Some(result) = rewrite_pairs_one_line(&list, shape, context) {
+            return Ok(result);
+        }
     }
-    rewrite_pairs_one_line(&list, shape, context)
-        .unknown_error()
-        .or_else(|_| rewrite_pairs_multiline(&list, shape, context))
+    rewrite_pairs_multiline(list, shape, context)
 }
 
 // This may return a multi-line result since we allow the last expression to go
@@ -60,34 +60,40 @@ fn rewrite_pairs_one_line(
 ) -> Option<String> {
     let mut result = String::new();
     let base_shape = shape.block();
+    let mut prefix_width = 0usize;
 
-    let ((last, _, _), prefix) = list.list.split_last()?;
     let s = list.op.as_str();
-    for (_, rewrite, comments) in prefix {
+    for (_, rewrite, comments) in &list.prefix {
         if let Ok(rewrite) = rewrite {
-            if !is_single_line(rewrite) || result.len() > shape.width {
+            if !is_single_line(rewrite) {
                 return None;
             }
 
+            prefix_width = prefix_width.saturating_add(first_line_width(rewrite));
+            if prefix_width > shape.width {
+                return None;
+            }
             result.push_str(rewrite);
             if let Some(comments) = comments {
-                let Ok(()) = comments.append(&mut result, context, shape, None) else {
+                let start = result.len();
+                let used = shape.used_width().saturating_add(prefix_width);
+                if comments.append(&mut result, context, shape, used, None).is_err() {
                     return None;
-                };
+                }
+                prefix_width = prefix_width.saturating_add(first_line_width(result.get(start..)?));
             } else {
                 result.push(' ');
                 result.push_str(s);
                 result.push(' ');
+                prefix_width = prefix_width.saturating_add(s.len() + 2);
             }
         } else {
             return None;
         }
     }
 
-    let prefix_len = result.len();
-    let cur_shape =
-        base_shape.offset_left_opt(last_line_width(&result, context.config.tab_spaces()))?;
-    let last_rewrite = last.rewrite(context, cur_shape)?;
+    let cur_shape = base_shape.offset_left_opt(prefix_width)?;
+    let last_rewrite = list.last.rewrite(context, cur_shape)?;
     result.push_str(&last_rewrite);
 
     if first_line_width(&result) > shape.width {
@@ -97,7 +103,7 @@ fn rewrite_pairs_one_line(
     // Check the last expression in the list. We sometimes let this expression
     // go over multiple lines, but we check for some ugly conditions.
     if !(is_single_line(&result) || last_rewrite.starts_with('{'))
-        && (last_rewrite.starts_with('(') || prefix_len > context.config.tab_spaces())
+        && (last_rewrite.starts_with('(') || prefix_width > context.config.tab_spaces())
     {
         return None;
     }
@@ -124,7 +130,7 @@ fn nested_pair_shape(
 }
 
 fn rewrite_pairs_multiline(
-    list: &PairList<'_>,
+    list: PairList<'_>,
     shape: Shape,
     context: &RewriteContext<'_>,
 ) -> RewriteResult {
@@ -132,14 +138,20 @@ fn rewrite_pairs_multiline(
     let indent_str = nested_shape.indent.to_string_with_newline(context.config);
     let mut result = String::new();
 
-    let (first, rest) = list.list.split_first().unknown_error()?;
+    let last_rw = list.rewrite_nested(list.last, context, shape);
+    let mut operands = list.prefix;
+    operands.push((list.last, last_rw, None));
+    let (first, rest) = operands.split_first().unknown_error()?;
     result.push_str(first.1.as_ref().map_err(|&err| err)?);
 
     let s = list.op.as_str();
-    for ((_, _, comments), (e, default_rw, _)) in list.list.iter().zip(rest) {
+    for ((_, _, comments), (e, default_rw, _)) in operands.iter().zip(rest) {
         if let Some(comments) = comments {
             let rhs = default_rw.as_ref().map_err(|&err| err)?;
-            comments.append(&mut result, context, nested_shape, Some((&indent_str, rhs)))?;
+            let used = crate::utils::last_line_used_width(
+                &result, shape.used_width(), context.config.tab_spaces(),
+            );
+            comments.append(&mut result, context, nested_shape, used, Some((&indent_str, rhs)))?;
             result.push_str(rhs);
             continue;
         }
@@ -283,12 +295,10 @@ impl PipeComments {
         result: &mut String,
         context: &RewriteContext<'_>,
         shape: Shape,
+        used: usize,
         multiline: Option<(&str, &str)>,
     ) -> Result<(), RewriteError> {
-        let gap = |result: &mut String, span, place| -> Result<(), RewriteError> {
-            let used = crate::utils::last_line_used_width(
-                result, shape.used_width(), context.config.tab_spaces(),
-            );
+        let gap = |result: &mut String, span, place, used: usize| -> Result<(), RewriteError> {
             let comment = recover_missing_comment_in_span(span, shape, context, used)?;
             result.push_str(&comment);
             // A block comment can be followed by a line comment in the same gap.
@@ -302,7 +312,7 @@ impl PipeComments {
                     SeparatorPlace::Back => rhs,
                 };
                 let width = used
-                    .saturating_add(comment.len())
+                    .saturating_add(first_line_width(&comment))
                     .saturating_add(1)
                     .saturating_add(first_line_width(next));
                 if must_break
@@ -318,14 +328,21 @@ impl PipeComments {
             result.push(' ');
             Ok(())
         };
-        gap(result, self.before, SeparatorPlace::Front)?;
+        let start = result.len();
+        gap(result, self.before, SeparatorPlace::Front, used)?;
         result.push_str("|>");
-        gap(result, self.after, SeparatorPlace::Back)
+        let used = crate::utils::last_line_used_width(
+            result.get(start..).unknown_error()?, used, context.config.tab_spaces(),
+        );
+        gap(result, self.after, SeparatorPlace::Back, used)
     }
 }
 
 struct PairList<'a> {
-    list: Vec<(&'a ast::Expr, RewriteResult, Option<PipeComments>)>,
+    prefix: Vec<(&'a ast::Expr, RewriteResult, Option<PipeComments>)>,
+    // The inline layout rewrites this operand with the actual remaining
+    // width. Avoid recursively trying both layouts at every level of a RHS.
+    last: &'a ast::Expr,
     op: ast::BinOpKind,
     span: Span,
 }
@@ -355,14 +372,30 @@ fn is_ident_or_bool_lit(expr: &ast::Expr) -> bool {
 
 impl<'a> PairList<'a> {
     fn contains_let(&self) -> bool {
-        self.list.iter().any(|(expr, _, _)| matches!(expr.kind, ast::ExprKind::Let(..)))
+        matches!(self.last.kind, ast::ExprKind::Let(..))
+            || self.prefix.iter().any(|(expr, _, _)| matches!(expr.kind, ast::ExprKind::Let(..)))
     }
 
     fn can_rewrite_let_chain_single_line(&self) -> bool {
-        let [lhs, rhs] = self.list.as_slice() else {
+        let [lhs] = self.prefix.as_slice() else {
             return false;
         };
-        is_ident_or_bool_lit(lhs.0) && matches!(rhs.0.kind, ast::ExprKind::Let(..))
+        is_ident_or_bool_lit(lhs.0) && matches!(self.last.kind, ast::ExprKind::Let(..))
+    }
+
+    fn rewrite_nested(
+        &self,
+        node: &ast::Expr,
+        context: &RewriteContext<'_>,
+        shape: Shape,
+    ) -> RewriteResult {
+        let nested_overhead = self.op.as_str().len() + 1;
+        let nested_shape = nested_pair_shape(context, shape, node.span)?;
+        let default_shape = match context.config.binop_separator() {
+            SeparatorPlace::Back => nested_shape.sub_width(nested_overhead, node.span)?,
+            SeparatorPlace::Front => nested_shape.offset_left(nested_overhead, node.span)?,
+        };
+        node.rewrite_result(context, default_shape)
     }
 
     fn flatten(expr: &'a ast::Expr, context: &RewriteContext<'_>, shape: Shape) -> Option<Self> {
@@ -370,26 +403,18 @@ impl<'a> PairList<'a> {
             return None;
         };
         let top_op = op.node;
-        let default_rewrite = |node: &ast::Expr, is_first: bool| {
-            if is_first {
-                return node.rewrite_result(context, shape);
-            }
-            let nested_overhead = top_op.as_str().len() + 1;
-            let nested_shape = nested_pair_shape(context, shape, node.span)?;
-            let default_shape = match context.config.binop_separator() {
-                SeparatorPlace::Back => nested_shape.sub_width(nested_overhead, node.span)?,
-                SeparatorPlace::Front => nested_shape.offset_left(nested_overhead, node.span)?,
-            };
-            node.rewrite_result(context, default_shape)
-        };
 
         // Turn a tree of binop expressions into a list using a depth-first,
         // in-order traversal.
         let mut stack = vec![];
-        let mut list = vec![];
-        let mut node = expr;
-        let span = expr.span();
+        let mut list = PairList {
+            prefix: vec![],
+            last: expr,
+            op: top_op,
+            span: expr.span(),
+        };
         loop {
+            let node = list.last;
             match node.kind {
                 ast::ExprKind::Binary(op, ref lhs, ref rhs) if op.node == top_op => {
                     let comments = if top_op == ast::BinOpKind::Pipe
@@ -403,7 +428,7 @@ impl<'a> PairList<'a> {
                         None
                     };
                     stack.push((rhs.as_ref(), comments));
-                    node = lhs;
+                    list.last = lhs;
                 }
                 E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
                 | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..) | E::Cast(..)
@@ -416,24 +441,59 @@ impl<'a> PairList<'a> {
                 | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
                 | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
                 | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
-                    let rw = default_rewrite(node, list.is_empty());
                     let Some((rhs, comments)) = stack.pop() else {
-                        list.push((node, rw, None));
                         break;
                     };
-                    list.push((node, rw, comments));
-                    node = rhs;
+                    let rw = if list.prefix.is_empty() {
+                        node.rewrite_result(context, shape)
+                    } else {
+                        list.rewrite_nested(node, context, shape)
+                    };
+                    list.prefix.push((node, rw, comments));
+                    list.last = rhs;
                 }
             }
         }
 
-        if list.len() < 2 {
-            return None;
+        Some(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pipeline_wraps_at_display_width() {
+        let input = "éééééééééééé|>f()|>g()";
+        let inline = "éééééééééééé |> f() |> g()";
+        let wrapped = "éééééééééééé\n    |> f()\n    |> g()";
+        // The enclosing function adds one level of indentation.
+        let width = 4 + crate::utils::first_line_width(inline);
+        for (limit, expected) in [(width, inline), (width - 1, wrapped)] {
+            let mut config = crate::Config::default();
+            config.set().max_width(limit);
+            for src in [input, expected] {
+                let out = crate::format_code_block(src, &config, false).expect("pipeline fits");
+                assert_eq!(out.snippet, expected);
+            }
         }
-        Some(PairList {
-            list,
-            op: top_op,
-            span,
-        })
+    }
+
+    #[test]
+    fn nested_right_operands_fit_inline() {
+        let mut config = crate::Config::default();
+        config.set().max_width(160);
+        let src = format!("{}x{}", "x + (".repeat(20), ")".repeat(20));
+        let out = crate::format_code_block(&src, &config, false).expect("sum fits");
+        assert_eq!(out.snippet, src);
+    }
+
+    #[test]
+    fn failed_pipeline_layout_preserves_every_stage() {
+        let mut config = crate::Config::default();
+        config.set().max_width(10);
+        let src = format!("fn f() {{ x{} }}", "|>f()".repeat(128));
+        let out = crate::format_snippet(&src, &config, false).expect("pipeline parses");
+        assert_eq!(out.snippet.matches("|>").count(), 128);
+        assert_eq!(out.snippet.matches("f()").count(), 129);
     }
 }

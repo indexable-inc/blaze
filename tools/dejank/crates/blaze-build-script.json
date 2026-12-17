@@ -1,6 +1,6 @@
 {
   "crate": "blaze-build-script",
-  "lane": "H460",
+  "lane": "H493",
   "zero_as_cast": true,
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
@@ -11,6 +11,18 @@
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Validate directives, reject malformed flag operands and bound expanded instructions",
+      "mechanism": "Check keys, rerun variables, search kinds, link targets, library modifiers and renames. Use the compiler literal decoder on quoted cfg tokens in stdout and bzbsoutA records. Bound expanded instructions and replayed section counts and retain diagnostic prefixes. Static review only.",
+      "files": [
+        "crates/blaze-build-script/src/instr.rs",
+        "crates/blaze-build-script/src/outputs.rs",
+        "crates/blaze-build-script/src/tests.rs"
+      ]
+    },
     {
       "pr": 3881,
       "lane": "H18",

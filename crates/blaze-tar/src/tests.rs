@@ -679,6 +679,50 @@ fn format_faults_are_refused() {
     assert_eq!((e.entry, e.at, e.name.bytes()), (1, 1024, &b"../bad"[..]));
 }
 
+#[test]
+fn ustar_absolute_name_with_prefix_and_truncated_or_malformed_blocks_are_refused() {
+    // A ustar header whose `prefix` is relative but whose `name` starts with `/`
+    // must be rejected as absolute rather than merged into `prefix//name`.
+    let mut h = [0u8; 512];
+    let name = b"/etc/passwd";
+    let prefix = b"pkg";
+    h[..name.len()].copy_from_slice(name);
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[124..136].copy_from_slice(b"00000000000\0");
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[345..345 + prefix.len()].copy_from_slice(prefix);
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    assert_eq!(refused(&[h.to_vec()], LIMITS), Why::Path(PathWhy::Absolute));
+
+    // Truncated EOF trails: single zero block, partial second zero block, partial header.
+    let file = raw(b'0', b"f", b"", b"x");
+    let mut one_zero = file.clone();
+    one_zero.extend_from_slice(&[0u8; 512]);
+    assert_eq!(read_all(&one_zero, LIMITS, &[], NoPlant).map_err(|e| e.why), Err(Why::Truncated));
+    let mut partial_second = one_zero;
+    partial_second.extend_from_slice(&[0u8; 100]);
+    assert_eq!(read_all(&partial_second, LIMITS, &[], NoPlant).map_err(|e| e.why), Err(Why::Truncated));
+    assert_eq!(read_all(&file[..128], LIMITS, &[], NoPlant).map_err(|e| e.why), Err(Why::Truncated));
+
+    // Malformed PAX records: under-sized length, missing newline, missing `=`, control key, empty meta.
+    let ok_file = || raw(b'0', b"f", b"", b"");
+    for bad_pax in [
+        b"".as_slice(),
+        b"1 a=b\n",
+        b"9 path=x!",
+        b"9 path_x\n",
+        b"5 =x\n",
+        b"8 a\x01b=x\n",
+    ] {
+        assert_eq!(refused(&[raw(b'x', b"pax", b"", bad_pax), ok_file()], LIMITS), Why::PaxRecord);
+    }
+}
+
 impl blaze_sim::Limits for Limits {
     /// The bounds the crate's tests read with; the crate itself ships none (every field is its
     /// caller's choice).

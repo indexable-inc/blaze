@@ -1,6 +1,6 @@
 {
   "crate": "blaze-tar",
-  "lane": "H460",
+  "lane": "H493",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
@@ -114,6 +114,18 @@
       "mechanism": "Widen sizes and bounds through Int, check archive offsets and sizes, and reinterpret signed checksum bytes explicitly. Use alloc for test fixtures and compare contiguous payloads at the reference reader's file offsets and sizes.",
       "files": [
         "crates/blaze-tar/src/lib.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P0",
+      "summary": "Reject absolute ustar name fields paired with a prefix and guard metadata/PAX arithmetic.",
+      "mechanism": "Reject ustar headers whose name begins with `/` when joined with a non-empty prefix so Path::join-style extractors cannot treat the name as root-relative, check metadata header offset+size+pad overflow symmetrically with regular entries, and use checked u64/usize arithmetic in PAX writer framing and reservation. Added regression tests for ustar prefix+absolute-name, truncated EOF trails, and malformed PAX records.",
+      "files": [
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/write.rs",
         "crates/blaze-tar/src/tests.rs"
       ]
     }

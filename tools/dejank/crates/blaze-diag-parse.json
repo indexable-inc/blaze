@@ -1,12 +1,22 @@
 {
   "crate": "blaze-diag-parse",
-  "lane": "H460",
+  "lane": "H493",
   "edition_2026_11_ready": true,
   "zero_as_cast": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3895,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P2",
+      "summary": "Preserve bold after an unmatched italic opener and distinguish source coordinates from tool errors.",
+      "mechanism": "Keep paired stars intact, split decimal locations from the right without narrowing, distinguish ellipsis frames from paths, and exclude drive prefixes, standalone coordinates and URLs from tool-prefix inference. Added focused regression tests. Static review only.",
+      "files": [
+        "crates/blaze-diag-parse/src/lib.rs"
+      ]
+    },
     {
       "pr": 3895,
       "lane": "H29",

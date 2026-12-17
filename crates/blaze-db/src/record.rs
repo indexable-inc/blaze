@@ -242,7 +242,13 @@ pub fn validate_row_against_table<A: Allocator>(
     }
     for (idx, (col, val)) in table.columns.iter().zip(values.iter()).enumerate() {
         let col_idx = u32::try_from(idx)?;
-        validate_value_for_column(val.as_value_ref(), col.storage, col.nullable, col_idx)?;
+        // A nullable Rust field still cannot supply NULL for a primary key.
+        validate_value_for_column(
+            val.as_value_ref(),
+            col.storage,
+            col.nullable && !col.primary_key,
+            col_idx,
+        )?;
     }
     Ok(())
 }
@@ -915,6 +921,21 @@ fn read_u64_be(buf: &[u8], off: usize) -> Result<u64, DbError> {
 mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn nullable_field_cannot_supply_a_null_primary_key() {
+        let mut column = blaze_sql::schema::Column {
+            name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
+            nullable: true, primary_key: true,
+        };
+        let values = [Value::<TestHeap>::Null];
+        assert_eq!(
+            validate_row_against_table(&Table { name: "t", columns: &[column] }, &values),
+            Err(DbError::NullConstraintViolation { column_index: 0 }),
+        );
+        column.primary_key = false;
+        assert_eq!(validate_row_against_table(&Table { name: "t", columns: &[column] }, &values), Ok(()));
+    }
 
     #[test]
     fn packed_real_rejects_negative_zero_on_disk() {

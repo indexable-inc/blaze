@@ -261,11 +261,8 @@ impl LazyOutcome {
                 errno: err.raw_os_error().unwrap_or(0),
             }),
         };
-        let verified = match Verified::from_row(Unverified::new(*seg, file.share(), map), boot) {
+        let verified = match Verified::from_row(Unverified::new(*seg, file.share(), map), boot)? {
             Ok(verified) => verified,
-            Err(it) if kind != ProofKind::Check && it.len() == seg.file_len() => {
-                return Err(it.length_error(kind));
-            }
             Err(it) => match kind {
                 ProofKind::Recorded => return Err(StoreError::Changed {
                     segment: seg.id,

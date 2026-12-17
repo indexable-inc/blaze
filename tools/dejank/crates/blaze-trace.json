@@ -13,6 +13,18 @@
   "last_pr": 3895,
   "fixed": [
     {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Keep capture durations nonnegative and reject invalid span and site references",
+      "mechanism": "Saturate the capture counter, clamp regressing close ticks, discard closed contextual parents and require live handles for updates and enters. Check dispatch site identity and reject impossible ring site IDs, span references and edge depths. Five regression tests added, static review only.",
+      "files": [
+        "crates/blaze-trace/src/capture.rs",
+        "crates/blaze-trace/src/lib.rs",
+        "crates/blaze-trace/src/record.rs"
+      ]
+    },
+    {
       "lane": "H460",
       "pr": null,
       "severity": "P2",

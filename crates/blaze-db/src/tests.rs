@@ -1432,6 +1432,45 @@ fn authenticated_index_cells_must_be_empty_and_reference_real_rows() {
 }
 
 #[test]
+fn failed_raw_backfill_cannot_commit_unreachable_pages() {
+    with_shop_schema(|schema| {
+        let mut sim = boxed_sim::<64, 32>(TestHeap);
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        db.query_sql(schema, INSERT_SECOND, &[]).expect("insert");
+        db.query_sql(schema, "update users set score = 10 where id = 2", &[]).expect("duplicate");
+        let txg = db.txg();
+        db.begin_raw().expect("begin");
+        let idx = db.catalog.create_index("scores", "users", "score", true, TestHeap)
+            .expect("register");
+        assert_eq!(
+            crate::exec::backfill_index(&mut db.pager, &mut db.catalog, idx),
+            Err(DbError::DuplicateUniqueIndex),
+        );
+        assert_eq!(db.commit_planted(NoPlant), Err(DbError::DuplicateUniqueIndex));
+        db.rollback_raw().expect("rollback");
+        assert_eq!(db.txg(), txg);
+        assert!(db.catalog().indexes.is_empty());
+    });
+}
+
+#[test]
+fn backfill_refuses_to_replace_a_live_index_root() {
+    with_shop_schema(|schema| {
+        let mut sim = boxed_sim::<64, 32>(TestHeap);
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        db.create_index("scores", "users", "score", false).expect("index");
+        let root = db.catalog().indexes[0].root_pba;
+        db.begin_raw().expect("begin");
+        assert_eq!(
+            crate::exec::backfill_index(&mut db.pager, &mut db.catalog, 0),
+            Err(DbError::IndexAlreadyExists),
+        );
+        assert_eq!(db.catalog.indexes[0].root_pba, root);
+        db.rollback_raw().expect("rollback");
+    });
+}
+
+#[test]
 fn failed_mutations_cannot_publish_partial_rows_or_indexes() {
     with_shop_schema(|schema| {
         let mut sim = boxed_sim::<64, 32>(TestHeap);

@@ -9,7 +9,10 @@ use crate::ast::{self, MatchKind};
 use crate::span::{BytePos, Span};
 use blaze_trace::debug;
 
-use crate::comment::{combine_strs_with_missing_comments, contains_comment, rewrite_comment};
+use crate::comment::{
+    CharClasses, combine_strs_with_missing_comments, contains_comment,
+    recover_missing_comment_in_span, rewrite_comment,
+};
 use crate::config::lists::*;
 use crate::config::{Config, ControlBraceStyle, IndentStyle, MatchArmLeadingPipe, StyleEdition};
 use crate::expr::{
@@ -86,7 +89,7 @@ pub(crate) fn rewrite_match(
     };
     // Prefix matches reserve space before the scrutinee. A suffix can instead
     // start a continuation line, with its arms indented relative to that line.
-    let (header, shape, break_brace) = match match_kind {
+    let (mut header, shape, mut break_brace) = match match_kind {
         MatchKind::Prefix => {
             let cond_shape = match context.config.indent_style() {
                 IndentStyle::Visual => cond_shape.shrink_left(6, span)?,
@@ -157,6 +160,34 @@ pub(crate) fn rewrite_match(
             (text, shape, false)
         }
     };
+    // The gap after the header belongs neither to the scrutinee nor to the first arm.
+    let header_end = match match_kind {
+        MatchKind::Prefix => cond.span.hi(),
+        MatchKind::Postfix { keyword, .. } | MatchKind::Pipe { keyword, .. } => keyword.hi(),
+    };
+    let hi = arms.first().map_or(span.hi(), |arm| arm.span().lo());
+    let brace = context.snippet_provider
+        .opt_span_before(mk_sp(header_end, hi), "{")
+        .unknown_error()?;
+    let gap = mk_sp(header_end, brace);
+    if contains_comment(context.snippet(gap)) {
+        let used = crate::utils::last_line_used_width(
+            &header, shape.used_width(), context.config.tab_spaces(),
+        );
+        let comment = recover_missing_comment_in_span(gap, shape, context, used)?;
+        header.push_str(&comment);
+        let end = crate::utils::last_line_used_width(
+            &header, shape.used_width(), context.config.tab_spaces(),
+        );
+        let limit = if arms.is_empty() {
+            shape.used_width().saturating_add(shape.width).saturating_sub(3)
+        } else {
+            context.config.max_width().saturating_sub(2)
+        };
+        break_brace |= end > limit || CharClasses::new(comment.chars())
+            .last()
+            .is_some_and(|(kind, _)| kind.inside_comment());
+    }
     let alt_block_sep = &shape.indent.to_string_with_newline(context.config);
     let block_sep: &str = match context.config.control_brace_style() {
         ControlBraceStyle::AlwaysNextLine => alt_block_sep,
@@ -192,16 +223,14 @@ pub(crate) fn rewrite_match(
     let open_brace_pos = if let Some(last) = inner_attrs.last() {
         last.span.hi()
     } else {
-        let hi = arms.first().map_or(span.hi(), |arm| arm.span().lo());
-        context
-            .snippet_provider
-            .span_after(mk_sp(cond.span.hi(), hi), "{")
+        brace.checked_add(1).unknown_error()?
     };
 
     if arms.is_empty() {
         let snippet = context.snippet(mk_sp(open_brace_pos, span.hi() - BytePos(1)));
         if snippet.trim().is_empty() && inner_attrs.is_empty() {
-            Ok(format!("{header} {{}}"))
+            let sep = if break_brace { block_sep } else { " " };
+            Ok(format!("{header}{sep}{{}}"))
         } else {
             // Preserve comments and attributes even when there are no arms.
             Ok(context.snippet(span).to_owned())
@@ -496,8 +525,12 @@ pub(crate) fn rewrite_match_body(
         shape.indent
     };
 
-    let forbid_same_line =
-        (has_guard && pats_str.contains('\n') && !is_empty_block) || !body.attrs.is_empty();
+    // A nonempty match always spans lines. Trying both placements recursively
+    // would double the work at every nested arm, even when the header fits.
+    let nested_match = matches!(&body.kind, E::Match(_, arms, _) if !arms.is_empty());
+    let forbid_same_line = (nested_match && !extend)
+        || (has_guard && pats_str.contains('\n') && !is_empty_block)
+        || !body.attrs.is_empty();
 
     // Look for comments between `=>` and the start of the body.
     let arrow_comment = {
@@ -531,7 +564,7 @@ pub(crate) fn rewrite_match_body(
         let (body_prefix, body_suffix) =
             if context.config.match_arm_blocks() && !context.inside_macro() {
                 let comma = if context.config.match_block_trailing_comma() {
-                    ","
+                    comma
                 } else {
                     ""
                 };
@@ -546,7 +579,7 @@ pub(crate) fn rewrite_match_body(
                 };
                 ("{", format!("{}{}}}{}", semicolon, indent_str, comma))
             } else {
-                ("", String::from(","))
+                ("", String::from(comma))
             };
 
         let brace_style = context.config.control_brace_style();
@@ -589,6 +622,7 @@ pub(crate) fn rewrite_match_body(
         match rewrite {
             Ok(ref body_str)
                 if is_block
+                    || (nested_match && first_line_width(body_str) <= body_shape.width)
                     || (!body_str.contains('\n')
                         && unicode_str_width(body_str) <= body_shape.width) =>
             {

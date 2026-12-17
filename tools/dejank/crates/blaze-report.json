@@ -14,6 +14,20 @@
   "last_pr": 3895,
   "fixed": [
     {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Reject stale machine-view ranges and source-less fixes, and keep CRLF boundaries consistent in diagnostic previews.",
+      "mechanism": "Validate agent and JSON locations before writing. Reject multiline help insertions and edits inside CRLF. Omit CRLF from displayed help and preview rows while preserving isolated carriage returns and source byte offsets.",
+      "files": [
+        "crates/blaze-report/src/frame/draw.rs",
+        "crates/blaze-report/src/frame/mod.rs",
+        "crates/blaze-report/src/frame/plain.rs",
+        "crates/blaze-report/src/frame/plain_tests.rs",
+        "crates/blaze-report/src/frame/tests.rs"
+      ]
+    },
+    {
       "lane": "H460",
       "pr": null,
       "severity": "P2",

@@ -954,6 +954,15 @@ fn url(out: &mut dyn Output<'_>, template: &str, path: &str, line: u32, col: u32
     }
 }
 
+// Keep the source byte count separate from the cells painted for a CRLF.
+// An isolated CR at an edit boundary is data, even at the end of a piece.
+fn preview_lines(bytes: &[u8]) -> impl Iterator<Item = (&[u8], u32, bool)> {
+    bytes.split_inclusive(|&b| b == b'\n').map(|piece| {
+        let visible = piece.strip_suffix(b"\r\n").or_else(|| piece.strip_suffix(b"\n"));
+        (visible.unwrap_or(piece), frame_size(piece.len()), visible.is_some())
+    })
+}
+
 /// A fix's lines after the code they change: removed text dim and struck through, inserted
 /// text green; without colour, `[-removed-]{+inserted+}`.
 fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cells: &mut Vec<Cell<'t>>) using alloc: Alloc<'_> {
@@ -1004,13 +1013,12 @@ fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cell
         // The text kept before the edit, line by line.
         let Some(kept) = text.get(index_of(at)..index_of(edit.start)) else { return };
         let mut base = at;
-        for (index, piece) in kept.split(|&b| b == b'\n').enumerate() {
-            if index > 0 && flush(pen, cells, &mut col) {
+        for (visible, consumed, newline) in preview_lines(kept) {
+            col = push_cells(cells, visible, base, col, &class_of, Diff::Same, unicode, frame.plant);
+            if newline && flush(pen, cells, &mut col) {
                 return;
             }
-            let visible = piece.strip_suffix(b"\r").unwrap_or(piece);
-            col = push_cells(cells, visible, base, col, &class_of, Diff::Same, unicode, frame.plant);
-            base = base.saturating_add(frame_size(piece.len())).saturating_add(1);
+            base = base.saturating_add(consumed);
         }
         if edit.end > edit.start {
             if plain {
@@ -1026,11 +1034,11 @@ fn fix<'t>(pen: &mut Pen<'_, '_>, frame: &Frame<'t>, finding: &Finding<'t>, cell
             if plain {
                 marker(cells, &mut col, "{+", Diff::Inserted);
             }
-            for (index, piece) in edit.insert.split('\n').enumerate() {
-                if index > 0 && flush(pen, cells, &mut col) {
+            for (visible, _, newline) in preview_lines(edit.insert.as_bytes()) {
+                col = push_cells(cells, visible, u32::MAX, col, &|_| Class::Plain, Diff::Inserted, unicode, frame.plant);
+                if newline && flush(pen, cells, &mut col) {
                     return;
                 }
-                col = push_cells(cells, piece.as_bytes(), u32::MAX, col, &|_| Class::Plain, Diff::Inserted, unicode, frame.plant);
             }
             if plain {
                 marker(cells, &mut col, "+}", Diff::Inserted);

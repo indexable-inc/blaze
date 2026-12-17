@@ -228,12 +228,31 @@ pub(crate) fn is_single_line(s: &str) -> bool {
 
 #[inline]
 pub(crate) fn first_line_contains_single_line_comment(s: &str) -> bool {
-    s.lines().next().map_or(false, |l| l.contains("//"))
+    s.lines().next().map_or(false, last_line_contains_single_line_comment)
 }
 
 #[inline]
 pub(crate) fn last_line_contains_single_line_comment(s: &str) -> bool {
-    s.lines().last().map_or(false, |l| l.contains("//"))
+    if !s.lines().next_back().map_or(false, |line| line.contains("//")) {
+        return false;
+    }
+    // Keep lexer state from earlier lines of raw strings and block comments.
+    let line_end = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
+    matches!(
+        rustc_lexer::tokenize(line_end, rustc_lexer::FrontmatterAllowed::No)
+            .last()
+            .map(|token| token.kind),
+        Some(rustc_lexer::TokenKind::LineComment { .. })
+    )
+}
+
+#[test]
+fn line_comment_checks_ignore_urls_and_block_comments() {
+    let text = "let x = \"https://example\"; /* // */";
+    assert!(!first_line_contains_single_line_comment(text));
+    assert!(!last_line_contains_single_line_comment("r#\"abc\n//\"#"));
+    assert!(last_line_contains_single_line_comment("x\n// café\r\n"));
+    assert!(first_line_contains_single_line_comment("x // café\ny"));
 }
 
 #[inline]
@@ -443,7 +462,8 @@ pub(crate) fn filtered_str_fits(
     let snippet = &filter_normal_code(snippet);
     if !snippet.is_empty() {
         // First line must fits with `shape.width`.
-        if first_line_width(snippet) > shape.width {
+        let mut lines = snippet.lines();
+        if last_line_width(lines.next().unwrap_or_default(), tab_spaces) > shape.width {
             return false;
         }
         // If the snippet does not include newline, we are done.
@@ -451,11 +471,7 @@ pub(crate) fn filtered_str_fits(
             return true;
         }
         // The other lines must fit within the maximum width.
-        if snippet
-            .lines()
-            .skip(1)
-            .any(|line| unicode_str_width(line) > max_width)
-        {
+        if lines.any(|line| last_line_width(line, tab_spaces) > max_width) {
             return false;
         }
         // A special check for the last line, since the caller may
@@ -465,6 +481,14 @@ pub(crate) fn filtered_str_fits(
         }
     }
     true
+}
+
+#[test]
+fn hard_tabs_consume_their_configured_width_on_every_line() {
+    let shape = Shape::legacy(5, Indent::empty());
+    assert!(filtered_str_fits("\tx\n\ty\nz", 5, 4, shape));
+    assert!(!filtered_str_fits("\txx\ny", 5, 4, shape));
+    assert!(!filtered_str_fits("x\n\tyy\nz", 5, 4, shape));
 }
 
 #[inline]

@@ -1061,9 +1061,27 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         return Err(layout("its bytes are not the ones its digest names: torn, cut short or forged", 0));
     }
 
-    let count_usize = count.widen_to::<usize>();
     // fits: index_at + count * ENTRY + FOOTER was checked equal to len, a usize.
     let run = body.get(index_at.narrow_or_stop::<usize>()..).ok_or_else(|| layout("missing segment index", index_at))?;
+    check_index(run, index_at, claimed, par, alloc)?;
+    Ok(Described { namespace: Namespace(u64_at(bytes, 8)), count, index_at, digest: claimed.0 })
+}
+
+/// Both whole-file checks and manifest-backed mappings must prove that the
+/// exact index run is searchable and its payload spans are disjoint.
+pub(super) fn check_index<P: Par, A: core::alloc::Allocator + Copy>(
+    run: &[u8],
+    index_at: u64,
+    claimed: SegmentId,
+    par: &P,
+    alloc: A,
+) -> Result<(), StoreError> {
+    let layout = |what: &'static str, at: u64| StoreError::Layout { segment: claimed, what, at };
+    let header_len = HEADER.widen_to::<u64>();
+    if index_at < header_len || index_at > SEGMENT_MOST || index_at % ALIGN != 0 || run.len() % ENTRY != 0 {
+        return Err(layout("invalid segment index geometry", index_at));
+    }
+    let count_usize = run.len() / ENTRY;
     let check_entry_range = |lo: usize, hi: usize| -> Result<bool, StoreError> {
         let mut ordered = true;
         for i in lo..hi {
@@ -1089,7 +1107,8 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
     };
 
     let mut ordered = true;
-    if count_usize >= 1024 && parallel_hash(prefix.len().widen_to::<u64>(), par) {
+    let digest_len = index_at + run.len().widen_to::<u64>() + 16;
+    if count_usize >= 1024 && parallel_hash(digest_len, par) {
         // map_range returns ranges in index order, even when workers finish out of order.
         for result in par.map_range(count_usize, 1024, alloc, check_entry_range) {
             ordered &= result?;
@@ -1129,7 +1148,7 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         }
     }
 
-    Ok(Described { namespace: Namespace(u64_at(bytes, 8)), count, index_at, digest: claimed.0 })
+    Ok(())
 }
 
 /// What a segment's header and footer say, read by range without its middle (a remote
@@ -1378,7 +1397,7 @@ pub(crate) fn find_ranged(
     let want = rows::prefix(&key.0);
     let bad_range = || StoreError::Layout { segment, what: "invalid index probe range", at: 0 };
     let (mut lo, mut hi) = (0u64, u64::from(count));
-    let (mut lo_prefix, mut hi_prefix) = (0u64, u64::MAX);
+    let (mut lower, mut upper): (Option<ContentId>, Option<ContentId>) = (None, None);
     let mut reads = 0;
     let max_window = PROBE_WINDOW.min(u64::from(count)).narrow_or_stop::<usize>();
     let owner = Erased::new(Global);
@@ -1388,6 +1407,8 @@ pub(crate) fn find_ranged(
         let span = hi - lo;
         let window = PROBE_WINDOW.min(span);
         let guess = if reads < 2 {
+            let lo_prefix = lower.map_or(0, |id| rows::prefix(&id.0));
+            let hi_prefix = upper.map_or(u64::MAX, |id| rows::prefix(&id.0));
             let prefix_span = (hi_prefix - lo_prefix).max(1);
             // The remaining row count is bounded by the segment's u32 count.
             lo + rows::interpolated_offset(want.saturating_sub(lo_prefix), prefix_span, span.saturate::<u32>())
@@ -1399,16 +1420,29 @@ pub(crate) fn find_ranged(
         let need = (window * ENTRY.widen_to::<u64>()).narrow_or_stop::<usize>();
         let slice = bytes.get_mut(..need).ok_or_else(bad_range)?;
         read(start * ENTRY.widen_to::<u64>(), slice)?;
+        // Unlike a mapped run, this window has no whole-segment proof. Even
+        // a miss relies on strict ordering, including across earlier probes.
+        let mut previous = lower;
+        for (i, row) in slice.chunks_exact(ENTRY).enumerate() {
+            let current = id_at(row, 0);
+            if previous.is_some_and(|id| id >= current) || upper.is_some_and(|id| id <= current) {
+                return Err(StoreError::Layout {
+                    segment, what: "ranged index keys are not strictly increasing",
+                    at: (start + i.widen_to::<u64>()) * ENTRY.widen_to::<u64>(),
+                });
+            }
+            previous = Some(current);
+        }
         let first = id_at(slice, 0);
         let last = id_at(slice, need - ENTRY);
         if *key < first {
             hi = start;
-            hi_prefix = rows::prefix(&first.0);
+            upper = Some(first);
             continue;
         }
         if *key > last {
             lo = start + window;
-            lo_prefix = rows::prefix(&last.0);
+            lower = Some(last);
             continue;
         }
         return match find(slice, key) {
@@ -2613,6 +2647,45 @@ mod par_tests {
             shape(len, 0, 1, SEGMENT_MOST),
             Err(RowRefused::NotItsEnd { index_at: 0, count: 1, end: Some(len), len })
         );
+    }
+
+    #[test]
+    fn ranged_index_rejects_hidden_and_duplicate_keys() {
+        let segment = SegmentId(ContentId([9; 32]));
+        let key = ContentId([1; 32]);
+        for first in [key, ContentId([2; 32])] {
+            let mut run = Vec::new_in(Global);
+            for id in [first, key] {
+                Entry { key: id, tag: Tag(1), at: HEADER.widen_to::<u64>(), len: 0, crc: 0 }.encode_into(&mut run);
+            }
+            let result = find_ranged(segment, 2, &key, |at, out| {
+                assert_eq!(at, 0);
+                out.copy_from_slice(&run);
+                Ok(())
+            });
+            assert!(matches!(result, Err(StoreError::Layout { at, .. }) if at == ENTRY.widen_to::<u64>()));
+        }
+    }
+
+    #[test]
+    fn ranged_index_rejects_duplicate_across_probe_windows() {
+        let segment = SegmentId(ContentId([9; 32]));
+        let count = u32::try_from(PROBE_WINDOW + 1).unwrap();
+        // All prefixes are zero so the first probe starts at zero. Its
+        // final key repeats in the one remaining row.
+        let mut target = [0; 32];
+        target[30..].copy_from_slice(&u16::MAX.to_be_bytes());
+        let result = find_ranged(segment, count, &ContentId(target), |at, out| {
+            for (i, row) in out.chunks_exact_mut(ENTRY).enumerate() {
+                let ordinal = (at / ENTRY.widen_to::<u64>() + i.widen_to::<u64>()).min(PROBE_WINDOW - 1);
+                let mut id = [0; 32];
+                id[30..].copy_from_slice(&u16::try_from(ordinal).unwrap().to_be_bytes());
+                let entry = Entry { key: ContentId(id), tag: Tag(1), at: HEADER.widen_to::<u64>(), len: 0, crc: 0 };
+                row.copy_from_slice(&entry.encode_array());
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(StoreError::Layout { at, .. }) if at == PROBE_WINDOW * ENTRY.widen_to::<u64>()));
     }
 
     #[test]

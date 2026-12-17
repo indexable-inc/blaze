@@ -269,8 +269,8 @@ pub struct AnswerView<'a> {
 struct ViewTables<'a> {
     alloc: SharedAlloc<'a>,
     segments: CapVec<SegmentRef>,
-    /// Oldest first: id order. Each with its index in the root's list.
-    dicts: CapVec<(u32, DictView<'a>)>,
+    /// Oldest first: id order. Directory index and last index at the same serial.
+    dicts: CapVec<((u32, u32), DictView<'a>)>,
     /// Newest first, as the root lists them.
     rows: CapVec<(u32, RowsView<'a>)>,
     cells: CapVec<(u32, CellsView<'a>)>,
@@ -380,7 +380,7 @@ impl<'a> AnswerView<'a> {
             kinds |= bit;
             with (alloc = alloc) {
                 match one.kind {
-                    SegmentKind::Dict => view.tables.dicts.push((segment, DictView::open(bytes, segment)?)),
+                    SegmentKind::Dict => view.tables.dicts.push(((segment, segment), DictView::open(bytes, segment)?)),
                     SegmentKind::Rows => {
                         let rows = RowsView::open(bytes, segment)?;
                         view.row_totals = view.row_totals.checked_add(rows.bytes())?;
@@ -395,9 +395,14 @@ impl<'a> AnswerView<'a> {
                 }
                 view.tables.segments.push(one);
             }
+            if kinds & (1u16 << SegmentKind::Dict.as_u8()) != 0 {
+                if let Some(((_, end), _)) = view.tables.dicts.as_mut_slice().last_mut() {
+                    *end = segment;
+                }
+            }
         }
         view.tables.dicts.reverse();
-        for (segment, dict) in view.tables.dicts.iter() {
+        for ((segment, _), dict) in view.tables.dicts.iter() {
             if dict.first_task != view.tasks {
                 return Err(AnswerError::IdGap { segment: *segment, section: "tasks", expected: view.tasks, found: dict.first_task });
             }
@@ -620,7 +625,7 @@ impl<'a> AnswerView<'a> {
 
     /// Check search indexes, dictionary identity, references and signed posting histories.
     pub fn verify(&self) -> Result<(), AnswerError> {
-        for (i, (segment, dict)) in self.tables.dicts.iter().enumerate() {
+        for (i, ((segment, _), dict)) in self.tables.dicts.iter().enumerate() {
             dict.verify(*segment)?;
             if i > 0 {
                 let older = self.tables.dicts.get(..i).ok_or(AnswerError::Bounds { segment: *segment, section: "dictionary", at: i })?;
@@ -638,8 +643,15 @@ impl<'a> AnswerView<'a> {
                 }
             }
         }
+        // The first strictly newer dictionary starts at the counts available
+        // to this request. A later extension cannot repair a dangling id.
+        let limits = |segment: u32| {
+            let next = self.tables.dicts.partition_point(|((_, end), _)| *end >= segment);
+            self.tables.dicts.get(next).map_or((self.tasks, self.cell_count), |(_, dict)| (dict.first_task, dict.first_cell))
+        };
         for (segment, rows) in self.tables.rows.iter() {
-            rows.verify(*segment, self.tasks, self.cell_count)?;
+            let (tasks, cells) = limits(*segment);
+            rows.verify(*segment, tasks, cells)?;
             for i in 0..rows.len() {
                 let row = rows.row(i).ok_or(AnswerError::Bounds { segment: *segment, section: "reads", at: i })?;
                 for (cell, _) in row.defines() {
@@ -651,19 +663,22 @@ impl<'a> AnswerView<'a> {
         }
         for (segment, cells) in self.tables.cells.iter().chain(self.owed_cells.iter()) {
             cells.verify(*segment)?;
-            if let Some(at) = cells.all().position(|(cell, _)| cell.0 >= self.cell_count) {
+            let (_, count) = limits(*segment);
+            if let Some(at) = cells.all().position(|(cell, _)| cell.0 >= count) {
                 return Err(AnswerError::Bounds { segment: *segment, section: "cell id", at });
             }
         }
-        for (kind, runs, limit) in [
-            (SegmentKind::Run, &self.tables.runs, self.cell_count),
-            (SegmentKind::Plans, &self.tables.plans, self.tasks),
-            (SegmentKind::Findings, &self.tables.findings, 1),
+        for (kind, runs) in [
+            (SegmentKind::Run, &self.tables.runs),
+            (SegmentKind::Plans, &self.tables.plans),
+            (SegmentKind::Findings, &self.tables.findings),
         ] {
             for (i, (segment, run)) in runs.iter().enumerate().rev() {
                 run.verify(*segment)?;
+                let (tasks, cells) = limits(*segment);
+                let limit = if kind == SegmentKind::Run { cells } else if kind == SegmentKind::Plans { tasks } else { 1 };
                 for (at, (key, id, sign)) in run.all().enumerate() {
-                    if key >= limit || id >= self.tasks {
+                    if key >= limit || id >= tasks {
                         return Err(AnswerError::Bounds { segment: *segment, section: "run key or task", at });
                     }
                     // The last transition alone tells us membership before this request.
@@ -679,7 +694,8 @@ impl<'a> AnswerView<'a> {
         }
         if let Some((segment, owed)) = self.owed {
             owed.verify(segment)?;
-            if let Some(at) = owed.all().position(|task| task.0 >= self.tasks) {
+            let (tasks, _) = limits(segment);
+            if let Some(at) = owed.all().position(|task| task.0 >= tasks) {
                 return Err(AnswerError::Bounds { segment, section: "owed task", at });
             }
         }
@@ -806,6 +822,37 @@ fn parsed_directory_still_authenticates_and_checks_child_ids() {
 
 #[cfg(test)]
 #[test]
+fn owed_tasks_must_exist_at_their_request_serial() {
+    use crate::segment::{DictBuilder, encode_owed};
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let mut dict = LinearGuard::new(DictBuilder::new(0, 0), |d: DictBuilder| d.drop_with(alloc));
+    let names = with (alloc = alloc) {
+        dict.push_task(Name { kind: blaze_drive::key::Kind::FileItems, subject: ContentId([9; 32]) });
+        dict.encode(Serial(2))
+    };
+    let names = LinearGuard::new(names, |v: CapVec<u8>| v.drop_with(alloc));
+    let dictionary = SegmentRef::of(SegmentKind::Dict, &names);
+    for (serial, dict_first) in [(Serial(1), true), (Serial(2), true), (Serial(2), false)] {
+        let owed = with (alloc = alloc) { encode_owed(&[0], serial) }.unwrap();
+        let owed = LinearGuard::new(owed, |v: CapVec<u8>| v.drop_with(alloc));
+        let tasks = SegmentRef::of(SegmentKind::Owed, &owed);
+        let refs = if dict_first { [dictionary, tasks] } else { [tasks, dictionary] };
+        let root = with (alloc = alloc) { encode_root(Serial(2), &TreeDigest::default(), &LinesKey::default(), &[], &refs) };
+        let root = LinearGuard::new(root, |v: CapVec<u8>| v.drop_with(alloc));
+        let result = AnswerView::open(&root, |child| {
+            if child == &dictionary { Some(names.as_slice()) } else { Some(owed.as_slice()) }
+        }, Plant::None, heap.shared());
+        if serial == Serial(1) {
+            assert_eq!(result.err(), Some(AnswerError::Bounds { segment: 1, section: "owed task", at: 0 }));
+        } else {
+            assert!(result.unwrap().is_owed(TaskId(0)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn dictionary_extensions_cannot_reassign_names_or_cells() {
     use crate::segment::DictBuilder;
     let heap = blaze_own::testing::heap();
@@ -827,8 +874,8 @@ fn dictionary_extensions_cannot_reassign_names_or_cells() {
         let next = make(1, add_name);
         let mut view = AnswerView::empty(Plant::None, heap.shared());
         with (alloc = alloc) {
-            view.tables.dicts.push((1, DictView::open(&first, 1).unwrap()));
-            view.tables.dicts.push((0, DictView::open(&next, 0).unwrap()));
+            view.tables.dicts.push(((1, 1), DictView::open(&first, 1).unwrap()));
+            view.tables.dicts.push(((0, 0), DictView::open(&next, 0).unwrap()));
         }
         assert_eq!(view.verify(), Err(AnswerError::Unsorted { segment: 0, section, at: 0 }));
     }
@@ -894,7 +941,7 @@ fn a_row_cannot_define_another_tasks_cell() {
     view.tasks = 2;
     view.cell_count = 1;
     with (alloc = alloc) {
-        view.tables.dicts.push((1, DictView::open(&names, 1).unwrap()));
+        view.tables.dicts.push(((1, 1), DictView::open(&names, 1).unwrap()));
         view.tables.rows.push((0, RowsView::open(&bytes, 0).unwrap()));
     }
     assert_eq!(view.verify(), Err(AnswerError::NotDefiner { task: TaskId(1), cell: CellNo(0) }));

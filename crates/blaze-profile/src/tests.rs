@@ -1139,6 +1139,47 @@ fn impossible_wire_sizes_fail_before_allocating() {
             generation[81] = b'x';
             let changes = LinearGuard::new(wrap_wire_body(&generation, None), |v| v.drop_with(handle));
             reject(changes.as_slice(), ProfileError::WireTruncated);
+
+            // Enough bytes for the change alone, or for it and a second generation,
+            // but one byte short of the mandatory pin count in either case.
+            let mut truncated = [0u8; 24 + 53 + 38 + 53 + 3];
+            truncated[..generation.len()].copy_from_slice(&generation);
+            truncated[82] = 1;
+            for count in [1u8, 2] {
+                truncated[20] = count;
+                let len = 24 + usize::from(count) * 53 + 38 + 3;
+                let wire = LinearGuard::new(wrap_wire_body(&truncated[..len], None), |v| v.drop_with(handle));
+                reject(wire.as_slice(), ProfileError::WireTruncated);
+            }
+        }
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn wire_utf8_error_points_to_first_invalid_byte_in_image() {
+    let counting = Counting::new(heap().alloc());
+    BrandedAlloc::scope(&counting, |brand| {
+        let erased = Erased::new(brand.alloc());
+        let handle = erased.handle();
+        with alloc = handle {
+            let mut body = [0u8; 4 + 32 + 4 + 3 + 4 + 1 + 4 + 24];
+            body[0] = 1;
+            body[36] = 3;
+            body[40..43].copy_from_slice(b"\xc3\xa9\xff");
+            let wire = LinearGuard::new(wrap_wire_body(&body, None), |v| v.drop_with(handle));
+            match ProfileStore::decode_wire(brand, wire.as_slice()) {
+                Err(ProfileError::WireInvalidUtf8 { at, cause }) => {
+                    assert_eq!(cause.valid_up_to(), 2);
+                    assert_eq!(at, MANIFEST_HEADER_LEN + 42);
+                    assert_eq!(wire.as_slice()[at], 0xff);
+                }
+                Err(other) => panic!("expected invalid UTF-8, got {other:?}"),
+                Ok(decoded) => {
+                    decoded.free(brand);
+                    panic!("accepted malformed app name");
+                }
+            }
         }
     });
     counting.assert_empty();
@@ -1235,6 +1276,28 @@ fn crafted_wire_inner_validation_adversarial() {
                         panic!("orphan page must be rejected");
                     }
                     Err(other) => panic!("expected WireOrphanPage, got {other:?}"),
+                }
+
+                // The claimed reference would consume the generation and pin headers.
+                // Reject the size before looking up the deliberately unknown hash.
+                let page_len = body.len() - 28;
+                body.truncate(page_len);
+                let mut apps = [0u8; 4 + 46 + 32 + 23];
+                apps[0] = 1;
+                apps[36] = 1;
+                apps[40] = b'a';
+                apps[41] = 1;
+                apps[45] = b't';
+                apps[46] = 1;
+                body.try_extend_from_slice(&apps).expect("truncated apps");
+                let wire = LinearGuard::new(wrap_wire_body(body.as_slice(), Some(&payload)), |v| v.drop_with(handle));
+                match ProfileStore::decode_wire(store_alloc, wire.as_slice()) {
+                    Err(ProfileError::WireTruncated) => {}
+                    Err(other) => panic!("expected truncated references, got {other:?}"),
+                    Ok(d) => {
+                        d.free(store_alloc);
+                        panic!("accepted truncated references");
+                    }
                 }
             }
 

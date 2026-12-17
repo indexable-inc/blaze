@@ -184,7 +184,14 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             let records_len = records.len().widen_to::<u64>();
             let pax = header(b"", PAX_NAME, b'x', 0o644, records_len, b"").map_err(fail)?;
             // Reserve through the entry header before publishing a pax override.
-            out.try_reserve(3 * BLOCK + records.len()).map_err(allocation_error)?;
+            let reserve = (3 * BLOCK).checked_add(records.len()).ok_or_else(|| {
+                fail(WriteWhy::Alloc(AllocFailure::CapacityOverflow {
+                    what: "tar pax header",
+                    len: 3 * BLOCK,
+                    additional: records.len(),
+                }))
+            })?;
+            out.try_reserve(reserve).map_err(allocation_error)?;
             out.extend_from_slice(&pax);
             out.extend_from_slice(&records);
             pad(records_len, out);
@@ -336,20 +343,26 @@ fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
 
 /// A pax record `<len> <key>=<value>\n`, whose length counts its own digits.
 fn pax_record(key: &[u8], value: &[u8], out: &mut cap::Vec<u8>) -> Result<(), WriteWhy> using alloc: Alloc<'_> {
-    let rest = 1 + key.len() + 1 + value.len() + 1;
-    let mut len = rest + 1;
+    let limit = u64::from(u32::MAX);
+    let over = |written| WriteWhy::Size { declared: limit, written };
+    let rest = 3u64
+        .checked_add(key.len().widen_to::<u64>())
+        .and_then(|n| n.checked_add(value.len().widen_to::<u64>()))
+        .ok_or_else(|| over(u64::MAX))?;
+    let mut len_u64 = rest.checked_add(1).ok_or_else(|| over(u64::MAX))?;
     let mut digits = [0u8; 20];
-    while decimal(len.widen_to::<u64>(), &mut digits).len() + rest != len {
-        len += 1;
+    while decimal(len_u64, &mut digits).len().widen_to::<u64>().checked_add(rest) != Some(len_u64) {
+        len_u64 = len_u64.checked_add(1).ok_or_else(|| over(u64::MAX))?;
     }
     // Limits::most_meta is u32. Enforcing the combined limit also proves the
     // 11-octal-digit size in the metadata header cannot truncate.
-    let written = out.len().widen_to::<u64>() + len.widen_to::<u64>();
-    if written > u64::from(u32::MAX) {
-        return Err(WriteWhy::Size { declared: u64::from(u32::MAX), written });
+    let written = out.len().widen_to::<u64>().checked_add(len_u64).ok_or_else(|| over(u64::MAX))?;
+    if written > limit {
+        return Err(over(written));
     }
+    let len = usize::try_from(len_u64).map_err(|_| over(written))?;
     out.try_reserve(len).map_err(WriteWhy::Alloc)?;
-    out.extend_from_slice(decimal(len.widen_to::<u64>(), &mut digits));
+    out.extend_from_slice(decimal(len_u64, &mut digits));
     out.push(b' ');
     out.extend_from_slice(key);
     out.push(b'=');

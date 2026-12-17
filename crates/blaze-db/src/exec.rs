@@ -1474,7 +1474,21 @@ fn delete_secondary_indexes<D: BlockDriver, A: Allocator + Copy>(
 }
 
 /// Backfills a freshly registered secondary index `index_idx` from all existing rows of its table.
+/// A failed backfill requires rollback because staged pages may lack a catalog root.
 pub fn backfill_index<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    catalog: &mut Catalog<A>,
+    index_idx: usize,
+) -> Result<(), DbError> {
+    pager.require_active()?;
+    let result = backfill_active(pager, catalog, index_idx);
+    if let Err(err) = result {
+        pager.mark_rollback_only(err);
+    }
+    result
+}
+
+fn backfill_active<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     catalog: &mut Catalog<A>,
     index_idx: usize,
@@ -1482,6 +1496,9 @@ pub fn backfill_index<D: BlockDriver, A: Allocator + Copy>(
     let alloc = pager.allocator();
     let (table_name, col_idx, unique) = {
         let ix = catalog.indexes.get(index_idx).ok_or(DbError::IndexNotFound)?;
+        if ix.root_pba != PageRef::EMPTY {
+            return Err(DbError::IndexAlreadyExists);
+        }
         (
             String::try_from_str_in(ix.table_name.as_str(), alloc)?,
             usize::try_from(ix.column_index)?,
@@ -1512,9 +1529,7 @@ pub fn backfill_index<D: BlockDriver, A: Allocator + Copy>(
         let ins = btree::insert(pager, ix_root, key.as_slice(), &[])?;
         ix_root = ins.root_pba;
     }
-    if let Some(ix) = catalog.indexes.get_mut(index_idx) {
-        ix.root_pba = ix_root;
-    }
+    catalog.indexes.get_mut(index_idx).ok_or(DbError::IndexNotFound)?.root_pba = ix_root;
     Ok(())
 }
 

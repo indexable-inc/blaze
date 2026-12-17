@@ -41,6 +41,9 @@ const MIN_REF_WIRE_BYTES: usize = 32;
 const MIN_GEN_WIRE_BYTES: usize = 8 + 8 + 1 + 32 + 4;
 const MIN_CHANGE_WIRE_BYTES: usize = 4 + 1 + 1;
 const MIN_PIN_WIRE_BYTES: usize = 4 + 1 + 4 + 1 + 32;
+const PIN_COUNT_BYTES: usize = 4;
+const AFTER_APPS_BYTES: usize = 8 + 8 + 4 + PIN_COUNT_BYTES;
+const CONTRACT_FIXED_BYTES: usize = 4 + AFTER_APPS_BYTES;
 
 /// Owned serialized `BZEX01` wire image paired with its BLAKE3 root digest.
 #[blaze::linear]
@@ -148,9 +151,7 @@ fn encode<'id>(
     }
 
     let mut payload_len = 0usize;
-    let mut expected_body_len = 4usize // app_count
-        + 8 + 8 + 4 // next_gen_id + active_gen + gen_count
-        + 4; // pin_count
+    let mut expected_body_len = CONTRACT_FIXED_BYTES;
     for (page_id, _, _) in registry.live_pages_iter() {
         let Some(page) = registry.read_verified_page(page_id) else {
             return Err(ProfileError::WireTruncated);
@@ -380,12 +381,12 @@ impl<'a> Cursor<'a> {
         self.bytes.len().saturating_sub(self.pos)
     }
 
-    /// Ensures `count` entries of at least `min_entry_bytes` can fit in the remaining wire bytes
-    /// before any allocation is attempted.
+    /// Exclude mandatory following records and section headers from the allocation budget.
     #[inline]
-    fn check_count_fits(&self, count: usize, min_entry_bytes: usize) -> Result<(), ProfileError> {
+    fn check_count_fits(&self, count: usize, min_entry_bytes: usize, tail: usize) -> Result<(), ProfileError> {
         let min_total = count
             .checked_mul(min_entry_bytes)
+            .and_then(|n| n.checked_add(tail))
             .ok_or(ProfileError::WireTruncated)?;
         if self.remaining() < min_total {
             return Err(ProfileError::WireTruncated);
@@ -441,7 +442,8 @@ impl<'a> Cursor<'a> {
     fn read_str(&mut self, max_len: usize) -> Result<&'a str, ProfileError> {
         let raw = self.read_len_prefixed_bytes(max_len)?;
         core::str::from_utf8(raw).map_err(|cause| ProfileError::WireInvalidUtf8 {
-            at: self.pos - raw.len() + cause.valid_up_to(),
+            // Strings are read from the contract immediately following the manifest header.
+            at: MANIFEST_HEADER_LEN + (self.pos - raw.len()) + cause.valid_up_to(),
             cause,
         })
     }
@@ -476,7 +478,7 @@ fn decode<'id, A: Allocator>(
     }
     let manifest = UnifiedExtentManifest::decode(wire).map_err(ProfileError::WireManifest)?;
     let mut cur = Cursor::new(manifest.contract);
-    cur.check_count_fits(page_count, MIN_PAGE_WIRE_BYTES)?;
+    cur.check_count_fits(page_count, MIN_PAGE_WIRE_BYTES, CONTRACT_FIXED_BYTES)?;
     let mut payloads = Cursor::new(wire.get(header.prefix_len..).ok_or(ProfileError::WireTruncated)?);
     // Every payload offset and the final slab length must fit u32. Check the
     // sum here, before copying or hashing any of the individual payloads.
@@ -548,9 +550,9 @@ fn decode<'id, A: Allocator>(
     if app_count > MAX_WIRE_APPS {
         return Err(ProfileError::WireLimitExceeded);
     }
-    cur.check_count_fits(app_count, MIN_APP_WIRE_BYTES)?;
+    cur.check_count_fits(app_count, MIN_APP_WIRE_BYTES, AFTER_APPS_BYTES)?;
     let mut prev_app_hash: Option<AppHash> = None;
-    for _ in 0..app_count {
+    for apps_left in (0..app_count).rev() {
         let root_hash = AppHash::from_bytes(cur.read_hash32()?);
         if let Some(prev) = prev_app_hash {
             if root_hash == prev {
@@ -569,7 +571,8 @@ fn decode<'id, A: Allocator>(
         if ref_count > MAX_WIRE_REFS_PER_APP || ref_count > page_count {
             return Err(ProfileError::WireLimitExceeded);
         }
-        cur.check_count_fits(ref_count, MIN_REF_WIRE_BYTES)?;
+        let tail = apps_left * MIN_APP_WIRE_BYTES + AFTER_APPS_BYTES;
+        cur.check_count_fits(ref_count, MIN_REF_WIRE_BYTES, tail)?;
         let mut refs = LinearGuard::new(
             CompactVec::try_with_capacity(ref_count)?,
             |v| v.drop_with(alloc),
@@ -610,9 +613,9 @@ fn decode<'id, A: Allocator>(
     if gen_count > MAX_WIRE_GENERATIONS {
         return Err(ProfileError::WireLimitExceeded);
     }
-    cur.check_count_fits(gen_count, MIN_GEN_WIRE_BYTES)?;
+    cur.check_count_fits(gen_count, MIN_GEN_WIRE_BYTES, PIN_COUNT_BYTES)?;
 
-    for _ in 0..gen_count {
+    for generations_left in (0..gen_count).rev() {
         let id = GenerationId::new(cur.read_u64()?).ok_or(ProfileError::GenerationIdOverflow)?;
         let parent = GenerationId::new(cur.read_u64()?);
         let pinned = cur.read_bool()?;
@@ -627,11 +630,9 @@ fn decode<'id, A: Allocator>(
             return Err(ProfileError::WireLimitExceeded);
         }
         // Every change beyond that removal budget must include an AppHash.
-        let required = change_count * MIN_CHANGE_WIRE_BYTES
-            + change_count.saturating_sub(inherited) * 32;
-        if cur.remaining() < required {
-            return Err(ProfileError::WireTruncated);
-        }
+        let hash_bytes = change_count.saturating_sub(inherited) * 32;
+        let tail = generations_left * MIN_GEN_WIRE_BYTES + PIN_COUNT_BYTES;
+        cur.check_count_fits(change_count, MIN_CHANGE_WIRE_BYTES, hash_bytes + tail)?;
 
         let mut changes = LinearGuard::new(
             CompactVec::try_with_capacity(change_count)?,
@@ -669,7 +670,7 @@ fn decode<'id, A: Allocator>(
     if pin_count > MAX_WIRE_DIR_PINS {
         return Err(ProfileError::WireLimitExceeded);
     }
-    cur.check_count_fits(pin_count, MIN_PIN_WIRE_BYTES)?;
+    cur.check_count_fits(pin_count, MIN_PIN_WIRE_BYTES, 0)?;
     for _ in 0..pin_count {
         let dir = cur.read_str(MAX_PATH_LEN)?;
         let cmd = cur.read_str(MAX_NAME_LEN)?;

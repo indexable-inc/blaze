@@ -1984,7 +1984,7 @@ enum HostileFaultBroken {
     Recovery { doing: &'static str, why: RecoveryBroken },
     TornPullAdopted,
     CorruptSegmentServed { id: u32 },
-    RottedScrubMissed,
+    RottedIndexMissed,
     PlainStoreMismatch { id: u32 },
     Store { doing: &'static str, why: StoreError },
     BadHistory(&'static str),
@@ -1999,8 +1999,8 @@ impl fmt::Display for HostileFaultBroken {
             HostileFaultBroken::CorruptSegmentServed { id } => {
                 write!(f, "corrupted earlier-boot unsealed segment served bytes for record {id}")
             }
-            HostileFaultBroken::RottedScrubMissed => {
-                write!(f, "scrub_next failed to flag a rotted sealed index entry pointing into HEADER")
+            HostileFaultBroken::RottedIndexMissed => {
+                write!(f, "open failed to report and retire a sealed index pointing into HEADER")
             }
             HostileFaultBroken::PlainStoreMismatch { id } => {
                 write!(f, "PlainStore Ribbon-accelerated read returned wrong bytes for record {id}")
@@ -2023,7 +2023,7 @@ blaze_sim::plants! {
 blaze_sim::points! {
     enum HostileFaultPoint {
         BrokenPullRefused,
-        RottedHeaderIndexScrubbed,
+        RottedHeaderIndexRejected,
         TornBootRejected,
         MidGcEvictionRecovered,
         PlainStoreRibbonCompactRead,
@@ -2032,7 +2032,7 @@ blaze_sim::points! {
 
 const HOSTILE_FAULT_REACH: &[PointId] = &[
     HostileFaultPoint::BrokenPullRefused.id(),
-    HostileFaultPoint::RottedHeaderIndexScrubbed.id(),
+    HostileFaultPoint::RottedHeaderIndexRejected.id(),
     HostileFaultPoint::TornBootRejected.id(),
     HostileFaultPoint::MidGcEvictionRecovered.id(),
     HostileFaultPoint::PlainStoreRibbonCompactRead.id(),
@@ -2281,7 +2281,7 @@ fn run_hostile_proof_and_fault_dst(
     }
 
     // 2. Hostile-cap store with ReorderedSync, TornTail, corrupted unsealed boot segment (catches
-    //    `Plant::TrustBoot`), rotted sealed-segment HEADER-overlapping index (`scrub_next` bounds),
+    //    `Plant::TrustBoot`), rotted sealed-segment HEADER-overlapping index (mapping bounds),
     //    and CrashMidGc + eviction + PlainStore Ribbon-accelerated reads.
     let mut sim = Sim::new(seed.wrapping_add(1), Faults::default());
     let d = "hostile-proof";
@@ -2399,7 +2399,7 @@ fn run_hostile_proof_and_fault_dst(
         .map_err(|why| hostile_recovery("torn tail fault failed", why))?;
 
     // Inject index-offset rot in sealed `rot_seg_id`: clear the low 40 offset bits of entry 0 so
-    // `entry.at == 0 < HEADER` (must be caught by `Verified::scrub_entry` without panicking).
+    // `entry.at == 0 < HEADER` (must be caught by `Verified::from_row` without panicking).
     {
         let rot_file = seg_file(d, rot_seg_id);
         let mut rot_bytes = sim.contents(&rot_file);
@@ -2428,23 +2428,15 @@ fn run_hostile_proof_and_fault_dst(
     }
     tape.reach(HostileFaultPoint::TornBootRejected);
 
-    // Run `scrub_next` on boot 2: MUST flag `rot_seg_id`'s header-overlapping rotted index entry
-    // cleanly as `CorruptWhy::Entry(_)` without panicking and drop `rot-hdr`.
-    let mut caught_header_rot = false;
-    for _ in 0..8u32 {
-        fx.clear();
-        let Some(scrubbed) = boot2.scrub_next(1 << 20, &mut fx) else { break };
-        if scrubbed.segment == rot_seg_id
-            && matches!(scrubbed.rot.as_ref().map(|c| c.what), Some(crate::CorruptWhy::Entry(_)))
-        {
-            caught_header_rot = true;
-        }
-        settle(&mut sim, &mut boot2, &mut fx, "scrub rotted header index", hostile_err, hostile_bad)?;
+    // The mapping proof must reject this segment before any background scrub.
+    if !boot2.report().lost.iter().any(|loss| loss.segment == Some(rot_seg_id) && !loss.why.is_empty())
+        || boot2.segment(rot_seg_id).is_some()
+        || boot2.get(&key(12)).is_some()
+        || boot2.root_named("rot-hdr").is_some()
+    {
+        return Err(Broken::Oracle(HostileFaultBroken::RottedIndexMissed));
     }
-    if !caught_header_rot || boot2.get(&key(12)).is_some() {
-        return Err(Broken::Oracle(HostileFaultBroken::RottedScrubMissed));
-    }
-    tape.reach(HostileFaultPoint::RottedHeaderIndexScrubbed);
+    tape.reach(HostileFaultPoint::RottedHeaderIndexRejected);
 
     // 2d. Mid-GC crash + eviction via `StorageFault::CrashMidGc`: evict `evict-b`, crash before
     //     reclaiming its segment, recover on boot 3 and finish GC.
@@ -2530,7 +2522,7 @@ fn run_hostile_proof_and_fault_dst(
 /// Hostile-cap `StorageFaultSwarm` DST proving:
 /// - `Driven::pull` rejects `Done::Broken` writes without adopting corrupted segments;
 /// - `Verified::check_par` rejects corrupted earlier-boot unsealed segments and `TornTail`;
-/// - `Verified::scrub_entry` flags rotted sealed index entries pointing inside `HEADER` safely;
+/// - the open reports and retires a sealed segment whose index points inside `HEADER`;
 /// - `StorageFault::ReorderedSync` + `CrashMidGc` recover cleanly; and
 /// - `PlainStore` lock-free Ribbon-accelerated reads stay exact across compaction.
 #[test]

@@ -1,6 +1,6 @@
 {
   "crate": "blaze-fmt",
-  "lane": "H460",
+  "lane": "H493",
   "zero_as_cast": true,
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
@@ -12,6 +12,28 @@
   "wave": 3,
   "last_pr": 3973,
   "fixed": [
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P1",
+      "summary": "Preserve match header comments and trailing comma settings, correct width calculations and avoid redundant recursive formatting.",
+      "mechanism": "Walk past attributes iteratively and reuse the leading operand offset when lowering chains. Measure Unicode text and indentation in columns, count trailing question marks once and distinguish line comments from literal contents. Defer alternate layouts for binary operands, parentheses and method calls. Avoid repeatedly flattening failed chain prefixes. Test two-pass formatting and refusal of unsupported or incomplete input.",
+      "files": [
+        "crates/blaze-fmt/src/chains.rs",
+        "crates/blaze-fmt/src/comment.rs",
+        "crates/blaze-fmt/src/expr.rs",
+        "crates/blaze-fmt/src/lib.rs",
+        "crates/blaze-fmt/src/lists.rs",
+        "crates/blaze-fmt/src/matches.rs",
+        "crates/blaze-fmt/src/overflow.rs",
+        "crates/blaze-fmt/src/pairs.rs",
+        "crates/blaze-fmt/src/parse/lower/expr.rs",
+        "crates/blaze-fmt/src/parse/lower/mod.rs",
+        "crates/blaze-fmt/src/parse/lower/tests.rs",
+        "crates/blaze-fmt/src/utils.rs",
+        "crates/blaze-fmt/tests/format.rs"
+      ]
+    },
     {
       "pr": null,
       "lane": "H460",
@@ -277,6 +299,7 @@
     "notes": "Self-contained rustfmt-compatible formatter crate over rust-analyzer syntax trees. H282 reviewed workspace API parity against origin/main and replaced seven unsupported Stage-0 calls. Static review only."
   },
   "conclusions": [
+    "H493 static review only. No builds or tests ran. Refresh src/parse/lower/lowered.txt with every_source_file_lowers_as_recorded when tests are permitted.",
     "H460 static audit and edits only. No local builds, checks or tests ran. No external Rust users of the changed #4292 API found. Regenerate src/parse/lower/lowered.txt with every_source_file_lowers_as_recorded when tests are permitted.",
     "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881).",
     "Full-crate sweep across parse/ast/span/source-map and formatter/CLI/config/emitter/modules completed with zero remaining in-crate P0/P1 findings and Stage-0 compatibility verified statically (#3941).",

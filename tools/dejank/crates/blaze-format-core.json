@@ -144,6 +144,20 @@
         "crates/blaze-format-core/src/writer.rs",
         "crates/blaze-format-core/src/writer_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H493",
+      "severity": "P1",
+      "summary": "Validate direct row views and digest bounds, classify 32-bit LEB overflow and prevent partial record and cursor writes",
+      "mechanism": "Check row layout, exact extent, row validity and sorted key order before exposing direct views. Reject truncated or length-mismatched digest trailers. Restore the output length on failed record appends with or without a digest. Report overflow at the fifth 32-bit LEB continuation byte and reserve entire length-prefixed and NUL-terminated fields before writing. Correct the Text documentation and add regression coverage for invalid references. Source review only.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
     }
   ],
   "open": [

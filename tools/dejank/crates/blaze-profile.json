@@ -73,6 +73,17 @@
         "crates/blaze-profile/src/generation.rs",
         "crates/blaze-profile/src/heat.rs"
       ]
+    },
+    {
+      "lane": "H493",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Reserve mandatory wire suffixes before allocating and report absolute UTF-8 offsets",
+      "mechanism": "Exclude following records and section headers from reference and generation change budgets. Include the BZEX01 header in invalid UTF-8 positions. Added authenticated truncation and malformed-name cases. Static review only.",
+      "files": [
+        "crates/blaze-profile/src/wire.rs",
+        "crates/blaze-profile/src/tests.rs"
+      ]
     }
   ],
   "open": [],

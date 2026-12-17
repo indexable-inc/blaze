@@ -160,6 +160,16 @@ impl Site {
     pub fn id(&self) -> u32 {
         self.state.load(Ordering::Relaxed) >> ID_SHIFT
     }
+
+    /// Public dispatch can pair a site's metadata with another site's ring decision.
+    #[inline]
+    pub(crate) fn accepts_id(&self, id: u32) -> bool {
+        if id != 0 && self.id() == id {
+            return true;
+        }
+        PROFILE.unrecorded.fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 /// Who records a site's call ([`Site::how`]).
@@ -728,6 +738,12 @@ pub fn decode(words: [u64; WORDS]) -> Entry {
     let small = u16::from_le_bytes([a, b]);
     let site = u32::from_le_bytes([c, d, e, f]);
     match kind {
+        kind::OPEN | kind::EVENT | kind::ENTER | kind::EXIT | kind::RECORD
+            if site == 0 || idx(site) >= MOST_SITES => Entry::Unknown { word: w0 },
+        // Unlike an explicit parent, these references always name a ring open.
+        kind::ENTER | kind::EXIT | kind::RECORD if span_parts(w2).is_none() => Entry::Unknown { word: w0 },
+        // The writer needs room for the entered depth as well as its parent depth.
+        kind::ENTER | kind::EXIT if small == u16::MAX => Entry::Unknown { word: w0 },
         kind::OPEN | kind::EVENT if tag > 1 || (tag == 1 && !matches!(w2, 0 | u64::MAX)) => {
             Entry::Unknown { word: w0 }
         }
@@ -963,6 +979,53 @@ mod tests {
             core::ptr::eq(row.load(core::sync::atomic::Ordering::Acquire), &SITE)
         });
         assert_eq!(rows.count(), 1);
+    }
+
+    #[test]
+    fn mismatched_ring_decisions_cannot_publish_different_open_and_edge_sites() {
+        static SITE: super::Site = super::Site::new(&crate::Metadata::new(
+            "unregistered", "dispatch", crate::Level::INFO, None, None, None,
+            crate::field::FieldSet::new(&[]), crate::Kind::SPAN,
+        ));
+        let alloc = blaze_own::testing::heap().shared();
+        let rings: &'static Rings =
+            blaze_own::Box::leak_static(blaze_own::Box::new_in(Rings::new_in(1, 8, alloc).unwrap(), alloc));
+        let config = RingConfig {
+            rings,
+            wants: |_| true,
+            clock: Clock::Sim(|| 1),
+            limits: TraceLimits::SHIPPED,
+        };
+        let config: &'static RingConfig = blaze_own::Box::leak_static(blaze_own::Box::new_in(config, alloc));
+        for id in [0, 1] {
+            let how = super::How::Ring(config, id);
+            assert!(crate::Span::open(&SITE, how, Parent::Root, &[]).is_none());
+            crate::Event::emit(&SITE, how, Parent::Root, &[]);
+        }
+        assert_eq!(rings.head(Lane(0)), 0);
+    }
+
+    #[test]
+    fn impossible_sites_span_references_and_edge_depths_are_unknown() {
+        let span = super::span_id(0, 0);
+        for kind in [kind::OPEN, kind::EVENT, kind::ENTER, kind::EXIT, kind::RECORD] {
+            for site in [0, u32::MAX] {
+                let word = head(kind, 0, 0, site);
+                assert_eq!(decode([word, 0, span]), Entry::Unknown { word });
+            }
+        }
+        for kind in [kind::ENTER, kind::EXIT, kind::RECORD] {
+            let word = head(kind, 0, 0, 1);
+            for id in [0, 1, u64::MAX] {
+                assert_eq!(decode([word, 0, id]), Entry::Unknown { word });
+            }
+            assert_ne!(decode([word, 0, span]), Entry::Unknown { word });
+        }
+        for kind in [kind::ENTER, kind::EXIT] {
+            let word = head(kind, 0, u16::MAX, 1);
+            assert_eq!(decode([word, 0, span]), Entry::Unknown { word });
+        }
+        assert!(matches!(decode([head(kind::EVENT, 0, u16::MAX, 1), 0, 0]), Entry::Event { .. }));
     }
 
     #[test]

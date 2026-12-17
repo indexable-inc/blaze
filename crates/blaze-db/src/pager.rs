@@ -730,7 +730,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         let sb0 = Superblock::verify_frame(0, &sb0_blk);
         let sb1 = Superblock::verify_frame(1, &sb1_blk);
 
-        let chosen = match (sb0, sb1) {
+        let (chosen, retired_bitmap) = match (sb0, sb1) {
             (Ok(()), Ok(())) => {
                 let a = Superblock::decode_verified(0, &sb0_blk)?;
                 let b = Superblock::decode_verified(1, &sb1_blk)?;
@@ -743,10 +743,18 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
                         reason: "nonconsecutive superblock generations",
                     });
                 }
-                newer
+                // Neither the recorded volume nor the allocation high-water
+                // mark can shrink across a CoW publication.
+                if newer.page_count < older.page_count || newer.next_page < older.next_page {
+                    return Err(DbError::CorruptSuperblock {
+                        lba: newer.txg & 1,
+                        reason: "regressing volume bounds",
+                    });
+                }
+                (newer, Some(older.free_bitmap_pba.pba))
             }
-            (Ok(()), Err(_)) => Superblock::decode_verified(0, &sb0_blk)?,
-            (Err(_), Ok(())) => Superblock::decode_verified(1, &sb1_blk)?,
+            (Ok(()), Err(_)) => (Superblock::decode_verified(0, &sb0_blk)?, None),
+            (Err(_), Ok(())) => (Superblock::decode_verified(1, &sb1_blk)?, None),
             (Err(err_a), Err(_)) => return Err(err_a),
         };
 
@@ -757,6 +765,13 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         let mut bm_blk = Block4K::ZERO;
         driver.read_block(Lba(chosen.free_bitmap_pba.pba), &mut bm_blk)?;
         let committed_bitmap = decode_bitmap_page(chosen.free_bitmap_pba, &bm_blk)?;
+        // The previous bitmap stays pinned until publication and is then
+        // trimmed. No allocation in this generation can own its address.
+        if let Some(page) = retired_bitmap {
+            if bitmap_is_set(committed_bitmap, page) {
+                return Err(DbError::CorruptPage { page, reason: "previous bitmap still allocated" });
+            }
+        }
         // Growth must not make previously out-of-range bitmap bits live.
         let first = (chosen.next_page / 8).truncate_to::<usize>();
         for (i, &byte) in committed_bitmap.iter().enumerate().skip(first) {
@@ -1104,7 +1119,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         let current = self.buffers.tx_slots.get_mut(idx)
             .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?;
         match *current {
-            TX_RETIRED => return Ok(()),
+            TX_RETIRED => {
+                return Err(DbError::CorruptPage { page: pba, reason: "page already retired" });
+            }
             TX_UNUSED => {
                 let heap = Erased::new(self.buffers.alloc);
                 with (alloc = heap.handle()) { self.buffers.tx_retired.try_push(pba)?; }
@@ -1594,6 +1611,70 @@ mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
     use bstd::storage::SimBlockVol;
+
+    #[test]
+    fn committed_page_cannot_be_retired_twice() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        pager.begin_tx().expect("begin");
+        let root = crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b")
+            .expect("insert").root_pba;
+        pager.commit_tx().expect("commit");
+        pager.begin_tx().expect("begin");
+        pager.retire_page(root.pba).expect("retire");
+        assert_eq!(
+            pager.retire_page(root.pba),
+            Err(DbError::CorruptPage { page: root.pba, reason: "page already retired" })
+        );
+        pager.rollback_tx().expect("rollback");
+        pager.require_live(root).expect("still live");
+    }
+
+    #[test]
+    fn authenticated_successor_cannot_shrink_volume_or_high_water_mark() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let first = pager.committed_superblock();
+        pager.begin_tx().expect("begin");
+        pager.commit_tx().expect("commit");
+        let second = pager.committed_superblock();
+        drop(pager);
+        for older in [
+            Superblock { page_count: second.page_count + 1, ..first },
+            Superblock { next_page: second.next_page + 1, ..first },
+        ] {
+            disk.write_unsynced(Lba(1), &older.encode()).map_err(DbError::from).expect("write");
+            disk.sync_platter().map_err(DbError::from).expect("sync");
+            assert!(matches!(
+                Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
+                Err(DbError::CorruptSuperblock { lba: 0, reason: "regressing volume bounds" })
+            ));
+        }
+    }
+
+    #[test]
+    fn authenticated_successor_cannot_keep_trimmed_bitmap_live() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let retired = pager.committed_superblock().free_bitmap_pba.pba;
+        pager.begin_tx().expect("begin");
+        pager.commit_tx().expect("commit");
+        let mut sb = pager.committed_superblock();
+        let mut bits = [0u8; BITMAP_DATA_BYTES];
+        bits.copy_from_slice(pager.buffers.committed_bitmap.as_slice());
+        drop(pager);
+        set_bitmap_bit(&mut bits, retired);
+        let (bitmap, block) = encode_bitmap_page(sb.free_bitmap_pba.pba, sb.txg, &bits);
+        sb.free_bitmap_pba = bitmap;
+        disk.write_unsynced(Lba(bitmap.pba), &block).map_err(DbError::from).expect("bitmap");
+        disk.write_unsynced(Lba(0), &sb.encode()).map_err(DbError::from).expect("slot");
+        disk.sync_platter().map_err(DbError::from).expect("sync");
+        assert!(matches!(
+            Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
+            Err(DbError::CorruptPage { page, reason: "previous bitmap still allocated" })
+                if page == retired
+        ));
+    }
 
     #[test]
     fn lazy_tree_roots_must_own_a_live_page() {

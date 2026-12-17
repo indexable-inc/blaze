@@ -796,9 +796,10 @@ fn checked_close(
     Ok(close)
 }
 
-fn is_return_arrow(tokens: &[SignificantToken], i: usize) -> bool {
-    matches!((i.checked_sub(1).and_then(|p| tokens.get(p)), tokens.get(i)),
-        (Some(prev), Some(tok)) if prev.kind == TokenKind::Minus && prev.end == tok.start)
+fn closes_angle(tokens: &[SignificantToken], i: usize) -> bool {
+    tokens.get(i).is_some_and(|tok| tok.kind == TokenKind::Gt
+        && !(tok.joint_with_prev && i.checked_sub(1).and_then(|p| tokens.get(p))
+            .is_some_and(|prev| matches!(prev.kind, TokenKind::Minus | TokenKind::Eq | TokenKind::Or))))
 }
 
 /// Splits `tokens[start_idx..end_idx]` by top-level `,` tokens, skipping nested `()`, `[]`, `{}`
@@ -845,7 +846,7 @@ pub fn split_top_level_commas<'a>(
                 i += 1;
                 continue;
             }
-            if tok.kind == TokenKind::Gt && !is_return_arrow(tokens, i) {
+            if closes_angle(tokens, i) {
                 angle_depth = angle_depth.checked_sub(1)
                     .ok_or(CodemodError::UnbalancedDelimiters { token_index: i })?;
                 i += 1;
@@ -1152,7 +1153,7 @@ fn is_joint_punct_pair(left: &str, right: &str) -> bool {
     };
     matches!(
         (a, b),
-        (b':', b':') | (b'-' | b'=', b'>') | (b'<', b'-' | b'<') | (b'>', b'>')
+        (b':', b':') | (b'-' | b'=' | b'|', b'>') | (b'<', b'-' | b'<') | (b'>', b'>')
             | (b'&', b'&') | (b'|', b'|') | (b'.', b'.')
             | (b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^', b'=')
     ) || (b == b'=' && left.ends_with(".."))
@@ -1792,8 +1793,7 @@ fn find_rename_path_edits<A: Allocator + Copy>(
             // A separator after a path segment or generic argument list
             // is not an absolute root. Keywords can introduce a fresh path.
             let separator = prev.is_some_and(|p| {
-                p.kind == TokenKind::Gt && !before.is_some_and(|b|
-                    matches!(b.kind, TokenKind::Minus | TokenKind::Eq) && b.end == p.start)
+                closes_angle(tokens, i - 1)
                     || is_ident_tok(p.kind) && !matches!(tok_str(src, p),
                         "use" | "as" | "return" | "break" | "yield" | "if" | "while"
                         | "match" | "in" | "for" | "impl" | "dyn" | "let" | "type")
@@ -2174,6 +2174,14 @@ fn interpolate_string<A: Allocator>(
                 continue;
             }
         }
+        // Resolve continuations before substitution. Otherwise the lexer
+        // would discard leading spaces from the inserted value as indentation.
+        if !raw && ch == '\\' {
+            if let Some(tail) = text.strip_prefix("\\\n").or_else(|| text.strip_prefix("\\\r\n")) {
+                text = tail.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+                continue;
+            }
+        }
         if raw {
             if let Some(tail) = text.strip_prefix("\r\n") {
                 out.try_push_str("\\n")?;
@@ -2364,6 +2372,12 @@ fn use_tree_imports(
     if same(tree, target) {
         return Ok(true);
     }
+    // `a::b::{self as C}` imports `a::b as C`. A self leaf replaces
+    // the group's final separator, leaving the alias to compare separately.
+    let path_len = match target {
+        [path @ .., keyword, _] if tok_str(target_src, *keyword) == "as" => path.len(),
+        _ => target.len(),
+    };
 
     // Each group remembers how many target tokens its parent matched. A
     // mismatched prefix disables its entire subtree, but not later siblings.
@@ -2389,7 +2403,7 @@ fn use_tree_imports(
                 }
                 let end = pos + len;
                 if same(branch.get(..len)?, target.get(pos..end)?)
-                    && (end == target.len() || is_double_colon(target, end))
+                    && (end == path_len || is_double_colon(target, end))
                 {
                     Some(end + 2)
                 } else {
@@ -2399,12 +2413,15 @@ fn use_tree_imports(
             with alloc = alloc { parents.try_push(matched) }.map_err(|r| r.why)?;
         } else {
             if let Some(pos) = prefix {
-                if pos == target.len() + 2
-                    && matches!(branch, [leaf] if tok_str(src, *leaf) == "self")
-                {
-                    return Ok(true);
-                }
-                if target.get(pos..).is_some_and(|tail| same(branch, tail)) {
+                if pos == path_len + 2 {
+                    if let Some((leaf, alias)) = branch.split_first() {
+                        if tok_str(src, *leaf) == "self"
+                            && target.get(path_len..).is_some_and(|tail| same(alias, tail))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                } else if target.get(pos..).is_some_and(|tail| same(branch, tail)) {
                     return Ok(true);
                 }
             }
@@ -2460,7 +2477,7 @@ fn find_use_insertion(src: &str) -> UseInsertion {
             TokenKind::LineComment { doc_style: Some(DocStyle::Inner) }
                 | TokenKind::BlockComment { doc_style: Some(DocStyle::Inner), .. }
         ) {
-            after_header = advance_past_line_end(bytes, end);
+            after_header = advance_past_line_end(src, end);
             continue;
         }
         if kind == TokenKind::Pound {
@@ -2500,7 +2517,7 @@ fn find_use_insertion(src: &str) -> UseInsertion {
                     }
                     iter = look_iter;
                     raw_tokens_offset = look_off;
-                    after_header = advance_past_line_end(bytes, attr_end);
+                    after_header = advance_past_line_end(src, attr_end);
                     continue;
                 }
             }
@@ -2605,7 +2622,7 @@ fn find_use_insertion(src: &str) -> UseInsertion {
                     break;
                 }
             }
-            after_last_use = Some(advance_past_line_end(bytes, semi_end));
+            after_last_use = Some(advance_past_line_end(src, semi_end));
             continue;
         }
 
@@ -2665,18 +2682,32 @@ fn tokenize_from(src: &str, byte_offset: usize) -> blaze_lex::Tokens<'_> {
     tokenize(tail, FrontmatterAllowed::No, Cpu::BASELINE)
 }
 
-fn advance_past_line_end(bytes: &[u8], from: usize) -> usize {
-    // A following item, attribute, or multiline comment may begin on this
-    // same line. Crossing its first newline would insert inside that token
-    // or item (and rescanning the line for every `use` would be quadratic).
+fn advance_past_line_end(src: &str, from: usize) -> usize {
+    // Keep trailing comments with their item. Consume whole comment tokens
+    // so neither a nested block nor the next item's docs can be split.
+    let bytes = src.as_bytes();
     let mut pos = from;
-    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r')) {
-        pos += 1;
+    let mut boundary = from;
+    loop {
+        while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r')) {
+            pos += 1;
+        }
+        if bytes.get(pos) == Some(&b'\n') {
+            return pos + 1;
+        }
+        if bytes.get(pos) != Some(&b'/') {
+            return boundary;
+        }
+        let Some(tok) = tokenize_from(src, pos).next() else { return boundary };
+        if !matches!(tok.kind, TokenKind::LineComment { doc_style: None }
+            | TokenKind::BlockComment { doc_style: None, terminated: true })
+        {
+            return boundary;
+        }
+        let Ok(len) = usize::try_from(tok.len) else { return boundary };
+        pos += len;
+        boundary = pos;
     }
-    if bytes.get(pos) == Some(&b'\n') {
-        return pos + 1;
-    }
-    from
 }
 
 fn insert_use_line<A: Allocator + Copy>(
@@ -2896,7 +2927,7 @@ fn find_matching_gt(
         }
         if tok.kind == TokenKind::Lt {
             depth += 1;
-        } else if tok.kind == TokenKind::Gt && !is_return_arrow(tokens, i) {
+        } else if closes_angle(tokens, i) {
             depth -= 1;
             if depth == 0 {
                 return Ok(Some(i));
@@ -3283,6 +3314,11 @@ mod tests {
                 Err(CodemodError::UnbalancedDelimiters { token_index: end })
             );
         }
+        let src = "x |> f(), Map<A, B>, y => z";
+        let tokens = tokenize_significant(src, a).expect("tokens");
+        let args = split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a)
+            .expect("split across pipes and arrows");
+        assert_eq!(args.len(), 3);
     }
 
     #[test]
@@ -3317,6 +3353,9 @@ mod tests {
             ("f(*x)", "f($...x)", "1/$...x", "1/ *x"),
             ("f(-x)", "f($...x)", "n<$...x", "n< -x"),
             ("a&f(&b)", "f($...x)", "$...x", "a& &b"),
+            ("a |> f; a | b", "|", "&", "a |> f; a & b"),
+            ("a |> f; a > b", ">", "<", "a |> f; a < b"),
+            ("a|f(>b)", "f($...x)", "$...x", "a| >b"),
             ("f(1).0", "f($lit)", "$lit", "1 .0"),
             ("f(1_).0", "f($lit)", "$lit", "1_ .0"),
             ("f(0xff).0", "f($lit)", "$lit", "0xff .0"),
@@ -3477,6 +3516,8 @@ fn f() {
         for (src, from, to, expected) in [
             ("let v:old::T = old::<T>();", "old", "::new", "let v: ::new::T = ::new::<T>();"),
             ("use::old::T; use x::old::T;", "::old", "new", "use new::T; use x::old::T;"),
+            ("#[::r#old::attr] x |> ::r#old /* keep */ ::f(); T::<U>::r#old();",
+             "::r#old", "::new", "#[::new::attr] x |> ::new /* keep */ ::f(); T::<U>::r#old();"),
             ("m!($x:ty, $ty, ty::T);", "ty", "new", "m!($x:ty, $ty, new::T);"),
             ("f(x.old, ::old, crate::old, self::old, super::old, old);", "old", "new",
              "f(x.old, ::old, crate::old, self::old, super::old, new);"),
@@ -3485,6 +3526,15 @@ fn f() {
             let plan = apply_rule_to_file_in("path.rs", src, &rule, None, a)
                 .expect("rename succeeds").expect("path found");
             assert_eq!(plan.rewritten.as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn cooked_continuation_preserves_leading_spaces_in_rest() {
+        let a = heap();
+        for template in ["\"dir/\\\n  $rest\"", "\"dir/\\\r\n\t$rest\""] {
+            let out = expand_string_rest_template(template, "  β\"\\", a).expect("expand");
+            assert_eq!(out.as_str(), "\"dir/  β\\\"\\\\\"");
         }
     }
 
@@ -3552,6 +3602,33 @@ fn paths() {
         assert!(prefix_out.contains("let tc = acme_paths::root_join(\"toolchain\");"));
         assert!(prefix_out.contains("let prof = acme_paths::root_join(\"profile.txt\");"));
         assert!(prefix_out.contains("let raw = acme_paths::root_join(\"store/index\");"));
+    }
+
+    #[test]
+    fn imports_stay_after_trailing_comments_and_before_outer_docs() {
+        let a = heap();
+        for header in [
+            "#!/bin/run\n#![cfg_attr(\n    test, no_std,\n)] // reason\n",
+            "use x::Z; /* outer\n /* inner */ end */ // reason\n",
+            "use x::Z; // reason\n",
+        ] {
+            let mut src = String::try_from_str_in(header, a).expect("header");
+            src.try_push_str("/// doc\nfn f() {}").expect("item");
+            let (out, inserted) = add_use_idempotent(src.as_str(), "a::B", a).expect("insert");
+            assert!(inserted);
+            assert_eq!(out.as_str().strip_prefix(header), Some("use a::B;\n/// doc\nfn f() {}"));
+            assert!(!add_use_idempotent(out.as_str(), "a::B", a).expect("repeat").1);
+        }
+    }
+
+    #[test]
+    fn grouped_self_aliases_are_distinct_imports() {
+        let a = heap();
+        let src = "use a::{b::{self as C, D}, z};";
+        assert!(!add_use_idempotent(src, "a::b as C", a).expect("alias").1);
+        for path in ["a::b", "a::b as Other", "a::z as C"] {
+            assert!(!has_top_level_use(src, path, a).expect("different alias"));
+        }
     }
 
     #[test]
