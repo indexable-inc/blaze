@@ -149,7 +149,7 @@ impl ResourceSolver {
                 ResourceOp::Alloc { res, mode, qty, scope, disjoint_group, byte_lo, byte_hi },
             )
             .map_err(|_| ResourceError::AllocFailed)?;
-        let _ = self.resources.push(TrackedResource {
+        self.resources.push(TrackedResource {
             id: res,
             mode,
             qty,
@@ -161,7 +161,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
+        }).map_err(|_| ResourceError::CapacityExceeded)?;
         Ok(())
     }
 
@@ -198,7 +198,9 @@ impl ResourceSolver {
         self.trace
             .try_push(ResourceOp::BorrowShared { src, loan, scope })
             .map_err(|_| ResourceError::AllocFailed)?;
-        let _ = self.loans.push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true });
+        self.loans
+            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true })
+            .map_err(|_| ResourceError::CapacityExceeded)?;
         r.active_shared = shared;
         Ok(())
     }
@@ -237,7 +239,9 @@ impl ResourceSolver {
         self.trace
             .try_push(ResourceOp::BorrowMut { src, loan, scope })
             .map_err(|_| ResourceError::AllocFailed)?;
-        let _ = self.loans.push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true });
+        self.loans
+            .push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true })
+            .map_err(|_| ResourceError::CapacityExceeded)?;
         r.active_mut = true;
         Ok(())
     }
@@ -316,7 +320,7 @@ impl ResourceSolver {
             .map_err(|_| ResourceError::AllocFailed)?;
         source.live = false;
         source.consumed = true;
-        let _ = self.resources.push(TrackedResource {
+        self.resources.push(TrackedResource {
             id: left,
             mode: w.mode,
             qty: w.qty,
@@ -328,8 +332,8 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
-        let _ = self.resources.push(TrackedResource {
+        }).map_err(|_| ResourceError::CapacityExceeded)?;
+        self.resources.push(TrackedResource {
             id: right,
             mode: w.mode,
             qty: w.qty,
@@ -341,7 +345,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
+        }).map_err(|_| ResourceError::CapacityExceeded)?;
 
         Ok(())
     }
@@ -401,7 +405,7 @@ impl ResourceSolver {
         first.consumed = true;
         second.live = false;
         second.consumed = true;
-        let _ = self.resources.push(TrackedResource {
+        self.resources.push(TrackedResource {
             id: whole,
             mode: l.mode,
             qty: l.qty,
@@ -413,7 +417,7 @@ impl ResourceSolver {
             consumed: false,
             active_shared: 0,
             active_mut: false,
-        });
+        }).map_err(|_| ResourceError::CapacityExceeded)?;
         Ok(())
     }
 
@@ -469,7 +473,7 @@ impl ResourceSolver {
             }
         }
         if !self.closed_scopes.as_slice().contains(&scope) {
-            let _ = self.closed_scopes.push(scope);
+            self.closed_scopes.push(scope).map_err(|_| ResourceError::CapacityExceeded)?;
         }
         Ok(())
     }

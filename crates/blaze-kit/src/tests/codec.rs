@@ -18,9 +18,9 @@ use crate::{
 /// A value of any scale and sign: small differences often, the extremes sometimes.
 fn value(tape: &Tape, last: i64) -> i64 {
     match tape.below(4, "kind") {
-        0 => tape.next_u64("any").cast_signed(),
+        0 => i64::from_ne_bytes(tape.next_u64("any").to_ne_bytes()),
         1 => [i64::MIN, i64::MAX, 0, -1][tape.index(4, "edge")],
-        _ => last.wrapping_add(tape.below(200, "step").cast_signed() - 100),
+        _ => last.wrapping_add(i64::from_ne_bytes(tape.below(200, "step").to_ne_bytes()) - 100),
     }
 }
 

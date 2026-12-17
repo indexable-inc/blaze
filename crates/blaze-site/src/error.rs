@@ -9,8 +9,15 @@ pub enum SiteError {
     Ui(UiError),
     Ecs(EcsError),
     Alloc(AllocFailure),
+    Format(core::fmt::Error),
     JsonParse,
     InvalidModel,
+}
+
+impl From<core::fmt::Error> for SiteError {
+    fn from(e: core::fmt::Error) -> Self {
+        Self::Format(e)
+    }
 }
 
 impl From<UiError> for SiteError {

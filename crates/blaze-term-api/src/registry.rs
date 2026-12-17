@@ -9,7 +9,7 @@ use crate::{
 };
 
 const PUA_SPAN: usize = (PUA_END - PUA_START + 1) as usize;
-const PUA_BITMAP_WORDS: usize = PUA_SPAN.div_ceil(64);
+const PUA_BITMAP_WORDS: usize = PUA_SPAN / 64 + if PUA_SPAN % 64 == 0 { 0 } else { 1 };
 
 /// Pure sans-IO registry of custom PUA symbols and entity metadata bindings.
 pub struct TermRegistry<'a> {
@@ -436,7 +436,7 @@ pub(crate) fn normalize_attrs(attrs: &mut Vec<(String, String)>) using alloc: Al
     order.extend_from_iter(input.iter_mut().enumerate());
     order.sort_unstable_by(|(i, a), (j, b)| a.0.cmp(&b.0).then_with(|| j.cmp(i)));
     for (_, pair) in order.iter_mut() {
-        if attrs.last().is_none_or(|last| last.0 != pair.0) {
+        if attrs.last().map_or(true, |last| last.0 != pair.0) {
             attrs.push(replace_linear(*pair, (String::new(), String::new())));
         }
     }

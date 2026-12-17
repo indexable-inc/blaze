@@ -264,7 +264,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
 
     fn try_filled(domain: u32, alloc: A, word: *mut Block<A>) -> Result<ChunkedBitSet<I, A>, AllocFailure> {
         let domain = blaze_int::idx(domain);
-        let n = domain.div_ceil(CHUNK_BITS);
+        let n = domain / CHUNK_BITS + usize::from(domain % CHUNK_BITS != 0);
         let mut chunks = Vec::try_with_capacity_in(n, alloc)?;
         chunks.resize(n, word);
         Ok(ChunkedBitSet { chunks, domain, _id: PhantomData })

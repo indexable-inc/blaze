@@ -503,20 +503,28 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
     // 1. Valid: `Zero` ghost erased, `One` observed in `Zero` proof (`0 * 1 = 0`) and consumed
     //    once across both arms of a branch, `Many` used multiple times.
     let mut ok = QttTermCert::new();
-    let _ = ok.bindings.push(QttBindingDecl { id: 0, qty: Qty::Zero, node: h });
-    let _ = ok.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h });
-    let _ = ok.bindings.push(QttBindingDecl { id: 2, qty: Qty::Many, node: h });
+    ok.bindings.push(QttBindingDecl { id: 0, qty: Qty::Zero, node: h })
+        .expect("bindings capacity");
+    ok.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h }).expect("bindings capacity");
+    ok.bindings.push(QttBindingDecl { id: 2, qty: Qty::Many, node: h })
+        .expect("bindings capacity");
     // Inspect `One` inside `Zero` proof context (0 * 1 = 0, does not consume!)
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::Zero, sink_is_runtime: false });
-    let _ = ok.ops.push(QttCheckOp::EraseGhost { binding: 0 });
-    let _ = ok.ops.push(QttCheckOp::BranchBegin);
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::BranchAlt);
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = ok.ops.push(QttCheckOp::BranchEnd);
+    ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::Zero, sink_is_runtime: false })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::EraseGhost { binding: 0 }).expect("ops capacity");
+    ok.ops.push(QttCheckOp::BranchBegin).expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::BranchAlt).expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::Use { binding: 2, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    ok.ops.push(QttCheckOp::BranchEnd).expect("ops capacity");
 
     let verified = ProofKernel::verify_qtt(&ok).expect("valid QTT");
     assert_eq!(verified.erased_ghosts, 1);
@@ -525,27 +533,32 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
 
     // 2. Double-use of `Qty::One` rejected.
     let mut dup = QttTermCert::new();
-    let _ = dup.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h });
-    let _ = dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
-    let _ = dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true });
+    dup.bindings.push(QttBindingDecl { id: 1, qty: Qty::One, node: h })
+        .expect("bindings capacity");
+    dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
+    dup.ops.push(QttCheckOp::Use { binding: 1, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
     assert_eq!(ProofKernel::verify_qtt(&dup), Err(KernelError::LinearDuplicated { binding: 1 }));
 
     // 3. Dropped `Qty::One` rejected.
     let mut dropped = QttTermCert::new();
-    let _ = dropped.bindings.push(QttBindingDecl { id: 7, qty: Qty::One, node: h });
+    dropped.bindings.push(QttBindingDecl { id: 7, qty: Qty::One, node: h })
+        .expect("bindings capacity");
     assert_eq!(ProofKernel::verify_qtt(&dropped), Err(KernelError::LinearDropped { binding: 7 }));
 
     // 4. Asymmetric branch consumption of `Qty::One` rejected.
     let mut mismatch = QttTermCert::new();
-    let _ = mismatch.bindings.push(QttBindingDecl { id: 3, qty: Qty::One, node: h });
-    let _ = mismatch.ops.push(QttCheckOp::BranchBegin);
-    let _ = mismatch.ops.push(QttCheckOp::Use {
+    mismatch.bindings.push(QttBindingDecl { id: 3, qty: Qty::One, node: h })
+        .expect("bindings capacity");
+    mismatch.ops.push(QttCheckOp::BranchBegin).expect("ops capacity");
+    mismatch.ops.push(QttCheckOp::Use {
         binding: 3,
         ctx_qty: Qty::One,
         sink_is_runtime: true,
-    });
-    let _ = mismatch.ops.push(QttCheckOp::BranchAlt);
-    let _ = mismatch.ops.push(QttCheckOp::BranchEnd);
+    }).expect("ops capacity");
+    mismatch.ops.push(QttCheckOp::BranchAlt).expect("ops capacity");
+    mismatch.ops.push(QttCheckOp::BranchEnd).expect("ops capacity");
     assert_eq!(
         ProofKernel::verify_qtt(&mismatch),
         Err(KernelError::LinearBranchMismatch { binding: 3 })
@@ -553,8 +566,10 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
 
     // 5. `Qty::Zero` ghost leaking into runtime sink rejected.
     let mut leak = QttTermCert::new();
-    let _ = leak.bindings.push(QttBindingDecl { id: 9, qty: Qty::Zero, node: h });
-    let _ = leak.ops.push(QttCheckOp::Use { binding: 9, ctx_qty: Qty::One, sink_is_runtime: true });
+    leak.bindings.push(QttBindingDecl { id: 9, qty: Qty::Zero, node: h })
+        .expect("bindings capacity");
+    leak.ops.push(QttCheckOp::Use { binding: 9, ctx_qty: Qty::One, sink_is_runtime: true })
+        .expect("ops capacity");
     assert_eq!(
         ProofKernel::verify_qtt(&leak),
         Err(KernelError::GhostLeakToRuntime { binding: 9 })
@@ -571,11 +586,12 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
 
     // 6. Ghost erased in only one branch arm MUST still leave 1 ghost remaining.
     let mut half_ghost = QttTermCert::new();
-    let _ = half_ghost.bindings.push(QttBindingDecl { id: 12, qty: Qty::Zero, node: h });
-    let _ = half_ghost.ops.push(QttCheckOp::BranchBegin);
-    let _ = half_ghost.ops.push(QttCheckOp::EraseGhost { binding: 12 });
-    let _ = half_ghost.ops.push(QttCheckOp::BranchAlt);
-    let _ = half_ghost.ops.push(QttCheckOp::BranchEnd);
+    half_ghost.bindings.push(QttBindingDecl { id: 12, qty: Qty::Zero, node: h })
+        .expect("bindings capacity");
+    half_ghost.ops.push(QttCheckOp::BranchBegin).expect("ops capacity");
+    half_ghost.ops.push(QttCheckOp::EraseGhost { binding: 12 }).expect("ops capacity");
+    half_ghost.ops.push(QttCheckOp::BranchAlt).expect("ops capacity");
+    half_ghost.ops.push(QttCheckOp::BranchEnd).expect("ops capacity");
     let half_res = ProofKernel::verify_qtt(&half_ghost).expect("checks cleanly");
     assert_eq!(half_res.erased_ghosts, 0);
     assert_eq!(half_res.ghost_nodes_remaining, 1);
@@ -1380,20 +1396,20 @@ fn cross_game_composition_and_adversarial_falsification() {
 
         // 6c: Boundary contract with colliding exclusive DisjointClass rejected.
         let mut bad_boundary = BoundaryContract::new();
-        let _ = bad_boundary.slots.push(ResourceSlot {
+        bad_boundary.slots.push(ResourceSlot {
             res: ResourceId(1),
             mode: AccessMode::ExclusiveWrite,
             qty: Qty::Many,
             scope: outer,
             disjoint_group: DisjointClass(7),
-        });
-        let _ = bad_boundary.slots.push(ResourceSlot {
+        }).expect("slots capacity");
+        bad_boundary.slots.push(ResourceSlot {
             res: ResourceId(2),
             mode: AccessMode::ExclusiveWrite,
             qty: Qty::Many,
             scope: outer,
             disjoint_group: DisjointClass(7),
-        });
+        }).expect("slots capacity");
         let mut forged_alias = MemSafetyProof {
             fn_hash: DefHash::ZERO,
             game: SafetyGameKind::StaticCap,

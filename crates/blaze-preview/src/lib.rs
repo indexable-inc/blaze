@@ -519,8 +519,58 @@ fn preview_toml(
     text: &str,
     limits: PreviewLimits,
 ) -> Option<PreviewBody> using alloc: Alloc<'_> {
-    let val = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::SHIPPED, alloc, |doc| doc.to_value_in(alloc)).ok()?;
-    preview_data_value(label, &val, limits)
+    // Borrow the parsed fields only for the duration of the document brand.
+    // Only displayed cells need owned strings.
+    let parsed = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+        preview_map(
+            label,
+            doc.root(),
+            limits,
+            |item| item.is_table().then(|| {
+                (item.len(), item.children().map(|child| (child.key(), child)))
+            }),
+            |item, width| format_toml_item(item, width),
+        )
+    });
+    // An invalid manifest is still previewable as highlighted source.
+    let Ok(body) = parsed else { return None };
+    body
+}
+
+fn format_toml_item(item: blaze_toml::Item<'_, '_, '_>, max_chars: usize) -> String using alloc: Alloc<'_> {
+    use blaze_toml::Kind;
+
+    let mut value = match item.kind() {
+        Kind::String => return display_cell(item.as_str().expect("string item"), max_chars),
+        Kind::Integer => formatted(|out| write!(out, "{}", item.as_integer().expect("integer item"))),
+        Kind::Float => formatted(|out| write!(out, "{}", item.as_float().expect("float item"))),
+        Kind::Bool => String::from_str(if item.as_bool().expect("boolean item") { "true" } else { "false" }),
+        Kind::Datetime => formatted(|out| write!(out, "{}", item.as_datetime().expect("datetime item"))),
+        Kind::Array => formatted(|out| write!(out, "[{} items]", item.len())),
+        Kind::Table => {
+            // TOML datetimes have the same textual representation as lowered data values.
+            let field = |key: &str, prefix: &str| {
+                let child = item.get(key)?;
+                if let Some(text) = child.as_str() {
+                    return Some(if prefix.is_empty() {
+                        display_cell(text, max_chars)
+                    } else {
+                        display_path(text, max_chars)
+                    });
+                }
+                child.as_datetime().map(|dt| formatted(|out| write!(out, "{prefix}{dt}")))
+            };
+            if let Some(text) = field("path", PATH_PREFIX).or_else(|| field("version", "")) {
+                text
+            } else if item.get("workspace").and_then(|child| child.as_bool()) == Some(true) {
+                String::from_str("workspace")
+            } else {
+                formatted(|out| write!(out, "{{{} keys}}", item.len()))
+            }
+        }
+    };
+    clip_cell(&mut value, max_chars);
+    value
 }
 
 fn preview_json(
@@ -528,7 +578,9 @@ fn preview_json(
     text: &str,
     limits: PreviewLimits,
 ) -> Option<PreviewBody> using alloc: Alloc<'_> {
-    let val = blaze_json::read_in(text.as_bytes(), blaze_json::Limits::SHIPPED, alloc).ok()?;
+    let Ok(val) = blaze_json::read_in(text.as_bytes(), blaze_json::Limits::SHIPPED, alloc) else {
+        return None;
+    };
     preview_data_value(label, &val, limits)
 }
 
@@ -628,72 +680,80 @@ fn preview_data_value(
                 total_rows: items.len(),
             }))
         }
-        DataValue::Map(map) => {
-            let mut pairs: Vec<(String, String)> = Vec::new();
-            let mut table: Option<PreviewTable> = None;
-
-            // Special-case `Cargo.toml` (`[package]` + `[dependencies]`) & `flake.lock` (`nodes`)!
-            for (k, v) in map.iter() {
-                match (k, v) {
-                    ("package" | "project", DataValue::Map(pkg)) => {
-                        for (pk, pv) in pkg.iter().take(8) {
-                            pairs.push((
-                                String::from_str(pk),
-                                format_compact_value(pv, limits.max_cell_chars),
-                            ));
-                        }
-                    }
-                    ("dependencies" | "dev-dependencies" | "nodes", DataValue::Map(deps))
-                        if table.is_none() && limits.max_cols >= 2 =>
-                    {
-                        let mut headers = Vec::with_capacity(2);
-                        headers.push(String::from_str(if k == "nodes" { "input" } else { "dependency" }));
-                        headers.push(String::from_str("spec"));
-                        let mut rows = Vec::new();
-                        for (dk, dv) in deps.iter().take(limits.max_rows) {
-                            let mut row = Vec::with_capacity(2);
-                            row.push(display_cell(dk, limits.max_cell_chars));
-                            row.push(format_compact_value(dv, limits.max_cell_chars));
-                            rows.push(row);
-                        }
-                        let sub = formatted(|out| write!(out, "{} entries", deps.len()));
-                        let next = PreviewTable {
-                            title: String::from_str(k),
-                            subtitle: sub,
-                            headers,
-                            rows,
-                            total_rows: deps.len(),
-                        };
-                        replace_linear(&mut table, Some(next)).drop_with(alloc);
-                    }
-                    (_, DataValue::Null | DataValue::Bool(_) | DataValue::Int(_)
-                        | DataValue::Float(_) | DataValue::Text(_) | DataValue::Bytes(_)
-                        | DataValue::List(_) | DataValue::Map(_)) => {
-                        if pairs.len() < 16 {
-                            pairs.push((
-                                String::from_str(k),
-                                format_compact_value(v, limits.max_cell_chars),
-                            ));
-                        }
-                    }
-                }
-            }
-            if pairs.is_empty() && table.is_none() {
-                pairs.drop_with_alloc_elems(alloc);
-                table.drop_with(alloc);
-                return None;
-            }
-            let sub = formatted(|out| write!(out, "{} fields", map.len()));
-            Some(PreviewBody::KeyValues(PreviewKv {
-                title: String::from_str(label),
-                subtitle: sub,
-                pairs,
-                table,
-            }))
-        }
+        DataValue::Map(_) => preview_map(
+            label,
+            val,
+            limits,
+            |value| {
+                let DataValue::Map(map) = value else { return None };
+                Some((map.len(), map.iter()))
+            },
+            |value, width| format_compact_value(value, width),
+        ),
         DataValue::Null | DataValue::Bool(_) | DataValue::Int(_)
         | DataValue::Float(_) | DataValue::Text(_) | DataValue::Bytes(_) => None,
     }
+}
+
+// Both parsers expose borrowed entries in source order. Keep the layout and
+// display limits independent of the representation of a field.
+fn preview_map<'k, V: Copy, I: Iterator<Item = (&'k str, V)>>(
+    label: &str,
+    root: V,
+    limits: PreviewLimits,
+    fields: impl Fn(V) -> Option<(usize, I)>,
+    compact: impl Fn(V, usize) -> String,
+) -> Option<PreviewBody> using alloc: Alloc<'_> {
+    let (count, entries) = fields(root)?;
+    let mut pairs = Vec::new();
+    let mut table: Option<PreviewTable> = None;
+    for (key, value) in entries {
+        match (key, fields(value)) {
+            ("package" | "project", Some((_, package))) => {
+                for (name, field) in package.take(8) {
+                    pairs.push((String::from_str(name), compact(field, limits.max_cell_chars)));
+                }
+            }
+            ("dependencies" | "dev-dependencies" | "nodes", Some((total_rows, deps)))
+                if table.is_none() && limits.max_cols >= 2 =>
+            {
+                let mut headers = Vec::with_capacity(2);
+                headers.push(String::from_str(if key == "nodes" { "input" } else { "dependency" }));
+                headers.push(String::from_str("spec"));
+                let mut rows = Vec::new();
+                for (name, spec) in deps.take(limits.max_rows) {
+                    let mut row = Vec::with_capacity(2);
+                    row.push(display_cell(name, limits.max_cell_chars));
+                    row.push(compact(spec, limits.max_cell_chars));
+                    rows.push(row);
+                }
+                let next = PreviewTable {
+                    title: String::from_str(key),
+                    subtitle: formatted(|out| write!(out, "{total_rows} entries")),
+                    headers,
+                    rows,
+                    total_rows,
+                };
+                replace_linear(&mut table, Some(next)).drop_with(alloc);
+            }
+            (_, Some(_) | None) => {
+                if pairs.len() < 16 {
+                    pairs.push((String::from_str(key), compact(value, limits.max_cell_chars)));
+                }
+            }
+        }
+    }
+    if pairs.is_empty() && table.is_none() {
+        pairs.drop_with_alloc_elems(alloc);
+        table.drop_with(alloc);
+        return None;
+    }
+    Some(PreviewBody::KeyValues(PreviewKv {
+        title: String::from_str(label),
+        subtitle: formatted(|out| write!(out, "{count} fields")),
+        pairs,
+        table,
+    }))
 }
 
 fn format_compact_value(val: &DataValue<Alloc<'_>>, max_chars: usize) -> String using alloc: Alloc<'_> {
@@ -707,7 +767,7 @@ fn format_compact_value(val: &DataValue<Alloc<'_>>, max_chars: usize) -> String 
         DataValue::List(xs) => formatted(|out| write!(out, "[{} items]", xs.len())),
         DataValue::Map(m) => {
             if let Some(DataValue::Text(p)) = m.get("path") {
-                formatted(|out| write!(out, "path: {}", p.as_str()))
+                display_path(p.as_str(), max_chars)
             } else if let Some(DataValue::Text(v)) = m.get("version") {
                 return display_cell(v.as_str(), max_chars);
             } else if let Some(DataValue::Bool(true)) = m.get("workspace") {
@@ -719,6 +779,18 @@ fn format_compact_value(val: &DataValue<Alloc<'_>>, max_chars: usize) -> String 
     };
     clip_cell(&mut s, max_chars);
     s
+}
+
+const PATH_PREFIX: &str = "path: ";
+
+// Keep one extra character for clip_cell to distinguish exact fits from overflow,
+// including when the width cuts through the prefix.
+fn display_path(path: &str, max_chars: usize) -> String using alloc: Alloc<'_> {
+    let mut out = String::new();
+    for ch in PATH_PREFIX.chars().chain(path.chars()).take(max_chars.saturating_add(1)) {
+        out.push(ch);
+    }
+    out
 }
 
 fn display_cell(text: &str, max_chars: usize) -> String using alloc: Alloc<'_> {

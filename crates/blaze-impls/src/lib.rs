@@ -52,7 +52,7 @@ fn checked_closure<'a>(
         });
     }
     let row = graph.closure_row(from);
-    if row.get(index / 64).is_none_or(|word| *word & (1 << (index % 64)) == 0) {
+    if !row.get(index / 64).is_some_and(|word| *word & (1 << (index % 64)) != 0) {
         return Err(blaze_format::FormatError::Invalid {
             at: 0,
             what: "crate closure omits its own crate",

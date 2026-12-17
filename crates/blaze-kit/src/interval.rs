@@ -209,7 +209,7 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
         if other.runs.len() == 1 {
             return self.try_insert_raw(first.start, first.end);
         }
-        if self.runs.last().is_none_or(|tail| tail.end < first.start) {
+        if self.runs.last().map_or(true, |tail| tail.end < first.start) {
             self.runs.try_extend_from_slice(other.runs.as_slice())?;
             return Ok(true);
         }

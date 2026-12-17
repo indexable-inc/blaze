@@ -147,7 +147,8 @@ fn pua_auto_assign_explicit_conflict_out_of_range_and_update() {
         assert_eq!(reused.codepoint, PUA_START);
 
         // Invalid symbol slug names rejected.
-        for bad in ["", "has space", "bad/slash", &"a".repeat(97)] {
+        let too_long = [b'a'; crate::MAX_SYMBOL_NAME_BYTES + 1];
+        for bad in ["", "has space", "bad/slash", core::str::from_utf8(&too_long).unwrap()] {
             let err = reg
                 .register_symbol(
                     bad,

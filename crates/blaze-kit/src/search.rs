@@ -147,13 +147,13 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
         if !matches!(keys.len().narrow::<u32>(), Ok(len) if len < MOST) {
             return Err(SearchError::Alloc(overflow("blaze_kit::StaticSearch", keys.len(), 0)));
         }
-        let blocks = keys.len().div_ceil(B);
+        let blocks = keys.chunks(B).len();
         // Layer sizes bottom up, above the leaves: each a 17th of the one below, to one node.
         let mut sizes = [0usize; LAYERS];
         let mut depth = 0;
         let mut below = blocks;
         while below > 1 {
-            below = below.div_ceil(FAN);
+            below = (below - 1) / FAN + 1;
             sizes[depth] = below;
             depth += 1;
         }

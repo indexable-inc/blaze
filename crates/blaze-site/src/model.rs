@@ -676,7 +676,7 @@ fn read_u32<A: Allocator>(r: &mut Reader<'_, A>) -> Result<u32, SiteError> {
     let Some(Event::Int(n)) = next_ev(r)? else {
         return Err(SiteError::JsonParse);
     };
-    n.as_u64().and_then(|u| u32::try_from(u).ok()).ok_or(SiteError::JsonParse)
+    u32::try_from(n.as_i128()).map_err(|_| SiteError::JsonParse)
 }
 
 fn read_bool<A: Allocator>(r: &mut Reader<'_, A>) -> Result<bool, SiteError> {
@@ -744,7 +744,8 @@ fn parse_word_list<A: Allocator + Copy>(
                                         match gev {
                                             Event::EndList => break,
                                             Event::Int(n) => {
-                                                let gi = n.as_i64().and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
+                                                let gi = i32::try_from(n.as_i128())
+                                                    .map_err(|_| SiteError::JsonParse)?;
                                                 w.glyphs.try_push(gi).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
                                             Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
@@ -786,7 +787,8 @@ fn parse_word_list<A: Allocator + Copy>(
                                         match sev {
                                             Event::EndList => break,
                                             Event::Int(n) => {
-                                                let si = n.as_u64().and_then(|u| u32::try_from(u).ok()).unwrap_or(0);
+                                                let si = u32::try_from(n.as_i128())
+                                                    .map_err(|_| SiteError::JsonParse)?;
                                                 w.scramble.try_push(si).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
                                             Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
@@ -1304,9 +1306,8 @@ fn parse_scramble<A: Allocator + Copy>(
                         match gev {
                             Event::EndList => break,
                             Event::Int(n) => {
-                                if let Some(u) = n.as_u64().and_then(|u| u32::try_from(u).ok()) {
-                                    dst.try_push(u).map_err(|e| SiteError::Alloc(e.why))?;
-                                }
+                                let u = u32::try_from(n.as_i128()).map_err(|_| SiteError::JsonParse)?;
+                                dst.try_push(u).map_err(|e| SiteError::Alloc(e.why))?;
                             }
                             Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
                             | Event::Null | Event::Bool(_) | Event::Float(_) | Event::Text(_) => {

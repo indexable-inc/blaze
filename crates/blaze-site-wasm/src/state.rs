@@ -239,9 +239,10 @@ impl<'a> SiteClient<'a> {
     }
 
     /// Process a UI event from the DOM shim and emit a JSON array of DOM patches into `out`.
-    pub fn dispatch(&mut self, kind: EventKind, arg: &str, out: &mut OwnString<Alloc<'a>>) -> Result<(), AllocFailure> {
-        let Ok(Some(&cur_ui)) = self.world.get::<UiState>(self.ui_ent) else {
-            return out.try_push_str("[]");
+    pub fn dispatch(&mut self, kind: EventKind, arg: &str, out: &mut OwnString<Alloc<'a>>) -> Result<(), EcsError> {
+        let Some(&cur_ui) = self.world.get::<UiState>(self.ui_ent)? else {
+            out.try_push_str("[]")?;
+            return Ok(());
         };
         let mut next_ui = cur_ui;
         out.try_push('[')?;
@@ -268,7 +269,7 @@ impl<'a> SiteClient<'a> {
             }
             EventKind::PickProject => {
                 for (i, &ent) in self.rows.iter().enumerate() {
-                    if let Ok(Some(row)) = self.world.get::<ProjectRow>(ent) {
+                    if let Some(row) = self.world.get::<ProjectRow>(ent)? {
                         if row.label == arg {
                             next_ui.selected_idx = i;
                             next_ui.running = true;
@@ -283,9 +284,10 @@ impl<'a> SiteClient<'a> {
                 next_ui.running = !cur_ui.running;
                 next_ui.need_start_stamp = next_ui.running;
                 let Some(&ent) = self.rows.get(next_ui.selected_idx) else {
-                    return out.try_push(']');
+                    out.try_push(']')?;
+                    return Ok(());
                 };
-                if let Ok(Some(r)) = self.world.get::<ProjectRow>(ent) {
+                if let Some(r) = self.world.get::<ProjectRow>(ent)? {
                     push_patch(
                         out,
                         "pick",
@@ -344,14 +346,14 @@ impl<'a> SiteClient<'a> {
         out.try_push(']')?;
         let alloc = self.alloc;
         with alloc = alloc {
-            let _ = self.world.set(self.ui_ent, next_ui);
+            self.world.set(self.ui_ent, next_ui)?;
         }
         Ok(())
     }
 
     /// Advance scoreboard animation at `now_ms`. Returns `Ok(true)` while animation should continue.
-    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> Result<bool, AllocFailure> {
-        let Ok(Some(&cur_ui)) = self.world.get::<UiState>(self.ui_ent) else {
+    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> Result<bool, EcsError> {
+        let Some(&cur_ui) = self.world.get::<UiState>(self.ui_ent)? else {
             out.try_push_str("[]")?;
             return Ok(false);
         };
@@ -369,7 +371,7 @@ impl<'a> SiteClient<'a> {
             out.try_push_str("[]")?;
             return Ok(false);
         };
-        let Ok(Some(&row)) = self.world.get::<ProjectRow>(ent) else {
+        let Some(&row) = self.world.get::<ProjectRow>(ent)? else {
             out.try_push_str("[]")?;
             return Ok(false);
         };
@@ -385,7 +387,7 @@ impl<'a> SiteClient<'a> {
         // uses under 128 fixed bytes, two percentages (at most 12 bytes each),
         // two u32 times (at most 11 each) and a boolean (at most 5).
         out.try_reserve(192 + row.label.len())?;
-        let Ok(Some(current)) = self.world.get_mut::<UiState>(self.ui_ent) else {
+        let Some(current) = self.world.get_mut::<UiState>(self.ui_ent)? else {
             out.try_push_str("[]")?;
             return Ok(false);
         };

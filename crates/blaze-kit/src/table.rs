@@ -361,7 +361,8 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
 
     /// An empty set with room for ids below `ids` without growing.
     pub fn try_with_capacity_in(ids: usize, alloc: A) -> Result<TableSet<I, A>, AllocFailure> {
-        Ok(TableSet { words: Vec::try_with_capacity_in(ids.div_ceil(64), alloc)?, _id: PhantomData })
+        let words = ids / 64 + usize::from(ids % 64 != 0);
+        Ok(TableSet { words: Vec::try_with_capacity_in(words, alloc)?, _id: PhantomData })
     }
 
     #[inline]
