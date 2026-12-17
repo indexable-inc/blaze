@@ -260,7 +260,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         }
         Template::MagicSliceBytes => {
             out.str("magic byte-slice length in `").str(range)
-                .str("`: derive it from `core::mem::size_of::<T>()`, a named `const`, or use `split_first_chunk` / a typed reader");
+                .str("`: derive it from `core::mem::size_of::<T>()`, a named `const`, or use a typed reader");
         }
         Template::MagicSliceRange => {
             out.str("magic slice range `").str(range)
@@ -432,7 +432,8 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
         | Template::NestedLinearScan
         | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
-        | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort => match crate::rules::by_template(finding.template) {
+        | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
+        | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen => match crate::rules::by_template(finding.template) {
             Some(module) => crate::rules::show(module, range, args, out),
             None => {
                 out.str("`").str(range).str("`");

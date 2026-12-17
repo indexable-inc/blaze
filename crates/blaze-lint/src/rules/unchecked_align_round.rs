@@ -16,8 +16,7 @@ pub(crate) const RULE: Module = Module {
     kinds: &[Kind {
         name: "unchecked-align-round",
         message: "alignment rounding can overflow before masking. Use \
-                  x.checked_add(align - 1).map(|v| v & !(align - 1)) or \
-                  x.checked_next_multiple_of(align)",
+                  x.checked_add(align - 1).map(|v| v & !(align - 1)) for a nonzero power-of-two alignment",
     }],
 };
 

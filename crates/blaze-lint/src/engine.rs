@@ -64,15 +64,7 @@ const SEQUENCE_RULES: [Rule; 11] = [
 ];
 
 /// Precomputed bitmask of [`SEQUENCE_RULES`] for O(1) check in [`Pass::walk`].
-const SEQUENCE_RULES_MASK: u128 = {
-    let mut mask = 0u128;
-    let mut i = 0;
-    while i < SEQUENCE_RULES.len() {
-        mask |= 1u128 << (SEQUENCE_RULES[i] as u16);
-        i += 1;
-    }
-    mask
-};
+const SEQUENCE_RULES_MASK: crate::RuleMask = RuleSet::only(&SEQUENCE_RULES).enabled_bits();
 
 /// Sentinel in `Scratch::match_pos` for non-delimiter or unmatched delimiter tokens.
 pub(crate) const NO_MATCH_POS: u32 = u32::MAX;
@@ -420,7 +412,7 @@ struct ScratchBuffers {
     line_comments: Vec<Span>,
     toks: Vec<Tok>,
     match_pos: Vec<u32>,
-    local_allows: Vec<u128>,
+    local_allows: Vec<crate::RuleMask>,
     delim_stack: Vec<u32>,
     lex_blocks: Vec<bool>,
     cands: Vec<Cand>,
@@ -748,7 +740,7 @@ pub(crate) struct Pass<'u, 's, 'a> {
     pub(crate) scope: Scope,
     pub(crate) toks: &'s mut Vec<Tok>,
     pub(crate) match_pos: &'s mut Vec<u32>,
-    pub(crate) local_allows: &'s mut Vec<u128>,
+    pub(crate) local_allows: &'s mut Vec<crate::RuleMask>,
     delim_stack: &'s mut Vec<u32>,
     /// Loop membership immediately outside each open brace. Restore it on close,
     /// including across nested item boundaries, without a saturating depth counter.
@@ -1707,14 +1699,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::Hole => {
                     let mut inherited = if read_symbols { module_stream.symbols.bits(i) } else { 0 };
                     if let Some(mask) = self.local_allows.get(i) {
-                        if *mask & Rule::UncheckedSymbolUnderscoreStrip.bit() != 0 {
-                            inherited |= crate::allowed::ALLOW_SYMBOL_STRIP;
-                        }
-                        if *mask & Rule::TransmuteLifetimeExtend.bit() != 0 {
-                            inherited |= crate::allowed::ALLOW_TRANSMUTE;
-                        }
-                        if *mask & Rule::UncheckedNanPartialCmpSort.bit() != 0 {
-                            inherited |= crate::allowed::ALLOW_PARTIAL_SORT;
+                        for (rule, flag) in [
+                            (Rule::UncheckedSymbolUnderscoreStrip, crate::allowed::ALLOW_SYMBOL_STRIP),
+                            (Rule::TransmuteLifetimeExtend, crate::allowed::ALLOW_TRANSMUTE),
+                            (Rule::UncheckedNanPartialCmpSort, crate::allowed::ALLOW_PARTIAL_SORT),
+                            (Rule::UnboundedWithCapacity, crate::allowed::ALLOW_CAPACITY),
+                            (Rule::Stage0UnsupportedStd, crate::allowed::ALLOW_STAGE0),
+                            (Rule::UnorderedMapIterInCodegen, crate::allowed::ALLOW_UNORDERED),
+                        ] {
+                            if mask.contains(rule) {
+                                inherited |= flag;
+                            }
                         }
                     }
                     self.hole(t, inherited);

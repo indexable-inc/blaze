@@ -136,7 +136,11 @@ impl Tok {
 // Keep source offsets valid in the original file even if the span limit
 // falls inside a code point. Each token consumes at least one byte.
 fn source_prefix(text: &str, limit: u32) -> &str {
-    &text[..text.floor_char_boundary(limit.widen_to::<usize>())]
+    let mut end = limit.widen_to::<usize>().min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn lex(text: &str) -> Vec<Tok> using alloc: Alloc<'_> {

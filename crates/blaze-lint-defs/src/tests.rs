@@ -69,8 +69,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 350);
-    assert_eq!(index::LINT_COUNT, 1463);
+    assert_eq!(blaze_lints().len(), 353);
+    assert_eq!(index::LINT_COUNT, 1466);
     assert_eq!(core::mem::size_of::<LintSet>(), 23 * 8);
     assert_eq!(blaze_phf::slots(index::LINT_COUNT), 4096);
     assert_eq!(groups().len(), 32);
@@ -87,7 +87,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ["blaze::const_impure", "blaze::dead", "blaze::test_only", "blaze::cfg_only", "blaze::vecreport"]
     );
     let general = group("blaze::general").expect("blaze's general group");
-    assert_eq!(general.lints.len(), 126);
+    assert_eq!(general.lints.len(), 129);
     let internal = group("blaze::internal").expect("blaze's internal group");
     let pedantic = group("blaze::pedantic_perf").expect("blaze's pedantic_perf group");
     let edition = group("blaze::edition").expect("blaze's edition group");
@@ -180,6 +180,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::unchecked_symbol_underscore_strip",
         "blaze::transmute_lifetime_extend",
         "blaze::unchecked_nan_partial_cmp_sort",
+        "blaze::unbounded_with_capacity",
+        "blaze::stage0_unsupported_std",
+        "blaze::unordered_map_iter_in_codegen",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",
@@ -1206,6 +1209,9 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         "unchecked_symbol_underscore_strip",
         "transmute_lifetime_extend",
         "unchecked_nan_partial_cmp_sort",
+        "unbounded_with_capacity",
+        "stage0_unsupported_std",
+        "unordered_map_iter_in_codegen",
     ] {
         let full = format!("blaze::{short}");
         let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
@@ -1218,7 +1224,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
 
 #[test]
 fn correctness_lint_ids_round_trip_through_the_store() {
-    const IDS: [LintId; 10] = [
+    const IDS: [LintId; 13] = [
         LintId::named("blaze::fail_open_budget_break"),
         LintId::named("blaze::bool_state_across_try"),
         LintId::named("blaze::lossy_io_in_digest"),
@@ -1229,6 +1235,9 @@ fn correctness_lint_ids_round_trip_through_the_store() {
         LintId::named("blaze::unchecked_symbol_underscore_strip"),
         LintId::named("blaze::transmute_lifetime_extend"),
         LintId::named("blaze::unchecked_nan_partial_cmp_sort"),
+        LintId::named("blaze::unbounded_with_capacity"),
+        LintId::named("blaze::stage0_unsupported_std"),
+        LintId::named("blaze::unordered_map_iter_in_codegen"),
     ];
     let store = Store::default();
     for id in IDS {

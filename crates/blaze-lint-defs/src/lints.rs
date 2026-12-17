@@ -770,4 +770,10 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::unchecked_nan_partial_cmp_sort", Deny, "detects unwrapping partial comparisons in sort comparators that may encounter NaN")
         .externally_loaded(),
+    l("blaze::unbounded_with_capacity", Deny, "detects reserving collection capacity from a decoded count without a bound")
+        .externally_loaded(),
+    l("blaze::stage0_unsupported_std", Deny, "detects calls to standard library APIs unavailable during Stage-0 bootstrap")
+        .externally_loaded(),
+    l("blaze::unordered_map_iter_in_codegen", Deny, "detects code generation that depends on unordered map iteration order")
+        .externally_loaded(),
 ];
