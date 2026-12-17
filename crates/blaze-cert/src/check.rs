@@ -431,7 +431,7 @@ impl<'a> Checker<'a> {
         }
         match p {
             Some(p) if !extra => Ok(p),
-            _ => Err(CheckError::GoalWords { step }),
+            Some(_) | None => Err(CheckError::GoalWords { step }),
         }
     }
 
@@ -457,10 +457,9 @@ impl<'a> Checker<'a> {
         if len32(self.expected.0.len()) != Ok(have) {
             return Err(CheckError::NestedCount { step, want: self.expected.0.len(), have });
         }
-        for (clause, child) in (0u32..).zip(view.nested(step)) {
+        for (clause, (child, &want)) in (0u32..).zip(view.nested(step).zip(self.expected.0.iter())) {
             // `child < step` (View::read): decoded already.
-            let got = self.goals.0[idx(child.0)];
-            let want = self.expected.0[idx(clause)];
+            let &got = self.goals.0.get(idx(child.0)).ok_or(CheckError::NestedMismatch { step, clause })?;
             if !(with alloc = self.alloc {
                 same_pred(tys, want, got, &mut self.work.pairs.0, cost)
             }).map_err(solve(step))? {
@@ -491,15 +490,20 @@ impl<'a> Checker<'a> {
         for row in 0..view.rows() {
             let step = StepId(row);
             let Step::Coinductive { target } = view.step(step) else { continue };
-            let (g, t) = (self.goals.0[idx(row)], self.goals.0[idx(target.0)]);
+            let bad = CheckError::BackEdgeGoal { step, target };
+            let &g = self.goals.0.get(idx(row)).ok_or(bad)?;
+            let &t = self.goals.0.get(idx(target.0)).ok_or(bad)?;
             if !(with alloc = self.alloc {
                 same_pred(tys, g, t, &mut self.work.pairs.0, cost)
             }).map_err(solve(step))? {
                 return Err(CheckError::BackEdgeGoal { step, target });
             }
             let (lo, hi) = (idx(row) + 1, idx(target.0) + 1);
-            if self.forced.0[hi] != self.forced.0[lo] || self.coinductive.0[hi] == self.coinductive.0[lo] {
-                return Err(CheckError::InductiveCycle { step });
+            let inductive = CheckError::InductiveCycle { step };
+            if self.forced.0.get(hi).ok_or(inductive)? != self.forced.0.get(lo).ok_or(inductive)?
+                || self.coinductive.0.get(hi).ok_or(inductive)? == self.coinductive.0.get(lo).ok_or(inductive)?
+            {
+                return Err(inductive);
             }
         }
         Ok(())
@@ -585,8 +589,7 @@ impl<'a> Checker<'a> {
 
     /// The expected nested goals `trait_(t)` for each constituent in `self.work.cons`.
     fn constituent_goals<T: Tys>(&mut self, tys: &mut T, step: StepId, trait_: Def) -> Result<(), CheckError> {
-        for i in 0..self.work.cons.0.len() {
-            let t = self.work.cons.0[i];
+        for &t in self.work.cons.0.iter() {
             let args = tys.mk_list(&[t]).map_err(solve(step))?;
             with alloc = self.alloc {
                 self.expected.0.push(Pred::Trait { trait_, args, polarity: Polarity::Positive });
@@ -774,7 +777,7 @@ impl<'a> Checker<'a> {
             }
             // The solver's via-only goal still needs a proof. Keep GAT arguments out of it.
             with alloc = self.alloc { list_into(tys, args, &mut w.list.0) };
-            let args = tys.mk_list(&w.list.0[..idx(parent)]).map_err(solve(step))?;
+            let args = tys.mk_list(w.list.0.get(..idx(parent)).ok_or(bad)?).map_err(solve(step))?;
             with alloc = self.alloc {
                 self.expected.0.push(Pred::Trait { trait_, args, polarity: Polarity::Positive });
             }
@@ -826,9 +829,9 @@ impl<'a> Checker<'a> {
         for (i, &witness) in witnesses.0.iter().enumerate() {
             let base = self.expected.0.len();
             with alloc = self.alloc { list_into(tys, witness, &mut w.list.0) };
-            let tail = &w.list.0[1..];
+            let (_, tail) = w.list.0.split_first().ok_or(refuse)?;
             let n = tail.iter().take_while(|&&t| is_region(tys.kind(t))).count();
-            if idx(td.generics) != w.list.0.len() - n || tail[n..].iter().any(|&t| is_region(tys.kind(t))) {
+            if idx(td.generics) != w.list.0.len() - n || tail.iter().skip(n).any(|&t| is_region(tys.kind(t))) {
                 return Err(refuse);
             }
             // `step_object`: the trait's supertraits, then its non-generic associated types' bounds,
@@ -856,10 +859,10 @@ impl<'a> Checker<'a> {
             if !bindings.0.is_empty() {
                 for at in td.assoc {
                     for &(_, args, _) in object_bindings(&bindings.0, at.def) {
-                        if at.own_generics == 0 && idx(args.len) != w.list.0.len() - 1 {
+                        if at.own_generics == 0 && idx(args.len) != tail.len() {
                             return Err(CheckError::ObjectProjections { step });
                         }
-                        for (i, &slot) in w.list.0[1..].iter().enumerate() {
+                        for (i, &slot) in tail.iter().enumerate() {
                             if !is_region(tys.kind(slot)) {
                                 break;
                             }
@@ -872,7 +875,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                for p in self.expected.0[base..].iter_mut() {
+                for p in self.expected.0.iter_mut().skip(base) {
                     with alloc = self.alloc {
                         replace_object_projections(tys, w, self_ty, &bindings.0, p, cost, step)
                     }?;
@@ -880,7 +883,7 @@ impl<'a> Checker<'a> {
             }
             // Different implicit lifetime prefixes can produce the same obligations.
             if i != 0 {
-                let (first, next) = self.expected.0.split_at(base);
+                let (first, next) = self.expected.0.split_at_checked(base).ok_or(refuse)?;
                 if first.len() != next.len() {
                     return Err(refuse);
                 }
@@ -924,7 +927,8 @@ impl<'a> Checker<'a> {
                 if bound >= at.bounds_len {
                     return Err(refuse);
                 }
-                let Some(&p) = td.item_bounds.get(idx(at.bounds_start) + idx(bound)) else { return Err(refuse) };
+                let offset = at.bounds_start.checked_add(bound).ok_or(refuse)?;
+                let Some(&p) = td.item_bounds.get(idx(offset)) else { return Err(refuse) };
                 with alloc = self.alloc { list_into(tys, aargs, &mut w.list.0) };
                 cost.headers += 1;
                 with alloc = self.alloc { import_pred(tys, &mut w.scratch, td.portable, p, &w.list.0, &mut w.cons.0) }.map_err(solve(step))?
@@ -1031,8 +1035,7 @@ fn object_supertraits<T: Tys, F: Facts>(
     let mut seen = guard(blaze_own::cap::BTreeSet::new(), alloc);
     queue.0.push(principal);
     let mut next = 0;
-    while next < queue.0.len() {
-        let (d, args) = queue.0[next];
+    while let Some(&(d, args)) = queue.0.get(next) {
         next += 1;
         if d == query.0 && object_args(tys, query.1, args, 1, &mut w.pairs.0, cost).map_err(solve(step))?.is_some() {
             witnesses.push(args);
@@ -1093,7 +1096,7 @@ fn fold_object<T: Tys>(
         while exits.0.last() == Some(&pending) {
             let _ = exits.0.pop();
         }
-        pending -= 1;
+        pending = pending.checked_sub(1).ok_or(SolveError::Malformed(bad_pred()))?;
         if !tys.flags(t).has(Flags::HAS_ALIAS) {
             return Ok(Some(t));
         }
@@ -1114,7 +1117,7 @@ fn fold_object<T: Tys>(
             Children::One(_) => 1,
             Children::Two(..) => 2,
             Children::List(l) => l.len,
-            Children::ListThen(l, _) => l.len.saturating_add(1),
+            Children::ListThen(l, _) => l.len.checked_add(1).ok_or(SolveError::Limit(Limit::Walk))?,
         };
         pending = pending.checked_add(idx(count)).ok_or(SolveError::Limit(Limit::Walk))?;
         Ok(None)

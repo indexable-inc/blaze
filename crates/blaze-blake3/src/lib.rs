@@ -210,6 +210,7 @@ pub fn digest_on(engine: Engine, mode: Mode, input: &[u8]) -> [u8; OUT_LEN] {
 
 /// [`hash`] of each of `inputs`, into the same place of `out`: inputs of at most a chunk side
 /// by side, one per lane (see [`many`]); a longer one by [`hash`] where it comes.
+/// Panics on a count mismatch. Use [`many_checked`] for a typed error.
 pub fn hash_many(inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
     many(&IV, 0, inputs, out);
 }
@@ -688,7 +689,7 @@ impl Hasher {
             let chunks = (subtree / CHUNK_LEN).widen_to::<u64>();
             if subtree <= CHUNK_LEN {
                 let Some((chunk, rest)) = input.split_first_chunk::<CHUNK_LEN>() else {
-                    panic!("missing whole BLAKE3 chunk");
+                    break;
                 };
                 input = rest;
                 self.push_cv(tree::chunk_cv(e, &self.key, self.chunk.flags, chunk, counter), counter);
@@ -1032,6 +1033,8 @@ pub fn finalize_subtrees_with(
     tail_cv: Option<[u32; 8]>,
 ) -> [u8; OUT_LEN] {
     assert!(stripe_chunks.is_power_of_two(), "BLAKE3 stripes must cover a power of two chunks");
+    let max_chunks = u64::MAX / CHUNK_LEN.widen_to::<u64>();
+    assert!(full_cvs.len().widen_to::<u64>() <= max_chunks / stripe_chunks, "BLAKE3 input too long");
     let mut hasher = Hasher::with_key(engine, *key, flags);
     if full_cvs.is_empty() && tail_cv.is_none() {
         return hasher.root().root_hash();
@@ -1254,7 +1257,7 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
 /// The functions operate on ordinary borrowed arrays and slices with no extra
 /// alignment, aliasing or length requirements for memory safety.
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "Isa proves CPU and OS support for each target-feature call")]
 mod x86 {
     use crate::engine::{Engine, Isa, IsaKind};
     use crate::{CHUNK_LEN, OUT_LEN, rows, tree};
@@ -1491,6 +1494,24 @@ mod tests {
     #[should_panic(expected = "power of two")]
     fn invalid_stripe_width_is_rejected() {
         finalize_subtrees(3, &[[0; 8]; 2], None);
+    }
+
+    #[test]
+    #[should_panic(expected = "BLAKE3 input too long")]
+    fn full_stripes_must_fit_the_byte_limit() {
+        finalize_subtrees(1 << 53, &[[0; 8]; 2], None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a digest for each input")]
+    fn mismatched_digest_count_is_rejected() {
+        super::hash_many(&[b"one"], &mut [[42; 32]; 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a last block of 65 bytes")]
+    fn oversized_last_block_is_rejected() {
+        lanes::padded_words(&[7; BLOCK_LEN + 1]);
     }
 
     fn parallel_hash_pattern_plain(len: usize, stripe_chunks: u64, splits: &[usize]) -> [u8; 32] {

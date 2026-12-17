@@ -228,7 +228,7 @@ impl VerifiedKInduction<'_> {
     }
 
     pub fn envelope_hex<'b>(&self) -> Guarded<'b, String> using alloc: Alloc<'b> {
-        Guarded::from_str(hex_str(&hex_encode_32(&self.envelope_blake3)))
+        format_scratch(alloc, format_args!("{}", HexDigest(&self.envelope_blake3)))
     }
 
     pub fn checked_steps(&self) -> u32 {
@@ -303,7 +303,7 @@ impl<'a> VerifiedArtifact<'a> {
     }
 
     pub fn envelope_hex<'b>(&self) -> Guarded<'b, String> using alloc: Alloc<'b> {
-        Guarded::from_str(hex_str(&hex_encode_32(&self.envelope_blake3)))
+        format_scratch(alloc, format_args!("{}", HexDigest(&self.envelope_blake3)))
     }
 }
 
@@ -315,17 +315,21 @@ pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
 /// Encode a 32-byte digest as 64 lowercase ASCII hexadecimal digits.
 pub fn hex_encode_32(digest: &[u8; 32]) -> [u8; 64] {
     let mut bytes = [0; 64];
-    for (pair, &byte) in bytes.chunks_exact_mut(2).zip(digest) {
-        pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
-        pair[1] = HEX_DIGITS[usize::from(byte & 0x0f)];
+    for ([hi, lo], &byte) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+        *hi = HEX_DIGITS[usize::from(byte >> 4)];
+        *lo = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
     bytes
 }
 
-fn hex_str(bytes: &[u8; 64]) -> &str {
-    match core::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) => unreachable!("hex_encode_32 only emits ASCII digits: {err}"),
+struct HexDigest<'a>(&'a [u8; 32]);
+
+impl fmt::Display for HexDigest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for digit in hex_encode_32(self.0) {
+            fmt::Write::write_char(f, char::from(digit))?;
+        }
+        Ok(())
     }
 }
 
@@ -346,13 +350,13 @@ fn hex_decode_32<'a>(hex: &str, field: &str) -> Result<[u8; 32], Guarded<'a, Str
         ));
     }
     let mut out = [0u8; 32];
-    let nibble = |i: usize| {
-        hex_nibble(bytes[i]).ok_or_else(|| {
+    let nibble = |digit: u8, i: usize| {
+        hex_nibble(digit).ok_or_else(|| {
             format_scratch(alloc, format_args!("pcc: invalid lowercase hex character in `{field}` at byte {i}"))
         })
     };
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = (nibble(i * 2)? << 4) | nibble(i * 2 + 1)?;
+    for (i, (byte, &[hi, lo])) in out.iter_mut().zip(bytes.as_chunks::<2>().0).enumerate() {
+        *byte = (nibble(hi, i * 2)? << 4) | nibble(lo, i * 2 + 1)?;
     }
     Ok(out)
 }
@@ -503,15 +507,20 @@ using alloc: Alloc<'a>
     let header_b = format_scratch(alloc, format_args!("lrat_len:{}\n", lrat.len()));
     let header_a = header_a.0.as_str();
     let header_b = header_b.0.as_str();
-    let total = header_a.len() + cnf.len() + 1 + header_b.len() + lrat.len() + 1;
-    let mut out = guard(String::with_capacity(total), alloc);
-    out.0.push_str(header_a);
-    out.0.push_str(cnf);
-    out.0.push('\n');
-    out.0.push_str(header_b);
-    out.0.push_str(lrat);
-    out.0.push('\n');
-    (out, stats)
+    (join_wire(&[header_a, cnf, "\n", header_b, lrat, "\n"]), stats)
+}
+
+fn join_wire<'a>(parts: &[&str]) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    // An unrepresentable payload must fail framing, never produce a valid prefix.
+    let total = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()));
+    let Some(len) = total.filter(|&n| isize::try_from(n).is_ok()) else {
+        return guard(String::new(), alloc);
+    };
+    let mut out = guard(String::with_capacity(len), alloc);
+    for &part in parts {
+        out.0.push_str(part);
+    }
+    out
 }
 
 fn unpack_cnf_lrat<'s, 'a>(
@@ -533,14 +542,12 @@ fn take_line<'s, 'a>(
     input: &'s str,
     context: &str,
 ) -> Result<(&'s str, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
-    let Some(nl) = input.find('\n') else {
+    let Some((line, rest)) = input.split_once('\n') else {
         return Err(format_scratch(
             alloc,
             format_args!("pcc: missing newline while parsing `{context}`"),
         ));
     };
-    let line = &input[..nl];
-    let rest = &input[nl + 1..];
     Ok((line, rest))
 }
 
@@ -579,14 +586,12 @@ fn take_len_block<'s, 'a>(
             format_args!("pcc: truncated `{context}` payload: need {} bytes plus newline, have {}", byte_len, after_hdr.len()),
         ));
     }
-    if !after_hdr.is_char_boundary(byte_len) {
+    let Some((body, after_body)) = after_hdr.split_at_checked(byte_len) else {
         return Err(format_scratch(
             alloc,
             format_args!("pcc: `{context}` byte length {byte_len} splits a UTF-8 code point"),
         ));
-    }
-    let body = &after_hdr[..byte_len];
-    let after_body = &after_hdr[byte_len..];
+    };
     let Some(rest) = after_body.strip_prefix('\n') else {
         return Err(format_scratch(
             alloc,
@@ -772,10 +777,10 @@ pub fn serialize_k_induction_envelope<'a>(
             env.version,
             env.k,
             env.effects.encode_flags(),
-            hex_str(&hex_encode_32(&env.spec_blake3)),
-            hex_str(&hex_encode_32(&env.impl_blake3)),
-            hex_str(&hex_encode_32(&env.cert_blake3)),
-            hex_str(&hex_encode_32(&env.envelope_blake3)),
+            HexDigest(&env.spec_blake3),
+            HexDigest(&env.impl_blake3),
+            HexDigest(&env.cert_blake3),
+            HexDigest(&env.envelope_blake3),
             env.item.len(),
             env.item.as_str(),
             env.base_proofs.len(),
@@ -894,10 +899,10 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'_>) -> Guarded<'a, String> usin
         format_args!(
             "{WIRE_MAGIC}\nversion: {}\nkind: {kind_tag}\neffects: {effect_bits}\nspec_blake3: {}\nimpl_blake3: {}\ncert_blake3: {}\nenvelope_blake3: {}\n",
             env.version,
-            hex_str(&hex_encode_32(&env.spec_blake3)),
-            hex_str(&hex_encode_32(&env.impl_blake3)),
-            hex_str(&hex_encode_32(&env.cert_blake3)),
-            hex_str(&hex_encode_32(&env.envelope_blake3)),
+            HexDigest(&env.spec_blake3),
+            HexDigest(&env.impl_blake3),
+            HexDigest(&env.cert_blake3),
+            HexDigest(&env.envelope_blake3),
         ),
     );
     let item_hdr = format_scratch(alloc, format_args!("item_len: {}\n", env.item.len()));
@@ -910,12 +915,7 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'_>) -> Guarded<'a, String> usin
         pb_hdr.0.as_str(), env.payload_b.as_str(), "\n",
         WIRE_END, "\n",
     ];
-    let total = parts.iter().map(|part| part.len()).sum();
-    let mut out = guard(String::with_capacity(total), alloc);
-    for part in parts {
-        out.0.push_str(part);
-    }
-    out
+    join_wire(&parts)
 }
 
 /// Parse a canonical `BLAZE-PCC-V1` text wire envelope.
@@ -1014,8 +1014,8 @@ pub fn parse_envelope<'a>(wire: &str) -> Result<PccEnvelope<'a>, Guarded<'a, Str
 /// Accumulate every byte difference before testing the result.
 pub(crate) fn digests_equal_ct(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
+    for (&left, &right) in a.iter().zip(b) {
+        diff |= left ^ right;
     }
     core::hint::black_box(diff) == 0
 }
@@ -1086,7 +1086,9 @@ pub fn verify_pcc_envelope<'a>(
             let (step_cnf, step_lrat) = unpack_cnf_lrat(env.payload_b.as_str(), "step")?;
             let init_steps = verify_lrat_text(init_cnf, init_lrat)?;
             let step_steps = verify_lrat_text(step_cnf, step_lrat)?;
-            init_steps.saturating_add(step_steps)
+            init_steps.checked_add(step_steps).ok_or_else(|| {
+                format_scratch(alloc, format_args!("pcc: coinductive proof step count exceeds u32"))
+            })?
         },
         CertKind::CicExport => {
             let theorem_name = env.payload_a.as_str();
@@ -1230,10 +1232,15 @@ pub fn verify_k_induction_envelope<'a>(
                     format_args!("k-induction: base depth {} failed: {}", base.depth, err.as_str()),
                 )
             })?;
-            checked_steps = checked_steps.saturating_add(steps);
+            checked_steps = checked_steps.checked_add(steps).ok_or_else(|| {
+                format_scratch(alloc, format_args!("k-induction: base proof step count exceeds u32"))
+            })?;
         }
         let step = verify_lrat_text(env.step_cnf.as_str(), env.step_lrat.as_str()).map_err(|err| {
             format_scratch(alloc, format_args!("k-induction: step failed: {}", err.as_str()))
+        })?;
+        let checked_steps = checked_steps.checked_add(step).ok_or_else(|| {
+            format_scratch(alloc, format_args!("k-induction: proof step count exceeds u32"))
         })?;
         let wire = serialize_k_induction_envelope(env);
         Ok(VerifiedKInduction {
@@ -1244,7 +1251,7 @@ pub fn verify_k_induction_envelope<'a>(
             spec_blake3: env.spec_blake3,
             impl_blake3: env.impl_blake3,
             envelope_blake3: envelope,
-            checked_steps: checked_steps.saturating_add(step),
+            checked_steps,
             wire,
         })
     }
@@ -1436,7 +1443,7 @@ mod tests {
         assert!(verified.checked_steps() >= 1);
 
         let digest = hex_encode_32(&env.envelope_blake3);
-        let expected_hex = super::hex_str(&digest);
+        let expected_hex = core::str::from_utf8(&digest).expect("ASCII hex");
         let verified_hex = with alloc = alloc { verified.envelope_hex() };
         assert_eq!(verified_hex.as_str(), expected_hex);
         assert_eq!(verified_hex.len(), 64);

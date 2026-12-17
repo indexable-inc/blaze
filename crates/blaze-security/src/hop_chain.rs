@@ -88,23 +88,21 @@ impl BootstrapHop {
             return Err(HopChainCodecError::InvalidVersionTag);
         }
         let mut out = [0u8; 32];
-        out[..bytes.len()].copy_from_slice(bytes);
+        out.get_mut(..bytes.len())
+            .ok_or(HopChainCodecError::InvalidVersionTag)?
+            .copy_from_slice(bytes);
         Ok(out)
     }
 
     /// Validates that `tag` uses canonical trailing zero padding (no non-zero byte after the
     /// first `0x00`) and that the non-zero prefix is valid UTF-8.
     pub fn validate_version_tag(tag: &[u8; 32]) -> Result<&str, HopChainCodecError> {
-        let mut len = 0usize;
-        while len < tag.len() && tag[len] != 0 {
-            len += 1;
+        let len = tag.iter().position(|&b| b == 0).unwrap_or(tag.len());
+        let (label, padding) = tag.split_at_checked(len).ok_or(HopChainCodecError::InvalidVersionTag)?;
+        if padding.iter().any(|&b| b != 0) {
+            return Err(HopChainCodecError::InvalidVersionTag);
         }
-        for &b in &tag[len..] {
-            if b != 0 {
-                return Err(HopChainCodecError::InvalidVersionTag);
-            }
-        }
-        core::str::from_utf8(&tag[..len]).map_err(|_| HopChainCodecError::InvalidVersionTag)
+        core::str::from_utf8(label).map_err(|_| HopChainCodecError::InvalidVersionTag)
     }
 
     /// Returns the validated UTF-8 version label with trailing NUL padding stripped.
@@ -477,7 +475,10 @@ pub fn verify_hop_chain(
     let mut prev_output_seed = [0u8; 32];
 
     for (idx, signed) in hops.iter().enumerate() {
-        let expected_index = u32::try_from(idx).expect("chain length bounded by MAX_HOP_CHAIN_LEN");
+        let expected_index = u32::try_from(idx).map_err(|_| HopChainError::ChainTooLong {
+            len: hops.len(),
+            max: MAX_HOP_CHAIN_LEN,
+        })?;
         let hop = &signed.hop;
 
         if BootstrapHop::validate_version_tag(&hop.version_tag).is_err() {
@@ -639,14 +640,22 @@ using alloc: Alloc<'_>
     out.extend_from_slice(&HOP_CHAIN_MAGIC);
     out.push(HOP_CHAIN_WIRE_VERSION);
     out.push(0u8); // reserved flags
-    let count_u32 = u32::try_from(hops.len()).expect("hop count bounded by MAX_HOP_CHAIN_LEN");
+    let count_u32 = u32::try_from(hops.len()).map_err(|_| HopChainCodecError::TooManyHops {
+        count: hops.len(),
+        max: MAX_HOP_CHAIN_LEN,
+    })?;
     out.extend_from_slice(&count_u32.to_le_bytes());
 
     for signed in hops {
         let body = signed.hop.canonical_body();
         out.extend_from_slice(&body);
-        let sig_count_u8 =
-            u8::try_from(signed.signatures.len()).expect("sig count bounded by MAX_HOP_SIGNATURES");
+        let sig_count_u8 = u8::try_from(signed.signatures.len()).map_err(|_| {
+            HopChainCodecError::TooManySignatures {
+                hop_index: signed.hop.hop_index,
+                count: signed.signatures.len(),
+                max: MAX_HOP_SIGNATURES,
+            }
+        })?;
         out.push(sig_count_u8);
         out.extend_from_slice(&[0u8; 3]);
         for sig in signed.signatures.as_slice() {
@@ -719,7 +728,10 @@ using alloc: Alloc<'_>
         return Err(HopChainCodecError::NonZeroReserved);
     }
     let hop_count_u32 = cur.take_u32()?;
-    let hop_count = usize::try_from(hop_count_u32).expect("u32 fits usize");
+    let hop_count = usize::try_from(hop_count_u32).map_err(|_| HopChainCodecError::TooManyHops {
+        count: usize::MAX,
+        max: MAX_HOP_CHAIN_LEN,
+    })?;
     if hop_count == 0 {
         return Err(HopChainCodecError::EmptyChain);
     }

@@ -81,17 +81,15 @@ const fn enabled(feature: Feature) -> bool {
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "CPUID and XGETBV: `xgetbv` is called only once CPUID says the OS enabled it"
 )]
 fn find() -> u8 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
-    // SAFETY: CPUID exists on x86-64. Leaf 0 bounds both subsequent basic leaves.
-    // Newer versions of core mark CPUID safe.
-    #[allow(unused_unsafe)]
-    let (leaf1, leaf7) = unsafe {
+    // CPUID exists on x86-64. Leaf 0 bounds both subsequent basic leaves.
+    let (leaf1, leaf7) = {
         let highest = __cpuid(0).eax;
         if highest == 0 {
             return 0;
@@ -131,7 +129,7 @@ fn find() -> u8 {
 ///
 /// The CPU supports XSAVE and the OS has enabled it (OSXSAVE).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[allow(unsafe_code, reason = "calls `xgetbv` under the caller's OSXSAVE check")]
+#[expect(unsafe_code, reason = "calls `xgetbv` under the caller's OSXSAVE check")]
 #[target_feature(enable = "xsave")]
 unsafe fn xcr0() -> u64 {
     // SAFETY: XSAVE and OSXSAVE allow reading XCR0 (register zero).
@@ -139,7 +137,7 @@ unsafe fn xcr0() -> u64 {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux", not(miri)))]
-#[allow(unsafe_code, reason = "libc's `getauxval`, which reads the process's auxiliary vector")]
+#[expect(unsafe_code, reason = "libc's `getauxval`, which reads the process's auxiliary vector")]
 fn find() -> u8 {
     /// `AT_HWCAP` (linux/auxvec.h) and its bits (asm/hwcap.h, arm64).
     const AT_HWCAP: core::ffi::c_ulong = 16;

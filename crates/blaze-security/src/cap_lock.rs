@@ -235,6 +235,7 @@ pub struct CapLockDiff {
     pub added: Vec<CapLockAdded>,
     pub updated: Vec<CapLockUpdate>,
     pub removed: Vec<CapLockRemoved>,
+    /// Saturates at u32::MAX for in-memory locks larger than the wire format permits.
     pub unchanged_count: u32,
     pub transition_digest: [u8; 32],
 }
@@ -576,61 +577,60 @@ fn has_unsafe_approval(
     })
 }
 
-fn hash_lock_entries(hasher: &mut blaze_blake3::Hasher, entries: &[CapLockEntry], order: &[usize]) {
-    hasher.update(&u64::try_from(order.len()).expect("usize fits u64").to_le_bytes());
-    for &idx in order {
-        let e = &entries[idx];
-        hasher.update(&u64::try_from(e.crate_name.len()).expect("usize fits u64").to_le_bytes());
-        hasher.update(e.crate_name.as_bytes());
-        hasher.update(&u64::try_from(e.version.len()).expect("usize fits u64").to_le_bytes());
-        hasher.update(e.version.as_bytes());
-        hasher.update(&e.blake3_tree_hash);
-        hasher.update(&e.granted_caps.bits().to_le_bytes());
+fn hash_lock_entries(hash: &mut crate::ProofHash, order: &[&CapLockEntry]) {
+    hash.length(order.len());
+    for &e in order {
+        hash.field(e.crate_name.as_bytes());
+        hash.field(e.version.as_bytes());
+        hash.inner.update(&e.blake3_tree_hash);
+        hash.inner.update(&e.granted_caps.bits().to_le_bytes());
         match e.unsafe_digest {
             Some(digest) => {
-                hasher.update(&[1u8]);
-                hasher.update(&digest);
+                hash.inner.update(&[1u8]);
+                hash.inner.update(&digest);
             }
             None => {
-                hasher.update(&[0u8]);
+                hash.inner.update(&[0u8]);
             }
         }
     }
 }
 
-fn build_sorted_index(
-    entries: &[CapLockEntry],
+fn sorted_entries<'a>(entries: &'a [CapLockEntry]) -> Vec<&'a CapLockEntry>
+using alloc: Alloc<'_>
+{
+    let mut order = Vec::<&CapLockEntry>::with_capacity(entries.len());
+    for entry in entries {
+        order.push(entry);
+    }
+    order.as_mut_slice().sort_unstable_by(|a, b| a.crate_name.as_str().cmp(b.crate_name.as_str()));
+    order
+}
+
+fn build_sorted_index<'a>(
+    entries: &'a [CapLockEntry],
     in_new_lock: bool,
-) -> Result<Vec<usize>, CapEscalationError>
+) -> Result<Vec<&'a CapLockEntry>, CapEscalationError>
 using alloc: Alloc<'_>
 {
     let cap = alloc;
-    let mut order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..entries.len() {
-        order.push(i);
-    }
-    order
-        .as_mut_slice()
-        .sort_unstable_by(|&a, &b| entries[a].crate_name.as_str().cmp(entries[b].crate_name.as_str()));
+    let order = LinearGuard::new(sorted_entries(entries), |v| v.drop_with(cap));
 
-    let order_slice = order.as_slice();
-    for (pos, &idx) in order_slice.iter().enumerate() {
-        let e = &entries[idx];
+    let mut previous = None;
+    for &e in order.as_slice() {
         if CapMask::from_raw(e.granted_caps.bits()).is_none() {
             return Err(CapEscalationError::InvalidCapMask {
                 crate_name: String::from_str(e.crate_name.as_str()),
                 raw_bits: e.granted_caps.bits(),
             });
         }
-        if pos > 0 {
-            let prev = &entries[order_slice[pos - 1]];
-            if prev.crate_name.as_str() == e.crate_name.as_str() {
-                return Err(CapEscalationError::DuplicateCrate {
-                    crate_name: String::from_str(e.crate_name.as_str()),
-                    in_new_lock,
-                });
-            }
+        if previous == Some(e.crate_name.as_str()) {
+            return Err(CapEscalationError::DuplicateCrate {
+                crate_name: String::from_str(e.crate_name.as_str()),
+                in_new_lock,
+            });
         }
+        previous = Some(e.crate_name.as_str());
     }
     Ok(LinearGuard::dismiss(order))
 }
@@ -686,33 +686,35 @@ using alloc: Alloc<'_>
     });
     let mut unchanged_count = 0u32;
 
-    let old_idx = old_order.as_slice();
-    let new_idx = new_order.as_slice();
-    let mut i = 0usize;
-    let mut j = 0usize;
+    let mut old_entries = old_order.as_slice().iter().copied();
+    let mut new_entries = new_order.as_slice().iter().copied();
+    let mut old = old_entries.next();
+    let mut new = new_entries.next();
 
-    while i < old_idx.len() || j < new_idx.len() {
-        let ord = match (i < old_idx.len(), j < new_idx.len()) {
-            (true, true) => {
-                old_lock[old_idx[i]].crate_name.as_str().cmp(new_lock[new_idx[j]].crate_name.as_str())
-            }
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => break,
+    loop {
+        // Consume the smaller name, or both entries for a shared name.
+        let pair = match (old, new) {
+            (Some(a), Some(b)) => match a.crate_name.as_str().cmp(b.crate_name.as_str()) {
+                Ordering::Less => (Some(a), None),
+                Ordering::Greater => (None, Some(b)),
+                Ordering::Equal => (Some(a), Some(b)),
+            },
+            (Some(a), None) => (Some(a), None),
+            (None, Some(b)) => (None, Some(b)),
+            (None, None) => break,
         };
 
-        match ord {
-            Ordering::Less => {
-                let old_e = &old_lock[old_idx[i]];
+        match pair {
+            (None, None) => break,
+            (Some(old_e), None) => {
                 removed.push(CapLockRemoved {
                     crate_name: String::from_str(old_e.crate_name.as_str()),
                     old_version: String::from_str(old_e.version.as_str()),
                     old_tree_hash: old_e.blake3_tree_hash,
                 });
-                i += 1;
+                old = old_entries.next();
             }
-            Ordering::Greater => {
-                let new_e = &new_lock[new_idx[j]];
+            (None, Some(new_e)) => {
                 if !new_e.granted_caps.is_pure()
                     && !has_cap_approval(approvals, new_e, new_e.granted_caps)
                 {
@@ -738,12 +740,9 @@ using alloc: Alloc<'_>
                     granted_caps: new_e.granted_caps,
                     unsafe_digest: new_e.unsafe_digest,
                 });
-                j += 1;
+                new = new_entries.next();
             }
-            Ordering::Equal => {
-                let old_e = &old_lock[old_idx[i]];
-                let new_e = &new_lock[new_idx[j]];
-
+            (Some(old_e), Some(new_e)) => {
                 let gained = new_e.granted_caps.difference(old_e.granted_caps);
                 if !gained.is_pure() && !has_cap_approval(approvals, new_e, gained) {
                     return Err(CapEscalationError::CapabilityEscalated {
@@ -792,7 +791,7 @@ using alloc: Alloc<'_>
                     && old_e.granted_caps == new_e.granted_caps
                     && same_digest;
                 if identical {
-                    unchanged_count = unchanged_count.checked_add(1).expect("entry count fits u32");
+                    unchanged_count = unchanged_count.saturating_add(1);
                 } else {
                     updated.push(CapLockUpdate {
                         crate_name: String::from_str(new_e.crate_name.as_str()),
@@ -808,23 +807,24 @@ using alloc: Alloc<'_>
                     });
                 }
 
-                i += 1;
-                j += 1;
+                old = old_entries.next();
+                new = new_entries.next();
             }
         }
     }
 
-    let mut hasher = blaze_blake3::Hasher::new();
-    hasher.update(CAP_LOCK_PROOF_DOMAIN);
-    hash_lock_entries(&mut hasher, old_lock, old_idx);
-    hash_lock_entries(&mut hasher, new_lock, new_idx);
+    // The original transition domain already frames both locks with u64 lengths.
+    let mut hash = crate::ProofHash { inner: blaze_blake3::Hasher::new(), wide: true };
+    hash.inner.update(CAP_LOCK_PROOF_DOMAIN);
+    hash_lock_entries(&mut hash, old_order.as_slice());
+    hash_lock_entries(&mut hash, new_order.as_slice());
 
     Ok(CapLockDiff {
         added: LinearGuard::dismiss(added),
         updated: LinearGuard::dismiss(updated),
         removed: LinearGuard::dismiss(removed),
         unchanged_count,
-        transition_digest: hasher.finalize(),
+        transition_digest: hash.inner.finalize(),
     })
 }
 
@@ -840,12 +840,16 @@ using alloc: Alloc<'_>
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str)
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), CapLockCodecError>
 using alloc: Alloc<'_>
 {
-    let len = u32::try_from(s.len()).expect("string length fits u32");
+    let len = u32::try_from(s.len()).map_err(|_| CapLockCodecError::PayloadTooLarge {
+        len: s.len(),
+        max: MAX_CAP_LOCK_BYTES,
+    })?;
     push_u32(out, len);
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 /// Deterministically encodes `entries` into canonical `BZCLK01` binary format sorted by
@@ -855,36 +859,27 @@ using alloc: Alloc<'_>
 {
     let cap = alloc;
     let count = entries.len();
-    if count > usize::try_from(MAX_CAP_LOCK_ENTRIES).expect("u32 fits usize") {
+    let count_u32 = u32::try_from(count).map_err(|_| CapLockCodecError::TooManyEntries { count })?;
+    if count_u32 > MAX_CAP_LOCK_ENTRIES {
         return Err(CapLockCodecError::TooManyEntries { count });
     }
 
-    let mut order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..count {
-        order.push(i);
-    }
-    order
-        .as_mut_slice()
-        .sort_unstable_by(|&a, &b| entries[a].crate_name.as_str().cmp(entries[b].crate_name.as_str()));
+    let order = LinearGuard::new(sorted_entries(entries), |v| v.drop_with(cap));
 
     // Validate every entry and compute the exact encoded payload length BEFORE allocating `out`.
     let mut total_bytes = CAP_LOCK_MAGIC.len() + 1 + 4;
-    let order_slice = order.as_slice();
-    for (pos, &idx) in order_slice.iter().enumerate() {
-        let entry_index = u32::try_from(pos).expect("entry index fits u32");
-        let e = &entries[idx];
+    let mut previous = None;
+    for (entry_index, &e) in (0..count_u32).zip(order.as_slice()) {
         if CapMask::from_raw(e.granted_caps.bits()).is_none() {
             return Err(CapLockCodecError::InvalidCapMask {
                 entry_index,
                 raw_bits: e.granted_caps.bits(),
             });
         }
-        if pos > 0 {
-            let prev = &entries[order_slice[pos - 1]];
-            if prev.crate_name.as_str() == e.crate_name.as_str() {
-                return Err(CapLockCodecError::DuplicateCrate { entry_index });
-            }
+        if previous == Some(e.crate_name.as_str()) {
+            return Err(CapLockCodecError::DuplicateCrate { entry_index });
         }
+        previous = Some(e.crate_name.as_str());
         let unsafe_bytes = if e.unsafe_digest.is_some() { 32usize } else { 0usize };
         let entry_bytes = 4usize
             .checked_add(e.crate_name.len())
@@ -914,12 +909,11 @@ using alloc: Alloc<'_>
     let mut out = LinearGuard::new(Vec::<u8>::with_capacity(total_bytes), |v| v.drop_with(cap));
     out.extend_from_slice(&CAP_LOCK_MAGIC);
     out.push(CAP_LOCK_VERSION);
-    push_u32(&mut out, u32::try_from(count).expect("count fits u32"));
+    push_u32(&mut out, count_u32);
 
-    for &idx in order.as_slice() {
-        let e = &entries[idx];
-        push_str(&mut out, e.crate_name.as_str());
-        push_str(&mut out, e.version.as_str());
+    for &e in order.as_slice() {
+        push_str(&mut out, e.crate_name.as_str())?;
+        push_str(&mut out, e.version.as_str())?;
         out.extend_from_slice(&e.blake3_tree_hash);
         push_u16(&mut out, e.granted_caps.bits());
         match e.unsafe_digest {
@@ -1010,7 +1004,7 @@ using alloc: Alloc<'_>
     let count = cur.take_u32()?;
     if count > MAX_CAP_LOCK_ENTRIES {
         return Err(CapLockCodecError::TooManyEntries {
-            count: usize::try_from(count).expect("u32 fits usize"),
+            count: usize::try_from(count).unwrap_or(usize::MAX),
         });
     }
 

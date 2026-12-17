@@ -18,7 +18,7 @@
 //! Everything here is `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO, and explicitly allocated
 //! via [`Alloc`].
 
-use blaze_int::idx;
+use blaze_int::{idx, len32};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -29,7 +29,6 @@ use crate::report::{
 use crate::guarded::{Guarded, format_scratch, guard};
 
 use crate::bv_lrat::{
-    count32,
     BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvVerdict, prove_bv,
 };
 use crate::pcc::VerifiedArtifact;
@@ -77,6 +76,9 @@ pub struct ArrayTheory<'a> {
 }
 
 impl<'a> ArrayTheory<'a> {
+    // Never allocate this slot. Selecting a rejected array invalidates the BV proof.
+    const INVALID: ArrId = ArrId(u32::MAX);
+
     /// Create a fresh functional array context backed by `alloc`.
     #[must_use]
     pub fn new_in(alloc: Alloc<'a>) -> Self {
@@ -93,16 +95,12 @@ impl<'a> ArrayTheory<'a> {
 
     /// Introduce an uninterpreted base array `A_0 : bv<idx_width> -> bv<elem_width>`.
     pub fn fresh_array(&mut self, name: &str, idx_width: u8, elem_width: u8) -> ArrId {
-        assert!(
-            (1..=64).contains(&idx_width),
-            "ArrayTheory::fresh_array: idx_width must be in 1..=64"
-        );
-        assert!(
-            (1..=64).contains(&elem_width),
-            "ArrayTheory::fresh_array: elem_width must be in 1..=64"
-        );
-        let base_id = count32(self.bases.0.len());
-        let node_id = count32(self.nodes.0.len());
+        let (Ok(base_id), Ok(node_id)) = (len32(self.bases.0.len()), len32(self.nodes.0.len())) else {
+            return Self::INVALID;
+        };
+        if node_id == u32::MAX || !(1..=64).contains(&idx_width) || !(1..=64).contains(&elem_width) {
+            return Self::INVALID;
+        }
         with alloc = self.alloc {
             self.bases.0.push(BaseArray {
                 name: guard(String::from_str(name), alloc),
@@ -117,7 +115,12 @@ impl<'a> ArrayTheory<'a> {
     /// Return the updated functional array `store(arr, store_idx, store_val)`.
     pub fn store(&mut self, arr: ArrId, store_idx: BvId, store_val: BvId) -> ArrId {
         let (idx_width, elem_width) = self.widths(arr);
-        let node_id = count32(self.nodes.0.len());
+        let Ok(node_id) = len32(self.nodes.0.len()) else {
+            return Self::INVALID;
+        };
+        if idx_width == 0 || node_id == u32::MAX {
+            return Self::INVALID;
+        }
         with alloc = self.alloc {
             self.nodes.0.push(ArrayNode::Store { prev: arr, store_idx, store_val, idx_width, elem_width });
         }
@@ -134,31 +137,20 @@ impl<'a> ArrayTheory<'a> {
         let mut layers = guard(Vec::new(), self.alloc);
         let mut cur = arr;
         let base_id = loop {
-            match self.nodes.0[idx(cur.0)] {
+            let Some(&node) = self.nodes.0.as_slice().get(idx(cur.0)) else {
+                return bv.invalid_term();
+            };
+            match node {
                 ArrayNode::Base { base_id, idx_width, .. } => {
-                    assert_eq!(
-                        bv.term_width(query_idx),
-                        idx_width,
-                        "ArrayTheory::select: query index width mismatch"
-                    );
+                    if bv.term_width(query_idx) != idx_width {
+                        return bv.invalid_term();
+                    }
                     break base_id;
                 }
                 ArrayNode::Store { prev, store_idx, store_val, idx_width, elem_width } => {
-                    assert_eq!(
-                        bv.term_width(query_idx),
-                        idx_width,
-                        "ArrayTheory::select: query index width mismatch"
-                    );
-                    assert_eq!(
-                        bv.term_width(store_idx),
-                        idx_width,
-                        "ArrayTheory::select: store index width mismatch"
-                    );
-                    assert_eq!(
-                        bv.term_width(store_val),
-                        elem_width,
-                        "ArrayTheory::select: store element width mismatch"
-                    );
+                    if bv.term_width(store_idx) != idx_width || bv.term_width(store_val) != elem_width {
+                        return bv.invalid_term();
+                    }
                     with alloc = self.alloc {
                         layers.0.push((store_idx, store_val));
                     }
@@ -168,71 +160,73 @@ impl<'a> ArrayTheory<'a> {
         };
 
         let mut acc = self.select_base(bv, base_id, query_idx);
-        let mut layer_i = layers.0.len();
-        while layer_i > 0 {
-            layer_i -= 1;
-            let (store_idx, store_val) = layers.0[layer_i];
+        for &(store_idx, store_val) in layers.0.as_slice().iter().rev() {
             let hit = bv.cmp(BvCmp::Eq, query_idx, store_idx);
             acc = bv.bv_ite(hit, store_val, acc);
         }
         acc
     }
 
-    /// Return the index bitwidth (`1..=64`) of `arr`.
+    /// Return the index bitwidth (`1..=64`) of `arr`, or zero for an invalid handle.
     #[must_use]
     pub fn idx_width(&self, arr: ArrId) -> u8 {
         self.widths(arr).0
     }
 
-    /// Return the element bitwidth (`1..=64`) of `arr`.
+    /// Return the element bitwidth (`1..=64`) of `arr`, or zero for an invalid handle.
     #[must_use]
     pub fn elem_width(&self, arr: ArrId) -> u8 {
         self.widths(arr).1
     }
 
-    /// Total number of Ackermann functional-congruence axioms emitted so far.
+    /// Total number of Ackermann functional-congruence axioms emitted, saturating at `u32::MAX`.
     #[must_use]
     pub fn ackermann_axioms_emitted(&self) -> u32 {
         self.ackermann_axioms
     }
 
     fn widths(&self, arr: ArrId) -> (u8, u8) {
-        match self.nodes.0[idx(arr.0)] {
+        let Some(&node) = self.nodes.0.as_slice().get(idx(arr.0)) else {
+            return (0, 0);
+        };
+        match node {
             ArrayNode::Base { idx_width, elem_width, .. }
             | ArrayNode::Store { idx_width, elem_width, .. } => (idx_width, elem_width),
         }
     }
 
     fn select_base(&mut self, bv: &mut BvBuilder<'_>, base_id: u32, query_idx: BvId) -> BvId {
-        let base_slot = idx(base_id);
-        for &(prev_idx, prev_val) in self.bases.0[base_slot].reads.0.as_slice() {
+        let Some(base) = self.bases.0.as_mut_slice().get_mut(idx(base_id)) else {
+            return bv.invalid_term();
+        };
+        for &(prev_idx, prev_val) in base.reads.0.as_slice() {
             if prev_idx == query_idx {
+                if bv.term_width(prev_val) != base.elem_width {
+                    return bv.invalid_term();
+                }
                 return prev_val;
             }
         }
 
-        let prev_count = self.bases.0[base_slot].reads.0.len();
-        let read_ordinal = count32(prev_count);
-        let elem_width = self.bases.0[base_slot].elem_width;
+        let Ok(read_ordinal) = len32(base.reads.0.len()) else {
+            return bv.invalid_term();
+        };
         let var_name = format_scratch(
             self.alloc,
-            format_args!("{}__read_{}", self.bases.0[base_slot].name.0.as_str(), read_ordinal),
+            format_args!("{}__read_{}", base.name.0.as_str(), read_ordinal),
         );
-        let fresh_val = bv.add_bv_var(var_name.0.as_str(), elem_width);
+        let fresh_val = bv.add_bv_var(var_name.0.as_str(), base.elem_width);
 
-        let mut j = 0usize;
-        while j < prev_count {
-            let (prev_idx, prev_val) = self.bases.0[base_slot].reads.0[j];
+        for &(prev_idx, prev_val) in base.reads.0.as_slice() {
             let same_idx = bv.cmp(BvCmp::Eq, query_idx, prev_idx);
             let same_val = bv.cmp(BvCmp::Eq, fresh_val, prev_val);
             let ack = bv.pred_implies(same_idx, same_val);
             bv.add_assume(ack);
-            self.ackermann_axioms += 1;
-            j += 1;
+            self.ackermann_axioms = self.ackermann_axioms.saturating_add(1);
         }
 
         with alloc = self.alloc {
-            self.bases.0[base_slot].reads.0.push((query_idx, fresh_val));
+            base.reads.0.push((query_idx, fresh_val));
         }
         fresh_val
     }

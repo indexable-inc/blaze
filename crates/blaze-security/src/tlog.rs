@@ -196,7 +196,7 @@ fn validate_policy_parts(threshold: u8, authorized_keys: &[[u8; 32]]) -> Result<
         });
     }
     for (i, key) in authorized_keys.iter().enumerate() {
-        if authorized_keys[..i].iter().any(|prev| ct_eq_32(prev, key)) {
+        if authorized_keys.iter().take(i).any(|prev| ct_eq_32(prev, key)) {
             return Err(ThresholdError::DuplicateAuthorizedKey { pubkey: *key });
         }
     }
@@ -225,13 +225,13 @@ pub fn verify_threshold_parts(
     let authorized = policy.authorized_keys.as_slice();
     validate_policy_parts(policy.threshold, authorized)?;
 
-    let mut verified_count = 0usize;
     for (idx, sig) in signatures.iter().enumerate() {
         if !authorized.iter().any(|key| ct_eq_32(key, &sig.signer_pubkey)) {
             return Err(ThresholdError::UnknownSigner { signer_pubkey: sig.signer_pubkey });
         }
-        if signatures[..idx]
+        if signatures
             .iter()
+            .take(idx)
             .any(|prev| ct_eq_32(&prev.signer_pubkey, &sig.signer_pubkey))
         {
             return Err(ThresholdError::DuplicateSigner { signer_pubkey: sig.signer_pubkey });
@@ -242,9 +242,9 @@ pub fn verify_threshold_parts(
         vk.verify_parts(message_parts, &sig.signature).map_err(|refused| {
             ThresholdError::InvalidSignature { signer_pubkey: sig.signer_pubkey, refused }
         })?;
-        verified_count += 1;
     }
 
+    let verified_count = signatures.len();
     if verified_count < usize::from(policy.threshold) {
         return Err(ThresholdError::InsufficientSignatures {
             required: policy.threshold,
@@ -321,32 +321,28 @@ impl<'a> DropWith<Alloc<'a>> for LogEntry {
 
 impl LogEntry {
     /// Computes the RFC 6962 domain-separated Merkle leaf hash (`0x00 || canonical_entry`) for
-    /// this log entry with zero heap allocation.
+    /// this log entry with zero heap allocation. Entries exceeding the v1 field length
+    /// limit use a distinct domain and 64-bit lengths to avoid ambiguous framing.
     #[must_use]
     pub fn leaf_hash(&self) -> [u8; 32] {
-        let mut hasher = blaze_blake3::Hasher::new();
-        hasher.update(&[TLOG_LEAF_PREFIX]);
-        hasher.update(TLOG_ENTRY_DOMAIN);
-        hasher.update(
-            &u32::try_from(self.artifact_name.len())
-                .expect("artifact_name length fits u32")
-                .to_le_bytes(),
-        );
-        hasher.update(self.artifact_name.as_bytes());
-        hasher.update(
-            &u32::try_from(self.version.len())
-                .expect("version length fits u32")
-                .to_le_bytes(),
-        );
-        hasher.update(self.version.as_bytes());
-        hasher.update(
-            &u32::try_from(self.target_triple.len())
-                .expect("target_triple length fits u32")
-                .to_le_bytes(),
-        );
-        hasher.update(self.target_triple.as_bytes());
-        hasher.update(&self.artifact_digest);
-        hasher.finalize()
+        let fields = [
+            self.artifact_name.as_bytes(),
+            self.version.as_bytes(),
+            self.target_triple.as_bytes(),
+        ];
+        let wide = fields.iter().any(|field| u32::try_from(field.len()).is_err());
+        let mut hash = crate::ProofHash { inner: blaze_blake3::Hasher::new(), wide };
+        hash.inner.update(&[TLOG_LEAF_PREFIX]);
+        if wide {
+            hash.inner.update(b"blaze-tlog-entry-wide-v1\0");
+        } else {
+            hash.inner.update(TLOG_ENTRY_DOMAIN);
+        }
+        for field in fields {
+            hash.field(field);
+        }
+        hash.inner.update(&self.artifact_digest);
+        hash.inner.finalize()
     }
 }
 
@@ -510,6 +506,8 @@ pub fn compute_merkle_root(leaf_hashes: &[[u8; 32]]) -> [u8; 32] {
     if leaf_hashes.is_empty() {
         return hash_empty_tree();
     }
+    // One slot per set bit of the processed count, plus the next leaf.
+    // A slice of 32-byte leaves has strictly fewer than 2^63 elements.
     let mut stack = [[0u8; 32]; MAX_MERKLE_PROOF_HASHES];
     let mut heights = [0u8; MAX_MERKLE_PROOF_HASHES];
     let mut len = 0usize;
@@ -546,24 +544,26 @@ using alloc: Alloc<'_>
     let n = leaf_hashes.len();
     if n == 0 || leaf_idx >= n {
         return Err(TlogError::LeafIndexOutOfRange {
-            leaf_idx: u64::try_from(leaf_idx).expect("usize fits u64"),
-            tree_size: u64::try_from(n).expect("usize fits u64"),
+            leaf_idx: u64::try_from(leaf_idx).unwrap_or(u64::MAX),
+            tree_size: u64::try_from(n).unwrap_or(u64::MAX),
         });
     }
 
     let cap = alloc;
     let mut hashes = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
-    let mut lo = 0usize;
-    let mut hi = n;
-
-    while hi - lo > 1 {
-        let k = largest_power_of_two_less_than(hi - lo);
-        if leaf_idx - lo < k {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo + k..hi]));
-            hi = lo + k;
+    let mut subtree = leaf_hashes;
+    let mut index = leaf_idx;
+    while subtree.len() > 1 {
+        let k = largest_power_of_two_less_than(subtree.len());
+        let (left, right) = subtree.split_at_checked(k)
+            .ok_or(TlogError::InvalidProofLength { len: hashes.len() })?;
+        if index < k {
+            hashes.push(compute_merkle_root(right));
+            subtree = left;
         } else {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo..lo + k]));
-            lo += k;
+            hashes.push(compute_merkle_root(left));
+            subtree = right;
+            index -= k;
         }
     }
 
@@ -582,8 +582,8 @@ using alloc: Alloc<'_>
     let new_size = leaf_hashes.len();
     if old_size > new_size {
         return Err(TlogError::TreeShrunk {
-            old_size: u64::try_from(old_size).expect("usize fits u64"),
-            new_size: u64::try_from(new_size).expect("usize fits u64"),
+            old_size: u64::try_from(old_size).unwrap_or(u64::MAX),
+            new_size: u64::try_from(new_size).unwrap_or(u64::MAX),
         });
     }
     if old_size == 0 || old_size == new_size {
@@ -592,26 +592,27 @@ using alloc: Alloc<'_>
 
     let cap = alloc;
     let mut hashes = LinearGuard::new(Vec::<[u8; 32]>::new(), |v| v.drop_with(cap));
-    let mut lo = 0usize;
-    let mut hi = new_size;
+    let mut subtree = leaf_hashes;
     let mut m = old_size;
     let mut start_from_old_root = true;
 
-    while m < hi - lo {
-        let k = largest_power_of_two_less_than(hi - lo);
+    while m < subtree.len() {
+        let k = largest_power_of_two_less_than(subtree.len());
+        let (left, right) = subtree.split_at_checked(k)
+            .ok_or(TlogError::InvalidProofLength { len: hashes.len() })?;
         if m <= k {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo + k..hi]));
-            hi = lo + k;
+            hashes.push(compute_merkle_root(right));
+            subtree = left;
         } else {
-            hashes.push(compute_merkle_root(&leaf_hashes[lo..lo + k]));
-            lo += k;
+            hashes.push(compute_merkle_root(left));
+            subtree = right;
             m -= k;
             start_from_old_root = false;
         }
     }
 
     if !start_from_old_root {
-        hashes.push(compute_merkle_root(&leaf_hashes[lo..hi]));
+        hashes.push(compute_merkle_root(subtree));
     }
 
     hashes.as_mut_slice().reverse();
@@ -712,9 +713,7 @@ pub fn verify_consistency(
         return Ok(());
     }
 
-    if hashes.is_empty() {
-        return Err(TlogError::InvalidProofLength { len: 0 });
-    }
+    let (first, tail) = hashes.split_first().ok_or(TlogError::InvalidProofLength { len: 0 })?;
 
     let mut fn_idx = old_size - 1;
     let mut sn = new_size - 1;
@@ -726,7 +725,7 @@ pub fn verify_consistency(
     let (mut fr, mut sr, rest) = if old_size.is_power_of_two() {
         (*old_root, *old_root, hashes)
     } else {
-        (hashes[0], hashes[0], &hashes[1..])
+        (*first, *first, tail)
     };
 
     for c in rest {

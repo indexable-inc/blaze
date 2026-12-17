@@ -114,10 +114,8 @@ pub const IV: [u64; 8] = [
 /// message schedule kept as a ring of 16 words.
 fn compress(state: &mut [u64; 8], block: &[u8; BLOCK_LEN]) {
     let mut w = [0u64; 16];
-    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(8)) {
-        let mut be = [0u8; 8];
-        be.copy_from_slice(bytes);
-        *word = u64::from_be_bytes(be);
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<8>().0) {
+        *word = u64::from_be_bytes(*bytes);
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for (t, k) in K.iter().enumerate() {
@@ -203,12 +201,10 @@ impl Sha512 {
             compress(&mut self.state, &self.buffer);
             self.buffered = 0;
         }
-        let mut blocks = input.chunks_exact(BLOCK_LEN);
-        for block in &mut blocks {
-            let block: &[u8; BLOCK_LEN] = block.try_into().expect("chunks_exact gives whole blocks");
+        let (blocks, rest) = input.as_chunks::<BLOCK_LEN>();
+        for block in blocks {
             compress(&mut self.state, block);
         }
-        let rest = blocks.remainder();
         self.buffer[..rest.len()].copy_from_slice(rest);
         self.buffered = rest.len();
     }
@@ -249,8 +245,8 @@ impl Sha512 {
         self.buffer[BLOCK_LEN - 16..].copy_from_slice(&bits.to_be_bytes());
         compress(&mut self.state, &self.buffer);
         let mut out = [0u8; DIGEST_LEN];
-        for (bytes, word) in out.chunks_exact_mut(8).zip(self.state) {
-            bytes.copy_from_slice(&word.to_be_bytes());
+        for (bytes, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.state) {
+            *bytes = word.to_be_bytes();
         }
         out
     }

@@ -14,18 +14,29 @@
         "crates/blaze-ed25519/src/sha512.rs",
         "crates/blaze-ed25519/src/tests/vectors.rs"
       ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P1",
+      "summary": "Replace signature/block expect conversions with typed chunks and remove enum-wide dead_code suppression",
+      "mechanism": "Replaced signature split_at/try_into().expect() in lib.rs and SHA-512 block/word chunk conversions in sha512.rs with typed as_chunks/as_chunks_mut; gated Plant::None under #[cfg(test)] to eliminate #[cfg_attr(not(test), expect(dead_code))]; preserved #3912 pre-mutation u128::MAX / 8 overflow guard, constant-time comparisons, and secret scrubbing; verified all 8 files clean of Stage-0 traps, finite-enum wildcards, and bare #[allow(...)].",
+      "files": [
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/sha512.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] Ed25519 verification + SHA-384/512 primitive crate; optional future split could extract sha512 as a standalone hash crate since blaze-tls/blaze-pqc/blaze-security import it; clean after H46 (#3912) and H78 (#3936)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] Ed25519 verification + SHA-384/512 primitive crate; optional future split could extract sha512 as a standalone hash crate since blaze-tls/blaze-pqc/blaze-security import it; clean after H46 (#3912), H78 (#3936), and H187."
   },
   "conclusions": [
     "SHA-512 and SHA-384 streaming byte accounting enforces checked pre-mutation bit-length bounds (u128::MAX / 8) with regression vectors (#3912).",
     "Cross-crate crypto seam verified (#3936): verify enforces exact 32-byte public keys and 64-byte signatures returning Result<(), Refused>, consumed cleanly by blaze-tls, blaze-pqc, and blaze-security, while public sha512 serves SHA-384/512 to all three.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and typed-chunk signature/block parsing across all 8 files while preserving #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187)."
   ]
 }

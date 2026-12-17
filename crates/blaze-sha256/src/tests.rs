@@ -129,10 +129,10 @@ fn reference(bytes: &[u8]) -> [u8; 32] {
             all(target_arch = "x86_64", target_feature = "sse2")
         )
     ),
-    allow(unsafe_code, reason = "exercises each hardware backend directly after verifying its CPU features")
+    expect(unsafe_code, reason = "exercises each hardware backend directly after verifying its CPU features")
 )]
-fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> {
-    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = Vec::new();
+fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[[u8; 64]]))> {
+    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[[u8; 64]]))> = Vec::new();
     out.push(("portable", portable));
     #[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     if std::arch::is_aarch64_feature_detected!("sha2") {
@@ -204,10 +204,11 @@ fn nist_key_lengths_and_unaligned_slices() {
             assert_eq!(digest(slice), reference(slice), "digest offset={offset} len={len}");
             if len % 64 == 0 {
                 let mut want = INITIAL;
-                portable(&mut want, slice);
+                let (blocks, _) = slice.as_chunks::<64>();
+                portable(&mut want, blocks);
                 for (name, path) in paths() {
                     let mut got = INITIAL;
-                    path(&mut got, slice);
+                    path(&mut got, blocks);
                     assert_eq!(got, want, "{name}: offset={offset} len={len}");
                 }
             }
@@ -220,12 +221,13 @@ fn instructions_as_portable() {
     let bytes = noise(70_000, 2);
     for len in [0, 64, 128, 4096, 16384, 69_952] {
         let (mut fast, mut slow) = (INITIAL, INITIAL);
-        compress(&mut fast, &bytes[..len]);
-        portable(&mut slow, &bytes[..len]);
+        let (blocks, _) = bytes[..len].as_chunks::<64>();
+        compress(&mut fast, blocks);
+        portable(&mut slow, blocks);
         assert_eq!(fast, slow, "{len} bytes");
         for (name, path) in paths() {
             let mut state = INITIAL;
-            path(&mut state, &bytes[..len]);
+            path(&mut state, blocks);
             assert_eq!(state, slow, "{name}, {len} bytes");
         }
     }
@@ -239,10 +241,11 @@ fn every_path_on_random_states() {
         let bytes = noise(blocks * 64, rng.next_u64());
         let start: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
         let mut want = start;
-        portable(&mut want, &bytes);
+        let (blocks, _) = bytes.as_chunks::<64>();
+        portable(&mut want, blocks);
         for (name, path) in paths() {
             let mut state = start;
-            path(&mut state, &bytes);
+            path(&mut state, blocks);
             assert_eq!(state, want, "{name}, round {round}");
         }
     }

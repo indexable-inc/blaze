@@ -73,7 +73,7 @@ pub struct AutoConfig {
     /// Deterministic PRNG seed (`SplitMix64`) for tie-breaking equally-scored candidates.
     /// `0` selects canonical priority order; non-zero seeds deterministically explore variants.
     pub seed: u64,
-    /// Maximum proof-search depth.
+    /// Maximum proof-search depth, capped at 64 to bound recursive stack use.
     pub max_depth: u32,
     /// Maximum equational rewrite steps along a single branch.
     pub max_rewrite_steps: u32,
@@ -402,7 +402,7 @@ pub fn auto_prove_portfolio<'a>(
     let mut cumulative_used: u32 = 0;
     let mut last_failure: Option<AutoFailure<'a>> = None;
 
-    for i in 0..count {
+    for (i, strategy) in (0..count).zip(strategies.into_iter().cycle()) {
         if remaining == 0 {
             break;
         }
@@ -412,7 +412,6 @@ pub fn auto_prove_portfolio<'a>(
         } else {
             (remaining / slices_left).max(1)
         };
-        let strategy = strategies[idx(i) % strategies.len()];
         let seed = if i == 0 { base_seed } else { splitmix64(&mut prng) | 1 };
         let cfg = AutoConfig::new(slice_fuel, seed).with_strategy(strategy);
 
@@ -750,13 +749,13 @@ fn mk_eq_subst(
     let eq_rec_n = idx_env.eq_rec_n?;
 
     // Construct `motive = fun (x : α) (_ : Eq.{u} α a x) => motive_fn x`.
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let eq_c = env.mk_const(eq_n, &[u]);
     let eq_a_x = env.mk_apps(eq_c, &[alpha, a, x_fv]);
     let m_x = env.mk_app(motive_fn, x_fv);
     let m_x_whnf = env.whnf(m_x).unwrap_or(m_x);
     // Keep body closed under the dummy `_ : Eq α a x` binder.
-    let (_h_id, _h_fv) = env.mk_fresh_fvar(eq_a_x);
+    let Ok((_h_id, _h_fv)) = env.try_mk_fresh_fvar(eq_a_x) else { return None };
     let body_under_h = env.abstract_fvar(m_x_whnf, _h_id).ok()?;
     let inner_lam = env.mk_lam(eq_a_x, body_under_h);
     let body_under_x = env.abstract_fvar(inner_lam, x_id).ok()?;
@@ -778,7 +777,7 @@ fn mk_eq_symm(
 ) -> Option<ExprId> {
     let eq_n = idx_env.eq_n?;
     let prop_lvl = env.level_zero();
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let eq_c = env.mk_const(eq_n, &[u]);
     let eq_x_a = env.mk_apps(eq_c, &[alpha, x_fv, a]);
     let abs = env.abstract_fvar(eq_x_a, x_id).ok()?;
@@ -801,7 +800,7 @@ fn mk_eq_trans(
 ) -> Option<ExprId> {
     let eq_n = idx_env.eq_n?;
     let prop_lvl = env.level_zero();
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let eq_c = env.mk_const(eq_n, &[u]);
     let eq_a_x = env.mk_apps(eq_c, &[alpha, a, x_fv]);
     let abs = env.abstract_fvar(eq_a_x, x_id).ok()?;
@@ -826,7 +825,7 @@ fn mk_congr_arg(
     let v = env.infer_sort(beta).ok()?;
     let prop_lvl = env.level_zero();
 
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(alpha) else { return None };
     let fx = env.mk_app(f, x_fv);
     let eq_c = env.mk_const(eq_n, &[v]);
     let eq_fa_fx = env.mk_apps(eq_c, &[beta, fa, fx]);
@@ -853,7 +852,7 @@ fn mk_congr_fun(
     let v = env.infer_sort(beta).ok()?;
     let prop_lvl = env.level_zero();
 
-    let (fn_id, fn_fv) = env.mk_fresh_fvar(fn_ty);
+    let Ok((fn_id, fn_fv)) = env.try_mk_fresh_fvar(fn_ty) else { return None };
     let fn_a = env.mk_app(fn_fv, a);
     let eq_c = env.mk_const(eq_n, &[v]);
     let eq_fa_fna = env.mk_apps(eq_c, &[beta, fa, fn_a]);
@@ -874,7 +873,7 @@ fn mk_false_elim(
     let false_rec_n = idx_env.false_rec_n?;
     let v = env.infer_sort(target_ty).ok()?;
     let false_c = env.mk_const(false_n, &[]);
-    let (fv_id, _fv) = env.mk_fresh_fvar(false_c);
+    let Ok((fv_id, _fv)) = env.try_mk_fresh_fvar(false_c) else { return None };
     let body = env.abstract_fvar(target_ty, fv_id).ok()?;
     let motive = env.mk_lam(false_c, body);
     let rec_c = env.mk_const(false_rec_n, &[v]);
@@ -939,7 +938,7 @@ fn mk_ctor_ne_false(
     let false_c = env.mk_const(false_n, &[]);
 
     let Expr::ForallE { body: after_motive, .. } = env.expr(rec_ty_inst) else { return None };
-    let (m_fv_id, _) = env.mk_fresh_fvar(ind_ty);
+    let Ok((m_fv_id, _)) = env.try_mk_fresh_fvar(ind_ty) else { return None };
     let const_prop_body = env.abstract_fvar(prop, m_fv_id).ok()?;
     let const_prop = env.mk_lam(ind_ty, const_prop_body);
     rec_ty_inst = env.instantiate(after_motive, const_prop).ok()?;
@@ -965,7 +964,7 @@ fn mk_ctor_ne_false(
 
     // Build `M = fun (x : ind_ty) => @T.rec.{1} (fun _ => Prop) minor_0 ... minor_{k-1} x`.
     let rec_c = env.mk_const(rec_n, &[type0_lvl]);
-    let (x_id, x_fv) = env.mk_fresh_fvar(ind_ty);
+    let Ok((x_id, x_fv)) = env.try_mk_fresh_fvar(ind_ty) else { return None };
     with alloc = rec_args.1 {
         rec_args.0.push(x_fv);
     }
@@ -989,7 +988,7 @@ fn wrap_const_for_telescope(
     loop {
         let w = env.whnf(ty).ok()?;
         let Expr::ForallE { binder_ty, body } = env.expr(w) else { break };
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
+        let Ok((fv_id, fv)) = env.try_mk_fresh_fvar(binder_ty) else { return None };
         with alloc = binders.1 {
             binders.0.push((fv_id, binder_ty));
         }
@@ -1096,14 +1095,14 @@ impl<'a> CcGraph<'a> {
         }
     }
 
-    fn intern(&mut self, env: &KernelEnv<'a>, e: ExprId, depth: u32) -> u32 {
+    fn intern(&mut self, env: &KernelEnv<'a>, e: ExprId, depth: u32) -> Result<u32, StepAbort> {
         if let Some(&id) = self.expr_to_node.get(&e) {
-            return id;
+            return Ok(id);
         }
         let app = if depth < 24 {
             if let Expr::App(f, a) = env.expr(e) {
-                let fn_id = self.intern(env, f, depth + 1);
-                let arg_id = self.intern(env, a, depth + 1);
+                let fn_id = self.intern(env, f, depth + 1)?;
+                let arg_id = self.intern(env, a, depth + 1)?;
                 Some((fn_id, arg_id))
             } else {
                 None
@@ -1111,7 +1110,9 @@ impl<'a> CcGraph<'a> {
         } else {
             None
         };
-        let id = self.nodes.0.len() as u32;
+        // Node IDs are private to this append-only graph. Never let a new
+        // expression alias an existing proof node on index overflow.
+        let id = u32::try_from(self.nodes.0.len()).map_err(|_| StepAbort::NoProof)?;
         with alloc = self.nodes.1 {
             self.nodes.0.push(CcNode {
                 expr: e,
@@ -1122,7 +1123,7 @@ impl<'a> CcGraph<'a> {
             });
         }
         self.expr_to_node.insert(e, id);
-        id
+        Ok(id)
     }
 
     fn find(&mut self, mut x: u32) -> u32 {
@@ -1181,8 +1182,9 @@ impl<'a> CcGraph<'a> {
             }
             let Ok(ty) = env.infer_type(e) else { continue };
             let Ok(u) = env.infer_sort(ty) else { continue };
-            let wn = self.intern(env, w, 0);
-            self.enqueue(i as u32, wn, CcJustify::DefEq { u, ty });
+            let wn = self.intern(env, w, 0)?;
+            let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
+            self.enqueue(node, wn, CcJustify::DefEq { u, ty });
         }
 
         // Fixed-point congruence saturation bounded by fuel.
@@ -1223,23 +1225,24 @@ impl<'a> CcGraph<'a> {
             for i in 0..n {
                 state.tick()?;
                 if let Some((f, a)) = self.nodes.0[i].app {
+                    let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
                     let rf = self.find(f);
                     let ra = self.find(a);
                     let key = (rf, ra);
                     if let Some(&prev) = self.sig_table.get(&key) {
-                        if self.find(prev) != self.find(i as u32) {
+                        if self.find(prev) != self.find(node) {
                             let Some((pf, pa)) = self.nodes.0[idx(prev)].app else { continue };
                             with alloc = self.pending.1 {
                                 self.pending.0.push((
                                     prev,
-                                    i as u32,
+                                    node,
                                     CcJustify::Congr { f1: pf, f2: f, a1: pa, a2: a },
                                 ));
                             }
                             changed = true;
                         }
                     } else {
-                        self.sig_table.insert(key, i as u32);
+                        self.sig_table.insert(key, node);
                     }
                 }
             }
@@ -1309,8 +1312,7 @@ impl<'a> CcGraph<'a> {
         let mut current_node = src;
         let mut acc_proof: Option<ExprId> = None;
 
-        for i in 0..lca_idx_in_src {
-            let (from_n, edge_opt) = src_anc.0[i];
+        for &(from_n, edge_opt) in src_anc.0.as_slice().get(..lca_idx_in_src)? {
             let edge = edge_opt?;
             let step_pf =
                 self.explain_edge(env, idx_env, from_n, edge.to, edge.forward, edge.justify, depth + 1)?;
@@ -1576,7 +1578,7 @@ fn prove_goal<'a>(
     rw_steps: u32,
 ) -> Result<ExprId, StepAbort> {
     state.tick()?;
-    if depth > state.config.max_depth {
+    if depth > state.config.max_depth.min(64) {
         state.hit_depth = true;
         state.note_open(goal, depth);
         return Err(StepAbort::Depth);
@@ -1590,8 +1592,9 @@ fn prove_goal<'a>(
         state.active_goals.0.push(goal_key);
     }
     let result = prove_goal_inner(env, idx_env, ctx, goal, state, depth, rw_steps);
-    let popped = state.active_goals.0.pop();
-    debug_assert_eq!(popped, Some(goal_key));
+    if state.active_goals.0.pop() != Some(goal_key) {
+        return Err(StepAbort::NoProof);
+    }
     if result.is_err() {
         state.note_open(goal, depth);
     }
@@ -1620,7 +1623,7 @@ fn prove_goal_inner<'a>(
     let goal_whnf = env.whnf(goal).map_err(StepAbort::Kernel)?;
     if let Expr::ForallE { binder_ty, body } = env.expr(goal_whnf) {
         state.tick()?;
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
+        let (fv_id, fv) = env.try_mk_fresh_fvar(binder_ty).map_err(StepAbort::Kernel)?;
         let inst_body = env.instantiate(body, fv).map_err(StepAbort::Kernel)?;
         let mark = ctx.snapshot();
         ctx.push_fvar(fv_id, fv, binder_ty);
@@ -1863,7 +1866,7 @@ fn saturate_context<'a>(
         let snapshot_len = ctx.hyps.0.len();
         for i in 0..snapshot_len {
             state.tick()?;
-            let h = ctx.hyps.0[i];
+            let &h = ctx.hyps.0.as_slice().get(i).ok_or(StepAbort::NoProof)?;
             // Unpack `And A B`
             if let Some((a, b)) = decompose_binary(env, idx_env.and_n, h.ty) {
                 if let Some(left_n) = idx_env.and_left_n {
@@ -1912,7 +1915,7 @@ fn saturate_context<'a>(
                 if ctx.hyps.0.len() >= 48 {
                     break;
                 }
-                let arg = ctx.hyps.0[j];
+                let &arg = ctx.hyps.0.as_slice().get(j).ok_or(StepAbort::NoProof)?;
                 if !env.is_def_eq(arg.ty, binder_ty).unwrap_or(false) {
                     continue;
                 }
@@ -1941,8 +1944,8 @@ fn mk_and_proj_via_rec(
 ) -> Option<ExprId> {
     let target = if pick_left { a } else { b };
     let v = env.infer_sort(target).ok()?;
-    let (fa_id, fa) = env.mk_fresh_fvar(a);
-    let (fb_id, fb) = env.mk_fresh_fvar(b);
+    let Ok((fa_id, fa)) = env.try_mk_fresh_fvar(a) else { return None };
+    let Ok((fb_id, fb)) = env.try_mk_fresh_fvar(b) else { return None };
     let chosen = if pick_left { fa } else { fb };
     let abs_b = env.abstract_fvar(chosen, fb_id).ok()?;
     let lam_b = env.mk_lam(b, abs_b);
@@ -1950,7 +1953,7 @@ fn mk_and_proj_via_rec(
     let minor = env.mk_lam(a, abs_a);
     // And.rec.{u} : ∀ {a b : Prop} {motive : And a b → Sort u} (intro : a → b → motive ...) (t : And a b), motive t
     let and_ty = env.infer_type(h).ok()?;
-    let (ft_id, _) = env.mk_fresh_fvar(and_ty);
+    let Ok((ft_id, _)) = env.try_mk_fresh_fvar(and_ty) else { return None };
     let m_body = env.abstract_fvar(target, ft_id).ok()?;
     let motive = env.mk_lam(and_ty, m_body);
     let rec_c = env.mk_const(and_rec_n, &[v]);
@@ -1987,21 +1990,21 @@ fn try_congruence_closure<'a>(
 
     let mut cc = CcGraph::new(env.alloc());
     for &(u, alpha, a, b, pf) in eq_hyps.0.as_slice() {
-        let na = cc.intern(env, a, 0);
-        let nb = cc.intern(env, b, 0);
+        let na = cc.intern(env, a, 0)?;
+        let nb = cc.intern(env, b, 0)?;
         cc.enqueue(na, nb, CcJustify::Hyp { u, ty: alpha, proof: pf });
     }
 
     // Intern goal sides (if equality) and predicate hypotheses for transport.
     let goal_eq = decompose_eq(env, idx_env, goal);
     let goal_nodes = if let Some((_, _, gl, gr)) = goal_eq {
-        let nl = cc.intern(env, gl, 0);
-        let nr = cc.intern(env, gr, 0);
+        let nl = cc.intern(env, gl, 0)?;
+        let nr = cc.intern(env, gr, 0)?;
         Some((nl, nr))
     } else {
-        let _ = cc.intern(env, goal, 0);
+        cc.intern(env, goal, 0)?;
         for h in ctx.hyps.0.as_slice() {
-            let _ = cc.intern(env, h.ty, 0);
+            cc.intern(env, h.ty, 0)?;
         }
         None
     };
@@ -2029,15 +2032,16 @@ fn try_congruence_closure<'a>(
             let Expr::Const { name: c_name, .. } = env.expr(head) else { continue };
             let Some(DeclKind::Ctor { ind_name, ctor_idx, num_params: 0, .. }) =
                 env.decl_kind(c_name) else { continue };
-            let r = cc.find(i as u32);
+            let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
+            let r = cc.find(node);
             let Some(&(other_node, other_ind, other_idx)) = rep_to_ctor.get(&r) else {
-                rep_to_ctor.insert(r, (i as u32, ind_name, ctor_idx));
+                rep_to_ctor.insert(r, (node, ind_name, ctor_idx));
                 continue;
             };
             if other_ind != ind_name || other_idx == ctor_idx {
                 continue;
             }
-            let Some(eq_pf) = cc.explain(env, idx_env, other_node, i as u32, 0) else { continue };
+            let Some(eq_pf) = cc.explain(env, idx_env, other_node, node, 0) else { continue };
             let lhs = cc.nodes.0[idx(other_node)].expr;
             let Ok(ind_ty) = env.infer_type(lhs) else { continue };
             let Ok(u) = env.infer_sort(ind_ty) else { continue };
@@ -2099,7 +2103,7 @@ fn try_exists_elim<'a>(
 
     let len = ctx.hyps.0.len();
     for i in 0..len {
-        let h = ctx.hyps.0[i];
+        let &h = ctx.hyps.0.as_slice().get(i).ok_or(StepAbort::NoProof)?;
         let Some((u, alpha, pred)) = decompose_exists(env, idx_env, h.ty) else { continue };
         // Check if we already unpacked this `Exists` (avoid infinite re-elimination).
         let already = ctx.hyps.0.as_slice().iter().any(|other| {
@@ -2109,10 +2113,10 @@ fn try_exists_elim<'a>(
             continue;
         }
         state.tick()?;
-        let (w_id, w_fv) = env.mk_fresh_fvar(alpha);
+        let (w_id, w_fv) = env.try_mk_fresh_fvar(alpha).map_err(StepAbort::Kernel)?;
         let pw_raw = env.mk_app(pred, w_fv);
         let pw = env.whnf(pw_raw).unwrap_or(pw_raw);
-        let (hw_id, hw_fv) = env.mk_fresh_fvar(pw);
+        let (hw_id, hw_fv) = env.try_mk_fresh_fvar(pw).map_err(StepAbort::Kernel)?;
 
         let mark = ctx.snapshot();
         ctx.push_fvar(w_id, w_fv, alpha);
@@ -2125,7 +2129,7 @@ fn try_exists_elim<'a>(
             let abs_w = env.abstract_fvar(lam_hw, w_id).map_err(StepAbort::Kernel)?;
             let minor = env.mk_lam(alpha, abs_w);
 
-            let (t_id, _) = env.mk_fresh_fvar(h.ty);
+            let (t_id, _) = env.try_mk_fresh_fvar(h.ty).map_err(StepAbort::Kernel)?;
             let m_body = env.abstract_fvar(goal, t_id).map_err(StepAbort::Kernel)?;
             let motive = env.mk_lam(h.ty, m_body);
             let rec_c = env.mk_const(ex_rec_n, &[u]);
@@ -2153,7 +2157,7 @@ fn try_or_elim<'a>(
 
     let len = ctx.hyps.0.len();
     for i in 0..len {
-        let h = ctx.hyps.0[i];
+        let &h = ctx.hyps.0.as_slice().get(i).ok_or(StepAbort::NoProof)?;
         let Some((a, b)) = decompose_binary(env, idx_env.or_n, h.ty) else { continue };
         // Skip if either disjunct is already in context (prevents infinite splitting).
         let already = ctx
@@ -2166,14 +2170,14 @@ fn try_or_elim<'a>(
         }
         state.tick()?;
 
-        let (ha_id, ha_fv) = env.mk_fresh_fvar(a);
+        let (ha_id, ha_fv) = env.try_mk_fresh_fvar(a).map_err(StepAbort::Kernel)?;
         let mark_a = ctx.snapshot();
         ctx.push_fvar(ha_id, ha_fv, a);
         let res_a = prove_goal(env, idx_env, ctx, goal, state, depth + 1, rw_steps);
         ctx.restore(mark_a);
         let Ok(pf_a) = res_a else { continue };
 
-        let (hb_id, hb_fv) = env.mk_fresh_fvar(b);
+        let (hb_id, hb_fv) = env.try_mk_fresh_fvar(b).map_err(StepAbort::Kernel)?;
         let mark_b = ctx.snapshot();
         ctx.push_fvar(hb_id, hb_fv, b);
         let res_b = prove_goal(env, idx_env, ctx, goal, state, depth + 1, rw_steps);
@@ -2185,7 +2189,7 @@ fn try_or_elim<'a>(
         let abs_b = env.abstract_fvar(pf_b, hb_id).map_err(StepAbort::Kernel)?;
         let lam_b = env.mk_lam(b, abs_b);
 
-        let (t_id, _) = env.mk_fresh_fvar(h.ty);
+        let (t_id, _) = env.try_mk_fresh_fvar(h.ty).map_err(StepAbort::Kernel)?;
         let m_body = env.abstract_fvar(goal, t_id).map_err(StepAbort::Kernel)?;
         let motive = env.mk_lam(h.ty, m_body);
         let rec_c = env.mk_const(or_rec_n, &[]);
@@ -2345,12 +2349,10 @@ fn try_equational_rewrite<'a>(
     // Score & deterministically sort rules (local rules first, tie-broken by seed).
     if state.config.seed != 0 && rules.0.len() > 1 {
         // Keep local hypotheses ahead of global lemmas, tie-breaking within each group.
-        let mut local_end = 0usize;
-        while local_end < rules.0.len() && rules.0[local_end].is_local {
-            local_end += 1;
-        }
+        let local_end = rules.0.as_slice().iter().take_while(|rule| rule.is_local).count();
         let mut rng = state.config.seed ^ (u64::from(depth) << 32) ^ u64::from(rw_steps) ^ 0x5257_0000;
-        let (local, global) = rules.0.as_mut_slice().split_at_mut(local_end);
+        let (local, global) = rules.0.as_mut_slice().split_at_mut_checked(local_end)
+            .ok_or(StepAbort::NoProof)?;
         shuffle(local, &mut rng);
         shuffle(global, &mut rng);
     }
@@ -2487,7 +2489,7 @@ fn try_equational_rewrite<'a>(
 
                     // Build context function `ctx_fn = fun (x : opened.eq_alpha) => base_side[x / sub]`
                     // and lift `sub_eq` to `side_eq : base_side = new_side`!
-                    let (hole_id, hole_fv) = env.mk_fresh_fvar(opened.eq_alpha);
+                    let (hole_id, hole_fv) = env.try_mk_fresh_fvar(opened.eq_alpha).map_err(StepAbort::Kernel)?;
                     let (base_side, side_with_hole) =
                         if let Some((h, true)) = replace_first_subterm(env, orig_side, sub, hole_fv, 0)
                         {
@@ -2623,7 +2625,7 @@ fn open_eq_rule<'a>(
     while binders.0.len() < 12 {
         let w = env.whnf(ty).ok()?;
         let Expr::ForallE { binder_ty, body } = env.expr(w) else { break };
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
+        let Ok((fv_id, fv)) = env.try_mk_fresh_fvar(binder_ty) else { return None };
         with alloc = binders.1 {
             binders.0.push((fv_id, binder_ty));
         }
@@ -2668,7 +2670,7 @@ fn try_backward_chain<'a>(
             env,
             ctx,
             None,
-            hyp_idx as u64,
+            hyp_idx.widen_to::<u64>(),
             h.expr,
             h.ty,
             goal_whnf,
@@ -2767,7 +2769,7 @@ fn collect_backward_candidates<'a>(
     while binders.0.len() < 10 {
         let Ok(w) = env.whnf(ty) else { return };
         let Expr::ForallE { binder_ty, body } = env.expr(w) else { break };
-        let (fv_id, fv) = env.mk_fresh_fvar(binder_ty);
+        let Ok((fv_id, fv)) = env.try_mk_fresh_fvar(binder_ty) else { return };
         with alloc = binders.1 {
             binders.0.push((fv_id, binder_ty));
         }
@@ -3009,10 +3011,12 @@ fn score_nat_induction_var(env: &KernelEnv<'_>, goal: ExprId, fv_id: u32) -> u32
         let (head, args_storage) = env.unpack_app_spine(s);
         let args = &args_storage.0;
         let Expr::Const { name, .. } = env.expr(head) else { continue };
-        if matches!(env.decl_kind(name), Some(DeclKind::Def { is_theorem: false })) && !args.is_empty() {
-            if matches!(env.expr(args[args.len() - 1]), Expr::FVar { id, .. } if id == fv_id) {
+        if matches!(env.decl_kind(name), Some(DeclKind::Def { is_theorem: false })) {
+            let Some((&first, rest)) = args.as_slice().split_first() else { continue };
+            let last = rest.last().copied().unwrap_or(first);
+            if matches!(env.expr(last), Expr::FVar { id, .. } if id == fv_id) {
                 last_arg_hits = last_arg_hits.saturating_add(1);
-            } else if matches!(env.expr(args[0]), Expr::FVar { id, .. } if id == fv_id) {
+            } else if matches!(env.expr(first), Expr::FVar { id, .. } if id == fv_id) {
                 first_arg_hits = first_arg_hits.saturating_add(1);
             }
         }
@@ -3121,9 +3125,9 @@ fn try_nat_induction<'a>(
     };
 
     // Inductive step: `∀ (k : Nat) (ih : motive k), motive (Nat.succ k)`
-    let (k_id, k_fv) = env.mk_fresh_fvar(nat_ty);
+    let (k_id, k_fv) = env.try_mk_fresh_fvar(nat_ty).map_err(StepAbort::Kernel)?;
     let ih_ty = env.instantiate(abs, k_fv).map_err(StepAbort::Kernel)?;
-    let (ih_id, ih_fv) = env.mk_fresh_fvar(ih_ty);
+    let (ih_id, ih_fv) = env.try_mk_fresh_fvar(ih_ty).map_err(StepAbort::Kernel)?;
     let succ_k = env.mk_app(succ_c, k_fv);
     let step_goal = env.instantiate(abs, succ_k).map_err(StepAbort::Kernel)?;
 

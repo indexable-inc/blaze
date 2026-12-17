@@ -14,18 +14,28 @@
         "crates/blaze-sha1/src/lib.rs",
         "crates/blaze-sha1/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P1",
+      "summary": "Switch SHA-1 digest output copy to typed as_chunks_mut and verify Stage-0/wildcard/allow cleanliness",
+      "mechanism": "Replaced chunks_exact_mut(4) + copy_from_slice in Sha1::finish with typed as_chunks_mut::<4>() while preserving #3912 pre-mutation u64::MAX / 8 overflow guard and HMAC zeroization; verified both files clean of Stage-0 traps, production finite-enum wildcards, and bare #[allow(...)].",
+      "files": [
+        "crates/blaze-sha1/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Dependency-free #![no_std] #![forbid(unsafe_code)] SHA-1/HMAC-SHA1 primitive explicitly scoped to Git OIDs, WebSocket handshakes, and HOTP/TOTP; clean after H46 (#3912) and H78 (#3936)."
+    "notes": "Dependency-free #![no_std] #![forbid(unsafe_code)] SHA-1/HMAC-SHA1 primitive explicitly scoped to Git OIDs, WebSocket handshakes, and HOTP/TOTP; clean after H46 (#3912), H78 (#3936), and H187."
   },
   "conclusions": [
     "Pre-mutation bit-length overflow guards and HMAC state/pad cleanup are enforced with regression tests (#3912).",
     "Cross-crate seam verified (#3936): isolated 20-byte digest / 64-byte block primitive with zero dependents among TLS/PQC/security/signing crates, preventing accidental legacy-hash use in modern cryptography.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero production finite-enum wildcards, and intact #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187)."
   ]
 }

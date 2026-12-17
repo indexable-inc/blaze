@@ -81,15 +81,7 @@ impl<'a> Questions<'a> {
         let mut reads = guard(CapVec::new(), alloc);
         reads.0.extend_from_iter(recorded);
         reads.0.sort_unstable();
-        let mut kept = 0;
-        for i in 0..reads.0.len() {
-            let read = reads.0[i];
-            if kept == 0 || reads.0[kept - 1] != read {
-                reads.0[kept] = read;
-                kept += 1;
-            }
-        }
-        reads.0.truncate(kept);
+        reads.0.dedup();
         Self::check_sorted(reads.0.as_slice())?;
         Ok(Self { reads })
     }
@@ -98,9 +90,9 @@ impl<'a> Questions<'a> {
         if reads.len() > idx(MAX_QUESTIONS) {
             return Err(StandError::TooMany { n: reads.len(), cap: MAX_QUESTIONS });
         }
-        for w in reads.windows(2) {
-            if w[0].question == w[1].question {
-                return Err(StandError::Conflict { question: w[0].question, a: w[0].digest, b: w[1].digest });
+        for (a, b) in reads.iter().zip(reads.iter().skip(1)) {
+            if a.question == b.question {
+                return Err(StandError::Conflict { question: a.question, a: a.digest, b: b.digest });
             }
         }
         Ok(())
@@ -115,9 +107,8 @@ impl<'a> Questions<'a> {
     pub fn moved<F: Facts>(&self, facts: &F) -> Result<Option<Question>, StandError> {
         let ask = Ask::new(facts);
         // One answer per question, so a scratch of one: the ask notes it, we read it back.
-        let mut buf = [Read { question: Question::IsLocal(blaze_solve::Def(0)), digest: 0 }];
         for r in self.reads() {
-            let mut log = One { got: &mut buf, set: false };
+            let mut log = One(None);
             let q = r.question;
             let asked = match q {
                 Question::TraitDef(d) => ask.trait_def(&mut log, d).map(drop),
@@ -139,8 +130,7 @@ impl<'a> Questions<'a> {
                 Err(Stop::Need(question)) => return Err(StandError::Need { question }),
                 Err(Stop::Error(error)) => return Err(StandError::Solve { question: q, error }),
             }
-            let set = log.set;
-            if !set || buf[0].question != q || buf[0].digest != r.digest {
+            if log.0 != Some(*r) {
                 return Ok(Some(q));
             }
         }
@@ -154,15 +144,11 @@ impl<'a> Questions<'a> {
 }
 
 /// A log that holds the one read an ask notes.
-struct One<'b> {
-    got: &'b mut [Read; 1],
-    set: bool,
-}
+struct One(Option<Read>);
 
-impl blaze_solve::facts::Log for One<'_> {
+impl blaze_solve::facts::Log for One {
     fn note(&mut self, r: Read) -> Result<(), blaze_solve::SolveError> {
-        self.got[0] = r;
-        self.set = true;
+        self.0 = Some(r);
         Ok(())
     }
 }

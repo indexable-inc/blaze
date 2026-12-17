@@ -7,12 +7,11 @@
 
 use core::fmt;
 
-use blaze_int::{Int, idx};
+use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
 use blaze_own::Alloc;
 
 use crate::opt_gate::splitmix64;
-use crate::bv_lrat::count32;
 use crate::guarded::{Guarded, format_scratch, guard};
 
 use crate::cic_prelude::Prelude;
@@ -202,8 +201,12 @@ impl<'a> CicFn<'a> {
     }
 
     /// Append a typed parameter and return its 0-based parameter index.
+    /// At capacity, return the reserved invalid index without appending.
     pub fn add_param(&mut self, name: &'a str, ty: CicTy) -> u32 {
-        let id = count32(self.params.len());
+        let id = len32(self.params.len()).unwrap_or(u32::MAX);
+        if id == u32::MAX {
+            return id;
+        }
         with alloc = self.params.1 {
             self.params.0.push(CicParam { name, ty });
         }
@@ -211,8 +214,12 @@ impl<'a> CicFn<'a> {
     }
 
     /// Append an expression node and return its [`CicExprId`].
+    /// At capacity, return the reserved invalid ID without appending.
     pub fn push_expr(&mut self, expr: CicExpr) -> CicExprId {
-        let id = count32(self.exprs.len());
+        let id = len32(self.exprs.len()).unwrap_or(u32::MAX);
+        if id == u32::MAX {
+            return CicExprId(id);
+        }
         with alloc = self.exprs.1 {
             self.exprs.0.push(expr);
         }
@@ -248,9 +255,18 @@ impl<'a> CicFn<'a> {
         self.is_theorem = is_theorem;
     }
 
+    // Once an insertion could have been dropped, even a previously valid root
+    // cannot certify the requested function. Also cover directly populated arenas.
+    pub(crate) fn has_id_space(&self) -> bool {
+        self.params.len() < idx(u32::MAX) && self.exprs.len() < idx(u32::MAX)
+    }
+
     /// Look up expression `id` if in bounds.
     #[inline]
     pub fn expr(&self, id: CicExprId) -> Option<CicExpr> {
+        if !self.has_id_space() {
+            return None;
+        }
         self.exprs.as_slice().get(idx(id.0)).copied()
     }
 
@@ -387,7 +403,7 @@ impl<'a> CicFn<'a> {
 
     fn check_refinement(&self, mode: RefinementMode, check_body: bool) -> bool {
         let valid = |ty: CicTy| !ty.bit_width().is_some_and(|w| w == 0 || w > 64);
-        if !valid(self.ret_ty) || !self.params.as_slice().iter().all(|p| valid(p.ty)) {
+        if !self.has_id_space() || !valid(self.ret_ty) || !self.params.as_slice().iter().all(|p| valid(p.ty)) {
             return false;
         }
         let mut memo = guard(Vec::<Option<CheckedExpr>>::new(), self.exprs.1);
@@ -426,7 +442,7 @@ impl<'a> CicFn<'a> {
             return false;
         }
         let Some(expr) = self.expr(id) else { return false };
-        if let Some(hit) = memo[idx(id.0)] {
+        if let Some(Some(hit)) = memo.get(idx(id.0)) {
             if hit.expected == expected && hit.mode == mode && hit.depth == depth {
                 if hit.cost > *steps {
                     return false;
@@ -510,7 +526,8 @@ impl<'a> CicFn<'a> {
             CicExpr::Trap | CicExpr::Ub => false,
         };
         if ok {
-            memo[idx(id.0)] = Some(CheckedExpr { expected, mode, depth, cost: start - *steps });
+            let Some(slot) = memo.get_mut(idx(id.0)) else { return false };
+            *slot = Some(CheckedExpr { expected, mode, depth, cost: start - *steps });
         }
         ok
     }
@@ -1028,7 +1045,7 @@ fn small_domain_size(ty: CicTy) -> Option<u64> {
         CicTy::Unit => Some(1),
         CicTy::Bool => Some(2),
         CicTy::Uint(w) | CicTy::Int(w) if w <= 8 => Some(1u64 << w),
-        CicTy::Int(_) | CicTy::Uint(_) | CicTy::Nat | CicTy::Unit => None,
+        CicTy::Int(_) | CicTy::Uint(_) | CicTy::Nat => None,
     }
 }
 
@@ -1179,8 +1196,12 @@ fn sample_val(ty: CicTy, rng: &mut u64, corners: &[EvalVal], draw_idx: u32) -> E
     let mode = draw_idx & 3;
     if mode == 0 && !corners.is_empty() {
         let len_u64: u64 = corners.len().widen_to();
-        let pick_u32: u32 = (splitmix64(rng) % len_u64).truncate_to();
-        return corners[idx(pick_u32)];
+        let pick = splitmix64(rng) % len_u64;
+        if let Ok(i) = usize::try_from(pick) {
+            if let Some(&corner) = corners.get(i) {
+                return corner;
+            }
+        }
     }
     let r = splitmix64(rng);
     match ty {
@@ -1246,11 +1267,10 @@ fn visit_test_inputs<T>(
         let tuple = &mut tuple_storage.0;
         for combo in 0..total_count {
             let mut rem = combo;
-            for i in 0..arity {
-                let sz = sizes[i];
+            for ((slot, param), &sz) in tuple.as_mut_slice().iter_mut().zip(params).zip(sizes.as_slice()) {
                 let d = rem % sz;
                 rem /= sz;
-                tuple[i] = small_domain_val(params[i].ty, d);
+                *slot = small_domain_val(param.ty, d);
             }
             if let Some(hit) = visitor(tuple.as_slice()) {
                 return Some(hit);
@@ -1271,15 +1291,15 @@ fn visit_test_inputs<T>(
 
     let mut tuple_storage = guard(Vec::with_capacity(arity), alloc);
     let tuple = &mut tuple_storage.0;
-    for i in 0..arity {
-        tuple.push(corners[i].0[0]);
+    for table in corners.as_slice() {
+        tuple.push(*table.0.as_slice().first()?);
     }
 
     // 2a. Diagonal sweep over corners (hits equal-arg cases like `x == y`).
     for k in 0..max_corners {
-        for i in 0..arity {
-            let c = corners[i].0.as_slice();
-            tuple[i] = c[k % c.len()];
+        for (slot, table) in tuple.as_mut_slice().iter_mut().zip(corners.as_slice()) {
+            let c = table.0.as_slice();
+            *slot = *c.get(k % c.len())?;
         }
         if let Some(hit) = visitor(tuple.as_slice()) {
             return Some(hit);
@@ -1288,13 +1308,13 @@ fn visit_test_inputs<T>(
 
     // 2b. Single-parameter sweeps holding other parameters at corners[0], [1], [2].
     for base_idx in 0..3usize {
-        for active in 0..arity {
-            for i in 0..arity {
-                let c = corners[i].0.as_slice();
-                tuple[i] = c[base_idx % c.len()];
+        for (active, active_table) in corners.as_slice().iter().enumerate() {
+            for (slot, table) in tuple.as_mut_slice().iter_mut().zip(corners.as_slice()) {
+                let c = table.0.as_slice();
+                *slot = *c.get(base_idx % c.len())?;
             }
-            for &v in corners[active].0.as_slice() {
-                tuple[active] = v;
+            for &v in active_table.0.as_slice() {
+                *tuple.as_mut_slice().get_mut(active)? = v;
                 if let Some(hit) = visitor(tuple.as_slice()) {
                     return Some(hit);
                 }
@@ -1303,16 +1323,10 @@ fn visit_test_inputs<T>(
     }
 
     // 2c. Pairwise Cartesian grid for 2-arg functions over first 16 corners (<= 256 cases).
-    if arity == 2 {
-        let c0 = corners[0].0.as_slice();
-        let c1 = corners[1].0.as_slice();
-        let n0 = c0.len().min(16);
-        let n1 = c1.len().min(16);
-        for &v0 in &c0[..n0] {
-            for &v1 in &c1[..n1] {
-                tuple[0] = v0;
-                tuple[1] = v1;
-                if let Some(hit) = visitor(tuple.as_slice()) {
+    if let [first, second] = corners.as_slice() {
+        for &v0 in first.0.as_slice().iter().take(16) {
+            for &v1 in second.0.as_slice().iter().take(16) {
+                if let Some(hit) = visitor(&[v0, v1]) {
                     return Some(hit);
                 }
             }
@@ -1323,8 +1337,8 @@ fn visit_test_inputs<T>(
     let mut rng = seed ^ 0xA24B_AED4_963E_E407;
     let draw_count = samples.max(64);
     for draw in 0..draw_count {
-        for i in 0..arity {
-            tuple[i] = sample_val(params[i].ty, &mut rng, corners[i].0.as_slice(), draw);
+        for ((slot, param), table) in tuple.as_mut_slice().iter_mut().zip(params).zip(corners.as_slice()) {
+            *slot = sample_val(param.ty, &mut rng, table.0.as_slice(), draw);
         }
         if let Some(hit) = visitor(tuple.as_slice()) {
             return Some(hit);
@@ -1575,13 +1589,13 @@ pub(crate) fn cic_eq_subst<'a>(
     minor: ExprId,
 ) -> Result<ExprId, KernelError> {
     let u = env.infer_sort(alpha)?;
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let (x_id, x_fv) = env.try_mk_fresh_fvar(alpha)?;
     let eq_a_x = cic_eq(env, prelude, alpha, a, x_fv)?;
     let m_x_raw = env.mk_app(motive_fn, x_fv);
     let m_x = env.whnf(m_x_raw).unwrap_or(m_x_raw);
     let v = env.infer_sort(m_x)?;
 
-    let (h_id, _) = env.mk_fresh_fvar(eq_a_x);
+    let (h_id, _) = env.try_mk_fresh_fvar(eq_a_x)?;
     let body_under_h = env.abstract_fvar(m_x, h_id)?;
     let inner_lam = env.mk_lam(eq_a_x, body_under_h);
     let body_under_x = env.abstract_fvar(inner_lam, x_id)?;
@@ -1604,7 +1618,7 @@ pub(crate) fn cic_eq_symm<'a>(
     b: ExprId,
     h_ab: ExprId,
 ) -> Result<ExprId, KernelError> {
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let (x_id, x_fv) = env.try_mk_fresh_fvar(alpha)?;
     let eq_x_a = cic_eq(env, prelude, alpha, x_fv, a)?;
     let abs = env.abstract_fvar(eq_x_a, x_id)?;
     let motive_fn = env.mk_lam(alpha, abs);
@@ -1623,7 +1637,7 @@ pub(crate) fn cic_eq_trans<'a>(
     h_ab: ExprId,
     h_bc: ExprId,
 ) -> Result<ExprId, KernelError> {
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let (x_id, x_fv) = env.try_mk_fresh_fvar(alpha)?;
     let eq_a_x = cic_eq(env, prelude, alpha, a, x_fv)?;
     let abs = env.abstract_fvar(eq_a_x, x_id)?;
     let motive_fn = env.mk_lam(alpha, abs);
@@ -1642,7 +1656,7 @@ pub(crate) fn cic_congr_arg<'a>(
 ) -> Result<ExprId, KernelError> {
     let fa = env.mk_app(f, a);
     let beta = env.infer_type(fa)?;
-    let (x_id, x_fv) = env.mk_fresh_fvar(alpha);
+    let (x_id, x_fv) = env.try_mk_fresh_fvar(alpha)?;
     let fx = env.mk_app(f, x_fv);
     let eq_fa_fx = cic_eq(env, prelude, beta, fa, fx)?;
     let abs = env.abstract_fvar(eq_fa_fx, x_id)?;
@@ -1660,7 +1674,7 @@ pub(crate) fn cic_false_elim<'a>(
 ) -> Result<ExprId, KernelError> {
     let v = env.infer_sort(target_ty)?;
     let false_c = env.mk_const(prelude.prop_false, &[]);
-    let (fv_id, _) = env.mk_fresh_fvar(false_c);
+    let (fv_id, _) = env.try_mk_fresh_fvar(false_c)?;
     let body = env.abstract_fvar(target_ty, fv_id)?;
     let motive = env.mk_lam(false_c, body);
     let rec_c = match env.decl_level_params(prelude.false_rec).len() {
@@ -1706,8 +1720,8 @@ pub(crate) fn cic_ctor_ne_false<'a>(
         }
         // Build `motive = fun b : Bool => Bool.rec.{1} (fun _ => Prop) m_false m_true b`
         // where `m_false` is `True` if `lhs == false`, else `False`.
-        let (b_id, b_fv) = env.mk_fresh_fvar(bool_ty);
-        let (m_id, _) = env.mk_fresh_fvar(bool_ty);
+        let Ok((b_id, b_fv)) = env.try_mk_fresh_fvar(bool_ty) else { return None };
+        let Ok((m_id, _)) = env.try_mk_fresh_fvar(bool_ty) else { return None };
         let const_prop_abs = env.abstract_fvar(prop, m_id).ok()?;
         let const_prop = env.mk_lam(bool_ty, const_prop_abs);
         let rec_c = match env.decl_level_params(prelude.bool_rec).len() {
@@ -1754,12 +1768,12 @@ pub(crate) fn cic_ctor_ne_false<'a>(
         if !z_eq_s && !s_eq_z {
             return None;
         }
-        let (n_id, n_fv) = env.mk_fresh_fvar(nat_ty);
-        let (m_id, _) = env.mk_fresh_fvar(nat_ty);
+        let Ok((n_id, n_fv)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
+        let Ok((m_id, _)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
         let const_prop_abs = env.abstract_fvar(prop, m_id).ok()?;
         let const_prop = env.mk_lam(nat_ty, const_prop_abs);
-        let (k_id, _) = env.mk_fresh_fvar(nat_ty);
-        let (ih_id, _) = env.mk_fresh_fvar(prop);
+        let Ok((k_id, _)) = env.try_mk_fresh_fvar(nat_ty) else { return None };
+        let Ok((ih_id, _)) = env.try_mk_fresh_fvar(prop) else { return None };
         let (z_branch, s_ret) = if z_eq_s { (true_c, false_c) } else { (false_c, true_c) };
         let s_inner_abs = env.abstract_fvar(s_ret, ih_id).ok()?;
         let s_inner = env.mk_lam(prop, s_inner_abs);
@@ -1939,10 +1953,12 @@ fn lower_expr_with_expected_ty<'a>(
         });
     }
     match expr {
-        CicExpr::Param(i) => param_fvars
-            .get(idx(i))
-            .copied()
-            .ok_or(KernelError::LooseBVar(i)),
+        CicExpr::Param(i) => {
+            if idx(i) >= func.params.len() {
+                return Err(KernelError::LooseBVar(i));
+            }
+            param_fvars.get(idx(i)).copied().ok_or(KernelError::LooseBVar(i))
+        }
         CicExpr::Result => ret_expr.ok_or(KernelError::LooseBVar(u32::MAX)),
         CicExpr::BoolLit(b) => Ok(prelude.mk_bool(env, b)),
         CicExpr::IntLit(n) if expected == CicTy::Nat => {
@@ -2221,18 +2237,18 @@ pub(crate) fn lower_params<'a>(
     env: &mut KernelEnv<'a>,
     prelude: &Prelude,
     func: &CicFn<'_>,
-) -> LoweredParams<'a> {
+) -> Result<LoweredParams<'a>, KernelError> {
     with alloc = env.alloc() {
         let arity = func.params.len();
         let mut binders = guard(Vec::with_capacity(arity), alloc);
         let mut exprs = guard(Vec::with_capacity(arity), alloc);
         for p in func.params.as_slice() {
             let ty = lower_ty_to_cic(env, prelude, p.ty);
-            let (id, expr) = env.mk_fresh_fvar(ty);
+            let (id, expr) = env.try_mk_fresh_fvar(ty)?;
             binders.0.push((id, ty));
             exprs.0.push(expr);
         }
-        LoweredParams { binders, exprs }
+        Ok(LoweredParams { binders, exprs })
     }
 }
 
@@ -2249,7 +2265,7 @@ pub fn lower_fn_to_prop_cic<'a>(
             got: env.mk_const(prelude.ty_outcome, &[]),
         });
     }
-    let params = lower_params(env, prelude, func);
+    let params = lower_params(env, prelude, func)?;
 
     let body_cic = lower_expr_to_cic(env, prelude, func, func.body, params.exprs(), None)?;
 
@@ -2313,7 +2329,7 @@ mod tests {
         let one = f.push_expr(CicExpr::UintLit(1));
         f.set_body(one);
 
-        let params = lower_params(&mut env, &prelude, &f);
+        let params = lower_params(&mut env, &prelude, &f).expect("valid parameter binders");
         let outcome = lower_fn_to_outcome_cic(&mut env, &prelude, &f, params.exprs()).unwrap();
         env.infer_type(outcome).unwrap();
         let nat = env.mk_const(prelude.ty_nat, &[]);

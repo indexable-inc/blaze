@@ -116,8 +116,8 @@ impl Sha1 {
             compress(&mut state, block);
         }
         let mut out = [0u8; DIGEST_LEN];
-        for (word, at) in state.iter().zip(out.chunks_exact_mut(4)) {
-            at.copy_from_slice(&word.to_be_bytes());
+        for (word, at) in state.iter().zip(out.as_chunks_mut::<4>().0) {
+            *at = word.to_be_bytes();
         }
         out
     }

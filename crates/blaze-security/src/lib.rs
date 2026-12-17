@@ -83,3 +83,38 @@ pub use unsafe_audit::{
     UNSAFE_PROOF_DOMAIN, UnsafeAuditFailure, UnsafeAuditFailureKind, UnsafeAuditProof,
     UnsafeBlockRecord, compute_unsafe_def_hash, sign_unsafe_approval, verify_unsafe_audit_trail,
 };
+
+/// Keep v1 digests byte-for-byte for every representable input. A transcript
+/// containing a larger field uses a distinct domain and u64 lengths throughout,
+/// so adjacent fields cannot be confused by a truncated or saturated prefix.
+struct ProofHash {
+    inner: blaze_blake3::Hasher,
+    wide: bool,
+}
+
+impl ProofHash {
+    fn new(domain: &[u8], wide: bool) -> Self {
+        let mut inner = blaze_blake3::Hasher::new();
+        if wide {
+            inner.update(b"blaze-security-wide-lengths-v1\0");
+        }
+        inner.update(domain);
+        Self { inner, wide }
+    }
+
+    fn length(&mut self, len: usize) {
+        if self.wide {
+            let n = u64::try_from(len).expect("supported pointer widths fit u64");
+            self.inner.update(&n.to_le_bytes());
+        } else {
+            // A missed preflight must never mix prefix widths under the v1 domain.
+            let n = u32::try_from(len).expect("narrow proof length was not preflighted");
+            self.inner.update(&n.to_le_bytes());
+        }
+    }
+
+    fn field(&mut self, bytes: &[u8]) {
+        self.length(bytes.len());
+        self.inner.update(bytes);
+    }
+}

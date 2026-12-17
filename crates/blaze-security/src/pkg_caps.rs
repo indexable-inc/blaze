@@ -387,14 +387,14 @@ impl CapSandboxProof {
         self.proof_digest
     }
 
-    /// Number of observed packages verified.
+    /// Number of observed packages verified, saturated at u32::MAX.
     #[inline]
     #[must_use]
     pub const fn verified_packages(&self) -> u32 {
         self.verified_packages
     }
 
-    /// Total direct capability use sites verified across the graph.
+    /// Total direct capability use sites verified across the graph, saturated at u32::MAX.
     #[inline]
     #[must_use]
     pub const fn verified_use_sites(&self) -> u32 {
@@ -625,11 +625,8 @@ using alloc: Alloc<'_>
     let cap = alloc;
     let policies = parse_package_cap_policies(manifest_toml)?;
     let mut guard = LinearGuard::new(policies, |v| v.drop_with_alloc_elems(cap));
-    if guard.is_empty() {
-        return Ok(None);
-    }
-    if guard.len() > 1 {
-        let dup_name = String::from_str(guard.as_slice()[1].package_name.as_str());
+    if let Some(duplicate) = guard.as_slice().get(1) {
+        let dup_name = String::from_str(duplicate.package_name.as_str());
         return Err(PolicyParseError::DuplicatePackage { package: dup_name });
     }
     let first = guard.pop();
@@ -640,18 +637,23 @@ fn find_policy<'a>(policies: &'a [PackageCapPolicy], pkg_name: &str) -> Option<&
     policies.iter().find(|p| p.package_name.as_str() == pkg_name)
 }
 
-fn find_observed_idx(observed: &[ObservedPackageCaps], pkg_name: &str) -> Option<usize> {
-    observed.iter().position(|o| o.package_name.as_str() == pkg_name)
-}
-
-fn hash_u32(hasher: &mut blaze_blake3::Hasher, n: u32) {
-    hasher.update(&n.to_le_bytes());
-}
-
-fn hash_str(hasher: &mut blaze_blake3::Hasher, s: &str) {
-    let len = u32::try_from(s.len()).expect("string length fits u32");
-    hash_u32(hasher, len);
-    hasher.update(s.as_bytes());
+fn visit_dependency<'a>(
+    observed: &'a [ObservedPackageCaps],
+    visited: &mut [bool],
+    queue: &mut Vec<&'a ObservedPackageCaps>,
+    name: &str,
+)
+using alloc: Alloc<'_>
+{
+    for (dep, seen) in observed.iter().zip(visited) {
+        if dep.package_name.as_str() == name {
+            if !*seen {
+                *seen = true;
+                queue.push(dep);
+            }
+            break;
+        }
+    }
 }
 
 /// Verifies every package's direct AND transitive capability uses against `policies`.
@@ -677,11 +679,12 @@ using alloc: Alloc<'_>
     });
 
     // 1. Reject duplicate policies.
-    for i in 0..policies.len() {
-        for j in (i + 1)..policies.len() {
-            if policies[i].package_name.as_str() == policies[j].package_name.as_str() {
+    let mut remaining = policies.iter();
+    while let Some(policy) = remaining.next() {
+        for other in remaining.as_slice() {
+            if policy.package_name.as_str() == other.package_name.as_str() {
                 violations.push(CapViolation {
-                    package: String::from_str(policies[j].package_name.as_str()),
+                    package: String::from_str(other.package_name.as_str()),
                     fn_path: String::from_str("<manifest:duplicate-policy>"),
                     cap: CapKind::Unsafe,
                     def_hash: [0u8; 32],
@@ -692,11 +695,12 @@ using alloc: Alloc<'_>
     }
 
     // 2. Reject duplicate observed packages.
-    for i in 0..observed.len() {
-        for j in (i + 1)..observed.len() {
-            if observed[i].package_name.as_str() == observed[j].package_name.as_str() {
+    let mut remaining = observed.iter();
+    while let Some(package) = remaining.next() {
+        for other in remaining.as_slice() {
+            if package.package_name.as_str() == other.package_name.as_str() {
                 violations.push(CapViolation {
-                    package: String::from_str(observed[j].package_name.as_str()),
+                    package: String::from_str(other.package_name.as_str()),
                     fn_path: String::from_str("<graph:duplicate-package>"),
                     cap: CapKind::Unsafe,
                     def_hash: [0u8; 32],
@@ -707,11 +711,11 @@ using alloc: Alloc<'_>
     }
 
     // 3. Check direct uses, dependency completeness, and transitive escalations.
-    let mut total_use_sites: u32 = 0;
+    let mut total_use_sites = Some(0u32);
     let mut workspace_caps = CapMask::PURE;
 
     let mut visited = LinearGuard::new(Vec::<bool>::new(), |v| v.drop_with(cap));
-    let mut queue = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
+    let mut queue = LinearGuard::new(Vec::<&ObservedPackageCaps>::new(), |v| v.drop_with(cap));
 
     for (pkg_idx, pkg) in observed.iter().enumerate() {
         let (allowed, allow_transitive_escalation) = match find_policy(policies, pkg.package_name.as_str()) {
@@ -721,7 +725,7 @@ using alloc: Alloc<'_>
 
         // Direct capability uses.
         for site in pkg.direct_uses.as_slice() {
-            total_use_sites = total_use_sites.saturating_add(1);
+            total_use_sites = total_use_sites.and_then(|count| count.checked_add(1));
             workspace_caps = workspace_caps.with(site.cap);
             if !allowed.contains(site.cap) {
                 violations.push(CapViolation {
@@ -736,7 +740,7 @@ using alloc: Alloc<'_>
 
         // Verify all declared direct dependencies exist in `observed`.
         for dep_name in pkg.dep_names.as_slice() {
-            if find_observed_idx(observed, dep_name.as_str()).is_none() {
+            if !observed.iter().any(|dep| dep.package_name.as_str() == dep_name.as_str()) {
                 violations.push(CapViolation {
                     package: String::from_str(pkg.package_name.as_str()),
                     fn_path: String::from_str("<graph:missing-dependency>"),
@@ -752,26 +756,17 @@ using alloc: Alloc<'_>
         // Transitive capability escalation check (BFS across full dependency closure).
         if !allow_transitive_escalation {
             visited.clear();
-            for _ in 0..observed.len() {
-                visited.push(false);
+            for idx in 0..observed.len() {
+                visited.push(idx == pkg_idx);
             }
             queue.clear();
-            visited.as_mut_slice()[pkg_idx] = true;
-
             for dep_name in pkg.dep_names.as_slice() {
-                if let Some(dep_idx) = find_observed_idx(observed, dep_name.as_str()) {
-                    if !visited.as_slice()[dep_idx] {
-                        visited.as_mut_slice()[dep_idx] = true;
-                        queue.push(dep_idx);
-                    }
-                }
+                visit_dependency(observed, visited.as_mut_slice(), &mut queue, dep_name.as_str());
             }
 
             let mut head = 0usize;
-            while head < queue.len() {
-                let cur_idx = queue.as_slice()[head];
+            while let Some(&dep_pkg) = queue.as_slice().get(head) {
                 head += 1;
-                let dep_pkg = &observed[cur_idx];
 
                 for site in dep_pkg.direct_uses.as_slice() {
                     if !allowed.contains(site.cap) {
@@ -788,12 +783,7 @@ using alloc: Alloc<'_>
                 }
 
                 for next_dep in dep_pkg.dep_names.as_slice() {
-                    if let Some(next_idx) = find_observed_idx(observed, next_dep.as_str()) {
-                        if !visited.as_slice()[next_idx] {
-                            visited.as_mut_slice()[next_idx] = true;
-                            queue.push(next_idx);
-                        }
-                    }
+                    visit_dependency(observed, visited.as_mut_slice(), &mut queue, next_dep.as_str());
                 }
             }
         }
@@ -804,78 +794,78 @@ using alloc: Alloc<'_>
     }
 
     // 4. Compute canonical order-independent BLAKE3 proof digest.
-    let mut pol_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..policies.len() {
-        pol_order.push(i);
+    let mut pol_order = LinearGuard::new(Vec::<&PackageCapPolicy>::new(), |v| v.drop_with(cap));
+    for policy in policies {
+        pol_order.push(policy);
     }
-    pol_order
-        .as_mut_slice()
-        .sort_by(|&a, &b| policies[a].package_name.as_str().cmp(policies[b].package_name.as_str()));
+    pol_order.as_mut_slice().sort_unstable_by(|a, b| {
+        a.package_name.as_str().cmp(b.package_name.as_str())
+    });
 
-    let mut obs_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for i in 0..observed.len() {
-        obs_order.push(i);
+    let mut obs_order = LinearGuard::new(Vec::<&ObservedPackageCaps>::new(), |v| v.drop_with(cap));
+    for package in observed {
+        obs_order.push(package);
     }
-    obs_order
-        .as_mut_slice()
-        .sort_by(|&a, &b| observed[a].package_name.as_str().cmp(observed[b].package_name.as_str()));
+    obs_order.as_mut_slice().sort_unstable_by(|a, b| {
+        a.package_name.as_str().cmp(b.package_name.as_str())
+    });
 
-    let mut hasher = blaze_blake3::Hasher::new();
-    hasher.update(CAP_SANDBOX_PROOF_DOMAIN);
-    hash_u32(&mut hasher, u32::try_from(pol_order.len()).expect("policy count fits u32"));
-    for &idx in pol_order.as_slice() {
-        let p = &policies[idx];
-        hash_str(&mut hasher, p.package_name.as_str());
-        hasher.update(&p.allowed.bits().to_le_bytes());
-        hasher.update(&[u8::from(p.allow_transitive_escalation)]);
+    let wide = total_use_sites.is_none()
+        || u32::try_from(policies.len()).is_err()
+        || u32::try_from(observed.len()).is_err()
+        || policies.iter().any(|p| u32::try_from(p.package_name.len()).is_err())
+        || observed.iter().any(|o| {
+            u32::try_from(o.package_name.len()).is_err()
+                || u32::try_from(o.direct_uses.len()).is_err()
+                || u32::try_from(o.dep_names.len()).is_err()
+                || o.direct_uses.as_slice().iter().any(|site| u32::try_from(site.fn_path.len()).is_err())
+                || o.dep_names.as_slice().iter().any(|dep| u32::try_from(dep.len()).is_err())
+        });
+    let mut hash = crate::ProofHash::new(CAP_SANDBOX_PROOF_DOMAIN, wide);
+    hash.length(pol_order.len());
+    for &p in pol_order.as_slice() {
+        hash.field(p.package_name.as_bytes());
+        hash.inner.update(&p.allowed.bits().to_le_bytes());
+        hash.inner.update(&[u8::from(p.allow_transitive_escalation)]);
     }
 
-    hash_u32(&mut hasher, u32::try_from(obs_order.len()).expect("observed count fits u32"));
-    let mut site_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    let mut dep_order = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
-    for &idx in obs_order.as_slice() {
-        let o = &observed[idx];
-        hash_str(&mut hasher, o.package_name.as_str());
+    hash.length(obs_order.len());
+    let mut site_order = LinearGuard::new(Vec::<&CapUseSite>::new(), |v| v.drop_with(cap));
+    let mut dep_order = LinearGuard::new(Vec::<&str>::new(), |v| v.drop_with(cap));
+    for &o in obs_order.as_slice() {
+        hash.field(o.package_name.as_bytes());
 
         site_order.clear();
-        for s_i in 0..o.direct_uses.len() {
-            site_order.push(s_i);
+        for site in o.direct_uses.as_slice() {
+            site_order.push(site);
         }
-        let sites = o.direct_uses.as_slice();
-        site_order.as_mut_slice().sort_by(|&a, &b| {
-            sites[a]
-                .fn_path
-                .as_str()
-                .cmp(sites[b].fn_path.as_str())
-                .then_with(|| sites[a].cap.cmp(&sites[b].cap))
-                .then_with(|| sites[a].def_hash.cmp(&sites[b].def_hash))
+        site_order.as_mut_slice().sort_unstable_by(|a, b| {
+            a.fn_path.as_str().cmp(b.fn_path.as_str())
+                .then_with(|| a.cap.cmp(&b.cap))
+                .then_with(|| a.def_hash.cmp(&b.def_hash))
         });
-        hash_u32(&mut hasher, u32::try_from(site_order.len()).expect("site count fits u32"));
-        for &s_i in site_order.as_slice() {
-            let site = &sites[s_i];
-            hash_str(&mut hasher, site.fn_path.as_str());
-            hasher.update(&site.cap.bit().to_le_bytes());
-            hasher.update(&site.def_hash);
+        hash.length(site_order.len());
+        for &site in site_order.as_slice() {
+            hash.field(site.fn_path.as_bytes());
+            hash.inner.update(&site.cap.bit().to_le_bytes());
+            hash.inner.update(&site.def_hash);
         }
 
         dep_order.clear();
-        for d_i in 0..o.dep_names.len() {
-            dep_order.push(d_i);
+        for dep in o.dep_names.as_slice() {
+            dep_order.push(dep.as_str());
         }
-        let deps = o.dep_names.as_slice();
-        dep_order
-            .as_mut_slice()
-            .sort_by(|&a, &b| deps[a].as_str().cmp(deps[b].as_str()));
-        hash_u32(&mut hasher, u32::try_from(dep_order.len()).expect("dep count fits u32"));
-        for &d_i in dep_order.as_slice() {
-            hash_str(&mut hasher, deps[d_i].as_str());
+        dep_order.as_mut_slice().sort_unstable();
+        hash.length(dep_order.len());
+        for &dep in dep_order.as_slice() {
+            hash.field(dep.as_bytes());
         }
     }
 
     Ok(CapSandboxProof {
-        proof_digest: hasher.finalize(),
-        verified_packages: u32::try_from(observed.len()).expect("observed count fits u32"),
-        verified_use_sites: total_use_sites,
+        proof_digest: hash.inner.finalize(),
+        verified_packages: u32::try_from(observed.len()).unwrap_or(u32::MAX),
+        verified_use_sites: total_use_sites.unwrap_or(u32::MAX),
         workspace_caps,
         _sealed: (),
     })

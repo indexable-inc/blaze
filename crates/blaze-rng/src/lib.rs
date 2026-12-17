@@ -57,7 +57,8 @@ impl SplitMix64 {
     /// The high half of a draw, the better mixed one.
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
+        let [_, _, _, _, a, b, c, d] = self.next_u64().to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
     }
 
     /// Uniform below `n` by rejection sampling. A zero bound consumes one draw and returns 0.
@@ -80,7 +81,9 @@ impl SplitMix64 {
     /// [`SplitMix64::below`] for an index into something `len` long.
     #[inline]
     pub fn index(&mut self, len: usize) -> usize {
-        self.below(len as u64) as usize
+        let bound = u64::try_from(len).expect("SplitMix64 index bound exceeds u64");
+        // The draw is below the original usize bound, or zero for an empty range.
+        usize::try_from(self.below(bound)).expect("draw bounded by usize")
     }
 
     /// In `start..end`, or `start` when the range is empty.
@@ -127,14 +130,10 @@ impl SplitMix64 {
 
     /// `out` filled with draws, each little-endian, the last cut to fit.
     pub fn fill(&mut self, out: &mut [u8]) {
-        let mut chunks = out.chunks_exact_mut(8);
-        for chunk in &mut chunks {
-            chunk.copy_from_slice(&self.next_u64().to_le_bytes());
-        }
-        let rest = chunks.into_remainder();
-        if !rest.is_empty() {
-            let len = rest.len();
-            rest.copy_from_slice(&self.next_u64().to_le_bytes()[..len]);
+        for chunk in out.chunks_mut(8) {
+            for (dest, byte) in chunk.iter_mut().zip(self.next_u64().to_le_bytes()) {
+                *dest = byte;
+            }
         }
     }
 
@@ -176,16 +175,16 @@ macro_rules! choose {
     (@arms $rng:expr; [$($open:expr),+]; [$($arm:expr),+];) => {
         'chosen: {
             let open = [$($open),+];
-            let Some(chosen) = $rng.arm(&open) else {
-                panic!("choose! with no arm whose condition holds");
-            };
-            let mut arms = 0..;
-            $(
-                if arms.next() == Some(chosen) {
-                    break 'chosen $arm;
-                }
-            )+
-            unreachable!("SplitMix64::arm gives a position in the arms")
+            let selection = $rng.arm(&open);
+            if let Some(chosen) = selection {
+                let mut arms = 0..;
+                $(
+                    if arms.next() == Some(chosen) {
+                        break 'chosen $arm;
+                    }
+                )+
+            }
+            panic!("choose! with no arm whose condition holds")
         }
     };
     (@arms $rng:expr; [$($open:expr),*]; [$($arm:expr),*];

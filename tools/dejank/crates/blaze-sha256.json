@@ -14,18 +14,29 @@
         "crates/blaze-sha256/src/lib.rs",
         "crates/blaze-sha256/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H187",
+      "severity": "P1",
+      "summary": "Switch SHA-256 compression backends to typed 64-byte blocks and replace bare #[allow(unsafe_code)] with cfg-matched #[expect(unsafe_code)]",
+      "mechanism": "Typed portable/NEON/SHA-NI compress functions over &[[u8; 64]] using as_chunks/as_chunks_mut to eliminate fallible slice conversions and manual lane/state slicing; replaced all #[allow(unsafe_code)] attributes in lib.rs and tests.rs with justified cfg-matched #[expect(unsafe_code, reason = ...)]; preserved #3912 pre-mutation u64::MAX / 8 overflow guard, HMAC zeroization, and #4020 conditional #![forbid(unsafe_code)]; verified both files clean of Stage-0 traps and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Dependency-free #![no_std] #![deny(unsafe_code)] SHA-256/HMAC-SHA256 primitive (scoped unsafe only for hardware SIMD acceleration); clean after H46 (#3912) and H78 (#3936)."
+    "notes": "Dependency-free #![no_std] #![deny(unsafe_code)] (with conditional #![forbid(unsafe_code)]) SHA-256/HMAC-SHA256 primitive (scoped unsafe only for hardware SIMD acceleration); clean after H46 (#3912), H78 (#3936), H143 (#4020), and H187."
   },
   "conclusions": [
     "Pre-mutation bit-length overflow guards and HMAC chaining/buffer/key zeroization are enforced with regression tests (#3912).",
     "Cross-crate crypto seam verified (#3936): exposes canonical [u8; 32] digests and streaming Sha256 consumed consistently by blaze-tls (key schedule/handshake) and blaze-pqc (HMAC/RSA/multipart hashing).",
-    "Unconditional #![no_std] and #![deny(unsafe_code)] hygiene verified (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "Unconditional #![no_std] and #![deny(unsafe_code)] / conditional #![forbid(unsafe_code)] hygiene verified (#3936, #4020).",
+    "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, typed 64-byte compression blocks, cfg-matched #[expect(unsafe_code)], and intact #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
+    "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187)."
   ]
 }

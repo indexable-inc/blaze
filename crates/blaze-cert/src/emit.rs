@@ -217,12 +217,15 @@ impl<'a> Emitter<'a> {
         };
         match &r {
             Ok(()) => {
-                self.count.goals += 1;
+                self.count.goals = self.count.goals.saturating_add(1);
                 for (c, s) in self.count.steps.iter_mut().zip(steps) {
-                    *c += s;
+                    *c = c.saturating_add(s);
                 }
             }
-            Err(e) => self.count.not_certifiable[e.reason()] += 1,
+            Err(e) => {
+                let count = &mut self.count.not_certifiable[e.reason()];
+                *count = count.saturating_add(1);
+            }
         }
         r
     }
@@ -253,15 +256,17 @@ impl<'a> Emitter<'a> {
         let root = self.resolved(tys, root)?;
         let mut b = Builder::new_in(self.alloc);
         self.open(solver, tys, &ask, mode, env, root, b.rows())?;
-        while let Some(top) = self.frames.0.last().copied() {
+        while let Some(mut top) = self.frames.0.pop() {
+            let missing = NotCertifiable::NoChoice { goal: top.goal };
             if top.next < top.kids_hi {
-                let g = self.kids.0[top.next];
-                if let Some(f) = self.frames.0.last_mut() {
-                    f.next += 1;
-                }
+                let &g = self.kids.0.get(top.next).ok_or(missing)?;
+                top.next += 1;
+                // Keep the ancestor visible while checking for a back-edge.
+                with alloc = self.alloc { self.frames.0.push(top) };
                 if let Ok(i) = self.memo.0.binary_search_by(|(p, _)| p.cmp(&g)) {
+                    let &(_, id) = self.memo.0.get(i).ok_or(missing)?;
                     with alloc = self.alloc {
-                        self.ids.0.push(self.memo.0[i].1);
+                        self.ids.0.push(id);
                     }
                 } else if let Some(j) = self.frames.0.iter().position(|f| f.goal == g) {
                     let s = b.back_edge(&*tys, g).map_err(NotCertifiable::Build)?;
@@ -279,8 +284,7 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             // Every nested step is written: this row.
-            let top = self.frames.0.pop().expect("the current emission frame is still on the stack");
-            let args = &self.args.0[top.args_lo..top.args_hi];
+            let args = self.args.0.get(top.args_lo..top.args_hi).ok_or(missing)?;
             let by = match top.rule {
                 RowRule::Impl(impl_) => By::Impl { impl_, args },
                 RowRule::Normalize(impl_) => By::Normalize { impl_, args },
@@ -290,7 +294,8 @@ impl<'a> Emitter<'a> {
                 RowRule::Object(bound) => By::Object { bound },
                 RowRule::AliasBound(bound) => By::AliasBound { bound },
             };
-            let s = b.push(&*tys, top.goal, by, &self.ids.0[top.ids_lo..]).map_err(NotCertifiable::Build)?;
+            let ids = self.ids.0.get(top.ids_lo..).ok_or(missing)?;
+            let s = b.push(&*tys, top.goal, by, ids).map_err(NotCertifiable::Build)?;
             steps[tag(top.rule)] += 1;
             if b.rows() > MAX_EMIT_ROWS {
                 return Err(NotCertifiable::TooMany { rows: b.rows() });
@@ -300,9 +305,9 @@ impl<'a> Emitter<'a> {
             self.kids.0.truncate(top.kids_lo);
             let depth = self.frames.0.len();
             let mut i = 0;
-            while i < self.backs.0.len() {
-                if self.backs.0[i].1 == depth {
-                    b.close_cycle(self.backs.0[i].0, s).map_err(NotCertifiable::Build)?;
+            while let Some(&(back, ancestor)) = self.backs.0.get(i) {
+                if ancestor == depth {
+                    b.close_cycle(back, s).map_err(NotCertifiable::Build)?;
                     self.backs.0.remove_swap(i);
                 } else {
                     i += 1;
@@ -384,7 +389,8 @@ impl<'a> Emitter<'a> {
             RowRule::Env(_) | RowRule::Builtin(_) | RowRule::Auto | RowRule::Object(_) | RowRule::AliasBound(_) => {}
         }
         let args_hi = self.args.0.len();
-        self.checker.set_terms(&self.args.0[args_lo..args_hi]);
+        let args = self.args.0.get(args_lo..args_hi).ok_or(NotCertifiable::NoChoice { goal })?;
+        self.checker.set_terms(args);
         let mut cost = Cost::default();
         self.checker.expect(tys, ask, &mut self.reads, &self.env.0, step, goal, rule, &mut cost).map_err(NotCertifiable::Refused)?;
         let kids_lo = self.kids.0.len();
