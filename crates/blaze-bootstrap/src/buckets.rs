@@ -17,6 +17,7 @@ use blaze_typeck::{
     TraitDef, TraitDefaults, TraitFlags, TraitMembers,
 };
 
+use crate::error::{BootstrapError, fmt_msg};
 use crate::guarded::Buffer;
 
 /// Lowered trait definition owned by `ImplBuckets`.
@@ -144,7 +145,9 @@ impl<'a> ImplBuckets<'a> {
                 }
                 scratch.reset();
                 let shape = self.object_digest(at, tys, scratch.alloc());
-                self.traits.get_mut(&at).expect("indexed trait").object_shape = shape;
+                if let Some(row) = self.traits.get_mut(&at) {
+                    row.object_shape = shape;
+                }
             }
         }
     }
@@ -209,23 +212,38 @@ impl<'a> ImplBuckets<'a> {
     }
 
     /// Registers a lowered trait definition and computes its canonical `blaze-impls::trait_mark`.
-    pub fn insert_trait(&mut self, key: ItemKey, scope_key: ScopeItemKey, def: LoweredTraitDef<'a>) {
+    pub fn insert_trait(&mut self, key: ItemKey, scope_key: ScopeItemKey, def: LoweredTraitDef<'a>)
+        -> Result<(), BootstrapError<'a>>
+    {
         let mark = trait_mark(scope_key);
-        if let Some(old) = self.trait_marks.insert(key, mark) {
-            assert!(old == mark, "trait mark changed during signature replay");
+        if self.trait_marks.get(&key).is_some_and(|old| *old != mark) {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("trait mark changed during signature replay for {key:?}"), self.alloc,
+            )));
         }
+        self.trait_marks.insert(key, mark);
         self.traits.insert(key, def);
+        Ok(())
     }
 
     /// Registers a lowered trait or inherent impl header.
-    pub fn insert_impl(&mut self, key: ItemKey, header: LoweredImplHeader<'a>) {
+    pub fn insert_impl(&mut self, key: ItemKey, header: LoweredImplHeader<'a>) -> Result<(), BootstrapError<'a>> {
         // Settling a deferred constant replays the header after finalize().
         // Refresh its types, but file each declaration only once.
         let trait_ = header.trait_;
         let shape = header.self_shape;
-        if let Some(old) = self.impls.insert(key, header) {
-            assert!(old.trait_ == trait_ && old.self_shape == shape, "impl bucket changed during signature replay");
+        if matches!(shape, Shape::AnyInt | Shape::AnyFloat) && trait_.is_some() {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("numeric wildcard impl head for {key:?}"), self.alloc,
+            )));
         }
+        if self.impls.get(&key).is_some_and(|old| old.trait_ != trait_ || old.self_shape != shape) {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("impl bucket changed during signature replay for {key:?}"), self.alloc,
+            )));
+        }
+        self.impls.insert(key, header);
+        Ok(())
     }
 
     /// Registers an associated item (`fn`, `const`, or `type`) of a trait or impl container.
@@ -239,14 +257,20 @@ impl<'a> ImplBuckets<'a> {
         name: Name,
         kind: AssocKind,
         inherent_shape: Option<Shape>,
-    ) {
+    ) -> Result<(), BootstrapError<'a>> {
         let assoc = AssocItem { container, item, kind };
-        self.assoc_items.insert((container, name), assoc);
         let parent = AssocParent { container, name, kind };
-        if let Some(old) = self.assoc_parents.insert(item, parent) {
-            assert!(old == parent, "associated item changed during signature replay");
-            return;
+        if let Some(old) = self.assoc_parents.get(&item) {
+            if *old != parent {
+                return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("associated item {item:?} changed during signature replay"), self.alloc,
+                )));
+            }
+            self.assoc_items.insert((container, name), assoc);
+            return Ok(());
         }
+        self.assoc_items.insert((container, name), assoc);
+        self.assoc_parents.insert(item, parent);
         if let Some(shape) = inherent_shape {
             if shape == Shape::Param {
                 push_bucket(&mut self.inherent_blankets, name, assoc, self.alloc);
@@ -257,6 +281,7 @@ impl<'a> ImplBuckets<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Records the generic parameter counts of a trait's associated type (for GAT projection).
@@ -282,7 +307,6 @@ impl<'a> ImplBuckets<'a> {
         let mut groups: Map<(ItemKey, Shape), Buffer<'_, ItemKey>, FixedState, Alloc<'_>> =
             Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: None });
         for &(key, tr, shape) in rows.iter() {
-            assert!(!matches!(shape, Shape::AnyInt | Shape::AnyFloat), "numeric wildcard impl head");
             push_bucket(&mut groups, (tr, shape), key, scratch);
             if let Some(group) = numeric_group(shape) {
                 push_bucket(&mut groups, (tr, group), key, scratch);
@@ -451,7 +475,7 @@ fn dynamic_buckets_keep_principals_separate_and_merge_blankets_in_order() {
             polarity: ImplPolarity::Positive,
             predicates: Buffer::new_in(alloc),
             const_params: Buffer::new_in(alloc),
-        });
+        }).unwrap();
     }
     buckets.finalize();
     assert_eq!(buckets.impls_of(tr, a), &[ItemKey(1), ItemKey(3), ItemKey(5)]);

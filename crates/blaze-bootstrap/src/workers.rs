@@ -180,13 +180,27 @@ pub fn run(workers: &mut [EmitWorker<'_, '_>]) {
 #[cfg(not(mblaze))]
 fn dispatch<T: Send, F: Fn(&mut T) + Sync>(slots: &mut [T], f: F) {
     let Some((first, rest)) = slots.split_first_mut() else { return };
-    let run = &f;
+    // Claim work only after spawn succeeds. A failed spawn leaves its
+    // slot in the queue for the caller, with no duplicate execution.
+    let count = rest.len();
+    let queue = std::sync::Mutex::new(rest.iter_mut());
+    let next = || queue.lock().unwrap_or_else(|err| err.into_inner()).next();
     std::thread::scope(|scope| {
-        for slot in rest {
-            std::thread::Builder::new().stack_size(16 << 20)
-                .spawn_scoped(scope, move || run(slot))
-                .expect("blaze-bootstrap: spawning worker");
+        let mut inline = 0;
+        for index in 0..count {
+            if let Err(err) = std::thread::Builder::new().stack_size(16 << 20)
+                .spawn_scoped(scope, || {
+                    if let Some(slot) = next() { f(slot); }
+                })
+            {
+                inline = count - index;
+                drop(super::write_err(&format!("blaze-bootstrap: spawning worker failed ({err}), finishing inline\n")));
+                break;
+            }
         }
-        run(first);
+        f(first);
+        for _ in 0..inline {
+            if let Some(slot) = next() { f(slot); }
+        }
     });
 }

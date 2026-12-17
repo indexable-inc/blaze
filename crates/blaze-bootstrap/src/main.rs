@@ -57,7 +57,21 @@ fn main() -> ExitCode {
     let heap = Heap::process();
     let alloc = heap.alloc();
 
+    // Stage 0 exposes only UTF-8 arguments. Native args() panics on raw OS bytes.
+    #[cfg(mblaze)]
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(mblaze))]
+    let raw_args = {
+        let mut args = Vec::new();
+        for arg in std::env::args_os().skip(1) {
+            let Ok(text) = arg.into_string() else {
+                drop(write_err("blaze-bootstrap: expected UTF-8 arguments\n"));
+                return ExitCode::from(2);
+            };
+            args.push(text);
+        }
+        args
+    };
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
 
     let action = match parse_args(&arg_refs, alloc) {
@@ -83,7 +97,8 @@ fn main() -> ExitCode {
 fn execute(args: &BuildArgs<'_>, guest: Option<&RunArgs<'_>>, heap: &Heap) -> ExitCode {
     let arena = HeapArena::new();
     match drive(args, guest, &arena, heap) {
-        Ok(code) => ExitCode::from(code as u8),
+        // A guest main returns i32. Unix exposes the low byte as its process status.
+        Ok(code) => ExitCode::from(code.to_le_bytes()[0]),
         Err(err) => {
             drop(write_err(&format!("blaze-bootstrap: {err}\n")));
             ExitCode::from(1)
@@ -237,7 +252,16 @@ fn drive<'a>(
     let graph = resolve_unit_graph(&mut res, &mut sources, lock, alloc)?;
     let graph: &'a blaze_unit_graph::UnitGraph<'a> = bump.alloc_val(graph);
 
+    // Topological sorting validates every dependency and script endpoint.
+    // Check package IDs before indexing the lock and per-package input tables.
     let topo = topo_sort(graph, alloc)?;
+    for unit in graph.units.iter() {
+        if unit.package.index() >= member_dirs.len() {
+            return Err(BootstrapError::UnitGraph(fmt_msg(
+                format_args!("{}: unknown lock package {}", unit.name.as_str(), unit.package.index()), alloc,
+            )));
+        }
+    }
     let selected_bin = select_target_bin(
         graph,
         root_package,
@@ -256,7 +280,7 @@ fn drive<'a>(
                 Err(err) => return Err(err),
             }
         };
-        let closure_text = format_closure(graph, lock, &topo, marker, target.triple(), alloc);
+        let closure_text = format_closure(graph, lock, &topo, marker, target.triple(), alloc)?;
         return write_out(closure_text.as_str()).map(|()| 0)
             .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)));
     }
@@ -326,10 +350,14 @@ fn drive<'a>(
         if unit.name.as_str() == "blaze-cli"
             && matches!(c.seen, blaze_expand::seen::SeenRoot::Member { dir: "crates/blaze-cli" })
         {
-            if cli.is_none() {
-                cli = Some(compute_cli_stage_envs(&workspace, bump)?);
-            }
-            vars[index] = cli.as_ref().expect("computed CLI stage environment").vars;
+            vars[index] = if let Some(table) = cli.as_ref() {
+                table.vars
+            } else {
+                let table = compute_cli_stage_envs(&workspace, bump)?;
+                let values = table.vars;
+                cli = Some(table);
+                values
+            };
         } else {
             let native = if macro_side { None } else if unit.for_host { Some(host) } else { Some(target) };
             let triple = match native {
@@ -339,7 +367,7 @@ fn drive<'a>(
             let script_key = inputs[script.index()].ok_or_else(|| BootstrapError::Units(fmt_msg(
                 format_args!("{}: missing script dependency digest", c.name), alloc,
             )))?;
-            let dir = script_directory(unit, &graph.units[script.index()], lock, triple, alloc);
+            let dir = script_directory(unit, &graph.units[script.index()], lock, triple, alloc)?;
             let locator = (dir.as_str().to_owned(), script_key.digest);
             let capture = if let Some(&stored) = captures.get(&locator) {
                 stored
@@ -352,7 +380,9 @@ fn drive<'a>(
             let mount = format!("{}{}/", c.shown_from.as_str(), blaze_bootstrap::graph::OUT_MOUNT);
             generated[index] = Some((mount, capture.files));
         }
-        unit_crates_val.build_scripts -= 1;
+        unit_crates_val.build_scripts = unit_crates_val.build_scripts.checked_sub(1).ok_or_else(|| {
+            BootstrapError::Units(fmt_msg(format_args!("{}: uncounted build script", c.name), alloc))
+        })?;
     }
     let extra_envs = ExtraCrateEnvs { by_crate: bump.alloc_slice_copy(&vars) };
     let crates: &'a blaze_scope::units::UnitCrates<'a> = bump.alloc_val(unit_crates_val);
@@ -399,12 +429,12 @@ fn drive<'a>(
                 // Without CrateEnv::joined, item expansion must either see
                 // the final value or refuse the read (as it does for OUT_DIR).
                 if generated[index].is_some() {
-                    for &(name, _) in extra_envs.vars_of(index) {
+                    let script_vars = extra_envs.vars_of(index).ok_or_else(|| BootstrapError::Units(fmt_msg(
+                        format_args!("{}: missing script environment", c.name), alloc,
+                    )))?;
+                    for &(name, _) in script_vars {
                         let supported = match env.get(name) {
-                            Ok(Some(base)) => {
-                                let value = extra_envs.lookup(index, name).expect("listed script variable");
-                                base == value
-                            }
+                            Ok(Some(base)) => extra_envs.lookup(index, name) == Some(base),
                             Ok(None) => false,
                             Err(_) => name == "OUT_DIR",
                         };
@@ -619,7 +649,10 @@ fn capture_exclusion<'a>(
             )))?;
         }
         let mut output = resolve(parent)?;
-        for part in build.strip_prefix(parent).expect("ancestor of output").iter() {
+        let suffix = build.strip_prefix(parent).map_err(|err| BootstrapError::Io(fmt_msg(
+            format_args!("output {} relative to {}: {err}", build.display(), parent.display()), bump.alloc(),
+        )))?;
+        for part in suffix.iter() {
             if part == ".." {
                 let _ = output.pop();
             } else {
@@ -798,7 +831,7 @@ fn script_inputs<'a, R: Records<'a>>(
                 format_args!("missing nested script input for {}", unit.name.as_str()), alloc,
             )))?;
             let host = TargetSpec::host_default().triple();
-            let dir = script_directory(unit, &graph.units[script.index()], lock, host, alloc);
+            let dir = script_directory(unit, &graph.units[script.index()], lock, host, alloc)?;
             let capture = read_capture(build_root, dir.as_str(), script_key, bump)?;
             key.part(b"script").id(&capture.digest);
         }
@@ -1162,7 +1195,7 @@ fn resolve_unit_graph<'l, 'b, 'a, R: Records<'b>>(
         {
             Pass::Done(graph) => return Ok(graph),
             Pass::Partial(partial) => {
-                let names = format_missing_packages(lock, partial.missing(), alloc);
+                let names = format_missing_packages(lock, partial.missing(), alloc)?;
                 return Err(BootstrapError::MissingManifests(names));
             }
             Pass::Need(needs) => {
@@ -1242,9 +1275,9 @@ impl DiskFnCache {
     // Stage-0 PathBuf::join and parent allocate in the host's unsynchronized
     // process-lifetime path list. Keep all per-request storage local instead.
     fn path(&self, key: &FnCacheKey) -> String {
-        let bytes = key.to_hex();
-        let hex = core::str::from_utf8(&bytes).expect("lowercase hex is ASCII");
-        format!("{}{}/{hex}.bzfn", self.root.as_str(), &hex[..2])
+        let mut bytes = [0u8; 64];
+        let hex = blaze_hex::encode_array_str(&key.0, &mut bytes);
+        format!("{}{:02x}/{hex}.bzfn", self.root.as_str(), key.shard_byte())
     }
 
     #[cfg(not(mblaze))]
@@ -1288,9 +1321,18 @@ impl FnCodeCache for DiskFnCache {
 
     fn put(&self, key: &FnCacheKey, record_bytes: &[u8]) {
         let path = self.path(key);
-        let shard = &path.as_str()[..self.root.len() + 2];
+        let Some((shard, _)) = path.as_str().rsplit_once('/') else {
+            drop(write_err(&format!("blaze-bootstrap: invalid cache path {path}\n")));
+            return;
+        };
         let arena = HeapArena::with_chunk(0);
-        let frame = encode_cache_entry(key, record_bytes, arena.alloc());
+        let frame = match encode_cache_entry(key, record_bytes, arena.alloc()) {
+            Ok(frame) => frame,
+            Err(err) => {
+                drop(write_err(&format!("blaze-bootstrap: cache frame for {path}: {err:?}\n")));
+                return;
+            }
+        };
         let result = match fs::create_dir_all(shard) {
             Ok(()) => self.publish(path.as_str(), frame.as_slice()),
             Err(err) => Err(err),
@@ -1472,10 +1514,14 @@ impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
                     return Found::Unknown(self.unread(path, String::from("invalid offline source path")));
                 }
                 let alloc = self.bump.alloc();
-                let mut full = LinearGuard::new(
-                    with alloc = alloc { cap::String::with_capacity(dir.len() + rest.len()) },
-                    move |s| s.drop_with(alloc),
-                );
+                let Some(capacity) = dir.len().checked_add(rest.len()) else {
+                    return Found::Unknown(self.unread(path, String::from("offline source path too long")));
+                };
+                let storage = with alloc = alloc { cap::String::try_with_capacity(capacity) };
+                let Ok(storage) = storage else {
+                    return Found::Unknown(self.unread(path, String::from("cannot allocate offline source path")));
+                };
+                let mut full = LinearGuard::new(storage, move |s| s.drop_with(alloc));
                 with alloc = alloc {
                     full.push_str(dir.as_str());
                     full.push_str(rest);

@@ -56,7 +56,7 @@ fn text<'a>(src: &str, raw: bool, braces: BraceMode, bump: Bump<'a>) -> Option<&
 pub(super) fn bytes<'a>(token: &str, bump: Bump<'a>) -> Option<&'a [u8]> {
     let byte = token.starts_with('b');
     let c_string = token.starts_with('c');
-    let token = if byte || c_string { &token[1..] } else { token };
+    let token = if byte || c_string { token.get(1..)? } else { token };
     let raw = token.starts_with('r');
     let quoted = if let Some(rest) = token.strip_prefix('r') {
         let hashes = rest.get(..rest.find('"')?)?;
@@ -118,7 +118,7 @@ pub(super) fn template<'a>(
     let (raw, braces) = template_mode(prefix);
     let rows = view.rows(fmt.pieces).ok()?;
     let mut pieces: Vec<FmtPiece<'a>, Bump<'a>> =
-        Vec::with_capacity_in(rows.len() + usize::from(fmt.newline), bump);
+        Vec::with_capacity_in(rows.len().checked_add(usize::from(fmt.newline))?, bump);
     for &node in rows {
         match view.fmt_piece(node).ok()? {
             Piece::Text(r) => {

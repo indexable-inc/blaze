@@ -51,8 +51,11 @@ impl Par for BootstrapPar<'_> {
         // Only the caller touches the crate frame, in module discovery order.
         // Keep the buffer owner live through the loop. mblaze does not drop
         // the implicit owning iterator produced by a by-value for loop.
-        for slot in slots.as_mut_slice() {
-            out.push(slot.take().expect("bootstrap worker skipped a file").into_frame(alloc));
+        for (slot, &(path, _)) in slots.iter_mut().zip(files.iter()) {
+            let outline = slot.take().ok_or(NamesError::OutlineWorker {
+                krate, path, why: "bootstrap worker skipped a file",
+            })?;
+            out.push(outline.into_frame(alloc));
         }
         Ok(())
     }

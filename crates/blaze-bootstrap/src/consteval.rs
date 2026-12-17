@@ -68,8 +68,9 @@ impl<'a> OwnedLits<'a> {
         let start = self.text.len();
         let end = start.checked_add(literal.len()).ok_or(BuildError::Malformed { what })?;
         let end = u32::try_from(end).map_err(|_| BuildError::Malformed { what })?;
+        let start = u32::try_from(start).map_err(|_| BuildError::Malformed { what })?;
         self.text.push_str(literal);
-        Ok(Range { start: start as u32, end })
+        Ok(Range { start, end })
     }
 
     /// Extracts every literal expression and literal pattern spelling in sorted `ExprId`/`PatId`
@@ -333,14 +334,14 @@ pub(crate) fn decode_static_addend<A: core::alloc::Allocator>(
         return None;
     }
     let bytes = rec.data.allocs.get(index)?.bytes.as_slice();
-    let mask = rec.init_masks[index].as_slice();
+    let mask = rec.init_masks.get(index)?.as_slice();
     let end = at.checked_add(8)?;
     let word = bytes.get(at..end)?;
     if mask.len() != bytes.len().div_ceil(64) {
         return None;
     }
     for i in at..end {
-        if mask[i / 64] & (1u64 << (i % 64)) == 0 {
+        if *mask.get(i / 64)? & (1u64 << (i % 64)) == 0 {
             return None;
         }
     }
@@ -359,7 +360,7 @@ fn initialized_scalar_bytes<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> 
     if rec.init_masks.len() != rec.data.allocs.len() {
         return None;
     }
-    let &[mask] = rec.init_masks[0].as_slice() else {
+    let &[mask] = rec.init_masks.first()?.as_slice() else {
         return None;
     };
     let required = (1u64 << bytes.len()) - 1;

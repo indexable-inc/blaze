@@ -1,6 +1,6 @@
 //! Sans-IO command-line argument parser for `blaze-bootstrap`.
 
-use blaze_own::{Alloc, DropWith, cap::Box};
+use blaze_own::{ABox, Alloc};
 use crate::guarded::{Buffer, Text};
 use blaze_typeck::ItemKey;
 
@@ -64,21 +64,14 @@ pub struct RunArgs<'a> {
     pub args: Buffer<'a, Text<'a>>,
 }
 
-/// Keep the large argument record off the action's stack frame. Taking the box
-/// releases its allocation and all nested argument guards exactly once.
-pub struct Command<'a, T>(Option<Box<T>>, Alloc<'a>);
-
-impl<T> Drop for Command<'_, T> {
-    fn drop(&mut self) {
-        blaze_own::take_option(&mut self.0).drop_with(self.1);
-    }
-}
+/// The allocator-owning box keeps the record live until the command drops.
+pub struct Command<'a, T>(ABox<'a, T>);
 
 impl<T> core::ops::Deref for Command<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_deref().expect("command is live until drop")
+        &self.0
     }
 }
 
@@ -366,8 +359,8 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
         for &arg in guest {
             args.push(Text::from_str_in(arg, alloc));
         }
-        let command = Box::new(RunArgs { build: parsed, opt, args });
-        return Ok(CliAction::Run(Command(Some(command), alloc)));
+        let command = ABox::new_in(RunArgs { build: parsed, opt, args }, alloc);
+        return Ok(CliAction::Run(Command(command)));
     }
     if parsed.check_changes.is_some()
         && (parsed.check_items.is_some() || parsed.print_closure || parsed.out.is_some())
@@ -383,8 +376,7 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
             alloc,
         )));
     }
-    let args = Box::new(parsed);
-    Ok(CliAction::Build(Command(Some(args), alloc)))
+    Ok(CliAction::Build(Command(ABox::new_in(parsed, alloc))))
 }
 
 fn take_value<'a>(

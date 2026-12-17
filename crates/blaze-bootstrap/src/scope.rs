@@ -40,33 +40,60 @@ fn member_site(members: &[Member<'_>], text: &str) -> (usize, usize, usize) {
 
 pub(crate) struct BodyLocations<'a> {
     names: &'a Names<'a>,
+    included: Map<ItemKey, Option<u32>, FixedState, Alloc<'a>>,
     blocks: Map<ItemKey, BlockSource<'a>, FixedState, Alloc<'a>>,
     member_indices: Map<(usize, usize, usize), usize, FixedState, Alloc<'a>>,
 }
 
 impl<'a> BodyLocations<'a> {
-    pub(crate) fn new(names: &'a Names<'a>, linked: &[bool]) -> Self {
-        let mut count = 0;
-        for (k, c) in names.crates().iter().enumerate() {
-            if linked[k] {
-                for members in c.tables.members.values() {
-                    if members.len() > 1 {
-                        count += members.len();
-                    }
-                }
-            }
-        }
+    pub(crate) fn new(names: &'a Names<'a>) -> Self {
         Self {
             names,
+            included: Map::new(MapOpts { hasher: FixedState, alloc: names.alloc(), capacity: None }),
             member_indices: Map::new(MapOpts {
-                hasher: FixedState, alloc: names.alloc(), capacity: Some(count),
+                hasher: FixedState, alloc: names.alloc(), capacity: None,
             }),
             blocks: Map::new(MapOpts { hasher: FixedState, alloc: names.alloc(), capacity: Some(128) }),
         }
     }
 
-    pub(crate) fn index_member(&mut self, krate: usize, owner: ItemKey, members: &[Member<'a>], i: usize) {
-        let member = &members[i];
+    // Scope keeps the original file slice for item-position include! and
+    // allocates ordinary renderings separately. Never infer a file from equal
+    // contents. A shared slice with multiple paths has no unique anchor.
+    pub(crate) fn index_files(&mut self, c: &CrateNames<'_>) -> Result<(), BootstrapError<'a>> {
+        let arena = blaze_own::HeapArena::new();
+        let mut files: Map<(usize, usize), Option<u32>, FixedState, Alloc<'_>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None });
+        for (i, file) in c.files.iter().enumerate() {
+            let id = u32::try_from(i).map_err(|_| BootstrapError::Front(fmt_msg(
+                format_args!("too many source files in {}", c.name), self.names.alloc(),
+            )))?;
+            let key = (file.text.as_ptr() as usize, file.text.len());
+            if files.insert(key, Some(id)).is_some() {
+                files.insert(key, None);
+            }
+        }
+        for (&call, expansion) in c.expansions.iter() {
+            if let Some(made) = expansion.made {
+                if let Some(&id) = files.get(&(made.text.as_ptr() as usize, made.text.len())) {
+                    self.included.insert(call, id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn source_at(&self, at: At) -> Option<At> {
+        match at {
+            At::File(_) => Some(at),
+            At::Expansion(call) => match self.included.get(&call) {
+                Some(&file) => Some(At::File(file?)),
+                None => Some(at),
+            },
+        }
+    }
+
+    pub(crate) fn index_member(&mut self, krate: usize, owner: ItemKey, members: &[Member<'a>], i: usize, member: &Member<'a>) {
         if members.len() > 1 {
             self.member_indices.entry(member_site(members, member.text)).or_insert(i);
         }
@@ -109,23 +136,46 @@ impl<'a> BodyLocations<'a> {
             if place.krate != krate {
                 return None;
             }
+            let mut key = owner;
             if !core::ptr::eq(self.names.item_text(owner)?.text, text) {
                 let members = self.names.members(owner)?;
                 let member = match members {
                     [only] if core::ptr::eq(only.text, text) => only,
                     _ => members.get(*self.member_indices.get(&member_site(members, text))?)?,
                 };
+                key = member.key;
                 place.item = member.item;
                 if let Some(call) = member.written_by {
                     place.at = At::Expansion(call);
                 }
             }
-            let At::Expansion(call) = place.at else {
-                let At::File(file) = place.at else { return None };
-                let item = c.files.get(file as usize)?.outline.items().get(place.item.at())?;
-                return Some((Loc { file, offset: item.range.start.checked_add(offset)? }, false));
+            let call = match self.source_at(place.at)? {
+                At::File(file) => {
+                    if offset as usize >= text.len() { return None; }
+                    let source = c.files.get(file as usize)?;
+                    let item = source.outline.items().get(place.item.at())?;
+                    let start = item.range.start.checked_add(offset)?;
+                    if start >= item.range.end { return None; }
+                    return Some((Loc { file, offset: start }, false));
+                }
+                At::Expansion(call) => call,
             };
             let Some(parent) = self.blocks.get(&call) else {
+                // Statement includes can be rewritten into a synthetic shell.
+                // A held body's verified physical range survives that rewrite.
+                if let Ok(i) = c.bodies.binary_search_by_key(&key, |body| body.src.key) {
+                    let held = c.bodies.get(i)?;
+                    if held.writer.is_some_and(|writer| writer.call == call) && held.src.included_dir.is_some() {
+                        let loc = held.src.loc;
+                        let source = c.files.get(loc.file as usize)?;
+                        let start = loc.offset as usize;
+                        let end = start.checked_add(text.len())?;
+                        if source.path == held.src.written && source.text.get(start..end) == Some(text) {
+                            if offset as usize >= text.len() { return None; }
+                            return Some((Loc { file: loc.file, offset: loc.offset.checked_add(offset)? }, false));
+                        }
+                    }
+                }
                 return Some((c.tables.calls.get(&call)?.loc, true));
             };
             let made = c.expansions.get(&call)?.made?;
@@ -183,8 +233,9 @@ pub(crate) fn held_scope<'d, 'p: 'd>(
     };
     let krate = scope.names.crate_of(key).ok_or(missing)?;
     let c = scope.names.krate(krate);
+    let scoped = Scoped { names: scope.names, module: scope.module, prepared: scope.prepared };
     if let Ok(i) = c.bodies.binary_search_by_key(&key, |body| body.src.key) {
-        let body = &c.bodies[i];
+        let body = c.bodies.get(i).ok_or(missing)?;
         if body.src.module != scope.module {
             // An inner block has its own bindings. Never lose a missing cut
             // by switching to an unrelated or unmarked module.
@@ -195,7 +246,6 @@ pub(crate) fn held_scope<'d, 'p: 'd>(
             }
             return Ok(None);
         }
-        let scoped = Scoped { names: scope.names, module: scope.module, prepared: scope.prepared };
         return scoped.for_body(key).map(|held| Some(OwnerScope::Held(held)));
     }
     // Bootstrap keeps block modules for local items and impls. Braced calls
@@ -203,7 +253,15 @@ pub(crate) fn held_scope<'d, 'p: 'd>(
     // signature macros) must likewise enter the owner's synthetic head.
     // The lexical walk refuses an anonymous child without its parent mark.
     let module = blaze_scope::blocks::head_call_module(c.key, key);
-    let Some(head) = c.made.get(&module) else { return Ok(None) };
+    let Some(head) = c.made.get(&module) else {
+        // Module mode records owner marks even without HeldBody rows.
+        // Preserve the synthetic head's own bindings when one exists.
+        use blaze_scope::names::World;
+        if scope.names.scope(scope.module).and_then(|s| s.mark(key)).is_some() {
+            return scoped.for_body(key).map(|held| Some(OwnerScope::Held(held)));
+        }
+        return Ok(None);
+    };
     if !head.origin.is_block() {
         return Err(missing);
     }
@@ -298,8 +356,9 @@ impl<'s, 'a> BodyHost<'s, 'a> {
                 let shown = self.shown.get_or_init(|| {
                     let facts = self.sources.crate_env(self.krate)?.facts();
                     let mut path = Text::new_in(self.alloc);
-                    facts.seen.write_shown(facts.package?, self.file()?.shown, &mut path)
-                        .expect("formatting into Text cannot fail");
+                    if facts.seen.write_shown(facts.package?, self.file()?.shown, &mut path).is_err() {
+                        return None;
+                    }
                     Some(path)
                 });
                 shown.as_ref().map(|s| Place::Text(s.as_str()))
@@ -448,9 +507,10 @@ pub fn verify_workspace_scopes<'a>(
 
     const MAX_REPORTED: usize = 32;
 
+    let overflow = || BootstrapError::Scope(fmt_msg(format_args!("scope summary count overflow"), alloc));
     for (k, c) in names.crates().iter().enumerate() {
-        modules += names.modules(k).count();
-        items += names.items(k).count();
+        modules = modules.checked_add(names.modules(k).count()).ok_or_else(overflow)?;
+        items = items.checked_add(names.items(k).count()).ok_or_else(overflow)?;
 
         // The leading toolchain count excludes the proc-macro target's own sysroot.
         if matches!(crates.crates[k].origin, Origin::Toolchain { .. }) {
@@ -463,9 +523,11 @@ pub fn verify_workspace_scopes<'a>(
         for done in c.done.values() {
             let scope = done.scope.as_ref();
             for error in scope.errors.iter() {
-                err_count += 1;
+                err_count = err_count.checked_add(1).ok_or_else(overflow)?;
                 if err_count <= MAX_REPORTED {
-                    format_scope_error(&mut report, c, scope.module, error);
+                    format_scope_error(&mut report, c, scope.module, error).map_err(|_| {
+                        BootstrapError::Scope(fmt_msg(format_args!("cannot format scope error in {}", c.name), alloc))
+                    })?;
                 }
             }
         }
@@ -474,7 +536,7 @@ pub fn verify_workspace_scopes<'a>(
     if err_count > 0 {
         if err_count > MAX_REPORTED {
             writeln!(report, "  ... and {} more scope error(s)", err_count - MAX_REPORTED)
-                .expect("formatting into Text cannot fail");
+                .map_err(|_| BootstrapError::Scope(fmt_msg(format_args!("cannot format scope error count"), alloc)))?;
         }
         return Err(BootstrapError::ScopeErrors(report));
     }
@@ -493,7 +555,7 @@ fn format_scope_error(
     c: &CrateNames<'_>,
     module: ItemKey,
     error: &ScopeError<&str, blaze_surface::Path<'_, &str>>,
-) {
+) -> core::fmt::Result {
     let site = match error {
         ScopeError::Import { site, .. } | ScopeError::WiderReexport { site, .. } => Some(Site::Import(*site)),
         ScopeError::Ambiguous { site, .. } | ScopeError::Inconsistent { site, .. } => Some(*site),
@@ -508,9 +570,9 @@ fn format_scope_error(
         Some(Site::Call(call)) => c.tables.calls.get(&call).map(|src| src.loc),
         None => None,
     };
-    write!(out, "  {}: ", c.name).expect("formatting into Text cannot fail");
+    write!(out, "  {}: ", c.name)?;
     match loc.and_then(|l| c.line_of(l)) {
-        Some((file, line)) => write!(out, "{}:{line}", file.shown).expect("formatting into Text cannot fail"),
+        Some((file, line)) => write!(out, "{}:{line}", file.shown)?,
         None => out.push_str(c.path_of(module).unwrap_or("<root>")),
     }
     match error {
@@ -562,7 +624,6 @@ fn format_scope_error(
             }
         }
     }
-    .expect("formatting into Text cannot fail");
 }
 
 fn write_path(out: &mut Text<'_>, kind: PathKind, segments: &[&str]) {

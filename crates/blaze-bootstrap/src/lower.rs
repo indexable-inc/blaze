@@ -95,7 +95,7 @@ pub(crate) fn free_function_starts<'a>(
         let token = lex.text(i);
         if boundary && delimiters.is_empty() && token == "fn" {
             if let Ok(start) = u32::try_from(lex.text_start(i)) {
-                assert!(starts.insert(start, ()).is_none());
+                let _ = starts.insert(start, ());
             }
         }
         if token == "(" {
@@ -1327,7 +1327,7 @@ fn search_supers<'n, 's>(
     let mut applied = Buffer::new_in(alloc);
     for parent in supers {
         applied.clear();
-        applied.push(actual[0]);
+        applied.push(*actual.first().ok_or(Refused::Form { what: "supertrait without Self", range })?);
         match source {
             Some(src) => applied.extend_from_slice(src.list(parent.args)?),
             None => applied.extend_from_slice(tys.view().list(parent.args)?),
@@ -1435,7 +1435,8 @@ pub fn collect_positional_generic_args<'n>(
         for &an in arg_rows {
             // Lifetimes do not occupy slots. Object and for-fields bounds
             // omit Self from their stored arguments but not the declaration.
-            let index = offset + out.len() as u32;
+            let index = u32::try_from(out.len()).ok().and_then(|n| offset.checked_add(n))
+                .ok_or(Refused::Form { what: "generic argument index overflow", range: Default::default() })?;
             let expected = declaration.and_then(|item| ctx.const_param_ty(item, index));
             match GenericArg::decode(an)? {
                 GenericArg::Type(t) => {
@@ -1514,7 +1515,7 @@ fn lower_const_argument<'n>(
             } else {
                 None
             };
-            if let Some(ptr) = ptr {
+            if let Some(ptr) = ptr.filter(|p| *p > 0 && *p <= 128) {
                 let width = match node {
                     PNode::Int(i) => Some(i.bit_width(ptr) - 1),
                     PNode::Uint(u) => Some(u.bit_width(ptr)),
@@ -1561,7 +1562,7 @@ fn lower_usize_expr<'n>(
         if parse_int_literal(name).is_none() {
             block = view.type_scope(array)?;
             if let Some(key) = block.and_then(|id| ctx.local_value(owner, id, Name::of(blaze_scope::task::unraw(name)))) {
-                if !matches!(ctx.items()[&key].detail, ItemDetail::Const { .. }) {
+                if !ctx.items().get(&key).is_some_and(|item| matches!(item.detail, ItemDetail::Const { .. })) {
                     return Err(Refused::Form { what: "array length names a non-constant item", range: view.site(range)? });
                 }
                 if let Some(value) = ctx.eval_const_u64(key) {
@@ -1769,7 +1770,7 @@ fn literal_array_length<'n>(
     let krate = names.crate_of(module)?;
     let cfg = &names.krate(krate).cfg;
     let width = cfg.atoms().iter().find(|(name, _)| *name == "target_pointer_width")?.1?.parse::<u32>().ok()?;
-    if width > 64 { return None }
+    if width == 0 || width > 64 { return None }
     let range = blaze_surface::Range { start: 0, end: u32::try_from(text.len()).ok()? };
     let body = blaze_zir::body::lower_anon_const(
         text, range, names.edition(krate), &mut crate::front::CrateCfg(cfg), &mut blaze_zir::body::NoModule, alloc,
@@ -2147,7 +2148,8 @@ pub fn lower_type_ref<'n>(
             // The expanding feed already handled nested calls within its budget.
             // Never restart that budget for a macro left in the resulting type.
             for i in 0..expanded.types.len() {
-                if matches!(expanded.ty(TypeId(i as u32))?, TypeRef::Macro(_)) {
+                let index = u32::try_from(i).map_err(|_| refusal("expanded type index overflow"))?;
+                if matches!(expanded.ty(TypeId(index))?, TypeRef::Macro(_)) {
                     return Err(refusal("unexpanded macro in an expanded type"));
                 }
             }
@@ -2764,7 +2766,9 @@ pub fn lower_fn_params<'n>(
                 }
                 None => tys.intern(PNode::Error)?,
             };
-            let param_index = u32::try_from(inputs.len()).unwrap_or(u32::MAX);
+            let param_index = u32::try_from(inputs.len()).map_err(|_| Refused::Form {
+                what: "function parameter index overflow", range: Default::default(),
+            })?;
             inputs.push(ty);
             if param.is_using {
                 let uname = param
