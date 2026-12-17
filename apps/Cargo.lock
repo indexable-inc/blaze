@@ -3576,10 +3576,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "paths"
-version = "0.0.0"
-
-[[package]]
 name = "pest"
 version = "2.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4525,7 +4521,6 @@ version = "0.0.0"
 dependencies = [
  "blaze-core",
  "blaze-text-size",
- "paths",
 ]
 
 [[package]]

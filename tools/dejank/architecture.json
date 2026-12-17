@@ -6,9 +6,9 @@
       "short": "6d20fab337",
       "full": "6d20fab3375a4610b2df7058221780456f2da89f"
     },
-    "total_workspace_crates": 199,
-    "total_ledgers": 239,
-    "workspace_crates_with_ledger": 199,
+    "total_workspace_crates": 198,
+    "total_ledgers": 238,
+    "workspace_crates_with_ledger": 198,
     "workspace_crates_missing_ledger": {
       "count": 0,
       "crates": []
@@ -59,17 +59,16 @@
       ]
     },
     "ledgers_clean": 226,
-    "clean_pct": 94.56,
-    "ledgers_dirty_total": 13,
+    "clean_pct": 94.96,
+    "ledgers_dirty_total": 12,
     "ledgers_dirty_placement_only": {
-      "count": 6,
+      "count": 5,
       "crates": [
         "blaze-build",
         "blaze-c-front",
         "blaze-frost",
         "blaze-kernel",
-        "blaze-new",
-        "paths"
+        "blaze-new"
       ]
     },
     "ledgers_dirty_with_open_p0_p1": {
@@ -1403,7 +1402,6 @@
       "blaze-zstd",
       "edition",
       "parser",
-      "paths",
       "rustc_lexer",
       "scripts",
       "scripts-release",
@@ -1422,7 +1420,7 @@
     },
     "clean_with_open_p0_p1": [],
     "placement_nonoptimal": {
-      "count": 8,
+      "count": 7,
       "crates": [
         "blaze-build",
         "blaze-c-front",
@@ -1430,8 +1428,7 @@
         "blaze-frost",
         "blaze-hashcons",
         "blaze-kernel",
-        "blaze-new",
-        "paths"
+        "blaze-new"
       ],
       "actions": {
         "blaze-build": "Extract blaze-air-lower over StageBLowerCx. Move lower_lir and its tests together and isolate the Stage A body_lower adapter.",
@@ -1440,13 +1437,12 @@
         "blaze-frost": "Integrate with a signing consumer or archive.",
         "blaze-hashcons": "Move identity operations to blaze-ids and map operations to blaze-std (merge 12).",
         "blaze-kernel": "Decide integration or archival. Separate trusted verification from solvers if integrated.",
-        "blaze-new": "Wire into the CLI and isolate manifest and VCS operations, or retire (merge 15).",
-        "paths": "Move syntax tests to test_utils::repo_root, retain blaze-paths for validated paths and retire paths (merge 11)."
+        "blaze-new": "Wire into the CLI and isolate manifest and VCS operations, or retire (merge 15)."
       }
     },
     "other_statuses": [],
     "workspace_ledgers_clean": 186,
-    "workspace_ledgers_dirty": 13,
+    "workspace_ledgers_dirty": 12,
     "source_audit": {
       "method": "Raw fixed-string occurrences via rg -o -F with default ignores, including comments, strings, tests and fixtures. Count outer and inner allow separately, macro names with !( and dot methods with (. crates_star_src covers crates/*/src/**/*.rs, crates_recursive_src covers crates/**/src/**/*.rs and root_member_src includes the scripts packages. Raw tools counts use the recorded HEAD version of architecture.json, before this snapshot was written.",
       "crates_and_tools": {
@@ -1562,7 +1558,7 @@
       }
     },
     "ledger_reconciliation": [
-      "All root members have ledgers. Six dirty ledgers have P0 or P1 findings. Six more need placement decisions and blaze-machine awaits the race.rs review. The two additional placement decisions concern clean blaze-emit and blaze-hashcons.",
+      "All root members have ledgers. Six dirty ledgers have P0 or P1 findings. Five more need placement decisions and blaze-machine awaits the race.rs review. The two additional placement decisions concern clean blaze-emit and blaze-hashcons.",
       "CLI and engine share the pages::encode_par migration at crates/blaze-cli/src/engine_answer.rs:4691. CLI also needs guest completion frames before enabling CompletionV1. Engine retired the reader wrappers in #4035.",
       "Scope added scoped encoders in #4122. The four names_ref.get() calls remain in crates/blaze-cli/src/names.rs. The branded teardown migrations through #4140 leave the blaze-own allocator lifetime and identity P0 open. The WHPX P1 now belongs to a dirty ledger.",
       "Placement-only means nonoptimal placement without a P0 or P1. P2 entries remain visible separately. Proposed splits outside placement_nonoptimal are independent architectural reviews.",
@@ -1573,9 +1569,9 @@
     "open_ledger_items": {
       "P0": 2,
       "P1": 5,
-      "P2": 54,
+      "P2": 53,
       "P3": 10,
-      "scope": "All open entries, counting the CLI and engine records separately. Dirty ledgers contain all P0 and P1 entries and eight P2 entries."
+      "scope": "All open entries, counting the CLI and engine records separately. Dirty ledgers contain all P0 and P1 entries and seven P2 entries."
     },
     "dirty_p2": [
       {
@@ -1619,22 +1615,16 @@
         "items": [
           "Choose CLI integration or retirement for the orphan crate. Verified 0 Cargo.toml crate dependencies and 0 Rust source callers outside blaze-new. Cargo.toml:3 includes crates/* by glob. Cargo.toml:111 is [workspace.metadata.blaze].std-allow-rust (there is no default-members key), Cargo.toml:453 is the unused workspace dependency, and Cargo.lock:1509 is the package record. Configuration includes harness/nostd.json:282 and harness/smoke/ce_toml/manifest.toml:90. Baselines include tools/ratchets/{orphans,dups,ambient-reach,discarded-errors,stops,std-alloc,std-alloc-tests,vocab,sans-io,fmt,alloc-sites,clones}.txt and crates/blaze-report/tests/{prints,backticks}.txt. Other references are the classification in crates/blaze-ctx/src/tree.rs:891, stale docs/comments in crates/edition/src/lib.rs:5,160,326,828 and comments in crates/blaze-manifest/src/names.rs:3, crates/blaze-toml/src/tests.rs:3 and crates/blaze-lint-defs/src/ready.rs:49. Byte strings in crates/blaze-cli/src/macros.rs:872 and native_module_compile.rs:9182 are unrelated test data."
         ]
-      },
-      {
-        "crate": "paths",
-        "items": [
-          "Retire crates/paths after moving 8 project_root() calls in 3 syntax test files to repo_root(). Remove the sole direct consumer in test-utils, both workspace entries, harness references and four ratchet rows. Refresh both lockfiles."
-        ]
       }
     ],
     "placement_optimal": 231,
-    "placement_optimal_pct": 96.65,
+    "placement_optimal_pct": 97.06,
     "clean_and_optimal": 224
   },
   "workspace_summary": {
-    "total_crate_dirs": 236,
-    "workspace_members_count": 199,
-    "root_members_under_crates": 197,
+    "total_crate_dirs": 235,
+    "workspace_members_count": 198,
+    "root_members_under_crates": 196,
     "non_member_dirs": [
       "crates/bgit",
       "crates/blaze-bstd-convert",
@@ -1678,10 +1668,10 @@
     ],
     "orphan_dirs": [],
     "apps_workspace_members": 84,
-    "tracked_in_dejank_count": 239,
+    "tracked_in_dejank_count": 238,
     "unsynced_count": 0,
-    "total_crates_rs_loc": 4475220,
-    "rs_files": 6974,
+    "total_crates_rs_loc": 4475141,
+    "rs_files": 6972,
     "top_15_crates_by_loc": [
       {
         "crate": "blaze-cli",
@@ -1759,7 +1749,7 @@
         "path": "crates/blaze-borrow"
       }
     ],
-    "root_direct_edges": 1375,
+    "root_direct_edges": 1374,
     "root_to_apps_edges": [
       [
         "blaze-std",
@@ -1936,17 +1926,17 @@
     "non_member_dirs_without_manifest": [
       "crates/harness"
     ],
-    "total_packages_under_crates": 282,
+    "total_packages_under_crates": 281,
     "root_members_missing_ledger": 0,
     "nested_fixture_manifests": 281,
     "nested_fixture_packages": 278,
-    "root_members_with_ledger": 199,
+    "root_members_with_ledger": 198,
     "non_workspace_ledgers": 40,
-    "tracked_under_crates_count": 236,
+    "tracked_under_crates_count": 235,
     "workspace_crates_missing_ledger": []
   },
   "methodology": {
-    "snapshot": "Tracked files at the recorded commit. Static analysis only. Ranked proposals and ledger obligations are separate. Completed splits use destination paths and sizes. Source scans use the scopes in convergence_summary.source_audit. H453 removes the retired package and ledger from inventory and counts. Raw source audits retain their recorded baseline.",
+    "snapshot": "Tracked files at the recorded commit. Static analysis only. Ranked proposals and ledger obligations are separate. Completed splits use destination paths and sizes. Source scans use the scopes in convergence_summary.source_audit. H453 and H498 remove retired packages and ledgers from inventory and counts. H498 refreshes test-utils LOC. Raw source audits retain their recorded baseline.",
     "membership": "Cargo.toml [workspace] members crates/* plus scripts and scripts-release, minus exact excludes. All 38 excluded direct packages belong to apps/Cargo.toml. The 39th excluded directory, crates/harness, groups 40 app members and seven vendor packages. Apps also lists six tools/astlog packages. The cef-dll-sys registry patch at apps/Cargo.toml:253-254 is outside direct path edges.",
     "coverage": "Root members use expanded manifest paths and package names matched to ledger filenames. Dirty placement-only requires false placement and no open P0 or P1. Other dirty ledgers with no P0 or P1 have their own group. Placement is independent of clean status. Inventory quotes ledger placement verbatim, including historical sizes. Ranked split sizes use current files. Harness has a rollup ledger. Uncovered nested harness packages and fixtures are separate from root coverage. The allocator scan includes literal lint fixtures. Unsynced individual packages outside the root count uncovered apps and vendor packages, including tools/astlog. The harness ledger matches crates/harness/harness. Only mblaze has no inventory row.",
     "loc": "Physical newline bytes as wc -l across every regular *.rs file including comments, generated sources, fixtures and tests. src_loc and tests_loc use literal subtrees. Inline tests stay in src. Directory and fixture rollups overlap package rows and must not be added again.",
@@ -13485,45 +13475,6 @@
       "placement_review": "retain"
     },
     {
-      "crate": "paths",
-      "path": "crates/paths",
-      "workspace": "root",
-      "role": "UTF-8 views of std's Path and PathBuf, for test-utils alone (test tooling; no binary reaches it).",
-      "loc": 99,
-      "src_loc": 99,
-      "tests_loc": 0,
-      "dependencies": [],
-      "dev_only": [],
-      "binary": false,
-      "lib": true,
-      "callers": [
-        "test-utils"
-      ],
-      "in_degree": 1,
-      "out_degree": 0,
-      "all_in_degree": 1,
-      "all_out_degree": 0,
-      "workspace_in_degree": 1,
-      "workspace_out_degree": 0,
-      "src_files_referencing": {},
-      "ledger_status": "dirty",
-      "ledger_placement": {
-        "optimal": false,
-        "split_candidates": [
-          "test-utils",
-          "blaze-paths"
-        ],
-        "notes": "1 direct consumer. crates/test-utils/Cargo.toml:21 declares paths as a normal dependency of test-utils, which is reached only through dev-dependencies. 0 production binaries reach paths. Keep repo_root() -> PathBuf in crates/test-utils/src/lib.rs:89 and leave no_std ConstPath and host helpers in blaze-paths. In crates/test-utils/src/lib.rs update the doc link at 7, remove paths::Utf8PathBuf at 24 and project_root() at 95-96 with its doc and closing brace, rename the test at 185 and remove only its wrapper assertion at 189. Migrate 8 calls in 3 transitive consumer files to repo_root(). In crates/syntax/src/tests.rs:18 change the import, replace calls at 166,221,363 and drop into_std_path_buf() at 169,221,363. In crates/syntax/src/image.rs:363 change the import and replace project_root().into_std_path_buf() with repo_root() at 382,638. In crates/syntax/src/parsing/reparsing.rs:1341,1388,1431 replace test_utils::project_root().into_std_path_buf() with test_utils::repo_root(). Remove paths.workspace at crates/test-utils/Cargo.toml:21, the std-allow-rust entry at Cargo.toml:145 and workspace dependency at Cargo.toml:538. Remove the record at harness/nostd.json:358 and dependency at harness/smoke/ce_toml/manifest.toml:102. Drop paths rows from tools/ratchets/sans-io.txt:184, tools/ratchets/fmt.txt:230, tools/ratchets/alloc-sites.txt:93 and tools/ratchets/std-alloc.txt:94. Delete crates/paths and refresh Cargo.lock and apps/Cargo.lock to remove the package and test-utils dependency edge."
-      },
-      "placement_review": {
-        "splits": [],
-        "merges": [
-          11
-        ],
-        "invariants": []
-      }
-    },
-    {
       "crate": "rustc_lexer",
       "path": "crates/rustc_lexer",
       "workspace": "root",
@@ -13618,14 +13569,13 @@
       "path": "crates/test-utils",
       "workspace": "root",
       "role": "Snapshot tests (expect!), text diffs, $0 range markers and benchmark inputs for the crates that came from rust-analyzer; a dev-dependency only",
-      "loc": 1506,
-      "src_loc": 1506,
+      "loc": 1526,
+      "src_loc": 1526,
       "tests_loc": 0,
       "dependencies": [
         "blaze-core",
         "blaze-sim",
-        "blaze-text-size",
-        "paths"
+        "blaze-text-size"
       ],
       "dev_only": [
         "blaze-sim"
@@ -13639,16 +13589,15 @@
         "syntax"
       ],
       "in_degree": 2,
-      "out_degree": 4,
+      "out_degree": 3,
       "all_in_degree": 4,
-      "all_out_degree": 4,
+      "all_out_degree": 3,
       "workspace_in_degree": 2,
-      "workspace_out_degree": 4,
+      "workspace_out_degree": 3,
       "src_files_referencing": {
         "blaze-core": 1,
         "blaze-sim": 2,
-        "blaze-text-size": 1,
-        "paths": 1
+        "blaze-text-size": 1
       },
       "ledger_status": "clean",
       "ledger_placement": {
@@ -19312,8 +19261,9 @@
           }
         }
       ],
-      "action": "Move syntax tests to test_utils::repo_root, retain blaze-paths for validated paths and retire paths (merge 11).",
-      "status": "proposed"
+      "action": "H498 retired paths and removed test_utils::project_root after #4309 isolated the dependency in test-utils and #4323 migrated syntax tests to test_utils::repo_root.",
+      "status": "done",
+      "ref": "#4309, #4323, H498"
     },
     {
       "rank": 12,

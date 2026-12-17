@@ -91,7 +91,6 @@ gpu	50	0	0	178
 gpu-macros	0	1	0	32
 intern	5	1	0	6
 parser	18	1	0	60
-paths	1	1	0	5
 syntax	23	1	0	130
 syntax-tree	9	1	0	119
 test-utils	10	1	0	37
