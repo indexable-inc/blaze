@@ -577,7 +577,7 @@ impl<'a> Endpoint<'a> {
                 .ok_or_else(|| conn.error(Step::Request, format_args!("unknown test request {}", request.n)))?.id;
             let mut head = Scratch::new(conn.alloc);
             qpack::encode(fields, &mut head);
-            conn.send_frame(id, frame::HEADERS, &head, cx);
+            conn.send_frame(id, frame::HEADERS, head.as_slice(), cx);
             Ok(id)
         }).unwrap()
     }
@@ -674,7 +674,7 @@ impl<'a> Endpoint<'a> {
             stream.out.try_reserve(head.len().saturating_add(body.len()).saturating_add(overhead))
                 .map_err(reserve)?;
             with alloc = conn.alloc.local() { conn.reqs.served.remove(&request.n); }
-            frame::put(&mut stream.out, frame::HEADERS, &head);
+            frame::put(&mut stream.out, frame::HEADERS, head.as_slice());
             for chunk in body.chunks(DATA_FRAME) {
                 frame::put(&mut stream.out, frame::DATA, chunk);
             }
@@ -716,7 +716,7 @@ impl<'a> Endpoint<'a> {
             };
             stream.out.try_reserve(payload.len().saturating_add(16)).map_err(reserve)?;
             conn.reqs.goaway_sent = Some(last);
-            conn.send_frame(control, frame::GOAWAY, &payload, cx);
+            conn.send_frame(control, frame::GOAWAY, payload.as_slice(), cx);
             Ok(())
         })
     }
@@ -765,7 +765,7 @@ impl<'a> Conn<'a> {
         }
         fields.push(("user-agent", USER_AGENT));
         let mut head = Scratch::new(alloc);
-        let size = fields.iter().fold(2usize, |len, (name, value)|
+        let size = fields.as_slice().iter().fold(2usize, |len, (name, value)|
             len.saturating_add(name.len()).saturating_add(value.len()).saturating_add(32));
         if let Err(why) = head.try_reserve(size) {
             drop(fields);
@@ -779,7 +779,7 @@ impl<'a> Conn<'a> {
             return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
                 format_args!("cannot queue request {n}: {why:?}"), cx);
         }
-        frame::put(&mut stream.out, frame::HEADERS, &head);
+        frame::put(&mut stream.out, frame::HEADERS, head.as_slice());
         stream.fin = true;
         let inserted = with alloc = self.alloc.local() { self.streams.try_insert(id, stream) };
         if let Err(err) = inserted {
@@ -942,7 +942,7 @@ impl<'a> Conn<'a> {
                         format_args!("chunk length exceeds address space"), cx);
                 };
                 let end = at.saturating_add(take);
-                let Some(bytes) = input.get(at..end) else {
+                let Some(bytes) = input.as_slice().get(at..end) else {
                     return self.fail(code::H3_FRAME_ERROR, Step::Request,
                         format_args!("invalid DATA range on stream {id}"), cx);
                 };
@@ -970,12 +970,12 @@ impl<'a> Conn<'a> {
                 });
                 continue;
             }
-            let Some((ty, a)) = input.get(at..).and_then(varint::get) else { break };
+            let Some((ty, a)) = input.as_slice().get(at..).and_then(varint::get) else { break };
             let Some(mid) = super::frame_end(at, a, input.len()) else {
                 return self.fail(code::H3_FRAME_ERROR, Step::Request,
                     format_args!("invalid frame type width on stream {id}"), cx);
             };
-            let Some((len, b)) = input.get(mid..).and_then(varint::get) else { break };
+            let Some((len, b)) = input.as_slice().get(mid..).and_then(varint::get) else { break };
             let Some(start) = super::frame_end(mid, b, input.len()) else {
                 return self.fail(code::H3_FRAME_ERROR, Step::Request,
                     format_args!("invalid frame length width on stream {id}"), cx);
@@ -998,7 +998,7 @@ impl<'a> Conn<'a> {
                     return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
                         format_args!("HEADERS offset overflow on stream {id}"), cx);
                 };
-                let Some(block) = input.get(start..end) else { break };
+                let Some(block) = input.as_slice().get(start..end) else { break };
                 at = end;
                 match self.side {
                     Side::Client => self.head_came(n, block, cx),
@@ -1285,7 +1285,7 @@ impl<'a> Conn<'a> {
             stream.inbuf.clear();
         }
         if !interim.is_empty() {
-            self.send_frame(id, frame::HEADERS, &interim, cx);
+            self.send_frame(id, frame::HEADERS, interim.as_slice(), cx);
         }
         true
     }

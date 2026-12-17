@@ -34,9 +34,7 @@
 #![deny(blaze::std_use)]
 
 #[cfg(test)]
-extern crate std;
-
-use core::ops::{Deref, DerefMut};
+extern crate alloc;
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
@@ -67,31 +65,34 @@ impl<'a, T> Buffer<'a, T> {
     fn alloc(&self) -> Alloc<'a> {
         self.inner.1
     }
+
+    fn as_slice(&self) -> &[T] {
+        self.inner.0.as_slice()
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.0.capacity()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.inner.0.as_mut_slice()
+    }
+
+    fn vec_mut(&mut self) -> &mut Vec<T> {
+        &mut self.inner.0
+    }
 }
 
 impl Buffer<'_, u8> {
     fn discard_prefix(&mut self, count: usize) {
-        if count >= self.len() {
-            self.clear();
+        let bytes = self.vec_mut();
+        if count >= bytes.len() {
+            bytes.clear();
             return;
         }
-        let live = self.len().saturating_sub(count);
-        self.as_mut_slice().copy_within(count.., 0);
-        self.truncate(live);
-    }
-}
-
-impl<T> Deref for Buffer<'_, T> {
-    type Target = Vec<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner.0
-    }
-}
-
-impl<T> DerefMut for Buffer<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner.0
+        let live = bytes.len().saturating_sub(count);
+        bytes.as_mut_slice().copy_within(count.., 0);
+        bytes.truncate(live);
     }
 }
 

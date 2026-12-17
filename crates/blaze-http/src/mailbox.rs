@@ -189,7 +189,7 @@ impl<M> Inbox<M> {
     pub(crate) fn take_batch(&self, batch: &mut Scratch<'_, M>) {
         match self.take(batch) {
             // Drivers pop in FIFO order while retaining the allocation for the next turn.
-            Ok(()) => batch.reverse(),
+            Ok(()) => batch.as_mut_slice().reverse(),
             Err(_failure) => self.overloaded.store(true, Ordering::Release),
         }
     }

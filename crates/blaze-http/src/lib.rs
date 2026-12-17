@@ -83,7 +83,7 @@
 extern crate std;
 
 mod scratch {
-    use core::{fmt, ops::{Deref, DerefMut}};
+    use core::fmt;
     use blaze_own::{AllocFailure, DropWith, SharedAlloc, cap, replace_linear};
 
     /// HTTP buffers may outlive a driver turn or cross a mailbox. Keep the
@@ -110,6 +110,21 @@ mod scratch {
         /// Borrows the buffered values in insertion order.
         pub fn as_slice(&self) -> &[T] {
             self.values.as_slice()
+        }
+
+        /// Borrows the buffered values for in-place edits.
+        pub fn as_mut_slice(&mut self) -> &mut [T] {
+            self.values.as_mut_slice()
+        }
+
+        /// Number of buffered values.
+        pub fn len(&self) -> usize {
+            self.values.len()
+        }
+
+        /// Whether the buffer holds no values.
+        pub fn is_empty(&self) -> bool {
+            self.values.is_empty()
         }
 
         pub(super) fn push(&mut self, value: T) {
@@ -174,7 +189,7 @@ mod scratch {
         pub(super) fn discard_prefix(&mut self, consumed: usize) {
             let remaining = self.len().saturating_sub(consumed);
             if remaining != 0 {
-                self.copy_within(consumed.., 0);
+                self.as_mut_slice().copy_within(consumed.., 0);
             }
             self.truncate(remaining);
         }
@@ -186,23 +201,9 @@ mod scratch {
         }
     }
 
-    impl<T> Deref for Scratch<'_, T> {
-        type Target = [T];
-
-        fn deref(&self) -> &[T] {
-            self.as_slice()
-        }
-    }
-
-    impl<T> DerefMut for Scratch<'_, T> {
-        fn deref_mut(&mut self) -> &mut [T] {
-            self.values.as_mut_slice()
-        }
-    }
-
     impl<T: Clone> Clone for Scratch<'_, T> {
         fn clone(&self) -> Self {
-            Self::from_slice_in(self, self.grant)
+            Self::from_slice_in(self.as_slice(), self.grant)
         }
     }
 

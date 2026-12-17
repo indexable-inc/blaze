@@ -77,7 +77,7 @@ fn sent(client: &mut Client<'static>, conn: ConnId) -> Vec<u8, A> {
         for io in ios(client) {
             if let Io::Send { conn: on, bytes } = io {
                 assert_eq!(on, conn, "a send on another connection");
-                written.extend_from_slice(&bytes);
+                written.extend_from_slice(bytes.as_slice());
                 any = true;
             }
         }
@@ -190,7 +190,7 @@ fn a_kept_alive_connection_is_reused_until_it_idles_out() {
     assert!(!any_connect(&asked), "{asked:?}");
     let Some(Io::Send { conn: on, bytes }) = asked.first() else { panic!("{asked:?}") };
     assert_eq!(*on, conn);
-    assert!(bytes.starts_with(b"GET /b HTTP/1.1\r\n"));
+    assert!(bytes.as_slice().starts_with(b"GET /b HTTP/1.1\r\n"));
     client.complete(Completion::Sent { conn });
     received(&mut client, conn, b"HTTP/1.1 204 No Content\r\n\r\n");
     assert_answer(&events(&mut client), 204, b"");
@@ -667,7 +667,7 @@ fn tls_response(
         for io in ios(&mut client) {
             match io {
                 Io::Send { bytes, .. } => {
-                    let mut rest = &bytes[..];
+                    let mut rest = bytes.as_slice();
                     while !rest.is_empty() {
                         let taken = server.read_tls(rest).unwrap();
                         rest = &rest[taken..];
@@ -817,7 +817,7 @@ fn connect_releases_partial_messages_on_allocation_failure() {
     let counted = Counting::new(alloc());
     let clean = Erased::new(FailAt::never(&counted));
     let mut handshake = Handshake::new(&through, "example.test", 443, clean.shared()).unwrap();
-    assert!(handshake.outgoing().ends_with(b"\r\n\r\n"));
+    assert!(handshake.outgoing().as_slice().ends_with(b"\r\n\r\n"));
     drop(handshake);
     counted.assert_empty();
     for at in 0..clean.inner().seen() {
@@ -932,7 +932,7 @@ fn connect_preserves_tunnel_bytes_after_the_final_head() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
     let mut tunnel = Handshake::new(&through, "example.test", 443, alloc()).unwrap();
     let written = tunnel.outgoing();
-    assert!(written.starts_with(b"CONNECT example.test:443 HTTP/1.1\r\n"));
+    assert!(written.as_slice().starts_with(b"CONNECT example.test:443 HTTP/1.1\r\n"));
     assert!(tunnel.outgoing().is_empty());
     assert!(tunnel.received(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r").unwrap().is_none());
     let rest = tunnel.received(b"\nContent-Length: 999\r\n\r\n\x16\x03\x01").unwrap().unwrap();

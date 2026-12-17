@@ -79,8 +79,8 @@ fn https_client_hello_fits_driver_stack() {
                 panic!("expected a TLS ClientHello");
             };
             assert_eq!(on, conn);
-            assert_eq!(bytes.first(), Some(&0x16), "TLS handshake record");
-            assert_eq!(bytes.get(5), Some(&1), "ClientHello after the five-byte record header");
+            assert_eq!(bytes.as_slice().first(), Some(&0x16), "TLS handshake record");
+            assert_eq!(bytes.as_slice().get(5), Some(&1), "ClientHello after the five-byte record header");
         })
         .expect("start the HTTP driver thread")
         .join()
@@ -100,7 +100,10 @@ fn shared(waker: Waker) -> Arc<Shared, SharedAlloc<'static>> {
 
 /// The body the scripted server answers a path of `len` with.
 fn body_of(len: usize) -> Vec<u8, SharedAlloc<'static>> {
-    (0..len).map(|i| (i.wrapping_mul(31) ^ len) as u8).collect_in(a())
+    (0..len).map(|i| {
+        let [low, ..] = (i.wrapping_mul(31) ^ len).to_le_bytes();
+        low
+    }).collect_in(a())
 }
 
 /// What one of the server's effects was.
@@ -307,8 +310,8 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
     server.listen(&mut effects);
     sim.submit(&mut effects);
     let asked = requests();
-    for (i, (url, _)) in asked.iter().enumerate() {
-        core.ask(RequestId(i as u64), Request::get(url, a()), None);
+    for (i, (url, _)) in (0u64..).zip(asked.iter()) {
+        core.ask(RequestId(i), Request::get(url, a()), None);
     }
     let mut seen: BTreeMap<RequestId, Seen, SharedAlloc<'static>> = BTreeMap::new_in(a());
     let mut done = std::vec::Vec::new();
@@ -351,8 +354,8 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
             }
         }
     }
-    for (i, (url, path)) in asked.iter().enumerate() {
-        let id = RequestId(i as u64);
+    for (i, (url, path)) in (0u64..).zip(asked.iter()) {
+        let id = RequestId(i);
         let Some(it) = seen.get(&id) else { return Err(format_in!(a(), "seed {seed}: {url} told nothing")) };
         if it.ends != 1 || it.after_end {
             return Err(format_in!(a(), "seed {seed}: {url} ended {} times (told after its end: {})", it.ends, it.after_end));
@@ -418,7 +421,7 @@ fn the_oracle_catches_a_dropped_completion() {
 #[test]
 fn the_oracle_catches_a_deadline_never_armed() {
     let caught = (0..SEEDS).filter(|seed| run(*seed, faults(0), Plant::NoDeadline).is_err()).count();
-    assert_eq!(caught as u64, SEEDS, "a deadline never armed went unseen");
+    assert_eq!(u64::try_from(caught), Ok(SEEDS), "a deadline never armed went unseen");
 }
 
 /// The invariant: a request is timed from the step that starts it, wherever the client's clock
@@ -581,7 +584,7 @@ fn requests_past_the_bound_wait_and_an_askers_deadline_ends_one() {
 const REFUSED: u16 = 9;
 /// The longest idle the requests are posted after: past [`TIMEOUT`], so a request timed from a
 /// clock set before the wait starts with its timeout spent.
-const GAP_MOST: Duration = Duration::from_secs(15);
+const GAP_MOST_US: u64 = 15_000_000;
 /// What the oracle says of a request that ended past its timeout.
 const LATE: &str = "past its timeout";
 /// What the oracle says of a request that ended in something other than what it asked.
@@ -683,7 +686,7 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
     let shared = shared(waker);
     let (to, from) = chan::unbounded::<(u64, Fetched<'static>)>();
     let asked = tape.vec(1..=8, "requests", |tape| {
-        let gap = Duration::from_micros(tape.int_in(0..=GAP_MOST.as_micros() as u64, "idle before it, us"));
+        let gap = Duration::from_micros(tape.int_in(0..=GAP_MOST_US, "idle before it, us"));
         let asked = match tape.index(3, "what it asks") {
             0 => Asked::Answered { len: 10 },
             1 => Asked::Answered { len: 70_000 },
@@ -693,18 +696,17 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
     });
     let mut posted = Vec::new_in(a());
     let mut at = Duration::ZERO;
-    for (i, (gap, what)) in asked.iter().enumerate() {
+    for (key, (gap, what)) in (0u64..).zip(asked.iter()) {
         at += *gap;
         if *gap > TIMEOUT {
             tape.reached("a request was posted after an idle past its timeout");
         }
         let url = match what {
-            Asked::Answered { len } => format_in!(a(), "http://127.0.0.1:8080/n/{len}/{i}"),
-            Asked::Refused => format_in!(a(), "http://127.0.0.1:{REFUSED}/r/{i}"),
+            Asked::Answered { len } => format_in!(a(), "http://127.0.0.1:8080/n/{len}/{key}"),
+            Asked::Refused => format_in!(a(), "http://127.0.0.1:{REFUSED}/r/{key}"),
         };
         // clone: the shared inbox, the answer's sender and the address, for the other thread's act
         let (posting, to, asking) = (Arc::clone(&shared), to.clone(), url.clone());
-        let key = i as u64;
         sim.wake_at(at, move || {
             let asker = Asker::Collect { key, to: super::CollectTo::Direct(to), head: None, body: Vec::new_in(a()) };
             posting.inbox.post(Message::Ask { id: RequestId(key), request: Request::get(&asking, a()), within: None, asker });
@@ -736,8 +738,8 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
         tape.reached("a wake landed while the loop was parked");
     }
     let server = server.lock();
-    for (i, (at, what, url)) in posted.iter().enumerate() {
-        let Some((when, fetched)) = ended.get(&(i as u64)) else {
+    for (i, (at, what, url)) in (0u64..).zip(posted.iter()) {
+        let Some((when, fetched)) = ended.get(&i) else {
             return Err(Broke::Oracle(std::format!("{url}, posted at {at:?}, never ended: {LATE}")));
         };
         if *when > *at + TIMEOUT + SLACK {

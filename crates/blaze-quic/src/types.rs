@@ -5,7 +5,6 @@
 use core::fmt;
 use core::net::SocketAddr;
 use core::num::TryFromIntError;
-use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 
 use blaze_own::{AllocFailure, DropWith, LinearGuard, Refused, SharedAlloc, cap, replace_linear};
@@ -31,6 +30,18 @@ impl<'a, T> Buffer<'a, T> {
 
     pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.values.as_mut_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -67,20 +78,6 @@ impl<T: Clone> Buffer<'_, T> {
 impl<T> Drop for Buffer<'_, T> {
     fn drop(&mut self) {
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc.local());
-    }
-}
-
-impl<T> Deref for Buffer<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T> DerefMut for Buffer<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.values.as_mut_slice()
     }
 }
 
@@ -265,15 +262,6 @@ impl ConnectionId {
     }
 }
 
-impl Deref for ConnectionId {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
 impl fmt::Debug for ConnectionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Cid({}B)", self.len)
@@ -398,15 +386,6 @@ impl CloseReason {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         self.bytes.get(..self.len).unwrap_or_default()
-    }
-}
-
-impl Deref for CloseReason {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_bytes()
     }
 }
 
@@ -603,18 +582,12 @@ impl<'a, T> TlsBox<'a, T> {
         let value = with alloc = alloc.local() { cap::Box::try_new(value) }.map_err(|e| e.why)?;
         Ok(Self { storage: LinearGuard::new((value, alloc), release) })
     }
-}
 
-impl<T> Deref for TlsBox<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
+    pub(crate) fn get(&self) -> &T {
         &self.storage.0
     }
-}
 
-impl<T> DerefMut for TlsBox<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
+    pub(crate) fn get_mut(&mut self) -> &mut T {
         &mut self.storage.0
     }
 }
@@ -626,13 +599,9 @@ impl<'a> SessionTicket<'a> {
     pub fn try_new(value: QuicTicketData, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
         TlsBox::try_new(value, alloc).map(Self)
     }
-}
 
-impl Deref for SessionTicket<'_> {
-    type Target = QuicTicketData;
-
-    fn deref(&self) -> &QuicTicketData {
-        &self.0
+    pub fn data(&self) -> &QuicTicketData {
+        self.0.get()
     }
 }
 

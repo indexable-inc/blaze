@@ -65,7 +65,7 @@ mod tests {
             put(&mut out, value);
             assert_eq!(out.as_slice(), bytes);
             out.push(0);
-            assert_eq!(get(&out), Some((value, bytes.len())));
+            assert_eq!(get(out.as_slice()), Some((value, bytes.len())));
         }
         assert_eq!(get(&[0x40, 0x25]), Some((37, 2)), "a longer encoding than needed still reads");
         assert_eq!(get(&[0x9d, 0x7f]), None, "a cut integer waits for the rest");

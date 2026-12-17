@@ -181,7 +181,7 @@ impl<'a> Session<'a> {
             *queue = plain;
             return Ok(());
         }
-        queue.try_extend_from_slice(&plain).map_err(TlsError::OutOfMemory)
+        queue.try_extend_from_slice(plain.as_slice()).map_err(TlsError::OutOfMemory)
     }
 
     /// Drain queued TLS wire records (handshake flight and/or sealed application plaintext) into `out`.
@@ -205,7 +205,7 @@ impl<'a> Session<'a> {
                 conn.consume_write_bytes(n);
             }
             if !conn.is_handshaking() && *pending_offset < pending_send.len() {
-                let rest = pending_send.get(*pending_offset..).ok_or(full)?;
+                let rest = pending_send.as_slice().get(*pending_offset..).ok_or(full)?;
                 let written = conn.write_plaintext(rest)?;
                 if written == 0 || written > rest.len() {
                     return Err(full.into());
@@ -262,7 +262,7 @@ impl<'a> Session<'a> {
                         return Err(full.into());
                     }
                     plain.try_resize(end, 0).map_err(TlsError::OutOfMemory)?;
-                    let got = conn.read_plaintext(plain.get_mut(at..end).ok_or(full)?);
+                    let got = conn.read_plaintext(plain.as_mut_slice().get_mut(at..end).ok_or(full)?);
                     if got != ready {
                         plain.truncate(at);
                         return Err(full.into());

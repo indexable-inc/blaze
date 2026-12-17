@@ -13,7 +13,7 @@
 //! it in the table, so the sender overruns one stream's window and starves the other; the oracle
 //! says "exchange broke" (a stream reset with FLOW_CONTROL_ERROR, or a stall).
 
-use std::{format, string::String, vec, vec::Vec as StdVec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
@@ -22,15 +22,15 @@ use crate::{
     Connection, Event, H2Error, Instant, Limits, Refusal, StreamId,
     frame::MAX_31,
     head::{Field, RequestHead, ResponseHead},
-    plant::{self, Plant},
+    plant::Plant,
 };
 
 struct Req {
     post: bool,
-    path: StdVec<u8>,
-    body: StdVec<u8>,
+    path: Vec<u8>,
+    body: Vec<u8>,
     body_len: String,
-    response: StdVec<u8>,
+    response: Vec<u8>,
     response_len: String,
     length_field: bool,
 }
@@ -40,14 +40,14 @@ struct ClientSide {
     id: Option<StreamId>,
     sent: usize,
     status: Option<u16>,
-    got: StdVec<u8>,
+    got: Vec<u8>,
     ended: bool,
 }
 
 struct ServerSide {
     id: StreamId,
     req: usize,
-    body: StdVec<u8>,
+    body: Vec<u8>,
     req_ended: bool,
     responded: bool,
     sent: usize,
@@ -58,7 +58,7 @@ fn broke(what: &str, e: H2Error) -> Broke {
 }
 
 /// A body of `len` bytes that differs by request and by position.
-fn pattern(k: usize, len: usize, salt: usize) -> StdVec<u8> {
+fn pattern(k: usize, len: usize, salt: usize) -> Vec<u8> {
     (0..len).map(|i| u8::try_from((i * 31 + k * 7 + salt) % 251).unwrap_or(0)).collect()
 }
 
@@ -95,7 +95,7 @@ fn pump(from: &mut Connection<'_>, to: &mut Connection<'_>, tape: &Tape, buf: &m
 }
 
 /// Reads up to a drawn budget of `id`'s body into `into`; a stream gone (closed and read) reads 0.
-fn read_some(conn: &mut Connection<'_>, id: StreamId, into: &mut StdVec<u8>, tape: &Tape, buf: &mut [u8]) -> Result<bool, Broke> {
+fn read_some(conn: &mut Connection<'_>, id: StreamId, into: &mut Vec<u8>, tape: &Tape, buf: &mut [u8]) -> Result<bool, Broke> {
     let budget = tape.int_in(1usize..=70_000, "read budget");
     let mut total = 0;
     while total < budget {
@@ -139,17 +139,19 @@ fn windows_ok(conn: &Connection<'_>, limits: &Limits, who: &str) -> Result<(), B
     Ok(())
 }
 
-fn exchange(tape: &Tape) -> Result<(), Broke> {
+fn exchange(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let client_limits = draw_limits(tape);
     let server_limits = draw_limits(tape);
     let harness = |e: H2Error| Broke::Harness(format!("{e}"));
     let mut client = Connection::client(client_limits, Instant::ZERO, alloc()).map_err(harness)?;
     let mut server = Connection::server(server_limits, Instant::ZERO, alloc()).map_err(harness)?;
+    client.plant = plant;
+    server.plant = plant;
     let count = tape.int_in(1usize..=6, "requests");
-    let reqs: StdVec<Req> = (0..count)
+    let reqs: Vec<Req> = (0..count)
         .map(|k| {
             let post = tape.coin("post");
-            let body = if post { pattern(k, tape.int_in(0usize..=100_000, "request body"), 1) } else { StdVec::new() };
+            let body = if post { pattern(k, tape.int_in(0usize..=100_000, "request body"), 1) } else { Vec::new() };
             let response = pattern(k, tape.int_in(0usize..=100_000, "response body"), 2);
             Req {
                 post,
@@ -162,8 +164,8 @@ fn exchange(tape: &Tape) -> Result<(), Broke> {
             }
         })
         .collect();
-    let mut cs: StdVec<ClientSide> = (0..count).map(|_| ClientSide::default()).collect();
-    let mut ss: StdVec<ServerSide> = StdVec::new();
+    let mut cs: Vec<ClientSide> = (0..count).map(|_| ClientSide::default()).collect();
+    let mut ss: Vec<ServerSide> = Vec::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut idle_rounds = 0;
     for round in 0..20_000u64 {
@@ -201,7 +203,7 @@ fn exchange(tape: &Tape) -> Result<(), Broke> {
                     let Some(req) = reqs.iter().position(|r| r.path == path) else {
                         return Err(Broke::Oracle(format!("exchange broke: a request for an unknown path on {}", stream.0)));
                     };
-                    ss.push(ServerSide { id: stream, req, body: StdVec::new(), req_ended: end, responded: false, sent: 0 });
+                    ss.push(ServerSide { id: stream, req, body: Vec::new(), req_ended: end, responded: false, sent: 0 });
                 }
                 Event::End { stream } => {
                     if let Some(s) = ss.iter_mut().find(|s| s.id == stream) {
@@ -291,12 +293,10 @@ fn exchange(tape: &Tape) -> Result<(), Broke> {
 /// The invariant: back-to-back HTTP/2 connections deliver every request and response body byte exactly once and in order under arbitrary framing and chunk splits while keeping all flow-control windows valid.
 #[test]
 fn back_to_back_delivers_every_byte_once() {
-    check(Config::cases(32), exchange);
+    check(Config::cases(32), |tape| exchange(tape, Plant::Clean));
 }
 
 #[test]
 fn the_oracle_catches_a_window_update_on_the_wrong_stream() {
-    control(Config::cases(48), Plant::Clean, Plant::WindowUpdateWrongStream, "exchange broke", |tape, p| {
-        plant::with(p, || exchange(tape))
-    });
+    control(Config::cases(48), Plant::Clean, Plant::WindowUpdateWrongStream, "exchange broke", exchange);
 }

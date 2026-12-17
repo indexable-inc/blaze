@@ -1107,7 +1107,7 @@ impl RecvStream {
         // Each pass either hands out bytes, or takes the next piece; a piece that is data has
         // bytes, so the second pass hands them out.
         loop {
-            let remaining = self.piece.get(self.at..).ok_or(StreamError::Gone)?;
+            let remaining = self.piece.as_slice().get(self.at..).ok_or(StreamError::Gone)?;
             if !remaining.is_empty() {
                 let n = out.len().min(remaining.len());
                 let next = self.at.checked_add(n).ok_or(StreamError::Gone)?;
@@ -1329,7 +1329,7 @@ impl Routes {
                     return;
                 }
                 let mut fields = FixedVec::<_, { qpack::MOST_FIELDS }>::new();
-                for (name, value) in headers.iter() {
+                for (name, value) in headers.as_slice() {
                     if let Err(full) = fields.push((name.as_str(), value.as_str())) {
                         deliver(&reply, Err(Closed::Failed(error_in(
                             self.alloc, Some(to), Step::Connect, format_args!("CONNECT fields: {full}"),
@@ -1386,7 +1386,7 @@ impl Routes {
                         format_args!("a previous write on stream {} is still pending", stream.stream),
                     ))));
                 }
-                Some(tx) => match endpoint.send(stream, &bytes) {
+                Some(tx) => match endpoint.send(stream, bytes.as_slice()) {
                     Ok(()) => tx.sent = Some(reply),
                     Err(error) => deliver(&reply, Err(StreamError::Refused(error))),
                 },
@@ -1405,7 +1405,9 @@ impl Routes {
                 }
             }
             Message::Consumed { stream, bytes } => endpoint.consumed(stream, bytes),
-            Message::Datagram { session, bytes, reply } => deliver(&reply, endpoint.send_datagram(session, &bytes)),
+            Message::Datagram { session, bytes, reply } => {
+                deliver(&reply, endpoint.send_datagram(session, bytes.as_slice()))
+            }
             Message::Close { session, code, reason } => {
                 if let Err(error) = endpoint.close(session, code, &reason) {
                     self.closed(session, Closed::Failed(error));

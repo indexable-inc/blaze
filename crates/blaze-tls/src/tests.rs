@@ -8,7 +8,7 @@
 //!   missing CA constraint, untrusted issuer, tampered CertificateVerify, tampered Finished MAC,
 //!   tampered AEAD ciphertext, oversized record, PostQuantumRequired policy enforcement).
 
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 use blaze_pqc::ed25519_sign::Ed25519SigningKey;
 use blaze_pqc::ml_kem::{MLKEM768_EK_LEN, MlKem768EncapKey};
@@ -987,7 +987,7 @@ fn build_server_hello_msg(
 }
 
 fn vec_record(ct: ContentType, version: u16, payload: &[u8]) -> Vec<u8> {
-    let mut buf = std::vec![0u8; RECORD_HEADER_LEN + payload.len()];
+    let mut buf = alloc::vec![0u8; RECORD_HEADER_LEN + payload.len()];
     let n = write_plaintext_record(ct, version, payload, &mut buf).unwrap();
     buf.truncate(n);
     buf
@@ -1096,7 +1096,7 @@ fn make_three_cert_chain(
 
     let mut roots = RootCertStore::empty();
     roots.add_der(&root_der).expect("root cert valid");
-    (roots, std::vec![leaf_der, inter_der], leaf_key)
+    (roots, alloc::vec![leaf_der, inter_der], leaf_key)
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,7 +1325,7 @@ mod record_tests {
         let prk = [1; 48];
         for alg in [HashAlgorithm::Sha256, HashAlgorithm::Sha384] {
             let limit = 255 * alg.hash_len();
-            let mut out = std::vec![0xa5; limit + 1];
+            let mut out = alloc::vec![0xa5; limit + 1];
             assert!(!hkdf_expand(alg, &prk, b"info", &mut out));
             assert!(out.iter().all(|&byte| byte == 0xa5));
 
@@ -1842,7 +1842,7 @@ mod client_hello {
             HandshakeError::MissingExtension(EXT_PRE_SHARED_KEY),
         );
         // One identity with a four-byte age, followed by one 32-byte binder.
-        let mut psk = std::vec![0, 7, 0, 1, 42, 0, 0, 0, 0, 0, 33, 32];
+        let mut psk = alloc::vec![0, 7, 0, 1, 42, 0, 0, 0, 0, 0, 33, 32];
         psk.extend_from_slice(&[0; 32]);
         rejects(
             &hello(&[X25519], &[(EXT_PRE_SHARED_KEY, &psk)]),
@@ -1870,7 +1870,7 @@ mod client_hello {
             SignatureScheme::Ed25519,
         ];
         for offered in schemes {
-            let mut list = std::vec![0, 34];
+            let mut list = alloc::vec![0, 34];
             for code in 0xff00u16..0xff10 {
                 list.extend_from_slice(&code.to_be_bytes());
             }
@@ -2032,7 +2032,7 @@ mod handshake_validation {
     }
 
     fn retry(session: &[u8], group: Option<NamedGroup>) -> Vec<u8> {
-        let mut exts = std::vec![0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 0xaa];
+        let mut exts = alloc::vec![0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 0xaa];
         if let Some(g) = group {
             exts.extend_from_slice(&[0, 51, 0, 2]);
             exts.extend_from_slice(&g.wire_code().to_be_bytes());
@@ -2089,7 +2089,7 @@ mod handshake_validation {
         assert_eq!(list.read_vec_u16("point").unwrap().len(), 65);
         assert!(list.is_empty());
 
-        let mut exts = std::vec![0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32];
+        let mut exts = alloc::vec![0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32];
         exts.extend_from_slice(&x25519_public_key([0x58; 32]));
         let sh = build_server_hello_msg(&[7; 32], session, CipherSuite::TlsAes256GcmSha384, &exts);
         assert_eq!(

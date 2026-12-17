@@ -211,7 +211,7 @@ impl<'a> Tickets<'a> {
         ServerName::try_from_str(server_name).map_err(|why|
             config_error(alloc, format_args!("invalid ticket server name: {why}")))?;
         let mut raw = [0u8; MAX_SERIALIZED_TICKET_LEN];
-        let n = value.encode(&mut raw).ok_or_else(||
+        let n = value.data().encode(&mut raw).ok_or_else(||
             config_error(alloc, format_args!("cannot encode HTTP/3 ticket")))?;
         let encoded = raw.get(..n).ok_or_else(||
             config_error(alloc, format_args!("invalid encoded ticket size {n}")))?;
@@ -225,8 +225,8 @@ impl<'a> Tickets<'a> {
         bytes.try_extend_from_slice(encoded).map_err(allocation)?;
         let ticket = Ticket {
             server_name: String::try_from_str_in(server_name, alloc).map_err(allocation)?,
-            issued_unix_s: value.issued_unix_s,
-            lifetime_s: value.lifetime_s,
+            issued_unix_s: value.data().issued_unix_s,
+            lifetime_s: value.data().lifetime_s,
             bytes,
         };
         self.keep(server_name, value, alloc)?;

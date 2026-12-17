@@ -415,11 +415,12 @@ fn seal_packet(
     if payload_start > out.len() {
         return Err(invalid.into());
     }
-    let (prefix, body) = out.split_at_mut(payload_start);
+    let (prefix, body) = out.as_mut_slice().split_at_mut(payload_start);
     let tag = keys.try_seal_in_place(pn, prefix.get(start..).ok_or(invalid)?, body)
         .map_err(TransportFailure::Seal)?;
     out.try_extend_from_slice(&tag)?;
 
+    let out = out.as_mut_slice();
     let sample = out.get(payload_start..).and_then(|bytes| bytes.get(..16)).ok_or(invalid)?;
     let Ok(sample) = sample.try_into() else {
         return Err(invalid.into());

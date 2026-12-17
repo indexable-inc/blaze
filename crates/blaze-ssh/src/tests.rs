@@ -1,7 +1,6 @@
 use blaze_own::testing::{Counting, FailAt, heap};
-use blaze_own::{Alloc, AllocFailure, Erased};
+use blaze_own::{Alloc, AllocFailure, Erased, FixedString};
 use blaze_sim::{Config, check};
-use bstd::test::{List as TestList, Text as TestText};
 
 use crate::{
     ConfigLimits, ConfigLoader, FrameCodec, FrameError, FrameLimits, List, LoadStep, Message,
@@ -71,8 +70,8 @@ Host bastion
     assert_eq!(bastion.forward_agent, None); // negated by `!bastion`
 
     let hosts = cfg.list_hosts(32, alloc);
-    let names: TestList<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
-    assert_eq!(names, ["prod-api", "prod-db", "bastion"]);
+    let names = hosts.iter().map(|h| h.alias.as_str());
+    assert!(names.eq(["prod-api", "prod-db", "bastion"]));
     assert!(glob_match("prod-*", "prod-api"));
     assert!(!glob_match("prod-*", "staging-api"));
 }
@@ -438,16 +437,17 @@ fn truncated_completion_releases_finished_and_partial_items() {
 fn sim_hostile_ssh_config_and_frames_never_panic() {
     check(Config::cases(120), |tape| {
         let alloc = heap().alloc();
-        let len = tape.int_in(0..=160_usize, "len");
-        let mut s = TestText::with_capacity(len);
+        let mut input = FixedString::<160>::new();
+        let len = tape.int_in(0..=input.capacity(), "len");
         let alphabet = b"HostName User Port Include Match * ! ? = \" # \n\t a1.-/%";
         for _ in 0..len {
             let idx = tape.index(alphabet.len(), "ch");
-            s.push(char::from(alphabet[idx]));
+            assert!(input.try_push(char::from(alphabet[idx])).is_ok());
         }
-        let cfg = parse_config(&s, ConfigLimits::SHIPPED, alloc);
+        let s = input.as_str();
+        let cfg = parse_config(s, ConfigLimits::SHIPPED, alloc);
         assert!(cfg.list_hosts(16, alloc).len() <= 16);
-        assert!(parse_known_hosts(&s, 16, alloc).len() <= 16);
+        assert!(parse_known_hosts(s, 16, alloc).len() <= 16);
 
         let mut codec = with alloc = alloc {
             FrameCodec::new(FrameLimits { max_payload_bytes: 256 })

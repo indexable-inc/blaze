@@ -99,7 +99,7 @@ impl Served {
                 Event::StreamData { stream, bytes } => {
                     endpoint.consumed(stream, bytes.len());
                     match self.asked.get_mut(&stream) {
-                        Some(asked) => asked.extend_from_slice(&bytes),
+                        Some(asked) => asked.extend_from_slice(bytes.as_slice()),
                         None => {
                             self.asked.insert(stream, bytes);
                         }
@@ -107,7 +107,7 @@ impl Served {
                 }
                 Event::StreamFinished { stream } => {
                     let asked = self.asked.remove(&stream).unwrap_or_else(|| Scratch::new(alloc()));
-                    let asked = core::str::from_utf8(&asked).map_err(shown)?;
+                    let asked = core::str::from_utf8(asked.as_slice()).map_err(shown)?;
                     let Some((len, i)) = asked.split_once('/') else {
                         return Err(why(format_args!("the server was asked {asked:?}")));
                     };
@@ -117,7 +117,7 @@ impl Served {
                     let (len, i) = (parse(len)?, parse(i)?);
                     let answer = body(len, i);
                     if !answer.is_empty() {
-                        endpoint.send(stream, &answer).map_err(shown)?;
+                        endpoint.send(stream, answer.as_slice()).map_err(shown)?;
                     }
                     endpoint.finish(stream).map_err(shown)?;
                     if self.sent.insert(i, answer).is_some() {
@@ -185,7 +185,7 @@ impl Asker {
                 Event::StreamData { stream, bytes } => {
                     endpoint.consumed(stream, bytes.len());
                     if let Some(seen) = self.seen(stream) {
-                        seen.body.extend_from_slice(&bytes);
+                        seen.body.extend_from_slice(bytes.as_slice());
                     }
                 }
                 Event::StreamFinished { stream } => {
@@ -351,7 +351,7 @@ fn oversized_datagrams_do_not_extend_the_batch() {
     let mut batch = super::Batch::new();
     assert!(!super::pack(&mut batch, server_at(), b"one"));
     let oversized = Scratch::from_iter_in((0..=super::RUN_MOST).map(|_| 0u8), alloc());
-    assert!(!super::pack(&mut batch, server_at(), &oversized));
+    assert!(!super::pack(&mut batch, server_at(), oversized.as_slice()));
     assert_eq!(batch.datagrams(), 1);
     assert_eq!(batch.bytes.as_slice(), b"one");
 }
