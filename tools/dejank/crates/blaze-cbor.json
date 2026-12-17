@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cbor",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -40,6 +40,16 @@
         "crates/blaze-cbor/src/tests.rs",
         "crates/blaze-cbor/src/value.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P1",
+      "summary": "Make half-precision exponent conversion compatible with Stage-0.",
+      "mechanism": "Reinterpret the u64 exponent through native-endian bytes and extend subnormal, integer and UTF-8 boundary vectors.",
+      "files": [
+        "crates/blaze-cbor/src/write.rs",
+        "crates/blaze-cbor/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -52,6 +62,7 @@
     "Dense valid CBOR arrays and maps are bounded by cumulative value (1,048,576) and payload (256 MiB) budgets enforced before UTF-8 scanning or container reservations (#3947, H92).",
     "Array/Map/Bytes/Text pre-reservations are bounded by remaining input bytes and capped against OOM bombs; failed reads and allocation refusals preserve decoder cursor offset (#3925, #3947).",
     "Cross-crate follow-up (blaze-data): shared blaze_data::Build still uses infallible container allocations under arbitrary allocator exhaustion; CBOR value/payload budgets bound amplification.",
-    "Wave-3 H188 audit closed nested container length amplification and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit closed nested container length amplification and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static review confirmed workspace signatures, canonical float widths and map order, UTF-8 validation and the documented i64 lower bound."
   ]
 }

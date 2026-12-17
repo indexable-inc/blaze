@@ -54,9 +54,9 @@ pub(crate) fn encode<A: Allocator>(out: &mut Vec<u8, A>, n: usize, narrow: bool,
         // The delta past the least, as the miniblock packs it.
         let packed = |i: usize| -> u64 {
             if narrow {
-                delta(i).truncate_to::<i32>().wrapping_sub(least.truncate_to::<i32>()).cast_unsigned().into()
+                u32::from_ne_bytes(delta(i).truncate_to::<i32>().wrapping_sub(least.truncate_to::<i32>()).to_ne_bytes()).into()
             } else {
-                delta(i).wrapping_sub(least).cast_unsigned()
+                u64::from_ne_bytes(delta(i).wrapping_sub(least).to_ne_bytes())
             }
         };
         varint(out, zigzag(least));
@@ -158,7 +158,7 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
             let data = bytes.get(at..).ok_or(DeltaError::Truncated)?;
             let take = mini.min(left);
             levels::unpack(data, len, width, take, &mut scratch, |packed| {
-                value = value.wrapping_add(least).wrapping_add(packed.cast_signed());
+                value = value.wrapping_add(least).wrapping_add(i64::from_ne_bytes(packed.to_ne_bytes()));
                 each(value);
             }).map_err(|err| match err {
                 levels::LevelError::Truncated => DeltaError::Truncated,
@@ -173,7 +173,7 @@ fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl Fn
 
 /// `n` texts (text `i` is `text(i)`) as DELTA_LENGTH_BYTE_ARRAY.
 pub(crate) fn encode_lengths<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> &'t [u8]) -> Result<(), Refused> {
-    encode(out, n, true, |i| text(i).len().widen_to::<u64>().cast_signed())?;
+    encode(out, n, true, |i| i64::from_ne_bytes(text(i).len().widen_to::<u64>().to_ne_bytes()))?;
     for i in 0..n {
         out.extend_from_slice(text(i));
     }
@@ -188,7 +188,7 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
 /// `n` texts as DELTA_BYTE_ARRAY.
 pub(crate) fn encode_prefixed<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, text: impl Fn(usize) -> &'t [u8]) -> Result<(), Refused> {
     let prefix = |i: usize| if i == 0 { 0 } else { shared(text(i - 1), text(i)) };
-    encode(out, n, true, |i| prefix(i).widen_to::<u64>().cast_signed())?;
+    encode(out, n, true, |i| i64::from_ne_bytes(prefix(i).widen_to::<u64>().to_ne_bytes()))?;
     encode_lengths(out, n, |i| &text(i)[prefix(i)..])
 }
 

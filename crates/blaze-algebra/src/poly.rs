@@ -109,7 +109,7 @@ impl Rat {
         let red_den = pos_den / g;
         let red_mag = num.unsigned_abs() / g;
         let red_num = if (num < 0) != (den < 0) {
-            red_mag.wrapping_neg().cast_signed()
+            i128::from_ne_bytes(red_mag.wrapping_neg().to_ne_bytes())
         } else {
             i128::try_from(red_mag).map_err(|_| PolyError::Overflow)?
         };
@@ -162,7 +162,9 @@ impl Rat {
         }
         // Fast path: exact integer within i64 range.
         let trunc = blaze_math::trunc(x);
-        if trunc == x && blaze_math::abs(x) <= 9_007_199_254_740_992.0 {
+        // Above 2^53 the representable values are still exact integers.
+        // The upper bound is exclusive because i64::MAX rounds up to 2^63.
+        if trunc == x && x >= -9_223_372_036_854_775_808.0 && x < 9_223_372_036_854_775_808.0 {
             return Some(Self::from_i64(trunc as i64));
         }
         // Bounded continued-fraction expansion (up to 16 convergents, den <= 1_000_000)
@@ -184,7 +186,7 @@ impl Rat {
             }
             let a = a_f as i128;
             let h2 = a.checked_mul(h1)?.checked_add(h0)?;
-            let k2 = a.cast_unsigned().checked_mul(k1)?.checked_add(k0)?;
+            let k2 = u128::from_ne_bytes(a.to_ne_bytes()).checked_mul(k1)?.checked_add(k0)?;
             if k2 > 1_000_000 {
                 break;
             }
@@ -214,27 +216,32 @@ impl Rat {
         if self.is_zero() {
             return Ok(rhs);
         }
+        self.combine(rhs, i128::checked_add)
+    }
+
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, PolyError> {
+        if self.is_zero() {
+            return rhs.checked_neg();
+        }
+        // Subtract directly so cancellation never has to negate i128::MIN.
+        self.combine(rhs, i128::checked_sub)
+    }
+
+    fn combine(self, rhs: Self, op: impl FnOnce(i128, i128) -> Option<i128>) -> Result<Self, PolyError> {
         if rhs.is_zero() {
             return Ok(self);
         }
         let g = gcd_u128(self.den, rhs.den);
         let d1 = i128::try_from(self.den / g).map_err(|_| PolyError::Overflow)?;
         let d2 = i128::try_from(rhs.den / g).map_err(|_| PolyError::Overflow)?;
-        let n = self
-            .num
-            .checked_mul(d2)
-            .ok_or(PolyError::Overflow)?
-            .checked_add(rhs.num.checked_mul(d1).ok_or(PolyError::Overflow)?)
-            .ok_or(PolyError::Overflow)?;
+        let left = self.num.checked_mul(d2).ok_or(PolyError::Overflow)?;
+        let right = rhs.num.checked_mul(d1).ok_or(PolyError::Overflow)?;
+        let n = op(left, right).ok_or(PolyError::Overflow)?;
         let den = (self.den / g)
             .checked_mul(rhs.den)
             .ok_or(PolyError::Overflow)?;
         let den_i = i128::try_from(den).map_err(|_| PolyError::Overflow)?;
         Self::new(n, den_i)
-    }
-
-    pub fn checked_sub(self, rhs: Self) -> Result<Self, PolyError> {
-        self.checked_add(rhs.checked_neg()?)
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, PolyError> {
@@ -580,13 +587,21 @@ impl<A: Allocator + Copy> Poly<A> {
     }
 
     pub fn add(&self, rhs: &Self) -> Result<Self, PolyError> {
+        self.merge(rhs, Rat::checked_add)
+    }
+
+    pub fn sub(&self, rhs: &Self) -> Result<Self, PolyError> {
+        self.merge(rhs, Rat::checked_sub)
+    }
+
+    fn merge(&self, rhs: &Self, op: impl Fn(Rat, Rat) -> Result<Rat, PolyError>) -> Result<Self, PolyError> {
         // Both inputs are canonical. Merge once, counting the unconsumed left
         // suffix toward the same intermediate term budget as insertion.
         let capacity = (self.term_count() + rhs.term_count()).min(MAX_POLY_TERMS);
         let mut terms = OwnVec::with_capacity_in(capacity, self.alloc);
         let mut left = self.terms.as_slice();
         for (m, c) in rhs.terms.iter() {
-            let mut coeff = *c;
+            let mut lhs = Rat::ZERO;
             while let Some(((lm, lc), tail)) = left.split_first() {
                 match lm.total_cmp(m) {
                     Ordering::Less => break,
@@ -595,12 +610,13 @@ impl<A: Allocator + Copy> Poly<A> {
                         left = tail;
                     }
                     Ordering::Equal => {
-                        coeff = lc.checked_add(coeff)?;
+                        lhs = *lc;
                         left = tail;
                         break;
                     }
                 }
             }
+            let coeff = op(lhs, *c)?;
             if !coeff.is_zero() {
                 let count = terms.len() + left.len() + 1;
                 if count > MAX_POLY_TERMS {
@@ -613,11 +629,6 @@ impl<A: Allocator + Copy> Poly<A> {
             terms.push((m.clone_in(self.alloc), *c));
         }
         Ok(Self { terms, alloc: self.alloc })
-    }
-
-    pub fn sub(&self, rhs: &Self) -> Result<Self, PolyError> {
-        let neg_rhs = rhs.neg()?;
-        self.add(&neg_rhs)
     }
 
     pub fn scale(&self, factor: Rat) -> Result<Self, PolyError> {
@@ -831,7 +842,7 @@ pub fn expr_to_poly<A: Allocator + Copy>(
 ) -> Result<Option<Poly<A>>, AlgebraError> {
     let n = g.root_len(root)?;
     let alloc = g.alloc();
-    let limit = isize::MAX.cast_unsigned() / core::mem::size_of::<Option<Option<Poly<A>>>>();
+    let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<Option<Option<Poly<A>>>>();
     let mut cache: OwnVec<Option<Option<Poly<A>>>, A> = OwnVec::try_with_capacity_in(n, alloc)
         .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for _ in 0..n {

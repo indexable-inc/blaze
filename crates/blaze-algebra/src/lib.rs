@@ -256,7 +256,7 @@ fn filled_table<T: Copy, A: Allocator + Copy>(
 ) -> Result<OwnVec<T, A>, AlgebraError> {
     let mut table = OwnVec::try_with_capacity_in(len, alloc)
         .map_err(|_| AlgebraError::SaturationBoundHit {
-            limit: isize::MAX.cast_unsigned() / core::mem::size_of::<T>().max(1),
+            limit: usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<T>().max(1),
         })?;
     table.resize(len, value);
     Ok(table)

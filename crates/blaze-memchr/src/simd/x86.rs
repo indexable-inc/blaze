@@ -77,7 +77,7 @@ pub mod sse2 {
         /// Load the first full chunk, with no alignment requirement.
         #[inline]
         pub fn load_unaligned(bytes: &[u8]) -> Option<Self> {
-            let chunk = bytes.first_chunk::<16>()?;
+            let chunk = crate::simd::load_prefix::<16>(bytes)?;
             // SAFETY: The array contains 16 readable bytes, `loadu` has no alignment requirement,
             // and SSE2 availability is guaranteed by this module's `cfg(target_feature = "sse2")`.
             let lanes = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };
@@ -164,7 +164,7 @@ pub mod sse2 {
                 isa_proven();
                 _mm_movemask_epi8(self.0)
             };
-            raw.cast_unsigned()
+            u32::from_ne_bytes(raw.to_ne_bytes())
         }
 
         /// Check whether any lane has its top bit set.
@@ -190,8 +190,9 @@ pub mod sse2 {
             // SAFETY: SSE2 availability is guaranteed by this module's `cfg(target_feature = "sse2")`.
             let (lo, hi) = unsafe {
                 isa_proven();
-                let lo = _mm_cvtsi128_si64(self.0).cast_unsigned();
-                let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(self.0)).cast_unsigned();
+                let lo = u64::from_ne_bytes(_mm_cvtsi128_si64(self.0).to_ne_bytes());
+                let hi =
+                    u64::from_ne_bytes(_mm_cvtsi128_si64(_mm_srli_si128::<8>(self.0)).to_ne_bytes());
                 (lo, hi)
             };
             sum_u64_bytes(lo) + sum_u64_bytes(hi)
@@ -285,7 +286,7 @@ pub mod avx2 {
                 unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) }
             }
 
-            let chunk = bytes.first_chunk::<32>()?;
+            let chunk = crate::simd::load_prefix::<32>(bytes)?;
             // SAFETY: The caller supplied an AVX2 feature proof.
             let lanes = unsafe { run(chunk) };
             Some(Self(lanes))
@@ -325,7 +326,7 @@ pub mod avx2 {
                     isa_proven();
                     _mm256_movemask_epi8(value)
                 };
-                raw.cast_unsigned()
+                u32::from_ne_bytes(raw.to_ne_bytes())
             }
 
             // SAFETY: The chunk was constructed with an AVX2 proof.
@@ -350,10 +351,14 @@ pub mod avx2 {
                     let low = _mm256_castsi256_si128(value);
                     let high = _mm256_extracti128_si256::<1>(value);
                     [
-                        _mm_cvtsi128_si64(low).cast_unsigned(),
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(low)).cast_unsigned(),
-                        _mm_cvtsi128_si64(high).cast_unsigned(),
-                        _mm_cvtsi128_si64(_mm_srli_si128::<8>(high)).cast_unsigned(),
+                        u64::from_ne_bytes(_mm_cvtsi128_si64(low).to_ne_bytes()),
+                        u64::from_ne_bytes(
+                            _mm_cvtsi128_si64(_mm_srli_si128::<8>(low)).to_ne_bytes(),
+                        ),
+                        u64::from_ne_bytes(_mm_cvtsi128_si64(high).to_ne_bytes()),
+                        u64::from_ne_bytes(
+                            _mm_cvtsi128_si64(_mm_srli_si128::<8>(high)).to_ne_bytes(),
+                        ),
                     ]
                 }
             }

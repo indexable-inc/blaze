@@ -340,11 +340,9 @@ impl fmt::Display for Text {
     }
 }
 
-/// [`std::str::from_utf8`]'s answer for `bytes`: the ASCII they start with skipped 64 bytes at a
-/// time (nearly all source is ASCII, and an OR of eight words vectorizes to a load and a test
-/// per 32 or 64 bytes, at memory bandwidth), then std's check of the rest. The prefix ends
-/// where a char starts, so the rest is UTF-8 exactly when the whole is; a refusal is asked of
-/// the whole again, for where it stops.
+/// Skip complete 64-byte ASCII chunks, then validate the suffix with [`core::str::from_utf8`].
+/// ASCII ends on a character boundary. On failure, recheck the whole input so the error
+/// offset includes the skipped prefix.
 fn check(bytes: &[u8]) -> Result<(), Utf8Error> {
     match core::str::from_utf8(&bytes[ascii_prefix(bytes)..]) {
         Ok(_) => Ok(()),
@@ -354,15 +352,9 @@ fn check(bytes: &[u8]) -> Result<(), Utf8Error> {
 
 /// The length of the whole 64-byte chunks of ASCII `bytes` start with.
 fn ascii_prefix(bytes: &[u8]) -> usize {
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    let (chunks, _) = bytes.as_chunks::<64>();
-    let ascii = chunks
-        .iter()
-        .take_while(|chunk| {
-            chunk.as_chunks::<8>().0.iter().fold(0, |any, word| any | u64::from_ne_bytes(*word))
-                & HIGH
-                == 0
-        })
-        .count();
-    ascii * 64
+    bytes
+        .chunks_exact(64)
+        .take_while(|chunk| chunk.iter().fold(0u8, |bits, &byte| bits | byte) < 0x80)
+        .count()
+        * 64
 }

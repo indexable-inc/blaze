@@ -81,6 +81,8 @@ fn appendix_a_reads_and_writes_back() {
         ("fa7f7fffff", value!(in alloc; 3.4028234663852886e38)),
         ("fb7e37e43c8800759c", value!(in alloc; 1.0e300)),
         ("f90001", value!(in alloc; 5.960464477539063e-8)),
+        ("fa00000001", value!(in alloc; f64::from(f32::from_bits(1)))),
+        ("fb0000000000000001", value!(in alloc; f64::from_bits(1))),
         ("f90400", value!(in alloc; 0.00006103515625)),
         ("f9c400", value!(in alloc; -4.0)),
         ("fbc010666666666666", value!(in alloc; -4.1)),
@@ -130,6 +132,10 @@ fn appendix_a_outside_the_rules_is_refused() {
     let alloc = erased.handle();
     let cases: &[(&str, usize, &str)] = &[
         ("3bffffffffffffffff", 0, why::NEGATIVE_PAST_I64),
+        ("3b8000000000000000", 0, why::NEGATIVE_PAST_I64),
+        ("62c080", 0, why::NOT_UTF8),
+        ("63eda080", 0, why::NOT_UTF8),
+        ("a163edb08000", 1, why::NOT_UTF8),
         ("c074323031332d30332d32315432303a30343a30305a", 0, why::TAG),
         ("c11a514b67b0", 0, why::TAG),
         ("f7", 0, why::SIMPLE),

@@ -812,7 +812,7 @@ pub fn jacobian<A: Allocator + Copy>(
     for &f in outputs {
         g.node(f)?;
     }
-    let limit = isize::MAX.cast_unsigned() / core::mem::size_of::<ExprId>();
+    let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<ExprId>();
     let cells = outputs.len().checked_mul(vars.len())
         .filter(|&count| count <= limit)
         .ok_or(AlgebraError::SaturationBoundHit { limit })?;
@@ -884,7 +884,7 @@ pub fn active_vars<A: Allocator + Copy>(
     nvars: usize,
 ) -> Result<OwnVec<bool, A>, AlgebraError> {
     let n = g.root_len(root)?;
-    let limit = isize::MAX.cast_unsigned();
+    let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes());
     if nvars > limit {
         return Err(AlgebraError::SaturationBoundHit { limit });
     }

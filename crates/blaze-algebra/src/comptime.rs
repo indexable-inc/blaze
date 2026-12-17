@@ -40,15 +40,21 @@ const fn idx_u32(v: u32) -> usize {
 
 #[inline]
 const fn get_slice<T: Copy>(slice: &[T], idx: usize) -> Option<T> {
-    match slice.split_at_checked(idx) {
-        Some((_, [val, ..])) => Some(*val),
-        Some((_, [])) | None => None,
+    if idx > slice.len() {
+        return None;
+    }
+    match slice.split_at(idx).1 {
+        [val, ..] => Some(*val),
+        [] => None,
     }
 }
 
 #[inline]
 const fn set_slice<T: Copy>(slice: &mut [T], idx: usize, val: T) {
-    if let Some((_, [slot, ..])) = slice.split_at_mut_checked(idx) {
+    if idx > slice.len() {
+        return;
+    }
+    if let [slot, ..] = slice.split_at_mut(idx).1 {
         *slot = val;
     }
 }

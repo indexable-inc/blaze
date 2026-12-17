@@ -16,6 +16,9 @@ fn heap() -> Alloc<'static> {
 }
 
 fn close(a: f64, b: f64, tol: f64) -> bool {
+    if !a.is_finite() || !b.is_finite() {
+        return a == b;
+    }
     let scale = 1.0_f64.max(blaze_math::abs(a)).max(blaze_math::abs(b));
     blaze_math::abs(a - b) <= tol * scale
 }
@@ -104,9 +107,17 @@ fn zero_numerators_preserve_ieee_division() {
 
 #[test]
 fn rational_reduction_precedes_sign_conversion() {
+    assert_eq!(Rat::from_f64_exact(-9_223_372_036_854_775_808.0), Some(Rat::from_i64(i64::MIN)));
+    assert_eq!(Rat::from_f64_exact(9_223_372_036_854_775_808.0), None);
     assert_eq!(Rat::new(i128::MIN, 1).unwrap().num(), i128::MIN);
     assert_eq!(Rat::new(i128::MIN, -2).unwrap().num(), 1_i128 << 126);
     assert!(Rat::new(i128::MIN, -1).is_err());
+    let min = Rat::new(i128::MIN, 1).unwrap();
+    assert_eq!(min.checked_sub(min), Ok(Rat::ZERO));
+    assert_eq!(Rat::NEG_ONE.checked_sub(min).unwrap().num(), i128::MAX);
+    assert!(Rat::ZERO.checked_sub(min).is_err());
+    let p = Poly::constant_in(min, heap());
+    assert!(p.sub(&p).unwrap().is_zero());
 }
 
 /// True compile-time symbolic differentiation + compile-time evaluation in `const`!

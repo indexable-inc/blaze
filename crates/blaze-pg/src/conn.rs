@@ -717,9 +717,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             }
             // Inspect headers before copying a whole coalesced read into the inbox.
             let take = rest.len().min(space).min(SHRINK_ABOVE);
-            let Some((chunk, tail)) = rest.split_at_checked(take) else {
-                break;
-            };
+            let (chunk, tail) = rest.split_at(take);
             self.inbox.extend_from_slice(chunk);
             rest = tail;
             self.process();
@@ -1156,8 +1154,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         while !matches!(self.phase, Phase::Closed) {
             let avail = self.inbox.get(self.parsed..).unwrap_or(&[]);
             let Some((&tag, rest)) = avail.split_first() else { break };
-            let Some(len) = rest.first_chunk::<INT32_BYTES>() else { break };
-            let len = u32::from_be_bytes(*len);
+            let Ok(len) = Reader::new(rest).u32("message length") else { break };
             let size = idx(len);
             let from = self.read_to();
             let most = if matches!(self.phase, Phase::Ready) {
@@ -1258,9 +1255,6 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             }
             let at = reader.at();
             let value = reader.cstr("field value")?;
-            if core::str::from_utf8(value).is_err() {
-                return Err(What::NotUtf8 { field: "field value" });
-            }
             let span = Span {
                 at: from.wrapping_add((HEADER_BYTES + at).widen_to::<u64>()),
                 len: value.len(),
@@ -2091,9 +2085,6 @@ fn row_description<A: Allocator>(
     for index in 0..count {
         let at = reader.at();
         let name = reader.cstr("column name")?;
-        if core::str::from_utf8(name).is_err() {
-            return Err(What::NotUtf8 { field: "column name" });
-        }
         let _table = reader.u32("column's table")?;
         let _attribute = reader.u16("column's attribute number")?;
         let oid = reader.u32("column type")?;

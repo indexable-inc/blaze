@@ -188,7 +188,9 @@ pub fn write_u64_in<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
 #[inline]
 pub fn write_i64_in<A: Allocator>(out: &mut Vec<u8, A>, value: i64) {
     match i8::try_from(value) {
-        Ok(small) if (-64..64).contains(&small) => out.push(small.cast_unsigned() & 0x7f),
+        Ok(small) if (-64..64).contains(&small) => {
+            out.push(u8::from_ne_bytes(small.to_ne_bytes()) & 0x7f)
+        }
         Ok(_) | Err(_) => {
             let (bytes, len) = encode_i64(value);
             append(out, &bytes, len);
@@ -266,8 +268,17 @@ pub fn put_padded_i64(place: &mut [u8], value: i64) -> Result<(), LebError> {
     if place.is_empty() || place.len() > MAX_LEN || len_i64(value) > place.len() {
         return Err(LebError::Overflow);
     }
-    put_padded(place, |shift| (value >> shift).cast_unsigned());
+    put_padded(place, |shift| u64::from_ne_bytes((value >> shift).to_ne_bytes()));
     Ok(())
+}
+
+/// Load a full word only when all eight bytes are present.
+#[inline]
+fn first_word(rest: &[u8]) -> Option<u64> {
+    let &[a, b, c, d, e, f, g, h, ..] = rest else {
+        return None;
+    };
+    Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
 }
 
 /// An unsigned value at the start of `rest`, with how many bytes it took: the reader under
@@ -279,10 +290,9 @@ pub fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
         None => return Err(LebError::Truncated),
         Some(_) => {}
     }
-    let Some(word) = rest.first_chunk::<8>() else {
+    let Some(word) = first_word(rest) else {
         return decode_short(rest).map(|(value, len, _)| (value, len));
     };
-    let word = u64::from_le_bytes(*word);
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
@@ -328,11 +338,10 @@ pub fn decode_i64(rest: &[u8]) -> Result<(i64, usize), LebError> {
         None => return Err(LebError::Truncated),
         Some(_) => {}
     }
-    let Some(word) = rest.first_chunk::<8>() else {
+    let Some(word) = first_word(rest) else {
         let (value, len, bits) = decode_short(rest)?;
         return Ok((((value << (64 - bits)) as i64) >> (64 - bits), len));
     };
-    let word = u64::from_le_bytes(*word);
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
@@ -401,8 +410,7 @@ pub fn read_i64_shortest(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> 
 #[inline]
 fn decode_32(bytes: &[u8], at: usize) -> Result<(u64, usize, u32), LebError> {
     let rest = bytes.get(at..).ok_or(LebError::Truncated)?;
-    if let Some(word) = rest.first_chunk::<8>() {
-        let word = u64::from_le_bytes(*word);
+    if let Some(word) = first_word(rest) {
         let stop = (!word & STOPS).trailing_zeros();
         if stop >= 8 * PADDED as u32 {
             return Err(LebError::Overflow);
@@ -441,8 +449,8 @@ pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
 #[inline]
 pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
     let rest = bytes.get(*at..).ok_or(LebError::Truncated)?;
-    let len = match rest.first_chunk::<8>() {
-        Some(word) => match !u64::from_le_bytes(*word) & STOPS {
+    let len = match first_word(rest) {
+        Some(word) => match !word & STOPS {
             0 => match *rest.get(8).ok_or(LebError::Truncated)? {
                 0..=0x7f => 9,
                 0x80..=0xff => match *rest.get(9).ok_or(LebError::Truncated)? {

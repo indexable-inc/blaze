@@ -181,8 +181,10 @@ impl<'a> Parts<'a> {
 
     /// The next field node: its rows and nulls.
     fn node(&mut self, field: usize) -> Result<(usize, usize), IpcError> {
-        let (node, rest) = self.nodes.split_at_checked(16)
-            .ok_or(IpcError::Corrupt { field: Some(field), what: "fewer field nodes than fields" })?;
+        if self.nodes.len() < 16 {
+            return Err(IpcError::Corrupt { field: Some(field), what: "fewer field nodes than fields" });
+        }
+        let (node, rest) = self.nodes.split_at(16);
         self.nodes = rest;
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a negative length or null count" };
         let rows = usize::try_from(i64_of(node, 0)?).map_err(|_| corrupt)?;
@@ -195,8 +197,10 @@ impl<'a> Parts<'a> {
 
     /// The next buffer's bytes.
     fn buffer(&mut self, field: usize) -> Result<&'a [u8], IpcError> {
-        let (buffer, rest) = self.buffers.split_at_checked(16)
-            .ok_or(IpcError::Corrupt { field: Some(field), what: "fewer buffers than its fields have" })?;
+        if self.buffers.len() < 16 {
+            return Err(IpcError::Corrupt { field: Some(field), what: "fewer buffers than its fields have" });
+        }
+        let (buffer, rest) = self.buffers.split_at(16);
         self.buffers = rest;
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a buffer past its message's body" };
         let offset = usize::try_from(i64_of(buffer, 0)?).map_err(|_| corrupt)?;

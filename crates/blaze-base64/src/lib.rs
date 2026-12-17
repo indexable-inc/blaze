@@ -203,7 +203,7 @@ impl Forgiving {
                 buf[o + 1] = b1;
                 o += 2;
             }
-            _ => return Err(DecodeError::Length { len: symbols + pads }),
+            _ => return Err(DecodeError::Length { len: symbols }),
         }
         if pads > 0 && (symbols + pads) % 4 != 0 {
             return Err(DecodeError::Padding { at: first_pad });
@@ -329,15 +329,17 @@ impl Engine {
         plant: impl Planted<Base64Plant>,
     ) -> &'o [u8] {
         let a = self.alphabet;
-        let (triples, tail) = input.as_chunks::<3>();
+        let triples = input.chunks_exact(3);
+        let tail = triples.remainder();
         let (full, rest) = out.split_at_mut(triples.len() * 4);
-        for (&[b0, b1, b2], quad) in triples.iter().zip(full.as_chunks_mut::<4>().0) {
-            *quad = [
+        for (triple, quad) in triples.zip(full.chunks_exact_mut(4)) {
+            let (b0, b1, b2) = (triple[0], triple[1], triple[2]);
+            quad.copy_from_slice(&[
                 a.symbol(b0 >> 2),
                 a.symbol((b0 << 4) | (b1 >> 4)),
                 a.symbol((b1 << 2) | (b2 >> 6)),
                 a.symbol(b2),
-            ];
+            ]);
         }
         let mut written = full.len();
         match *tail {

@@ -948,7 +948,10 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize, Optio
                     return Err(ParquetError::Thrift { what: "invalid or missing data page field", at: input.read() });
                 }
                 if v2 {
-                    counts = Some((rows.cast_unsigned().widen_to::<usize>(), nulls.cast_unsigned().widen_to::<usize>()));
+                    counts = Some((
+                        u32::from_ne_bytes(rows.to_ne_bytes()).widen_to::<usize>(),
+                        u32::from_ne_bytes(nulls.to_ne_bytes()).widen_to::<usize>(),
+                    ));
                 }
                 it.data = Some(data);
             }

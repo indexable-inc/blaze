@@ -1,7 +1,7 @@
 {
   "crate": "blaze-paths",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -24,6 +24,10 @@
   "conclusions": [
     "ConstPath rejects roots, empty segments, traversal, drive-prefixed segments, backslashes, and NUL bytes up to 96 bytes; strip_absolute_prefix intentionally handles POSIX and drive roots (#3909, #3935).",
     "Cross-crate audit with crates/paths found zero P0/P1 defects in blaze-paths; crates/paths is scheduled for retirement via test-utils (#3935).",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static Stage-0 review found no issues. ConstPath accepts valid UTF-8 via &str and splits at ASCII separators. There are no workspace dependencies."
+    }
   ]
 }

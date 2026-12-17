@@ -181,9 +181,9 @@ type V16 = Simd<u8, 16>;
 
 /// Sixteen bytes as 32 lowercase digits, high nibble first, by a vector table lookup.
 #[inline(always)]
-fn encode16(bytes: &[u8; 16]) -> [u8; 32] {
+fn encode16(bytes: &[u8]) -> [u8; 32] {
     let table = V16::from_array(*LOWER);
-    let v = V16::from_array(*bytes);
+    let v = V16::from_slice(bytes);
     let high = table.swizzle_dyn(v >> V16::splat(4));
     let low = table.swizzle_dyn(v & V16::splat(15));
     let (first, second) = high.interleave(low);
@@ -197,32 +197,27 @@ fn encode16(bytes: &[u8; 16]) -> [u8; 32] {
 /// [`encode16`] for the lowercase table, the rest a byte at a time.
 #[inline]
 fn encode_exact(bytes: &[u8], out: &mut [u8], upper: bool) {
-    let (blocks, rest) = bytes.as_chunks::<16>();
-    let (wide, tail) = out.as_chunks_mut::<32>();
-    match upper {
-        false => {
-            for (block, place) in blocks.iter().zip(wide) {
-                *place = encode16(block);
-            }
+    let (rest, tail) = if upper {
+        (bytes, out)
+    } else {
+        let blocks = bytes.chunks_exact(16);
+        let rest = blocks.remainder();
+        let (wide, tail) = out.split_at_mut(blocks.len() * 32);
+        for (block, place) in blocks.zip(wide.chunks_exact_mut(32)) {
+            place.copy_from_slice(&encode16(block));
         }
-        true => {
-            for (block, place) in blocks.iter().zip(wide) {
-                for (&b, pair) in block.iter().zip(place.as_chunks_mut::<2>().0) {
-                    *pair = byte_upper(b);
-                }
-            }
-        }
-    }
-    for (&b, pair) in rest.iter().zip(tail.as_chunks_mut::<2>().0) {
-        *pair = if upper { byte_upper(b) } else { byte(b) };
+        (rest, tail)
+    };
+    for (&b, pair) in rest.iter().zip(tail.chunks_exact_mut(2)) {
+        pair.copy_from_slice(&if upper { byte_upper(b) } else { byte(b) });
     }
 }
 
 /// The scalar twin of the vector path, for the tests' oracle.
 #[cfg(test)]
 fn encode_scalar(bytes: &[u8], out: &mut [u8]) {
-    for (&b, pair) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
-        *pair = byte(b);
+    for (&b, pair) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        pair.copy_from_slice(&byte(b));
     }
 }
 
@@ -377,7 +372,7 @@ impl fmt::Debug for Hex<'_> {
 #[must_use]
 pub fn is_encoding(text: &str, bytes: &[u8]) -> bool {
     encoded_len(bytes.len()) == Some(text.len())
-        && text.as_bytes().as_chunks::<2>().0.iter().zip(bytes).all(|(pair, &b)| *pair == byte(b))
+        && text.as_bytes().chunks_exact(2).zip(bytes).all(|(pair, &b)| pair == byte(b))
 }
 
 /// `text`'s digits into `out`, `table` saying which bytes are digits: the one body of every
@@ -434,7 +429,7 @@ pub const fn decode_u64(text: &[u8]) -> Result<u64, DecodeError> {
 
 /// Decodes `text` (either case) into the start of `out`; the bytes written.
 pub fn decode_into(text: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
-    if !text.len().is_multiple_of(2) {
+    if text.len() % 2 != 0 {
         return Err(DecodeError::OddLength { len: text.len() });
     }
     let need = text.len() / 2;
@@ -448,7 +443,7 @@ pub fn decode_into(text: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
 
 /// The bytes `text` (either case) writes, in `alloc`. Invalid input allocates nothing.
 pub fn decode_in<A: Allocator>(text: &[u8], alloc: A) -> Result<Vec<u8, A>, DecodeError> {
-    if !text.len().is_multiple_of(2) {
+    if text.len() % 2 != 0 {
         return Err(DecodeError::OddLength { len: text.len() });
     }
     if let Some(at) = text.iter().position(|&byte| nibble(byte).is_none()) {

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-json",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -28,6 +28,16 @@
         "crates/blaze-json/src/tests.rs",
         "crates/blaze-json/src/write.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P1",
+      "summary": "Fix a JSON test alphabet that fails Base64's ASCII check during constant evaluation.",
+      "mechanism": "Exercise NUL escaping with a valid alphabet, remove the redundant ASCII scan and cover malformed Unicode, integer limits and infinities.",
+      "files": [
+        "crates/blaze-json/src/tests.rs",
+        "crates/blaze-json/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +49,7 @@
   "conclusions": [
     "Parser terminality, bounded numeric scanning, typed float conversion, Base64 alphabet escaping, and overflow-safe pretty indentation are hardened by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-tab (dev-only compact serialization comparison) confirmed full API alignment with zero P0/P1 issues (#3947, H92).",
-    "Wave-3 H188 audit tightened JSON pre-allocation and exhaustiveness and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit tightened JSON pre-allocation and exhaustiveness and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static audit checked Stage-0 compatibility, workspace APIs, UTF-8 and surrogate rejection, signed zero, non-finite floats, integer bounds and deterministic key order."
   ]
 }

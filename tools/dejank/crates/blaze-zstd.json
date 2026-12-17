@@ -1,7 +1,7 @@
 {
   "crate": "blaze-zstd",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -19,6 +19,18 @@
         "crates/blaze-zstd/src/lib.rs",
         "crates/blaze-zstd/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Remove unsupported slice, divisibility and signedness methods.",
+      "mechanism": "Check split bounds, preserve partial chunk tails, use fixed-divisor remainders and reinterpret 16-bit and 32-bit FSE values through native-endian bytes.",
+      "files": [
+        "crates/blaze-zstd/src/decode.rs",
+        "crates/blaze-zstd/src/encode.rs",
+        "crates/blaze-zstd/src/fse.rs",
+        "crates/blaze-zstd/src/huffman.rs",
+        "crates/blaze-zstd/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -31,6 +43,7 @@
     "Speculative preallocation is removed and RFC 8878 window/block/dictionary/Huffman/FSE invariants are enforced by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-parquet confirmed aligned output limits, error mapping, and prefix preservation (#3947, H92).",
     "Miri-grade unsafe/SIMD audit (H119): upgraded crate root from #![deny(unsafe_code)] to #![forbid(unsafe_code)] (0 unsafe blocks), removed Stage-0-incompatible while-let chain in fse.rs, and restored per-frame dictionary history across skippable and concatenated frames in decode.rs.",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    "Wave 4 H234 static audit. Frame reads, Huffman stream lengths, chunk tails and FSE signedness were reviewed against workspace definitions."
   ]
 }

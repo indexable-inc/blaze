@@ -21,7 +21,7 @@ use core::fmt;
 
 use blaze_sql::desc::{Storage, ValueRef};
 
-use crate::proto::{INT32_BYTES, MESSAGE_MOST, put_i32, put_u32};
+use crate::proto::{INT32_BYTES, MESSAGE_MOST, Reader, put_i32, put_u32};
 
 pub const BOOL: u32 = 16;
 pub const BYTEA: u32 = 17;
@@ -422,20 +422,19 @@ pub(crate) fn split_value<'a>(
     bytes: &mut &'a [u8],
     field: &'static str,
 ) -> Result<Option<&'a [u8]>, ValueError> {
-    let Some((len, rest)) = bytes.split_first_chunk::<INT32_BYTES>() else {
-        return Err(ValueError::Truncated { field });
-    };
-    let len = i32::from_be_bytes(*len);
-    *bytes = rest;
+    let mut reader = Reader::new(*bytes);
+    let len = reader.i32(field).map_err(|_| ValueError::Truncated { field })?;
+    *bytes = reader.rest();
     if len == -1 {
         return Ok(None);
     }
     let Ok(len) = usize::try_from(len) else {
         return Err(ValueError::NegativeLength { len });
     };
-    let Some((value, rest)) = bytes.split_at_checked(len) else {
+    if len > bytes.len() {
         return Err(ValueError::Truncated { field });
-    };
+    }
+    let (value, rest) = bytes.split_at(len);
     *bytes = rest;
     Ok(Some(value))
 }
@@ -447,18 +446,14 @@ pub(crate) fn split_value<'a>(
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn decode_array(storage: Storage, bytes: &[u8]) -> Result<Elements<'_>, ValueError> {
-    let mut rest = bytes;
+    let mut reader = Reader::new(bytes);
     let mut int = |field: &'static str| -> Result<i32, ValueError> {
-        let Some((word, after)) = rest.split_first_chunk::<INT32_BYTES>() else {
-            return Err(ValueError::Truncated { field });
-        };
-        rest = after;
-        Ok(i32::from_be_bytes(*word))
+        reader.i32(field).map_err(|_| ValueError::Truncated { field })
     };
     let dimensions = int("array's dimensions")?;
     let flag = int("array's has-null flag")?;
     // An OID is unsigned; the header writes it in an `int32`'s bits.
-    let element = int("array's element OID")?.cast_unsigned();
+    let element = u32::from_ne_bytes(int("array's element OID")?.to_ne_bytes());
     if !(0..=1).contains(&flag) {
         return Err(ValueError::NullFlag { flag });
     }
@@ -481,6 +476,7 @@ pub fn decode_array(storage: Storage, bytes: &[u8]) -> Result<Elements<'_>, Valu
         dimensions => return Err(ValueError::Dimensions { dimensions }),
     };
     // Do not expose an impossible count to left() or size_hint().
+    let rest = reader.rest();
     if blaze_int::idx(left) > rest.len() / INT32_BYTES {
         return Err(ValueError::Truncated { field: "array's elements" });
     }

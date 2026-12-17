@@ -207,7 +207,8 @@ fn property_round_trip() {
         assert_eq!(decode_in(lower.as_bytes(), heap()).unwrap().as_slice(), bytes.as_slice());
         let upper = lower.to_uppercase();
         assert_eq!(decode_in(upper.as_bytes(), heap()).unwrap().as_slice(), bytes.as_slice());
-        if let Some(first) = bytes.first_chunk::<8>() {
+        if let Some(prefix) = bytes.get(..8) {
+            let first: &[u8; 8] = prefix.try_into().unwrap();
             let text: [u8; 16] = encode_array(first);
             assert_eq!(decode_lower_array::<8>(&text), Ok(*first));
             assert_eq!(decode_u64(&text), Ok(u64::from_be_bytes(*first)));

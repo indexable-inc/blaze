@@ -532,6 +532,28 @@ fn an_array_round_trips() {
 }
 
 #[test]
+fn malformed_utf8_is_rejected_in_values_and_parameter_status() {
+    for invalid in [&b"\xc0\x80"[..], &b"\xed\xa0\x80"[..]] {
+        assert_eq!(
+            codec::decode(Storage::Text, Some(invalid)),
+            Err(ValueError::NotUtf8 { valid_up_to: 0 })
+        );
+        let mut body = b"server_version\0".to_vec();
+        body.extend_from_slice(invalid);
+        body.push(0);
+        let mut stream = Vec::new();
+        message(&mut stream, b'S', &body);
+        let mut connection = ready();
+        connection.received(&stream);
+        assert!(matches!(
+            connection.next_event(),
+            Some(Event::Close { why: Fatal::Protocol(error) })
+                if error.what == (What::NotUtf8 { field: "parameter value" })
+        ));
+    }
+}
+
+#[test]
 fn codecs_refuse_by_name() {
     assert_eq!(codec::decode(Storage::Boolean, Some(&[2])), Err(ValueError::Boolean { byte: 2 }));
     assert_eq!(
@@ -561,7 +583,7 @@ fn codecs_refuse_by_name() {
     );
     let header = |dimensions: i32, flag: i32, oid: u32, bound: i32| {
         let mut bytes = Vec::new();
-        for word in [dimensions, flag, oid as i32, 1, bound] {
+        for word in [dimensions, flag, i32::from_ne_bytes(oid.to_ne_bytes()), 1, bound] {
             bytes.extend_from_slice(&word.to_be_bytes());
         }
         bytes

@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, String, Vec, format_in};
+use blaze_own::{Alloc, Int as _, String, Vec, format_in};
 
 use crate::{
     Duplicates, Expected, FromTabError, KeyOrder, Limits, ReadError, Style, TableMode, What, WriteError, WriteOptions,
@@ -366,6 +366,8 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     let err = refuse(b"\"ok\xff\"");
     assert_eq!(err.what, What::Utf8);
     assert_eq!((err.at, err.line, err.col), (3, 1, 4));
+    assert_eq!(refuse(b"\"\xc0\x80\"").what, What::Utf8); // Overlong NUL.
+    assert_eq!(refuse(b"\"\xed\xa0\x80\"").what, What::Utf8); // Encoded U+D800.
 
     // TooLarge
     let too_big = read(b"[1 2 3]", Limits { most_bytes: 3, ..Limits::SHIPPED }, heap()).unwrap_err();
@@ -544,8 +546,9 @@ fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
         row.insert(String::from_str_in("severity", a), V::Text(String::from_str_in(severity, a)));
         row.insert(String::from_str_in("package", a), V::Text(String::from_str_in(packages[i % packages.len()], a)));
         row.insert(String::from_str_in("file", a), V::Text(String::from_str_in(files[i % files.len()], a)));
-        row.insert(String::from_str_in("line", a), V::Int(Int::from_u64(10 + (i as u64) * 7)));
-        row.insert(String::from_str_in("col", a), V::Int(Int::from_u64(1 + ((i * 3) as u64) % 80)));
+        let index = i.widen_to::<u64>();
+        row.insert(String::from_str_in("line", a), V::Int(Int::from_u64(10 + index * 7)));
+        row.insert(String::from_str_in("col", a), V::Int(Int::from_u64(1 + (index * 3) % 80)));
         row.insert(String::from_str_in("rule", a), V::Text(String::from_str_in(rules[i % rules.len()], a)));
         row.insert(String::from_str_in("message", a), V::Text(String::from_str_in(messages[i % messages.len()], a)));
         if i % 2 == 0 {

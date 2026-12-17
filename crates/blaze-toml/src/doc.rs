@@ -350,7 +350,11 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     }
 
     pub fn as_integer(&self) -> Option<i64> {
-        (self.kind() == Kind::Integer).then(|| self.payload().cast_signed())
+        (self.kind() == Kind::Integer).then(|| self.integer_payload())
+    }
+
+    pub(crate) fn integer_payload(&self) -> i64 {
+        i64::from_ne_bytes(self.payload().to_ne_bytes())
     }
 
     pub fn as_float(&self) -> Option<f64> {

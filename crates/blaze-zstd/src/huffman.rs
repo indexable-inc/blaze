@@ -496,47 +496,37 @@ impl HuffTable {
     }
 
     fn decode_4_streams_inner(&self, src: &[u8], dst: &mut [u8]) -> bool {
-        let Some((jump, rest)) = src.split_at_checked(6) else {
-            return false;
-        };
-        let Some(&[a0, a1, b0, b1, c0, c1]) = jump.first_chunk::<6>() else {
+        let &[a0, a1, b0, b1, c0, c1, ref rest @ ..] = src else {
             return false;
         };
         let s1_len = usize::from(u16::from_le_bytes([a0, a1]));
         let s2_len = usize::from(u16::from_le_bytes([b0, b1]));
         let s3_len = usize::from(u16::from_le_bytes([c0, c1]));
 
-        let Some((st1, rest)) = rest.split_at_checked(s1_len) else {
+        if s1_len > rest.len() {
             return false;
-        };
-        let Some((st2, rest)) = rest.split_at_checked(s2_len) else {
+        }
+        let (st1, rest) = rest.split_at(s1_len);
+        if s2_len > rest.len() {
             return false;
-        };
-        let Some((st3, st4)) = rest.split_at_checked(s3_len) else {
+        }
+        let (st2, rest) = rest.split_at(s2_len);
+        if s3_len > rest.len() {
             return false;
-        };
+        }
+        let (st3, st4) = rest.split_at(s3_len);
 
         let expected_len = dst.len();
         let seg = expected_len.div_ceil(4);
         let Some(three_segs) = seg.checked_mul(3) else {
             return false;
         };
-        let Some(last_seg) = expected_len.checked_sub(three_segs) else {
-            return false;
-        };
-
-        let Some((d1, rest)) = dst.split_at_mut_checked(seg) else {
-            return false;
-        };
-        let Some((d2, rest)) = rest.split_at_mut_checked(seg) else {
-            return false;
-        };
-        let Some((d3, d4)) = rest.split_at_mut_checked(seg) else {
-            return false;
-        };
-        if d4.len() != last_seg {
+        if three_segs > expected_len {
             return false;
         }
+        let (d1, rest) = dst.split_at_mut(seg);
+        let (d2, rest) = rest.split_at_mut(seg);
+        let (d3, d4) = rest.split_at_mut(seg);
 
         let Some(br1) = RevBitCursor::new(st1) else {
             return false;
@@ -1064,7 +1054,7 @@ fn encode_fse_weights<A: Allocator + Copy>(
     let mut fse_buf = Vec::try_with_capacity_in(128, alloc)?;
     write_fse_header(norm_slice, acc_log, &mut fse_buf)?;
 
-    let (last_even_w, last_odd_w) = if n.is_multiple_of(2) {
+    let (last_even_w, last_odd_w) = if n % 2 == 0 {
         (
             *explicit_weights.get(n - 2).ok_or(ZstdError::CorruptHuffman)?,
             *explicit_weights.get(n - 1).ok_or(ZstdError::CorruptHuffman)?,
@@ -1086,7 +1076,7 @@ fn encode_fse_weights<A: Allocator + Copy>(
     let mut bw = BitWriter::try_with_capacity_in(n, alloc)?;
     for i in (0..(n - 2)).rev() {
         let w = explicit_weights.get(i).copied().unwrap_or(0);
-        if i.is_multiple_of(2) {
+        if i % 2 == 0 {
             let (prev, bits, nb) = enc.encode_step_biased(w, state1);
             state1 = prev;
             bw.write_bits(bits, nb)?;
@@ -1109,6 +1099,17 @@ fn encode_fse_weights<A: Allocator + Copy>(
     Ok(true)
 }
 
+fn literal_streams(literals: &[u8]) -> Result<[&[u8]; 4], ZstdError> {
+    let seg = literals.len().div_ceil(4);
+    if seg > literals.len() / 3 {
+        return Err(ZstdError::CorruptHuffman);
+    }
+    let (st1, rest) = literals.split_at(seg);
+    let (st2, rest) = rest.split_at(seg);
+    let (st3, st4) = rest.split_at(seg);
+    Ok([st1, st2, st3, st4])
+}
+
 /// Encode `literals` (1 stream if `< 256`, 4 streams otherwise) into `payload` using
 /// `packed_codes`, aborting with `Ok(false)` if any byte has `num_bits == 0` or a stream exceeds
 /// `u16::MAX` bytes. Enables zero-histogram `Treeless` reuse in `Fast` mode.
@@ -1122,10 +1123,7 @@ fn encode_huff_streams_checked<A: Allocator>(
         return Ok(blaze_own::huff_encode_stream_checked_raw(literals, packed_codes, payload)?);
     }
 
-    let seg = lit_len.div_ceil(4);
-    let (st1, rest) = literals.split_at_checked(seg).ok_or(ZstdError::CorruptHuffman)?;
-    let (st2, rest) = rest.split_at_checked(seg).ok_or(ZstdError::CorruptHuffman)?;
-    let (st3, st4) = rest.split_at_checked(seg).ok_or(ZstdError::CorruptHuffman)?;
+    let [st1, st2, st3, st4] = literal_streams(literals)?;
 
     let jump_pos = payload.len();
     payload.try_extend_from_slice(&[0u8; 6])?;
@@ -1180,10 +1178,7 @@ fn encode_huff_streams<A: Allocator>(
         return Ok(true);
     }
 
-    let seg = lit_len.div_ceil(4);
-    let (st1, rest) = literals.split_at_checked(seg).ok_or(ZstdError::CorruptHuffman)?;
-    let (st2, rest) = rest.split_at_checked(seg).ok_or(ZstdError::CorruptHuffman)?;
-    let (st3, st4) = rest.split_at_checked(seg).ok_or(ZstdError::CorruptHuffman)?;
+    let [st1, st2, st3, st4] = literal_streams(literals)?;
 
     let jump_pos = payload.len();
     payload.try_extend_from_slice(&[0u8; 6])?;
@@ -1306,8 +1301,11 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
     let mut c1 = [0u32; 256];
     let mut c2 = [0u32; 256];
     let mut c3 = [0u32; 256];
-    let (chunks, rem) = literals.as_chunks::<4>();
-    for &[b0, b1, b2, b3] in chunks {
+    let mut chunks = literals.chunks_exact(4);
+    for chunk in &mut chunks {
+        let &[b0, b1, b2, b3] = chunk else {
+            return Err(ZstdError::CorruptHuffman);
+        };
         if let Some(s) = c0.get_mut(usize::from(b0)) {
             *s += 1;
         }
@@ -1321,7 +1319,7 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
             *s += 1;
         }
     }
-    for &b in rem {
+    for &b in chunks.remainder() {
         if let Some(s) = c0.get_mut(usize::from(b)) {
             *s += 1;
         }

@@ -12,7 +12,7 @@ use crate::{Bytes, Text, ascii_prefix, check, text_of};
 /// cross 64-byte chunks, then a multibyte char, a bad byte, or a char cut by the end.
 #[test]
 fn the_check_is_stds() {
-    const PIECES: [&[u8]; 9] = [
+    const PIECES: [&[u8]; 10] = [
         b"a",
         b"fn x() {}\n",
         b"\xc3\xa9",
@@ -21,6 +21,7 @@ fn the_check_is_stds() {
         b"\x80",
         b"\xc3",
         b"\xff",
+        b"\xc0\x80",
         b"\xed\xa0\x80",
     ];
     let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
@@ -33,7 +34,7 @@ fn the_check_is_stds() {
         }
         assert_eq!(check(&bytes), std::str::from_utf8(&bytes).map(drop), "{bytes:?}");
         let ascii = ascii_prefix(&bytes);
-        assert!(ascii % 64 == 0 && bytes[..ascii].is_ascii());
+        assert!(ascii % 64 == 0 && bytes[..ascii].iter().all(|&byte| byte < 0x80));
     }
 }
 
@@ -174,12 +175,12 @@ fn kept_bytes_hold_what_was_written_and_a_failed_write_frees_its_block() {
     std::thread::spawn(move || {
         let before = live();
         let written = Bytes::kept(Tag::Vfs, 5000, |place| {
-            place.iter_mut().enumerate().for_each(|(at, byte)| *byte = at as u8);
+            place.iter_mut().enumerate().for_each(|(at, byte)| *byte = at.to_le_bytes()[0]);
             Ok::<(), ()>(())
         })
         .expect("the write succeeds");
         assert!(
-            written.iter().enumerate().all(|(at, &byte)| byte == at as u8),
+            written.iter().enumerate().all(|(at, &byte)| byte == at.to_le_bytes()[0]),
             "the bytes as written"
         );
         assert!(written.shared().is_none(), "not a global-heap `Arc<[u8]>`");

@@ -144,9 +144,10 @@ pub(crate) fn walk(input: &[u8], size: usize, mut output: Option<&mut [u8]>) -> 
             }
             break;
         }
-        let raw = input.get(i..).and_then(|rest| rest.first_chunk::<2>()).ok_or(Corrupt("an offset past the block"))?;
-        let offset = usize::from(u16::from_le_bytes(*raw));
-        i = i.checked_add(2).ok_or(Corrupt("an offset past the block"))?;
+        let end = i.checked_add(2).ok_or(Corrupt("an offset past the block"))?;
+        let raw = input.get(i..end).ok_or(Corrupt("an offset past the block"))?;
+        let offset = usize::from(u16::from_le_bytes(raw.try_into().map_err(|_| Corrupt("an offset past the block"))?));
+        i = end;
         let from = o.checked_sub(offset).ok_or(Corrupt("a match before the page's start"))?;
         if offset == 0 {
             return Err(Corrupt("a match before the page's start"));
@@ -160,7 +161,10 @@ pub(crate) fn walk(input: &[u8], size: usize, mut output: Option<&mut [u8]>) -> 
         }
         if let Some(out) = output.as_deref_mut() {
             let page = out.get_mut(..next).ok_or(Corrupt("a match past output"))?;
-            let (history, dest) = page.split_at_mut_checked(o).ok_or(Corrupt("a match past output"))?;
+            if o > page.len() {
+                return Err(Corrupt("a match past output"));
+            }
+            let (history, dest) = page.split_at_mut(o);
             let pattern = history.get(from..).ok_or(Corrupt("a match before the page's start"))?;
             if offset >= len {
                 dest.copy_from_slice(pattern.get(..len).ok_or(Corrupt("a match past output"))?);

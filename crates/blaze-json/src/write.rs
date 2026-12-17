@@ -62,7 +62,7 @@ impl WriteOptions {
 /// What JSON cannot say.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Unwritable {
-    /// Bytes, under [`BytesAs::Refuse`] or with a non-ASCII base64 symbol.
+    /// Bytes, under [`BytesAs::Refuse`] or on a base64 encoding failure.
     Bytes,
     /// An infinite or NaN float.
     NonFinite(f64),
@@ -217,16 +217,13 @@ fn bytes_into<B: Allocator>(
         return Err(Unwritable::Bytes);
     };
     out.push('"');
-    // Custom alphabets can contain JSON syntax or even invalid UTF-8.
+    // Base64 alphabets are ASCII but can include quotes, backslashes and controls.
     // Each full chunk is 16 triples, so only the last can have padding.
     let mut buf = [0u8; 64];
     for chunk in bytes.chunks(48) {
         let n = engine.encode_into(chunk, &mut buf).map_err(|_| Unwritable::Bytes)?;
         let encoded = buf.get(..n).ok_or(Unwritable::Bytes)?;
         let text = core::str::from_utf8(encoded).map_err(|_| Unwritable::Bytes)?;
-        if !text.is_ascii() {
-            return Err(Unwritable::Bytes);
-        }
         escape_content(text, out, quote);
     }
     out.push('"');

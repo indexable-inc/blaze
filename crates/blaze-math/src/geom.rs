@@ -32,7 +32,11 @@ impl Vec2 {
 
     /// The Euclidean length.
     pub fn length(self) -> f64 {
-        crate::sqrt(self.dot(self))
+        let square = self.dot(self);
+        if square < f64::MIN_POSITIVE || square == f64::INFINITY {
+            return Vec3::new(self.x, self.y, 0.0).length();
+        }
+        crate::sqrt(square)
     }
 }
 
@@ -110,15 +114,31 @@ impl Vec3 {
         Vec3::new(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
     }
 
+    // Return (v, |v|, scale) with self = v * scale. Keep the usual dot product
+    // unless squaring loses range. Normalizing before rescaling also handles
+    // vectors whose true length exceeds MAX or whose reciprocal overflows.
+    fn scaled_length(self) -> (Vec3, f64, f64) {
+        let square = self.dot(self);
+        if square < f64::MIN_POSITIVE || square == f64::INFINITY {
+            let scale = self.abs().max_component();
+            if scale > 0.0 && scale.is_finite() {
+                let v = Vec3::new(self.x / scale, self.y / scale, self.z / scale);
+                return (v, crate::sqrt(v.dot(v)), scale);
+            }
+        }
+        (self, crate::sqrt(square), 1.0)
+    }
+
     /// The Euclidean length.
     pub fn length(self) -> f64 {
-        crate::sqrt(self.dot(self))
+        let (_, length, scale) = self.scaled_length();
+        length * scale
     }
 
     /// This direction at length 1, or `None` for the zero vector or a non-finite one.
     pub fn normalized(self) -> Option<Vec3> {
-        let l = self.length();
-        if l > 0.0 && l < f64::INFINITY { Some(self * (1.0 / l)) } else { None }
+        let (v, length, _) = self.scaled_length();
+        if length > 0.0 && length.is_finite() { Some(v * (1.0 / length)) } else { None }
     }
 
     /// Each component's magnitude.

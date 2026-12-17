@@ -1,7 +1,7 @@
 {
   "crate": "blaze-bzip2",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -39,6 +39,7 @@
   },
   "conclusions": [
     "Deferred bounded block allocation, cumulative output limits, strict selector/alphabet rejection, inverse-BWT indexing, and CRC handling are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
-    "Wave-3 H188 audit hardened reused block buffer output budgets and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit hardened reused block buffer output budgets and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "Wave 4 H234 static audit. The decoder handles arbitrary bytes without text or numeric serialization. Stage-0 and workspace signature review found no changes needed."
   ]
 }

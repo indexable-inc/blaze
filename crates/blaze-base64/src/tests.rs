@@ -259,6 +259,7 @@ fn the_forgiving_reading_skips_whitespace_and_takes_padding_or_none() {
     assert_eq!(loose(b"QUFBQQ==="), Err(DecodeError::Padding { at: 6 }));
     assert_eq!(loose(b"QUFBQ"), Err(DecodeError::Length { len: 5 }));
     assert_eq!(loose(b"Q"), Err(DecodeError::Length { len: 1 }));
+    assert_eq!(loose(b" Q = = "), Err(DecodeError::Length { len: 1 }));
     assert_eq!(loose(b"QU=FB"), Err(DecodeError::Padding { at: 2 }));
     assert_eq!(loose(b"QU-B"), Err(DecodeError::NotASymbol { at: 2, byte: b'-' }));
     // Loose: the bits after the last byte are not checked.

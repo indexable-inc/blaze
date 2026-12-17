@@ -1,7 +1,7 @@
 {
   "crate": "blaze-data",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -65,6 +65,7 @@
   "conclusions": [
     "Map equality is order-independent, Value float equality preserves bit patterns including -0.0 vs +0.0, and CBOR canonicalizes NaNs; archived unknown-field metadata in blaze-state aligns with these semantics (#3935).",
     "Strict decoding, nested cursor validation, lossy child unknown-field rejection, bounded JSONPath queues, iterative Value clone, and non-allocating drop are verified by construction (#3909, #3935).",
-    "Wave-3 H188 audit bounded traversal depth, pre-allocations, and O(N^2) map/pointer loops and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit bounded traversal depth, pre-allocations, and O(N^2) map/pointer loops and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static audit found no Stage-0 or workspace signature mismatches. Text is UTF-8, Int preserves i64::MIN and u64::MAX, f64 values retain their bits, and maps expose deterministic insertion and sorted orders."
   ]
 }

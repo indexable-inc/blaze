@@ -1,9 +1,21 @@
 {
   "crate": "blaze-int",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
-  "fixed": [],
+  "fixed": [
+    {
+      "lane": "H234",
+      "severity": "P2",
+      "summary": "Keep infinite deadlines pending even at the maximum timestamp.",
+      "mechanism": "Excluded NEVER from elapsed deadlines and used equal-width byte conversions in sign-extension examples and tests.",
+      "files": [
+        "crates/blaze-int/src/lib.rs",
+        "crates/blaze-int/src/tests.rs",
+        "crates/blaze-int/src/time.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -12,6 +24,10 @@
   },
   "conclusions": [
     "Deep H49 audit (#3909) found zero P0/P1 narrowing, sign-extension, overflow, or time-conversion defects in crates/blaze-int/src/{lib.rs,time.rs,tests.rs}; ledger synced in H75 (#3935).",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static review found no workspace signature mismatch. Added i64::MIN formatting and deadline boundary cases."
+    }
   ]
 }

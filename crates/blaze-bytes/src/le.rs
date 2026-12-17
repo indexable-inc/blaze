@@ -13,13 +13,16 @@ macro_rules! at {
         #[doc = concat!("The little-endian `", stringify!($int), "` at `at`, or `None` when fewer than ", stringify!($len), " bytes start there.")]
         #[inline]
         pub const fn $get(bytes: &[u8], at: usize) -> Option<$int> {
-            match bytes.split_at_checked(at) {
-                Some((_, rest)) => match rest.first_chunk::<$len>() {
-                    Some(word) => Some($int::from_le_bytes(*word)),
-                    None => None,
-                },
-                None => None,
+            if at > bytes.len() || bytes.len() - at < $len {
+                return None;
             }
+            let mut word = [0; $len];
+            let mut i = 0;
+            while i < $len {
+                word[i] = bytes[at + i];
+                i += 1;
+            }
+            Some($int::from_le_bytes(word))
         }
 
         #[doc = concat!("The little-endian `", stringify!($int), "` at `at`, of bytes known to hold it. Panics when fewer than ", stringify!($len), " bytes start there.")]

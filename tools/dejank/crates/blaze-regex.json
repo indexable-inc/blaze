@@ -1,7 +1,7 @@
 {
   "crate": "blaze-regex",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -40,6 +40,7 @@
   "conclusions": [
     "Escape parsing, inline-flag validation, compilation limits, and NFA execution budgets are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
     "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks) and preserved empty-alternative priority and capture slots in greedy repetitions with nullable bodies in nfa.rs.",
-    "Wave-3 H188 audit hardened regex compile/match complexity bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit hardened regex compile/match complexity bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static audit found no Stage-0 or blaze-own/blaze-hex/blaze-sim signature issues. Braced hex escapes reject surrogates via char::from_u32, and scans advance on UTF-8 boundaries."
   ]
 }

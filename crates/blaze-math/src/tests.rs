@@ -175,6 +175,22 @@ fn odd_powers_widen_asymmetric_endpoints_independently() {
 }
 
 #[test]
+fn extreme_vector_lengths_and_directions() {
+    use crate::{Vec2, Vec3};
+
+    for x in [f64::from_bits(1), 1e-200, 1e200, f64::MAX] {
+        assert_eq!(Vec2::new(-x, 0.0).length(), x);
+        let axis = Vec3::new(-x, -0.0, 0.0);
+        assert_eq!(axis.length(), x);
+        assert_eq!(axis.normalized().map(|v| v.to_array().map(f64::to_bits)), Some([-1.0_f64, -0.0, 0.0].map(f64::to_bits)));
+        assert!(Vec3::splat(x).normalized().is_some_and(|v| (v.length() - 1.0).abs() <= f64::EPSILON));
+    }
+    for x in [-0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(Vec3::new(0.0, x, 0.0).normalized().is_none());
+    }
+}
+
+#[test]
 fn extreme_transforms_and_boxes_keep_conservative_bounds() {
     use crate::{Aabb3, Affine3, Mat3, Vec3};
 

@@ -10,11 +10,11 @@ macro_rules! scanner_api {
             let mut rest = bytes;
             // A combined mask avoids four scalar mask transfers on a NEON miss.
             if matches!(ByteChunk::WIDTH, 16 | 32) {
-                while let Some((block, tail)) = rest.split_first_chunk::<64>() {
+                while let Some(block) = $crate::simd::load_prefix::<64>(rest) {
                     if let Some(lane) = first_in_block(block, matches) {
                         return Some(bytes.len() - rest.len() + lane);
                     }
-                    rest = tail;
+                    rest = rest.split_at(block.len()).1;
                 }
             }
             while let Some(chunk) = ByteChunk::load_unaligned(rest) {
@@ -58,7 +58,7 @@ macro_rules! scanner_api {
         fn last_of<const N: usize>(mut bytes: &[u8], needles: [u8; N]) -> Option<usize> {
             let vectors = needles.map(|needle| ByteChunk::splat(needle));
             while let Some(base) = bytes.len().checked_sub(ByteChunk::WIDTH) {
-                let (head, end) = bytes.split_at_checked(base)?;
+                let (head, end) = bytes.split_at(base);
                 let chunk = ByteChunk::load_unaligned(end)?;
                 let mask = vectors
                     .iter()
@@ -316,7 +316,7 @@ macro_rules! scanner_api {
                 newlines: 0,
                 any: 0,
             };
-            let bytes = bytes.first_chunk::<64>().map_or(bytes, |block| block.as_slice());
+            let bytes = bytes.split_at(bytes.len().min(64)).0;
             let mut rest = bytes;
             while let Some(chunk) = ByteChunk::load_unaligned(rest) {
                 let base = bytes.len() - rest.len();
@@ -365,7 +365,7 @@ macro_rules! scanner_api {
         #[inline]
         pub fn is_all_ascii(mut bytes: &[u8]) -> bool {
             if matches!(ByteChunk::WIDTH, 16 | 32) {
-                while let Some((block, tail)) = bytes.split_first_chunk::<64>() {
+                while let Some(block) = $crate::simd::load_prefix::<64>(bytes) {
                     let Some(a) = ByteChunk::load_unaligned(block) else { break };
                     let Some(b) = block
                         .get(ByteChunk::WIDTH..)
@@ -390,7 +390,7 @@ macro_rules! scanner_api {
                     if joined.any_non_ascii() {
                         return false;
                     }
-                    bytes = tail;
+                    bytes = bytes.split_at(block.len()).1;
                 }
             }
             while let Some(chunk) = ByteChunk::load_unaligned(bytes) {
@@ -430,12 +430,8 @@ macro_rules! scanner_api {
         pub fn common_suffix_len(mut a: &[u8], mut b: &[u8]) -> usize {
             let mut matched = 0;
             while a.len().min(b.len()) >= ByteChunk::WIDTH {
-                let Some((a_head, a_end)) = a.split_at_checked(a.len() - ByteChunk::WIDTH) else {
-                    break;
-                };
-                let Some((b_head, b_end)) = b.split_at_checked(b.len() - ByteChunk::WIDTH) else {
-                    break;
-                };
+                let (a_head, a_end) = a.split_at(a.len() - ByteChunk::WIDTH);
+                let (b_head, b_end) = b.split_at(b.len() - ByteChunk::WIDTH);
                 let (Some(x), Some(y)) =
                     (ByteChunk::load_unaligned(a_end), ByteChunk::load_unaligned(b_end))
                 else {

@@ -1026,7 +1026,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                         return Err(self.unexpected(i + 2 + offset, Expected::Digit));
                     };
                     value = match value.checked_mul(u64::from(radix)).and_then(|v| v.checked_add(u64::from(d))) {
-                        Some(v) if v <= i64::MAX.cast_unsigned() => v,
+                        Some(v) if v <= u64::from_ne_bytes(i64::MAX.to_ne_bytes()) => v,
                         Some(_) | None => return Err(self.err(start, What::IntegerOutOfRange)),
                     };
                 }
@@ -1087,7 +1087,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             },
         };
         match value {
-            Some(n) => Ok((Kind::Integer, n.cast_unsigned())),
+            Some(n) => Ok((Kind::Integer, u64::from_ne_bytes(n.to_ne_bytes()))),
             None => Err(self.err(start, What::IntegerOutOfRange)),
         }
     }

@@ -113,13 +113,16 @@ fn write_num_sequences<A: Allocator>(out: &mut Vec<u8, A>, n: usize) -> Result<(
 fn is_all_same(bytes: &[u8]) -> Option<u8> {
     let &first = bytes.first()?;
     let pattern = u64::from_ne_bytes([first; 8]);
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for &arr in chunks {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let Ok(arr) = chunk.try_into() else {
+            return None;
+        };
         if u64::from_ne_bytes(arr) != pattern {
             return None;
         }
     }
-    for &b in rem {
+    for &b in chunks.remainder() {
         if b != first {
             return None;
         }

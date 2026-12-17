@@ -39,7 +39,7 @@ impl Item<'_, '_, '_> {
                 Kind::Table => build.start_map(item.len()),
                 Kind::Array => build.start_list(item.len()),
                 Kind::String => build.value(Value::Text(String::from_str_in(item.string_payload(), alloc.clone()))),
-                Kind::Integer => build.value(Value::Int(Int::from_i64(item.payload().cast_signed()))),
+                Kind::Integer => build.value(Value::Int(Int::from_i64(item.integer_payload()))),
                 Kind::Float => build.value(Value::Float(f64::from_bits(item.payload()))),
                 Kind::Bool => build.value(Value::Bool(item.payload() != 0)),
                 Kind::Datetime => {

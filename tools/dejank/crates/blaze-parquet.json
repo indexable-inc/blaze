@@ -1,7 +1,7 @@
 {
   "crate": "blaze-parquet",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -49,6 +49,20 @@
       "files": [
         "crates/blaze-parquet/src/read.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Replace Stage-0 unsupported slice operations and signedness casts with bounded reads and equal-width byte conversions.",
+      "files": [
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -61,6 +75,7 @@
     "Parquet <-> Zstd seam verified clean: output limits, error mapping, and prefix preservation align, and uncompressed page size mismatches are rejected during recoding (#3947, H92).",
     "Parquet <-> LEB128 seam verified clean with exact integer widths and exhaustive error mapping; no direct blaze-deflate dependency exists; Parquet <-> Arrow IPC share blaze-columns without interface mismatch (#3947, H92).",
     "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected unknown page types and recomputed uncompressed chunk/group metadata during concat recoding, and validated INT32/INT64 DECIMAL precision and scale bounds in read.rs.",
-    "Wave-3 H188 audit bounded level/dictionary pre-allocation, indexed column lookups, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit bounded level/dictionary pre-allocation, indexed column lookups, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static audit found matching workspace signatures, strict UTF-8 decoding, bit-preserving doubles with NaN-excluding and signed-zero-aware bounds, wrapping integer deltas and stable schema and dictionary order."
   ]
 }
