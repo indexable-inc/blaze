@@ -1,8 +1,8 @@
 {
   "crate": "blaze-manifest",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4010,
+  "wave": 6,
+  "last_pr": 4058,
   "fixed": [
     {
       "pr": 3890,
@@ -71,18 +71,33 @@
         "crates/blaze-manifest/src/rustflags.rs",
         "crates/blaze-manifest/src/rustflags_tests.rs"
       ]
+    },
+    {
+      "pr": 4058,
+      "lane": "H177",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics on malformed Cargo.toml, Cargo.lock, archives, and untrusted rustflags",
+      "mechanism": "Checked manifest/lock IDs, byte ranges, UTF-8 boundaries, glob components, metadata pairing, archive paths, and allocation capacities across layout/mod.rs, layout/raw.rs, lock.rs, native.rs, and rustflags.rs, replacing positional indexing and package expectations with typed errors and iterator consumption.",
+      "files": [
+        "crates/blaze-manifest/src/layout/mod.rs",
+        "crates/blaze-manifest/src/layout/raw.rs",
+        "crates/blaze-manifest/src/lock.rs",
+        "crates/blaze-manifest/src/native.rs",
+        "crates/blaze-manifest/src/rustflags.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), and H142 (#4010)."
+    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), H142 (#4010), and H177 (#4058)."
   },
   "conclusions": [
     "Unique Cargo.lock selector unification (#3830) and sorted Lock::by_entry prefix index (#3911) keep lock entry disambiguation O(log N) even across large same-name candidate groups.",
     "Workspace inheritance, glob expansion, lockfile validation, and workspace default-features fixture semantics are hardened and regression-tested (#3890, #3911).",
     "Cross-crate tuple audit with blaze-unit-graph and blaze-audit (#3940, #3975) unified crates.io index identity, lock v4 Git query decoding, 40/64-hex Git OID & URL validation/normalization, and loaded path/local-[patch] package-name and version validation.",
-    "Crate enforces #![forbid(unsafe_code)] and rustflags::cfg_spec decodes escaped --cfg string literals via cfg::parse_cfg with an exact 16 KiB decoded-value budget (#4010)."
+    "Crate enforces #![forbid(unsafe_code)] and rustflags::cfg_spec decodes escaped --cfg string literals via cfg::parse_cfg with an exact 16 KiB decoded-value budget (#4010).",
+    "Wave-6 panic-free untrusted-input sweep (#4058, H177) closed remaining unchecked indexing, expect, byte-range, and UTF-8 boundary hazards across layout, lock, native archive, and rustflags parsing."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bstd-convert",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3975,
+  "wave": 4,
+  "last_pr": 4058,
   "fixed": [
     {
       "pr": 3914,
@@ -57,17 +57,44 @@
         "crates/blaze-bstd-convert/src/sm_compiler/emit.rs",
         "crates/blaze-bstd-convert/src/sm_compiler/scaffold.rs"
       ]
+    },
+    {
+      "pr": 4058,
+      "lane": "H177",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics, unbounded recursion, and resource exhaustion across hostile-source analysis, rewriting, SM compilation, and CLI handling",
+      "mechanism": "Guarded parser/source/expansion/liveness budgets, checked AST/CFG/graph/UTF-8 bounds and integer arithmetic/conversions, replaced recursive import traversal and SM emission with iterative/depth-bounded passes, validated malformed Cargo.toml shapes and edit-batch offsets, and made CLI argument parsing, workspace loading, and output handling fallible across 17 production files while preserving #![forbid(unsafe_code)] and public APIs.",
+      "files": [
+        "crates/blaze-bstd-convert/src/analyze.rs",
+        "crates/blaze-bstd-convert/src/bin/blaze-bstd-convert.rs",
+        "crates/blaze-bstd-convert/src/lib.rs",
+        "crates/blaze-bstd-convert/src/questions.rs",
+        "crates/blaze-bstd-convert/src/report.rs",
+        "crates/blaze-bstd-convert/src/rewrite/capabilities.rs",
+        "crates/blaze-bstd-convert/src/rewrite/edits.rs",
+        "crates/blaze-bstd-convert/src/rewrite/manifest.rs",
+        "crates/blaze-bstd-convert/src/rewrite/mod.rs",
+        "crates/blaze-bstd-convert/src/rewrite/rules.rs",
+        "crates/blaze-bstd-convert/src/rewrite/types.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/cfg.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/effects.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/emit.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/liveness.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/lower.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/mod.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Standalone migration CLI/library cleanly modularized internally after H107 (#3975): reusable span-edit engine isolated in rewrite/edits.rs and CFG/liveness separated from emission in sm_compiler/{cfg,liveness,emit}.rs."
+    "notes": "Standalone migration CLI/library cleanly modularized internally after H107 (#3975) and hardened for panic-free hostile-input processing in H177 (#4058)."
   },
   "conclusions": [
     "All source files audited and cleared of P0/P1 soundness, file-clobbering, and edit-corruption defects while preserving #![forbid(unsafe_code)] (#3914).",
     "Monolithic rewrite.rs (2,641 lines) and sm_compiler.rs (3,276 lines) decomposed into cohesive internal modules with 100% preserved public API and zero Cargo.toml churn (#3975).",
+    "Wave-4 hostile-source/CLI sweep (#4058, H177) eliminated reachable production panics, unbounded recursion, unchecked UTF-8/slice/CFG indexing, and integer overflow across all 20 production files (17 modified).",
     "Syntax-only resolution retains inherent limits around cross-file shadowing, macro expansion, and third-party API equivalence."
   ]
 }
